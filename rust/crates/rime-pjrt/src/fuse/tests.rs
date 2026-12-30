@@ -13871,4 +13871,130 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         "1-D [256] saved reduction feeding [256] elementwise consumer must fuse into 1 launch; got {:?}",
         launch_names(&c_1d)
     );
+
+    // 4. Negative controls for SFU broadcast/fence isolation, multi-output workspace & transitive
+    //    leaf liveness, and donated-alias preservation:
+    //    (a) F32 `Exp` on `[16, 256]` consumed by BOTH a `(fold, then)` softmax consumer AND a
+    //        64x broadcast `[16, 256, 64]` consumer stays materialized (never amplified 64x).
+    let mut m_bsfu = Maker::new(207339);
+    let bx = m_bsfu.param(Element::F32, &[16, 256]);
+    let bscale = m_bsfu.param(Element::F32, &[16, 256, 64]);
+    let bexp = m_bsfu.op(0, Op::Unary(Unary::Exp), &[bx], (Element::F32, &[16, 256]));
+    let bsum = m_bsfu.reduce(0, bexp, &[1], Binary::Add, 0);
+    let bsum_b = m_bsfu.op(0, Op::Broadcast { dims: vec![0] }, &[bsum], (Element::F32, &[16, 256]));
+    let bprob = m_bsfu.op(0, Op::Binary(Binary::Divide), &[bexp, bsum_b], (Element::F32, &[16, 256]));
+    let bexp_3d = m_bsfu.op(0, Op::Broadcast { dims: vec![0, 1] }, &[bexp], (Element::F32, &[16, 256, 64]));
+    let bwide = m_bsfu.op(0, Op::Binary(Binary::Multiply), &[bexp_3d, bscale], (Element::F32, &[16, 256, 64]));
+    let (c_bsfu, f_bsfu, w_bsfu) = both_on(&m_bsfu.returns(&[bprob, bwide]), &mut Random(207340), B200);
+    near(&f_bsfu, &w_bsfu, &c_bsfu);
+    assert!(
+        c_bsfu.workspace >= 16 * 256 * 4,
+        "F32 Exp with a 64x broadcast consumer must stay materialized rather than amplifying; workspace={} B",
+        c_bsfu.workspace
+    );
+
+    //    (b) Sibling F32 `Exp` consumers on opposite sides of an independent fence (`Op::Barrier`)
+    //        must stay materialized rather than duplicating across the fence.
+    let mut m_fsfu = Maker::new(207341);
+    let fx = m_fsfu.param(Element::F32, &[32, 256]);
+    let fa = m_fsfu.param(Element::F32, &[32, 256]);
+    let fb = m_fsfu.param(Element::F32, &[32, 256]);
+    let fside = m_fsfu.param(Element::F32, &[32, 256]);
+    let fexp = m_fsfu.op(0, Op::Unary(Unary::Exp), &[fx], (Element::F32, &[32, 256]));
+    let fy0 = m_fsfu.op(0, Op::Binary(Binary::Multiply), &[fexp, fa], (Element::F32, &[32, 256]));
+    let fbar = m_fsfu.op(0, Op::Barrier, &[fside], (Element::F32, &[32, 256]));
+    let fy1 = m_fsfu.op(0, Op::Binary(Binary::Add), &[fexp, fb], (Element::F32, &[32, 256]));
+    let (c_fsfu, f_fsfu, w_fsfu) = both_on(&m_fsfu.returns(&[fy0, fy1, fbar]), &mut Random(207342), B200);
+    near(&f_fsfu, &w_fsfu, &c_fsfu);
+    assert!(
+        c_fsfu.workspace >= 32 * 256 * 4,
+        "sibling F32 Exp consumers across an independent fence must stay materialized rather than duplicating; workspace={} B",
+        c_fsfu.workspace
+    );
+
+    //    (c) Returned output after a workspace producer with an intervening GEMM must NOT hoist
+    //        past the GEMM (would extend the dead workspace producer across the GEMM).
+    let mut m_ret = Maker::new(207343);
+    let ru = m_ret.param(Element::Bf16, &[32, 256]);
+    let rv = m_ret.param(Element::Bf16, &[256, 256]);
+    let ru2 = m_ret.param(Element::Bf16, &[32, 256]);
+    let rv2 = m_ret.param(Element::Bf16, &[256, 256]);
+    let rscale = m_ret.param(Element::Bf16, &[32, 256]);
+    let rdot = Dot { contract: vec![(1, 0)], ..Dot::default() };
+    let rprod = m_ret.op(0, Op::Dot(rdot.clone()), &[ru, rv], (Element::Bf16, &[32, 256]));
+    let ry = m_ret.op(0, Op::Unary(Unary::Sine), &[rprod], (Element::Bf16, &[32, 256]));
+    let rmid = m_ret.op(0, Op::Dot(rdot.clone()), &[ru2, rv2], (Element::Bf16, &[32, 256]));
+    let rz = m_ret.op(0, Op::Binary(Binary::Multiply), &[ry, rscale], (Element::Bf16, &[32, 256]));
+    let (c_ret, f_ret, w_ret) = both_on(&m_ret.returns(&[ry, rmid, rz]), &mut Random(207344), B200);
+    near(&f_ret, &w_ret, &c_ret);
+    let ret_loops = launch_names(&c_ret).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(
+        ret_loops,
+        2,
+        "returned output y after workspace GEMM must not hoist across intervening GEMM into z; got {:?}",
+        launch_names(&c_ret)
+    );
+
+    //    (d) Transitive `Slice(big)` operand across an intervening GEMM must NOT hoist `y = sin(s)`
+    //        past the intervening GEMM (would keep the whole 128 KiB `big` GEMM alive).
+    let mut m_tr = Maker::new(207345);
+    let tu = m_tr.param(Element::Bf16, &[256, 256]);
+    let tv = m_tr.param(Element::Bf16, &[256, 256]);
+    let tu2 = m_tr.param(Element::Bf16, &[256, 256]);
+    let tv2 = m_tr.param(Element::Bf16, &[256, 256]);
+    let tw = m_tr.param(Element::Bf16, &[256, 128]);
+    let tscale = m_tr.param(Element::Bf16, &[32, 256]);
+    let tbig = m_tr.op(0, Op::Dot(rdot.clone()), &[tu, tv], (Element::Bf16, &[256, 256]));
+    let ts = m_tr.op(
+        0,
+        Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+        &[tbig],
+        (Element::Bf16, &[32, 256]),
+    );
+    let ty = m_tr.op(0, Op::Unary(Unary::Sine), &[ts], (Element::Bf16, &[32, 256]));
+    let tmid = m_tr.op(0, Op::Dot(rdot.clone()), &[tu2, tv2], (Element::Bf16, &[256, 256]));
+    let tz = m_tr.op(0, Op::Binary(Binary::Multiply), &[ty, tscale], (Element::Bf16, &[32, 256]));
+    let tlast = m_tr.op(0, Op::Dot(rdot.clone()), &[ty, tw], (Element::Bf16, &[32, 128]));
+    let (c_tr, f_tr, w_tr) = both_on(&m_tr.returns(&[tmid, tz, tlast]), &mut Random(207346), B200);
+    near(&f_tr, &w_tr, &c_tr);
+    let tr_loops = launch_names(&c_tr).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(
+        tr_loops,
+        2,
+        "y = sin(Slice(big)) must not hoist across intervening GEMM and extend big; got {:?}",
+        launch_names(&c_tr)
+    );
+
+    //    (e) Donated alias zero-copy preservation:
+    //        - `y = Reverse(x); z = x + y; GEMM(y, w); return (z, y, g)` with `x` donated to `z`
+    //          must keep `y` separate so `z` overwrites `x` in place with 0 copies.
+    //        - Same-index `y = x * x; z = x + y; GEMM(y, w); return (z, y, g)` with `x` donated
+    //          to `z` fuses `(z, y)` into 1 multi-output launch while STILL overwriting `x` with 0 copies.
+    let build_donated = |reversing: bool, seed: u64| {
+        let mut m = Maker::new(seed);
+        let dx = m.param(Element::Bf16, &[32, 256]);
+        let dw = m.param(Element::Bf16, &[256, 128]);
+        let dy = if reversing {
+            m.op(0, Op::Reverse { dims: vec![1] }, &[dx], (Element::Bf16, &[32, 256]))
+        } else {
+            m.op(0, Op::Binary(Binary::Multiply), &[dx, dx], (Element::Bf16, &[32, 256]))
+        };
+        let dz = m.op(0, Op::Binary(Binary::Add), &[dx, dy], (Element::Bf16, &[32, 256]));
+        let dg = m.op(0, Op::Dot(rdot.clone()), &[dy, dw], (Element::Bf16, &[32, 128]));
+        m.program.functions[0].params[0].alias = Some(0);
+        m.returns(&[dz, dy, dg])
+    };
+    let (c_rev, f_rev, w_rev) = both_on(&build_donated(true, 207347), &mut Random(207348), B200);
+    near(&f_rev, &w_rev, &c_rev);
+    let rev_copies = c_rev.steps.iter().filter(|s| matches!(s.action, Action::Copy { .. })).count();
+    assert_eq!(rev_copies, 0, "donated z = x + reverse(x) must preserve zero-copy donation");
+    let rev_loops = launch_names(&c_rev).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(rev_loops, 2, "donated z = x + reverse(x) must keep reverse(x) separate; got {:?}", launch_names(&c_rev));
+
+    let (c_same, f_same, w_same) = both_on(&build_donated(false, 207349), &mut Random(207350), B200);
+    near(&f_same, &w_same, &c_same);
+    let same_copies = c_same.steps.iter().filter(|s| matches!(s.action, Action::Copy { .. })).count();
+    assert_eq!(same_copies, 0, "donated z = x + (x*x) must keep zero-copy donation");
+    let same_loops = launch_names(&c_same).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(same_loops, 1, "same-index donated z = x + (x*x) must fuse into 1 multi-output launch; got {:?}", launch_names(&c_same));
 }
