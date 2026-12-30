@@ -517,10 +517,46 @@ impl KernelSchedule {
         self.checked_total_vmem_bytes().unwrap_or(u64::MAX)
     }
 
-    /// Returns a clone with statically dead zero-trip loop regions (`LoopStart { trip_count_hint: 0 }`
-    /// through their matching `LoopEnd`) removed, so contract validation, liveness checks, and
-    /// backend emission never treat unreachable loop bodies as executed.
-    pub fn without_zero_trip_loops(&self) -> Self {
+    /// Validates loop/mask structural nesting across every op (including statically dead zero-trip
+    /// loops) and returns a normalized schedule with dead zero-trip loop bodies pruned. Borrows
+    /// `self` with zero cloning when no zero-trip loops are present.
+    pub fn normalize_zero_trip_loops(
+        &self,
+    ) -> Result<std::borrow::Cow<'_, Self>, crate::verify::VerifyFailure> {
+        let mut scope_stack: Vec<u8> = Vec::new();
+        let mut has_zero_loop = false;
+        for op in &self.ops {
+            match op {
+                ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                    if *trip_count_hint == 0 {
+                        has_zero_loop = true;
+                    }
+                    scope_stack.push(1);
+                }
+                ScheduleOp::LoopEnd { .. } => {
+                    if scope_stack.pop() != Some(1) {
+                        return Err(crate::verify::VerifyFailure::UnbalancedLoop);
+                    }
+                }
+                ScheduleOp::MaskedStart { .. } => scope_stack.push(2),
+                ScheduleOp::MaskedEnd { .. } => {
+                    if scope_stack.pop() != Some(2) {
+                        return Err(crate::verify::VerifyFailure::UnbalancedMask);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(top) = scope_stack.last() {
+            return Err(if *top == 1 {
+                crate::verify::VerifyFailure::UnbalancedLoop
+            } else {
+                crate::verify::VerifyFailure::UnbalancedMask
+            });
+        }
+        if !has_zero_loop {
+            return Ok(std::borrow::Cow::Borrowed(self));
+        }
         let mut live_ops = Vec::with_capacity(self.ops.len());
         let mut dead_depth = 0usize;
         for op in &self.ops {
@@ -538,9 +574,22 @@ impl KernelSchedule {
             }
             live_ops.push(op.clone());
         }
-        let mut out = self.clone();
-        out.ops = live_ops;
-        out
+        Ok(std::borrow::Cow::Owned(Self {
+            name: self.name.clone(),
+            family: self.family,
+            variant: self.variant,
+            precision: self.precision,
+            grid: self.grid,
+            block: self.block,
+            cluster: self.cluster,
+            cta_group: self.cta_group,
+            roles: self.roles.clone(),
+            views: self.views.clone(),
+            barriers: self.barriers.clone(),
+            rings: self.rings.clone(),
+            ops: live_ops,
+            requires_gradient_barrier: self.requires_gradient_barrier,
+        }))
     }
 }
 
@@ -889,10 +938,10 @@ pub fn validate_schedule_op_contracts(
         let role = op.role();
         hb.tick(role, epoch);
         match op {
-            ScheduleOp::BarrierInit { .. } | ScheduleOp::RematBarrier { .. }
-            | ScheduleOp::LoopStart { .. } | ScheduleOp::LoopEnd { .. } => {
+            ScheduleOp::BarrierInit { .. } | ScheduleOp::RematBarrier { .. } => {
                 hb.sync_all(epoch);
             }
+            ScheduleOp::LoopStart { .. } | ScheduleOp::LoopEnd { .. } => {}
             ScheduleOp::BarrierArrive { barrier, slot, .. } => hb.arrive_bar(*barrier, *slot, role),
             ScheduleOp::BarrierWait { barrier, slot, .. } => hb.wait_bar(*barrier, *slot, role),
             ScheduleOp::RingAcquire { ring, slot, for_producer, .. } => {
@@ -1070,6 +1119,7 @@ pub fn validate_schedule_op_contracts(
                     fill.view_start.entry(*dst).or_insert(slot_off);
                     fill.view_written.insert(*dst, next_dst);
                     fill.cursor = next_slot;
+                    hb.publish_ring(*rid, r.full_barrier, *slot, role);
                     plan.ring_copies.insert(op_idx, RingCopyPlan {
                         src: *src, dst: *dst, ring: *rid, slot: *slot,
                         src_byte_offset: src_off, dst_slot_byte_offset: slot_off, bytes: *bytes,

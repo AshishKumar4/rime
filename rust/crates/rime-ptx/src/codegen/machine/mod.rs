@@ -2442,6 +2442,8 @@ struct Warp {
     touches: Apart,
     /// Per lane, its last failed barrier poll and [`Machine::completions`] at that time.
     polled: [(usize, u64); LANES],
+    /// Per-lane synchronization groups formed by partial-warp `bar.warp.sync` (`(group_mask, time)`).
+    group_meets: Vec<(u32, u32)>,
     /// What the warp knew at the end of each of its past times, from time 1.
     past: Vec<Knowledge>,
     /// Laps taken of each of the program's loops.
@@ -2556,6 +2558,7 @@ impl Warp {
             waits: Apart::NOBODY,
             touches: Apart::NOBODY,
             polled: [(usize::MAX, 0); LANES],
+            group_meets: Vec::new(),
             past: Vec::new(),
             laps: vec![0; program.loops.len()],
             alike_tries: vec![alike::Tries::default(); program.loops.len()],
@@ -2720,7 +2723,27 @@ impl Warp {
         }
         self.met = std::array::from_fn(|lane| self.fenced_by(lane, false));
         self.cluster_met = std::array::from_fn(|lane| self.fenced_by(lane, true));
+        self.group_meets.clear();
         self.epoch += 1;
+    }
+
+    /// The lanes of `group` synchronized via `bar.warp.sync`: each lane in `group` now observes
+    /// what any other lane in `group` did, without exposing those accesses to lanes outside `group`.
+    fn converge_group(&mut self, group: u32) {
+        if group == ALL_LANES {
+            self.converge();
+            return;
+        }
+        if self.touches.lanes & group != 0 && self.touches.last == self.now {
+            self.close_time();
+            self.touches.lanes &= !group;
+        }
+        let joined = self.observed(group);
+        self.observe(group, |clock| {
+            clock.acquire(&joined);
+            join(&mut clock.tmem, &joined.tmem);
+        });
+        self.group_meets.push((group, self.now));
     }
 
     /// Everything the lanes of `mask` have observed, together.
@@ -3756,7 +3779,15 @@ impl<'a> Machine<'a> {
         };
         if event.comp == self.warp_comp(by.cta, by.warp) {
             let mask = if by.lane == MANY_LANES { ALL_LANES } else { 1 << by.lane };
-            let met = event.lane == by.lane || warp.epoch > event.epoch;
+            let met = event.lane == by.lane
+                || warp.epoch > event.epoch
+                || (event.lane != MANY_LANES
+                    && by.lane != MANY_LANES
+                    && warp.group_meets.iter().any(|&(g, t)| {
+                        (g >> event.lane) & 1 == 1
+                            && (g >> by.lane) & 1 == 1
+                            && t > event.time
+                    }));
             // Of its own warp's accesses, a clock's `sync` does not say whose they are.
             return match view {
                 View::Proxy => met && warp.known_fenced(mask, event.lane, false) >= event.time || told(),
@@ -5410,6 +5441,9 @@ impl<'a> Machine<'a> {
         if matches!(inst, PtxInst::Shfl { .. }) {
             return self.shuffle(c, w, pc, mask);
         }
+        if matches!(inst, PtxInst::BarWarpSync { .. }) {
+            return self.warp_sync(c, w, pc, mask);
+        }
         if inst.is_collective() {
             let warp = &mut self.ctas[c].warps[w];
             if warp.live != ALL_LANES {
@@ -5873,6 +5907,31 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Resolves and validates the next consistent non-overlapping warp lane group from `unexamined`.
+    fn warp_lane_group(
+        &self,
+        c: usize,
+        w: usize,
+        unexamined: u32,
+        here: u32,
+        mask: &Operand<u32>,
+        op_name: &str,
+    ) -> Step<(u32, u32)> {
+        let warp = &self.ctas[c].warps[w];
+        let leader = unexamined.trailing_zeros() as usize;
+        let group = self.known_operand((c, w, leader), mask, "a member mask")? as u32;
+        let arrived = group & here;
+        let same = warp.regs.same(reg_of(mask), arrived).is_some()
+            || lanes(arrived).all(|lane| {
+                let named = warp.regs.get(reg_of(mask), lane);
+                named.is_known() && named.bits as u32 == group
+            });
+        if group & (1 << leader) == 0 || arrived & !unexamined != 0 || !same {
+            return Err(format!("{op_name} lane {leader} names inconsistent members {group:#x}"));
+        }
+        Ok((group, arrived))
+    }
+
     /// Rendezvous each shuffle's named lanes. Different non-overlapping
     /// groups can reach this instruction independently. The source belongs
     /// to the receiver's group, even for a uniform input.
@@ -5893,16 +5952,7 @@ impl<'a> Machine<'a> {
         let mut sources = [0; LANES];
         let mut done = 0;
         while unexamined != 0 {
-            let leader = unexamined.trailing_zeros() as usize;
-            let group = self.known_operand((c, w, leader), mask, "a member mask")? as u32;
-            let arrived = group & here;
-            let same = warp.regs.same(reg_of(mask), arrived).is_some() || lanes(arrived).all(|lane| {
-                let named = warp.regs.get(reg_of(mask), lane);
-                named.is_known() && named.bits as u32 == group
-            });
-            if group & (1 << leader) == 0 || arrived & !unexamined != 0 || !same {
-                return Err(format!("shuffle lane {leader} names inconsistent members {group:#x}"));
-            }
+            let (group, arrived) = self.warp_lane_group(c, w, unexamined, here, mask, "shuffle")?;
             unexamined &= !arrived;
             if group & warp.live != arrived {
                 continue;
@@ -5945,6 +5995,43 @@ impl<'a> Machine<'a> {
         Ok(Next::Moved(done))
     }
 
+    /// Rendezvous each `bar.warp.sync`'s named lane group (`0xffffffff` or any consistent
+    /// non-overlapping sub-warp mask).
+    fn warp_sync(&mut self, c: usize, w: usize, pc: usize, on: u32) -> Step<Next> {
+        let PtxInst::BarWarpSync { mask } = &self.program.ops[pc].inst else {
+            unreachable!()
+        };
+        let warp = &self.ctas[c].warps[w];
+        let here = on | (warp.parked & warp.lanes_at(pc));
+        let mut unexamined = here;
+        let mut groups = Vec::new();
+        let mut done = 0u32;
+        while unexamined != 0 {
+            let (group, arrived) =
+                self.warp_lane_group(c, w, unexamined, here, mask, "bar.warp.sync")?;
+            if group & !warp.live != 0 {
+                return Err(format!("bar.warp.sync mask {group:#x} includes exited lanes"));
+            }
+            unexamined &= !arrived;
+            if arrived != group {
+                continue;
+            }
+            done |= arrived;
+            groups.push(group);
+        }
+        if done == 0 {
+            self.ctas[c].warps[w].park(on, Park::Warp);
+            return Ok(Next::Wait(Park::Warp));
+        }
+        let warp = &mut self.ctas[c].warps[w];
+        warp.park(on & !done, Park::Warp);
+        for group in groups {
+            warp.converge_group(group);
+        }
+        warp.advance(done);
+        Ok(Next::Moved(done))
+    }
+
     /// Instructions all 32 lanes execute together.
     fn exec_warp(&mut self, c: usize, w: usize, pc: usize) -> Step<Next> {
         let program = self.program;
@@ -5979,10 +6066,7 @@ impl<'a> Machine<'a> {
                 }
                 regs.put(*pred, ALL_LANES, Out::Bits(1));
             }
-            PtxInst::BarWarpSync { mask } => {
-                self.full_mask(c, w, mask)?;
-                self.ctas[c].warps[w].converge();
-            }
+            PtxInst::BarWarpSync { .. } => unreachable!("routed via warp_sync"),
             PtxInst::LdMatrix { dst, addr, .. } => {
                 // Each matrix is 8 rows of 16 bytes.
                 if let Some(tally) = self.tally.as_deref_mut() {

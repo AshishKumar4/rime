@@ -371,7 +371,7 @@ pub fn lower_verified_tpu_schedule(
     target: TargetSm,
 ) -> Result<TpuLoweredArtifact, TpuLowerError> {
     let (caps, report, access_plan, active) = verify_tpu_schedule(schedule, target)?;
-    let schedule = &active;
+    let schedule = active.as_ref();
     let block_spec = derive_tpu_block_spec(schedule, caps);
 
     let mut tile_layouts = Vec::with_capacity(schedule.views.len());

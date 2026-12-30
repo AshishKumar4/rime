@@ -46,26 +46,31 @@ pub enum TpuVerifyError {
 
 /// Validates `schedule` against `target`'s pinned `rime-facts` [`TpuCapabilities`], the shared
 /// Aeneas-verified `verify_schedule` core, and [`validate_schedule_op_contracts`].
-pub fn verify_tpu_schedule(
-    schedule: &KernelSchedule,
+pub fn verify_tpu_schedule<'a>(
+    schedule: &'a KernelSchedule,
     target: TargetSm,
-) -> Result<(TpuCapabilities, VerifiedReport, ScheduleAccessPlan, KernelSchedule), TpuVerifyError> {
+) -> Result<(TpuCapabilities, VerifiedReport, ScheduleAccessPlan, std::borrow::Cow<'a, KernelSchedule>), TpuVerifyError> {
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| TpuVerifyError::TargetLookup(e.to_string()))?;
     let caps = TpuCapabilities::from_target_spec(target, &spec)
         .map_err(|e| TpuVerifyError::TargetLookup(e.into()))?;
 
+    let active = schedule
+        .normalize_zero_trip_loops()
+        .map_err(TpuVerifyError::ScheduleVerify)?;
+    let sched = active.as_ref();
+
     // Unindexed HBM views cannot safely run across multiple grid programs without explicit
     // per-program block-spec window indexing.
-    if schedule.grid != [1, 1, 1] || schedule.cluster != [1, 1, 1] || schedule.cta_group != 1 {
+    if sched.grid != [1, 1, 1] || sched.cluster != [1, 1, 1] || sched.cta_group != 1 {
         return Err(TpuVerifyError::InvalidTpuGeometry {
-            grid: schedule.grid,
-            cluster: schedule.cluster,
-            cta_group: schedule.cta_group,
+            grid: sched.grid,
+            cluster: sched.cluster,
+            cta_group: sched.cta_group,
         });
     }
 
-    for view in &schedule.views {
+    for view in &sched.views {
         if matches!(view.space, MemorySpace::Smem | MemorySpace::Tmem | MemorySpace::Reg) {
             return Err(TpuVerifyError::UnsupportedMemorySpace {
                 view_id: view.id,
@@ -91,7 +96,7 @@ pub fn verify_tpu_schedule(
         }
     }
 
-    for ring in &schedule.rings {
+    for ring in &sched.rings {
         if ring.space != MemorySpace::Vmem {
             return Err(TpuVerifyError::InvalidRingSpace {
                 ring_id: ring.id,
@@ -100,7 +105,7 @@ pub fn verify_tpu_schedule(
         }
     }
 
-    for op in &schedule.ops {
+    for op in &sched.ops {
         match op {
             ScheduleOp::TmemAlloc { .. } => {
                 return Err(TpuVerifyError::UnsupportedOp { op: "TmemAlloc" });
@@ -123,7 +128,7 @@ pub fn verify_tpu_schedule(
                 });
             }
             ScheduleOp::Product { acc, .. } => {
-                if let Some(av) = schedule.views.iter().find(|v| v.id == *acc)
+                if let Some(av) = sched.views.iter().find(|v| v.id == *acc)
                     && av.dtype.bits() != 32
                 {
                     return Err(TpuVerifyError::UnsupportedDtype {
@@ -137,7 +142,7 @@ pub fn verify_tpu_schedule(
         }
     }
 
-    let vmem_needed = schedule
+    let vmem_needed = sched
         .checked_total_vmem_bytes()
         .ok_or(TpuVerifyError::VmemExceedsLimit {
             needed: u64::MAX,
@@ -152,10 +157,8 @@ pub fn verify_tpu_schedule(
         });
     }
 
-    let sched_caps = caps.to_schedule_capabilities();
-    let _ = verify_schedule(schedule, sched_caps).map_err(TpuVerifyError::ScheduleVerify)?;
-    let active = schedule.without_zero_trip_loops();
-    let report = verify_schedule(&active, sched_caps).map_err(TpuVerifyError::ScheduleVerify)?;
-    let access_plan = validate_schedule_op_contracts(&active).map_err(TpuVerifyError::OpContract)?;
+    let report = verify_schedule(sched, caps.to_schedule_capabilities())
+        .map_err(TpuVerifyError::ScheduleVerify)?;
+    let access_plan = validate_schedule_op_contracts(sched).map_err(TpuVerifyError::OpContract)?;
     Ok((caps, report, access_plan, active))
 }
