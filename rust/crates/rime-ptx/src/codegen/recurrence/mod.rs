@@ -820,43 +820,10 @@ mod tests {
         );
 
         let delta_loss_f64 = |qf: &[f64], kf: &[f64], vf: &[f64], gf: &[f64], bf: &[f64], skf: &[f64], h0f: &[f64]| -> (Vec<f64>, Vec<f64>, f64) {
-            let mut h_all = h0f.to_vec();
-            let mut ys = vec![0.0f64; bh * steps * dv];
-            let mut loss = 0.0f64;
-            for lane in 0..bh {
-                let h_idx = lane % heads;
-                let sk = skf[h_idx];
-                let h_base = lane * dk * dv;
-                for t in 0..steps {
-                    let mut h_dec = vec![0.0f64; dk * dv];
-                    for i in 0..dk {
-                        let dec = gf[(lane * steps + t) * dk + i].exp2();
-                        for j in 0..dv {
-                            h_dec[i * dv + j] = h_all[h_base + i * dv + j] * dec;
-                        }
-                    }
-                    for j in 0..dv {
-                        let mut vhat = 0.0f64;
-                        for i in 0..dk {
-                            vhat += kf[(lane * steps + t) * dk + i] * h_dec[i * dv + j];
-                        }
-                        let v_val = vf[(lane * steps + t) * dv + j];
-                        let u = bf[lane * steps + t] * (v_val - vhat);
-                        let mut y = sk * v_val;
-                        for i in 0..dk {
-                            let hn = h_dec[i * dv + j] + kf[(lane * steps + t) * dk + i] * u;
-                            h_all[h_base + i * dv + j] = hn;
-                            y += qf[(lane * steps + t) * dk + i] * hn;
-                        }
-                        let y_pos = (lane * steps + t) * dv + j;
-                        ys[y_pos] = y;
-                        loss += y * (d_o[y_pos] as f64);
-                    }
-                }
-            }
-            for (h_val, &dhf_val) in h_all.iter().zip(&dh_final) {
-                loss += h_val * (dhf_val as f64);
-            }
+            let (ys, h_all, _, loss) = eval_recurrence_loss_f64(
+                bh, heads, steps, dk, dv, DecayKind::PerKeyDim, true,
+                qf, kf, vf, gf, bf, skf, h0f, &d_o, &dh_final,
+            );
             (ys, h_all, loss)
         };
 
@@ -2925,5 +2892,253 @@ mod tests {
                 (255u64 * u64::from(wide_dv) + 128u64) * 4,
             ]);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_recurrence_loss_f64(
+        bh: usize,
+        heads: usize,
+        steps: usize,
+        dk: usize,
+        dv: usize,
+        decay: DecayKind,
+        delta_rule: bool,
+        qf: &[f64],
+        kf: &[f64],
+        vf: &[f64],
+        gf: &[f64],
+        bf: &[f64],
+        skf: &[f64],
+        h0f: &[f64],
+        d_o: &[f32],
+        dh_final: &[f32],
+    ) -> (Vec<f64>, Vec<f64>, Vec<f32>, f64) {
+        let mut h_all = h0f.to_vec();
+        let mut ys = vec![0.0f64; bh * steps * dv];
+        let mut h_prev = vec![0.0f32; bh * steps * dk * dv];
+        let mut loss = 0.0f64;
+        for lane in 0..bh {
+            let sk = skf[lane % heads];
+            let hb = lane * dk * dv;
+            for t in 0..steps {
+                let slot = (lane * steps + t) * dk * dv;
+                for idx in 0..dk * dv {
+                    h_prev[slot + idx] = h_all[hb + idx] as f32;
+                }
+                let mut h_dec = vec![0.0f64; dk * dv];
+                for i in 0..dk {
+                    let dec = match decay {
+                        DecayKind::None => 1.0,
+                        DecayKind::PerHead => gf[lane * steps + t].exp2(),
+                        DecayKind::PerKeyDim => gf[(lane * steps + t) * dk + i].exp2(),
+                    };
+                    for j in 0..dv {
+                        h_dec[i * dv + j] = h_all[hb + i * dv + j] * dec;
+                    }
+                }
+                for j in 0..dv {
+                    let v_val = vf[(lane * steps + t) * dv + j];
+                    let u = if delta_rule {
+                        let mut vhat = 0.0f64;
+                        for i in 0..dk {
+                            vhat += kf[(lane * steps + t) * dk + i] * h_dec[i * dv + j];
+                        }
+                        bf[lane * steps + t] * (v_val - vhat)
+                    } else {
+                        v_val
+                    };
+                    let mut y = sk * v_val;
+                    for i in 0..dk {
+                        let hn = h_dec[i * dv + j] + kf[(lane * steps + t) * dk + i] * u;
+                        h_all[hb + i * dv + j] = hn;
+                        y += qf[(lane * steps + t) * dk + i] * hn;
+                    }
+                    let y_pos = (lane * steps + t) * dv + j;
+                    ys[y_pos] = y;
+                    loss += y * f64::from(d_o[y_pos]);
+                }
+            }
+        }
+        for (hv, &dhf) in h_all.iter().zip(dh_final) {
+            loss += hv * f64::from(dhf);
+        }
+        (ys, h_all, h_prev, loss)
+    }
+
+    #[test]
+    fn behavioral_witness_recurrence_bwd_vec4_unroll_and_alignment() {
+        use crate::codegen::machine::launch::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
+        use crate::codegen::reduction::ReductionIoDType;
+
+        // Cover vectorized 4-wide global/SMEM backward sweeps, 4x column-dot unrolling
+        // (delta-rule `PerKeyDim`, linear `PerHead` decay writes, `dv == 1` coalesced v4 store),
+        // unaligned `do_off` (`dk=5, dv=4`), `L_ZDH` `v4.f32` init/copy, and bit-exact aligned
+        // vs `+4`-shifted global fallback parity against f64 central finite differences.
+        let (batch, heads, steps) = (1usize, 2usize, 3usize);
+        let bh = batch * heads;
+        let run_case = |dk: usize, dv: usize, decay: DecayKind, delta_rule: bool, has_state_out: bool| {
+            let bwd_k = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::RecurrentBackward,
+                    dtype: MmaDType::Tf32,
+                    decay,
+                    delta_rule,
+                    batch: batch as u32,
+                    seq_len: steps as u32,
+                    num_heads: heads as u32,
+                    key_dim: dk as u32,
+                    value_dim: dv as u32,
+                    conv_width: 0,
+                    has_skip: true,
+                    has_state_in: true,
+                    has_state_out,
+                    has_silu: false,
+                    has_bias: false,
+                    accurate: true,
+                    uses_pdl: false,
+                    requested_chunk_size: 0,
+                    requested_value_block: 0,
+                },
+                has_active: false,
+            })
+            .unwrap();
+
+            let qs: Vec<f32> = (0..bh * steps * dk).map(|i| ((i as f32) * 0.23 + 0.1).sin() * 0.4).collect();
+            let ks: Vec<f32> = (0..bh * steps * dk).map(|i| ((i as f32) * 0.31 - 0.2).cos() * 0.35).collect();
+            let vs: Vec<f32> = (0..bh * steps * dv).map(|i| ((i as f32) * 0.37 + 0.3).sin() * 0.5).collect();
+            let g_len = if matches!(decay, DecayKind::PerKeyDim) { bh * steps * dk } else { bh * steps };
+            let gs: Vec<f32> = (0..g_len).map(|i| -0.18 - 0.05 * ((i % 7) as f32)).collect();
+            let betas: Vec<f32> = (0..bh * steps).map(|i| 0.25 + 0.11 * ((i % 5) as f32)).collect();
+            let skips: Vec<f32> = vec![0.35, -0.25];
+            let h0: Vec<f32> = (0..bh * dk * dv).map(|i| ((i as f32) * 0.19).cos() * 0.2).collect();
+            let d_o: Vec<f32> = (0..bh * steps * dv).map(|i| ((i as f32) * 0.43 - 0.1).sin() * 0.45).collect();
+            let dh_final: Vec<f32> = if has_state_out {
+                (0..bh * dk * dv).map(|i| ((i as f32) * 0.27 + 0.4).cos() * 0.3).collect()
+            } else {
+                vec![0.0; bh * dk * dv]
+            };
+
+            let eval_loss = |qf: &[f64], kf: &[f64], vf: &[f64], gf: &[f64], bf: &[f64], skf: &[f64], h0f: &[f64]| {
+                let (_, _, h_prev, loss) = eval_recurrence_loss_f64(
+                    bh, heads, steps, dk, dv, decay, delta_rule,
+                    qf, kf, vf, gf, bf, skf, h0f, &d_o, &dh_final,
+                );
+                (h_prev, loss)
+            };
+
+            let qf: Vec<f64> = qs.iter().map(|&x| f64::from(x)).collect();
+            let kf: Vec<f64> = ks.iter().map(|&x| f64::from(x)).collect();
+            let vf: Vec<f64> = vs.iter().map(|&x| f64::from(x)).collect();
+            let gf: Vec<f64> = gs.iter().map(|&x| f64::from(x)).collect();
+            let bf: Vec<f64> = betas.iter().map(|&x| f64::from(x)).collect();
+            let skf: Vec<f64> = skips.iter().map(|&x| f64::from(x)).collect();
+            let h0f: Vec<f64> = h0.iter().map(|&x| f64::from(x)).collect();
+            let (h_prev_all, _) = eval_loss(&qf, &kf, &vf, &gf, &bf, &skf, &h0f);
+
+            let exec = |pad: usize| -> Vec<Vec<f32>> {
+                let mut params: Vec<(&str, ParamVal)> = Vec::new();
+                let mut bufs: Vec<Vec<u8>> = Vec::new();
+                let mut push_in = |name: &'static str, data: &[f32], shift: usize| {
+                    let idx = bufs.len();
+                    let mut bytes = vec![0u8; shift];
+                    bytes.extend_from_slice(&f32_bytes(data));
+                    bufs.push(bytes);
+                    params.push((name, if shift > 0 { ParamVal::BufFrom(idx, shift) } else { ParamVal::Buf(idx) }));
+                };
+                push_in("p_q", &qs, 0);
+                push_in("p_k", &ks, 0);
+                push_in("p_v", &vs, 0);
+                push_in("p_do", &d_o, 0);
+                push_in("p_h_states", &h_prev_all, pad);
+                if has_state_out {
+                    push_in("p_dh_final", &dh_final, pad);
+                }
+                if !matches!(decay, DecayKind::None) {
+                    push_in("p_g", &gs, 0);
+                }
+                if delta_rule {
+                    push_in("p_beta", &betas, 0);
+                }
+                push_in("p_skip", &skips, 0);
+
+                let mut out_slots: Vec<(usize, usize)> = Vec::new();
+                let mut push_out = |name: &'static str, len: usize, shift: usize| {
+                    let idx = bufs.len();
+                    bufs.push(vec![0u8; shift + len * 4]);
+                    params.push((name, if shift > 0 { ParamVal::BufFrom(idx, shift) } else { ParamVal::Buf(idx) }));
+                    out_slots.push((idx, shift));
+                };
+                push_out("p_dq", bh * steps * dk, 0);
+                push_out("p_dk", bh * steps * dk, 0);
+                push_out("p_dv", bh * steps * dv, 0);
+                push_out("p_dh", bh * dk * dv, pad);
+                if !matches!(decay, DecayKind::None) {
+                    push_out("p_dg", g_len, 0);
+                }
+                if delta_rule {
+                    push_out("p_dbeta", bh * steps, 0);
+                }
+                push_out("p_dskip", bh, 0);
+                params.push(("p_bh", ParamVal::U32(bh as u32)));
+                params.push(("p_seq", ParamVal::U32(steps as u32)));
+
+                let res = run_ptx_grid(&bwd_k.ptx_text, [bh as u32, 1], bwd_k.threads_per_block, bwd_k.smem_bytes, &params, bufs);
+                out_slots.into_iter().map(|(idx, shift)| read_f32s(&res.buffers[idx][shift..])).collect()
+            };
+
+            let aligned = exec(0);
+            let shifted = exec(4);
+            for (k, (a, s)) in aligned.iter().zip(&shifted).enumerate() {
+                assert_eq!(a.len(), s.len());
+                for (i, (&av, &sv)) in a.iter().zip(s).enumerate() {
+                    assert_eq!(
+                        av.to_bits(),
+                        sv.to_bits(),
+                        "dk={dk} dv={dv} delta={delta_rule} out[{k}][{i}] aligned={av} != shifted={sv}"
+                    );
+                }
+            }
+
+            let eps = 1e-6f64;
+            let (got_dq, got_dk, got_dv, got_dh0, got_dg) = (&aligned[0], &aligned[1], &aligned[2], &aligned[3], &aligned[4]);
+            let check_fd = |name: &str, got: &[f32], indices: &[usize], f: &dyn Fn(usize, f64) -> f64| {
+                for &idx in indices {
+                    let fd = (f(idx, eps) - f(idx, -eps)) / (2.0 * eps);
+                    assert!(
+                        (f64::from(got[idx]) - fd).abs() < 5e-4,
+                        "dk={dk} dv={dv} delta={delta_rule} {name}[{idx}]={} fd={fd}",
+                        got[idx]
+                    );
+                }
+            };
+            let bump = |base: &[f64], idx: usize, d: f64| {
+                let mut v = base.to_vec();
+                v[idx] += d;
+                v
+            };
+            check_fd("dQ", got_dq, &[0, dk - 1, bh * steps * dk - 1], &|i, d| eval_loss(&bump(&qf, i, d), &kf, &vf, &gf, &bf, &skf, &h0f).1);
+            check_fd("dK", got_dk, &[0, dk - 1, bh * steps * dk - 1], &|i, d| eval_loss(&qf, &bump(&kf, i, d), &vf, &gf, &bf, &skf, &h0f).1);
+            check_fd("dV", got_dv, &[0, dv - 1, bh * steps * dv - 1], &|i, d| eval_loss(&qf, &kf, &bump(&vf, i, d), &gf, &bf, &skf, &h0f).1);
+            check_fd("dG", got_dg, &[0, g_len - 1], &|i, d| eval_loss(&qf, &kf, &vf, &bump(&gf, i, d), &bf, &skf, &h0f).1);
+            check_fd("dH0", got_dh0, &[0, dv - 1, bh * dk * dv - 1], &|i, d| eval_loss(&qf, &kf, &vf, &gf, &bf, &skf, &bump(&h0f, i, d)).1);
+            if delta_rule {
+                check_fd("dBeta", &aligned[5], &[0, bh * steps - 1], &|i, d| eval_loss(&qf, &kf, &vf, &gf, &bump(&bf, i, d), &skf, &h0f).1);
+            }
+            let got_dskip = aligned.last().unwrap();
+            for h_idx in 0..heads {
+                let fd = (eval_loss(&qf, &kf, &vf, &gf, &bf, &bump(&skf, h_idx, eps), &h0f).1
+                    - eval_loss(&qf, &kf, &vf, &gf, &bf, &bump(&skf, h_idx, -eps), &h0f).1)
+                    / (2.0 * eps);
+                assert!((f64::from(got_dskip[h_idx]) - fd).abs() < 5e-4, "dSkip[{h_idx}]={} fd={fd}", got_dskip[h_idx]);
+            }
+        };
+
+        run_case(8, 8, DecayKind::PerKeyDim, true, true);
+        run_case(8, 8, DecayKind::PerKeyDim, false, false);
+        run_case(8, 8, DecayKind::PerHead, false, false);
+        run_case(5, 4, DecayKind::PerKeyDim, true, false);
+        run_case(4, 1, DecayKind::PerHead, false, false);
     }
 }
