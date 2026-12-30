@@ -3554,7 +3554,10 @@ fn plain_bf16_dense_reference_seconds(
     let sms = i64::from(facts.multiprocessors.max(1));
     let mut best_s = f64::INFINITY;
     for &(tile_m, tile_n) in &[(64u32, 128u32), (128, 128), (128, 256), (256, 256)] {
-        if (tile_m > 128 && req.m < 256) || (tile_n > 128 && req.n < 256) {
+        if (tile_m < 128 && req.m > 64)
+            || (tile_m > 128 && req.m < 256)
+            || (tile_n > 128 && req.n < 256)
+        {
             continue;
         }
         let tiles = i64::from(req.m.div_ceil(tile_m).saturating_mul(req.n.div_ceil(tile_n)).max(1));
@@ -15328,11 +15331,12 @@ mod tests {
         //    tile skew + L2-overflow DRAM weight re-reads select `tile_m=64, cta_group=2,
         //    tile_n=256` over `tile_m=32` on both NVFP4 and MXFP8, while `M=512` keeps `tile_m=16`
         //    and `M=8` keeps `tile_m=8`.
-        for (m, dtype, scale_mode, want_tm, want_tn) in [
-            (4096u32, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 64u32, 256u32),
-            (4096, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 64, 256),
-            (512, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16, 256),
-            (8, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 8, 128),
+        for (m, n, dtype, scale_mode, want_tm, want_tn) in [
+            (4096u32, 2304u32, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 64u32, 256u32),
+            (4096, 2304, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 64, 256),
+            (512, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16, 256),
+            (8, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16, 256),
+            (8, 128, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 8, 128),
         ] {
             let moe_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedGmm,
@@ -15342,7 +15346,7 @@ mod tests {
                 groups: 128,
                 persistent: true,
                 uses_pdl: false,
-                ..request(m, 2304, 2304)
+                ..request(m, n, 2304)
             };
             let lp = crate::codegen::gemm::plan_grouped_gmm_called(
                 GroupedGemmSpec {
