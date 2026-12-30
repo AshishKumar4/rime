@@ -154,10 +154,13 @@ pub(crate) fn write_shape_proto(element_type: i32, dims: &[u64], memory_space: O
     out
 }
 
-/// Decodes an `xla::ShapeProto` produced by [`write_shape_proto`] into
-/// `(element_type, dimensions, optional (minor_to_major, memory_space))`.
+/// Decoded `xla::ShapeProto`: `(element_type, dimensions, optional (minor_to_major, memory_space))`.
 #[cfg(test)]
-pub(crate) fn read_shape_proto(message: &[u8]) -> Result<(i32, Vec<i64>, Option<(Vec<i64>, i64)>), Error> {
+pub(crate) type ShapeProtoFields = (i32, Vec<i64>, Option<(Vec<i64>, i64)>);
+
+/// Decodes an `xla::ShapeProto` produced by [`write_shape_proto`].
+#[cfg(test)]
+pub(crate) fn read_shape_proto(message: &[u8]) -> Result<ShapeProtoFields, Error> {
     let mut element_type = 0i32;
     let mut dims = Vec::new();
     let mut layout = None;
@@ -385,7 +388,7 @@ fn is_canonical_row_major_shape_proto(message: &[u8]) -> Result<bool, Error> {
                     non_canonical = true;
                 }
             }
-            (6, Field::Bytes(tile)) if tile.is_empty() => {}
+            (6, Field::Bytes([])) => {}
             // Reject packed `element_size_in_bits` (7), padded `tail_padding_alignment_in_elements`
             // (16 > 1), non-empty `tiles` (6), sparse/non-dense dims, or any other non-default field.
             _ => non_canonical = true,

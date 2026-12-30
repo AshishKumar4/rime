@@ -2930,9 +2930,9 @@ fn client_load_compile_options_canonical_shape_tracking_and_poison() {
         topology_name_size: topo_name.len(),
     }))
     .topology;
-    let mlir = crate::fixtures::read("add_one.1.27.3.mixed.mlirbc");
-    let prog = mlir_program_bytes(&mlir);
-    let compile_opts = crate::fixtures::read("compile_options.pb");
+    let mlir = include_bytes!("../../tests/fixtures/add_one.1.27.3.mixed.mlirbc");
+    let prog = mlir_program_bytes(mlir);
+    let compile_opts: &[u8] = include_bytes!("../../tests/fixtures/compile_options.pb");
     let offline = get!(Compile(PJRT_Compile_Args {
         topology: topo,
         program: &raw const prog,
@@ -2945,7 +2945,7 @@ fn client_load_compile_options_canonical_shape_tracking_and_poison() {
         executable: offline,
     }));
     let opts_bytes = list(got_opts.serialized_bytes.cast::<u8>(), got_opts.serialized_bytes_size);
-    assert_eq!(opts_bytes, compile_opts.as_slice());
+    assert_eq!(opts_bytes, compile_opts);
     // SAFETY: `serialized_compile_options` and its deleter came directly from `Executable_GetCompileOptions`.
     unsafe {
         got_opts.serialized_compile_options_deleter.expect("deleter")(got_opts.serialized_compile_options);
@@ -3035,8 +3035,8 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     let dev0 = list(devices.devices, devices.num_devices)[0];
     let mem0 = get!(Device_DefaultMemory(PJRT_Device_DefaultMemory_Args { device: dev0 })).memory;
 
-    let mlir = crate::fixtures::read("add_one.1.27.3.mixed.mlirbc");
-    let prog = mlir_program_bytes(&mlir);
+    let mlir = include_bytes!("../../tests/fixtures/add_one.1.27.3.mixed.mlirbc");
+    let prog = mlir_program_bytes(mlir);
     let loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const prog })).executable;
     let donate_mlir = r#""builtin.module"() ({
       "func.func"() <{sym_name = "main", function_type = (tensor<3xf32>) -> tensor<3xf32>, arg_attrs = [{tf.aliasing_output = 0 : i32}]}> ({

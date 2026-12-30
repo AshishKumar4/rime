@@ -3722,6 +3722,64 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         PJRT_TopologyDescription_GetMemorySpaceKindIds_Args {
             struct_size extension_start topology memory_space_kind_ids num_memory_space_kind_ids
         }
+        PJRT_Gpu_Register_Custom_Call_Args {
+            struct_size function_name function_name_size api_version handler_instantiate handler_prepare
+            handler_initialize handler_execute traits handler_record
+        }
+        PJRT_Gpu_Custom_Call { base custom_call custom_call_handles_traits custom_call_handles_record }
+        PJRT_FFI_Type_Info { deleter serialize deserialize }
+        PJRT_FFI_Type_Register_Args { struct_size extension_start type_name type_name_size type_id type_info }
+        PJRT_FFI_UserData { type_id data }
+        PJRT_FFI_UserData_Add_Args { struct_size extension_start context user_data }
+        PJRT_FFI_Register_Handler_Args {
+            struct_size target_name target_name_size handler platform_name platform_name_size traits
+        }
+        PJRT_FFI_Extension { base type_register user_data_add register_handler }
+        XLA_FFI_InternalExtension { struct_size type_ next }
+        XLA_FFI_ExtensionId { extension_type major_version minor_version }
+        XLA_FFI_Extension { struct_size id next }
+        XLA_FFI_Api_Version { struct_size extension_start major_version minor_version }
+        XLA_FFI_Error_Create_Args { struct_size extension_start message errc }
+        XLA_FFI_Error_GetDetails_Args { struct_size extension_start error message errc }
+        XLA_FFI_Error_Destroy_Args { struct_size extension_start error }
+        XLA_FFI_Buffer { struct_size extension_start dtype data rank dims }
+        XLA_FFI_ByteSpan { ptr len }
+        XLA_FFI_Scalar { dtype value }
+        XLA_FFI_Array { dtype size data }
+        XLA_FFI_TypeId { type_id }
+        XLA_FFI_TypeInfo { struct_size extension_start deleter }
+        XLA_FFI_Future_Create_Args { struct_size extension_start future }
+        XLA_FFI_Future_SetAvailable_Args { struct_size extension_start future }
+        XLA_FFI_Future_SetError_Args { struct_size extension_start future error }
+        XLA_FFI_Args { struct_size extension_start size types args }
+        XLA_FFI_Rets { struct_size extension_start size types rets }
+        XLA_FFI_Attrs { struct_size extension_start size types names attrs }
+        XLA_FFI_CallFrame { struct_size extension_start api ctx stage args rets attrs future }
+        XLA_FFI_Handler_Bundle { instantiate prepare initialize execute record }
+        XLA_FFI_Handler_Register_Args { struct_size extension_start name platform bundle traits }
+        XLA_FFI_Type_Register_Args { struct_size extension_start name type_id type_info }
+        XLA_FFI_InvokeContext_FindExtension_Args { struct_size extension_start ctx extension_type extension }
+        XLA_FFI_InvokeContext_Get_Args { struct_size extension_start ctx type_id data }
+        XLA_FFI_CustomOptions_Get_Args { struct_size extension_start ctx attrs }
+        XLA_FFI_State_Set_Args { struct_size extension_start ctx stage type_id state }
+        XLA_FFI_State_Get_Args { struct_size extension_start ctx stage type_id state }
+        XLA_FFI_Stream_Get_Args { struct_size extension_start ctx stream }
+        XLA_FFI_DeviceMemory_Allocate_Args { struct_size extension_start ctx size alignment data }
+        XLA_FFI_DeviceMemory_Free_Args { struct_size extension_start ctx size data }
+        XLA_FFI_ThreadPool_Schedule_Args { struct_size extension_start ctx task data }
+        XLA_FFI_ThreadPool_NumThreads_Args { struct_size extension_start ctx num_threads }
+        XLA_FFI_RunId_Get_Args { struct_size extension_start ctx run_id }
+        XLA_FFI_DeviceOrdinal_Get_Args { struct_size extension_start ctx device_ordinal }
+        XLA_FFI_Metadata { struct_size api_version traits state_type_id }
+        XLA_FFI_Metadata_Extension { extension_base metadata }
+        XLA_FFI_Api {
+            struct_size extension_start api_version internal_api XLA_FFI_Error_Create XLA_FFI_Error_GetDetails
+            XLA_FFI_Error_Destroy XLA_FFI_Handler_Register XLA_FFI_Stream_Get XLA_FFI_Type_Register
+            XLA_FFI_InvokeContext_Get XLA_FFI_State_Set XLA_FFI_State_Get XLA_FFI_DeviceMemory_Allocate
+            XLA_FFI_DeviceMemory_Free XLA_FFI_ThreadPool_Schedule XLA_FFI_ThreadPool_NumThreads
+            XLA_FFI_Future_Create XLA_FFI_Future_SetAvailable XLA_FFI_Future_SetError XLA_FFI_RunId_Get
+            XLA_FFI_DeviceOrdinal_Get XLA_FFI_InvokeContext_FindExtension XLA_FFI_CustomOptions_Get
+        }
         PJRT_Client_Load_Args {
             struct_size extension_start client executable compile_options compile_options_size loaded_executable
         }
@@ -3796,64 +3854,6 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         }
         PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args {
             struct_size extension_start transfer_manager transfer_metadata num_metadata
-        }
-        PJRT_Gpu_Register_Custom_Call_Args {
-            struct_size function_name function_name_size api_version handler_instantiate handler_prepare
-            handler_initialize handler_execute traits handler_record
-        }
-        PJRT_Gpu_Custom_Call { base custom_call custom_call_handles_traits custom_call_handles_record }
-        PJRT_FFI_Type_Info { deleter serialize deserialize }
-        PJRT_FFI_Type_Register_Args { struct_size extension_start type_name type_name_size type_id type_info }
-        PJRT_FFI_UserData { type_id data }
-        PJRT_FFI_UserData_Add_Args { struct_size extension_start context user_data }
-        PJRT_FFI_Register_Handler_Args {
-            struct_size target_name target_name_size handler platform_name platform_name_size traits
-        }
-        PJRT_FFI_Extension { base type_register user_data_add register_handler }
-        XLA_FFI_InternalExtension { struct_size type_ next }
-        XLA_FFI_ExtensionId { extension_type major_version minor_version }
-        XLA_FFI_Extension { struct_size id next }
-        XLA_FFI_Api_Version { struct_size extension_start major_version minor_version }
-        XLA_FFI_Error_Create_Args { struct_size extension_start message errc }
-        XLA_FFI_Error_GetDetails_Args { struct_size extension_start error message errc }
-        XLA_FFI_Error_Destroy_Args { struct_size extension_start error }
-        XLA_FFI_Buffer { struct_size extension_start dtype data rank dims }
-        XLA_FFI_ByteSpan { ptr len }
-        XLA_FFI_Scalar { dtype value }
-        XLA_FFI_Array { dtype size data }
-        XLA_FFI_TypeId { type_id }
-        XLA_FFI_TypeInfo { struct_size extension_start deleter }
-        XLA_FFI_Future_Create_Args { struct_size extension_start future }
-        XLA_FFI_Future_SetAvailable_Args { struct_size extension_start future }
-        XLA_FFI_Future_SetError_Args { struct_size extension_start future error }
-        XLA_FFI_Args { struct_size extension_start size types args }
-        XLA_FFI_Rets { struct_size extension_start size types rets }
-        XLA_FFI_Attrs { struct_size extension_start size types names attrs }
-        XLA_FFI_CallFrame { struct_size extension_start api ctx stage args rets attrs future }
-        XLA_FFI_Handler_Bundle { instantiate prepare initialize execute record }
-        XLA_FFI_Handler_Register_Args { struct_size extension_start name platform bundle traits }
-        XLA_FFI_Type_Register_Args { struct_size extension_start name type_id type_info }
-        XLA_FFI_InvokeContext_FindExtension_Args { struct_size extension_start ctx extension_type extension }
-        XLA_FFI_InvokeContext_Get_Args { struct_size extension_start ctx type_id data }
-        XLA_FFI_CustomOptions_Get_Args { struct_size extension_start ctx attrs }
-        XLA_FFI_State_Set_Args { struct_size extension_start ctx stage type_id state }
-        XLA_FFI_State_Get_Args { struct_size extension_start ctx stage type_id state }
-        XLA_FFI_Stream_Get_Args { struct_size extension_start ctx stream }
-        XLA_FFI_DeviceMemory_Allocate_Args { struct_size extension_start ctx size alignment data }
-        XLA_FFI_DeviceMemory_Free_Args { struct_size extension_start ctx size data }
-        XLA_FFI_ThreadPool_Schedule_Args { struct_size extension_start ctx task data }
-        XLA_FFI_ThreadPool_NumThreads_Args { struct_size extension_start ctx num_threads }
-        XLA_FFI_RunId_Get_Args { struct_size extension_start ctx run_id }
-        XLA_FFI_DeviceOrdinal_Get_Args { struct_size extension_start ctx device_ordinal }
-        XLA_FFI_Metadata { struct_size api_version traits state_type_id }
-        XLA_FFI_Metadata_Extension { extension_base metadata }
-        XLA_FFI_Api {
-            struct_size extension_start api_version internal_api XLA_FFI_Error_Create XLA_FFI_Error_GetDetails
-            XLA_FFI_Error_Destroy XLA_FFI_Handler_Register XLA_FFI_Stream_Get XLA_FFI_Type_Register
-            XLA_FFI_InvokeContext_Get XLA_FFI_State_Set XLA_FFI_State_Get XLA_FFI_DeviceMemory_Allocate
-            XLA_FFI_DeviceMemory_Free XLA_FFI_ThreadPool_Schedule XLA_FFI_ThreadPool_NumThreads
-            XLA_FFI_Future_Create XLA_FFI_Future_SetAvailable XLA_FFI_Future_SetError XLA_FFI_RunId_Get
-            XLA_FFI_DeviceOrdinal_Get XLA_FFI_InvokeContext_FindExtension XLA_FFI_CustomOptions_Get
         }
     };
     entries.extend([

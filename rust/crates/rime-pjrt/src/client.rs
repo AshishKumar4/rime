@@ -2150,6 +2150,8 @@ fn register_in_flight(launches: &DeviceLaunches, device: i64, launch_id: i32, do
     });
 }
 
+type PreparedRuns = (Vec<Vec<Arc<dyn Memory>>>, Vec<Run>);
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_runs(
     backend: &Arc<dyn Backend>,
@@ -2161,7 +2163,7 @@ fn prepare_runs(
     transfers: &[Arc<dyn Transfers>],
     context: Option<Arc<crate::ffi::ExecutionContext>>,
     run_id: i64,
-) -> Result<(Vec<Vec<Arc<dyn Memory>>>, Vec<Run>), Error> {
+) -> Result<PreparedRuns, Error> {
     let Compiled { inputs, aliases, results: shapes, .. } = compiled;
     let spaces = &compiled.program.main().spaces;
     let mut dup_ready: Vec<Option<Event>> = if kept.is_empty() { Vec::new() } else { vec![None; memory.len()] };
