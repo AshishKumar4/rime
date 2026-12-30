@@ -3631,7 +3631,7 @@ fn build_ws_tcgen05_kernel(
                         body.push("sub.u32 %r_bcol_loc, %r_bcol, %r_part_n;".into());
                         body.push("selp.u32 %r_bcol_loc, %r_bcol_loc, %r_bcol, %p_bpart1;".into());
                         if setup_sfb_ptr {
-                            body.push("selp.u64 %rd_sfb, %rd_sfb1, %rd_sfb0, %p_bpart1;".into());
+                            body.push("selp.b64 %rd_sfb, %rd_sfb1, %rd_sfb0, %p_bpart1;".into());
                         }
                     }
                 }

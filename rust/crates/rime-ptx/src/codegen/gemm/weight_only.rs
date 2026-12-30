@@ -2293,7 +2293,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_sf_stride;".into());
     if parted {
         body.push("setp.ge.u32 %p_hi, %r_bcol, %r_part_n;".into());
-        body.push("selp.u64 %rd_sfb, %rd_sfb1_all, %rd_sfb_all, %p_hi;".into());
+        body.push("selp.b64 %rd_sfb, %rd_sfb1_all, %rd_sfb_all, %p_hi;".into());
         body.push("add.u64 %rd_sfb, %rd_sfb, %rd_ep_off;".into());
         body.push("sub.u32 %r_bcol_loc, %r_bcol, %r_part_n;".into());
         body.push("selp.u32 %r_bcol_loc, %r_bcol_loc, %r_bcol, %p_hi;".into());

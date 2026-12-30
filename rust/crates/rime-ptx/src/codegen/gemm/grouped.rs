@@ -578,6 +578,12 @@ fn build_gmm_abi_and_params(
         same_dtype_as_arg: None,
     });
 
+    let flat_sfb_spec = |dtype_mask: u32, n_dim: DimConstraint, k_blocks: DimConstraint| FormalBufferSpec {
+        dtype_mask,
+        rank: Some(3),
+        dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, n_dim, k_blocks, d_any, d_any],
+        same_dtype_as_arg: None,
+    };
     if is_weight_only {
         let k_blocks = DimConstraint::DivArgDim {
             arg: 0,
@@ -593,34 +599,15 @@ fn build_gmm_abi_and_params(
         let sfb0_idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(sfb0_idx));
-        arg_specs.push(FormalBufferSpec {
-            // Its block scales: E8M0 (MXFP8's), or E4M3 (NVFP4's).
-            dtype_mask: sfb_mask,
-            rank: Some(3),
-            dims: [
-                DimConstraint::EqArgDim { arg: 1, dim: 0 },
-                sfb_n,
-                k_blocks,
-                d_any,
-                d_any,
-            ],
-            same_dtype_as_arg: None,
-        });
+        // Its block scales: E8M0 (MXFP8's), or E4M3 (NVFP4's).
+        arg_specs.push(flat_sfb_spec(sfb_mask, sfb_n, k_blocks));
         scalar_rules.push(ScalarParamRule::Any);
         if parted {
             params.push(PtxParam { name: "p_sfb1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: sfb_mask,
-                rank: Some(3),
-                dims: [
-                    DimConstraint::EqArgDim { arg: 1, dim: 0 },
-                    DimConstraint::EqArgDim { arg: 1, dim: w_n_dim },
-                    k_blocks,
-                    d_any,
-                    d_any,
-                ],
                 same_dtype_as_arg: Some(sfb0_idx),
+                ..flat_sfb_spec(sfb_mask, DimConstraint::EqArgDim { arg: 1, dim: w_n_dim }, k_blocks)
             });
             scalar_rules.push(ScalarParamRule::Any);
         }
@@ -699,18 +686,7 @@ fn build_gmm_abi_and_params(
                 dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, k_blocks, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
-            FormalBufferSpec {
-                dtype_mask: sf_mask,
-                rank: Some(3),
-                dims: [
-                    DimConstraint::EqArgDim { arg: 1, dim: 0 },
-                    sfb_n,
-                    k_blocks,
-                    d_any,
-                    d_any,
-                ],
-                same_dtype_as_arg: None,
-            }
+            flat_sfb_spec(sf_mask, sfb_n, k_blocks)
         };
         let sfb0_idx = arg_specs.len() as u8;
         param_roles.push(FormalParamRole::DeviceArg(sfb0_idx));
