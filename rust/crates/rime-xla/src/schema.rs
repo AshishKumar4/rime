@@ -908,6 +908,7 @@ const RECURRENCE_CHUNK_WY_ATTRS: &[AttrSpec] = &[
     opt_u32("requested_value_block", 0),
     opt_bool("has_chunks", false),
     opt_bool("has_reads", false),
+    opt_bool("step_decay", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -920,6 +921,7 @@ const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
+    opt_bool("step_decay", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
