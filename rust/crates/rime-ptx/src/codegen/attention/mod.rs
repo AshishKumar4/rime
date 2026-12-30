@@ -4807,8 +4807,8 @@ fn emit_empty_fwd_fast_exit(
 }
 
 /// Emits warp-uniform predicate `%p_warp_active`: true iff at least one lane of this warp owns a query row
-/// inside `%r_seq_q` with at least one non-empty span (when `spans` is present without `fill`), letting fully
-/// padded or empty-span warps skip softmax/MUFU/TMEM work without diverging on barriers or MMA.
+/// inside `%r_seq_q` with at least one non-empty span (when `spans` is present without `fill` or carried values),
+/// letting fully padded or empty-span warps skip softmax/MUFU/TMEM work without diverging on barriers or MMA.
 fn emit_warp_active_pred(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -4820,7 +4820,9 @@ fn emit_warp_active_pred(
         if let Some(guard) = extra_guard {
             body.push(format!("and.pred %p_mask, %p_mask, {guard};"));
         }
-        if let Some(spans) = spec.surface.spans.filter(|s| s.runs > 0 && !spec.surface.fill) {
+        if let Some(spans) =
+            spec.surface.spans.filter(|s| s.runs > 0 && !spec.surface.fill && !surface::starts_with_values(spec))
+        {
             for r in 0..spans.runs {
                 body.push(format!("setp.lt.u32 %p_m2, %r_sf_lo{slot}_{r}, %r_sf_hi{slot}_{r};"));
                 body.push(if r == 0 {
@@ -14404,98 +14406,105 @@ pub(crate) mod tests {
                 );
                 check_bshd("Sm103a d128 BackwardDq remap+batch", &read_f32s(&res_dq.buffers[7]), &ref_dq6, hq6, hd6, 3.5e-2);
 
-                // Hopper MLA asymmetric `Dqk = 192, Dv = 128` (`64x64`, `B128`): exercises branchless
-                // `hopper_bwd_overlap_parts` (`dK` WG1 `reg_off = 32` and `emit_col_split_dq_overlap`
-                // chunks 0 & 1) against exact FP64 truth across `dQ`, `dK`, and `dV`.
-                let (sm, hq_m, hkv_m, dqk_m, dv_m) = (128usize, 2usize, 1usize, 192usize, 128usize);
-                let q_m = hash_bf16(401, sm * hq_m * dqk_m, 0.8);
-                let k_m = hash_bf16(409, sm * hkv_m * dqk_m, 0.8);
-                let v_m = hash_bf16(419, sm * hkv_m * dv_m, 0.8);
-                let do_m = hash_bf16(421, sm * hq_m * dv_m, 0.8);
-                let sc_m = 1.0f64 / (dqk_m as f64).sqrt();
-                let mut ref_lse_m = vec![0.0f32; hq_m * sm];
-                let mut ref_d_m = vec![0.0f32; hq_m * sm];
-                let mut ref_dq_m = vec![0.0f64; sm * hq_m * dqk_m];
-                let mut ref_dk_m = vec![0.0f64; sm * hkv_m * dqk_m];
-                let mut ref_dv_m = vec![0.0f64; sm * hkv_m * dv_m];
-                for hi in 0..hq_m {
-                    for qi in 0..sm {
-                        let qb = (qi * hq_m + hi) * dqk_m;
-                        let dob = (qi * hq_m + hi) * dv_m;
-                        let mut peak = f64::NEG_INFINITY;
-                        let mut scs = Vec::with_capacity(qi + 1);
-                        for ki in 0..=qi {
-                            let kb = ki * dqk_m;
-                            let dot: f64 = (0..dqk_m).map(|j| f64::from(q_m[qb + j]) * f64::from(k_m[kb + j])).sum();
-                            let s = dot * sc_m;
-                            peak = peak.max(s);
-                            scs.push(s);
-                        }
-                        let exps: Vec<f64> = scs.iter().map(|&s| (s - peak).exp()).collect();
-                        let denom: f64 = exps.iter().sum();
-                        ref_lse_m[hi * sm + qi] = ((peak + denom.ln()) * log2e) as f32;
-                        let mut o_row = vec![0.0f64; dv_m];
-                        for (ki, &e) in exps.iter().enumerate() {
-                            let p = e / denom;
-                            for j in 0..dv_m {
-                                o_row[j] += p * f64::from(v_m[ki * dv_m + j]);
+                // Hopper asymmetric `Dqk = 192, Dv = 128` (`dk_overlap` + `emit_col_split_dq_overlap`) and
+                // `Dqk = 128, Dv = 192` (`dv_overlap`, verifying non-zero tail columns `128..192`) against
+                // exact FP64 truth across `dQ`, `dK`, and `dV`.
+                for (dqk_m, dv_m, asym_tag) in [(192usize, 128usize, "192_128"), (128, 192, "128_192")] {
+                    let (sm, hq_m, hkv_m) = (128usize, 2usize, 1usize);
+                    let q_m = hash_bf16(401, sm * hq_m * dqk_m, 0.8);
+                    let k_m = hash_bf16(409, sm * hkv_m * dqk_m, 0.8);
+                    let v_m = hash_bf16(419, sm * hkv_m * dv_m, 0.8);
+                    let do_m = hash_bf16(421, sm * hq_m * dv_m, 0.8);
+                    let sc_m = 1.0f64 / (dqk_m as f64).sqrt();
+                    let mut ref_lse_m = vec![0.0f32; hq_m * sm];
+                    let mut ref_d_m = vec![0.0f32; hq_m * sm];
+                    let mut ref_dq_m = vec![0.0f64; sm * hq_m * dqk_m];
+                    let mut ref_dk_m = vec![0.0f64; sm * hkv_m * dqk_m];
+                    let mut ref_dv_m = vec![0.0f64; sm * hkv_m * dv_m];
+                    for hi in 0..hq_m {
+                        for qi in 0..sm {
+                            let qb = (qi * hq_m + hi) * dqk_m;
+                            let dob = (qi * hq_m + hi) * dv_m;
+                            let mut peak = f64::NEG_INFINITY;
+                            let mut scs = Vec::with_capacity(qi + 1);
+                            for ki in 0..=qi {
+                                let kb = ki * dqk_m;
+                                let dot: f64 = (0..dqk_m).map(|j| f64::from(q_m[qb + j]) * f64::from(k_m[kb + j])).sum();
+                                let s = dot * sc_m;
+                                peak = peak.max(s);
+                                scs.push(s);
+                            }
+                            let exps: Vec<f64> = scs.iter().map(|&s| (s - peak).exp()).collect();
+                            let denom: f64 = exps.iter().sum();
+                            ref_lse_m[hi * sm + qi] = ((peak + denom.ln()) * log2e) as f32;
+                            let mut o_row = vec![0.0f64; dv_m];
+                            for (ki, &e) in exps.iter().enumerate() {
+                                let p = e / denom;
+                                for j in 0..dv_m {
+                                    o_row[j] += p * f64::from(v_m[ki * dv_m + j]);
+                                }
+                            }
+                            let along: f64 = (0..dv_m).map(|j| o_row[j] * f64::from(do_m[dob + j])).sum();
+                            ref_d_m[hi * sm + qi] = along as f32;
+                            for (ki, &e) in exps.iter().enumerate() {
+                                let p = e / denom;
+                                let dp: f64 = (0..dv_m).map(|j| f64::from(do_m[dob + j]) * f64::from(v_m[ki * dv_m + j])).sum();
+                                let ds = if qi == 0 { 0.0 } else { p * (dp - along) * sc_m };
+                                for j in 0..dqk_m {
+                                    ref_dq_m[qb + j] += ds * f64::from(k_m[ki * dqk_m + j]);
+                                    ref_dk_m[ki * dqk_m + j] += ds * f64::from(q_m[qb + j]);
+                                }
+                                for j in 0..dv_m {
+                                    ref_dv_m[ki * dv_m + j] += p * f64::from(do_m[dob + j]);
+                                }
                             }
                         }
-                        let along: f64 = (0..dv_m).map(|j| o_row[j] * f64::from(do_m[dob + j])).sum();
-                        ref_d_m[hi * sm + qi] = along as f32;
-                        for (ki, &e) in exps.iter().enumerate() {
-                            let p = e / denom;
-                            let dp: f64 = (0..dv_m).map(|j| f64::from(do_m[dob + j]) * f64::from(v_m[ki * dv_m + j])).sum();
-                            let ds = if qi == 0 { 0.0 } else { p * (dp - along) * sc_m };
-                            for j in 0..dqk_m {
-                                ref_dq_m[qb + j] += ds * f64::from(k_m[ki * dqk_m + j]);
-                                ref_dk_m[ki * dqk_m + j] += ds * f64::from(q_m[qb + j]);
-                            }
-                            for j in 0..dv_m {
-                                ref_dv_m[ki * dv_m + j] += p * f64::from(do_m[dob + j]);
-                            }
+                    }
+                    let mla_spec = AttentionCodegenSpec {
+                        symbol: format!("rime_c6_h_mla_{asym_tag}_bwd"), target_sm: TargetSm::Sm90a,
+                        direction: AttentionDirection::BackwardDkvDq, dtype: MmaDType::Bf16,
+                        block_q: 64, block_kv: 64, head_dim: dqk_m as u32, value_dim: dv_m as u32, stages: 2,
+                        cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+                        mask: AttentionMask::Causal, softcap: false, gqa_ratio: hq_m as u32, swizzle: SwizzleMode::B128,
+                        surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: hq_m as u32, ..AttentionSurface::default() },
+                        kv_splits: 1, packed_heads: 1,
+                    };
+                    let k_mla = emit_attention_ptx(&mla_spec).expect("Hopper asymmetric bwd emit");
+                    let tma_m = |buf: usize, heads: usize, cols: usize| ParamVal::Tma4d {
+                        buf, batches: 1, rows: sm as u32, heads: heads as u32, cols: cols as u32,
+                        box_rows: 64, box_cols: 64, elem_bytes: 2,
+                    };
+                    let res_mla = run_ptx_grid_3d(
+                        &k_mla.ptx_text, [2, 1, 1], k_mla.threads_per_block, k_mla.smem_bytes,
+                        &[
+                            ("tmap_q", tma_m(0, hq_m, dqk_m)), ("tmap_k", tma_m(1, hkv_m, dqk_m)),
+                            ("tmap_v", tma_m(2, hkv_m, dv_m)), ("tmap_do", tma_m(3, hq_m, dv_m)),
+                            ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                            ("ptr_d_row", ParamVal::Buf(6)), ("ptr_dq", ParamVal::Buf(7)),
+                            ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
+                            ("seq_q", ParamVal::U32(sm as u32)), ("seq_kv", ParamVal::U32(sm as u32)),
+                            ("scale_log2e", ParamVal::F32((sc_m * log2e) as f32)),
+                        ],
+                        vec![
+                            bf16_bytes(&q_m), bf16_bytes(&k_m), bf16_bytes(&v_m), bf16_bytes(&do_m),
+                            f32_bytes(&ref_lse_m), vec![0u8; hq_m * sm * 4], f32_bytes(&ref_d_m),
+                            vec![0u8; sm * hq_m * dqk_m * 4], nan_bytes(sm * hkv_m * dqk_m), nan_bytes(sm * hkv_m * dv_m),
+                        ],
+                    );
+                    let check_flat = |what: &str, got: &[f32], want: &[f64]| {
+                        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                            assert!(g.is_finite() && (f64::from(g) - w).abs() < 3.5e-2 * w.abs().max(1.0), "{what}[{i}] got={g} want={w}");
                         }
+                    };
+                    let got_dv_m = read_f32s(&res_mla.buffers[9]);
+                    check_flat(&format!("Sm90a MLA {asym_tag} dQ"), &read_f32s(&res_mla.buffers[7]), &ref_dq_m);
+                    check_flat(&format!("Sm90a MLA {asym_tag} dK"), &read_f32s(&res_mla.buffers[8]), &ref_dk_m);
+                    check_flat(&format!("Sm90a MLA {asym_tag} dV"), &got_dv_m, &ref_dv_m);
+                    if dv_m == 192 {
+                        let tail_energy: f32 = (0..sm).flat_map(|r| &got_dv_m[r * dv_m + 128..r * dv_m + 192]).map(|x| x.abs()).sum();
+                        assert!(tail_energy > 1.0, "Sm90a Dv=192 tail columns [128..192) must be populated");
                     }
                 }
-                let mla_spec = AttentionCodegenSpec {
-                    symbol: "rime_c6_h_mla_192_128_bwd".into(), target_sm: TargetSm::Sm90a,
-                    direction: AttentionDirection::BackwardDkvDq, dtype: MmaDType::Bf16,
-                    block_q: 64, block_kv: 64, head_dim: dqk_m as u32, value_dim: dv_m as u32, stages: 2,
-                    cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
-                    mask: AttentionMask::Causal, softcap: false, gqa_ratio: hq_m as u32, swizzle: SwizzleMode::B128,
-                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: hq_m as u32, ..AttentionSurface::default() },
-                    kv_splits: 1, packed_heads: 1,
-                };
-                let k_mla = emit_attention_ptx(&mla_spec).expect("Hopper MLA 192/128 bwd emit");
-                let tma_m = |buf: usize, heads: usize, cols: usize| ParamVal::Tma4d {
-                    buf, batches: 1, rows: sm as u32, heads: heads as u32, cols: cols as u32,
-                    box_rows: 64, box_cols: 64, elem_bytes: 2,
-                };
-                let res_mla = run_ptx_grid_3d(
-                    &k_mla.ptx_text, [2, 1, 1], k_mla.threads_per_block, k_mla.smem_bytes,
-                    &[
-                        ("tmap_q", tma_m(0, hq_m, dqk_m)), ("tmap_k", tma_m(1, hkv_m, dqk_m)),
-                        ("tmap_v", tma_m(2, hkv_m, dv_m)), ("tmap_do", tma_m(3, hq_m, dv_m)),
-                        ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
-                        ("ptr_d_row", ParamVal::Buf(6)), ("ptr_dq", ParamVal::Buf(7)),
-                        ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
-                        ("seq_q", ParamVal::U32(sm as u32)), ("seq_kv", ParamVal::U32(sm as u32)),
-                        ("scale_log2e", ParamVal::F32((sc_m * log2e) as f32)),
-                    ],
-                    vec![
-                        bf16_bytes(&q_m), bf16_bytes(&k_m), bf16_bytes(&v_m), bf16_bytes(&do_m),
-                        f32_bytes(&ref_lse_m), vec![0u8; hq_m * sm * 4], f32_bytes(&ref_d_m),
-                        vec![0u8; sm * hq_m * dqk_m * 4], nan_bytes(sm * hkv_m * dqk_m), nan_bytes(sm * hkv_m * dv_m),
-                    ],
-                );
-                let check_flat = |what: &str, got: &[f32], want: &[f64]| {
-                    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-                        assert!(g.is_finite() && (f64::from(g) - w).abs() < 3.5e-2 * w.abs().max(1.0), "{what}[{i}] got={g} want={w}");
-                    }
-                };
-                check_flat("Sm90a MLA 192/128 dQ", &read_f32s(&res_mla.buffers[7]), &ref_dq_m);
-                check_flat("Sm90a MLA 192/128 dK", &read_f32s(&res_mla.buffers[8]), &ref_dk_m);
-                check_flat("Sm90a MLA 192/128 dV", &read_f32s(&res_mla.buffers[9]), &ref_dv_m);
             }
         }
 
@@ -17739,7 +17748,7 @@ pub(crate) mod tests {
         // (`al ∈ {0, 2, 4, 6, 8, 10, 12, 14}`), partial-band boundary, and fully out-of-band tiles.
         {
             use crate::codegen::machine::launch::{
-                ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid_3d,
+                ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid_3d,
                 s32_bytes,
             };
             let (sq, skv, hd, band_w) = (16usize, 64usize, 64usize, 80usize);
@@ -17846,6 +17855,61 @@ pub(crate) mod tests {
                     assert!(
                         (g - want).abs() < 5e-3 * want.abs().max(1.0),
                         "BF16 BandBias mismatch q={qi} orig={orig} d={d}: got={g} want={want}"
+                    );
+                }
+            }
+
+            // Carried values (`Carried { values: true }`) with empty spans `[0, 0)` on `Sq = 1` must never
+            // be skipped by `skip_dead_warps` across both double-buffered (`D=128 st=3`) and single-buffer
+            // (`D=64 st=2`, `two_cta_resident`) Blackwell TMEM epilogues.
+            for (c_tag, c_hd, c_st) in [("double_buf", 128usize, 3u32), ("single_buf", 64usize, 2u32)] {
+                let c_spec = AttentionCodegenSpec {
+                    symbol: format!("rime_test_bw_carry_empty_span_{c_tag}"), target_sm: TargetSm::Sm103a,
+                    direction: AttentionDirection::Forward, dtype: MmaDType::Bf16, block_q: 64, block_kv: 64,
+                    head_dim: c_hd as u32, value_dim: c_hd as u32, stages: c_st, cluster_ctas: 1,
+                    allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+                    mask: AttentionMask::Full, softcap: false, gqa_ratio: 1, swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bhsd, heads: 1,
+                        spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                        carried: Some(Carried { values: true }),
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1, packed_heads: 1,
+                };
+                let c_emitted = emit_attention_ptx(&c_spec).expect("Blackwell carried empty-span emit");
+                let init_m = vec![0.0f32];
+                let init_l = vec![2.0f32];
+                let init_acc: Vec<f32> = (0..c_hd).map(|d| ((d as f32) + 1.0) * 0.25).collect();
+                let tma_c = |buf: usize, rows: usize| ParamVal::Tma3d {
+                    buf, batches: 1, rows: rows as u32, cols: c_hd as u32,
+                    box_rows: 64, box_cols: (c_hd as u32).min(64), elem_bytes: 2,
+                };
+                let c_res = run_ptx_grid_3d(
+                    &c_emitted.ptx_text, [1, 1, 1], c_emitted.threads_per_block, c_emitted.smem_bytes,
+                    &[
+                        ("tmap_q", tma_c(0, 1)), ("tmap_k", tma_c(1, 64)), ("tmap_v", tma_c(2, 64)),
+                        ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                        ("ptr_span_start", ParamVal::Buf(6)), ("ptr_span_end", ParamVal::Buf(7)),
+                        ("ptr_initial_m", ParamVal::Buf(8)), ("ptr_initial_l", ParamVal::Buf(9)),
+                        ("ptr_initial_acc", ParamVal::Buf(10)),
+                        ("seq_q", ParamVal::U32(1)), ("seq_kv", ParamVal::U32(64)),
+                        ("scale_log2e", ParamVal::F32(scale_log2e)),
+                    ],
+                    vec![
+                        bf16_bytes(&vec![0.1f32; c_hd]), bf16_bytes(&vec![0.1f32; 64 * c_hd]),
+                        bf16_bytes(&vec![0.1f32; 64 * c_hd]), vec![0xAAu8; c_hd * 4], vec![0xAAu8; 4],
+                        vec![0xAAu8; 4], s32_bytes(&[0]), s32_bytes(&[0]), f32_bytes(&init_m),
+                        f32_bytes(&init_l), f32_bytes(&init_acc),
+                    ],
+                );
+                let c_got = read_f32s(&c_res.buffers[3]);
+                assert_eq!(c_got.len(), c_hd);
+                for (d, (&g, &acc)) in c_got.iter().zip(&init_acc).enumerate() {
+                    let want = f64::from(acc) / 2.0;
+                    assert!(
+                        g.is_finite() && (f64::from(g) - want).abs() < 1e-3 * want.abs().max(1.0),
+                        "carried empty-span {c_tag} col={d}: got={g} want={want}"
                     );
                 }
             }

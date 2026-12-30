@@ -10198,7 +10198,7 @@ fn emit_two_row_gradient_writes_on(
     (dk, dv): (&ColumnParts, &ColumnParts),
     tag: &str,
 ) {
-    emit_two_row_gradient_writes_bar_on(body, spec, grid, wcol, (dk, dv), tag, "bar.sync 0;", false, None);
+    emit_two_row_gradient_writes_bar_on(body, spec, grid, wcol, (dk, dv), tag, "bar.sync 0;", false, (None, None));
 }
 
 /// Whether a Table-139 column part list can apply inverse RoPE purely in registers before global store/reduce:
@@ -10590,9 +10590,9 @@ fn emit_two_row_gradient_writes_bar(
     tag: &str,
     bar: &str,
     split_by_width: bool,
-    dk_overlap_off: Option<u32>,
+    overlap_offs: (Option<u32>, Option<u32>),
 ) {
-    emit_two_row_gradient_writes_bar_on(body, spec, grid, "%r_wcol", (dk, dv), tag, bar, split_by_width, dk_overlap_off);
+    emit_two_row_gradient_writes_bar_on(body, spec, grid, "%r_wcol", (dk, dv), tag, bar, split_by_width, overlap_offs);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10604,12 +10604,16 @@ fn emit_two_row_dv_write_bar_on(
     dv: &ColumnParts,
     tag: &str,
     split_by_width: bool,
+    dv_overlap_off: Option<u32>,
 ) {
     let label = format!("{tag}_DV");
     let atomic_dkv = spec.bwd_gqa_splits() > 1;
     grid.emit_parts_on(body, wcol, dv, &label, |body, first, len| {
-        let bank = part_bank_prefix("%f_dv", dv, len, split_by_width);
-        emit_two_row_matrix_write(
+        let (bank, reg_off) = match dv_overlap_off {
+            Some(off) => ("%f_dv".to_string(), if first > 0 { off } else { 0 }),
+            None => (part_bank_prefix("%f_dv", dv, len, split_by_width), 0),
+        };
+        emit_two_row_matrix_write_regs(
             body,
             spec,
             Side::Key,
@@ -10617,7 +10621,7 @@ fn emit_two_row_dv_write_bar_on(
             "%rd_dv_base",
             ("%r_bid_kv", "%r_kv_head"),
             ("%r_seq_kv", "%r_kv_row0"),
-            &bank,
+            |i| format!("{bank}{}", reg_off + i),
             atomic_dkv,
             &format!("{label}_{first}"),
         );
@@ -10634,13 +10638,13 @@ fn emit_two_row_gradient_writes_bar_on(
     tag: &str,
     bar: &str,
     split_by_width: bool,
-    dk_overlap_off: Option<u32>,
+    (dk_overlap_off, dv_overlap_off): (Option<u32>, Option<u32>),
 ) {
     if !spec.makes_key_grads() {
         return;
     }
     emit_two_row_dk_write_bar_on(body, spec, grid, wcol, dk, tag, bar, split_by_width, dk_overlap_off);
-    emit_two_row_dv_write_bar_on(body, spec, grid, wcol, dv, tag, split_by_width);
+    emit_two_row_dv_write_bar_on(body, spec, grid, wcol, dv, tag, split_by_width, dv_overlap_off);
 }
 
 /// Turns `dK` back by its rotations once the CTA's writes of `dK` are done (one row per thread `0..block_kv`).
@@ -11227,8 +11231,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     let s_regs = s_parts[0].1 / 2;
     let dk_overlap = hopper_bwd_overlap_parts(&d_parts, spec.dtype, d_swizzle, head_cols);
     let dk_overlap_off = dk_overlap.map(|(_, off)| off);
+    let dv_overlap = hopper_bwd_overlap_parts(&v_parts, spec.dtype, v_swizzle, value_cols);
+    let dv_overlap_off = dv_overlap.map(|(_, off)| off);
     let d_widths = if let Some((len0, _)) = dk_overlap { vec![len0] } else { part_widths(&d_parts) };
-    let v_widths = part_widths(&v_parts);
+    let v_widths = if let Some((len0, _)) = dv_overlap { vec![len0] } else { part_widths(&v_parts) };
     let makes_keys = spec.makes_key_grads();
     let dense_kv_split_rs_dq = kv_split
         && head_cols == 128
@@ -11322,7 +11328,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             part_bank_prefix("%f_dk", &d_parts, len, true)
         }
     };
-    let dv_bank = |len: u32| part_bank_prefix("%f_dv", &v_parts, len, true);
+    let dv_bank = |len: u32| {
+        if dv_overlap.is_some() {
+            "%f_dv".to_string()
+        } else {
+            part_bank_prefix("%f_dv", &v_parts, len, true)
+        }
+    };
     let dq_bank = |len: u32| -> String {
         if keys_walk {
             if dk_overlap.is_some() {
@@ -12652,7 +12664,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 "ld.param.u64 %rd_dv_base, [ptr_dv];".into(),
                 "cvta.to.global.u64 %rd_dv_base, %rd_dv_base;".into(),
             ]);
-            emit_two_row_dv_write_bar_on(&mut body, spec, wg_grid, "%r_wcol", &v_parts, "L_HP", true);
+            emit_two_row_dv_write_bar_on(&mut body, spec, wg_grid, "%r_wcol", &v_parts, "L_HP", true, dv_overlap_off);
             for &w in &d_widths {
                 zero(&mut body, &dk_bank(w), w / 2);
             }
@@ -12761,7 +12773,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     } else if two_walk_wide {
         emit_two_row_dk_write_bar(&mut body, spec, wg_grid, &d_parts, "L_HP", &consumer_bar, true, dk_overlap_off);
     } else {
-        emit_two_row_gradient_writes_bar(&mut body, spec, wg_grid, (&d_parts, &v_parts), "L_HP", &consumer_bar, true, dk_overlap_off);
+        emit_two_row_gradient_writes_bar(&mut body, spec, wg_grid, (&d_parts, &v_parts), "L_HP", &consumer_bar, true, (dk_overlap_off, dv_overlap_off));
     }
     super::emit_pdl_exit(&mut body, spec.uses_pdl, Some(&consumer_bar));
 
