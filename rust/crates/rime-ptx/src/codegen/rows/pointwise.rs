@@ -767,7 +767,7 @@ fn plan_mhc_collapsed_norm_inner(
             dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
-        (Extent::of(0, 0), Extent { arg: 0, dim: 1, div: s_u16 }, Some(0))
+        (Extent::of(0, 0), Extent::divided(0, 1, s_u16), Some(0))
     };
 
     let eq_r = rows_ext.whole();

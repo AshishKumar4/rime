@@ -27558,20 +27558,23 @@ def codegen.gemm.plan.block_scaled_was_a_eligible
           if b_kn
           then ok false
           else
-            if b_parts = 1#u8
+            if b_parts != 0#u8
             then
-              if req.uses_clc
-              then ok false
-              else
-                let b3 ←
-                  codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
-                if b3
+              if b_parts <= 2#u8
+              then
+                if req.uses_clc
                 then ok false
                 else
-                  let b4 ←
-                    codegen.gemm.plan.GemmOutputDType.is_block_quant
-                      req.output_dtype
-                  ok (¬ b4)
+                  let b3 ←
+                    codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+                  if b3
+                  then ok false
+                  else
+                    let b4 ←
+                      codegen.gemm.plan.GemmOutputDType.is_block_quant
+                        req.output_dtype
+                    ok (¬ b4)
+              else ok false
             else ok false
         else ok false
       else ok false

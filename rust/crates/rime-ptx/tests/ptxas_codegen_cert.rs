@@ -4841,6 +4841,64 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         &mut report,
                     );
                 }
+                if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                    use rime_ptx::codegen::hooks::{Axis as HAxis, Binary as HBinary, Builder as HBuilder, Dtype as HDtype, Index as HIndex};
+                    let bparts_hook = {
+                        let gidx = HIndex { group: true, row: HAxis::Broadcast, col: HAxis::Broadcast };
+                        let mut hb = HBuilder::new(1);
+                        let (acc, rs, t0, t1, sel) = (
+                            hb.lane(0).unwrap(),
+                            hb.side(HDtype::F32, HIndex::ROW).unwrap(),
+                            hb.side(HDtype::F32, gidx).unwrap(),
+                            hb.side(HDtype::F32, gidx).unwrap(),
+                            hb.side(HDtype::F32, HIndex::COL).unwrap(),
+                        );
+                        let rt0 = hb.binary(HBinary::Mul, rs, t0).unwrap();
+                        let st1 = hb.binary(HBinary::Mul, sel, t1).unwrap();
+                        let sc = hb.binary(HBinary::Add, rt0, st1).unwrap();
+                        let y = hb.binary(HBinary::Mul, acc, sc).unwrap();
+                        hb.output(y, HDtype::Bf16).unwrap();
+                        hb.finish().unwrap()
+                    };
+                    let facts_bs = NvidiaTargetFacts::for_sm(sm).unwrap();
+                    for (tag, dt, scale_mode, m_rows, req_tm, req_tn, tiled_in) in [
+                        ("gmm_nvfp4_bparts2_wasa", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 64u32, 16u32, 128u32, true),
+                        ("gmm_nvfp4_bparts2_std", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 4096u32, 128u32, 128u32, true),
+                        ("gmm_nvfp4_bparts2_2cta", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 4096u32, 256u32, 256u32, true),
+                        ("gmm_mxfp8_bparts2_std", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 4096u32, 128u32, 128u32, false),
+                    ] {
+                        let k_bp = emit_grouped_gmm_ptx_called(
+                            GroupedGemmSpec {
+                                target_sm: sm,
+                                req: GemmPlanRequest {
+                                    kind: GemmKernelKind::GroupedGmm, dtype: dt,
+                                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                                    scale_mode, gather_mode: GemmGatherMode::GatheredRows,
+                                    m: m_rows, n: 1024, k: 2048, groups: 128, persistent: true,
+                                    requested_tile_m: req_tm, requested_tile_n: req_tn,
+                                    requested_tile_k: 128, ..base_req
+                                },
+                                b_kn: false, b_parts: 2, epilogue_scales: GemmEpilogueScales::default(),
+                                input_tiled_scales: tiled_in, round_pre_act: false,
+                            },
+                            facts_bs,
+                            GroupedCall {
+                                hooks: Hooks { epilogue: Some(&bparts_hook), ..Hooks::default() },
+                                first: true, scatter: false, shared_matrix: false,
+                            },
+                        )
+                        .unwrap();
+                        check_clean_cubin(
+                            tag,
+                            &k_bp,
+                            sm,
+                            &k_bp.module.kernels[0].name,
+                            ptxas,
+                            &scratch,
+                            &mut report,
+                        );
+                    }
+                }
                 for (tag, dt, scale_mode, tiled_in) in [
                     ("tgmm_mxfp8_tiled", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true),
                     ("tgmm_nvfp4_tiled", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, true),
