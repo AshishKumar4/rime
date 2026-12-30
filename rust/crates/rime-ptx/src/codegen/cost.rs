@@ -5479,7 +5479,8 @@ fn blackwell_fwd_reg_resident_cap(
 /// - `chain_tiles`: mean per-wave max `(tile * scale).div_ceil(turns_div)` across hardware waves;
 /// - `tail_imbalance`: `Some(imbalance)` (`>= 1.0`) ONLY on remapped non-uniform (`max_t > min_t`)
 ///   multi-wave launches with a partial final wave (`rem = total_progs % wave_slots > 0`), equal to
-///   `(full_sm_work + tail_busiest_sm_work) / mean_sm_work` derived from the actual tail tile lengths.
+///   `lpt_busiest_sm_work / mean_sm_work` under greedy longest-processing-time-first (LPT) SM dispatch
+///   (matching asynchronous GPU GigaThread block scheduling with no inter-wave barrier).
 ///   Returns `None` for uniform, single-wave, exact-multiple, or unremapped launches.
 fn causal_wave_schedule(
     tiles: &[u64],
@@ -5516,22 +5517,31 @@ fn causal_wave_schedule(
         if total_work == 0 {
             None
         } else {
-            let tail_start = total_progs - rem;
-            let mut tail_total = 0u128;
-            for idx in tail_start..total_progs {
-                tail_total += u128::from(desc[(idx / copies) as usize]);
-            }
-            let mut tail_busiest = 0u128;
-            let tail_rounds = rem.div_ceil(sms);
-            for r in 0..tail_rounds {
-                let idx = tail_start + r.saturating_mul(sms);
-                if idx < total_progs {
-                    tail_busiest += u128::from(desc[(idx / copies) as usize]);
-                }
-            }
-            let full_sm = (total_work - tail_total) as f64 / sms as f64;
             let mean_sm = total_work as f64 / sms as f64;
-            Some(((full_sm + tail_busiest as f64) / mean_sm).max(1.0))
+            let busiest_sm = if total_progs <= 16_384 && sms <= 1024 {
+                use std::cmp::Reverse;
+                use std::collections::BinaryHeap;
+                let mut heap: BinaryHeap<Reverse<u128>> = (0..sms).map(|_| Reverse(0u128)).collect();
+                let mut uniform_add = 0u128;
+                let full_rounds = copies / sms;
+                let rem_copies = copies % sms;
+                for &t in &desc {
+                    let wt = u128::from(t);
+                    uniform_add += wt * u128::from(full_rounds);
+                    for _ in 0..rem_copies {
+                        if let Some(Reverse(load)) = heap.pop() {
+                            heap.push(Reverse(load + wt));
+                        }
+                    }
+                }
+                let peak = heap.into_iter().map(|Reverse(v)| v).max().unwrap_or(0);
+                (peak + uniform_add) as f64
+            } else {
+                // For very large grids (`> 16,384` CTAs), Graham's LPT tail bound is bounded by
+                // `mean_sm + (1 - 1/sms) * min_t`.
+                mean_sm + (1.0 - 1.0 / sms as f64) * (min_t as f64)
+            };
+            Some((busiest_sm / mean_sm).max(1.0))
         }
     } else {
         None
@@ -6626,6 +6636,11 @@ fn attention_launch_geometry_with_grid(
 
 type AttentionLaunchEntry = (Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>, f64);
 
+struct AttentionLaunches {
+    entries: Vec<AttentionLaunchEntry>,
+    tail_imbalance: Option<f64>,
+}
+
 fn attention_launch_entries_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -6633,7 +6648,7 @@ fn attention_launch_entries_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<Vec<AttentionLaunchEntry>>, AttentionPlanError> {
-    Ok(attention_launch_entries_with_grid_and_balance(req, plan, grid_z, surface, facts)?.map(|(entries, _)| entries))
+    Ok(attention_launch_entries_with_grid_and_balance(req, plan, grid_z, surface, facts)?.map(|l| l.entries))
 }
 
 fn attention_launch_entries_with_grid_and_balance(
@@ -6642,7 +6657,7 @@ fn attention_launch_entries_with_grid_and_balance(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
-) -> Result<Option<(Vec<AttentionLaunchEntry>, Option<f64>)>, AttentionPlanError> {
+) -> Result<Option<AttentionLaunches>, AttentionPlanError> {
     let (
         work,
         programs,
@@ -6988,13 +7003,17 @@ fn attention_launch_entries_with_grid_and_balance(
                         .max(1),
                 );
                 let sms = u64::from(facts.multiprocessors.max(1));
-                let bwd_remaps = matches!(
-                    plan.family,
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-                ) && req.mask == AttentionMask::Causal
+                let bwd_remaps = req.mask == AttentionMask::Causal
                     && !surface.has_fill
                     && !surface.has_spans
-                    && (walks_keys || (!surface.has_deterministic && !req.makes.ordered_band));
+                    && if walks_keys {
+                        matches!(
+                            plan.family,
+                            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+                        )
+                    } else {
+                        !surface.has_deterministic && !req.makes.ordered_band
+                    };
                 let wave_slots = if bwd_remaps {
                     sms.saturating_mul(resident as u64)
                 } else {
@@ -7032,12 +7051,13 @@ fn attention_launch_entries_with_grid_and_balance(
         };
     let _ = live_regs;
     let main_launch = (work, (programs, resident, threads_override, smem_bytes), 0, feature_programs, serial, issue_ilp);
-    if zero_dkv_bytes > 0.0 {
+    let entries = if zero_dkv_bytes > 0.0 {
         let (zero_work, zero_geom, zero_regs) = zero_fill_launch(zero_dkv_bytes, facts);
-        Ok(Some((vec![(zero_work, zero_geom, zero_regs, zero_geom.0, None, 1.0), main_launch], tail_imbalance)))
+        vec![(zero_work, zero_geom, zero_regs, zero_geom.0, None, 1.0), main_launch]
     } else {
-        Ok(Some((vec![main_launch], tail_imbalance)))
-    }
+        vec![main_launch]
+    };
+    Ok(Some(AttentionLaunches { entries, tail_imbalance }))
 }
 
 fn score_attention_with_grid<F, E>(
@@ -7141,7 +7161,7 @@ fn attention_plan_rank_pair_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<(f64, f64)>, AttentionPlanError> {
-    let Some((launches, tail_imbalance)) =
+    let Some(AttentionLaunches { entries: launches, tail_imbalance }) =
         attention_launch_entries_with_grid_and_balance(req, plan, grid_z, surface, facts)?
     else {
         return Ok(None);
@@ -7419,7 +7439,7 @@ pub fn attention_analytic_seconds_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((entries, tail_imbalance)) =
+    let Some(AttentionLaunches { entries, tail_imbalance }) =
         attention_launch_entries_with_grid_and_balance(req, plan, grid_z, surface, facts)?
     else {
         return Ok(None);
@@ -14078,17 +14098,18 @@ mod tests {
             ..mk_bwd_req(128, 128, 128, AttentionMask::Causal)
         };
         let unif_plan = derive_attention_plan(unif_req, sm86).unwrap();
-        let (unif_entries, unif_imb) = attention_launch_entries_with_grid_and_balance(
-            &unif_req, &unif_plan, (1, 1), AttentionCostSurface::default(), &sm86,
-        ).unwrap().unwrap();
+        let AttentionLaunches { entries: unif_entries, tail_imbalance: unif_imb } =
+            attention_launch_entries_with_grid_and_balance(
+                &unif_req, &unif_plan, (1, 1), AttentionCostSurface::default(), &sm86,
+            ).unwrap().unwrap();
         assert_eq!((unif_entries[0].1.0, unif_entries[0].1.1, unif_imb), (96, 1, None));
         let unif_raw = analytic_seconds_of_entries(&unif_entries, &sm86, None).unwrap();
         let unif_got = attention_analytic_seconds_with_grid(&unif_req, &unif_plan, (1, 1), AttentionCostSurface::default(), &sm86).unwrap().unwrap();
         assert_eq!(unif_got, unif_raw, "uniform causal launch must keep unmodified launch_seconds");
 
         // Deterministic KV-stationary causal backward disables remap (`bwd.rs:118`), as does Ampere
-        // `mma.sync` backward (`bwd.rs:13845`); non-deterministic split-GQA causal backward emits
-        // `[zero_fill, main]` and applies its derived tail imbalance only to `main`.
+        // `mma.sync` query-stationary `BackwardDq` (`bwd.rs:13993`, `walks_keys == true`); non-deterministic
+        // split-GQA causal backward emits `[zero_fill, main]` and applies its LPT tail imbalance only to `main`.
         let det_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillBackward,
             batch: 1, seq_q: 4096, seq_kv: 4096, num_q_heads: 32, num_kv_heads: 8,
@@ -14103,29 +14124,36 @@ mod tests {
             1,
         );
         assert!(det_surf.has_deterministic && det_surf.has_keys_first_disallowed);
-        let (_, det_imb) = attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), det_surf, &sm103).unwrap().unwrap();
+        let det_imb = attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), det_surf, &sm103)
+            .unwrap().unwrap().tail_imbalance;
         assert_eq!(det_imb, None, "deterministic KV-stationary backward disables causal remap");
-        let amp_bwd_req = AttentionPlanRequest {
-            requested_block_q: 64, requested_block_kv: 128, requested_stages: 2, ..det_req
+        let amp_dq_req = AttentionPlanRequest {
+            requested_block_q: 64,
+            requested_block_kv: 64,
+            requested_stages: 2,
+            makes: BackwardMakes { key_grads: false, adds_query_grads: false, ..det_req.makes },
+            ..det_req
         };
-        let amp_bwd_plan = derive_attention_plan(amp_bwd_req, sm80).unwrap();
-        let (_, amp_bwd_imb) = attention_launch_entries_with_grid_and_balance(
-            &amp_bwd_req, &amp_bwd_plan, (1, 1), out_only_cost, &sm80,
-        ).unwrap().unwrap();
-        assert_eq!(amp_bwd_imb, None, "Ampere mma.sync backward does not emit causal grid remap");
+        let amp_dq_plan = derive_attention_plan(amp_dq_req, sm80).unwrap();
+        let amp_dq_imb = attention_launch_entries_with_grid_and_balance(
+            &amp_dq_req, &amp_dq_plan, (1, 1), out_only_cost, &sm80,
+        ).unwrap().unwrap().tail_imbalance;
+        assert_eq!(amp_dq_imb, None, "Ampere mma.sync BackwardDq (walks_keys) does not emit causal grid remap");
         let split_surf = AttentionCostSurface::from_surface(
             &AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() },
             MmaDType::Bf16,
             2,
         );
-        let (split_entries, split_imb) = attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), split_surf, &sm103).unwrap().unwrap();
+        let AttentionLaunches { entries: split_entries, tail_imbalance: split_imb } =
+            attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), split_surf, &sm103)
+                .unwrap().unwrap();
         assert_eq!(split_entries.len(), 2, "gqa_splits=2 emits zero-fill + main");
-        // 32 KV tiles × 16 copies = 512 programs on 148 SMs (rem=68, tail_total=360, tail_busiest=10, total=16896):
-        // derived imbalance = ((16896 - 360) / 148 + 10) / (16896 / 148) = 18016 / 16896 ≈ 1.0662879 (< 1.15625 uniform).
-        let want_split_imb = ((16_896.0 - 360.0) / 148.0 + 10.0) / (16_896.0 / 148.0);
+        // 32 KV tiles × 16 copies = 512 programs on 148 SMs (total=16896, mean=114.162, exact LPT peak=120):
+        // derived imbalance = 120 / (16896 / 148) = 17760 / 16896 ≈ 1.0511364 (< 1.15625 uniform).
+        let want_split_imb = 120.0 / (16_896.0 / 148.0);
         assert!(
             split_imb.is_some_and(|v| (v - want_split_imb).abs() < 1e-6),
-            "remapped split bwd tail imbalance must match derived {want_split_imb:.6}, got {split_imb:?}",
+            "remapped split bwd LPT tail imbalance must match derived {want_split_imb:.6}, got {split_imb:?}",
         );
         let zero_only = analytic_seconds_of_entries(&split_entries[..1], &sm103, None).unwrap();
         let main_only = analytic_seconds_of_entries(&split_entries[1..], &sm103, split_imb).unwrap();
