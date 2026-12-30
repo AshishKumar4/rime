@@ -193,6 +193,18 @@ impl Meshes {
         }
     }
 
+    /// The non-empty mesh referenced by a single sharding or sharding-per-value attribute.
+    pub(crate) fn sharding_attr_mesh(&self, module: &Module, attr: AttrId) -> Result<Option<Mesh>, Error> {
+        match &module.attrs[attr] {
+            Attr::Sharding { mesh, .. } => {
+                let mesh = self.mesh(module, *mesh)?;
+                Ok((!mesh.axes.is_empty()).then_some(mesh))
+            }
+            Attr::Array(_) => self.sharding_list_mesh(module, attr),
+            _ => Ok(None),
+        }
+    }
+
     /// The first non-empty mesh referenced by any sharding inside `(module, list_attr)`.
     pub(crate) fn sharding_list_mesh(&self, module: &Module, list_attr: AttrId) -> Result<Option<Mesh>, Error> {
         if let Attr::Array(items) = &module.attrs[list_attr] {

@@ -12749,9 +12749,11 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     );
     assert!(Program::read(bad_fa.as_bytes()).is_err());
 
-    // 5. Directional `sdy.propagation_barrier` (`NONE`, `FORWARD`, `BACKWARD`), `sdy.data_flow_edge`
-    //    (with and without explicit `sharding`), and plain-VHLO `manual.1.9.0.plain.mlirbc` parity.
-    let barrier_case = |dir: &str| {
+    // 5. Directional `sdy.propagation_barrier` (`NONE`, `FORWARD`, `BACKWARD` via real MLIR
+    //    `I32EnumAttr` integer storage `0/1/2 : i32` and `#sdy<propagation_direction ...>`),
+    //    `sdy.data_flow_edge` (with and without explicit `sharding`), and plain-VHLO
+    //    `manual.1.9.0.plain.mlirbc` parity.
+    let barrier_case = |dir_attr: &str| {
         format!(
             r##""builtin.module"() ({{
               "sdy.mesh"() <{{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}}> : () -> ()
@@ -12762,9 +12764,9 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
                 res_attrs = [{{}}, {{}}]
               }}> ({{
               ^bb0(%x: tensor<4x4xf32>, %u: tensor<4x4xf32>):
-                %bx = "sdy.propagation_barrier"(%x) <{{allowed_direction = #sdy<propagation_direction {dir}>}}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
+                %bx = "sdy.propagation_barrier"(%x) <{{allowed_direction = {dir_attr}}}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
                 %out0 = "stablehlo.add"(%bx, %bx) : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
-                %bu = "sdy.propagation_barrier"(%u) <{{allowed_direction = #sdy<propagation_direction {dir}>}}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
+                %bu = "sdy.propagation_barrier"(%u) <{{allowed_direction = {dir_attr}}}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
                 %out1 = "sdy.data_flow_edge"(%bu) <{{sharding = #sdy.sharding<@m, [{{}}, {{"d"}}]>}}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
                 %out0_edge = "sdy.data_flow_edge"(%out0) : (tensor<4x4xf32>) -> tensor<4x4xf32>
                 "func.return"(%out0_edge, %out1) : (tensor<4x4xf32>, tensor<4x4xf32>) -> ()
@@ -12772,7 +12774,9 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
             }}) {{mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"##
         )
     };
-    assert!(Program::read(barrier_case("BOTH").as_bytes()).is_err(), "BOTH barrier is forbidden by Shardy ops.td");
+    assert!(Program::read(barrier_case("3 : i32").as_bytes()).is_err(), "BOTH (3 : i32) is forbidden");
+    assert!(Program::read(barrier_case("1 : i64").as_bytes()).is_err(), "non-i32 integer direction rejected");
+    assert!(Program::read(barrier_case("#sdy<propagation_direction BOTH>").as_bytes()).is_err(), "BOTH case is forbidden");
     let open_all = Options {
         partitions: 2,
         inputs: crate::options::Which(vec![true]),
@@ -12780,18 +12784,19 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         ..Options::default()
     };
     let target2 = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
-    for (dir, out0_dims, in1_dims) in [
-        ("NONE", vec![4, 4], vec![4, 4]),
-        ("FORWARD", vec![2, 4], vec![4, 4]),
-        ("BACKWARD", vec![4, 4], vec![4, 2]),
+    for (dir_attr, out0_dims, in1_dims) in [
+        ("0 : i32", vec![4, 4], vec![4, 4]),
+        ("1 : i32", vec![2, 4], vec![4, 4]),
+        ("2 : i32", vec![4, 4], vec![4, 2]),
+        ("#sdy<propagation_direction FORWARD>", vec![2, 4], vec![4, 4]),
     ] {
-        let prog = Program::read(barrier_case(dir).as_bytes()).expect(dir);
-        assert!(prog.unknown().is_empty(), "{dir}: {:?}", prog.unknown());
-        let compiled = compile(prog.clone(), &open_all, &target2).expect(dir);
-        assert_eq!(compiled.tensors[compiled.outputs[0]].shape.dims, out0_dims, "dir={dir} out0");
-        assert_eq!(compiled.tensors[compiled.inputs[1]].shape.dims, in1_dims, "dir={dir} in1");
+        let prog = Program::read(barrier_case(dir_attr).as_bytes()).expect(dir_attr);
+        assert!(prog.unknown().is_empty(), "{dir_attr}: {:?}", prog.unknown());
+        let compiled = compile(prog.clone(), &open_all, &target2).expect(dir_attr);
+        assert_eq!(compiled.tensors[compiled.outputs[0]].shape.dims, out0_dims, "dir={dir_attr} out0");
+        assert_eq!(compiled.tensors[compiled.inputs[1]].shape.dims, in1_dims, "dir={dir_attr} in1");
         let (_, found, wanted) = both_as(&prog, &mut Random(106), B200, true);
-        assert_eq!(found, wanted, "dir={dir} execution parity");
+        assert_eq!(found, wanted, "dir={dir_attr} execution parity");
     }
 
     let manual_generic = Program::read(&crate::fixtures::read("manual.generic.mlir")).expect("manual.generic");
