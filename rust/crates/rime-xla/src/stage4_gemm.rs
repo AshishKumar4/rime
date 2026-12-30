@@ -4309,9 +4309,10 @@ mod tests {
             assert!(splitk_ord[0].zeroed_scratch_regions.is_empty());
         }
 
-        // TMA cannot load an N-minor B of 17 columns. It is staged beside A, which TMA loads, with a queue of tiles
-        // (`uses_clc=true`, 1 launch) and without (`uses_clc=false`, ordered partial-plane SplitPair beating scalar
-        // atomics with zero memset).
+        // TMA cannot load an N-minor B of 17 columns. It is staged beside A, which TMA loads:
+        // with `uses_clc=true` (1 launch, no memset), without (`uses_clc=false`, non-det F32
+        // split-K populating `zeroed_output_indices == [0]`), and with `deterministic=true`
+        // (2-launch zero-memset ordered partial-plane `SplitPair`).
         let kn17_ops = vec![
             tensor(Dtype::Bf16, &[128, 16384], false),
             tensor(Dtype::Bf16, &[16384, 17], false),
@@ -4323,28 +4324,32 @@ mod tests {
                 ("uses_clc".into(), AttrValue::Bool(clc)),
             ]
         };
-        let (_, kn17_clc) = plan_and_compile_standalone(
-            COMPOSITE_STAGE4_GEMM,
-            b300,
-            kn17_ops.clone(),
-            kn17_out.clone(),
-            kn17_attrs(true),
-            false,
-        );
-        assert_eq!(kn17_clc.tma_descriptors.len(), 1);
-        assert!(kn17_clc.zeroed_output_indices.is_empty());
+        for (uses_clc, zeroed) in [(true, vec![]), (false, vec![0])] {
+            let (_, kn17) = plan_and_compile_standalone(
+                COMPOSITE_STAGE4_GEMM,
+                b300,
+                kn17_ops.clone(),
+                kn17_out.clone(),
+                kn17_attrs(uses_clc),
+                false,
+            );
+            assert_eq!(kn17.tma_descriptors.len(), 1);
+            assert_eq!(kn17.zeroed_output_indices, zeroed);
+        }
 
-        let (_, kn17_split) = plan_and_compile_launches_standalone(
+        let mut kn17_det_attrs = kn17_attrs(false);
+        kn17_det_attrs.push(("deterministic".into(), AttrValue::Bool(true)));
+        let (_, kn17_det) = plan_and_compile_launches_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
             kn17_ops,
             kn17_out,
-            kn17_attrs(false),
+            kn17_det_attrs,
             false,
         );
-        assert_eq!(kn17_split.len(), 2);
-        assert_eq!(kn17_split[0].tma_descriptors.len(), 1);
-        assert!(kn17_split[0].zeroed_scratch_regions.is_empty());
+        assert_eq!(kn17_det.len(), 2);
+        assert_eq!(kn17_det[0].tma_descriptors.len(), 1);
+        assert!(kn17_det[0].zeroed_scratch_regions.is_empty());
 
         // Packed FP4 KN (`input_dtype="nvfp4", scale_mode="none", b_layout="kn"`) is declined.
         let bad_fp4_kn = RegionPlanRequest {

@@ -668,9 +668,9 @@ fn gemm_chains_with_decode(
         let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
         let mut fenced = 0.0;
         let mut settles = false;
-        for (is_a, tma, raw, rows, gathered) in [
-            (true, plan.uses_tma, reads.a, a_rows_cta, gather),
-            (false, plan.b_uses_tma, reads.b, b_rows_cta, false),
+        for (is_a, tma, rows, gathered) in [
+            (true, plan.uses_tma, a_rows_cta, gather),
+            (false, plan.b_uses_tma, b_rows_cta, false),
         ] {
             if direct_wo && is_a {
                 // `weight_only.rs` `L_ROLE_X` copies A via `cp.async` (async proxy, zero
@@ -679,13 +679,9 @@ fn gemm_chains_with_decode(
             }
             if !tma {
                 settles = true;
-                let stored = if direct_wo {
-                    0.0
-                } else {
-                    let row = raw.unwrap_or(RawOperand::Elements(req.dtype));
-                    f64::from(row.row_bytes(plan.tile_k)?)
-                };
-                fenced += steps * f64::from(rows) * (stored + placed);
+                // `clocked.fence` per-byte slope is calibrated per byte stored to SMEM since the
+                // prior fence (`st.shared` of `placed` only; `raw` is filled by `cp.async`).
+                fenced += steps * f64::from(rows) * placed;
             } else if gathered {
                 fenced += steps * f64::from(rows) * placed;
             }
@@ -2178,15 +2174,17 @@ fn gemm_work(
             copier_threads = settle_threads_for(family);
             let elem_bytes = (req.dtype.element_bits() / 8).max(1);
             let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
+            let a_local_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan);
+            let b_local_rows = plan.tile_n / cta_div;
             let a_row_fill =
-                (f64::from(req.m) / (tiles_m as f64 * f64::from(a_rows * cta_div)).max(1.0)).min(1.0);
+                (f64::from(req.m) / (tiles_m as f64 * f64::from(a_rows)).max(1.0)).min(1.0);
             let b_row_fill =
                 (f64::from(req.n) / (tiles_n as f64 * f64::from(plan.tile_n)).max(1.0)).min(1.0);
             let active_a_elems = staged_a_elems * a_row_fill;
             let active_b_elems = staged_b_elems * b_row_fill;
             for (is_staged, raw, hook_read, staged_elems, active_elems, raw_staged_bytes, op_rows, allow_hold, sm_ext) in [
-                (a_staged, reads.a, read_hooks.a, staged_a_elems, active_a_elems, raw_a_staged, a_rows, true, a_sm_ext),
-                (b_staged, reads.b, read_hooks.b, staged_b_elems, active_b_elems, raw_b_staged, plan.tile_n, !b_kn, b_sm_ext),
+                (a_staged, reads.a, read_hooks.a, staged_a_elems, active_a_elems, raw_a_staged, a_local_rows, true, a_sm_ext),
+                (b_staged, reads.b, read_hooks.b, staged_b_elems, active_b_elems, raw_b_staged, b_local_rows, !b_kn, b_sm_ext),
             ] {
                 if !is_staged {
                     continue;
@@ -10895,14 +10893,15 @@ mod tests {
         assert_eq!(side_footprint_bytes(read_slot.program, [32768, 2560], 1), 4);
         assert_eq!(side_footprint_bytes(read_rms.program, [32768, 2560], 1), 32768 * 4 + 2560 * 4);
 
-        // Split RMS statistics and repeated weights touch only the
-        // sectors containing their distinct words in an aligned tile.
-        for (col, sectors) in [
-            (Axis::Block(128), 1.0),
-            (Axis::Periodic(16), 2.0),
-            (Axis::Member { span: 16, at: 1, count: 4 }, 4.0),
-            (Axis::EACH, 16.0),
+        // Split RMS statistics and repeated weights touch only the sectors containing their
+        // distinct words in an aligned `[64, 128]` tile (`16` lanes/row, `2` rows/warp).
+        for (col, sectors, warp_sectors) in [
+            (Axis::Block(128), 1u64, 2.0f64),
+            (Axis::Periodic(16), 2, 4.0),
+            (Axis::Member { span: 16, at: 1, count: 4 }, 4, 4.0),
+            (Axis::EACH, 16, 16.0),
         ] {
+            assert_eq!(column_sectors(col, 128, 4), sectors, "{col:?}");
             let mut builder = Builder::new(1);
             let x = builder.lane(0).unwrap();
             let weight = builder.side(HookDtype::F32, Index { group: false, row: Axis::EACH, col }).unwrap();
@@ -10911,7 +10910,7 @@ mod tests {
             let program = builder.finish().unwrap();
             let read = Read { stored: Stored::Elements(MmaDType::Bf16), program: &program };
             let profile = HookReadProfile::from_read(Some(read), Some(read.stored.raw()), 8, [64, 128], Some(128), 1.0, 1.0);
-            assert_eq!(profile.cap_l2_rounds * 128.0 * 4.0, sectors, "{col:?}");
+            assert_eq!(profile.cap_l2_rounds * 128.0 * warp_sectors, sectors as f64, "{col:?}");
         }
 
         // Cached causal decode (`Sq=1, Skv=4096, Bq=Bkv=64, Hq=4, Hkv=1`) applies `kv_len - seq_q` shift

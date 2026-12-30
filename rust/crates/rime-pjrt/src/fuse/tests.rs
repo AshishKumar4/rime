@@ -6947,7 +6947,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             launch_names(&dev_c)
         );
         assert!(
-            dev_c.workspace <= (rows_c as usize) * 8,
+            dev_c.workspace <= rows_c * 8,
             "cost-gated RMSNorm+MoE SwiGLU must avoid [16384,1024] intermediates, got {}",
             dev_c.workspace
         );
