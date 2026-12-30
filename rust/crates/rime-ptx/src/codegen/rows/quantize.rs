@@ -236,7 +236,7 @@ fn validate_block_quant_with_options(
     let group_blocks = opts.effective_scale_group_blocks();
     let is_mx = matches!(spec.format, BlockQuantFormat::MxFp8);
     if opts.slice_planes && !opts.has_slices() {
-        return Err(RowSpecError::InvalidLayout);
+        return Err(RowSpecError::InvalidBlockQuantConfig);
     }
     if opts.per_row_46_mae
         && (is_mx

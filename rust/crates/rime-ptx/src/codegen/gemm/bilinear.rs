@@ -341,6 +341,7 @@ pub fn plan_bilinear_gemm(
         &facts,
         false,
         Hooks::default(),
+        Default::default(),
         false,
         false,
     )?
@@ -456,6 +457,7 @@ pub fn plan_bilinear_gemm(
             &facts,
             false,
             hooks,
+            Default::default(),
             false,
             false,
         )?

@@ -3205,12 +3205,12 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
                 "%r_x_chk", "%r_x_r0", "%r_x_c16", "%r_lr", "%r_src_row",
                 "%r_xdst0", "%r_xdst1", "%r_xdst2", "%r_xdst3",
                 "%r_wrow", "%r_sf_r16", "%r_sb_acc", "%r_sb_u", "%r_sb_k",
-                "%r_da", "%r_db", "%r_lrow", "%r_grow", "%r_gcol", "%r_ep_c", "%r_ep_col",
+                "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow", "%r_grow", "%r_gcol", "%r_ep_c", "%r_ep_col",
                 "%r_ep_m0", "%r_dst", "%r_cvt", "%r_tmp", "%r_arow_cur",
                 "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[

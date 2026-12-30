@@ -1130,7 +1130,7 @@ fn build_stage4_gemm_abi_and_params(
             };
         }
     }
-    if launch.is_partial_sums() {
+    if ordered_sums {
         // Guarantee every split `0..splits` executes >= 1 K-tile so all `[splits, M, N]` bytes are
         // written, while preserving `Fixed(K)` (e.g., packed B reads whose row stride depends on K).
         let min_k = (plan.splits.saturating_sub(1))
@@ -1455,14 +1455,6 @@ fn build_stage4_gemm_abi_and_params(
     let grid_rules = if let Launch::Finish { col_blocks, .. } = launch {
         // `col_blocks` column tiles per row (`build_dense_finish`).
         [GridDimRule::Fixed(req.m), GridDimRule::Fixed(col_blocks), GridDimRule::Fixed(1)]
-    } else if launch.is_partial_sums() {
-        // Fixed 3D `[tiles_n, tiles_m, splits]` grid matching `Fixed(M)`/`Fixed(N)` so
-        // `protocol.rs` proves exact disjoint `[splits, M, N]` coverage across all grid axes.
-        [
-            GridDimRule::Fixed(req.n.div_ceil(plan.tile_n)),
-            GridDimRule::Fixed(req.m.div_ceil(plan.tile_m)),
-            GridDimRule::Fixed(plan.splits.max(1)),
-        ]
     } else if plan.persistent && !plan.uses_clc {
         [
             GridDimRule::Fixed(plan.active_ctas),
@@ -4367,7 +4359,7 @@ fn plan_pair_mode<'a>(
         Err(EmitError::Plan(_)) if automatic => return Ok(None),
         other => other?,
     };
-    let Some(mut plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
+    let Some(plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
         return Ok(None);
     };
     let pair_mode = if ordered {

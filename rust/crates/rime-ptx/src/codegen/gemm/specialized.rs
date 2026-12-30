@@ -18,6 +18,7 @@ use crate::codegen::abi::{
     ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::tma::target_reduces_vectors;
 use crate::codegen::prefetch::{
     Copies, SplitBarriers, StepRing, emit_producer, emit_shared_ring, emit_split_ring,
     insert_tmem_free, one_tile, with_ring_registers,
@@ -3155,7 +3156,7 @@ fn batched_extra_regs(blackwell: bool) -> SpecExtraRegs {
         extra.b32s.extend((0..16u32).map(|i| format!("%r_pk{i}")));
         extra.u32s.extend(
             [
-                "%r_sp", "%r_kstart", "%r_kper", "%r_krem",
+                "%r_sp", "%r_kstart", "%r_kper", "%r_krem", "%r_red_al",
                 "%r_c1", "%r_lane", "%r_off", "%r_lr", "%r_dst", "%r_ep_r", "%r_ep_rb", "%r_ep_gv",
                 "%r_ep_s", "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3", "%r_ep_al", "%r_st0",
                 "%r_st1", "%r_st2",
@@ -3210,8 +3211,9 @@ fn emit_batched_common_prologue(
     body.push("mov.u32 %r_nt, %ctaid.x;".into());
     body.push("mov.u32 %r_mt, %ctaid.y;".into());
     if splits > 1 {
-        body.push(format!("div.u32 %r_b, %ctaid.z, {splits};"));
-        body.push(format!("rem.u32 %r_sp, %ctaid.z, {splits};"));
+        body.push("mov.u32 %r_tmp, %ctaid.z;".into());
+        body.push(format!("div.u32 %r_b, %r_tmp, {splits};"));
+        body.push(format!("rem.u32 %r_sp, %r_tmp, {splits};"));
     } else {
         body.push("mov.u32 %r_b, %ctaid.z;".into());
     }

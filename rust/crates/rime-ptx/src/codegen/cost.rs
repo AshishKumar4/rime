@@ -4279,7 +4279,7 @@ fn product_price_slices<E>(
             let written = made.summed.map_or(out_cols, |span| out_cols.div_ceil(span.into()));
             extra += f64::from(rows) * f64::from(written) * f64::from(groups) * f64::from(made.dtype.bytes());
         }
-    } else if let Some(side_dt) = ep_info.pure_residual_side {
+    } else if let Some(side_dt) = drain.residual_side {
         // Count the `[rows, out_cols]` residual read both for enum `ResidualAdd` and when ranking
         // strips the epilogue hook pointer from `Hooks`.
         extra += f64::from(rows) * f64::from(groups) * output_row_bytes(side_dt, out_cols);
@@ -4631,13 +4631,14 @@ pub fn gemm_plan_rank_key_hooked(
     // the selected launch's quote, keeping full tiled L2 bytes in `rank_key` so wider tiles that
     // reuse operands in L2 outrank narrow tiles (`tile_n = 32`).
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
+    let ep_info = EpiloguePriceInfo::of(*req, Default::default(), hooks.epilogue, false);
     product_price_inner(
         req,
         plan,
         facts,
         b_kn,
         (reads, hooks),
-        (EpiloguePriceInfo::of(*req, Default::default(), hooks.epilogue, false), false),
+        drain_mode_for(*req, *plan, ep_info, hooks, PairMode::Whole),
         true,
         rank_key,
     )
@@ -8030,11 +8031,6 @@ fn attention_launch_entries_with_grid(
             }
             _ => return Ok(None),
         };
-    let resident = i64::from(
-        attention_cta_resident(threads_override, smem_bytes, tmem, facts)
-            .min(reg_cap)
-            .max(1),
-    );
     let _ = live_regs;
     let main_launch = (work, (programs, resident, threads_override, smem_bytes), 0, feature_programs, serial, issue_ilp);
     if zero_dkv_bytes > 0.0 {
@@ -13888,7 +13884,7 @@ mod tests {
                 persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
                 ..request(128, 4096, 4096)
             },
-            &h100, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE), DrainMode::default(), None, false,
+            &h100, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE), EpiloguePriceInfo::default(), PairMode::Whole, None, false,
         ).unwrap();
         assert!(
             !pass1_128.iter().any(|c| matches!(c, Some((256, ..)))),
@@ -13899,7 +13895,7 @@ mod tests {
                 persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
                 ..request(16448, 4096, 24576)
             },
-            &h100, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE), DrainMode::default(), None, false,
+            &h100, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE), EpiloguePriceInfo::default(), PairMode::Whole, None, false,
         ).unwrap();
         assert!(
             pass1_256.iter().any(|c| matches!(c, Some((256, ..)))),
@@ -16071,6 +16067,7 @@ mod tests {
             (false, 1),
             (GemmReads::NONE, OperandReadHooks::default()),
             EpiloguePriceInfo::default(),
+            PairMode::Whole,
             None,
             false,
         )

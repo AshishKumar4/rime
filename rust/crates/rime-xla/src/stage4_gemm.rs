@@ -1051,7 +1051,6 @@ impl Stage4GemmPlan {
                         b_parts = 2;
                     }
                     b_tiled_scales = (tail_flags & 0x04) != 0;
-                    }
                 }
                 (flags & 0x01) != 0
             } else {

@@ -15389,7 +15389,7 @@ mod tests {
             let ordered_planes = if pair.zero_scratch {
                 1u32
             } else {
-                pair.sums.launch_plan.unwrap().splits
+                (pair.scratch_bytes / (4 * 4 * u64::from(n))) as u32
             };
             let sum_bytes: Vec<u8> = if ordered_planes > 1 {
                 // Split across `ordered_planes` planes (`plane 0 = sums * 0.25`, rest split `0.75`)
@@ -18877,6 +18877,7 @@ mod tests {
                     GemmReads::NONE,
                     OperandReadHooks::NONE,
                     EpiloguePriceInfo::default(),
+                    crate::codegen::cost::PairMode::Whole,
                     None,
                     |_, _| Ok(()),
                 )
@@ -18900,6 +18901,7 @@ mod tests {
                     GemmReads::NONE,
                     OperandReadHooks::NONE,
                     EpiloguePriceInfo::default(),
+                    crate::codegen::cost::PairMode::Whole,
                     None,
                     |_, _| Ok(()),
                 )
@@ -18930,6 +18932,7 @@ mod tests {
                         GemmReads::NONE,
                         OperandReadHooks::NONE,
                         EpiloguePriceInfo::default(),
+                        crate::codegen::cost::PairMode::Whole,
                         None,
                         |_, _| Ok(()),
                     )
@@ -21056,7 +21059,7 @@ mod tests {
             .unwrap()
             .expect("zero-memset ordered split partials pair");
         assert!(!pair.zero_scratch);
-        assert_eq!(pair.sums.launch_plan.unwrap().splits, 2);
+        assert_eq!(pair.sums.formal_abi.grid_rules[2], crate::codegen::abi::GridDimRule::Fixed(2));
         assert_eq!(pair.scratch_bytes, (2 * m * n * 4) as u64);
         assert!(!pair.sums.formal_abi.scratch_specs[0].needs_initialized);
         assert!(pair.sums.formal_abi.scratch_specs[0].writes_output);
@@ -21639,7 +21642,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let p_1sl = plan_stage4_gemm_with_facts(big_spec, b300).unwrap().launch_plan.unwrap();
-        let t_1sl = crate::codegen::cost::gemm_product_seconds_for(&big_spec.req, &p_1sl, &b300, false, Hooks::default(), false, false)
+        let t_1sl = crate::codegen::cost::gemm_product_seconds_for(&big_spec.req, &p_1sl, &b300, false, Hooks::default(), GemmEpilogueScales::default(), false, false)
             .unwrap()
             .unwrap();
         assert!(

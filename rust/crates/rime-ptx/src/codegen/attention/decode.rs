@@ -2893,7 +2893,7 @@ mod plan_only_tests {
     /// (covering both `DecodeDirect` and `DecodeSplitKv` on Blackwell striped `LDG.E.128`).
     #[test]
     fn vector_flash_decode_band_bias_and_query_sinks_behavioral_ptx_eval() {
-        use crate::codegen::abi::KernelParamBinding;
+        use crate::codegen::tma::KernelParamBinding;
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
             run_ptx_grid_3d, s32_bytes,

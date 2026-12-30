@@ -2800,10 +2800,14 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
                 };
                 let mut intervals: Vec<(i128, i128)> = Vec::with_capacity(all_w.len());
                 for w in all_w {
-                    if w.coeff != win_coeff || w.base < a0 || w.base + w.width > end0 {
+                    if w.coeff != win_coeff
+                        || !win_intervals
+                            .iter()
+                            .any(|&(a0, end0)| w.base >= a0 && w.base + w.width <= end0)
+                    {
                         return Err(AffineError::Defect(format!(
-                            "scratch {s} write [{}, +{}) with stride {:?} conflicts with cluster tile [{a0}, {end0}) stride {:?}",
-                            w.base, w.width, w.coeff, win_coeff
+                            "scratch {s} write [{}, +{}) with stride {:?} conflicts with cluster tiles {:?} stride {:?}",
+                            w.base, w.width, w.coeff, win_intervals, win_coeff
                         )));
                     }
                     intervals.push((w.base, w.base + w.width));
