@@ -2075,15 +2075,6 @@ fn build_family_plan(
                         let cost_surface_of = |s: &AttentionSurface, splits: u32| {
                             AttentionCostSurface::from_surface(s, dtype, splits)
                         };
-                        let rank_secs = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, cs: AttentionCostSurface| {
-                            if pass_dir == AttentionDirection::Forward
-                                && matches!(p.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
-                            {
-                                attention_analytic_seconds_with_grid(r, p, grid_z, cs, &facts)
-                            } else {
-                                attention_plan_seconds_with_surface(r, p, grid_z, cs, &facts)
-                            }
-                        };
                         if split_cands.len() == 1 {
                             let cost_surface = cost_surface_of(&pass_surface, 1);
                             return cheapest_attention_request_with_surface_admit(
@@ -2111,7 +2102,13 @@ fn build_family_plan(
                                 admit_for(cand_surface),
                             ) {
                                 Ok((req_ok, plan_ok)) => {
-                                    let secs = match rank_secs(&req_ok, &plan_ok, cost_surface) {
+                                    let secs = match attention_plan_seconds_with_surface(
+                                        &req_ok,
+                                        &plan_ok,
+                                        grid_z,
+                                        cost_surface,
+                                        &facts,
+                                    ) {
                                         Ok(Some(secs)) => secs,
                                         Ok(None) => {
                                             if first_err.is_none() {
@@ -2316,8 +2313,13 @@ fn build_family_plan(
                         }
                         let base_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
                         let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
-                            let cs = AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface };
-                            match attention_plan_seconds_with_surface(r, p, grid_z, cs, &facts) {
+                            match attention_plan_seconds_with_surface(
+                                r,
+                                p,
+                                grid_z,
+                                AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface },
+                                &facts,
+                            ) {
                                 Ok(Some(secs)) => Ok(secs),
                                 Ok(None) => Err(format!("Stage 4 prefill attention planner declined: unpriced {label}")),
                                 Err(err) => Err(format!("Stage 4 prefill attention planner declined: {err:?}")),

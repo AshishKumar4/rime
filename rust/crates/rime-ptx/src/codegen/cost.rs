@@ -5719,14 +5719,6 @@ fn attention_launch_entries_with_grid(
                 ) else {
                     return Ok(None);
                 };
-                let bwd_unoverlapped_bw = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-                    && !plan.uses_cta_group_2
-                    && plan.stages == 1
-                    && !bwd_split_bf16_128(req, plan, walks_keys)
-                    && !bwd_dq_asym_staged(req, plan, walks_keys)
-                    && asym_smem.is_none();
-                let bwd_serial = bwd_unoverlapped_bw
-                    .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
                 (
                     work,
                     programs,
@@ -5734,7 +5726,7 @@ fn attention_launch_entries_with_grid(
                     plan.threads_per_block,
                     final_smem,
                     resident,
-                    bwd_serial,
+                    None,
                     zero_dkv_bytes,
                     mma_live,
                     1.0,
