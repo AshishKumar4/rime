@@ -2862,11 +2862,12 @@ pub fn plan_batched_gemm_pair_with_facts(
 
     // Launch 1 (`sums`): writes FP32 partial planes `[B, splits, M, N]` with coalesced stores.
     let sums_key = format!(
-        "rime_bgemm_{}_f32_plain{}{}{}_sp{}_s{}_ord_sums_{}x{}x{}_{}",
+        "rime_bgemm_{}_f32_plain{}{}{}{}_sp{}_s{}_ord_sums_{}x{}x{}_{}",
         spec.dtype.ptx_elem(),
         if spec.a_km { "_akm" } else { "" },
         if spec.b_kn { "_bkn" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
+        if spec.n.is_multiple_of(4) { "" } else { "_un4" },
         plan.splits,
         plan.stages,
         plan.tile_m,
@@ -3900,7 +3901,8 @@ fn build_batched_blackwell(
             let want_rb = 16u32.saturating_mul(stage_eb);
             let smem_ep = ((tile_m == 64 || tile_m == 128)
                 && want_rb >= 32
-                && plan.smem_bytes >= tile_m * want_rb)
+                && plan.smem_bytes >= tile_m * want_rb
+                && (!partials_out || spec.n.is_multiple_of(4)))
                 .then_some(BlackwellWarpSmem { off: 0, row_bytes: want_rb });
             let add_in = smem_ep.and_then(|_| {
                 if coalesced_acc {
