@@ -3193,10 +3193,10 @@ mod tests {
             ("sm_100a", b200, 256, 256, 512, false),
             ("sm_103a", b300, 256, 256, 512, false),
             ("sm_90a_skinny", h100, 128, 4096, 512, true),
-            ("sm_90a_filled", h100, 1024, 4096, 512, true),
-            ("sm_90a_subwave_256", h100, 256, 4096, 512, false),
-            ("sm_90a_subwave_512", h100, 512, 4096, 512, false),
-            ("sm_90a_subwave_24576", h100, 256, 24576, 512, false),
+            ("sm_90a_filled", h100, 4096, 4096, 4096, true),
+            ("sm_90a_subwave_256", h100, 256, 2048, 4096, false),
+            ("sm_90a_subwave_512", h100, 512, 4096, 4096, false),
+            ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false),
         ] {
             for (out_dt, out_tag, b_kn, splits) in [
                 (Dtype::Bf16, "bf16", false, 0i64),
