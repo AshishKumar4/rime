@@ -2451,16 +2451,15 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
     body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {w_tma_bytes};"));
     body.push(format!("mul.lo.u32 %r_kbyte, %r_kidx, {k_row_bytes};"));
-    if w_off == 0 {
-        body.push(format!(
-            "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes [%r_sbase], [%rd_tmap_w, {{%r_kbyte, %r_bcol, {gw}}}], [%r_bar];"
-        ));
+    let dst = if w_off == 0 {
+        "%r_sbase"
     } else {
         body.push(format!("add.u32 %r_dst, %r_sbase, {w_off};"));
-        body.push(format!(
-            "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes [%r_dst], [%rd_tmap_w, {{%r_kbyte, %r_bcol, {gw}}}], [%r_bar];"
-        ));
-    }
+        "%r_dst"
+    };
+    body.push(format!(
+        "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst}], [%rd_tmap_w, {{%r_kbyte, %r_bcol, {gw}}}], [%r_bar];"
+    ));
     emit_wo_stage_advance(&mut body, stages, "L_W_K", false);
     body.push("L_W_K_END:".into());
     emit_role_tile_exit(&mut body, "W", plan.active_ctas);

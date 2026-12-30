@@ -10486,7 +10486,6 @@ private theorem balanced_grouped_m_tiles_spec (m groups tile_m : Std.U32) :
     by_cases hg1 : groups <= 1#u32
     · simp only [hg1, ↓reduceIte]
       step as ⟨_, _⟩
-      simp only [WP.spec_ok]
     · simp only [hg1, ↓reduceIte, lift, bind_ok]
       set active_g := core.cmp.impls.OrdU32.min m groups
       by_cases hag0 : active_g = 0#u32
@@ -10494,7 +10493,7 @@ private theorem balanced_grouped_m_tiles_spec (m groups tile_m : Std.U32) :
       · simp only [hag0, ↓reduceIte]
         have hagnz : active_g.val ≠ 0 := fun h => hag0 (by scalar_tac)
         step as ⟨base, _⟩
-        step as ⟨rem, hrem⟩
+        step as ⟨rem, _⟩
         have htm64_nz : (core.convert.num.FromU64U32.from tile_m).val ≠ 0 := by
           have : (core.convert.num.FromU64U32.from tile_m).val = tile_m.val := by scalar_tac
           omega
@@ -10507,12 +10506,12 @@ private theorem balanced_grouped_m_tiles_spec (m groups tile_m : Std.U32) :
         step as ⟨i3, _⟩
         step as ⟨t_plus, _⟩
         have hrem_le : rem.val ≤ active_g.val := by
-          have hlt : m.val % active_g.val < active_g.val := Nat.mod_lt _ (by omega)
+          have hrem_eq : rem.val = m.val % active_g.val := by scalar_tac
+          have hlt : m.val % active_g.val < active_g.val := Nat.mod_lt m.val (Nat.pos_of_ne_zero hagnz)
           omega
         step as ⟨i5, _⟩
         step as ⟨i7, _⟩
         step as ⟨i9, _⟩
-        simp only [WP.spec_ok]
 
 @[step]
 private theorem block_scaled_was_a_sf_slots_spec (dtype : codegen.ir.MmaDType) (tile_k : Std.U32) :
@@ -11003,8 +11002,9 @@ private theorem block_scaled_was_a_pick_stages_spec
         codegen.gemm.plan.block_scaled_was_a_pick_stages_loop tile_m
           stage_stride_bytes groups tmem_columns facts max_auto none max_occ
       if core.option.Option.is_some chosen then ok chosen
-      else codegen.gemm.plan.block_scaled_was_a_scan_stages tile_m
-        stage_stride_bytes groups tmem_columns (1#u32, max_auto) facts.max_smem_bytes facts) ⦃ _ ⦄
+      else
+        codegen.gemm.plan.block_scaled_was_a_scan_stages tile_m
+          stage_stride_bytes groups tmem_columns (1#u32, max_auto) facts.max_smem_bytes facts) ⦃ _ ⦄
   cases single_wave
   · simp only [Bool.false_eq_true, ↓reduceIte]
     apply WP.spec_bind (block_scaled_was_a_pick_stages_loop_spec
@@ -11027,7 +11027,7 @@ private theorem plan_block_scaled_was_a_gmm_spec
     (hfam : facts.family = .BlackwellTcgen05Tmem)
     (hclc : req.uses_clc = false)
     (hpdl : req.uses_pdl = true → facts.supports_pdl = true)
-    (hm : req.m.val > 0) (hn : req.n.val > 0) (hk : req.k.val > 0) :
+    (_hm : req.m.val > 0) (_hn : req.n.val > 0) (_hk : req.k.val > 0) :
     codegen.gemm.plan.plan_block_scaled_was_a_gmm req facts ⦃ r =>
       match r with
       | .Err _ => True

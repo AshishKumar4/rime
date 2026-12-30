@@ -26626,19 +26626,19 @@ def codegen.gemm.plan.block_scaled_was_a_min_base
   Result (core.result.Result ((Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
     Std.U32 × Std.U32) × Std.U32 × Std.U32) codegen.gemm.plan.GemmPlanError)
   := do
-  let min_ep ← codegen.gemm.plan.weight_only_tcgen05_min_ep_rows tile_m
-  let r ←
-    codegen.gemm.plan.weight_only_tcgen05_trailer_layout_for_ep tile_m 128#u32
-      min_ep stages groups
-  match r with
-  | core.result.Result.Ok t =>
-    let (ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0) := t
-    let o ← lift (U32.checked_mul stage_stride stages)
-    match o with
-    | none =>
-      ok (core.result.Result.Err
-        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-    | some ring =>
+  let o ← lift (U32.checked_mul stage_stride stages)
+  match o with
+  | none =>
+    ok (core.result.Result.Err
+      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+  | some ring =>
+    let min_ep ← codegen.gemm.plan.weight_only_tcgen05_min_ep_rows tile_m
+    let r ←
+      codegen.gemm.plan.weight_only_tcgen05_trailer_layout_for_ep tile_m
+        128#u32 min_ep stages groups
+    match r with
+    | core.result.Result.Ok t =>
+      let (ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0) := t
       let o1 ← lift (U32.checked_add ring tr0)
       match o1 with
       | none =>
@@ -26652,9 +26652,9 @@ def codegen.gemm.plan.block_scaled_was_a_min_base
         else
           ok (core.result.Result.Ok ((min_ep, ep_rel0, mbar_rel0, prefix_rel0,
             gath_rel0, tr0), ring, base0))
-  | core.result.Result.Err _ =>
-    ok (core.result.Result.Err
-      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+    | core.result.Result.Err _ =>
+      ok (core.result.Result.Err
+        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_occupancy]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
