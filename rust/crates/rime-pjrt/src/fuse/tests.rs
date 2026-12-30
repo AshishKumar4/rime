@@ -12192,6 +12192,122 @@ fn tiled_transpose_lowers_pure_and_fused_stablehlo_transposes_through_smem() {
     assert_eq!(found, wanted, "tiled SMEM StableHLO transposes must match Host bit-for-bit");
 }
 
+/// Small zero-seeded and splat-seeded in-place `Op::Scatter` chains (such as MoE inverse-perm
+/// scatter after routing) inline their fill directly into a single-block `Doing::Phases` launch
+/// with zero `Action::Zero` memset launches and zero materialized constant buffer reads.
+#[test]
+fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let scatter_unique = Op::Scatter(Scatter {
+        unique: true,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: None,
+    });
+    let scatter_add = Op::Scatter(Scatter {
+        unique: false,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: Some(Binary::Add),
+    });
+
+    // 1. Two small `Scatter`s sharing one zero splat constant (so `initial_zeros` emits
+    //    `Doing::Zero` for each): a partial bijective `unique: true` scatter (`64` rows into
+    //    `128` destinations leaving 64 untouched `0` slots observable) and a `unique: false`
+    //    atomic-add scatter. Each `Zero + Scatter` collapses into `Doing::Phases` with zero
+    //    `Action::Zero` steps and exact Host parity.
+    {
+        let mut m = Maker::new(91);
+        let key_a = m.param(Element::S32, &[]);
+        let idx_b = m.param(Element::S32, &[128, 1]);
+        let upd_a = m.param(Element::S32, &[64]);
+        let upd_b = m.param(Element::S32, &[128]);
+        let zeros = m.splat(0, Element::S32, &[128], 0);
+        let mask_scalar = m.splat(0, Element::S32, &[], 127);
+        let key_m = m.op(0, Op::Binary(Binary::And), &[key_a, mask_scalar], (Element::S32, &[]));
+        let key_b = m.op(0, Op::Broadcast { dims: vec![] }, &[key_m], (Element::S32, &[64, 1]));
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[64, 1]));
+        // `iota(64) ^ (key & 127)` maps 64 distinct indices into `0..128`, leaving 64 untouched 0s.
+        let idx_a_m = m.op(0, Op::Binary(Binary::Xor), &[iota, key_b], (Element::S32, &[64, 1]));
+        let mask_vec = m.splat(0, Element::S32, &[128, 1], 127);
+        let idx_b_m = m.op(0, Op::Binary(Binary::And), &[idx_b, mask_vec], (Element::S32, &[128, 1]));
+        let out_a = m.op(0, scatter_unique.clone(), &[zeros, idx_a_m, upd_a], (Element::S32, &[128]));
+        let out_b = m.op(0, scatter_add, &[zeros, idx_b_m, upd_b], (Element::S32, &[128]));
+        let prog = m.returns(&[out_a, out_b]);
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(
+            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "small zero-seeded Scatters must inline fill into Phases with zero Action::Zero"
+        );
+        assert!(
+            compiled.steps.len() <= 2,
+            "shared zero-seeded small Scatters should fuse into <= 2 launches, got {}",
+            compiled.steps.len()
+        );
+        assert_eq!(found, wanted, "inlined zero-seeded Scatters must match Host");
+    }
+
+    // 2. Two partial bijective `Scatter`s (`32` rows into `64` destinations, leaving 32 observable
+    //    `-1` slots in each) sharing one `-1` splat seed (plus returning the seed itself): the
+    //    first update cannot overwrite the shared seed and uses a zero-read `splat_of(-1)` phase
+    //    instead of `copy_of` reading the materialized seed buffer from HBM.
+    {
+        let mut m = Maker::new(92);
+        let key_a = m.param(Element::S32, &[]);
+        let key_b = m.param(Element::S32, &[]);
+        let upd_a = m.param(Element::S32, &[32]);
+        let upd_b = m.param(Element::S32, &[32]);
+        let minus_one = m.splat(0, Element::S32, &[64], -1);
+        let mask = m.splat(0, Element::S32, &[], 63);
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[32, 1]));
+        let idx_for = |m: &mut Maker, key: Value| {
+            let km = m.op(0, Op::Binary(Binary::And), &[key, mask], (Element::S32, &[]));
+            let kb = m.op(0, Op::Broadcast { dims: vec![] }, &[km], (Element::S32, &[32, 1]));
+            m.op(0, Op::Binary(Binary::Xor), &[iota, kb], (Element::S32, &[32, 1]))
+        };
+        let idx_a = idx_for(&mut m, key_a);
+        let idx_b = idx_for(&mut m, key_b);
+        let out_a = m.op(0, scatter_unique.clone(), &[minus_one, idx_a, upd_a], (Element::S32, &[64]));
+        let out_b = m.op(0, scatter_unique, &[minus_one, idx_b, upd_b], (Element::S32, &[64]));
+        let prog = m.returns(&[minus_one, out_a, out_b]);
+        let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+        let frame = fuse_main_frame(&prog, &target, &[]);
+        assert_eq!(frame.work.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases work item");
+        let Doing::Phases(phases) = &frame.work[0].doing else {
+            panic!("expected Doing::Phases for shared -1 partial Scatters");
+        };
+        let zero_read_fills = phases
+            .phases
+            .iter()
+            .filter(|p| {
+                p.inputs.is_empty()
+                    && p.parts.iter().all(|part| part.nodes.iter().all(|n| matches!(n, loops::Node::Const(..))))
+            })
+            .count();
+        assert_eq!(
+            zero_read_fills, 3,
+            "returned -1 seed and both partial Scatter copies must all be 0-input Const fills (zero seed buffer reads)"
+        );
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(compiled.steps.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases launch");
+        assert!(
+            compiled.tensors.iter().all(|t| t.constant.is_none()),
+            "shared -1 splat Scatters must not materialize a constant buffer in HBM"
+        );
+        assert_eq!(found, wanted, "shared -1 partial Scatters must match Host (including 32 untouched -1 slots)");
+        let minus_one_bytes = (-1i32).to_le_bytes();
+        assert!(
+            found[0][1].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            "out_a must retain at least 32 untouched -1 slots"
+        );
+        assert!(
+            found[0][2].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            "out_b must retain at least 32 untouched -1 slots"
+        );
+    }
+}
+
 /// Folding `Open` parts split along their innermost own axis when asking for an `Op::Concatenate`
 /// (e.g. merged Q+K RMSNorm `Reduce(Concat(Q, K, dim=2), dim=3)`) or zero-interior `Op::Pad`
 /// (e.g. padded row reduction `Reduce(Pad(x), dim=last)`), eliminating `Start::Padded` / `Select`
