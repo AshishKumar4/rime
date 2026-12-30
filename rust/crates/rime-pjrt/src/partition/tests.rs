@@ -623,14 +623,15 @@ fn unreduced_inputs_keep_their_summands_until_consumed() {
         let target2 = Target { devices: vec![0, 1], device, ..Target::default() };
         let p_native = compile(Program::read(scalar_native.as_bytes()).unwrap(), &opts2, &target2).unwrap();
         // Output 0: local partials `[3, 7]`; output 1: `partial + reshard(5.0, unreduced)` = `[8, 7]`;
-        // output 2: `doubled` after explicit `reshard([], reduced)` then returned unreduced = `[20, 0]`
-        // (would stay `[6, 14]` if the intermediate `reshard(..., [])` had been dropped as `Op::Same`);
+        // output 2: `doubled` after explicit `reshard([], reduced)` then returned unreduced = `[20, -0.0]`
+        // (`first_share` seeds the non-leader rank with IEEE-754 additive identity `-0.0f32`;
+        // would stay `[6, 14]` if the intermediate `reshard(..., [])` had been dropped as `Op::Same`);
         // output 3: reduced global sum `[10, 10]`.
         assert_eq!(
             run(&p_native, &scalar_in),
             vec![
                 vec![f32s(&[3.0]), f32s(&[8.0]), f32s(&[20.0]), f32s(&[10.0])],
-                vec![f32s(&[7.0]), f32s(&[7.0]), f32s(&[0.0]), f32s(&[10.0])],
+                vec![f32s(&[7.0]), f32s(&[7.0]), f32s(&[-0.0]), f32s(&[10.0])],
             ]
         );
         assert_eq!(p_native.splits.1[0].as_ref().unwrap().shares, [0, 1]);
