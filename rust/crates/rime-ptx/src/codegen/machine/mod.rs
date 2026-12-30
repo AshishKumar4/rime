@@ -2771,19 +2771,21 @@ struct Tmem {
     freed: bool,
 }
 
-/// Tensor-memory cells: `columns`, in the rows of the warps `slots`. A cell is one column of one warp, and
-/// the cells of a warp lie side by side in its [`Shadow`].
+/// Tensor-memory cells: `columns`, in the 16-row half-warp ranges `half_slots` (`2 * slot` = rows
+/// `0..16`, `2 * slot + 1` = rows `16..32` of warp `slot`). Full-warp operations (`32x32b`, MMA,
+/// `cp`) cover both halves; `16x256b` covers only the addressed half so lower-half stores never
+/// authorize upper-half reads.
 #[derive(Debug, Clone)]
 struct Cells {
     columns: Range<usize>,
-    slots: Range<usize>,
+    half_slots: Range<usize>,
 }
 
 impl Cells {
-    /// The cells of each warp, touched by whoever issues operations on them.
+    /// The cells of each 16-row half-warp, touched by whoever issues operations on them.
     fn parts(&self) -> impl Iterator<Item = Part> {
-        self.slots.clone().flat_map(|slot| {
-            let first = slot * TMEM_COLUMNS as usize;
+        self.half_slots.clone().flat_map(|half| {
+            let first = half * TMEM_COLUMNS as usize;
             parts(first + self.columns.start..first + self.columns.end, WHOLE, MANY_LANES)
         })
     }
@@ -4564,14 +4566,27 @@ impl<'a> Machine<'a> {
     // --- tensor memory ------------------------------------------------------------------------
 
     /// Cells of `columns` columns from address `at` (row in the high half, column in the low): all
-    /// rows for a product, or the 32 rows that a load or store by warp `slot` may name.
+    /// rows for a product, or the 32 rows that a load or store by warp `slot` may name (`half_row`
+    /// allows `16x256b` accesses targeting the upper 16 rows `slot * 32 + 16`).
     fn cells(&self, c: usize, at: u32, columns: u32, slot: Option<usize>) -> Step<Cells> {
+        self.cells_with_half(c, at, columns, slot, false)
+    }
+
+    fn cells_with_half(
+        &self,
+        c: usize,
+        at: u32,
+        columns: u32,
+        slot: Option<usize>,
+        allow_half_row: bool,
+    ) -> Step<Cells> {
         let Some(tmem) = self.ctas[c].tmem.as_ref().filter(|t| !t.freed) else {
             return Err("tensor memory is not allocated".into());
         };
         let (row, at) = (semantics::tmem_lane(at), semantics::tmem_column(at));
         let expected = slot.unwrap_or(0) * LANES;
-        if row as usize != expected {
+        let upper_half = allow_half_row && row as usize == expected + 16;
+        if row as usize != expected && !upper_half {
             return Err(format!("names tensor-memory row {row}, not {expected}"));
         }
         let end = u64::from(at) + u64::from(columns);
@@ -4581,11 +4596,13 @@ impl<'a> Machine<'a> {
                 tmem.columns, tmem.base
             ));
         }
-        let slots = match slot {
-            Some(slot) => slot..slot + 1,
-            None => 0..GROUP_WARPS,
+        let half_slots = match (slot, allow_half_row, upper_half) {
+            (Some(slot), true, false) => (slot * 2)..(slot * 2 + 1),
+            (Some(slot), true, true) => (slot * 2 + 1)..(slot * 2 + 2),
+            (Some(slot), false, _) => (slot * 2)..(slot * 2 + 2),
+            (None, _, _) => 0..(GROUP_WARPS * 2),
         };
-        Ok(Cells { columns: at as usize..(at + columns) as usize, slots })
+        Ok(Cells { columns: at as usize..(at + columns) as usize, half_slots })
     }
 
     /// Whether every one of `cells` holds something, once `by` was found to come after their writes, and after
@@ -5632,7 +5649,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::CpAsync { dst, src, bytes, src_bytes } => {
+            PtxInst::CpAsync { dst, src, bytes, src_bytes, .. } => {
                 self.copy_async((c, w), pc, mask, (dst, src, *bytes, src_bytes.as_ref()))?;
                 Ok(Next::Advance)
             }
@@ -6049,7 +6066,7 @@ impl<'a> Machine<'a> {
                 self.shared_write(c, leader, (at, 4), access, None, Val::known(base.into()))?;
                 let cta = &mut self.ctas[c];
                 cta.tmem = Some(Tmem { base, columns: *columns, freed: false });
-                cta.cells = Shadow::new(TMEM_COLUMNS as usize * GROUP_WARPS);
+                cta.cells = Shadow::new(TMEM_COLUMNS as usize * GROUP_WARPS * 2);
                 cta.holds_alloc_permit = true;
             }
             PtxInst::Tcgen05Relinquish { .. } => self.ctas[c].holds_alloc_permit = false,
@@ -6077,13 +6094,15 @@ impl<'a> Machine<'a> {
                     tmem.freed = true;
                 }
             }
-            PtxInst::Tcgen05Ld { dst, addr } => {
+            PtxInst::Tcgen05Ld { shape, dst, addr } => {
                 let at = self.warp_uniform(c, w, addr)?;
                 let ticket = match self.ctas[c].warps[w].tmem_reads {
                     Some(ticket) => ticket,
                     None => self.open_ticket(Some(Queue::TensorMemory(self.warp_comp(c, w)))),
                 };
-                let cells = self.cells(c, at, dst.len() as u32, Some(w % GROUP_WARPS))?;
+                let cols = (dst.len() / shape.regs_per_rep()) as u32 * shape.cols_per_rep();
+                let allow_half = matches!(shape, crate::codegen::inst::Tcgen05LdShape::S16x256b);
+                let cells = self.cells_with_half(c, at, cols, Some(w % GROUP_WARPS), allow_half)?;
                 let by = Agent {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
@@ -6099,13 +6118,15 @@ impl<'a> Machine<'a> {
                     warp.regs.fill(reg, ALL_LANES, val);
                 }
             }
-            PtxInst::Tcgen05St { addr, src } => {
+            PtxInst::Tcgen05St { shape, addr, src } => {
                 let at = self.warp_uniform(c, w, addr)?;
                 let ticket = match self.ctas[c].warps[w].tmem_writes {
                     Some(ticket) => ticket,
                     None => self.open_ticket(Some(Queue::TensorMemory(self.warp_comp(c, w)))),
                 };
-                let cells = self.cells(c, at, src.len() as u32, Some(w % GROUP_WARPS))?;
+                let cols = (src.len() / shape.regs_per_rep()) as u32 * shape.cols_per_rep();
+                let allow_half = matches!(shape, crate::codegen::inst::Tcgen05LdShape::S16x256b);
+                let cells = self.cells_with_half(c, at, cols, Some(w % GROUP_WARPS), allow_half)?;
                 let by = Agent {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
@@ -7239,7 +7260,7 @@ impl<'a> Machine<'a> {
         inst: &PtxInst<u32>,
     ) -> Step<()> {
         let (c, w, lane) = place;
-        let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate } = inst else {
+        let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate, .. } = inst else {
             return Err("is not a tensor product".into());
         };
         let ctas = self.product_ctas(c, *group)?;

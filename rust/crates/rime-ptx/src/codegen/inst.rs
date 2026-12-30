@@ -915,6 +915,51 @@ impl Tcgen05Kind {
 }
 
 spelled! {
+    /// Blackwell `tcgen05.mma` A-collector lifecycle hint (PTX ISA §9.7.18; `.collector::b0..b3`
+    /// is restricted to `.mma.ws.cta_group::1` and rejected on ordinary `tcgen05.mma`).
+    Tcgen05Collector {
+        AFill = "collector::a::fill",
+        AUse = "collector::a::use",
+        ALastUse = "collector::a::lastuse",
+        ADiscard = "collector::a::discard",
+    }
+}
+
+spelled! {
+    /// Blackwell `tcgen05.{ld,st}` register-to-TMEM transfer shape (PTX ISA §9.7.18).
+    Tcgen05LdShape {
+        S32x32b = "32x32b",
+        S16x256b = "16x256b",
+    }
+}
+
+impl Tcgen05LdShape {
+    /// Number of `.b32` registers per thread for one `.x1` repetition (`NV/Async/Tcgen05.lean`).
+    pub const fn regs_per_rep(self) -> usize {
+        match self {
+            Self::S32x32b => 1,
+            Self::S16x256b => 4,
+        }
+    }
+
+    /// Number of TMEM columns accessed across one `.x1` repetition.
+    pub const fn cols_per_rep(self) -> u32 {
+        match self {
+            Self::S32x32b => 1,
+            Self::S16x256b => 8,
+        }
+    }
+
+    /// Maximum legal `.x{rep}` repetition factor per PTX ISA §9.7.18 (`128` for `32x32b`, `32` for `16x256b`).
+    pub const fn max_rep(self) -> usize {
+        match self {
+            Self::S32x32b => 128,
+            Self::S16x256b => 32,
+        }
+    }
+}
+
+spelled! {
     /// Who a memory barrier operation synchronizes: this CTA, or every CTA of the cluster; `Plain`, this CTA in
     /// Ampere's forms, which state no scope (`mbarrier.arrive.shared.b64`, `mbarrier.test_wait.parity.shared.b64`).
     Scope {
@@ -1075,7 +1120,7 @@ pub enum PtxInst<R = Reg> {
     /// done, or with `read`, done reading their sources.
     BulkWait { pending: u32, read: bool },
     /// 4-, 8-, or 16-byte `cp.async`, zero-filled past `src_bytes`.
-    CpAsync { dst: Addr<R>, src: Addr<R>, bytes: u32, src_bytes: Option<Operand<R>> },
+    CpAsync { dst: Addr<R>, src: Addr<R>, bytes: u32, cache_global: bool, src_bytes: Option<Operand<R>> },
     CpAsyncCommit,
     CpAsyncWait { pending: u32 },
     /// `cp.async.mbarrier.arrive`: an arrival at `addr` once the `cp.async` copies the lane issued so far are done. The
@@ -1107,6 +1152,7 @@ pub enum PtxInst<R = Reg> {
     Tcgen05Mma {
         group: u32,
         kind: Tcgen05Kind,
+        collector: Option<Tcgen05Collector>,
         dst: Addr<R>,
         a: Tcgen05A<R>,
         b: R,
@@ -1119,8 +1165,8 @@ pub enum PtxInst<R = Reg> {
     Tcgen05Commit { group: u32, bar: Addr<R>, peers: Option<Operand<R>> },
     /// `tcgen05.cp ... .32x128b.warpx4`: block scales from shared to tensor memory.
     Tcgen05Cp { group: u32, dst: Addr<R>, src: R },
-    Tcgen05Ld { dst: Vec<R>, addr: Addr<R> },
-    Tcgen05St { addr: Addr<R>, src: Vec<R> },
+    Tcgen05Ld { shape: Tcgen05LdShape, dst: Vec<R>, addr: Addr<R> },
+    Tcgen05St { shape: Tcgen05LdShape, addr: Addr<R>, src: Vec<R> },
     /// `tcgen05.wait::{ld,st}`: this warp's earlier tensor-memory loads (stores) finished.
     Tcgen05Wait { store: bool },
     // --- launch control -----------------------------------------------------------------------
@@ -1310,10 +1356,11 @@ impl<R> PtxInst<R> {
             }
             Self::BulkCommit => PtxInst::BulkCommit,
             Self::BulkWait { pending, read } => PtxInst::BulkWait { pending: *pending, read: *read },
-            Self::CpAsync { dst, src, bytes, src_bytes } => PtxInst::CpAsync {
+            Self::CpAsync { dst, src, bytes, cache_global, src_bytes } => PtxInst::CpAsync {
                 dst: dst.map(f),
                 src: src.map(f),
                 bytes: *bytes,
+                cache_global: *cache_global,
                 src_bytes: src_bytes.as_ref().map(|b| b.map(f)),
             },
             Self::CpAsyncCommit => PtxInst::CpAsyncCommit,
@@ -1355,10 +1402,11 @@ impl<R> PtxInst<R> {
                 columns: *columns,
             },
             Self::Tcgen05Fence { after_sync } => PtxInst::Tcgen05Fence { after_sync: *after_sync },
-            Self::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate } => {
+            Self::Tcgen05Mma { group, kind, collector, dst, a, b, idesc, scales, accumulate } => {
                 PtxInst::Tcgen05Mma {
                     group: *group,
                     kind: *kind,
+                    collector: *collector,
                     dst: dst.map(f),
                     a: match a {
                         Tcgen05A::Desc(desc) => Tcgen05A::Desc(f(Use, desc)),
@@ -1378,12 +1426,12 @@ impl<R> PtxInst<R> {
             Self::Tcgen05Cp { group, dst, src } => {
                 PtxInst::Tcgen05Cp { group: *group, dst: dst.map(f), src: f(Use, src) }
             }
-            Self::Tcgen05Ld { dst, addr } => {
+            Self::Tcgen05Ld { shape, dst, addr } => {
                 let addr = addr.map(f);
-                PtxInst::Tcgen05Ld { dst: map_all(Def, dst, f), addr }
+                PtxInst::Tcgen05Ld { shape: *shape, dst: map_all(Def, dst, f), addr }
             }
-            Self::Tcgen05St { addr, src } => {
-                PtxInst::Tcgen05St { addr: addr.map(f), src: map_all(Use, src, f) }
+            Self::Tcgen05St { shape, addr, src } => {
+                PtxInst::Tcgen05St { shape: *shape, addr: addr.map(f), src: map_all(Use, src, f) }
             }
             Self::Tcgen05Wait { store } => PtxInst::Tcgen05Wait { store: *store },
             Self::DependencyWait => PtxInst::DependencyWait,
@@ -1677,8 +1725,8 @@ impl<R> PtxInst<R> {
             Self::BulkCommit => "cp.async.bulk.commit_group".into(),
             Self::BulkWait { read: false, .. } => "cp.async.bulk.wait_group".into(),
             Self::BulkWait { read: true, .. } => "cp.async.bulk.wait_group.read".into(),
-            Self::CpAsync { bytes: 16, .. } => "cp.async.cg.shared.global".into(),
-            Self::CpAsync { .. } => "cp.async.ca.shared.global".into(),
+            Self::CpAsync { cache_global: true, .. } => "cp.async.cg.shared.global".into(),
+            Self::CpAsync { cache_global: false, .. } => "cp.async.ca.shared.global".into(),
             Self::CpAsyncCommit => "cp.async.commit_group".into(),
             Self::CpAsyncWait { .. } => "cp.async.wait_group".into(),
             Self::CpAsyncMbarArrive { noinc: true, .. } => "cp.async.mbarrier.arrive.noinc.shared::cta.b64".into(),
@@ -1707,8 +1755,13 @@ impl<R> PtxInst<R> {
                 "tcgen05.fence::{}_thread_sync",
                 if *after_sync { "after" } else { "before" }
             ),
-            Self::Tcgen05Mma { group, kind, .. } => {
-                format!("tcgen05.mma.cta_group::{group}.{}", kind.text())
+            Self::Tcgen05Mma { group, kind, collector, .. } => {
+                let mut op = format!("tcgen05.mma.cta_group::{group}.{}", kind.text());
+                if let Some(c) = collector {
+                    op.push('.');
+                    op.push_str(c.text());
+                }
+                op
             }
             Self::Tcgen05Commit { group, peers, .. } => format!(
                 "tcgen05.commit.cta_group::{group}.mbarrier::arrive::one.shared::cluster{}.b64",
@@ -1717,12 +1770,16 @@ impl<R> PtxInst<R> {
             Self::Tcgen05Cp { group, .. } => {
                 format!("tcgen05.cp.cta_group::{group}.32x128b.warpx4")
             }
-            Self::Tcgen05Ld { dst, .. } => {
-                format!("tcgen05.ld.sync.aligned.32x32b.x{}.b32", dst.len())
-            }
-            Self::Tcgen05St { src, .. } => {
-                format!("tcgen05.st.sync.aligned.32x32b.x{}.b32", src.len())
-            }
+            Self::Tcgen05Ld { shape, dst, .. } => format!(
+                "tcgen05.ld.sync.aligned.{}.x{}.b32",
+                shape.text(),
+                dst.len() / shape.regs_per_rep()
+            ),
+            Self::Tcgen05St { shape, src, .. } => format!(
+                "tcgen05.st.sync.aligned.{}.x{}.b32",
+                shape.text(),
+                src.len() / shape.regs_per_rep()
+            ),
             Self::Tcgen05Wait { store } => {
                 format!("tcgen05.wait::{}.sync.aligned", if *store { "st" } else { "ld" })
             }
@@ -1814,8 +1871,8 @@ impl<R: Display> Display for PtxInst<R> {
             Self::TmaStore { map, coords, src } => {
                 write!(f, " [{map}, {}], {src}", Tuple(coords))
             }
-            Self::CpAsync { dst, src, bytes, src_bytes: None } => write!(f, " {dst}, {src}, {bytes}"),
-            Self::CpAsync { dst, src, bytes, src_bytes: Some(src_bytes) } => {
+            Self::CpAsync { dst, src, bytes, src_bytes: None, .. } => write!(f, " {dst}, {src}, {bytes}"),
+            Self::CpAsync { dst, src, bytes, src_bytes: Some(src_bytes), .. } => {
                 write!(f, " {dst}, {src}, {bytes}, {src_bytes}")
             }
             Self::TmaReduceAdd { map, coords, src } => write!(f, " [{map}, {}], {src}", Tuple(coords)),
@@ -1849,8 +1906,8 @@ impl<R: Display> Display for PtxInst<R> {
             Self::Tcgen05Commit { bar, peers: None, .. } => write!(f, " {bar}"),
             Self::Tcgen05Commit { bar, peers: Some(peers), .. } => write!(f, " {bar}, {peers}"),
             Self::Tcgen05Cp { dst, src, .. } => write!(f, " {dst}, {src}"),
-            Self::Tcgen05Ld { dst, addr } => write!(f, " {}, {addr}", Tuple(dst)),
-            Self::Tcgen05St { addr, src } => write!(f, " {addr}, {}", Tuple(src)),
+            Self::Tcgen05Ld { dst, addr, .. } => write!(f, " {}, {addr}", Tuple(dst)),
+            Self::Tcgen05St { addr, src, .. } => write!(f, " {addr}, {}", Tuple(src)),
             Self::ClcTryCancel { dst, bar, .. } => write!(f, " {dst}, {bar}"),
             Self::ClcIsCanceled { pred, query } => write!(f, " {pred}, {query}"),
             Self::ClcFirstCtaid { dst, query, .. } => write!(f, " {dst}, {query}"),
@@ -2176,11 +2233,34 @@ fn parse_tcgen05(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         "wait::st.sync.aligned" => return Some(PtxInst::Tcgen05Wait { store: true }),
         _ => {}
     }
-    if rest.starts_with("ld.") {
-        return Some(PtxInst::Tcgen05Ld { dst: args.regs()?, addr: args.addr()? });
+    let parse_ld_st = |after: &str| -> Option<(Tcgen05LdShape, usize)> {
+        let mut parts = after.split('.');
+        let shape = Tcgen05LdShape::from_text(parts.next()?)?;
+        let rep = parts.next()?.strip_prefix('x')?.parse::<usize>().ok()?;
+        if parts.next()? != "b32" || parts.next().is_some() {
+            return None;
+        }
+        if !rep.is_power_of_two() || rep > shape.max_rep() {
+            return None;
+        }
+        Some((shape, rep))
+    };
+    if let Some(after) = rest.strip_prefix("ld.sync.aligned.") {
+        let (shape, rep) = parse_ld_st(after)?;
+        let dst = args.regs()?;
+        if dst.len() != rep * shape.regs_per_rep() {
+            return None;
+        }
+        return Some(PtxInst::Tcgen05Ld { shape, dst, addr: args.addr()? });
     }
-    if rest.starts_with("st.") {
-        return Some(PtxInst::Tcgen05St { addr: args.addr()?, src: args.regs()? });
+    if let Some(after) = rest.strip_prefix("st.sync.aligned.") {
+        let (shape, rep) = parse_ld_st(after)?;
+        let addr = args.addr()?;
+        let src = args.regs()?;
+        if src.len() != rep * shape.regs_per_rep() {
+            return None;
+        }
+        return Some(PtxInst::Tcgen05St { shape, addr, src });
     }
     let (name, modifiers) = rest.split_once(".cta_group::")?;
     let (group, modifiers) = modifiers.split_once('.').unwrap_or((modifiers, ""));
@@ -2208,9 +2288,18 @@ fn parse_tcgen05(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         }),
         "cp" => Some(PtxInst::Tcgen05Cp { group, dst: args.addr()?, src: args.reg()? }),
         "mma" => {
-            let kind = Tcgen05Kind::from_text(modifiers)?;
+            let (kind_text, collector) = if let Some((head, tail)) = modifiers.split_once(".collector::") {
+                let col_text = format!("collector::{tail}");
+                (head, Some(Tcgen05Collector::from_text(&col_text)?))
+            } else {
+                (modifiers, None)
+            };
+            let kind = Tcgen05Kind::from_text(kind_text)?;
             let dst = args.addr()?;
             let a = args.tcgen05_a()?;
+            if collector.is_some() && !matches!(a, Tcgen05A::Desc(_)) {
+                return None;
+            }
             let (b, idesc) = (args.reg()?, args.reg()?);
             let scales = if kind.is_block_scaled() {
                 Some(Box::new([args.addr()?, args.addr()?]))
@@ -2220,6 +2309,7 @@ fn parse_tcgen05(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             Some(PtxInst::Tcgen05Mma {
                 group,
                 kind,
+                collector,
                 dst,
                 a,
                 b,
@@ -2418,7 +2508,7 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
                 return None;
             }
             let src_bytes = if args.is_empty() { None } else { Some(args.operand()?) };
-            Some(PtxInst::CpAsync { dst, src, bytes: 16, src_bytes })
+            Some(PtxInst::CpAsync { dst, src, bytes: 16, cache_global: true, src_bytes })
         }
         (_, "cp.async.ca.shared.global" | "cp.async.ca.shared::cta.global") => {
             let (dst, src) = (args.addr()?, args.addr()?);
@@ -2427,7 +2517,7 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
                 return None;
             }
             let src_bytes = if args.is_empty() { None } else { Some(args.operand()?) };
-            Some(PtxInst::CpAsync { dst, src, bytes, src_bytes })
+            Some(PtxInst::CpAsync { dst, src, bytes, cache_global: false, src_bytes })
         }
         ("cp", _) if opcode.starts_with("cp.reduce.async.bulk.tensor.") => {
             let Arg::Tile(map, coords) = args.left.next()? else {
