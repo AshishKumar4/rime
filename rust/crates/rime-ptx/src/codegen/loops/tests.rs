@@ -6626,16 +6626,13 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         let bad_oob = bad_held.beside(lse_loops, &[0]);
         assert!(emit(&bad_oob, TargetSm::Sm90a).is_err(), "out-of-range Held in beside must remain malformed");
 
-        // 9. Multi-stage warp-shared fold inside single-block `Phases` (scalar `dims: []`,
-        //    3-D fold `[3, 3, 4]` feeding a dependent second phase): proves unified `shared_steps`
+        // 9. Multi-stage warp-shared fold inside single-block `Phases` (`dims: []`, 256-wide
+        //    vectorized fold feeding a dependent second phase): proves unified `shared_steps`
         //    emits one `fold_end` (`shfl.sync`) per stage after the vector/scalar merge so
-        //    `audit_protocol` passes on aligned `Phases`.
-        let fold_3d = Index::dim(0)
-            .times(12)
-            .plus(&Index::dim(1).times(4))
-            .plus(&Index::dim(2));
-        let mut phase_var = make_variance_loops(Vec::new(), 36, fold_3d, Index::default(), true);
-        phase_var.parts[0].fold.as_mut().unwrap().dims = vec![3, 3, 4];
+        //    `audit_protocol` passes on aligned `Phases`, executes 1x global read via `FoldCache`,
+        //    and preserves nonzero-mean Stage-0 `Held(0)` into Stage 1 and Phase 2.
+        let p_cols = 256u64;
+        let phase_var = make_variance_loops(Vec::new(), p_cols, Index::dim(0), Index::default(), true);
         let phase_double = Loops {
             inputs: vec![buffer(Ty::F32, 1)],
             outputs: vec![buffer(Ty::F32, 1)],
@@ -6648,7 +6645,7 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
             TargetSm::Sm100a,
         )
         .expect("2-stage warp-shared fold in Phases must pass audit_protocol");
-        let p_in: Vec<f32> = (0..36).map(|i| (i as f32 - 17.5) * 0.25).collect();
+        let p_in: Vec<f32> = (0..p_cols as usize).map(|i| (i % 13) as f32 + 1.5).collect();
         let p_args = vec![
             ("in0", Argument::Buffer { buffer: 0, first: 0 }),
             ("out0", Argument::Buffer { buffer: 1, first: 0 }),
@@ -6656,8 +6653,13 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         ];
         let p_out = numbers::launch(&phase_kernel, &p_args, vec![floats(&p_in), vec![0u8; 4], vec![0u8; 4]])
             .expect("emulate 2-stage warp fold in Phases");
-        let p_mean: f64 = p_in.iter().map(|&v| f64::from(v)).sum::<f64>() / 36.0;
-        let p_want: f64 = p_in.iter().map(|&v| (f64::from(v) - p_mean).powi(2)).sum::<f64>() / 36.0;
+        assert_eq!(
+            p_out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            p_cols * 4,
+            "2-stage warp fold in Phases must run vectorized shared_steps + FoldCache (1x read)"
+        );
+        let p_mean: f64 = p_in.iter().map(|&v| f64::from(v)).sum::<f64>() / p_cols as f64;
+        let p_want: f64 = p_in.iter().map(|&v| (f64::from(v) - p_mean).powi(2)).sum::<f64>() / p_cols as f64;
         assert!((f64::from(read(&p_out.buffers[1])[0]) - p_want).abs() <= 1e-4);
         assert!((f64::from(read(&p_out.buffers[2])[0]) - 2.0 * p_want).abs() <= 1e-4);
     }
