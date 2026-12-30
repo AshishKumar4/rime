@@ -121,6 +121,7 @@ enum OpKey {
     CustomCall(Box<crate::program::CustomCall>),
     Place(Space),
     Constrain(Sharding),
+    PropagationBarrier(bool, bool),
     Call(usize),
     Send(i64),
     Recv(i64),
@@ -2999,6 +3000,7 @@ fn op_key(program: &Program, op: &Op, bodies: &mut BodyInterner) -> OpKey {
         Op::Barrier => OpKey::Unit(UnitOp::Barrier),
         Op::Place(space) => OpKey::Place(*space),
         Op::Constrain(sharding) => OpKey::Constrain(sharding.clone()),
+        Op::PropagationBarrier { forward, backward } => OpKey::PropagationBarrier(*forward, *backward),
         Op::Manual { body, inputs, outputs, manual } => OpKey::Manual {
             body_id: *body,
             body: body_key(program, *body, bodies),
@@ -3101,6 +3103,7 @@ fn can_fold_op(program: &Program, node: &Node) -> bool {
             | Op::PartitionId
             | Op::ReplicaId
             | Op::Constrain(_)
+            | Op::PropagationBarrier { .. }
             | Op::Place(_)
             | Op::Barrier
             | Op::Unknown(_)

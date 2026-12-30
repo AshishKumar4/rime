@@ -17,6 +17,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::cute::{self, MmaSyncScale};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gelu_f32,
@@ -1276,7 +1277,6 @@ fn emit_tensor_gemv(
     let atoms: u32 = 4;
     let out_atoms: u32 = if paired { 2 } else { 4 };
     let eb = spec.io_dtype.element_bytes();
-    let dt = req.dtype.ptx_elem();
     let x_word = |s: u32, i: u32, h: u32, w: u32| format!("%b_xa{}", ((s * fragments + i) * 2 + h) * 8 + w);
     let w_word = |s: u32, a: u32, w: u32| format!("%b_wb{}", (s * atoms + a) * 8 + w);
     let sum = |i: u32, a: u32, r: u32| format!("%f_c{}", (i * atoms + a) * 4 + r);
@@ -1400,18 +1400,23 @@ fn emit_tensor_gemv(
     for s in 0..runs {
         for i in 0..fragments {
             for a in 0..atoms {
-                let d = format!("{{{}, {}, {}, {}}}", sum(i, a, 0), sum(i, a, 1), sum(i, a, 2), sum(i, a, 3));
+                let d_regs = [sum(i, a, 0), sum(i, a, 1), sum(i, a, 2), sum(i, a, 3)];
+                let d_refs = [d_regs[0].as_str(), d_regs[1].as_str(), d_regs[2].as_str(), d_regs[3].as_str()];
                 for j in 0..4 {
                     let (lo, hi) = (2 * j, 2 * j + 1);
-                    body.push(format!(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.{dt}.{dt}.f32 {d}, {{{}, {}, {}, {}}}, {{{}, {}}}, {d};",
-                        x_word(s, i, 0, lo),
-                        x_word(s, i, 1, lo),
-                        x_word(s, i, 0, hi),
-                        x_word(s, i, 1, hi),
-                        w_word(s, a, lo),
-                        w_word(s, a, hi),
-                    ));
+                    let a_regs = [x_word(s, i, 0, lo), x_word(s, i, 1, lo), x_word(s, i, 0, hi), x_word(s, i, 1, hi)];
+                    let b_regs = [w_word(s, a, lo), w_word(s, a, hi)];
+                    let a_refs = [a_regs[0].as_str(), a_regs[1].as_str(), a_regs[2].as_str(), a_regs[3].as_str()];
+                    let b_refs = [b_regs[0].as_str(), b_regs[1].as_str()];
+                    cute::emit_mma_sync_atom(
+                        &mut body,
+                        req.dtype,
+                        &d_refs,
+                        &a_refs,
+                        &b_refs,
+                        &d_refs,
+                        MmaSyncScale::None,
+                    );
                 }
             }
         }

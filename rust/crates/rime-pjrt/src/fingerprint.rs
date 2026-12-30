@@ -192,6 +192,9 @@ impl Writer<'_> {
             }
             // What these hold has no names of values or functions in it. Those of meshes are part of what they say.
             Op::Constrain(sharding) => self.out.write_str(&format!("constrain {sharding:?}")),
+            Op::PropagationBarrier { forward, backward } => {
+                self.out.write_str(&format!("prop_barrier {forward} {backward}"))
+            }
             Op::Exchange(exchange) => self.out.write_str(&format!("{exchange:?}")),
             Op::Manual { body, inputs, outputs, manual } => {
                 self.out.write_str(&format!("manual {inputs:?} {outputs:?} {manual:?}"));

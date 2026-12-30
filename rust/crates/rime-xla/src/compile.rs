@@ -903,6 +903,7 @@ mod tests {
                     b_kn: false,
                     accumulate,
                     accurate: false,
+                    deterministic: false,
                 },
             };
             assert_eq!(fused(&batched.encode().unwrap()), Some(accumulate));

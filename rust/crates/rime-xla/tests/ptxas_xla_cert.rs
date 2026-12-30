@@ -505,7 +505,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
 
     // Shallow K = 512 on persistent H100 runs directly with TMA output; an explicit
     // split exercises the two-launch FP32 sums + finish ABI alongside it.
-    let kn = CertCase {
+    let mut kn = CertCase {
         label: "gemm_bf16_b_layout_kn_h100",
         composite: COMPOSITE_STAGE4_GEMM,
         target: h100,
@@ -556,6 +556,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
         ..kn.clone()
     };
     kn_b300_split.attrs.push(("requested_splits".into(), AttrValue::I64(2)));
+    kn.attrs.push(("explicit".into(), AttrValue::Bool(true)));
 
     let mut cases = vec![
         // 1. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
