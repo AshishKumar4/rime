@@ -27,7 +27,7 @@ pub(super) enum Product {
     Readout,
 }
 
-pub(super) fn registers(hopper_wgmma: bool) -> Vec<PtxRegDecl> {
+pub(super) fn registers(offdiag_acc_regs: u32) -> Vec<PtxRegDecl> {
     let mut decls = vec![
         PtxRegDecl::named(PtxType::U32, &[
             "%r_tile", "%r_tile_y", "%r_tile_x", "%r_quad_y", "%r_quad_x", "%r_part", "%r_bit", "%r_anchor",
@@ -43,8 +43,8 @@ pub(super) fn registers(hopper_wgmma: bool) -> Vec<PtxRegDecl> {
         PtxRegDecl::bank(PtxType::F32, "%f_rg", SIDE),
         PtxRegDecl::named(PtxType::F32, &["%f_keep", "%f_send"]),
     ];
-    if hopper_wgmma {
-        decls.push(PtxRegDecl::bank(PtxType::F32, "%f_g16_", 32));
+    if offdiag_acc_regs > 0 {
+        decls.push(PtxRegDecl::bank(PtxType::F32, "%f_g16_", offdiag_acc_regs));
     }
     decls
 }
@@ -677,5 +677,5 @@ fn store_pair(
 
 mod gradient;
 
-pub(super) use gradient::{Gradient, HopperOffDiag, load_quad, pull};
+pub(super) use gradient::{Gradient, OffDiagTc, load_quad, pull};
 

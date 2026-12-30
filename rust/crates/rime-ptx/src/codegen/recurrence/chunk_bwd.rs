@@ -3582,7 +3582,7 @@ pub fn emit_scaled_query_adjoint(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ]);
     if by_threads {
-        reg_decls.extend(gram::registers(false));
+        reg_decls.extend(gram::registers(0));
     } else if eb == 2 {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_gram", c / 4));
     }
@@ -4934,23 +4934,31 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // 3. Intra-chunk `dQ_intra` & `dK_intra`:
     //    - `PerHead`/`None`: pack causal decayed `dS[C, C]` into `smem_ds` (16-bit) and execute
     //      tensor-core `dQ += dS @ K_c` and `dK += dS^T @ Q_c`!
-    //    - `PerKeyDim` (KDA): exact FP32 relative-exponent accumulation with zero `exp2(-g)` overflow!
-    let hopper_wgmma_gram = family == NvidiaIsaFamily::HopperWgmmaTma
-        && req.dtype == MmaDType::Bf16
+    //    - `PerKeyDim` (KDA): exact FP32 relative-exponent accumulation with zero `exp2(-g)` overflow,
+    //      using tensor-core off-diagonal contractions (`wgmma.m64n16k16` on Hopper, `ldmatrix.x4` +
+    //      `mma.sync.m16n8k16` on Blackwell/Ampere/Ada) whenever 16 KiB of dead stage SMEM is free.
+    let offdiag_tc = if req.dtype == MmaDType::Bf16
         && req.decay == DecayKind::PerKeyDim
         && dk == CHUNK
-        && vq >= 128
-        && core_matrix
-        && !prefetch
-        && !matches!(spec.readout, ChunkReadout::Apart { .. });
+        && plan.threads_per_block == 128
+        && !matches!(spec.readout, ChunkReadout::Apart { .. })
+        && (family != NvidiaIsaFamily::HopperWgmmaTma || core_matrix)
+    {
+        if prefetch && vq >= 128 {
+            Some(gram::OffDiagTc { family, ds16_off: sb_off, scratch_off: sb_off + 8192, col_off: 0 })
+        } else if prefetch {
+            Some(gram::OffDiagTc { family, ds16_off: sa_off, scratch_off: sb_off, col_off: 0 })
+        } else if vq >= 128 {
+            Some(gram::OffDiagTc { family, ds16_off: sa_off + 8192, scratch_off: sb_off + 8192, col_off: 0 })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if matches!(req.decay, DecayKind::PerKeyDim) {
         let keys = gram::Gradient::Readout { width: dk };
-        let hopper_offdiag = hopper_wgmma_gram.then_some(gram::HopperOffDiag {
-            ds16_off: sa_off + 8192,
-            scratch_off: sb_off + 8192,
-            col_off: 0,
-        });
-        gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys, hopper_offdiag);
+        gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys, offdiag_tc);
         body.push("bar.sync 0;".into());
     } else {
         // For 16-bit `step_decay` (both unstriped and striped), evaluate full-head intra-chunk
@@ -5156,7 +5164,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
     if req.decay == DecayKind::PerKeyDim {
-        reg_decls.extend(gram::registers(hopper_wgmma_gram));
+        reg_decls.extend(gram::registers(offdiag_tc.map_or(0, gram::OffDiagTc::acc_regs)));
     } else {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
