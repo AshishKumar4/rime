@@ -4017,11 +4017,15 @@ pub(crate) const fn blackwell_swapped_ab_tmem_turn_stride(tile_m: u32) -> u32 {
 
 /// Derives the `B128`-swizzled transpose epilogue SMEM box `(chunk_m, bufs, smem_bytes)` for
 /// Blackwell dense swapped-A/B (`128` output columns per CTA × `chunk_m` output rows per pass).
+/// Double-buffering is only enabled when `allow_double` holds and more than one chunk/tile can
+/// issue (`persistent || tile_m > chunk_m`), avoiding dead second-buffer SMEM on single-chunk
+/// non-persistent launches.
 pub const fn blackwell_swapped_ab_epilogue_box(
     out_dtype: GemmOutputDType,
     tile_m: u32,
     avail_smem: u32,
     allow_double: bool,
+    persistent: bool,
 ) -> (u32, u32, u32) {
     let (chunk_m, row_bytes) = match out_dtype {
         GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
@@ -4041,7 +4045,7 @@ pub const fn blackwell_swapped_ab_epilogue_box(
     if one > avail_smem {
         return (0, 0, 0);
     }
-    if allow_double && one * 2 <= avail_smem {
+    if allow_double && (persistent || tile_m > chunk_m) && one * 2 <= avail_smem {
         (chunk_m, 2, one * 2)
     } else {
         (chunk_m, 1, one)
@@ -4125,8 +4129,13 @@ fn plan_blackwell_dense_swapped_ab(
     let allow_double = blackwell_dense_tma_epilogue_allowed(req, facts.family, true, true, splits);
     let budget = if req.requested_stages == 0 {
         let avail = epilogue_min_ring_avail(facts.max_smem_bytes, raw_stage);
-        let (_, _, ep_res) =
-            blackwell_swapped_ab_epilogue_box(req.output_dtype, tile_m, avail, allow_double);
+        let (_, _, ep_res) = blackwell_swapped_ab_epilogue_box(
+            req.output_dtype,
+            tile_m,
+            avail,
+            allow_double,
+            persistent,
+        );
         if ep_res > 0 && facts.max_smem_bytes > ep_res + 1024 {
             facts.max_smem_bytes - ep_res
         } else {
@@ -4142,8 +4151,13 @@ fn plan_blackwell_dense_swapped_ab(
     } else {
         0
     };
-    let (_, _, ep_smem) =
-        blackwell_swapped_ab_epilogue_box(req.output_dtype, tile_m, ep_slack, allow_double);
+    let (_, _, ep_smem) = blackwell_swapped_ab_epilogue_box(
+        req.output_dtype,
+        tile_m,
+        ep_slack,
+        allow_double,
+        persistent,
+    );
     if ep_smem == 0 {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }

@@ -1698,7 +1698,14 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
     let chunk_m = if let Some(ep) = tma_ep {
         ep.box_rows
     } else {
-        blackwell_swapped_ab_epilogue_box(out_dtype, plan.tile_m, plan.smem_bytes.saturating_sub(base_smem_off), false).0
+        blackwell_swapped_ab_epilogue_box(
+            out_dtype,
+            plan.tile_m,
+            plan.smem_bytes.saturating_sub(base_smem_off),
+            false,
+            plan.persistent,
+        )
+        .0
     };
     assert!(chunk_m > 0, "swapped-AB epilogue SMEM box missing from planned smem_bytes");
     let atom_bytes = chunk_m * 128;
@@ -3771,9 +3778,15 @@ fn build_ws_tcgen05_kernel(
         plan.tile_k
     };
     let drain_regs = if swapped_ab {
-        blackwell_swapped_ab_epilogue_box(req.output_dtype, plan.tile_m, u32::MAX, false)
-            .0
-            .max(16)
+        blackwell_swapped_ab_epilogue_box(
+            req.output_dtype,
+            plan.tile_m,
+            u32::MAX,
+            false,
+            plan.persistent,
+        )
+        .0
+        .max(16)
     } else if is_swiglu && matches!(req.output_dtype, GemmOutputDType::MxFp8) {
         64
     } else if has_step_scales {

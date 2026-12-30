@@ -21344,6 +21344,34 @@ mod tests {
         };
         let nk320_k = emit_stage4_gemm_ptx_with_facts(nk320, b300).unwrap();
         assert_eq!(nk320_k.formal_abi.tma_expectations.len(), 3);
+        // Single-chunk non-persistent tiles (`BF16 32x128x16` and `F32 16x128x16`, `stages=2`)
+        // must allocate only one 8 KiB transpose buffer so `LiveBuffers` sees no dead second buf.
+        for &(tm, out_dt) in &[(32u32, GemmOutputDType::Bf16), (16u32, GemmOutputDType::F32)] {
+            let single_spec = Stage4GemmSpec {
+                req: GemmPlanRequest {
+                    output_dtype: out_dt,
+                    m: tm,
+                    n: 128,
+                    k: 32,
+                    persistent: false,
+                    requested_tile_m: tm,
+                    requested_tile_n: 128,
+                    requested_tile_k: 16,
+                    requested_stages: 2,
+                    ..bcs_spec.req
+                },
+                epilogue_scales: GemmEpilogueScales::default(),
+                ..bcs_spec
+            };
+            let (splan, skern) = emit_stage4_gemm_with_cluster_for_test(single_spec, b300, 1).unwrap();
+            let base_smem = splan.stage_stride_bytes * splan.stages
+                + plan::gemm_stage_trailer_bytes(splan.stages);
+            assert_eq!(
+                skern.smem_bytes - base_smem,
+                8192,
+                "single-chunk non-persistent swapped-AB {out_dt:?} {tm}x128x16 must use 1 buffer",
+            );
+        }
     }
 }
 

@@ -221,8 +221,13 @@ fn blackwell_tma_epilogue_inner(
         if out_row_bytes < 16 || !out_row_bytes.is_multiple_of(16) {
             return None;
         }
-        let (chunk_m, bufs, ep_bytes) =
-            super::plan::blackwell_swapped_ab_epilogue_box(req.output_dtype, plan.tile_m, slack, true);
+        let (chunk_m, bufs, ep_bytes) = super::plan::blackwell_swapped_ab_epilogue_box(
+            req.output_dtype,
+            plan.tile_m,
+            slack,
+            true,
+            plan.persistent,
+        );
         if chunk_m == 0 || bufs == 0 {
             return None;
         }

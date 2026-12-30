@@ -4168,6 +4168,7 @@ fn gemm_tile(
                             plan.tile_m,
                             ep_slack,
                             false,
+                            plan.persistent,
                         );
                     if single_ep == 0 {
                         return Err(GemmPlanError::SmemBudgetExceeded);
