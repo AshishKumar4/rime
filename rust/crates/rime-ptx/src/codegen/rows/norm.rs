@@ -10,15 +10,16 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::hooks::emit::col_vector_sides;
 use crate::codegen::hooks::{Dtype as HookDtype, Extent, Kind, Program};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    RowAbiTables, RowHookRole, check_param_budget, declare_rms_cotangent_outputs, declare_sides,
-    emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at, emit_store_row_output,
-    hooks_symbol_tag, validate_row_program,
+    RowAbiTables, RowHookRole, RowHookSite, check_param_budget, declare_rms_cotangent_outputs,
+    declare_sides, emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at,
+    emit_program_preloaded_at, emit_store_row_output, hooks_symbol_tag, validate_row_program,
 };
 use crate::codegen::rows::plan::{
     ResidualMode, RowCacheTier, RowLaunchPlan, RowNormEpilogue, RowNormKind, RowNormSpec,
@@ -1085,14 +1086,19 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
             }
         }
     };
-    let emit_fwd_epilogue_hook_vec = |body: &mut Vec<String>, count: usize, hcol_init: String| {
-        if ops.epilogue_hook.is_some() {
+    let emit_fwd_epilogue_hook_vec = |body: &mut Vec<String>, count: usize, hcol_init: String, tag: &str| {
+        if let Some(ep) = ops.epilogue_hook {
+            let vec_sides = col_vector_sides(ep, count as u32);
+            let site = RowHookSite::standard(RowHookRole::Formed, "%r_hcol", spec.accurate);
             body.push(hcol_init);
             for (i, &xr) in X_VEC_REGS[..count].iter().enumerate() {
                 if i > 0 {
                     body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                 }
-                emit_fwd_epilogue_hook_at(body, "%r_hcol", xr);
+                let outs = emit_program_preloaded_at(body, ep, site, &[xr], &vec_sides, i as u32, tag);
+                if let Some(res_reg) = outs.first() {
+                    body.push(format!("mov.f32 {xr}, {res_reg};"));
+                }
             }
         }
     };
@@ -1274,6 +1280,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
                     &mut body,
                     elems_usize,
                     format!("mul.lo.u32 %r_hcol, %r_lane, {elems_usize};"),
+                    "FWPR",
                 );
                 emit_elems_global_store_from_f32(&mut body, "%rd_y_row", &X_VEC_REGS[..elems_usize], out_dtype);
                 body.push("bra L_exit;".into());
@@ -1617,7 +1624,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
     };
 
     let col_shift = if io_bytes == 4 { 2u32 } else { 1u32 };
-    let emit_vec_apply_norm = |body: &mut Vec<String>| {
+    let emit_vec_apply_norm = |body: &mut Vec<String>, tag: &str| {
         if spec.has_weight {
             emit_vec_global_load_matching(body, &W_VEC_REGS[..vlen], "%rd_w_row", "%rd_coff", "%rd_ptr2", spec.io_dtype, weight_dtype);
             for &wr in &W_VEC_REGS[..vlen] {
@@ -1645,6 +1652,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
             body,
             vlen,
             format!("cvt.u32.u64 %r_hcol, %rd_coff; shr.u32 %r_hcol, %r_hcol, {col_shift};"),
+            tag,
         );
     };
 
@@ -1680,7 +1688,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         if stage_cap > 0 {
             body.push(format!("L_{tag}_loaded:"));
         }
-        emit_vec_apply_norm(body);
+        emit_vec_apply_norm(body, tag);
     };
 
     if is_stats_only {
@@ -1755,7 +1763,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         if can_single_reg_fwd {
             body.push("@!%p_single bra L_p2_general;".into());
             body.push("@!%p_active bra L_exit;".into());
-            emit_vec_apply_norm(&mut body);
+            emit_vec_apply_norm(&mut body, "fsr");
             emit_vec_global_store_matching(&mut body, "%rd_y_row", "%rd_coff", "%rd_optr", &X_VEC_REGS[..vlen], spec.io_dtype, out_dtype);
             body.push("bra L_exit;".into());
             body.push("L_p2_general:".into());
@@ -2733,8 +2741,10 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         }
     };
     let emit_bwd_cotangent_vec =
-        |body: &mut Vec<String>, count: usize, hcol_init: String, use_elems_store: bool| {
+        |body: &mut Vec<String>, count: usize, hcol_init: String, use_elems_store: bool, tag: &str| {
             if let (Some(prog), Some(dts)) = (cotangent, &cot_io_dtypes) {
+                let vec_sides = col_vector_sides(prog, count as u32);
+                let site = RowHookSite::standard(RowHookRole::Cotangent, "%r_hcol", spec.accurate);
                 body.push(hcol_init);
                 for (i, &xr) in X_VEC_REGS[..count].iter().enumerate() {
                     if i > 0 {
@@ -2742,16 +2752,8 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                     }
                     body.push(format!("mov.f32 %f_std, {xr};"));
                     emit_round_to_io_f32(body, "%f_std", spec.io_dtype);
-                    let outs = emit_program_at(
-                        body,
-                        prog,
-                        RowHookRole::Cotangent,
-                        &["%f_std"],
-                        "%r_row",
-                        "%r_hcol",
-                        "%r_rows",
-                        "%r_cols",
-                        spec.accurate,
+                    let outs = emit_program_preloaded_at(
+                        body, prog, site, &["%f_std"], &vec_sides, i as u32, tag,
                     );
                     // Reuse now-dead `X_VEC_REGS` in place for output 0 so single-output hooks
                     // (e.g. `dx + d_res`) add zero `%f_hko` vector register pressure.
@@ -2800,7 +2802,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         }
         reg_decls
     };
-    let emit_bwd_elems_tail = |body: &mut Vec<String>, elems_usize: usize| {
+    let emit_bwd_elems_tail = |body: &mut Vec<String>, elems_usize: usize, tag: &str| {
         if has_ds {
             emit_elems_global_load_to_f32(body, &B_VEC_REGS[..elems_usize], "%rd_ds_row", spec.io_dtype);
             for i in 0..elems_usize {
@@ -2821,12 +2823,13 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             elems_usize,
             format!("mul.lo.u32 %r_hcol, %r_lane, {elems_usize};"),
             true,
+            tag,
         );
         if is_gated {
             emit_elems_global_store_from_f32(body, "%rd_dgate_row", &G_VEC_REGS[..elems_usize], gate_dtype);
         }
     };
-    let emit_bwd_vec_ds_inj_dx = |body: &mut Vec<String>| {
+    let emit_bwd_vec_ds_inj_dx = |body: &mut Vec<String>, tag: &str| {
         if has_ds {
             body.push("add.u64 %rd_ptr, %rd_ds_row, %rd_coff;".into());
             emit_v4_global_load_to_f32(body, &B_VEC_REGS[..vlen], "%rd_ptr", spec.io_dtype);
@@ -2849,6 +2852,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             vlen,
             format!("cvt.u32.u64 %r_hcol, %rd_coff; shr.u32 %r_hcol, %r_hcol, {col_shift};"),
             false,
+            tag,
         );
     };
 
@@ -2993,7 +2997,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         body.push("mov.f32 %f_acc2, 0f00000000;".into());
         body.push("@!%p_single bra L_wpr_p2_sc_start;".into());
         emit_reg_pass2(&mut body, elems_usize);
-        emit_bwd_elems_tail(&mut body, elems_usize);
+        emit_bwd_elems_tail(&mut body, elems_usize, "BWPR");
         body.push("bra L_wpr_p2_done; L_wpr_p2_sc_start:".into());
         body.push("mov.u32 %r_col, %r_lane; L_wpr_p2_sc:".into());
         body.push("setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_wpr_p2_done;".into());
@@ -3255,7 +3259,8 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     body.push(format!("shr.u32 %r_vcol, %r_vbytes, {col_shift};"));
 
     // Shared vectorized chunk load + per-lane backward setup used in Tier C Pass 1 and Pass 2.
-    let emit_bwd_vec_chunk = |body: &mut Vec<String>, compute_dw: bool| {
+    let ep_vec_sides = ops.epilogue_hook.map_or_else(Vec::new, |ep| col_vector_sides(ep, vlen as u32));
+    let emit_bwd_vec_chunk = |body: &mut Vec<String>, compute_dw: bool, ep_tag: &str| {
         body.push("cvt.u64.u32 %rd_coff, %r_soff;".into());
         body.push("add.u64 %rd_ptr, %rd_x_row, %rd_coff;".into());
         emit_v4_global_load_to_f32(body, &X_VEC_REGS[..vlen], "%rd_ptr", spec.io_dtype);
@@ -3317,16 +3322,9 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                     }
                     body.push("mul.f32 %f_ypre, %f_ypre, %f_gact;".into());
                 }
-                let outs = emit_program_at(
-                    body,
-                    ep,
-                    RowHookRole::Formed,
-                    &["%f_ypre"],
-                    "%r_row",
-                    "%r_hcol",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
+                let ep_site = RowHookSite::standard(RowHookRole::Formed, "%r_hcol", spec.accurate);
+                let outs = emit_program_preloaded_at(
+                    body, ep, ep_site, &["%f_ypre"], &ep_vec_sides, i as u32, ep_tag,
                 );
                 if let Some(slope_reg) = outs.first() {
                     body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));
@@ -3357,7 +3355,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         body.push("shl.b32 %r_soff, %r_tid, 4;".into());
         body.push("L_bwd_p1_vec:".into());
         body.push("setp.ge.u32 %p_done, %r_soff, %r_vbytes; @%p_done bra L_bwd_p1_ve;".into());
-        emit_bwd_vec_chunk(&mut body, false);
+        emit_bwd_vec_chunk(&mut body, false, "BEP1");
         for i in 0..vlen {
             let xr = X_VEC_REGS[i];
             let dyr = O_VEC_REGS[i];
@@ -3429,7 +3427,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             body.push(format!("mul.f32 {xr}, %f_corr, {xr};"));
         }
     } else {
-        emit_bwd_vec_chunk(&mut body, true);
+        emit_bwd_vec_chunk(&mut body, true, "BEP2");
         for i in 0..vlen {
             let xr = X_VEC_REGS[i];
             let dyr = O_VEC_REGS[i];
@@ -3458,7 +3456,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             body.push(format!("mov.f32 {xr}, %f_dx;"));
         }
     }
-    emit_bwd_vec_ds_inj_dx(&mut body);
+    emit_bwd_vec_ds_inj_dx(&mut body, "BP2V");
     if is_gated {
         emit_vec_global_store_matching(&mut body, "%rd_dgate_row", "%rd_coff", "%rd_optr", &G_VEC_REGS[..vlen], spec.io_dtype, gate_dtype);
     }
@@ -3543,11 +3541,11 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         if let Some(elems) = fast_elems {
             let elems_usize = elems as usize;
             emit_reg_pass2(&mut body, elems_usize);
-            emit_bwd_elems_tail(&mut body, elems_usize);
+            emit_bwd_elems_tail(&mut body, elems_usize, "BSR");
         } else {
             body.push("@!%p_active bra L_bwd_p2_done;".into());
             emit_reg_pass2(&mut body, vlen);
-            emit_bwd_vec_ds_inj_dx(&mut body);
+            emit_bwd_vec_ds_inj_dx(&mut body, "BP2R");
             if is_gated {
                 emit_vec_global_store_matching(&mut body, "%rd_dgate_row", "%rd_coff", "%rd_optr", &G_VEC_REGS[..vlen], spec.io_dtype, gate_dtype);
             }
