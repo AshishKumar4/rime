@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use crate::compile::{Compiled, Target, compile, fit};
 use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
@@ -226,6 +226,8 @@ struct State {
     outcome: Option<Result<(), Error>>,
     callbacks: Vec<Callback>,
     producer: Option<Arc<dyn Producer>>,
+    /// Downstream events forwarding from `self` that should receive a late-arriving `producer`.
+    producer_waiters: Vec<Weak<Pending>>,
 }
 
 impl Event {
@@ -245,24 +247,65 @@ impl Event {
         self.0.done.load(Ordering::Acquire) == EVENT_OK
     }
 
+    /// Orders `stream` after this event's completion. When a GPU stream producer marker is already
+    /// attached, enqueues a non-blocking stream wait immediately; when the event is still gated on
+    /// an unsatisfied host dependency (e.g. `Buffer_DonateWithControlDependency`, pending async H2D,
+    /// or a deferred launch), waits until either a stream producer attaches or the event finishes
+    /// and propagates any completion error.
     pub(crate) fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error> {
         if self.is_ok() {
             return Ok(());
         }
-        let state = lock(&self.0.state);
-        if let Some(outcome) = &state.outcome { return outcome.clone(); }
-        let producer = state.producer.clone().ok_or_else(|| Error::precondition("the buffer has no stream marker"))?;
-        drop(state);
-        producer.wait_on(stream)
+        let mut state = lock(&self.0.state);
+        loop {
+            if let Some(outcome) = &state.outcome {
+                return outcome.clone();
+            }
+            if let Some(producer) = state.producer.clone() {
+                drop(state);
+                return producer.wait_on(stream);
+            }
+            state = self.0.over.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
-    /// Forwards `source`'s stream producer (if pending) and completion outcome to `self`.
-    fn forward_from(&self, source: &Self) {
-        if let Some(producer) = lock(&source.0.state).producer.clone() {
-            let mut dst = lock(&self.0.state);
-            if dst.outcome.is_none() && dst.producer.is_none() {
-                dst.producer = Some(producer);
+    /// Attaches `producer` to `self` (if still pending without one) and propagates it iteratively
+    /// to any downstream forwarded events, waking `wait_on` callers immediately.
+    fn set_producer(&self, producer: Arc<dyn Producer>) {
+        let mut pending = vec![self.clone()];
+        while let Some(ev) = pending.pop() {
+            let mut state = lock(&ev.0.state);
+            if state.outcome.is_some() || state.producer.is_some() {
+                continue;
             }
+            state.producer = Some(Arc::clone(&producer));
+            let waiters = std::mem::take(&mut state.producer_waiters);
+            drop(state);
+            ev.0.over.notify_all();
+            for weak in waiters {
+                if let Some(next) = weak.upgrade() {
+                    pending.push(Self(next));
+                }
+            }
+        }
+    }
+
+    /// Forwards `source`'s stream producer (immediately if attached, or when it later attaches)
+    /// and completion outcome to `self`.
+    fn forward_from(&self, source: &Self) {
+        let existing = {
+            let mut src = lock(&source.0.state);
+            if let Some(producer) = src.producer.clone() {
+                Some(producer)
+            } else if src.outcome.is_none() {
+                src.producer_waiters.push(Arc::downgrade(&self.0));
+                None
+            } else {
+                None
+            }
+        };
+        if let Some(producer) = existing {
+            self.set_producer(producer);
         }
         let dst = self.clone();
         source.on_over(move |res| {
@@ -308,10 +351,12 @@ impl Event {
         let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
         self.0.done.store(done, Ordering::Release);
         let producer = state.producer.take();
+        let waiters = std::mem::take(&mut state.producer_waiters);
         let callbacks = std::mem::take(&mut state.callbacks);
         drop(state);
         self.0.over.notify_all();
         drop(producer);
+        drop(waiters);
         for callback in callbacks {
             let result = outcome.clone();
             send(Box::new(move || callback(result)));
@@ -2699,6 +2744,42 @@ mod tests {
         note(&event);
         assert!(waiting.join().expect("no panic").is_err());
         assert_eq!(*calls.lock().expect("no panic"), [false, false]);
+
+        // Chained pending events (`outer <- mid <- late_producer`) block `wait_on` until a stream
+        // producer attaches, then immediately forward to the producer without awaiting GPU completion;
+        // a failed pending event propagates its error to waiting stream consumers.
+        let mid = Event::default();
+        let outer = Event::default();
+        outer.forward_from(&mid);
+        let late_rec = Arc::new(Recording(Mutex::default()));
+        let late_src = Event::from_producer(late_rec.clone());
+        let attached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = std::thread::spawn({
+            let outer = outer.clone();
+            let attached = Arc::clone(&attached);
+            move || {
+                outer.wait_on(ExternalStream(&42))?;
+                assert!(attached.load(Ordering::Acquire), "wait_on must wait until producer attaches");
+                Ok::<(), Error>(())
+            }
+        });
+        std::thread::yield_now();
+        attached.store(true, Ordering::Release);
+        mid.forward_from(&late_src);
+        waiter.join().expect("no panic").expect("forwarded producer must satisfy wait_on");
+        assert_eq!(*lock(&late_rec.0), [42]);
+        assert!(late_src.outcome().is_none(), "wait_on must not block on GPU completion once producer attaches");
+        assert!(late_src.set(Ok(())));
+        assert_eq!(outer.wait(), Ok(()));
+
+        let failing = Event::default();
+        let fail_waiter = std::thread::spawn({
+            let failing = failing.clone();
+            move || failing.wait_on(ExternalStream(&99))
+        });
+        std::thread::yield_now();
+        assert!(failing.set(Err(Error::invalid("dep failed"))));
+        assert_eq!(fail_waiter.join().expect("no panic"), Err(Error::invalid("dep failed")));
     }
 
     #[test]

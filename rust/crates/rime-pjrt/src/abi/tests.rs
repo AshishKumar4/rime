@@ -2114,30 +2114,30 @@ unsafe fn ffi_reg_host_bundle(name: &str, bundle: XLA_FFI_Handler_Bundle, traits
     assert!(unsafe { ffi::xla_ffi_api().XLA_FFI_Handler_Register.unwrap()(&raw mut reg) }.is_null());
 }
 
+struct StreamHost;
+impl Plugin for StreamHost {
+    const STREAMS: bool = true;
+    fn open(_options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
+        Ok(Box::new(Host::new(1)))
+    }
+}
+static STREAM_API: Api = api::<StreamHost>();
+
+unsafe fn find_ext(mut cur: *mut PJRT_Extension_Base, want: PJRT_Extension_Type) -> *mut PJRT_Extension_Base {
+    while !cur.is_null() {
+        // SAFETY: extension chain nodes are static constants.
+        let base = unsafe { &*cur };
+        if base.type_ == want {
+            return cur;
+        }
+        cur = base.next;
+    }
+    null_mut()
+}
+
 #[test]
 fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_aliases_and_futures() {
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-
-    struct StreamHost;
-    impl Plugin for StreamHost {
-        const STREAMS: bool = true;
-        fn open(_options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
-            Ok(Box::new(Host::new(1)))
-        }
-    }
-    static STREAM_API: Api = api::<StreamHost>();
-
-    unsafe fn find_ext(mut cur: *mut PJRT_Extension_Base, want: PJRT_Extension_Type) -> *mut PJRT_Extension_Base {
-        while !cur.is_null() {
-            // SAFETY: extension chain nodes are static constants.
-            let base = unsafe { &*cur };
-            if base.type_ == want {
-                return cur;
-            }
-            cur = base.next;
-        }
-        null_mut()
-    }
 
     static INST_DELETER_CALLS: AtomicUsize = AtomicUsize::new(0);
     static STAGE_DELETER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3599,6 +3599,124 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     for buf in bufs {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: buf }));
     }
+
+    // 6. PJRT_Stream_Extension::wait_stream on pending Buffer_DonateWithControlDependency and
+    //    AsyncHostToDeviceTransferManager buffers before callback / final transfer completion:
+    //    orders the wait instead of rejecting for lacking a producer and propagates errors.
+    let wait_stream_fn = unsafe {
+        let ptr = find_ext(STREAM_API.0.extension_start, PJRT_Extension_Type_Stream);
+        assert!(!ptr.is_null());
+        (&*ptr.cast::<PJRT_Stream_Extension>()).wait_stream.expect("stream extension wait_stream")
+    };
+    #[derive(Clone, Copy)]
+    struct SendBuf(*mut PJRT_Buffer);
+    // SAFETY: `PJRT_Buffer` handles are thread-safe `Arc`-backed handles kept alive until joined.
+    unsafe impl Send for SendBuf {}
+    let spawn_wait_stream = |buf: *mut PJRT_Buffer, fired: &std::sync::Arc<std::sync::atomic::AtomicBool>| {
+        let send_buf = SendBuf(buf);
+        let fired = std::sync::Arc::clone(fired);
+        std::thread::spawn(move || {
+            let SendBuf(ptr) = send_buf;
+            let mut args = PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
+                struct_size: size_of::<PJRT_Wait_Until_Buffer_Ready_On_Stream_Args>(),
+                stream: 0x1234,
+                buffer: ptr,
+            };
+            let res = outcome(unsafe { wait_stream_fn(&raw mut args) });
+            assert!(
+                fired.load(std::sync::atomic::Ordering::Acquire),
+                "wait_stream must wait for pending host dependency rather than returning early"
+            );
+            res
+        })
+    };
+
+    // 6a. DonateWithControlDependency: Ok completion and Err propagation.
+    for dep_code in [PJRT_Error_Code_OK, PJRT_Error_Code_ABORTED] {
+        let src = buffer(client, &[5.0, 6.0, 7.0], &[3], &[]);
+        let dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
+            buffer: src,
+        }));
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: src }));
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = spawn_wait_stream(dep.out_buffer, &fired);
+        std::thread::yield_now();
+        fired.store(true, std::sync::atomic::Ordering::Release);
+        fire_dep(&dep, dep_code);
+        let res = waiter.join().expect("no panic");
+        if dep_code == PJRT_Error_Code_OK {
+            assert_eq!(res, Ok(()));
+        } else {
+            assert_eq!(res.unwrap_err().0, dep_code);
+        }
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: dep.out_buffer }));
+    }
+
+    // 6b. AsyncHostToDeviceTransferManager: multi-chunk final transfer and SetBufferError propagation.
+    let mut stream_specs = [make_spec(&dims4), make_spec(&dims2)];
+    let stream_mgr = get!(Client_CreateBuffersForAsyncHostToDevice(
+        PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+            client,
+            shape_specs: stream_specs.as_mut_ptr(),
+            num_shape_specs: stream_specs.len(),
+            memory: mem0,
+        }
+    ))
+    .transfer_manager;
+    let h2d_ok_buf = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 0,
+        }
+    ))
+    .buffer_out;
+    let h2d_err_buf = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 1,
+        }
+    ))
+    .buffer_out;
+    let h2d_ok_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h2d_ok_waiter = spawn_wait_stream(h2d_ok_buf, &h2d_ok_fired);
+    let h2d_err_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h2d_err_waiter = spawn_wait_stream(h2d_err_buf, &h2d_err_fired);
+    let send_stream_chunk = |data: &[f32], offset: i64, is_last: bool| {
+        let td = get!(AsyncHostToDeviceTransferManager_TransferData(
+            PJRT_AsyncHostToDeviceTransferManager_TransferData_Args {
+                transfer_manager: stream_mgr,
+                buffer_index: 0,
+                data: data.as_ptr().cast(),
+                offset,
+                transfer_size: size_of_val(data) as i64,
+                is_last_transfer: is_last,
+            }
+        ));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: td.done_with_h2d_transfer }));
+    };
+    send_stream_chunk(&[1.0, 2.0], 0, false);
+    std::thread::yield_now();
+    h2d_ok_fired.store(true, std::sync::atomic::Ordering::Release);
+    send_stream_chunk(&[3.0, 4.0], 8, true);
+    h2d_err_fired.store(true, std::sync::atomic::Ordering::Release);
+    get!(AsyncHostToDeviceTransferManager_SetBufferError(
+        PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 1,
+            error_code: PJRT_Error_Code_DATA_LOSS,
+            error_message: err_msg.as_ptr().cast(),
+            error_message_size: err_msg.len(),
+        }
+    ));
+    assert_eq!(h2d_ok_waiter.join().expect("no panic"), Ok(()));
+    assert_eq!(h2d_err_waiter.join().expect("no panic").unwrap_err().0, PJRT_Error_Code_DATA_LOSS);
+    assert_eq!(values(h2d_ok_buf), vec![1.0, 2.0, 3.0, 4.0]);
+    get!(AsyncHostToDeviceTransferManager_Destroy(
+        PJRT_AsyncHostToDeviceTransferManager_Destroy_Args { transfer_manager: stream_mgr }
+    ));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_ok_buf }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_err_buf }));
+
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: donating_loaded }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));

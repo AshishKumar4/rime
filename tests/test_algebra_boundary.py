@@ -416,6 +416,24 @@ def test_memory_plan_decodes_executable_cost_analysis_and_empty_reports():
         assert plan.temporary_bytes == 0
         assert plan.steps == () and plan.tensors == () and plan.loops == ()
 
+    # Legacy inline FORMAT 1 reports (emitted by older plugins) decode cleanly with FORMAT 2
+    # collective/trip_count metadata unknown via both string and cost_analysis() dispatch.
+    legacy_v1_b64 = base64.b64encode(
+        b"RMPL" + (1).to_bytes(4, "little") + bytes([0, 0, 0, 0, 0])
+    ).decode("ascii")
+
+    class _LegacyV1Exec:
+        def cost_analysis(self):
+            return {rime.MEMORY_PLAN_COST_ANALYSIS_KEY: legacy_v1_b64}
+
+    for source in (legacy_v1_b64, _LegacyV1Exec()):
+        v1_plan = rime.memory_plan(source)
+        assert v1_plan.format == 1
+        assert v1_plan.temporary_bytes == 0
+        assert v1_plan.steps == () and v1_plan.tensors == () and v1_plan.loops == ()
+    v1_from_records = rime.MemoryPlan.from_records({"format": 1})
+    assert v1_from_records.format == 1
+
     bad_format = base64.b64encode(
         b"RMPL" + (rime.MEMORY_PLAN_FORMAT + 1).to_bytes(4, "little") + bytes([0, 0, 0, 0, 0])
     ).decode("ascii")

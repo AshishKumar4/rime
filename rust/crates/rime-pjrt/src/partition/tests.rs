@@ -563,6 +563,89 @@ fn unreduced_inputs_keep_their_summands_until_consumed() {
         assert_eq!(run(&plan, &inputs), expected);
         assert_eq!(plan.splits.1[1].as_ref().unwrap().shares, [1, 1, 0, 0]);
     }
+
+    // Rank-0 scalar `unreduced` constraints and explicit reduced `[]` targets must survive
+    // decoding across native Shardy (`sdy.reshard`, `sdy.data_flow_edge`) and plain-VHLO
+    // (`@Sharding`, `@xla.sdy.FuncResultSharding`), keeping separate scalar partials on each
+    // device while reducing when resharded back to a replicated scalar.
+    let scalar_native = r#""builtin.module"() ({
+       "sdy.mesh"() <{mesh = #sdy.mesh<["data"=2]>, sym_name = "m"}> : () -> ()
+       "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> (tensor<f32>, tensor<f32>, tensor<f32>, tensor<f32>),
+         arg_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"data"}]>}],
+         res_attrs = [{sdy.sharding = #sdy.sharding<@m, [], unreduced={"data"}>},
+                      {sdy.sharding = #sdy.sharding<@m, [], unreduced={"data"}>},
+                      {sdy.sharding = #sdy.sharding<@m, [], unreduced={"data"}>},
+                      {sdy.sharding = #sdy.sharding<@m, []>}]}> ({
+        ^bb0(%x: tensor<4xf32>):
+         %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+         %c5 = "stablehlo.constant"() <{value = dense<5.0> : tensor<f32>}> : () -> tensor<f32>
+         %sum = "stablehlo.reduce"(%x, %z) <{dimensions = array<i64: 0>}> ({
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+           %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+           "stablehlo.return"(%s) : (tensor<f32>) -> ()
+         }) : (tensor<4xf32>, tensor<f32>) -> tensor<f32>
+         %partial = "sdy.reshard"(%sum) <{sharding = #sdy.sharding<@m, [], unreduced={"data"}>}> : (tensor<f32>) -> tensor<f32>
+         %edge_partial = "sdy.data_flow_edge"(%partial) <{sharding = #sdy.sharding<@m, [], unreduced={"data"}>}> : (tensor<f32>) -> tensor<f32>
+         %c5_unred = "sdy.reshard"(%c5) <{sharding = #sdy.sharding<@m, [], unreduced={"data"}>}> : (tensor<f32>) -> tensor<f32>
+         %shifted_partial = "stablehlo.add"(%edge_partial, %c5_unred) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+         %reduced = "sdy.reshard"(%edge_partial) <{sharding = #sdy.sharding<@m, []>}> : (tensor<f32>) -> tensor<f32>
+         %doubled = "stablehlo.add"(%reduced, %reduced) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+         "func.return"(%partial, %shifted_partial, %doubled, %reduced) : (tensor<f32>, tensor<f32>, tensor<f32>, tensor<f32>) -> ()
+       }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32} : () -> ()"#;
+    let scalar_vhlo_custom = r##""builtin.module"() ({
+       "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> (tensor<f32>, tensor<f32>),
+         arg_attrs = [{mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@m, [{\"data\"}]>"}}]}> ({
+        ^bb0(%x: tensor<4xf32>):
+         %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+         %sum = "stablehlo.reduce"(%x, %z) <{dimensions = array<i64: 0>}> ({
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+           %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+           "stablehlo.return"(%s) : (tensor<f32>) -> ()
+         }) : (tensor<4xf32>, tensor<f32>) -> tensor<f32>
+         %partial = "stablehlo.custom_call"(%sum) <{call_target_name = "Sharding"}> {
+           mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@m, [], unreduced={\"data\"}>"}
+         } : (tensor<f32>) -> tensor<f32>
+         %out_partial = "stablehlo.custom_call"(%partial) <{call_target_name = "xla.sdy.FuncResultSharding"}> {
+           mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@m, [], unreduced={\"data\"}>"}
+         } : (tensor<f32>) -> tensor<f32>
+         %reduced = "stablehlo.custom_call"(%partial) <{call_target_name = "Sharding"}> {
+           mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@m, []>"}
+         } : (tensor<f32>) -> tensor<f32>
+         %doubled = "stablehlo.add"(%reduced, %reduced) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+         "func.return"(%out_partial, %doubled) : (tensor<f32>, tensor<f32>) -> ()
+       }) : () -> ()
+    }) {mhlo.frontend_attributes = {xla.sdy.meshes = "{m = #sdy.mesh<[\"data\"=2]>}"}, mhlo.num_partitions = 2 : i32} : () -> ()"##;
+    let f32s = |xs: &[f32]| xs.iter().copied().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    let scalar_in: Held = vec![vec![f32s(&[1.0, 2.0])], vec![f32s(&[3.0, 4.0])]];
+    let opts2 = Options { partitions: 2, ..Options::default() };
+    for device in [None, Some(B200)] {
+        let target2 = Target { devices: vec![0, 1], device, ..Target::default() };
+        let p_native = compile(Program::read(scalar_native.as_bytes()).unwrap(), &opts2, &target2).unwrap();
+        // Output 0: local partials `[3, 7]`; output 1: `partial + reshard(5.0, unreduced)` = `[8, 7]`;
+        // output 2: `doubled` after explicit `reshard([], reduced)` then returned unreduced = `[20, 0]`
+        // (would stay `[6, 14]` if the intermediate `reshard(..., [])` had been dropped as `Op::Same`);
+        // output 3: reduced global sum `[10, 10]`.
+        assert_eq!(
+            run(&p_native, &scalar_in),
+            vec![
+                vec![f32s(&[3.0]), f32s(&[8.0]), f32s(&[20.0]), f32s(&[10.0])],
+                vec![f32s(&[7.0]), f32s(&[7.0]), f32s(&[0.0]), f32s(&[10.0])],
+            ]
+        );
+        assert_eq!(p_native.splits.1[0].as_ref().unwrap().shares, [0, 1]);
+        assert_eq!(p_native.splits.1[1].as_ref().unwrap().shares, [0, 1]);
+        assert_eq!(p_native.splits.1[2].as_ref().unwrap().shares, [0, 1]);
+        assert_eq!(p_native.splits.1[3], None);
+
+        let p_custom = compile(Program::read(scalar_vhlo_custom.as_bytes()).unwrap(), &opts2, &target2).unwrap();
+        assert_eq!(
+            run(&p_custom, &scalar_in),
+            vec![vec![f32s(&[3.0]), f32s(&[20.0])], vec![f32s(&[7.0]), f32s(&[20.0])]]
+        );
+        assert_eq!(p_custom.splits.1[0].as_ref().unwrap().shares, [0, 1]);
+        assert_eq!(p_custom.splits.1[1], None);
+    }
 }
 
 /// Sorting columns must not restart the eigenvector row at zero on
