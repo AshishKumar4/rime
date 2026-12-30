@@ -4773,34 +4773,20 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                             GroupedGemmSpec {
                                 target_sm: sm,
                                 req: GemmPlanRequest {
-                                    kind: GemmKernelKind::GroupedGmm,
-                                    dtype: dt,
-                                    output_dtype: GemmOutputDType::Bf16,
-                                    epilogue: GemmEpilogue::Plain,
-                                    scale_mode,
-                                    gather_mode: GemmGatherMode::GatheredRows,
-                                    m: m_rows,
-                                    n: 1024,
-                                    k: 2048,
-                                    groups: 128,
-                                    persistent: true,
-                                    requested_tile_m: req_tm,
-                                    requested_tile_n: req_tn,
-                                    requested_tile_k: 128,
-                                    ..base_req
+                                    kind: GemmKernelKind::GroupedGmm, dtype: dt,
+                                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                                    scale_mode, gather_mode: GemmGatherMode::GatheredRows,
+                                    m: m_rows, n: 1024, k: 2048, groups: 128, persistent: true,
+                                    requested_tile_m: req_tm, requested_tile_n: req_tn,
+                                    requested_tile_k: 128, ..base_req
                                 },
-                                b_kn: false,
-                                b_parts: 2,
-                                epilogue_scales: GemmEpilogueScales::default(),
-                                input_tiled_scales: tiled_in,
-                                round_pre_act: false,
+                                b_kn: false, b_parts: 2, epilogue_scales: GemmEpilogueScales::default(),
+                                input_tiled_scales: tiled_in, round_pre_act: false,
                             },
                             facts_bs,
                             GroupedCall {
                                 hooks: Hooks { epilogue: Some(&bparts_hook), ..Hooks::default() },
-                                first: true,
-                                scatter: false,
-                                shared_matrix: false,
+                                first: true, scatter: false, shared_matrix: false,
                             },
                         )
                         .unwrap();
