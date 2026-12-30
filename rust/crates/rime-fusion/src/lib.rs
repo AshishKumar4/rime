@@ -3219,6 +3219,122 @@ mod tests {
             assert_eq!(rep.operands[2].value, Some(offsets[0]));
             assert_eq!(rep.results[0].value, Some(out[0]));
         }
+
+        // 3. Weight-only NVFP4 `rime.grouped_gmm` (32x2048x768, M=512 gathered) absorbs its
+        //    trailing owed-scale * row_scale (gathered from reduce-window) -> bf16 epilogue on B300.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 2048])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::U8, [32, 768, 1024])]);
+            let (_, offsets) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::S32, [33])]);
+            let (_, sfb) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::U8, [32, 768, 128])]);
+            let (_, gath) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::S32, [512])]);
+            let (_, tscale) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::F32, [32])]);
+            let (_, gid) = g.push_node(
+                Op::Opaque { opcode: "reduce-window".into() },
+                vec![offsets[0]],
+                vec![Shape::new(Dtype::S32, [512])],
+            );
+            let (_, rsc) = g.push_node(
+                Op::Opaque { opcode: "gather".into() },
+                vec![tscale[0], gid[0]],
+                vec![Shape::new(Dtype::F32, [512, 1])],
+            );
+            let (_, rsc_bc) = g.push_node(
+                Op::Broadcast { dims: vec![0, 1] },
+                vec![rsc[0]],
+                vec![Shape::new(Dtype::F32, [512, 768])],
+            );
+            let (_, gmm) = g.push_node(
+                Op::Composite {
+                    name: "rime.grouped_gmm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                        ("scale_mode".into(), AttrVal::Str("nvfp4_w".into())),
+                        ("output_dtype".into(), AttrVal::Str("f32".into())),
+                        ("gather_mode".into(), AttrVal::Str("gathered_rows".into())),
+                    ],
+                },
+                vec![x[0], w[0], offsets[0], sfb[0], gath[0]],
+                vec![Shape::new(Dtype::F32, [512, 768])],
+            );
+            let (_, c_inv) = g.push_node(
+                Op::Constant(ScalarConst::F32((1.0f32 / 256.0).to_bits())),
+                vec![],
+                vec![Shape::new(Dtype::F32, [])],
+            );
+            let (_, c_inv_bc) = g.push_node(Op::Broadcast { dims: vec![] }, vec![c_inv[0]], vec![Shape::new(Dtype::F32, [512, 768])]);
+            let (_, y0) = g.push_node(Op::Binary(BinaryOp::Mul), vec![gmm[0], c_inv_bc[0]], vec![Shape::new(Dtype::F32, [512, 768])]);
+            let (_, y1) = g.push_node(Op::Binary(BinaryOp::Mul), vec![y0[0], rsc_bc[0]], vec![Shape::new(Dtype::F32, [512, 768])]);
+            let (_, c_owed) = g.push_node(
+                Op::Constant(ScalarConst::F32(256.0f32.to_bits())),
+                vec![],
+                vec![Shape::new(Dtype::F32, [])],
+            );
+            let (_, c_owed_bc) = g.push_node(Op::Broadcast { dims: vec![] }, vec![c_owed[0]], vec![Shape::new(Dtype::F32, [512, 768])]);
+            let (_, y2) = g.push_node(Op::Binary(BinaryOp::Mul), vec![y1[0], c_owed_bc[0]], vec![Shape::new(Dtype::F32, [512, 768])]);
+            let (_, out) = g.push_node(Op::Convert, vec![y2[0]], vec![Shape::new(Dtype::Bf16, [512, 768])]);
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            if plan.replacements.is_empty() {
+                use rime_ptx::codegen::cost::{PairMode, gemm_product_seconds_mode};
+                use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
+                use rime_ptx::codegen::gemm::grouped::{GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called};
+                use rime_ptx::codegen::gemm::hooked::Hooks;
+                use rime_ptx::codegen::gemm::plan::{
+                    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType,
+                    GemmPlanRequest, GemmScaleMode,
+                };
+                use rime_ptx::codegen::ir::MmaDType;
+                let mk = |out_dt: GemmOutputDType, hook: Option<&Program>| {
+                    let req = GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                        epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                        gather_mode: GemmGatherMode::GatheredRows, m: 512, n: 768, k: 2048, groups: 32,
+                        accumulate: false, persistent: true, uses_clc: false, uses_pdl: false,
+                        accurate: false, requested_tile_m: 0, requested_tile_n: 0,
+                        requested_tile_k: 0, requested_stages: 0, requested_splits: 0,
+                    };
+                    let hooks = Hooks { epilogue: hook, a: None, b: None };
+                    let planned = plan_grouped_gmm_called(
+                        GroupedGemmSpec {
+                            target_sm: TargetSm::Sm103a,
+                            req,
+                            b_kn: false,
+                            b_parts: 1,
+                            epilogue_scales: GemmEpilogueScales::default(),
+                            input_tiled_scales: false,
+                            round_pre_act: false,
+                        },
+                        facts,
+                        GroupedCall { hooks, ..GroupedCall::default() },
+                    );
+                    let lp = planned.as_ref().ok().and_then(|p| p.launch_plan);
+                    let q = lp.and_then(|p| {
+                        gemm_product_seconds_mode(&req, &p, &facts, false, hooks, false, PairMode::Whole).ok().flatten()
+                    });
+                    (lp, q)
+                };
+                let no_gate = rewrite_graph(&g, facts, &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() });
+                let hook_prog = no_gate.replacements.first().and_then(|r| {
+                    r.attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                        ("hook", AttrVal::Str(s)) => Program::parse(s).ok(),
+                        _ => None,
+                    })
+                });
+                let (bare_lp, bare_q) = mk(GemmOutputDType::F32, None);
+                let (fused_lp, fused_q) = mk(GemmOutputDType::Bf16, hook_prog.as_ref());
+                panic!(
+                    "B300 nvfp4_w 32x2048x768 must fuse owed-scale->bf16 epilogue; no_gate_reps={} bare=({bare_lp:?}, {bare_q:?}) fused=({fused_lp:?}, {fused_q:?})",
+                    no_gate.replacements.len(),
+                );
+            }
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.grouped_gmm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "{:?}", rep.attrs);
+            assert_eq!(rep.results[0].value, Some(out[0]));
+        }
     }
 
     #[test]

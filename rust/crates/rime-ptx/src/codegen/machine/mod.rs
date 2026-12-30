@@ -3903,6 +3903,38 @@ impl<'a> Machine<'a> {
         clock
     }
 
+    /// The clock lanes `mask` publish on a `.relaxed` `mbarrier.arrive`: carries completed
+    /// warpgroup/async synchronizations (`sync[warps..]`, `over`) and `word_of_operation`, without
+    /// releasing generic-proxy memory writes (`sync[..warps]`, `proxy`, `cluster_proxy`, `fenced`).
+    fn release_relaxed(&mut self, c: usize, w: usize, mask: u32) -> Clock {
+        let word = self.word_of_operation((c, w), mask);
+        let Clock { over, .. } = self.before_now((c, w), mask);
+        let warps = self.ctas.len() * self.n_warps();
+        let warp = &mut self.ctas[c].warps[w];
+        let known = warp.observed(mask);
+        let mut sync = vec![0; known.sync.len()];
+        if warps < known.sync.len() {
+            sync[warps..].copy_from_slice(&known.sync[warps..]);
+        }
+        let mut clock = Clock {
+            sync,
+            proxy: Vec::new(),
+            cluster_proxy: Vec::new(),
+            tmem: Vec::new(),
+            over,
+            lanes: Vec::new(),
+        };
+        for w_lane in &known.lanes {
+            clock.hear(&Word { fenced: [0; LANES], cluster_fenced: [0; LANES], ..w_lane.clone() });
+        }
+        clock.hear(&word);
+        warp.close_time();
+        if let Some(Drained { load, store: Some(store) }) = warp.drained.take() {
+            self.coverage.pipelines.note_break(OverlapRule::ReleaseBeforeStore, store, load);
+        }
+        clock
+    }
+
     // --- shared memory ------------------------------------------------------------------------
 
     fn shared_span(&self, at: u32, bytes: u32) -> Step<std::ops::Range<usize>> {
@@ -5479,7 +5511,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::MbarArrive { scope, addr, expect_tx } => {
+            PtxInst::MbarArrive { scope, relaxed, addr, expect_tx } => {
                 for lane in lanes(mask) {
                     let place = (c, w, lane);
                     let (cta, at) = match scope {
@@ -5495,7 +5527,11 @@ impl<'a> Machine<'a> {
                     if expect_tx.is_some() {
                         self.note_expected(cta, index, pc);
                     }
-                    let clock = self.release(c, w, 1 << lane);
+                    let clock = if *relaxed {
+                        self.release_relaxed(c, w, 1 << lane)
+                    } else {
+                        self.release(c, w, 1 << lane)
+                    };
                     self.arrive(index, &Arrival { count: 1, tx: tx as i64, shows: &clock })?;
                 }
                 Ok(Next::Advance)

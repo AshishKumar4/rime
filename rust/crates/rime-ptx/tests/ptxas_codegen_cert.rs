@@ -3366,6 +3366,41 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
+        if matches!(sm, TargetSm::Sm90a) {
+            for (label, b_kn) in [
+                ("gemm_s4_hopper_mcast_2x1_nk", false),
+                ("gemm_s4_hopper_mcast_2x1_kn", true),
+            ] {
+                let mcast = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        m: 2048,
+                        n: 4096,
+                        k: 4096,
+                        epilogue: GemmEpilogue::Plain,
+                        requested_tile_m: 256,
+                        requested_tile_n: 256,
+                        ..base_req
+                    },
+                    b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                })
+                .unwrap();
+                check_clean_cubin(
+                    label,
+                    &mcast,
+                    sm,
+                    &mcast.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+        }
+
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
             let clc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
             req: GemmPlanRequest {

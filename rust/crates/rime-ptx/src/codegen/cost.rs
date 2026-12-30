@@ -4568,11 +4568,10 @@ fn rank_dense_gemm_tiles_pass(
         let eff_stages = ring_eff_stages(&req, plan, k_steps);
         let wave_ctas = u64::try_from(gemm_wave_ctas(plan, facts, res)).unwrap_or(1).max(1);
         let active_clusters = (wave_ctas / u64::from(plan.cluster_ctas.max(1))).max(1);
-        // `GroupedGmm` software-gathers A per tile only when A does not use TMA (or Blackwell `gather4`).
-        let a_sw_gathered = req.kind == GemmKernelKind::GroupedGmm
-            && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
-            && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(req, *plan);
-        let sw_staged_tile = !plan.uses_tma || !plan.b_uses_tma || a_sw_gathered;
+        // `GroupedGmm` pays per-tile group-prefix walk, gather/index cache, and TMEM/SMEM drain
+        // overhead even with Blackwell `gather4`, so keep tile count as the tie-break key.
+        let sw_staged_tile =
+            !plan.uses_tma || !plan.b_uses_tma || req.kind == GemmKernelKind::GroupedGmm;
         let sw_tile_key = if sw_staged_tile {
             if clusters < active_clusters {
                 u64::MAX - clusters
@@ -14911,8 +14910,8 @@ mod tests {
             assert_eq!(swz_sparse, Some(p_sparse.swizzle), "{tag} full-wave b_kn bank must keep full stage swizzle: {p_sparse:?}");
             if tag == "B300" {
                 assert!(
-                    p_sparse.tile_n >= 128 && p_sparse.tile_k == 64 && p_sparse.stages >= 5,
-                    "B300 sparse G=128 must keep wide pipelined tile_n>=128, tile_k=64, st>=5: {p_sparse:?}",
+                    p_sparse.tile_n == 256 && p_sparse.tile_k == 64 && p_sparse.stages >= 5,
+                    "B300 sparse G=128 must keep wide 3-wave tile_n=256, tile_k=64, st>=5: {p_sparse:?}",
                 );
             }
             let (p_wide, _) = gmm_plan(facts, 32, 768, 2048, 16384, GemmScaleMode::None, true, Hooks::default());
@@ -15649,8 +15648,10 @@ mod tests {
         let _ = cheapest_gemm_request_for_layout(near_max_n, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()));
 
         // 8. Grouped bank tile selection on skinny M/G=4 (`128` experts, `512` gathered rows):
-        //    - B300 BF16 KN (`gather4` + TMA W) keeps deep 9-stage `(64, 128, 64)` over shallow
-        //      5-stage `(64, 256, 64)` since `gather4` is hardware-pipelined, not software-staged;
+        //    - B300 BF16 KN (`gather4` + TMA W) keeps wide 3-wave `(64, 256, 64, s5)` over 6-wave
+        //      `(64, 128, 64, s9)` to halve per-tile gather4/index/group-walk/epilogue overhead;
+        //    - B300 narrow `N=32` weight-only (`4x256x32`, `M=24`) stays on `tile_n=32` (`mma.sync`)
+        //      instead of padding 2x into `tcgen05` `tile_n=64`;
         //    - H100 WeightOnlyMxFp8 defers wide `N=128` at `tile_m=16`, keeping high-occupancy
         //      `(16, 64, 64)` (128 threads, 528 active CTAs);
         //    - H100 NVFP4 `4x1024x512` (`M=24, F32`) keeps `_weight_only` ahead of `_read_bank`.
@@ -15684,9 +15685,45 @@ mod tests {
             .unwrap();
             assert_eq!(
                 (b300_bf16.tile_m, b300_bf16.tile_n, b300_bf16.tile_k, b300_bf16.stages),
-                (64, 128, 64, 9),
-                "B300 gathered BF16 128-expert bank must keep deep 9-stage (64,128,64) ring"
+                (64, 256, 64, 5),
+                "B300 gathered BF16 128-expert bank must keep wide 3-wave (64,256,64,s5) ring"
             );
+            for (tag, sm_mode) in [
+                ("mxfp8_w", GemmScaleMode::WeightOnlyMxFp8),
+                ("nvfp4_w", GemmScaleMode::WeightOnlyNvFp4),
+            ] {
+                let narrow_req = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    gather_mode: GemmGatherMode::GatheredRows,
+                    scale_mode: sm_mode,
+                    output_dtype: GemmOutputDType::Bf16,
+                    persistent: true,
+                    uses_pdl: true,
+                    groups: 4,
+                    ..request(24, 32, 256)
+                };
+                let b300_narrow = plan_grouped_gmm_called(
+                    GroupedGemmSpec {
+                        target_sm: TargetSm::Sm103a,
+                        req: narrow_req,
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    b300,
+                    GroupedCall::default(),
+                )
+                .unwrap()
+                .launch_plan
+                .unwrap();
+                assert_eq!(
+                    (b300_narrow.tile_m, b300_narrow.tile_n, b300_narrow.tile_k, b300_narrow.tmem_columns),
+                    (16, 32, 64, 0),
+                    "B300 narrow N=32 {tag} 4x256x32 must stay on mma.sync (16,32,64) instead of padded tcgen05: {b300_narrow:?}"
+                );
+            }
             let h100_mx = plan_grouped_gmm_called(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm90a,
