@@ -16,6 +16,7 @@
 //! Nothing unwinds into C: a panic becomes an error.
 
 pub mod ffi;
+pub(crate) mod pjrt_abi;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -123,7 +124,7 @@ unsafe fn whole<A: Args>(from: *const A) -> Result<*const A, Error> {
     present(from)?;
     // SAFETY: the size is there, whatever else is.
     let size = unsafe { from.cast::<usize>().read() };
-    if size < A::SIZE {
+    if !pjrt_abi::validate_struct_size(size, A::SIZE) {
         let wanted = A::SIZE;
         return Err(Error::invalid(format!("the caller has {size} bytes where this plugin has {wanted}")));
     }
@@ -139,7 +140,8 @@ unsafe fn field<S, F: Copy>(from: *const S, at: usize, _of: fn(&S) -> &F) -> Opt
     // SAFETY: the size is there, and so is every field that ends within it.
     unsafe {
         let size = from.cast::<usize>().read();
-        (at + size_of::<F>() <= size).then(|| from.byte_add(at).cast::<F>().read())
+        pjrt_abi::field_within_struct(size, at, size_of::<F>())
+            .then(|| from.byte_add(at).cast::<F>().read())
     }
 }
 
@@ -998,14 +1000,14 @@ pub unsafe extern "C" fn memory_plan_lookup(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> u8 {
-    if out_ptr.is_null() || out_len.is_null() || (id_len > 0 && id.is_null()) {
+    if out_ptr.is_null() || out_len.is_null() {
         return MEMORY_PLAN_LOOKUP_MISSING;
     }
-    let slice = if id_len == 0 {
-        &[]
-    } else {
-        // SAFETY: caller guarantees `id` is valid for reads of `id_len` bytes.
-        unsafe { std::slice::from_raw_parts(id, id_len) }
+    // SAFETY: caller guarantees `id` is valid for reads of `id_len` bytes when `id_len > 0`.
+    let Ok(slice) = (unsafe {
+        pjrt_abi::read_raw_byte_slice(id, id_len, isize::MAX as usize, core::marker::PhantomData)
+    }) else {
+        return MEMORY_PLAN_LOOKUP_MISSING;
     };
     let Ok(key) = std::str::from_utf8(slice) else {
         return MEMORY_PLAN_LOOKUP_MISSING;
@@ -1085,6 +1087,9 @@ static ATTRIBUTES: Constant<[PJRT_NamedValue; 2]> = Constant([
     versions("stablehlo_minimum_version", &OLDEST_STABLEHLO),
 ]);
 
+const _: () = assert!(PJRT_NamedValue::SIZE == size_of::<PJRT_NamedValue>());
+const _: () = assert!(PJRT_ProcessInfo::SIZE == size_of::<PJRT_ProcessInfo>());
+
 /// A slice of versioned C-ABI structs whose caller element size matches this plugin's layout.
 ///
 /// # Safety
@@ -1094,15 +1099,24 @@ unsafe fn sized_elements<'a, A: Args>(first: *const A, count: usize, what: &str)
     if count > 0 {
         // SAFETY: the first element's size field is readable; check stride before building `&[A]`.
         let size = unsafe { whole(first)?.cast::<usize>().read() };
-        if size > size_of::<A>() {
-            return Err(Error::invalid(format!("{what} of {size} bytes each are of a later version than this plugin")));
+        if !pjrt_abi::validate_struct_array_stride(size, A::SIZE, size_of::<A>(), count) {
+            return Err(Error::invalid(format!(
+                "{what} of {size} bytes each (count {count}) do not match this plugin's layout ({} bytes)",
+                size_of::<A>()
+            )));
         }
     }
-    // SAFETY: `count == 0` or the caller's element size fits `A`.
+    // SAFETY: `count == 0` or the caller's element size equals `size_of::<A>()` and total bytes fit `isize::MAX`.
     let items = unsafe { elements(first, count)? };
     for item in items {
         // SAFETY: each element in `items` begins with its `struct_size`.
-        unsafe { whole(item)? };
+        let size = unsafe { whole(item)?.cast::<usize>().read() };
+        if size != size_of::<A>() {
+            return Err(Error::invalid(format!(
+                "{what} of {size} bytes each do not match this plugin's layout ({} bytes)",
+                size_of::<A>()
+            )));
+        }
     }
     Ok(items)
 }
@@ -1423,13 +1437,13 @@ unsafe extern "C" fn control_dependency_callback(args: *mut PJRT_Buffer_DonateWi
     }));
 }
 
-/// Validates a non-negative host transfer slice `(offset, transfer_size)` and returns `(offset, size)`.
-fn validate_transfer_span(offset: i64, transfer_size: i64) -> Result<(usize, usize), Error> {
-    let size = usize::try_from(transfer_size).ok();
-    usize::try_from(offset)
-        .ok()
-        .zip(size)
-        .ok_or_else(|| Error::invalid("a part of a buffer has a negative place or size"))
+/// Validates a host transfer slice `(offset, transfer_size)` against `buffer_bytes` and returns `(offset, size)`.
+fn validate_transfer_span(buffer_bytes: usize, offset: i64, transfer_size: i64) -> Result<(usize, usize), Error> {
+    if offset < 0 || transfer_size < 0 {
+        return Err(Error::invalid("a part of a buffer has a negative place or size"));
+    }
+    pjrt_abi::validate_raw_copy_range(buffer_bytes, offset, transfer_size)
+        .ok_or_else(|| Error::invalid(format!("{transfer_size} bytes from byte {offset} of a buffer of {buffer_bytes}")))
 }
 
 /// Copies host bytes laid out according to `strides` (or contiguous row-major if `strides` is empty)
@@ -1446,6 +1460,8 @@ unsafe fn read_host_bytes<'a>(
         if strides.is_empty() || is_row_major_contiguous(shape.element, &shape.dims, strides) {
             return elements(data, bytes);
         }
+        // Validate rank match and non-overflowing `i64`/`isize` offset bounds before touching `data`.
+        extent(shape.element, &shape.dims, strides)?;
         *staging = crate::eval::zeroed(bytes)?;
         if bytes > 0 {
             present(data)?;
@@ -1472,11 +1488,15 @@ unsafe fn validate_shape_dims(
     unsafe {
         let element = Element::from_code(element_type)
             .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {element_type}")))?;
-        let dims = elements(dims_ptr, num_dims)?.iter().map(|size| u64::try_from(*size));
-        let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
-        let bytes = dims.iter().try_fold(element.bytes(), |n, size| n.checked_mul(usize::try_from(*size).ok()?));
-        let bytes = bytes.filter(|bytes| isize::try_from(*bytes).is_ok());
-        let bytes = bytes.ok_or_else(|| Error::invalid(format!("a buffer of {dims:?} is larger than memory can be")))?;
+        let raw_dims = elements(dims_ptr, num_dims)?;
+        let bytes = match pjrt_abi::validate_raw_shape_dims(element.bytes(), raw_dims) {
+            Ok(bytes) => bytes,
+            Err(pjrt_abi::ShapeDimError::NegativeDim) => return Err(Error::invalid("an extent is negative")),
+            Err(pjrt_abi::ShapeDimError::Overflow) => {
+                return Err(Error::invalid(format!("a buffer of {raw_dims:?} is larger than memory can be")));
+            }
+        };
+        let dims: Vec<u64> = raw_dims.iter().map(|&size| size as u64).collect();
         Ok((Shape { element, dims }, bytes))
     }
 }
@@ -2653,10 +2673,7 @@ functions! {
 
     fn buffer_copy_raw(args: PJRT_Buffer_CopyRawToHost_Args) {
         let buffer = &behind::<_, BufferHandle>((*args).buffer)?.buffer;
-        let (offset, size) = validate_transfer_span((*args).offset, (*args).transfer_size)?;
-        if buffer.shape().bytes() < size {
-            return Err(Error::invalid(format!("{size} bytes of a buffer of {}", buffer.shape().bytes())));
-        }
+        let (offset, size) = validate_transfer_span(buffer.shape().bytes(), (*args).offset, (*args).transfer_size)?;
         if size > 0 {
             present((*args).dst)?;
         }
@@ -2672,7 +2689,7 @@ functions! {
 
     fn buffer_copy_raw_future(args: PJRT_Buffer_CopyRawToHostFuture_Args) {
         let buffer = &behind::<_, BufferHandle>((*args).buffer)?.buffer;
-        let (offset, size) = validate_transfer_span((*args).offset, (*args).transfer_size)?;
+        let (offset, size) = validate_transfer_span(buffer.shape().bytes(), (*args).offset, (*args).transfer_size)?;
         let (event, future) = buffer.copy_raw_future(offset, size)?;
         (*args).event = give_event(event);
         (*args).callback_data = Box::into_raw(Box::new(future)).cast();
@@ -2985,18 +3002,15 @@ unsafe fn layout_strides<'a>(
 /// The bytes that a tensor with these strides takes, from the lowest of its elements to the highest. The first is
 /// between them where strides lead backwards.
 fn extent(element: Element, dims: &[u64], strides: &[i64]) -> Result<usize, Error> {
-    if strides.len() != dims.len() {
-        return Err(Error::invalid(format!("{} strides for {} dimensions", strides.len(), dims.len())));
+    match pjrt_abi::validate_strided_span(element.bytes(), dims, strides) {
+        Ok(span) => Ok(span.total_bytes),
+        Err(pjrt_abi::StridedLayoutError::RankMismatch) => {
+            Err(Error::invalid(format!("{} strides for {} dimensions", strides.len(), dims.len())))
+        }
+        Err(pjrt_abi::StridedLayoutError::Overflow) => {
+            Err(Error::invalid(format!("the strides {strides:?} lead outside of any buffer")))
+        }
     }
-    if dims.contains(&0) {
-        return Ok(0);
-    }
-    let apart = dims.iter().zip(strides).try_fold(0u64, |apart, (size, stride)| {
-        apart.checked_add((size - 1).checked_mul(stride.unsigned_abs())?)
-    });
-    let size = apart.and_then(|apart| usize::try_from(apart).ok()?.checked_add(element.bytes()));
-    let size = size.filter(|size| isize::try_from(*size).is_ok());
-    size.ok_or_else(|| Error::invalid(format!("the strides {strides:?} lead outside of any buffer")))
 }
 
 // ------------------------------------------------------------------------------------------------
