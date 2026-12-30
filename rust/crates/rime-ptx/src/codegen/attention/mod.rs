@@ -14474,13 +14474,25 @@ pub(crate) mod tests {
                         buf, batches: 1, rows: sm as u32, heads: heads as u32, cols: cols as u32,
                         box_rows: 64, box_cols: 64, elem_bytes: 2,
                     };
+                    let uses_tmap_dq = dqk_m == 128;
+                    let (dq_name, dq_param) = if uses_tmap_dq {
+                        (
+                            "tmap_dq",
+                            ParamVal::Writable(Box::new(ParamVal::Tma4d {
+                                buf: 7, batches: 1, rows: sm as u32, heads: hq_m as u32, cols: dqk_m as u32,
+                                box_rows: 64, box_cols: 32, elem_bytes: 4,
+                            })),
+                        )
+                    } else {
+                        ("ptr_dq", ParamVal::Buf(7))
+                    };
                     let res_mla = run_ptx_grid_3d(
                         &k_mla.ptx_text, [2, 1, 1], k_mla.threads_per_block, k_mla.smem_bytes,
                         &[
                             ("tmap_q", tma_m(0, hq_m, dqk_m)), ("tmap_k", tma_m(1, hkv_m, dqk_m)),
                             ("tmap_v", tma_m(2, hkv_m, dv_m)), ("tmap_do", tma_m(3, hq_m, dv_m)),
                             ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
-                            ("ptr_d_row", ParamVal::Buf(6)), ("ptr_dq", ParamVal::Buf(7)),
+                            ("ptr_d_row", ParamVal::Buf(6)), (dq_name, dq_param),
                             ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
                             ("seq_q", ParamVal::U32(sm as u32)), ("seq_kv", ParamVal::U32(sm as u32)),
                             ("scale_log2e", ParamVal::F32((sc_m * log2e) as f32)),
