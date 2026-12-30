@@ -886,6 +886,7 @@ impl<'t, 'm> Parser<'t, 'm> {
                 self.expect("{")?;
                 Attr::Array(self.axes()?)
             }
+            "propagation_direction" => Attr::Case(self.word("a propagation direction")?.into()),
             _ => {
                 self.skip_brackets()?;
                 return Ok(None);

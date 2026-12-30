@@ -327,6 +327,8 @@ pub enum Op {
     Place(Space),
     /// The operand, where it is to be split over devices so.
     Constrain(Sharding),
+    /// Identity op restricting sharding propagation to the allowed directions (`sdy.propagation_barrier`).
+    PropagationBarrier { forward: bool, backward: bool },
     /// `body`, run by each device on its part, along the axes `manual`, of each operand, for its part of each result.
     /// Along other axes it is as any part of the program.
     Manual { body: usize, inputs: Vec<Sharding>, outputs: Vec<Sharding>, manual: Vec<Axis> },
@@ -604,6 +606,23 @@ impl Program {
     }
 }
 
+enum RoundtripAxes {
+    Parsed(Module, Vec<AttrId>),
+    Native(Vec<AttrId>),
+}
+
+struct RoundtripBoundary {
+    shardings: Option<(Vec<Sharding>, Option<crate::sharding::Mesh>)>,
+    manual_axes: Option<RoundtripAxes>,
+}
+
+#[derive(Default)]
+struct RoundtripManuals {
+    g2l: HashMap<(usize, usize), RoundtripBoundary>,
+    l2g: HashMap<(usize, usize), RoundtripBoundary>,
+    call_axes: HashMap<(usize, usize), RoundtripAxes>,
+}
+
 /// Bodies still to be filled, each from a block of the module.
 struct Builder {
     module: Module,
@@ -620,6 +639,8 @@ struct Builder {
     no_fusion: BTreeSet<Value>,
     /// Explicit result shardings carried by `stablehlo.custom_call @xla.sdy.FuncResultSharding`.
     func_result_shardings: HashMap<Value, Sharding>,
+    /// Round-tripped `GlobalToLocalShape`/`LocalToGlobalShape`/call `manual_axes` metadata.
+    roundtrip_manuals: RoundtripManuals,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -642,6 +663,7 @@ impl Builder {
         let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
         let no_fusion = BTreeSet::new();
         let func_result_shardings = HashMap::new();
+        let roundtrip_manuals = RoundtripManuals::default();
         let (replicas, partitions) = (1, 1);
         Self {
             module,
@@ -652,6 +674,7 @@ impl Builder {
             origins,
             no_fusion,
             func_result_shardings,
+            roundtrip_manuals,
             values,
             bodies,
             open,
@@ -763,6 +786,7 @@ impl Builder {
             no_fusion: self.no_fusion,
             links,
         };
+        recover_roundtrip_manuals(&mut program, &self.meshes, &self.module, &self.roundtrip_manuals)?;
         own_constants(&mut program);
         program.checked()
     }
@@ -1027,7 +1051,9 @@ impl Builder {
             return invalid("a body returns nothing");
         };
         for op in ops {
+            let at = self.bodies[body].nodes.len();
             let node = self.node(*op)?;
+            self.record_roundtrip_manual(body, at, *op, &node)?;
             let mut nodes = self.composed(*op, node)?;
             for node in &nodes {
                 let splat = match (&node.op, &node.operands[..]) {
@@ -1556,6 +1582,34 @@ impl Builder {
                         Op::Constrain(sharding)
                     };
                     if ins == outs { Ok(op) } else { misshapen() }
+                }
+                "sdy.data_flow_edge" => {
+                    if ins.len() != 1 || ins != outs {
+                        return misshapen();
+                    }
+                    let op = if let Some(attr) = self.attr(op, "sharding") {
+                        let sharding = self.meshes.sharding(&self.module, attr)?;
+                        if ins[0].dims.is_empty() && sharding.dims.is_empty() {
+                            Op::Same
+                        } else {
+                            Op::Constrain(sharding)
+                        }
+                    } else {
+                        Op::Same
+                    };
+                    Ok(op)
+                }
+                "sdy.propagation_barrier" => {
+                    if ins.len() != 1 || ins != outs {
+                        return misshapen();
+                    }
+                    let (forward, backward) = match self.value(op, "allowed_direction")? {
+                        Attr::Case(dir) if dir == "NONE" => (false, false),
+                        Attr::Case(dir) if dir == "FORWARD" => (true, false),
+                        Attr::Case(dir) if dir == "BACKWARD" => (false, true),
+                        _ => return self.unfit(op, "allowed_direction"),
+                    };
+                    Ok(Op::PropagationBarrier { forward, backward })
                 }
                 "sdy.constant" => match (ins, outs) {
                     ([], [out]) => self.dense_constant(op, name, out)?.map_or_else(misshapen, Ok),
@@ -2132,13 +2186,87 @@ impl Builder {
             Some(Attr::Array(axes)) => self.meshes.manual(&self.module, axes, &lists)?,
             _ => return self.unfit(op, "manual_axes"),
         };
-        // Within a dimension, a device's own part is of parts next to each other only if the others divide that further.
-        let is_own = |axis: &Axis| manual.iter().any(|own| axis.is_in(*own));
-        let mut dims = inputs.iter().chain(&outputs).flat_map(|sharding| &sharding.dims);
-        if !dims.all(|dim| dim.axes.is_sorted_by_key(|axis| !is_own(axis))) {
+        if !manual_axes_valid(&inputs, &outputs, &manual) {
             return self.unfit(op, "manual_axes");
         }
         Ok(Op::Manual { body: self.region(op, 0)?, inputs, outputs, manual })
+    }
+
+    fn parse_roundtrip_axes(&self, op: OpId) -> Result<Option<RoundtripAxes>, Error> {
+        if let Some(raw) = field(self.frontend_attrs(op), "xla.sdy.manual_axes") {
+            let Attr::String(text) = &self.module.attrs[raw] else {
+                return self.unfit(op, "xla.sdy.manual_axes");
+            };
+            let (parsed, attr_id) = crate::read::parse_attr(text)
+                .map_err(|why| Error::invalid(format!("xla.sdy.manual_axes: {why}")))?;
+            let Attr::Array(attrs) = parsed.attrs[attr_id].clone() else {
+                return self.unfit(op, "xla.sdy.manual_axes");
+            };
+            return Ok(Some(RoundtripAxes::Parsed(parsed, attrs)));
+        }
+        if let Some(attr) = self.attr(op, "sdy.manual_axes").or_else(|| self.attr(op, "xla.sdy.manual_axes")) {
+            let Attr::Array(attrs) = &self.module.attrs[attr] else {
+                return self.unfit(op, "manual_axes");
+            };
+            return Ok(Some(RoundtripAxes::Native(attrs.clone())));
+        }
+        Ok(None)
+    }
+
+    fn parse_roundtrip_shardings(
+        &self,
+        op: OpId,
+        frontend_key: &str,
+        native_key: Option<&str>,
+    ) -> Result<Option<(Vec<Sharding>, Option<crate::sharding::Mesh>)>, Error> {
+        if let Some(raw) = field(self.frontend_attrs(op), frontend_key) {
+            let Attr::String(text) = &self.module.attrs[raw] else {
+                return self.unfit(op, frontend_key);
+            };
+            let (parsed, attr_id) = crate::read::parse_attr(text)
+                .map_err(|why| Error::invalid(format!("{frontend_key}: {why}")))?;
+            let shardings = self.meshes.shardings(&parsed, attr_id)?;
+            let mesh = self.meshes.sharding_list_mesh(&parsed, attr_id)?;
+            return Ok(Some((shardings, mesh)));
+        }
+        if let Some(key) = native_key
+            && let Some(attr) = self.attr(op, key)
+        {
+            let shardings = self.meshes.shardings(&self.module, attr)?;
+            let mesh = self.meshes.sharding_list_mesh(&self.module, attr)?;
+            return Ok(Some((shardings, mesh)));
+        }
+        Ok(None)
+    }
+
+    /// Records Shardy round-trip manual-computation boundary metadata (`xla.sdy.GlobalToLocalShape`,
+    /// `xla.sdy.LocalToGlobalShape`, and `func.call` `manual_axes`) so `recover_roundtrip_manuals`
+    /// can reconstruct the original `Op::Manual` after all function bodies are built.
+    fn record_roundtrip_manual(&mut self, body: usize, at: usize, op: OpId, node: &Node) -> Result<(), Error> {
+        match &node.op {
+            Op::Call { .. } => {
+                if let Some(axes) = self.parse_roundtrip_axes(op)? {
+                    self.roundtrip_manuals.call_axes.insert((body, at), axes);
+                }
+            }
+            Op::Unknown(_) if self.module.ops[op].name == "stablehlo.custom_call" => {
+                match self.text(op, "call_target_name").ok().as_deref() {
+                    Some("xla.sdy.GlobalToLocalShape") => {
+                        let shardings = self.parse_roundtrip_shardings(op, "xla.sdy.in_shardings", None)?;
+                        let manual_axes = self.parse_roundtrip_axes(op)?;
+                        self.roundtrip_manuals.g2l.insert((body, at), RoundtripBoundary { shardings, manual_axes });
+                    }
+                    Some("xla.sdy.LocalToGlobalShape") => {
+                        let shardings = self.parse_roundtrip_shardings(op, "xla.sdy.out_shardings", Some("sdy.sharding"))?;
+                        let manual_axes = self.parse_roundtrip_axes(op)?;
+                        self.roundtrip_manuals.l2g.insert((body, at), RoundtripBoundary { shardings, manual_axes });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Whether `a` and `b` denote the same tensor `(dims, element)` regardless of distinct MLIR
@@ -3069,6 +3197,277 @@ impl Builder {
     }
 }
 
+/// Within a dimension, a device's own manual axes must precede any auto-sharded axes.
+fn manual_axes_valid(inputs: &[Sharding], outputs: &[Sharding], manual: &[Axis]) -> bool {
+    let is_own = |axis: &Axis| manual.iter().any(|own| axis.is_in(*own));
+    inputs
+        .iter()
+        .chain(outputs)
+        .flat_map(|sharding| &sharding.dims)
+        .all(|dim| dim.axes.is_sorted_by_key(|axis| !is_own(axis)))
+}
+
+/// Reconstructs `Op::Manual` nodes from Shardy round-trip `GlobalToLocalShape -> func.call ->
+/// LocalToGlobalShape` sequences (mirroring XLA's `sdy_round_trip/shard_map_import.cc`).
+fn recover_roundtrip_manuals(
+    program: &mut Program,
+    meshes: &Meshes,
+    module: &Module,
+    manuals: &RoundtripManuals,
+) -> Result<(), Error> {
+    if manuals.g2l.is_empty() && manuals.l2g.is_empty() && manuals.call_axes.is_empty() {
+        return Ok(());
+    }
+    let mut use_counts: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        for node in &body.nodes {
+            for &v in node.operands.iter().chain(&node.captures) {
+                *use_counts.entry(v).or_insert(0) += 1;
+            }
+        }
+        for &v in &body.results {
+            *use_counts.entry(v).or_insert(0) += 1;
+        }
+    }
+    // Count how many non-rewritten sites reference each body so single-use manual bodies can be
+    // moved directly while shared bodies are cloned with fresh SSA IDs.
+    let mut claimed_bodies: HashSet<usize> = HashSet::new();
+    let mut call_refs: HashMap<usize, usize> = HashMap::new();
+    for body in &program.bodies {
+        for node in &body.nodes {
+            if let Op::Call { function } = node.op {
+                *call_refs.entry(program.functions[function].body).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut copier: Option<crate::flat::Copier> = None;
+    let body_count = program.bodies.len();
+    for body_idx in 0..body_count {
+        let node_count = program.bodies[body_idx].nodes.len();
+        let mut def_at: HashMap<Value, usize> = HashMap::with_capacity(node_count);
+        let mut single_consumer: HashMap<Value, usize> = HashMap::with_capacity(node_count);
+        for (nth, node) in program.bodies[body_idx].nodes.iter().enumerate() {
+            for &r in &node.results {
+                def_at.insert(r, nth);
+            }
+            for &op_v in &node.operands {
+                if use_counts.get(&op_v).copied() == Some(1) {
+                    single_consumer.insert(op_v, nth);
+                }
+            }
+        }
+        let mut removed: HashSet<usize> = HashSet::new();
+        let mut replacements: HashMap<usize, Node> = HashMap::new();
+        for call_idx in 0..node_count {
+            if removed.contains(&call_idx) {
+                continue;
+            }
+            let Op::Call { function } = program.bodies[body_idx].nodes[call_idx].op else {
+                continue;
+            };
+            let call_operands = program.bodies[body_idx].nodes[call_idx].operands.clone();
+            let call_results = program.bodies[body_idx].nodes[call_idx].results.clone();
+            // Trace operands backward through single-use `Op::Same` (e.g. VHLO conversion casts)
+            // to a single `GlobalToLocalShape` producer.
+            let mut g2l_idx: Option<usize> = None;
+            let mut g2l_sames: Vec<usize> = Vec::new();
+            let mut g2l_ok = true;
+            if !call_operands.is_empty() {
+                let mut traced = Vec::with_capacity(call_operands.len());
+                for &arg in &call_operands {
+                    let mut cur = arg;
+                    while let Some(&n_idx) = def_at.get(&cur) {
+                        if !removed.contains(&n_idx)
+                            && use_counts.get(&cur).copied() == Some(1)
+                            && matches!(program.bodies[body_idx].nodes[n_idx].op, Op::Same)
+                        {
+                            g2l_sames.push(n_idx);
+                            cur = program.bodies[body_idx].nodes[n_idx].operands[0];
+                        } else {
+                            break;
+                        }
+                    }
+                    traced.push(cur);
+                }
+                if let Some(&cand) = def_at.get(&traced[0])
+                    && !removed.contains(&cand)
+                    && manuals.g2l.contains_key(&(body_idx, cand))
+                    && program.bodies[body_idx].nodes[cand].results == traced
+                    && traced.iter().all(|v| use_counts.get(v).copied() == Some(1))
+                {
+                    g2l_idx = Some(cand);
+                } else {
+                    g2l_ok = false;
+                }
+            }
+            // Trace results forward through single-use `Op::Same` to a single `LocalToGlobalShape`
+            // consumer.
+            let mut l2g_idx: Option<usize> = None;
+            let mut l2g_sames: Vec<usize> = Vec::new();
+            let mut l2g_ok = true;
+            if !call_results.is_empty() {
+                let mut traced = Vec::with_capacity(call_results.len());
+                for &res in &call_results {
+                    let mut cur = res;
+                    while let Some(&c_idx) = single_consumer.get(&cur) {
+                        if !removed.contains(&c_idx)
+                            && matches!(program.bodies[body_idx].nodes[c_idx].op, Op::Same)
+                        {
+                            l2g_sames.push(c_idx);
+                            cur = program.bodies[body_idx].nodes[c_idx].results[0];
+                        } else {
+                            break;
+                        }
+                    }
+                    traced.push(cur);
+                }
+                if let Some(&cand) = single_consumer.get(&traced[0])
+                    && !removed.contains(&cand)
+                    && manuals.l2g.contains_key(&(body_idx, cand))
+                    && program.bodies[body_idx].nodes[cand].operands == traced
+                    && traced.iter().all(|v| use_counts.get(v).copied() == Some(1))
+                {
+                    l2g_idx = Some(cand);
+                } else {
+                    l2g_ok = false;
+                }
+            }
+            let call_axes = manuals.call_axes.get(&(body_idx, call_idx));
+            if !g2l_ok || !l2g_ok || (g2l_idx.is_none() && l2g_idx.is_none() && call_axes.is_none()) {
+                continue;
+            }
+            let g2l_meta = g2l_idx.and_then(|i| manuals.g2l.get(&(body_idx, i)));
+            let l2g_meta = l2g_idx.and_then(|i| manuals.l2g.get(&(body_idx, i)));
+            let mut global_ins = g2l_idx
+                .map(|i| program.bodies[body_idx].nodes[i].operands.clone())
+                .unwrap_or_default();
+            let global_outs = l2g_idx
+                .map(|i| program.bodies[body_idx].nodes[i].results.clone())
+                .unwrap_or_default();
+            let mut wrapper_constrains: Vec<usize> = Vec::new();
+            let (inputs, in_mesh) = match g2l_meta.and_then(|m| m.shardings.as_ref()) {
+                Some((sh, mesh)) => {
+                    if sh.len() != global_ins.len() {
+                        return invalid("xla.sdy.in_shardings count mismatches GlobalToLocalShape operands");
+                    }
+                    (sh.clone(), mesh.as_ref())
+                }
+                None if !global_ins.is_empty() => {
+                    // HloShardingV3 fallback (`takeGlobalInShardings` in shard_map_import.cc):
+                    // recover per-operand `@Sharding` (`Op::Constrain`) wrappers around `g2l`.
+                    let mut sh = Vec::with_capacity(global_ins.len());
+                    let mut unwrapped = Vec::with_capacity(global_ins.len());
+                    let mut all_wrapped = true;
+                    for &v in &global_ins {
+                        if let Some(&n_idx) = def_at.get(&v)
+                            && !removed.contains(&n_idx)
+                            && let Op::Constrain(s) = &program.bodies[body_idx].nodes[n_idx].op
+                        {
+                            sh.push(s.clone());
+                            unwrapped.push(program.bodies[body_idx].nodes[n_idx].operands[0]);
+                            let g2l_uses = global_ins.iter().filter(|&&o| o == v).count();
+                            if use_counts.get(&v).copied() == Some(g2l_uses) {
+                                wrapper_constrains.push(n_idx);
+                            }
+                        } else {
+                            all_wrapped = false;
+                            break;
+                        }
+                    }
+                    if !all_wrapped {
+                        return invalid("xla.sdy.GlobalToLocalShape has no xla.sdy.in_shardings");
+                    }
+                    global_ins = unwrapped;
+                    (sh, None)
+                }
+                None => (Vec::new(), None),
+            };
+            let (outputs, out_mesh) = match l2g_meta.and_then(|m| m.shardings.as_ref()) {
+                Some((sh, mesh)) => {
+                    if sh.len() != global_outs.len() {
+                        return invalid("xla.sdy.out_shardings count mismatches LocalToGlobalShape results");
+                    }
+                    (sh.clone(), mesh.as_ref())
+                }
+                None if !global_outs.is_empty() => {
+                    return invalid("xla.sdy.LocalToGlobalShape has no xla.sdy.out_shardings");
+                }
+                None => (Vec::new(), None),
+            };
+            let axes_src = g2l_meta
+                .and_then(|m| m.manual_axes.as_ref())
+                .or_else(|| l2g_meta.and_then(|m| m.manual_axes.as_ref()))
+                .or(call_axes);
+            let manual = match axes_src {
+                Some(RoundtripAxes::Parsed(parsed, attrs)) => meshes.manual_in(in_mesh.or(out_mesh), parsed, attrs)?,
+                Some(RoundtripAxes::Native(attrs)) => meshes.manual_in(in_mesh.or(out_mesh), module, attrs)?,
+                None => Vec::new(),
+            };
+            if !manual_axes_valid(&inputs, &outputs, &manual) {
+                return invalid("xla.sdy.manual_axes must precede auto-sharded axes");
+            }
+            let callee_body = program.functions[function].body;
+            let main_body = program.functions[program.main].body;
+            let manual_body = if callee_body != main_body
+                && claimed_bodies.insert(callee_body)
+                && call_refs.get(&callee_body).copied().unwrap_or(0) <= 1
+            {
+                callee_body
+            } else {
+                let c = copier.get_or_insert_with(|| crate::flat::Copier::new(program));
+                let src_args = program.bodies[callee_body].args.clone();
+                let src_nodes = program.bodies[callee_body].nodes.clone();
+                let src_results = program.bodies[callee_body].results.clone();
+                let mut new_args = Vec::with_capacity(src_args.len());
+                let mut names = HashMap::with_capacity(src_args.len());
+                for arg in src_args {
+                    let fresh = crate::flat::value(program, program.values[arg].clone());
+                    names.insert(arg, fresh);
+                    new_args.push(fresh);
+                }
+                let copied = c.copy(program, &src_nodes, names);
+                let new_results = src_results
+                    .into_iter()
+                    .map(|v| copied.names.get(&v).copied().unwrap_or(v))
+                    .collect();
+                program.bodies.push(Body { args: new_args, nodes: copied.nodes, results: new_results });
+                program.bodies.len() - 1
+            };
+            if let Some(i) = g2l_idx {
+                removed.insert(i);
+            }
+            if let Some(i) = l2g_idx {
+                removed.insert(i);
+            }
+            removed.extend(g2l_sames);
+            removed.extend(l2g_sames);
+            removed.extend(wrapper_constrains);
+            replacements.insert(
+                call_idx,
+                Node {
+                    op: Op::Manual { body: manual_body, inputs, outputs, manual },
+                    operands: global_ins,
+                    results: global_outs,
+                    captures: Vec::new(),
+                },
+            );
+        }
+        if !replacements.is_empty() {
+            let old = std::mem::take(&mut program.bodies[body_idx].nodes);
+            let mut next = Vec::with_capacity(old.len());
+            for (idx, node) in old.into_iter().enumerate() {
+                if let Some(replacement) = replacements.remove(&idx) {
+                    next.push(replacement);
+                } else if !removed.contains(&idx) {
+                    next.push(node);
+                }
+            }
+            program.bodies[body_idx].nodes = next;
+        }
+    }
+    Ok(())
+}
+
 /// Whether the operation `name` gives back a scalar that it takes.
 fn is_nothing(name: &str) -> bool {
     matches!(name, "sdy.sharding_constraint" | "builtin.unrealized_conversion_cast")
@@ -3545,13 +3944,8 @@ mod tests {
                 let program = Program::read(&crate::fixtures::read(&format!("{name}.{form}")));
                 let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
                 let unknown = program.unknown();
-                // Only `manual` in plain VHLO still relies on round-trip GlobalToLocalShape/LocalToGlobalShape.
                 let split = matches!(*name, "manual" | "quantized" | "sharded");
-                assert_eq!(
-                    unknown.is_empty(),
-                    *name != "manual" || form != "1.9.0.plain.mlirbc",
-                    "{name}.{form}: {unknown:?}"
-                );
+                assert!(unknown.is_empty(), "{name}.{form}: {unknown:?}");
                 assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
             }
         }
@@ -3561,6 +3955,23 @@ mod tests {
         let param_shardings = |p: &Program| p.main().params.iter().map(|a| a.sharding.clone()).collect::<Vec<_>>();
         assert_eq!(param_shardings(&sharded_plain), param_shardings(&sharded_generic));
         assert_eq!(sharded_plain.main().results, sharded_generic.main().results);
+
+        // Plain VHLO 1.9.0 round-trip `GlobalToLocalShape -> call -> LocalToGlobalShape`
+        // reconstructs the exact same `Op::Manual` contract as `manual.generic.mlir`.
+        let manual_generic = Program::read(&crate::fixtures::read("manual.generic.mlir")).unwrap();
+        let manual_plain = Program::read(&crate::fixtures::read("manual.1.9.0.plain.mlirbc")).unwrap();
+        let manual_contract = |p: &Program| {
+            p.bodies[p.main().body]
+                .nodes
+                .iter()
+                .filter_map(|n| match &n.op {
+                    Op::Manual { inputs, outputs, manual, .. } => Some((inputs.clone(), outputs.clone(), manual.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(manual_contract(&manual_plain), manual_contract(&manual_generic));
+        assert_eq!(manual_contract(&manual_plain).len(), 1);
     }
 
     /// A module whose main takes and returns `ty`, computing `body` from `%a`.
