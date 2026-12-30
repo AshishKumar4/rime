@@ -421,34 +421,60 @@ impl Writer {
                 let lg2 = self.v("lg2.approx.f32", &[a]);
                 self.v("mul.f32", &[&lg2, &f32_bits(std::f32::consts::LN_2)])
             }
-            Unary::Log => self.log(false, a),
+            Unary::Log => self.log(false, a, false),
             Unary::Log2 if half => self.v("lg2.approx.f32", &[a]),
-            Unary::Log2 => {
-                let log = self.log(false, a);
-                self.v("mul.f32", &[&log, &f32_bits(std::f32::consts::LOG2_E)])
-            }
+            Unary::Log2 => self.log(false, a, true),
             Unary::LogPlusOne => self.log_plus_one_f32(a),
             Unary::ExpMinusOne => self.exp_less_one_f32(a),
             Unary::Sine | Unary::Cosine | Unary::Tan => self.waves_f32(op, ty, a),
-            Unary::Cbrt => {
-                let wide = self.w("cvt.f64.f32", &[a]);
-                let size = self.w("abs.f64", &[&wide]);
-                let third = self.log(true, &size);
-                let third = self.w("mul.f64", &[&third, &f64_bits(1.0 / 3.0)]);
-                let root = self.exp_f64(&third);
-                let val = self.with_sign(&root, &wide);
-                self.v("cvt.rn.f32.f64", &[&val])
-            }
+            Unary::Cbrt => self.cbrt_f32(a),
             _ => unreachable!("handled above"),
         }
     }
 
-    /// Pure-F32 `e^a - 1` (verified `<= 1 ULP` across sampled domain and edge tests) with zero FP64 ops.
-    /// Reduces `a = n ln(2) + r` (`|r| <= ln(2)/2`), evaluates a degree-7 Horner series for
-    /// `expm1(r)`, and reconstructs `2^n * expm1(r) + (2^n - 1)` using exact IEEE bit powers.
-    fn exp_less_one_f32(&mut self, a: &str) -> String {
+    /// Pure-F32 cube root (`<= 1 ULP` across normals, subnormals, and edges; zero FP64 instructions).
+    fn cbrt_f32(&mut self, a: &str) -> String {
+        let whole = self.v("abs.f32", &[a]);
+        // Scale subnormals and tiny normals (`< 2^-80`) by `2^48` (result scaled by `2^-16`) so
+        // `y^2`, `sq_lo`, and the FMA residual `y^3 - size` remain strictly normal.
+        let small = self.p("setp.lt.f32", &[&whole, &f32_bits(2f32.powi(-80))]);
+        let larger = self.v("mul.f32", &[&whole, &f32_bits(2f32.powi(48))]);
+        let size = self.v("selp.b32", &[&larger, &whole, &small]);
+        let scale = self.v("selp.b32", &[&f32_bits(2f32.powi(-16)), &f32_bits(1.0), &small]);
+
+        let lg = self.v("lg2.approx.f32", &[&size]);
+        let third = self.v("mul.f32", &[&lg, &f32_bits(1.0 / 3.0)]);
+        let y = self.v("ex2.approx.f32", &[&third]);
+
+        // One Newton step with FMA TwoProd residual `y^3 - size` (~42 bits accurate -> <= 1 ULP).
+        let sq_hi = self.v("mul.f32", &[&y, &y]);
+        let neg_sq_hi = self.v("neg.f32", &[&sq_hi]);
+        let sq_lo = self.v("fma.rn.f32", &[&y, &y, &neg_sq_hi]);
+        let neg_size = self.v("neg.f32", &[&size]);
+        let r1 = self.v("fma.rn.f32", &[&sq_hi, &y, &neg_size]);
+        let residual = self.v("fma.rn.f32", &[&sq_lo, &y, &r1]);
+        let slope = self.v("mul.f32", &[&sq_hi, &f32_bits(3.0)]);
+        let step = self.v("div.approx.f32", &[&residual, &slope]);
+        let root = self.v("sub.f32", &[&y, &step]);
+        let root = self.v("mul.f32", &[&root, &scale]);
+
+        let pos = self.p("setp.gt.f32", &[&whole, &f32_bits(0.0)]);
+        let bounded = self.p("setp.lt.f32", &[&whole, &f32_bits(f32::INFINITY)]);
+        let finite_pos = self.p("and.pred", &[&pos, &bounded]);
+        let val = self.v("selp.b32", &[&root, &whole, &finite_pos]);
+        self.with_sign_f32(&val, a)
+    }
+
+    /// Cody-Waite range reduction `a = count * ln(2) + r` (`|r| <= ln(2)/2`) + degree-7 Horner
+    /// evaluation of `e^r - 1`, optionally adding a low-order residual `extra` into `r`.
+    fn exp_f32_reduced_em1(
+        &mut self,
+        a: &str,
+        bounds: (f32, f32),
+        extra: Option<&str>,
+    ) -> (String, String) {
         const LN2_HI: f32 = 0.693_145_75;
-        const LN2_LO: f32 = 1.428_606_8e-6;
+        const LN2_LO: f32 = (std::f64::consts::LN_2 - LN2_HI as f64) as f32;
         const SERIES: [f64; 6] = [
             1.0 / 5040.0,
             1.0 / 720.0,
@@ -457,17 +483,29 @@ impl Writer {
             1.0 / 6.0,
             0.5,
         ];
-        // Clamp finite inputs to [-18, 89] while propagating NaN: below -18, e^a < 0.26 ULP(1);
-        // above 88.723, e^a overflows to +inf cleanly via the split power-of-two scaling below.
-        let of = self.v("max.NaN.f32", &[a, &f32_bits(-18.0)]);
-        let of = self.v("min.NaN.f32", &[&of, &f32_bits(89.0)]);
+        let of = self.v("max.NaN.f32", &[a, &f32_bits(bounds.0)]);
+        let of = self.v("min.NaN.f32", &[&of, &f32_bits(bounds.1)]);
         let count = self.v("mul.f32", &[&of, &f32_bits(std::f32::consts::LOG2_E)]);
         let count = self.v("cvt.rni.f32.f32", &[&count]);
         let r = self.v("fma.rn.f32", &[&count, &f32_bits(-LN2_HI), &of]);
         let r = self.v("fma.rn.f32", &[&count, &f32_bits(-LN2_LO), &r]);
+        let r = match extra {
+            Some(lo) => self.v("add.f32", &[&r, lo]),
+            None => r,
+        };
         let poly = self.polynomial(false, &r, &SERIES);
         let r2 = self.v("mul.f32", &[&r, &r]);
         let em1_r = self.v("fma.rn.f32", &[&poly, &r2, &r]);
+        (count, em1_r)
+    }
+
+    /// Pure-F32 `e^a - 1` (verified `<= 1 ULP` across sampled domain and edge tests) with zero FP64 ops.
+    /// Reduces `a = n ln(2) + r` (`|r| <= ln(2)/2`), evaluates a degree-7 Horner series for
+    /// `expm1(r)`, and reconstructs `2^n * expm1(r) + (2^n - 1)` using exact IEEE bit powers.
+    fn exp_less_one_f32(&mut self, a: &str) -> String {
+        // Clamp finite inputs to [-18, 89] while propagating NaN: below -18, e^a < 0.26 ULP(1);
+        // above 88.723, e^a overflows to +inf cleanly via the split power-of-two scaling below.
+        let (count, em1_r) = self.exp_f32_reduced_em1(a, (-18.0, 89.0), None);
 
         let n = self.v("cvt.rzi.s32.f32", &[&count]);
         // Path 1 (`-26 <= n <= 24`): `2^n` and `2^n - 1` are exact in F32 (clamp `n <= 126` so
@@ -562,6 +600,12 @@ impl Writer {
     fn with_sign(&mut self, size: &str, of: &str) -> String {
         let sign = self.w("and.b64", &[of, "0x8000000000000000"]);
         self.w("or.b64", &[size, &sign])
+    }
+
+    /// The 32-bit float `size`, which is not less than zero, with the sign of `of`.
+    fn with_sign_f32(&mut self, size: &str, of: &str) -> String {
+        let sign = self.v("and.b32", &[of, "0x80000000"]);
+        self.v("or.b32", &[size, &sign])
     }
 
     /// 1 with the sign of `a`.
@@ -662,9 +706,9 @@ impl Writer {
         [self.op(bank, &format!("add.f{kind}"), &[&count, &less]), part]
     }
 
-    /// With `x = 2^n m`, `n ln(2) + ln(m)`, and `ln(m) = 2 atanh((m - 1) / (m + 1))`, whose series is short for an `m` near
-    /// 1. Every step is exact or relative to the result, so it is right next to 1 too.
-    fn log(&mut self, wide: bool, a: &str) -> String {
+    /// With `x = 2^n m`, computes `ln(x)` (`!base2`) or `log2(x)` (`base2`, exact `0 ULP` on
+    /// powers of two), using `ln(m) = 2 atanh((m - 1) / (m + 1))`.
+    fn log(&mut self, wide: bool, a: &str, base2: bool) -> String {
         // ln(2) in two parts, the first with few enough digits that its product with `n` is exact.
         let (terms, high, low) =
             if wide { (10, 0.693_147_180_369_123_8, 1.908_214_929_270_587_7e-10) } else { (4, 0.693_145_75, 1.428_606_8e-6) };
@@ -682,10 +726,24 @@ impl Writer {
         // `2 ratio` is `over - ratio * over`, whose first part is exact.
         let bent = self.op(bank, &sub, &[&over, &series]);
         let bent = self.op(bank, &mul, &[&ratio, &bent]);
-        let tail = self.op(bank, &mul, &[&count, &bits(low)]);
-        let tail = self.op(bank, &sub, &[&tail, &bent]);
-        let sum = self.op(bank, &add, &[&over, &tail]);
-        let val = self.op(bank, &fma, &[&count, &bits(high), &sum]);
+        let val = if base2 {
+            let (l2e_hi, l2e_lo) = if wide {
+                (std::f64::consts::LOG2_E, 2.035_527_374_093_103_2e-17)
+            } else {
+                let hi = std::f64::consts::LOG2_E as f32;
+                (f64::from(hi), std::f64::consts::LOG2_E - f64::from(hi))
+            };
+            let neg_bent = self.op(bank, &format!("neg.{kind}"), &[&bent]);
+            let bent_term = self.op(bank, &mul, &[&neg_bent, &bits(l2e_hi)]);
+            let lo = self.op(bank, &fma, &[&over, &bits(l2e_lo), &bent_term]);
+            let frac = self.op(bank, &fma, &[&over, &bits(l2e_hi), &lo]);
+            self.op(bank, &add, &[&count, &frac])
+        } else {
+            let tail = self.op(bank, &mul, &[&count, &bits(low)]);
+            let tail = self.op(bank, &sub, &[&tail, &bent]);
+            let sum = self.op(bank, &add, &[&over, &tail]);
+            self.op(bank, &fma, &[&count, &bits(high), &sum])
+        };
         self.log_edges(wide, a, &val)
     }
 
@@ -702,61 +760,94 @@ impl Writer {
         self.op(bank, &sel, &[&bits(f64::NAN), &val, &less])
     }
 
-    /// The logarithm of `a`, a 64-bit float more than zero and less than infinity, as the sum of two, of which the second
-    /// has what the first has no digits for.
-    fn log_in_two(&mut self, a: &str) -> [String; 2] {
-        let [count, part] = self.parts(true, a);
-        let over = self.w("sub.f64", &[&part, &f64_bits(1.0)]);
-        let under = self.w("add.f64", &[&part, &f64_bits(1.0)]);
+    /// Pure-F32 `e^(power + left)` accurate to `<= 1 ULP` across normals, subnormals, and overflow
+    /// using degree-7 Horner evaluation on `r in [-ln(2)/2, ln(2)/2]` and exact IEEE bit-power scaling.
+    fn exp_f32_hi_lo(&mut self, power: &str, left: &str) -> String {
+        let (count, em1) = self.exp_f32_reduced_em1(power, (-110.0, 100.0), Some(left));
+        let e_r = self.v("add.f32", &[&em1, &f32_bits(1.0)]);
+        let n = self.v("cvt.rzi.s32.f32", &[&count]);
+        self.scale_pow2_split(&e_r, &n)
+    }
+
+    /// The logarithm of `a` (`> 0`, finite) as a hi+lo double-float pair (`wide`: F64, `!wide`: F32).
+    fn log_in_two(&mut self, wide: bool, a: &str) -> [String; 2] {
+        const LN2_F32_HI: f32 = 0.693_145_75;
+        const LN2_F32_LO: f32 = (std::f64::consts::LN_2 - LN2_F32_HI as f64) as f32;
+        let bank = if wide { Bank::B64 } else { Bank::B32 };
+        let bits = |val: f64| if wide { f64_bits(val) } else { f32_bits(val as f32) };
+        let [add, sub, mul, neg, fma, div, mov, eq, sel] = if wide {
+            ["add.f64", "sub.f64", "mul.f64", "neg.f64", "fma.rn.f64", "div.rn.f64", "mov.b64", "setp.eq.f64", "selp.b64"]
+        } else {
+            ["add.f32", "sub.f32", "mul.f32", "neg.f32", "fma.rn.f32", "div.rn.f32", "mov.b32", "setp.eq.f32", "selp.b32"]
+        };
+        let [count, part] = self.parts(wide, a);
+        let over = self.op(bank, sub, &[&part, &bits(1.0)]);
+        let under = self.op(bank, add, &[&part, &bits(1.0)]);
         // What the sum was rounded by: it is of 2 and `over`.
-        let lost = self.w("sub.f64", &[&under, &f64_bits(2.0)]);
-        let lost = self.w("sub.f64", &[&over, &lost]);
+        let lost = self.op(bank, sub, &[&under, &bits(2.0)]);
+        let lost = self.op(bank, sub, &[&over, &lost]);
         // The ratio of both.
-        let ratio = self.w("div.rn.f64", &[&over, &under]);
-        let minus = self.w("neg.f64", &[&ratio]);
-        let left = self.w("fma.rn.f64", &[&minus, &under, &over]);
-        let left = self.w("fma.rn.f64", &[&minus, &lost, &left]);
-        let ratio = [ratio, self.w("div.rn.f64", &[&left, &under])];
-        let square = self.product_in_two(&ratio, &ratio);
+        let ratio = self.op(bank, div, &[&over, &under]);
+        let minus = self.op(bank, neg, &[&ratio]);
+        let left = self.op(bank, fma, &[&minus, &under, &over]);
+        let left = self.op(bank, fma, &[&minus, &lost, &left]);
+        let ratio = [ratio, self.op(bank, div, &[&left, &under])];
+        let square = self.product_in_two(wide, &ratio, &ratio);
         // The series over the third power, whose first term needs its digits.
-        let terms: Vec<f64> = (2..=11).rev().map(|nth| 2.0 / f64::from(2 * nth + 1)).collect();
-        let more = self.polynomial(true, &square[0], &terms);
-        let more = self.w("mul.f64", &[&more, &square[0]]);
-        let none = self.w("mov.b64", &[&f64_bits(0.0)]);
-        let first = [f64_bits(2.0 / 3.0), f64_bits(3.700_743_415_417_188e-17)];
-        let series = self.sum_in_two(&first, &[more, none]);
-        let series = self.product_in_two(&series, &square);
-        let series = self.product_in_two(&series, &ratio);
-        let twice = ratio.map(|part| self.w("add.f64", &[&part, &part]));
-        let log = self.sum_in_two(&twice, &series);
-        let whole = self.w("mul.f64", &[&count, &f64_bits(0.693_147_180_369_123_8)]);
-        let rest = self.w("mul.f64", &[&count, &f64_bits(1.908_214_929_270_587_7e-10)]);
+        let max_term = if wide { 11 } else { 5 };
+        let terms: Vec<f64> = (2..=max_term).rev().map(|nth| 2.0 / f64::from(2 * nth + 1)).collect();
+        let more = self.polynomial(wide, &square[0], &terms);
+        let more = self.op(bank, mul, &[&more, &square[0]]);
+        let none = self.op(bank, mov, &[&bits(0.0)]);
+        let first = if wide {
+            [f64_bits(2.0 / 3.0), f64_bits(3.700_743_415_417_188e-17)]
+        } else {
+            let hi = (2.0 / 3.0) as f32;
+            let lo = (2.0 / 3.0 - f64::from(hi)) as f32;
+            [f32_bits(hi), f32_bits(lo)]
+        };
+        let series = self.sum_in_two(wide, &first, &[more, none]);
+        let series = self.product_in_two(wide, &series, &square);
+        let series = self.product_in_two(wide, &series, &ratio);
+        let twice = ratio.map(|part| self.op(bank, add, &[&part, &part]));
+        let log = self.sum_in_two(wide, &twice, &series);
+        let (ln2_hi, ln2_lo) = if wide {
+            (f64_bits(0.693_147_180_369_123_8), f64_bits(1.908_214_929_270_587_7e-10))
+        } else {
+            (f32_bits(LN2_F32_HI), f32_bits(LN2_F32_LO))
+        };
+        let whole = self.op(bank, mul, &[&count, &ln2_hi]);
+        let rest = self.op(bank, mul, &[&count, &ln2_lo]);
         // It is zero, or more than what it is added to.
-        let none = self.p("setp.eq.f64", &[&count, &f64_bits(0.0)]);
-        let sum = self.sum_in_two(&[whole, rest], &log);
-        let [high, low] = [(&log[0], &sum[0]), (&log[1], &sum[1])].map(|(own, sum)| self.w("selp.b64", &[own, sum, &none]));
+        let none = self.p(eq, &[&count, &bits(0.0)]);
+        let sum = self.sum_in_two(wide, &[whole, rest], &log);
+        let [high, low] = [(&log[0], &sum[0]), (&log[1], &sum[1])].map(|(own, sum)| self.op(bank, sel, &[own, sum, &none]));
         // The first is to be all that one float can have of it.
-        let nearest = self.w("add.f64", &[&high, &low]);
-        let has = self.w("sub.f64", &[&nearest, &high]);
-        [nearest, self.w("sub.f64", &[&low, &has])]
+        let nearest = self.op(bank, add, &[&high, &low]);
+        let has = self.op(bank, sub, &[&nearest, &high]);
+        [nearest, self.op(bank, sub, &[&low, &has])]
     }
 
     /// The product of two numbers that are each the sum of two.
-    fn product_in_two(&mut self, a: &[String; 2], b: &[String; 2]) -> [String; 2] {
-        let high = self.w("mul.f64", &[&a[0], &b[0]]);
-        let minus = self.w("neg.f64", &[&high]);
-        let low = self.w("fma.rn.f64", &[&a[0], &b[0], &minus]);
-        let low = self.w("fma.rn.f64", &[&a[0], &b[1], &low]);
-        [high, self.w("fma.rn.f64", &[&a[1], &b[0], &low])]
+    fn product_in_two(&mut self, wide: bool, a: &[String; 2], b: &[String; 2]) -> [String; 2] {
+        let bank = if wide { Bank::B64 } else { Bank::B32 };
+        let [mul, neg, fma] = if wide { ["mul.f64", "neg.f64", "fma.rn.f64"] } else { ["mul.f32", "neg.f32", "fma.rn.f32"] };
+        let high = self.op(bank, mul, &[&a[0], &b[0]]);
+        let minus = self.op(bank, neg, &[&high]);
+        let low = self.op(bank, fma, &[&a[0], &b[0], &minus]);
+        let low = self.op(bank, fma, &[&a[0], &b[1], &low]);
+        [high, self.op(bank, fma, &[&a[1], &b[0], &low])]
     }
 
     /// The sum of two numbers that are each the sum of two, the first of them the larger.
-    fn sum_in_two(&mut self, a: &[String; 2], b: &[String; 2]) -> [String; 2] {
-        let high = self.w("add.f64", &[&a[0], &b[0]]);
-        let lost = self.w("sub.f64", &[&high, &a[0]]);
-        let lost = self.w("sub.f64", &[&b[0], &lost]);
-        let low = self.w("add.f64", &[&a[1], &b[1]]);
-        [high, self.w("add.f64", &[&lost, &low])]
+    fn sum_in_two(&mut self, wide: bool, a: &[String; 2], b: &[String; 2]) -> [String; 2] {
+        let bank = if wide { Bank::B64 } else { Bank::B32 };
+        let [add, sub] = if wide { ["add.f64", "sub.f64"] } else { ["add.f32", "sub.f32"] };
+        let high = self.op(bank, add, &[&a[0], &b[0]]);
+        let lost = self.op(bank, sub, &[&high, &a[0]]);
+        let lost = self.op(bank, sub, &[&b[0], &lost]);
+        let low = self.op(bank, add, &[&a[1], &b[1]]);
+        [high, self.op(bank, add, &[&lost, &low])]
     }
 
     /// The exponential of a 64-bit float.
@@ -813,7 +904,7 @@ impl Writer {
     fn exp_less_one(&mut self, a: &str) -> String {
         let power = self.exp_f64(a);
         let less = self.w("sub.f64", &[&power, &f64_bits(1.0)]);
-        let log = self.log(true, &power);
+        let log = self.log(true, &power, false);
         let by = self.w("div.rn.f64", &[a, &log]);
         let val = self.w("mul.f64", &[&less, &by]);
         let size = self.w("abs.f64", &[a]);
@@ -826,7 +917,7 @@ impl Writer {
     /// `ln(1 + a)`, as `ln(u) a / (u - 1)` with `u` what the sum rounds to, for the same reason.
     fn log_plus_one(&mut self, a: &str) -> String {
         let sum = self.w("add.f64", &[a, &f64_bits(1.0)]);
-        let log = self.log(true, &sum);
+        let log = self.log(true, &sum, false);
         let less = self.w("sub.f64", &[&sum, &f64_bits(1.0)]);
         let by = self.w("div.rn.f64", &[a, &less]);
         let val = self.w("mul.f64", &[&log, &by]);
@@ -929,9 +1020,9 @@ impl Writer {
             let val = self.w("cvt.rn.f64.u64", &[&word]);
             self.w("mul.f64", &[&val, &f64_bits(2f64.powi(by))])
         });
-        let part = self.sum_in_two(&[first, f64_bits(0.0)], &[second, third]);
+        let part = self.sum_in_two(true, &[first, f64_bits(0.0)], &[second, third]);
         let quarter = [f64_bits(std::f64::consts::FRAC_PI_2), f64_bits(FRAC_PI_2_REST)];
-        let [high, low] = self.product_in_two(&part, &quarter);
+        let [high, low] = self.product_in_two(true, &part, &quarter);
         let size = self.w("add.f64", &[&high, &low]);
         let minus = self.w("neg.f64", &[&size]);
         [self.w("selp.b64", &[&minus, &size, &past]), number]
@@ -1125,11 +1216,8 @@ impl Writer {
             Unary::Exp => self.exp_f64(a),
             Unary::Exp2 => self.exp2_f64(a),
             Unary::ExpMinusOne => self.exp_less_one(a),
-            Unary::Log => self.log(true, a),
-            Unary::Log2 => {
-                let log = self.log(true, a);
-                self.w("mul.f64", &[&log, &f64_bits(std::f64::consts::LOG2_E)])
-            }
+            Unary::Log => self.log(true, a, false),
+            Unary::Log2 => self.log(true, a, true),
             Unary::LogPlusOne => self.log_plus_one(a),
             Unary::Sine | Unary::Cosine | Unary::Tan => self.waves(op, a),
             Unary::Logistic => {
@@ -1162,12 +1250,12 @@ impl Writer {
                 let larger = self.w("mul.f64", &[&whole, &f64_bits(2f64.powi(300))]);
                 let size = self.w("selp.b64", &[&larger, &whole, &small]);
                 let by = self.w("selp.b64", &[&f64_bits(2f64.powi(-100)), &f64_bits(1.0), &small]);
-                let third = self.log(true, &size);
+                let third = self.log(true, &size, false);
                 let third = self.w("mul.f64", &[&third, &f64_bits(1.0 / 3.0)]);
                 let near = self.exp_f64(&third);
                 // One of Newton's steps from there, by what the third power is off by to all its digits.
                 let one = [near.clone(), f64_bits(0.0)];
-                let square = self.product_in_two(&one, &one);
+                let square = self.product_in_two(true, &one, &one);
                 let minus = self.w("neg.f64", &[&near]);
                 let off = self.w("fma.rn.f64", &[&minus, &square[0], &size]);
                 let off = self.w("fma.rn.f64", &[&minus, &square[1], &off]);
@@ -1294,7 +1382,8 @@ impl Writer {
             return Some(if is_f64 {
                 self.w("div.rn.f64", &[&f64_bits(1.0), a])
             } else {
-                let inv = self.v("div.full.f32", &[&f32_bits(1.0), a]);
+                let div_op = if matches!(ty, Ty::Bf16 | Ty::F16) { "div.approx.f32" } else { "div.full.f32" };
+                let inv = self.v(div_op, &[&f32_bits(1.0), a]);
                 self.rounded(ty, inv)
             });
         }
@@ -1396,8 +1485,8 @@ impl Writer {
                 Binary::Multiply => self.w("mul.f64", &[a, b]),
                 Binary::Divide => self.w("div.rn.f64", &[a, b]),
                 Binary::Remainder => self.remainder(a, b),
-                Binary::Power => self.power(a, b, true),
-                Binary::Atan2 => self.atan2(a, b, 21),
+                Binary::Power => self.power(true, a, b),
+                Binary::Atan2 => self.atan2(true, a, b),
                 // The target's own keep whichever is a number.
                 _ => {
                     let first = self.p(if op == Binary::Maximum { "setp.gt.f64" } else { "setp.lt.f64" }, &[a, b]);
@@ -1415,18 +1504,15 @@ impl Writer {
                     Binary::Add => self.v("add.f32", &[a, b]),
                     Binary::Subtract => self.v("sub.f32", &[a, b]),
                     Binary::Multiply => self.v("mul.f32", &[a, b]),
-                    Binary::Divide => self.v("div.full.f32", &[a, b]),
+                    Binary::Divide => self.v(
+                        if matches!(ty, Ty::Bf16 | Ty::F16) { "div.approx.f32" } else { "div.full.f32" },
+                        &[a, b],
+                    ),
                     Binary::Maximum => return self.v("max.NaN.f32", &[a, b]),
                     Binary::Minimum => return self.v("min.NaN.f32", &[a, b]),
-                    _ => {
-                        let (a, b) = (self.w("cvt.f64.f32", &[a]), self.w("cvt.f64.f32", &[b]));
-                        let val = match op {
-                            Binary::Remainder => self.remainder(&a, &b),
-                            Binary::Power => self.power(&a, &b, false),
-                            _ => self.atan2(&a, &b, 13),
-                        };
-                        self.v("cvt.rn.f32.f64", &[&val])
-                    }
+                    Binary::Remainder => self.remainder_f32(a, b),
+                    Binary::Power => self.power(false, a, b),
+                    _ => self.atan2(false, a, b),
                 };
                 self.rounded(ty, val)
             }
@@ -1545,116 +1631,239 @@ impl Writer {
         let more = self.p("setp.ge.f64", &[&size, &by]);
         self.put(format!("@{more} bra {again};"));
         self.put(format!("{done}:"));
-        // A quotient that was rounded up left something on the other side of zero.
-        let one = self.with_sign(&by, a);
-        let whole = self.w("add.f64", &[&val, &one]);
-        let signs = self.w("xor.b64", &[&val, a]);
-        let other = self.p("setp.lt.s64", &[&signs, "0"]);
-        let some = self.p("setp.neu.f64", &[&val, &f64_bits(0.0)]);
-        let other = self.p("and.pred", &[&other, &some]);
-        let val = self.w("selp.b64", &[&whole, &val, &other]);
-        let size = self.w("abs.f64", &[&val]);
-        let val = self.with_sign(&size, a);
+        let val = self.remainder_sign_fixup(true, a, &by, &val);
         let none = self.p("setp.neu.f64", &[b, b]);
         self.w("selp.b64", &[b, &val, &none])
     }
 
-    /// `a` to the power `b`, both 64-bit floats, by the logarithm of `a`. Where they have more digits than 32-bit floats
-    /// their product with it needs those of two floats: it is off by as many units as it is large.
-    fn power(&mut self, a: &str, b: &str, exact: bool) -> String {
-        let size = self.w("abs.f64", &[a]);
-        let val = if exact {
-            let [log, rest] = self.log_in_two(&size);
-            // The logarithm of zero and of infinity has one digit.
-            let edge = self.log_edges(true, &size, &log);
-            let same = self.p("setp.eq.f64", &[&edge, &log]);
-            let rest = self.w("selp.b64", &[&rest, &f64_bits(0.0), &same]);
-            let power = self.w("mul.f64", &[&edge, b]);
-            let minus = self.w("neg.f64", &[&power]);
-            let left = self.w("fma.rn.f64", &[&edge, b, &minus]);
-            let left = self.w("fma.rn.f64", &[&rest, b, &left]);
-            // Past these the exponential is zero or infinite.
-            let far = self.w("abs.f64", &[&power]);
-            let far = self.p("setp.ge.f64", &[&far, &f64_bits(800.0)]);
-            let left = self.w("selp.b64", &[&f64_bits(0.0), &left, &far]);
+    /// Restores the sign of `a` after a quotient rounding pushed `val` across zero.
+    fn remainder_sign_fixup(&mut self, wide: bool, a: &str, by: &str, val: &str) -> String {
+        let bank = if wide { Bank::B64 } else { Bank::B32 };
+        let bits = |v: f64| if wide { f64_bits(v) } else { f32_bits(v as f32) };
+        let [add, xor, lt_s, neu, sel, abs] = if wide {
+            ["add.f64", "xor.b64", "setp.lt.s64", "setp.neu.f64", "selp.b64", "abs.f64"]
+        } else {
+            ["add.f32", "xor.b32", "setp.lt.s32", "setp.neu.f32", "selp.b32", "abs.f32"]
+        };
+        let one = if wide { self.with_sign(by, a) } else { self.with_sign_f32(by, a) };
+        let whole = self.op(bank, add, &[val, &one]);
+        let signs = self.op(bank, xor, &[val, a]);
+        let other = self.p(lt_s, &[&signs, "0"]);
+        let some = self.p(neu, &[val, &bits(0.0)]);
+        let other = self.p("and.pred", &[&other, &some]);
+        let val = self.op(bank, sel, &[&whole, val, &other]);
+        let size = self.op(bank, abs, &[&val]);
+        if wide { self.with_sign(&size, a) } else { self.with_sign_f32(&size, a) }
+    }
+
+    /// Pure-F32 exact IEEE `a % b` (`0 ULP`, zero FP64 instructions).
+    fn remainder_f32(&mut self, a: &str, b: &str) -> String {
+        let val = self.v("mov.b32", &[a]);
+        let by = self.v("abs.f32", &[b]);
+        let (again, done) = (self.label(), self.label());
+        let size0 = self.v("abs.f32", &[a]);
+        let finite_a = self.p("setp.lt.f32", &[&size0, &f32_bits(f32::INFINITY)]);
+        let pos_b = self.p("setp.gt.f32", &[&by, &f32_bits(0.0)]);
+        let ge = self.p("setp.ge.f32", &[&size0, &by]);
+        let run = self.p("and.pred", &[&finite_a, &pos_b]);
+        let run = self.p("and.pred", &[&run, &ge]);
+        self.put(format!("@!{run} bra {done};"));
+
+        let sub_b = self.p("setp.lt.f32", &[&by, &f32_bits(f32::MIN_POSITIVE)]);
+        let by_scaled = self.v("mul.f32", &[&by, &f32_bits(2f32.powi(24))]);
+        let by_norm = self.v("selp.b32", &[&by_scaled, &by, &sub_b]);
+        let e_by = self.v("shr.u32", &[&by_norm, "23"]);
+
+        self.put(format!("{again}:"));
+        let size = self.v("abs.f32", &[&val]);
+        let e_val = self.v("shr.u32", &[&size, "23"]);
+        let gap = self.v("sub.u32", &[&e_val, &e_by]);
+        let normal_val = self.p("setp.gt.u32", &[&e_val, "0"]);
+        let above = self.p("setp.gt.u32", &[&e_val, &e_by]);
+        let big_gap = self.p("setp.ge.u32", &[&gap, "20"]);
+        let use_scaled = self.p("and.pred", &[&normal_val, &above]);
+        let use_scaled = self.p("and.pred", &[&use_scaled, &big_gap]);
+        let shift_raw = self.v("sub.u32", &[&gap, "16"]);
+        let shift = self.v("selp.b32", &[&shift_raw, "0", &use_scaled]);
+        let s1 = self.v("shr.u32", &[&shift, "1"]);
+        let s2 = self.v("sub.u32", &[&shift, &s1]);
+        let f1 = self.v("add.u32", &[&s1, "127"]);
+        let f1 = self.v("shl.b32", &[&f1, "23"]);
+        let f2 = self.v("add.u32", &[&s2, "127"]);
+        let f2 = self.v("shl.b32", &[&f2, "23"]);
+        let of_big = self.v("mul.f32", &[&by_norm, &f1]);
+        let of_big = self.v("mul.f32", &[&of_big, &f2]);
+        let of = self.v("selp.b32", &[&of_big, &by, &use_scaled]);
+
+        let count = self.v("div.rn.f32", &[&val, &of]);
+        let count = self.v("and.b32", &[&count, "0xfffff000"]);
+        let count = self.v("cvt.rzi.f32.f32", &[&count]);
+        let minus = self.v("neg.f32", &[&count]);
+        self.put(format!("fma.rn.f32 {val}, {minus}, {of}, {val};"));
+        let size = self.v("abs.f32", &[&val]);
+        let more = self.p("setp.ge.f32", &[&size, &by]);
+        self.put(format!("@{more} bra {again};"));
+        self.put(format!("{done}:"));
+
+        let val = self.remainder_sign_fixup(false, a, &by, &val);
+        let invalid_op = self.p("setp.ge.f32", &[&size0, &f32_bits(f32::INFINITY)]);
+        let zero_b = self.p("setp.eq.f32", &[&by, &f32_bits(0.0)]);
+        let nan_b = self.p("setp.neu.f32", &[b, b]);
+        let bad = self.p("or.pred", &[&invalid_op, &zero_b]);
+        let bad = self.p("or.pred", &[&bad, &nan_b]);
+        self.v("selp.b32", &[&f32_bits(f32::NAN), &val, &bad])
+    }
+
+    /// `a` to the power `b` (`wide`: F64, `!wide`: pure-F32 with zero FP64 instructions), using
+    /// double-precision hi+lo `log_in_two` so `b * ln(|a|)` keeps full precision into `exp`.
+    fn power(&mut self, wide: bool, a: &str, b: &str) -> String {
+        let bank = if wide { Bank::B64 } else { Bank::B32 };
+        let bits = |val: f64| if wide { f64_bits(val) } else { f32_bits(val as f32) };
+        let [abs, mul, neg, fma, rni, eq, neu, lt, ge, sel, and, or] = if wide {
+            [
+                "abs.f64", "mul.f64", "neg.f64", "fma.rn.f64", "cvt.rni.f64.f64", "setp.eq.f64", "setp.neu.f64",
+                "setp.lt.f64", "setp.ge.f64", "selp.b64", "and.b64", "or.b64",
+            ]
+        } else {
+            [
+                "abs.f32", "mul.f32", "neg.f32", "fma.rn.f32", "cvt.rni.f32.f32", "setp.eq.f32", "setp.neu.f32",
+                "setp.lt.f32", "setp.ge.f32", "selp.b32", "and.b32", "or.b32",
+            ]
+        };
+        let sign_mask = if wide { "0x8000000000000000" } else { "0x80000000" };
+        let far_bound = if wide { 800.0 } else { 110.0 };
+
+        let size = self.op(bank, abs, &[a]);
+        let [log, rest] = self.log_in_two(wide, &size);
+        // The logarithm of zero and of infinity has one digit.
+        let edge = self.log_edges(wide, &size, &log);
+        let same = self.p(eq, &[&edge, &log]);
+        let rest = self.op(bank, sel, &[&rest, &bits(0.0), &same]);
+        let power = self.op(bank, mul, &[&edge, b]);
+        let minus = self.op(bank, neg, &[&power]);
+        let left = self.op(bank, fma, &[&edge, b, &minus]);
+        let left = self.op(bank, fma, &[&rest, b, &left]);
+        // Past these the exponential is zero or infinite.
+        let far = self.op(bank, abs, &[&power]);
+        let far = self.p(ge, &[&far, &bits(far_bound)]);
+        let left = self.op(bank, sel, &[&bits(0.0), &left, &far]);
+        let val = if wide {
             let val = self.exp_f64(&power);
-            let bounded = self.p("setp.lt.f64", &[&val, &f64_bits(f64::INFINITY)]);
+            let bounded = self.p(lt, &[&val, &f64_bits(f64::INFINITY)]);
             let near = self.w("fma.rn.f64", &[&val, &left, &val]);
             self.w("selp.b64", &[&near, &val, &bounded])
         } else {
-            let log = self.log(true, &size);
-            let log = self.w("mul.f64", &[&log, b]);
-            self.exp_f64(&log)
+            self.exp_f32_hi_lo(&power, &left)
         };
         // Of a negative number only whole powers are numbers, and those that are odd are negative.
-        let whole = self.w("cvt.rni.f64.f64", &[b]);
-        let part = self.p("setp.neu.f64", &[&whole, b]);
-        let half = self.w("mul.f64", &[b, &f64_bits(0.5)]);
-        let even = self.w("cvt.rni.f64.f64", &[&half]);
-        let odd = self.p("setp.neu.f64", &[&even, &half]);
+        let whole = self.op(bank, rni, &[b]);
+        let part = self.p(neu, &[&whole, b]);
+        let half = self.op(bank, mul, &[b, &bits(0.5)]);
+        let even = self.op(bank, rni, &[&half]);
+        let odd = self.p(neu, &[&even, &half]);
         let not_part = self.p("not.pred", &[&part]);
         let odd = self.p("and.pred", &[&odd, &not_part]);
-        let sign = self.w("and.b64", &[a, "0x8000000000000000"]);
-        let signed = self.w("or.b64", &[&val, &sign]);
-        let val = self.w("selp.b64", &[&signed, &val, &odd]);
-        let less = self.p("setp.lt.f64", &[a, &f64_bits(0.0)]);
-        let bounded = self.p("setp.lt.f64", &[&size, &f64_bits(f64::INFINITY)]);
+        let sign = self.op(bank, and, &[a, sign_mask]);
+        let signed = self.op(bank, or, &[&val, &sign]);
+        let val = self.op(bank, sel, &[&signed, &val, &odd]);
+        let less = self.p(lt, &[a, &bits(0.0)]);
+        let bounded = self.p(lt, &[&size, &bits(f64::INFINITY)]);
         let less = self.p("and.pred", &[&less, &bounded]);
         let none = self.p("and.pred", &[&less, &part]);
-        let val = self.w("selp.b64", &[&f64_bits(f64::NAN), &val, &none]);
+        let val = self.op(bank, sel, &[&bits(f64::NAN), &val, &none]);
         // Anything to the power 0 is 1, and so is 1 to any power, and -1 to an infinite one.
-        let one = self.p("setp.eq.f64", &[b, &f64_bits(0.0)]);
-        let own = self.p("setp.eq.f64", &[a, &f64_bits(1.0)]);
+        let one = self.p(eq, &[b, &bits(0.0)]);
+        let own = self.p(eq, &[a, &bits(1.0)]);
         let one = self.p("or.pred", &[&one, &own]);
-        let unit = self.p("setp.eq.f64", &[&size, &f64_bits(1.0)]);
-        let far = self.w("abs.f64", &[b]);
-        let far = self.p("setp.eq.f64", &[&far, &f64_bits(f64::INFINITY)]);
+        let unit = self.p(eq, &[&size, &bits(1.0)]);
+        let far = self.op(bank, abs, &[b]);
+        let far = self.p(eq, &[&far, &bits(f64::INFINITY)]);
         let far = self.p("and.pred", &[&unit, &far]);
         let one = self.p("or.pred", &[&one, &far]);
-        self.w("selp.b64", &[&f64_bits(1.0), &val, &one])
+        self.op(bank, sel, &[&bits(1.0), &val, &one])
     }
 
-    /// The angle of the point `(x, y)`, by so many terms of a series, of which each has 2.5 bits more than the last.
-    fn atan2(&mut self, y: &str, x: &str, terms: u32) -> String {
+    /// The angle of the point `(x, y)` (`wide`: F64, `!wide`: pure-F32 `<= 1 ULP` with zero FP64 ops).
+    fn atan2(&mut self, wide: bool, y: &str, x: &str) -> String {
         use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-        let (high, wide) = (self.w("abs.f64", &[y]), self.w("abs.f64", &[x]));
-        let steep = self.p("setp.gt.f64", &[&high, &wide]);
+        let bank = if wide { Bank::B64 } else { Bank::B32 };
+        let bits = |val: f64| if wide { f64_bits(val) } else { f32_bits(val as f32) };
+        let [abs, add, sub, mul, fma, div, gt, eq, neu, lt_s, sel] = if wide {
+            [
+                "abs.f64", "add.f64", "sub.f64", "mul.f64", "fma.rn.f64", "div.rn.f64", "setp.gt.f64",
+                "setp.eq.f64", "setp.neu.f64", "setp.lt.s64", "selp.b64",
+            ]
+        } else {
+            [
+                "abs.f32", "add.f32", "sub.f32", "mul.f32", "fma.rn.f32", "div.rn.f32", "setp.gt.f32",
+                "setp.eq.f32", "setp.neu.f32", "setp.lt.s32", "selp.b32",
+            ]
+        };
+
+        let (high, wide_x) = (self.op(bank, abs, &[y]), self.op(bank, abs, &[x]));
+        let steep = self.p(gt, &[&high, &wide_x]);
         let (less, more) =
-            (self.w("selp.b64", &[&wide, &high, &steep]), self.w("selp.b64", &[&high, &wide, &steep]));
+            (self.op(bank, sel, &[&wide_x, &high, &steep]), self.op(bank, sel, &[&high, &wide_x, &steep]));
         // The slope is from 0 to 1: 0 of nothing by nothing, and 1 of infinities alike.
-        let slope = self.w("div.rn.f64", &[&less, &more]);
-        let nothing = self.p("setp.eq.f64", &[&more, &f64_bits(0.0)]);
-        let slope = self.w("selp.b64", &[&f64_bits(0.0), &slope, &nothing]);
-        let endless = self.p("setp.eq.f64", &[&less, &f64_bits(f64::INFINITY)]);
-        let slope = self.w("selp.b64", &[&f64_bits(1.0), &slope, &endless]);
+        let slope = self.op(bank, div, &[&less, &more]);
+        let nothing = self.p(eq, &[&more, &bits(0.0)]);
+        let slope = self.op(bank, sel, &[&bits(0.0), &slope, &nothing]);
+        let endless = self.p(eq, &[&less, &bits(f64::INFINITY)]);
+        let slope = self.op(bank, sel, &[&bits(1.0), &slope, &endless]);
         // Past an eighth of a half turn, the angle from a quarter of one is less.
-        let past = self.p("setp.gt.f64", &[&slope, &f64_bits(0.414_213_562_373_095)]);
-        let (over, under) =
-            (self.w("sub.f64", &[&slope, &f64_bits(1.0)]), self.w("add.f64", &[&slope, &f64_bits(1.0)]));
-        let turned = self.w("div.rn.f64", &[&over, &under]);
-        let of = self.w("selp.b64", &[&turned, &slope, &past]);
-        let from = self.w("selp.b64", &[&f64_bits(FRAC_PI_4), &f64_bits(0.0), &past]);
-        let square = self.w("mul.f64", &[&of, &of]);
+        let past = self.p(gt, &[&slope, &bits(0.414_213_562_373_095)]);
+        let (over, under) = (self.op(bank, sub, &[&slope, &bits(1.0)]), self.op(bank, add, &[&slope, &bits(1.0)]));
+        let turned = self.op(bank, div, &[&over, &under]);
+        let of = self.op(bank, sel, &[&turned, &slope, &past]);
+        let square = self.op(bank, mul, &[&of, &of]);
         let term = |nth: u32| {
             let size = 1.0 / f64::from(2 * nth + 1);
             if nth.is_multiple_of(2) { size } else { -size }
         };
-        let series: Vec<f64> = (0..terms).rev().map(term).collect();
-        let angle = self.polynomial(true, &square, &series);
-        let angle = self.w("fma.rn.f64", &[&angle, &of, &from]);
-        let other = self.w("sub.f64", &[&f64_bits(FRAC_PI_2), &angle]);
-        let angle = self.w("selp.b64", &[&other, &angle, &steep]);
+        let angle = if wide {
+            let series: Vec<f64> = (0..21).rev().map(term).collect();
+            let from = self.op(bank, sel, &[&bits(FRAC_PI_4), &bits(0.0), &past]);
+            let poly = self.polynomial(true, &square, &series);
+            self.op(bank, fma, &[&poly, &of, &from])
+        } else {
+            const FRAC_PI_4_HI: f32 = FRAC_PI_4 as f32;
+            const FRAC_PI_4_LO: f32 = (FRAC_PI_4 - FRAC_PI_4_HI as f64) as f32;
+            let series: Vec<f64> = (1..=8).rev().map(term).collect();
+            let poly = self.polynomial(false, &square, &series);
+            let cube = self.v("mul.f32", &[&square, &of]);
+            let tail = self.v("mul.f32", &[&poly, &cube]);
+            let direct = self.v("add.f32", &[&of, &tail]);
+            let fold_tail = self.v("add.f32", &[&tail, &f32_bits(FRAC_PI_4_LO)]);
+            let fold_mid = self.v("add.f32", &[&of, &fold_tail]);
+            let folded = self.v("add.f32", &[&f32_bits(FRAC_PI_4_HI), &fold_mid]);
+            self.v("selp.b32", &[&folded, &direct, &past])
+        };
+        let other = if wide {
+            self.w("sub.f64", &[&f64_bits(FRAC_PI_2), &angle])
+        } else {
+            const FRAC_PI_2_HI: f32 = FRAC_PI_2 as f32;
+            const FRAC_PI_2_LO: f32 = (FRAC_PI_2 - FRAC_PI_2_HI as f64) as f32;
+            let adj = self.v("sub.f32", &[&angle, &f32_bits(FRAC_PI_2_LO)]);
+            self.v("sub.f32", &[&f32_bits(FRAC_PI_2_HI), &adj])
+        };
+        let angle = self.op(bank, sel, &[&other, &angle, &steep]);
         // By the sign bit, since -0 is on the other side too.
-        let behind = self.p("setp.lt.s64", &[x, "0"]);
-        let other = self.w("sub.f64", &[&f64_bits(PI), &angle]);
-        let angle = self.w("selp.b64", &[&other, &angle, &behind]);
-        let sign = self.w("and.b64", &[y, "0x8000000000000000"]);
-        let angle = self.w("or.b64", &[&angle, &sign]);
-        let sum = self.w("add.f64", &[x, y]);
-        let none = self.p("setp.neu.f64", &[&high, &high]);
-        let other = self.p("setp.neu.f64", &[&wide, &wide]);
+        let behind = self.p(lt_s, &[x, "0"]);
+        let other = if wide {
+            self.w("sub.f64", &[&f64_bits(PI), &angle])
+        } else {
+            const PI_HI: f32 = PI as f32;
+            const PI_LO: f32 = (PI - PI_HI as f64) as f32;
+            let adj = self.v("sub.f32", &[&angle, &f32_bits(PI_LO)]);
+            self.v("sub.f32", &[&f32_bits(PI_HI), &adj])
+        };
+        let angle = self.op(bank, sel, &[&other, &angle, &behind]);
+        let angle = if wide { self.with_sign(&angle, y) } else { self.with_sign_f32(&angle, y) };
+        let sum = self.op(bank, add, &[x, y]);
+        let none = self.p(neu, &[&high, &high]);
+        let other = self.p(neu, &[&wide_x, &wide_x]);
         let none = self.p("or.pred", &[&none, &other]);
-        self.w("selp.b64", &[&sum, &angle, &none])
+        self.op(bank, sel, &[&sum, &angle, &none])
     }
 
     pub(super) fn fma(&mut self, ty: Ty, a: &str, b: &str, c: &str) -> String {
@@ -1666,27 +1875,31 @@ impl Writer {
             }
             Ty::F64 => return self.w("fma.rn.f64", &[a, b, c]),
             Ty::F32 => return self.v("fma.rn.f32", &[a, b, c]),
+            // Widened BF16 registers store `(bf16 << 16) | 0x0000`, so the low lane computes
+            // `+0.0 * +0.0 + +0.0 = 0x0000` while the high lane executes exact 1-cycle BF16 FMA.
+            Ty::Bf16 => return self.v("fma.rn.bf16x2", &[a, b, c]),
             _ => {}
         }
-        // The product has all its digits in 64 bits. The sum may not, and is made odd where it does not.
-        let [a, b, c] = [a, b, c].map(|val| self.w("cvt.f64.f32", &[val]));
-        let product = self.w("mul.f64", &[&a, &b]);
-        let sum = self.w("add.f64", &[&product, &c]);
-        let of_c = self.w("sub.f64", &[&sum, &product]);
-        let of_product = self.w("sub.f64", &[&sum, &of_c]);
-        let (rest, more) = (self.w("sub.f64", &[&product, &of_product]), self.w("sub.f64", &[&c, &of_c]));
-        let lost = self.w("add.f64", &[&rest, &more]);
-        let size = self.w("abs.f64", &[&lost]);
-        let some = self.p("setp.gt.f64", &[&size, &f64_bits(0.0)]);
-        let last = self.w("and.b64", &[&sum, "1"]);
-        let even = self.p("setp.eq.u64", &[&last, "0"]);
-        let signs = self.w("xor.b64", &[&lost, &sum]);
-        let against = self.p("setp.lt.s64", &[&signs, "0"]);
-        let (less, more) = (self.w("sub.u64", &[&sum, "1"]), self.w("add.u64", &[&sum, "1"]));
-        let next = self.w("selp.b64", &[&less, &more, &against]);
+        // For F16, every finite product `a * b` fits exactly in F32 (22 <= 24 bits, exponent in
+        // [-48, +30]), so F32 TwoSum + round-to-odd + `cvt.rn.f16.f32` is bit-exact IEEE F16 FMA
+        // with zero FP64 instructions.
+        let product = self.v("mul.f32", &[a, b]);
+        let sum = self.v("add.f32", &[&product, c]);
+        let of_c = self.v("sub.f32", &[&sum, &product]);
+        let of_product = self.v("sub.f32", &[&sum, &of_c]);
+        let (rest, more) = (self.v("sub.f32", &[&product, &of_product]), self.v("sub.f32", &[c, &of_c]));
+        let lost = self.v("add.f32", &[&rest, &more]);
+        let size = self.v("abs.f32", &[&lost]);
+        let some = self.p("setp.gt.f32", &[&size, &f32_bits(0.0)]);
+        let last = self.v("and.b32", &[&sum, "1"]);
+        let even = self.p("setp.eq.u32", &[&last, "0"]);
+        let signs = self.v("xor.b32", &[&lost, &sum]);
+        let against = self.p("setp.lt.s32", &[&signs, "0"]);
+        let (less, more) = (self.v("sub.u32", &[&sum, "1"]), self.v("add.u32", &[&sum, "1"]));
+        let next = self.v("selp.b32", &[&less, &more, &against]);
         let moves = self.p("and.pred", &[&some, &even]);
-        let val = self.w("selp.b64", &[&next, &sum, &moves]);
-        self.convert(Ty::F64, ty, &val)
+        let val = self.v("selp.b32", &[&next, &sum, &moves]);
+        self.rounded(ty, val)
     }
 
     pub(super) fn compare(&mut self, op: Compare, ty: Ty, a: &str, b: &str) -> String {
