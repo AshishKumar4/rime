@@ -309,6 +309,9 @@ pub struct Stage4RecurrencePlan {
     /// The output launch's weight of each token's own write (`has_own`, its operand after the decays;
     /// `ChunkRecurrenceBwdSpec::own`); false elsewhere.
     pub own: bool,
+    /// Emit per-token natural-log step decay gradients directly (`step_decay`, `PerHead`
+    /// `ChunkBwdWyKey` and `ChunkWuBwd`); false emits cumulative-exponent gradients.
+    pub step_decay: bool,
     /// Scale the unrounded bf16 query with its per-head gate in the state adjoint.
     pub query_scale_bits: u32,
     pub max_smem_bytes: u32,
@@ -445,6 +448,7 @@ impl Stage4RecurrencePlan {
             prescaled: PrescaledTapes::NONE,
             wide: false,
             own: false,
+            step_decay: false,
             query_scale_bits: 1.0f32.to_bits(),
             max_smem_bytes,
             sm_count,
@@ -487,12 +491,15 @@ impl Stage4RecurrencePlan {
             key_tape: self.prescaled.key,
             query_tape: self.prescaled.query,
             own: self.own,
+            step_decay: self.step_decay,
             req: self.to_plan_request(),
         }
     }
 
     fn validate_self(&self) -> Result<(), String> {
-        if !self.chunk_spec().options_taken() {
+        if !self.chunk_spec().options_taken()
+            || (self.step_decay && matches!(self.kind, Stage4RecurrenceKind::ChunkFwdWu))
+        {
             return Err(format!("invalid chunk operands for {:?}", self.kind));
         }
         if !f32::from_bits(self.query_scale_bits).is_finite() {
@@ -921,7 +928,7 @@ impl Stage4RecurrencePlan {
             write_wire(&mut out, &self.slots.entries)?;
             out.push(pack_flags_u8(&[
                 self.gated, self.slots.independent, self.slots.turns > 0, self.token_tape, self.score_tape,
-                self.prescaled.key, self.prescaled.query,
+                self.prescaled.key, self.prescaled.query, self.step_decay,
             ]));
             if self.slots.turns > 0 {
                 write_wire(&mut out, &self.slots.turns)?;
@@ -1041,7 +1048,7 @@ impl Stage4RecurrencePlan {
             plan.chunks = cur.read_u32()?;
             plan.reads = cur.read_bool()?;
             let (given, held, entries) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
-            let flags = cur.read_flags_u8(7, "chunk state")?;
+            let flags = cur.read_flags_u8(8, "chunk state")?;
             let turns = if flags & 4 == 0 {
                 0
             } else {
@@ -1055,6 +1062,7 @@ impl Stage4RecurrencePlan {
             plan.token_tape = flags & 8 != 0;
             plan.score_tape = flags & 16 != 0;
             plan.prescaled = PrescaledTapes { key: flags & 32 != 0, query: flags & 64 != 0 };
+            plan.step_decay = flags & 128 != 0;
             let (form, ranks) = (cur.read_u8()?, cur.read_u32()?);
             plan.readout = match form {
                 0 => {
@@ -1628,6 +1636,7 @@ fn build_recurrence_plan(
                 Err(reason) => return Ok(Err(reason)),
             };
             let wide = !is_wy_key && attrs.declares("wide") && attrs.take_bool("wide", false)?;
+            let step_decay = is_wy_key && attrs.declares("step_decay") && attrs.take_bool("step_decay", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1663,6 +1672,7 @@ fn build_recurrence_plan(
                 token_tape: token_tape(kind, req),
                 score_tape,
                 prescaled: PrescaledTapes { key: key_tape, query: query_tape },
+                step_decay,
                 query_scale_bits,
                 ..Stage4RecurrencePlan::base(
                     target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
@@ -1722,6 +1732,9 @@ fn build_recurrence_plan(
             // each token's own write, its operand after the decays.
             let wide = attrs.declares("wide") && attrs.take_bool("wide", false)?;
             let own = attrs.declares("has_own") && attrs.take_bool("has_own", false)?;
+            let step_decay = matches!(kind, Stage4RecurrenceKind::ChunkWuBwd)
+                && attrs.declares("step_decay")
+                && attrs.take_bool("step_decay", false)?;
             let readout = match readout_of(&mut attrs)? {
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
@@ -1762,6 +1775,7 @@ fn build_recurrence_plan(
                 score_tape,
                 prescaled: PrescaledTapes { key: key_tape, query: query_tape },
                 own,
+                step_decay,
                 ..Stage4RecurrencePlan::base(
                     target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
                     accurate, uses_pdl, req.target,
@@ -2626,6 +2640,64 @@ mod tests {
         let wy_compiled = compile_planned(&wy_req, &wy_plan);
         assert_eq!(wy_compiled.grid_dims, [4, 4, 1]);
         assert!(wy_compiled.use_pdl);
+
+        // Direct step-decay gradient (`step_decay=true`): accepted on PerHead WyKey & WuBwd with
+        // lossless RXR4 round-trip and distinct symbol, declined on PerKeyDim and ChunkFwdWu.
+        let mut wy_sd_req = wy_req.clone();
+        wy_sd_req.attrs.push(("step_decay".into(), AttrValue::Bool(true)));
+        let PlanOutcome::Accepted(wy_sd_plan) = plan_region(&wy_sd_req).unwrap() else {
+            panic!("expected recurrence_chunk_bwd_wy_key step_decay=true accepted");
+        };
+        let wy_sd_dec = Stage4RecurrencePlan::decode(&wy_sd_plan.backend_config).unwrap();
+        assert!(wy_sd_dec.step_decay);
+        assert_eq!(wy_sd_dec.encode().unwrap(), wy_sd_plan.backend_config);
+        let wy_sd_sym = compile_planned(&wy_sd_req, &wy_sd_plan).entry_symbol;
+        assert_ne!(wy_sd_sym, wy_compiled.entry_symbol);
+
+        let mut wy_sd_pkd = wy_sd_req.clone();
+        wy_sd_pkd.operands[7] = tensor(Dtype::F32, &[2, 256, 2, 64]);
+        wy_sd_pkd.results[3] = tensor(Dtype::F32, &[2, 256, 2, 64]);
+        wy_sd_pkd.attrs[0] = ("decay".into(), AttrValue::Str("per_key_dim".into()));
+        assert!(matches!(plan_region(&wy_sd_pkd).unwrap(), PlanOutcome::Declined(_)));
+
+        let wub_sd_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE_CHUNK_WU_BWD.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 256, 1, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::F32, &[2, 256, 2]),
+                tensor(Dtype::F32, &[2, 256, 2]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::F32, &[2, 256, 2]),
+                tensor(Dtype::F32, &[2, 256, 2]),
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("step_decay".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(wub_sd_plan) = plan_region(&wub_sd_req).unwrap() else {
+            panic!("expected recurrence_chunk_wu_bwd step_decay=true accepted");
+        };
+        let wub_sd_dec = Stage4RecurrencePlan::decode(&wub_sd_plan.backend_config).unwrap();
+        assert!(wub_sd_dec.step_decay);
+        assert_eq!(wub_sd_dec.encode().unwrap(), wub_sd_plan.backend_config);
+        let wub_sd_sym = compile_planned(&wub_sd_req, &wub_sd_plan).entry_symbol;
+        let mut wub_base_req = wub_sd_req.clone();
+        wub_base_req.attrs.pop();
+        let PlanOutcome::Accepted(wub_base_plan) = plan_region(&wub_base_req).unwrap() else {
+            panic!("expected recurrence_chunk_wu_bwd baseline accepted");
+        };
+        assert_ne!(wub_sd_sym, compile_planned(&wub_base_req, &wub_base_plan).entry_symbol);
 
         // Each readout the queries read (`ChunkReadout`) on both backward launches, before the update and apart
         // from each group of two tokens' writes: round-tripped and compiled to its own kernel.
