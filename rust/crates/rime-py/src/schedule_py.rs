@@ -854,39 +854,42 @@ fn schedule_to_ranker_graph<'py>(
 }
 
 pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(schedule_verify_and_plan, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_to_ranker_graph, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_derive_fitting_tile, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_model_check_protocols, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_role_registers, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_role_split_holds, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_raised_registers, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_entry_registers, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_thread_share, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_thread_programs, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_raise_ceiling, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_stated_producer, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_moves_registers, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_program_shared, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_shared_programs, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_snake_band, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_copied_rows, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_halved_blocks, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_tmem_alloc_ncols, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_widest_swizzle_bytes, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_allocated_smem, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_peak_registers, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_live_registers_tiles, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_dq_strip_width, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_register_programs, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_register_allocation, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_address_registers, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_producers_stepped, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_select_launch_plan, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_swizzle_columns, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_swizzle_for, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_staged_address, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_wavefronts, m)?)?;
-    m.add_function(wrap_pyfunction!(schedule_fragment_swizzle, m)?)?;
+    register_pyfunctions!(
+        m,
+        schedule_verify_and_plan,
+        schedule_to_ranker_graph,
+        schedule_derive_fitting_tile,
+        schedule_model_check_protocols,
+        schedule_role_registers,
+        schedule_role_split_holds,
+        schedule_raised_registers,
+        schedule_entry_registers,
+        schedule_thread_share,
+        schedule_thread_programs,
+        schedule_raise_ceiling,
+        schedule_stated_producer,
+        schedule_moves_registers,
+        schedule_program_shared,
+        schedule_shared_programs,
+        schedule_snake_band,
+        schedule_copied_rows,
+        schedule_halved_blocks,
+        schedule_tmem_alloc_ncols,
+        schedule_widest_swizzle_bytes,
+        schedule_allocated_smem,
+        schedule_peak_registers,
+        schedule_live_registers_tiles,
+        schedule_dq_strip_width,
+        schedule_register_programs,
+        schedule_register_allocation,
+        schedule_address_registers,
+        schedule_producers_stepped,
+        schedule_select_launch_plan,
+        schedule_swizzle_columns,
+        schedule_swizzle_for,
+        schedule_staged_address,
+        schedule_wavefronts,
+        schedule_fragment_swizzle,
+    );
     Ok(())
 }
