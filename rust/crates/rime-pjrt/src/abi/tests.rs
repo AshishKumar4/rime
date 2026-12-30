@@ -585,7 +585,6 @@ fn an_older_caller_gives_less() {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
     }
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
-    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: donating_loaded }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }
@@ -856,7 +855,6 @@ fn a_program_loads_again_from_its_bytes() {
     for buffer in [argument, result] {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
     }
-    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: donating_loaded }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }
@@ -936,7 +934,6 @@ fn offline_topology_and_compile_roundtrip_through_c_api() {
     for buf in [argument, result] {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: buf }));
     }
-    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: donating_loaded }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }

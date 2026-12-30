@@ -1949,70 +1949,84 @@ struct DeferredJob {
 }
 
 impl DeferredJob {
-    fn fail_all(self, err: Error) {
-        for dev in self.out_fulfills {
+    fn fail_outputs(out_fulfills: Vec<Vec<AliasFulfill>>, done_events: Vec<Event>, err: Error) {
+        for dev in out_fulfills {
             for f in dev {
                 f.fulfill_error(err.clone());
             }
         }
-        for ev in self.done_events {
+        for ev in done_events {
             ev.set(Err(err.clone()));
         }
     }
 
-    fn finish(mut self, gate_err: Option<Error>) {
+    fn finish(self, gate_err: Option<Error>) {
+        let Self {
+            backend,
+            loaded,
+            compiled,
+            local,
+            captured,
+            mut kept,
+            transfers,
+            context,
+            invocation,
+            run_id,
+            out_fulfills,
+            done_events,
+        } = self;
         if let Some(err) = gate_err {
-            return self.fail_all(err);
+            return Self::fail_outputs(out_fulfills, done_events, err);
         }
-        if let Some(Err(poison)) = self.done_events.iter().find_map(Event::outcome) {
-            return self.fail_all(poison);
+        if let Some(Err(poison)) = done_events.iter().find_map(Event::outcome) {
+            return Self::fail_outputs(out_fulfills, done_events, poison);
         }
-        let inputs_len = self.compiled.inputs.len();
-        let mut memory = Vec::with_capacity(self.captured.len());
-        let mut arg_meta = Vec::with_capacity(self.captured.len());
-        for (nth, arg) in self.captured.iter().enumerate() {
+        let inputs_len = compiled.inputs.len();
+        let mut memory = Vec::with_capacity(captured.len());
+        let mut arg_meta = Vec::with_capacity(captured.len());
+        for (nth, arg) in captured.iter().enumerate() {
             if arg.taken {
                 let what = format!("argument {} is taken over by a result", nth % inputs_len);
                 match arg.backing.can_donate_in_place(&what) {
                     Ok(true) => {}
                     Ok(false) => {
-                        if !self.kept.contains(&nth) {
-                            self.kept.push(nth);
+                        if !kept.contains(&nth) {
+                            kept.push(nth);
                         }
                     }
-                    Err(err) => return self.fail_all(err),
+                    Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
                 }
             }
             let shared = match arg.backing.resolved_handle() {
                 Ok(shared) => shared,
-                Err(err) => return self.fail_all(err),
+                Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
             };
             memory.push(Arc::clone(shared.memory()));
             arg_meta.push((arg.space, arg.ready.clone()));
         }
         let (outputs, runs) = match prepare_runs(
-            &self.backend,
-            &self.compiled,
-            &self.local,
+            &backend,
+            &compiled,
+            &local,
             memory,
             &arg_meta,
-            &self.kept,
-            &self.transfers,
-            self.context,
-            self.run_id,
+            &kept,
+            &transfers,
+            context,
+            run_id,
         ) {
             Ok(pair) => pair,
-            Err(err) => return self.fail_all(err),
+            Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
         };
-        let ends = match self.loaded.run(runs, self.invocation) {
+        let ends = match loaded.run(runs, invocation) {
             Ok(ends) => ends,
-            Err(err) => return self.fail_all(err),
+            Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
         };
-        drop(self.captured);
+        drop(captured);
         for ((dev_outs, dev_fulfills), (end, done)) in outputs
             .into_iter()
-            .zip(self.out_fulfills)
-            .zip(ends.into_iter().zip(self.done_events))
+            .zip(out_fulfills)
+            .zip(ends.into_iter().zip(done_events))
         {
             for (mem, fulfill) in dev_outs.into_iter().zip(dev_fulfills) {
                 fulfill.fulfill_raw(mem, done.clone());
