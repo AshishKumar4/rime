@@ -1111,22 +1111,9 @@ fn decode_walk_resources(
 ) -> Result<PrefillResources, AttentionPlanError> {
     if req.staged_key_bytes > 0 && walks_one_cached_tile(req.mask, tile_tokens, block_kv, kv_splits) {
         try_prefill_candidate_walk(
-            facts,
-            false,
-            req.dtype,
-            AttentionMask::Full,
-            block_q,
-            block_kv,
-            req.head_dim,
-            req.value_dim,
-            stages,
-            req.keeps_probabilities,
-            req.staged_key_bytes,
-            req.values_in_key,
-            req.makes,
-            req.split_grads,
-            req.accurate,
-            true,
+            facts, false, req.dtype, AttentionMask::Full, block_q, block_kv, req.head_dim, req.value_dim,
+            stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
+            req.split_grads, req.accurate, true,
         )
     } else {
         Ok(res)
@@ -2463,40 +2450,16 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
     Ok(res)
 }
 
-#[allow(clippy::too_many_arguments)] fn try_prefill_candidate(
-    facts: NvidiaTargetFacts,
-    is_bwd: bool,
-    dtype: MmaDType,
-    mask: AttentionMask,
-    block_q: u32,
-    block_kv: u32,
-    head_dim: u32,
-    value_dim: u32,
-    stages: u32,
-    keeps: bool,
-    staged: u32,
-    values_in_key: bool,
-    makes: BackwardMakes,
-    split_grads: bool,
-    accurate: bool,
+#[allow(clippy::too_many_arguments)]
+fn try_prefill_candidate(
+    facts: NvidiaTargetFacts, is_bwd: bool, dtype: MmaDType, mask: AttentionMask, block_q: u32, block_kv: u32,
+    head_dim: u32, value_dim: u32, stages: u32, keeps: bool, staged: u32, values_in_key: bool,
+    makes: BackwardMakes, split_grads: bool, accurate: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
+    let one_walk = walks_one_key_tile(is_bwd, mask, block_q, block_kv);
     try_prefill_candidate_walk(
-        facts,
-        is_bwd,
-        dtype,
-        mask,
-        block_q,
-        block_kv,
-        head_dim,
-        value_dim,
-        stages,
-        keeps,
-        staged,
-        values_in_key,
-        makes,
-        split_grads,
-        accurate,
-        walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+        facts, is_bwd, dtype, mask, block_q, block_kv, head_dim, value_dim,
+        stages, keeps, staged, values_in_key, makes, split_grads, accurate, one_walk,
     )
 }
 

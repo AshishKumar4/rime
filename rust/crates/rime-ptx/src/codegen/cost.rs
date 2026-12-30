@@ -14982,31 +14982,13 @@ mod tests {
         );
 
         let attn_fwd_req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::PrefillForward,
-            dtype: MmaDType::Bf16,
-            batch: 2,
-            seq_q: 2048,
-            seq_kv: 2048,
-            num_q_heads: 16,
-            num_kv_heads: 4,
-            head_dim: 128,
-            value_dim: 128,
-            page_size: 0,
-            mask: AttentionMask::Causal,
-            softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: crate::codegen::attention::plan::GRADIENTS_MADE,
-            split_grads: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
+            kind: AttentionScheduleKind::PrefillForward, dtype: MmaDType::Bf16,
+            batch: 2, seq_q: 2048, seq_kv: 2048, num_q_heads: 16, num_kv_heads: 4,
+            head_dim: 128, value_dim: 128, page_size: 0, mask: AttentionMask::Causal,
+            softcap: false, has_sinks: false, has_doc_ids: false, accurate: false, uses_pdl: false,
+            keeps_probabilities: false, staged_key_bytes: 0, values_in_key: false,
+            makes: crate::codegen::attention::plan::GRADIENTS_MADE, split_grads: false,
+            requested_block_q: 0, requested_block_kv: 0, requested_stages: 0, requested_splits: 0,
         };
         let attn_fwd_plan = derive_attention_plan(attn_fwd_req, h100).unwrap();
         let (attn_fwd_w, _) = attention_work_with_grid(
