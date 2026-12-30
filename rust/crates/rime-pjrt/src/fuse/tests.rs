@@ -12850,4 +12850,155 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     let (_, gen_found, _) = both_as(&manual_generic, &mut Random(107), B200, true);
     assert_eq!(plain_found, plain_wanted);
     assert_eq!(plain_found, gen_found);
+
+    // 6. `sdy.manual_computation` closing over outer constants, non-constant tensors (including
+    //    both outer-`dp`-sharded zero-comm captures and outer-`tp`-sharded boundary-gathered
+    //    captures), nested `stablehlo.if`, and nested `sdy.manual_computation` over a 2x2 mesh.
+    let manual_capture_mlir = r##""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["dp"=2, "tp"=2]>, sym_name = "m"}> : () -> ()
+      "func.func"() <{
+        sym_name = "main",
+        function_type = (tensor<4x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i1>) -> tensor<4x4xf32>,
+        arg_attrs = [
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>},
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}]>},
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>},
+          {}
+        ],
+        res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>}]
+      }> ({
+      ^bb0(%x: tensor<4x4xf32>, %bias: tensor<4xf32>, %ext: tensor<4x4xf32>, %flag: tensor<i1>):
+        %c = "stablehlo.constant"() <{value = dense<1.5> : tensor<4x2xf32>}> : () -> tensor<4x2xf32>
+        %out = "sdy.manual_computation"(%x) <{
+          in_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>,
+          manual_axes = #sdy<manual_axes{"tp"}>,
+          out_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>
+        }> ({
+        ^bb0(%lx: tensor<4x2xf32>):
+          %with_c = "stablehlo.add"(%lx, %c) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+          %nested = "sdy.manual_computation"(%with_c) <{
+            in_shardings = #sdy.sharding_per_value<[<@m, [{?}, {?}]>]>,
+            manual_axes = #sdy<manual_axes{}>,
+            out_shardings = #sdy.sharding_per_value<[<@m, [{?}, {?}]>]>
+          }> ({
+          ^bb0(%nx: tensor<4x2xf32>):
+            %b2 = "stablehlo.broadcast_in_dim"(%bias) <{broadcast_dimensions = array<i64: 0>}> : (tensor<4xf32>) -> tensor<4x2xf32>
+            %sum = "stablehlo.add"(%nx, %b2) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+            "sdy.return"(%sum) : (tensor<4x2xf32>) -> ()
+          }) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+          %picked = "stablehlo.if"(%flag) ({
+            %s = "stablehlo.slice"(%ext) <{
+              limit_indices = array<i64: 4, 2>,
+              start_indices = array<i64: 0, 0>,
+              strides = array<i64: 1, 1>
+            }> : (tensor<4x4xf32>) -> tensor<4x2xf32>
+            %r = "stablehlo.add"(%nested, %s) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+            "stablehlo.return"(%r) : (tensor<4x2xf32>) -> ()
+          }, {
+            "stablehlo.return"(%nested) : (tensor<4x2xf32>) -> ()
+          }) : (tensor<i1>) -> tensor<4x2xf32>
+          "sdy.return"(%picked) : (tensor<4x2xf32>) -> ()
+        }) : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        "func.return"(%out) : (tensor<4x4xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+    let cap_prog = Program::read(manual_capture_mlir.as_bytes()).expect("read manual captures MLIR");
+    assert!(cap_prog.unknown().is_empty(), "manual captures must lift cleanly: {:?}", cap_prog.unknown());
+    let cap_in: Held = (0..4usize)
+        .map(|d| {
+            let (dp, tp) = (d / 2, d % 2);
+            let mut x = Vec::with_capacity(16);
+            let mut ext = Vec::with_capacity(16);
+            let mut bias = Vec::with_capacity(8);
+            for lr in 0..2 {
+                let r = 2 * dp + lr;
+                bias.extend_from_slice(&(((r + 1) * 100) as f32).to_le_bytes());
+                for lc in 0..2 {
+                    let c = 2 * tp + lc;
+                    x.extend_from_slice(&((10 * r + c) as f32).to_le_bytes());
+                    ext.extend_from_slice(&((1000 * r + 100 * c + 7) as f32).to_le_bytes());
+                }
+            }
+            vec![x, bias, ext, vec![1u8]]
+        })
+        .collect();
+    let (cap_dev, cap_found, cap_wanted) = compare_runs(&cap_prog, B200, true, |_| cap_in.clone());
+    assert_eq!(cap_found, cap_wanted);
+    // Only the intended TP gather for `%ext` emits communication; `%bias` stays `[2]` per rank.
+    let is_comm = |step: &Step| matches!(step.action, Action::Exchange(..) | Action::Peer(..));
+    assert_eq!(count(&cap_dev.steps, &is_comm), 1, "only `%ext` needs a TP boundary gather");
+    assert_eq!(cap_dev.tensors[cap_dev.inputs[1]].shape.dims, vec![2]);
+    assert_eq!(cap_dev.tensors[cap_dev.outputs[0]].shape.dims, vec![2, 2]);
+    for (d, row) in cap_found.iter().enumerate() {
+        let (dp, tp) = (d / 2, d % 2);
+        let mut expected = Vec::with_capacity(4);
+        for lr in 0..2 {
+            let r = 2 * dp + lr;
+            for lc in 0..2 {
+                let c = 2 * tp + lc;
+                let x = (10 * r + c) as f32;
+                let bias = ((r + 1) * 100) as f32;
+                let ext_col01 = (1000 * r + 100 * lc + 7) as f32;
+                expected.push(x + 1.5 + bias + ext_col01);
+            }
+        }
+        assert_eq!(read_f32(&row[0]), expected, "device {d} (dp={dp}, tp={tp})");
+    }
+
+    // Bias-only capture + `rime_no_fusion = "1"` marked splat constant: zero communication across
+    // all 4 devices, and the cloned local constant retains `no_fusion` metadata.
+    let bias_only_mlir = r##""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["dp"=2, "tp"=2]>, sym_name = "m"}> : () -> ()
+      "func.func"() <{
+        sym_name = "main",
+        function_type = (tensor<4x4xf32>, tensor<4xf32>) -> tensor<4x4xf32>,
+        arg_attrs = [
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>},
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}]>}
+        ],
+        res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>}]
+      }> ({
+      ^bb0(%x: tensor<4x4xf32>, %bias: tensor<4xf32>):
+        %c = "stablehlo.constant"() <{value = dense<1.5> : tensor<4x2xf32>}> {
+          mhlo.frontend_attributes = {rime_no_fusion = "1"}
+        } : () -> tensor<4x2xf32>
+        %out = "sdy.manual_computation"(%x) <{
+          in_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>,
+          manual_axes = #sdy<manual_axes{"tp"}>,
+          out_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>
+        }> ({
+        ^bb0(%lx: tensor<4x2xf32>):
+          %b2 = "stablehlo.broadcast_in_dim"(%bias) <{broadcast_dimensions = array<i64: 0>}> : (tensor<4xf32>) -> tensor<4x2xf32>
+          %s1 = "stablehlo.add"(%lx, %b2) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+          %s2 = "stablehlo.add"(%s1, %c) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+          "sdy.return"(%s2) : (tensor<4x2xf32>) -> ()
+        }) : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        "func.return"(%out) : (tensor<4x4xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+    let bias_prog = Program::read(bias_only_mlir.as_bytes()).expect("read bias-only manual capture");
+    let manual_body = bias_prog.bodies[bias_prog.main().body]
+        .nodes
+        .iter()
+        .find_map(|n| match n.op {
+            Op::Manual { body, .. } => Some(body),
+            _ => None,
+        })
+        .expect("manual node");
+    let cloned_const = bias_prog.bodies[manual_body]
+        .nodes
+        .iter()
+        .find_map(|n| matches!(n.op, Op::Constant(_)).then_some(n.results[0]))
+        .expect("cloned splat constant inside manual body");
+    assert!(
+        bias_prog.no_fusion.contains(&cloned_const),
+        "cloned splat constant must retain rime_no_fusion opt-out",
+    );
+    let (bias_dev, bias_found, bias_wanted) = both_as(&bias_prog, &mut Random(109), B200, true);
+    assert_eq!(bias_found, bias_wanted);
+    assert_eq!(
+        count(&bias_dev.steps, &is_comm),
+        0,
+        "outer dp-sharded bias capture must incur zero communication",
+    );
 }

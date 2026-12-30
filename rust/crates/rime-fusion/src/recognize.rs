@@ -1090,7 +1090,7 @@ fn match_silu_operand(
         Op::Binary(BinaryOp::Div) => {
             // `x / (1 + exp(-x))`
             let x = node.operands[0];
-            if let Some((denom_in, mut d_nodes)) = match_one_plus_exp(graph, index, claimed, node.operands[1], ExpSign::Negated)
+            if let Some((denom_in, mut d_nodes)) = match_one_plus_exp(graph, index, claimed, node.operands[1], UnaryOp::Exp, ExpSign::Negated)
                 && denom_in == x
             {
                 d_nodes.push(nid);
@@ -1126,7 +1126,7 @@ pub(crate) fn match_sigmoid(
     } else {
         return None;
     };
-    let (x, mut ns) = match_one_plus_exp(graph, index, claimed, denom, ExpSign::Negated)?;
+    let (x, mut ns) = match_one_plus_exp(graph, index, claimed, denom, UnaryOp::Exp, ExpSign::Negated)?;
     ns.push(nid);
     Some((x, ns))
 }
@@ -1142,6 +1142,7 @@ pub(crate) fn match_one_plus_exp(
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     v: ValueId,
+    exp_op: UnaryOp,
     sign: ExpSign,
 ) -> Option<(ValueId, Vec<NodeId>)> {
     let (add_id, _) = index.producer_of(v)?;
@@ -1149,7 +1150,7 @@ pub(crate) fn match_one_plus_exp(
         return None;
     }
     let add = graph.node(add_id);
-    if !matches!(add.op, Op::Binary(BinaryOp::Add)) {
+    if !matches!(add.op, Op::Binary(BinaryOp::Add)) || add.operands.len() != 2 {
         return None;
     }
     let exp_val = if index.scalar_const(graph, add.operands[0]).and_then(|c| c.as_f64()) == Some(1.0) {
@@ -1160,7 +1161,7 @@ pub(crate) fn match_one_plus_exp(
         return None;
     };
     let (exp_id, _) = index.producer_of(exp_val)?;
-    if claimed.contains(&exp_id) || !matches!(graph.node(exp_id).op, Op::Unary(UnaryOp::Exp)) {
+    if claimed.contains(&exp_id) || graph.node(exp_id).op != Op::Unary(exp_op) {
         return None;
     }
     let exp_in = graph.node(exp_id).operands[0];

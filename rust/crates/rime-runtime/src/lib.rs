@@ -46,6 +46,7 @@ mod kernel;
 mod nccl;
 mod owned;
 mod retire;
+pub(crate) mod runtime_abi;
 mod schedule;
 mod step;
 mod stream;

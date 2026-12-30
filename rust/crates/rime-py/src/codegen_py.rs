@@ -4472,6 +4472,8 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
     query_tape=false,
     wide=false,
     step_decay=false,
+    whole=false,
+    step_exponents=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
@@ -4502,6 +4504,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     query_tape: bool,
     wide: bool,
     step_decay: bool,
+    whole: bool,
+    step_exponents: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let is_wy_key = match stage {
@@ -4518,6 +4522,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         query_tape,
         wide,
         step_decay,
+        step_exponents,
         ..ChunkRecurrenceBwdSpec::plain(
             parse_target_sm(target_sm)?,
             io,
@@ -4527,7 +4532,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
                 } else {
                     RecurrenceKernelKind::ChunkBwdDqDh
                 },
-                dtype: io.to_mma_dtype(),
+                dtype: if whole { MmaDType::Tf32 } else { io.to_mma_dtype() },
                 decay: parse_decay_kind_str(decay)?,
                 delta_rule,
                 batch,
@@ -4594,6 +4599,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     key_tape=false,
     query_tape=false,
     step_decay=false,
+    whole=false,
+    step_exponents=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -4626,6 +4633,8 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     key_tape: bool,
     query_tape: bool,
     step_decay: bool,
+    whole: bool,
+    step_exponents: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -4644,12 +4653,13 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         key_tape,
         query_tape,
         step_decay,
+        step_exponents,
         ..ChunkRecurrenceBwdSpec::plain(
             parse_target_sm(target_sm)?,
             io,
             RecurrencePlanRequest {
                 kind,
-                dtype: io.to_mma_dtype(),
+                dtype: if whole { MmaDType::Tf32 } else { io.to_mma_dtype() },
                 decay: parse_decay_kind_str(decay)?,
                 delta_rule: true,
                 batch,
