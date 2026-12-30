@@ -192,6 +192,8 @@ impl StatedWalk {
 /// the ordered tuple of process-local opaque objects encountered (empty iff portable across
 /// processes). Each distinct opaque object receives a unique slot in the digest and is retained in
 /// the returned tuple so callers hold strong references and never confuse non-portable entries.
+/// With `own=false`, live `jax.Array` instances are treated as identity-only opaques without any
+/// device-to-host transfer while host NumPy arrays, JAX programs, types, and enums stay value-keyed.
 #[pyfunction]
 #[pyo3(signature = (
     value,
@@ -199,6 +201,7 @@ impl StatedWalk {
     domain,
     sized = true,
     placed = true,
+    own = true,
     resolve = None,
     stated_functions = None,
     unstated = None,
@@ -210,6 +213,7 @@ fn canonical_parameter_key<'py>(
     domain: &str,
     sized: bool,
     placed: bool,
+    own: bool,
     resolve: Option<Bound<'py, PyAny>>,
     stated_functions: Option<Bound<'py, PyAny>>,
     unstated: Option<Bound<'py, PyType>>,
@@ -218,6 +222,7 @@ fn canonical_parameter_key<'py>(
         py,
         sized,
         placed,
+        own,
         resolve,
         stated_functions,
         unstated,
@@ -259,6 +264,7 @@ fn plain_key(
         py,
         sized,
         placed,
+        true,
         None,
         stated_functions,
         unstated,
@@ -671,10 +677,12 @@ impl<'py> Walk<'py> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn for_param_key(
         py: Python<'py>,
         sized: bool,
         placed: bool,
+        own: bool,
         resolve: Option<Bound<'py, PyAny>>,
         stated_functions: Option<Bound<'py, PyAny>>,
         unstated: Option<Bound<'py, PyType>>,
@@ -683,7 +691,7 @@ impl<'py> Walk<'py> {
         Self::with_mode(
             py,
             KeyMode::param(py, resolve, fail_fast_opaque)?,
-            WalkFlags { unordered: true, jax_values: true, own: true, sized, placed, here: false },
+            WalkFlags { unordered: true, jax_values: true, own, sized, placed, here: false },
             stated_functions,
             unstated,
             HashMap::new(),

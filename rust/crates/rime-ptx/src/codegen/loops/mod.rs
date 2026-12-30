@@ -24,13 +24,14 @@ mod index;
 mod math;
 mod param;
 mod sort;
+mod transpose;
 mod write;
 
 use rime_facts::TargetSm;
 
 pub use index::Index;
 pub use param::{parameterize_loops, parameterize_phases};
-pub use sort::{Pass, Sort, passes};
+pub use sort::{Pass, Sort, passes, passes_for};
 
 use crate::codegen::abi::{
     AliasRule, CUDA_MAX_GRID_X, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,
@@ -360,19 +361,30 @@ enum Zone {
 }
 
 impl Part {
-    /// Evaluate equal pointwise reads once, before any store, when several results
-    /// update a common set of inputs. Node indices, including starts embedded in
-    /// addresses, belong to the part that originally computed them.
+    /// Evaluate equal pointwise or fold reads once, before any store, when several results
+    /// share a grid and fold contract (including multi-accumulator reductions via `Held`/`Beside`
+    /// offset remapping). Node indices, including starts embedded in addresses, belong to the
+    /// part that originally computed them.
     fn together(parts: &[&Self]) -> Self {
-        let mut joined = Self { dims: parts[0].dims.clone(), ..Self::default() };
+        let first_fold_warp = parts[0].fold.as_ref().map(|f| f.joined.is_empty());
+        let fold = parts[0].fold.as_ref().map(|first| Fold {
+            dims: first.dims.clone(),
+            inits: Vec::new(),
+            next: Vec::new(),
+            joined: Vec::new(),
+            then: first.then.clone(),
+        });
+        let mut joined = Self { dims: parts[0].dims.clone(), fold, ..Self::default() };
         let mut known = std::collections::HashMap::new();
         for part in parts {
+            let held_offset = joined.fold.as_ref().map_or(0, |f| f.inits.len());
             let mut ids = Vec::with_capacity(part.nodes.len());
             for node in &part.nodes {
                 let mut next = node.clone();
                 let id = |i: usize| ids[i];
                 match &mut next {
-                    Node::Const(..) | Node::Param(_) | Node::Held(_) | Node::Beside(_) => {}
+                    Node::Const(..) | Node::Param(_) => {}
+                    Node::Held(h) | Node::Beside(h) => *h += held_offset,
                     Node::Count(at) | Node::Load { at, .. } => *at = at.with_starts(&id),
                     Node::Start { of: a, .. } | Node::Unary(_, a) | Node::Convert(_, a) | Node::Bitcast(_, a) => *a = id(*a),
                     Node::Binary(_, a, b) | Node::Compare(_, a, b) => (*a, *b) = (id(*a), id(*b)),
@@ -385,6 +397,14 @@ impl Part {
                 ids.push(*nth);
             }
             let id = |i: usize| ids[i];
+            if let (Some(dst_fold), Some(src_fold)) = (&mut joined.fold, &part.fold) {
+                debug_assert_eq!(dst_fold.dims, src_fold.dims);
+                debug_assert_eq!(dst_fold.then, src_fold.then);
+                debug_assert_eq!(first_fold_warp, Some(src_fold.joined.is_empty()));
+                dst_fold.inits.extend(src_fold.inits.iter().map(|&i| id(i)));
+                dst_fold.next.extend(src_fold.next.iter().map(|&i| id(i)));
+                dst_fold.joined.extend(src_fold.joined.iter().map(|&i| id(i)));
+            }
             joined.stores.extend(part.stores.iter().map(|store| Store {
                 at: store.at.with_starts(&id), of: id(store.of), when: store.when.map(id), ..store.clone()
             }));
@@ -690,26 +710,57 @@ impl Loops {
     }
 
     fn part_shareable(&self, part: &Part) -> bool {
-        if part.fold.is_some() || part.stores.is_empty() || self.copy_indices(part).is_some() {
+        if part.stores.is_empty() || self.copy_indices(part).is_some() {
             return false;
         }
+        if let Some(fold) = &part.fold
+            && (fold.dims.is_empty() || !fold.then.is_empty())
+        {
+            return false;
+        }
+        let extents = part.extents();
         let counters: Vec<Index> = (0..part.dims.len()).map(Index::dim).collect();
-        let linear = Index::ravel(&counters, &part.dims).over(&part.dims);
+        let linear = Index::ravel(&counters, &part.dims).over(&extents);
         // Unconditional 1:1 linear stores (`by: None, when: None`) write distinct elements per step
         // regardless of the scatter-only `unique` flag (which `Open::put` leaves `false`).
         part.stores.iter().all(|s| {
-            s.by.is_none() && s.when.is_none() && s.at.over(&part.dims) == linear
+            s.by.is_none() && s.when.is_none() && s.at.over(&extents) == linear
         })
     }
 
+    fn parts_compatible(a: &Part, b: &Part) -> bool {
+        if a.dims != b.dims {
+            return false;
+        }
+        match (&a.fold, &b.fold) {
+            (None, None) => true,
+            (Some(fa), Some(fb)) => {
+                fa.dims == fb.dims && fa.then == fb.then && fa.joined.is_empty() == fb.joined.is_empty()
+            }
+            _ => false,
+        }
+    }
+
     fn tensor_loads(&self, part: &Part) -> Vec<(usize, Index)> {
+        let extents = part.extents();
+        let own = part.dims.len();
+        let require_fold_dim = part.fold.is_some();
         part.nodes
             .iter()
             .filter_map(|node| {
                 let Node::Load { input, at } = node else { return None };
-                let ok = self.inputs[*input].count > 1
-                    && !at.depends(&|atom| matches!(atom, index::Atom::Start(..)));
-                ok.then(|| (*input, at.over(&part.dims)))
+                if self.inputs[*input].count <= 1
+                    || at.depends(&|atom| matches!(atom, index::Atom::Start(..)))
+                {
+                    return None;
+                }
+                let norm = at.over(&extents);
+                if require_fold_dim
+                    && !norm.depends(&|atom| matches!(atom, index::Atom::Dim(d) if *d >= own))
+                {
+                    return None;
+                }
+                Some((*input, norm))
             })
             .collect()
     }
@@ -719,16 +770,18 @@ impl Loops {
         !a_loads.is_empty() && self.tensor_loads(b).iter().any(|load| a_loads.contains(load))
     }
 
-    fn simplified_vector_lanes(&self, part: &Part) -> u64 {
+    fn simplified_vector_profile(&self, part: &Part) -> (u64, u64, u64) {
         let mut simplified = part.clone();
         simplified.simplify();
-        write::non_folding_lanes(&simplified, &self.inputs, &self.outputs)
+        write::part_vector_profile(&simplified, &self.inputs, &self.outputs)
     }
 
-    /// Merges same-grid non-folding dense-linear parts that share at least one non-scalar tensor
-    /// load via [`Part::together`], eliminating duplicate HBM reads and shared subexpressions
-    /// (such as `sigmoid(gate)` across SwiGLU backward `d_gate` and `d_up`) without degrading
-    /// post-simplification 16-byte vectorization.
+    /// Merges same-grid dense-linear parts (both non-folding and matching-contract folding parts
+    /// with empty `then`) that share at least one non-scalar tensor load (fold-varying for folds)
+    /// via [`Part::together`], eliminating duplicate HBM reads, redundant warps, and shared
+    /// subexpressions (e.g. `sigmoid(gate)` across SwiGLU bwd, `sum(x)`+`sum(x^2)` in LayerNorm,
+    /// `sum(dy)`+`sum(dy * x)` in norm bwd) without degrading post-simplification vectorization
+    /// or warp utilization.
     fn share_same_grid_parts(&mut self) {
         let mut i = 0;
         while i < self.parts.len() {
@@ -738,15 +791,17 @@ impl Loops {
             }
             let mut j = i + 1;
             while j < self.parts.len() {
-                if self.parts[j].dims == self.parts[i].dims
+                if Self::parts_compatible(&self.parts[i], &self.parts[j])
                     && self.part_shareable(&self.parts[j])
                     && self.parts_share_tensor_load(&self.parts[i], &self.parts[j])
                 {
                     let combined = Part::together(&[&self.parts[i], &self.parts[j]]);
-                    let kept_vec = self.simplified_vector_lanes(&combined)
-                        >= self
-                            .simplified_vector_lanes(&self.parts[i])
-                            .max(self.simplified_vector_lanes(&self.parts[j]));
+                    let pa = self.simplified_vector_profile(&self.parts[i]);
+                    let pb = self.simplified_vector_profile(&self.parts[j]);
+                    let pc = self.simplified_vector_profile(&combined);
+                    let kept_vec = pc.0 >= pa.0.max(pb.0)
+                        && pc.1 >= pa.1.max(pb.1)
+                        && pc.2 >= pa.2.max(pb.2);
                     let alias_ok = if !kept_vec {
                         false
                     } else if self.in_place.is_empty() {
@@ -873,11 +928,21 @@ pub struct Parallelism {
     pub resident: u64,
     stream: Option<Stream>,
     sums: bool,
+    max_smem_bytes: u32,
+    max_threads_per_block: u32,
 }
 
 impl Parallelism {
     pub fn of(facts: &NvidiaTargetFacts) -> Result<Self, IsaLegalityError> {
         Self::for_device(facts, rime_facts::quote::sku_of(facts.target_sm), None)
+    }
+
+    pub(super) const fn max_smem_bytes(self) -> u32 {
+        self.max_smem_bytes
+    }
+
+    pub(super) const fn max_threads_per_block(self) -> u32 {
+        self.max_threads_per_block
     }
 
     /// The SKU and cache reported by a particular device. A named board
@@ -904,7 +969,13 @@ impl Parallelism {
             }
             _ => None,
         };
-        Ok(Self { resident, stream, sums })
+        Ok(Self {
+            resident,
+            stream,
+            sums,
+            max_smem_bytes: facts.max_smem_bytes,
+            max_threads_per_block: facts.max_threads_per_block,
+        })
     }
 
     /// A cold column fold needs independent resident warps. Issuing all
@@ -969,13 +1040,14 @@ pub fn emit_planned(
     loops.parts.iter_mut().for_each(Part::simplify);
     let written = write::write(&loops, &facts, parallel)?;
     let threads = threads(written.steps);
+    let shared_bytes = written.shared_bytes;
     let buffers = Buffers {
         inputs: &loops.inputs,
         outputs: &loops.outputs,
         in_place: &loops.in_place,
         scalars: &loops.scalars,
     };
-    certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
+    certified(Emitter::Loops, written, &buffers, (threads, shared_bytes), facts)
 }
 
 /// Whether each part of `loops` is as it says, and each output it updates in place can be the memory of its input, one
