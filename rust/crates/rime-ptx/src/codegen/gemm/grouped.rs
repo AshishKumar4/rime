@@ -3176,10 +3176,9 @@ fn build_gmm_weight_only(
     let stages = plan.stages;
     let gather_smem_off = stages * stage_stride;
     debug_assert!(!has_gather || gather_smem_off + tile_m * 4 <= plan.smem_bytes);
-    // Reuse each 8B aligned scale load across 4 K-steps via two disjoint 4-step banks
-    // (`(k >> 2) & 1`); with lookahead `L = stages - 1`, bank 0 is last read at `k = 3` and next
-    // overwritten at `k = 8 - L` (`>= 5 > 3` for `stages <= 4`), strictly past `bar.sync 0`.
-    let reuse_scales_4 = async_scales && (2..=4).contains(&stages);
+    // Keep `stages >= 3` (single-barrier `S-1` ring) stage-local in `psbase` so every stage owns a
+    // disjoint SMEM slice without writing stage-2 scales into stage-0's scale buffer.
+    let reuse_scales_4 = async_scales && stages == 2;
     let pack_op = if matches!(req.dtype, MmaDType::Bf16) {
         "cvt.rn.bf16x2.f32"
     } else {

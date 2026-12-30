@@ -3555,6 +3555,17 @@ pub fn gemm_product_seconds_for(
     gemm_product_seconds_mode(req, plan, facts, b_kn, hooks, has_b_column_scales, mode)
 }
 
+fn gemm_drain_mode(hooks: Hooks<'_>, has_b_column_scales: bool, mode: PairMode) -> DrainMode {
+    DrainMode {
+        elem_ops: !mode.is_pair() && (has_b_column_scales || hooks.epilogue.is_some()),
+        pair: mode,
+        inline_stores: !mode.is_pair() && hooks.epilogue_has_inline_stores(),
+        has_b_col_scales: !mode.is_pair() && has_b_column_scales,
+        blocks_was_a_vec16: !mode.is_pair()
+            && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
+    }
+}
+
 /// [`gemm_product_seconds_for`] with an explicit split-K [`PairMode`] (`Whole`, `Atomic`, or `Ordered`).
 pub fn gemm_product_seconds_mode(
     req: &GemmPlanRequest,
@@ -3565,14 +3576,7 @@ pub fn gemm_product_seconds_mode(
     has_b_column_scales: bool,
     mode: PairMode,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let drain = DrainMode {
-        elem_ops: !mode.is_pair() && (has_b_column_scales || hooks.epilogue.is_some()),
-        pair: mode,
-        inline_stores: !mode.is_pair() && hooks.epilogue_has_inline_stores(),
-        has_b_col_scales: !mode.is_pair() && has_b_column_scales,
-        blocks_was_a_vec16: !mode.is_pair()
-            && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
-    };
+    let drain = gemm_drain_mode(hooks, has_b_column_scales, mode);
     product_price_inner(
         req,
         plan,
@@ -3583,6 +3587,85 @@ pub fn gemm_product_seconds_mode(
         false,
         quote,
     )
+}
+
+/// One planned GEMM launch to compare in [`gemm_product_delta_seconds`].
+#[derive(Clone, Copy)]
+pub struct GemmQuotedLaunch<'a> {
+    pub req: &'a GemmPlanRequest,
+    pub plan: &'a GemmLaunchPlan,
+    pub b_kn: bool,
+    pub hooks: Hooks<'a>,
+    pub mode: PairMode,
+}
+
+/// Calibrated time delta (`fused - bare`, seconds) between two GEMM launches compared by fusion.
+/// When both launches share the exact same hardware schedule (`plan`, `b_kn`, `mode`, and operand
+/// read hooks `a`/`b` — i.e., epilogue/output-only fusion), scales the physical analytic delta by
+/// the bare launch's calibrated residual multiplier (`bare_q / bare_a`) so discrete GBDT
+/// tree-boundary jumps never invert a monotone epilogue reduction (such as narrowing `F32 -> Bf16`).
+/// Otherwise compares independent calibrated quotes `quote(fused) - quote(bare)`.
+pub fn gemm_product_delta_seconds(
+    bare: GemmQuotedLaunch<'_>,
+    fused: GemmQuotedLaunch<'_>,
+    facts: &NvidiaTargetFacts,
+    has_b_column_scales: bool,
+) -> Result<Option<f64>, GemmPlanError> {
+    let bare_drain = gemm_drain_mode(bare.hooks, has_b_column_scales, bare.mode);
+    let fused_drain = gemm_drain_mode(fused.hooks, has_b_column_scales, fused.mode);
+    let same_read = |a: Option<Read<'_>>, b: Option<Read<'_>>| {
+        a.map(|r| (r.stored.raw(), r.program)) == b.map(|r| (r.stored.raw(), r.program))
+    };
+    let same_schedule = bare.plan == fused.plan
+        && bare.b_kn == fused.b_kn
+        && bare.mode == fused.mode
+        && same_read(bare.hooks.a, fused.hooks.a)
+        && same_read(bare.hooks.b, fused.hooks.b);
+    if same_schedule {
+        let (mut bare_launch_a, mut bare_launch_q) = (0.0, 0.0);
+        let Some(bare_total_q) = product_price_inner(
+            bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
+            bare_drain, false, |sku, fam, launches, analytic| {
+                bare_launch_a = analytic;
+                let q = quote(sku, fam, launches, analytic)?;
+                bare_launch_q = q;
+                Ok::<f64, rime_facts::BoundsError>(q)
+            },
+        )? else {
+            return Ok(None);
+        };
+        let mut fused_launch_a = 0.0;
+        let Some(fused_total_a) = product_price_inner(
+            fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
+            fused_drain, false, |_: &str, _: &str, _: &[LaunchFeatureInput], analytic: f64| {
+                fused_launch_a = analytic;
+                Ok::<f64, ()>(analytic)
+            },
+        )? else {
+            return Ok(None);
+        };
+        let bare_aux = bare_total_q - bare_launch_q;
+        let fused_aux = fused_total_a - fused_launch_a;
+        let scale = if bare_launch_a > 0.0 && bare_launch_q.is_finite() {
+            bare_launch_q / bare_launch_a
+        } else {
+            1.0
+        };
+        return Ok(Some(scale * (fused_launch_a - bare_launch_a) + (fused_aux - bare_aux)));
+    }
+    let Some(fused_q) = product_price_inner(
+        fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
+        fused_drain, false, quote,
+    )? else {
+        return Ok(None);
+    };
+    let Some(bare_q) = product_price_inner(
+        bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
+        bare_drain, false, quote,
+    )? else {
+        return Ok(None);
+    };
+    Ok(Some(fused_q - bare_q))
 }
 
 /// Prices a single-kernel fused 2-slice residual NVFP4 Blackwell launch (`A0@B0 + A0@B1 + A1@B0`,
@@ -4444,7 +4527,10 @@ fn rank_dense_gemm_tiles_pass(
                     && req.k >= 64
                     && !crate::codegen::gemm::plan::is_weight_only_tcgen05(req, *plan)
                     && plan.tile_k < 64;
-                return narrow_n || dead_m || underfilled_wide_n || shallow_k;
+                // Narrow unpinned `N < 64` (e.g. `N = 32`) must stay on exact-fit `tile_n = 32`
+                // (`mma.sync`) rather than padding 2x into `tcgen05` `tile_n = 64`.
+                let n_over_cap = !req.epilogue.is_gated_packed() && plan.tile_n > n_fit_cap;
+                return narrow_n || dead_m || underfilled_wide_n || shallow_k || n_over_cap;
             }
             if ampere_clean && !plan.uses_tma {
                 let row_b = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);

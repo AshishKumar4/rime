@@ -3277,59 +3277,7 @@ mod tests {
             let (_, out) = g.push_node(Op::Convert, vec![y2[0]], vec![Shape::new(Dtype::Bf16, [512, 768])]);
             g.outputs = vec![out[0]];
             let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
-            if plan.replacements.is_empty() {
-                use rime_ptx::codegen::cost::{PairMode, gemm_product_seconds_mode};
-                use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
-                use rime_ptx::codegen::gemm::grouped::{GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called};
-                use rime_ptx::codegen::gemm::hooked::Hooks;
-                use rime_ptx::codegen::gemm::plan::{
-                    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType,
-                    GemmPlanRequest, GemmScaleMode,
-                };
-                use rime_ptx::codegen::ir::MmaDType;
-                let mk = |out_dt: GemmOutputDType, hook: Option<&Program>| {
-                    let req = GemmPlanRequest {
-                        kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16, output_dtype: out_dt,
-                        epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::WeightOnlyNvFp4,
-                        gather_mode: GemmGatherMode::GatheredRows, m: 512, n: 768, k: 2048, groups: 32,
-                        tiled_scales: false, accumulate: false, persistent: true, uses_clc: false, uses_pdl: false,
-                        accurate: false, requested_tile_m: 0, requested_tile_n: 0,
-                        requested_tile_k: 0, requested_stages: 0, requested_splits: 0,
-                    };
-                    let hooks = Hooks { epilogue: hook, a: None, b: None };
-                    let planned = plan_grouped_gmm_called(
-                        GroupedGemmSpec {
-                            target_sm: TargetSm::Sm103a,
-                            req,
-                            b_kn: false,
-                            b_parts: 1,
-                            epilogue_scales: GemmEpilogueScales::default(),
-                            input_tiled_scales: false,
-                            round_pre_act: false,
-                        },
-                        facts,
-                        GroupedCall { hooks, ..GroupedCall::default() },
-                    );
-                    let lp = planned.as_ref().ok().and_then(|p| p.launch_plan);
-                    let q = lp.and_then(|p| {
-                        gemm_product_seconds_mode(&req, &p, &facts, false, hooks, false, PairMode::Whole).ok().flatten()
-                    });
-                    (lp, q)
-                };
-                let no_gate = rewrite_graph(&g, facts, &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() });
-                let hook_prog = no_gate.replacements.first().and_then(|r| {
-                    r.attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-                        ("hook", AttrVal::Str(s)) => Program::parse(s).ok(),
-                        _ => None,
-                    })
-                });
-                let (bare_lp, bare_q) = mk(GemmOutputDType::F32, None);
-                let (fused_lp, fused_q) = mk(GemmOutputDType::Bf16, hook_prog.as_ref());
-                panic!(
-                    "B300 nvfp4_w 32x2048x768 must fuse owed-scale->bf16 epilogue; no_gate_reps={} bare=({bare_lp:?}, {bare_q:?}) fused=({fused_lp:?}, {fused_q:?})",
-                    no_gate.replacements.len(),
-                );
-            }
+            assert_eq!(plan.replacements.len(), 1, "B300 nvfp4_w 32x2048x768 must fuse owed-scale->bf16 epilogue: {plan:?}");
             let rep = &plan.replacements[0];
             assert_eq!(rep.composite_name, "rime.grouped_gmm");
             assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "{:?}", rep.attrs);
