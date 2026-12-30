@@ -5279,7 +5279,7 @@ pub(super) fn derive_batched_gemm_plan(
     facts: NvidiaTargetFacts,
     batch: u32,
     (a_m_minor, b_n_minor): (bool, bool),
-    deterministic: bool,
+    allow_split_k: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>, Option<SwizzleMode>), GemmPlanError> {
     if batch == 0 {
         return Err(GemmPlanError::InvalidDimensions);
@@ -5403,7 +5403,7 @@ pub(super) fn derive_batched_gemm_plan(
     // Bound atomic Split-K by SM saturation, >=2 K-tiles per split, CUDA grid.z ceiling, and
     // atomic reduction traffic <= 1x operand read traffic (zero arbitrary byte or split caps).
     let max_by_bw = operand_bytes / out_plane_bytes.max(1);
-    let splits = if !deterministic
+    let splits = if allow_split_k
         && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
         && loaded.a_tma

@@ -1145,7 +1145,7 @@ pub fn plan_syrk_with_facts(
         requested_splits: 0,
     };
     let (plan, a_km_swz, _) =
-        derive_batched_gemm_plan(req, facts, spec.batch.unwrap_or(1), (spec.a_km, spec.a_km))?;
+        derive_batched_gemm_plan(req, facts, spec.batch.unwrap_or(1), (spec.a_km, spec.a_km), false)?;
     let mut plan = one_tile(req, plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     if plan.tile_m != plan.tile_n || plan.uses_cta_group_2 {
@@ -2286,7 +2286,7 @@ pub fn plan_batched_gemm_with_facts(
         requested_splits: 0,
     };
     let (plan, a_km_swz, b_kn_swz) =
-        derive_batched_gemm_plan(req, facts, spec.batch, (spec.a_km, spec.b_kn), spec.deterministic)?;
+        derive_batched_gemm_plan(req, facts, spec.batch, (spec.a_km, spec.b_kn), !spec.deterministic)?;
     let mut plan = one_tile(req, plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     let exec_family = plan.exec_family();
