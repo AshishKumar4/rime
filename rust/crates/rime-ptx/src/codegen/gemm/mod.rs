@@ -19641,35 +19641,14 @@ mod tests {
             let mut sm103_2 = b300_full;
             sm103_2.multiprocessors = 2;
             let wasa_spec = GroupedGemmSpec {
-                target_sm: TargetSm::Sm103a,
                 req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    dtype: MmaDType::NvFp4,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
                     gather_mode: if gathered { GemmGatherMode::GatheredRows } else { GemmGatherMode::None },
-                    m: m_out as u32,
-                    n: n_val as u32,
-                    k: k_val as u32,
-                    groups: groups as u32,
-                    persistent: true,
-                    uses_pdl: false,
-                    uses_clc: false,
-                    accumulate: false,
-                    accurate: false,
-                    tiled_scales: false,
-                    requested_tile_m: tile_m,
-                    requested_tile_n: 128,
-                    requested_tile_k: tile_k,
-                    requested_stages: 2,
-                    requested_splits: 1,
+                    m: m_out as u32, n: n_val as u32, k: k_val as u32, groups: groups as u32,
+                    requested_tile_m: tile_m, requested_tile_n: 128, requested_tile_k: tile_k,
+                    requested_stages: 2, ..bs_bare.req
                 },
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: tiled_sf,
-                round_pre_act: false,
+                ..bs_bare
             };
             let call = GroupedCall {
                 hooks: Hooks { epilogue: Some(&scale_hook), ..Hooks::default() },
@@ -19798,39 +19777,15 @@ mod tests {
                 }
             }
             let spec = GroupedGemmSpec {
-                target_sm: TargetSm::Sm103a,
                 req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
                     dtype: if is_mxf4 { MmaDType::MxFp4 } else { MmaDType::F8E4M3 },
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: if is_mxf4 {
-                        GemmScaleMode::BlockScaledNvFp4
-                    } else {
-                        GemmScaleMode::BlockScaledMxFp8
-                    },
+                    scale_mode: if is_mxf4 { GemmScaleMode::BlockScaledNvFp4 } else { GemmScaleMode::BlockScaledMxFp8 },
                     gather_mode: GemmGatherMode::None,
-                    m: m_out as u32,
-                    n: n_val as u32,
-                    k: k_val as u32,
-                    groups: groups as u32,
-                    persistent: true,
-                    uses_pdl: false,
-                    uses_clc: false,
-                    accumulate: false,
-                    accurate: false,
-                    tiled_scales: false,
-                    requested_tile_m: tile_m,
-                    requested_tile_n: 128,
-                    requested_tile_k: 128,
-                    requested_stages: 2,
-                    requested_splits: 1,
+                    m: m_out as u32, n: n_val as u32, k: k_val as u32, groups: groups as u32,
+                    requested_tile_m: tile_m, requested_tile_n: 128, requested_tile_k: 128,
+                    requested_stages: 2, ..bs_bare.req
                 },
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
+                ..bs_bare
             };
             let kern = emit_grouped_gmm_ptx_with_facts(spec, sm103_1).unwrap();
             if is_mxf4 {
