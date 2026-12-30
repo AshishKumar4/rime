@@ -86,11 +86,30 @@ fn tile(bytes: u64, facts: &NvidiaTargetFacts) -> Result<u64, LoopsError> {
     most.or_else(|| fits(least, 1).then_some(least)).ok_or(LoopsError::TooLarge)
 }
 
-/// The passes that leave the first `wanted` elements of a line of `length` in order, or somewhat more, where those at one
-/// place take `bytes` bytes.
-pub fn passes(length: u64, wanted: u64, bytes: u64, facts: &NvidiaTargetFacts) -> Result<Vec<Pass>, LoopsError> {
-    let tile = tile(bytes, facts)?;
+fn plan_passes(
+    length: u64,
+    wanted: u64,
+    bytes: u64,
+    radix_key: bool,
+    facts: &NvidiaTargetFacts,
+) -> Result<Vec<Pass>, LoopsError> {
     let wanted = wanted.max(1).next_power_of_two();
+    let tile = match tile(bytes, facts) {
+        Ok(tile) => tile,
+        Err(err) if radix_key => {
+            if wanted == 1 {
+                bitonic::keep_one_max_to(facts).ok_or(err)?
+            } else if u64::from(facts.max_threads_per_block) >= 32
+                && wanted <= bitonic::WARP_MAX_TO
+                && (length <= bitonic::WARP_MAX_TO || wanted < bitonic::WARP_MAX_TO)
+            {
+                bitonic::WARP_MAX_TO
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
     let (mut left, mut from) = (length, 1);
     let mut passes = Vec::new();
     while left > from {
@@ -100,6 +119,29 @@ pub fn passes(length: u64, wanted: u64, bytes: u64, facts: &NvidiaTargetFacts) -
         (left, from) = (pass.left(left), pass.keep);
     }
     Ok(passes)
+}
+
+/// The passes that leave the first `wanted` elements of a line of `length` in order, or somewhat more, where those at one
+/// place take `bytes` bytes (conservative when the comparator is unknown).
+pub fn passes(length: u64, wanted: u64, bytes: u64, facts: &NvidiaTargetFacts) -> Result<Vec<Pass>, LoopsError> {
+    plan_passes(length, wanted, bytes, false, facts)
+}
+
+/// Comparator-aware pass planning: allows eligible single-key `<= 32`-bit radix sorts (zero-SMEM
+/// warp bitonic / `keep == 1`) to plan even when heavy payloads exceed legacy SMEM `tile(bytes, facts)`.
+pub fn passes_for(
+    length: u64,
+    wanted: u64,
+    of: &[Ty],
+    before: &Loops,
+    facts: &NvidiaTargetFacts,
+) -> Result<Vec<Pass>, LoopsError> {
+    if 2 * of.len() > super::MOST_BUFFERS {
+        return Err(LoopsError::TooLarge);
+    }
+    let bytes = of.iter().map(|ty| ty.bytes()).sum();
+    let radix_key = bitonic::match_radix_key(of, before).is_some();
+    plan_passes(length, wanted, bytes, radix_key, facts)
 }
 
 impl Sort {
@@ -188,20 +230,22 @@ struct Sorter<'a> {
 pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, LoopsError> {
     let Pass { from, to, .. } = sort.pass;
     let bytes = sort.bytes();
-    let largest = tile(bytes, facts)?;
     let count = sort.lines.checked_mul(sort.length).ok_or(LoopsError::TooLarge)?;
     let runs = sort.lines * sort.runs();
-    let inside = to <= largest;
-    if !inside && (to != 2 * from || from < largest) {
-        return malformed(format!("runs of {from} cannot be merged to ones of {to} in tiles of {largest}"));
-    }
-    let bitonic = bitonic::plan_bitonic(sort, inside, runs, bytes, facts);
-    // Where all there is fits in a smaller tile, it is that.
-    let (tile, threads, smem_bytes) = match bitonic {
-        Some(plan) => (plan.tile, plan.threads, plan.smem_bytes),
+    let largest = tile(bytes, facts).ok();
+    let bitonic = bitonic::plan_bitonic(sort, largest, runs, bytes, facts);
+    // Zero-SMEM warp-bitonic and `keep == 1` paths do not depend on `tile(bytes, facts)`;
+    // only legacy SMEM sort/merge paths require double-buffered shared memory to fit.
+    let (tile, threads, smem_bytes, inside) = match bitonic {
+        Some(plan) => (plan.tile, plan.threads, plan.smem_bytes, true),
         None => {
+            let largest = largest.ok_or(LoopsError::TooLarge)?;
+            let inside = to <= largest;
+            if !inside && (to != 2 * from || from < largest) {
+                return malformed(format!("runs of {from} cannot be merged to ones of {to} in tiles of {largest}"));
+            }
             let tile = if inside { largest.min((runs * to).next_power_of_two().max(32 * OWN)) } else { largest };
-            (tile, tile / OWN, shared_bytes(tile, bytes))
+            (tile, tile / OWN, shared_bytes(tile, bytes), inside)
         }
     };
     let tensors = sort.of.len();
@@ -226,10 +270,10 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     sorter.block = sorter.v("mov.u32", &["%ctaid.x"]);
     sorter.thread = sorter.v("mov.u32", &["%tid.x"]);
     let blocks = if let Some(plan) = bitonic {
-        if plan.keep_one {
-            sorter.bitonic_keep_one(runs, plan.rk)
-        } else {
-            sorter.bitonic_sorted(runs, plan.rk)
+        match plan.mode {
+            bitonic::BitonicMode::KeepOne => sorter.bitonic_keep_one(runs, plan.rk),
+            bitonic::BitonicMode::Warp => sorter.bitonic_warp_sorted(runs, plan.rk),
+            bitonic::BitonicMode::Block => sorter.bitonic_sorted(runs, plan.rk),
         }
     } else if inside {
         sorter.sorted(runs)?
@@ -241,7 +285,15 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     let steps = blocks.checked_mul(threads).ok_or(LoopsError::TooLarge)?;
     let registers = sorter.body.out.registers();
     // Its loops walk the line in shared memory.
-    let written = Written { body: sorter.body.out.text, registers, params, steps, turns: 0, fold_edges: Vec::new() };
+    let written = Written {
+        body: sorter.body.out.text,
+        registers,
+        params,
+        steps,
+        turns: 0,
+        fold_edges: Vec::new(),
+        shared_bytes: 0,
+    };
     Ok(Sorting { written, threads, shared_bytes: smem_bytes })
 }
 

@@ -870,7 +870,11 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     # Build fresh untouched device arrays (never read by `canonical_parameter_key` / `np.asarray`)
     # so JAX's host `_value` cache cannot mask a D2H transfer under `disallow`.
     fresh_const = jnp.arange(4, dtype=jnp.float32) + 1.0
+    fresh_const_2 = jnp.arange(4, dtype=jnp.float32) + 1.0
+    assert fresh_const is not fresh_const_2
     fresh_const_prog = jax.make_jaxpr(lambda x: x + fresh_const)(jnp.ones((4,), jnp.float32))
+    fresh_const_prog_2 = jax.make_jaxpr(lambda x: x + fresh_const_2)(jnp.ones((4,), jnp.float32))
+    with_np1_copy = jax.make_jaxpr(lambda x: x + np_c1.copy())(jnp.ones((4,), jnp.float32))
     fresh_lit_val = jnp.ones((), jnp.float32) + 2.0
     dev_lit = jex_core.Literal(fresh_lit_val, jax.core.ShapedArray((), jnp.float32))
     eqns_with_dev_lit = [
@@ -884,14 +888,52 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         for eqn in dev_lit_jaxpr.eqns
         for v in eqn.invars
     )
+    orig_asarray = np.asarray
+    jax_asarray_calls: list[object] = []
+
+    def guarded_asarray(a, *args, **kwargs):
+        if isinstance(a, jax.Array):
+            jax_asarray_calls.append(a)
+        return orig_asarray(a, *args, **kwargs)
+
     with jax.transfer_guard_device_to_host("disallow"):
         for local_prog in (fresh_const_prog, dev_lit_closed, dev_lit_jaxpr):
             with pytest.raises(Refused):
                 w_cb.digest(local_prog, "prog", ROOT)
             with pytest.raises(Refused):
                 w_no_own.digest(local_prog, "prog", ROOT)
-        # Confirm both device arrays are genuinely uncached and guarded against D2H.
-        for guarded in (fresh_const, fresh_lit_val):
+        # `canonical_parameter_key(..., own=False)` keeps live `jax.Array` captures identity-only
+        # as opaque objects with zero D2H / `numpy.asarray` calls, while host NumPy constants and
+        # JAX program structure remain bit-exact and portable (`opaques == ()`).
+        np.asarray = guarded_asarray  # type: ignore[assignment]
+        try:
+            k_p1, o_p1 = rime.canonical_parameter_key(fresh_const_prog, domain=dom, own=False)
+            k_p2, o_p2 = rime.canonical_parameter_key(fresh_const_prog_2, domain=dom, own=False)
+            assert len(o_p1) == 1 and o_p1[0] is fresh_const
+            assert len(o_p2) == 1 and o_p2[0] is fresh_const_2
+            assert o_p1[0] is not o_p2[0]
+            k_p1_again, o_p1_again = rime.canonical_parameter_key(fresh_const_prog, domain=dom, own=False)
+            assert k_p1_again == k_p1 and len(o_p1_again) == 1 and o_p1_again[0] is fresh_const
+
+            k_same_pair, o_same_pair = rime.canonical_parameter_key((fresh_const, fresh_const), domain=dom, own=False)
+            k_diff_pair, o_diff_pair = rime.canonical_parameter_key((fresh_const, fresh_const_2), domain=dom, own=False)
+            assert k_same_pair != k_diff_pair
+            assert len(o_same_pair) == 1 and o_same_pair[0] is fresh_const
+            assert len(o_diff_pair) == 2 and o_diff_pair[0] is fresh_const and o_diff_pair[1] is fresh_const_2
+
+            _, o_lit = rime.canonical_parameter_key(dev_lit_closed, domain=dom, own=False)
+            assert len(o_lit) == 1 and o_lit[0] is fresh_lit_val
+
+            k_np1, o_np1 = rime.canonical_parameter_key(with_np1, domain=dom, own=False)
+            k_np1_copy, o_np1_copy = rime.canonical_parameter_key(with_np1_copy, domain=dom, own=False)
+            k_np2, o_np2 = rime.canonical_parameter_key(with_np2, domain=dom, own=False)
+            assert o_np1 == () and o_np1_copy == () and o_np2 == ()
+            assert k_np1 == k_np1_copy and k_np1 != k_np2
+            assert jax_asarray_calls == []
+        finally:
+            np.asarray = orig_asarray  # type: ignore[assignment]
+        # Confirm all device arrays remain genuinely uncached and guarded against D2H.
+        for guarded in (fresh_const, fresh_const_2, fresh_lit_val):
             with pytest.raises(jax.errors.JaxRuntimeError):
                 np.asarray(guarded)
         d_np1 = w_cb.digest((with_np1, with_np1), "prog", ROOT)[0]
@@ -899,7 +941,10 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         assert d_np1 != d_np2
         assert w_cb.digest(closed, "prog", ROOT)[0] == w_cb.digest(closed2, "prog", ROOT)[0]
         assert w_cb.digest(closed, "prog", ROOT)[0] != w_cb.digest(closed_diff, "prog", ROOT)[0]
-    # Outside the guard, both device arrays read cleanly and top-level `own=True` arrays stay readable.
+    # Outside the guard, default `own=True` still fingerprints equal live `jax.Array`s by value.
+    k_val1, o_val1 = rime.canonical_parameter_key(fresh_const_prog, domain=dom)
+    k_val2, o_val2 = rime.canonical_parameter_key(fresh_const_prog_2, domain=dom)
+    assert o_val1 == () and o_val2 == () and k_val1 == k_val2
     assert np.array_equal(np.asarray(fresh_const), np.arange(4, dtype=np.float32) + 1.0)
     assert float(np.asarray(fresh_lit_val)) == 3.0
     assert w_cb.digest(c1, "arr", ROOT)[0] != w_cb.digest(c2, "arr", ROOT)[0]

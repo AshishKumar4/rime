@@ -11747,6 +11747,146 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
 }
 
+/// Production `composed::sort` shares `rime-ptx`'s radix-key recognition via `sort_passes_for`:
+/// on SM86 (`99 KiB` SMEM), a `3 x 256` `U32` key + `12 x U64` payload (`100 B/elem`) top-8 sort
+/// takes the direct single-launch `0 B`-SMEM warp-bitonic path (zero separate gathers), while a
+/// non-radix `U64` key of the same width stays conservative and lowers cleanly via index gathers.
+#[test]
+fn sm86_wide_payload_radix_sort_uses_direct_zero_smem_warp_bitonic() {
+    let sm86 = Target::cuda_offline("sm86:1", &[])
+        .expect("sm86 offline target")
+        .device
+        .expect("sm86 device");
+    let build_sort_top8 = |key_el: Element, seed: u64| -> (Program, Random) {
+        let mut m = Maker::new(seed);
+        let mut operands = Vec::with_capacity(13);
+        let mut arg_shapes = Vec::with_capacity(26);
+        let key_in = m.param(key_el, &[3, 256]);
+        operands.push(key_in);
+        let k_sc = m.value(key_el, &[]);
+        arg_shapes.extend([k_sc, k_sc]);
+        let u64_sc = m.value(Element::U64, &[]);
+        for _ in 0..12 {
+            operands.push(m.param(Element::U64, &[3, 256]));
+            arg_shapes.extend([u64_sc, u64_sc]);
+        }
+        let less = m.body(&arg_shapes);
+        let (a0, a1) = (m.program.bodies[less].args[0], m.program.bodies[less].args[1]);
+        let cmp = m.op(less, Op::Compare(Compare::Lt), &[a0, a1], (Element::Pred, &[]));
+        m.program.bodies[less].results = vec![cmp];
+        let mut sorted_vals = Vec::with_capacity(13);
+        for &op in &operands {
+            let el = m.program.values[op].element;
+            sorted_vals.push(m.value(el, &[3, 256]));
+        }
+        m.node(0, Op::Sort { dim: 1, body: less }, &operands, sorted_vals.clone());
+        let mut top8 = Vec::with_capacity(13);
+        for v in sorted_vals {
+            let el = m.program.values[v].element;
+            top8.push(m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[v], (el, &[3, 8])));
+        }
+        (m.returns(&top8), m.random)
+    };
+
+    // 1. Direct zero-SMEM warp bitonic on SM86 (`U32` key + `12 x U64` = 100 B/elem): 1 launch,
+    //    0 B SMEM, 0 barriers, 0 separate gather loops, exact Host parity.
+    let (prog_u32, mut rng_u32) = build_sort_top8(Element::U32, 861);
+    let (c_u32, f_u32, w_u32) = both_on(&prog_u32, &mut rng_u32, sm86);
+    assert_eq!(launch_names(&c_u32), vec!["sort"], "SM86 100B radix sort must pick direct single-launch warp bitonic");
+    let sort_launch = c_u32
+        .steps
+        .iter()
+        .find_map(|s| match &s.action {
+            Action::Launch(k) if k.name == "sort" => k.launches.first(),
+            _ => None,
+        })
+        .expect("sort launch");
+    assert_eq!(sort_launch.code.abi.smem_bytes, 0);
+    assert!(!sort_launch.code.ptx.contains("bar.sync"));
+    assert!(sort_launch.code.ptx.contains("shfl.sync"));
+    assert_eq!(f_u32, w_u32);
+
+    // 2. Non-radix `U64` key + `12 x U64` (104 B/elem) on SM86 stays conservative on `is_fetched=false`
+    //    and lowers via `is_fetched=true` (`sort` + `loops` gathers) with exact Host parity.
+    let (prog_u64, mut rng_u64) = build_sort_top8(Element::U64, 862);
+    let (c_u64, f_u64, w_u64) = both_on(&prog_u64, &mut rng_u64, sm86);
+    let names_u64 = launch_names(&c_u64);
+    assert!(
+        names_u64.contains(&"sort") && names_u64.contains(&"loops"),
+        "SM86 104B non-radix U64 sort must stay conservative and use index gathers, got {names_u64:?}"
+    );
+    assert_eq!(f_u64, w_u64);
+
+    // 3a. Valid scalar comparator wrapped in singleton `[1]` reshapes (`[] -> [1]`, compare `[1]`,
+    //     `[1] -> []`) normalizes to the same scalar lookup key, hits zero-SMEM warp bitonic, and
+    //     matches Host output parity.
+    let mut m_s1 = Maker::new(863);
+    let x_s1 = m_s1.param(Element::U32, &[3, 256]);
+    let s_s1 = m_s1.value(Element::U32, &[]);
+    let less_s1 = m_s1.body(&[s_s1, s_s1]);
+    let [sa0, sa1] = m_s1.program.bodies[less_s1].args[..] else { unreachable!() };
+    let r0 = m_s1.op(less_s1, Op::Reshape, &[sa0], (Element::U32, &[1]));
+    let r1 = m_s1.op(less_s1, Op::Reshape, &[sa1], (Element::U32, &[1]));
+    let rc = m_s1.op(less_s1, Op::Compare(Compare::Lt), &[r0, r1], (Element::Pred, &[1]));
+    let rb = m_s1.op(less_s1, Op::Reshape, &[rc], (Element::Pred, &[]));
+    m_s1.program.bodies[less_s1].results = vec![rb];
+    let sorted_s1 = m_s1.value(Element::U32, &[3, 256]);
+    m_s1.node(0, Op::Sort { dim: 1, body: less_s1 }, &[x_s1], vec![sorted_s1]);
+    let (c_s1, f_s1, w_s1) = both_on(&m_s1.returns(&[sorted_s1]), &mut m_s1.random, sm86);
+    assert_eq!(launch_names(&c_s1), vec!["sort"]);
+    assert_eq!(f_s1, w_s1, "singleton-reshaped comparator must sort with exact Host parity");
+
+    // 3b. Genuinely unsupported multi-element `[2]` comparator intermediate refuses cleanly with
+    //     `Unimplemented` instead of panicking.
+    let sm86_target = Target::cuda_offline("sm86:1", &[]).expect("sm86 target");
+    let mut m_multi = Maker::new(864);
+    let x_m = m_multi.param(Element::U32, &[3, 256]);
+    let s_m = m_multi.value(Element::U32, &[]);
+    let less_m = m_multi.body(&[s_m, s_m]);
+    let [ma0, ma1] = m_multi.program.bodies[less_m].args[..] else { unreachable!() };
+    let b0 = m_multi.op(less_m, Op::Broadcast { dims: vec![] }, &[ma0], (Element::U32, &[2]));
+    let b1 = m_multi.op(less_m, Op::Broadcast { dims: vec![] }, &[ma1], (Element::U32, &[2]));
+    let mc = m_multi.op(less_m, Op::Compare(Compare::Lt), &[b0, b1], (Element::Pred, &[2]));
+    let ms = m_multi.op(less_m, Op::Slice { start: vec![0], stride: vec![1] }, &[mc], (Element::Pred, &[1]));
+    let mr = m_multi.op(less_m, Op::Reshape, &[ms], (Element::Pred, &[]));
+    m_multi.program.bodies[less_m].results = vec![mr];
+    let sorted_m = m_multi.value(Element::U32, &[3, 256]);
+    m_multi.node(0, Op::Sort { dim: 1, body: less_m }, &[x_m], vec![sorted_m]);
+    let err = compile(m_multi.returns(&[sorted_m]), &Options::default(), &sm86_target)
+        .expect_err("multi-element comparator intermediates must be refused cleanly");
+    assert_eq!(err.code, crate::Code::Unimplemented, "unexpected error: {err:?}");
+}
+
+/// Parallel multi-stage reductions (such as global gradient-norm `sum(g_i^2)` across many
+/// independent parameter tensors) pack at their true DAG depth in `beside()` instead of
+/// serializing Stage 1 of tensor `i+1` into Stage 2 of tensor `i` (`N+1` launches -> 2 launches),
+/// while never hoisting shrinking loops across non-`Loops` barriers/kernels.
+#[test]
+fn parallel_split_reductions_pack_by_dag_depth_in_beside() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let mut m = Maker::new(901);
+    let mut partials = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let g = m.param(Element::S32, &[1, 66_000]);
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[g, g], (Element::S32, &[1, 66_000]));
+        let s = m.reduce(0, sq, &[1], Binary::Add, 0);
+        partials.push(s);
+    }
+    let mut total = partials[0];
+    for &p in &partials[1..] {
+        total = m.op(0, Op::Binary(Binary::Add), &[total, p], (Element::S32, &[1]));
+    }
+    let prog = m.returns(&[total]);
+    let (c, f, w) = both_on(&prog, &mut m.random, one_sm);
+    let names = launch_names(&c);
+    assert!(
+        names.len() <= 3,
+        "16 parallel split-fold grad norms must pack by DAG depth into <=3 launches, got {}",
+        names.len()
+    );
+    assert_eq!(f, w, "DAG-depth packed parallel split reductions must match Host exactly");
+}
+
 /// Plain `rime.row_norm_fwd` on a sole-use non-contiguous row-contiguous `Op::Slice` (such as
 /// Qwen3 QK-norm sliced from fused `[tokens, 6144]` QKV) inlines into warp-shared `FoldCache`
 /// `rime_loops`, eliminating the strided copy kernel + temp buffer and packing Q-norm and K-norm
@@ -11978,4 +12118,42 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
             "missing required kind attr on strided rime.row_norm_fwd must still be declined by Stage 4"
         );
     }
+}
+
+/// StableHLO `Op::Transpose` (pure batched `[3, 50, 40] -> [3, 40, 50]`, `NCHW -> NHWC`, and
+/// fused `Convert(Transpose) + bias`) lowers through Stage 6 into coalesced bank-conflict-free
+/// tiled SMEM `rime_loops` (`smem_bytes == 4224`, `bar.sync 0`) with exact Host parity.
+#[test]
+fn tiled_transpose_lowers_pure_and_fused_stablehlo_transposes_through_smem() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let mut m = Maker::new(73);
+    let x = m.param(Element::Bf16, &[3, 50, 40]);
+    let t_batched = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[x], (Element::Bf16, &[3, 40, 50]));
+
+    let w = m.param(Element::Bf16, &[96, 64]);
+    let bias = m.param(Element::F32, &[96]);
+    let wt = m.op(0, Op::Transpose { dims: vec![1, 0] }, &[w], (Element::Bf16, &[64, 96]));
+    let wt32 = m.op(0, Op::Convert, &[wt], (Element::F32, &[64, 96]));
+    let bias_b = m.op(0, Op::Broadcast { dims: vec![1] }, &[bias], (Element::F32, &[64, 96]));
+    let fused = m.op(0, Op::Binary(Binary::Add), &[wt32, bias_b], (Element::F32, &[64, 96]));
+
+    let nchw = m.param(Element::F32, &[2, 32, 8, 8]);
+    let nhwc = m.op(0, Op::Transpose { dims: vec![0, 2, 3, 1] }, &[nchw], (Element::F32, &[2, 8, 8, 32]));
+
+    let prog = m.returns(&[t_batched, fused, nhwc]);
+    let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+    let launches: Vec<_> = compiled
+        .steps
+        .iter()
+        .flat_map(|s| match &s.action {
+            Action::Launch(k) => k.launches.iter().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(!launches.is_empty());
+    assert!(
+        launches.iter().all(|l| l.code.abi.smem_bytes == 4224),
+        "all three transposes must lower to 4224 B tiled SMEM loops"
+    );
+    assert_eq!(found, wanted, "tiled SMEM StableHLO transposes must match Host bit-for-bit");
 }

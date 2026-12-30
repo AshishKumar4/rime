@@ -2443,7 +2443,54 @@ fn event_pool_recycles_completed_events_skips_inflight_and_pinned_from_host_skip
         ["pin 64"],
         "pinned_from_host must do only one cuMemHostAlloc with zero staging alloc or DMA copy"
     );
+    // 2b. `Tensor::to_host` on a pinned host tensor reads directly from host RAM (zero `pin` and
+    //     zero `cuMemcpyDtoHAsync` `download `), contrasted with device `buf.to_host` which does
+    //     log a `download ` entry, and still orders properly after a cross-stream writer.
+    let before_dev_d2h = driver.journal().len();
+    assert_eq!(buf.to_host::<u8>(&mut stream).unwrap(), [13u8; 16]);
+    assert!(
+        driver.journal()[before_dev_d2h..].iter().any(|line| line.starts_with("download ")),
+        "expected device Tensor::to_host to log a download entry"
+    );
+    let before_pin_d2h = driver.journal().len();
+    driver.set(b"stand_in_refuse_allocs", 2);
+    driver.refuse_events(true);
     assert_eq!(pinned.to_host::<u32>(&mut stream).unwrap(), want);
+    let mut sub_bytes = [0u8; 16];
+    assert!(pinned.copy_pinned_to_host(&mut stream, 8, &mut sub_bytes).unwrap());
+    assert_eq!(sub_bytes, want[2..6].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>().as_slice());
+    assert!(!buf.copy_pinned_to_host(&mut stream, 0, &mut sub_bytes).unwrap());
+    assert!(matches!(
+        pinned.copy_pinned_to_host(&mut stream, 60, &mut sub_bytes),
+        Err(RuntimeError::Outside { .. })
+    ));
+    driver.refuse_events(false);
+    driver.set(b"stand_in_refuse_allocs", 0);
+    let pin_d2h_delta = &driver.journal()[before_pin_d2h..];
+    assert!(
+        !pin_d2h_delta.iter().any(|line| line.starts_with("download ") || line.starts_with("pin ")),
+        "pinned Tensor::to_host must not pin or issue cuMemcpyDtoHAsync, got {pin_d2h_delta:?}"
+    );
+    // Cross-stream lease check: while a second stream holds an unfinished write to `pinned`,
+    // `pinned.to_host` on `stream` refuses with `CUDA_ERROR_NOT_READY` instead of reading stale
+    // host bytes; once the writer finishes, `pinned.to_host` reads the updated values with zero DMA.
+    let (mut writer_stream, writer_handle) = driver.stream(&gpu);
+    let updated: Vec<u32> = (0..16).map(|i| i * 5 + 99).collect();
+    driver.hold(writer_handle);
+    pinned.write(&mut writer_stream, &updated).unwrap();
+    assert_driver_error(
+        pinned.to_host::<u32>(&mut stream),
+        sys::cudaError_enum_CUDA_ERROR_NOT_READY,
+    );
+    driver.finish(writer_handle);
+    writer_stream.synchronize().unwrap();
+    let before_xstream = driver.journal().len();
+    assert_eq!(pinned.to_host::<u32>(&mut stream).unwrap(), updated);
+    assert!(
+        !driver.journal()[before_xstream..].iter().any(|line| line.starts_with("download ")),
+        "cross-stream pinned Tensor::to_host must read directly without DMA download"
+    );
+    drop(writer_stream);
 
     // 3. Dropping a standalone uncompleted marker while its stream is held must NOT recycle the
     //    event back into `EventPool` (preventing any in-flight handle hijack), while synchronizing

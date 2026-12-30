@@ -274,6 +274,12 @@ impl Writer {
         self.op(Bank::B16, if ty == Ty::Bf16 { "cvt.rn.bf16.f32" } else { "cvt.rn.f16.f32" }, &[val])
     }
 
+    /// Packs two 32-bit floats `(lo, hi)` into one 32-bit word of two rounded 16-bit floats
+    /// (`d[15:0] = lo`, `d[31:16] = hi`).
+    pub(super) fn narrow_pair(&mut self, ty: Ty, lo: &str, hi: &str) -> String {
+        self.v(if ty == Ty::Bf16 { "cvt.rn.bf16x2.f32" } else { "cvt.rn.f16x2.f32" }, &[hi, lo])
+    }
+
     /// The 32-bit float that the bits of a 16-bit one are.
     pub(super) fn widen(&mut self, ty: Ty, half: &str) -> String {
         self.v(if ty == Ty::Bf16 { "cvt.f32.bf16" } else { "cvt.f32.f16" }, &[half])

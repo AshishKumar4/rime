@@ -12,7 +12,7 @@ pub(crate) use eigh::Eigen;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use rime_xla::loops::{BLOCK, sort_passes};
+use rime_xla::loops::{BLOCK, Ty, sort_passes, sort_passes_for};
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -2797,13 +2797,31 @@ impl Maker<'_> {
         let along: Vec<usize> = along.into_iter().filter(|nth| read.contains_key(&node.results[*nth])).collect();
         let place = if length <= i32::MAX as u64 { Element::S32 } else { Element::S64 };
         let bytes = |of: &[usize]| of.iter().map(|nth| self.shape(node.operands[*nth]).element.bytes() as u64).sum::<u64>();
+        let moved_pairs: Vec<Value> = moved.iter().flat_map(|nth| &args[2 * nth..][..2]).copied().collect();
+        let no_consts = HashMap::new();
+        let comparator =
+            crate::fuse::sort_comparator(self.values, self.bodies, &no_consts, &moved_pairs, &nodes, &results);
+        let direct_of: Option<Vec<Ty>> = moved
+            .iter()
+            .chain(&along)
+            .map(|nth| crate::fuse::stored(self.shape(node.operands[*nth]).element))
+            .collect();
+        let fetched_of: Option<Vec<Ty>> = moved
+            .iter()
+            .map(|nth| crate::fuse::stored(self.shape(node.operands[*nth]).element))
+            .chain(std::iter::once(crate::fuse::stored(place)))
+            .collect();
         let mut found = Vec::new();
-        for (is_fetched, bytes, fetched) in [
-            (false, bytes(&moved) + bytes(&along), 0),
+        for (is_fetched, bytes, fetched, cand_of) in [
+            (false, bytes(&moved) + bytes(&along), 0, direct_of.as_deref()),
             // Only where they were goes along. Then each is fetched from a place of its own, with all that lies around it.
-            (true, bytes(&moved) + place.bytes() as u64, along.len() as u64 * SECTOR),
+            (true, bytes(&moved) + place.bytes() as u64, along.len() as u64 * SECTOR, fetched_of.as_deref()),
         ] {
-            let passes = sort_passes(length, wanted, bytes, device).map_err(|why| Error::invalid(why.to_string()))?;
+            let passes = match (comparator.as_ref(), cand_of) {
+                (Some(before), Some(of)) => sort_passes_for(length, wanted, of, before, device),
+                _ => sort_passes(length, wanted, bytes, device),
+            }
+            .map_err(|why| Error::invalid(why.to_string()))?;
             found.extend(passes.map(|passes| (2 * passes.len() as u64 * bytes + fetched, is_fetched, passes)));
         }
         let Some((_, is_fetched, passes)) = found.into_iter().min_by_key(|(bytes, ..)| *bytes) else {
