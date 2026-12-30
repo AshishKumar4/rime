@@ -10639,6 +10639,50 @@ fn hopper_bwd_overlap_parts(parts: &[(u32, u32)], dtype: MmaDType, swizzle: Swiz
     Some((len0, (len0 - len1) / 2))
 }
 
+/// Effective WGMMA output widths `(dk_cols, dv_cols, dq_cols)` emitted across Hopper backward consumer
+/// warpgroups, accounting for [`hopper_bwd_overlap_parts`] where a non-uniform 2-WG partition (e.g.
+/// `192 -> [(0, 128), (128, 64)]`) issues `len0 = 128` on both WGs (`2 * len0 = 256` total columns)
+/// for `dK`/`dV`, `walks_keys` `dQ`, and `emit_col_split_dq_overlap` (`len0 == 2 * dq_cap && len1 == dq_cap`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hopper_bwd_emitted_grad_widths(
+    family: NvidiaIsaFamily,
+    walks_keys: bool,
+    dtype: MmaDType,
+    swizzle: SwizzleMode,
+    block_q: u32,
+    block_kv: u32,
+    head_cols: u32,
+    value_cols: u32,
+) -> (u32, u32, u32) {
+    if family != NvidiaIsaFamily::HopperWgmmaTma || !wide_heads(dtype, head_cols, value_cols) {
+        return (head_cols, value_cols, head_cols);
+    }
+    let elem = dtype.checked_tile_bytes(1).unwrap_or(2);
+    let wg_grid = WarpGrid::of(block_q, 256);
+    let overlap_for = |tile_n: u32| {
+        let local_swz = effective_local_swizzle(dtype, tile_n, swizzle);
+        let atom_elems = tma_atom_bytes(dtype, local_swz, tile_n) / elem;
+        let parts = wg_grid.parts(tile_n, atom_elems);
+        let overlap = hopper_bwd_overlap_parts(&parts, dtype, local_swz, tile_n);
+        (parts, overlap)
+    };
+    let (d_parts, dk_overlap) = overlap_for(head_cols);
+    let (_, dv_overlap) = overlap_for(value_cols);
+    let dk_cols = dk_overlap.map_or(head_cols, |(len0, _)| 2 * len0);
+    let dv_cols = dv_overlap.map_or(value_cols, |(len0, _)| 2 * len0);
+    let dq_cols = if walks_keys {
+        dk_cols
+    } else {
+        let s_regs = wg_grid.parts(block_kv, 8)[0].1 / 2;
+        let dq_cap = (4 * s_regs).max(16);
+        match dk_overlap {
+            Some((len0, _)) if len0 == 2 * dq_cap && d_parts.len() == 2 && d_parts[1].1 == dq_cap => 2 * len0,
+            _ => head_cols,
+        }
+    };
+    (dk_cols, dv_cols, dq_cols)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_hopper_wgmma_ss_opt(
     body: &mut Vec<String>,

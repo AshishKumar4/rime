@@ -2788,13 +2788,14 @@ private theorem validate_prefill_tiles_spec
         · simp only [↓reduceIte]
           have hq_ok := hholds rfl
           cases is_bwd
-          · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
-            try
-              apply WP.spec_bind (hopper_rows_hold_values_spec local_q block_kv value_dim)
-              intro hopper_ok _
-              cases hopper_ok
-              on_goal 1 => simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-              simp only [↓reduceIte]
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            first
+            | (apply WP.spec_bind (hopper_rows_hold_values_spec local_q block_kv value_dim)
+               intro hopper_ok _
+               cases hopper_ok
+               on_goal 1 => simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+               simp only [↓reduceIte])
+            | simp only [bind_ok, ↓reduceIte]
             by_cases hkv16 : block_kv < 16#u32
             · simp only [hkv16, ↓reduceIte, WP.spec_ok]
             · simp only [hkv16, ↓reduceIte]

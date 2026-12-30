@@ -6363,18 +6363,34 @@ fn backward_attention_work_with_grid_waves(
             req.softcap,
             req.split_grads,
         );
+    let (emitted_dk_cols, emitted_dv_cols, emitted_dq_cols) =
+        crate::codegen::attention::bwd::hopper_bwd_emitted_grad_widths(
+            plan.family,
+            walks_keys,
+            req.dtype,
+            plan.swizzle,
+            plan.block_q,
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+        );
+    let (eff_dk_cols, eff_dv_cols, eff_dq_cols) = (
+        f64::from(emitted_dk_cols),
+        f64::from(emitted_dv_cols),
+        f64::from(emitted_dq_cols),
+    );
     let split_ctas = if blackwell_split || hopper_two_walk { 2.0 } else { 1.0 };
-    // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (Dv) + dK (D) + dQ (D).
+    // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (eff_Dv) + dK (eff_D) + dQ (eff_Dq).
     // When Blackwell splits a key tile across 2 CTAs (dV CTA vs dK+dQ CTA), the dV CTA skips dP (`bwd.rs`),
     // so only S (`head_cols`), softmax, and staging run on both CTAs.
     let score_widths = split_ctas * head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 };
     let key_widths = if makes.key_grads {
-        head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 }
+        eff_dk_cols + eff_dv_cols * if req.split_grads { 2.0 } else { 1.0 }
     } else {
         0.0
     };
     let dq_widths = if makes.query_grads && (walks_keys || makes.adds_query_grads) {
-        head_cols
+        eff_dq_cols
     } else {
         0.0
     };
@@ -6597,7 +6613,10 @@ fn backward_attention_work_with_grid_waves(
         let wide = crate::codegen::attention::plan::wide_heads(req.dtype, plan.head_dim, plan.value_dim);
         let q_stage = block_q * head_cols * element;
         let do_stage = block_q * value_cols * grad_elem;
-        let k_stage = block_kv * head_cols * element;
+        let dk_q_read = block_q * eff_dk_cols * element;
+        let dv_do_read = block_q * eff_dv_cols * grad_elem;
+        let dq_k_read = block_kv * eff_dq_cols * element;
+        let v_stage = block_kv * value_cols * element;
         let per_tile_shared = if plan.family == NvidiaIsaFamily::HopperWgmmaTma {
             let consumers = f64::from(crate::codegen::attention::plan::hopper_bwd_consumers(
                 walks_keys,
@@ -6608,28 +6627,32 @@ fn backward_attention_work_with_grid_waves(
             if walks_keys {
                 // Query-stationary (`BackwardDq`) stages `K + V`: `wide` (`WarpGrid.cols == 2`) partitions
                 // `K`/`V` across its 2 WGs (`consumers / 2 = 1`), while `q_split` (`block_q == 128`) reads
-                // full `K + V` (and `K` for `dQ`) in both WGs (`consumers = 2`).
+                // full `K + V` (plus a second `V` read when `split_grads` fuses `dO_lo`/`dO_hi` in `dP`,
+                // and `eff_dq_cols` of `K` for `dQ`) in both WGs (`consumers = 2`).
                 let wg_cols = if wide { 2.0 } else { 1.0 };
-                let reads = (consumers / wg_cols) * (stage_bytes + if makes.query_grads { k_stage } else { 0.0 });
+                let reads = (consumers / wg_cols)
+                    * (stage_bytes
+                        + if req.split_grads { v_stage } else { 0.0 }
+                        + if makes.query_grads { dq_k_read } else { 0.0 });
                 stage_bytes + p_stage_bytes + reads
             } else if hopper_two_walk {
-                // Hopper `two_walk_wide` runs Pass::Values (`S` in both WGs + `dV` column-split, skipping `dP`)
-                // then Pass::Keys (`S` + `dP` in both WGs + `dK` column-split, skipping `dV`):
-                // `2 * stage_bytes` staged, `P + dS = p_stage_bytes` written, `5 * q_stage + 3 * do_stage` read.
-                2.0 * stage_bytes + p_stage_bytes + 5.0 * q_stage + 3.0 * do_stage
+                // Hopper `two_walk_wide` runs Pass::Values (`S` in both WGs + `dV` over `eff_dv_cols`, skipping `dP`)
+                // then Pass::Keys (`S` + `dP` in both WGs + `dK` over `eff_dk_cols`, skipping `dV`):
+                // `2 * stage_bytes` staged, `P + dS = p_stage_bytes` written, `4*Q + dK_Q + 2*dO + dV_dO` read.
+                2.0 * stage_bytes + p_stage_bytes + 4.0 * q_stage + dk_q_read + 2.0 * do_stage + dv_do_read
             } else {
                 // Key-stationary single-pass (`BackwardDkvDq`): `q_split` (`block_q == 128`) splits query rows
                 // across its 2 WGs so `S`/`dP` reads `Q + dO` once total, while `dK`/`dV` (`makes.key_grads`)
-                // reads all query rows in every WG (column-split across WGs when `wide`).
-                let s_dp_readers = if plan.block_q == 128 { 1.0 } else { consumers };
-                let dkv_readers = if !makes.key_grads {
+                // reads all query rows in every WG (column-split over `eff_dk_cols`/`eff_dv_cols` when `wide`).
+                let s_dp_reads = (if plan.block_q == 128 { 1.0 } else { consumers }) * stage_bytes;
+                let dkv_reads = if !makes.key_grads {
                     0.0
                 } else if wide {
-                    1.0
+                    dk_q_read + dv_do_read
                 } else {
-                    consumers
+                    consumers * stage_bytes
                 };
-                stage_bytes + p_stage_bytes + (s_dp_readers + dkv_readers) * stage_bytes
+                stage_bytes + p_stage_bytes + s_dp_reads + dkv_reads
             }
         } else {
             split_ctas * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + stage_bytes)
@@ -14751,6 +14774,34 @@ mod tests {
         let k256 = 64.0 * 256.0 * 2.0;
         let want_wk_wide = (2.0 * k256) + (64.0 * 64.0 * 2.0) + (3.0 * k256) + (2.0 * k256);
         assert_eq!(w_wk_wide.shared_bytes, want_wk_wide, "wide walks_keys 64x64 D=256 splits K/V/K across 2 WGs (1x total, not 2x)");
+        let h_wk_wide_2kv = AttentionPlanRequest { seq_kv: 128, ..h_wk_wide_req };
+        let w_wk_unsplit = bwd_work(&h_wk_wide_2kv);
+        let w_wk_split = bwd_work(&AttentionPlanRequest { split_grads: true, ..h_wk_wide_2kv });
+        assert_eq!(
+            w_wk_split.shared_bytes - w_wk_unsplit.shared_bytes,
+            3.0 * k256,
+            "split_grads BackwardDq adds 1 held dO half plus 1 extra V read per walked key tile (2 tiles)"
+        );
+        // Asymmetric MLA Hopper `col_split` overlap (`192 -> [(0,128),(128,64)]` emits `256` cols across 2 WGs):
+        // `192/128` overlaps `dK`/`dQ` (`256` cols), `128/192` overlaps `dV` (`256` cols), while `S`/`dP`/stage stay `192`.
+        let h_asym_192_128 = AttentionPlanRequest {
+            head_dim: 192, value_dim: 128, makes: GRADIENTS_MADE, ..h_wk_wide_req
+        };
+        let h_asym_128_192 = AttentionPlanRequest { head_dim: 128, value_dim: 192, ..h_asym_192_128 };
+        let w_192_128 = bwd_work(&h_asym_192_128);
+        let w_128_192 = bwd_work(&h_asym_128_192);
+        let tile_mac = 2.0 * 64.0 * 64.0;
+        assert_eq!(w_192_128.flops, tile_mac * (192.0 + 128.0 + 256.0 + 128.0 + 256.0), "192/128 overlaps dK+dQ to 256 cols");
+        assert_eq!(w_128_192.flops, tile_mac * (128.0 + 192.0 + 128.0 + 256.0 + 128.0), "128/192 overlaps dV to 256 cols");
+        let st_asym = 64.0 * (192.0 + 128.0) * 2.0;
+        let p_asym = 2.0 * 64.0 * 64.0 * 2.0;
+        let q256 = 64.0 * 256.0 * 2.0;
+        let q128 = 64.0 * 128.0 * 2.0;
+        assert_eq!(w_192_128.shared_bytes, st_asym + p_asym + 2.0 * st_asym + (q256 + q128) + st_asym);
+        assert_eq!(w_128_192.shared_bytes, st_asym + p_asym + 2.0 * st_asym + (q128 + q256) + st_asym);
+        let w_wk_192_128 = bwd_work(&AttentionPlanRequest { makes: stationary_dq, ..h_asym_192_128 });
+        assert_eq!(w_wk_192_128.flops, tile_mac * (192.0 + 128.0 + 256.0), "walks_keys 192/128 overlaps dQ to 256 cols");
+        assert_eq!(w_wk_192_128.shared_bytes, st_asym + (64.0 * 64.0 * 2.0) + (st_asym + q256) + st_asym);
 
         let h_fa3_bwd_d128 = AttentionPlanRequest { head_dim: 128, value_dim: 128, ..h_fa3_bwd_d64 };
         let (_, p_h_bwd128) = cheapest_attention_request_with_admit(h_fa3_bwd_d128, (1, 1), &sm90, |_| Ok(())).unwrap();
