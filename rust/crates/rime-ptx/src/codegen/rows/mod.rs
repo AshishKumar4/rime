@@ -5471,7 +5471,7 @@ mod tests {
                 let cp2_ref = |vals: &[f32]| -> (Vec<u8>, Vec<u8>) {
                     let mut codes = vec![0u8; vals.len()];
                     let mut scales = vec![0u8; vals.len() / 32];
-                    for (b, chunk) in vals.chunks_exact(32).enumerate() {
+                    for (b, chunk) in vals.as_chunks::<32>().0.iter().enumerate() {
                         let mut amax = 0.0f32;
                         let mut has_nan = false;
                         for &v in chunk {
