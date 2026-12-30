@@ -20079,8 +20079,32 @@ mod tests {
         };
         let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
         assert_eq!(kern.formal_abi.required_cluster, [2, 1, 1]);
-        assert!(kern.ptx_text.contains("cta_group::2.shared::cluster"));
-        assert!(!kern.ptx_text.contains("L_MMA_PEER:"));
+        {
+            use crate::codegen::inst::{PtxInst, PtxStmt};
+            let stmts = kern.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: true, .. }, .. }
+                )),
+                "paired-interior 2-CTA TGMM must emit typed cta_group::2 paired TMA loads",
+            );
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: false, .. }, .. }
+                )),
+                "paired-interior 2-CTA TGMM must emit typed local TMA loads for partial tails",
+            );
+            assert_eq!(
+                stmts
+                    .iter()
+                    .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MapaCluster { bits64: true, .. }, .. }))
+                    .count(),
+                2,
+                "paired-interior 2-CTA TGMM must have only tail-zeroer + epilogue 64-bit cluster maps (no MMA peer relay)",
+            );
+        }
         let tma_param = |name: &str, buf: usize, cols: usize| {
             let idx = kern.module.kernels[0].params.iter().position(|p| p.name == name).unwrap();
             let exp = kern
@@ -20101,22 +20125,19 @@ mod tests {
                 exp.swizzle,
             )
         };
+        let params = [
+            ("tmap_a", tma_param("tmap_a", 0, n_dim)), ("tmap_b", tma_param("tmap_b", 1, k_dim)),
+            ("p_offsets", ParamVal::Buf(2)), ("p_dw", ParamVal::Buf(3)),
+            ("p_groups", ParamVal::U32(groups as u32)), ("p_n", ParamVal::U32(n_dim as u32)),
+            ("p_k", ParamVal::U32(k_dim as u32)), ("p_m_tok", ParamVal::U32(m_tok as u32)),
+            ("p_m_src", ParamVal::U32(m_tok as u32)),
+        ];
         let res = run_ptx_grid(
             &kern.ptx_text,
             [2, 1],
             kern.threads_per_block,
             kern.smem_bytes,
-            &[
-                ("tmap_a", tma_param("tmap_a", 0, n_dim)),
-                ("tmap_b", tma_param("tmap_b", 1, k_dim)),
-                ("p_offsets", ParamVal::Buf(2)),
-                ("p_dw", ParamVal::Buf(3)),
-                ("p_groups", ParamVal::U32(groups as u32)),
-                ("p_n", ParamVal::U32(n_dim as u32)),
-                ("p_k", ParamVal::U32(k_dim as u32)),
-                ("p_m_tok", ParamVal::U32(m_tok as u32)),
-                ("p_m_src", ParamVal::U32(m_tok as u32)),
-            ],
+            &params,
             vec![
                 bf16_bytes(&dy),
                 bf16_bytes(&x),
@@ -20179,33 +20200,16 @@ mod tests {
                 let spec = GroupedGemmSpec {
                     target_sm,
                     req: GemmPlanRequest {
-                        kind: GemmKernelKind::GroupedGmm,
-                        dtype: MmaDType::Bf16,
-                        output_dtype: GemmOutputDType::Bf16,
-                        epilogue: GemmEpilogue::Plain,
-                        scale_mode: GemmScaleMode::None,
-                        gather_mode: GemmGatherMode::None,
-                        m: m_out,
-                        n,
-                        k,
-                        groups,
-                        persistent: true,
-                        uses_pdl: false,
-                        uses_clc: false,
-                        accumulate: false,
-                        accurate: false,
-                        tiled_scales: false,
-                        requested_tile_m: 0,
-                        requested_tile_n: 0,
-                        requested_tile_k: 0,
-                        requested_stages: 0,
-                        requested_splits: 0,
+                        kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                        m: m_out, n, k, groups, persistent: true,
+                        uses_pdl: false, uses_clc: false, accumulate: false, accurate: false,
+                        tiled_scales: false, requested_tile_m: 0, requested_tile_n: 0,
+                        requested_tile_k: 0, requested_stages: 0, requested_splits: 0,
                     },
-                    b_kn,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
+                    b_kn, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
                 };
                 let call = GroupedCall {
                     hooks: Hooks { epilogue: Some(&prog), ..Hooks::default() },
@@ -20230,16 +20234,11 @@ mod tests {
                     bf16_bytes(&w)
                 };
                 let mut params = vec![
-                    ("p_a", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_offsets", ParamVal::Buf(2)),
-                    ("p_out", ParamVal::Buf(3)),
-                    ("p_groups", ParamVal::U32(groups)),
-                    ("p_n", ParamVal::U32(n)),
-                    ("p_k", ParamVal::U32(k)),
-                    ("p_m_src", ParamVal::U32(m_out)),
-                    ("p_m_out", ParamVal::U32(m_out)),
-                    ("p_hook_s0", ParamVal::Buf(4)),
+                    ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)), ("p_out", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups)), ("p_n", ParamVal::U32(n)),
+                    ("p_k", ParamVal::U32(k)), ("p_m_src", ParamVal::U32(m_out)),
+                    ("p_m_out", ParamVal::U32(m_out)), ("p_hook_s0", ParamVal::Buf(4)),
                 ];
                 for expected in &kern.formal_abi.tma_expectations {
                     let (cols, rows) = (expected.box_dim[0], expected.box_dim[1]);

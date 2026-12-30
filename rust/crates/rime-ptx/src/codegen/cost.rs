@@ -270,35 +270,50 @@ pub(crate) fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
     multiplied(mode_work_field(mode), flops).ok()
 }
 
-/// Per-group row slice assigned to one split of a `GroupedTgmm` launch.
-fn tgmm_split_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
-    req.m.div_ceil(req.groups.max(1)).div_ceil(plan.splits.max(1))
-}
-
 /// Longest per-CTA K-step walk for one tile (`ring.rs:1788-91` divides dense K tiles across splits;
 /// `grouped.rs` divides each group's rows across TGMM splits).
 fn gemm_cta_k_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     match req.kind {
-        GemmKernelKind::GroupedTgmm => tgmm_split_rows(req, plan).div_ceil(plan.tile_k),
+        GemmKernelKind::GroupedTgmm => {
+            let m_per_g = req.m.div_ceil(req.groups.max(1));
+            let split_rows = m_per_g.div_ceil(plan.splits.max(1));
+            split_rows.div_ceil(plan.tile_k)
+        }
         GemmKernelKind::Dense => req.k.div_ceil(plan.tile_k).div_ceil(plan.splits.max(1)),
         _ => req.k.div_ceil(plan.tile_k),
     }
 }
 
-/// Whether a 2-CTA paired-interior MN-major `GroupedTgmm` executes one terminal partial-tail peer
-/// `pfull_bars` relay on the balanced per-group slice (`split_rows % tile_k != 0`).
+/// Whether a 2-CTA paired-interior MN-major `GroupedTgmm` executes a terminal partial-tail peer
+/// `pfull_bars` relay on any non-empty split slice of a balanced group (checking both the regular
+/// split width `sp_sz = ceil(glen / splits)` and the final non-empty split `last_rows`, matching
+/// `grouped::emit_tgmm_tile_header`).
 fn blackwell_tgmm_has_partial_tail(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     reads: GemmReads,
 ) -> bool {
-    req.kind == GemmKernelKind::GroupedTgmm
-        && crate::codegen::gemm::ring::blackwell_tgmm_mn_paired_tail(
+    if req.kind != GemmKernelKind::GroupedTgmm
+        || !crate::codegen::gemm::ring::blackwell_tgmm_mn_paired_tail(
             *req,
             *plan,
             TgmmLoads::planned(*req, *plan, reads),
         )
-        && !tgmm_split_rows(req, plan).is_multiple_of(plan.tile_k)
+    {
+        return false;
+    }
+    let g = req.groups.max(1);
+    let splits = plan.splits.max(1);
+    let group_has_tail = |glen: u32| -> bool {
+        if glen == 0 {
+            return false;
+        }
+        let sp_sz = glen.div_ceil(splits);
+        let rem = glen % sp_sz;
+        let last_rows = if rem == 0 { sp_sz } else { rem };
+        !sp_sz.is_multiple_of(plan.tile_k) || !last_rows.is_multiple_of(plan.tile_k)
+    };
+    group_has_tail(req.m.div_ceil(g)) || group_has_tail(req.m / g)
 }
 
 /// Interior MN-major TMA stages arrive directly on `full_bars` (no aux handoff); only non-TMA
@@ -3063,6 +3078,8 @@ struct TmaRingService {
     seconds: f64,
     #[cfg(test)]
     load_busy_s: f64,
+    #[cfg(test)]
+    load_done_s: f64,
     ring_starved: bool,
 }
 
@@ -3314,6 +3331,8 @@ fn tma_ring_service_slices(
         seconds: loop_s + drain_share * drain_s,
         #[cfg(test)]
         load_busy_s,
+        #[cfg(test)]
+        load_done_s,
         ring_starved,
     })
 }
@@ -14097,6 +14116,37 @@ mod tests {
             let steps = f64::from(gemm_cta_k_steps(&pinned_2cta, &p2_hook));
             assert!(chains[0].barriers >= steps, "relayed hooked 2-CTA TGMM must bill peer relay barriers: {chains:?}");
         }
+        // Uneven final split witness (`M=255` vs `M=256`, `G=1`, `splits=2`, `tile_k=64`, F32):
+        // `M=255` splits into `128 + 127` rows (final split has a 63-row tail -> 1 peer relay),
+        // while `M=256` splits into `128 + 128` rows (0 relays).
+        let split_req = |m: u32| GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            groups: 1,
+            output_dtype: GemmOutputDType::F32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 256,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_splits: 2,
+            ..request(m, 256, 128)
+        };
+        let (req_255, req_256) = (split_req(255), split_req(256));
+        let (p_255, _) = derive_gemm_plan_for_layout(req_255, b300, (false, 1), GemmReads::NONE).unwrap();
+        let (p_256, _) = derive_gemm_plan_for_layout(req_256, b300, (false, 1), GemmReads::NONE).unwrap();
+        assert_eq!((p_255.splits, p_255.tile_k, p_256.splits, p_256.tile_k), (2, 64, 2, 64));
+        let ch_255 = gemm_chains(&req_255, &p_255, p_255.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+        let ch_256 = gemm_chains(&req_256, &p_256, p_256.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+        assert_eq!(ch_255[0].barriers, 1.0, "uneven final split 128+127 must bill 1 tail relay barrier: {ch_255:?}");
+        assert_eq!(ch_256[0].barriers, 0.0, "aligned split 128+128 must bill 0 tail relay barriers: {ch_256:?}");
+        let progs_255 = i64::try_from(gemm_tiles(&req_255, &p_255).unwrap() * u64::from(p_255.cluster_ctas)).unwrap();
+        let res_255 = gemm_resident_ctas(&req_255, &p_255, &b300, GemmReads::NONE);
+        let svc_255 = tma_ring_service(&req_255, &p_255, &b300, GemmReads::NONE, false, progs_255, res_255).unwrap();
+        let svc_256 = tma_ring_service(&req_256, &p_256, &b300, GemmReads::NONE, false, progs_255, res_255).unwrap();
+        assert!(
+            svc_255.load_done_s > svc_256.load_done_s,
+            "uneven final split 128+127 must add amortized tail relay latency to tma_ring_service: 255={svc_255:?} 256={svc_256:?}",
+        );
         let (_, b300_m32) = tgmm_plan(b300, 32, 768, 4608);
         assert_eq!(b300_m32.tile_k, 32, "B300 M=32 TGMM must complete in one K=32 step: {b300_m32:?}");
         let (_, h100_768) = tgmm_plan(h100, 4096, 768, 768);

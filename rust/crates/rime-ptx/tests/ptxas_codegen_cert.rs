@@ -4033,7 +4033,20 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 )
                 .unwrap();
                 assert_eq!(paired_tgmm.formal_abi.required_cluster, [2, 1, 1]);
-                assert!(paired_tgmm.ptx_text.contains("L_TMA_PAIR_TAIL:"));
+                {
+                    use rime_ptx::codegen::inst::{PtxInst, PtxStmt};
+                    let stmts = paired_tgmm.module.kernels[0].body.stmts().unwrap();
+                    assert!(
+                        stmts.iter().any(|s| matches!(
+                            s,
+                            PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: true, .. }, .. }
+                        )) && stmts.iter().any(|s| matches!(
+                            s,
+                            PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: false, .. }, .. }
+                        )),
+                        "2-CTA paired-interior TGMM cert must exercise both paired interior and local tail TMA loads",
+                    );
+                }
                 check_clean_cubin(
                     "gemm_s4_tgmm_2cta_paired_interior_bf16",
                     &paired_tgmm,
