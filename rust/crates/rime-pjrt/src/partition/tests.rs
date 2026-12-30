@@ -681,23 +681,15 @@ fn unreduced_inputs_keep_their_summands_until_consumed() {
         "non-empty sharding constraint inside reduce combiner must fail explicitly"
     );
 
-    let missing_sharding_combiner = r#""builtin.module"() ({
-       "sdy.mesh"() <{mesh = #sdy.mesh<["data"=2]>, sym_name = "m"}> : () -> ()
-       "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
-        ^bb0(%x: tensor<2xf32>):
-         %y = "stablehlo.all_reduce"(%x) <{
-           channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
-           replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
-           use_global_device_ids
-         }> ({
-          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-           %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-           %sc = "sdy.sharding_constraint"(%s) : (tensor<f32>) -> tensor<f32>
-           "stablehlo.return"(%sc) : (tensor<f32>) -> ()
-         }) : (tensor<2xf32>) -> tensor<2xf32>
-         "func.return"(%y) : (tensor<2xf32>) -> ()
-       }) : () -> ()
-    }) {mhlo.num_partitions = 2 : i32} : () -> ()"#;
+    let missing_sharding_combiner = concat!(
+        "\"builtin.module\"() ({ \"func.func\"() <{sym_name = \"main\", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({ ",
+        "^bb0(%x: tensor<2xf32>): %y = \"stablehlo.all_reduce\"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, ",
+        "replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({ ",
+        "^bb0(%a: tensor<f32>, %b: tensor<f32>): %s = \"stablehlo.add\"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32> ",
+        "%sc = \"sdy.sharding_constraint\"(%s) : (tensor<f32>) -> tensor<f32> \"stablehlo.return\"(%sc) : (tensor<f32>) -> () ",
+        "}) : (tensor<2xf32>) -> tensor<2xf32> \"func.return\"(%y) : (tensor<2xf32>) -> () }) : () -> () ",
+        "}) {mhlo.num_partitions = 2 : i32} : () -> ()",
+    );
     let missing_prog = Program::read(missing_sharding_combiner.as_bytes()).unwrap();
     assert!(
         !missing_prog.unknown().is_empty(),
