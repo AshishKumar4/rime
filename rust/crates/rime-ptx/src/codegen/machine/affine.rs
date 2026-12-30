@@ -384,6 +384,34 @@ fn eval_affine_mul_add(
     }
 }
 
+fn eval_affine_add_u64(a: Sym, b: Sym, is_add: bool, max_idx: [i128; 4]) -> Sym {
+    let u64_max = i128::from(u64::MAX);
+    let (
+        Sym::Affine { buf: abuf, base: ab, coeff: ac },
+        Sym::Affine { buf: bbuf, base: bb, coeff: bc },
+    ) = (a, b)
+    else {
+        return Sym::Unknown;
+    };
+    let res_buf = match (abuf, bbuf, is_add) {
+        (None, None, _) => None,
+        (Some(p), None, _) => Some(p),
+        (None, Some(p), true) => Some(p),
+        (Some(p1), Some(p2), false) if p1 == p2 => None,
+        _ => return Sym::Unknown,
+    };
+    if !fits_range(ab, ac, max_idx, 0, u64_max) || !fits_range(bb, bc, max_idx, 0, u64_max) {
+        return Sym::Unknown;
+    }
+    let sign = if is_add { 1 } else { -1 };
+    match add_affine(ab, ac, bb, bc, sign) {
+        Some((rb, rc)) if fits_range(rb, rc, max_idx, 0, u64_max) => {
+            Sym::Affine { buf: res_buf, base: rb, coeff: rc }
+        }
+        _ => Sym::Unknown,
+    }
+}
+
 fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4]) -> Sym {
     let get = |i: usize| srcs.get(i).map_or(Sym::Unknown, |&r| regs[r as usize]);
     let (a, b, c) = (get(0), get(1), get(2));
@@ -445,9 +473,16 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4])
         }
         ScalarOp::MulLoU32 => eval_affine_mul_add(a, b, None, u32_max, u32_max, max_idx),
         ScalarOp::MulWideU32 => eval_affine_mul_add(a, b, None, u32_max, u64_max, max_idx),
+        ScalarOp::MadWideU32 => {
+            let prod = eval_affine_mul_add(a, b, None, u32_max, u64_max, max_idx);
+            eval_affine_add_u64(prod, c, true, max_idx)
+        }
         ScalarOp::MadLoU32 => eval_affine_mul_add(a, b, Some(c), u32_max, u32_max, max_idx),
         ScalarOp::MulLoU64 => eval_affine_mul_add(a, b, None, u64_max, u64_max, max_idx),
-        ScalarOp::MadLoU64 => eval_affine_mul_add(a, b, Some(c), u64_max, u64_max, max_idx),
+        ScalarOp::MadLoU64 => {
+            let prod = eval_affine_mul_add(a, b, None, u64_max, u64_max, max_idx);
+            eval_affine_add_u64(prod, c, true, max_idx)
+        }
         ScalarOp::ShlB32 | ScalarOp::ShlB64 => {
             let (Sym::Affine { buf: None, base: ab, coeff: ac }, Some(shift_bits)) =
                 (a, b.is_const_int())
@@ -468,31 +503,7 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4])
             }
         }
         ScalarOp::AddU64 | ScalarOp::SubU64 => {
-            let (
-                Sym::Affine { buf: abuf, base: ab, coeff: ac },
-                Sym::Affine { buf: bbuf, base: bb, coeff: bc },
-            ) = (a, b)
-            else {
-                return Sym::Unknown;
-            };
-            let is_add = matches!(op, ScalarOp::AddU64);
-            let res_buf = match (abuf, bbuf, is_add) {
-                (None, None, _) => None,
-                (Some(p), None, _) => Some(p),
-                (None, Some(p), true) => Some(p),
-                (Some(p1), Some(p2), false) if p1 == p2 => None,
-                _ => return Sym::Unknown,
-            };
-            if !fits_range(ab, ac, max_idx, 0, u64_max) || !fits_range(bb, bc, max_idx, 0, u64_max) {
-                return Sym::Unknown;
-            }
-            let sign = if is_add { 1 } else { -1 };
-            match add_affine(ab, ac, bb, bc, sign) {
-                Some((rb, rc)) if fits_range(rb, rc, max_idx, 0, u64_max) => {
-                    Sym::Affine { buf: res_buf, base: rb, coeff: rc }
-                }
-                _ => Sym::Unknown,
-            }
+            eval_affine_add_u64(a, b, matches!(op, ScalarOp::AddU64), max_idx)
         }
         ScalarOp::AndB32 | ScalarOp::OrB32 | ScalarOp::XorB32 => {
             let (Some(av), Some(bv)) = (a.is_const_int(), b.is_const_int()) else {
@@ -568,8 +579,8 @@ fn eval_data_op(
                 }
             }
         }
-        PtxInst::Pack { dst, srcs } => {
-            let bits = 32 / srcs.len() as u32;
+        PtxInst::Pack { wide, dst, srcs } => {
+            let bits = (if *wide { 64 } else { 32 }) / srcs.len() as u32;
             let low = (1u64 << bits) - 1;
             let mut out = Some(0u64);
             for (i, &r) in srcs.iter().enumerate() {
@@ -582,8 +593,8 @@ fn eval_data_op(
             }
             regs[*dst as usize] = out.map_or(Sym::Unknown, Sym::const_u64);
         }
-        PtxInst::Unpack { dst, src } => {
-            let bits = 32 / dst.len() as u32;
+        PtxInst::Unpack { wide, dst, src } => {
+            let bits = (if *wide { 64 } else { 32 }) / dst.len() as u32;
             let low = (1u64 << bits) - 1;
             let src_const = regs[*src as usize].is_const_int();
             for (i, &r) in dst.iter().enumerate() {
@@ -3414,6 +3425,7 @@ impl AbsState {
                 | ScalarOp::SubU32
                 | ScalarOp::MulLoU32
                 | ScalarOp::MulWideU32
+                | ScalarOp::MadWideU32
                 | ScalarOp::MadLoU32
                 | ScalarOp::DivU32
                 | ScalarOp::RemU32
@@ -3506,6 +3518,307 @@ impl AbsState {
                     }
                 }
             }
+        };
+
+        let eval_mul_wide_u32 = || -> (AbsVal, RegOrigin, Option<Mod4Lin>) {
+            let wmod = if c1 == Some(4) { self.val_mod4(r0, &v0) } else { None };
+            match (&v0, &v1) {
+                (AbsVal::Sym(a, true), AbsVal::Sym(b, true)) => {
+                    (a.mul(b).map_or(AbsVal::Top, |p| AbsVal::Sym(p, false)), RegOrigin::None, wmod)
+                }
+                (AbsVal::Sym(a, true), _) if c1.is_some_and(|c| c > 0 && c <= u64_max) => (
+                    a.mul_const(c1.unwrap() as u64).map_or(AbsVal::Top, |p| AbsVal::Sym(p, false)),
+                    RegOrigin::None,
+                    wmod,
+                ),
+                (_, AbsVal::Sym(b, true)) if r0.is_some() => (
+                    AbsVal::SymOff {
+                        terms: vec![SymTerm::from_reg(r0.unwrap(), b.clone(), self)],
+                        lo: 0,
+                        hi: 0,
+                        align: pow2_align(b.scale),
+                    },
+                    RegOrigin::None,
+                    wmod,
+                ),
+                _ => {
+                    let u32_range = |v: &AbsVal| match v {
+                        AbsVal::Int { lo, hi, align } if *hi <= u32_max => Some((*lo, *hi, *align)),
+                        AbsVal::Top => Some((0, u32_max, 1)),
+                        _ => None,
+                    };
+                    if let (Some((l0, h0, a0)), Some((l1, h1, a1))) = (u32_range(&v0), u32_range(&v1)) {
+                        let orig = match (ref_r0, c1) {
+                            (Some(row_r), Some(stride)) => RegOrigin::MulConst(row_r, stride),
+                            _ => RegOrigin::None,
+                        };
+                        (AbsVal::Int { lo: l0 * l1, hi: h0 * h1, align: mul_pow2(a0, a1) }, orig, wmod)
+                    } else {
+                        (AbsVal::Top, RegOrigin::None, wmod)
+                    }
+                }
+            }
+        };
+        let eval_mul_lo_u64 = || -> (AbsVal, Option<Mod4Lin>, bool) {
+            match (&v0, &v1) {
+                (AbsVal::Sym(a, _), AbsVal::Sym(b, _)) => {
+                    (a.mul(b).map_or(AbsVal::Top, |p| AbsVal::Sym(p, false)), None, false)
+                }
+                (AbsVal::Sym(a, _), _) if c1.is_some_and(|c| c > 0 && c <= u64_max) => (
+                    a.mul_const(c1.unwrap() as u64).map_or(AbsVal::Top, |p| AbsVal::Sym(p, false)),
+                    None,
+                    false,
+                ),
+                (AbsVal::SymOff { terms, lo, hi, align }, _) if c1.is_some_and(|c| c > 0 && c <= u64_max) => {
+                    let c = c1.unwrap() as u64;
+                    let scaled: Option<Vec<SymTerm>> = terms
+                        .iter()
+                        .map(|t| t.stride.mul_const(c).map(|s| SymTerm { stride: s, ..t.clone() }))
+                        .collect();
+                    if let (Some(st), Some(sl), Some(sh)) =
+                        (scaled, lo.checked_mul(u128::from(c)), hi.checked_mul(u128::from(c)))
+                        && sh <= u64_max
+                    {
+                        let al = mul_pow2(*align, pow2_align(c));
+                        let (wm, mint) = if al >= 16 {
+                            (Some(Mod4Lin::constant(0)), false)
+                        } else if al >= 4 {
+                            (None, true)
+                        } else {
+                            (None, false)
+                        };
+                        (AbsVal::SymOff { terms: st, lo: sl, hi: sh, align: al }, wm, mint)
+                    } else {
+                        (AbsVal::Top, None, false)
+                    }
+                }
+                (AbsVal::SymOff { terms, lo: 0, hi: 0, align }, AbsVal::Sym(stride, _))
+                | (AbsVal::Sym(stride, _), AbsVal::SymOff { terms, lo: 0, hi: 0, align }) => {
+                    let scaled: Option<Vec<SymTerm>> = terms
+                        .iter()
+                        .map(|t| t.stride.mul(stride).map(|s| SymTerm { stride: s, ..t.clone() }))
+                        .collect();
+                    if let Some(st) = scaled {
+                        let al = mul_pow2(*align, pow2_align(stride.scale));
+                        let (wm, mint) = if al >= 16 {
+                            (Some(Mod4Lin::constant(0)), false)
+                        } else if al >= 4 {
+                            (None, true)
+                        } else {
+                            (None, false)
+                        };
+                        (AbsVal::SymOff { terms: st, lo: 0, hi: 0, align: al }, wm, mint)
+                    } else {
+                        (AbsVal::Top, None, false)
+                    }
+                }
+                (_, AbsVal::Sym(stride, _)) => {
+                    let src_reg = match &o0 {
+                        RegOrigin::Alias(orig) => Some(*orig),
+                        _ => r0,
+                    };
+                    if let Some(reg) = src_reg {
+                        (
+                            AbsVal::SymOff {
+                                terms: vec![SymTerm::from_reg(reg, stride.clone(), self)],
+                                lo: 0,
+                                hi: 0,
+                                align: pow2_align(stride.scale),
+                            },
+                            None,
+                            false,
+                        )
+                    } else {
+                        (AbsVal::Top, None, false)
+                    }
+                }
+                (AbsVal::Int { lo: l0, hi: h0, align: a0 }, AbsVal::Int { lo: l1, hi: h1, align: a1 })
+                    if h0.checked_mul(*h1).is_some_and(|p| p <= u64_max) =>
+                {
+                    (AbsVal::Int { lo: l0 * l1, hi: h0 * h1, align: mul_pow2(*a0, *a1) }, None, false)
+                }
+                _ => (AbsVal::Top, None, false),
+            }
+        };
+        let eval_add_u64 = |lhs_v: &AbsVal,
+                            lhs_o: &RegOrigin,
+                            lhs_wm: Option<Mod4Lin>,
+                            rhs_v: &AbsVal,
+                            rhs_o: &RegOrigin,
+                            rhs_wm: Option<Mod4Lin>,
+                            rhs_reg: Option<u32>|
+         -> (AbsVal, RegOrigin, Option<Mod4Lin>) {
+            let merge_ptr_sym = |buf: usize,
+                                 pl: u128,
+                                 ph: u128,
+                                 pa: u64,
+                                 psym: &Option<(Vec<SymTerm>, u128, u128)>,
+                                 other_v: &AbsVal,
+                                 other_o: &RegOrigin|
+             -> AbsVal {
+                match other_v {
+                    AbsVal::SymOff { terms, lo: ol, hi: oh, align: oa } => {
+                        let sym = psym.as_ref().and_then(|(base_t, sl, sh)| {
+                            if terms.iter().any(|t| t.reg == Some(dst)) {
+                                return None;
+                            }
+                            let nl = sl.checked_add(*ol)?;
+                            let nh = sh.checked_add(*oh)?;
+                            let mut merged = base_t.clone();
+                            merged.extend(terms.iter().cloned());
+                            Some((merged, nl, nh))
+                        });
+                        AbsVal::Ptr { buf, lo: 0, hi: u64_max, align: gcd_pow2(pa, *oa), linear: None, sym }
+                    }
+                    AbsVal::Int { lo: il, hi: ih, align: ia } => {
+                        let fits = ph.checked_add(*ih).is_some_and(|s| s <= u64_max);
+                        let (nlo, nhi, lin) = if fits {
+                            let lin = match other_o {
+                                RegOrigin::ScaledLinear { row, stride, col, scale }
+                                    if *row != dst && *col != dst =>
+                                {
+                                    Some(Linear2D {
+                                        base_lo: pl,
+                                        base_hi: ph,
+                                        row: Some((*row, *stride)),
+                                        col: *col,
+                                        scale: *scale,
+                                    })
+                                }
+                                RegOrigin::MulConst(col, scale) if *col != dst => Some(Linear2D {
+                                    base_lo: pl,
+                                    base_hi: ph,
+                                    row: None,
+                                    col: *col,
+                                    scale: *scale,
+                                }),
+                                _ => None,
+                            };
+                            (pl + il, ph + ih, lin)
+                        } else {
+                            (0, u64_max, None)
+                        };
+                        let sym = psym.as_ref().and_then(|(base_t, sl, sh)| match other_o {
+                            RegOrigin::MulConst(col, scale) if *col != dst && *scale <= u64_max => {
+                                let mut merged = base_t.clone();
+                                merged.push(SymTerm::from_reg(*col, SymProd::constant(*scale as u64), self));
+                                Some((merged, *sl, *sh))
+                            }
+                            RegOrigin::ScaledLinear { row, stride, col, scale }
+                                if *row != dst
+                                    && *col != dst
+                                    && *stride <= u64_max
+                                    && *scale <= u64_max =>
+                            {
+                                let r_stride = (*stride as u64).checked_mul(*scale as u64)?;
+                                let mut merged = base_t.clone();
+                                merged.push(SymTerm::from_reg(*row, SymProd::constant(r_stride), self));
+                                merged.push(SymTerm::from_reg(*col, SymProd::constant(*scale as u64), self));
+                                Some((merged, *sl, *sh))
+                            }
+                            _ => Some((base_t.clone(), sl.checked_add(*il)?, sh.checked_add(*ih)?)),
+                        });
+                        if fits || sym.is_some() {
+                            AbsVal::Ptr { buf, lo: nlo, hi: nhi, align: gcd_pow2(pa, *ia), linear: lin, sym }
+                        } else {
+                            AbsVal::Top
+                        }
+                    }
+                    _ => AbsVal::Top,
+                }
+            };
+            let mut out_val = AbsVal::Top;
+            let mut out_orig = RegOrigin::None;
+            let mut out_wm = None;
+            match (lhs_v, rhs_v) {
+                (AbsVal::Ptr { buf, lo: pl, hi: ph, align: pa, sym: psym, .. }, other) => {
+                    out_val = merge_ptr_sym(*buf, *pl, *ph, *pa, psym, other, rhs_o);
+                    let pw = if *pa >= 16 { Some(Mod4Lin::constant(0)) } else { lhs_wm };
+                    let ow = match other {
+                        AbsVal::Int { align, .. } | AbsVal::SymOff { align, .. } if *align >= 16 => {
+                            Some(Mod4Lin::constant(0))
+                        }
+                        _ => rhs_wm,
+                    };
+                    if let (Some(p), Some(o)) = (pw, ow)
+                        && let Some(sum) = p.add(&o)
+                    {
+                        out_wm = Some(sum);
+                        if sum.is_zero()
+                            && let AbsVal::Ptr { align, .. } = &mut out_val
+                        {
+                            *align = (*align).max(16);
+                        }
+                    }
+                }
+                (other, AbsVal::Ptr { buf, lo: pl, hi: ph, align: pa, sym: psym, .. }) => {
+                    out_val = merge_ptr_sym(*buf, *pl, *ph, *pa, psym, other, lhs_o);
+                    let pw = if *pa >= 16 { Some(Mod4Lin::constant(0)) } else { rhs_wm };
+                    let ow = match other {
+                        AbsVal::Int { align, .. } | AbsVal::SymOff { align, .. } if *align >= 16 => {
+                            Some(Mod4Lin::constant(0))
+                        }
+                        _ => lhs_wm,
+                    };
+                    if let (Some(p), Some(o)) = (pw, ow)
+                        && let Some(sum) = p.add(&o)
+                    {
+                        out_wm = Some(sum);
+                        if sum.is_zero()
+                            && let AbsVal::Ptr { align, .. } = &mut out_val
+                        {
+                            *align = (*align).max(16);
+                        }
+                    }
+                }
+                (
+                    AbsVal::SymOff { terms: t0, lo: l0, hi: h0, align: a0 },
+                    AbsVal::SymOff { terms: t1, lo: l1, hi: h1, align: a1 },
+                ) if h0.checked_add(*h1).is_some_and(|s| s <= u64_max) => {
+                    let mut merged = t0.clone();
+                    merged.extend(t1.iter().cloned());
+                    out_val = AbsVal::SymOff { terms: merged, lo: l0 + l1, hi: h0 + h1, align: gcd_pow2(*a0, *a1) };
+                }
+                (
+                    AbsVal::SymOff { terms: t0, lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) => {
+                    if let RegOrigin::Alias(col) = rhs_o {
+                        let mut merged = t0.clone();
+                        merged.push(SymTerm::from_reg(*col, SymProd::constant(1), self));
+                        out_val = AbsVal::SymOff { terms: merged, lo: *l0, hi: *h0, align: 1 };
+                    } else if let RegOrigin::MulConst(col, scale) = rhs_o
+                        && *scale <= u64_max
+                    {
+                        let mut merged = t0.clone();
+                        merged.push(SymTerm::from_reg(*col, SymProd::constant(*scale as u64), self));
+                        out_val = AbsVal::SymOff {
+                            terms: merged,
+                            lo: *l0,
+                            hi: *h0,
+                            align: gcd_pow2(*a0, pow2_align(*scale as u64)),
+                        };
+                    } else if h0.checked_add(*h1).is_some_and(|s| s <= u64_max) {
+                        out_val = AbsVal::SymOff { terms: t0.clone(), lo: l0 + l1, hi: h0 + h1, align: gcd_pow2(*a0, *a1) };
+                    }
+                }
+                (AbsVal::Int { lo: l0, hi: h0, align: a0 }, AbsVal::Int { lo: l1, hi: h1, align: a1 })
+                    if h0.checked_add(*h1).is_some_and(|s| s <= u64_max) =>
+                {
+                    out_val = AbsVal::Int { lo: l0 + l1, hi: h0 + h1, align: gcd_pow2(*a0, *a1) };
+                    if let RegOrigin::MulConst(row, stride) = lhs_o {
+                        let col = match rhs_o {
+                            RegOrigin::Alias(c) => Some(*c),
+                            _ => rhs_reg,
+                        };
+                        if let Some(col) = col {
+                            out_orig = RegOrigin::SumLinear { row: *row, stride: *stride, col };
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (out_val, out_orig, out_wm)
         };
 
         match sop {
@@ -3708,46 +4021,19 @@ impl AbsState {
                 }
             }
             ScalarOp::MulWideU32 => {
-                if c1 == Some(4) {
-                    new_word_mod4 = self.val_mod4(r0, &v0);
-                }
-                match (&v0, &v1) {
-                    (AbsVal::Sym(a, true), AbsVal::Sym(b, true)) => {
-                        if let Some(p) = a.mul(b) {
-                            new_val = AbsVal::Sym(p, false);
-                        }
-                    }
-                    (AbsVal::Sym(a, true), _) if c1.is_some_and(|c| c > 0 && c <= u64_max) => {
-                        if let Some(p) = a.mul_const(c1.unwrap() as u64) {
-                            new_val = AbsVal::Sym(p, false);
-                        }
-                    }
-                    (_, AbsVal::Sym(b, true)) if r0.is_some() => {
-                        let reg = r0.unwrap();
-                        new_val = AbsVal::SymOff {
-                            terms: vec![SymTerm::from_reg(reg, b.clone(), self)],
-                            lo: 0,
-                            hi: 0,
-                            align: pow2_align(b.scale),
-                        };
-                    }
-                    _ => {
-                        let u32_range = |v: &AbsVal| match v {
-                            AbsVal::Int { lo, hi, align } if *hi <= u32_max => Some((*lo, *hi, *align)),
-                            AbsVal::Top => Some((0, u32_max, 1)),
-                            _ => None,
-                        };
-                        if let (Some((l0, h0, a0)), Some((l1, h1, a1))) =
-                            (u32_range(&v0), u32_range(&v1))
-                        {
-                            new_val =
-                                AbsVal::Int { lo: l0 * l1, hi: h0 * h1, align: mul_pow2(a0, a1) };
-                            if let (Some(row_r), Some(stride)) = (ref_r0, c1) {
-                                new_origin = RegOrigin::MulConst(row_r, stride);
-                            }
-                        }
-                    }
-                }
+                (new_val, new_origin, new_word_mod4) = eval_mul_wide_u32();
+            }
+            ScalarOp::MadWideU32 => {
+                let (prod_v, prod_o, prod_wm) = eval_mul_wide_u32();
+                (new_val, new_origin, new_word_mod4) = eval_add_u64(
+                    &v2,
+                    &o2,
+                    r2.and_then(|r| self.word_mod4[r as usize]),
+                    &prod_v,
+                    &prod_o,
+                    prod_wm,
+                    None,
+                );
             }
             ScalarOp::MadLoU32 => {
                 if c1.is_some_and(|k| k.is_multiple_of(4)) {
@@ -4068,317 +4354,31 @@ impl AbsState {
                 }
             }
             ScalarOp::AddU64 => {
-                let merge_ptr_sym = |buf: usize,
-                                     pl: u128,
-                                     ph: u128,
-                                     pa: u64,
-                                     psym: &Option<(Vec<SymTerm>, u128, u128)>,
-                                     other_v: &AbsVal,
-                                     other_o: &RegOrigin|
-                 -> AbsVal {
-                    match other_v {
-                        AbsVal::SymOff { terms, lo: ol, hi: oh, align: oa } => {
-                            let sym = psym.as_ref().and_then(|(base_t, sl, sh)| {
-                                if terms.iter().any(|t| t.reg == Some(dst)) {
-                                    return None;
-                                }
-                                let nl = sl.checked_add(*ol)?;
-                                let nh = sh.checked_add(*oh)?;
-                                let mut merged = base_t.clone();
-                                merged.extend(terms.iter().cloned());
-                                Some((merged, nl, nh))
-                            });
-                            AbsVal::Ptr {
-                                buf,
-                                lo: 0,
-                                hi: u64_max,
-                                align: gcd_pow2(pa, *oa),
-                                linear: None,
-                                sym,
-                            }
-                        }
-                        AbsVal::Int { lo: il, hi: ih, align: ia } => {
-                            let fits = ph.checked_add(*ih).is_some_and(|s| s <= u64_max);
-                            let (nlo, nhi, lin) = if fits {
-                                let lin = match other_o {
-                                    RegOrigin::ScaledLinear { row, stride, col, scale }
-                                        if *row != dst && *col != dst =>
-                                    {
-                                        Some(Linear2D {
-                                            base_lo: pl,
-                                            base_hi: ph,
-                                            row: Some((*row, *stride)),
-                                            col: *col,
-                                            scale: *scale,
-                                        })
-                                    }
-                                    RegOrigin::MulConst(col, scale) if *col != dst => {
-                                        Some(Linear2D {
-                                            base_lo: pl,
-                                            base_hi: ph,
-                                            row: None,
-                                            col: *col,
-                                            scale: *scale,
-                                        })
-                                    }
-                                    _ => None,
-                                };
-                                (pl + il, ph + ih, lin)
-                            } else {
-                                (0, u64_max, None)
-                            };
-                            let sym = psym.as_ref().and_then(|(base_t, sl, sh)| match other_o {
-                                RegOrigin::MulConst(col, scale)
-                                    if *col != dst && *scale <= u64_max =>
-                                {
-                                    let mut merged = base_t.clone();
-                                    merged.push(SymTerm::from_reg(
-                                        *col,
-                                        SymProd::constant(*scale as u64),
-                                        self,
-                                    ));
-                                    Some((merged, *sl, *sh))
-                                }
-                                RegOrigin::ScaledLinear { row, stride, col, scale }
-                                    if *row != dst
-                                        && *col != dst
-                                        && *stride <= u64_max
-                                        && *scale <= u64_max =>
-                                {
-                                    let r_stride = (*stride as u64).checked_mul(*scale as u64)?;
-                                    let mut merged = base_t.clone();
-                                    merged.push(SymTerm::from_reg(
-                                        *row,
-                                        SymProd::constant(r_stride),
-                                        self,
-                                    ));
-                                    merged.push(SymTerm::from_reg(
-                                        *col,
-                                        SymProd::constant(*scale as u64),
-                                        self,
-                                    ));
-                                    Some((merged, *sl, *sh))
-                                }
-                                _ => Some((
-                                    base_t.clone(),
-                                    sl.checked_add(*il)?,
-                                    sh.checked_add(*ih)?,
-                                )),
-                            });
-                            if fits || sym.is_some() {
-                                AbsVal::Ptr {
-                                    buf,
-                                    lo: nlo,
-                                    hi: nhi,
-                                    align: gcd_pow2(pa, *ia),
-                                    linear: lin,
-                                    sym,
-                                }
-                            } else {
-                                AbsVal::Top
-                            }
-                        }
-                        _ => AbsVal::Top,
-                    }
-                };
-                match (&v0, &v1) {
-                    (
-                        AbsVal::Ptr { buf, lo: pl, hi: ph, align: pa, sym: psym, .. },
-                        other,
-                    ) => {
-                        new_val = merge_ptr_sym(*buf, *pl, *ph, *pa, psym, other, &o1);
-                        let pw = if *pa >= 16 {
-                            Some(Mod4Lin::constant(0))
-                        } else {
-                            r0.and_then(|r| self.word_mod4[r as usize])
-                        };
-                        let ow = match other {
-                            AbsVal::Int { align, .. } | AbsVal::SymOff { align, .. } if *align >= 16 => {
-                                Some(Mod4Lin::constant(0))
-                            }
-                            _ => r1.and_then(|r| self.word_mod4[r as usize]),
-                        };
-                        if let (Some(p), Some(o)) = (pw, ow)
-                            && let Some(sum) = p.add(&o)
-                        {
-                            new_word_mod4 = Some(sum);
-                            if sum.is_zero()
-                                && let AbsVal::Ptr { align, .. } = &mut new_val
-                            {
-                                *align = (*align).max(16);
-                            }
-                        }
-                    }
-                    (
-                        other,
-                        AbsVal::Ptr { buf, lo: pl, hi: ph, align: pa, sym: psym, .. },
-                    ) => {
-                        new_val = merge_ptr_sym(*buf, *pl, *ph, *pa, psym, other, &o0);
-                        let pw = if *pa >= 16 {
-                            Some(Mod4Lin::constant(0))
-                        } else {
-                            r1.and_then(|r| self.word_mod4[r as usize])
-                        };
-                        let ow = match other {
-                            AbsVal::Int { align, .. } | AbsVal::SymOff { align, .. } if *align >= 16 => {
-                                Some(Mod4Lin::constant(0))
-                            }
-                            _ => r0.and_then(|r| self.word_mod4[r as usize]),
-                        };
-                        if let (Some(p), Some(o)) = (pw, ow)
-                            && let Some(sum) = p.add(&o)
-                        {
-                            new_word_mod4 = Some(sum);
-                            if sum.is_zero()
-                                && let AbsVal::Ptr { align, .. } = &mut new_val
-                            {
-                                *align = (*align).max(16);
-                            }
-                        }
-                    }
-                    (
-                        AbsVal::SymOff { terms: t0, lo: l0, hi: h0, align: a0 },
-                        AbsVal::SymOff { terms: t1, lo: l1, hi: h1, align: a1 },
-                    ) if h0.checked_add(*h1).is_some_and(|s| s <= u64_max) => {
-                        let mut merged = t0.clone();
-                        merged.extend(t1.iter().cloned());
-                        new_val = AbsVal::SymOff {
-                            terms: merged,
-                            lo: l0 + l1,
-                            hi: h0 + h1,
-                            align: gcd_pow2(*a0, *a1),
-                        };
-                    }
-                    (
-                        AbsVal::SymOff { terms: t0, lo: l0, hi: h0, align: a0 },
-                        AbsVal::Int { lo: l1, hi: h1, align: a1 },
-                    ) => {
-                        if let RegOrigin::Alias(col) = &o1 {
-                            let mut merged = t0.clone();
-                            merged.push(SymTerm::from_reg(*col, SymProd::constant(1), self));
-                            new_val = AbsVal::SymOff {
-                                terms: merged,
-                                lo: *l0,
-                                hi: *h0,
-                                align: 1,
-                            };
-                        } else if let RegOrigin::MulConst(col, scale) = &o1
-                            && *scale <= u64_max
-                        {
-                            let mut merged = t0.clone();
-                            merged.push(SymTerm::from_reg(
-                                *col,
-                                SymProd::constant(*scale as u64),
-                                self,
-                            ));
-                            new_val = AbsVal::SymOff {
-                                terms: merged,
-                                lo: *l0,
-                                hi: *h0,
-                                align: gcd_pow2(*a0, pow2_align(*scale as u64)),
-                            };
-                        } else if h0.checked_add(*h1).is_some_and(|s| s <= u64_max) {
-                            new_val = AbsVal::SymOff {
-                                terms: t0.clone(),
-                                lo: l0 + l1,
-                                hi: h0 + h1,
-                                align: gcd_pow2(*a0, *a1),
-                            };
-                        }
-                    }
-                    (
-                        AbsVal::Int { lo: l0, hi: h0, align: a0 },
-                        AbsVal::Int { lo: l1, hi: h1, align: a1 },
-                    ) if h0.checked_add(*h1).is_some_and(|s| s <= u64_max) => {
-                        new_val = AbsVal::Int { lo: l0 + l1, hi: h0 + h1, align: gcd_pow2(*a0, *a1) };
-                        if let RegOrigin::MulConst(row, stride) = &o0 {
-                            let col = match &o1 {
-                                RegOrigin::Alias(c) => Some(*c),
-                                _ => r1,
-                            };
-                            if let Some(col) = col {
-                                new_origin = RegOrigin::SumLinear { row: *row, stride: *stride, col };
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                (new_val, new_origin, new_word_mod4) = eval_add_u64(
+                    &v0,
+                    &o0,
+                    r0.and_then(|r| self.word_mod4[r as usize]),
+                    &v1,
+                    &o1,
+                    r1.and_then(|r| self.word_mod4[r as usize]),
+                    r1,
+                );
             }
-            ScalarOp::MulLoU64 => match (&v0, &v1) {
-                (AbsVal::Sym(a, _), AbsVal::Sym(b, _)) => {
-                    if let Some(p) = a.mul(b) {
-                        new_val = AbsVal::Sym(p, false);
-                    }
-                }
-                (AbsVal::Sym(a, _), _) if c1.is_some_and(|c| c > 0 && c <= u64_max) => {
-                    if let Some(p) = a.mul_const(c1.unwrap() as u64) {
-                        new_val = AbsVal::Sym(p, false);
-                    }
-                }
-                (AbsVal::SymOff { terms, lo, hi, align }, _)
-                    if c1.is_some_and(|c| c > 0 && c <= u64_max) =>
-                {
-                    let c = c1.unwrap() as u64;
-                    let scaled: Option<Vec<SymTerm>> = terms
-                        .iter()
-                        .map(|t| t.stride.mul_const(c).map(|s| SymTerm { stride: s, ..t.clone() }))
-                        .collect();
-                    if let (Some(st), Some(sl), Some(sh)) =
-                        (scaled, lo.checked_mul(u128::from(c)), hi.checked_mul(u128::from(c)))
-                        && sh <= u64_max
-                    {
-                        let al = mul_pow2(*align, pow2_align(c));
-                        new_val = AbsVal::SymOff {
-                            terms: st,
-                            lo: sl,
-                            hi: sh,
-                            align: al,
-                        };
-                        if al >= 16 {
-                            new_word_mod4 = Some(Mod4Lin::constant(0));
-                        } else if al >= 4 {
-                            mint_word_tag = true;
-                        }
-                    }
-                }
-                (AbsVal::SymOff { terms, lo: 0, hi: 0, align }, AbsVal::Sym(stride, _))
-                | (AbsVal::Sym(stride, _), AbsVal::SymOff { terms, lo: 0, hi: 0, align }) => {
-                    let scaled: Option<Vec<SymTerm>> = terms
-                        .iter()
-                        .map(|t| t.stride.mul(stride).map(|s| SymTerm { stride: s, ..t.clone() }))
-                        .collect();
-                    if let Some(st) = scaled {
-                        let al = mul_pow2(*align, pow2_align(stride.scale));
-                        new_val = AbsVal::SymOff { terms: st, lo: 0, hi: 0, align: al };
-                        if al >= 16 {
-                            new_word_mod4 = Some(Mod4Lin::constant(0));
-                        } else if al >= 4 {
-                            mint_word_tag = true;
-                        }
-                    }
-                }
-                (_, AbsVal::Sym(stride, _)) => {
-                    let src_reg = match &o0 {
-                        RegOrigin::Alias(orig) => Some(*orig),
-                        _ => r0,
-                    };
-                    if let Some(reg) = src_reg {
-                        new_val = AbsVal::SymOff {
-                            terms: vec![SymTerm::from_reg(reg, stride.clone(), self)],
-                            lo: 0,
-                            hi: 0,
-                            align: pow2_align(stride.scale),
-                        };
-                    }
-                }
-                (
-                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
-                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
-                ) if h0.checked_mul(*h1).is_some_and(|p| p <= u64_max) => {
-                    new_val = AbsVal::Int { lo: l0 * l1, hi: h0 * h1, align: mul_pow2(*a0, *a1) };
-                }
-                _ => {}
-            },
+            ScalarOp::MulLoU64 => {
+                (new_val, new_word_mod4, mint_word_tag) = eval_mul_lo_u64();
+            }
+            ScalarOp::MadLoU64 => {
+                let (prod_v, prod_wm, _) = eval_mul_lo_u64();
+                (new_val, new_origin, new_word_mod4) = eval_add_u64(
+                    &v2,
+                    &o2,
+                    r2.and_then(|r| self.word_mod4[r as usize]),
+                    &prod_v,
+                    &RegOrigin::None,
+                    prod_wm,
+                    None,
+                );
+            }
             ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpB64 | ScalarOp::SelpU16 | ScalarOp::SelpF32 => {
                 let norm_selp = |v: &AbsVal| match sop {
                     ScalarOp::SelpU16 => norm_u16(v),
@@ -5692,8 +5692,8 @@ mod tests {
 
     /// A forward walk's checkpoints, a thread's 4 bytes of every 8 a turn (no turn's writes contiguous with the
     /// next's), read back by a reverse walk down to the first turn: `first` the forward walk's first turn,
-    /// `trip` its last plus one.
-    fn checkpoints_read_back(first: u32, trip: u32) -> Vec<String> {
+    /// `trip` its last plus one, and `addr` the PTX instruction(s) computing `%rd_ptr` from `%rd_base` and `%r_k`.
+    fn checkpoints_read_back(first: u32, trip: u32, addr: &str) -> Vec<String> {
         let program = format!(
             "ld.param.u64 %rd_s, [p_scratch];
              mov.u32 %r_tid, %tid.x;
@@ -5703,16 +5703,14 @@ mod tests {
              mov.f32 %f0, 0f3F800000;
              mov.u32 %r_k, {first};
              L_F:
-             mul.wide.u32 %rd_k, %r_k, 256;
-             add.u64 %rd_ptr, %rd_base, %rd_k;
+             {addr}
              st.global.f32 [%rd_ptr], %f0;
              add.u32 %r_k, %r_k, 1;
              setp.lt.u32 %p_more, %r_k, {trip};
              @%p_more bra L_F;
              mov.u32 %r_k, {last};
              L_B:
-             mul.wide.u32 %rd_k, %r_k, 256;
-             add.u64 %rd_ptr, %rd_base, %rd_k;
+             {addr}
              ld.global.f32 %f1, [%rd_ptr];
              setp.eq.u32 %p_done, %r_k, 0;
              @%p_done bra L_BE;
@@ -5730,17 +5728,27 @@ mod tests {
         // 50,000 turns a walk, 32 threads: stepped turn by turn the reverse walk alone runs 350,000 steps a
         // thread, past MAX_STEPS. Its reads reach the forward walk's first turn, which the top level ran before
         // summarizing the rest: the forward walk's lattice joined by that turn's write proves them whole.
+        // Exercise both unfused `mul.wide + add` and fused 64-bit pointer-base MAD forms directly.
         let trip = 50_000;
-        let lines = checkpoints_read_back(0, trip);
-        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        run_affine(&lines, [1, 1, 1], 32, u64::from(trip) * 256, false, false)
-            .expect("a reverse walk over every checkpoint the forward walk wrote must certify");
+        for (label, addr) in [
+            ("mul.wide+add", "mul.wide.u32 %rd_k, %r_k, 256;\nadd.u64 %rd_ptr, %rd_base, %rd_k;"),
+            ("mad.wide.u32", "mad.wide.u32 %rd_ptr, %r_k, 256, %rd_base;"),
+            ("mad.lo.u64", "cvt.u64.u32 %rd_k, %r_k;\nmad.lo.u64 %rd_ptr, %rd_k, 256, %rd_base;"),
+        ] {
+            let ok = checkpoints_read_back(0, trip, addr);
+            let ok_refs: Vec<&str> = ok.iter().map(String::as_str).collect();
+            run_affine(&ok_refs, [1, 1, 1], 32, u64::from(trip) * 256, false, false)
+                .unwrap_or_else(|e| panic!("{label}: reverse walk over every written checkpoint must certify: {e}"));
 
-        // The forward walk from its second turn writes no first checkpoint: the reverse walk's last read is of
-        // bytes nothing wrote, and the joined lattice holds none of them.
-        let lines = checkpoints_read_back(1, 100);
-        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        assert!(run_affine(&lines, [1, 1, 1], 32, 100 * 256, false, false).is_err());
+            // The forward walk from its second turn writes no first checkpoint: the reverse walk's last read is of
+            // bytes nothing wrote, and the joined lattice holds none of them.
+            let bad = checkpoints_read_back(1, 100, addr);
+            let bad_refs: Vec<&str> = bad.iter().map(String::as_str).collect();
+            assert!(
+                run_affine(&bad_refs, [1, 1, 1], 32, 100 * 256, false, false).is_err(),
+                "{label}: missing first checkpoint must be rejected",
+            );
+        }
     }
 
     #[test]

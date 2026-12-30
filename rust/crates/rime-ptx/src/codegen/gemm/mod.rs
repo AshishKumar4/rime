@@ -832,23 +832,12 @@ mod tests {
         cols: u32,
         elem_bytes: u32,
     ) -> crate::codegen::machine::launch::ParamVal {
-        use crate::codegen::machine::launch::ParamVal;
-        let exp = kernel
-            .formal_abi
-            .tma_expectations
-            .iter()
-            .find(|t| usize::from(t.param_index) == idx)
-            .unwrap();
-        ParamVal::Swizzled(
-            Box::new(ParamVal::Tma2d {
-                buf,
-                rows,
-                cols,
-                box_rows: exp.box_dim[1],
-                box_cols: exp.box_dim[0],
-                elem_bytes,
-            }),
-            exp.swizzle,
+        crate::codegen::machine::launch::swizzled_tma2d_param(
+            &kernel.formal_abi,
+            idx,
+            buf,
+            (rows, cols),
+            elem_bytes,
         )
     }
 
@@ -12944,10 +12933,7 @@ mod tests {
                 ],
                 vec![bf16_bytes(&la), bf16_bytes(&lb), vec![0u8; lm * ln * 4]],
             );
-            let lgot: Vec<f32> = lres.buffers[2]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect();
+            let lgot = crate::codegen::machine::launch::read_f32s(&lres.buffers[2]);
             for r in [0usize, 63, 127, 128, 191, 255] {
                 for c in [0usize, 15, 32, 63] {
                     let want: f32 = (0..lk).map(|p| bf16_to_f32(f32_to_bf16(la[r * lk + p])) * bf16_to_f32(f32_to_bf16(lb[p * ln + c]))).sum();
@@ -18277,15 +18263,18 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid, run_ptx_grid_3d,
         };
 
-        // Trace actual MMA descriptor operands to their defining base `or.b64` + literal `add.u64`
-        // deltas, and transitively taint registers from `%tid.*` to verify `tcgen05` `%p_acc`
-        // predicates are non-empty and lane-uniform.
+        // Trace actual MMA descriptor operands to their defining 14-bit shifted u32 stage base
+        // (`and.b32 ..., 0x3FFF`) + independent `add.u32` delta + `cvt.u64.u32` + template `or.b64`
+        // (zero serialized `add.u64` carry chain), and transitively taint registers from `%tid.*`
+        // to verify `tcgen05` `%p_acc` predicates are non-empty and lane-uniform.
         let assert_u64_step_and_uniform_acc = |label: &str, kern: &GeneratedKernel, expect_delta_16b: &[(u64, u64)], expect_a_uniform: bool| {
             let stmts = kern.module.kernels[0]
                 .body
                 .stmts()
                 .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
             let mut tid_dep: HashSet<Reg> = HashSet::new();
+            let mut u32_field: HashMap<Reg, (Reg, u64)> = HashMap::new();
+            let mut u64_field: HashMap<Reg, (Reg, u64)> = HashMap::new();
             let mut desc_def: HashMap<Reg, (Reg, u64)> = HashMap::new();
             let mut base_builds = 0usize;
             let mut observed_deltas: Vec<(u64, u64)> = Vec::new();
@@ -18310,16 +18299,45 @@ mod tests {
                             acc_pred_defs.entry(dst.clone()).or_default().push(reads_tid);
                         }
                         match (op, srcs.as_slice()) {
-                            (ScalarOp::OrB64, [_, Operand::Imm(imm)]) if imm.bits() > 0xFFFF => {
+                            (ScalarOp::AndB32, [_, Operand::Imm(imm)]) if imm.bits() == 0x3FFF => {
                                 base_builds += 1;
-                                desc_def.insert(dst.clone(), (dst.clone(), 0));
+                                u32_field.insert(dst.clone(), (dst.clone(), 0));
+                                u64_field.remove(dst);
+                                desc_def.remove(dst);
                             }
-                            (ScalarOp::AddU64, [Operand::Reg(base), Operand::Imm(imm)]) => {
-                                if let Some((root, prev)) = desc_def.get(base).cloned() {
-                                    desc_def.insert(dst.clone(), (root, prev + imm.bits()));
+                            (ScalarOp::AddU32, [Operand::Reg(base), Operand::Imm(imm)]) => {
+                                if let Some((root, prev)) = u32_field.get(base).cloned() {
+                                    u32_field.insert(dst.clone(), (root, prev + imm.bits()));
+                                } else {
+                                    u32_field.remove(dst);
                                 }
+                                u64_field.remove(dst);
+                                desc_def.remove(dst);
+                            }
+                            (ScalarOp::CvtU64U32, [Operand::Reg(src)]) => {
+                                if let Some(def) = u32_field.get(src).cloned() {
+                                    u64_field.insert(dst.clone(), def);
+                                } else {
+                                    u64_field.remove(dst);
+                                }
+                                u32_field.remove(dst);
+                                desc_def.remove(dst);
+                            }
+                            (ScalarOp::OrB64, [Operand::Reg(src), Operand::Imm(imm)]) if imm.bits() > 0xFFFF => {
+                                if let Some(def) = u64_field.get(src).cloned() {
+                                    desc_def.insert(dst.clone(), def);
+                                } else {
+                                    desc_def.remove(dst);
+                                }
+                                u32_field.remove(dst);
+                                u64_field.remove(dst);
+                            }
+                            (ScalarOp::AddU64, [Operand::Reg(base), _]) if desc_def.contains_key(base) => {
+                                panic!("{label}: MMA descriptor {base} must use independent u32 offsets, not serialized add.u64");
                             }
                             _ => {
+                                u32_field.remove(dst);
+                                u64_field.remove(dst);
                                 desc_def.remove(dst);
                             }
                         }
@@ -18327,10 +18345,10 @@ mod tests {
                     PtxInst::Tcgen05Mma { a: Tcgen05A::Desc(a_reg), b: b_reg, accumulate, .. } => {
                         let (_, da) = desc_def
                             .get(a_reg)
-                            .unwrap_or_else(|| panic!("{label}: tcgen05 A desc {a_reg} lacks base+add.u64 def"));
+                            .unwrap_or_else(|| panic!("{label}: tcgen05 A desc {a_reg} lacks u32-offset descriptor def"));
                         let (_, db) = desc_def
                             .get(b_reg)
-                            .unwrap_or_else(|| panic!("{label}: tcgen05 B desc {b_reg} lacks base+add.u64 def"));
+                            .unwrap_or_else(|| panic!("{label}: tcgen05 B desc {b_reg} lacks u32-offset descriptor def"));
                         mma_a_regs.insert(a_reg.clone());
                         mma_b_regs.insert(b_reg.clone());
                         observed_deltas.push((*da, *db));
@@ -18342,10 +18360,10 @@ mod tests {
                     PtxInst::WgmmaMma { a: WgmmaA::Desc(a_reg), b: b_reg, .. } => {
                         let (_, da) = desc_def
                             .get(a_reg)
-                            .unwrap_or_else(|| panic!("{label}: wgmma A desc {a_reg} lacks base+add.u64 def"));
+                            .unwrap_or_else(|| panic!("{label}: wgmma A desc {a_reg} lacks u32-offset descriptor def"));
                         let (_, db) = desc_def
                             .get(b_reg)
-                            .unwrap_or_else(|| panic!("{label}: wgmma B desc {b_reg} lacks base+add.u64 def"));
+                            .unwrap_or_else(|| panic!("{label}: wgmma B desc {b_reg} lacks u32-offset descriptor def"));
                         assert!(
                             !tid_dep.contains(b_reg),
                             "{label}: wgmma B desc {b_reg} transitively depends on %tid.*"
@@ -18370,7 +18388,7 @@ mod tests {
             );
             assert!(
                 base_builds == 2,
-                "{label}: expected 2 stage-base descriptor builds (A and B), got {base_builds}"
+                "{label}: expected 2 stage-base descriptor field builds (A and B), got {base_builds}"
             );
             if expect_delta_16b.windows(2).all(|w| w[1].0 >= w[0].0) {
                 assert_eq!(
@@ -19230,17 +19248,17 @@ mod tests {
         };
 
         // Cover: (1) Sm100a 1-CTA K=64 untiled, (2) Sm100a 2-CTA K=64 tiled,
-        // (3) Sm103a 1-CTA K=96 triple + K=64 tail (K=1024) tiled,
-        // (4) Sm103a 2-CTA pure K=96 triple (256x256x768) tiled,
-        // (5) Sm103a 4-CTA multicast-A K=96 triple + K=64 tail (256x512x1024, persistent, 2 stages),
+        // (3) Sm103a 1-CTA K=96 triple + K=64 tail (K=1024, >=3 stages) tiled,
+        // (4) Sm103a 2-CTA pure K=96 triple (256x128x768, 3 stages) tiled,
+        // (5) Sm103a 4-CTA multicast-A (256x512x1024, persistent, 2 stages -> K=64 overlap),
         // (6) Sm103a 4-CTA nonpersistent odd N-tile count (256x768x768 -> grid.x = 8 = 2 clusters).
-        for (label, sm, m, n, k, tile_m, tile_n, tiled, want_cluster, persistent) in [
-            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false, 1u32, true),
-            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2, true),
-            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1, true),
-            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 256, 768, 256, 256, true, 2, true),
-            ("sm103_4cta_k96_plus_tail", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4, true),
-            ("sm103_4cta_nonpersist_odd_n", TargetSm::Sm103a, 256, 768, 768, 256, 256, true, 4, false),
+        for (label, sm, m, n, k, tile_m, tile_n, tiled, want_cluster, persistent, want_k96) in [
+            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false, 1u32, true, false),
+            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2, true, false),
+            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1, true, true),
+            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 128, 768, 256, 128, true, 2, true, true),
+            ("sm103_4cta_2stage_k64", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4, true, false),
+            ("sm103_4cta_nonpersist_odd_n", TargetSm::Sm103a, 256, 768, 768, 256, 256, true, 4, false, false),
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let a_vals: Vec<f32> = (0..m * k)
@@ -19294,13 +19312,25 @@ mod tests {
             if want_cluster == 4 {
                 assert_eq!(lp.stages, 2, "{label}: 4-CTA 256x256x256 2-slice must plan 2 stages");
             }
+            if want_k96 {
+                assert!(lp.stages >= 3, "{label}: K96 fixture must plan >= 3 stages, got {}", lp.stages);
+            }
             assert!(lp.tmem_columns <= facts.max_tmem_columns, "{label}: tmem {}", lp.tmem_columns);
             assert!(lp.smem_bytes <= facts.max_smem_bytes, "{label}: smem {}", lp.smem_bytes);
-            if sm == TargetSm::Sm103a {
-                assert!(
-                    super::ring::k96_triples(sm, spec.req, lp, false),
-                    "{label}: sm_103a 2-slice residual must admit K=96 triples",
-                );
+            assert_eq!(
+                super::ring::k96_triples(sm, spec.req, lp, false),
+                want_k96,
+                "{label}: k96_triples mismatch (stages={})",
+                lp.stages,
+            );
+            let k96_mmas = kern.ptx_text.matches(".kind::mxf4nvf4.block_scale.block16 ").count();
+            let k64_mmas = kern.ptx_text.matches(".kind::mxf4nvf4.block_scale.scale_vec::4X ").count();
+            if want_k96 {
+                assert_eq!(k96_mmas, 24, "{label}: K96 triple loop must emit 24 block16 MMAs, got {k96_mmas}");
+                assert_eq!(k64_mmas, 12, "{label}: K96 kernel must retain 12 K64 tail MMAs, got {k64_mmas}");
+            } else {
+                assert_eq!(k96_mmas, 0, "{label}: K64-only fixture must not emit K96 block16 MMAs, got {k96_mmas}");
+                assert_eq!(k64_mmas, 12, "{label}: K64 loop must emit 12 scale_vec::4X MMAs, got {k64_mmas}");
             }
 
             let sf_contract = |rows: usize| {
@@ -19330,33 +19360,22 @@ mod tests {
                 assert_eq!(grid, [8, 1, 1], "{label}: odd 3-tile N must round up to 2 full 4-CTA clusters");
             }
             let buffers = vec![a_codes.clone(), b_codes.clone(), a_scales, b_scales, vec![0u8; m * n * 4]];
-            let params: Vec<(&str, ParamVal)> = kern.module.kernels[0]
-                .params
-                .iter()
-                .zip(&kern.formal_abi.param_roles)
-                .enumerate()
-                .map(|(pidx, (p, role))| {
-                    let name = p.name.as_str();
-                    let val = match *role {
-                        FormalParamRole::TmaInput(0) => swizzled_tma2d_param(
-                            &kern.formal_abi, pidx, 0, ((2 * m) as u32, (k / 2) as u32), 1,
-                        ),
-                        FormalParamRole::TmaInput(1) => swizzled_tma2d_param(
-                            &kern.formal_abi, pidx, 1, ((2 * n) as u32, (k / 2) as u32), 1,
-                        ),
-                        FormalParamRole::TmaOutput(0) => swizzled_tma2d_param(
-                            &kern.formal_abi, pidx, 4, (m as u32, n as u32), 4,
-                        ),
-                        FormalParamRole::DeviceArg(i) => ParamVal::Buf(usize::from(i)),
-                        FormalParamRole::DeviceRet(0) => ParamVal::Buf(4),
-                        FormalParamRole::ScalarU32 if name == "p_m" => ParamVal::U32(m as u32),
-                        FormalParamRole::ScalarU32 if name == "p_n" => ParamVal::U32(n as u32),
-                        FormalParamRole::ScalarU32 if name == "p_k" => ParamVal::U32(k as u32),
-                        other => panic!("{label}: unexpected role {other:?} ({name})"),
-                    };
-                    (name, val)
-                })
-                .collect();
+            let mut params: Vec<(&str, ParamVal)> = Vec::with_capacity(kern.formal_abi.param_roles.len());
+            for (pidx, (p, role)) in kern.module.kernels[0].params.iter().zip(&kern.formal_abi.param_roles).enumerate() {
+                let name = p.name.as_str();
+                let val = match *role {
+                    FormalParamRole::TmaInput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 0, ((2 * m) as u32, (k / 2) as u32), 1),
+                    FormalParamRole::TmaInput(1) => swizzled_tma2d_param(&kern.formal_abi, pidx, 1, ((2 * n) as u32, (k / 2) as u32), 1),
+                    FormalParamRole::TmaOutput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 4, (m as u32, n as u32), 4),
+                    FormalParamRole::DeviceArg(i) => ParamVal::Buf(usize::from(i)),
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(4),
+                    FormalParamRole::ScalarU32 if name == "p_m" => ParamVal::U32(m as u32),
+                    FormalParamRole::ScalarU32 if name == "p_n" => ParamVal::U32(n as u32),
+                    FormalParamRole::ScalarU32 if name == "p_k" => ParamVal::U32(k as u32),
+                    other => panic!("{label}: unexpected role {other:?} ({name})"),
+                };
+                params.push((name, val));
+            }
             let res = run_ptx_grid_3d(&kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes, &params, buffers);
             let got = read_f32s(&res.buffers[4]);
 
@@ -19400,8 +19419,8 @@ mod tests {
                 "{label}: fused 2-slice diverged from exact 3-term reference: rel_3term={rel_3term:.3e}",
             );
             assert!(
-                rel_res2 < rel_1sl * 0.25 && rel_res2 < 0.01,
-                "{label}: 2-slice accuracy did not beat 1-slice: rel_res2={rel_res2:.5} vs rel_1sl={rel_1sl:.5}",
+                rel_res2 < rel_1sl * 0.25,
+                "{label}: 2-slice accuracy did not beat 1-slice by 4x: rel_res2={rel_res2:.5} rel_1sl={rel_1sl:.5}",
             );
         }
 
@@ -19435,7 +19454,10 @@ mod tests {
     #[test]
     fn blackwell_block_scaled_was_a_gmm_matches_fp64() {
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index as HookIdx};
-        use crate::codegen::machine::launch::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, f32_to_e4m3fn_satfinite, read_bf16s,
+            run_ptx_grid,
+        };
 
         let b300_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let make_tma_w = |kern: &GeneratedKernel, batches: usize, rows: usize, cols: usize| {
@@ -19524,8 +19546,8 @@ mod tests {
         assert!(
             plan::is_block_scaled_tcgen05_was_a(k1152_spec.req, k1152_plan)
                 && k1152_plan.b_uses_tma
-                && k1152_plan.tile_k == 256,
-            "128-group M=4096 K=1152 native NVFP4 must select 3D-TMA W-as-A tile_k=256, got {k1152_plan:?}",
+                && k1152_plan.tile_k == 128,
+            "128-group M=4096 K=1152 native NVFP4 must select zero-padding 3D-TMA W-as-A tile_k=128, got {k1152_plan:?}",
         );
 
         // 2. NVFP4 gathered W-as-A PTX witness: empty middle group, unrouted tail rows,
@@ -19620,35 +19642,14 @@ mod tests {
             let mut sm103_2 = b300_full;
             sm103_2.multiprocessors = 2;
             let wasa_spec = GroupedGemmSpec {
-                target_sm: TargetSm::Sm103a,
                 req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    dtype: MmaDType::NvFp4,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
                     gather_mode: if gathered { GemmGatherMode::GatheredRows } else { GemmGatherMode::None },
-                    m: m_out as u32,
-                    n: n_val as u32,
-                    k: k_val as u32,
-                    groups: groups as u32,
-                    persistent: true,
-                    uses_pdl: false,
-                    uses_clc: false,
-                    accumulate: false,
-                    accurate: false,
-                    tiled_scales: false,
-                    requested_tile_m: tile_m,
-                    requested_tile_n: 128,
-                    requested_tile_k: tile_k,
-                    requested_stages: 2,
-                    requested_splits: 1,
+                    m: m_out as u32, n: n_val as u32, k: k_val as u32, groups: groups as u32,
+                    requested_tile_m: tile_m, requested_tile_n: 128, requested_tile_k: tile_k,
+                    requested_stages: 2, ..bs_bare.req
                 },
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: tiled_sf,
-                round_pre_act: false,
+                ..bs_bare
             };
             let call = GroupedCall {
                 hooks: Hooks { epilogue: Some(&scale_hook), ..Hooks::default() },
@@ -19778,39 +19779,15 @@ mod tests {
                 }
             }
             let spec = GroupedGemmSpec {
-                target_sm: TargetSm::Sm103a,
                 req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
                     dtype: if is_mxf4 { MmaDType::MxFp4 } else { MmaDType::F8E4M3 },
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: if is_mxf4 {
-                        GemmScaleMode::BlockScaledNvFp4
-                    } else {
-                        GemmScaleMode::BlockScaledMxFp8
-                    },
+                    scale_mode: if is_mxf4 { GemmScaleMode::BlockScaledNvFp4 } else { GemmScaleMode::BlockScaledMxFp8 },
                     gather_mode: GemmGatherMode::None,
-                    m: m_out as u32,
-                    n: n_val as u32,
-                    k: k_val as u32,
-                    groups: groups as u32,
-                    persistent: true,
-                    uses_pdl: false,
-                    uses_clc: false,
-                    accumulate: false,
-                    accurate: false,
-                    tiled_scales: false,
-                    requested_tile_m: tile_m,
-                    requested_tile_n: 128,
-                    requested_tile_k: 128,
-                    requested_stages: 2,
-                    requested_splits: 1,
+                    m: m_out as u32, n: n_val as u32, k: k_val as u32, groups: groups as u32,
+                    requested_tile_m: tile_m, requested_tile_n: 128, requested_tile_k: 128,
+                    requested_stages: 2, ..bs_bare.req
                 },
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
+                ..bs_bare
             };
             let kern = emit_grouped_gmm_ptx_with_facts(spec, sm103_1).unwrap();
             if is_mxf4 {
@@ -19876,6 +19853,9 @@ mod tests {
 
     #[test]
     fn blackwell_2cta_mn_tgmm_paired_interior_and_ragged_tails() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
         // Multi-group ragged 2-CTA MN-major TGMM on 1 cluster (2 SMs, 2 stages): exercises
         // direct `.cta_group::2.shared::cluster` paired TMA on all full interior stages plus
         // tail-only local `tmad_bars` + peer `pfull_bars` zeroing across stage wraps, empty

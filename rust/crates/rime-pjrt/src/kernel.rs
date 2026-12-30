@@ -906,6 +906,13 @@ impl Kernel {
         kernels: &Kernels,
         hint: FoldHint,
     ) -> Result<Found, Error> {
+        if program.is_no_fusion(node) {
+            return Ok(if matches!(node.op, Op::Grouped(_)) {
+                Found::Nothing(Some("forced portable op (rime_no_fusion) has no portable grouped lowering".into()))
+            } else {
+                Found::Loops
+            });
+        }
         if let Some(syrk) = syrk_wanted(program, node)
             && let Ok(request) = plan_request(syrk, (target, deterministic))?
         {
@@ -942,6 +949,9 @@ impl Kernel {
         (target, deterministic): (&DeviceTarget, bool),
         kernels: &Kernels,
     ) -> Result<Option<Arc<Kernel>>, Error> {
+        if program.is_no_fusion(node) || program.no_fusion.contains(&narrow) {
+            return Ok(None);
+        }
         let Some(candidate) = narrowed_composite_node(program, node, narrow) else {
             return Ok(None);
         };

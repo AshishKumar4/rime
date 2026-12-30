@@ -958,7 +958,77 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
 /// heads (`AttentionCodegenSpec::packed_heads`) is one group of a key head's query heads, over `(query tiles * groups, B,
 /// Hkv * splits * parts)`, `%r_q_head` its first and `%r_q_row_base` (which the caller set from `%ctaid.x`) its first
 /// query.
+/// Registers used by [`emit_causal_tile_outer_remap`] (`%r_cg_y`, `%r_cg_z`, `%r_cg_t0`, `%r_cg_t1`).
+pub(super) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
+    if active {
+        vec![PtxRegDecl::named(PtxType::U32, &["%r_cg_y", "%r_cg_z", "%r_cg_t0", "%r_cg_t1"])]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Bijectively remaps CUDA's 3D CTA/cluster launch order (`x` innermost, then `y`, then `z`) so the
+/// causal tile axis `x` (grouped by `group_x ∈ {1, 2}` to keep cluster/split pairs identical) becomes
+/// outermost (reversed when `reverse_x` for forward/`BackwardDq`, ascending otherwise for KV-stationary
+/// backward), while `(y, z)` become innermost with `z` fastest (maximizing L2 KV-head sharing across GQA
+/// heads and eliminating causal wave-tail starvation with zero ABI change).
+///
+/// Outputs logical tile index into `dst_x` and logical `(y, z)` coordinates into `(%r_cg_y, %r_cg_z)`.
+pub(super) fn emit_causal_tile_outer_remap(
+    body: &mut Vec<String>,
+    group_x: u32,
+    reverse_x: bool,
+    dst_x: &str,
+) {
+    debug_assert!(group_x == 1 || group_x == 2);
+    body.push("mov.u32 %r_cg_t0, %nctaid.x;".into());
+    if group_x == 2 {
+        body.push("shr.u32 %r_cg_t0, %r_cg_t0, 1;".into());
+    }
+    body.extend([
+        "mov.u32 %r_cg_y, %nctaid.y;".into(),
+        "mov.u32 %r_cg_z, %nctaid.z;".into(),
+        "mov.u32 %r_cg_t1, %ctaid.z;".into(),
+        format!("mov.u32 {dst_x}, %ctaid.y;"),
+        format!("mad.lo.u32 %r_cg_t1, %r_cg_t1, %r_cg_y, {dst_x};"),
+        format!("mov.u32 {dst_x}, %ctaid.x;"),
+    ]);
+    if group_x == 2 {
+        body.push(format!("shr.u32 {dst_x}, {dst_x}, 1;"));
+    }
+    body.extend([
+        format!("mad.lo.u32 %r_cg_t1, %r_cg_t1, %r_cg_t0, {dst_x};"),
+        format!("mul.lo.u32 {dst_x}, %r_cg_y, %r_cg_z;"),
+        format!("div.u32 %r_cg_y, %r_cg_t1, {dst_x};"),
+        format!("mul.lo.u32 {dst_x}, %r_cg_y, {dst_x};"),
+        format!("sub.u32 %r_cg_t1, %r_cg_t1, {dst_x};"),
+    ]);
+    if reverse_x {
+        body.extend([
+            "sub.u32 %r_cg_t0, %r_cg_t0, 1;".into(),
+            format!("sub.u32 {dst_x}, %r_cg_t0, %r_cg_y;"),
+        ]);
+    } else {
+        body.push(format!("mov.u32 {dst_x}, %r_cg_y;"));
+    }
+    body.extend([
+        "div.u32 %r_cg_y, %r_cg_t1, %r_cg_z;".into(),
+        "mul.lo.u32 %r_cg_t0, %r_cg_y, %r_cg_z;".into(),
+        "sub.u32 %r_cg_z, %r_cg_t1, %r_cg_t0;".into(),
+    ]);
+}
+
 pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let b_axis = if spec.swaps_decode_grid() { "%ctaid.x" } else { "%ctaid.y" };
+    emit_forward_heads_on(body, spec, b_axis, "%ctaid.z");
+}
+
+pub(super) fn emit_forward_heads_on(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    b_axis: &str,
+    z_axis: &str,
+) {
     let heads = spec.surface.heads;
     let splits = spec.kv_splits.max(1);
     // The parts of the value head the grid's third axis holds: none where the CTA takes them all, a warpgroup each for each
@@ -993,15 +1063,15 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
             body.push(format!("div.u32 %r_split, %r_zrest, {parts};"));
         }
     };
-    let (b_axis, q_axis) = if spec.swaps_decode_grid() { ("%ctaid.x", "%ctaid.y") } else { ("%ctaid.y", "%ctaid.x") };
+    let q_axis = if spec.swaps_decode_grid() { "%ctaid.y" } else { "%ctaid.x" };
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
             body.push(format!("mov.u32 %r_bid_bh, {b_axis};"));
             if parts > 1 {
-                body.push("mov.u32 %r_zrest, %ctaid.z;".into());
+                body.push(format!("mov.u32 %r_zrest, {z_axis};"));
                 split_and_part(body);
             } else if splits > 1 {
-                body.push("mov.u32 %r_split, %ctaid.z;".into());
+                body.push(format!("mov.u32 %r_split, {z_axis};"));
             }
             if spec.reads_rows() {
                 emit_divide(body, "%r_batch", "%r_bid_bh", heads);
@@ -1013,7 +1083,7 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
             body.push(format!("mov.u32 %r_batch, {b_axis};"));
             // The heads the grid's third axis counts (query heads, or key heads where they pack), then the split.
             let (axis, of) = if packed { ("%r_kv_head", heads / spec.gqa_ratio) } else { ("%r_q_head", heads) };
-            body.push(format!("mov.u32 {axis}, %ctaid.z;"));
+            body.push(format!("mov.u32 {axis}, {z_axis};"));
             if splits > 1 || parts > 1 {
                 emit_divide(body, if parts > 1 { "%r_zrest" } else { "%r_split" }, axis, of);
                 body.push(format!("rem.u32 {axis}, {axis}, {of};"));
@@ -1153,10 +1223,19 @@ pub(super) fn emit_backward_heads_on(body: &mut Vec<String>, spec: &AttentionCod
 /// part, `(query tiles, BH, 1)` for `[BH, S, D]` and `(query tiles, B, Hq)` for `[B, S, H, D]`, and its key head that of
 /// its query head's group.
 pub(super) fn emit_query_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    emit_query_heads_on(body, spec, "%ctaid.y", "%ctaid.z");
+}
+
+pub(super) fn emit_query_heads_on(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    y_axis: &str,
+    z_axis: &str,
+) {
     let (heads, kv_heads) = (spec.surface.heads, spec.kv_heads());
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
-            body.push("mov.u32 %r_bid_bh, %ctaid.y;".into());
+            body.push(format!("mov.u32 %r_bid_bh, {y_axis};"));
             emit_divide(body, "%r_bid_kv", "%r_bid_bh", spec.gqa_ratio);
             if spec.reads_rows() {
                 emit_divide(body, "%r_batch", "%r_bid_bh", heads);
@@ -1167,16 +1246,16 @@ pub(super) fn emit_query_heads(body: &mut Vec<String>, spec: &AttentionCodegenSp
         AttentionLayout::Bshd => {
             if spec.packed_heads > 1 {
                 body.extend([
-                    "mov.u32 %r_batch, %ctaid.y;".into(),
-                    "mov.u32 %r_kv_head, %ctaid.z;".into(),
+                    format!("mov.u32 %r_batch, {y_axis};"),
+                    format!("mov.u32 %r_kv_head, {z_axis};"),
                     format!("mul.lo.u32 %r_q_head, %r_kv_head, {};", spec.gqa_ratio),
                     format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
                     format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
                 ]);
             } else {
                 body.extend([
-                    "mov.u32 %r_batch, %ctaid.y;".into(),
-                    "mov.u32 %r_q_head, %ctaid.z;".into(),
+                    format!("mov.u32 %r_batch, {y_axis};"),
+                    format!("mov.u32 %r_q_head, {z_axis};"),
                     format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
                 ]);
                 emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
@@ -1195,13 +1274,37 @@ pub(super) fn emit_bias_rows_zero(body: &mut Vec<String>, spec: &AttentionCodege
 }
 
 /// `dst = src / by` for a constant `by`.
-fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
+pub(super) fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
     if by == 1 {
         body.push(format!("mov.u32 {dst}, {src};"));
     } else if by.is_power_of_two() {
         body.push(format!("shr.u32 {dst}, {src}, {};", by.trailing_zeros()));
     } else {
         body.push(format!("div.u32 {dst}, {src}, {by};"));
+    }
+}
+
+/// `(q, r) = (src / by, src % by)` for a constant `by > 0` (`q` and `r` must be distinct; either may alias `src`).
+pub(super) fn emit_div_rem_const(body: &mut Vec<String>, (q, r): (&str, &str), src: &str, by: u32) {
+    debug_assert_ne!(q, r, "quotient and remainder must be distinct registers");
+    debug_assert!(by > 0, "divisor must be positive");
+    if by == 1 {
+        if q != src {
+            body.push(format!("mov.u32 {q}, {src};"));
+        }
+        body.push(format!("mov.u32 {r}, 0;"));
+    } else if by.is_power_of_two() {
+        let shift = by.trailing_zeros();
+        let mask = by - 1;
+        if q == src {
+            body.extend([format!("and.b32 {r}, {src}, {mask};"), format!("shr.u32 {q}, {src}, {shift};")]);
+        } else {
+            body.extend([format!("shr.u32 {q}, {src}, {shift};"), format!("and.b32 {r}, {src}, {mask};")]);
+        }
+    } else if q == src {
+        body.extend([format!("rem.u32 {r}, {src}, {by};"), format!("div.u32 {q}, {src}, {by};")]);
+    } else {
+        body.extend([format!("div.u32 {q}, {src}, {by};"), format!("rem.u32 {r}, {src}, {by};")]);
     }
 }
 

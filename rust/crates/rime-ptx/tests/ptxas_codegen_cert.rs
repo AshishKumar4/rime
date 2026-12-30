@@ -23,7 +23,8 @@ use rime_ptx::codegen::gemm::{
     BilinearBasisMode, BilinearGemmSpec, GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales,
     GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, emit_bilinear_gemm_kernels,
-    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx,
+    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called,
+    emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_called, GroupedCall,
     emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_residual2_with_facts, Hooks,
     emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
@@ -1653,8 +1654,24 @@ ptxas: &Path, version: Version) -> Report {
                 };
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+                // Hopper `128x128 st=3` `D=128` forward with FA3 issue-only ping-pong handoff + causal grid remap.
+                let label_h128 = "attn_fwd_d128_128x128_st3_pp_sm90a";
+                let spec_h128 = AttentionCodegenSpec {
+                    symbol: format!("rime_{label_h128}"),
+                    direction: AttentionDirection::Forward,
+                    block_q: 128,
+                    block_kv: 128,
+                    head_dim: 128,
+                    value_dim: 128,
+                    stages: 3,
+                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, narrow_output: true, ..AttentionSurface::default() },
+                    ..spec.clone()
+                };
+                let gen_h128 = emit_attention_ptx(&spec_h128).unwrap_or_else(|e| panic!("emit {label_h128}: {e}"));
+                check_clean_cubin(label_h128, &gen_h128, sm, &spec_h128.symbol, ptxas, &scratch, &mut report);
             }
-            // Blackwell `128x64` `split_bf16_128` ping-pong (including `gqa_splits = 4`) + `dq_asym` at `D=256`.
+            // Blackwell `128x64` `split_bf16_128` ping-pong (including `gqa_splits = 4`) + `dq_asym` at `D=256`,
+            // plus `128x128` `D=64` 512-TMEM `disjoint_dq` & `D=128` 230 KiB `asym_q_ring` 1-CTA backward.
             if sm == TargetSm::Sm100a {
                 let label = "attn_bwd_d256_split128_gqa_split4_sm100a";
                 let spec = AttentionCodegenSpec {
@@ -1690,6 +1707,25 @@ ptxas: &Path, version: Version) -> Report {
                     kv_splits: 1,
                     packed_heads: 1,
                 };
+                for (tag, hd, dv, st, want_smem, want_tmem) in [
+                    ("d64_wide512", 64u32, 64u32, 2u32, 164_864u32, 512u32),
+                    ("d128_asym230k", 128, 128, 1, 230_400, 512),
+                    ("d192v32_asym230k", 192, 32, 1, 230_400, 512),
+                ] {
+                    let lbl = format!("attn_bwd_{tag}_sm100a");
+                    let sp = AttentionCodegenSpec {
+                        symbol: format!("rime_{lbl}"),
+                        block_kv: 128,
+                        head_dim: hd,
+                        value_dim: dv,
+                        stages: st,
+                        surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() },
+                        ..spec.clone()
+                    };
+                    let emitted = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+                    assert_eq!((emitted.smem_bytes, emitted.tmem_columns), (want_smem, want_tmem), "{lbl}");
+                    check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
+                }
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }
@@ -3961,6 +3997,48 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     &hooked_tgmm,
                     sm,
                     &hooked_tgmm.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+            if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                let paired_tgmm = emit_grouped_tgmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedTgmm,
+                            dtype: MmaDType::Bf16,
+                            output_dtype: GemmOutputDType::F32,
+                            epilogue: GemmEpilogue::Plain,
+                            gather_mode: GemmGatherMode::None,
+                            m: 1024,
+                            n: 256,
+                            k: 256,
+                            groups: 4,
+                            persistent: true,
+                            requested_tile_m: 256,
+                            requested_tile_n: 128,
+                            requested_tile_k: 64,
+                            ..base_req
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                    Hooks::default(),
+                )
+                .unwrap();
+                assert_eq!(paired_tgmm.formal_abi.required_cluster, [2, 1, 1]);
+                assert!(paired_tgmm.ptx_text.contains("L_TMA_PAIR_TAIL:"));
+                check_clean_cubin(
+                    "gemm_s4_tgmm_2cta_paired_interior_bf16",
+                    &paired_tgmm,
+                    sm,
+                    &paired_tgmm.module.kernels[0].name,
                     ptxas,
                     &scratch,
                     &mut report,

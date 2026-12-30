@@ -9,6 +9,125 @@ use pyo3::types::{PyBool, PyByteArray, PyBytes, PyList, PyMapping, PySequence, P
 
 use crate::errors::val_err;
 
+#[cfg(target_os = "linux")]
+mod live_plugin_plan {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_NOLOAD: c_int = 4;
+
+    #[repr(C)]
+    struct DlPhdrInfo {
+        dlpi_addr: usize,
+        dlpi_name: *const c_char,
+    }
+
+    type IterateCb = unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int;
+    type GetPlanFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> bool;
+    type FreePlanFn = unsafe extern "C" fn(*mut u8, usize);
+
+    unsafe extern "C" {
+        fn dl_iterate_phdr(callback: IterateCb, data: *mut c_void) -> c_int;
+    }
+
+    #[cfg_attr(target_env = "gnu", link(name = "dl"))]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    unsafe extern "C" fn collect_plugins(info: *mut DlPhdrInfo, size: usize, data: *mut c_void) -> c_int {
+        if size < size_of::<DlPhdrInfo>() || info.is_null() || data.is_null() {
+            return 0;
+        }
+        // SAFETY: glibc passes a valid `DlPhdrInfo` with `size >= size_of::<DlPhdrInfo>()` and our `Vec<CString>`.
+        let (name_ptr, paths) = unsafe { ((*info).dlpi_name, &mut *data.cast::<Vec<CString>>()) };
+        if name_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: `dlpi_name` is a NUL-terminated path string while the callback executes.
+        let name = unsafe { CStr::from_ptr(name_ptr) };
+        if name.to_bytes().windows(9).any(|w| w == b"rime_pjrt") {
+            paths.push(name.to_owned());
+        }
+        0
+    }
+
+    pub(super) fn lookup(id: &str) -> Option<Vec<u8>> {
+        let mut paths: Vec<CString> = Vec::new();
+        // SAFETY: `collect_plugins` only borrows `paths` synchronously during `dl_iterate_phdr`.
+        unsafe {
+            dl_iterate_phdr(collect_plugins, (&raw mut paths).cast::<c_void>());
+        }
+        for path in paths {
+            // SAFETY: `path` is a NUL-terminated path of an already-loaded shared library; `RTLD_NOLOAD`
+            // never loads new objects and we close every non-null handle before returning.
+            let handle = unsafe { dlopen(path.as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
+            if handle.is_null() {
+                continue;
+            }
+            let get_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_bytes".as_ptr()) };
+            let free_sym = unsafe { dlsym(handle, c"rime_pjrt_free_memory_plan_bytes".as_ptr()) };
+            let mut found = None;
+            if !get_sym.is_null() && !free_sym.is_null() {
+                // SAFETY: symbols are exported by `rime_pjrt::export_memory_plan_abi!` with these exact signatures.
+                let get: GetPlanFn = unsafe { std::mem::transmute(get_sym) };
+                let free: FreePlanFn = unsafe { std::mem::transmute(free_sym) };
+                let mut ptr = std::ptr::null_mut();
+                let mut len = 0usize;
+                if unsafe { get(id.as_ptr(), id.len(), &raw mut ptr, &raw mut len) } {
+                    let bytes = if len == 0 {
+                        Vec::new()
+                    } else {
+                        // SAFETY: `get` wrote a valid allocation of `len` bytes into `ptr`.
+                        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+                    };
+                    unsafe { free(ptr, len) };
+                    found = Some(bytes);
+                }
+            }
+            unsafe { dlclose(handle) };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod live_plugin_plan {
+    pub(super) fn lookup(_id: &str) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn lookup_live_memory_plan(id: &str) -> Option<Result<rime_pjrt::plan::Plan, String>> {
+    let raw = rime_pjrt::plan::live_plan_bytes(id).or_else(|| live_plugin_plan::lookup(id))?;
+    Some(rime_pjrt::plan::decode_report_bytes(&raw).map_err(|why| why.message))
+}
+
+fn executable_fingerprint(target: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    if !target.hasattr("fingerprint")? {
+        return Ok(None);
+    }
+    let fp = target.getattr("fingerprint")?;
+    if fp.is_none() {
+        return Ok(None);
+    }
+    if let Ok(s) = fp.downcast::<PyString>() {
+        let text = s.to_str()?;
+        return Ok((!text.is_empty()).then(|| text.to_owned()));
+    }
+    if let Ok(b) = fp.downcast::<PyBytes>()
+        && let Ok(text) = std::str::from_utf8(b.as_bytes())
+    {
+        return Ok((!text.is_empty()).then(|| text.to_owned()));
+    }
+    Ok(None)
+}
+
 /// One logical occupant of a storage slot, inclusive at both ends.
 #[pyclass(name = "TensorLifetime", module = "_rime", frozen)]
 pub struct TensorLifetime {
@@ -320,6 +439,11 @@ fn memory_plan(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<MemoryPlan
         } else {
             source.clone()
         };
+        if let Some(fp) = executable_fingerprint(&target)?
+            && let Some(live) = lookup_live_memory_plan(&fp)
+        {
+            return MemoryPlan::from_rust(py, live.map_err(val_err)?);
+        }
         let raw_cost = target.call_method0("cost_analysis")?;
         let mapping = if let Ok(list) = raw_cost.downcast::<PyList>() {
             if list.len() != 1 {
@@ -334,27 +458,50 @@ fn memory_plan(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<MemoryPlan
         };
         if mapping.is_none() {
             return Err(val_err(format!(
-                "executable cost_analysis does not carry `{}`",
-                rime_pjrt::plan::COST_ANALYSIS_KEY
+                "executable cost_analysis does not carry `{}` or `{}`",
+                rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY,
+                rime_pjrt::plan::COST_ANALYSIS_KEY,
             )));
         }
-        let payload = match mapping.get_item(rime_pjrt::plan::COST_ANALYSIS_KEY) {
-            Ok(v) => v,
+        match mapping.get_item(rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY) {
+            Ok(id_obj) => {
+                let id = id_obj.downcast::<PyString>().map_err(|_| {
+                    val_err(format!(
+                        "executable cost_analysis[`{}`] must be a string",
+                        rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY
+                    ))
+                })?;
+                let id_str = id.to_str()?;
+                let live = lookup_live_memory_plan(id_str).ok_or_else(|| {
+                    val_err(format!(
+                        "live Rime executable for `{}`={id_str:?} is not registered in this process",
+                        rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY
+                    ))
+                })?;
+                live.map_err(val_err)?
+            }
             Err(err) if err.is_instance_of::<PyKeyError>(py) => {
-                return Err(val_err(format!(
-                    "executable cost_analysis does not carry `{}`",
-                    rime_pjrt::plan::COST_ANALYSIS_KEY
-                )));
+                let payload = match mapping.get_item(rime_pjrt::plan::COST_ANALYSIS_KEY) {
+                    Ok(v) => v,
+                    Err(err2) if err2.is_instance_of::<PyKeyError>(py) => {
+                        return Err(val_err(format!(
+                            "executable cost_analysis does not carry `{}` or `{}`",
+                            rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY,
+                            rime_pjrt::plan::COST_ANALYSIS_KEY,
+                        )));
+                    }
+                    Err(err2) => return Err(err2),
+                };
+                let text = payload.downcast::<PyString>().map_err(|_| {
+                    val_err(format!(
+                        "executable cost_analysis[`{}`] must be a string",
+                        rime_pjrt::plan::COST_ANALYSIS_KEY
+                    ))
+                })?;
+                rime_pjrt::plan::decode_report(text.to_str()?).map_err(|why| val_err(why.message))?
             }
             Err(err) => return Err(err),
-        };
-        let text = payload.downcast::<PyString>().map_err(|_| {
-            val_err(format!(
-                "executable cost_analysis[`{}`] must be a string",
-                rime_pjrt::plan::COST_ANALYSIS_KEY
-            ))
-        })?;
-        rime_pjrt::plan::decode_report(text.to_str()?).map_err(|why| val_err(why.message))?
+        }
     };
     MemoryPlan::from_rust(py, parsed)
 }
@@ -782,6 +929,7 @@ fn plan(serialized: &[u8]) -> PyResult<String> {
 pub fn register_plan(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MEMORY_PLAN_FORMAT", rime_pjrt::plan::FORMAT)?;
     m.add("MEMORY_PLAN_COST_ANALYSIS_KEY", rime_pjrt::plan::COST_ANALYSIS_KEY)?;
+    m.add("MEMORY_PLAN_ID_COST_ANALYSIS_KEY", rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY)?;
     for f in [wrap_pyfunction!(memory_plan, m)?, wrap_pyfunction!(plan, m)?] {
         m.add_function(f)?;
     }

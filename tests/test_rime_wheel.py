@@ -184,7 +184,11 @@ def _host_xla_cdylib_args(tmp_path: Path) -> list[str]:
             _build_synthetic_elf64_cdylib(
                 e_machine=e_machine,
                 soname=b"librime_pjrt_cuda.so",
-                syms=(b"GetPjrtApi",),
+                syms=(
+                    b"GetPjrtApi",
+                    b"rime_pjrt_memory_plan_bytes",
+                    b"rime_pjrt_free_memory_plan_bytes",
+                ),
                 needed=(b"libc.so.6", b"libdl.so.2"),
             )
         )
@@ -438,7 +442,11 @@ def test_a_wheel_of_a_bad_version_or_library_is_refused(tmp_path: Path) -> None:
         _build_synthetic_elf64_cdylib(
             e_machine=e_machine,
             soname=b"librime_pjrt_cuda.so",
-            syms=(b"GetPjrtApi",),
+            syms=(
+                b"GetPjrtApi",
+                b"rime_pjrt_memory_plan_bytes",
+                b"rime_pjrt_free_memory_plan_bytes",
+            ),
             needed=(b"libc.so.6", b"libcuda.so.1"),
         )
     )

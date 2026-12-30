@@ -692,7 +692,7 @@ impl WsRing<'_> {
     }
 
     fn side(&self, role: WsRole) -> Ring {
-        Ring::WarpSpecialized(WsSide {
+        Ring::WarpSpecialized(Box::new(WsSide {
             stages: self.stages,
             stride: self.stride,
             full: self.full.into(),
@@ -708,7 +708,7 @@ impl WsRing<'_> {
                     full: turns.full.map(Into::into),
                 })),
             role,
-        })
+        }))
     }
 
     /// A producer's walk of the K steps (loop `k_loop`, leaving to `done`): each step waits for its slot's empty
@@ -2953,7 +2953,9 @@ fn emit_ring_rejoin_dealloc(body: &mut Vec<String>, cluster_sync: bool, cta_mod:
 }
 
 /// The K96 instructions issue eight times per complete group of three
-/// K stages. The emitter and the cost model share the admission rule.
+/// K stages. Because each triple holds two stages simultaneously across
+/// the K-boundary, pipelined TMA overlap (`LoadsInFlight`) requires at
+/// least three ring stages. The emitter and cost model share this rule.
 pub(crate) fn k96_triples(target: TargetSm, req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool) -> bool {
     use super::plan::GemmKernelKind;
     matches!(target, TargetSm::Sm103a)
@@ -2964,7 +2966,7 @@ pub(crate) fn k96_triples(target: TargetSm, req: GemmPlanRequest, plan: GemmLaun
         && !b_kn
         && plan.swizzle == SwizzleMode::B128
         && plan.tile_k == 256
-        && plan.stages >= 2
+        && plan.stages >= 3
 }
 
 /// Family-specific configuration driving the ONE unified Blackwell 256-thread 3-role `RingPipeline`.
@@ -3366,7 +3368,7 @@ fn build_ws_tcgen05_kernel(
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars_off};"));
     staging.emit_bars(&mut body, "%r_smem", raw_bars_off);
-    if uses_pfull_bars {
+    if cta_group == 2 && !direct_2cta_tma {
         body.push(format!("add.u32 %r_pfull_bars, %r_smem, {peer_full_bars_off};"));
     }
     body.push(format!("add.u32 %r_tfull_bars, %r_smem, {tmem_full_bars_off};"));
@@ -3433,7 +3435,7 @@ fn build_ws_tcgen05_kernel(
         ));
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {bw_a_peers};"));
         staging.emit_bar_init(&mut body, s);
-        if uses_pfull_bars {
+        if cta_group == 2 && !direct_2cta_tma {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_pfull_bars + {off}], 1;"));
         }
     }
@@ -4692,7 +4694,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_par", "%r_epar", "%r_turn", "%r_tpar", "%r_tcnt", "%r_di", "%r_mt", "%r_nt",
                 "%r_arow", "%r_dcol", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_koff", "%r_off",
                 "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row", "%r_sbase", "%r_bbase",
-                "%r_boff", "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_lrow", "%r_grow",
+                "%r_boff", "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow", "%r_grow",
                 "%r_wbase", "%r_tcol", "%r_gcol", "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks",
                 "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit",
                 "%r_sf_r16", "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot",
@@ -4705,7 +4707,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
@@ -4743,11 +4745,12 @@ fn build_ws_tcgen05_kernel(
     }
     if residual2 {
         reg_decls.push(PtxRegDecl::named(
+            PtxType::B32,
+            &["%r_tmem_sfa1", "%r_tmem_sfb1"],
+        ));
+        reg_decls.push(PtxRegDecl::named(
             PtxType::U32,
-            &[
-                "%r_sbase1", "%r_arow1", "%r_bcol1", "%r_dcol1",
-                "%r_m2", "%r_n2", "%r_tmem_sfa1", "%r_tmem_sfb1",
-            ],
+            &["%r_sbase1", "%r_arow1", "%r_bcol1", "%r_dcol1", "%r_m2", "%r_n2"],
         ));
         reg_decls.push(PtxRegDecl::named(PtxType::B64, &["%rd_da1", "%rd_db1"]));
     }
@@ -5011,6 +5014,26 @@ pub(crate) fn blackwell_tgmm_direct_2cta_tma(
     }
 }
 
+/// Whether a Blackwell `tcgen05` 2-CTA `GroupedTgmm` uses direct paired TMA on full interior
+/// stages and routes only expert-terminal partial tail stages through local `tmad_bars` + peer
+/// `pfull_bars` zeroing. Shared between `build_ws_tcgen05_tgmm_kernel` and CM02 `cost.rs`.
+pub(crate) fn blackwell_tgmm_mn_paired_tail(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    loads: TgmmLoads,
+) -> bool {
+    if !blackwell_tgmm_direct_2cta_tma(req, plan, loads) {
+        return false;
+    }
+    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    match loads {
+        TgmmLoads::MnMajor { a, b } if !has_step_scales => {
+            a.tma && b.tma && (!a.gather4 || !b.gather4)
+        }
+        _ => false,
+    }
+}
+
 /// Mode A (`WarpSpecializedTcgen05`) 256-thread 3-role Blackwell `tcgen05` `RingPipeline` for
 /// MoE weight-gradient `grouped_tgmm` (`dW[G, N, K]`, its operands loaded as `loads` says: unscaled rows by TMA
 /// MN-major, each step's rows past its part of the group zeroed, or through a coalesced transpose; block-scaled
@@ -5144,7 +5167,11 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let mn_direct_interior = mn_major.is_some() && uses_tmad && !is_block_scaled_in;
     let has_aux_stager = !(tma_direct_full && copied.is_empty());
     let direct_2cta_tma = blackwell_tgmm_direct_2cta_tma(req, plan, loads);
-    let mn_paired_tail = cta_group == 2 && direct_2cta_tma && mn_direct_interior && copied.is_empty();
+    let mn_paired_tail = blackwell_tgmm_mn_paired_tail(req, plan, loads);
+    debug_assert_eq!(
+        mn_paired_tail,
+        cta_group == 2 && direct_2cta_tma && mn_direct_interior && copied.is_empty(),
+    );
     let uses_pfull_bars = cta_group == 2 && (!direct_2cta_tma || mn_paired_tail);
     let g4_batch_cap: u32 = ((stage_stride * stages + gemm_stage_trailer_bytes(stages))
         .saturating_sub(gather_buf_off)
@@ -6349,7 +6376,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_sp_sz", "%r_sstart", "%r_send", "%r_t", "%r_sbase", "%r_bbase", "%r_boff",
                 "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_koff", "%r_off", "%r_el", "%r_lr", "%r_lc", "%r_lt",
                 "%r_gc", "%r_gt", "%r_val", "%r_soff", "%r_dst", "%r_remk", "%r_src_row",
-                "%r_da", "%r_db", "%r_lrow", "%r_grow", "%r_wbase", "%r_tcol", "%r_gcol",
+                "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow", "%r_grow", "%r_wbase", "%r_tcol", "%r_gcol",
                 "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks", "%r_kblk", "%r_kb_lo", "%r_kb_hi",
                 "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit", "%r_sf_r16",
                 "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot", "%r_sf_ch",
@@ -6358,7 +6385,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[

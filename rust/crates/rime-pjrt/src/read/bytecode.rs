@@ -395,6 +395,12 @@ impl<'a> Reader<'a> {
                 let val = self.number(ty, data)?;
                 if code == 8 { Attr::Float { ty, bits: val as u64 } } else { Attr::Integer { ty, value: val } }
             }
+            10 => {
+                let output_tuple_indices = data.list(Cursor::signed)?;
+                let operand_index = data.signed()?;
+                let operand_tuple_indices = data.list(Cursor::signed)?;
+                Attr::OutputOperandAlias { output_tuple_indices, operand_index, operand_tuple_indices }
+            }
             14 => Attr::String(self.string(data)?.into()),
             15 => {
                 let ty = self.type_id(data)?;
@@ -470,7 +476,8 @@ impl<'a> Reader<'a> {
             17 => {
                 let element = self.type_id(data)?;
                 let count = data.varint()?;
-                Attr::Integers(self.integers(element, count, data.blob()?)?)
+                let bytes = self.dense_array_bytes(element, count, data.blob()?)?;
+                Attr::DenseArray { ty: element, bytes }
             }
             18 => {
                 let ty = self.type_id(data)?;
@@ -488,20 +495,14 @@ impl<'a> Reader<'a> {
         }))
     }
 
-    /// `count` little-endian integers of type `element`.
-    fn integers(&self, element: TypeId, count: u64, bytes: &[u8]) -> Result<Vec<i64>, Malformed> {
+    /// Validates and returns little-endian bytes for `count` elements of `DenseArrayAttr` type `element`.
+    fn dense_array_bytes(&self, element: TypeId, count: u64, bytes: &[u8]) -> Result<Vec<u8>, Malformed> {
         let name = self.element(element)?;
         let width = element_bits(name).map_or(0, |bits| bits.div_ceil(8) as usize);
         if width == 0 || width > 8 || Some(bytes.len() as u64) != count.checked_mul(width as u64) {
             return Err(Malformed::new(format!("{} bytes hold {count} numbers of type {name}", bytes.len())));
         }
-        let unused = 64 - 8 * width as u32;
-        let number = |bytes: &[u8]| {
-            let mut word = [0; 8];
-            word[..width].copy_from_slice(bytes);
-            i64::from_le_bytes(word) << unused >> unused
-        };
-        Ok(bytes.chunks_exact(width).map(number).collect())
+        Ok(bytes.to_vec())
     }
 
     fn sdy_attr(&mut self, code: u64, data: &mut Cursor<'a>) -> Result<Option<Attr>, Malformed> {

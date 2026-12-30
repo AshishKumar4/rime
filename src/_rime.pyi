@@ -1030,6 +1030,7 @@ def canonical_parameter_key(
     domain: str,
     sized: bool = True,
     placed: bool = True,
+    own: bool = True,
     resolve: Callable[[object], object] | None = None,
     stated_functions: type | None = None,
     unstated: type[BaseException] | None = None,
@@ -1114,6 +1115,7 @@ def assemble_and_inspect(
 ) -> AssembledCubinDict: ...
 MEMORY_PLAN_FORMAT: int
 MEMORY_PLAN_COST_ANALYSIS_KEY: str
+MEMORY_PLAN_ID_COST_ANALYSIS_KEY: str
 
 class TensorLifetime:
     @property

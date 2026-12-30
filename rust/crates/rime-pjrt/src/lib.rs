@@ -49,7 +49,34 @@ mod simplify;
 mod spaces;
 pub mod sharding;
 
-pub use abi::{Api, Plugin, TopologyInfo, Value, api, layout};
+pub use abi::{Api, Plugin, TopologyInfo, Value, api, ffi, free_memory_plan_bytes, layout, memory_plan_bytes};
+
+/// Exports the native `rime_pjrt_memory_plan_bytes` / `rime_pjrt_free_memory_plan_bytes` C-ABI
+/// hooks from a PJRT plugin cdylib so `rime.memory_plan` fetches compact binary plans on demand
+/// without forcing `PJRT_Executable_GetCostAnalysis` to construct or base64-encode plans.
+#[macro_export]
+macro_rules! export_memory_plan_abi {
+    () => {
+        #[allow(unsafe_code)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rime_pjrt_memory_plan_bytes(
+            id: *const u8,
+            id_len: usize,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> bool {
+            // SAFETY: delegates pointer contract unchanged to `rime_pjrt::memory_plan_bytes`.
+            unsafe { $crate::memory_plan_bytes(id, id_len, out_ptr, out_len) }
+        }
+
+        #[allow(unsafe_code)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rime_pjrt_free_memory_plan_bytes(ptr: *mut u8, len: usize) {
+            // SAFETY: delegates pointer contract unchanged to `rime_pjrt::free_memory_plan_bytes`.
+            unsafe { $crate::free_memory_plan_bytes(ptr, len) }
+        }
+    };
+}
 pub use client::Backend;
 pub use compile::{DEFAULT_DRIVER_PTX, Target};
 pub use error::{Code, Error};

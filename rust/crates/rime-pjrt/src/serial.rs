@@ -8,7 +8,7 @@
 //! lengths; kernels, which steps share, once each.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use rime_facts::TargetSm;
@@ -25,8 +25,8 @@ use crate::exchange::{Exchange, Kind};
 use crate::kernel::{Code, Kernel, KernelCost, Launch};
 use crate::number::Element;
 use crate::program::{
-    Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Grouped, Literal, Node, Op, Origin, Param, Program, Scatter,
-    Setting, Shape, Space, Unary,
+    Along, Binary, Body, Compare, Composite, CustomCall, CustomConfig, Dot, FfiAttr, Function, Gather, Grouped,
+    Literal, Node, Op, Origin, Param, Program, Scatter, Setting, Shape, Space, Unary,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
@@ -36,7 +36,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 21;
+const FORMAT: u32 = 23;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -405,6 +405,16 @@ impl<T: Serial> Serial for Vec<T> {
     }
 }
 
+impl<T: Serial> Serial for Box<T> {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        (**self).put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        T::take(from, what).map(Self::new)
+    }
+}
+
 impl<T: Serial> Serial for Option<T> {
     fn put(&self, out: &mut Writer) -> Result<(), Error> {
         self.is_some().put(out)?;
@@ -427,6 +437,17 @@ impl<K: Serial + Ord, V: Serial> Serial for BTreeMap<K, V> {
 
     fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
         Vec::<(K, V)>::take(from, what).map(|pairs| pairs.into_iter().collect())
+    }
+}
+
+impl<T: Serial + Ord> Serial for BTreeSet<T> {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.len().put(out)?;
+        self.iter().try_for_each(|each| each.put(out))
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        Vec::<T>::take(from, what).map(|items| items.into_iter().collect())
     }
 }
 
@@ -518,6 +539,7 @@ variants!(Action {
     7 => Barrier,
     8 => Peer(exchange, shapes),
     9 => Land { sources, shapes },
+    10 => CustomCall(call),
 });
 variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice });
 
@@ -659,7 +681,7 @@ fields!(Placement { local, exchanged, borrowed });
 fields!(Plan { waits, offsets, bytes, bound });
 fields!(Bound { tensors, bytes });
 
-fields!(Program { name, values, functions, main, bodies, replicas, partitions, origins, links });
+fields!(Program { name, values, functions, main, bodies, replicas, partitions, origins, no_fusion, links });
 fields!(Shape { element, dims });
 fields!(Function { name, body, params, results, spaces });
 fields!(Param { alias, donor, sharding, space });
@@ -711,6 +733,15 @@ variants!(Op {
     40 => Barrier,
     41 => Grouped(kind),
     42 => BitcastBytes,
+    43 => CustomCall(call),
+});
+fields!(CustomCall { target, api_version, has_side_effect, config, operand_tokens, result_tokens, aliases });
+variants!(CustomConfig { 0 => Opaque(bytes), 1 => Attrs(attrs) });
+variants!(FfiAttr {
+    0 => Scalar { element, bytes },
+    1 => Array { element, count, bytes },
+    2 => String(text),
+    3 => Dict(entries),
 });
 variants!(Grouped { 0 => Forward, 1 => Input, 2 => Weight });
 fields!(Gather { from, starts });
