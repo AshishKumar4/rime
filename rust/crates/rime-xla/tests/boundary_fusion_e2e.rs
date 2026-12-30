@@ -3504,7 +3504,7 @@ fn run_compiled_launch(
     let shape = LaunchShape {
         grid: launch.grid_dims,
         block: launch.block_dims,
-        cluster: launch.cluster_dims,
+        cluster: launch.cluster_dims.map(|d| d.max(1)),
         shared_bytes: launch.shared_memory_bytes,
         turns: 0,
     };
