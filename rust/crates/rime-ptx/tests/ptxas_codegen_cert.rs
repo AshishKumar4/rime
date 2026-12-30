@@ -291,10 +291,12 @@ fn check_clean_cubin(
         }
         if audited.is_wgmma_serialized() {
             report.failures.push(format!(
-                "{label} ({sm}): serialized WGMMA pipeline wgmma_mma={} depbars={} depbar_zero={} notes={:?}",
+                "{label} ({sm}): serialized WGMMA pipeline wgmma_mma={} depbars={} depbar_zero={} single_drains={} max_run={} notes={:?}",
                 audited.wgmma_mma_ops,
                 audited.warpgroup_depbars,
                 audited.warpgroup_depbar_zero,
+                audited.wgmma_single_drains,
+                audited.max_serialized_wgmma_run,
                 assembled.notes
             ));
             return None;

@@ -120,9 +120,12 @@ class SassAuditDict(TypedDict):
     wgmma_mma_ops: int
     warpgroup_depbars: int
     warpgroup_depbar_zero: int
+    wgmma_single_drains: int
+    max_serialized_wgmma_run: int
     is_wgmma_serialized: bool
     uniform_spills: int
     uniform_fills: int
+    r2ur_ops: int
     has_uniform_spills: bool
     tcgen05_ops: int
 
