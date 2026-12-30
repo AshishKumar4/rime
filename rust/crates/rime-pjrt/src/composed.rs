@@ -1816,26 +1816,28 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
     fn peel(
         value: Value,
         defs: &HashMap<Value, &Node>,
-        values: &[Shape],
+        program: &Program,
     ) -> Option<(Value, Element, Vec<Move>)> {
         let mut moves = Vec::new();
         let mut cur = value;
-        for _ in 0..8 {
-            let node = defs.get(&cur)?;
+        while let Some(node) = defs.get(&cur) {
+            if program.is_no_fusion(node) {
+                return None;
+            }
             match (&node.op, &node.operands[..]) {
                 (Op::Convert, &[src])
-                    if matches!(values[src].element, Element::Bf16 | Element::F16)
-                        && values[cur].element == Element::F32 =>
+                    if matches!(program.values[src].element, Element::Bf16 | Element::F16)
+                        && program.values[cur].element == Element::F32 =>
                 {
                     moves.reverse();
-                    return Some((src, values[src].element, moves));
+                    return Some((src, program.values[src].element, moves));
                 }
                 (Op::Reshape, &[src]) => {
-                    moves.push(Move::Reshape(values[cur].dims.clone()));
+                    moves.push(Move::Reshape(program.values[cur].dims.clone()));
                     cur = src;
                 }
                 (Op::Transpose { dims }, &[src]) => {
-                    moves.push(Move::Transpose(dims.clone(), values[cur].dims.clone()));
+                    moves.push(Move::Transpose(dims.clone(), program.values[cur].dims.clone()));
                     cur = src;
                 }
                 _ => return None,
@@ -1876,7 +1878,7 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
                 && matches!(dot.accumulator, None | Some(Element::F32))
                 && matches!(program.values[out].element, Element::F32 | Element::Bf16 | Element::F16)
                 && let (Some((a_src, a_el, a_moves)), Some((b_src, b_el, b_moves))) =
-                    (peel(a, &defs, &program.values), peel(b, &defs, &program.values))
+                    (peel(a, &defs, program), peel(b, &defs, program))
                 && a_el == b_el
             {
                 let (rank_a, rank_b) = (program.values[a].dims.len(), program.values[b].dims.len());
@@ -1948,7 +1950,7 @@ pub(crate) fn prepare_dots_for_fusion(
         program,
         true,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
-        |program, body| sole_transpose_consumers(&program.bodies[body], &program.no_fusion),
+        sole_transpose_consumers,
         |maker, sole_transpose, origins, node| {
             if let Some(info) = maker.off_order_dot(&node) {
                 if maker.try_single_group_tgmm(&info, device, deterministic, origins)? {
@@ -2023,7 +2025,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         program,
         true,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
-        |program, body| sole_transpose_consumers(&program.bodies[body], &program.no_fusion),
+        sole_transpose_consumers,
         |maker, sole_transpose, origins, node| {
             if !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
                 maker.nodes.push(node);
@@ -2532,7 +2534,8 @@ fn try_rewrite_if<C>(
 /// Values in `body` that do not escape as results or captures and have a single consumer that is
 /// a fusible `Op::Transpose`, mapped to that consumer's permutation so swapping a dot's operands
 /// can cancel or compose with that transpose.
-fn sole_transpose_consumers(body: &Body, no_fusion: &HashSet<Value>) -> HashMap<Value, Vec<usize>> {
+fn sole_transpose_consumers(program: &Program, body: usize) -> HashMap<Value, Vec<usize>> {
+    let body = &program.bodies[body];
     let mut uses: HashMap<Value, usize> = HashMap::new();
     let mut transpose_user: HashMap<Value, Vec<usize>> = HashMap::new();
     for &value in &body.results {
@@ -2546,7 +2549,7 @@ fn sole_transpose_consumers(body: &Body, no_fusion: &HashSet<Value>) -> HashMap<
             *uses.entry(value).or_insert(0) += 1;
         }
         if let (Op::Transpose { dims }, [operand]) = (&node.op, node.operands.as_slice())
-            && (no_fusion.is_empty() || !node.results.iter().any(|v| no_fusion.contains(v)))
+            && !program.is_no_fusion(node)
         {
             transpose_user.insert(*operand, dims.clone());
         }

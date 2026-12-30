@@ -859,8 +859,9 @@ mod tests {
             "func.return"(%s0, %s1) : (tensor<0x128xbf16>, tensor<0x128xbf16>) -> ()
           }) : () -> ()
         }) : () -> ()"#;
-        let prog = Program::read(mlir.as_bytes()).expect("read empty slices");
-        let read = super::Read::of(&prog, prog.main().body);
+        let mut prog = Program::read(mlir.as_bytes()).expect("read empty slices");
+        let body = prog.main().body;
+        let read = super::Read::of(&mut prog, body);
         let slices: Vec<_> = read
             .graph
             .nodes
