@@ -2939,16 +2939,9 @@ fn derive_chunk_wu_bwd_layout_for(
     let half_smem = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     let next_bytes = layout.total_bytes.saturating_add(col_bytes);
     let keeps_occ = layout.total_bytes > half_smem || next_bytes <= half_smem;
-    // Multi-stripe `dw_off` reuse requires disjoint 8 KiB B128 column atoms (`core_matrix`); on
-    // row-major Ampere/Ada layouts, `dw_off` is dead only for a single `key_dim == CHUNK` stripe.
-    let core_matrix = matches!(
-        facts.family,
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellConsumerMmaTma
-    );
     if dtype == MmaDType::Bf16
         && decay == DecayKind::PerKeyDim
         && key_dim >= CHUNK
-        && (core_matrix || key_dim == CHUNK)
         && next_bytes <= facts.max_smem_bytes
         && keeps_occ
     {
@@ -3665,10 +3658,15 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             emit_drain_tc_to_smem_f32(&mut body, family, dtype, n, "%r_f1_addr", 0, 0, n, None, false);
             body.push("bar.sync 0;".into());
             let keys = gram::Gradient::Solve { offset: off, stripe: n, pitch: dk_pad };
+            // On Hopper (`core_matrix`), atom 0 of `dw_off` (`[0..8192)`) is contiguous `[64, 64]`;
+            // on non-core row-major layouts (`Sm80..Sm120a`), `emit_row_bank_swizzle` preserves
+            // 128-byte boundaries (`mask = 0x70 < 128`), so consumed cols `0..64` at stride
+            // `dk_pad` are completely disjoint from untouched cols `64..dk_pad`.
             let offdiag_tc = (layout.col_off > 0).then_some(gram::OffDiagTc {
                 family,
                 ds16_off: layout.s16_off,
                 scratch_off: layout.dw_off,
+                scratch_pitch: if core_matrix { CHUNK } else { dk_pad },
                 col_off: layout.col_off,
             });
             gram::pull(&mut body, spec, core_matrix, THREADS, keys, offdiag_tc);
@@ -3750,7 +3748,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, family, dtype, slice_widths);
     if by_key {
         let acc_regs = if layout.col_off > 0 {
-            gram::OffDiagTc { family, ds16_off: 0, scratch_off: 0, col_off: 0 }.acc_regs()
+            gram::OffDiagTc { family, ds16_off: 0, scratch_off: 0, scratch_pitch: CHUNK, col_off: 0 }.acc_regs()
         } else {
             0
         };

@@ -4945,11 +4945,11 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         && (family != NvidiaIsaFamily::HopperWgmmaTma || core_matrix)
     {
         if prefetch && vq >= 128 {
-            Some(gram::OffDiagTc { family, ds16_off: sb_off, scratch_off: sb_off + 8192, col_off: 0 })
+            Some(gram::OffDiagTc { family, ds16_off: sb_off, scratch_off: sb_off + 8192, scratch_pitch: CHUNK, col_off: 0 })
         } else if prefetch {
-            Some(gram::OffDiagTc { family, ds16_off: sa_off, scratch_off: sb_off, col_off: 0 })
+            Some(gram::OffDiagTc { family, ds16_off: sa_off, scratch_off: sb_off, scratch_pitch: CHUNK, col_off: 0 })
         } else if vq >= 128 {
-            Some(gram::OffDiagTc { family, ds16_off: sa_off + 8192, scratch_off: sb_off + 8192, col_off: 0 })
+            Some(gram::OffDiagTc { family, ds16_off: sa_off + 8192, scratch_off: sb_off + 8192, scratch_pitch: CHUNK, col_off: 0 })
         } else {
             None
         }

@@ -27,8 +27,11 @@ pub(in crate::codegen::recurrence) struct OffDiagTc {
     pub family: NvidiaIsaFamily,
     /// `[64, 64]` BF16 swizzled score/adjoint matrix (`%r_s16_addr` in Solve, spare in Readout).
     pub ds16_off: u32,
-    /// `8 KiB` (`4 × [16, 64]` BF16 swizzled) staging buffer for scaled `K`/`Q` sub-chunks.
+    /// `4 × [16, 64]` BF16 swizzled staging buffer for scaled `K`/`Q` sub-chunks.
     pub scratch_off: u32,
+    /// Row stride in BF16 elements of `scratch_off` (`64` when contiguous 8 KiB / B128 atom-0,
+    /// or `dk_pad` when reusing consumed columns `0..64` of a row-major `[64, dk_pad]` tile).
+    pub scratch_pitch: u32,
     /// `[48, 64]` FP32 row-major buffer for `dK_off` in Solve (unused in Readout, which uses `%r_dk_addr`).
     pub col_off: u32,
 }
@@ -499,7 +502,6 @@ fn emit_tc_offdiag(
     body.push("bar.sync 0;".into());
 
     let wgmma_atom = MmaAtom::wgmma(MmaOperandType::Bf16, 16, 16);
-    let sync_atom = MmaAtom::mma_sync(MmaOperandType::Bf16);
     let tmpl_a = smem_desc_template(SwizzleMode::B128, 16, true, false);
     let tmpl_b_km = smem_desc_template(SwizzleMode::B128, CHUNK, false, false);
     let tmpl_b_mn = smem_desc_template(SwizzleMode::B128, CHUNK, true, false);
@@ -526,7 +528,12 @@ fn emit_tc_offdiag(
         emit_query_exponent(body, ChunkReadout::After, "%r_anchor", Some(("%r_dc", width, false)), &G, "%r_saddr");
 
         let stage_16x64 = |body: &mut Vec<String>, side_addr: &str, src_row_base: u32, slot: u32, is_key: bool| {
-            body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.scratch_off + slot * 2048));
+            let (base_off, phys_rows, scratch_bytes) = if ho.scratch_pitch == CHUNK {
+                (ho.scratch_off + slot * 2048, 16, 128)
+            } else {
+                (ho.scratch_off, CHUNK, ho.scratch_pitch * 2)
+            };
+            body.push(format!("add.u32 %r_da, %r_smem_base, {base_off};"));
             let g_ro = if !is_key && before { ChunkReadout::Before } else { ChunkReadout::After };
             for half in 0..2u32 {
                 body.push(format!("add.u32 %r_dr, %r_quad_y, {};", half * 8));
@@ -561,7 +568,10 @@ fn emit_tc_offdiag(
                 }
                 emit_pack_quad(body, OTHER, MmaDType::Bf16);
                 body.push("shl.b32 %r_lcb, %r_quad_x, 1;".into());
-                emit_tile_addr(body, core, "%r_da", "%r_dr", "%r_lcb", 16, 128);
+                if ho.scratch_pitch > CHUNK && slot > 0 {
+                    body.push(format!("add.u32 %r_dr, %r_dr, {};", slot * 16));
+                }
+                emit_tile_addr(body, core, "%r_da", "%r_dr", "%r_lcb", phys_rows, scratch_bytes);
                 body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
             }
         };
@@ -671,9 +681,20 @@ fn emit_tc_offdiag(
             let d_hi = ["%f_g16_4", "%f_g16_5", "%f_g16_6", "%f_g16_7"];
             let a_regs = ["%r_a0", "%r_a1", "%r_a2", "%r_a3"];
             let load_a_slot = |body: &mut Vec<String>, slot: u32| {
-                body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.scratch_off + slot * 2048));
+                let (base_off, phys_rows, scratch_bytes) = if ho.scratch_pitch == CHUNK {
+                    (ho.scratch_off + slot * 2048, 16, 128)
+                } else {
+                    (ho.scratch_off, CHUNK, ho.scratch_pitch * 2)
+                };
+                body.push(format!("add.u32 %r_da, %r_smem_base, {base_off};"));
                 body.push("shl.b32 %r_ac, %r_warp, 5; add.u32 %r_ac, %r_ac, %r_lm_atcol;".into());
-                emit_tile_addr(body, core, "%r_da", "%r_lm_atrow", "%r_ac", 16, 128);
+                let row_reg = if ho.scratch_pitch > CHUNK && slot > 0 {
+                    body.push(format!("add.u32 %r_br, %r_lm_atrow, {};", slot * 16));
+                    "%r_br"
+                } else {
+                    "%r_lm_atrow"
+                };
+                emit_tile_addr(body, core, "%r_da", row_reg, "%r_ac", phys_rows, scratch_bytes);
                 emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: true }, &a_regs, "%r_saddr");
             };
             let load_b_ds = |body: &mut Vec<String>, j: u32, transpose: bool| {
@@ -699,8 +720,8 @@ fn emit_tc_offdiag(
             for j in 0..s {
                 load_a_slot(body, j);
                 load_b_ds(body, j, false);
-                emit_mma_sync_atom(body, sync_atom, MmaDType::Bf16, d_lo, a_regs, ["%r_b0", "%r_b1"], d_lo, MmaSyncScale::None);
-                emit_mma_sync_atom(body, sync_atom, MmaDType::Bf16, d_hi, a_regs, ["%r_b2", "%r_b3"], d_hi, MmaSyncScale::None);
+                emit_mma_sync_atom(body, MmaDType::Bf16, &d_lo, &a_regs, &["%r_b0", "%r_b1"], &d_lo, MmaSyncScale::None);
+                emit_mma_sync_atom(body, MmaDType::Bf16, &d_hi, &a_regs, &["%r_b2", "%r_b3"], &d_hi, MmaSyncScale::None);
             }
             drain_16(body, 0, row_s, false);
             load_a_slot(body, s);
@@ -709,8 +730,8 @@ fn emit_tc_offdiag(
                     body.push(format!("mov.f32 {r}, 0f00000000;"));
                 }
                 load_b_ds(body, j, true);
-                emit_mma_sync_atom(body, sync_atom, MmaDType::Bf16, d_lo, a_regs, ["%r_b0", "%r_b1"], d_lo, MmaSyncScale::None);
-                emit_mma_sync_atom(body, sync_atom, MmaDType::Bf16, d_hi, a_regs, ["%r_b2", "%r_b3"], d_hi, MmaSyncScale::None);
+                emit_mma_sync_atom(body, MmaDType::Bf16, &d_lo, &a_regs, &["%r_b0", "%r_b1"], &d_lo, MmaSyncScale::None);
+                emit_mma_sync_atom(body, MmaDType::Bf16, &d_hi, &a_regs, &["%r_b2", "%r_b3"], &d_hi, MmaSyncScale::None);
                 drain_16(body, 0, j * 16, true);
             }
             body.push("bar.sync 0;".into());
