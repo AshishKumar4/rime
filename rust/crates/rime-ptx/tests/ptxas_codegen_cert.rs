@@ -1902,12 +1902,13 @@ ptxas: &Path, version: Version) -> Report {
         }
         // Ampere `sm_80` / `sm_86` 1-frag split-KV `D=256` forward & `output_only` `q_2frag` backward.
         type AmpereCert = (&'static str, TargetSm, &'static str, AttentionDirection, [u32; 4], u32);
-        for &(tag, sm, sm_tag, dir, [bq, bkv, hd, st], want_t) in &[
+        let ampere_cases: &[AmpereCert] = &[
             ("fwd_d256_128x96_st1", TargetSm::Sm80, "sm_80", AttentionDirection::Forward, [128, 96, 256, 1], 256),
             ("bwd_d128_64x128_st2_outonly", TargetSm::Sm80, "sm_80", AttentionDirection::BackwardDkvDq, [64, 128, 128, 2], 256),
             ("fwd_d256_64x64_st1", TargetSm::Sm86, "sm_86", AttentionDirection::Forward, [64, 64, 256, 1], 128),
             ("bwd_d128_64x64_st1_outonly", TargetSm::Sm86, "sm_86", AttentionDirection::BackwardDkvDq, [64, 64, 128, 1], 128),
-        ] as &[AmpereCert] {
+        ];
+        for &(tag, sm, sm_tag, dir, [bq, bkv, hd, st], want_t) in ampere_cases {
             if !ptxas_supports_target(version, sm) {
                 continue;
             }
