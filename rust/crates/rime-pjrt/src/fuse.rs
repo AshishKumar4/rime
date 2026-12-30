@@ -1991,6 +1991,18 @@ impl Fuser<'_> {
                             let fits_buffers =
                                 merged_asks.len() + use_grp.results.len() + fold_grp.results.len() <= MOST_BUFFERS;
                             if no_lifetime_growth && fits_buffers {
+                                let map_row_indices = |use_rows: usize| -> (Vec<Index>, Vec<Index>) {
+                                    let use_row_dims = &use_part.dims[..use_rows];
+                                    let mapped: Vec<Index> = if use_row_dims == fold_part.dims.as_slice() {
+                                        counters(rows)
+                                    } else {
+                                        let row_linear = Index::ravel(&counters(use_rows), use_row_dims);
+                                        row_linear.unravel(&fold_part.dims, use_row_dims)
+                                    };
+                                    let expected: Vec<Index> =
+                                        mapped.iter().map(|ix| ix.over(&use_part.dims)).collect();
+                                    (mapped, expected)
+                                };
                                 if let Some(use_fold) = &use_part.fold {
                                     // Chained multi-stage warp-shared fold (`Softmax` `max -> sum_exp -> div`,
                                     // `LayerNorm` `mean -> var -> norm`, standalone `mean -> var`): fuse
@@ -2004,15 +2016,7 @@ impl Fuser<'_> {
                                         && use_row_steps == fold_steps
                                         && use_then_steps <= limit
                                     {
-                                        let use_row_dims = &use_part.dims[..use_rows];
-                                        let mapped_fold_rows: Vec<Index> = if use_row_dims == fold_part.dims.as_slice() {
-                                            counters(rows)
-                                        } else {
-                                            let row_linear = Index::ravel(&counters(use_rows), use_row_dims);
-                                            row_linear.unravel(&fold_part.dims, use_row_dims)
-                                        };
-                                        let expected_at: Vec<Index> =
-                                            mapped_fold_rows.iter().map(|ix| ix.over(&use_part.dims)).collect();
+                                        let (mapped_fold_rows, expected_at) = map_row_indices(use_rows);
                                         if let Some(refs) =
                                             use_part.collect_target_refs(&fold_result_set, &expected_at, use_rows)
                                             && !refs.is_empty()
@@ -2056,15 +2060,7 @@ impl Fuser<'_> {
                                         {
                                             continue;
                                         }
-                                        let use_row_dims = &use_part.dims[..use_rows];
-                                        let mapped_fold_rows: Vec<Index> = if use_row_dims == fold_part.dims.as_slice() {
-                                            counters(rows)
-                                        } else {
-                                            let row_linear = Index::ravel(&counters(use_rows), use_row_dims);
-                                            row_linear.unravel(&fold_part.dims, use_row_dims)
-                                        };
-                                        let expected_at: Vec<Index> =
-                                            mapped_fold_rows.iter().map(|ix| ix.over(&use_part.dims)).collect();
+                                        let (mapped_fold_rows, expected_at) = map_row_indices(use_rows);
                                         if row_epilogue
                                             && use_grp.results.len() == 1
                                             && eligible_results.iter().any(|&r| {
@@ -2094,14 +2090,9 @@ impl Fuser<'_> {
                 // body-private scalar IDs (e.g. when two `Op::Reduce` ops share one `@add` body)
                 // before mutating either group.
                 let mut fold_part_pre = groups[g_fold].as_ref().expect("fold group").parts[0].clone();
-                let (use_dims_pre, use_starts_len, use_known_keys, use_known_ref) = {
+                let (use_dims_pre, use_starts_len) = {
                     let use_part = &groups[g_use].as_ref().expect("use group").parts[0];
-                    (
-                        use_part.dims.clone(),
-                        use_part.starts.len(),
-                        use_part.known.keys().map(|(v, _)| *v).collect::<HashSet<Value>>(),
-                        use_part.known.clone(),
-                    )
+                    (use_part.dims.clone(), use_part.starts.len())
                 };
                 let over_dims = fold_part_pre.fold.as_ref().expect("fold present").dims.clone();
                 let over_len = over_dims.len();
@@ -2124,19 +2115,24 @@ impl Fuser<'_> {
                 }
                 fold_part_pre.shift_starts(use_starts_len);
                 if chain_fold {
-                    let fold_grp_ref = groups[g_fold].as_ref().expect("fold group");
-                    let collide: Vec<Value> = fold_part_pre
-                        .known
-                        .keys()
-                        .map(|(v, _)| *v)
-                        .filter(|v| {
-                            use_known_keys.contains(v)
-                                && !fold_grp_ref.asks.contains(v)
-                                && !fold_grp_ref.results.contains(v)
-                        })
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
+                    let collide: Vec<Value> = {
+                        let fold_grp_ref = groups[g_fold].as_ref().expect("fold group");
+                        let use_part_ref = &groups[g_use].as_ref().expect("use group").parts[0];
+                        let use_known_vals: HashSet<Value> =
+                            use_part_ref.known.keys().map(|(v, _)| *v).collect();
+                        fold_part_pre
+                            .known
+                            .keys()
+                            .map(|(v, _)| *v)
+                            .filter(|v| {
+                                use_known_vals.contains(v)
+                                    && !fold_grp_ref.asks.contains(v)
+                                    && !fold_grp_ref.results.contains(v)
+                            })
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect()
+                    };
                     if !collide.is_empty() {
                         let mut remap = HashMap::with_capacity(collide.len());
                         for v in collide {
@@ -2145,12 +2141,8 @@ impl Fuser<'_> {
                         }
                         fold_part_pre.remap_values(&remap);
                     }
-                    let conflict = fold_part_pre.known.iter().any(|(k, fv)| {
-                        use_known_ref
-                            .get(k)
-                            .is_some_and(|uv| matches!(uv, Made::Held(_) | Made::Beside(_)) || fv != uv)
-                    });
-                    if conflict {
+                    let use_part_ref = &groups[g_use].as_ref().expect("use group").parts[0];
+                    if fold_part_pre.known.keys().any(|k| use_part_ref.known.contains_key(k)) {
                         continue;
                     }
                 }
