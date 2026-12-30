@@ -2837,21 +2837,6 @@ fn gemm_work(
             if !added {
                 chains.push(prod_chain);
             }
-        } else if aux_staged_tma {
-            // `L_AUX_K` runs `cp.async` fetch -> `raw_full` barrier -> `fence.proxy.async` ->
-            // `emit_settle_read` -> `fence.proxy.async` -> `full` barrier serially in the same
-            // aux warps; merge settle time onto that producer chain instead of pricing in parallel.
-            let mut merged = false;
-            for chain in &mut chains {
-                if chain.fences > 0.0 && chain.products == 0.0 && chain.mma_products == 0.0 {
-                    chain.seconds += prod_chain.seconds;
-                    merged = true;
-                    break;
-                }
-            }
-            if !merged {
-                chains.push(prod_chain);
-            }
         } else {
             chains.push(prod_chain);
         }
@@ -4639,7 +4624,10 @@ fn rank_dense_gemm_tiles_pass(
     let k64_ampere = (512 / req.dtype.element_bits()).max(step_k);
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(req, *plan) {
-            return false;
+            return req.requested_tile_k == 0
+                && req.dtype.is_block_scaled_fp4()
+                && red_k > 128
+                && plan.tile_k < 256;
         }
         if !hopper_or_blackwell {
             if req.scale_mode.is_weight_only() {
@@ -4700,11 +4688,6 @@ fn rank_dense_gemm_tiles_pass(
             || (req.requested_stages == 0 && (bw_c1_ring_starved(plan) || hopper_ring_starved(plan)))
             || (req.requested_tile_n == 0
                 && ((out_n >= 32 && plan.tile_n < 32) || (out_n >= 16 && plan.tile_n < 16)))
-            || (req.requested_tile_k == 0
-                && crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(req, *plan)
-                && req.dtype.is_block_scaled_fp4()
-                && red_k > 128
-                && plan.tile_k < 256)
             || plan.tile_n > n_fit_cap
             || plan.tile_k > k_fit_cap
         {
