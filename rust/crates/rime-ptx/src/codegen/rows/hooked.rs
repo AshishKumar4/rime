@@ -462,8 +462,8 @@ pub(crate) fn emit_pack_hook_out_elem(
     }
 }
 
-/// Emits one 64-bit (`v2.b32`), one 128-bit (`v4.b32`), or two 128-bit (`2 × v4.b32`) global
-/// stores from packed registers `{pfx}0..` for `vec_elems` elements of `dt`.
+/// Emits one 64-bit (`v2.b32`) or 128-bit (`v4.b32`) global store from packed registers
+/// `{pfx}0..` for `vec_elems` elements of `dt`.
 pub(crate) fn emit_vec_store_b32(
     body: &mut Vec<String>,
     ptr: &str,
@@ -472,13 +472,36 @@ pub(crate) fn emit_vec_store_b32(
     dt: ReductionIoDType,
 ) {
     match (vec_elems * dt.element_bytes()) / 4 {
-        8 => {
-            body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};"));
-            body.push(format!("st.global.v4.b32 [{ptr} + 16], {{{pfx}4, {pfx}5, {pfx}6, {pfx}7}};"));
-        }
         4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
         2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
         other => unreachable!("unsupported row vector store word count: {other}"),
+    }
+}
+
+/// Drains packed `{pfx}0..` registers (from [`emit_pack_hook_out_elem`]) via element-aligned
+/// scalar global stores (`st.global.b32` for `F32`, unpacked `st.global.b16` for `Bf16`/`F16`)
+/// when the destination buffer is not aligned for a vector store.
+pub(crate) fn emit_scalar_store_packed_b32(
+    body: &mut Vec<String>,
+    ptr: &str,
+    pfx: &str,
+    vec_elems: u32,
+    dt: ReductionIoDType,
+) {
+    let addr = |off: u32| if off == 0 { format!("[{ptr}]") } else { format!("[{ptr} + {off}]") };
+    match dt {
+        ReductionIoDType::F32 => {
+            for w in 0..vec_elems {
+                body.push(format!("st.global.b32 {}, {pfx}{w};", addr(w * 4)));
+            }
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            for w in 0..(vec_elems / 2) {
+                body.push(format!("mov.b32 {{%h0, %h1}}, {pfx}{w};"));
+                body.push(format!("st.global.b16 {}, %h0;", addr(w * 4)));
+                body.push(format!("st.global.b16 {}, %h1;", addr(w * 4 + 2)));
+            }
+        }
     }
 }
 
