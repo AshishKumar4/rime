@@ -1337,6 +1337,7 @@ pub fn emit_block_quantize_ptx_with_options(
 
     if spec.batched {
         body.push("mov.u32 %r_b, %ctaid.z; mov.u32 %r_gz, %nctaid.z;".into());
+        body.push("cvt.u64.u32 %rd_b, %r_b; cvt.u64.u32 %rd_batch, %r_batch; cvt.u64.u32 %rd_gz, %r_gz;".into());
         body.push("mul.wide.u32 %rd_plane_x, %r_rows, %r_cols;".into());
         if parts > 1 {
             body.push(format!("mul.lo.u64 %rd_plane_x, %rd_plane_x, {parts};"));
@@ -1362,8 +1363,7 @@ pub fn emit_block_quantize_ptx_with_options(
             }
         }
         body.push("L_B_LOOP:".into());
-        body.push("setp.ge.u32 %p_bdone, %r_b, %r_batch; @%p_bdone bra L_exit;".into());
-        body.push("cvt.u64.u32 %rd_b, %r_b;".into());
+        body.push("setp.ge.u64 %p_bdone, %rd_b, %rd_batch; @%p_bdone bra L_exit;".into());
         body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_x; add.u64 %rd_x, %rd_x0, %rd_tmp;".into());
         body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_c; add.u64 %rd_codes, %rd_codes0, %rd_tmp;".into());
         if opts.decoded_dtype.is_none() {
@@ -2119,8 +2119,7 @@ pub fn emit_block_quantize_ptx_with_options(
         if group_blocks > 1 {
             body.push("bar.sync 0;".into());
         }
-        body.push("sub.u32 %r_tmp, %r_batch, %r_b; setp.le.u32 %p_bdone, %r_tmp, %r_gz; @%p_bdone bra L_exit;".into());
-        body.push("add.u32 %r_b, %r_b, %r_gz; bra L_B_LOOP;".into());
+        body.push("add.u64 %rd_b, %rd_b, %rd_gz; bra L_B_LOOP;".into());
     }
 
     emit_row_exit(&mut body, spec.uses_pdl);
@@ -2145,9 +2144,9 @@ pub fn emit_block_quantize_ptx_with_options(
     }
     let mut bq_u64_regs = vec![
         "%rd_x0", "%rd_x", "%rd_live", "%rd_tsb", "%rd_codes0", "%rd_codes", "%rd_scales0",
-        "%rd_scales", "%rd_kept0", "%rd_kept", "%rd_smem_tmp", "%rd_b", "%rd_plane_x",
-        "%rd_plane_c", "%rd_plane_s", "%rd_plane_k", "%rd_pstep", "%rd_el", "%rd_ke", "%rd_off",
-        "%rd_co", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr",
+        "%rd_scales", "%rd_kept0", "%rd_kept", "%rd_smem_tmp", "%rd_b", "%rd_batch", "%rd_gz",
+        "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_plane_k", "%rd_pstep", "%rd_el",
+        "%rd_ke", "%rd_off", "%rd_co", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr",
     ];
     let mut bq_pred_regs = vec![
         "%p_oob", "%p_bdone", "%p_in", "%p_live", "%p_ld", "%p_sig_zero", "%p_fin", "%p_gt8",
@@ -2794,12 +2793,12 @@ fn emit_block_quantize_dual_ptx(
 
     if spec.batched {
         body.push("mov.u32 %r_b, %ctaid.z; mov.u32 %r_gz, %nctaid.z;".into());
+        body.push("cvt.u64.u32 %rd_b, %r_b; cvt.u64.u32 %rd_batch, %r_batch; cvt.u64.u32 %rd_gz, %r_gz;".into());
         body.push("mul.wide.u32 %rd_plane_c, %r_rows, %r_cols;".into());
         body.push(format!("mul.lo.u64 %rd_plane_x, %rd_plane_c, {elem_bytes};"));
         body.push("shr.u64 %rd_plane_s, %rd_plane_c, 5;".into());
         body.push("L_B_LOOP:".into());
-        body.push("setp.ge.u32 %p_bdone, %r_b, %r_batch; @%p_bdone bra L_exit;".into());
-        body.push("cvt.u64.u32 %rd_b, %r_b;".into());
+        body.push("setp.ge.u64 %p_bdone, %rd_b, %rd_batch; @%p_bdone bra L_exit;".into());
         body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_x; add.u64 %rd_x, %rd_x0, %rd_tmp;".into());
         body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_c; add.u64 %rd_cr, %rd_cr0, %rd_tmp; add.u64 %rd_cc, %rd_cc0, %rd_tmp;".into());
         body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_s; add.u64 %rd_sr, %rd_sr0, %rd_tmp; add.u64 %rd_sc, %rd_sc0, %rd_tmp;".into());
@@ -2954,7 +2953,7 @@ fn emit_block_quantize_dual_ptx(
     body.push("add.u32 %r_tc, %r_tc, %r_gy; bra L_TC_LOOP;".into());
     body.push("L_TC_DONE:".into());
     if spec.batched {
-        body.push("add.u32 %r_b, %r_b, %r_gz; bra L_B_LOOP;".into());
+        body.push("add.u64 %rd_b, %rd_b, %rd_gz; bra L_B_LOOP;".into());
     }
 
     emit_row_exit(&mut body, spec.uses_pdl);
@@ -2963,7 +2962,7 @@ fn emit_block_quantize_dual_ptx(
         PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_peak", "%f_ratio", "%f_inv", "%f_sc"]),
         PtxRegDecl::bank(PtxType::F32, "%f_v", 8),
         PtxRegDecl::named(PtxType::U32, &["%r_batch", "%r_b", "%r_gz", "%r_gy", "%r_live", "%r_rows", "%r_cols", "%r_ntr", "%r_ntc", "%r_tr", "%r_tc", "%r_r0", "%r_c0", "%r_r_base", "%r_c_base", "%r_tid", "%r_lane", "%r_warp", "%r_w8", "%r_smem_base", "%r_r", "%r_c", "%r_soff", "%r_saddr_r", "%r_saddr_c", "%r_abs", "%r_peak", "%r_biased", "%r_tmp", "%r_stored", "%r_inv_b", "%r_shfl_u", "%r_cvt", "%r_st0", "%r_st1"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_x0", "%rd_x", "%rd_live", "%rd_cr0", "%rd_cr", "%rd_sr0", "%rd_sr", "%rd_cc0", "%rd_cc", "%rd_sc0", "%rd_sc", "%rd_smem", "%rd_b", "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_cols64", "%rd_rows64", "%rd_col_bytes", "%rd_ntc64", "%rd_ntr64", "%rd_el", "%rd_off", "%rd_xp", "%rd_crp", "%rd_srp", "%rd_ccp", "%rd_scp", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_x0", "%rd_x", "%rd_live", "%rd_cr0", "%rd_cr", "%rd_sr0", "%rd_sr", "%rd_cc0", "%rd_cc", "%rd_sc0", "%rd_sc", "%rd_smem", "%rd_b", "%rd_batch", "%rd_gz", "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_cols64", "%rd_rows64", "%rd_col_bytes", "%rd_ntc64", "%rd_ntr64", "%rd_el", "%rd_off", "%rd_xp", "%rd_crp", "%rd_srp", "%rd_ccp", "%rd_scp", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
