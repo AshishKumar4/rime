@@ -4892,7 +4892,9 @@ mod tests {
                 GemmOutputDType::F32 => read_f32s(&finish_res.buffers[1]),
                 GemmOutputDType::Bf16 => read_bf16s(&finish_res.buffers[1]),
                 GemmOutputDType::F16 => finish_res.buffers[1]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                     .collect(),
                 _ => unreachable!(),

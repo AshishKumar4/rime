@@ -3904,7 +3904,7 @@ fn gemm_try_double_ctas(
     cur: (u32, u32, u32),
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
-    let (active_ctas, tmem_turns, tmem_columns) = cur;
+    let (_, tmem_turns, tmem_columns) = cur;
     if !persistent || req.uses_clc {
         return Ok(cur);
     }
