@@ -120,6 +120,7 @@ fn verify_raw_copy_shape_and_ffi_array_bounds(
     match shape_res {
         Ok(total) => {
             assert(all_dims_nonneg(raw_dims@, raw_dims@.len() as int));
+            assert(!shape_dims_overflow_spec(elem_bytes as nat, raw_dims@));
             assert(total <= isize::MAX as usize);
             assert(total as nat == shape_bytes_prefix(elem_bytes as nat, raw_dims@, raw_dims@.len() as int));
         }
@@ -128,6 +129,7 @@ fn verify_raw_copy_shape_and_ffi_array_bounds(
         }
         Err(ShapeDimError::Overflow) => {
             assert(all_dims_nonneg(raw_dims@, raw_dims@.len() as int));
+            assert(shape_dims_overflow_spec(elem_bytes as nat, raw_dims@));
         }
     }
 }
@@ -191,6 +193,7 @@ fn verify_strided_span_bounds_all_indices(
         }
         Err(StridedLayoutError::Overflow) => {
             assert(dims@.len() == strides@.len() && !has_zero_dim(dims@, dims@.len() as int));
+            assert(strided_span_overflows_spec(elem_bytes as nat, dims@, strides@));
         }
     }
 }

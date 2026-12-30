@@ -1099,20 +1099,23 @@ const _: () = assert!(PJRT_ProcessInfo::SIZE == size_of::<PJRT_ProcessInfo>());
 ///
 /// `first` is null or points to `count` versioned structs starting with `struct_size`.
 unsafe fn sized_elements<'a, A: Args>(first: *const A, count: usize, what: &str) -> Result<&'a [A], Error> {
-    if count > 0 {
-        // SAFETY: the first element's size field is readable; check stride before building `&[A]`.
-        let size = unsafe { whole(first)?.cast::<usize>().read() };
-        if !pjrt_abi::validate_struct_array_stride(size, A::SIZE, size_of::<A>(), count) {
-            return Err(Error::invalid(format!(
-                "{what} of {size} bytes each (count {count}) do not match this plugin's layout ({} bytes)",
-                size_of::<A>()
-            )));
-        }
+    if count == 0 {
+        return Ok(&[]);
     }
-    // SAFETY: `count == 0` or the caller's element size equals `size_of::<A>()` and total bytes fit `isize::MAX`.
-    let items = unsafe { elements(first, count)? };
-    for item in items {
-        // SAFETY: each element in `items` begins with its `struct_size`.
+    present(first)?;
+    // SAFETY: `first` is non-null; verify element 0's `struct_size` and total byte stride before stepping.
+    let first_size = unsafe { whole(first)?.cast::<usize>().read() };
+    if !pjrt_abi::validate_struct_array_stride(first_size, A::SIZE, size_of::<A>(), count) {
+        return Err(Error::invalid(format!(
+            "{what} of {first_size} bytes each (count {count}) do not match this plugin's layout ({} bytes)",
+            size_of::<A>()
+        )));
+    }
+    // Validate every remaining element's `struct_size` header via raw pointers BEFORE borrowing `&[A]`
+    // so a shorter trailing element is never borrowed as a full `A`.
+    for i in 1..count {
+        // SAFETY: `count * size_of::<A>() <= isize::MAX` and each prior element matched `size_of::<A>()`.
+        let item = unsafe { first.add(i) };
         let size = unsafe { whole(item)?.cast::<usize>().read() };
         if size != size_of::<A>() {
             return Err(Error::invalid(format!(
@@ -1121,7 +1124,8 @@ unsafe fn sized_elements<'a, A: Args>(first: *const A, count: usize, what: &str)
             )));
         }
     }
-    Ok(items)
+    // SAFETY: every element header in `0..count` matched `size_of::<A>()` and total bytes fit `isize::MAX`.
+    unsafe { elements(first, count) }
 }
 
 /// The options a caller gives, by name.

@@ -109,6 +109,25 @@ vstd::prelude::verus! {
         }
     }
 
+    /// True when the raw shape's dense byte size overflows `usize` at some prefix or exceeds `isize::MAX`.
+    pub open spec fn shape_dims_overflow_spec(elem_bytes: nat, dims: Seq<i64>) -> bool {
+        shape_bytes_prefix(elem_bytes, dims, dims.len() as int) > isize::MAX as nat
+            || exists|k: int| 0 <= k < dims.len()
+                && ((#[trigger] dims[k]) as nat > usize::MAX as nat
+                    || shape_bytes_prefix(elem_bytes, dims, k + 1) > usize::MAX as nat)
+    }
+
+    /// True when a non-empty strided layout's mathematical byte span exceeds `isize::MAX`.
+    pub open spec fn strided_span_overflows_spec(
+        elem_bytes: nat,
+        dims: Seq<u64>,
+        strides: Seq<i64>,
+    ) -> bool {
+        let n = dims.len() as int;
+        neg_span_prefix(dims, strides, n) + pos_span_prefix(dims, strides, n) + elem_bytes
+            > isize::MAX as nat
+    }
+
     /// True if any dimension in `dims[0..n]` is zero.
     pub open spec fn has_zero_dim(dims: Seq<u64>, n: int) -> bool {
         exists|j: int| 0 <= j < n && #[trigger] dims[j] == 0
@@ -310,10 +329,7 @@ pub const fn validate_struct_array_stride(
     if elem_size == 0 || first_size < min_size || first_size != elem_size {
         return false;
     }
-    match count.checked_mul(elem_size) {
-        Some(total) => total <= isize::MAX as usize,
-        None => false,
-    }
+    validate_slice_bytes(elem_size, count)
 }
 
 /// Validates a raw host-transfer slice `(offset, transfer_size)` against a `buffer_bytes`-byte
@@ -388,10 +404,13 @@ pub const fn validate_ffi_array_bytes(
         match ret {
             Ok(total) =>
                 all_dims_nonneg(raw_dims@, raw_dims@.len() as int)
+                    && !shape_dims_overflow_spec(elem_bytes as nat, raw_dims@)
                     && total as nat == shape_bytes_prefix(elem_bytes as nat, raw_dims@, raw_dims@.len() as int)
                     && total <= isize::MAX as usize,
             Err(ShapeDimError::NegativeDim) => !all_dims_nonneg(raw_dims@, raw_dims@.len() as int),
-            Err(ShapeDimError::Overflow) => all_dims_nonneg(raw_dims@, raw_dims@.len() as int),
+            Err(ShapeDimError::Overflow) =>
+                all_dims_nonneg(raw_dims@, raw_dims@.len() as int)
+                    && shape_dims_overflow_spec(elem_bytes as nat, raw_dims@),
         },
 ))]
 pub fn validate_raw_shape_dims(elem_bytes: usize, raw_dims: &[i64]) -> Result<usize, ShapeDimError> {
@@ -423,11 +442,18 @@ pub fn validate_raw_shape_dims(elem_bytes: usize, raw_dims: &[i64]) -> Result<us
             n == raw_dims@.len(),
             all_dims_nonneg(raw_dims@, n as int),
             bytes as nat == shape_bytes_prefix(elem_bytes as nat, raw_dims@, k as int),
+            forall|j: int| 0 <= j < k as int ==> (
+                (#[trigger] raw_dims@[j]) as nat <= usize::MAX as nat
+                    && shape_bytes_prefix(elem_bytes as nat, raw_dims@, j + 1) <= usize::MAX as nat
+            ),
         decreases n - k,
     ))]
     while k < n {
         let d_u64 = raw_dims[k] as u64;
         if d_u64 > max_usize_u64 {
+            proof! {
+                assert(raw_dims@[k as int] as nat > usize::MAX as nat);
+            }
             return Err(ShapeDimError::Overflow);
         }
         let d = d_u64 as usize;
@@ -435,7 +461,12 @@ pub fn validate_raw_shape_dims(elem_bytes: usize, raw_dims: &[i64]) -> Result<us
             Some(next) => {
                 bytes = next;
             }
-            None => return Err(ShapeDimError::Overflow),
+            None => {
+                proof! {
+                    assert(shape_bytes_prefix(elem_bytes as nat, raw_dims@, k as int + 1) > usize::MAX as nat);
+                }
+                return Err(ShapeDimError::Overflow);
+            }
         }
         k += 1;
     }
@@ -482,7 +513,9 @@ pub fn validate_raw_shape_dims(elem_bytes: usize, raw_dims: &[i64]) -> Result<us
                     && span.total_bytes == 0,
             Err(StridedLayoutError::RankMismatch) => dims@.len() != strides@.len(),
             Err(StridedLayoutError::Overflow) =>
-                dims@.len() == strides@.len() && !has_zero_dim(dims@, dims@.len() as int),
+                dims@.len() == strides@.len()
+                    && !has_zero_dim(dims@, dims@.len() as int)
+                    && strided_span_overflows_spec(elem_bytes as nat, dims@, strides@),
         },
 ))]
 pub fn validate_strided_span(
@@ -537,18 +570,30 @@ pub fn validate_strided_span(
                     (-s) as u64
                 };
                 let Some(term) = steps.checked_mul(abs_s) else {
+                    proof! {
+                        lemma_span_prefix_monotone(dims@, strides@, i as int + 1, n as int);
+                    }
                     return Err(StridedLayoutError::Overflow);
                 };
                 let Some(next_neg) = neg_span.checked_add(term) else {
+                    proof! {
+                        lemma_span_prefix_monotone(dims@, strides@, i as int + 1, n as int);
+                    }
                     return Err(StridedLayoutError::Overflow);
                 };
                 neg_span = next_neg;
             } else if s > 0 {
                 let abs_s: u64 = s as u64;
                 let Some(term) = steps.checked_mul(abs_s) else {
+                    proof! {
+                        lemma_span_prefix_monotone(dims@, strides@, i as int + 1, n as int);
+                    }
                     return Err(StridedLayoutError::Overflow);
                 };
                 let Some(next_pos) = pos_span.checked_add(term) else {
+                    proof! {
+                        lemma_span_prefix_monotone(dims@, strides@, i as int + 1, n as int);
+                    }
                     return Err(StridedLayoutError::Overflow);
                 };
                 pos_span = next_pos;
