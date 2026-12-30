@@ -20763,6 +20763,110 @@ mod tests {
                 }
             }
         }
+
+        // 7. Vectorized `Launch::Finish` for `GemmEpilogue::ResidualAdd` across `Bf16` (ordered
+        //    2-split `ld.global.v2.b32` + `st.global.v2.b32`) and `F32` (1-plane `ld/st.global.v4.f32`).
+        for &(out_dt, det, want_vec) in &[
+            (GemmOutputDType::Bf16, true, 2usize),
+            (GemmOutputDType::F32, false, 4usize),
+        ] {
+            let (fm, fn_, fk) = (4usize, 16usize, 128usize);
+            let pair = emit_stage4_gemm_pair_for(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                        epilogue: GemmEpilogue::ResidualAdd, scale_mode: GemmScaleMode::None,
+                        gather_mode: GemmGatherMode::None, m: fm as u32, n: fn_ as u32, k: fk as u32,
+                        groups: 1, accumulate: false, tiled_scales: false, persistent: false,
+                        uses_pdl: false, uses_clc: false, accurate: false,
+                        requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 64,
+                        requested_stages: 2, requested_splits: 2,
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
+                },
+                b300_1,
+                Hooks::default(),
+                det,
+            )
+            .unwrap()
+            .expect("ResidualAdd split pair");
+            let fstmts = pair.finish.module.kernels[0].body.stmts().unwrap();
+            let v_loads = fstmts.iter().filter(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. }
+                    if dst.len() == want_vec
+            )).count();
+            let scalar_globs = fstmts.iter().filter(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() == 1
+            ) || matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 1
+            )).count();
+            let min_loads = if matches!(out_dt, GemmOutputDType::F32) { 2 } else { 1 };
+            assert!(
+                v_loads >= min_loads
+                    && scalar_globs == 0
+                    && fstmts.iter().any(|s| matches!(
+                        s,
+                        PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. }
+                            if src.len() == want_vec
+                    )),
+                "ResidualAdd finish {out_dt:?} det={det} must vectorize residual load+store (v_loads={v_loads}, scalar_globs={scalar_globs})",
+            );
+            let planes = if det { 2usize } else { 1usize };
+            let sums: Vec<f32> = (0..planes * fm * fn_)
+                .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.25)
+                .collect();
+            let res_vals: Vec<f32> = (0..fm * fn_)
+                .map(|i| {
+                    let v = (((i * 5 + 1) % 13) as f32 - 6.0) * 0.5;
+                    if matches!(out_dt, GemmOutputDType::Bf16) { r_bf16(v) } else { v }
+                })
+                .collect();
+            let res_buf = if matches!(out_dt, GemmOutputDType::Bf16) {
+                bf16_bytes(&res_vals)
+            } else {
+                res_vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+            };
+            let fgrid = [
+                fm as u32,
+                match pair.finish.formal_abi.grid_rules[1] {
+                    crate::codegen::abi::GridDimRule::Fixed(c) => c,
+                    _ => 1,
+                },
+            ];
+            let fr = run_ptx_grid(
+                &pair.finish.ptx_text,
+                fgrid,
+                pair.finish.threads_per_block,
+                pair.finish.smem_bytes,
+                &[
+                    ("p_sums", ParamVal::Buf(0)),
+                    ("p_residual", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m", ParamVal::U32(fm as u32)),
+                    ("p_n", ParamVal::U32(fn_ as u32)),
+                    ("p_k", ParamVal::U32(fk as u32)),
+                ],
+                vec![
+                    sums.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    res_buf,
+                    vec![0x55u8; fm * fn_ * usize::try_from(out_dt.element_bytes()).unwrap()],
+                ],
+            );
+            for i in 0..fm * fn_ {
+                let s = if det { sums[i] + sums[fm * fn_ + i] } else { sums[i] };
+                let sum_res = s + res_vals[i];
+                if matches!(out_dt, GemmOutputDType::Bf16) {
+                    assert_eq!(read_bf16s(&fr.buffers[2])[i], r_bf16(sum_res), "bf16 res finish idx={i}");
+                } else {
+                    assert_eq!(read_f32s(&fr.buffers[2])[i], sum_res, "f32 res finish idx={i}");
+                }
+            }
+        }
     }
 }
 
