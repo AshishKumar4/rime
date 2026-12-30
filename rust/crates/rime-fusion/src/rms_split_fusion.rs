@@ -1672,7 +1672,10 @@ fn match_block_quantize(
     if rows == 0 || cols == 0 {
         return None;
     }
-    let parsed = crate::boundary_fusion::parse_block_quantize_attrs(attrs, false)?;
+    let parsed = crate::boundary_fusion::parse_block_quantize_attrs(attrs)?;
+    if parsed.batched || parsed.has_live {
+        return None;
+    }
     Some(ConsumerKind::BlockQuantize {
         attrs: attrs.to_vec(),
         parsed,
