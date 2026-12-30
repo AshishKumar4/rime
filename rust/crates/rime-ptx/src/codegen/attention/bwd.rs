@@ -87,6 +87,31 @@ fn emit_bwd_common_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec, he
     emit_softcap_constants(body, spec);
 }
 
+/// Issues Blackwell `tcgen05` `dQ = dS_smem @ K_smem` into `%r_tmem_dq` (shared by 1-CTA backward and `BackwardDq`).
+fn emit_tcgen05_dq_smem_issue(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (p_swizzle, d_swizzle): (SwizzleMode, SwizzleMode),
+    acc_pred: &str,
+    bar_off: u32,
+) {
+    emit_tcgen05_gemm_issue(
+        body,
+        spec.dtype,
+        spec.block_q,
+        spec.head_cols(),
+        spec.block_kv,
+        false,
+        true,
+        p_swizzle,
+        d_swizzle,
+        &[("%r_ds_addr", "%r_k_addr")],
+        "%r_tmem_dq",
+        acc_pred,
+        bar_off,
+    );
+}
+
 /// Whether a KV-stationary causal backward kernel remaps its 3D CTA/cluster grid so `kv_blk` is
 /// outermost ascending (`0..n_kv-1`, longest causal blocks first) and `(batch, head)` innermost.
 fn can_causal_bwd_grid_remap(spec: &AttentionCodegenSpec) -> bool {
@@ -3084,6 +3109,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         bias_grads,
         spec.surface.spans.is_some(),
         spec.most_tiles() > 1,
+        tmem_columns,
         std_base_smem,
         max_smem_bytes,
     )
@@ -4573,21 +4599,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         // so that `dQ`, issued first, is added to memory while `tcgen05` still runs `dV` and `dK`; a walk of two passes
         // leaves `dQ` to the other.
         if adds_dq {
-            emit_tcgen05_gemm_issue(
-                &mut body,
-                spec.dtype,
-                spec.block_q,
-                head_cols,
-                spec.block_kv,
-                false,
-                true,
-                p_swizzle,
-                d_swizzle,
-                &[("%r_ds_addr", "%r_k_addr")],
-                "%r_tmem_dq",
-                "%p_acc_zero",
-                dq_bar_off,
-            );
+            emit_tcgen05_dq_smem_issue(&mut body, spec, (p_swizzle, d_swizzle), "%p_acc_zero", dq_bar_off);
         }
         if keys_too {
             if !split && !values_overlapped {
@@ -4616,10 +4628,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         }
         if overlap_dq_next {
             // Advance the ring to `t + 1` before draining `dQ_t` (`%r_q_tok`/`%r_bid_bh`/`%r_q_head`/`%p_load_q`
-            // are already in registers): pre-issue `S_{t+1}` (and `dP_{t+1}` when disjoint, or `dO_{t+1}` TMA
-            // on the asymmetric ring) so Tensor Cores and TMA overlap `dQ_t`'s TMEM drain and HBM atomics.
+            // are already in registers): pre-issue `S_{t+1}` (and `dP_{t+1}` when disjoint on a uniform stage ring,
+            // or wait `dV_t` and launch `dO_{t+1}` TMA on the asymmetric `[Q0|Q1|dO]` ring).
             ring.emit_next_step(&mut body);
-            if disjoint_dq {
+            if disjoint_dq && !asym_q_ring {
                 multiply_scores(&mut body, "NEXT");
             } else {
                 issue_s_only(&mut body, "NEXT");
@@ -4664,7 +4676,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_tmem_barrier(&mut tmem_bar, 1);
             body.splice(dq_drained..dq_drained, tmem_bar);
         }
-        if overlap_dq_next && !disjoint_dq {
+        if overlap_dq_next && (!disjoint_dq || asym_q_ring) {
             issue_dp_only(&mut body, "NEXT", asym_q_ring.then_some("%r_do_par"));
             if asym_q_ring {
                 body.push("@%p_has_next xor.b32 %r_do_par, %r_do_par, 1;".into());
@@ -6661,21 +6673,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             dq_bar,
         );
     } else {
-        emit_tcgen05_gemm_issue(
-            &mut body,
-            spec.dtype,
-            spec.block_q,
-            head_cols,
-            spec.block_kv,
-            false,
-            true,
-            p_swizzle,
-            d_swizzle,
-            &[("%r_ds_addr", "%r_k_addr")],
-            "%r_tmem_dq",
-            "%p_acc_dq",
-            dq_bar,
-        );
+        emit_tcgen05_dq_smem_issue(&mut body, spec, (p_swizzle, d_swizzle), "%p_acc_dq", dq_bar);
     }
     body.extend([
         "setp.eq.u32 %p_acc_dq, %r_tid, %r_tid;".into(),

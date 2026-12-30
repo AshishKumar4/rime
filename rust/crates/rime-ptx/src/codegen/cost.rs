@@ -4541,6 +4541,7 @@ fn decode_key_tiles(req: &AttentionPlanRequest, tile_tokens: u32, block_kv: u32)
         .collect()
 }
 
+#[cfg(test)]
 fn attention_work_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -4947,6 +4948,7 @@ fn charge_bwd_global_reduction(work: &mut Work, route: BwdGlobalReduction, bytes
 
 /// What a prefill backward of `plan` makes the device do: walks query tiles per key tile (× GQA ratio) issuing up to
 /// 5 contractions (`S`, `dP`, `dV`, `dK`, `dQ`), softmax exponentials, `P`/`dS` SMEM staging, and `dQ` reductions.
+#[cfg(test)]
 fn backward_attention_work_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -5590,6 +5592,22 @@ fn attention_launch_entries_with_grid(
                 } else {
                     None
                 };
+                let base_tmem = single_visit.as_ref().map_or(plan.tmem_columns, |s| s.columns);
+                let final_tmem = crate::codegen::attention::blackwell_bwd_wide_tmem(
+                    plan.family,
+                    walks_keys,
+                    plan.uses_cta_group_2,
+                    plan.block_kv,
+                    plan.head_dim,
+                    plan.value_dim,
+                    req.makes.key_grads,
+                    req.makes.delta_of_output,
+                    req.split_grads,
+                    single_visit.is_some(),
+                    base_tmem,
+                    plan.smem_bytes,
+                    facts.max_smem_bytes,
+                );
                 let asym_smem = crate::codegen::attention::blackwell_bwd_asym_q_ring(
                     plan.family,
                     walks_keys,
@@ -5607,26 +5625,11 @@ fn attention_launch_entries_with_grid(
                     req.makes.bias_grads,
                     surface.has_spans,
                     visits > 1,
+                    final_tmem,
                     plan.smem_bytes,
                     facts.max_smem_bytes,
                 );
                 let final_smem = asym_smem.unwrap_or(plan.smem_bytes);
-                let base_tmem = single_visit.as_ref().map_or(plan.tmem_columns, |s| s.columns);
-                let final_tmem = crate::codegen::attention::blackwell_bwd_wide_tmem(
-                    plan.family,
-                    walks_keys,
-                    plan.uses_cta_group_2,
-                    plan.block_kv,
-                    plan.head_dim,
-                    plan.value_dim,
-                    req.makes.key_grads,
-                    req.makes.delta_of_output,
-                    req.split_grads,
-                    single_visit.is_some(),
-                    base_tmem,
-                    final_smem,
-                    facts.max_smem_bytes,
-                );
                 let (tile_axis_n, programs) = if walks_keys {
                     let head_programs = if packed > 1 {
                         i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1)) * i64::from((plan.gqa_ratio / packed).max(1))
