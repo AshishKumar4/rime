@@ -2067,9 +2067,9 @@ mod tests {
 
         // Operand-1 (`prologue_b`) `rime.grouped_tgmm` weight-gradient reader.
         let mut tbg = Graph::default();
-        let (_, tb_x) = tbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, tb_x) = tbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 1024])]);
         let (_, tb_w) = tbg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
-        let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 128])]);
+        let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 128])]);
         let (_, tb_offs) = tbg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
         let (tb_norm_id, tb_norm) = tbg.push_node(
             Op::Composite {
@@ -2082,8 +2082,8 @@ mod tests {
             },
             vec![tb_x[0], tb_w[0]],
             vec![
-                Shape::new(FusionDtype::Bf16, [512, 1024]),
-                Shape::new(FusionDtype::F32, [512]),
+                Shape::new(FusionDtype::Bf16, [4096, 1024]),
+                Shape::new(FusionDtype::F32, [4096]),
             ],
         );
         let (tb_tgmm_id, tb_tgmm) = tbg.push_node(
@@ -2096,20 +2096,25 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 128, 1024])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
-        // Single-M-tile (`M=128`) `[512, 128]^T @ [512, 1024]` reads `[512, 1024]` once with zero
-        // replay, so absorbing `row_norm_fwd` into `grouped_tgmm` `prologue_b` wins the cost gate.
-        let tb_plan = assert_all_plan_and_compile(
-            "tgmm_prologue_b",
-            &tbg,
-            &["rime.row_norm_fwd", "rime.grouped_tgmm"],
-        );
-        assert_eq!(tb_plan.replacements.len(), 2);
+        // Single-M-tile (`M=128`) `[4096, 128]^T @ [4096, 1024]` reads `[4096, 1024]` once with
+        // zero replay, so absorbing `row_norm_fwd` into `grouped_tgmm` `prologue_b` wins the cost
+        // gate on H100 (`sm_90a`) and compiles cleanly to B300 PTX (`use_cost_gate=false`).
+        let tb_plan = rewrite_graph_admitted(&tbg, sm90_target, &RewriteOptions::default())
+            .expect("sm90 tgmm_prologue_b rewrite");
+        assert_eq!(tb_plan.replacements.len(), 2, "[tgmm_prologue_b sm90] got {:?}", tb_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>());
         let _ = rep_by_anchor(&tb_plan, tb_norm_id, "rime.row_norm_fwd");
         assert!(rep_by_anchor(&tb_plan, tb_tgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_b"));
+        let tb_b300 = assert_all_plan_and_compile_with(
+            "tgmm_prologue_b_b300",
+            &tbg,
+            &["rime.row_norm_fwd", "rime.grouped_tgmm"],
+            false,
+        );
+        assert_eq!(tb_b300.replacements.len(), 2);
 
-        // Dense forward + weight-gradient `rime.grouped_tgmm` training fan-out (`[16384, 1024] ->
-        // [16384, split_n]`): both `rime.gemm` and `rime.grouped_tgmm` absorb
-        // `x * rsqrt(msq) * scale` so `row_norm_fwd` splits cleanly.
+        // Dense forward + weight-gradient `rime.grouped_tgmm` training fan-out (`[18944, 1024] ->
+        // [18944, split_n]`): both `rime.gemm` and `rime.grouped_tgmm` absorb
+        // `x * rsqrt(msq) * scale` under H100 CM02 and compile cleanly to B300 PTX.
         let mut wg = Graph::default();
         let (_, wx) = wg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [split_rows, 1024])]);
         let (_, wsc) = wg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
@@ -2128,15 +2133,19 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 1024, split_n])],
         );
         wg.outputs = vec![wfwd_vals[0], wtgmm[0], wnorm[1]];
-        let w_plan = assert_all_plan_and_compile(
-            "weights_gemm_tgmm",
-            &wg,
-            &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
-        );
-        assert_eq!(w_plan.replacements.len(), 3);
+        let w_plan = rewrite_graph_admitted(&wg, sm90_target, &RewriteOptions::default())
+            .expect("sm90 weights_gemm_tgmm rewrite");
+        assert_eq!(w_plan.replacements.len(), 3, "[weights_gemm_tgmm sm90] got {:?}", w_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>());
         let _ = rep_by_anchor(&w_plan, wnorm_id, "rime.row_norm_fwd");
         let _ = rep_by_anchor(&w_plan, wfwd_id, "rime.gemm");
         assert!(rep_by_anchor(&w_plan, wtgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_a"));
+        let w_b300 = assert_all_plan_and_compile_with(
+            "weights_gemm_tgmm_b300",
+            &wg,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
+            false,
+        );
+        assert_eq!(w_b300.replacements.len(), 3);
 
         // Gated-read quoted-vs-emitted parity on B300 BF16 `[512, 256]` (4 streams) for both
         // bare and cotangent-hooked backward consumers: `rms_split_fusion` must quote the exact
@@ -4406,7 +4415,8 @@ mod tests {
                     ],
                 };
                 // 10a. Dew `GatedMLP`: `row_norm_fwd -> rime.gemm(b_parts=2, epilogue="swiglu", hook)`
-                //      on single-N-tile (`16384x1024`, `n_half=64`, logical `N=128`) under default CM02.
+                //      on single-N-tile (`16384x1024`, `n_half=64`, logical `N=128`) under H100 CM02
+                //      plus B300 PTX compilation.
                 {
                     let mut g = Graph::default();
                     let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
@@ -4420,15 +4430,17 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [16384, 64])],
                     );
                     g.outputs = vec![mlp[0], norm[1]];
-                    let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
-                    let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("stats_only norm");
+                    let plan = rewrite_graph_admitted(&g, sm90, &opts).unwrap();
+                    let _ = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("stats_only norm");
                     let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("pre-hooked GatedMLP");
                     assert!(rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
                     assert!(rep.attrs.iter().any(|(k, v)| k == "hook" && *v == AttrVal::Str(sw_hook.into())));
                     assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
                     assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(x[0]), Some(wg[0]), Some(wu[0]), Some(norm[1]), Some(nw[0])]);
-                    compile_rep(norm_rep);
-                    compile_rep(rep);
+                    let b300_plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
+                    for r in &b300_plan.replacements {
+                        compile_rep(r);
+                    }
                 }
 
                 // 10b. Dew MoE block: `row_norm_fwd -> [router rime.gemm, expert rime.grouped_gmm(gather_mode="gathered_rows", b_parts=2, epilogue="swiglu", hook, first=true), shared_expert rime.gemm(b_parts=2, epilogue="swiglu", hook)]`
@@ -4559,14 +4571,20 @@ mod tests {
                         vec![Shape::new(FusionDtype::U8, [16384, code_cols]), Shape::new(FusionDtype::U8, [16384, scale_cols])],
                     );
                     g.outputs = vec![qg[0], qg[1], norm_msq];
-                    let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                    let plan = rewrite_graph_admitted(&g, sm90, &opts).unwrap();
                     let rep = plan
                         .replacements
                         .iter()
                         .find(|r| r.composite_name == "rime.gemm")
                         .unwrap_or_else(|| panic!("{tag}: omitted output_dtype U8 block-quant gemm must split norm: {plan:?}"));
                     assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{tag}");
-                    compile_rep(rep);
+                    let b300_plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
+                    let b300_rep = b300_plan
+                        .replacements
+                        .iter()
+                        .find(|r| r.composite_name == "rime.gemm")
+                        .unwrap_or_else(|| panic!("{tag}: b300 ungated block-quant gemm missing"));
+                    compile_rep(b300_rep);
                 }
                 {
                     let mut g = Graph::default();
@@ -4596,15 +4614,15 @@ mod tests {
 
                 // 10e. Post-fusion deferral seam on sm_103a: a plain BF16 `rime.gemm` after
                 //      `rime.row_norm_fwd` still fuses into `prologue_a` by default (`plan_region`
-                //      accepts the fused launch), while the same plain product alone defers to
-                //      XLA (`Op::Dot` emits 0 rewrites; standalone `rime.gemm` is declined) unless
-                //      `explicit=true` keeps it on Rime.
+                //      accepts the fused launch) on 2-wave `[18944, 1024]`, while the same plain
+                //      product alone defers to XLA (`Op::Dot` emits 0 rewrites; standalone
+                //      `rime.gemm` is declined) unless `explicit=true` keeps it on Rime.
                 {
                     let mut g = Graph::default();
-                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
-                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [18944, 1024])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
                     let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 1024])]);
-                    let norm = add_norm(&mut g, x[0], nw[0], 16384, false);
+                    let norm = add_norm(&mut g, x[0], nw[0], 18944, false);
                     let (_, proj) = g.push_node(
                         Op::Composite {
                             name: "rime.gemm".into(),
@@ -4615,7 +4633,7 @@ mod tests {
                             ],
                         },
                         vec![norm[0], w[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [16384, 128])],
+                        vec![Shape::new(FusionDtype::Bf16, [18944, 128])],
                     );
                     g.outputs = vec![proj[0], norm[1]];
                     let fused = rewrite_graph_admitted(&g, target, &opts).unwrap();
@@ -4812,10 +4830,10 @@ mod tests {
             //     `PlainProduct` (`try_fuse_matmul_inner`) AND `ExistingProduct` (`rms_split_fusion`).
             for existing_hook in [false, true] {
                 let mut g = Graph::default();
-                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
-                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [18944, 1024])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
                 let (_, w_nk) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 1024])]);
-                let norm = add_norm(&mut g, x[0], nw[0], 16384, false);
+                let norm = add_norm(&mut g, x[0], nw[0], 18944, false);
                 let (tr_id, w_kn) = g.push_node(
                     Op::Transpose { perm: vec![1, 0] },
                     vec![w_nk[0]],
@@ -4828,7 +4846,7 @@ mod tests {
                 let (_, gm) = g.push_node(
                     Op::Composite { name: "rime.gemm".into(), version: 1, attrs: gm_attrs },
                     vec![norm[0], w_kn[0]],
-                    vec![Shape::new(FusionDtype::Bf16, [16384, 128])],
+                    vec![Shape::new(FusionDtype::Bf16, [18944, 128])],
                 );
                 g.outputs = vec![gm[0], norm[1]];
                 let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
