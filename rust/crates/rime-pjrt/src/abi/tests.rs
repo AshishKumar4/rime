@@ -1061,9 +1061,27 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
         (plan_id, plan)
     };
 
-    // 1. Live compiled executable.
+    // 1. Live compiled executable (distinct shape/constant from `add_one` so parallel tests cannot
+    //    register a second live executable under the same fingerprint while this test runs).
     let client = open();
-    let (live_exec, live_loaded) = add_one(client);
+    let unique_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<5xf32>) -> tensor<5xf32>}> ({
+      ^bb0(%x: tensor<5xf32>):
+        %two = "stablehlo.constant"() <{value = dense<2.0> : tensor<5xf32>}> : () -> tensor<5xf32>
+        %y = "stablehlo.add"(%x, %two) : (tensor<5xf32>, tensor<5xf32>) -> tensor<5xf32>
+        "func.return"(%y) : (tensor<5xf32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let mut unique_prog = mlir_program(unique_mlir);
+    let live_loaded = get!(Client_Compile(PJRT_Client_Compile_Args {
+        client,
+        program: &raw mut unique_prog,
+    }))
+    .executable;
+    let live_exec = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args {
+        loaded_executable: live_loaded,
+    }))
+    .executable;
     let fp_args = get!(LoadedExecutable_Fingerprint(PJRT_LoadedExecutable_Fingerprint_Args {
         executable: live_loaded,
     }));
@@ -1132,7 +1150,7 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
         topology_name_size: topo_name.len(),
     }))
     .topology;
-    let program = mlir_program(include_str!("../../tests/fixtures/add_one.generic.mlir"));
+    let program = mlir_program(unique_mlir);
     let offline_exec = get!(Compile(PJRT_Compile_Args {
         topology: topo,
         program: &raw const program,
