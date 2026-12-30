@@ -3761,7 +3761,8 @@ fn verified_pjrt_abi_rejects_overflowing_strides_copy_ranges_and_mismatched_stru
     }));
     assert_eq!(neg_res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
 
-    // 2. Raw copy range checks reject negative, overflowing, and past-the-end spans.
+    // 2. Raw copy range checks reject negative, overflowing, and past-the-end spans on both
+    //    `Buffer_CopyRawToHost` and `Buffer_CopyRawToHostFuture`.
     let buf = buffer(client, &host, &[4], &[]);
     let mut dst = [0u8; 16];
     for (offset, transfer_size) in [(-1i64, 4i64), (0, -4), (12, 8), (i64::MAX, 1)] {
@@ -3772,23 +3773,53 @@ fn verified_pjrt_abi_rejects_overflowing_strides_copy_ranges_and_mismatched_stru
             transfer_size,
         }));
         assert_eq!(res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
+        let (_, fut_res) = ask!(Buffer_CopyRawToHostFuture(PJRT_Buffer_CopyRawToHostFuture_Args {
+            buffer: buf,
+            offset,
+            transfer_size,
+        }));
+        assert_eq!(fut_res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
     }
+
+    // 3. Generic slice byte-length overflow in `elements` is rejected before `slice::from_raw_parts`.
+    let (_, ovf_dims) = ask!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client,
+        data: host.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: dims1.as_ptr(),
+        num_dims: usize::MAX,
+        device,
+    }));
+    assert_eq!(ovf_dims.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: buf }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 
-    // 3. Versioned struct arrays with mismatched element `struct_size` are rejected cleanly.
-    let bad_opt = PJRT_NamedValue {
-        struct_size: size_of::<PJRT_NamedValue>() + 8,
-        extension_start: null_mut(),
-        name: c"x".as_ptr(),
-        name_size: 1,
-        type_: PJRT_NamedValue_kInt64,
-        value: PJRT_NamedValue_Value { int64_value: 1 },
-        value_size: 1,
-    };
+    // 4. Versioned struct arrays with a mismatched second entry `struct_size` are rejected cleanly.
+    let opts = [
+        PJRT_NamedValue {
+            struct_size: size_of::<PJRT_NamedValue>(),
+            extension_start: null_mut(),
+            name: c"a".as_ptr(),
+            name_size: 1,
+            type_: PJRT_NamedValue_kInt64,
+            value: PJRT_NamedValue_Value { int64_value: 1 },
+            value_size: 1,
+        },
+        PJRT_NamedValue {
+            struct_size: size_of::<PJRT_NamedValue>() + 8,
+            extension_start: null_mut(),
+            name: c"b".as_ptr(),
+            name_size: 1,
+            type_: PJRT_NamedValue_kInt64,
+            value: PJRT_NamedValue_Value { int64_value: 2 },
+            value_size: 1,
+        },
+    ];
     let (_, opt_res) = ask!(Client_Create(PJRT_Client_Create_Args {
-        create_options: &raw const bad_opt,
-        num_options: 1,
+        create_options: opts.as_ptr(),
+        num_options: opts.len(),
     }));
     assert_eq!(opt_res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
 }

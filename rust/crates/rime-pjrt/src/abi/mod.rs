@@ -187,10 +187,13 @@ unsafe fn elements<'a, T>(first: *const T, count: usize) -> Result<&'a [T], Erro
     if count == 0 {
         return Ok(&[]);
     }
+    if !pjrt_abi::validate_slice_bytes(size_of::<T>(), count) {
+        return Err(Error::invalid(format!("a list of {count} exceeds addressable memory")));
+    }
     if first.is_null() {
         return Err(Error::invalid(format!("a list of {count} is null")));
     }
-    // SAFETY: as the caller of this says.
+    // SAFETY: `count > 0`, `first` is non-null, and `count * size_of::<T>() <= isize::MAX`.
     Ok(unsafe { slice::from_raw_parts(first, count) })
 }
 
@@ -1350,10 +1353,7 @@ unsafe fn parse_error_with_payloads(
     // SAFETY: caller provides `msg` of `msg_size` bytes and `payloads` of `num_payloads` entries.
     unsafe {
         let mut err = Error::with_code(code(error_code)?, text(msg, msg_size)?);
-        for entry in elements(payloads, num_payloads)? {
-            if entry.struct_size < PJRT_NamedValue::SIZE {
-                return Err(Error::invalid("a status payload struct is smaller than this PJRT version expects"));
-            }
+        for entry in sized_elements(payloads, num_payloads, "status payloads")? {
             let key = text(entry.name, entry.name_size)?;
             if entry.type_ != PJRT_NamedValue_kString {
                 return Err(Error::invalid(format!("status payload `{key}` must be a string/byte value")));
@@ -1836,7 +1836,8 @@ functions! {
     fn async_h2d_transfer_data(args: PJRT_AsyncHostToDeviceTransferManager_TransferData_Args) {
         let handle: &AsyncH2DHandle = behind((*args).transfer_manager)?;
         let idx = buffer_index((*args).buffer_index)?;
-        let (offset, size) = validate_transfer_span((*args).offset, (*args).transfer_size)?;
+        let total = handle.manager.buffer_size(idx)?;
+        let (offset, size) = validate_transfer_span(total, (*args).offset, (*args).transfer_size)?;
         let bytes = elements((*args).data.cast::<u8>(), size)?;
         let done = handle.manager.transfer_data(idx, offset, bytes, (*args).is_last_transfer)?;
         (*args).done_with_h2d_transfer = give_event(done);
@@ -1870,12 +1871,9 @@ functions! {
 
     fn async_h2d_add_metadata(args: PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args) {
         let handle: &AsyncH2DHandle = behind((*args).transfer_manager)?;
-        let raw = elements((*args).transfer_metadata, (*args).num_metadata)?;
+        let raw = sized_elements((*args).transfer_metadata, (*args).num_metadata, "transfer metadata")?;
         let mut parsed = Vec::with_capacity(raw.len());
         for entry in raw {
-            if entry.struct_size < PJRT_NamedValue::SIZE {
-                return Err(Error::invalid("a transfer metadata entry is smaller than this PJRT version expects"));
-            }
             let key = text(entry.name, entry.name_size)?;
             let val = match entry.type_ {
                 PJRT_NamedValue_kString => {
@@ -2413,8 +2411,14 @@ functions! {
         let stream: &Arc<Received> = behind((*args).stream)?;
         present((*args).chunk)?;
         let PJRT_Chunk { data, size, deleter, deleter_arg } = (*args).chunk.read();
-        let bytes = if size == 0 { &[][..] } else { slice::from_raw_parts(data.cast::<u8>(), size) };
-        let added = stream.add(bytes);
+        let added = pjrt_abi::read_raw_byte_slice(
+            data.cast::<u8>(),
+            size,
+            isize::MAX as usize,
+            core::marker::PhantomData,
+        )
+        .map_err(Error::invalid)
+        .and_then(|bytes| stream.add(bytes));
         // The chunk is the stream's now, whatever comes of it.
         if let Some(deleter) = deleter {
             deleter(data, deleter_arg);

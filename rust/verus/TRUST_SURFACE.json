@@ -120,6 +120,7 @@
         "pjrt_abi::validate_ffi_array_bytes",
         "pjrt_abi::validate_raw_copy_range",
         "pjrt_abi::validate_raw_shape_dims",
+        "pjrt_abi::validate_slice_bytes",
         "pjrt_abi::validate_strided_span",
         "pjrt_abi::validate_struct_array_stride",
         "pjrt_abi::validate_struct_size",

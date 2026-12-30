@@ -25,8 +25,8 @@ use pjrt_abi::*;
 
 verus! {
 
-/// Proves versioned struct-size, wraparound-free optional-field checking, and exact struct-array
-/// stride + slice byte-length bounds.
+/// Proves versioned struct-size, wraparound-free optional-field checking, slice byte-length
+/// overflow checking, and exact struct-array stride + slice byte-length bounds.
 fn verify_struct_header_field_and_array_stride(
     actual_size: usize,
     min_size: usize,
@@ -35,26 +35,40 @@ fn verify_struct_header_field_and_array_stride(
     elem_size: usize,
     count: usize,
 ) {
-    assert(validate_struct_size(actual_size, min_size) <==> actual_size >= min_size);
-    assert(
-        field_within_struct(actual_size, field_offset, field_size)
-            <==> (field_offset as nat + field_size as nat <= actual_size as nat)
-    );
-    assert(
-        validate_struct_array_stride(actual_size, min_size, elem_size, count)
-            <==> valid_struct_array_stride_spec(actual_size, min_size, elem_size, count)
-    );
+    let ok_size = validate_struct_size(actual_size, min_size);
+    assert(ok_size <==> actual_size >= min_size);
+
+    let ok_field = field_within_struct(actual_size, field_offset, field_size);
+    assert(ok_field <==> (field_offset as nat + field_size as nat <= actual_size as nat));
+
+    let ok_slice = validate_slice_bytes(elem_size, count);
+    assert(ok_slice <==> (count as nat) * (elem_size as nat) <= isize::MAX as nat);
+
+    let ok_stride = validate_struct_array_stride(actual_size, min_size, elem_size, count);
+    assert(ok_stride <==> valid_struct_array_stride_spec(actual_size, min_size, elem_size, count));
 
     // Concrete witnesses: wraparound field offset is rejected; mismatched multi-element struct
     // stride and > isize::MAX byte count are rejected; empty arrays always succeed.
-    assert(!field_within_struct(64, usize::MAX, 8));
-    assert(field_within_struct(64, 56, 8));
-    assert(!field_within_struct(64, 57, 8));
-    assert(validate_struct_array_stride(0, 48, 48, 0));
-    assert(validate_struct_array_stride(48, 48, 48, 4));
-    assert(!validate_struct_array_stride(40, 32, 48, 2));
-    assert(!validate_struct_array_stride(64, 48, 48, 1));
-    assert(!validate_struct_array_stride(48, 48, 48, usize::MAX));
+    let wrap_field = field_within_struct(64, usize::MAX, 8);
+    assert(!wrap_field);
+    let exact_field = field_within_struct(64, 56, 8);
+    assert(exact_field);
+    let past_field = field_within_struct(64, 57, 8);
+    assert(!past_field);
+    let bad_slice = validate_slice_bytes(8, usize::MAX);
+    assert(!bad_slice);
+    let ok_zst_slice = validate_slice_bytes(0, usize::MAX);
+    assert(ok_zst_slice);
+    let empty_arr = validate_struct_array_stride(0, 48, 48, 0);
+    assert(empty_arr);
+    let valid_arr = validate_struct_array_stride(48, 48, 48, 4);
+    assert(valid_arr);
+    let short_arr = validate_struct_array_stride(40, 32, 48, 2);
+    assert(!short_arr);
+    let wide_arr = validate_struct_array_stride(64, 48, 48, 1);
+    assert(!wide_arr);
+    let huge_arr = validate_struct_array_stride(48, 48, 48, usize::MAX);
+    assert(!huge_arr);
 }
 
 /// Proves raw buffer copy range checking, FFI array-attribute byte validation, and raw shape
@@ -79,20 +93,28 @@ fn verify_raw_copy_shape_and_ffi_array_bounds(
             assert(!valid_raw_copy_range_spec(buffer_bytes, offset, transfer_size));
         }
     }
-    assert(validate_raw_copy_range(16, -1, 4).is_none());
-    assert(validate_raw_copy_range(16, 12, 5).is_none());
-    assert(validate_raw_copy_range(16, i64::MAX, 1).is_none());
-    assert(validate_raw_copy_range(16, 12, 4) == Some((12usize, 4usize)));
+    let bad_neg = validate_raw_copy_range(16, -1, 4);
+    assert(bad_neg.is_none());
+    let bad_end = validate_raw_copy_range(16, 12, 5);
+    assert(bad_end.is_none());
+    let bad_ovf = validate_raw_copy_range(16, i64::MAX, 1);
+    assert(bad_ovf.is_none());
+    let good_copy = validate_raw_copy_range(16, 12, 4);
+    assert(good_copy == Some((12usize, 4usize)));
 
+    let ffi_ok = validate_ffi_array_bytes(elem_bytes, count, actual_bytes);
     assert(
-        validate_ffi_array_bytes(elem_bytes, count, actual_bytes)
+        ffi_ok
             <==> (elem_bytes > 0
                 && actual_bytes <= isize::MAX as usize
                 && (count as nat) * (elem_bytes as nat) == actual_bytes as nat)
     );
-    assert(!validate_ffi_array_bytes(0, 0, 0));
-    assert(!validate_ffi_array_bytes(4, usize::MAX, 4));
-    assert(validate_ffi_array_bytes(4, 3, 12));
+    let ffi_zero_elem = validate_ffi_array_bytes(0, 0, 0);
+    assert(!ffi_zero_elem);
+    let ffi_ovf = validate_ffi_array_bytes(4, usize::MAX, 4);
+    assert(!ffi_ovf);
+    let ffi_good = validate_ffi_array_bytes(4, 3, 12);
+    assert(ffi_good);
 
     let shape_res = validate_raw_shape_dims(elem_bytes, raw_dims);
     match shape_res {
@@ -129,8 +151,8 @@ fn verify_strided_span_bounds_all_indices(
     let res = validate_strided_span(elem_bytes, dims, strides);
     match res {
         Ok(span) if !span.empty => {
-            let n = dims@.len() as int;
             proof {
+                let n = dims@.len() as int;
                 // Full multi-index offset lies within `[span.min_offset, span.max_end - elem_bytes]`.
                 lemma_strided_offset_within_span(dims@, strides@, idx@, n);
                 let full_off = index_byte_offset_prefix(idx@, strides@, n);

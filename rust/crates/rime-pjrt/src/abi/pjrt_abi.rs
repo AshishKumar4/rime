@@ -275,6 +275,21 @@ pub const fn field_within_struct(struct_size: usize, field_offset: usize, field_
     }
 }
 
+/// Checks that an array of `count` elements of `elem_size` bytes each has total byte length
+/// `<= isize::MAX` for Rust `slice::from_raw_parts`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+    ret =>
+    ensures
+        ret <==> (count as nat) * (elem_size as nat) <= isize::MAX as nat,
+))]
+#[inline]
+pub const fn validate_slice_bytes(elem_size: usize, count: usize) -> bool {
+    match count.checked_mul(elem_size) {
+        Some(total) => total <= isize::MAX as usize,
+        None => false,
+    }
+}
+
 /// Checks that a caller-supplied array of `count` versioned C-ABI structs has exact element stride
 /// `elem_size >= min_size` and total byte length `<= isize::MAX` for Rust `&[A]` borrowing.
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
