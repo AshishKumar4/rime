@@ -48,22 +48,10 @@ pub(crate) fn gemm_finish_aux_isa_req(
     threads_per_block: u32,
 ) -> IsaRequest {
     IsaRequest {
-        target_sm,
-        mma_dtype,
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes: 0,
-        tmem_columns: 0,
-        threads_per_block,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: false,
+        target_sm, mma_dtype, tile_m: 16, tile_n: 8, tile_k: 16, stages: 1,
+        smem_bytes: 0, tmem_columns: 0, threads_per_block, cluster_ctas: 1,
+        allow_nonportable_cluster: false, uses_tma: false, uses_mma: false,
+        uses_cta_group_2: false, uses_clc: false, uses_pdl: false,
     }
 }
 

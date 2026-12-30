@@ -16832,25 +16832,12 @@ mod tests {
             let req64 = GemmPlanRequest {
                 kind: GemmKernelKind::Dense,
                 dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::F32,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
-                gather_mode: GemmGatherMode::None,
-                m: 64,
-                n: 64,
-                k: 512,
-                groups: 1,
-                accumulate: false,
-                tiled_scales: false,
-                persistent: true,
-                uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
-                requested_tile_m: 64,
-                requested_tile_n: 64,
-                requested_tile_k: 32,
-                requested_stages: 0,
-                requested_splits: 4,
+                output_dtype: GemmOutputDType::F32, epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                m: 64, n: 64, k: 512, groups: 1, accumulate: false, tiled_scales: false,
+                persistent: true, uses_pdl: false, uses_clc: false, accurate: false,
+                requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 32,
+                requested_stages: 0, requested_splits: 4,
             };
             let plan64 = crate::codegen::gemm::plan::derive_gemm_plan(req64, a100).unwrap();
             assert_eq!(
@@ -16946,30 +16933,22 @@ mod tests {
                 GemmEpilogueScales, GroupedCall, GroupedGemmSpec, Stage4GemmSpec,
                 plan_grouped_gmm_called, plan_grouped_tgmm_called, plan_stage4_gemm_with_facts,
             };
-            let moe_tgmm_req = GemmPlanRequest {
-                kind: GemmKernelKind::GroupedTgmm,
-                groups: 256,
-                output_dtype: GemmOutputDType::Bf16,
-                persistent: true,
-                uses_pdl: false,
-                ..request(262_144, 1024, 2048)
+            let b300_gmm_spec = |req| GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a, req, b_kn: false, b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
             };
-            let moe_tgmm_lp = plan_grouped_tgmm_called(
-                GroupedGemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req: moe_tgmm_req,
-                    b_kn: false,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                b300,
-                Hooks::default(),
-            )
-            .unwrap()
-            .launch_plan
-            .unwrap();
+            let b300_dense_spec = |req| Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a, req, b_kn: false, b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let moe_tgmm_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm, groups: 256, output_dtype: GemmOutputDType::Bf16,
+                persistent: true, uses_pdl: false, ..request(262_144, 1024, 2048)
+            };
+            let moe_tgmm_lp = plan_grouped_tgmm_called(b300_gmm_spec(moe_tgmm_req), b300, Hooks::default())
+                .unwrap().launch_plan.unwrap();
             assert!(
                 moe_tgmm_lp.uses_cta_group_2 && moe_tgmm_lp.tile_m == 256 && moe_tgmm_lp.tile_n == 256,
                 "B300 G=256 MoE TGMM should select 2-CTA 256x256, got {moe_tgmm_lp:?}",
@@ -16981,33 +16960,12 @@ mod tests {
                 (4096, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, None),
             ] {
                 let gmm_req = GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    dtype,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode,
-                    gather_mode: GemmGatherMode::GatheredRows,
-                    groups: 128,
-                    persistent: true,
-                    uses_pdl: false,
-                    ..request(m, 2304, 4096)
+                    kind: GemmKernelKind::GroupedGmm, dtype, output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain, scale_mode, gather_mode: GemmGatherMode::GatheredRows,
+                    groups: 128, persistent: true, uses_pdl: false, ..request(m, 2304, 4096)
                 };
-                let gmm_lp = plan_grouped_gmm_called(
-                    GroupedGemmSpec {
-                        target_sm: TargetSm::Sm103a,
-                        req: gmm_req,
-                        b_kn: false,
-                        b_parts: 1,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
-                        round_pre_act: false,
-                    },
-                    b300,
-                    GroupedCall::default(),
-                )
-                .unwrap()
-                .launch_plan
-                .unwrap();
+                let gmm_lp = plan_grouped_gmm_called(b300_gmm_spec(gmm_req), b300, GroupedCall::default())
+                    .unwrap().launch_plan.unwrap();
                 assert!(
                     crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(gmm_req, gmm_lp),
                     "B300 MoE {dtype:?} M={m} G=128 should select W-as-A, got {gmm_lp:?}",
@@ -17021,46 +16979,21 @@ mod tests {
             }
 
             let skinny_dense_req = GemmPlanRequest {
-                output_dtype: GemmOutputDType::Bf16,
-                persistent: true,
-                uses_pdl: false,
+                output_dtype: GemmOutputDType::Bf16, persistent: true, uses_pdl: false,
                 ..request(16, 4096, 4096)
             };
             // On wide-N single-launch decode (`16x16384x4096`, 1 wave of 64 2-CTA clusters vs 2 waves
             // of 64x64) and on narrow-N SplitPair decode (`16x4096x4096`, Split-K saturating SMs),
             // B300 selects swapped-AB over ordinary 64x64.
             let skinny_wide_req = GemmPlanRequest { n: 16384, ..skinny_dense_req };
-            let skinny_wide_lp = plan_stage4_gemm_with_facts(
-                Stage4GemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req: skinny_wide_req,
-                    b_kn: false,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                b300,
-            )
-            .unwrap()
-            .launch_plan
-            .unwrap();
+            let skinny_wide_lp = plan_stage4_gemm_with_facts(b300_dense_spec(skinny_wide_req), b300)
+                .unwrap().launch_plan.unwrap();
             assert!(
                 crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(skinny_wide_req, skinny_wide_lp),
                 "B300 skinny wide-N dense 16x16384x4096 should select swapped-AB, got {skinny_wide_lp:?}",
             );
             let skinny_pair_lp = crate::codegen::gemm::persistent::plan_stage4_gemm_pair(
-                Stage4GemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req: skinny_dense_req,
-                    b_kn: false,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                b300,
-                Hooks::default(),
+                b300_dense_spec(skinny_dense_req), b300, Hooks::default(),
             )
             .unwrap()
             .expect("B300 skinny 16x4096x4096 should plan a SplitPair")
@@ -17077,50 +17010,31 @@ mod tests {
                 (
                     "M=48 partial-pin 64x256",
                     GemmPlanRequest {
-                        m: 48, n: 16384, k: 4096,
-                        requested_tile_m: 64, requested_tile_n: 256,
+                        m: 48, n: 16384, k: 4096, requested_tile_m: 64, requested_tile_n: 256,
                         ..skinny_dense_req
                     },
-                    true,
-                    None,
+                    true, None,
                 ),
                 (
                     "K=32 small-K BF16 swapped-AB",
                     GemmPlanRequest {
-                        m: 16, n: 16384, k: 32,
-                        requested_tile_m: 16, requested_tile_n: 256,
+                        m: 16, n: 16384, k: 32, requested_tile_m: 16, requested_tile_n: 256,
                         ..skinny_dense_req
                     },
-                    true,
-                    Some(32),
+                    true, Some(32),
                 ),
                 (
                     "K=32 TF32 swapped-AB",
                     GemmPlanRequest {
-                        m: 16, n: 16384, k: 32,
-                        dtype: MmaDType::Tf32, output_dtype: GemmOutputDType::F32,
-                        requested_tile_m: 16, requested_tile_n: 128,
+                        m: 16, n: 16384, k: 32, dtype: MmaDType::Tf32,
+                        output_dtype: GemmOutputDType::F32, requested_tile_m: 16, requested_tile_n: 128,
                         ..skinny_dense_req
                     },
-                    false,
-                    Some(32),
+                    false, Some(32),
                 ),
             ] {
-                let probe_lp = plan_stage4_gemm_with_facts(
-                    Stage4GemmSpec {
-                        target_sm: TargetSm::Sm103a,
-                        req: probe_req,
-                        b_kn: false,
-                        b_parts: 1,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
-                        round_pre_act: false,
-                    },
-                    b300,
-                )
-                .unwrap()
-                .launch_plan
-                .unwrap();
+                let probe_lp = plan_stage4_gemm_with_facts(b300_dense_spec(probe_req), b300)
+                    .unwrap().launch_plan.unwrap();
                 assert!(
                     crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(probe_req, probe_lp)
                         && (!expect_cl2 || probe_lp.uses_cta_group_2)
@@ -17133,26 +17047,10 @@ mod tests {
             // `bw_columns == 32` columns/step (NOT 128), while `64x256x64` at `cl=0` preserves
             // the ordinary legal 1-CTA tile rather than displacing it into 2-CTA swapped-AB.
             let swab_2cta_req = GemmPlanRequest {
-                requested_tile_m: 16,
-                requested_tile_n: 256,
-                requested_tile_k: 64,
-                ..skinny_dense_req
+                requested_tile_m: 16, requested_tile_n: 256, requested_tile_k: 64, ..skinny_dense_req
             };
-            let swab_2cta_lp = plan_stage4_gemm_with_facts(
-                Stage4GemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req: swab_2cta_req,
-                    b_kn: false,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                b300,
-            )
-            .unwrap()
-            .launch_plan
-            .unwrap();
+            let swab_2cta_lp = plan_stage4_gemm_with_facts(b300_dense_spec(swab_2cta_req), b300)
+                .unwrap().launch_plan.unwrap();
             assert!(
                 swab_2cta_lp.uses_cta_group_2
                     && crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(swab_2cta_req, swab_2cta_lp),

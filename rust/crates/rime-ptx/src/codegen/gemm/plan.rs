@@ -4943,17 +4943,9 @@ const fn block_scaled_was_a_tile_k(
 
 #[allow(clippy::too_many_arguments)]
 fn block_scaled_was_a_select_stages(
-    tile_m: u32,
-    requested_stages: u32,
-    stage_stride_bytes: u32,
-    groups: u32,
-    tmem_columns: u32,
-    cta_group: u32,
-    ep_elem_bytes: u32,
-    k_row_bytes: u32,
-    auto_bounds: (u32, u32),
-    single_wave: bool,
-    facts: NvidiaTargetFacts,
+    tile_m: u32, requested_stages: u32, stage_stride_bytes: u32, groups: u32,
+    tmem_columns: u32, cta_group: u32, ep_elem_bytes: u32, k_row_bytes: u32,
+    auto_bounds: (u32, u32), single_wave: bool, facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32), GemmPlanError> {
     if requested_stages > 0 {
         let Some(smem) = block_scaled_was_a_try_stages(
