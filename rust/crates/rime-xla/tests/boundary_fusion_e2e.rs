@@ -2903,3 +2903,226 @@ fn rows_gated_read_gather_row_and_channel_scan_e2e() {
         compile_admitted_replacement(target, rep_w);
     }
 }
+
+#[test]
+fn boundary_fusion_e2e_compiles_dq_dh_cast_decode_merge_and_routed_block_quantize() {
+    let target = DeviceTarget {
+        sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
+    };
+    let opts = RewriteOptions::default();
+
+    // 1. `rime.recurrence_chunk_bwd_dq_dh(wide=true)` + BF16 cast on `results[2]` (`dV_new`).
+    {
+        let mut g = Graph::default();
+        let q = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [2, 128, 4, 64]));
+        let k = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [2, 128, 4, 64]));
+        let do_v = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [2, 128, 4, 64]));
+        let dec = add_param(&mut g, 3, Shape::new(FusionDtype::F32, [2, 128, 4]));
+        let dhf = add_param(&mut g, 4, Shape::new(FusionDtype::F32, [2, 4, 64, 64]));
+        let bwd = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.recurrence_chunk_bwd_dq_dh".into(),
+                version: 1,
+                attrs: vec![
+                    ("decay".into(), AttrVal::Str("per_head".into())),
+                    ("delta_rule".into(), AttrVal::Bool(false)),
+                    ("has_state_out".into(), AttrVal::Bool(true)),
+                    ("wide".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![q, k, do_v, dec, dhf],
+            vec![
+                Shape::new(FusionDtype::F32, [2, 4, 2, 64, 64]),
+                Shape::new(FusionDtype::F32, [2, 4, 64, 64]),
+                Shape::new(FusionDtype::F32, [2, 128, 4, 64]),
+            ],
+        );
+        let cast = add_node(&mut g, Op::Convert, vec![bwd[2]], vec![Shape::new(FusionDtype::Bf16, [2, 128, 4, 64])])[0];
+        g.outputs = vec![bwd[0], bwd[1], cast];
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("dq_dh trailing cast");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, v)| k == "wide" && *v == AttrVal::Bool(false)));
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 2. `rime.attention_decode_merge` ungated BF16 cast + gated (`Sq=1` and `Sq=4` BSHD + sinks).
+    for (sq, with_gate) in [(1u64, false), (1u64, true), (4u64, true)] {
+        let mut g = Graph::default();
+        let po = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [8, sq, 4, 64]));
+        let plse = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [8, sq, 4]));
+        let sinks = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [4]));
+        let m = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.attention_decode_merge".into(),
+                version: 1,
+                attrs: vec![("sinks".into(), AttrVal::Str("head".into()))],
+            },
+            vec![po, plse, sinks],
+            vec![Shape::new(FusionDtype::F32, [8, sq, 64]), Shape::new(FusionDtype::F32, [8, sq])],
+        );
+        let f32_out = if with_gate {
+            let gate4 = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [2, sq, 4, 64]));
+            let gate3 = if sq == 1 {
+                add_node(&mut g, Op::Reshape, vec![gate4], vec![Shape::new(FusionDtype::Bf16, [8, sq, 64])])[0]
+            } else {
+                to_bhsd_3d(&mut g, gate4, FusionDtype::Bf16, 2, sq, 4, 64)
+            };
+            let gf = add_node(&mut g, Op::Convert, vec![gate3], vec![Shape::new(FusionDtype::F32, [8, sq, 64])])[0];
+            let gs = add_node(&mut g, Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(FusionDtype::F32, [8, sq, 64])])[0];
+            add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![m[0], gs], vec![Shape::new(FusionDtype::F32, [8, sq, 64])])[0]
+        } else {
+            m[0]
+        };
+        let cast = add_node(&mut g, Op::Convert, vec![f32_out], vec![Shape::new(FusionDtype::Bf16, [8, sq, 64])])[0];
+        g.outputs = vec![cast, m[1]];
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("decode_merge fusion");
+        let [rep] = &plan.replacements[..] else { panic!("sq={sq} gate={with_gate}: {plan:?}") };
+        assert_eq!(rep.results[0].dtype, FusionDtype::Bf16);
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 3. Packed 2-part gated + routing-weight MoE quantization on NVFP4 `per_row_46_mae=true`
+    //    (with `keep_activation=true, kept_dtype="f32"`) and MXFP8 `ceil_pow2_scale=true`, plus
+    //    packed `rime.swiglu` -> NVFP4 `per_row_46_mae=true` and 3D `batched=true` prologue.
+    for (is_nvfp4, accurate) in [(true, false), (true, true), (false, false)] {
+        let mut g = Graph::default();
+        let packed = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [64, 512]));
+        let rw = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [64]));
+        let s0 = add_node(
+            &mut g,
+            Op::Slice { starts: vec![0, 0], limits: vec![64, 256], strides: vec![1, 1] },
+            vec![packed],
+            vec![Shape::new(FusionDtype::Bf16, [64, 256])],
+        )[0];
+        let s1 = add_node(
+            &mut g,
+            Op::Slice { starts: vec![0, 256], limits: vec![64, 512], strides: vec![1, 1] },
+            vec![packed],
+            vec![Shape::new(FusionDtype::Bf16, [64, 256])],
+        )[0];
+        let gf = add_node(&mut g, Op::Convert, vec![s0], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let uf = add_node(&mut g, Op::Convert, vec![s1], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let silu = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![gf], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let prod = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![silu, uf], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let rw_b = add_node(&mut g, Op::Broadcast { dims: vec![0] }, vec![rw], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let act = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![prod, rw_b], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let (attrs, res_shapes) = if is_nvfp4 {
+            (
+                vec![
+                    ("format".into(), AttrVal::Str("nvfp4".into())),
+                    ("per_row_46_mae".into(), AttrVal::Bool(true)),
+                ],
+                vec![
+                    Shape::new(FusionDtype::U8, [64, 128]),
+                    Shape::new(FusionDtype::F8E4M3Fn, [64, 16]),
+                    Shape::new(FusionDtype::F32, [64]),
+                ],
+            )
+        } else {
+            (
+                vec![
+                    ("format".into(), AttrVal::Str("mxfp8".into())),
+                    ("ceil_pow2_scale".into(), AttrVal::Bool(true)),
+                ],
+                vec![
+                    Shape::new(FusionDtype::F8E4M3Fn, [64, 256]),
+                    Shape::new(FusionDtype::F8E8M0Fnu, [64, 8]),
+                ],
+            )
+        };
+        let bq = add_node(
+            &mut g,
+            Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs },
+            vec![act],
+            res_shapes,
+        );
+        g.outputs = if is_nvfp4 { vec![bq[0], bq[1], bq[2], act] } else { bq };
+        let run_opts = RewriteOptions { accurate, ..opts };
+        let plan = rewrite_graph_admitted(&g, target, &run_opts).expect("2-part routed block_quantize");
+        let [rep] = &plan.replacements[..] else { panic!("is_nvfp4={is_nvfp4} accurate={accurate}: {plan:?}") };
+        assert_eq!(rep.composite_name, "rime.block_quantize");
+        assert!(rep.attrs.iter().any(|(k, v)| k == "input_parts" && *v == AttrVal::I64(2)));
+        assert_eq!(
+            rep.attrs.iter().any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)),
+            accurate
+        );
+        assert_eq!(rep.operands.len(), 2);
+        assert_eq!(rep.operands[0].value, Some(packed));
+        assert_eq!(rep.operands[1].value, Some(rw));
+        let planned = plan_replacement(target, rep).unwrap().unwrap();
+        let (rime_xla::stage4_rows::Stage4RowsPlan::BlockQuantize { spec, opts: bq_opts, .. }, _, _) =
+            rime_xla::stage4_rows::Stage4RowsPlan::decode(&planned.backend_config).unwrap()
+        else {
+            panic!("expected BlockQuantize Stage4RowsPlan");
+        };
+        assert_eq!(spec.accurate, accurate);
+        assert_eq!(bq_opts.input_parts, 2);
+        assert_eq!(bq_opts.per_row_46_mae, is_nvfp4);
+        assert_eq!(bq_opts.ceil_pow2_scale, !is_nvfp4);
+        compile_admitted_replacement(target, rep);
+    }
+    {
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [64, 512]));
+        let sw = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.swiglu".into(),
+                version: 1,
+                attrs: vec![("layout".into(), AttrVal::Str("packed".into()))],
+            },
+            vec![x],
+            vec![Shape::new(FusionDtype::Bf16, [64, 256])],
+        )[0];
+        let bq = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.block_quantize".into(),
+                version: 1,
+                attrs: vec![
+                    ("format".into(), AttrVal::Str("nvfp4".into())),
+                    ("per_row_46_mae".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![sw],
+            vec![
+                Shape::new(FusionDtype::U8, [64, 128]),
+                Shape::new(FusionDtype::F8E4M3Fn, [64, 16]),
+                Shape::new(FusionDtype::F32, [64]),
+            ],
+        );
+        g.outputs = bq;
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("swiglu -> nvfp4 pr46");
+        let [rep] = &plan.replacements[..] else { panic!("swiglu -> pr46: {plan:?}") };
+        compile_admitted_replacement(target, rep);
+    }
+    {
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [2, 32, 128]));
+        let y = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![x], vec![Shape::new(FusionDtype::Bf16, [2, 32, 128])])[0];
+        let bq = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.block_quantize".into(),
+                version: 1,
+                attrs: vec![
+                    ("format".into(), AttrVal::Str("mxfp8".into())),
+                    ("batched".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![y],
+            vec![
+                Shape::new(FusionDtype::F8E4M3Fn, [2, 32, 128]),
+                Shape::new(FusionDtype::F8E8M0Fnu, [2, 32, 4]),
+            ],
+        );
+        g.outputs = bq;
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("batched side-free prologue");
+        let [rep] = &plan.replacements[..] else { panic!("batched prologue: {plan:?}") };
+        compile_admitted_replacement(target, rep);
+    }
+}

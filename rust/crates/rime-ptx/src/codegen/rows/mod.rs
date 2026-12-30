@@ -5412,6 +5412,250 @@ mod tests {
             )
             .unwrap();
             audit_kernel_ir(&k_g4.module.kernels[0]).unwrap();
+            // MXFP8 `ceil_pow2_scale = true` (vLLM `ceil_pow2(amax * fp32(1/448))`, no 1e-4 floor):
+            // exact power-of-two preservation, subnormal `(2^-127, 2^-126) -> e=1`, zero block -> 0,
+            // infinite amax -> `e=254` & `+/-448`, NaN block -> `e=255` & NaN kept / finite zeroed,
+            // plus 2-part gated prologue with `[rows]` fp32 routing-weight side & protocol audit.
+            let k_cp2_f32 = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, ..base_bq },
+                BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
+                f,
+            )
+            .unwrap();
+            let k_ocp_f32 = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, ..base_bq },
+                BlockQuantizeOptions::default(),
+                f,
+            )
+            .unwrap();
+            assert_ne!(
+                k_cp2_f32.module.kernels[0].name, k_ocp_f32.module.kernels[0].name,
+                "ceil_pow2_scale must disambiguate kernel symbol from OCP default"
+            );
+            audit_kernel_ir(&k_cp2_f32.module.kernels[0]).unwrap();
+            assert!(emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, ..base_bq },
+                BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
+                f,
+            )
+            .is_err());
+            assert!(emit_block_quantize_ptx_with_options(
+                base_bq,
+                BlockQuantizeOptions { scale_group_blocks: 4, ceil_pow2_scale: true, ..Default::default() },
+                f,
+            )
+            .is_err());
+            let k_cp2_dual = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, dual_orientation: true, ..base_bq },
+                BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
+                f,
+            )
+            .unwrap();
+            let k_ocp_dual = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, dual_orientation: true, ..base_bq },
+                BlockQuantizeOptions::default(),
+                f,
+            )
+            .unwrap();
+            assert_ne!(
+                k_cp2_dual.module.kernels[0].name, k_ocp_dual.module.kernels[0].name,
+                "dual_orientation ceil_pow2_scale must disambiguate kernel symbol from OCP default"
+            );
+            audit_kernel_ir(&k_cp2_dual.module.kernels[0]).unwrap();
+            if bq_sm == TargetSm::Sm100a {
+                let audited = crate::codegen::protocol::audit_protocol(
+                    &k_cp2_f32.module.kernels[0], &k_cp2_f32.formal_abi, f, k_cp2_f32.turns,
+                )
+                .expect("ceil_pow2_scale protocol audit");
+                assert!(audited.defects.is_empty(), "ceil_pow2_scale defects: {:?}", audited.defects);
+                let cp2_ref = |vals: &[f32]| -> (Vec<u8>, Vec<u8>) {
+                    let mut codes = vec![0u8; vals.len()];
+                    let mut scales = vec![0u8; vals.len() / 32];
+                    for (b, chunk) in vals.as_chunks::<32>().0.iter().enumerate() {
+                        let mut amax = 0.0f32;
+                        let mut has_nan = false;
+                        for &v in chunk {
+                            if v.is_nan() {
+                                has_nan = true;
+                            } else {
+                                amax = amax.max(v.abs());
+                            }
+                        }
+                        let (e, inv) = if has_nan {
+                            (255u8, 0.0f32)
+                        } else {
+                            let raw = amax * (1.0f32 / 448.0f32);
+                            let rbits = raw.to_bits();
+                            let e = if rbits <= 0x0040_0000 {
+                                0u32
+                            } else {
+                                (((rbits.wrapping_add(0x007f_ffff)) & 0x7f80_0000) >> 23).min(254)
+                            };
+                            let inv = match e {
+                                0 => f32::from_bits(0x7f00_0000),
+                                254 => f32::from_bits(0x0040_0000),
+                                _ => f32::from_bits((254 - e) << 23),
+                            };
+                            (e as u8, inv)
+                        };
+                        scales[b] = e;
+                        for (i, &v) in chunk.iter().enumerate() {
+                            codes[b * 32 + i] = f32_to_e4m3fn_satfinite(v * inv);
+                        }
+                    }
+                    (codes, scales)
+                };
+                // 8 blocks of 32 = 256 cols covering every boundary case.
+                let mut edge_x = vec![0.0f32; 256];
+                // blk 0: all zeros -> e=0, codes=0
+                // blk 1: raw == 2^-127 exactly (1.75 * 2^-119) -> e=0, inv=2^127, code=+448 (0x7e)
+                edge_x[32] = f32::from_bits(0x0460_0000);
+                edge_x[33] = -f32::from_bits(0x0460_0000);
+                // blk 2: raw in (2^-127, 2^-126) (2^-118) -> e=1, inv=2^126, code=256 (0x70)
+                edge_x[64] = f32::from_bits(0x0480_0000);
+                // blk 3: raw == 2^-126 exactly (1.75 * 2^-118) -> e=1, inv=2^126, code=+448 (0x7e)
+                edge_x[96] = f32::from_bits(0x04e0_0000);
+                // blk 4: exact power of two raw == 1.0 (448.0) -> e=127, code=+448 (0x7e)
+                edge_x[128] = 448.0;
+                edge_x[129] = -224.0;
+                // blk 5: non-power-of-two 450.0 -> ceil_pow2 e=128 (vs OCP e=127!)
+                edge_x[160] = 450.0;
+                edge_x[161] = -100.0;
+                // blk 6: infinite amax -> e=254, +inf->+448, -inf->-448, f32::MAX->2.0, 0->0
+                edge_x[192] = f32::INFINITY;
+                edge_x[193] = f32::NEG_INFINITY;
+                edge_x[194] = f32::MAX;
+                edge_x[195] = 0.0;
+                // blk 7: NaN block -> e=255, NaN->0x7f, finite->0
+                edge_x[224] = f32::NAN;
+                edge_x[225] = 3.5;
+                edge_x[226] = -7.25;
+                let (want_cp2_c, want_cp2_s) = cp2_ref(&edge_x);
+                assert_eq!(want_cp2_s, vec![0, 0, 1, 1, 127, 128, 254, 255]);
+                assert_eq!(want_cp2_c[192], 0x7e); // +inf -> +448
+                assert_eq!(want_cp2_c[193], 0xfe); // -inf -> -448
+                assert_eq!(want_cp2_c[224], 0x7f); // NaN kept
+                assert_eq!(want_cp2_c[225] & 0x7f, 0); // finite zeroed
+                assert_eq!(want_cp2_c[226] & 0x7f, 0); // finite zeroed
+
+                let run_mx = |kern: &crate::codegen::ir::GeneratedKernel| {
+                    run_ptx_grid(
+                        &kern.ptx_text,
+                        [1, (256 / kern.threads_per_block).max(1)],
+                        kern.threads_per_block,
+                        kern.smem_bytes,
+                        &[
+                            ("p_x", ParamVal::Buf(0)),
+                            ("p_codes", ParamVal::Buf(1)),
+                            ("p_scales", ParamVal::Buf(2)),
+                            ("p_rows", ParamVal::U32(1)),
+                            ("p_cols", ParamVal::U32(256)),
+                        ],
+                        vec![f32_bytes(&edge_x), vec![0u8; 256], vec![0u8; 8]],
+                    )
+                };
+                let res_cp2 = run_mx(&k_cp2_f32);
+                assert_eq!(res_cp2.buffers[2], want_cp2_s, "ceil_pow2_scale scales mismatch");
+                assert_eq!(res_cp2.buffers[1], want_cp2_c, "ceil_pow2_scale codes mismatch");
+                // Confirm OCP default is untouched (block 5 amax=450 floors to e=127, not 128).
+                let res_ocp = run_mx(&k_ocp_f32);
+                assert_eq!(res_ocp.buffers[2][5], 127, "OCP default must stay floor exponent 127 for 450.0");
+
+                // 2-part gated prologue + `[rows]` fp32 routing-weight side under `ceil_pow2_scale=true`.
+                let mut rb = Builder::new(2);
+                let rl0 = rb.lane(0).unwrap();
+                let rl1 = rb.lane(1).unwrap();
+                let rprod = rb.binary(Binary::Mul, rl0, rl1).unwrap();
+                let rw = rb.side(HookDtype::F32, Index::ROW).unwrap();
+                let rout = rb.binary(Binary::Mul, rprod, rw).unwrap();
+                rb.output(rout, HookDtype::F32).unwrap();
+                let rpro = rb.finish().unwrap();
+                let k_cp2_pro = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec { threads_per_block: 64, ..base_bq },
+                    BlockQuantizeOptions {
+                        prologue: Some(&rpro),
+                        input_parts: 2,
+                        ceil_pow2_scale: true,
+                        ..Default::default()
+                    },
+                    f,
+                )
+                .unwrap();
+                audit_kernel_ir(&k_cp2_pro.module.kernels[0]).unwrap();
+                let (pr_r, pr_c) = (2usize, 64usize);
+                let rw_vals = vec![0.75f32, 1.5f32];
+                let mut pr_x = vec![0.0f32; pr_r * 2 * pr_c];
+                let mut pr_eff = vec![0.0f32; pr_r * pr_c];
+                for r in 0..pr_r {
+                    for c in 0..pr_c {
+                        let a = bf16_to_f32(f32_to_bf16((((r * 19 + c * 7 + 3) % 23) as f32 - 11.0) * 0.5));
+                        let b = bf16_to_f32(f32_to_bf16((((r * 13 + c * 11 + 5) % 19) as f32 - 9.0) * 0.4));
+                        pr_x[r * 2 * pr_c + c] = a;
+                        pr_x[r * 2 * pr_c + pr_c + c] = b;
+                        pr_eff[r * pr_c + c] = (a * b) * rw_vals[r];
+                    }
+                }
+                let (want_pc, want_ps) = cp2_ref(&pr_eff);
+                let res_pro = run_ptx_grid(
+                    &k_cp2_pro.ptx_text,
+                    [pr_r as u32, 1],
+                    k_cp2_pro.threads_per_block,
+                    k_cp2_pro.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_hook_a0", ParamVal::Buf(1)),
+                        ("p_codes", ParamVal::Buf(2)),
+                        ("p_scales", ParamVal::Buf(3)),
+                        ("p_rows", ParamVal::U32(pr_r as u32)),
+                        ("p_cols", ParamVal::U32(pr_c as u32)),
+                    ],
+                    vec![bf16_bytes(&pr_x), f32_bytes(&rw_vals), vec![0u8; pr_r * pr_c], vec![0u8; pr_r * (pr_c / 32)]],
+                );
+                assert_eq!(res_pro.buffers[3], want_ps, "ceil_pow2_scale prologue scales mismatch");
+                assert_eq!(res_pro.buffers[2], want_pc, "ceil_pow2_scale prologue codes mismatch");
+
+                // Dual-orientation MXFP8 (`dual_orientation = true`, `ceil_pow2_scale = true`)
+                // applies ceil-pow2 scales to both row and transposed column outputs cleanly.
+                let dual_audited = crate::codegen::protocol::audit_protocol(
+                    &k_cp2_dual.module.kernels[0], &k_cp2_dual.formal_abi, f, k_cp2_dual.turns,
+                )
+                .expect("dual_orientation ceil_pow2_scale protocol audit");
+                assert!(dual_audited.defects.is_empty(), "dual ceil_pow2_scale defects: {:?}", dual_audited.defects);
+                let mut dual_x = vec![0.0f32; 32 * 32];
+                dual_x[0] = 450.0; // row 0 & col 0 -> ceil_pow2 e=128 (OCP would emit 127)
+                dual_x[1] = -200.0;
+                dual_x[32 + 1] = f32::INFINITY; // row 1 & col 1 -> e=254, +inf -> +448
+                dual_x[2 * 32 + 2] = f32::NAN; // row 2 & col 2 -> e=255, NaN kept & finite zeroed
+                dual_x[2 * 32 + 3] = 5.0;
+                let mut dual_x_t = vec![0.0f32; 32 * 32];
+                for r in 0..32 {
+                    for c in 0..32 {
+                        dual_x_t[c * 32 + r] = dual_x[r * 32 + c];
+                    }
+                }
+                let (want_rc, want_rs) = cp2_ref(&dual_x);
+                let (want_cc, want_cs) = cp2_ref(&dual_x_t);
+                let res_dual = run_ptx_grid(
+                    &k_cp2_dual.ptx_text,
+                    [1, 1],
+                    k_cp2_dual.threads_per_block,
+                    k_cp2_dual.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_codes_r", ParamVal::Buf(1)),
+                        ("p_scales_r", ParamVal::Buf(2)),
+                        ("p_codes_c", ParamVal::Buf(3)),
+                        ("p_scales_c", ParamVal::Buf(4)),
+                        ("p_rows", ParamVal::U32(32)),
+                        ("p_cols", ParamVal::U32(32)),
+                    ],
+                    vec![f32_bytes(&dual_x), vec![0u8; 1024], vec![0u8; 32], vec![0u8; 1024], vec![0u8; 32]],
+                );
+                assert_eq!(res_dual.buffers[2], want_rs, "dual ceil_pow2_scale row scales mismatch");
+                assert_eq!(res_dual.buffers[1], want_rc, "dual ceil_pow2_scale row codes mismatch");
+                assert_eq!(res_dual.buffers[4], want_cs, "dual ceil_pow2_scale col scales mismatch");
+                assert_eq!(res_dual.buffers[3], want_cc, "dual ceil_pow2_scale col codes mismatch");
+            }
             // Bit-exact simulator check for NVFP4 multi-term residual slices (`[0, 1, 0]`)
             // against `bits.nvfp4_slices` Dekker-split reference on Blackwell (`sm_100a`).
             if bq_sm == TargetSm::Sm100a {
@@ -8862,6 +9106,114 @@ mod tests {
                 4 * 2 + 1,
                 "4-stream Parted(F32)+Row(Bf16) must drain via 9 v4.b32 stores within hardware reg budget"
             );
+            // 4-stream `Parted(Bf16)` + `RowSums(F32)` backward must pass `audit_protocol` (incl.
+            // `CoalescedStores` across >=2 rows on both `dpre` and `RowSums`) and agree across
+            // aligned and misaligned (`+4`) `p_dpre`/`p_hook_o1` buffers.
+            if cols == 8 && !accurate {
+                let cot_4rs = {
+                    let mut b = Builder::new(4);
+                    let ls: Vec<_> = (0..4u8).map(|s| b.lane(s).unwrap()).collect();
+                    for &l in &ls {
+                        b.output(l, HookDtype::Bf16).unwrap();
+                    }
+                    for &l in &ls {
+                        b.output(l, HookDtype::F32).unwrap();
+                    }
+                    b.finish().unwrap()
+                };
+                let outs_4rs = [CollapsedHookOut::Parted(HookDtype::Bf16), CollapsedHookOut::RowSums(HookDtype::F32)];
+                let kb_4rs = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec { streams: 4, threads_per_block: 64, ..bwd_spec },
+                    CollapsedHooks { cotangent: Some((&cot_4rs, &outs_4rs)), ..Default::default() },
+                    b200,
+                )
+                .unwrap();
+                let audited_4rs = crate::codegen::protocol::audit_protocol(
+                    &kb_4rs.module.kernels[0], &kb_4rs.formal_abi, b200, kb_4rs.turns,
+                )
+                .expect("4-stream mhc_collapsed_norm bwd must pass protocol audit");
+                assert!(
+                    audited_4rs.defects.is_empty(),
+                    "4-stream mhc_collapsed_norm bwd must have zero overlap/CoalescedStores defects: {:?}",
+                    audited_4rs.defects
+                );
+                let run_4rs = |off_dp: usize, off_rs: usize| {
+                    let st4 = bf16_bytes(&vec![0.5f32; rows * 4 * cols]);
+                    let pre4 = f32_bytes(&[0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25]);
+                    let params = [
+                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
+                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
+                        ("p_dpre", if off_dp == 0 { ParamVal::Buf(5) } else { ParamVal::BufFrom(5, off_dp) }),
+                        ("p_dw", ParamVal::Buf(6)), ("p_hook_o0", ParamVal::Buf(7)),
+                        ("p_hook_o1", if off_rs == 0 { ParamVal::Buf(8) } else { ParamVal::BufFrom(8, off_rs) }),
+                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                    ];
+                    run_ptx_grid(
+                        &kb_4rs.ptx_text, [rows as u32, 1], kb_4rs.threads_per_block, kb_4rs.smem_bytes, &params,
+                        vec![
+                            st4, pre4, dy_b.clone(), msq_b.clone(), w_b.clone(),
+                            vec![0x5Au8; off_dp + rows * 4 * 4], vec![0u8; rows * cols * 4],
+                            vec![0u8; rows * 4 * cols * 2], vec![0x5Au8; off_rs + rows * 4 * 4],
+                        ],
+                    )
+                };
+                let r_al = run_4rs(0, 0);
+                let r_mis = run_4rs(4, 4);
+                assert_eq!(&r_mis.buffers[5][..4], &[0x5Au8; 4]);
+                assert_eq!(&r_mis.buffers[5][4..], &r_al.buffers[5][..], "4-stream misaligned dpre mismatch");
+                assert_eq!(&r_mis.buffers[8][..4], &[0x5Au8; 4]);
+                assert_eq!(&r_mis.buffers[8][4..], &r_al.buffers[8][..], "4-stream misaligned RowSums mismatch");
+
+                // 16-stream `RowSums(F8E4M3)` (16 B/row) must also pass `audit_protocol`
+                // (`CoalescedStores` via packed `v4.b32` FP8 drains) and match aligned vs `+1` unaligned.
+                let cot_16fp8 = {
+                    let mut b = Builder::new(16);
+                    for s in 0..16u8 {
+                        let l = b.lane(s).unwrap();
+                        b.output(l, HookDtype::F8E4M3).unwrap();
+                    }
+                    b.finish().unwrap()
+                };
+                let outs_16fp8 = [CollapsedHookOut::RowSums(HookDtype::F8E4M3)];
+                let kb_16fp8 = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec { streams: 16, threads_per_block: 64, ..bwd_spec },
+                    CollapsedHooks { cotangent: Some((&cot_16fp8, &outs_16fp8)), ..Default::default() },
+                    b200,
+                )
+                .unwrap();
+                let aud_16fp8 = crate::codegen::protocol::audit_protocol(
+                    &kb_16fp8.module.kernels[0], &kb_16fp8.formal_abi, b200, kb_16fp8.turns,
+                )
+                .expect("16-stream FP8 RowSums bwd must pass protocol audit");
+                assert!(
+                    aud_16fp8.defects.is_empty(),
+                    "16-stream FP8 RowSums bwd must have zero CoalescedStores defects: {:?}",
+                    aud_16fp8.defects
+                );
+                let run_16fp8 = |off_rs: usize| {
+                    let st16 = bf16_bytes(&(0..rows * 16 * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect::<Vec<_>>());
+                    let pre16 = f32_bytes(&(0..rows * 16).map(|i| 0.1 + 0.05 * ((i % 5) as f32)).collect::<Vec<_>>());
+                    let params = [
+                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
+                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
+                        ("p_dpre", ParamVal::Buf(5)), ("p_dw", ParamVal::Buf(6)),
+                        ("p_hook_o0", if off_rs == 0 { ParamVal::Buf(7) } else { ParamVal::BufFrom(7, off_rs) }),
+                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                    ];
+                    run_ptx_grid(
+                        &kb_16fp8.ptx_text, [rows as u32, 1], kb_16fp8.threads_per_block, kb_16fp8.smem_bytes, &params,
+                        vec![
+                            st16, pre16, dy_b.clone(), msq_b.clone(), w_b.clone(),
+                            vec![0u8; rows * 16 * 4], vec![0u8; rows * cols * 4],
+                            vec![0x5Au8; off_rs + rows * 16],
+                        ],
+                    )
+                };
+                let fp8_al = run_16fp8(0);
+                let fp8_mis = run_16fp8(1);
+                assert_eq!(fp8_mis.buffers[7][0], 0x5Au8);
+                assert_eq!(&fp8_mis.buffers[7][1..], &fp8_al.buffers[7][..], "16-stream misaligned FP8 RowSums mismatch");
+            }
             let rb_mix = run_bwd(
                 &kb_mix, true, Some(0), cot_bufs(vec![0u8; rows * streams * cols * 4], vec![0u8; rows * cols * 2]), rows, cols,
             );
@@ -9308,18 +9660,48 @@ mod tests {
             emit_mixed_sources_ptx_with_options(mk_spec(64, 256), tbl_opts, b200).unwrap().module.kernels[0].name,
         );
 
+        // Tight-SMEM `want_dweights` boundary: `Sm86` 256t with `table_rows=25000` leaves exactly
+        // one 1024 B `dweights` tile past the base head; verify exact planning on `sm86` and full
+        // emission + protocol certification on an isomorphic small-trip tight budget (`1408 B`,
+        // `table_rows=8`, `k_tile=1`) so the symbolic protocol audit finishes in milliseconds.
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let tight_spec = MixedSourcesSpec {
+            target_sm: TargetSm::Sm86,
+            sources: 4,
+            threads_per_block: 256,
+            row_width_hint: 0,
+            ..mk_spec(256, 0)
+        };
+        let tight_opts = MixedSourcesOptions {
+            backward: true,
+            last_partial: false,
+            emit_stream: true,
+            table_rows: 25_000,
+            want_dweights: true,
+        };
+        let tight_plan = plan_mixed_sources_with_options(tight_spec, tight_opts, sm86).unwrap();
+        assert!(tight_plan.formal_abi.smem_bytes <= sm86.max_smem_bytes);
+        let small_tight_facts = NvidiaTargetFacts { max_smem_bytes: 1_408, ..sm86 };
+        let small_tight_opts = MixedSourcesOptions { table_rows: 8, ..tight_opts };
+        let tight_k = emit_mixed_sources_ptx_with_options(tight_spec, small_tight_opts, small_tight_facts).unwrap();
+        assert!(tight_k.smem_bytes <= small_tight_facts.max_smem_bytes);
+        audit_kernel_ir(&tight_k.module.kernels[0]).unwrap();
+
         // 1. Aligned vector (`v4.f32`/`v2.b32`) vs misaligned-`p_query` (`BufFrom(pad=4)`) scalar
         //    fallback across BF16/F16/F32, Anchored/Mixture, shifted/unshifted, last_partial,
-        //    emit_stream, and table-folded + `want_dweights`: every output buffer must be bitwise equal.
-        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols) in &[
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize),
-            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12),
-            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5),
+        //    emit_stream, hardware-derived `pass1_batch > 4` (`sources = 6` in 1 chunk and
+        //    `sources = 9` across 2 uneven chunks `5 + 4` at `64t`), and table-folded +
+        //    `want_dweights`: every output buffer must be bitwise equal.
+        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols, n_src, threads) in &[
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize, 3usize, 32u32),
+            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12, 3, 32),
+            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 6, 64),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 9, 64),
         ] {
             let rows = 2usize;
-            let n_src = 3usize;
             let exp_n = if last_partial { n_src - 1 } else { n_src };
             let r_tbl = if table_rows > 0 { table_rows as usize } else { rows };
             let is_anch = matches!(kind, MixedSourcesKind::Anchored);
@@ -9335,7 +9717,7 @@ mod tests {
             let starts: Vec<f32> = (0..n_src).map(|i| 0.2 + 0.15 * (i as f32)).collect();
             let bias: Vec<f32> = (0..r_tbl * n_src * cols).map(|i| (((i * 3 + 2) % 13) as f32 - 6.0) * 0.125).collect();
             let known: Vec<f32> = (0..r_tbl * n_src).map(|i| 0.1 * ((i % 7) as f32 - 3.0)).collect();
-            let valid: Vec<f32> = vec![1.0, 1.0, 1.0];
+            let valid: Vec<f32> = vec![1.0; n_src];
             let state: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 11 + 1) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
             let anchor: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 13 + 5) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
             let dout: Vec<f32> = (0..rows * cols)
@@ -9362,8 +9744,25 @@ mod tests {
                 shifted,
                 accurate: false,
                 uses_pdl: false,
-                threads_per_block: 32,
+                threads_per_block: threads,
                 row_width_hint: cols as u32,
+            };
+            let count_bar_sync = |k: &crate::codegen::ir::GeneratedKernel| {
+                k.module.kernels[0]
+                    .body
+                    .stmts()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            crate::codegen::inst::PtxStmt::Op {
+                                inst: crate::codegen::inst::PtxInst::BarSync { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .count()
             };
             for backward in [false, true] {
                 let opts = MixedSourcesOptions {
@@ -9374,6 +9773,16 @@ mod tests {
                     want_dweights: backward && table_rows > 0,
                 };
                 let k = emit_mixed_sources_ptx_with_options(spec, opts, b200).unwrap();
+                if threads == 64 && backward && (n_src == 6 || n_src == 9) {
+                    // `n_src = 6` fits in one hardware-derived Pass-1 chunk (`<= 4` `bar.sync`);
+                    // `n_src = 9` splits into two balanced chunks `5 + 4` (`<= 5` `bar.sync`).
+                    let max_bars = if n_src == 6 { 4 } else { 5 };
+                    assert!(
+                        count_bar_sync(&k) <= max_bars,
+                        "batched MixedSources bwd (n_src={n_src}) must collapse Pass-1 barriers: got {} > {max_bars}",
+                        count_bar_sync(&k)
+                    );
+                }
                 let run_ms = |misalign_q: bool| -> Vec<Vec<u8>> {
                     let mut params: Vec<(&str, ParamVal)> = Vec::new();
                     let mut bufs: Vec<Vec<u8>> = Vec::new();

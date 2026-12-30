@@ -43,6 +43,9 @@ pub(crate) enum Copies<'a> {
     TmaWithScalar { bars: &'a str, bar: &'a str },
     /// Every thread issues `cp.async`. `tensor_cores` read the stages through the asynchronous proxy.
     CpAsync { tensor_cores: bool },
+    /// Every thread fills the stage with synchronous global loads and shared stores (`stages == 1`,
+    /// e.g. widened mixed-IO tiles where hardware `cp.async` cannot convert element widths).
+    Sync,
 }
 
 /// Barriers of an [`emit_split_ring`]: registers with the address of the first of each kind.
@@ -409,12 +412,16 @@ fn emit_ring_walk(
             }
             body.push("bar.sync 0;".into());
         }
+        Copies::Sync => {
+            body.push("bar.sync 0;".into());
+        }
     }
     step(body);
     // The stage changes hands between the proxies unless both sides use the same one.
     let crosses = match copies {
         Copies::Tma { .. } | Copies::TmaWithScalar { .. } => true,
         Copies::CpAsync { tensor_cores } => tensor_cores,
+        Copies::Sync => false,
     };
     emit_slot_release(body, crosses);
     ring.emit_refill(body, copies, load, tag);

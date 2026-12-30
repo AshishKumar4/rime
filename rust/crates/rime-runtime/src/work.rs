@@ -176,13 +176,8 @@ pub(crate) fn fill_node(
     byte: u8,
     bytes: u64,
 ) -> sys::CUgraphNodeParams {
-    let (element_size, width, value) = if address.is_multiple_of(4) && bytes.is_multiple_of(4) {
-        (4, (bytes / 4) as usize, u32::from_ne_bytes([byte; 4]))
-    } else if address.is_multiple_of(2) && bytes.is_multiple_of(2) {
-        (2, (bytes / 2) as usize, u32::from(u16::from_ne_bytes([byte; 2])))
-    } else {
-        (1, bytes as usize, u32::from(byte))
-    };
+    let (element_size, width, value) = crate::runtime_abi::plan_fill_params(address, byte, bytes)
+        .expect("fill span fits in usize");
     let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMSET);
     node.__bindgen_anon_1.memset = sys::CUDA_MEMSET_NODE_PARAMS_v2 {
         dst: address,

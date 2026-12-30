@@ -312,6 +312,12 @@ pub struct Stage4RecurrencePlan {
     /// Emit per-token natural-log step decay gradients directly (`step_decay`, `PerHead`
     /// `ChunkBwdWyKey` and `ChunkWuBwd`); false emits cumulative-exponent gradients.
     pub step_decay: bool,
+    /// Keep shared tiles, state/score tapes, and contractions in FP32 while global token I/O
+    /// stays in `io_dtype` (`ChunkFwdH`, `ChunkFwdO`, `ChunkBwdDqDh`, `ChunkBwdWyKey`).
+    pub whole: bool,
+    /// Interpret `p_g` as natural-log per-token decay steps `a_t <= 0` (`PerHead` only), forming
+    /// intra-chunk exponents as zero-subtraction sums of steps inside each chunk.
+    pub step_exponents: bool,
     /// Scale the unrounded bf16 query with its per-head gate in the state adjoint.
     pub query_scale_bits: u32,
     pub max_smem_bytes: u32,
@@ -449,6 +455,8 @@ impl Stage4RecurrencePlan {
             wide: false,
             own: false,
             step_decay: false,
+            whole: false,
+            step_exponents: false,
             query_scale_bits: 1.0f32.to_bits(),
             max_smem_bytes,
             sm_count,
@@ -492,11 +500,33 @@ impl Stage4RecurrencePlan {
             query_tape: self.prescaled.query,
             own: self.own,
             step_decay: self.step_decay,
+            step_exponents: self.step_exponents,
             req: self.to_plan_request(),
         }
     }
 
     fn validate_self(&self) -> Result<(), String> {
+        if self.whole
+            && (!matches!(
+                self.kind,
+                Stage4RecurrenceKind::ChunkFwdH
+                    | Stage4RecurrenceKind::ChunkFwdO
+                    | Stage4RecurrenceKind::ChunkBwdDqDh
+                    | Stage4RecurrenceKind::ChunkBwdWyKey
+            ) || matches!(self.decay, DecayKind::PerKeyDim)
+                || self.token_tape
+                || matches!(self.io_dtype, ReductionIoDType::F32))
+        {
+            return Err(format!("whole fp32 intermediates unsupported for {:?}", self.kind));
+        }
+        if self.step_exponents
+            && (!self.kind.chunked()
+                || !matches!(self.decay, DecayKind::PerHead)
+                || (matches!(self.kind, Stage4RecurrenceKind::ChunkBwdWyKey | Stage4RecurrenceKind::ChunkWuBwd)
+                    && !self.step_decay))
+        {
+            return Err(format!("step_exponents unsupported for {:?}", self.kind));
+        }
         if !self.chunk_spec().options_taken()
             || (self.step_decay && matches!(self.kind, Stage4RecurrenceKind::ChunkFwdWu))
         {
@@ -650,7 +680,11 @@ impl Stage4RecurrencePlan {
     fn to_plan_request(&self) -> RecurrencePlanRequest {
         RecurrencePlanRequest {
             kind: self.kind.to_kernel_kind(),
-            dtype: self.io_dtype.to_mma_dtype(),
+            dtype: if self.whole {
+                rime_ptx::codegen::ir::MmaDType::Tf32
+            } else {
+                self.io_dtype.to_mma_dtype()
+            },
             decay: self.decay,
             delta_rule: self.delta_rule,
             batch: self.batch,
@@ -942,6 +976,10 @@ impl Stage4RecurrencePlan {
             write_wire(&mut out, &ranks)?;
             write_wire(&mut out, &self.wide)?;
             write_wire(&mut out, &self.own)?;
+            let extra = u8::from(self.whole) | (u8::from(self.step_exponents) << 1);
+            if extra != 0 {
+                out.push(extra);
+            }
             if self.query_scale_bits != 1.0f32.to_bits() {
                 write_wire(&mut out, &self.query_scale_bits)?;
             }
@@ -1086,12 +1124,36 @@ impl Stage4RecurrencePlan {
             };
             plan.wide = cur.read_bool()?;
             plan.own = cur.read_bool()?;
-            if kind == Stage4RecurrenceKind::ChunkBwdDqDh && cur.remaining() != 0 {
+            let read_extra = |cur: &mut PlanCursor<'_>, plan: &mut Self| -> Result<(), XlaError> {
+                let extra = cur.read_flags_u8(2, "chunk extra")?;
+                if extra == 0 {
+                    return Err(XlaError::Wire("non-canonical zero chunk extra trailer in RXR4 plan".into()));
+                }
+                plan.whole = extra & 1 != 0;
+                plan.step_exponents = extra & 2 != 0;
+                Ok(())
+            };
+            let read_qscale = |cur: &mut PlanCursor<'_>, plan: &mut Self| -> Result<(), XlaError> {
                 let scale = f32::from_bits(cur.read_u32()?);
                 if scale == 1.0 {
-                    return Err(XlaError::Wire("non-canonical query scale trailer in ChunkBwdDqDh RXR4 plan".into()));
+                    return Err(XlaError::Wire(
+                        "non-canonical query scale trailer in ChunkBwdDqDh RXR4 plan".into(),
+                    ));
                 }
                 plan.query_scale_bits = scale.to_bits();
+                Ok(())
+            };
+            match cur.remaining() {
+                0 => {}
+                1 => read_extra(&mut cur, &mut plan)?,
+                4 if kind == Stage4RecurrenceKind::ChunkBwdDqDh => read_qscale(&mut cur, &mut plan)?,
+                5 if kind == Stage4RecurrenceKind::ChunkBwdDqDh => {
+                    read_extra(&mut cur, &mut plan)?;
+                    read_qscale(&mut cur, &mut plan)?;
+                }
+                rem => {
+                    return Err(XlaError::Wire(format!("unexpected {rem}-byte chunked trailer in RXR4 plan")));
+                }
             }
         } else if matches!(kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let state_dtype = cur.read_wire()?;
@@ -1637,6 +1699,10 @@ fn build_recurrence_plan(
             };
             let wide = !is_wy_key && attrs.declares("wide") && attrs.take_bool("wide", false)?;
             let step_decay = is_wy_key && attrs.declares("step_decay") && attrs.take_bool("step_decay", false)?;
+            let whole = attrs.declares("whole")
+                && attrs.take_bool("whole", false)?
+                && !matches!(io_dtype, ReductionIoDType::F32);
+            let step_exponents = attrs.declares("step_exponents") && attrs.take_bool("step_exponents", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1673,6 +1739,8 @@ fn build_recurrence_plan(
                 score_tape,
                 prescaled: PrescaledTapes { key: key_tape, query: query_tape },
                 step_decay,
+                whole,
+                step_exponents,
                 query_scale_bits,
                 ..Stage4RecurrencePlan::base(
                     target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
@@ -1735,6 +1803,11 @@ fn build_recurrence_plan(
             let step_decay = matches!(kind, Stage4RecurrenceKind::ChunkWuBwd)
                 && attrs.declares("step_decay")
                 && attrs.take_bool("step_decay", false)?;
+            let whole = matches!(kind, Stage4RecurrenceKind::ChunkFwdH | Stage4RecurrenceKind::ChunkFwdO)
+                && attrs.declares("whole")
+                && attrs.take_bool("whole", false)?
+                && !matches!(io_dtype, ReductionIoDType::F32);
+            let step_exponents = attrs.declares("step_exponents") && attrs.take_bool("step_exponents", false)?;
             let readout = match readout_of(&mut attrs)? {
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
@@ -1776,6 +1849,8 @@ fn build_recurrence_plan(
                 prescaled: PrescaledTapes { key: key_tape, query: query_tape },
                 own,
                 step_decay,
+                whole,
+                step_exponents,
                 ..Stage4RecurrencePlan::base(
                     target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
                     accurate, uses_pdl, req.target,
@@ -3668,5 +3743,274 @@ mod tests {
                 assert!(compiled.tma_descriptors.is_empty(), "TF32 chunk launch uses mma.sync without TMA");
             }
         }
+
+        // Native mixed-IO `whole=true` (BF16/F16 global tokens -> FP32 SMEM/tapes/contractions,
+        // F32 `scores` under `score_tape`) across `ChunkFwdH`, `ChunkFwdO`, `ChunkBwdDqDh`, and
+        // `ChunkBwdWyKey` (both fast TF32 and `accurate=true` IEEE FP32), plus wire round-trip
+        // and canonical trailer rejection.
+        let scores_f32 = || tensor(Dtype::F32, &[b, t, hv, 64]);
+        let scores_bf16 = || tensor(Dtype::Bf16, &[b, t, hv, 64]);
+        for accurate in [false, true] {
+            let whole_cases = [
+                (
+                    COMPOSITE_RECURRENCE_CHUNK_H,
+                    vec![keys(), tokens(d), gates(), gates(), state()],
+                    vec![chunks(), state()],
+                    vec![
+                        ("delta_rule", AttrValue::Bool(false)),
+                        ("has_write_gate", AttrValue::Bool(true)),
+                        ("has_state_in", AttrValue::Bool(true)),
+                        ("has_state_out", AttrValue::Bool(true)),
+                    ],
+                ),
+                (
+                    COMPOSITE_RECURRENCE_CHUNK_O,
+                    vec![keys(), keys(), tokens(d), chunks(), gates()],
+                    vec![tokens(d), scores_f32()],
+                    vec![("score_tape", AttrValue::Bool(true))],
+                ),
+                (
+                    COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+                    vec![keys(), keys(), tokens(d), gates(), state(), scores_f32()],
+                    vec![chunks(), state(), tokens(d)],
+                    vec![
+                        ("delta_rule", AttrValue::Bool(false)),
+                        ("has_state_out", AttrValue::Bool(true)),
+                        ("score_tape", AttrValue::Bool(true)),
+                    ],
+                ),
+                (
+                    COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+                    vec![keys(), keys(), tokens(d), tokens(d), chunks(), chunks(), gates()],
+                    vec![tokens(d), tokens(d), gates()],
+                    vec![
+                        ("delta_rule", AttrValue::Bool(false)),
+                        ("step_decay", AttrValue::Bool(true)),
+                    ],
+                ),
+            ];
+            for (name, operands, results, extra) in whole_cases {
+                let mut req = request(name, operands, results, false);
+                req.attrs.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
+                req.attrs.push(("whole".into(), AttrValue::Bool(true)));
+                if accurate {
+                    req.attrs.push(("accurate".into(), AttrValue::Bool(true)));
+                }
+                let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                    panic!("whole=true accurate={accurate} {name} must be accepted");
+                };
+                let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+                assert!(decoded.whole && decoded.accurate == accurate);
+                assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+                let compiled = compile_planned(&req, &plan);
+                assert!(compiled.tma_descriptors.is_empty(), "{name} whole uses mma.sync/fp32 without TMA");
+                // Non-canonical extra trailer bytes (`0u8`, `4u8`, extra trailing byte) must fail decode.
+                let base_len = plan.backend_config.len() - 1;
+                for bad_tail in [&[0u8][..], &[4u8][..], &[1u8, 0u8][..]] {
+                    let mut bad = plan.backend_config[..base_len].to_vec();
+                    bad.extend_from_slice(bad_tail);
+                    assert!(Stage4RecurrencePlan::decode(&bad).is_err(), "{name} tail {bad_tail:?} must fail");
+                }
+                if !accurate && name != COMPOSITE_RECURRENCE_CHUNK_O && name != COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH {
+                    let mut plain = req.clone();
+                    plain.attrs.retain(|(k, _)| k != "whole");
+                    let PlanOutcome::Accepted(p_plan) = plan_region(&plain).unwrap() else {
+                        panic!("plain {name} must be accepted");
+                    };
+                    assert_ne!(
+                        compiled.entry_symbol,
+                        compile_planned(&plain, &p_plan).entry_symbol,
+                        "{name} whole=true must have a distinct entry symbol"
+                    );
+                }
+            }
+        }
+        // Negative `whole` contracts: bf16 `p_scores`, bf16 `token_tape`, `per_key_dim`, `q_scale != 1.0`.
+        let mut bad_scores = request(
+            COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![keys(), keys(), tokens(d), chunks(), gates()],
+            vec![tokens(d), scores_bf16()],
+            false,
+        );
+        bad_scores.attrs.extend([
+            ("score_tape".into(), AttrValue::Bool(true)),
+            ("whole".into(), AttrValue::Bool(true)),
+        ]);
+        assert!(!matches!(plan_region(&bad_scores), Ok(PlanOutcome::Accepted(_))), "whole score_tape requires F32 scores");
+        let mut bad_scores_bwd = request(
+            COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+            vec![keys(), keys(), tokens(d), gates(), state(), scores_bf16()],
+            vec![chunks(), state(), tokens(d)],
+            false,
+        );
+        bad_scores_bwd.attrs.extend([
+            ("delta_rule".into(), AttrValue::Bool(false)),
+            ("has_state_out".into(), AttrValue::Bool(true)),
+            ("score_tape".into(), AttrValue::Bool(true)),
+            ("whole".into(), AttrValue::Bool(true)),
+        ]);
+        assert!(
+            !matches!(plan_region(&bad_scores_bwd), Ok(PlanOutcome::Accepted(_))),
+            "whole bwd_dq_dh score_tape requires F32 scores"
+        );
+        let mut bad_tape = request(
+            COMPOSITE_RECURRENCE_CHUNK_H,
+            vec![keys(), tokens(d), gates(), state()],
+            vec![tensor(Dtype::Bf16, &[b, hv, nc, d, d]), state()],
+            true,
+        );
+        bad_tape.attrs.extend([
+            ("delta_rule".into(), AttrValue::Bool(false)),
+            ("whole".into(), AttrValue::Bool(true)),
+        ]);
+        assert!(!matches!(plan_region(&bad_tape), Ok(PlanOutcome::Accepted(_))), "whole rejects 16-bit token_tape");
+        let mut bad_qscale = request(
+            COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+            vec![keys(), keys(), tokens(d), gates()],
+            vec![chunks(), state(), tokens(d)],
+            false,
+        );
+        bad_qscale.attrs.extend([
+            ("delta_rule".into(), AttrValue::Bool(false)),
+            ("whole".into(), AttrValue::Bool(true)),
+            ("q_scale".into(), AttrValue::F64(0.5)),
+        ]);
+        assert!(!matches!(plan_region(&bad_qscale), Ok(PlanOutcome::Accepted(_))), "whole rejects q_scale != 1.0");
+        // F32 inputs already use FP32 intermediates: `whole=true` canonicalizes to the single
+        // `whole=false` RXR4 encoding, and a manual `whole=true` trailer on F32 is rejected.
+        let mut f32_whole = request(
+            COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![
+                tensor(Dtype::F32, &[b, t, hk, d]),
+                tensor(Dtype::F32, &[b, t, hk, d]),
+                tensor(Dtype::F32, &[b, t, hv, d]),
+                chunks(),
+                gates(),
+            ],
+            vec![tensor(Dtype::F32, &[b, t, hv, d])],
+            false,
+        );
+        let PlanOutcome::Accepted(f32_plain) = plan_region(&f32_whole).unwrap() else {
+            panic!("plain f32 ChunkFwdO must be accepted");
+        };
+        f32_whole.attrs.push(("whole".into(), AttrValue::Bool(true)));
+        let PlanOutcome::Accepted(f32_with_whole) = plan_region(&f32_whole).unwrap() else {
+            panic!("f32 ChunkFwdO with whole=true must canonicalize and be accepted");
+        };
+        assert_eq!(f32_with_whole.backend_config, f32_plain.backend_config);
+        let mut bad_f32_wire = f32_plain.backend_config.clone();
+        bad_f32_wire.push(1u8);
+        assert!(Stage4RecurrencePlan::decode(&bad_f32_wire).is_err(), "F32 RXR4 must reject redundant whole trailer");
+
+        // `step_exponents=true` across all 6 chunked launches (`PerHead` only, requiring
+        // `step_decay=true` on `ChunkBwdWyKey` and `ChunkWuBwd`), including combined `whole + step_exponents`
+        // (1-byte `extra=3`) and `step_exponents + q_scale` (5-byte trailer) round-trips.
+        let se_cases = [
+            (
+                COMPOSITE_RECURRENCE_CHUNK_WU,
+                vec![keys(), tokens(d), gates(), gates()],
+                vec![tokens(d), tokens(d), tokens(64)],
+                vec![],
+            ),
+            (
+                COMPOSITE_RECURRENCE_CHUNK_H,
+                vec![keys(), tokens(d), tokens(d), gates(), state()],
+                vec![chunks(), tokens(d), state()],
+                vec![("has_state_in", AttrValue::Bool(true)), ("has_state_out", AttrValue::Bool(true))],
+            ),
+            (
+                COMPOSITE_RECURRENCE_CHUNK_O,
+                vec![keys(), keys(), tokens(d), chunks(), gates()],
+                vec![tokens(d)],
+                vec![],
+            ),
+            (
+                COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
+                vec![keys(), tokens(d), gates(), gates(), tokens(64), tokens(d), tokens(d)],
+                vec![tokens(d), tokens(d), gates(), gates()],
+                vec![("step_decay", AttrValue::Bool(true))],
+            ),
+            (
+                COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+                vec![keys(), keys(), tokens(d), tokens(d), gates()],
+                vec![chunks(), state(), tokens(d)],
+                vec![("delta_rule", AttrValue::Bool(true)), ("q_scale", AttrValue::F64(0.5))],
+            ),
+            (
+                COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+                vec![keys(), keys(), tokens(d), tokens(d), chunks(), chunks(), tokens(d), gates()],
+                vec![tokens(d), tokens(d), tokens(d), gates()],
+                vec![("delta_rule", AttrValue::Bool(true)), ("step_decay", AttrValue::Bool(true))],
+            ),
+        ];
+        for (name, operands, results, extra) in se_cases {
+            let mut req = request(name, operands, results, false);
+            req.attrs.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
+            req.attrs.push(("step_exponents".into(), AttrValue::Bool(true)));
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("step_exponents=true {name} must be accepted");
+            };
+            let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+            assert!(decoded.step_exponents);
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            let sym_se = compile_planned(&req, &plan).entry_symbol;
+            let mut plain = req.clone();
+            plain.attrs.retain(|(k, _)| k != "step_exponents");
+            let PlanOutcome::Accepted(p_plan) = plan_region(&plain).unwrap() else {
+                panic!("plain {name} must be accepted");
+            };
+            assert_ne!(sym_se, compile_planned(&plain, &p_plan).entry_symbol, "{name} _se symbol must differ");
+        }
+        // Combined `whole=true` + `step_exponents=true` (`extra == 3`).
+        let mut both = request(
+            COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![keys(), keys(), tokens(d), chunks(), gates()],
+            vec![tokens(d), scores_f32()],
+            false,
+        );
+        both.attrs.extend([
+            ("score_tape".into(), AttrValue::Bool(true)),
+            ("whole".into(), AttrValue::Bool(true)),
+            ("step_exponents".into(), AttrValue::Bool(true)),
+        ]);
+        let PlanOutcome::Accepted(both_plan) = plan_region(&both).unwrap() else {
+            panic!("whole + step_exponents ChunkFwdO must be accepted");
+        };
+        let both_dec = Stage4RecurrencePlan::decode(&both_plan.backend_config).unwrap();
+        assert!(both_dec.whole && both_dec.step_exponents);
+        assert_eq!(both_dec.encode().unwrap(), both_plan.backend_config);
+        compile_planned(&both, &both_plan);
+        // Reject `step_exponents=true` without `step_decay=true` on `ChunkBwdWyKey` and `ChunkWuBwd`,
+        // and reject `step_exponents=true` on `per_key_dim`.
+        let mut bad_wy = request(
+            COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+            vec![keys(), keys(), tokens(d), tokens(d), chunks(), chunks(), gates()],
+            vec![tokens(d), tokens(d), gates()],
+            false,
+        );
+        bad_wy.attrs.extend([
+            ("delta_rule".into(), AttrValue::Bool(false)),
+            ("step_exponents".into(), AttrValue::Bool(true)),
+        ]);
+        assert!(!matches!(plan_region(&bad_wy), Ok(PlanOutcome::Accepted(_))), "wy_key step_exponents requires step_decay");
+        let mut bad_wub = request(
+            COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
+            vec![keys(), tokens(d), gates(), gates(), tokens(64), tokens(d), tokens(d)],
+            vec![tokens(d), tokens(d), gates(), gates()],
+            false,
+        );
+        bad_wub.attrs.push(("step_exponents".into(), AttrValue::Bool(true)));
+        assert!(!matches!(plan_region(&bad_wub), Ok(PlanOutcome::Accepted(_))), "wu_bwd step_exponents requires step_decay");
+        let mut bad_pkd = pkd_req(
+            COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![keys(), keys(), tokens(d), chunks(), g_pkd()],
+            vec![tokens(d)],
+            false,
+            &[("step_exponents", AttrValue::Bool(true))],
+        );
+        assert!(!matches!(plan_region(&bad_pkd), Ok(PlanOutcome::Accepted(_))), "step_exponents rejects per_key_dim");
+        bad_pkd.attrs[0] = ("decay".into(), AttrValue::Str("none".into()));
+        bad_pkd.operands.pop();
+        assert!(!matches!(plan_region(&bad_pkd), Ok(PlanOutcome::Accepted(_))), "step_exponents rejects decay=none");
     }
 }

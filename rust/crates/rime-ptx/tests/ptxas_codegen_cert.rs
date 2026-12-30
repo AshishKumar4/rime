@@ -260,7 +260,7 @@ fn check_clean_cubin(
     let bad_notes: Vec<_> = assembled
         .notes
         .iter()
-        .filter(|n| matches!(n.code.as_str(), "C7507" | "C7508" | "C7511"))
+        .filter(|n| matches!(n.code.as_str(), "C7507" | "C7508" | "C7511" | "C7519"))
         .collect();
     if !bad_notes.is_empty() {
         report.failures.push(format!(
@@ -802,7 +802,7 @@ ptxas: &Path, version: Version) -> Report {
                     layout: AttentionLayout::Bshd,
                     heads: 8,
                     spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                     fill: true,
                     ..AttentionSurface::default()
                 },
@@ -902,7 +902,7 @@ ptxas: &Path, version: Version) -> Report {
                     cache: Some(KeyCache { pages: None, sources: true, partials: false, codes: None }),
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
                     sinks: Some(Sinks::Query),
-                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                     ..decoding
                 },
                 1,
@@ -3252,6 +3252,39 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 .unwrap();
                 check_clean_cubin(label, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
+            let k_cp2 = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec {
+                    format: BlockQuantFormat::MxFp8,
+                    io_dtype: ReductionIoDType::Bf16,
+                    transpose: false,
+                    tiled_scales: true,
+                    ..bq_base
+                },
+                BlockQuantizeOptions {
+                    prologue: Some(&pr46_pro),
+                    input_parts: 2,
+                    ceil_pow2_scale: true,
+                    ..Default::default()
+                },
+                pr46_facts,
+            )
+            .unwrap();
+            check_clean_cubin("rows_mxfp8_ceil_pow2_pro2", &k_cp2, sm, &k_cp2.module.kernels[0].name, ptxas, &scratch, &mut report);
+            let k_cp2_dual = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec {
+                    format: BlockQuantFormat::MxFp8,
+                    io_dtype: ReductionIoDType::Bf16,
+                    transpose: false,
+                    dual_orientation: true,
+                    tiled_scales: true,
+                    tiled_scales_col: true,
+                    ..bq_base
+                },
+                BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
+                pr46_facts,
+            )
+            .unwrap();
+            check_clean_cubin("rows_mxfp8_dual_ceil_pow2", &k_cp2_dual, sm, &k_cp2_dual.module.kernels[0].name, ptxas, &scratch, &mut report);
         }
     }
     report
@@ -5523,6 +5556,60 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
         .unwrap();
         check_clean_cubin(tag, &bdir, sm, &bdir.module.kernels[0].name, ptxas, &scratch, &mut report);
     }
+    // Vectorized BF16 `Bias::Band` forward + striped vector FlashDecoding with BF16 `BandBias` & `QuerySinks`
+    // (`0 B` spill on Blackwell `sm_100a`/`sm_103a`).
+    for sm in [TargetSm::Sm100a, TargetSm::Sm103a] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let bf16_band = rime_ptx::codegen::attention::BandBias {
+            width: 1024, rows: true, heads: true, queries: true, origin_rows: true, bf16: true,
+        };
+        let dec_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect, dtype: MmaDType::Bf16, batch: 64, seq_q: 1, seq_kv: 32_768,
+            num_q_heads: 24, num_kv_heads: 8, head_dim: 128, value_dim: 128, page_size: 64,
+            mask: AttentionMask::Full, softcap: false, has_sinks: true, has_doc_ids: false, accurate: false,
+            uses_pdl: true, requested_block_q: 0, requested_block_kv: 0, requested_stages: 0, requested_splits: 1,
+            keeps_probabilities: false, staged_key_bytes: 0, values_in_key: false, makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let d_direct = rime_ptx::codegen::attention::decode::emit_flash_decode_direct_ptx_with_options(
+            FlashDecodeSpec { target_sm: sm, io_dtype: ReductionIoDType::Bf16, req: dec_req, kv_head_major_pages: true, has_spans: true },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: true, band_bias: Some(bf16_band) },
+            facts,
+        )
+        .unwrap();
+        check_clean_cubin(&format!("decode_direct_bf16_band_qsnk_{sm:?}"), &d_direct, sm, &d_direct.module.kernels[0].name, ptxas, &scratch, &mut report);
+        let d_split = rime_ptx::codegen::attention::decode::emit_flash_decode_split_kv_ptx_with_options(
+            FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, batch: 1, has_sinks: false, requested_splits: 8, ..dec_req },
+                kv_head_major_pages: true,
+                has_spans: true,
+            },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: false, band_bias: Some(bf16_band) },
+            facts,
+        )
+        .unwrap();
+        check_clean_cubin(&format!("decode_split_bf16_band_{sm:?}"), &d_split, sm, &d_split.module.kernels[0].name, ptxas, &scratch, &mut report);
+        let bf16_band_fwd = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: format!("rime_attn_fwd_bf16_band_{sm:?}"), target_sm: sm, direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16, block_q: 64, block_kv: 64, head_dim: 128, value_dim: 128, stages: 2,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: true,
+            mask: AttentionMask::Full, softcap: false, gqa_ratio: 3, swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: 24, spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                sinks: Some(Sinks::Query), bias: Some(bf16_band.into_bias()),
+                cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1, packed_heads: 3,
+        })
+        .unwrap();
+        check_clean_cubin(&format!("attn_fwd_bf16_band_{sm:?}"), &bf16_band_fwd, sm, &bf16_band_fwd.module.kernels[0].name, ptxas, &scratch, &mut report);
+    }
     // QSA's selection packed as bits (row 20095), bare and with each query's own run and the documents' ids.
     for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {
         if !ptxas_supports_target(version, sm) {
@@ -5914,6 +6001,11 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             s.requested_chunks = 0;
             s
         };
+        let whole_linear = |kind, io: ReductionIoDType, gated, dk, dv, accurate: bool| {
+            let mut s = f32_linear(kind, gated, dk, dv, accurate);
+            s.io_dtype = io;
+            s
+        };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_dq_dh_wide_lin", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
@@ -6006,6 +6098,40 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 128, 32, false) })),
             ("rec_s4_chunk_bwd_wy_key_step_decay_f32_acc_dk256",
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 256, 64, true) })),
+            ("rec_s4_chunk_fwd_h_whole_bf16",
+             emit_recurrence_chunk_fwd_h_ptx(whole_linear(ChunkState, ReductionIoDType::Bf16, true, 64, 64, false))),
+            ("rec_s4_chunk_fwd_o_whole_bf16_scores",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { score_tape: true, ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_bwd_dq_dh_whole_bf16_scores",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { score_tape: true, ..whole_linear(ChunkBwdDqDh, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_bwd_wy_key_whole_bf16_sd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_fwd_h_whole_f16_acc",
+             emit_recurrence_chunk_fwd_h_ptx(whole_linear(ChunkState, ReductionIoDType::F16, true, 64, 64, true))),
+            ("rec_s4_chunk_fwd_o_whole_f16_acc",
+             emit_recurrence_chunk_fwd_o_ptx(whole_linear(ChunkOutput, ReductionIoDType::F16, false, 64, 64, true))),
+            ("rec_s4_chunk_bwd_dq_dh_whole_f16_acc",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(whole_linear(ChunkBwdDqDh, ReductionIoDType::F16, false, 64, 64, true))),
+            ("rec_s4_chunk_bwd_wy_key_whole_f16_acc_sd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::F16, false, 64, 64, true) })),
+            ("rec_s4_chunk_fwd_wu_step_exps",
+             emit_recurrence_chunk_fwd_wu_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkIntra, false) })),
+            ("rec_s4_chunk_fwd_h_step_exps",
+             emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkState, true) })),
+            ("rec_s4_chunk_fwd_o_step_exps",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..reading_out(before, ChunkOutput) })),
+            ("rec_s4_chunk_bwd_dq_dh_step_exps",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkBwdDqDh, false) })),
+            ("rec_s4_chunk_bwd_wy_key_step_exps",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..tabled(ChunkBwdWyKey, false) })),
+            ("rec_s4_chunk_fwd_h_whole_se_acc",
+             emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..whole_linear(ChunkState, ReductionIoDType::Bf16, true, 64, 64, true) })),
+            ("rec_s4_chunk_fwd_o_whole_se_acc",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, score_tape: true, ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 64, 64, true) })),
+            ("rec_s4_chunk_bwd_dq_dh_whole_se_acc",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, score_tape: true, ..whole_linear(ChunkBwdDqDh, ReductionIoDType::Bf16, false, 64, 64, true) })),
+            ("rec_s4_chunk_bwd_wy_key_whole_se_acc",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::Bf16, false, 64, 64, true) })),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
@@ -6033,6 +6159,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_wu_bwd_reads_pkd", reading(by_key(tabled(ChunkIntra, false)))),
             ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_wu_bwd_step_decay", ChunkRecurrenceBwdSpec { step_decay: true, ..tabled(ChunkIntra, false) }),
+            ("rec_s4_chunk_wu_bwd_step_exps", ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..tabled(ChunkIntra, false) }),
             ("rec_s4_chunk_wu_bwd_dv32", narrow_v(tabled(ChunkIntra, false))),
         ]
         .into_iter()

@@ -9,7 +9,6 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
-use std::slice;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock};
 
 use crate::abi::types::*;
@@ -358,9 +357,7 @@ fn validate_attrs(attrs: &[(String, FfiAttr)]) -> Result<(), Error> {
                 }
             }
             FfiAttr::Array { element, count, bytes } => {
-                let elem_bytes = element.bytes();
-                let expected = count.checked_mul(elem_bytes);
-                if elem_bytes == 0 || expected != Some(bytes.len()) {
+                if !crate::abi::pjrt_abi::validate_ffi_array_bytes(element.bytes(), *count, bytes.len()) {
                     return Err(Error::invalid(format!(
                         "FFI array attribute `{name}` has {} bytes for {count} x {element}",
                         bytes.len()
@@ -630,7 +627,7 @@ fn ffi_call(body: impl FnOnce() -> Result<(), Error>) -> *mut XLA_FFI_Error {
 }
 
 unsafe fn check_ffi_size(actual: usize, min_expected: usize, what: &str) -> Result<(), Error> {
-    if actual < min_expected {
+    if !crate::abi::pjrt_abi::validate_struct_size(actual, min_expected) {
         return Err(Error::invalid(format!(
             "Unexpected {what} size: expected at least {min_expected}, got {actual}"
         )));
@@ -639,14 +636,16 @@ unsafe fn check_ffi_size(actual: usize, min_expected: usize, what: &str) -> Resu
 }
 
 unsafe fn byte_span_str(span: XLA_FFI_ByteSpan) -> Result<String, Error> {
-    if span.len == 0 {
-        return Ok(String::new());
+    // SAFETY: caller provides `span.len` readable bytes at `span.ptr` when `span.len > 0`.
+    let bytes = unsafe {
+        crate::abi::pjrt_abi::read_raw_byte_slice(
+            span.ptr.cast::<u8>(),
+            span.len,
+            isize::MAX as usize,
+            core::marker::PhantomData,
+        )
     }
-    if span.ptr.is_null() {
-        return Err(Error::invalid("FFI byte span pointer is null"));
-    }
-    // SAFETY: caller provides `span.len` readable bytes at `span.ptr`.
-    let bytes = unsafe { slice::from_raw_parts(span.ptr.cast::<u8>(), span.len) };
+    .map_err(Error::invalid)?;
     String::from_utf8(bytes.to_vec()).map_err(|_| Error::invalid("FFI byte span is not UTF-8"))
 }
 
