@@ -13776,18 +13776,28 @@ mod tests {
         let out_only_cost = AttentionCostSurface::from_surface(&out_only_bshd, MmaDType::Bf16, 1);
         assert!(!out_only_cost.has_mma_sync_bwd_q2f_extras, "output_only must admit q_2frag backward on Ampere");
         for (gpu, hw, hd, want_fwd, want_bwd) in [
-            ("A100", sm80, 64u32, (128u32, 128u32, 1u32), (128u32, 128u32, 2u32)),
-            ("A100", sm80, 128, (128, 64, 1), (64, 128, 2)),
-            ("A100", sm80, 256, (128, 64, 1), (32, 32, 2)),
-            ("A10", sm86, 64, (128, 128, 1), (64, 128, 2)),
-            ("A10", sm86, 128, (128, 64, 1), (64, 64, 1)),
-            ("A10", sm86, 256, (64, 64, 1), (32, 32, 1)),
+            ("A100", sm80, 64u32, (128u32, 128u32, 1u32), Some((128u32, 128u32, 2u32))),
+            ("A100", sm80, 128, (128, 64, 1), Some((64, 128, 2))),
+            ("A100", sm80, 256, (128, 64, 1), None),
+            ("A10", sm86, 64, (128, 128, 1), Some((64, 128, 2))),
+            ("A10", sm86, 128, (128, 64, 1), Some((64, 64, 1))),
+            ("A10", sm86, 256, (64, 64, 1), None),
         ] {
             let f_req = AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillForward,
-                batch: 1, seq_q: 4096, seq_kv: 4096, num_q_heads: 32, num_kv_heads: 8,
-                head_dim: hd, value_dim: hd, mask: AttentionMask::Causal,
-                ..promo_req
+                batch: 1,
+                seq_q: 4096,
+                seq_kv: 4096,
+                num_q_heads: 32,
+                num_kv_heads: 8,
+                head_dim: hd,
+                value_dim: hd,
+                mask: AttentionMask::Causal,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                ..mk_bwd_req(4096, hd, hd, AttentionMask::Causal)
             };
             let (_, f_plan) = cheapest_attention_request_with_surface_admit(
                 f_req, (1, 1), AttentionCostSurface::default(), &hw, |_| Ok(()),
@@ -13797,15 +13807,31 @@ mod tests {
                 "{gpu} D={hd} fwd must select split-KV tile {want_fwd:?}, got ({}, {}, {})",
                 f_plan.block_q, f_plan.block_kv, f_plan.stages,
             );
-            let b_req = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..f_req };
-            let (_, b_plan) = cheapest_attention_request_with_surface_admit(
-                b_req, (1, 1), out_only_cost, &hw, |_| Ok(()),
-            ).unwrap();
-            if hd <= 128 {
+            assert!(
+                mma_sync_fwd_split_kv_frags(&f_req, &f_plan, AttentionCostSurface::default()).is_some(),
+                "{gpu} D={hd} winning forward plan must execute split-KV schedule",
+            );
+            if let Some(want_b) = want_bwd {
+                let b_req = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..f_req };
+                let (_, b_plan) = cheapest_attention_request_with_surface_admit(
+                    b_req, (1, 1), out_only_cost, &hw, |_| Ok(()),
+                ).unwrap();
                 assert_eq!(
-                    (b_plan.block_q, b_plan.block_kv, b_plan.stages), want_bwd,
-                    "{gpu} D={hd} output_only bwd must select q_2frag tile {want_bwd:?}, got ({}, {}, {})",
+                    (b_plan.block_q, b_plan.block_kv, b_plan.stages), want_b,
+                    "{gpu} D={hd} output_only bwd must select q_2frag tile {want_b:?}, got ({}, {}, {})",
                     b_plan.block_q, b_plan.block_kv, b_plan.stages,
+                );
+                let kv_2f = crate::codegen::attention::bwd::mma_sync_bwd_kv_2frag_shape(
+                    false, b_req.dtype, b_req.split_grads, false, b_plan.threads_per_block, b_plan.block_kv,
+                    b_plan.head_dim, b_plan.value_dim,
+                );
+                assert!(
+                    crate::codegen::attention::bwd::mma_sync_bwd_q_2frag_shape(
+                        kv_2f, true, b_req.dtype, b_plan.stages, b_req.mask, b_req.softcap,
+                        b_plan.gqa_group_tile, b_plan.block_q, b_plan.block_kv,
+                        b_req.head_dim, b_plan.head_dim, b_req.value_dim, b_plan.value_dim,
+                    ),
+                    "{gpu} D={hd} winning backward plan must execute q_2frag schedule",
                 );
             }
         }
