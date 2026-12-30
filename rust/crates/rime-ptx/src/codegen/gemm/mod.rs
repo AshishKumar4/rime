@@ -18273,15 +18273,18 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid, run_ptx_grid_3d,
         };
 
-        // Trace actual MMA descriptor operands to their defining base `or.b64` + literal `add.u64`
-        // deltas, and transitively taint registers from `%tid.*` to verify `tcgen05` `%p_acc`
-        // predicates are non-empty and lane-uniform.
+        // Trace actual MMA descriptor operands to their defining 14-bit shifted u32 stage base
+        // (`and.b32 ..., 0x3FFF`) + independent `add.u32` delta + `cvt.u64.u32` + template `or.b64`
+        // (zero serialized `add.u64` carry chain), and transitively taint registers from `%tid.*`
+        // to verify `tcgen05` `%p_acc` predicates are non-empty and lane-uniform.
         let assert_u64_step_and_uniform_acc = |label: &str, kern: &GeneratedKernel, expect_delta_16b: &[(u64, u64)], expect_a_uniform: bool| {
             let stmts = kern.module.kernels[0]
                 .body
                 .stmts()
                 .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
             let mut tid_dep: HashSet<Reg> = HashSet::new();
+            let mut u32_field: HashMap<Reg, (Reg, u64)> = HashMap::new();
+            let mut u64_field: HashMap<Reg, (Reg, u64)> = HashMap::new();
             let mut desc_def: HashMap<Reg, (Reg, u64)> = HashMap::new();
             let mut base_builds = 0usize;
             let mut observed_deltas: Vec<(u64, u64)> = Vec::new();
@@ -18306,16 +18309,45 @@ mod tests {
                             acc_pred_defs.entry(dst.clone()).or_default().push(reads_tid);
                         }
                         match (op, srcs.as_slice()) {
-                            (ScalarOp::OrB64, [_, Operand::Imm(imm)]) if imm.bits() > 0xFFFF => {
+                            (ScalarOp::AndB32, [_, Operand::Imm(imm)]) if imm.bits() == 0x3FFF => {
                                 base_builds += 1;
-                                desc_def.insert(dst.clone(), (dst.clone(), 0));
+                                u32_field.insert(dst.clone(), (dst.clone(), 0));
+                                u64_field.remove(dst);
+                                desc_def.remove(dst);
                             }
-                            (ScalarOp::AddU64, [Operand::Reg(base), Operand::Imm(imm)]) => {
-                                if let Some((root, prev)) = desc_def.get(base).cloned() {
-                                    desc_def.insert(dst.clone(), (root, prev + imm.bits()));
+                            (ScalarOp::AddU32, [Operand::Reg(base), Operand::Imm(imm)]) => {
+                                if let Some((root, prev)) = u32_field.get(base).cloned() {
+                                    u32_field.insert(dst.clone(), (root, prev + imm.bits()));
+                                } else {
+                                    u32_field.remove(dst);
                                 }
+                                u64_field.remove(dst);
+                                desc_def.remove(dst);
+                            }
+                            (ScalarOp::CvtU64U32, [Operand::Reg(src)]) => {
+                                if let Some(def) = u32_field.get(src).cloned() {
+                                    u64_field.insert(dst.clone(), def);
+                                } else {
+                                    u64_field.remove(dst);
+                                }
+                                u32_field.remove(dst);
+                                desc_def.remove(dst);
+                            }
+                            (ScalarOp::OrB64, [Operand::Reg(src), Operand::Imm(imm)]) if imm.bits() > 0xFFFF => {
+                                if let Some(def) = u64_field.get(src).cloned() {
+                                    desc_def.insert(dst.clone(), def);
+                                } else {
+                                    desc_def.remove(dst);
+                                }
+                                u32_field.remove(dst);
+                                u64_field.remove(dst);
+                            }
+                            (ScalarOp::AddU64, [Operand::Reg(base), _]) if desc_def.contains_key(base) => {
+                                panic!("{label}: MMA descriptor {base} must use independent u32 offsets, not serialized add.u64");
                             }
                             _ => {
+                                u32_field.remove(dst);
+                                u64_field.remove(dst);
                                 desc_def.remove(dst);
                             }
                         }
@@ -18323,10 +18355,10 @@ mod tests {
                     PtxInst::Tcgen05Mma { a: Tcgen05A::Desc(a_reg), b: b_reg, accumulate, .. } => {
                         let (_, da) = desc_def
                             .get(a_reg)
-                            .unwrap_or_else(|| panic!("{label}: tcgen05 A desc {a_reg} lacks base+add.u64 def"));
+                            .unwrap_or_else(|| panic!("{label}: tcgen05 A desc {a_reg} lacks u32-offset descriptor def"));
                         let (_, db) = desc_def
                             .get(b_reg)
-                            .unwrap_or_else(|| panic!("{label}: tcgen05 B desc {b_reg} lacks base+add.u64 def"));
+                            .unwrap_or_else(|| panic!("{label}: tcgen05 B desc {b_reg} lacks u32-offset descriptor def"));
                         mma_a_regs.insert(a_reg.clone());
                         mma_b_regs.insert(b_reg.clone());
                         observed_deltas.push((*da, *db));
@@ -18338,10 +18370,10 @@ mod tests {
                     PtxInst::WgmmaMma { a: WgmmaA::Desc(a_reg), b: b_reg, .. } => {
                         let (_, da) = desc_def
                             .get(a_reg)
-                            .unwrap_or_else(|| panic!("{label}: wgmma A desc {a_reg} lacks base+add.u64 def"));
+                            .unwrap_or_else(|| panic!("{label}: wgmma A desc {a_reg} lacks u32-offset descriptor def"));
                         let (_, db) = desc_def
                             .get(b_reg)
-                            .unwrap_or_else(|| panic!("{label}: wgmma B desc {b_reg} lacks base+add.u64 def"));
+                            .unwrap_or_else(|| panic!("{label}: wgmma B desc {b_reg} lacks u32-offset descriptor def"));
                         assert!(
                             !tid_dep.contains(b_reg),
                             "{label}: wgmma B desc {b_reg} transitively depends on %tid.*"
@@ -18366,7 +18398,7 @@ mod tests {
             );
             assert!(
                 base_builds == 2,
-                "{label}: expected 2 stage-base descriptor builds (A and B), got {base_builds}"
+                "{label}: expected 2 stage-base descriptor field builds (A and B), got {base_builds}"
             );
             if expect_delta_16b.windows(2).all(|w| w[1].0 >= w[0].0) {
                 assert_eq!(

@@ -276,9 +276,9 @@ fn select_column_lanes(
     1
 }
 
-/// Exact non-folding column vector lane width that [`shares`] selects for a simplified `part`
+/// Exact column vector lane width that [`shares`] selects for a simplified `part`
 /// (with `vectorize_non_folding = true`), returning `1` when any store forces scalar emission.
-pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
+fn column_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
     let Some((&extent, prefix)) = part.dims.split_last() else {
         return 1;
     };
@@ -287,6 +287,66 @@ pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffe
     let raw_needs = needs_of(part, Some(axis), true, 1);
     let width = column_vector_width(part, (inputs, outputs), (axis, extent), (&extents, &raw_needs));
     select_column_lanes(part, outputs, (axis, extent, 1), (&extents, width), (false, 0))
+}
+
+/// Aligned vector width and largest vectorized input byte count along the innermost fold axis
+/// of `part` (after warp balancing and live-load recheck), returning `(1, 0)` when scalar.
+fn fold_along_width(part: &Part, inputs: &[Buffer], warp: bool) -> (u64, u64) {
+    let Some(fold_spec) = part.fold.as_ref() else {
+        return (1, 0);
+    };
+    let Some(&extent) = fold_spec.dims.last() else {
+        return (1, 0);
+    };
+    let along_fold = part.dims.len() + fold_spec.dims.len() - 1;
+    let extents = part.extents();
+    let reached = part.reached(&fold_spec.next);
+    let raw_needs = needs_of(part, Some(along_fold), true, 1);
+    let live_fold_loads = || {
+        part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
+            Node::Load { input, at } => Some((at, &inputs[*input])),
+            _ => None,
+        })
+    };
+    let width = aligned_vector_width(
+        live_fold_loads().map(|(at, buf)| (at, buf.ty.bytes())),
+        std::iter::empty(),
+        (along_fold, extent),
+        (&extents, &raw_needs),
+    );
+    let width = if warp && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1) {
+        let balanced = warp_balanced_lanes(width, extent);
+        if extent.is_multiple_of(balanced) { balanced } else { width }
+    } else {
+        width
+    };
+    // Re-check live fold-load eligibility at the balanced lane cap (e.g. a 64-element `Pred`
+    // warp fold balances to `lanes = 2`, where `2 * 1 B < 4 B` cannot emit any vector load).
+    let cap = max_pow2_at_most(width);
+    let whole = live_fold_loads()
+        .filter(|(at, buffer)| best_vector_lanes(at, along_fold, buffer.ty.bytes(), cap, &extents, &raw_needs).is_some())
+        .map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes()))
+        .max()
+        .unwrap_or(0);
+    if width > 1 && whole > 0 { (width, whole) } else { (1, 0) }
+}
+
+/// Target-independent vectorization and warp-utilization summary `(col_lanes, fold_lanes,
+/// shared_warp_lanes)` for a simplified `part`, used by `Loops::share_same_grid_parts` to
+/// guarantee merged parts never lose vector width or warp lane utilization.
+pub(super) fn part_vector_profile(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> (u64, u64, u64) {
+    match &part.fold {
+        None => (column_lanes(part, inputs, outputs), 1, 0),
+        Some(fold) if !fold.joined.is_empty() => {
+            let (along, _) = fold_along_width(part, inputs, true);
+            let shared = shared_fold_axis(&fold.dims).map_or(0, |ax| fold.dims[ax]).min(WARP);
+            (1, along, shared)
+        }
+        Some(_) => {
+            let (along, _) = fold_along_width(part, inputs, false);
+            (column_lanes(part, inputs, outputs), along, 0)
+        }
+    }
 }
 
 /// How the steps of one part are shared out. A split fold's long pieces and
@@ -368,37 +428,9 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
         let largest = widest(axis, chosen, &vec_needs);
         Some((axis, chosen, largest, None))
     });
-    let along_it = fold.and_then(|extent| {
-        let fold_spec = part.fold.as_ref()?;
-        let reached = part.reached(&fold_spec.next);
-        let raw_needs = needs_of(part, Some(along_fold), true, 1);
-        let live_fold_loads = || {
-            part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
-                Node::Load { input, at } => Some((at, &loops.inputs[*input])),
-                _ => None,
-            })
-        };
-        let width = aligned_vector_width(
-            live_fold_loads().map(|(at, buf)| (at, buf.ty.bytes())),
-            std::iter::empty(),
-            (along_fold, extent),
-            (&extents, &raw_needs),
-        );
-        let width = if warp && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1) {
-            let balanced = warp_balanced_lanes(width, extent);
-            if extent.is_multiple_of(balanced) { balanced } else { width }
-        } else {
-            width
-        };
-        // Re-check live fold-load eligibility at the balanced lane cap (e.g. a 64-element `Pred`
-        // warp fold balances to `lanes = 2`, where `2 * 1 B < 4 B` cannot emit any vector load).
-        let cap = max_pow2_at_most(width);
-        let whole = live_fold_loads()
-            .filter(|(at, buffer)| best_vector_lanes(at, along_fold, buffer.ty.bytes(), cap, &extents, &raw_needs).is_some())
-            .map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes()))
-            .max()
-            .unwrap_or(0);
-        (width > 1 && whole > 0 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
+    let along_it = fold.and_then(|_| {
+        let (width, whole) = fold_along_width(part, &loops.inputs, warp);
+        (width > 1 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
     });
     let (axis, lanes, folds, streaming) = if let Some(width) = along_it {
         (Some(along_fold), width, true, None)
@@ -589,6 +621,7 @@ struct FoldCache {
 pub(super) struct Body<'a> {
     pub(super) out: Writer,
     fold_reg_budget: u64,
+    thread_registers: u32,
     loops: &'a Loops,
     /// The base address of each input and output.
     pub(super) inputs: Vec<String>,
@@ -957,6 +990,7 @@ impl<'a> Body<'a> {
         let body = Self {
             out,
             fold_reg_budget: fold_reg_budget(facts),
+            thread_registers: facts.thread_registers,
             loops,
             inputs,
             outputs,
@@ -2062,8 +2096,22 @@ impl<'a> Body<'a> {
         (stride, end): (u64, u64),
         steps: u64,
     ) {
+        let held_dep = depends_on_held(self.part);
+        let loads = fold_preissue_loads(self.part, fold, &self.needs, &held_dep);
+        let preissue_half_regs = loads
+            .iter()
+            .map(|&nth| self.load_half_regs(nth, &self.needs, steps))
+            .fold(0u64, u64::saturating_add)
+            .saturating_mul(AHEAD);
+        let accum_half_regs = fold
+            .inits
+            .iter()
+            .map(|&init| steps.saturating_mul(live_half_regs(self.types[init])))
+            .fold(0u64, u64::saturating_add);
+        let preissue =
+            preissue_half_regs.saturating_add(accum_half_regs).div_ceil(2) <= u64::from(self.thread_registers) / 2;
         self.ahead_loop(at, stride, end, |this, ats| {
-            this.fold_unrolled_turns(fold, (banks, sums), axis, ats, steps, true);
+            this.fold_unrolled_turns(fold, (banks, sums), axis, ats, steps, preissue);
         });
     }
 
