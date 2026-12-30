@@ -2299,13 +2299,20 @@ impl Placer<'_> {
             return Ok(bound);
         }
         let cache = &self.target.kernels;
+        let loop_weight = |l: &rime_xla::loops::Loops| -> usize {
+            l.parts
+                .iter()
+                .map(|p| p.nodes.len() + if p.fold.is_some() { 8 } else { 0 })
+                .sum::<usize>()
+                .max(1)
+        };
         rime_xla::try_map_lpt(
             &unique,
             workers,
             |plain| match plain {
-                Plain::Loops(l) => l.parts.len(),
-                Plain::Phases(p) => p.phases.iter().map(|l| l.parts.len()).sum(),
-                Plain::Sort(_) => 1,
+                Plain::Loops(l) => loop_weight(l),
+                Plain::Phases(p) => p.phases.iter().map(loop_weight).sum::<usize>().max(1),
+                Plain::Sort(_) => 16,
             },
             |plain| cache.plain(plain.clone(), device_target, sku.clone(), device).map(|_| ()),
         )?;
