@@ -186,6 +186,7 @@ struct SpecContract {
     b_kn: bool,
     a_km_swz: Option<SwizzleMode>,
     b_kn_swz: Option<SwizzleMode>,
+    split_k: bool,
 }
 
 #[derive(Default)]
@@ -490,7 +491,7 @@ fn build_spec_blackwell(
     let mut body = Vec::with_capacity(300);
     let mut drained = 0;
     emit_spec_prologue_tail(&mut body, cfg, &staging, emit_prologue);
-    if plan.splits > 1 {
+    if cfg.split_k {
         body.extend([
             format!("div.u32 %r_kper, %r_kt, {};", plan.splits),
             format!("rem.u32 %r_krem, %r_kt, {};", plan.splits),
@@ -543,7 +544,7 @@ fn build_spec_blackwell(
         body.push(format!(
             "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_tma_bar], {tx_bytes};"
         ));
-        if plan.splits > 1 {
+        if cfg.split_k {
             body.push(format!("add.u32 %r_kcoord, %r_kstart, {step};"));
             body.push(format!("mul.lo.u32 %r_kcoord, %r_kcoord, {tile_k};"));
         } else {
@@ -1348,6 +1349,7 @@ fn syrk_contract(spec: SyrkSpec, plan: GemmLaunchPlan, banner: &'static str) -> 
         b_kn: spec.a_km,
         a_km_swz,
         b_kn_swz: a_km_swz,
+        split_k: false,
     }
 }
 
@@ -1958,6 +1960,7 @@ fn chained_contract(spec: &ChainedGemmSpec, plan: GemmLaunchPlan, banner: &'stat
         b_kn: false,
         a_km_swz: None,
         b_kn_swz: None,
+        split_k: false,
     }
 }
 
@@ -2537,6 +2540,7 @@ fn batched_contract(spec: BatchedGemmSpec, plan: GemmLaunchPlan, banner: &'stati
         b_kn: spec.b_kn,
         a_km_swz,
         b_kn_swz,
+        split_k: plan.splits > 1,
     }
 }
 

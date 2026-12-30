@@ -399,14 +399,51 @@ fn template(
 /// A pipelined `cp.async` ring's template (`emit_pipelined_mma_sync_k_loop`).
 fn pipelined(ring: &RingSkeleton) -> Template {
     let RingSkeleton { tag, stages, stride, kt, refills } = ring;
-    let lines: Vec<String> = if *stages > 1 {
+    let lines: Vec<String> = if *stages >= 3 && *refills {
         let prefill = stages - 1;
+        vec![
+            "mov.u32 %r_stage, 0;".into(),
+            "mov.u32 %r_pstage, 0;".into(),
+            "mov.u32 %r_pk, 0;".into(),
+            "mov.u32 %r_kidx, 0;".into(),
+            format!("setp.eq.u32 %p_kdone, {kt}, 0;"),
+            format!("@%p_kdone bra L_K_DONE_{tag};"),
+            format!("L_K_LOOP_{tag}:"),
+            format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"),
+            format!("@%p_kdone bra L_ISSUE_{tag};"),
+            format!("cp.async.wait_group {};", stages - 2),
+            "bar.sync 0;".into(),
+            format!("L_ISSUE_{tag}:"),
+            format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+            format!("@!%p_pref bra L_REF_COM_{tag};"),
+            format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
+            "<issue>".into(),
+            format!("L_REF_COM_{tag}:"),
+            "cp.async.commit_group;".into(),
+            "add.u32 %r_pstage, %r_pstage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"),
+            "@%p_wrap mov.u32 %r_pstage, 0;".into(),
+            "add.u32 %r_pk, %r_pk, 1;".into(),
+            format!("@%p_kdone bra L_K_NEXT_{tag};"),
+            format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
+            "<compute>".into(),
+            "add.u32 %r_stage, %r_stage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
+            "@%p_wrap mov.u32 %r_stage, 0;".into(),
+            "add.u32 %r_kidx, %r_kidx, 1;".into(),
+            format!("L_K_NEXT_{tag}:"),
+            format!("setp.lt.u32 %p_kdone, %r_kidx, {kt};"),
+            format!("@%p_kdone bra L_K_LOOP_{tag};"),
+            format!("L_K_DONE_{tag}:"),
+            "bar.sync 0;".into(),
+        ]
+    } else if *stages > 1 {
         let mut lines = vec![
             "mov.u32 %r_stage, 0;".into(),
             "mov.u32 %r_pstage, 0;".into(),
             "mov.u32 %r_pk, 0;".into(),
             format!("L_PRE_{tag}:"),
-            format!("setp.ge.u32 %p_kdone, %r_pk, {prefill};"),
+            format!("setp.ge.u32 %p_kdone, %r_pk, {stages};"),
             format!("@%p_kdone bra L_PRE_DONE_{tag};"),
             format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
             format!("@!%p_pref bra L_PRE_COM_{tag};"),
@@ -423,37 +460,28 @@ fn pipelined(ring: &RingSkeleton) -> Template {
             format!("setp.ge.u32 %p_kdone, %r_kidx, {kt};"),
             format!("@%p_kdone bra L_K_DONE_{tag};"),
             format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
-            format!("cp.async.wait_group {};", stages - 2),
+            format!("cp.async.wait_group {};", stages - 1),
+            "bar.sync 0;".into(),
+            "<compute>".into(),
             "bar.sync 0;".into(),
         ];
         if *refills {
             lines.extend([
-                format!("add.u32 %r_pk, %r_kidx, {prefill};"),
+                format!("add.u32 %r_pk, %r_kidx, {stages};"),
                 format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
                 format!("@!%p_pref bra L_REF_COM_{tag};"),
-                format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
                 "<issue>".into(),
                 format!("L_REF_COM_{tag}:"),
             ]);
         }
-        lines.push("cp.async.commit_group;".into());
-        if *refills {
-            lines.extend([
-                "add.u32 %r_pstage, %r_pstage, 1;".into(),
-                format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"),
-                "@%p_wrap mov.u32 %r_pstage, 0;".into(),
-            ]);
-        }
         lines.extend([
-            "<compute>".into(),
+            "cp.async.commit_group;".into(),
             "add.u32 %r_stage, %r_stage, 1;".into(),
             format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
             "@%p_wrap mov.u32 %r_stage, 0;".into(),
             "add.u32 %r_kidx, %r_kidx, 1;".into(),
             format!("bra L_K_LOOP_{tag};"),
             format!("L_K_DONE_{tag}:"),
-            "cp.async.wait_group 0;".into(),
-            "bar.sync 0;".into(),
         ]);
         lines
     } else {

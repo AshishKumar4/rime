@@ -169,18 +169,57 @@ where
     // A ring as deep as the launch's steps where they are known (`steps`, a depth its ABI pins): slots past them would
     // only hold the empty groups the waits count, so each wait drains more than the step it reads.
     let stages = steps.map_or(stages, |kt| stages.min(kt.max(1)));
-    // For `stages > 1`, the prologue prefills `stages - 1` slots so slot `stages - 1` stays free for overlapped
-    // refill before `emit_compute_stage` with a single `bar.sync 0` per K-step; `stages > 1` always refills unless
-    // `steps <= stages - 1` (impossible once clamped to `kt.max(1)`).
-    let refills = stages > 1 && steps.is_none_or(|kt| kt > stages - 1);
+    // Whether the loop issues the steps past those its prologue issued: never where its prologue's reach them all.
+    let refills = steps.is_none_or(|kt| kt > stages);
     let ring = RingSkeleton { tag: tag.into(), stages, stride: stage_stride, kt: kt_reg.into(), refills };
-    if stages > 1 {
+    if stages >= 3 && refills {
+        // Single-loop CUTLASS `S - 1` overlapped ring: warms up `stages - 1` slots without waiting, then
+        // runs one `bar.sync 0` per K-step (`wait_group (stages - 2); bar.sync 0; issue(k + S - 1); compute(k)`).
+        // Keeping one `cp.async.commit_group` and one back-edge ensures all `stages` slots form one ring
+        // across every runtime K depth (`kt >= 1`), with `>= 2` loads in flight and all `stages` live.
         let prefill = stages - 1;
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_pstage, 0;".into());
         body.push("mov.u32 %r_pk, 0;".into());
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push(format!("setp.eq.u32 %p_kdone, {kt_reg}, 0;"));
+        body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
+        body.push(format!("L_K_LOOP_{tag}:"));
+        body.push(format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"));
+        body.push(format!("@%p_kdone bra L_ISSUE_{tag};"));
+        body.push(format!("cp.async.wait_group {};", stages - 2));
+        body.push("bar.sync 0;".into());
+        body.push(format!("L_ISSUE_{tag}:"));
+        body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
+        body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
+        body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
+        emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
+        body.push(format!("L_REF_COM_{tag}:"));
+        body.push("cp.async.commit_group;".into());
+        body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
+        body.push("add.u32 %r_pk, %r_pk, 1;".into());
+        body.push(format!("@%p_kdone bra L_K_NEXT_{tag};"));
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+        emit_compute_stage(body, "%r_kidx", "%r_sbase");
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push(format!("L_K_NEXT_{tag}:"));
+        body.push(format!("setp.lt.u32 %p_kdone, %r_kidx, {kt_reg};"));
+        body.push(format!("@%p_kdone bra L_K_LOOP_{tag};"));
+        body.push(format!("L_K_DONE_{tag}:"));
+        body.push("bar.sync 0;".into());
+        return ring;
+    }
+    if stages > 1 {
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_pstage, 0;".into());
+        body.push("mov.u32 %r_pk, 0;".into());
         body.push(format!("L_PRE_{tag}:"));
-        body.push(format!("setp.ge.u32 %p_kdone, %r_pk, {prefill};"));
+        body.push(format!("setp.ge.u32 %p_kdone, %r_pk, {stages};"));
         body.push(format!("@%p_kdone bra L_PRE_DONE_{tag};"));
         body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
         body.push(format!("@!%p_pref bra L_PRE_COM_{tag};"));
@@ -198,31 +237,24 @@ where
         body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {kt_reg};"));
         body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push(format!("cp.async.wait_group {};", stages - 2));
+        body.push(format!("cp.async.wait_group {};", stages - 1));
         body.push("bar.sync 0;".into());
+        emit_compute_stage(body, "%r_kidx", "%r_sbase");
+        emit_slot_release(body, false);
         if refills {
-            body.push(format!("add.u32 %r_pk, %r_kidx, {prefill};"));
+            body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
             body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
             body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
-            body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
-            emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
+            emit_issue_stage(body, "%r_pk", "%r_sbase", "%r_pbar", &format!("{tag}_M"));
             body.push(format!("L_REF_COM_{tag}:"));
         }
         body.push("cp.async.commit_group;".into());
-        if refills {
-            body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
-            body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
-            body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
-        }
-        emit_compute_stage(body, "%r_kidx", "%r_sbase");
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push(format!("bra L_K_LOOP_{tag};"));
         body.push(format!("L_K_DONE_{tag}:"));
-        body.push("cp.async.wait_group 0;".into());
-        body.push("bar.sync 0;".into());
         return ring;
     }
     body.push("mov.u32 %r_kidx, 0;".into());
@@ -4383,9 +4415,28 @@ fn build_ws_tcgen05_kernel(
     // ROLE 4: Epilogue Consumer (warps 0..3, threads 0..127; preserves `%r_tid` TMEM row map!)
     // ============================================================================================
     body.push("L_ROLE_EPILOGUE:".into());
-    if is_gmm {
-        emit_load_scatter(&mut body, call.scatter);
-    }
+    let emit_load_epilogue_ptrs = |body: &mut Vec<String>, include_tma_out: bool| {
+        if include_tma_out && cfg.tma_ep.is_some() {
+            body.push("mov.u64 %rd_tmap_out, tmap_out;".into());
+            body.push("cvta.param.u64 %rd_tmap_out, %rd_tmap_out;".into());
+        } else {
+            let out_param = if cfg.legacy_params { "out_ptr" } else { "p_out" };
+            body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
+            body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+        }
+        if req.epilogue.has_residual() {
+            body.push("ld.param.u64 %rd_res, [p_residual];".into());
+            body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+        }
+        if req.accumulate {
+            body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
+            body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+        }
+        if is_gmm {
+            emit_load_scatter(body, call.scatter);
+        }
+        hooks.loads_epilogue(body);
+    };
     if has_step_scales {
         emit_load_sf_ptrs(&mut body);
         if has_gather {
@@ -4397,24 +4448,8 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("ld.param.u64 {bias_reg}, [p_bias];"));
         body.push(format!("cvta.to.global.u64 {bias_reg}, {bias_reg};"));
     }
-    if req.epilogue.has_residual() {
-        body.push("ld.param.u64 %rd_res, [p_residual];".into());
-        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
-    }
-    if req.accumulate {
-        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
-        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
-    }
     emit_load_epilogue_scales(&mut body, cfg.epilogue_scales, is_gmm);
-    if cfg.tma_ep.is_some() {
-        body.push("mov.u64 %rd_tmap_out, tmap_out;".into());
-        body.push("cvta.param.u64 %rd_tmap_out, %rd_tmap_out;".into());
-    } else {
-        let out_param = if cfg.legacy_params { "out_ptr" } else { "p_out" };
-        body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
-        body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    }
-    hooks.loads_epilogue(&mut body);
+    emit_load_epilogue_ptrs(&mut body, true);
     if req.output_dtype.is_block_quant() {
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
@@ -4717,6 +4752,9 @@ fn build_ws_tcgen05_kernel(
 
     body.push("L_EXIT:".into());
     if is_gmm {
+        // Warps 4..7 skipped `L_ROLE_EPILOGUE` where output/epilogue pointers were sunk to cut
+        // mainloop uniform register pressure; reload them across all warps for tail fill.
+        emit_load_epilogue_ptrs(&mut body, false);
         body.push("mov.u32 %r_tid, %tid.x;".into());
         let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
         let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
