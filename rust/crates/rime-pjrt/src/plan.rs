@@ -380,8 +380,8 @@ fn accumulate_steps<'a>(
             Action::CustomCall(call) => {
                 let is_py_callback = call.target.starts_with("xla_ffi_") && call.target.ends_with("_callback");
                 if !is_py_callback {
-                    acc.unsized_launches += 1;
-                    acc.work_launches += 1;
+                    acc.unsized_launches += trips;
+                    acc.work_launches += trips;
                 }
             }
             Action::Copy

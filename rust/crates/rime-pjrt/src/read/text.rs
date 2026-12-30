@@ -657,13 +657,13 @@ impl<'t, 'm> Parser<'t, 'm> {
     /// `array<T: ...>` (integers, booleans, or floats).
     fn array(&mut self) -> Result<Attr, Malformed> {
         self.expect("<")?;
-        let element = self.word("an element type")?.to_owned();
-        let ty = self.element_type_id(&element);
+        let element = self.word("an element type")?;
+        let ty = self.element_type_id(element);
         if !self.take(":")? {
             self.expect(">")?;
             return Ok(Attr::DenseArray { ty, bytes: Vec::new() });
         }
-        let Some(bits) = element_bits(&element).filter(|bits| *bits <= 64) else {
+        let Some(bits) = element_bits(element).filter(|bits| *bits <= 64) else {
             self.skip_brackets()?;
             return Ok(Attr::Other(format!("array<{element}>")));
         };
@@ -671,13 +671,12 @@ impl<'t, 'm> Parser<'t, 'm> {
         let items = self.list(">", |parser| {
             let text = match parser.token {
                 Token::Number(n) | Token::Word(n @ ("true" | "false")) => {
-                    let n = n.to_owned();
                     parser.advance()?;
                     n
                 }
                 _ => return parser.error("an array element"),
             };
-            bits_of(&text, &element)
+            bits_of(text, element)
                 .ok_or_else(|| Malformed::new(format!("{text} is no {element}")))
         })?;
         let mut bytes = Vec::with_capacity(items.len() * width);

@@ -2883,7 +2883,7 @@ fn graph_workspace_remap_failure_preserves_bindings_and_pinned_read_lease_exclud
 fn clear_memory_stats_resets_peaks_and_external_call_runs_between_rebound_graphs() {
     use std::sync::{Arc, Mutex};
 
-    let driver = Driver::take();
+    let mut driver = Driver::take();
     let gpu = Gpu::open(1).unwrap();
     let mut stream = gpu.stream().unwrap();
 

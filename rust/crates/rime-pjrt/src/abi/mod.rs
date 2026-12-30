@@ -15,7 +15,7 @@
 //!
 //! Nothing unwinds into C: a panic becomes an error.
 
-pub(crate) mod ffi;
+pub mod ffi;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -1832,7 +1832,7 @@ functions! {
         };
         let custom_opts = match option!(custom_options).zip(option!(num_custom_options)) {
             Some((ptr, n)) if n > 0 => Some(
-                options(ptr, n)?
+                self::options(ptr, n)?
                     .into_iter()
                     .map(|(k, v)| (k, named_value_to_ffi_attr(v)))
                     .collect::<Vec<_>>(),

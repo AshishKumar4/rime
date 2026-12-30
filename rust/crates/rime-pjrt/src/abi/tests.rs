@@ -2295,7 +2295,7 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
 
     // 2. Register FFI types (auto-assigned + explicit idempotent + mismatch refusal).
     unsafe {
-        let mut reg_type = |name: &str, id: i64, deleter: Option<unsafe extern "C" fn(*mut c_void)>| {
+        let reg_type = |name: &str, id: i64, deleter: Option<unsafe extern "C" fn(*mut c_void)>| {
             let mut info = PJRT_FFI_Type_Info { deleter, serialize: None, deserialize: None };
             let mut a = PJRT_FFI_Type_Register_Args {
                 struct_size: size_of::<PJRT_FFI_Type_Register_Args>(),

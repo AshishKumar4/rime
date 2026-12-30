@@ -290,15 +290,10 @@ impl Drop for EncodedAttrs {
 impl EncodedAttrs {
     fn new(sorted_attrs: &[(String, FfiAttr)]) -> Self {
         let len = sorted_attrs.len();
-        let mut types = Vec::with_capacity(len);
-        let mut name_ptrs = Vec::with_capacity(len);
-        let mut attr_ptrs = Vec::with_capacity(len);
-        let mut raw_strs = Vec::new();
-        let mut raw_spans = Vec::new();
-        let mut raw_words = Vec::new();
-        let mut raw_scalars = Vec::new();
-        let mut raw_arrays = Vec::new();
-        let mut dicts = Vec::new();
+        let (mut types, mut name_ptrs, mut attr_ptrs) =
+            (Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len));
+        let (mut raw_strs, mut raw_spans, mut raw_words, mut raw_scalars, mut raw_arrays, mut dicts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
         for (name, attr) in sorted_attrs {
             let (name_ptr, name_len) = alloc_raw_str(name);
