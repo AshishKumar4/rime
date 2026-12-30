@@ -348,7 +348,7 @@ impl Stage4GemmPlan {
     /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
     /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose planned launch splits K
     ///   (`lp.splits > 1`), shrinks below full 2-warpgroup wide-N WGMMA (`lp.warpgroups < 2` or
-    ///   `lp.tile_n < 128`), or leaves `> 15%` of SMs idle on the final wave on the selected tile.
+    ///   `lp.tile_n < 192`), or leaves `> 15%` of SMs idle on the final wave on the selected tile.
     fn is_plain_bf16_dense_deferred_to_reference(
         &self,
         launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
@@ -364,7 +364,7 @@ impl Stage4GemmPlan {
                 self.req.m > 128
                     && (lp.splits > 1
                         || lp.warpgroups < 2
-                        || lp.tile_n < 128
+                        || lp.tile_n < 192
                         || out_tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85))
             }),
             _ => false,
