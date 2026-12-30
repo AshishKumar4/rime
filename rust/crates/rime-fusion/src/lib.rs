@@ -215,47 +215,27 @@ where
         }
     }
     if options.fuse_products || options.fuse_row_hooks {
-        for rep in boundary_fusion::fuse_producer_boundaries(
-            graph,
-            &index,
-            target,
-            &safe_admit,
-            &mut claimed,
-        ) {
-            replacements.push(rep);
-        }
+        replacements.extend(boundary_fusion::fuse_producer_boundaries(
+            graph, &index, target, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_products {
-        for rep in boundary_fusion::fuse_product_boundaries(
-            graph,
-            &index,
-            target,
-            options,
-            &safe_admit,
-            &mut claimed,
-        ) {
-            replacements.push(rep);
-        }
-        for rep in product_fusion::fuse_products(graph, &index, target, options, &safe_admit, &mut claimed) {
-            replacements.push(rep);
-        }
+        replacements.extend(boundary_fusion::fuse_product_boundaries(
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
+        replacements.extend(product_fusion::fuse_products(
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_row_hooks {
-        for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
-            replacements.push(rep);
-        }
+        replacements.extend(row_hook_fusion::fuse_row_hooks(
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_products || options.fuse_row_hooks {
-        for rep in boundary_fusion::fuse_post_boundaries(
-            graph,
-            &index,
-            target,
-            options,
-            &safe_admit,
-            &mut claimed,
-        ) {
-            replacements.push(rep);
-        }
+        replacements.extend(boundary_fusion::fuse_post_boundaries(
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.recognize_patterns {
         replacements.extend(recognize::recognize_stage(

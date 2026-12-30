@@ -1375,6 +1375,17 @@ pub(crate) struct PrivateRowPrologue {
     pub(crate) compiled: CompiledHook,
 }
 
+/// Shared context for capturing upstream elementwise prologues into a row kernel.
+pub(crate) struct RowPrologueCtx<'a> {
+    pub(crate) graph: &'a Graph,
+    pub(crate) index: &'a GraphIndex,
+    pub(crate) target: NvidiaTargetFacts,
+    pub(crate) claimed: &'a HashSet<NodeId>,
+    pub(crate) anchor_id: NodeId,
+    pub(crate) grid: &'a TileGrid,
+    pub(crate) extra_operands: &'a [ValueId],
+}
+
 /// Walks backward from `input_val` (`[rows, cols]`) across private same-grid elementwise ops
 /// (casts, scales, adds, activations), compiles them into a validated 1-lane `F32`-kind
 /// `hooks::Program`, and verifies neither `root_val`, any side operand, nor `extra_operands`
@@ -1390,26 +1401,19 @@ pub(crate) fn capture_private_row_prologue(
     grid: &TileGrid,
     extra_operands: &[ValueId],
 ) -> Option<PrivateRowPrologue> {
-    capture_row_prologue(
-        graph, index, target, claimed, anchor_id, input_val, grid, extra_operands, false,
-    )
+    let ctx = RowPrologueCtx { graph, index, target, claimed, anchor_id, grid, extra_operands };
+    capture_row_prologue(&ctx, input_val, false)
 }
 
 /// Captures an upstream 1-lane elementwise prologue feeding `input_val`; when `allow_output_escape`
 /// is true, `input_val` itself may have other users (for emitters supporting `keep_activation`),
 /// while all strictly internal prologue nodes remain private.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_row_prologue(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    claimed: &HashSet<NodeId>,
-    anchor_id: NodeId,
+    ctx: &RowPrologueCtx<'_>,
     input_val: ValueId,
-    grid: &TileGrid,
-    extra_operands: &[ValueId],
     allow_output_escape: bool,
 ) -> Option<PrivateRowPrologue> {
+    let &RowPrologueCtx { graph, index, target, claimed, anchor_id, grid, extra_operands } = ctx;
     let x_sh = graph.value_shape(input_val);
     let mut visited = Vec::new();
     let mut seen: HashSet<NodeId> = HashSet::new();
@@ -1485,18 +1489,12 @@ pub(crate) fn capture_row_prologue(
 /// Captures an upstream packed 2-part elementwise DAG (`Slice(0..H)` + `Slice(H..2H)` from one
 /// `[rows, 2*cols]` tensor, e.g. `silu(gate) * up [* routing_weight]`) into a validated 2-lane
 /// `hooks::Program` for `rime.block_quantize(input_parts=2, prologue=...)`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_packed_two_part_row_prologue(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    claimed: &HashSet<NodeId>,
-    anchor_id: NodeId,
+    ctx: &RowPrologueCtx<'_>,
     input_val: ValueId,
-    grid: &TileGrid,
-    extra_operands: &[ValueId],
     allow_output_escape: bool,
 ) -> Option<PrivateRowPrologue> {
+    let &RowPrologueCtx { graph, index, target, claimed, anchor_id, grid, extra_operands } = ctx;
     if !allow_output_escape
         && (index.is_graph_output(input_val) || index.users_of(input_val) != [anchor_id])
     {

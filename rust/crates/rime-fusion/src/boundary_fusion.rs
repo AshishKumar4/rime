@@ -34,8 +34,8 @@ use rime_ptx::codegen::rows::BlockQuantFormat;
 use rime_ptx::codegen::rows::hooked::validate_row_program;
 
 use crate::hook_build::{
-    TileGrid, capture_packed_two_part_row_prologue, capture_row_prologue, compile_hook_subgraph,
-    is_region_cycle_free,
+    RowPrologueCtx, TileGrid, capture_packed_two_part_row_prologue, capture_row_prologue,
+    compile_hook_subgraph, is_region_cycle_free,
 };
 use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp,
@@ -3997,15 +3997,33 @@ fn build_swiglu_hook_program(io_dtype: Dtype) -> Option<HookProgram> {
     b.finish().ok()
 }
 
+fn finish_block_quantize_replacement(
+    anchor: NodeId,
+    replaced_nodes: Vec<NodeId>,
+    attrs: Vec<(String, AttrVal)>,
+    (operands, results): (Vec<SlotShape>, Vec<SlotShape>),
+    target: NvidiaTargetFacts,
+    (act_bytes, keeps_act): (u64, bool),
+) -> Replacement {
+    // Escaping activation writes `p_kept` once (saving 1 read + 1 launch); private saves write + read.
+    let saved_bytes = if keeps_act { act_bytes } else { act_bytes.saturating_mul(2) };
+    Replacement {
+        anchor,
+        replaced_nodes,
+        composite_name: "rime.block_quantize".to_owned(),
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds: saved_kernel_dram_seconds(target, saved_bytes, 1),
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_swiglu_into_block_quantize(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
-    bq_id: NodeId,
-    bq_attrs: &[(String, AttrVal)],
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts, options: &RewriteOptions,
+    claimed: &HashSet<NodeId>, bq_id: NodeId, bq_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
     let parsed = parse_block_quantize_attrs(bq_attrs)?;
     if parsed.transpose || parsed.decoded_dtype.is_some() || parsed.kept_dtype.is_some() {
@@ -4113,15 +4131,9 @@ fn try_fuse_swiglu_into_block_quantize(
         set_attr(&mut attrs, "keep_activation", AttrVal::Bool(true));
     }
 
-    let act_bytes = x_sh.byte_size().unwrap_or(0);
-    // If `sw_val` escapes we still write it once (via `keep_activation`), saving 1 read + 1 launch;
-    // otherwise we save both the write and the read + 1 launch.
-    let saved_bytes = if sw_escapes { act_bytes } else { act_bytes.saturating_mul(2) };
-    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
-    Some(Replacement {
-        anchor: bq_id, replaced_nodes, composite_name: "rime.block_quantize".to_owned(), attrs,
-        operands, results, estimated_saved_seconds: saved_seconds, model_flops: 0.0, hardware_flops: 0.0,
-    })
+    Some(finish_block_quantize_replacement(
+        bq_id, replaced_nodes, attrs, (operands, results), target, (x_sh.byte_size().unwrap_or(0), sw_escapes),
+    ))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -4130,13 +4142,8 @@ fn try_fuse_swiglu_into_block_quantize(
 
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_block_quantize_prologue(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
-    bq_id: NodeId,
-    bq_attrs: &[(String, AttrVal)],
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts, options: &RewriteOptions,
+    claimed: &HashSet<NodeId>, bq_id: NodeId, bq_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
     let parsed = parse_block_quantize_attrs(bq_attrs)?;
     // `has_live` zeroes `x` before running `prologue`, which changes non-zero-preserving prologues
@@ -4173,31 +4180,15 @@ fn try_fuse_block_quantize_prologue(
         return None;
     }
 
+    let pro_ctx = RowPrologueCtx {
+        graph, index, target, claimed, anchor_id: bq_id, grid: &grid, extra_operands: &bq_node.operands[1..],
+    };
     let (pro, input_parts) = if !is_batched
-        && let Some(two) = capture_packed_two_part_row_prologue(
-            graph,
-            index,
-            target,
-            claimed,
-            bq_id,
-            x_val,
-            &grid,
-            &bq_node.operands[1..],
-            allow_escape,
-        ) {
+        && let Some(two) = capture_packed_two_part_row_prologue(&pro_ctx, x_val, allow_escape)
+    {
         (two, 2u32)
     } else {
-        let one = capture_row_prologue(
-            graph,
-            index,
-            target,
-            claimed,
-            bq_id,
-            x_val,
-            &grid,
-            &bq_node.operands[1..],
-            allow_escape,
-        )?;
+        let one = capture_row_prologue(&pro_ctx, x_val, allow_escape)?;
         if is_batched && !one.compiled.sides.is_empty() {
             return None;
         }
@@ -4228,13 +4219,9 @@ fn try_fuse_block_quantize_prologue(
         }
     }
 
-    let inter_bytes = x_sh.byte_size().unwrap_or(0);
-    let saved_bytes = if x_escapes { inter_bytes } else { inter_bytes.saturating_mul(2) };
-    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
-    Some(Replacement {
-        anchor: bq_id, replaced_nodes, composite_name: "rime.block_quantize".to_owned(), attrs,
-        operands, results, estimated_saved_seconds: saved_seconds, model_flops: 0.0, hardware_flops: 0.0,
-    })
+    Some(finish_block_quantize_replacement(
+        bq_id, replaced_nodes, attrs, (operands, results), target, (x_sh.byte_size().unwrap_or(0), x_escapes),
+    ))
 }
 
 #[cfg(test)]
@@ -4824,12 +4811,11 @@ mod tests {
             assert_eq!(attr_str(&plan.replacements[0].attrs, "gate"), Some("sigmoid"));
         }
 
-        // 3. `rounded_to`, `transpose=true`, and non-MXFP8 format decline SwiGLU/prologue folding
-        //    into `block_quantize` so pre-op vs post-op rounding and kernel constraints hold.
+        // 3. `rounded_to` and `transpose=true` decline SwiGLU folding into `block_quantize` so
+        //    pre-op vs post-op rounding and kernel constraints hold; NVFP4 fuses via 2-part prologue.
         for bad_attrs in [
             vec![("format", AttrVal::Str("mxfp8".into())), ("rounded_to", AttrVal::Str("bf16".into()))],
             vec![("format", AttrVal::Str("mxfp8".into())), ("transpose", AttrVal::Bool(true))],
-            vec![("format", AttrVal::Str("nvfp4".into())), ("tensor_scale", AttrVal::F64(0.5))],
         ] {
             let mut g = Graph::default();
             let x = g.add_param(0, Shape::new(Dtype::Bf16, [128, 512]));
@@ -4842,6 +4828,20 @@ mod tests {
             );
             g.outputs = bq;
             assert!(rewrite_graph(&g, b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+        }
+        {
+            let mut g = Graph::default();
+            let x = g.add_param(0, Shape::new(Dtype::Bf16, [128, 512]));
+            let (_, bq) = add_packed_swiglu_mxfp8(
+                &mut g, x, 128, 256,
+                vec![("format".into(), AttrVal::Str("nvfp4".into())), ("tensor_scale".into(), AttrVal::F64(0.5))],
+            );
+            g.outputs = bq;
+            let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            assert_eq!(attr_i64(&plan.replacements[0].attrs, "input_parts"), Some(2));
+            assert!(attr_str(&plan.replacements[0].attrs, "prologue").is_some());
+            assert_eq!(attr_bool(&plan.replacements[0].attrs, "fused_gated_swiglu"), None);
         }
         {
             let build_prologue = |with_rounded_to: bool| {
@@ -5271,30 +5271,29 @@ mod tests {
         // 1. `rime.recurrence_chunk_bwd_dq_dh(wide=true)` trailing BF16 cast on `results[2]` (`dV_new`).
         {
             let mut g = Graph::default();
-            let q = g.add_param(0, Shape::new(Dtype::Bf16, [2, 128, 4, 64]));
-            let k = g.add_param(1, Shape::new(Dtype::Bf16, [2, 128, 4, 64]));
-            let do_v = g.add_param(2, Shape::new(Dtype::Bf16, [2, 128, 4, 64]));
-            let dec = g.add_param(3, Shape::new(Dtype::F32, [2, 128, 4]));
-            let dhf = g.add_param(4, Shape::new(Dtype::F32, [2, 4, 64, 64]));
+            let (q, k, do_v) = (
+                g.add_param(0, Shape::new(Dtype::Bf16, [1, 64, 2, 64])),
+                g.add_param(1, Shape::new(Dtype::Bf16, [1, 64, 2, 64])),
+                g.add_param(2, Shape::new(Dtype::Bf16, [1, 64, 2, 64])),
+            );
+            let dec = g.add_param(3, Shape::new(Dtype::F32, [1, 64, 2]));
+            let dhf = g.add_param(4, Shape::new(Dtype::F32, [1, 2, 64, 64]));
             let bwd = g.add_node(
                 Op::Composite {
                     name: "rime.recurrence_chunk_bwd_dq_dh".into(),
                     version: 1,
                     attrs: vec![
-                        ("decay".into(), AttrVal::Str("per_head".into())),
-                        ("delta_rule".into(), AttrVal::Bool(false)),
-                        ("has_state_out".into(), AttrVal::Bool(true)),
-                        ("wide".into(), AttrVal::Bool(true)),
+                        ("decay".into(), AttrVal::Str("per_head".into())), ("delta_rule".into(), AttrVal::Bool(false)),
+                        ("has_state_out".into(), AttrVal::Bool(true)), ("wide".into(), AttrVal::Bool(true)),
                     ],
                 },
                 vec![q, k, do_v, dec, dhf],
                 vec![
-                    Shape::new(Dtype::F32, [2, 4, 2, 64, 64]),
-                    Shape::new(Dtype::F32, [2, 4, 64, 64]),
-                    Shape::new(Dtype::F32, [2, 128, 4, 64]),
+                    Shape::new(Dtype::F32, [1, 2, 1, 64, 64]), Shape::new(Dtype::F32, [1, 2, 64, 64]),
+                    Shape::new(Dtype::F32, [1, 64, 2, 64]),
                 ],
             );
-            let cast = g.add_node(Op::Convert, vec![bwd[2]], vec![Shape::new(Dtype::Bf16, [2, 128, 4, 64])])[0];
+            let cast = g.add_node(Op::Convert, vec![bwd[2]], vec![Shape::new(Dtype::Bf16, [1, 64, 2, 64])])[0];
             g.outputs = vec![bwd[0], bwd[1], cast];
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 1, "dq_dh cast: {plan:?}");
@@ -5385,27 +5384,25 @@ mod tests {
         //    (c) packed `Slice` raw `silu(g)*u * route_weight[M, 1]` -> `nvfp4 per_row_46_mae=true`
         //        and `mxfp8 ceil_pow2_scale=true` (with escaping activation -> `keep_activation=true, kept_dtype="f32"`),
         //    (d) 3D `batched=true` side-free prologue fuses while 3D prologue with side declines.
+        let add_swiglu_64 = |g: &mut Graph, x: ValueId| {
+            g.add_node(
+                Op::Composite { name: "rime.swiglu".into(), version: 1, attrs: vec![("layout".into(), AttrVal::Str("packed".into()))] },
+                vec![x],
+                vec![Shape::new(Dtype::Bf16, [64, 256])],
+            )[0]
+        };
+        let pr46_shapes = || vec![Shape::new(Dtype::U8, [64, 128]), Shape::new(Dtype::F8E4M3Fn, [64, 16]), Shape::new(Dtype::F32, [64])];
+        let pr46_attrs = || vec![("format".into(), AttrVal::Str("nvfp4".into())), ("per_row_46_mae".into(), AttrVal::Bool(true))];
         {
             let mut g = Graph::default();
             let x = g.add_param(0, Shape::new(Dtype::Bf16, [64, 512]));
             let live = g.add_param(1, Shape::new(Dtype::S32, [1]));
-            let sw = g.add_node(
-                Op::Composite {
-                    name: "rime.swiglu".into(),
-                    version: 1,
-                    attrs: vec![("layout".into(), AttrVal::Str("packed".into()))],
-                },
-                vec![x],
-                vec![Shape::new(Dtype::Bf16, [64, 256])],
-            )[0];
+            let sw = add_swiglu_64(&mut g, x);
             let bq = g.add_node(
                 Op::Composite {
                     name: "rime.block_quantize".into(),
                     version: 1,
-                    attrs: vec![
-                        ("format".into(), AttrVal::Str("mxfp8".into())),
-                        ("has_live".into(), AttrVal::Bool(true)),
-                    ],
+                    attrs: vec![("format".into(), AttrVal::Str("mxfp8".into())), ("has_live".into(), AttrVal::Bool(true))],
                 },
                 vec![sw, live],
                 vec![Shape::new(Dtype::F8E4M3Fn, [64, 256]), Shape::new(Dtype::F8E8M0Fnu, [64, 8])],
@@ -5419,30 +5416,11 @@ mod tests {
         {
             let mut g = Graph::default();
             let x = g.add_param(0, Shape::new(Dtype::Bf16, [64, 512]));
-            let sw = g.add_node(
-                Op::Composite {
-                    name: "rime.swiglu".into(),
-                    version: 1,
-                    attrs: vec![("layout".into(), AttrVal::Str("packed".into()))],
-                },
-                vec![x],
-                vec![Shape::new(Dtype::Bf16, [64, 256])],
-            )[0];
+            let sw = add_swiglu_64(&mut g, x);
             let bq = g.add_node(
-                Op::Composite {
-                    name: "rime.block_quantize".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("format".into(), AttrVal::Str("nvfp4".into())),
-                        ("per_row_46_mae".into(), AttrVal::Bool(true)),
-                    ],
-                },
+                Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs: pr46_attrs() },
                 vec![sw],
-                vec![
-                    Shape::new(Dtype::U8, [64, 128]),
-                    Shape::new(Dtype::F8E4M3Fn, [64, 16]),
-                    Shape::new(Dtype::F32, [64]),
-                ],
+                pr46_shapes(),
             );
             g.outputs = bq;
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
@@ -5457,16 +5435,8 @@ mod tests {
             let mut g = Graph::default();
             let packed = g.add_param(0, Shape::new(Dtype::Bf16, [64, 512]));
             let rw = g.add_param(1, Shape::new(Dtype::F32, [64]));
-            let s0 = g.add_node(
-                Op::Slice { starts: vec![0, 0], limits: vec![64, 256], strides: vec![1, 1] },
-                vec![packed],
-                vec![Shape::new(Dtype::Bf16, [64, 256])],
-            )[0];
-            let s1 = g.add_node(
-                Op::Slice { starts: vec![0, 256], limits: vec![64, 512], strides: vec![1, 1] },
-                vec![packed],
-                vec![Shape::new(Dtype::Bf16, [64, 256])],
-            )[0];
+            let s0 = g.add_node(Op::Slice { starts: vec![0, 0], limits: vec![64, 256], strides: vec![1, 1] }, vec![packed], vec![Shape::new(Dtype::Bf16, [64, 256])])[0];
+            let s1 = g.add_node(Op::Slice { starts: vec![0, 256], limits: vec![64, 512], strides: vec![1, 1] }, vec![packed], vec![Shape::new(Dtype::Bf16, [64, 256])])[0];
             let gf = g.add_node(Op::Convert, vec![s0], vec![Shape::new(Dtype::F32, [64, 256])])[0];
             let uf = g.add_node(Op::Convert, vec![s1], vec![Shape::new(Dtype::F32, [64, 256])])[0];
             let silu = g.add_node(Op::Unary(UnaryOp::Silu), vec![gf], vec![Shape::new(Dtype::F32, [64, 256])])[0];
@@ -5474,20 +5444,9 @@ mod tests {
             let rw_b = g.add_node(Op::Broadcast { dims: vec![0] }, vec![rw], vec![Shape::new(Dtype::F32, [64, 256])])[0];
             let act = g.add_node(Op::Binary(BinaryOp::Mul), vec![prod, rw_b], vec![Shape::new(Dtype::F32, [64, 256])])[0];
             let bq = g.add_node(
-                Op::Composite {
-                    name: "rime.block_quantize".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("format".into(), AttrVal::Str("nvfp4".into())),
-                        ("per_row_46_mae".into(), AttrVal::Bool(true)),
-                    ],
-                },
+                Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs: pr46_attrs() },
                 vec![act],
-                vec![
-                    Shape::new(Dtype::U8, [64, 128]),
-                    Shape::new(Dtype::F8E4M3Fn, [64, 16]),
-                    Shape::new(Dtype::F32, [64]),
-                ],
+                pr46_shapes(),
             );
             g.outputs = vec![bq[0], bq[1], bq[2], act];
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
@@ -5511,16 +5470,10 @@ mod tests {
                 Op::Composite {
                     name: "rime.block_quantize".into(),
                     version: 1,
-                    attrs: vec![
-                        ("format".into(), AttrVal::Str("mxfp8".into())),
-                        ("batched".into(), AttrVal::Bool(true)),
-                    ],
+                    attrs: vec![("format".into(), AttrVal::Str("mxfp8".into())), ("batched".into(), AttrVal::Bool(true))],
                 },
                 vec![y],
-                vec![
-                    Shape::new(Dtype::F8E4M3Fn, [2, 32, 128]),
-                    Shape::new(Dtype::F8E8M0Fnu, [2, 32, 4]),
-                ],
+                vec![Shape::new(Dtype::F8E4M3Fn, [2, 32, 128]), Shape::new(Dtype::F8E8M0Fnu, [2, 32, 4])],
             );
             g.outputs = bq;
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
