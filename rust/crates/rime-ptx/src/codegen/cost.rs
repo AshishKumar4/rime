@@ -5208,10 +5208,21 @@ fn backward_attention_work_with_grid_waves(
         1.5
     };
     let bwd_bits_l2 = if surface.has_key_bits {
-        // Each walked tile reads `tile_tokens` distinct query-token bitmask rows (`block_q / packed` when
-        // packing shared-mask GQA heads) across `ceil(block_kv / 32) + 1` 4-byte words (`bwd_skips_bits`).
-        let bit_words = (block_kv / 32.0).ceil() + 1.0;
-        split_ctas * walked * f64::from(tile_tokens) * bit_words * 4.0 * active_heads
+        // 1. Pre-walk chunk scan (`bwd.rs:emit_scan_active_q_chunk`): once per `(tile, gqa_split)` before the
+        //    CTA's inner `bwd_gqa_group` loop, scanning `block_kv / 32` 4-byte words across `tile_tokens` rows.
+        let scan_words = if plan.block_kv.is_multiple_of(32) { f64::from(plan.block_kv / 32) } else { 0.0 };
+        let scan_l2 = split_ctas
+            * (tiles.iter().sum::<u64>() as f64)
+            * gqa_split_f
+            * f64::from(tile_tokens)
+            * scan_words
+            * 4.0
+            * active_heads;
+        // 2. Per-visit bitmask loads (`surface::emit_span_bits`): `ceil(block_kv / 32)` aligned words (+1 when
+        //    `block_kv` is not 32-aligned) for the `tile_tokens` distinct query-token rows per visited tile.
+        let visit_words = f64::from(plan.block_kv.div_ceil(32) + u32::from(!plan.block_kv.is_multiple_of(32)));
+        let visit_l2 = split_ctas * walked * f64::from(tile_tokens) * visit_words * 4.0 * active_heads;
+        scan_l2 + visit_l2
     } else {
         0.0
     };
@@ -5365,9 +5376,9 @@ fn backward_attention_work_with_grid_waves(
         (0.0, 0.0, 0.0, 0.0)
     };
     let bwd_bar_mult = if is_bw && !walks_keys && !blackwell_pair && !split_bf16_128 {
-        // Standard 1-CTA Blackwell `BackwardDkvDq` executes 3 CTA barriers per step (`S->P`, `dP->dS`,
-        // and `StepRing::emit_next_step`), whereas `split_bf16_128` and `BackwardDq` execute 1.
-        3.0
+        // Standard 1-CTA Blackwell `BackwardDkvDq` emits 2 CTA barriers (`S->P`, `dP->dS`) plus 1 TMEM-drain
+        // barrier when `adds_query_grads` holds; `split_bf16_128` and `BackwardDq` emit 1.
+        2.0 + f64::from(u32::from(makes.adds_query_grads))
     } else if blackwell_pair
         || matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
     {
