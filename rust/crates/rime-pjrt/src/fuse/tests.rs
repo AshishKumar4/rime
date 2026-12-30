@@ -13938,9 +13938,10 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         frame
             .work
             .iter()
-            .filter_map(|w| match &w.doing {
-                Doing::Loops(loops) => Some(loops),
-                _ => None,
+            .flat_map(|w| match &w.doing {
+                Doing::Loops(loops) => std::slice::from_ref(loops.as_ref()),
+                Doing::Phases(phases) => phases.phases.as_slice(),
+                _ => &[],
             })
             .flat_map(|loops| loops.parts.iter())
             .filter(|part| {
@@ -13967,17 +13968,20 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let (c_col, f_col, w_col) = both_on(&col_prog, &mut Random(207354), B200);
     near(&f_col, &w_col, &c_col);
 
-    //    (b4) Row reduction `[16, 256] -> a = neg(sum) (returned!) -> e = exp(a) -> broadcast * w`:
-    //         returned `a` cannot inline, so `fold_source` stops at `a` and `exp` runs on `[16]`.
+    //    (b4) Row reduction `[16, 256] -> a = neg(sum) (returned!) -> unrelated Barrier -> e = exp(a) ->
+    //         broadcast * w`: the unrelated barrier keeps `a` and `y` separated across `fuse_fold_into_consumers`
+    //         while `e` and `y` share the same fence epoch; returned `a` stops `fold_source` so `exp` runs on `[16]`.
     let mut m_midret = Maker::new(207357);
     let mr_x = m_midret.param(Element::F32, &[16, 256]);
     let mr_w = m_midret.param(Element::F32, &[16, 256]);
+    let mr_side = m_midret.param(Element::F32, &[16]);
     let mr_sum = m_midret.reduce(0, mr_x, &[1], Binary::Add, 0);
     let mr_a = m_midret.op(0, Op::Unary(Unary::Negate), &[mr_sum], (Element::F32, &[16]));
+    let mr_bar = m_midret.op(0, Op::Barrier, &[mr_side], (Element::F32, &[16]));
     let mr_e = m_midret.op(0, Op::Unary(Unary::Exp), &[mr_a], (Element::F32, &[16]));
     let mr_eb = m_midret.op(0, Op::Broadcast { dims: vec![0] }, &[mr_e], (Element::F32, &[16, 256]));
     let mr_y = m_midret.op(0, Op::Binary(Binary::Multiply), &[mr_eb, mr_w], (Element::F32, &[16, 256]));
-    let mr_prog = m_midret.returns(&[mr_a, mr_y]);
+    let mr_prog = m_midret.returns(&[mr_a, mr_bar, mr_y]);
     assert_eq!(
         exp_part_dims(&mr_prog),
         vec![vec![16]],
