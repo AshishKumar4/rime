@@ -921,7 +921,7 @@ unsafe extern "C" fn ffi_device_memory_allocate(
                 Error::unimplemented("device scratch allocation on this backend")
             })?;
             let align = (*args).alignment.max(1);
-            if !align.is_power_of_two() || align > 256 {
+            if !align.is_power_of_two() {
                 return Err(Error::invalid(format!("unsupported scratch alignment {align}")));
             }
             let ptr = scratch.allocate((*args).size, align)?;

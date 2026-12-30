@@ -543,26 +543,12 @@ fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>
     body.push(format!("add.u32 %r_taddr, %r_smem, {};", cfg.taddr_off));
 
     if cta_group == 2 {
-        body.push("mov.u32 %r_rank, %cluster_ctarank;".into());
-        body.push("and.b32 %r_peer, %r_rank, 1;".into());
-        body.push("and.b32 %r_lrank, %r_rank, 0xFFFFFFFE;".into());
-        body.push("setp.eq.u32 %p_leader, %r_peer, 0;".into());
-        body.push("mov.u32 %r_mask, 3;".into());
-        body.push("shl.b32 %r_mask, %r_mask, %r_lrank;".into());
-        body.push("cvt.u16.u32 %rh0, %r_mask;".into());
+        crate::codegen::gemm::ring::emit_tcgen05_cta_group2_rank_mask(body);
     }
 
-    body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
-    body.push(format!(
-        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        cfg.tmem_columns
-    ));
-    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
-    body.push("L_AFTER_ALLOC:".into());
-
-    body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-    body.push("@!%p_t0 bra L_AFTER_MBAR;".into());
+    crate::codegen::gemm::ring::emit_tcgen05_tmem_alloc_and_mbar_start(
+        body, cta_mod, cfg.tmem_columns,
+    );
     for s in 0..cfg.stages {
         let f_off = cfg.full_bars_off + s * 8;
         let e_off = cfg.empty_bars_off + s * 8;
@@ -610,6 +596,25 @@ fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>
     }
 }
 
+/// Loads one bounds-checked gather row index at `idx_reg` into `%r_gath_base + idx_reg * 4`
+/// (`0xFFFFFFFF` sentinel when out of group/source bounds or negative).
+fn emit_was_a_gather_row_load_store(body: &mut Vec<String>, idx_reg: &str) {
+    body.push(format!("add.u32 %r_tmp, %r_arow, {idx_reg};"));
+    body.push("setp.lt.u32 %p_r_in, %r_tmp, %r_gend;".into());
+    body.push("mov.u32 %r_src_row, 0xFFFFFFFF;".into());
+    body.push("mul.wide.u32 %rd_ep_off, %r_tmp, 4;".into());
+    body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
+    body.push("@%p_r_in ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+    body.push("setp.lt.u32 %p_k_in, %r_src_row, 0x80000000;".into());
+    body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+    body.push("setp.lt.u32 %p_k_in, %r_src_row, %r_M_src;".into());
+    body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+    body.push("selp.u32 %r_src_row, %r_src_row, 0xFFFFFFFF, %p_r_in;".into());
+    body.push(format!("shl.b32 %r_dst, {idx_reg}, 2;"));
+    body.push("add.u32 %r_dst, %r_gath_base, %r_dst;".into());
+    body.push("st.shared.u32 [%r_dst], %r_src_row;".into());
+}
+
 /// Caches `tile_m` bounds-checked gather row indices in Warp 4's private SMEM buffer.
 fn emit_was_a_x_gather_cache(body: &mut Vec<String>, tile_m: u32, gath_off: u32, tag: &str) {
     body.push("bar.warp.sync 0xffffffff;".into());
@@ -625,20 +630,7 @@ fn emit_was_a_x_gather_cache(body: &mut Vec<String>, tile_m: u32, gath_off: u32,
             body.push(format!("setp.lt.u32 %p_v, %r_lr, {tile_m};"));
             body.push(format!("@!%p_v bra L_{tag}_{gr_pass};"));
         }
-        body.push("add.u32 %r_tmp, %r_arow, %r_lr;".into());
-        body.push("setp.lt.u32 %p_r_in, %r_tmp, %r_gend;".into());
-        body.push("mov.u32 %r_src_row, 0xFFFFFFFF;".into());
-        body.push("mul.wide.u32 %rd_ep_off, %r_tmp, 4;".into());
-        body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
-        body.push("@%p_r_in ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
-        body.push("setp.lt.u32 %p_k_in, %r_src_row, 0x80000000;".into());
-        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-        body.push("setp.lt.u32 %p_k_in, %r_src_row, %r_M_src;".into());
-        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-        body.push("selp.u32 %r_src_row, %r_src_row, 0xFFFFFFFF, %p_r_in;".into());
-        body.push("shl.b32 %r_dst, %r_lr, 2;".into());
-        body.push("add.u32 %r_dst, %r_gath_base, %r_dst;".into());
-        body.push("st.shared.u32 [%r_dst], %r_src_row;".into());
+        emit_was_a_gather_row_load_store(body, "%r_lr");
         if base + 32 > tile_m {
             body.push(format!("L_{tag}_{gr_pass}:"));
         }
@@ -786,16 +778,7 @@ fn emit_was_a_mma_begin(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
     if cta_group == 2 {
         body.push("@!%p_leader bra L_MMA_PEER;".into());
     }
-    body.push("shl.b32 %r_boff, %r_turn, 3;".into());
-    body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
-    body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
-    body.push("L_MMA_SPIN_TE:".into());
-    body.push(format!(
-        "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
-    ));
-    body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
-    body.push("tcgen05.fence::after_thread_sync;".into());
-    body.push(format!("mad.lo.u32 %r_tmem_cur, %r_turn, {}, %r_tmem_base;", cfg.turn_stride));
+    crate::codegen::gemm::ring::emit_tcgen05_wait_tmem_turn(body, sync_scope, 2, cfg.turn_stride);
 
     body.push("mov.u32 %r_kidx, 0;".into());
     body.push("L_MMA_K:".into());
@@ -2612,20 +2595,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             body.push(format!("setp.lt.u32 %p_v, %r_pid, {tile_m};"));
             body.push("@!%p_v bra L_BSXG_DONE;".into());
         }
-        body.push("add.u32 %r_tmp, %r_arow, %r_pid;".into());
-        body.push("setp.lt.u32 %p_r_in, %r_tmp, %r_gend;".into());
-        body.push("mov.u32 %r_src_row, 0xFFFFFFFF;".into());
-        body.push("mul.wide.u32 %rd_ep_off, %r_tmp, 4;".into());
-        body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
-        body.push("@%p_r_in ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
-        body.push("setp.lt.u32 %p_k_in, %r_src_row, 0x80000000;".into());
-        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-        body.push("setp.lt.u32 %p_k_in, %r_src_row, %r_M_src;".into());
-        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-        body.push("selp.u32 %r_src_row, %r_src_row, 0xFFFFFFFF, %p_r_in;".into());
-        body.push("shl.b32 %r_dst, %r_pid, 2;".into());
-        body.push("add.u32 %r_dst, %r_gath_base, %r_dst;".into());
-        body.push("st.shared.u32 [%r_dst], %r_src_row;".into());
+        emit_was_a_gather_row_load_store(&mut body, "%r_pid");
         if tile_m < 64 {
             body.push("L_BSXG_DONE:".into());
         }

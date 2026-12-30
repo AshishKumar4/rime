@@ -510,8 +510,11 @@ impl WsRing<'_> {
             };
             body.push(format!("@{remote_pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
             body.push(format!("@{remote_pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+            // Relaxed cluster arrive: WGMMA only read SMEM through the async proxy (already ordered
+            // by `wgmma.wait_group`); `.release.cluster` compiles to `MEMBAR.ALL.GPU` and drains
+            // the producer warp's in-flight bulk TMA copies every K-step.
             body.push(format!(
-                "@{remote_pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
+                "@{remote_pred} mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%rd_pbar];"
             ));
         }
     }
@@ -1229,6 +1232,60 @@ const fn blackwell_narrow_add_v4_batch(n_subs: u32, passes: u32) -> u32 {
         2
     } else {
         1
+    }
+}
+
+/// Initializes Blackwell `cta_group::2` cluster rank (`%r_rank`, `%r_peer`, `%r_lrank`,
+/// `%p_leader`) and pair multicast mask (`%rh0 = 3 << %r_lrank`).
+pub(crate) fn emit_tcgen05_cta_group2_rank_mask(body: &mut Vec<String>) {
+    body.push("mov.u32 %r_rank, %cluster_ctarank;".into());
+    body.push("and.b32 %r_peer, %r_rank, 1;".into());
+    body.push("and.b32 %r_lrank, %r_rank, 0xFFFFFFFE;".into());
+    body.push("setp.eq.u32 %p_leader, %r_peer, 0;".into());
+    body.push("mov.u32 %r_mask, 3;".into());
+    body.push("shl.b32 %r_mask, %r_mask, %r_lrank;".into());
+    body.push("cvt.u16.u32 %rh0, %r_mask;".into());
+}
+
+/// Allocates `tmem_columns` of Blackwell TMEM on Warp 0 (`cta_mod`) and opens the thread-0
+/// mbarrier initialization block (`L_AFTER_MBAR`).
+pub(crate) fn emit_tcgen05_tmem_alloc_and_mbar_start(
+    body: &mut Vec<String>,
+    cta_mod: &str,
+    tmem_columns: u32,
+) {
+    body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
+    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
+    body.push(format!(
+        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_taddr], {tmem_columns};"
+    ));
+    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
+    body.push("L_AFTER_ALLOC:".into());
+    body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
+    body.push("@!%p_t0 bra L_AFTER_MBAR;".into());
+}
+
+/// Waits for `%r_turn`'s empty mbarrier (`%r_tempty_bars`), issues `tcgen05.fence::after_thread_sync`,
+/// and sets `%r_tmem_cur` for the turn (`turns == 2` offsets by `turn_stride`).
+pub(crate) fn emit_tcgen05_wait_tmem_turn(
+    body: &mut Vec<String>,
+    sync_scope: &str,
+    turns: u32,
+    turn_stride: u32,
+) {
+    body.push("shl.b32 %r_boff, %r_turn, 3;".into());
+    body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
+    body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
+    body.push("L_MMA_SPIN_TE:".into());
+    body.push(format!(
+        "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
+    ));
+    body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
+    body.push("tcgen05.fence::after_thread_sync;".into());
+    if turns == 2 {
+        body.push(format!("mad.lo.u32 %r_tmem_cur, %r_turn, {turn_stride}, %r_tmem_base;"));
+    } else {
+        body.push("mov.u32 %r_tmem_cur, %r_tmem_base;".into());
     }
 }
 
@@ -2166,16 +2223,18 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                 "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc",
                 "%f_qodd", "%f_qdec", "%f_qden", "%f_qinv",
             ];
+            let emit_ep_row_step = |body: &mut Vec<String>, r_add: u32, k: u32| {
+                if r_add == 0 {
+                    body.push("mov.u32 %r_lr, %r_ep_r;".into());
+                } else {
+                    body.push(format!("add.u32 %r_lr, %r_ep_r, {r_add};"));
+                }
+                body.push("add.u32 %r_c1, %r_ep_rb, %r_lr;".into());
+                body.push(format!("setp.lt.u32 %p_ep_ok{k}, %r_c1, {row_lim_reg};"));
+            };
             for grp in (0..passes).step_by(batch as usize) {
                 for k in 0..batch {
-                    let r_add = (grp + k) * rows_per_pass;
-                    if r_add == 0 {
-                        body.push("mov.u32 %r_lr, %r_ep_r;".into());
-                    } else {
-                        body.push(format!("add.u32 %r_lr, %r_ep_r, {r_add};"));
-                    }
-                    body.push("add.u32 %r_c1, %r_ep_rb, %r_lr;".into());
-                    body.push(format!("setp.lt.u32 %p_ep_ok{k}, %r_c1, {row_lim_reg};"));
+                    emit_ep_row_step(body, (grp + k) * rows_per_pass, k);
                     body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {ldo_reg};"));
                     body.push("add.u32 %r_tmp, %r_dst, %r_ep_gv;".into());
                     body.push("cvt.u64.u32 %rd_ep_ptr, %r_tmp;".into());
@@ -2267,11 +2326,12 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                 for grp in (0..passes).step_by(batch as usize) {
                     for k in 0..batch {
                         let r_add = (grp + k) * rows_per_pass;
-                        if r_add == 0 {
-                            body.push("mov.u32 %r_lr, %r_ep_r;".into());
+                        let set_lr = if r_add == 0 {
+                            "mov.u32 %r_lr, %r_ep_r;".to_owned()
                         } else {
-                            body.push(format!("add.u32 %r_lr, %r_ep_r, {r_add};"));
-                        }
+                            format!("add.u32 %r_lr, %r_ep_r, {r_add};")
+                        };
+                        body.push(set_lr);
                         body.push("add.u32 %r_c1, %r_ep_rb, %r_lr;".into());
                         body.push(format!("setp.lt.u32 %p_ep_ok{k}, %r_c1, {row_lim_reg};"));
                         emit_smem_addr(body, "%r_lr", &format!("%r_ep_s{k}"));
@@ -3903,13 +3963,7 @@ fn build_ws_tcgen05_kernel(
     }
 
     if cta_group == 2 {
-        body.push("mov.u32 %r_rank, %cluster_ctarank;".into());
-        body.push("and.b32 %r_peer, %r_rank, 1;".into());
-        body.push("and.b32 %r_lrank, %r_rank, 0xFFFFFFFE;".into());
-        body.push("setp.eq.u32 %p_leader, %r_peer, 0;".into());
-        body.push("mov.u32 %r_mask, 3;".into());
-        body.push("shl.b32 %r_mask, %r_mask, %r_lrank;".into());
-        body.push("cvt.u16.u32 %rh0, %r_mask;".into());
+        emit_tcgen05_cta_group2_rank_mask(&mut body);
         if is_bw_mcast_a {
             body.push("shr.u32 %r_npeer, %r_rank, 1;".into());
             body.push("mov.u32 %r_tmp, 5;".into());
@@ -4809,18 +4863,8 @@ fn build_ws_tcgen05_kernel(
 
     if !has_step_scales {
         if plan.persistent || is_gmm {
-            body.push("shl.b32 %r_boff, %r_turn, 3;".into());
-            body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
-            body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
-            body.push("L_MMA_SPIN_TE:".into());
-            body.push(format!(
-                "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
-            ));
-            body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
-            body.push("tcgen05.fence::after_thread_sync;".into());
-        }
-
-        if turns == 2 {
+            emit_tcgen05_wait_tmem_turn(&mut body, sync_scope, turns, turn_stride);
+        } else if turns == 2 {
             body.push(format!(
                 "mad.lo.u32 %r_tmem_cur, %r_turn, {turn_stride}, %r_tmem_base;"
             ));
@@ -4852,22 +4896,7 @@ fn build_ws_tcgen05_kernel(
     body.push("@%p_kdone bra L_MMA_TILE_END;".into());
 
     if has_step_scales {
-        body.push("shl.b32 %r_boff, %r_turn, 3;".into());
-        body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
-        body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
-        body.push("L_MMA_SPIN_TE:".into());
-        body.push(format!(
-            "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
-        ));
-        body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
-        body.push("tcgen05.fence::after_thread_sync;".into());
-        if turns == 2 {
-            body.push(format!(
-                "mad.lo.u32 %r_tmem_cur, %r_turn, {turn_stride}, %r_tmem_base;"
-            ));
-        } else {
-            body.push("mov.u32 %r_tmem_cur, %r_tmem_base;".into());
-        }
+        emit_tcgen05_wait_tmem_turn(&mut body, sync_scope, turns, turn_stride);
     }
 
     emit_mma_wait_full_stage(&mut body, cta_group, a_copied, direct_2cta_tma);
@@ -6008,17 +6037,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     }
 
     // 1. Allocate TMEM & initialize mbarriers (`full_bars` arrived by warps 6 & 7: `full_arrivals`).
-    body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
-    body.push(format!(
-        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        plan.tmem_columns
-    ));
-    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
-    body.push("L_AFTER_ALLOC:".into());
-
-    body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-    body.push("@!%p_t0 bra L_AFTER_MBAR;".into());
+    emit_tcgen05_tmem_alloc_and_mbar_start(&mut body, cta_mod, plan.tmem_columns);
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
@@ -6596,20 +6615,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // The turn of TMEM the sums go into, once its epilogue has drained it: a tile's, or each slice's where its
     // steps are summed apart.
     let emit_turn_wait = |body: &mut Vec<String>| {
-        body.push("shl.b32 %r_boff, %r_turn, 3;".into());
-        body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
-        body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
-        body.push("L_MMA_SPIN_TE:".into());
-        body.push(format!(
-            "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
-        ));
-        body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
-        body.push("tcgen05.fence::after_thread_sync;".into());
-        if turns == 2 {
-            body.push(format!("mad.lo.u32 %r_tmem_cur, %r_turn, {turn_stride}, %r_tmem_base;"));
-        } else {
-            body.push("mov.u32 %r_tmem_cur, %r_tmem_base;".into());
-        }
+        emit_tcgen05_wait_tmem_turn(body, sync_scope, turns, turn_stride);
     };
     if !has_step_scales {
         emit_turn_wait(&mut body);

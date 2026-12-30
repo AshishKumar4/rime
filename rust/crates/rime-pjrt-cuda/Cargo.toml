@@ -16,6 +16,7 @@ rime-xla = { path = "../rime-xla", default-features = false }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 
 [lints.clippy]
 all = "warn"

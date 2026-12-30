@@ -2701,7 +2701,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 ("uses_pdl".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: true,
-            expect_tma: 0,
+            expect_tma: 4,
             expect_pdl: true,
             expect_aliases: vec![OutputAlias {
                 result_index: 1,
@@ -4648,8 +4648,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 certify_case(case, &ptxas, &scratch, &mut failures);
             }
             if ON_HOPPER_TOO.contains(&case.label) {
-                let expect_tma = if case.label == "rec_chunk_bwd_dq_dh_b300" { 4 } else { case.expect_tma };
-                let hopper = CertCase { target: h100, expect_tma, ..case.clone() };
+                let hopper = CertCase { target: h100, ..case.clone() };
                 let h_sm = hopper.target.to_target_sm().expect("valid TargetSm");
                 if !ptxas_supports_target(fp.version, h_sm) {
                     failures.push(format!(

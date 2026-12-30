@@ -22,7 +22,9 @@ use crate::codegen::gemm::persistent::{
     HopperTmaEpilogue, emit_hopper_smem_store_subtile, emit_wg_bar_sync,
 };
 use crate::codegen::gemm::staging::at;
-use crate::codegen::ir::{MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode};
+use crate::codegen::ir::{
+    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
+};
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
     legalize_nvidia_request_with_facts,
@@ -37,6 +39,44 @@ use crate::codegen::rows::primitives::{
     emit_scalar_store_from_f32,
 };
 use crate::codegen::tma::{check_tma_swizzle_row, emit_tma_swizzle, tma_atom_bytes};
+
+/// Builds the auxiliary non-MMA `IsaRequest` shared by dense, TGMM, and batched split-K finish
+/// kernels.
+pub(crate) fn gemm_finish_aux_isa_req(
+    target_sm: TargetSm,
+    mma_dtype: MmaDType,
+    threads_per_block: u32,
+) -> IsaRequest {
+    IsaRequest {
+        target_sm, mma_dtype, tile_m: 16, tile_n: 8, tile_k: 16, stages: 1,
+        smem_bytes: 0, tmem_columns: 0, threads_per_block, cluster_ctas: 1,
+        allow_nonportable_cluster: false, uses_tma: false, uses_mma: false,
+        uses_cta_group_2: false, uses_clc: false, uses_pdl: false,
+    }
+}
+
+/// Assembles a flat non-shared-memory `PtxKernel` for split-K finish / merge passes.
+pub(crate) fn finish_ptx_kernel(
+    name: String,
+    params: Vec<PtxParam>,
+    threads: u32,
+    reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+) -> PtxKernel {
+    PtxKernel {
+        name,
+        params,
+        directives: KernelDirectives {
+            reqntid: Some([threads, 1, 1]),
+            maxntid: None,
+            minnctapersm: None,
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: None,
+        reg_decls,
+        body: body.into(),
+    }
+}
 
 /// Optional device-buffer epilogue scale operands (for traced delayed-scaling NVFP4/MXFP8
 /// training and joined per-column banks).

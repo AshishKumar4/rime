@@ -17,6 +17,9 @@ use crate::exchange::Kind as ExchangeKind;
 use crate::number::Element;
 use crate::program::{Composite, Grouped, Literal, Node, Op, Origin, Program, RematState, Space, Value};
 
+/// Earliest legacy memory plan report format version decoded for inline reports.
+pub const MIN_FORMAT: u32 = 1;
+
 /// Current memory plan report format version.
 pub const FORMAT: u32 = 2;
 
@@ -1145,8 +1148,12 @@ fn collective_kind_tag(kind: Option<&str>) -> u8 {
     }
 }
 
-/// Encodes `plan` as compact binary `RMPL` bytes (no base64).
+/// Encodes `plan` as compact binary `RMPL` bytes (no base64) in the current [`FORMAT`].
 pub fn encode_report_bytes(plan: &Plan) -> Vec<u8> {
+    encode_report_bytes_for(plan, FORMAT)
+}
+
+fn encode_report_bytes_for(plan: &Plan, version: u32) -> Vec<u8> {
     let mut w = ReportWriter::new();
     w.put_varint(plan.temporary_bytes);
 
@@ -1161,15 +1168,17 @@ pub fn encode_report_bytes(plan: &Plan) -> Vec<u8> {
         for name in &step.write_names {
             w.put_opt_str(name.as_deref());
         }
-        w.put_u8(collective_kind_tag(step.collective));
-        w.put_usize(step.replica_groups.len());
-        for group in &step.replica_groups {
-            w.put_usize(group.len());
-            for &rank in group {
-                w.put_varint(u64::from(rank));
+        if version >= 2 {
+            w.put_u8(collective_kind_tag(step.collective));
+            w.put_usize(step.replica_groups.len());
+            for group in &step.replica_groups {
+                w.put_usize(group.len());
+                for &rank in group {
+                    w.put_varint(u64::from(rank));
+                }
             }
+            w.put_u8(u8::from(step.overlaps_compute));
         }
-        w.put_u8(u8::from(step.overlaps_compute));
     }
 
     w.put_usize(plan.tensors.len());
@@ -1210,11 +1219,13 @@ pub fn encode_report_bytes(plan: &Plan) -> Vec<u8> {
     for lp in &plan.loops {
         w.put_usize(lp.start);
         w.put_usize(lp.end);
-        match lp.trip_count {
-            None => w.put_u8(0),
-            Some(n) => {
-                w.put_u8(1);
-                w.put_varint(u64::from(n));
+        if version >= 2 {
+            match lp.trip_count {
+                None => w.put_u8(0),
+                Some(n) => {
+                    w.put_u8(1);
+                    w.put_varint(u64::from(n));
+                }
             }
         }
         w.put_usize_list(&lp.stacked);
@@ -1224,7 +1235,7 @@ pub fn encode_report_bytes(plan: &Plan) -> Vec<u8> {
         }
     }
 
-    w.finish(plan.format)
+    w.finish(version)
 }
 
 /// Encodes `plan` as a compact ASCII UTF-8 base64 report.
@@ -1239,15 +1250,16 @@ pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
     decode_report_bytes(&raw)
 }
 
-/// Decodes a compact binary `RMPL` memory plan report produced by [`encode_report_bytes`].
+/// Decodes a compact binary `RMPL` memory plan report produced by [`encode_report_bytes`],
+/// accepting legacy FORMAT 1 inline reports with FORMAT 2 collective/trip-count metadata unknown.
 pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
     if raw.len() < 8 || &raw[..4] != REPORT_MAGIC {
         return Err(Error::invalid("bytes are not a Rime memory plan report"));
     }
     let format = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-    if format != FORMAT {
+    if !(MIN_FORMAT..=FORMAT).contains(&format) {
         return Err(Error::invalid(format!(
-            "unsupported memory plan report format {format} (expected {FORMAT})"
+            "unsupported memory plan report format {format} (expected {MIN_FORMAT}..={FORMAT})"
         )));
     }
     let mut r = ReportReader { rest: &raw[8..], strings: Vec::new() };
@@ -1292,31 +1304,36 @@ pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
         for _ in 0..n_names {
             write_names.push(r.read_opt_str()?);
         }
-        let collective = match r.read_u8()? {
-            0 => None,
-            tag => Some(*COLLECTIVE_KINDS.get(usize::from(tag - 1)).ok_or_else(|| {
-                Error::invalid(format!("unknown collective kind tag {tag} in memory plan report"))
-            })?),
+        let (collective, replica_groups, overlaps_compute) = if format >= 2 {
+            let collective = match r.read_u8()? {
+                0 => None,
+                tag => Some(*COLLECTIVE_KINDS.get(usize::from(tag - 1)).ok_or_else(|| {
+                    Error::invalid(format!("unknown collective kind tag {tag} in memory plan report"))
+                })?),
+            };
+            let n_groups = r.read_usize()?;
+            if n_groups > r.rest.len() {
+                return Err(Error::invalid("replica_groups length exceeds remaining memory plan report bytes"));
+            }
+            let mut replica_groups = Vec::with_capacity(n_groups);
+            for _ in 0..n_groups {
+                let glen = r.read_usize()?;
+                if glen > r.rest.len() {
+                    return Err(Error::invalid("replica group length exceeds remaining memory plan report bytes"));
+                }
+                let mut group = Vec::with_capacity(glen);
+                for _ in 0..glen {
+                    let id = u32::try_from(r.read_varint()?)
+                        .map_err(|_| Error::invalid("partition id overflow in memory plan report"))?;
+                    group.push(id);
+                }
+                replica_groups.push(group);
+            }
+            let overlaps_compute = r.read_bool()?;
+            (collective, replica_groups, overlaps_compute)
+        } else {
+            (None, Vec::new(), false)
         };
-        let n_groups = r.read_usize()?;
-        if n_groups > r.rest.len() {
-            return Err(Error::invalid("replica_groups length exceeds remaining memory plan report bytes"));
-        }
-        let mut replica_groups = Vec::with_capacity(n_groups);
-        for _ in 0..n_groups {
-            let glen = r.read_usize()?;
-            if glen > r.rest.len() {
-                return Err(Error::invalid("replica group length exceeds remaining memory plan report bytes"));
-            }
-            let mut group = Vec::with_capacity(glen);
-            for _ in 0..glen {
-                let id = u32::try_from(r.read_varint()?)
-                    .map_err(|_| Error::invalid("partition id overflow in memory plan report"))?;
-                group.push(id);
-            }
-            replica_groups.push(group);
-        }
-        let overlaps_compute = r.read_bool()?;
         steps.push(Said {
             kind, reads, writes, data_reads, fills, write_names,
             collective, replica_groups, overlaps_compute,
@@ -1392,7 +1409,7 @@ pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
     for _ in 0..n_loops {
         let start = r.read_usize()?;
         let end = r.read_usize()?;
-        let trip_count = if r.read_bool()? {
+        let trip_count = if format >= 2 && r.read_bool()? {
             Some(
                 u32::try_from(r.read_varint()?)
                     .map_err(|_| Error::invalid("trip_count overflow in memory plan report"))?,
@@ -1425,9 +1442,9 @@ pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
 
 /// Validates every index, interval, format tag, and loop marker invariant of `plan`.
 pub fn validate_plan(plan: &Plan) -> Result<(), Error> {
-    if plan.format != FORMAT {
+    if !(MIN_FORMAT..=FORMAT).contains(&plan.format) {
         return Err(Error::invalid(format!(
-            "unsupported memory plan report format {} (expected {FORMAT})",
+            "unsupported memory plan report format {} (expected {MIN_FORMAT}..={FORMAT})",
             plan.format
         )));
     }
@@ -1794,11 +1811,35 @@ mod tests {
         assert_eq!(decoded, rich);
         assert_eq!(json(&decoded), json(&rich));
 
-        // Wrong format version is refused explicitly.
-        let mut wrong_fmt = rich.clone();
-        wrong_fmt.format = FORMAT + 1;
-        let err = decode_report(&encode_report(&wrong_fmt)).unwrap_err();
-        assert!(err.message.contains("unsupported memory plan report format"), "got: {}", err.message);
+        // Legacy FORMAT 1 inline reports decode cleanly with FORMAT 2 metadata unknown, and
+        // re-encoding upgrades cleanly to current FORMAT 2 wire bytes.
+        let v1_raw = encode_report_bytes_for(&rich, 1);
+        let v1_b64 = rime_xla::compile::encode_base64_standard(&v1_raw);
+        let v1_decoded = decode_report(&v1_b64).expect("legacy FORMAT 1 report must decode");
+        assert_eq!(v1_decoded.format, 1);
+        assert_eq!(v1_decoded.temporary_bytes, rich.temporary_bytes);
+        assert_eq!(v1_decoded.tensors, rich.tensors);
+        assert_eq!(v1_decoded.steps.len(), rich.steps.len());
+        for step in &v1_decoded.steps {
+            assert_eq!(step.collective, None);
+            assert!(step.replica_groups.is_empty());
+            assert!(!step.overlaps_compute);
+        }
+        assert_eq!(v1_decoded.loops.len(), 1);
+        assert_eq!(v1_decoded.loops[0].trip_count, None);
+        assert_eq!(v1_decoded.loops[0].stacked, rich.loops[0].stacked);
+        let upgraded = decode_report(&encode_report(&v1_decoded)).expect("re-encoded FORMAT 1 plan decodes as FORMAT 2");
+        assert_eq!(upgraded.format, FORMAT);
+        assert_eq!(upgraded.tensors, v1_decoded.tensors);
+
+        // Wrong format versions (0 and FORMAT + 1) are refused explicitly in both decoding and validation.
+        for bad_ver in [0u32, FORMAT + 1] {
+            let mut raw_bad = encode_report_bytes(&rich);
+            raw_bad[4..8].copy_from_slice(&bad_ver.to_le_bytes());
+            let err = decode_report_bytes(&raw_bad).unwrap_err();
+            assert!(err.message.contains("unsupported memory plan report format"), "got: {}", err.message);
+            assert!(validate_plan(&Plan { format: bad_ver, ..rich.clone() }).is_err());
+        }
 
         // Structurally invalid references, intervals, paired lengths, loop markers, and collective metadata are refused.
         let mut bad_tensor_ref = rich.clone();
@@ -1866,7 +1907,6 @@ mod tests {
         assert!(step_reads_data("kernel"));
         assert_eq!(tensor_kind("temporary"), Some("temporary"));
         assert_eq!(tensor_kind("unknown"), None);
-        assert!(validate_plan(&wrong_fmt).is_err());
     }
 
     #[test]

@@ -2087,11 +2087,11 @@ fn build_family_plan(
                         split_cands
                     };
                     let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, cost_surface: AttentionCostSurface| {
-                        if matches!(
+                        if rime_ptx::codegen::cost::attention_uses_analytic_ranking(
+                            r.kind,
                             products_facts(facts, dtype).family,
-                            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::AmpereAdaMmaSync
-                        ) && !cost_surface.has_spans
-                        {
+                            cost_surface.has_spans,
+                        ) {
                             attention_analytic_seconds_with_grid(r, p, grid_z, cost_surface, &facts)
                         } else {
                             attention_plan_seconds_with_surface(r, p, grid_z, cost_surface, &facts)
@@ -2471,7 +2471,10 @@ fn build_family_plan(
                                         derive_gemm_swizzle(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, tile_head)
                                     });
                                     for &(bq, bkv, st) in &[
-                                        (256u32, 128u32, 4u32),
+                                        (512u32, 128u32, 4u32),
+                                        (512, 128, 3),
+                                        (512, 128, 2),
+                                        (256, 128, 4),
                                         (256, 128, 3),
                                         (256, 128, 2),
                                         (256, 64, 4),

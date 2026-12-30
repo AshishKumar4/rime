@@ -1251,19 +1251,7 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
             attr_args.struct_size = size_of::<PJRT_DeviceDescription_Attributes_Args>();
             attr_args.device_description = desc;
             assert_eq!(outcome(CUDA_API.0.DeviceDescription_Attributes.unwrap()(&raw mut attr_args)), Ok(()));
-            let mut out = HashMap::new();
-            for prop in list(attr_args.attributes, attr_args.num_attributes) {
-                let key = string(prop.name, prop.name_size);
-                let (i, s) = if prop.type_ == PJRT_NamedValue_kInt64 {
-                    (prop.value.int64_value, String::new())
-                } else if prop.type_ == PJRT_NamedValue_kString {
-                    (0, string(prop.value.string_value, prop.value_size))
-                } else {
-                    (0, String::new())
-                };
-                out.insert(key, (prop.type_, i, s));
-            }
-            out
+            decode_named_attrs(attr_args.attributes, attr_args.num_attributes)
         }
     };
 
@@ -1351,6 +1339,89 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
     }
     let err = Target::cuda_offline("sm_90", &[]).expect_err("explicit sm_90 must not silently promote to sm_90a");
     assert_eq!(err.code, crate::Code::InvalidArgument);
+
+    // 5. `num_slices` + `devices_per_slice` derives total device count, rejects conflicting counts,
+    //    and `PJRT_TopologyDescription_Attributes` exposes `device_count`, `device_kind`,
+    //    `compute_capability`, `core_count`, and `memory_bytes` (Miri-safe).
+    let read_topo_attrs = |topo: *mut PJRT_TopologyDescription| -> HashMap<String, (PJRT_NamedValue_Type, i64, String)> {
+        // SAFETY: valid standalone topology handle.
+        unsafe {
+            let mut a: PJRT_TopologyDescription_Attributes_Args = std::mem::zeroed();
+            a.struct_size = size_of::<PJRT_TopologyDescription_Attributes_Args>();
+            a.topology = topo;
+            assert_eq!(outcome(CUDA_API.0.TopologyDescription_Attributes.unwrap()(&raw mut a)), Ok(()));
+            decode_named_attrs(a.attributes, a.num_attributes)
+        }
+    };
+    let slice_opts = [int_opt("num_slices", 2), int_opt("devices_per_slice", 4)];
+    let multi_slice = unsafe {
+        let mut args: PJRT_TopologyDescription_Create_Args = std::mem::zeroed();
+        args.struct_size = size_of::<PJRT_TopologyDescription_Create_Args>();
+        args.topology_name = c"b300".as_ptr();
+        args.topology_name_size = 4;
+        args.create_options = slice_opts.as_ptr();
+        args.num_options = slice_opts.len();
+        assert_eq!(outcome(CUDA_API.0.TopologyDescription_Create.unwrap()(&raw mut args)), Ok(()));
+        args.topology
+    };
+    let topo_attrs = read_topo_attrs(multi_slice);
+    assert_eq!(topo_attrs.get("device_count").map(|v| (v.0, v.1)), Some((PJRT_NamedValue_kInt64, 8)));
+    assert_eq!(topo_attrs.get("compute_capability").map(|v| v.2.as_str()), Some("10.3"));
+    assert!(topo_attrs.get("core_count").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0));
+    assert!(topo_attrs.get("memory_bytes").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0));
+    assert!(topo_attrs.get("device_kind").is_some_and(|v| v.0 == PJRT_NamedValue_kString && !v.2.is_empty()));
+    destroy_topo(multi_slice);
+
+    let bad_slices = Target::cuda_offline(
+        "b300:2",
+        &[("num_slices".into(), Value::Integer(2)), ("devices_per_slice".into(), Value::Integer(4))],
+    )
+    .expect_err("conflicting device count and num_slices * devices_per_slice must fail");
+    assert_eq!(bad_slices.code, crate::Code::InvalidArgument);
+    let bad_override = Target::cuda_offline(
+        "b300:2",
+        &[
+            ("num_devices".into(), Value::Integer(8)),
+            ("num_slices".into(), Value::Integer(2)),
+            ("devices_per_slice".into(), Value::Integer(4)),
+        ],
+    )
+    .expect_err("num_devices must not silently overwrite explicit spec count");
+    assert_eq!(bad_override.code, crate::Code::InvalidArgument);
+    let bad_spec_opt = Target::cuda_offline("b300:2", &[("num_devices".into(), Value::Integer(4))])
+        .expect_err("conflicting spec count and num_devices must fail");
+    assert_eq!(bad_spec_opt.code, crate::Code::InvalidArgument);
+    let bad_slice_alias = Target::cuda_offline(
+        "b300",
+        &[
+            ("num_slices".into(), Value::Integer(2)),
+            ("devices_per_slice".into(), Value::Integer(4)),
+            ("slice_size".into(), Value::Integer(8)),
+        ],
+    )
+    .expect_err("conflicting devices_per_slice and slice_size must fail");
+    assert_eq!(bad_slice_alias.code, crate::Code::InvalidArgument);
+}
+
+unsafe fn decode_named_attrs(
+    attrs: *const PJRT_NamedValue,
+    num_attrs: usize,
+) -> HashMap<String, (PJRT_NamedValue_Type, i64, String)> {
+    let mut out = HashMap::new();
+    for prop in list(attrs, num_attrs) {
+        let key = string(prop.name, prop.name_size);
+        let (i, s) = if prop.type_ == PJRT_NamedValue_kInt64 {
+            // SAFETY: union variant matches `PJRT_NamedValue_kInt64`.
+            (unsafe { prop.value.int64_value }, String::new())
+        } else if prop.type_ == PJRT_NamedValue_kString {
+            // SAFETY: union variant matches `PJRT_NamedValue_kString`.
+            (0, string(unsafe { prop.value.string_value }, prop.value_size))
+        } else {
+            (0, String::new())
+        };
+        out.insert(key, (prop.type_, i, s));
+    }
+    out
 }
 
 fn int_opt(name: &'static str, value: i64) -> PJRT_NamedValue {
@@ -2114,30 +2185,30 @@ unsafe fn ffi_reg_host_bundle(name: &str, bundle: XLA_FFI_Handler_Bundle, traits
     assert!(unsafe { ffi::xla_ffi_api().XLA_FFI_Handler_Register.unwrap()(&raw mut reg) }.is_null());
 }
 
+struct StreamHost;
+impl Plugin for StreamHost {
+    const STREAMS: bool = true;
+    fn open(_options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
+        Ok(Box::new(Host::new(1)))
+    }
+}
+static STREAM_API: Api = api::<StreamHost>();
+
+unsafe fn find_ext(mut cur: *mut PJRT_Extension_Base, want: PJRT_Extension_Type) -> *mut PJRT_Extension_Base {
+    while !cur.is_null() {
+        // SAFETY: extension chain nodes are static constants.
+        let base = unsafe { &*cur };
+        if base.type_ == want {
+            return cur;
+        }
+        cur = base.next;
+    }
+    null_mut()
+}
+
 #[test]
 fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_aliases_and_futures() {
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-
-    struct StreamHost;
-    impl Plugin for StreamHost {
-        const STREAMS: bool = true;
-        fn open(_options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
-            Ok(Box::new(Host::new(1)))
-        }
-    }
-    static STREAM_API: Api = api::<StreamHost>();
-
-    unsafe fn find_ext(mut cur: *mut PJRT_Extension_Base, want: PJRT_Extension_Type) -> *mut PJRT_Extension_Base {
-        while !cur.is_null() {
-            // SAFETY: extension chain nodes are static constants.
-            let base = unsafe { &*cur };
-            if base.type_ == want {
-                return cur;
-            }
-            cur = base.next;
-        }
-        null_mut()
-    }
 
     static INST_DELETER_CALLS: AtomicUsize = AtomicUsize::new(0);
     static STAGE_DELETER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3599,6 +3670,332 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     for buf in bufs {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: buf }));
     }
+
+    // 6. PJRT_Stream_Extension::wait_stream on pending Buffer_DonateWithControlDependency and
+    //    AsyncHostToDeviceTransferManager buffers before callback / final transfer completion:
+    //    orders the wait instead of rejecting for lacking a producer and propagates errors.
+    let wait_stream_fn = unsafe {
+        let ptr = find_ext(STREAM_API.0.extension_start, PJRT_Extension_Type_Stream);
+        assert!(!ptr.is_null());
+        (&*ptr.cast::<PJRT_Stream_Extension>()).wait_stream.expect("stream extension wait_stream")
+    };
+    #[derive(Clone, Copy)]
+    struct SendBuf(*mut PJRT_Buffer);
+    impl SendBuf {
+        fn into_ptr(self) -> *mut PJRT_Buffer {
+            self.0
+        }
+    }
+    // SAFETY: `PJRT_Buffer` handles are thread-safe `Arc`-backed handles kept alive until joined.
+    unsafe impl Send for SendBuf {}
+    let wait_until_parked = |buf: *mut PJRT_Buffer| {
+        // SAFETY: `buf` is a live `BufferHandle` owned by this test until after the waiter joins.
+        unsafe { behind::<_, BufferHandle>(buf).unwrap().buffer.ready() }.wait_until_stream_waiter_blocked();
+    };
+    let spawn_wait_stream = |buf: *mut PJRT_Buffer, fired: &std::sync::Arc<std::sync::atomic::AtomicBool>| {
+        let send_buf = SendBuf(buf);
+        let fired = std::sync::Arc::clone(fired);
+        std::thread::spawn(move || {
+            let ptr = send_buf.into_ptr();
+            let mut args = PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
+                struct_size: size_of::<PJRT_Wait_Until_Buffer_Ready_On_Stream_Args>(),
+                stream: 0x1234,
+                buffer: ptr,
+            };
+            let res = outcome(unsafe { wait_stream_fn(&raw mut args) });
+            assert!(
+                fired.load(std::sync::atomic::Ordering::Acquire),
+                "wait_stream must wait for pending host dependency rather than returning early"
+            );
+            res
+        })
+    };
+
+    // 6a. DonateWithControlDependency: Ok completion and Err propagation.
+    for dep_code in [PJRT_Error_Code_OK, PJRT_Error_Code_ABORTED] {
+        let src = buffer(client, &[5.0, 6.0, 7.0], &[3], &[]);
+        let dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
+            buffer: src,
+        }));
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: src }));
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = spawn_wait_stream(dep.out_buffer, &fired);
+        wait_until_parked(dep.out_buffer);
+        fired.store(true, std::sync::atomic::Ordering::Release);
+        fire_dep(&dep, dep_code);
+        let res = waiter.join().expect("no panic");
+        if dep_code == PJRT_Error_Code_OK {
+            assert_eq!(res, Ok(()));
+        } else {
+            assert_eq!(res.unwrap_err().0, dep_code);
+        }
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: dep.out_buffer }));
+    }
+
+    // 6b. AsyncHostToDeviceTransferManager: multi-chunk final transfer, SetBufferError propagation,
+    //     and reentrant OnReady(A) / OnReady(copy_b) -> wait_stream(...) across direct control
+    //     donation, sibling CopyToDevice copies, read_then delivery, and deferred Execute —
+    //     tested on BOTH failure (SetBufferError) AND success (TransferData is_last=true).
+    let mut stream_specs = [
+        make_spec(&dims4),
+        make_spec(&dims2),
+        make_spec(&dims3),
+        make_spec(&dims3),
+        make_spec(&dims3),
+    ];
+    let stream_mgr = get!(Client_CreateBuffersForAsyncHostToDevice(
+        PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+            client,
+            shape_specs: stream_specs.as_mut_ptr(),
+            num_shape_specs: stream_specs.len(),
+            memory: mem0,
+        }
+    ))
+    .transfer_manager;
+    let h2d_ok_buf = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 0,
+        }
+    ))
+    .buffer_out;
+    let h2d_err_buf = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 1,
+        }
+    ))
+    .buffer_out;
+    let h2d_reent_a = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 2,
+        }
+    ))
+    .buffer_out;
+    let h2d_dag_a = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 3,
+        }
+    ))
+    .buffer_out;
+    let h2d_ok_dag = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 4,
+        }
+    ))
+    .buffer_out;
+    // Register Event_OnReady on A BEFORE donating A -> B and completing the control dependency.
+    let h2d_reent_a_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: h2d_reent_a })).event;
+    let h2d_reent_dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
+        buffer: h2d_reent_a,
+    }));
+    struct ReentWaitCtx {
+        wait_fn: unsafe extern "C" fn(*mut PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) -> *mut PJRT_Error,
+        bufs: std::cell::Cell<[*mut PJRT_Buffer; 3]>,
+        count: std::cell::Cell<usize>,
+        await_ev: std::cell::Cell<*mut PJRT_Event>,
+        codes_out: std::cell::RefCell<Vec<c_int>>,
+        ev_code_out: std::cell::Cell<Option<c_int>>,
+    }
+    let reent_ctx = ReentWaitCtx {
+        wait_fn: wait_stream_fn,
+        bufs: std::cell::Cell::new([h2d_reent_dep.out_buffer, null_mut(), null_mut()]),
+        count: std::cell::Cell::new(1),
+        await_ev: std::cell::Cell::new(null_mut()),
+        codes_out: std::cell::RefCell::new(Vec::new()),
+        ev_code_out: std::cell::Cell::new(None),
+    };
+    unsafe extern "C" fn on_h2d_reent_wait(err: *mut PJRT_Error, user: *mut c_void) {
+        let _ = outcome(err);
+        // SAFETY: `user` points to a shared `&ReentWaitCtx` alive through the trigger call.
+        let ctx = unsafe { &*user.cast::<ReentWaitCtx>() };
+        let bufs = ctx.bufs.get();
+        let count = ctx.count.get();
+        for &buf in &bufs[..count] {
+            let mut args = PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
+                struct_size: size_of::<PJRT_Wait_Until_Buffer_Ready_On_Stream_Args>(),
+                stream: 0x5678,
+                buffer: buf,
+            };
+            let code = match outcome(unsafe { (ctx.wait_fn)(&raw mut args) }) {
+                Ok(()) => PJRT_Error_Code_OK,
+                Err((c, _)) => c,
+            };
+            ctx.codes_out.borrow_mut().push(code);
+        }
+        let ev = ctx.await_ev.get();
+        if !ev.is_null() {
+            let code = match ask!(Event_Await(PJRT_Event_Await_Args { event: ev })).1 {
+                Ok(()) => PJRT_Error_Code_OK,
+                Err((c, _)) => c,
+            };
+            ctx.ev_code_out.set(Some(code));
+        }
+    }
+    get!(Event_OnReady(PJRT_Event_OnReady_Args {
+        event: h2d_reent_a_ev,
+        callback: Some(on_h2d_reent_wait),
+        user_arg: (&raw const reent_ctx).cast_mut().cast(),
+    }));
+    fire_dep(&h2d_reent_dep, PJRT_Error_Code_OK);
+    get!(AsyncHostToDeviceTransferManager_SetBufferError(
+        PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 2,
+            error_code: PJRT_Error_Code_ABORTED,
+            error_message: err_msg.as_ptr().cast(),
+            error_message_size: err_msg.len(),
+        }
+    ));
+    assert_eq!(*reent_ctx.codes_out.borrow(), vec![PJRT_Error_Code_ABORTED]);
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: h2d_reent_a_ev }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_reent_a }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_reent_dep.out_buffer }));
+
+    // Reentrancy through internal continuations on BOTH failure AND success:
+    // OnReady(src) registered before Buffer_ToHostBuffer(d2h_ev), CopyToDevice(copy_b),
+    // CopyToDevice(copy_c), and Execute(exec_d) directly awaits d2h_ev and wait_stream(copy_b,
+    // copy_c, exec_d_out); OnReady(copy_b) registered before sibling copy_c & exec_d awaits
+    // d2h_ev and wait_stream(copy_c, exec_d_out) — zero deadlock in either Ok or Err.
+    for (buf_idx, src_buf, expect_code) in [
+        (3, h2d_dag_a, PJRT_Error_Code_ABORTED),
+        (4, h2d_ok_dag, PJRT_Error_Code_OK),
+    ] {
+        let dag_a_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: src_buf })).event;
+        let dag_a_ctx = ReentWaitCtx {
+            wait_fn: wait_stream_fn,
+            bufs: std::cell::Cell::new([null_mut(); 3]),
+            count: std::cell::Cell::new(0),
+            await_ev: std::cell::Cell::new(null_mut()),
+            codes_out: std::cell::RefCell::new(Vec::new()),
+            ev_code_out: std::cell::Cell::new(None),
+        };
+        get!(Event_OnReady(PJRT_Event_OnReady_Args {
+            event: dag_a_ev,
+            callback: Some(on_h2d_reent_wait),
+            user_arg: (&raw const dag_a_ctx).cast_mut().cast(),
+        }));
+        let mut host_copy_dst = [0f32; 3];
+        let d2h_ev = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+            src: src_buf,
+            dst: host_copy_dst.as_mut_ptr().cast(),
+            dst_size: 12,
+        }))
+        .event;
+        let copy_b = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args {
+            buffer: src_buf,
+            dst_device: dev1,
+        }))
+        .dst_buffer;
+        let copy_b_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: copy_b })).event;
+        let dag_b_ctx = ReentWaitCtx {
+            wait_fn: wait_stream_fn,
+            bufs: std::cell::Cell::new([null_mut(); 3]),
+            count: std::cell::Cell::new(0),
+            await_ev: std::cell::Cell::new(null_mut()),
+            codes_out: std::cell::RefCell::new(Vec::new()),
+            ev_code_out: std::cell::Cell::new(None),
+        };
+        get!(Event_OnReady(PJRT_Event_OnReady_Args {
+            event: copy_b_ev,
+            callback: Some(on_h2d_reent_wait),
+            user_arg: (&raw const dag_b_ctx).cast_mut().cast(),
+        }));
+        let copy_c = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args {
+            buffer: src_buf,
+            dst_device: dev0,
+        }))
+        .dst_buffer;
+        let (exec_d_out, exec_d_done) = launch_single_input(loaded, copy_c, 0).unwrap();
+        dag_a_ctx.bufs.set([copy_b, copy_c, exec_d_out]);
+        dag_a_ctx.count.set(3);
+        dag_a_ctx.await_ev.set(d2h_ev);
+        dag_b_ctx.bufs.set([copy_c, exec_d_out, null_mut()]);
+        dag_b_ctx.count.set(2);
+        dag_b_ctx.await_ev.set(d2h_ev);
+        if expect_code == PJRT_Error_Code_OK {
+            let vals = [10.0f32, 20.0, 30.0];
+            let td = get!(AsyncHostToDeviceTransferManager_TransferData(
+                PJRT_AsyncHostToDeviceTransferManager_TransferData_Args {
+                    transfer_manager: stream_mgr,
+                    buffer_index: buf_idx,
+                    data: vals.as_ptr().cast(),
+                    offset: 0,
+                    transfer_size: size_of_val(&vals) as i64,
+                    is_last_transfer: true,
+                }
+            ));
+            get!(Event_Destroy(PJRT_Event_Destroy_Args { event: td.done_with_h2d_transfer }));
+            assert_eq!(host_copy_dst, vals);
+            assert_eq!(values(exec_d_out), vec![11.0, 21.0, 31.0]);
+        } else {
+            get!(AsyncHostToDeviceTransferManager_SetBufferError(
+                PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+                    transfer_manager: stream_mgr,
+                    buffer_index: buf_idx,
+                    error_code: expect_code,
+                    error_message: err_msg.as_ptr().cast(),
+                    error_message_size: err_msg.len(),
+                }
+            ));
+        }
+        assert_eq!(*dag_a_ctx.codes_out.borrow(), vec![expect_code; 3]);
+        assert_eq!(dag_a_ctx.ev_code_out.get(), Some(expect_code));
+        assert_eq!(*dag_b_ctx.codes_out.borrow(), vec![expect_code; 2]);
+        assert_eq!(dag_b_ctx.ev_code_out.get(), Some(expect_code));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: d2h_ev }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: dag_a_ev }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: copy_b_ev }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: exec_d_done }));
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: src_buf }));
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: copy_b }));
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: copy_c }));
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: exec_d_out }));
+    }
+    let h2d_ok_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h2d_ok_waiter = spawn_wait_stream(h2d_ok_buf, &h2d_ok_fired);
+    let h2d_err_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h2d_err_waiter = spawn_wait_stream(h2d_err_buf, &h2d_err_fired);
+    wait_until_parked(h2d_ok_buf);
+    wait_until_parked(h2d_err_buf);
+    let send_stream_chunk = |data: &[f32], offset: i64, is_last: bool| {
+        let td = get!(AsyncHostToDeviceTransferManager_TransferData(
+            PJRT_AsyncHostToDeviceTransferManager_TransferData_Args {
+                transfer_manager: stream_mgr,
+                buffer_index: 0,
+                data: data.as_ptr().cast(),
+                offset,
+                transfer_size: size_of_val(data) as i64,
+                is_last_transfer: is_last,
+            }
+        ));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: td.done_with_h2d_transfer }));
+    };
+    send_stream_chunk(&[1.0, 2.0], 0, false);
+    h2d_ok_fired.store(true, std::sync::atomic::Ordering::Release);
+    send_stream_chunk(&[3.0, 4.0], 8, true);
+    h2d_err_fired.store(true, std::sync::atomic::Ordering::Release);
+    get!(AsyncHostToDeviceTransferManager_SetBufferError(
+        PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 1,
+            error_code: PJRT_Error_Code_DATA_LOSS,
+            error_message: err_msg.as_ptr().cast(),
+            error_message_size: err_msg.len(),
+        }
+    ));
+    assert_eq!(h2d_ok_waiter.join().expect("no panic"), Ok(()));
+    assert_eq!(h2d_err_waiter.join().expect("no panic").unwrap_err().0, PJRT_Error_Code_DATA_LOSS);
+    assert_eq!(values(h2d_ok_buf), vec![1.0, 2.0, 3.0, 4.0]);
+    get!(AsyncHostToDeviceTransferManager_Destroy(
+        PJRT_AsyncHostToDeviceTransferManager_Destroy_Args { transfer_manager: stream_mgr }
+    ));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_ok_buf }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_err_buf }));
+
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: donating_loaded }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));

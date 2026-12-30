@@ -6027,7 +6027,7 @@ mod tests {
     /// first would have put it there. The first warp of a group runs on from what the group does together.
     #[test]
     fn a_poll_that_may_fail_waits_for_nothing() {
-        let kernel = |again: &str| {
+        let kernel = |sem: &str, again: &str| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
@@ -6040,7 +6040,7 @@ mod tests {
                  bar.sync 0;
                  wgmma.fence.sync.aligned;
                  @%p1 st.shared.u32 [%r1+8], %r1;
-                 @%p1 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p1 mbarrier.arrive.{sem}.cta.shared::cta.b64 _, [%r1];
                  @%p2 bra L_JOIN;
                  L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
                  {again}
@@ -6051,8 +6051,82 @@ mod tests {
                  ret;"
             ))
         };
-        assert_eq!(kernel("@!%p3 bra L_POLL;"), Ok(()));
-        assert!(kernel("").is_err());
+        assert_eq!(kernel("release", "@!%p3 bra L_POLL;"), Ok(()));
+        assert!(kernel("release", "").is_err());
+        let relaxed_race = kernel("relaxed", "@!%p3 bra L_POLL;")
+            .expect_err("relaxed arrive must not release generic st.shared");
+        assert!(relaxed_race.contains("a write"), "{relaxed_race}");
+        // Transitive TMA barrier chain (`TMA -> bar A -> warp 1 waits A & arrives B -> warp 2
+        // waits B & ld.shared`): TMA writes are tagged with `barrier_comp(A)`, so `.relaxed`
+        // arrive on `bar B` must NOT export `barrier_comp(A)` visibility to `bar B`'s waiter.
+        let tma_transitive = |sem: &str| {
+            let mut abi = row_of_floats(1);
+            let mat = FormalBufferSpec {
+                dtype_mask: dtype_bit(BufferDType::Bf16),
+                rank: Some(2),
+                dims: [
+                    DimConstraint::Fixed(16),
+                    DimConstraint::Fixed(16),
+                    DimConstraint::AnyPos,
+                    DimConstraint::AnyPos,
+                    DimConstraint::AnyPos,
+                ],
+                same_dtype_as_arg: None,
+            };
+            abi.arg_specs = vec![mat];
+            abi.param_roles = vec![FormalParamRole::TmaInput(0), FormalParamRole::DeviceRet(0)];
+            abi.tma_expectations = vec![
+                crate::codegen::abi::derive_expected_tma_spec(0, 2, 16, 16, MmaDType::Bf16, SwizzleMode::None)
+                    .unwrap(),
+            ];
+            let kernel = PtxKernel {
+                name: "tma_relaxed_chain".into(),
+                params: vec![
+                    PtxParam { name: "tmap".into(), kind: PtxParamKind::TensorMap },
+                    PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                ],
+                directives: KernelDirectives::default(),
+                extern_shared_sym: None,
+                reg_decls: Vec::new(),
+                body: vec![format!(
+                    "ld.param.u64 %rd0, [out];
+                     mov.u64 %rd2, tmap;
+                     cvta.param.u64 %rd2, %rd2;
+                     mov.u32 %r0, %tid.x;
+                     mov.u32 %r1, 0;
+                     mov.u32 %r3, 128;
+                     mov.f32 %f0, 0f00000000;
+                     setp.eq.u32 %p0, %r0, 0;
+                     setp.eq.u32 %p1, %r0, 32;
+                     setp.eq.u32 %p2, %r0, 64;
+                     @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                     @%p0 mbarrier.init.shared::cta.b64 [%r1+8], 1;
+                     fence.proxy.async.shared::cta;
+                     bar.sync 0;
+                     @!%p0 bra L_AFTER_TMA;
+                     mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r1], 512;
+                     cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r3], [%rd2, {{%r1, %r1}}], [%r1];
+                     L_AFTER_TMA: @!%p1 bra L_AFTER_MID;
+                     L_WAIT_A: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                     @!%p3 bra L_WAIT_A;
+                     mbarrier.arrive.{sem}.cta.shared::cta.b64 _, [%r1+8];
+                     L_AFTER_MID: @!%p2 bra L_DONE;
+                     L_WAIT_B: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1+8], 0;
+                     @!%p3 bra L_WAIT_B;
+                     ld.shared.u32 %r2, [%r3];
+                     L_DONE: mul.wide.u32 %rd1, %r0, 4;
+                     add.u64 %rd1, %rd0, %rd1;
+                     st.global.f32 [%rd1], %f0;
+                     ret;"
+                )]
+                .into(),
+            };
+            audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a), 0).map(|_| ())
+        };
+        assert_eq!(tma_transitive("release"), Ok(()));
+        let trans_race = tma_transitive("relaxed")
+            .expect_err("relaxed arrive must not transitively export TMA barrier_comp(A) visibility");
+        assert!(trans_race.contains("a write"), "{trans_race}");
     }
 
     /// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
@@ -6104,6 +6178,15 @@ mod tests {
         // The group still takes in what was copied before an arrival.
         let waited = format!("{NOINC} {COMMIT} @!%p1 cp.async.wait_group 0; @!%p1 ld.shared.f32 %f1, [%r2];");
         assert_eq!(kernel(32, COPY, &waited), Ok(()));
+        // A waited `cp.async` group is published by `.release` arrive, never by `.relaxed` arrive.
+        let cp_wait = format!("{COMMIT} @!%p1 cp.async.wait_group 0;");
+        assert_eq!(kernel(32, COPY, &format!("{cp_wait} @!%p1 {ARRIVE}")), Ok(()));
+        let cp_relaxed = format!(
+            "{cp_wait} @!%p1 mbarrier.arrive.relaxed.cta.shared::cta.b64 _, [%r1];"
+        );
+        let relaxed_cp_race = kernel(32, COPY, &cp_relaxed)
+            .expect_err("relaxed arrive must not publish waited cp.async copies to another warp");
+        assert!(relaxed_cp_race.contains("a write"), "{relaxed_cp_race}");
         let others = "setp.gt.u32 %p3, %r0, 30; @!%p3 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
         let race = kernel(31, COPY, others).expect_err("no arrival is for what thread 31 copies");
         assert!(race.contains("a write"), "{race}");

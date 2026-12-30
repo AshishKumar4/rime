@@ -414,6 +414,42 @@ impl Page {
         self.touches(kind).iter().flat_map(move |touch| touch.accesses(touch.on(words, bytes)))
     }
 
+    /// First word index in `words` (`0..PAGE`) having any byte in `bytes` not covered by a
+    /// recorded read touch satisfying `ordered_read`, or `None` when every byte of every word is
+    /// covered. Because every write clears prior reads on overwritten bytes and reads are recorded
+    /// only after validating all earlier writes, full read coverage proves those earlier writes
+    /// completed before the covering reads finished.
+    pub(super) fn first_uncovered_by_read(
+        &self,
+        words: u64,
+        bytes: u8,
+        mut ordered_read: impl FnMut(Access) -> bool,
+    ) -> Option<usize> {
+        let mut uncovered = [0u64; 4];
+        for (b, slot) in uncovered.iter_mut().enumerate() {
+            if (bytes >> b) & 1 == 1 {
+                *slot = words;
+            }
+        }
+        for touch in self.touches(Kind::Read) {
+            let hit_bytes = touch.bytes & bytes;
+            if hit_bytes == 0 {
+                continue;
+            }
+            for (r_words, access) in touch.accesses(touch.on(words, hit_bytes)) {
+                if ordered_read(access) {
+                    for (b, slot) in uncovered.iter_mut().enumerate() {
+                        if (hit_bytes >> b) & 1 == 1 {
+                            *slot &= !r_words;
+                        }
+                    }
+                }
+            }
+        }
+        let any = uncovered[0] | uncovered[1] | uncovered[2] | uncovered[3];
+        (any != 0).then(|| any.trailing_zeros() as usize)
+    }
+
     /// Adds the access of class `class` to the words of `part`.
     fn note(&mut self, kind: Kind, part: &Part, class: u32, events: &Events) {
         let touches = &mut self.touches[kind as usize];
@@ -582,6 +618,44 @@ impl Shadow {
                     let word = part.page * PAGE + words.trailing_zeros() as usize;
                     if first.is_none_or(|(known, _, _)| word < known) {
                         first = Some((word, *kind, access));
+                    }
+                }
+            }
+        }
+        first
+    }
+
+    /// Like [`Self::blocked`] for writes, allowing `first_uncovered(page, words, bytes, access)`
+    /// to discharge a write transitively (returning `None`) or pinpoint the first unordered word
+    /// within the page (`Some(word_in_page)`).
+    pub(super) fn blocked_writes(
+        &self,
+        parts: impl IntoIterator<Item = Part>,
+        overlap: Option<Overlap>,
+        mut ordered: impl FnMut(Access) -> bool,
+        mut first_uncovered: impl FnMut(usize, u64, u8, Access) -> Option<usize>,
+    ) -> Option<(usize, Kind, Access)> {
+        let mut first: Option<(usize, Kind, Access)> = None;
+        let mut last = None;
+        for part in parts {
+            let page = &self.pages[part.page];
+            let apart = page.together(part.words, overlap);
+            for touch in page.touches(Kind::Write) {
+                let hit_bytes = touch.bytes & part.bytes;
+                if hit_bytes == 0 {
+                    continue;
+                }
+                for (words, access) in touch.accesses(touch.on(part.words & !apart, hit_bytes)) {
+                    if last == Some(access) || ordered(access) {
+                        last = Some(access);
+                        continue;
+                    }
+                    let Some(word_in_page) = first_uncovered(part.page, words, hit_bytes, access) else {
+                        continue;
+                    };
+                    let word = part.page * PAGE + word_in_page;
+                    if first.is_none_or(|(known, _, _)| word < known) {
+                        first = Some((word, Kind::Write, access));
                     }
                 }
             }

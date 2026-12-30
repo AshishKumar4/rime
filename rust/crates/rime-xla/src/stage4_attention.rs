@@ -250,6 +250,7 @@ impl Stage4AttentionPlan {
                     || self.num_q_heads == 0
                     || !self.batch.is_multiple_of(self.num_q_heads)
                     || self.num_q_heads != 1 && self.merge_sinks.is_none() && self.merge_carried.is_none() && self.merge_gate.is_none()
+                    || self.merge_gate.is_some_and(|g| g.keeps_ungated || !f32::from_bits(g.scale).is_finite())
                 {
                     return Err(XlaError::Wire(
                         "DecodeMerge plan carries unsupported decode/QSA-only fields".into(),
@@ -703,6 +704,9 @@ fn build_attention_plan(
             let scale = attrs.take_opt_f32("output_scale")?;
             if act.is_none() && scale.is_some() {
                 return Ok(Err("rime.attention_decode_merge output_scale describes a gate: set gate".into()));
+            }
+            if scale.is_some_and(|s| !s.is_finite()) {
+                return Ok(Err("rime.attention_decode_merge output_scale must be finite".into()));
             }
             let states = 2 + usize::from(merge_sinks.is_some()) + merge_carried.map_or(0, |carried| 2 + usize::from(carried.values));
             let count = states + usize::from(act.is_some());

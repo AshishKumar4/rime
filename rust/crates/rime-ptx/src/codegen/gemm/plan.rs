@@ -3016,13 +3016,13 @@ fn pinned_ring_k_cap(
     if steps == 0 { 1 } else { steps }
 }
 
-/// Remaining SMEM beyond a 4-stage minimum ring (`4 * align_up(raw_stage, 1024) + 1024`) available
-/// for epilogue reservation on `max_smem_bytes` (`0` when `4` stages would already fill SMEM).
+/// Remaining SMEM beyond a `min_stages`-stage ring (`min_stages * align_up(raw_stage, 1024) + 1024`)
+/// available for epilogue reservation on `max_smem_bytes` (`0` when `min_stages` would already fill SMEM).
 #[allow(clippy::implicit_saturating_sub)]
-const fn epilogue_min_ring_avail(max_smem_bytes: u32, raw_stage: u32) -> u32 {
+const fn epilogue_min_ring_avail(max_smem_bytes: u32, raw_stage: u32, min_stages: u32) -> u32 {
     match checked_align_up(raw_stage, 1024) {
         Some(stride) if stride > 0 => {
-            let min_ring = match stride.checked_mul(4) {
+            let min_ring = match stride.checked_mul(min_stages) {
                 Some(v) => match v.checked_add(1024) {
                     Some(t) => t,
                     None => max_smem_bytes,
@@ -3076,24 +3076,44 @@ fn gemm_ring(
                     GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
                 )))
     {
-        let avail = epilogue_min_ring_avail(facts.max_smem_bytes, raw_stage);
-        let ep_bytes = if avail == 0 {
-            0
-        } else if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
-            let (atom, _, bytes) = hopper_epilogue_tma_box(
-                req,
-                exec_family,
-                warpgroups,
-                tile_n,
-                avail,
-                loaded.a_tma || loaded.b_tma,
-                persistent,
-            );
-            if atom > 0 { bytes } else { 0 }
+        let avail = epilogue_min_ring_avail(facts.max_smem_bytes, raw_stage, 4);
+        let ep_bytes = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+            if avail == 0 {
+                0
+            } else {
+                let (atom, _, bytes) = hopper_epilogue_tma_box(
+                    req,
+                    exec_family,
+                    warpgroups,
+                    tile_n,
+                    avail,
+                    loaded.a_tma || loaded.b_tma,
+                    persistent,
+                );
+                if atom > 0 { bytes } else { 0 }
+            }
         } else {
-            blackwell_epilogue_and_prefix_smem(
-                req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail,
-            )
+            let ep4 = if avail == 0 {
+                0
+            } else {
+                blackwell_epilogue_and_prefix_smem(
+                    req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail,
+                )
+            };
+            if ep4 > 0 {
+                ep4
+            } else {
+                // Wide 56 KiB stages (`256x192x128`) fit 4 stages with only 2 KiB left, starving
+                // the TMA epilogue; fall back to a 3-stage ring reservation so TMA stays enabled.
+                let avail3 = epilogue_min_ring_avail(facts.max_smem_bytes, raw_stage, 3);
+                if avail3 == 0 {
+                    0
+                } else {
+                    blackwell_epilogue_and_prefix_smem(
+                        req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail3,
+                    )
+                }
+            }
         };
         if ep_bytes > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
             facts.max_smem_bytes - ep_bytes
@@ -4440,7 +4460,7 @@ fn swapped_ab_ring_budget(
     if req.requested_stages != 0 {
         return max_smem_bytes;
     }
-    let avail = epilogue_min_ring_avail(max_smem_bytes, raw_stage);
+    let avail = epilogue_min_ring_avail(max_smem_bytes, raw_stage, 4);
     let (_, _, ep_res) = blackwell_swapped_ab_epilogue_box(
         req.output_dtype,
         req.requested_tile_m,
@@ -4647,26 +4667,20 @@ pub const fn block_scaled_was_a_occupancy(
 
 type WasATrailer = (u32, u32, u32, u32, u32, u32);
 
-/// Exact trailer layout `(ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)` for Blackwell
-/// transposed `W`-as-`A` block-scaled grouped GEMM (`cta_group ∈ {1, 2}` reserves `peer_full_bars`
-/// when `cta_group == 2`, and `ep_elem_bytes ∈ {2, 4}` sizes the epilogue transpose buffer).
-pub const fn block_scaled_was_a_trailer_layout_for_ep(
+/// Shared `rime-cute` `SmemStorage` trailer layout `(ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)`
+/// for Blackwell `tcgen05` `W`-as-`A` and weight-only grouped GEMM kernels.
+const fn grouped_tcgen05_trailer_layout(
     tile_m: u32,
+    ep_cols: u32,
     ep_rows: u32,
     ep_elem_bytes: u32,
     stages: u32,
+    bars_per_stage: u32,
     groups: u32,
-    cta_group: u32,
 ) -> Result<(u32, u32, u32, u32, u32), GemmPlanError> {
-    if stages == 0
-        || groups == 0
-        || ep_rows == 0
-        || (ep_elem_bytes != 2 && ep_elem_bytes != 4)
-        || !tile_m.is_multiple_of(ep_rows)
-    {
+    if stages == 0 || groups == 0 || ep_rows == 0 || !tile_m.is_multiple_of(ep_rows) {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
-    let bars_per_stage = 2u32 + ((cta_group == 2) as u32);
     let Some(mbar_stage) = stages.checked_mul(bars_per_stage) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
@@ -4685,7 +4699,7 @@ pub const fn block_scaled_was_a_trailer_layout_for_ep(
     let Ok(mut tail) = rime_cute::SmemStorage::new(128) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
-    let Ok(ep_rel) = tail.tile(ep_rows, 128, ep_elem_bytes) else {
+    let Ok(ep_rel) = tail.tile(ep_rows, ep_cols, ep_elem_bytes) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
     let Ok(mbar_rel) = tail.tile(1, mbar_bytes, 1) else {
@@ -4701,6 +4715,26 @@ pub const fn block_scaled_was_a_trailer_layout_for_ep(
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
     Ok((ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes))
+}
+
+/// Exact trailer layout `(ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)` for Blackwell
+/// transposed `W`-as-`A` block-scaled grouped GEMM (`cta_group ∈ {1, 2}` reserves `peer_full_bars`
+/// when `cta_group == 2`, and `ep_elem_bytes ∈ {2, 4}` sizes the epilogue transpose buffer).
+pub const fn block_scaled_was_a_trailer_layout_for_ep(
+    tile_m: u32,
+    ep_rows: u32,
+    ep_elem_bytes: u32,
+    stages: u32,
+    groups: u32,
+    cta_group: u32,
+) -> Result<(u32, u32, u32, u32, u32), GemmPlanError> {
+    if ep_elem_bytes != 2 && ep_elem_bytes != 4 {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    }
+    let bars_per_stage = 2u32 + ((cta_group == 2) as u32);
+    grouped_tcgen05_trailer_layout(
+        tile_m, 128, ep_rows, ep_elem_bytes, stages, bars_per_stage, groups,
+    )
 }
 
 const fn block_scaled_was_a_min_base(
@@ -4811,18 +4845,13 @@ const fn block_scaled_was_a_try_stages(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn block_scaled_was_a_scan_stages(
-    tile_m: u32,
-    stage_stride_bytes: u32,
-    groups: u32,
-    tmem_columns: u32,
-    cta_group: u32,
-    ep_elem_bytes: u32,
+    geom: (u32, u32, u32, u32, u32, u32),
     stage_bounds: (u32, u32),
     cap: u32,
     facts: NvidiaTargetFacts,
 ) -> Option<(u32, u32)> {
+    let (tile_m, stage_stride_bytes, groups, tmem_columns, cta_group, ep_elem_bytes) = geom;
     let (min_s, max_s) = stage_bounds;
     let mut chosen = None;
     let mut s = max_s;
@@ -4852,18 +4881,9 @@ fn block_scaled_was_a_pick_stages(
     facts: NvidiaTargetFacts,
 ) -> Option<(u32, u32)> {
     let (max_auto, max_occ) = auto_bounds;
+    let geom = (tile_m, stage_stride_bytes, groups, tmem_columns, cta_group, ep_elem_bytes);
     if single_wave {
-        return block_scaled_was_a_scan_stages(
-            tile_m,
-            stage_stride_bytes,
-            groups,
-            tmem_columns,
-            cta_group,
-            ep_elem_bytes,
-            (1, max_auto),
-            facts.max_smem_bytes,
-            facts,
-        );
+        return block_scaled_was_a_scan_stages(geom, (1, max_auto), facts.max_smem_bytes, facts);
     }
     let mut chosen = None;
     let mut occ = max_occ;
@@ -4877,34 +4897,14 @@ fn block_scaled_was_a_pick_stages(
             2u32
         };
         if cap > 0 {
-            chosen = block_scaled_was_a_scan_stages(
-                tile_m,
-                stage_stride_bytes,
-                groups,
-                tmem_columns,
-                cta_group,
-                ep_elem_bytes,
-                (min_s, max_auto),
-                cap,
-                facts,
-            );
+            chosen = block_scaled_was_a_scan_stages(geom, (min_s, max_auto), cap, facts);
         }
         occ -= 1;
     }
     if chosen.is_some() {
         chosen
     } else {
-        block_scaled_was_a_scan_stages(
-            tile_m,
-            stage_stride_bytes,
-            groups,
-            tmem_columns,
-            cta_group,
-            ep_elem_bytes,
-            (1, max_auto),
-            facts.max_smem_bytes,
-            facts,
-        )
+        block_scaled_was_a_scan_stages(geom, (1, max_auto), facts.max_smem_bytes, facts)
     }
 }
 
@@ -4960,45 +4960,22 @@ const fn block_scaled_was_a_tile_k(
 
 #[allow(clippy::too_many_arguments)]
 fn block_scaled_was_a_select_stages(
-    tile_m: u32,
-    requested_stages: u32,
-    stage_stride_bytes: u32,
-    groups: u32,
-    tmem_columns: u32,
-    cta_group: u32,
-    ep_elem_bytes: u32,
-    k_row_bytes: u32,
-    auto_bounds: (u32, u32),
-    single_wave: bool,
-    facts: NvidiaTargetFacts,
+    tile_m: u32, requested_stages: u32, stage_stride_bytes: u32, groups: u32,
+    tmem_columns: u32, cta_group: u32, ep_elem_bytes: u32, k_row_bytes: u32,
+    auto_bounds: (u32, u32), single_wave: bool, facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32), GemmPlanError> {
     if requested_stages > 0 {
         let Some(smem) = block_scaled_was_a_try_stages(
-            tile_m,
-            requested_stages,
-            stage_stride_bytes,
-            groups,
-            tmem_columns,
-            cta_group,
-            ep_elem_bytes,
-            facts.max_smem_bytes,
-            facts,
+            tile_m, requested_stages, stage_stride_bytes, groups, tmem_columns,
+            cta_group, ep_elem_bytes, facts.max_smem_bytes, facts,
         ) else {
             return Err(GemmPlanError::SmemBudgetExceeded);
         };
         Ok((requested_stages, smem))
     } else {
         let Some(pair) = block_scaled_was_a_pick_stages(
-            tile_m,
-            stage_stride_bytes,
-            groups,
-            tmem_columns,
-            cta_group,
-            ep_elem_bytes,
-            k_row_bytes,
-            auto_bounds,
-            single_wave,
-            facts,
+            tile_m, stage_stride_bytes, groups, tmem_columns, cta_group,
+            ep_elem_bytes, k_row_bytes, auto_bounds, single_wave, facts,
         ) else {
             return Err(GemmPlanError::SmemBudgetExceeded);
         };
@@ -5230,43 +5207,7 @@ pub const fn weight_only_tcgen05_trailer_layout_for_ep(
     stages: u32,
     groups: u32,
 ) -> Result<(u32, u32, u32, u32, u32), GemmPlanError> {
-    if stages == 0 || groups == 0 || ep_rows == 0 || !tile_m.is_multiple_of(ep_rows) {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    }
-    let Some(mbar_stage) = stages.checked_mul(2) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(mbar_bars) = mbar_stage.checked_add(WEIGHT_ONLY_TMEM_TURNS * 2) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(mbar_raw) = mbar_bars.checked_mul(8) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(mbar_bytes) = mbar_raw.checked_add(16) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(prefix_len) = groups.checked_add(1) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(mut tail) = rime_cute::SmemStorage::new(128) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(ep_rel) = tail.tile(ep_rows, tile_n, 4) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(mbar_rel) = tail.tile(1, mbar_bytes, 1) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(prefix_rel) = tail.tile(prefix_len, 1, 4) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(gath_rel) = tail.tile(tile_m, 1, 4) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(trailer_bytes) = checked_align_up(tail.bytes(), 1024) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    Ok((ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes))
+    grouped_tcgen05_trailer_layout(tile_m, tile_n, ep_rows, 4, stages, 2, groups)
 }
 
 /// Minimum-trailer (`ep_rows = min(tile_m, 16)`) layout used during K-depth and stage-count fitting.
