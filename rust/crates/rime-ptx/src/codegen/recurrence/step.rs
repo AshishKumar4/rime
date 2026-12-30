@@ -3463,11 +3463,11 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             "l2_qk",
             false,
         );
-        emit_inverse_norm(&mut body, "%f_inv", l2_eps, req.accurate);
+        emit_inverse_norm(&mut body, "%f_inv", "%f_inv", l2_eps, req.accurate);
         if apply_q_scale {
             body.push(format!("mul.f32 %f_inv, %f_inv, 0f{q_scale_bits:08x};"));
         }
-        emit_inverse_norm(&mut body, "%f_invk", l2_eps, req.accurate);
+        emit_inverse_norm(&mut body, "%f_invk", "%f_invk", l2_eps, req.accurate);
         body.push("mov.u32 %r_i, %r_tid;".into());
         body.push("L_L2M_QK:".into());
         body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
@@ -3785,7 +3785,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, "gn_rms");
         let inv_dv_bits = (1.0f32 / (dv as f32)).to_bits();
         body.push(format!("mul.f32 %f_inv, %f_inv, 0f{inv_dv_bits:08x};"));
-        emit_inverse_norm(&mut body, "%f_inv", norm_eps_bits, req.accurate);
+        emit_inverse_norm(&mut body, "%f_inv", "%f_inv", norm_eps_bits, req.accurate);
 
         body.push("mov.u32 %r_col, %r_tid;".into());
         body.push("L_GN2:".into());
@@ -4832,6 +4832,22 @@ mod staged_tests {
         let want = (-128.0 * (-17f64).exp().ln_1p()).exp();
         for (i, got) in staged.run().1.iter().enumerate() {
             assert!((f64::from(*got) - want).abs() <= 1e-6, "quiet: states[{i}] {got} != {want}");
+        }
+        // Unequal Q and K norms (`||q|| = 16`, `||k|| = 0.5`) with `q_scale = 0.35 != 1.0`: verifies
+        // batched Q/K L2 normalization keeps independent inverse norms (`%f_inv` vs `%f_invk`).
+        let mut unequal = staged_spec(F32, F32, DecayKind::PerHead, true, (2, 2, 8, 8, 0));
+        unequal.qk_l2norm = true;
+        unequal.q_scale_bits = 0.35f32.to_bits();
+        let mut u_case = Staged::new(unequal, 1, 2);
+        u_case.stream[0].fill(4.0);
+        u_case.stream[1].fill(0.125);
+        let (u_want_out, u_want_st) = u_case.reference();
+        let (u_got_out, u_got_st) = u_case.run();
+        for (i, (got, want)) in u_got_out.iter().zip(&u_want_out).enumerate() {
+            assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "unequal qk out[{i}] {got} != {want}");
+        }
+        for (i, (got, want)) in u_got_st.iter().zip(&u_want_st).enumerate() {
+            assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "unequal qk st[{i}] {got} != {want}");
         }
     }
 
