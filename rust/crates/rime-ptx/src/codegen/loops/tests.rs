@@ -1556,16 +1556,16 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
         // Verify 8-lane vectorization via the planned lane selector and step count, including
         // mixed 8-lane vector + 3-element scalar tail on `[1, 267]` (`33 + 3 = 36` steps).
         if (rows, cols) == (8, 64) {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 8);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * (cols / 8));
             let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
             let rsqrt_ops = kernel.ptx_text.lines().filter(|l| l.trim_start().starts_with("rsqrt.")).count();
             assert!(rsqrt_ops <= 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_ops}");
         } else if (rows, cols) == (1, 267) {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 8);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), 267 / 8 + 267 % 8);
         } else {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 1);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 1);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * cols);
         }
         let scales: Vec<f32> = (0..(rows * heads) as usize).map(|i| 1.0 + (i as f32) * 0.25).collect();
@@ -3288,19 +3288,13 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
 /// while staying accurate across normals, subnormals, overflow/underflow, and special values.
 #[test]
 fn single_sfu_exp_and_half_float_transcendentals_are_accurate() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+    use crate::codegen::inst::ScalarOp;
 
     let count_op = |ty: Ty, op: Unary, target_op: ScalarOp| -> usize {
         // Single scalar block (`count = 8`) emits exactly 1 evaluation per thread in the kernel.
         let loops = one(vec![buffer(ty, 8)], buffer(ty, 8), each(&[8], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]));
         let k = emit(&loops, TargetSm::Sm103a).expect("emit math kernel");
-        k.module.kernels[0]
-            .body
-            .stmts()
-            .expect("parsed PTX")
-            .iter()
-            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: got, .. }, .. } if *got == target_op))
-            .count()
+        count_scalar_ops(&k, |got| got == target_op)
     };
 
     // 1. F32 Exp, Exp2, Logistic each emit exactly 1 `ex2.approx.f32`, while default F32/BF16/F16
@@ -4155,6 +4149,12 @@ fn count_ptx_ops(k: &GeneratedKernel) -> usize {
         .count()
 }
 
+fn count_scalar_ops(k: &GeneratedKernel, pred: impl Fn(crate::codegen::inst::ScalarOp) -> bool) -> usize {
+    use crate::codegen::inst::{PtxInst, PtxStmt};
+    let stmts = k.module.kernels[0].body.stmts().expect("parse PTX");
+    stmts.into_iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op))).count()
+}
+
 #[test]
 fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() {
     use crate::codegen::inst::{PtxInst, PtxStmt, RedOp};
@@ -4689,22 +4689,14 @@ fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
 
 #[test]
 fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_subnormals() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+    use crate::codegen::inst::ScalarOp;
 
-    let count_scalar = |k: &GeneratedKernel, pred: fn(ScalarOp) -> bool| -> usize {
-        k.module.kernels[0]
-            .body
-            .stmts()
-            .expect("parse PTX")
-            .iter()
-            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op)))
-            .count()
-    };
     let is_f64_op = |op: ScalarOp| op.text().contains("f64");
     let is_div_or_rem = |op: ScalarOp| {
         matches!(
             op,
-            ScalarOp::DivFullF32
+            ScalarOp::DivApproxF32
+                | ScalarOp::DivFullF32
                 | ScalarOp::DivF32
                 | ScalarOp::DivF64
                 | ScalarOp::DivS32
@@ -4729,7 +4721,7 @@ fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_s
             each(&[n32], vec![load(0, Index::dim(0)), Node::Const(Ty::F32, u64::from(divisor.to_bits())), Node::Binary(Binary::Divide, 0, 1)]),
         );
         let k = emit(&l, TargetSm::Sm103a).expect("emit pow2 div f32");
-        assert_eq!(count_scalar(&k, is_div_or_rem), 0, "F32 / {divisor} must emit 0 div ops");
+        assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "F32 / {divisor} must emit 0 div ops");
         let got = read(&run(&l, &[floats(&f32_pts)], 0)[0]);
         for (&x, y) in f32_pts.iter().zip(got) {
             let want = x / divisor;
@@ -4752,7 +4744,7 @@ fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_s
             each(&[np], vec![load(0, Index::dim(0)), Node::Const(Ty::F32, u64::from(exp.to_bits())), Node::Binary(Binary::Power, 0, 1)]),
         );
         let k = emit(&l, TargetSm::Sm103a).expect("emit const pow f32");
-        assert_eq!(count_scalar(&k, is_f64_op), 0, "F32 pow(_, {exp}) must emit 0 FP64 ops");
+        assert_eq!(count_scalar_ops(&k, is_f64_op), 0, "F32 pow(_, {exp}) must emit 0 FP64 ops");
         let got = read(&run(&l, &[floats(&pow_pts)], 0)[0]);
         for (&x, y) in pow_pts.iter().zip(got) {
             let want = f64::from(x).powf(f64::from(exp));
@@ -4770,7 +4762,7 @@ fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_s
         each(&[nb], vec![load(0, Index::dim(0)), Node::Const(Ty::Bf16, u64::from(f32_to_bf16(3.0))), Node::Binary(Binary::Power, 0, 1)]),
     );
     let k_cube = emit(&l_cube, TargetSm::Sm103a).expect("emit bf16 cube");
-    assert_eq!(count_scalar(&k_cube, is_f64_op), 0, "BF16 pow(_, 3.0) must emit 0 FP64 ops");
+    assert_eq!(count_scalar_ops(&k_cube, is_f64_op), 0, "BF16 pow(_, 3.0) must emit 0 FP64 ops");
     let bf16_bytes: Vec<u8> = bf16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     let got_cube = halves(&run(&l_cube, &[bf16_bytes], 0)[0]);
     for (&raw, got) in bf16_vals.iter().zip(got_cube) {
@@ -4808,7 +4800,7 @@ fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_s
         );
         let k = emit(&l, TargetSm::Sm103a).expect("emit const s32 div/rem");
         if expect_zero_div {
-            assert_eq!(count_scalar(&k, is_div_or_rem), 0, "S32 {op:?} {c} must emit 0 div/rem ops");
+            assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "S32 {op:?} {c} must emit 0 div/rem ops");
         }
         let out_bytes = run(&l, std::slice::from_ref(&s32_bytes), 0).remove(0);
         let got: Vec<i32> = out_bytes.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
@@ -4834,7 +4826,7 @@ fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_s
         );
         let k = emit(&l, TargetSm::Sm103a).expect("emit const u64 div/rem");
         if c.is_power_of_two() {
-            assert_eq!(count_scalar(&k, is_div_or_rem), 0, "U64 {op:?} {c} must emit 0 div/rem ops");
+            assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "U64 {op:?} {c} must emit 0 div/rem ops");
         }
         let out_bytes = run(&l, std::slice::from_ref(&u64_bytes), 0).remove(0);
         let got: Vec<u64> = out_bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
@@ -4871,4 +4863,239 @@ fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_s
             assert!(ulp <= 4, "F64 Logistic({x}): got {y:e} want {want:e} (ulp={ulp})");
         }
     }
+}
+
+#[test]
+fn same_grid_folding_parts_share_loads_and_halve_warps() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm103a facts");
+    let par = Parallelism::of(&facts).expect("sm103a parallelism");
+    let count_global_loads = |k: &GeneratedKernel| -> usize {
+        let stmts = k.module.kernels[0].body.stmts().expect("parse PTX");
+        stmts.iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, .. }, .. })).count()
+    };
+
+    let (rows, cols) = (8u64, 256u64);
+    let make_single_fold = |inputs: Vec<Buffer>, out_count: u64, dims: Vec<u64>, fold: Fold, nodes: Vec<Node>, store_at: Index| Loops {
+        inputs,
+        outputs: vec![buffer(Ty::F32, out_count)],
+        parts: vec![Part { dims, nodes, fold: Some(fold), stores: vec![Store::new(0, store_at, 1)] }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let make_bf16_warp_fold = |fold_dims: Vec<u64>, at: Index, square: bool| {
+        let mut nodes = vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, at), Node::Convert(Ty::F32, 2)];
+        let term = if square {
+            nodes.push(Node::Binary(Binary::Multiply, 3, 3));
+            4
+        } else {
+            3
+        };
+        let next = nodes.len();
+        nodes.push(Node::Binary(Binary::Add, 1, term));
+        let beside = nodes.len();
+        nodes.push(Node::Beside(0));
+        let joined = nodes.len();
+        nodes.push(Node::Binary(Binary::Add, 1, beside));
+        let fold = Fold { dims: fold_dims, inits: vec![0], next: vec![next], joined: vec![joined], then: Vec::new() };
+        make_single_fold(vec![buffer(Ty::Bf16, rows * cols)], rows, vec![rows], fold, nodes, Index::dim(0))
+    };
+
+    // 1. Warp-shared LayerNorm stats: `sum(x)` + `sum(x^2)` on BF16 `[8, 256]` via `beside`.
+    //    Must merge into 1 part with 1 shared `Load` + 1 shared `Convert(F32)`, half as many
+    //    threads (`256` vs `512`), half as many global loads, and exact emulator parity at both
+    //    aligned (`0`) and misaligned BF16 input (`2`, keeping F32 outputs 4-byte aligned).
+    let x_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let sum_part = make_bf16_warp_fold(vec![cols], x_at.clone(), false);
+    let sq_part = make_bf16_warp_fold(vec![cols], x_at.clone(), true);
+    let merged = sum_part.clone().beside(sq_part.clone(), &[0]);
+    assert_eq!(merged.parts.len(), 1, "same-grid warp folds sharing x must merge into 1 part");
+    assert_eq!(
+        merged.parts[0].nodes.iter().filter(|n| matches!(n, Node::Load { .. })).count(),
+        1,
+        "Part::together must CSE shared x load to 1 node"
+    );
+    assert_eq!(
+        merged.parts[0].nodes.iter().filter(|n| matches!(n, Node::Convert(Ty::F32, _))).count(),
+        1,
+        "Part::together must CSE shared BF16->F32 convert to 1 node"
+    );
+    assert_eq!(merged.steps(par).unwrap(), rows * 32, "merged warp fold uses 1 warp/row (half of 2)");
+    let k_sum = emit_planned(&sum_part, facts, par).expect("emit sum");
+    let k_merged = emit_planned(&merged, facts, par).expect("emit merged warp fold");
+    assert_eq!(
+        count_global_loads(&k_merged),
+        count_global_loads(&k_sum),
+        "merged sum(x)+sum(x^2) must emit the same global load count as sum(x) alone"
+    );
+    let raw_bf16: Vec<u16> = (0..(rows * cols) as usize)
+        .map(|i| f32_to_bf16(((i % 13) as f32 - 6.0) * 0.25))
+        .collect();
+    let x_bytes: Vec<u8> = raw_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut want_sum = vec![0.0f32; rows as usize];
+    let mut want_sq = vec![0.0f32; rows as usize];
+    for r in 0..rows as usize {
+        for c in 0..cols as usize {
+            let v = f32::from_bits(u32::from(raw_bf16[r * cols as usize + c]) << 16);
+            want_sum[r] += v;
+            want_sq[r] += v * v;
+        }
+    }
+    for shift in [0u64, 2] {
+        let out = run_shifted(&merged, std::slice::from_ref(&x_bytes), &[shift, 0, 0]);
+        assert_eq!(read(&out[0]), want_sum, "merged warp fold sum(x) parity at shift={shift}");
+        assert_eq!(read(&out[1]), want_sq, "merged warp fold sum(x^2) parity at shift={shift}");
+    }
+
+    // 2. Non-warp column fold (`sum(dy)` + `sum(dy * x)` over `K = 4`, F32): merges into 1 part,
+    //    keeps 16B `v4.f32` column vectorization and halves threads on a 1-SM resident grid
+    //    (`n = 8192 -> 2048 threads`), and matches exact reference via the emulator (`n = 64`).
+    let make_col_pair = |k_len: u64, n_len: u64| {
+        let col_at = Index::dim(1).times(n_len as i64).plus(&Index::dim(0));
+        let d_beta = make_single_fold(
+            vec![buffer(Ty::F32, k_len * n_len)],
+            n_len,
+            vec![n_len],
+            Fold::alone(vec![k_len], vec![0], vec![3]),
+            vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, col_at.clone()), Node::Binary(Binary::Add, 1, 2)],
+            Index::dim(0),
+        );
+        let d_gamma = make_single_fold(
+            vec![buffer(Ty::F32, k_len * n_len), buffer(Ty::F32, k_len * n_len)],
+            n_len,
+            vec![n_len],
+            Fold::alone(vec![k_len], vec![0], vec![5]),
+            vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                load(0, col_at.clone()),
+                load(1, col_at),
+                Node::Binary(Binary::Multiply, 2, 3),
+                Node::Binary(Binary::Add, 1, 4),
+            ],
+            Index::dim(0),
+        );
+        d_beta.beside(d_gamma, &[0, 1])
+    };
+    let mut one_sm = facts;
+    one_sm.multiprocessors = 1;
+    let one_sm_par = Parallelism::of(&one_sm).expect("1-SM parallelism");
+    let col_wide = make_col_pair(4, 8192);
+    assert_eq!(col_wide.parts.len(), 1, "column folds sharing dy must merge into 1 part");
+    assert_eq!(
+        col_wide.parts[0].nodes.iter().filter(|n| matches!(n, Node::Load { .. })).count(),
+        2,
+        "dy load must be shared (2 total loads: dy and x)"
+    );
+    assert_eq!(col_wide.steps(one_sm_par).unwrap(), 2048, "16B v4.f32 column fold uses 2048 threads (half of 4096)");
+    let k_col_wide = emit_planned(&col_wide, one_sm, one_sm_par).expect("emit wide column fold");
+    assert!(
+        k_col_wide.module.kernels[0].body.stmts().expect("parse PTX").iter().any(|s| matches!(
+            s,
+            PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, ty: PtxType::B32, src, .. }, .. } if src.len() == 4
+        )),
+        "merged column fold must preserve 16B v4.b32 vector stores"
+    );
+
+    let (k_len, n_len) = (4u64, 64u64);
+    let col_merged = make_col_pair(k_len, n_len);
+    assert_eq!(col_merged.parts.len(), 1);
+    let dy_vals: Vec<f32> = (0..(k_len * n_len) as usize).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
+    let xv_vals: Vec<f32> = (0..(k_len * n_len) as usize).map(|i| ((i % 5) as f32 + 1.0) * 0.25).collect();
+    let col_out = run(&col_merged, &[floats(&dy_vals), floats(&xv_vals)], 0);
+    let mut want_db = vec![0.0f32; n_len as usize];
+    let mut want_dg = vec![0.0f32; n_len as usize];
+    for kk in 0..k_len as usize {
+        for c in 0..n_len as usize {
+            let idx = kk * n_len as usize + c;
+            want_db[c] += dy_vals[idx];
+            want_dg[c] += dy_vals[idx] * xv_vals[idx];
+        }
+    }
+    assert_eq!(read(&col_out[0]), want_db, "merged column fold d_beta parity");
+    assert_eq!(read(&col_out[1]), want_dg, "merged column fold d_gamma parity");
+
+    // 3. Full-tensor scalar reduction (`dims = []`, `fold = [128]`, `sum(x)` + `max(x)`): merges
+    //    into 1 part and matches exact reference.
+    let n128 = 128u64;
+    let make_scalar_fold = |init_bits: u64, op: Binary| {
+        let nodes = vec![
+            Node::Const(Ty::F32, init_bits),
+            Node::Held(0),
+            load(0, Index::dim(0)),
+            Node::Binary(op, 1, 2),
+            Node::Beside(0),
+            Node::Binary(op, 1, 4),
+        ];
+        let fold = Fold { dims: vec![n128], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() };
+        make_single_fold(vec![buffer(Ty::F32, n128)], 1, Vec::new(), fold, nodes, Index::default())
+    };
+    let sc_merged = make_scalar_fold(0, Binary::Add).beside(
+        make_scalar_fold(u64::from(f32::NEG_INFINITY.to_bits()), Binary::Maximum),
+        &[0],
+    );
+    assert_eq!(sc_merged.parts.len(), 1, "0-D full-tensor reductions sharing x must merge");
+    let v128: Vec<f32> = (0..n128 as usize).map(|i| ((i % 19) as f32 - 9.0) * 0.5).collect();
+    let sc_out = run(&sc_merged, &[floats(&v128)], 0);
+    assert_eq!(read(&sc_out[0]), vec![v128.iter().sum::<f32>()]);
+    assert_eq!(read(&sc_out[1]), vec![v128.iter().copied().fold(f32::NEG_INFINITY, f32::max)]);
+
+    // 4. Negative controls:
+    //    (a) Warp vs non-warp stay separate.
+    let mut non_warp_sq = sq_part.clone();
+    non_warp_sq.parts[0].fold.as_mut().unwrap().joined.clear();
+    assert_eq!(sum_part.clone().beside(non_warp_sq, &[0]).parts.len(), 2, "warp vs non-warp must stay separate");
+    //    (b) Outer-only shared load (`bias[row]`) with disjoint fold loads stays separate.
+    let make_outer_shared = || {
+        let nodes = vec![
+            load(1, Index::dim(0)),
+            Node::Held(0),
+            load(0, x_at.clone()),
+            Node::Binary(Binary::Add, 1, 2),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 4),
+        ];
+        let fold = Fold { dims: vec![cols], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() };
+        make_single_fold(
+            vec![buffer(Ty::F32, rows * cols), buffer(Ty::F32, rows)],
+            rows,
+            vec![rows],
+            fold,
+            nodes,
+            Index::dim(0),
+        )
+    };
+    let outer_only = make_outer_shared().beside(make_outer_shared(), &[2, 1]);
+    assert_eq!(outer_only.parts.len(), 2, "sharing only an outer non-fold load must stay separate");
+    //    (c) Merging a coalesced `[8, 32] -> [256]` warp fold with a non-coalesced `[8, 32]` fold
+    //        would drop `along_lanes` from 8 to 1, so it must stay separate.
+    let flat_at = Index::dim(0).times(256).plus(&Index::dim(1).times(32)).plus(&Index::dim(2));
+    let transposed_at = Index::dim(0).times(256).plus(&Index::dim(2).times(8)).plus(&Index::dim(1));
+    let coalesced_2d = make_bf16_warp_fold(vec![8, 32], flat_at.clone(), false);
+    let uncoalesced_nodes = vec![
+        Node::Const(Ty::F32, 0),
+        Node::Held(0),
+        load(0, flat_at),
+        load(1, transposed_at),
+        Node::Convert(Ty::F32, 2),
+        Node::Convert(Ty::F32, 3),
+        Node::Binary(Binary::Multiply, 4, 5),
+        Node::Binary(Binary::Add, 1, 6),
+        Node::Beside(0),
+        Node::Binary(Binary::Add, 1, 8),
+    ];
+    let uncoalesced_2d = make_single_fold(
+        vec![buffer(Ty::Bf16, rows * 256), buffer(Ty::Bf16, rows * 256)],
+        rows,
+        vec![rows],
+        Fold { dims: vec![8, 32], inits: vec![0], next: vec![7], joined: vec![9], then: Vec::new() },
+        uncoalesced_nodes,
+        Index::dim(0),
+    );
+    assert_eq!(
+        coalesced_2d.beside(uncoalesced_2d, &[0, 1]).parts.len(),
+        2,
+        "merge that breaks fold coalescing and vectorization must stay separate"
+    );
 }
