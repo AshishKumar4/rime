@@ -4024,7 +4024,7 @@ fn build_ws_tcgen05_kernel(
         if is_block_scaled_in {
             emit_load_sf_ptrs(&mut body);
         }
-        if has_gather && (a_copied || is_block_scaled_in) {
+        if has_gather && (a_copied || is_block_scaled_in || !a_uses_tma) {
             emit_load_gather(&mut body);
         }
         hooks.loads_operands(&mut body);

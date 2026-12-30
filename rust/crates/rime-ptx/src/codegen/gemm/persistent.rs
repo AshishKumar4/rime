@@ -3653,7 +3653,7 @@ fn build_stage4_mma_sync(
                 let vecs = ep_row_bytes / 16;
                 let v_shift = vecs.trailing_zeros();
                 let rows_per_pass = 32 / vecs;
-                let passes = 16 / rows_per_pass;
+                let passes = 16u32.div_ceil(rows_per_pass);
                 body.push(format!("@!%p_k_in bra L_EPV4_FALL_{mi};"));
                 body.push(format!("mad.lo.u32 %r_dst, %r_w, {ep_warp_slice}, %r_smem;"));
                 body.push(format!("mad.lo.u32 %r_off, %r_grp, {ep_row_stride}, %r_dst;"));
@@ -3694,6 +3694,10 @@ fn build_stage4_mma_sync(
                     }
                     body.push("add.u32 %r_gcol, %r_st1, %r_tmp;".into());
                     body.push("setp.lt.u32 %p_store, %r_gcol, %r_M;".into());
+                    if rows_per_pass > 16 {
+                        body.push("setp.lt.u32 %p_v, %r_tmp, 16;".into());
+                        body.push("and.pred %p_store, %p_store, %p_v;".into());
+                    }
                     body.push(format!("@!%p_store bra L_EPV4_SK_{mi}_{p};"));
                     body.push(format!("mad.lo.u32 %r_off, %r_tmp, {ep_row_stride}, %r_dst;"));
                     body.push("add.u32 %r_off, %r_off, %r_st0;".into());

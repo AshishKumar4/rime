@@ -5279,6 +5279,7 @@ pub(super) fn derive_batched_gemm_plan(
     facts: NvidiaTargetFacts,
     batch: u32,
     (a_m_minor, b_n_minor): (bool, bool),
+    deterministic: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>, Option<SwizzleMode>), GemmPlanError> {
     if batch == 0 {
         return Err(GemmPlanError::InvalidDimensions);
@@ -5394,7 +5395,16 @@ pub(super) fn derive_batched_gemm_plan(
         .saturating_mul(u64::from(req.m))
         .saturating_mul(u64::from(req.n))
         .saturating_mul(4);
-    let splits = if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let in_elem_bytes = u64::from(req.dtype.checked_tile_bytes(1).unwrap_or(2));
+    let operand_bytes = u64::from(batch)
+        .saturating_mul(u64::from(req.m).saturating_add(u64::from(req.n)))
+        .saturating_mul(u64::from(req.k))
+        .saturating_mul(in_elem_bytes);
+    // Bound atomic Split-K by SM saturation, >=2 K-tiles per split, CUDA grid.z ceiling, and
+    // atomic reduction traffic <= 1x operand read traffic (zero arbitrary byte or split caps).
+    let max_by_bw = operand_bytes / out_plane_bytes.max(1);
+    let splits = if !deterministic
+        && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
         && loaded.a_tma
         && loaded.b_tma
@@ -5403,14 +5413,13 @@ pub(super) fn derive_batched_gemm_plan(
         && !req.accumulate
         && !req.accurate
         && out_tiles < u64::from(facts.multiprocessors) / 2
-        && k_tiles >= 8
-        && out_plane_bytes <= 16 * 1024 * 1024
+        && k_tiles >= 4
+        && max_by_bw >= 2
     {
-        let max_by_grid = (crate::codegen::abi::CUDA_MAX_GRID_Y / batch.max(1)).max(1);
-        let max_by_k = (k_tiles / 2).max(1);
+        let max_by_grid = u64::from(crate::codegen::abi::CUDA_MAX_GRID_Y / batch.max(1)).max(1);
+        let max_by_k = u64::from(k_tiles / 2).max(1);
         let target = (u64::from(facts.multiprocessors) / out_tiles.max(1)).max(1);
-        let cap = max_by_grid.min(max_by_k).min(32);
-        (target.min(u64::from(cap)) as u32).max(1)
+        (target.min(max_by_grid).min(max_by_k).min(max_by_bw) as u32).max(1)
     } else {
         1
     };
@@ -5421,7 +5430,7 @@ pub(super) fn derive_batched_gemm_plan(
         false,
         facts.multiprocessors,
         cluster_ctas,
-        tiles_m.saturating_mul(batch),
+        tiles_m.saturating_mul(batch).saturating_mul(splits),
         tiles_n,
     );
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;

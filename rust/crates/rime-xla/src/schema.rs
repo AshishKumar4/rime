@@ -741,6 +741,7 @@ const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
+    opt_bool("deterministic", false),
 ];
 
 const RECURRENCE_STEP_ATTRS: &[AttrSpec] = &[

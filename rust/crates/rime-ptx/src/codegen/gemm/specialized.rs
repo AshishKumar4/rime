@@ -2229,6 +2229,8 @@ pub struct BatchedGemmSpec {
     pub accumulate: bool,
     pub uses_pdl: bool,
     pub accurate: bool,
+    /// When `true`, forbids nondeterministic atomic Split-K reductions (`splits == 1`).
+    pub deterministic: bool,
 }
 
 /// Emits 3D Batched GEMM (`rime.batched_gemm`) across `sm_80`..`sm_120a`.
@@ -2284,7 +2286,7 @@ pub fn plan_batched_gemm_with_facts(
         requested_splits: 0,
     };
     let (plan, a_km_swz, b_kn_swz) =
-        derive_batched_gemm_plan(req, facts, spec.batch, (spec.a_km, spec.b_kn))?;
+        derive_batched_gemm_plan(req, facts, spec.batch, (spec.a_km, spec.b_kn), spec.deterministic)?;
     let mut plan = one_tile(req, plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     let exec_family = plan.exec_family();
@@ -3285,6 +3287,7 @@ mod tests {
                 accumulate: true,
                 uses_pdl: false,
                 accurate: false,
+                deterministic: false,
             })
             .unwrap();
             if matches!(target_sm, TargetSm::Sm120a) {
@@ -3675,6 +3678,7 @@ mod tests {
                 accumulate: false,
                 uses_pdl: false,
                 accurate: false,
+                deterministic: false,
             };
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             let planned = plan_batched_gemm_with_facts(spec, facts).unwrap();
@@ -3954,11 +3958,16 @@ mod tests {
             accumulate: false,
             uses_pdl: false,
             accurate: false,
+            deterministic: false,
         };
         let planned = plan_batched_gemm_with_facts(spec, facts).unwrap();
         let lp = planned.launch_plan.unwrap();
         assert!(lp.splits > 1, "B=3 M=64 N=64 K=512 on B300 must split K, got {lp:?}");
+        assert_eq!(lp.active_ctas, (batch as u32) * lp.splits);
         assert_eq!(planned.formal_abi.zeroed_ret_indices, vec![0]);
+        let det_planned = plan_batched_gemm_with_facts(BatchedGemmSpec { deterministic: true, ..spec }, facts).unwrap();
+        assert_eq!(det_planned.launch_plan.unwrap().splits, 1, "deterministic batched GEMM must disable atomic split-K");
+        assert!(det_planned.formal_abi.zeroed_ret_indices.is_empty());
         let gk = emit_batched_gemm_ptx_with_facts(spec, facts).unwrap();
         assert!(gk.ptx_text.contains("red.global.add"));
 

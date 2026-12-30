@@ -346,18 +346,24 @@ impl Stage4GemmPlan {
     /// the reference):
     /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
     /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
-    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose default 2-warpgroup `128×256` tile
-    ///   grid leaves `> 15%` of SMs idle on the final wave (`tiles / (waves * sm_count) < 0.85`).
-    fn is_plain_bf16_dense_deferred_to_reference(&self) -> bool {
+    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose planned launch either splits K
+    ///   (`lp.splits > 1`) or leaves `> 15%` of SMs idle on the final wave on the selected tile.
+    fn is_plain_bf16_dense_deferred_to_reference(
+        &self,
+        launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+    ) -> bool {
         let arch_deferred = match self.target_sm {
             TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a => true,
-            TargetSm::Sm90a => {
+            TargetSm::Sm90a => launch.is_some_and(|lp| {
                 let sms = u64::from(self.sm_count.max(1));
-                let tiles = u64::from(self.req.m.div_ceil(128))
-                    .saturating_mul(u64::from(self.req.n.div_ceil(256)));
-                let waves = tiles.div_ceil(sms).max(1);
-                self.req.m > 128 && tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85)
-            }
+                let out_tiles = u64::from(self.req.m.div_ceil(lp.tile_m))
+                    .saturating_mul(u64::from(self.req.n.div_ceil(lp.tile_n)))
+                    .saturating_mul(u64::from(lp.cluster_ctas.max(1)));
+                let waves = out_tiles.div_ceil(sms).max(1);
+                self.req.m > 128
+                    && (lp.splits > 1
+                        || out_tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85))
+            }),
             _ => false,
         };
         arch_deferred
@@ -2265,8 +2271,13 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let deferred = defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference();
     let planned = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
+    let deferred = defer_to_xla_reference
+        && !explicit
+        && planned
+            .gemm_price
+            .as_deref()
+            .is_some_and(|(p, _)| p.is_plain_bf16_dense_deferred_to_reference(planned.gemm_launch));
     // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
     if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
         return Ok(PlanResult::reference(format!(
