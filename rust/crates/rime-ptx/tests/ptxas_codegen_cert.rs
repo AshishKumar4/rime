@@ -1669,6 +1669,55 @@ ptxas: &Path, version: Version) -> Report {
                 };
                 let gen_h128 = emit_attention_ptx(&spec_h128).unwrap_or_else(|e| panic!("emit {label_h128}: {e}"));
                 check_clean_cubin(label_h128, &gen_h128, sm, &spec_h128.symbol, ptxas, &scratch, &mut report);
+                // Hopper `64x128 st=3 D=128` dense backward with `use_rs_dq` + `(24, 240)` `setmaxnreg`.
+                let label_hb128 = "attn_bwd_d128_64x128_st3_rsdq_sm90a";
+                let spec_hb128 = AttentionCodegenSpec {
+                    symbol: format!("rime_{label_hb128}"),
+                    direction: AttentionDirection::BackwardDkvDq,
+                    block_q: 64,
+                    block_kv: 128,
+                    head_dim: 128,
+                    value_dim: 128,
+                    stages: 3,
+                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() },
+                    ..spec.clone()
+                };
+                let gen_hb128 = emit_attention_ptx(&spec_hb128).unwrap_or_else(|e| panic!("emit {label_hb128}: {e}"));
+                check_clean_cubin(label_hb128, &gen_hb128, sm, &spec_hb128.symbol, ptxas, &scratch, &mut report);
+            }
+            // Ampere `sm_80` / `sm_86` 1-frag split-KV `D=256` forward & `output_only` `q_2frag` backward.
+            if matches!(sm, TargetSm::Sm80 | TargetSm::Sm86) {
+                type AmpereCert = (&'static str, AttentionDirection, [u32; 4], u32);
+                let cases: &[AmpereCert] = if sm == TargetSm::Sm80 {
+                    &[
+                        ("fwd_d256_128x64_st1", AttentionDirection::Forward, [128, 64, 256, 1], 256),
+                        ("bwd_d128_64x128_st2_outonly", AttentionDirection::BackwardDkvDq, [64, 128, 128, 2], 256),
+                    ]
+                } else {
+                    &[
+                        ("fwd_d256_64x64_st1", AttentionDirection::Forward, [64, 64, 256, 1], 128),
+                        ("bwd_d128_64x64_st1_outonly", AttentionDirection::BackwardDkvDq, [64, 64, 128, 1], 128),
+                    ]
+                };
+                for &(tag, dir, [bq, bkv, hd, st], want_t) in cases {
+                    let lbl = format!("attn_{tag}_{sm_tag}");
+                    let sp = AttentionCodegenSpec {
+                        symbol: format!("rime_{lbl}"), target_sm: sm, direction: dir, dtype: MmaDType::Bf16,
+                        block_q: bq, block_kv: bkv, head_dim: hd, value_dim: hd, stages: st,
+                        cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false,
+                        uses_pdl: false, mask: AttentionMask::Causal, softcap: false, gqa_ratio: 4,
+                        swizzle: SwizzleMode::None, kv_splits: 1, packed_heads: 1,
+                        surface: AttentionSurface {
+                            layout: AttentionLayout::Bshd, heads: 32,
+                            narrow_output: dir == AttentionDirection::Forward,
+                            output_only: dir != AttentionDirection::Forward,
+                            ..AttentionSurface::default()
+                        },
+                    };
+                    let emitted = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+                    assert_eq!(emitted.threads_per_block, want_t, "{lbl}: threads mismatch");
+                    check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
+                }
             }
             // Blackwell `128x64` `split_bf16_128` ping-pong (including `gqa_splits = 4`) + `dq_asym` at `D=256`,
             // plus `128x128` `D=64` 512-TMEM `disjoint_dq` & `D=128` 230 KiB `asym_q_ring` 1-CTA backward.

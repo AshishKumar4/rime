@@ -300,7 +300,7 @@ fn mma_sync_bwd_kv_grid(
     let kv_grid = if keys_walk {
         q_grid
     } else if kv_2frag {
-        WarpGrid { rows: 4, cols: 2 }
+        WarpGrid { rows: spec.block_kv / 32, cols: 2 }
     } else {
         WarpGrid::of(spec.block_kv, threads_per_block)
     };
@@ -11033,7 +11033,19 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     let d_widths = part_widths(&d_parts);
     let v_widths = part_widths(&v_parts);
     let makes_keys = spec.makes_key_grads();
-    let use_rs_dq = !col_split && !(kv_split && head_cols > 64) && !keys_walk && !spec.surface.delta && adds_dq;
+    let dense_kv_split_rs_dq = kv_split
+        && head_cols == 128
+        && !split
+        && !skip_bits
+        && spec.surface.spans.is_none()
+        && !spec.surface.bias_grads
+        && !spec.surface.deterministic
+        && spec.surface.dropout.is_none();
+    let use_rs_dq = !col_split
+        && !(kv_split && head_cols > 64 && !dense_kv_split_rs_dq)
+        && !keys_walk
+        && !spec.surface.delta
+        && adds_dq;
     let rs_regs = if use_rs_dq { (wg_kv / spec.dtype.wgmma_k()).max(1) * 4 } else { 0 };
     let dq_cap = (4 * s_regs).max(16);
     let dq_widths: Vec<u32> = if keys_walk {
@@ -11067,11 +11079,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     // (`3 * 168 = 504` WG-regs -> `(40, 232)` default; for simple `!skip_bits` split-grad `kv_split`,
     // shift 16 producer regs across the 2 consumers (`(40 - 16, 232 + 8) = (24, 240)`, exact same `504` pool)).
     let (base_prod_regs, base_cons_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
-    let (prod_dec_regs, cons_inc_regs) = if consumer_wgs == 2 && kv_split && split && !skip_bits {
-        (base_prod_regs - 16, base_cons_regs + 8)
-    } else {
-        (base_prod_regs, base_cons_regs)
-    };
+    let (prod_dec_regs, cons_inc_regs) =
+        if consumer_wgs == 2 && kv_split && !skip_bits && (split || dense_kv_split_rs_dq) {
+            (base_prod_regs - 16, base_cons_regs + 8)
+        } else {
+            (base_prod_regs, base_cons_regs)
+        };
     let two_walk_wide = hopper_bwd_two_walk_wide(
         spec.dtype,
         keys_walk,
@@ -13191,7 +13204,7 @@ fn emit_smem_f32_atomic_chunks(body: &mut Vec<String>, base_s: u32, chunks: u32)
     }
 }
 
-/// Single source of truth for `AmpereAdaMmaSync` `4x2` 2-fragment KV backward eligibility (`bwd.rs` + `cost.rs`).
+/// Single source of truth for `AmpereAdaMmaSync` `4x2`/`2x2` 2-fragment KV backward eligibility (`bwd.rs` + `cost.rs`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) const fn mma_sync_bwd_kv_2frag_shape(
     uses_tma: bool,
@@ -13211,8 +13224,7 @@ pub(crate) const fn mma_sync_bwd_kv_2frag_shape(
         && matches!(dtype, MmaDType::Bf16 | MmaDType::F16)
         && !split_grads
         && !has_key_rope
-        && threads == 256
-        && block_kv == 128
+        && ((threads == 256 && block_kv == 128) || (threads == 128 && block_kv == 64))
         && head_cols >= 32
         && value_cols >= 32
         && head_cols.is_multiple_of(32)
@@ -13228,7 +13240,6 @@ pub(crate) fn mma_sync_bwd_q2f_surface_ok(surface: &AttentionSurface) -> bool {
         && surface.bias.is_none()
         && surface.spans.is_none()
         && !surface.fill
-        && !surface.output_only
         && surface.dropout.is_none()
         && surface.rope_pullback.is_none_or(|b| !b.query)
 }
@@ -13241,27 +13252,37 @@ pub(crate) const fn mma_sync_bwd_q_2frag_shape(
     adds_dq: bool,
     dtype: MmaDType,
     stages: u32,
+    single_stage_tight: bool,
     mask: AttentionMask,
     softcap: bool,
     packed_heads: u32,
     block_q: u32,
+    block_kv: u32,
     head_dim: u32,
     head_cols: u32,
     value_dim: u32,
     value_cols: u32,
 ) -> bool {
+    let st2_ok = stages == 2
+        && block_kv == 128
+        && ((block_q == 64 && head_cols == 128 && value_cols == 128)
+            || (block_q == 128 && head_cols == 64 && value_cols == 64)
+            || (block_q == 64 && head_cols == 64 && value_cols == 64));
+    let st1_ok = stages == 1
+        && single_stage_tight
+        && block_q == 64
+        && block_kv == 64
+        && head_cols == 128
+        && value_cols == 128;
     kv_2frag
         && adds_dq
         && matches!(dtype, MmaDType::Bf16)
-        && stages == 2
+        && (st2_ok || st1_ok)
         && matches!(mask, AttentionMask::Full | AttentionMask::Causal)
         && !softcap
         && packed_heads <= 1
         && head_dim == head_cols
         && value_dim == value_cols
-        && ((block_q == 64 && head_cols == 128 && value_cols == 128)
-            || (block_q == 128 && head_cols == 64 && value_cols == 64)
-            || (block_q == 64 && head_cols == 64 && value_cols == 64))
 }
 
 /// Two-fragment Q-stationary `mma.sync` contraction (`S = Q @ K^T`, `dP = dO @ V^T`, `dQ = dS @ K`) matching
@@ -13824,6 +13845,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     spec: &AttentionCodegenSpec,
     threads_per_block: u32,
     uses_tma: bool,
+    smem_bytes: u32,
+    max_smem_bytes: u32,
 ) -> PtxKernel {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let raw_k_tile = spec.dtype.checked_tile_bytes(spec.block_kv * head_cols).unwrap_or(0);
@@ -13871,15 +13894,18 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // FA2-layout 2-fragment Q-stationary warp grid (`2x4` on `64x128`, `4x2` on `128x128`) + uniform 2-group
     // split-prologue ring (`K+Q0` / `V+dO0`): shares each K/V `ldmatrix.x4` across two 16-row Q fragments
     // (`-96 KiB/step` SMEM reads, single unbranched code body across column warps) and starts `S0` 3x earlier.
+    let single_stage_tight = spec.stages == 1 && smem_bytes.saturating_add(ring_a + ring_b) > max_smem_bytes;
     let q_2frag = mma_sync_bwd_q_2frag_shape(
         kv_2frag,
         walk_adds_dq(spec),
         spec.dtype,
         spec.stages,
+        single_stage_tight,
         spec.mask,
         spec.softcap,
         spec.packed_heads,
         spec.block_q,
+        spec.block_kv,
         spec.head_dim,
         head_cols,
         spec.value_dim,
@@ -13888,7 +13914,13 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         && !uses_f16_ds_scale(spec)
         && !rounds_tiles(spec);
     let grid = if q_2frag {
-        if spec.block_q == 64 { WarpGrid { rows: 2, cols: 4 } } else { WarpGrid { rows: 4, cols: 2 } }
+        if spec.block_q == 128 {
+            WarpGrid { rows: 4, cols: 2 }
+        } else if threads_per_block == 256 {
+            WarpGrid { rows: 2, cols: 4 }
+        } else {
+            WarpGrid { rows: 2, cols: 2 }
+        }
     } else {
         base_grid
     };
@@ -13935,7 +13967,13 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 && (spec.block_kv / 2).is_multiple_of(16)
                 && s_regs >= 32
                 && dk_regs + dv_regs + s_regs >= 160));
-    let s_regs_alloc = if split_keys_halves || split_sdp_halves { s_regs / 2 } else { s_regs };
+    let s_regs_alloc = if q_2frag {
+        s_regs.max(dq_regs)
+    } else if split_keys_halves || split_sdp_halves {
+        s_regs / 2
+    } else {
+        s_regs
+    };
 
     let mut body: Vec<String> = Vec::with_capacity(256);
     if spec.uses_pdl {
@@ -14106,7 +14144,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             }
         }
     };
-    let emit_smem_f32_dq_read_setup = |body: &mut Vec<String>, smem_stride: u32, dq_row_f32: u32, split_do: bool| {
+    let emit_smem_f32_dq_read_setup = |body: &mut Vec<String>, base_reg: &str, smem_stride: u32, dq_row_f32: u32, split_do: bool| {
         let global_row_stride = match spec.surface.layout {
             AttentionLayout::Bhsd => u64::from(dq_row_f32),
             AttentionLayout::Bshd => u64::from(spec.surface.heads.max(1)) * u64::from(dq_row_f32),
@@ -14116,7 +14154,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             "shl.b32 %r_swz, %r_swz, 5;".into(),
             "shl.b32 %r_off, %r_lane, 2;".into(),
             "xor.b32 %r_off, %r_off, %r_swz;".into(),
-            format!("mad.lo.u32 %r_sptr, %r_warp, {smem_stride}, %r_p_addr;"),
+            format!("mad.lo.u32 %r_sptr, %r_warp, {smem_stride}, {base_reg};"),
             "add.u32 %r_sptr, %r_sptr, %r_off;".into(),
         ]);
         if split_do {
@@ -14613,7 +14651,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             let warps = threads_per_block / 32;
             let rows_per_warp = spec.block_q / warps;
             let chunks = head_cols / 32;
-            let global_row_stride = emit_smem_f32_dq_read_setup(body, dq_row_f32_bytes, dq_row_f32_bytes, false);
+            let global_row_stride = emit_smem_f32_dq_read_setup(body, "%r_p_addr", dq_row_f32_bytes, dq_row_f32_bytes, false);
             let warp_row_g_stride = u64::from(warps) * global_row_stride;
             let warp_row_s_stride = warps * dq_row_f32_bytes;
             for k in 0..rows_per_warp {
@@ -14676,6 +14714,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         // only 2 tiles while `V + dO_0` arrive behind `S_0 + P_0`. Every steady-state iteration preserves the exact
         // 2-group invariant (`Q_{t+1}` committed after `P_t`, `dO_{t+1}` committed after `dQ_st`), needing only 4
         // `bar.sync 0` per step with zero `cp.async` SMEM contention during `S_t`.
+        let q2f_st1 = spec.stages == 1;
+        let p_row_bytes = spec.block_kv * 2;
+        let p_row8_stride = 8 * p_row_bytes;
+        let p_frag_stride = 16 * p_row_bytes;
         let stage_stride = ring_a + ring_b;
         let walk_order = TileWalkOrder::of(spec);
         let n_cols_s = spec.block_kv / grid.cols;
@@ -14684,7 +14726,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         let n_cols_dq = head_cols / grid.cols;
         let dq_g_count = n_cols_dq / 8;
         let dq_half = n_cols_dq / 2;
-        let q2f_dq_split = !dq_fits_p;
+        let q2f_dq_split = !q2f_st1 && !dq_fits_p;
         let half_row_bytes = if q2f_dq_split { dq_row_f32_bytes / 2 } else { dq_row_f32_bytes };
         let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
         // Single-stage header layout inside unused `0..held_off` (`1024 B`):
@@ -14830,7 +14872,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             "shl.b32 %r_off, %r_col_lane, 2;".into(),
             "add.u32 %r_fs_col, %r_fs_col, %r_off;".into(),
             "shl.b32 %r_fs_atom, %r_group, 4;".into(),
-            "mul.lo.u32 %r_or_row, %r_local_q, 256;".into(),
+            format!("mul.lo.u32 %r_or_row, %r_local_q, {p_row_bytes};"),
             "shl.b32 %r_off, %r_local_q, 2;".into(),
             "add.u32 %r_sptr, %r_smem32, %r_off;".into(),
             format!("add.u32 %r_off, %r_q, {};", spec.block_q),
@@ -14891,12 +14933,12 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     format!("st.shared.b32 [%r_p_off + {p_row_off}], %r_pack;")
                 },
                 format!("cvt.rn.bf16x2.f32 %r_pack, %f_s{}, %f_s{};", r0 + 3, r0 + 2),
-                format!("st.shared.b32 [%r_p_off + {}], %r_pack;", p_row_off + 2048),
+                format!("st.shared.b32 [%r_p_off + {}], %r_pack;", p_row_off + p_row8_stride),
             ]);
         };
         body.push("@!%p_v bra L_Q2F_P1_MASKED;".into());
         for frag in 0..2u32 {
-            let p_row_off = frag * 4096;
+            let p_row_off = frag * p_frag_stride;
             let base_r = frag * s_half;
             emit_q2f_load_lse(&mut body, frag);
             for g in 0..s_g_count {
@@ -14920,7 +14962,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             "add.u32 %r_kv_w, %r_kv_w, %r_kv_col;".into(),
         ]);
         for frag in 0..2u32 {
-            let p_row_off = frag * 4096;
+            let p_row_off = frag * p_frag_stride;
             let base_r = frag * s_half;
             if frag == 0 {
                 body.push("add.u32 %r_q_tok, %r_q, %r_local_q;".into());
@@ -14973,21 +15015,25 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 }
             }
         }
-        // Wait for Group 1 (`V + dO_t + D_t`) before `dP_t` and issue next `Q_{t+1} + LSE_{t+1}` into `stage ^ 1`.
+        // Wait for Group 1 (`V + dO_t + D_t`) before `dP_t`; on 2-stage rings, immediately prefetch `Q_{t+1} + LSE_{t+1}` into `stage ^ 1`.
         body.extend([
             "L_Q2F_P1_DONE:".into(),
             "cp.async.wait_group 0;".into(),
             "bar.sync 0;".into(),
-            "add.u32 %r_load_tile, %r_kidx, 1;".into(),
-            "xor.b32 %r_load_stage, %r_stage, 1;".into(),
-            "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
-            "@!%p_loads bra L_Q2F_SKIP_Q;".into(),
-            format!("mad.lo.u32 %r_load_slot, %r_load_stage, {stage_stride}, %r_q_slots;"),
         ]);
-        emit_tile_origin_order(&mut body, spec, "%r_load_tile", ("%r_load_q", "%r_load_bh", "%r_load_head"), None, walk_order);
-        emit_cp_q_slot(&mut body, "%r_load_slot", "Q_NEXT");
-        emit_cp_lse(&mut body, "NEXT");
-        body.extend(["L_Q2F_SKIP_Q:".into(), "cp.async.commit_group;".into()]);
+        if !q2f_st1 {
+            body.extend([
+                "add.u32 %r_load_tile, %r_kidx, 1;".into(),
+                "xor.b32 %r_load_stage, %r_stage, 1;".into(),
+                "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+                "@!%p_loads bra L_Q2F_SKIP_Q;".into(),
+                format!("mad.lo.u32 %r_load_slot, %r_load_stage, {stage_stride}, %r_q_slots;"),
+            ]);
+            emit_tile_origin_order(&mut body, spec, "%r_load_tile", ("%r_load_q", "%r_load_bh", "%r_load_head"), None, walk_order);
+            emit_cp_q_slot(&mut body, "%r_load_slot", "Q_NEXT");
+            emit_cp_lse(&mut body, "NEXT");
+            body.extend(["L_Q2F_SKIP_Q:".into(), "cp.async.commit_group;".into()]);
+        }
 
         // On `128x128` (`!q2f_prefetch_d`), issue all 4 branchless global `D` loads (frag 0 into `%f_drow0/1`,
         // frag 1 into `%f_sc_z/%f_sc_e`) before `dP` so 100% of their global latency hides behind `dP`.
@@ -15019,13 +15065,25 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 format!("ld.shared.f32 %f_sc_e, [%r_sptr + {}];", q2f_d_off + 96),
             ]);
         }
+        if spec.surface.output_only {
+            // Exact closed-form singleton zeroing for `output_only` (`Full` or `Causal`, no spans):
+            // `seq_kv <= 1` makes every row singleton; under `Causal`, `q_tok == 0` (`frag == 0`, `top_r`) is also singleton.
+            body.push("setp.le.u32 %p_m2, %r_seq_kv, 1;".into());
+            if spec.mask == AttentionMask::Causal {
+                body.extend([
+                    "or.b32 %r_off, %r_q, %r_local_q;".into(),
+                    "setp.eq.u32 %p_part, %r_off, 0;".into(),
+                    "or.pred %p_part, %p_part, %p_m2;".into(),
+                ]);
+            }
+        }
         for g in 0..s_g_count {
             emit_q2f_p_addr(&mut body, g);
             body.extend([
                 "ld.shared.b32 %r_a0, [%r_p_off];".into(),
-                "ld.shared.b32 %r_a1, [%r_p_off + 2048];".into(),
-                "ld.shared.b32 %r_a2, [%r_p_off + 4096];".into(),
-                "ld.shared.b32 %r_a3, [%r_p_off + 6144];".into(),
+                format!("ld.shared.b32 %r_a1, [%r_p_off + {p_row8_stride}];"),
+                format!("ld.shared.b32 %r_a2, [%r_p_off + {p_frag_stride}];"),
+                format!("ld.shared.b32 %r_a3, [%r_p_off + {}];", p_frag_stride + p_row8_stride),
             ]);
             for (frag, p_w0, p_w1, d0_reg, d1_reg) in [
                 (0u32, "%r_a0", "%r_a1", "%f_drow0", "%f_drow1"),
@@ -15035,14 +15093,22 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
                     for (idx, p_word, drow_reg) in [(top_r, p_w0, d0_reg), (bot_r, p_w1, d1_reg)] {
                         emit_unpack_bf16_pair_elem(&mut body, p_word, col_delta, "%f_p_val");
+                        body.push(format!("sub.f32 %f_ds_val, %f_s{idx}, {drow_reg};"));
+                        if spec.surface.output_only && g == 0 && col_delta == 0 {
+                            let single_p = if spec.mask == AttentionMask::Causal && frag == 0 && idx == top_r {
+                                "%p_part"
+                            } else {
+                                "%p_m2"
+                            };
+                            body.push(format!("selp.f32 %f_ds_val, 0f00000000, %f_ds_val, {single_p};"));
+                        }
                         body.extend([
-                            format!("sub.f32 %f_ds_val, %f_s{idx}, {drow_reg};"),
                             "mul.f32 %f_ds_val, %f_p_val, %f_ds_val;".into(),
                             format!("mul.f32 %f_s{idx}, %f_ds_val, %f_scale_ln;"),
                         ]);
                     }
                 }
-                emit_q2f_store_bf16_pair(&mut body, r0, q2f_ds_delta + frag * 4096);
+                emit_q2f_store_bf16_pair(&mut body, r0, q2f_ds_delta + frag * p_frag_stride);
             }
         }
         body.push("bar.sync 0;".into());
@@ -15060,17 +15126,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             );
         });
 
-        // 6. dQ = dS @ K (2-frag Q) -> wait for all warps to finish `dV` reads of `P`/`dO` -> stage `dQ` into SMEM.
-        emit_mma_sync_gemm_2frag_q(
-            &mut body,
-            ("%r_wrow", "%r_wcol"),
-            spec.dtype,
-            (spec.block_q, n_cols_dq, head_cols, spec.block_kv),
-            true,
-            ("%r_ds_addr", "%r_k_addr"),
-            "%f_s",
-        );
-        body.push("bar.sync 0;".into());
         let emit_q2f_dq_stage_to = |b: &mut Vec<String>, dst_base: &str| {
             b.extend([
                 format!("mad.lo.u32 %r_p_off, %r_local_q, {half_row_bytes}, {dst_base};"),
@@ -15115,94 +15170,183 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 }
             }
         };
-        if q2f_dq_split {
-            body.extend([
-                "setp.lt.u32 %p_part, %r_wcol, 2;".into(),
-                "@!%p_part bra L_Q2F_DQ_HI;".into(),
-            ]);
-            emit_q2f_dq_stage_to(&mut body, "%r_p_addr");
-            body.extend(["bra L_Q2F_DQ_ST_DONE;".into(), "L_Q2F_DQ_HI:".into()]);
-            emit_q2f_dq_stage_to(&mut body, "%r_do_addr");
-            body.push("L_Q2F_DQ_ST_DONE:".into());
-        } else {
-            emit_q2f_dq_stage_to(&mut body, "%r_p_addr");
-        }
-        body.push("bar.sync 0;".into());
-
-        // Prefetch Group 1 for next tile (`dO_{t+1} + D_{t+1}`) into `stage ^ 1` (overlaps `dK_t + S_{t+1} + P_{t+1}`).
-        body.extend([
-            "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
-            "@!%p_loads bra L_Q2F_SKIP_DO;".into(),
-            format!("add.u32 %r_load_do, %r_load_slot, {ring_a};"),
-        ]);
-        emit_cp_do_slot(&mut body, "%r_load_do", "DO_NEXT");
-        emit_cp_d(&mut body, "NEXT");
-        body.extend(["L_Q2F_SKIP_DO:".into(), "cp.async.commit_group;".into()]);
-
-        // 7. dK += dS^T @ Q with interleaved 128B `dQ` `red.global.add.f32`.
-        let warps = threads_per_block / 32;
-        let chunks = head_cols / 32;
-        let global_row_stride = emit_smem_f32_dq_read_setup(&mut body, half_row_bytes, dq_row_f32_bytes, q2f_dq_split);
-        let warp_row_g_stride = u64::from(warps) * global_row_stride;
-        let warp_row_s_stride = warps * half_row_bytes;
-        let emit_q2f_dq_row = |b: &mut Vec<String>, first: u32, k: u32| {
-            if k > 0 {
-                b.extend([
-                    format!("add.u32 %r_gr, %r_gr, {warps};"),
-                    format!("add.u64 %rd_ptr, %rd_ptr, {warp_row_g_stride};"),
-                ]);
-            }
-            b.extend([
-                "setp.lt.u32 %p_in, %r_gr, %r_seq_q;".into(),
-                format!("@!%p_in bra L_Q2F_DQ_SKIP_{first}_{k};"),
-            ]);
-            let base_s = k * warp_row_s_stride;
-            if q2f_dq_split {
-                let s0 = if base_s == 0 { "[%r_sptr]".to_string() } else { format!("[%r_sptr + {base_s}]") };
-                let p0 = if base_s == 0 { "[%r_p_off]".to_string() } else { format!("[%r_p_off + {base_s}]") };
-                b.extend([
-                    format!("ld.shared.f32 %f_tmp, {s0};"),
-                    format!("ld.shared.f32 %f_t, [%r_sptr + {}];", base_s + 128),
-                    format!("ld.shared.f32 %f_p_val, {p0};"),
-                    format!("ld.shared.f32 %f_ds_val, [%r_p_off + {}];", base_s + 128),
-                    "red.global.add.f32 [%rd_ptr], %f_tmp;".into(),
-                    "red.global.add.f32 [%rd_ptr + 128], %f_t;".into(),
-                    "red.global.add.f32 [%rd_ptr + 256], %f_p_val;".into(),
-                    "red.global.add.f32 [%rd_ptr + 384], %f_ds_val;".into(),
-                ]);
-            } else {
-                emit_smem_f32_atomic_chunks(b, base_s, chunks);
-            }
-            b.push(format!("L_Q2F_DQ_SKIP_{first}_{k}:"));
-        };
-        kv_grid.emit_parts_on(&mut body, kv_wcol, &dk_parts, "MS_DK", |body, first, len| {
-            let n_pairs = len / 16;
-            let p_mid = (n_pairs / 2).max(1);
-            emit_mma_sync_gemm_2frag_kv(
-                body,
-                kv_wrow,
+        if q2f_st1 {
+            // Single-stage tight-SMEM (`64x64 D=128` on `99 KiB`): finish `dK` and `dQ` while `Q`/`dS` stay resident,
+            // then prefetch `Q_{t+1} + LSE_{t+1}` into `%r_q_addr` overlapped with contiguous `32 KiB` `dQ` staging
+            // and 128B-coalesced `red.global.add.f32` in `[%r_do_addr .. %r_do_addr + 32 KiB)` (`dO + P + dS`),
+            // followed by `dO_{t+1} + D_{t+1}` overlapped with `S_{t+1} + P_{t+1}`.
+            kv_grid.emit_parts_on(&mut body, kv_wcol, &dk_parts, "MS_DK", |body, first, len| {
+                emit_mma_sync_gemm_2frag_kv(
+                    body,
+                    kv_wrow,
+                    spec.dtype,
+                    (spec.block_q, spec.block_kv, (first, len, head_cols)),
+                    ("%r_ds_addr", "%r_q_addr"),
+                    "%f_dk",
+                    |_, _, _| {},
+                );
+            });
+            emit_mma_sync_gemm_2frag_q(
+                &mut body,
+                ("%r_wrow", "%r_wcol"),
                 spec.dtype,
-                (spec.block_q, spec.block_kv, (first, len, head_cols)),
-                ("%r_ds_addr", "%r_q_addr"),
-                "%f_dk",
-                |b, ks, p| {
-                    if p == 0 {
-                        emit_q2f_dq_row(b, first, ks * 2);
-                    }
-                    if p == p_mid {
-                        emit_q2f_dq_row(b, first, ks * 2 + 1);
-                    }
-                },
+                (spec.block_q, n_cols_dq, head_cols, spec.block_kv),
+                true,
+                ("%r_ds_addr", "%r_k_addr"),
+                "%f_s",
             );
-        });
-        body.extend([
-            "add.u32 %r_kidx, %r_kidx, 1;".into(),
-            "xor.b32 %r_stage, %r_stage, 1;".into(),
-            "setp.lt.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
-            "@%p_kdone bra L_K_LOOP;".into(),
-            "L_BWD_EPILOGUE:".into(),
-            "cp.async.wait_group 0;".into(),
-        ]);
+            body.extend([
+                "bar.sync 0;".into(),
+                "add.u32 %r_load_tile, %r_kidx, 1;".into(),
+                "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+                "@!%p_loads bra L_Q2F_SKIP_Q;".into(),
+                "mov.u32 %r_load_slot, %r_q_slots;".into(),
+            ]);
+            emit_tile_origin_order(&mut body, spec, "%r_load_tile", ("%r_load_q", "%r_load_bh", "%r_load_head"), None, walk_order);
+            emit_cp_q_slot(&mut body, "%r_load_slot", "Q_NEXT");
+            emit_cp_lse(&mut body, "NEXT");
+            body.extend(["L_Q2F_SKIP_Q:".into(), "cp.async.commit_group;".into()]);
+            emit_q2f_dq_stage_to(&mut body, "%r_do_addr");
+            body.push("bar.sync 0;".into());
+            let warps = threads_per_block / 32;
+            let rows_per_warp = spec.block_q / warps;
+            let chunks = head_cols / 32;
+            let global_row_stride = emit_smem_f32_dq_read_setup(&mut body, "%r_do_addr", half_row_bytes, dq_row_f32_bytes, false);
+            let warp_row_g_stride = u64::from(warps) * global_row_stride;
+            let warp_row_s_stride = warps * half_row_bytes;
+            body.extend([
+                "mov.u32 %r_lr, 0;".into(),
+                "L_Q2F_ST1_DQ_LOOP:".into(),
+                format!("setp.ge.u32 %p_done, %r_lr, {rows_per_warp};"),
+                "@%p_done bra L_Q2F_ST1_DQ_DONE;".into(),
+                "setp.lt.u32 %p_in, %r_gr, %r_seq_q;".into(),
+                "@!%p_in bra L_Q2F_ST1_DQ_DONE;".into(),
+            ]);
+            emit_smem_f32_atomic_chunks(&mut body, 0, chunks);
+            body.extend([
+                "add.u32 %r_lr, %r_lr, 1;".into(),
+                format!("add.u32 %r_gr, %r_gr, {warps};"),
+                format!("add.u64 %rd_ptr, %rd_ptr, {warp_row_g_stride};"),
+                format!("add.u32 %r_sptr, %r_sptr, {warp_row_s_stride};"),
+                "bra L_Q2F_ST1_DQ_LOOP;".into(),
+                "L_Q2F_ST1_DQ_DONE:".into(),
+                "bar.sync 0;".into(),
+                "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+                "@!%p_loads bra L_Q2F_SKIP_DO;".into(),
+                format!("add.u32 %r_load_do, %r_q_slots, {ring_a};"),
+            ]);
+            emit_cp_do_slot(&mut body, "%r_load_do", "DO_NEXT");
+            emit_cp_d(&mut body, "NEXT");
+            body.extend([
+                "L_Q2F_SKIP_DO:".into(),
+                "cp.async.commit_group;".into(),
+                "add.u32 %r_kidx, %r_kidx, 1;".into(),
+                "setp.lt.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
+                "@%p_kdone bra L_K_LOOP;".into(),
+                "L_BWD_EPILOGUE:".into(),
+                "cp.async.wait_group 0;".into(),
+            ]);
+        } else {
+            // 6. dQ = dS @ K (2-frag Q) -> wait for all warps to finish `dV` reads of `P`/`dO` -> stage `dQ` into SMEM.
+            emit_mma_sync_gemm_2frag_q(
+                &mut body,
+                ("%r_wrow", "%r_wcol"),
+                spec.dtype,
+                (spec.block_q, n_cols_dq, head_cols, spec.block_kv),
+                true,
+                ("%r_ds_addr", "%r_k_addr"),
+                "%f_s",
+            );
+            body.push("bar.sync 0;".into());
+            if q2f_dq_split {
+                body.extend([
+                    "setp.lt.u32 %p_part, %r_wcol, 2;".into(),
+                    "@!%p_part bra L_Q2F_DQ_HI;".into(),
+                ]);
+                emit_q2f_dq_stage_to(&mut body, "%r_p_addr");
+                body.extend(["bra L_Q2F_DQ_ST_DONE;".into(), "L_Q2F_DQ_HI:".into()]);
+                emit_q2f_dq_stage_to(&mut body, "%r_do_addr");
+                body.push("L_Q2F_DQ_ST_DONE:".into());
+            } else {
+                emit_q2f_dq_stage_to(&mut body, "%r_p_addr");
+            }
+            body.push("bar.sync 0;".into());
+
+            // Prefetch Group 1 for next tile (`dO_{t+1} + D_{t+1}`) into `stage ^ 1` (overlaps `dK_t + S_{t+1} + P_{t+1}`).
+            body.extend([
+                "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+                "@!%p_loads bra L_Q2F_SKIP_DO;".into(),
+                format!("add.u32 %r_load_do, %r_load_slot, {ring_a};"),
+            ]);
+            emit_cp_do_slot(&mut body, "%r_load_do", "DO_NEXT");
+            emit_cp_d(&mut body, "NEXT");
+            body.extend(["L_Q2F_SKIP_DO:".into(), "cp.async.commit_group;".into()]);
+
+            // 7. dK += dS^T @ Q with interleaved 128B `dQ` `red.global.add.f32`.
+            let warps = threads_per_block / 32;
+            let chunks = head_cols / 32;
+            let global_row_stride = emit_smem_f32_dq_read_setup(&mut body, "%r_p_addr", half_row_bytes, dq_row_f32_bytes, q2f_dq_split);
+            let warp_row_g_stride = u64::from(warps) * global_row_stride;
+            let warp_row_s_stride = warps * half_row_bytes;
+            let emit_q2f_dq_row = |b: &mut Vec<String>, first: u32, k: u32| {
+                if k > 0 {
+                    b.extend([
+                        format!("add.u32 %r_gr, %r_gr, {warps};"),
+                        format!("add.u64 %rd_ptr, %rd_ptr, {warp_row_g_stride};"),
+                    ]);
+                }
+                b.extend([
+                    "setp.lt.u32 %p_in, %r_gr, %r_seq_q;".into(),
+                    format!("@!%p_in bra L_Q2F_DQ_SKIP_{first}_{k};"),
+                ]);
+                let base_s = k * warp_row_s_stride;
+                if q2f_dq_split {
+                    let s0 = if base_s == 0 { "[%r_sptr]".to_string() } else { format!("[%r_sptr + {base_s}]") };
+                    let p0 = if base_s == 0 { "[%r_p_off]".to_string() } else { format!("[%r_p_off + {base_s}]") };
+                    b.extend([
+                        format!("ld.shared.f32 %f_tmp, {s0};"),
+                        format!("ld.shared.f32 %f_t, [%r_sptr + {}];", base_s + 128),
+                        format!("ld.shared.f32 %f_p_val, {p0};"),
+                        format!("ld.shared.f32 %f_ds_val, [%r_p_off + {}];", base_s + 128),
+                        "red.global.add.f32 [%rd_ptr], %f_tmp;".into(),
+                        "red.global.add.f32 [%rd_ptr + 128], %f_t;".into(),
+                        "red.global.add.f32 [%rd_ptr + 256], %f_p_val;".into(),
+                        "red.global.add.f32 [%rd_ptr + 384], %f_ds_val;".into(),
+                    ]);
+                } else {
+                    emit_smem_f32_atomic_chunks(b, base_s, chunks);
+                }
+                b.push(format!("L_Q2F_DQ_SKIP_{first}_{k}:"));
+            };
+            kv_grid.emit_parts_on(&mut body, kv_wcol, &dk_parts, "MS_DK", |body, first, len| {
+                let n_pairs = len / 16;
+                let p_mid = (n_pairs / 2).max(1);
+                emit_mma_sync_gemm_2frag_kv(
+                    body,
+                    kv_wrow,
+                    spec.dtype,
+                    (spec.block_q, spec.block_kv, (first, len, head_cols)),
+                    ("%r_ds_addr", "%r_q_addr"),
+                    "%f_dk",
+                    |b, ks, p| {
+                        if p == 0 {
+                            emit_q2f_dq_row(b, first, ks * 2);
+                        }
+                        if p == p_mid {
+                            emit_q2f_dq_row(b, first, ks * 2 + 1);
+                        }
+                    },
+                );
+            });
+            body.extend([
+                "add.u32 %r_kidx, %r_kidx, 1;".into(),
+                "xor.b32 %r_stage, %r_stage, 1;".into(),
+                "setp.lt.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
+                "@%p_kdone bra L_K_LOOP;".into(),
+                "L_BWD_EPILOGUE:".into(),
+                "cp.async.wait_group 0;".into(),
+            ]);
+        }
     } else {
         emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads_per_block, slots_off), copy, &step, &dq_store);
     }

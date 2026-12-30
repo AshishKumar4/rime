@@ -618,29 +618,38 @@ impl AttentionCodegenSpec {
         self.tile_tokens() * self.packed_heads.max(1)
     }
 
+    /// Number of 16-row Q fragments per warp (`Some(2)` for `128x128 D64` / `128x64 D128` 4-warp,
+    /// `Some(1)` for `128x64 D256` 8-warp / `64x64 D256` 4-warp) for Ampere/Ada single-stage split K-then-V forward.
+    pub(crate) fn mma_sync_split_kv_frags(&self, family: NvidiaIsaFamily) -> Option<u32> {
+        if self.direction != AttentionDirection::Forward
+            || self.values_share_keys()
+            || !mma_sync_fwd_surface_ok(&self.surface)
+        {
+            return None;
+        }
+        mma_sync_fwd_split_kv_frags(
+            family,
+            self.dtype,
+            self.block_q,
+            self.block_kv,
+            self.head_dim,
+            self.head_cols(),
+            self.value_dim,
+            self.value_cols(),
+            self.stages,
+            self.cluster_ctas,
+            self.uses_cta_group_2,
+            self.packed_heads,
+            self.kv_splits,
+            self.value_parts(),
+        )
+    }
+
     /// Whether an Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) `128`-row single-stage forward runs the
     /// FA2 4-warp (`2` 16-row fragments/warp) split K-then-V async schedule (`49 KiB` at `128x128 D64`,
     /// `65 KiB` at `128x64 D128`).
     pub(crate) fn uses_mma_sync_2frag_split_kv(&self, family: NvidiaIsaFamily) -> bool {
-        self.direction == AttentionDirection::Forward
-            && mma_sync_fwd_2frag_split_kv_shape(
-                family,
-                self.dtype,
-                self.block_q,
-                self.block_kv,
-                self.head_dim,
-                self.head_cols(),
-                self.value_dim,
-                self.value_cols(),
-                self.stages,
-                self.cluster_ctas,
-                self.uses_cta_group_2,
-                self.packed_heads,
-                self.kv_splits,
-                self.value_parts(),
-            )
-            && !self.values_share_keys()
-            && mma_sync_fwd_surface_ok(&self.surface)
+        self.mma_sync_split_kv_frags(family) == Some(2)
     }
 
     /// Whether the forward runs a persistent batch-strided Blackwell `tcgen05` decode loop (`persistent_batch_ctas > 0`).
@@ -1537,10 +1546,10 @@ pub fn emit_attention_ptx_with_facts(
             bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)
         }
         (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
-            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
+            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true, planned.smem_bytes, planned.isa_plan.max_smem_bytes)
         }
         (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::AmpereAdaMmaSync) => {
-            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false)
+            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false, planned.smem_bytes, planned.isa_plan.max_smem_bytes)
         }
     };
 
@@ -5087,10 +5096,11 @@ pub(crate) fn mma_sync_fwd_surface_ok(surface: &AttentionSurface) -> bool {
         && !surface.fill
 }
 
-/// Single source of truth for the tile/geometry eligibility of the `sm_80` 4-warp 2-fragment split-KV
-/// forward kernel, shared between `AttentionCodegenSpec::uses_mma_sync_2frag_split_kv` and `cost.rs`.
+/// Single source of truth for the tile/geometry eligibility and per-warp fragment count (`Some(2)` for
+/// `128x128 D64` / `128x64 D128`, `Some(1)` for `128x64 D256` / `64x64 D256`) of the `sm_80`/`sm_86`
+/// single-stage split K-then-V forward kernel, shared between `AttentionCodegenSpec` and `cost.rs`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) const fn mma_sync_fwd_2frag_split_kv_shape(
+pub(crate) const fn mma_sync_fwd_split_kv_frags(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
     block_q: u32,
@@ -5105,12 +5115,9 @@ pub(crate) const fn mma_sync_fwd_2frag_split_kv_shape(
     packed_heads: u32,
     kv_splits: u32,
     value_parts: u32,
-) -> bool {
-    matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync)
+) -> Option<u32> {
+    if !(matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync)
         && matches!(dtype, MmaDType::Bf16 | MmaDType::F16)
-        && block_q == 128
-        && matches!(block_kv, 64 | 128)
-        && block_kv.saturating_add(value_dim) <= 192
         && stages == 1
         && cluster_ctas == 1
         && !uses_cta_group_2
@@ -5118,7 +5125,17 @@ pub(crate) const fn mma_sync_fwd_2frag_split_kv_shape(
         && kv_splits <= 1
         && value_parts == 1
         && head_dim == head_cols
-        && value_dim == value_cols
+        && value_dim == value_cols)
+    {
+        return None;
+    }
+    if block_q == 128 && matches!(block_kv, 64 | 128) && block_kv.saturating_add(value_dim) <= 192 {
+        Some(2)
+    } else if matches!(block_q, 64 | 128) && block_kv == 64 && head_dim == 256 && value_dim == 256 {
+        Some(1)
+    } else {
+        None
+    }
 }
 
 /// Surface-level eligibility for Blackwell `tcgen05` `fwd_sparse_meta` (`128×64` forward with
@@ -10038,10 +10055,10 @@ fn build_mma_sync_attn_kernel(
     uses_tma: bool,
 ) -> PtxKernel {
     if !uses_tma
-        && threads_per_block == 128
-        && spec.uses_mma_sync_2frag_split_kv(NvidiaIsaFamily::AmpereAdaMmaSync)
+        && let Some(m_frags) = spec.mma_sync_split_kv_frags(NvidiaIsaFamily::AmpereAdaMmaSync)
+        && threads_per_block == (spec.block_q / (16 * m_frags)) * 32
     {
-        return build_mma_sync_2frag_split_kv_fwd_kernel(spec);
+        return build_mma_sync_split_kv_fwd_kernel(spec, threads_per_block, m_frags);
     }
     let mk = spec.dtype.mma_sync_k();
     let split = splits_products(spec);
@@ -11227,23 +11244,24 @@ fn emit_dense_cp_async_waves(
 
 /// Unrolled dense 16-byte `cp.async.cg` tile loader for 128-thread `sm_80` FA2 forward.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn emit_fa2_dense_cp_async(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     side: Side,
-    (tile_rows, row_bytes): (u32, u32),
+    (tile_rows, row_bytes, threads): (u32, u32, u32),
     src_base0: &str,
     row_start: &str,
     seq_reg: &str,
     smem_base: &str,
     tag: &str,
 ) {
-    if can_emit_dense_cp_async(row_bytes, tile_rows, 128) {
+    if can_emit_dense_cp_async(row_bytes, tile_rows, threads) {
         emit_dense_cp_async_waves(
             body,
             spec,
             side,
-            (tile_rows, row_bytes, 128),
+            (tile_rows, row_bytes, threads),
             (src_base0, row_start, seq_reg, smem_base),
             ("%r_cp_col", "%r_cp_row", "%r_g_row", "%r_cp_bytes", "%r_dst", "%r_src_size", "%p_cp_in"),
         );
@@ -11283,24 +11301,25 @@ fn emit_fa2_dense_cp_async(
         body.extend([
             format!("add.u32 %r_dst, {smem_base}, %r_cp_bytes;"),
             "cp.async.cg.shared.global [%r_dst], [%rd_ptr], 16, %r_src_size;".into(),
-            "add.u32 %r_cp, %r_cp, 128;".into(),
+            format!("add.u32 %r_cp, %r_cp, {threads};"),
             format!("bra L_FA2_CP_{tag};"),
             format!("L_FA2_CP_END_{tag}:"),
         ]);
     }
 }
 
-/// Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) FA2-grade 4-warp (`128`-thread) `128x{64,128}` single-stage
-/// split K-then-V forward kernel: 2×16-row Q fragments per warp share every bank-conflict-free
-/// double-buffered `ldmatrix.x4` K load and `ldmatrix.x4.trans` V load (`4` `mma.sync` per `ldmatrix.x4`),
-/// overlapping `V[t]` behind `QK[t]` + softmax and `K[t+1]` behind softmax + `P @ V[t]` in `49 KiB` (`128x128 D64`)
-/// or `65 KiB` (`128x64 D128`) SMEM.
-fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxKernel {
+/// Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) single-stage split K-then-V FlashAttention-2 forward:
+/// supports both 2-fragment-per-warp (`m_frags=2`, 128t: `128x128 D64` 49 KiB, `128x64 D128` 65 KiB)
+/// and 1-fragment-per-warp (`m_frags=1`, `128x64 D256` 256t 129 KiB, `64x64 D256` 128t 97 KiB),
+/// overlapping `V[t]` behind `QK[t]` + softmax and `K[t+1]` behind softmax + `P @ V[t]`.
+fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_block: u32, m_frags: u32) -> PtxKernel {
+    let two_frag = m_frags == 2;
+    let warp_q_rows = 16 * m_frags;
     let mk = 16u32;
     let mk_bytes = 32u32;
     let n8_bytes = 16u32;
-    let block_q = spec.block_q; // 128
-    let block_kv = spec.block_kv; // 64 or 128
+    let block_q = spec.block_q;
+    let block_kv = spec.block_kv;
     let head_cols = spec.head_cols();
     let value_cols = spec.value_cols();
     let q_row_bytes = head_cols * 2;
@@ -11339,6 +11358,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
     };
 
     let mut body: Vec<String> = Vec::with_capacity(512);
+    let local_q_init = format!("mad.lo.u32 %r_local_q, %r_warp, {warp_q_rows}, %r_group;");
     let causal_remap = emit_two_row_fwd_prologue(
         &mut body,
         spec,
@@ -11346,7 +11366,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
             "shr.u32 %r_warp, %r_tid, 5;",
             "shr.u32 %r_group, %r_lane, 2;",
             "and.b32 %r_col_lane, %r_lane, 3;",
-            "mad.lo.u32 %r_local_q, %r_warp, 32, %r_group;",
+            &local_q_init,
         ],
     );
     emit_forward_heads_remapped(&mut body, spec, causal_remap);
@@ -11374,23 +11394,29 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
     surface::emit_row_address(&mut body, spec, Side::Key, "%rd_k0", "%rd_k", ("%r_zero", "%r_seq_kv"), ("%r_bid_kv", "%r_kv_head"), q_row_bytes);
     surface::emit_row_address(&mut body, spec, Side::Key, "%rd_v0", "%rd_v", ("%r_zero", "%r_seq_kv"), ("%r_bid_kv", "%r_kv_head"), v_row_bytes);
 
-    // Initialize running softmax state & output accumulators for all 4 rows (`r0..r3`).
+    // Initialize running softmax state & output accumulators.
     body.extend([
         "mov.f32 %f_m0, 0fFF800000;".into(),
         "mov.f32 %f_m1, 0fFF800000;".into(),
-        "mov.f32 %f_m2, 0fFF800000;".into(),
-        "mov.f32 %f_m3, 0fFF800000;".into(),
         "mov.f32 %f_l0, 0f00000000;".into(),
         "mov.f32 %f_l1, 0f00000000;".into(),
-        "mov.f32 %f_l2, 0f00000000;".into(),
-        "mov.f32 %f_l3, 0f00000000;".into(),
     ]);
+    if two_frag {
+        body.extend([
+            "mov.f32 %f_m2, 0fFF800000;".into(),
+            "mov.f32 %f_m3, 0fFF800000;".into(),
+            "mov.f32 %f_l2, 0f00000000;".into(),
+            "mov.f32 %f_l3, 0f00000000;".into(),
+        ]);
+    }
     for i in 0..o_regs {
         body.push(format!("mov.f32 %f_o{i}, 0f00000000;"));
-        body.push(format!("mov.f32 %f_u{i}, 0f00000000;"));
+        if two_frag {
+            body.push(format!("mov.f32 %f_u{i}, 0f00000000;"));
+        }
     }
 
-    emit_kv_loop_bounds(&mut body, spec, 128, 0);
+    emit_kv_loop_bounds(&mut body, spec, threads_per_block, 0);
     body.extend([
         "setp.ge.u32 %p_kdone, %r_kv, %r_kv_end;".into(),
         "@%p_kdone bra L_FA2_EPILOGUE;".into(),
@@ -11401,15 +11427,15 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         "add.u32 %r_lm_b4row, %r_lm_b4row, %r_k_row;".into(),
         "and.b32 %r_lm_bcol, %r_lane, 8;".into(),
         "shl.b32 %r_lm_bcol, %r_lm_bcol, 1;".into(),
-        "mad.lo.u32 %r_q_warp_row, %r_warp, 32, %r_lm_arow;".into(),
+        format!("mad.lo.u32 %r_q_warp_row, %r_warp, {warp_q_rows}, %r_lm_arow;"),
         "shl.b32 %r_kv_col, %r_col_lane, 1;".into(),
     ]);
     // Prologue: launch Group 0 (`Q + K[0]`) and Group 1 (`V[0]`) back-to-back without waiting between
     // independent destinations, then wait only for `Q + K[0]` (`wait_group 1`) while `V[0]` overlaps `QK[0]`.
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Query, (block_q, q_row_bytes), "%rd_q0", "%r_q_row_base", "%r_seq_q", "%r_q_addr", "Q");
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes), "%rd_k0", "%r_kv", "%r_seq_kv", "%r_k_addr", "K0");
+    emit_fa2_dense_cp_async(&mut body, spec, Side::Query, (block_q, q_row_bytes, threads_per_block), "%rd_q0", "%r_q_row_base", "%r_seq_q", "%r_q_addr", "Q");
+    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes, threads_per_block), "%rd_k0", "%r_kv", "%r_seq_kv", "%r_k_addr", "K0");
     body.push("cp.async.commit_group;".into());
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "V0");
+    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "V0");
     body.extend([
         "cp.async.commit_group;".into(),
         "cp.async.wait_group 1;".into(),
@@ -11419,12 +11445,13 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         "L_FA2_LOOP:".into(),
     ]);
 
-    // 2. S_m0 = Q_m0 @ K[t]^T and S_m1 = Q_m1 @ K[t]^T sharing every `ldmatrix.x4` K load.
-    //    On `D=128` (`qk_double_b`), pipeline `A_m0[ks+1]`, `A_m1[ks+1]`, and `B[ks+1, 0]` across K steps.
+    // 2. S = Q @ K[t]^T (`m_frags` 16-row fragments sharing every `ldmatrix.x4` K load).
     let qk_double_b = s_regs < 64;
     for i in 0..s_regs {
         body.push(format!("mov.f32 %f_s{i}, 0f00000000;"));
-        body.push(format!("mov.f32 %f_t{i}, 0f00000000;"));
+        if two_frag {
+            body.push(format!("mov.f32 %f_t{i}, 0f00000000;"));
+        }
     }
     let emit_q_a = |body: &mut Vec<String>, ks: u32, frag: u32| {
         let k_byte = ks * mk_bytes;
@@ -11451,7 +11478,9 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
     };
     if qk_double_b {
         emit_q_a(&mut body, 0, 0);
-        emit_q_a(&mut body, 0, 1);
+        if two_frag {
+            emit_q_a(&mut body, 0, 1);
+        }
         emit_k_x4(&mut body, 0, 0, 0);
         for ks in 0..qk_steps {
             for p in 0..s_pairs {
@@ -11466,7 +11495,9 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
                     for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
                         let r = (p * 2 + sub) * 4;
                         body.push(mma_op("{%r_a0, %r_a1, %r_a2, %r_a3}", b_regs, &format!("%f_s{r}"), &format!("%f_s{}", r + 1), &format!("%f_s{}", r + 2), &format!("%f_s{}", r + 3)));
-                        body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
+                        if two_frag {
+                            body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
+                        }
                     }
                 } else {
                     if ks + 1 < qk_steps {
@@ -11479,12 +11510,14 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
                     if ks + 1 < qk_steps {
                         emit_q_a(&mut body, ks + 1, 0);
                     }
-                    for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
-                        let r = (p * 2 + sub) * 4;
-                        body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
-                    }
-                    if ks + 1 < qk_steps {
-                        emit_q_a(&mut body, ks + 1, 1);
+                    if two_frag {
+                        for (sub, b_regs) in [(0u32, lo_b), (1u32, hi_b)] {
+                            let r = (p * 2 + sub) * 4;
+                            body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
+                        }
+                        if ks + 1 < qk_steps {
+                            emit_q_a(&mut body, ks + 1, 1);
+                        }
                     }
                 }
             }
@@ -11492,13 +11525,17 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
     } else {
         for ks in 0..qk_steps {
             emit_q_a(&mut body, ks, 0);
-            emit_q_a(&mut body, ks, 1);
+            if two_frag {
+                emit_q_a(&mut body, ks, 1);
+            }
             for p in 0..s_pairs {
                 emit_k_x4(&mut body, ks, p, 0);
                 for (sub, b_regs) in [(0u32, "{%r_b0, %r_b1}"), (1u32, "{%r_b2, %r_b3}")] {
                     let r = (p * 2 + sub) * 4;
                     body.push(mma_op("{%r_a0, %r_a1, %r_a2, %r_a3}", b_regs, &format!("%f_s{r}"), &format!("%f_s{}", r + 1), &format!("%f_s{}", r + 2), &format!("%f_s{}", r + 3)));
-                    body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
+                    if two_frag {
+                        body.push(mma_op("{%r_a4, %r_a5, %r_a6, %r_a7}", b_regs, &format!("%f_t{r}"), &format!("%f_t{}", r + 1), &format!("%f_t{}", r + 2), &format!("%f_t{}", r + 3)));
+                    }
                 }
             }
             if ks + 1 < qk_steps {
@@ -11514,17 +11551,20 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         "setp.lt.u32 %p_more, %r_kv_next, %r_kv_end;".into(),
         "@!%p_more bra L_FA2_NO_NEXT_K;".into(),
     ]);
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes), "%rd_k0", "%r_kv_next", "%r_seq_kv", "%r_k_addr", "KN");
+    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes, threads_per_block), "%rd_k0", "%r_kv_next", "%r_seq_kv", "%r_k_addr", "KN");
     body.extend(["cp.async.commit_group;".into(), "L_FA2_NO_NEXT_K:".into()]);
 
     // 4. Online softmax + lazy rescale + register-packed P for each 16-row fragment sequentially,
     //    so `%f_s` dies into `%r_p` (`-32` regs) before `%f_t` runs its score-max/mask/pack pass.
     //    Recompute `%r_q_tok1/2/3` locally inside each fragment's cut branch instead of holding 3 extra live regs.
     let [row0, row1, row2, row3] = ["0", "1", "2", "3"].map(|s| surface::query_row(spec, s));
-    for (frag, s_bank, o_bank, p_bank, (row_off_a, row_off_b, q_a, q_b, r_a, r_b), (m_a, m_b), (l_a, l_b)) in [
+    let frag_specs = [
         (0u32, "%f_s", "%f_o", "%r_p", (0u32, 8u32, "%r_q_tok", "%r_q_tok1", &row0, &row1), ("%f_m0", "%f_m1"), ("%f_l0", "%f_l1")),
         (1u32, "%f_t", "%f_u", "%r_q", (16u32, 24u32, "%r_q_tok2", "%r_q_tok3", &row2, &row3), ("%f_m2", "%f_m3"), ("%f_l2", "%f_l3")),
-    ] {
+    ];
+    for &(frag, s_bank, o_bank, p_bank, (row_off_a, row_off_b, q_a, q_b, r_a, r_b), (m_a, m_b), (l_a, l_b)) in
+        &frag_specs[..m_frags as usize]
+    {
         if fused_scale {
             let ps_lbl = format!("L_FA2_PS_{frag}");
             body.push(format!("@%p_pos_scale bra {ps_lbl};"));
@@ -11769,7 +11809,9 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
                 let nt = p * 2 + sub;
                 let r = nt * 4;
                 body.push(mma_op(&p0_regs, b_regs, &format!("%f_o{r}"), &format!("%f_o{}", r + 1), &format!("%f_o{}", r + 2), &format!("%f_o{}", r + 3)));
-                body.push(mma_op(&p1_regs, b_regs, &format!("%f_u{r}"), &format!("%f_u{}", r + 1), &format!("%f_u{}", r + 2), &format!("%f_u{}", r + 3)));
+                if two_frag {
+                    body.push(mma_op(&p1_regs, b_regs, &format!("%f_u{r}"), &format!("%f_u{}", r + 1), &format!("%f_u{}", r + 2), &format!("%f_u{}", r + 3)));
+                }
             }
         }
     }
@@ -11781,7 +11823,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         "bar.sync 0;".into(),
         "mov.u32 %r_kv, %r_kv_next;".into(),
     ]);
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "VN");
+    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "VN");
     body.extend([
         "cp.async.commit_group;".into(),
         "cp.async.wait_group 1;".into(),
@@ -11790,30 +11832,36 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         "bra L_FA2_LOOP;".into(),
         "L_FA2_EPILOGUE:".into(),
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
-        "add.u32 %r_q_tok2, %r_q_tok, 16;".into(),
-        "add.u32 %r_q_tok3, %r_q_tok, 24;".into(),
     ]);
-    // Finalize deferred 4-lane quad row-sum reduction once before normalization & LSE store.
-    emit_quad_sum_reduce(&mut body, &["%f_l0", "%f_l1", "%f_l2", "%f_l3"]);
+    if two_frag {
+        body.extend([
+            "add.u32 %r_q_tok2, %r_q_tok, 16;".into(),
+            "add.u32 %r_q_tok3, %r_q_tok, 24;".into(),
+        ]);
+        emit_quad_sum_reduce(&mut body, &["%f_l0", "%f_l1", "%f_l2", "%f_l3"]);
+    } else {
+        emit_quad_sum_reduce(&mut body, &["%f_l0", "%f_l1"]);
+    }
     // Coalesced 16-byte `st.global.v4.b32` SMEM-staged `O` epilogue for narrow 16-bit outputs: reuses `%r_q_addr`
-    // (already dead after the KV loop, `128 x D` bytes) with bank-conflict-free row XOR swizzle so all 128 threads
+    // (already dead after the KV loop, `block_q x D` bytes) with bank-conflict-free row XOR swizzle so all threads
     // emit full 128B-sector coalesced global writes instead of half-sector 4-byte `st.global.b32`.
     let o_chunks = v_row_bytes / 16;
     let coalesced_narrow_o = spec.narrow_output()
         && spec.head_dim == spec.value_dim
         && v_row_bytes.is_multiple_of(16)
         && o_chunks.is_power_of_two()
-        && o_chunks <= 128
-        && block_q.is_multiple_of(128 / o_chunks)
-        && (128 / o_chunks).is_multiple_of(8);
+        && o_chunks <= threads_per_block
+        && block_q.is_multiple_of(threads_per_block / o_chunks)
+        && (threads_per_block / o_chunks).is_multiple_of(8);
     if coalesced_narrow_o {
         body.push("bar.sync 0;".into());
         body.push("setp.eq.u32 %p_lse_w, %r_col_lane, 0;".into());
         body.push("shl.b32 %r_col_base, %r_col_lane, 2;".into());
-        for (frag, r_a, r_b, m_a, m_b, l_a, l_b) in [
+        let lse_frags = [
             (0u32, &row0, &row1, "%f_m0", "%f_m1", "%f_l0", "%f_l1"),
             (1u32, &row2, &row3, "%f_m2", "%f_m3", "%f_l2", "%f_l3"),
-        ] {
+        ];
+        for &(frag, r_a, r_b, m_a, m_b, l_a, l_b) in &lse_frags[..m_frags as usize] {
             if fused_softmax_scale(spec) {
                 for m in [m_a, m_b] {
                     body.extend([
@@ -11824,7 +11872,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
             }
             emit_lse_store_regs(&mut body, spec, r_a, m_a, l_a, &format!("L_FA2_M{frag}_SKIP_LSE0"));
             emit_lse_store_regs(&mut body, spec, r_b, m_b, l_b, &format!("L_FA2_M{frag}_SKIP_LSE1"));
-            // LSE is stored; overwrite `%f_l0..3` in place with `1 / l` so all 4 rows share one swizzle per `g`.
+            // LSE is stored; overwrite `%f_l0..` in place with `1 / l` so all rows share one swizzle per `g`.
             for l in [l_a, l_b] {
                 body.extend([
                     format!("setp.eq.f32 %p_zero_l, {l}, 0f00000000;"),
@@ -11834,6 +11882,12 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
             }
         }
         // `row_bank_swizzle` has `bits <= 3`, so `row + {8, 16, 24}` share identical swizzle bits with `row`.
+        let store_rows = [
+            (0u32, "%f_o", 0u32, "%f_l0"),
+            (8, "%f_o", 2, "%f_l1"),
+            (16, "%f_u", 0, "%f_l2"),
+            (24, "%f_u", 2, "%f_l3"),
+        ];
         for g in 0..o_n_tiles {
             emit_smem_ld_addr(
                 &mut body,
@@ -11849,12 +11903,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
                 SwizzleMode::None,
                 "%r_swz",
             );
-            for (row_off, o_bank, first, inv_l) in [
-                (0u32, "%f_o", 0u32, "%f_l0"),
-                (8, "%f_o", 2, "%f_l1"),
-                (16, "%f_u", 0, "%f_l2"),
-                (24, "%f_u", 2, "%f_l3"),
-            ] {
+            for &(row_off, o_bank, first, inv_l) in &store_rows[..(2 * m_frags) as usize] {
                 let (r_even, r_odd) = (g * 4 + first, g * 4 + first + 1);
                 let byte_off = row_off * v_row_bytes;
                 let dst = if byte_off == 0 { "[%r_ld_a]".to_string() } else { format!("[%r_ld_a + {byte_off}]") };
@@ -11881,7 +11930,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
             ("%r_bid_bh", "%r_q_head"),
             v_row_bytes,
         );
-        let rows_per_wave = 128 / o_chunks;
+        let rows_per_wave = threads_per_block / o_chunks;
         let waves = block_q / rows_per_wave;
         let c_mask = o_chunks - 1;
         let r_shift = o_chunks.trailing_zeros();
@@ -11926,7 +11975,9 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         }
     } else {
         emit_two_row_o_epilogue_regs(&mut body, spec, o_n_tiles, "L_FA2_M0", (&row0, &row1), ("%f_o", "%f_m0", "%f_m1", "%f_l0", "%f_l1"));
-        emit_two_row_o_epilogue_regs(&mut body, spec, o_n_tiles, "L_FA2_M1", (&row2, &row3), ("%f_u", "%f_m2", "%f_m3", "%f_l2", "%f_l3"));
+        if two_frag {
+            emit_two_row_o_epilogue_regs(&mut body, spec, o_n_tiles, "L_FA2_M1", (&row2, &row3), ("%f_u", "%f_m2", "%f_m3", "%f_l2", "%f_l3"));
+        }
     }
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
@@ -11937,7 +11988,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         name: spec.symbol.clone(),
         params: attention_params(spec, false, false),
         directives: KernelDirectives {
-            reqntid: Some([128, 1, 1]),
+            reqntid: Some([threads_per_block, 1, 1]),
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
@@ -11954,7 +12005,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
                     ],
                 ),
                 PtxRegDecl::bank(PtxType::B32, "%r_p", p_regs),
-                PtxRegDecl::bank(PtxType::B32, "%r_q", p_regs),
+                PtxRegDecl::bank(PtxType::B32, "%r_q", if two_frag { p_regs } else { 1 }),
                 PtxRegDecl::named(
                     PtxType::U32,
                     &[
@@ -11985,9 +12036,9 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
                     ],
                 ),
                 PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
-                PtxRegDecl::bank(PtxType::F32, "%f_t", s_regs),
+                PtxRegDecl::bank(PtxType::F32, "%f_t", if two_frag { s_regs } else { 1 }),
                 PtxRegDecl::bank(PtxType::F32, "%f_o", o_regs),
-                PtxRegDecl::bank(PtxType::F32, "%f_u", o_regs),
+                PtxRegDecl::bank(PtxType::F32, "%f_u", if two_frag { o_regs } else { 1 }),
                 PtxRegDecl::named(
                     PtxType::F32,
                     &["%f_m2", "%f_m3", "%f_l2", "%f_l3", "%f_row_max2", "%f_row_max3"],
@@ -14681,7 +14732,7 @@ pub(crate) mod tests {
                 };
                 let mut params: Vec<(&str, ParamVal)> = vec![
                     ("tmap_q", tmap_q_pk), ("tmap_k", tmap_kv_pk(1)), ("tmap_v", tmap_kv_pk(2)),
-                    ("ptr_out", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
                 ];
                 let mut bufs = vec![
                     bf16_bytes(&q_pk), bf16_bytes(&k_pk), bf16_bytes(&v_pk),
@@ -14778,6 +14829,130 @@ pub(crate) mod tests {
                     }
                 }
                 assert!(max_err < 2.5e-2, "{tag} packed causal remap O max_err={max_err}");
+            }
+
+            // Ampere `sm_80` / `sm_86` unified peak witnesses:
+            // - 1-frag split K-then-V forward at `D=256` (`Sm80` `128x64 st=1` 256t & `Sm86` `64x64 st=1` 128t),
+            // - `q_2frag` backward with `output_only: true` (`Sm80` `64x128 D=128 st=2` & `Sm86` `64x64 D=128 st=1`),
+            //   verifying both FP64 gradient parity and exact-zero causal row-0 singleton gradients.
+            let (s_a, hd_a256) = (128usize, 256usize);
+            let q_a256 = hash_bf16(701, s_a * hd_a256, 0.9);
+            let k_a256 = hash_bf16(709, s_a * hd_a256, 0.9);
+            let v_a256 = hash_bf16(719, s_a * hd_a256, 0.9);
+            let sc_a256 = 1.0f64 / (hd_a256 as f64).sqrt();
+            let mut ref_o_a256 = vec![0.0f64; s_a * hd_a256];
+            for qi in 0..s_a {
+                let mut scores = vec![f64::NEG_INFINITY; s_a];
+                let mut mx = f64::NEG_INFINITY;
+                for ki in 0..=qi {
+                    let dot: f64 = (0..hd_a256)
+                        .map(|c| f64::from(q_a256[qi * hd_a256 + c]) * f64::from(k_a256[ki * hd_a256 + c]))
+                        .sum();
+                    scores[ki] = dot * sc_a256;
+                    mx = mx.max(scores[ki]);
+                }
+                let ws: Vec<f64> = (0..=qi).map(|ki| (scores[ki] - mx).exp()).collect();
+                let sum: f64 = ws.iter().sum();
+                for c in 0..hd_a256 {
+                    ref_o_a256[qi * hd_a256 + c] =
+                        (0..=qi).map(|ki| (ws[ki] / sum) * f64::from(v_a256[ki * hd_a256 + c])).sum();
+                }
+            }
+            for (tag, sm, bq, want_t) in [
+                ("sm80_d256_128x64", TargetSm::Sm80, 128u32, 256u32),
+                ("sm86_d256_64x64", TargetSm::Sm86, 64, 128),
+            ] {
+                let sp_f = AttentionCodegenSpec {
+                    target_sm: sm,
+                    swizzle: SwizzleMode::None,
+                    ..mk_c7(
+                        format!("rime_c7_{tag}"),
+                        AttentionDirection::Forward,
+                        (bq, 64, 256, 1),
+                        false,
+                        AttentionMask::Causal,
+                        false,
+                        AttentionSurface { narrow_output: true, ..surf7 },
+                    )
+                };
+                let kf = emit_attention_ptx(&sp_f).unwrap();
+                assert_eq!(kf.threads_per_block, want_t, "{tag} threads");
+                let res_f = run_ptx_grid_3d(
+                    &kf.ptx_text,
+                    [(s_a as u32) / bq, 1, 1],
+                    kf.threads_per_block,
+                    kf.smem_bytes,
+                    &[
+                        ("ptr_q", ParamVal::Buf(0)), ("ptr_k", ParamVal::Buf(1)), ("ptr_v", ParamVal::Buf(2)),
+                        ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                        ("seq_q", ParamVal::U32(s_a as u32)), ("seq_kv", ParamVal::U32(s_a as u32)),
+                        ("scale_log2e", ParamVal::F32((sc_a256 * log2e) as f32)),
+                    ],
+                    vec![
+                        bf16_bytes(&q_a256), bf16_bytes(&k_a256), bf16_bytes(&v_a256),
+                        vec![0xFFu8; s_a * hd_a256 * 2], nan_bytes(s_a), vec![0u8; s_a * 4],
+                    ],
+                );
+                let got_o = read_bf16s(&res_f.buffers[3]);
+                for i in 0..ref_o_a256.len() {
+                    assert!(
+                        got_o[i].is_finite() && (f64::from(got_o[i]) - ref_o_a256[i]).abs() < 3.5e-2,
+                        "{tag} O[{i}] got={} ref={}",
+                        got_o[i], ref_o_a256[i],
+                    );
+                }
+            }
+
+            let (s_ab, hd_ab) = (128usize, 128usize);
+            let (q_ab, k_ab, v_ab, do_ab) = (
+                hash_bf16(733, s_ab * hd_ab, 0.9), hash_bf16(739, s_ab * hd_ab, 0.9),
+                hash_bf16(743, s_ab * hd_ab, 0.9), hash_bf16(751, s_ab * hd_ab, 0.9),
+            );
+            let (sc_ab, ref_lse_ab, ref_d_ab, ref_dq_ab, ref_dk_ab, ref_dv_ab) =
+                causal_bwd_ref(s_ab, s_ab, hd_ab, None, &q_ab, &k_ab, &v_ab, &do_ab);
+            for (tag, sm, bkv, st, want_t) in [
+                ("sm80_q2f_outonly_64x128", TargetSm::Sm80, 128u32, 2u32, 256u32),
+                ("sm86_q2f_st1_outonly_64x64", TargetSm::Sm86, 64, 1, 128),
+            ] {
+                let sp_b = AttentionCodegenSpec {
+                    target_sm: sm,
+                    swizzle: SwizzleMode::None,
+                    ..mk_c7(
+                        format!("rime_c7_{tag}"),
+                        AttentionDirection::BackwardDkvDq,
+                        (64, bkv, 128, st),
+                        false,
+                        AttentionMask::Causal,
+                        false,
+                        AttentionSurface { output_only: true, ..surf7 },
+                    )
+                };
+                let kb = emit_attention_ptx(&sp_b).unwrap();
+                assert_eq!(kb.threads_per_block, want_t, "{tag} threads");
+                let res_b = run_ptx_grid_3d(
+                    &kb.ptx_text,
+                    [(s_ab as u32) / bkv, 1, 1],
+                    kb.threads_per_block,
+                    kb.smem_bytes,
+                    &[
+                        ("ptr_q", ParamVal::Buf(0)), ("ptr_k", ParamVal::Buf(1)),
+                        ("ptr_v", ParamVal::Buf(2)), ("ptr_do", ParamVal::Buf(3)),
+                        ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                        ("ptr_dq", ParamVal::Buf(7)), ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
+                        ("seq_q", ParamVal::U32(s_ab as u32)), ("seq_kv", ParamVal::U32(s_ab as u32)),
+                        ("scale_log2e", ParamVal::F32((sc_ab * log2e) as f32)),
+                    ],
+                    vec![
+                        bf16_bytes(&q_ab), bf16_bytes(&k_ab), bf16_bytes(&v_ab), bf16_bytes(&do_ab),
+                        f32_bytes(&ref_lse_ab), vec![0u8; s_ab * 4], f32_bytes(&ref_d_ab),
+                        vec![0u8; s_ab * hd_ab * 4], nan_bytes(s_ab * hd_ab), nan_bytes(s_ab * hd_ab),
+                    ],
+                );
+                check_grads(tag, &res_b.buffers, [&ref_dq_ab, &ref_dk_ab, &ref_dv_ab]);
+                assert!(
+                    read_f32s(&res_b.buffers[7])[..hd_ab].iter().all(|&x| x == 0.0),
+                    "{tag} output_only causal row 0 dQ must be exact zero",
+                );
             }
         }
     }

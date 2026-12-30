@@ -5266,33 +5266,36 @@ impl AttentionCostSurface {
     }
 }
 
-/// Whether `req`/`plan`/`surface` runs the Ampere/Ada 4-warp (`2` 16-row fragments/warp) single-stage
-/// split K-then-V forward kernel (`AttentionCodegenSpec::uses_mma_sync_2frag_split_kv`).
-fn mma_sync_fwd_2frag_split_kv(
+/// Per-warp Q fragment count (`Some(2)` for `128x128 D64` / `128x64 D128`, `Some(1)` for `128x64`/`64x64 D256`)
+/// when `req`/`plan`/`surface` runs the Ampere/Ada single-stage split K-then-V forward kernel.
+fn mma_sync_fwd_split_kv_frags(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     surface: AttentionCostSurface,
-) -> bool {
-    matches!(req.kind, AttentionScheduleKind::PrefillForward)
+) -> Option<u32> {
+    if !(matches!(req.kind, AttentionScheduleKind::PrefillForward)
         && !req.values_in_key
         && req.staged_key_bytes == 0
-        && !surface.has_mma_sync_surface_extras
-        && crate::codegen::attention::mma_sync_fwd_2frag_split_kv_shape(
-            plan.family,
-            req.dtype,
-            plan.block_q,
-            plan.block_kv,
-            req.head_dim,
-            plan.head_dim,
-            req.value_dim,
-            plan.value_dim,
-            plan.stages,
-            plan.cluster_ctas,
-            plan.uses_cta_group_2,
-            plan.gqa_group_tile,
-            plan.kv_splits,
-            value_parts(false, plan.value_dim),
-        )
+        && !surface.has_mma_sync_surface_extras)
+    {
+        return None;
+    }
+    crate::codegen::attention::mma_sync_fwd_split_kv_frags(
+        plan.family,
+        req.dtype,
+        plan.block_q,
+        plan.block_kv,
+        req.head_dim,
+        plan.head_dim,
+        req.value_dim,
+        plan.value_dim,
+        plan.stages,
+        plan.cluster_ctas,
+        plan.uses_cta_group_2,
+        plan.gqa_group_tile,
+        plan.kv_splits,
+        value_parts(false, plan.value_dim),
+    )
 }
 
 /// Derived peak live registers per thread and 256-reg/warp residency cap for `mma.sync` attention kernels.
@@ -5715,13 +5718,14 @@ fn attention_work_with_grid_waves(
         rows * head_cols * element
     };
     let staged = part_ctas * (walked * stage_bytes * heads + q_staged);
-    let mma_split_kv = mma_sync_fwd_2frag_split_kv(req, plan, surface);
+    let mma_split_frags = mma_sync_fwd_split_kv_frags(req, plan, surface);
+    let mma_split_kv = mma_split_frags.is_some();
     let eff_mma_threads = if matches!(
         plan.family,
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
     ) && plan.block_q == 128
         && plan.stages == 1
-        && !mma_split_kv
+        && mma_split_frags != Some(2)
     {
         256
     } else {
@@ -6067,7 +6071,7 @@ fn backward_attention_work_with_grid(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
 ) -> Option<(Work, f64)> {
-    backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, 0, false, None, false)
+    backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, 0, false, None, false, u32::MAX)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6081,6 +6085,7 @@ fn backward_attention_work_with_grid_waves(
     asym_q_ring: bool,
     keys_first_stages: Option<u32>,
     pair_ws_3wg: bool,
+    max_smem_bytes: u32,
 ) -> Option<(Work, f64)> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
@@ -6322,6 +6327,7 @@ fn backward_attention_work_with_grid_waves(
     } else {
         0.0
     };
+    let mut q2f_st1_overlap = false;
     if matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
         let warps = (plan.threads_per_block / 32).max(1);
         let kv_2frag = crate::codegen::attention::bwd::mma_sync_bwd_kv_2frag_shape(
@@ -6336,6 +6342,12 @@ fn backward_attention_work_with_grid_waves(
             plan.head_dim,
             plan.value_dim,
         );
+        let stage_u32 = plan
+            .block_q
+            .saturating_mul(plan.head_dim.saturating_add(plan.value_dim))
+            .saturating_mul(req.dtype.element_bits() / 8);
+        let single_stage_tight =
+            plan.stages == 1 && plan.smem_bytes.saturating_add(stage_u32) > max_smem_bytes;
         let q_2frag = !surface.has_mma_sync_bwd_q2f_extras
             && !surface.has_spans
             && !surface.has_dropout
@@ -6344,17 +6356,21 @@ fn backward_attention_work_with_grid_waves(
                 makes.adds_query_grads,
                 req.dtype,
                 plan.stages,
+                single_stage_tight,
                 req.mask,
                 req.softcap,
                 plan.gqa_group_tile,
                 plan.block_q,
+                plan.block_kv,
                 req.head_dim,
                 plan.head_dim,
                 req.value_dim,
                 plan.value_dim,
             );
+        q2f_st1_overlap = q_2frag && plan.stages == 1;
         let (q_rows, q_cols) = if q_2frag {
-            if plan.block_q == 64 { (2.0, 4.0) } else { (4.0, 2.0) }
+            let qr = (plan.block_q / 32).max(1);
+            (f64::from(qr), f64::from((warps / qr).max(1)))
         } else {
             let qr = (plan.block_q / 16).max(1);
             (f64::from(qr), f64::from((warps / qr).max(1)))
@@ -6362,7 +6378,8 @@ fn backward_attention_work_with_grid_waves(
         let (kv_rows, kv_cols) = if walks_keys {
             (q_rows, q_cols)
         } else if kv_2frag {
-            (4.0, 2.0)
+            let kr = (plan.block_kv / 32).max(1);
+            (f64::from(kr), f64::from((warps / kr).max(1)))
         } else {
             let kr = (plan.block_kv / 16).max(1);
             (f64::from(kr), f64::from((warps / kr).max(1)))
@@ -6475,7 +6492,7 @@ fn backward_attention_work_with_grid_waves(
     // beyond the active turns is `kf_st - 1` (`st=2` stalls on refill, `st=3/4` overlaps 1-2 tiles ahead).
     let eff_stages = if let Some(kf_st) = keys_first_stages {
         kf_st.saturating_sub(1).max(1)
-    } else if split_bf16_128 || dq_asym || asym_q_ring || blackwell_pair {
+    } else if split_bf16_128 || dq_asym || asym_q_ring || blackwell_pair || q2f_st1_overlap {
         plan.stages.max(2)
     } else {
         plan.stages
@@ -6610,7 +6627,7 @@ fn attention_launch_entries_with_grid(
                 } else {
                     1
                 };
-                let mma_split_kv = mma_sync_fwd_2frag_split_kv(req, &eff_plan, surface);
+                let mma_split_frags = mma_sync_fwd_split_kv_frags(req, &eff_plan, surface);
                 let base_threads = if blackwell && !eff_plan.uses_cta_group_2 && consumers == 1 {
                     192
                 } else if matches!(
@@ -6618,7 +6635,7 @@ fn attention_launch_entries_with_grid(
                     NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
                 ) && eff_plan.block_q == 128
                     && eff_plan.stages == 1
-                    && !mma_split_kv
+                    && mma_split_frags != Some(2)
                 {
                     256
                 } else {
@@ -6683,7 +6700,7 @@ fn attention_launch_entries_with_grid(
                 let serial = ((is_decode || (blackwell && bw_lookahead < 2)) && consumers == 1)
                     .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
                 // 4-warp 2-fragment split-KV forward runs two independent 16-row fragments per warp (2x ILP).
-                let issue_ilp = if mma_split_kv { 2.0 } else { 1.0 };
+                let issue_ilp = if mma_split_frags == Some(2) { 2.0 } else { 1.0 };
                 (
                     work,
                     programs,
@@ -6870,6 +6887,7 @@ fn attention_launch_entries_with_grid(
                     asym_flag,
                     bw_kf_smem.map(|_| plan.stages),
                     bw_pair_3wg,
+                    facts.max_smem_bytes,
                 ) else {
                     return Ok(None);
                 };
@@ -6988,13 +7006,20 @@ fn attention_plan_rank_pair_with_grid(
         return Ok(None);
     };
     let on_chip: f64 = launches.iter().map(|(w, ..)| w.shared_bytes + w.l2_bytes).sum();
-    // Rank Hopper & Blackwell prefill forward and dense Blackwell prefill backward tiles by pure hardware
-    // physics (`launch_seconds`), avoiding legacy 128-thread GBDT `smem_pressure` residual inversions on
-    // deep-ring overlapped forward tiles (`256×128 3K+2V`, `128×128 st=3`) and 512-thread `Tcgen05KeysFirst`.
+    // Rank Ampere, Hopper, and Blackwell prefill forward and dense Ampere/Blackwell prefill backward tiles
+    // by pure hardware physics (`launch_seconds`), avoiding legacy GBDT `smem_pressure`/thread residual inversions.
     let key = if (req.kind == AttentionScheduleKind::PrefillForward
-        && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma))
+        && matches!(
+            plan.family,
+            NvidiaIsaFamily::BlackwellTcgen05Tmem
+                | NvidiaIsaFamily::HopperWgmmaTma
+                | NvidiaIsaFamily::AmpereAdaMmaSync
+        ))
         || (req.kind == AttentionScheduleKind::PrefillBackward
-            && plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+            && matches!(
+                plan.family,
+                NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::AmpereAdaMmaSync
+            )
             && !surface.has_spans)
     {
         analytic_seconds_of_entries(&launches, facts)?
@@ -7155,15 +7180,14 @@ fn rank_prefill_attention_tiles(
                     scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
                 }
             }
-            // Also compete the Ampere/Ada 4-warp 2-fragment split K-then-V single-stage candidate
-            // (`128x128` at 49 KiB / `128x64` at 65 KiB) when stages are automatic.
+            // Also compete the Ampere/Ada single-stage split K-then-V forward candidates
+            // (`128x128 D64` 49 KiB, `128x64 D128` 65 KiB, `128x64 D256` 129 KiB, `64x64 D256` 97 KiB).
             if !is_bwd
                 && req.requested_stages == 0
                 && !surface.has_mma_sync_surface_extras
                 && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
-                && block_q == 128
-                && matches!(block_kv, 64 | 128)
-                && block_kv.saturating_add(req.value_dim) <= 192
+                && ((block_q == 128 && matches!(block_kv, 64 | 128) && block_kv.saturating_add(req.value_dim) <= 192)
+                    || (matches!(block_q, 64 | 128) && block_kv == 64 && req.head_dim == 256 && req.value_dim == 256))
             {
                 let st1_tile = AttentionPlanRequest { requested_stages: 1, ..tile };
                 if let Ok(plan) = effective_attention_plan(st1_tile, grid_z, surface, *facts)
@@ -13705,9 +13729,53 @@ mod tests {
             false,
             Some(3),
             false,
+            sm103.max_smem_bytes,
         )
         .unwrap();
         assert_eq!(odd_kf_w.chains[0].barriers, 2.0, "3-tile GQA=1 KeysFirst walk must charge ceil(3/2)=2 WG0 turns");
+
+        // 7. Ampere A100 (`sm_80`) and A10 (`sm_86`) pure-physics prefill forward & `output_only` backward ranking:
+        //    selects single-stage split-KV forward (`128x128 D64`, `128x64 D128`, `128x64`/`64x64 D256`) and
+        //    `q_2frag` backward (`128x128`/`64x128` on A100, `64x128`/`64x64 st=1` on A10) under `output_only: true`.
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let out_only_bshd = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() };
+        let out_only_cost = AttentionCostSurface::from_surface(&out_only_bshd, MmaDType::Bf16, 1);
+        assert!(!out_only_cost.has_mma_sync_bwd_q2f_extras, "output_only must admit q_2frag backward on Ampere");
+        for (gpu, hw, hd, want_fwd, want_bwd) in [
+            ("A100", sm80, 64u32, (128u32, 128u32, 1u32), (128u32, 128u32, 2u32)),
+            ("A100", sm80, 128, (128, 64, 1), (64, 128, 2)),
+            ("A100", sm80, 256, (128, 64, 1), (32, 32, 2)),
+            ("A10", sm86, 64, (128, 128, 1), (64, 128, 2)),
+            ("A10", sm86, 128, (128, 64, 1), (64, 64, 1)),
+            ("A10", sm86, 256, (64, 64, 1), (32, 32, 1)),
+        ] {
+            let f_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                batch: 1, seq_q: 4096, seq_kv: 4096, num_q_heads: 32, num_kv_heads: 8,
+                head_dim: hd, value_dim: hd, mask: AttentionMask::Causal,
+                ..promo_req
+            };
+            let (_, f_plan) = cheapest_attention_request_with_surface_admit(
+                f_req, (1, 1), AttentionCostSurface::default(), &hw, |_| Ok(()),
+            ).unwrap();
+            assert_eq!(
+                (f_plan.block_q, f_plan.block_kv, f_plan.stages), want_fwd,
+                "{gpu} D={hd} fwd must select split-KV tile {want_fwd:?}, got ({}, {}, {})",
+                f_plan.block_q, f_plan.block_kv, f_plan.stages,
+            );
+            let b_req = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..f_req };
+            let (_, b_plan) = cheapest_attention_request_with_surface_admit(
+                b_req, (1, 1), out_only_cost, &hw, |_| Ok(()),
+            ).unwrap();
+            if hd <= 128 {
+                assert_eq!(
+                    (b_plan.block_q, b_plan.block_kv, b_plan.stages), want_bwd,
+                    "{gpu} D={hd} output_only bwd must select q_2frag tile {want_bwd:?}, got ({}, {}, {})",
+                    b_plan.block_q, b_plan.block_kv, b_plan.stages,
+                );
+            }
+        }
 
         let pk_dq_spec = AttentionCodegenSpec {
             symbol: "packed_prefill_dq_cost".into(),

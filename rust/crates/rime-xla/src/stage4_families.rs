@@ -2043,8 +2043,10 @@ fn build_family_plan(
                         split_cands
                     };
                     let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, cost_surface: AttentionCostSurface| {
-                        if matches!(products_facts(facts, dtype).family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                            && !cost_surface.has_spans
+                        if matches!(
+                            products_facts(facts, dtype).family,
+                            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::AmpereAdaMmaSync
+                        ) && !cost_surface.has_spans
                         {
                             attention_analytic_seconds_with_grid(r, p, grid_z, cost_surface, &facts)
                         } else {
