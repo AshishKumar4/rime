@@ -16464,8 +16464,8 @@ mod tests {
                 "tiled MXFP8 K=160 tk=128 (2 steps, 1 full 512B panel) must bill 256 B/step Warp 6 bulk TMA",
             );
             // Longest-walk averaging on Dense split-K (`K=160, tk=64, splits=2` -> [64+64] vs [32])
-            // bills full 128 B/row/step on the longest split, and packed B (`g16 w2`) preserves
-            // whole-group `row_bytes(8) == 8` rounding on a partial tail (`K=72, tk=64`, 16B-aligned A).
+            // bills full 128 B/row/step on the longest split, and packed B (`g24 w3`) preserves
+            // exact two-group `row_bytes(48) == 24` rounding on `K=48, tk=64` (16B-aligned A).
             let split_k160_req = GemmPlanRequest {
                 output_dtype: GemmOutputDType::F32,
                 persistent: true,
