@@ -2067,9 +2067,9 @@ mod tests {
 
         // Operand-1 (`prologue_b`) `rime.grouped_tgmm` weight-gradient reader.
         let mut tbg = Graph::default();
-        let (_, tb_x) = tbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 1024])]);
+        let (_, tb_x) = tbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
         let (_, tb_w) = tbg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
-        let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 128])]);
+        let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 128])]);
         let (_, tb_offs) = tbg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
         let (tb_norm_id, tb_norm) = tbg.push_node(
             Op::Composite {
@@ -2082,8 +2082,8 @@ mod tests {
             },
             vec![tb_x[0], tb_w[0]],
             vec![
-                Shape::new(FusionDtype::Bf16, [4096, 1024]),
-                Shape::new(FusionDtype::F32, [4096]),
+                Shape::new(FusionDtype::Bf16, [512, 1024]),
+                Shape::new(FusionDtype::F32, [512]),
             ],
         );
         let (tb_tgmm_id, tb_tgmm) = tbg.push_node(
@@ -2096,7 +2096,7 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 128, 1024])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
-        // Single-M-tile (`M=128`) `[4096, 128]^T @ [4096, 1024]` reads `[4096, 1024]` once with
+        // Single-M-tile (`M=128`) `[512, 128]^T @ [512, 1024]` reads `[512, 1024]` once with
         // zero replay, so absorbing `row_norm_fwd` into `grouped_tgmm` `prologue_b` wins the cost
         // gate on H100 (`sm_90a`) and compiles cleanly to B300 PTX (`use_cost_gate=false`).
         let tb_plan = rewrite_graph_admitted(&tbg, sm90_target, &RewriteOptions::default())
@@ -2114,7 +2114,7 @@ mod tests {
 
         // Dense forward + weight-gradient `rime.grouped_tgmm` training fan-out (`[18944, 1024] ->
         // [18944, split_n]`): both `rime.gemm` and `rime.grouped_tgmm` absorb
-        // `x * rsqrt(msq) * scale` under H100 CM02 and compile cleanly to B300 PTX.
+        // `x * rsqrt(msq) * scale` under H100 cost gating and compile cleanly to B300 PTX.
         let mut wg = Graph::default();
         let (_, wx) = wg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [split_rows, 1024])]);
         let (_, wsc) = wg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
