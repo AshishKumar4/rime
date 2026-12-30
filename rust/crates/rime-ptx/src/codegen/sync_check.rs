@@ -1223,15 +1223,20 @@ mod tests {
 
     /// The one product the Hopper test kernels issue.
     fn hopper_product() -> String {
-        crate::codegen::gemm::epilogue::format_hopper_wgmma_ss_inst_major(
+        let mut out = Vec::with_capacity(1);
+        crate::codegen::cute::emit_wgmma_atom(
+            &mut out,
+            crate::codegen::cute::MmaAtom::wgmma(crate::codegen::cute::MmaOperandType::Bf16, 8, 16),
             crate::codegen::ir::MmaDType::Bf16,
-            8,
-            16,
-            "%f0,%f1,%f2,%f3",
-            "%rd_da",
+            crate::codegen::cute::WgmmaA::SmemDesc("%rd_da"),
             "%rd_db",
-            (false, false),
-        )
+            "%f",
+            0,
+            true,
+            false,
+            false,
+        );
+        out.pop().unwrap()
     }
 
     /// A warp-specialized ring as Hopper's kernels print it: the consumers' `wgmma` walk, whose products' registers a
