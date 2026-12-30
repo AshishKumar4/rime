@@ -220,8 +220,11 @@ fn accumulations(program: &Program, live_ids: &[usize], sums: &HashSet<Value>) -
 ///   does the same there (`all_reduce_reassociate` with `xla_gpu_enable_reassociation_for_converted_ar`, and
 ///   `while_loop_all_reduce_code_motion`). What is added to anything else is rounded first.
 pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], floats: &Floats) -> Vec<Vec<usize>> {
+    let Some(first) = node.results.first() else {
+        return Vec::new();
+    };
     let element = |value: &Value| program.values[*value].element;
-    let to = element(&node.results[0]);
+    let to = element(first);
     // What has no sum has no shares, and that of truths is none of numbers.
     if to == Element::Pred || reduced_as(to, Binary::Add).is_none() {
         return Vec::new();
