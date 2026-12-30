@@ -6304,7 +6304,10 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         PtxRegDecl::bank(PtxType::F32, "%f_p", 8),
         PtxRegDecl::bank(PtxType::F32, "%f_l", 8),
         PtxRegDecl::bank(PtxType::F32, "%f_d", 8),
-        PtxRegDecl::named(PtxType::F32, &["%f_st_lse", "%f_st_d", "%f_scale", "%f_scale_ln", "%f_cap", "%f_sc_z", "%f_t", "%f_tmp"]),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &["%f_st_lse", "%f_st_d", "%f_scale", "%f_scale_ln", "%f_cap", "%f_sc_z", "%f_sc_e", "%f_sc_den", "%f_t", "%f_tmp"],
+        ),
     ]);
     if spec.softcap {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_dcap", 8));
@@ -13252,7 +13255,6 @@ pub(crate) const fn mma_sync_bwd_q_2frag_shape(
     adds_dq: bool,
     dtype: MmaDType,
     stages: u32,
-    single_stage_tight: bool,
     mask: AttentionMask,
     softcap: bool,
     packed_heads: u32,
@@ -13269,7 +13271,6 @@ pub(crate) const fn mma_sync_bwd_q_2frag_shape(
             || (block_q == 128 && head_cols == 64 && value_cols == 64)
             || (block_q == 64 && head_cols == 64 && value_cols == 64));
     let st1_ok = stages == 1
-        && single_stage_tight
         && block_q == 64
         && block_kv == 64
         && head_cols == 128
@@ -13845,8 +13846,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     spec: &AttentionCodegenSpec,
     threads_per_block: u32,
     uses_tma: bool,
-    smem_bytes: u32,
-    max_smem_bytes: u32,
 ) -> PtxKernel {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let raw_k_tile = spec.dtype.checked_tile_bytes(spec.block_kv * head_cols).unwrap_or(0);
@@ -13894,13 +13893,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // FA2-layout 2-fragment Q-stationary warp grid (`2x4` on `64x128`, `4x2` on `128x128`) + uniform 2-group
     // split-prologue ring (`K+Q0` / `V+dO0`): shares each K/V `ldmatrix.x4` across two 16-row Q fragments
     // (`-96 KiB/step` SMEM reads, single unbranched code body across column warps) and starts `S0` 3x earlier.
-    let single_stage_tight = spec.stages == 1 && smem_bytes.saturating_add(ring_a + ring_b) > max_smem_bytes;
     let q_2frag = mma_sync_bwd_q_2frag_shape(
         kv_2frag,
         walk_adds_dq(spec),
         spec.dtype,
         spec.stages,
-        single_stage_tight,
         spec.mask,
         spec.softcap,
         spec.packed_heads,
@@ -15102,10 +15099,14 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                             };
                             body.push(format!("selp.f32 %f_ds_val, 0f00000000, %f_ds_val, {single_p};"));
                         }
-                        body.extend([
-                            "mul.f32 %f_ds_val, %f_p_val, %f_ds_val;".into(),
-                            format!("mul.f32 %f_s{idx}, %f_ds_val, %f_scale_ln;"),
-                        ]);
+                        body.push("mul.f32 %f_ds_val, %f_p_val, %f_ds_val;".into());
+                        if spec.surface.output_only {
+                            body.extend([
+                                "setp.eq.f32 %p_mask, %f_p_val, 0f00000000;".into(),
+                                "selp.f32 %f_ds_val, 0f00000000, %f_ds_val, %p_mask;".into(),
+                            ]);
+                        }
+                        body.push(format!("mul.f32 %f_s{idx}, %f_ds_val, %f_scale_ln;"));
                     }
                 }
                 emit_q2f_store_bf16_pair(&mut body, r0, q2f_ds_delta + frag * p_frag_stride);

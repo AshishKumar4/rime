@@ -1654,36 +1654,32 @@ ptxas: &Path, version: Version) -> Report {
                 };
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
-                // Hopper `128x128 st=3` `D=128` forward with FA3 issue-only ping-pong handoff + causal grid remap.
-                let label_h128 = "attn_fwd_d128_128x128_st3_pp_sm90a";
-                let spec_h128 = AttentionCodegenSpec {
-                    symbol: format!("rime_{label_h128}"),
-                    direction: AttentionDirection::Forward,
-                    block_q: 128,
-                    block_kv: 128,
-                    head_dim: 128,
-                    value_dim: 128,
-                    stages: 3,
-                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, narrow_output: true, ..AttentionSurface::default() },
-                    ..spec.clone()
-                };
-                let gen_h128 = emit_attention_ptx(&spec_h128).unwrap_or_else(|e| panic!("emit {label_h128}: {e}"));
-                check_clean_cubin(label_h128, &gen_h128, sm, &spec_h128.symbol, ptxas, &scratch, &mut report);
-                // Hopper `64x128 st=3 D=128` dense backward with `use_rs_dq` + `(24, 240)` `setmaxnreg`.
-                let label_hb128 = "attn_bwd_d128_64x128_st3_rsdq_sm90a";
-                let spec_hb128 = AttentionCodegenSpec {
-                    symbol: format!("rime_{label_hb128}"),
-                    direction: AttentionDirection::BackwardDkvDq,
-                    block_q: 64,
-                    block_kv: 128,
-                    head_dim: 128,
-                    value_dim: 128,
-                    stages: 3,
-                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() },
-                    ..spec.clone()
-                };
-                let gen_hb128 = emit_attention_ptx(&spec_hb128).unwrap_or_else(|e| panic!("emit {label_hb128}: {e}"));
-                check_clean_cubin(label_hb128, &gen_hb128, sm, &spec_hb128.symbol, ptxas, &scratch, &mut report);
+                // Hopper `128x128 st=3` `D=128` forward (issue-only ping-pong + causal remap) and
+                // `64x128 st=3 D=128` dense backward (`use_rs_dq` + `(24, 240)` `setmaxnreg`).
+                for (lbl, dir, bq, bkv) in [
+                    ("attn_fwd_d128_128x128_st3_pp_sm90a", AttentionDirection::Forward, 128u32, 128u32),
+                    ("attn_bwd_d128_64x128_st3_rsdq_sm90a", AttentionDirection::BackwardDkvDq, 64, 128),
+                ] {
+                    let sp_h = AttentionCodegenSpec {
+                        symbol: format!("rime_{lbl}"),
+                        direction: dir,
+                        block_q: bq,
+                        block_kv: bkv,
+                        head_dim: 128,
+                        value_dim: 128,
+                        stages: 3,
+                        surface: AttentionSurface {
+                            layout: AttentionLayout::Bshd,
+                            heads: 32,
+                            narrow_output: dir == AttentionDirection::Forward,
+                            output_only: dir != AttentionDirection::Forward,
+                            ..AttentionSurface::default()
+                        },
+                        ..spec.clone()
+                    };
+                    let gen_h = emit_attention_ptx(&sp_h).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+                    check_clean_cubin(lbl, &gen_h, sm, &sp_h.symbol, ptxas, &scratch, &mut report);
+                }
             }
             // Ampere `sm_80` / `sm_86` 1-frag split-KV `D=256` forward & `output_only` `q_2frag` backward.
             if matches!(sm, TargetSm::Sm80 | TargetSm::Sm86) {

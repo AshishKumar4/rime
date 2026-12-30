@@ -1546,10 +1546,10 @@ pub fn emit_attention_ptx_with_facts(
             bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)
         }
         (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
-            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true, planned.smem_bytes, planned.isa_plan.max_smem_bytes)
+            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
         }
         (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::AmpereAdaMmaSync) => {
-            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false, planned.smem_bytes, planned.isa_plan.max_smem_bytes)
+            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false)
         }
     };
 
@@ -11244,7 +11244,6 @@ fn emit_dense_cp_async_waves(
 
 /// Unrolled dense 16-byte `cp.async.cg` tile loader for 128-thread `sm_80` FA2 forward.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn emit_fa2_dense_cp_async(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -14842,20 +14841,20 @@ pub(crate) mod tests {
             let sc_a256 = 1.0f64 / (hd_a256 as f64).sqrt();
             let mut ref_o_a256 = vec![0.0f64; s_a * hd_a256];
             for qi in 0..s_a {
-                let mut scores = vec![f64::NEG_INFINITY; s_a];
-                let mut mx = f64::NEG_INFINITY;
-                for ki in 0..=qi {
-                    let dot: f64 = (0..hd_a256)
-                        .map(|c| f64::from(q_a256[qi * hd_a256 + c]) * f64::from(k_a256[ki * hd_a256 + c]))
-                        .sum();
-                    scores[ki] = dot * sc_a256;
-                    mx = mx.max(scores[ki]);
-                }
-                let ws: Vec<f64> = (0..=qi).map(|ki| (scores[ki] - mx).exp()).collect();
-                let sum: f64 = ws.iter().sum();
-                for c in 0..hd_a256 {
-                    ref_o_a256[qi * hd_a256 + c] =
-                        (0..=qi).map(|ki| (ws[ki] / sum) * f64::from(v_a256[ki * hd_a256 + c])).sum();
+                let dots: Vec<f64> = (0..=qi)
+                    .map(|ki| {
+                        (0..hd_a256).map(|c| f64::from(q_a256[qi * hd_a256 + c]) * f64::from(k_a256[ki * hd_a256 + c])).sum::<f64>()
+                            * sc_a256
+                    })
+                    .collect();
+                let mx = dots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = dots.iter().map(|&s| (s - mx).exp()).collect();
+                let inv = 1.0 / exps.iter().sum::<f64>();
+                for (ki, &e) in exps.iter().enumerate() {
+                    let w = e * inv;
+                    for c in 0..hd_a256 {
+                        ref_o_a256[qi * hd_a256 + c] += w * f64::from(v_a256[ki * hd_a256 + c]);
+                    }
                 }
             }
             for (tag, sm, bq, want_t) in [

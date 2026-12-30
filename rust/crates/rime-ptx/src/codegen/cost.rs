@@ -6071,7 +6071,7 @@ fn backward_attention_work_with_grid(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
 ) -> Option<(Work, f64)> {
-    backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, 0, false, None, false, u32::MAX)
+    backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, 0, false, None, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6085,7 +6085,6 @@ fn backward_attention_work_with_grid_waves(
     asym_q_ring: bool,
     keys_first_stages: Option<u32>,
     pair_ws_3wg: bool,
-    max_smem_bytes: u32,
 ) -> Option<(Work, f64)> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
@@ -6342,12 +6341,6 @@ fn backward_attention_work_with_grid_waves(
             plan.head_dim,
             plan.value_dim,
         );
-        let stage_u32 = plan
-            .block_q
-            .saturating_mul(plan.head_dim.saturating_add(plan.value_dim))
-            .saturating_mul(req.dtype.element_bits() / 8);
-        let single_stage_tight =
-            plan.stages == 1 && plan.smem_bytes.saturating_add(stage_u32) > max_smem_bytes;
         let q_2frag = !surface.has_mma_sync_bwd_q2f_extras
             && !surface.has_spans
             && !surface.has_dropout
@@ -6356,7 +6349,6 @@ fn backward_attention_work_with_grid_waves(
                 makes.adds_query_grads,
                 req.dtype,
                 plan.stages,
-                single_stage_tight,
                 req.mask,
                 req.softcap,
                 plan.gqa_group_tile,
@@ -6887,7 +6879,6 @@ fn attention_launch_entries_with_grid(
                     asym_flag,
                     bw_kf_smem.map(|_| plan.stages),
                     bw_pair_3wg,
-                    facts.max_smem_bytes,
                 ) else {
                     return Ok(None);
                 };
@@ -13729,7 +13720,6 @@ mod tests {
             false,
             Some(3),
             false,
-            sm103.max_smem_bytes,
         )
         .unwrap();
         assert_eq!(odd_kf_w.chains[0].barriers, 2.0, "3-tile GQA=1 KeysFirst walk must charge ceil(3/2)=2 WG0 turns");
