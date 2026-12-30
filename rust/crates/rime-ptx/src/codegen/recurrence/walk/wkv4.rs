@@ -8,7 +8,6 @@
 //! frame provenance and near-tie winners across turns and split calls.
 
 use super::*;
-use crate::codegen::recurrence::lanes::emit_mask_ptr;
 
 const ONE: &str = "0f3f800000";
 const STATE: [&str; 3] = ["%f_num", "%f_den", "%f_top"];
@@ -126,26 +125,31 @@ fn adjoint(body: &mut Vec<String>, i: u32, packed: bool) {
 }
 
 impl WalkBody<'_> {
-    /// Keys, values and (on the walk back) readout gradients in flight together.
+    /// Keys, values and (on the walk back) readout gradients in flight together: issues F32
+    /// streams first, then batches 16-bit transfers across `TRANSFER` with hoisted `%rd_el`.
     fn wkv_inputs(&self, body: &mut Vec<String>) {
         let spec = self.spec;
-        for i in 0..self.layout.turn {
-            self.emit_token(body, i);
-            let mut load = |part: Part, prefix: &str, dtype: ReductionIoDType| {
-                emit_token_ptr(body, part.register(), "%r_t", spec.channels, "%rd_c", dtype.element_bytes());
-                emit_lanes_load(body, &[format!("{prefix}{i}")], dtype, "%p_ld");
-            };
-            load(Part::Writes, "%f_key", spec.io_dtype);
-            load(Part::Gates, "%f_val", spec.gate_dtype);
-            if self.backward {
-                load(Part::OutputsBar, "%f_dy", output_dtype(spec));
+        let turn = self.layout.turn;
+        let mut streams: Vec<(Part, &str, ReductionIoDType)> = vec![
+            (Part::Writes, "%f_key", spec.io_dtype),
+            (Part::Gates, "%f_val", spec.gate_dtype),
+        ];
+        if self.backward {
+            streams.push((Part::OutputsBar, "%f_dy", output_dtype(spec)));
+        }
+        for want_f32 in [true, false] {
+            for &(part, prefix, dtype) in &streams {
+                if (dtype == ReductionIoDType::F32) != want_f32 {
+                    continue;
+                }
+                let regs = vec![(0..turn).map(|i| format!("{prefix}{i}")).collect()];
+                self.emit_turn_stream_loads(body, part.register(), &regs, spec.channels, "%rd_c", dtype);
             }
-            if spec.has_starts {
-                emit_mask_ptr(body, Part::Starts.register(), "%r_t");
-                body.push("mov.u32 %r_first, 0;".into());
-                body.push("@%p_tok ld.global.u32 %r_first, [%rd_ptr];".into());
+        }
+        if spec.has_starts {
+            self.emit_turn_starts(body, |body, i| {
                 body.push(format!("setp.ne.u32 %p_reset{i}, %r_first, 0;"));
-            }
+            });
         }
     }
 
@@ -196,6 +200,9 @@ impl WalkBody<'_> {
             emit_aged(body, "%r_age", "%f_top");
         }
         self.wkv_inputs(body);
+        if !self.backward {
+            emit_turn_base_el(body, "%r_tk", spec.channels, "%rd_c");
+        }
         for i in 0..self.layout.turn {
             self.emit_token(body, i);
             if spec.has_starts {
@@ -218,8 +225,11 @@ impl WalkBody<'_> {
             } else {
                 read(body, i);
                 let dtype = output_dtype(spec);
-                emit_token_ptr(body, Part::Tokens.register(), "%r_t", spec.channels, "%rd_c", dtype.element_bytes());
+                emit_el_ptr(body, Part::Tokens.register(), dtype.element_bytes());
                 emit_lanes_store(body, &["%f_out".into()], dtype, "%p_ld");
+                if i + 1 < self.layout.turn {
+                    body.push(format!("add.u64 %rd_el, %rd_el, {};", spec.channels));
+                }
             }
             weights(body, &format!("%f_aged{i}"), &format!("%f_key{i}"));
             body.push("@%p_ld selp.u32 %r_age, 0, %r_age_next, %p_key;".into());
@@ -230,6 +240,10 @@ impl WalkBody<'_> {
             body.push(format!("@%p_ld selp.f32 %f_top, %f_key{i}, %f_aged{i}, %p_key;"));
         }
         if self.backward {
+            emit_turn_base_el(body, "%r_tk", spec.channels, "%rd_c");
+            if self.layout.turn > 1 {
+                body.push(format!("add.u64 %rd_el, %rd_el, {};", u64::from(self.layout.turn - 1) * u64::from(spec.channels)));
+            }
             for i in (0..self.layout.turn).rev() {
                 self.emit_token(body, i);
                 for reg in STATE {
@@ -240,8 +254,11 @@ impl WalkBody<'_> {
                     (Part::KeysBar, "%f_dk", spec.io_dtype),
                     (Part::GatesBar, "%f_dv", spec.gate_dtype),
                 ] {
-                    emit_token_ptr(body, part.register(), "%r_t", spec.channels, "%rd_c", dtype.element_bytes());
+                    emit_el_ptr(body, part.register(), dtype.element_bytes());
                     emit_lanes_store(body, &[value.into()], dtype, "%p_ld");
+                }
+                if i > 0 {
+                    body.push(format!("sub.u64 %rd_el, %rd_el, {};", spec.channels));
                 }
             }
         }

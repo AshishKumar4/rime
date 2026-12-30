@@ -2222,10 +2222,36 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
             uses_pdl: false,
             span_tokens: 0,
         };
-        let walk = emit_channel_walk_with_facts(forked, NvidiaTargetFacts::for_sm(sm).unwrap(), true).unwrap();
-        for launch in walk.launches {
-            let kernel = launch.kernel;
-            check_clean_cubin("selective_fork_bwd", &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+        let walk_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        for (tag, spec, bwd) in [
+            ("selective_fork_bwd", forked, true),
+            (
+                "walk_diag_bf16_bwd",
+                ChannelWalkSpec {
+                    kind: WalkKind::Diagonal,
+                    gate_dtype: ReductionIoDType::F32,
+                    gate_group: 4,
+                    has_starts: true,
+                    ..forked
+                },
+                true,
+            ),
+            (
+                "walk_wkv4_bf16_bwd",
+                ChannelWalkSpec {
+                    kind: WalkKind::Wkv4,
+                    gate_dtype: ReductionIoDType::F32,
+                    has_starts: true,
+                    ..forked
+                },
+                true,
+            ),
+        ] {
+            let walk = emit_channel_walk_with_facts(spec, walk_facts, bwd).unwrap();
+            for launch in walk.launches {
+                let kernel = launch.kernel;
+                check_clean_cubin(tag, &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+            }
         }
     }
     report

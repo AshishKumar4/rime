@@ -45,8 +45,9 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::lanes::{
-    LaneLaunch, emit_lanes_load, emit_lanes_store, emit_scratch_lanes, emit_token_ptr, lane_names, lane_registers,
-    plan_lane_kernel,
+    LaneLaunch, TRANSFER, at, emit_el_ptr, emit_lanes_fetch, emit_lanes_load, emit_lanes_store,
+    emit_lanes_widen, emit_scratch_lanes, emit_token_ptr, emit_turn_base_el, lane_names,
+    lane_registers, plan_lane_kernel,
 };
 use crate::codegen::recurrence::plan::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrencePlanError};
 use crate::codegen::recurrence::{PlannedRecurrenceKernel, finalize_planned_recurrence_kernel};
@@ -1265,63 +1266,142 @@ impl WalkBody<'_> {
         body.push("and.pred %p_ld, %p_tok, %p_live;".into());
     }
 
-    /// Each token of the turn from `%r_tk`: its writes into `xs` (where given) and its decays `exp(g_t)` into `as_`
-    /// (zero at a document's first token, one past the row), and its outputs' cotangent into `dys` (where given).
-    fn emit_turn_loads(&self, body: &mut Vec<String>, xs: Option<&[Vec<String>]>, as_: &[Vec<String>], dys: Option<&[Vec<String>]>) {
-        let spec = self.spec;
-        let (channels, turn) = (spec.channels, self.layout.turn as usize);
-        let at = |names: &[Vec<String>], i: usize| -> Vec<String> { names.iter().map(|lane| lane[i].clone()).collect() };
-        for i in 0..turn {
-            self.emit_token(body, i as u32);
-            if let Some(xs) = xs {
-                emit_token_ptr(body, "%rd_x", "%r_t", channels, "%rd_c", spec.io_dtype.element_bytes());
-                emit_lanes_load(body, &at(xs, i), spec.io_dtype, "%p_ld");
-            }
-            let gates = at(as_, i);
-            self.emit_gate_loads(body, &gates);
-            for a in &gates {
-                body.push(format!("mul.f32 {a}, {a}, 0f{LOG2_E_BITS:08x};"));
-                body.push(format!("ex2.approx.ftz.f32 {a}, {a};"));
-            }
-            if spec.has_starts {
-                body.push("cvt.u64.u32 %rd_el, %r_t;".into());
-                body.push("add.u64 %rd_el, %rd_el, %rd_row;".into());
-                body.push("mad.lo.u64 %rd_ptr, %rd_el, 4, %rd_starts;".into());
-                body.push("mov.u32 %r_first, 0;".into());
-                body.push("@%p_tok ld.global.u32 %r_first, [%rd_ptr];".into());
-                body.push("setp.ne.u32 %p_first, %r_first, 0;".into());
-                for a in &gates {
-                    body.push(format!("selp.f32 {a}, {ZERO}, {a}, %p_first;"));
+    /// Issues all `0..turn` loads for one `[B, T, stride]` stream into `dsts` (`lanes × turn`),
+    /// hoisting `%rd_el = (%rd_row + %r_tk) * stride + channel` once and batching 16-bit transfers
+    /// across `TRANSFER` (`%b_v0..%b_v3`) before widening so transfers overlap with zero extra regs.
+    fn emit_turn_stream_loads(
+        &self,
+        body: &mut Vec<String>,
+        base: &str,
+        dsts: &[Vec<String>],
+        stride: u32,
+        channel: &str,
+        dtype: ReductionIoDType,
+    ) {
+        let turn = self.layout.turn as usize;
+        let eb = dtype.element_bytes();
+        emit_turn_base_el(body, "%r_tk", stride, channel);
+        if dtype == ReductionIoDType::F32 {
+            for i in 0..turn {
+                self.emit_token(body, i as u32);
+                emit_el_ptr(body, base, eb);
+                emit_lanes_fetch(body, &TRANSFER, &at(dsts, i), dtype, "%p_ld");
+                if i + 1 < turn {
+                    body.push(format!("add.u64 %rd_el, %rd_el, {stride};"));
                 }
             }
-            if let Some(dys) = dys {
-                emit_token_ptr(body, "%rd_dy", "%r_t", channels, "%rd_c", spec.io_dtype.element_bytes());
-                emit_lanes_load(body, &at(dys, i), spec.io_dtype, "%p_ld");
+            return;
+        }
+        let words_per_tok = dsts.len().div_ceil(2);
+        let batch = (TRANSFER.len() / words_per_tok).max(1);
+        for start in (0..turn).step_by(batch) {
+            let end = (start + batch).min(turn);
+            for (slot, i) in (start..end).enumerate() {
+                self.emit_token(body, i as u32);
+                emit_el_ptr(body, base, eb);
+                let words = &TRANSFER[slot * words_per_tok..(slot + 1) * words_per_tok];
+                emit_lanes_fetch(body, words, &at(dsts, i), dtype, "%p_ld");
+                if i + 1 < turn {
+                    body.push(format!("add.u64 %rd_el, %rd_el, {stride};"));
+                }
+            }
+            for (slot, i) in (start..end).enumerate() {
+                let words = &TRANSFER[slot * words_per_tok..(slot + 1) * words_per_tok];
+                emit_lanes_widen(body, words, &at(dsts, i), dtype);
             }
         }
     }
 
-    /// Token `%r_t`'s log decays into `gates`, a lane each: a channel's own, or its group's (`gate_group`), one load
-    /// serving a thread's lanes where its group holds them all.
-    fn emit_gate_loads(&self, body: &mut Vec<String>, gates: &[String]) {
+    /// Walks `Part::Starts` across `0..turn` with hoisted `%rd_el = %rd_row + %r_tk`, loading each
+    /// token's document-start flag into `%r_first` (`0` past `%r_T`) and invoking `on_token(body, i)`.
+    fn emit_turn_starts(&self, body: &mut Vec<String>, mut on_token: impl FnMut(&mut Vec<String>, u32)) {
+        let turn = self.layout.turn;
+        body.push("cvt.u64.u32 %rd_el, %r_tk;".into());
+        body.push("add.u64 %rd_el, %rd_el, %rd_row;".into());
+        for i in 0..turn {
+            self.emit_token(body, i);
+            body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, 4, {};", Part::Starts.register()));
+            body.push("mov.u32 %r_first, 0;".into());
+            body.push("@%p_tok ld.global.u32 %r_first, [%rd_ptr];".into());
+            on_token(body, i);
+            if i + 1 < turn {
+                body.push("add.u64 %rd_el, %rd_el, 1;".into());
+            }
+        }
+    }
+
+    /// Each token of the turn from `%r_tk`: issues all `g`, `x`, and `dy` global loads first
+    /// (with hoisted `%rd_el` and batched 16-bit transfers) before evaluating `exp(g_t)` and
+    /// document-start masks so every token's global loads overlap in flight.
+    fn emit_turn_loads(&self, body: &mut Vec<String>, xs: Option<&[Vec<String>]>, as_: &[Vec<String>], dys: Option<&[Vec<String>]>) {
         let spec = self.spec;
-        let (group, bytes) = (spec.gate_group, spec.gate_dtype.element_bytes());
+        let (channels, turn) = (spec.channels, self.layout.turn as usize);
+        self.emit_turn_gate_loads(body, as_);
+        if let Some(xs) = xs {
+            self.emit_turn_stream_loads(body, "%rd_x", xs, channels, "%rd_c", spec.io_dtype);
+        }
+        if let Some(dys) = dys {
+            self.emit_turn_stream_loads(body, "%rd_dy", dys, channels, "%rd_c", spec.io_dtype);
+        }
+        let emit_decay = |body: &mut Vec<String>, i: usize, has_starts: bool| {
+            for a in at(as_, i) {
+                body.push(format!("mul.f32 {a}, {a}, 0f{LOG2_E_BITS:08x};"));
+                body.push(format!("ex2.approx.ftz.f32 {a}, {a};"));
+                if has_starts {
+                    body.push(format!("selp.f32 {a}, {ZERO}, {a}, %p_first;"));
+                }
+            }
+        };
+        if spec.has_starts {
+            self.emit_turn_starts(body, |body, i| {
+                body.push("setp.ne.u32 %p_first, %r_first, 0;".into());
+                emit_decay(body, i as usize, true);
+            });
+        } else {
+            for i in 0..turn {
+                emit_decay(body, i, false);
+            }
+        }
+    }
+
+    /// Loads the turn's log decays into `as_` (`vec × turn`): channel-wise (`gate_group == 1`)
+    /// or group-wise (`gate_group > 1`, hoisting `div.u32` once per lane instead of per token).
+    fn emit_turn_gate_loads(&self, body: &mut Vec<String>, as_: &[Vec<String>]) {
+        let spec = self.spec;
+        let group = spec.gate_group;
         if group == 1 {
-            emit_token_ptr(body, "%rd_g", "%r_t", spec.channels, "%rd_c", bytes);
-            emit_lanes_load(body, gates, spec.gate_dtype, "%p_ld");
+            self.emit_turn_stream_loads(body, "%rd_g", as_, spec.channels, "%rd_c", spec.gate_dtype);
             return;
         }
+        let g_stride = spec.channels / group;
         let shared = group.is_multiple_of(self.layout.vec);
-        for (v, gate) in gates.iter().enumerate() {
-            if shared && v > 0 {
-                body.push(format!("mov.f32 {gate}, {};", gates[0]));
-                continue;
+        if shared {
+            body.push(format!("div.u32 %r_gc, %r_c, {group}; cvt.u64.u32 %rd_gc, %r_gc;"));
+            self.emit_turn_stream_loads(body, "%rd_g", &as_[..1], g_stride, "%rd_gc", spec.gate_dtype);
+            for lane in &as_[1..] {
+                for (dst, src) in lane.iter().zip(&as_[0]) {
+                    body.push(format!("mov.f32 {dst}, {src};"));
+                }
             }
-            body.push(format!("add.u32 %r_gc, %r_c, {v};"));
-            body.push(format!("div.u32 %r_gc, %r_gc, {group};"));
-            body.push("cvt.u64.u32 %rd_gc, %r_gc;".into());
-            emit_token_ptr(body, "%rd_g", "%r_t", spec.channels / group, "%rd_gc", bytes);
-            emit_lanes_load(body, std::slice::from_ref(gate), spec.gate_dtype, "%p_ld");
+        } else {
+            for (v, lane) in as_.iter().enumerate() {
+                if v > 0
+                    && self.layout.vec.is_multiple_of(group)
+                    && !v.is_multiple_of(group as usize)
+                {
+                    let src_lane = &as_[v - (v % group as usize)];
+                    for (dst, src) in lane.iter().zip(src_lane) {
+                        body.push(format!("mov.f32 {dst}, {src};"));
+                    }
+                    continue;
+                }
+                if v == 0 {
+                    body.push(format!("div.u32 %r_gc, %r_c, {group}; cvt.u64.u32 %rd_gc, %r_gc;"));
+                } else {
+                    body.push(format!("add.u32 %r_gc, %r_c, {v}; div.u32 %r_gc, %r_gc, {group}; cvt.u64.u32 %rd_gc, %r_gc;"));
+                }
+                self.emit_turn_stream_loads(body, "%rd_g", std::slice::from_ref(lane), g_stride, "%rd_gc", spec.gate_dtype);
+            }
         }
     }
 
@@ -1545,14 +1625,19 @@ impl WalkBody<'_> {
         self.emit_entering_ptr(body, Part::Entering.register(), 1);
         emit_lanes_store(body, &state, ReductionIoDType::F32, "%p_live");
         self.emit_turns(body, "W", self.layout.turns, |body| {
+            let turn = self.layout.turn as usize;
             self.emit_turn_loads(body, Some(&xs[..]), &as_, None);
-            for i in 0..self.layout.turn as usize {
+            emit_turn_base_el(body, "%r_tk", spec.channels, "%rd_c");
+            for i in 0..turn {
                 for v in 0..self.layout.vec as usize {
                     body.push(format!("fma.rn.f32 {0}, {1}, {0}, {2};", state[v], as_[v][i], xs[v][i]));
                 }
                 self.emit_token(body, i as u32);
-                emit_token_ptr(body, Part::Tokens.register(), "%r_t", spec.channels, "%rd_c", spec.io_dtype.element_bytes());
+                emit_el_ptr(body, Part::Tokens.register(), spec.io_dtype.element_bytes());
                 emit_lanes_store(body, &state, spec.io_dtype, "%p_ld");
+                if i + 1 < turn {
+                    body.push(format!("add.u64 %rd_el, %rd_el, {};", spec.channels));
+                }
             }
         });
         if self.layout.spans == 1 {
@@ -1592,6 +1677,10 @@ impl WalkBody<'_> {
                     body.push(format!("mov.f32 {}, %f_w;", xs[v][i]));
                 }
             }
+            emit_turn_base_el(body, "%r_tk", spec.channels, "%rd_c");
+            if turn > 1 {
+                body.push(format!("add.u64 %rd_el, %rd_el, {};", u64::from((turn - 1) as u32) * u64::from(spec.channels)));
+            }
             for i in (0..turn).rev() {
                 for v in 0..vec {
                     body.push(format!("add.f32 {0}, {0}, {1};", carry[v], dys[v][i]));
@@ -1599,13 +1688,16 @@ impl WalkBody<'_> {
                     body.push(format!("mul.f32 {0}, {0}, {1};", grad[v], as_[v][i]));
                 }
                 self.emit_token(body, i as u32);
-                emit_token_ptr(body, Part::Tokens.register(), "%r_t", spec.channels, "%rd_c", spec.io_dtype.element_bytes());
+                emit_el_ptr(body, Part::Tokens.register(), spec.io_dtype.element_bytes());
                 emit_lanes_store(body, &carry, spec.io_dtype, "%p_ld");
                 if grouped {
                     self.emit_share(body, &grad, i as u32);
                 } else {
-                    emit_token_ptr(body, "%rd_dg", "%r_t", spec.channels, "%rd_c", spec.gate_dtype.element_bytes());
+                    emit_el_ptr(body, "%rd_dg", spec.gate_dtype.element_bytes());
                     emit_lanes_store(body, &grad, spec.gate_dtype, "%p_ld");
+                }
+                if i > 0 {
+                    body.push(format!("sub.u64 %rd_el, %rd_el, {};", spec.channels));
                 }
                 for v in 0..vec {
                     body.push(format!("mul.f32 {0}, {0}, {1};", carry[v], as_[v][i]));
@@ -1825,6 +1917,7 @@ mod tests {
             (1, 7, 64, false, 1, 0),
             (3, 64, 32, true, 1, 0),
             (2, 200, 96, true, 32, 0),
+            (1, 48, 64, false, 2, 0),
             (1, 90, 96, false, 3, 48),
             (2, 50, 200, true, 100, 0),
             (1, 33, 1024, true, 512, 0),
