@@ -441,8 +441,10 @@ fn try_split_row_norm(
                 && matches!(u.op, Op::Convert)
                 && u.operands.len() == 1
                 && u.results.len() == 1
-                && graph.value_shape(u.results[0]).dtype.is_float()
-                && graph.value_shape(u.results[0]).dtype.to_hook_dtype().is_some();
+                && matches!(
+                    graph.value_shape(u.results[0]).dtype,
+                    Dtype::F32 | Dtype::Bf16 | Dtype::F16 | Dtype::F8E4M3Fn
+                );
             if is_identity_view || is_float_cast {
                 let res = u.results[0];
                 if index.is_graph_output(res) {
@@ -1891,11 +1893,14 @@ fn build_norm_prologue_hook(
         b.binary(Binary::Mul, x, mult).ok()?
     };
 
-    let y = if target_dtype != out_dtype && out_dtype != Dtype::F32 {
+    let mut y = if target_dtype != out_dtype && out_dtype != Dtype::F32 {
         b.round(out_hdt, y).ok()?
     } else {
         y
     };
+    if target_dtype == Dtype::F8E4M3Fn && out_dtype != Dtype::F8E4M3Fn {
+        y = crate::hook_build::emit_non_saturating_e4m3_round(&mut b, y)?;
+    }
     b.output(y, target_hdt).ok()?;
     let program = b.finish().ok()?;
     Some(CompiledHook {

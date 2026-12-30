@@ -38,7 +38,7 @@ use rime_ptx::codegen::hooks::{
 };
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
-use rime_ptx::codegen::tma::BufferContract;
+use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding};
 
 use crate::hook_build::{
     CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
@@ -3542,9 +3542,12 @@ fn plan_and_validate_existing_gemm(
     req: GemmPlanRequest,
     opts: GemmLaunchOptions,
     hooks: Hooks<'_>,
+    out_tensor_scale_bits: Option<u32>,
 ) -> Option<(PlannedGemmKernel, PairMode)> {
     let planned = plan_gemm_launch_full(target, req, opts, hooks)?;
-    planned.validate_node(graph, node, target).then(|| planned.into_launch())
+    planned
+        .validate_node(graph, node, target, out_tensor_scale_bits)
+        .then(|| planned.into_launch())
 }
 
 struct PlannedPairFinish {
@@ -3583,8 +3586,15 @@ impl PlannedGemm {
 
     /// Validates an existing composite `node`'s operands and results directly against the planned
     /// [`FormalKernelAbi`] (`eval_launch`), checking exact buffer dtypes/shapes, scale and hook
-    /// side contracts, full operand coverage across split-K pairs, launch grid, and TMA specs.
-    fn validate_node(&self, graph: &Graph, node: &crate::ir::Node, target: NvidiaTargetFacts) -> bool {
+    /// side contracts, free output tensor-scale scalar bindings, full operand coverage across
+    /// split-K pairs, launch grid, and TMA specs.
+    fn validate_node(
+        &self,
+        graph: &Graph,
+        node: &crate::ir::Node,
+        target: NvidiaTargetFacts,
+        out_tensor_scale_bits: Option<u32>,
+    ) -> bool {
         let Some(args) = node
             .operands
             .iter()
@@ -3602,6 +3612,8 @@ impl PlannedGemm {
             return false;
         };
         let sm = target.target_sm;
+        let finish_scale = out_tensor_scale_bits.map(KernelParamBinding::ScalarF32Bits);
+        let finish_scalars = finish_scale.as_slice();
         if let Some(pair) = &self.pair {
             let mut covered = vec![false; args.len()];
             let mut select = |indices: &[u32]| -> Option<Vec<BufferContract>> {
@@ -3623,9 +3635,16 @@ impl PlannedGemm {
             };
             covered.into_iter().all(|c| c)
                 && self.launch.formal_abi.eval_launch(sm, &sums_args, &[], &[], Some(&[])).is_ok()
-                && pair.finish.formal_abi.eval_launch(sm, &finish_args, &rets, &[], Some(&[])).is_ok()
+                && pair
+                    .finish
+                    .formal_abi
+                    .eval_launch(sm, &finish_args, &rets, finish_scalars, Some(&[]))
+                    .is_ok()
         } else {
-            self.launch.formal_abi.eval_launch(sm, &args, &rets, &[], Some(&[])).is_ok()
+            self.launch
+                .formal_abi
+                .eval_launch(sm, &args, &rets, finish_scalars, Some(&[]))
+                .is_ok()
         }
     }
 }
@@ -3671,7 +3690,7 @@ fn try_fuse_existing_product(
     let mut gather_mode = GemmGatherMode::None;
     let mut launch_opts = GemmLaunchOptions::plain(DEFAULT_B_LAYOUT_KN);
     let mut controls = GemmControls::default();
-    let mut has_static_out_tensor_scale = false;
+    let mut out_tensor_scale_bits: Option<u32> = None;
 
     for (k, v) in orig_attrs {
         if controls.parse_attr(k.as_str(), v, !grouped, !grouped)?
@@ -3684,10 +3703,11 @@ fn try_fuse_existing_product(
             "hook" | "prologue_a_packing" | "inplace_side" => return None,
             "out_tensor_scale" => {
                 let AttrVal::F64(f) = v else { return None };
-                if grouped || !f.is_finite() || *f <= 0.0 {
+                let f32_val = *f as f32;
+                if grouped || !f32_val.is_finite() || f32_val <= 0.0 {
                     return None;
                 }
-                has_static_out_tensor_scale = true;
+                out_tensor_scale_bits = Some(f32_val.to_bits());
             }
             "has_out_tensor_scale_buf" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -3895,13 +3915,19 @@ fn try_fuse_existing_product(
         return None;
     }
     let is_nvfp4_out = matches!(bare_out_dtype, GemmOutputDType::NvFp4);
-    if has_static_out_tensor_scale && (!is_nvfp4_out || launch_opts.epilogue_scales.has_out_tensor_scale_buf) {
+    if out_tensor_scale_bits.is_some()
+        && (!is_nvfp4_out || launch_opts.epilogue_scales.has_out_tensor_scale_buf)
+    {
         return None;
     }
     if launch_opts.epilogue_scales.has_out_tensor_scale_buf && !is_nvfp4_out {
         return None;
     }
-    if is_nvfp4_out && !grouped && !has_static_out_tensor_scale && !launch_opts.epilogue_scales.has_out_tensor_scale_buf {
+    if is_nvfp4_out
+        && !grouped
+        && out_tensor_scale_bits.is_none()
+        && !launch_opts.epilogue_scales.has_out_tensor_scale_buf
+    {
         return None;
     }
     let out_tiled_scales = if bare_out_dtype.is_block_quant() {
@@ -3967,8 +3993,15 @@ fn try_fuse_existing_product(
         options.accurate || controls.accurate,
         if grouped { 0 } else { controls.requested_splits },
     );
-    let (bare_planned, bare_mode) =
-        plan_and_validate_existing_gemm(graph, node, target, bare_req, launch_opts, bare_hooks)?;
+    let (bare_planned, bare_mode) = plan_and_validate_existing_gemm(
+        graph,
+        node,
+        target,
+        bare_req,
+        launch_opts,
+        bare_hooks,
+        out_tensor_scale_bits,
+    )?;
 
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
     for (variant_ord, use_flags) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
@@ -4301,8 +4334,15 @@ fn try_fuse_grouped_tgmm(
         round_pre_act: false,
     };
     let bare_req = make_req(bare_out_dtype, false, controls.requested_splits);
-    let (bare_planned, bare_mode) =
-        plan_and_validate_existing_gemm(graph, node, target, bare_req, launch_opts, bare_hooks)?;
+    let (bare_planned, bare_mode) = plan_and_validate_existing_gemm(
+        graph,
+        node,
+        target,
+        bare_req,
+        launch_opts,
+        bare_hooks,
+        None,
+    )?;
     let bare_splits = bare_planned.launch_plan.as_ref()?.splits;
     let elem_idx = if groups_u64 > 1 {
         HookIndex { group: true, row: HookAxis::EACH, col: HookAxis::EACH }
