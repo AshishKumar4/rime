@@ -7107,6 +7107,7 @@ mod tests {
             ("sm86_f32_steep_then_mild", TargetSm::Sm86, ReductionIoDType::F32, 16, 16, 70, Regime::SteepThenMild, ChunkReadout::After, false, true),
             ("sm86_f32_decay_bound", TargetSm::Sm86, ReductionIoDType::F32, 16, 16, 70, Regime::DecayBound, ChunkReadout::After, false, false),
             ("sm86_f32_spread_gates", TargetSm::Sm86, ReductionIoDType::F32, 16, 16, 70, Regime::SpreadGates, ChunkReadout::After, false, false),
+            ("sm86_f32_acc_spread_gates", TargetSm::Sm86, ReductionIoDType::F32, 16, 16, 70, Regime::SpreadGates, ChunkReadout::After, true, false),
             ("sm86_f32_aligned_keys", TargetSm::Sm86, ReductionIoDType::F32, 16, 16, 70, Regime::AlignedKeys, ChunkReadout::After, false, false),
             ("sm86_f32_resets_on_edges", TargetSm::Sm86, ReductionIoDType::F32, 16, 16, 70, Regime::ResetsOnEdges, ChunkReadout::After, false, false),
             ("sm86_f32_acc_decays_near_zero", TargetSm::Sm86, ReductionIoDType::F32, 16, 16, 64, Regime::DecaysNearZero, ChunkReadout::After, true, false),
@@ -7179,37 +7180,30 @@ mod tests {
                 }
             }
 
-            let mk_spec = |kind: RecurrenceKernelKind, step_decay: bool| ChunkRecurrenceBwdSpec {
-                requested_key_heads: 1,
-                requested_chunks: if packed { nc as u32 } else { 0 },
-                gated: matches!(kind, RecurrenceKernelKind::ChunkState),
-                readout: if matches!(kind, RecurrenceKernelKind::ChunkState) { ChunkReadout::After } else { readout },
-                step_decay,
-                ..ChunkRecurrenceBwdSpec::plain(
-                    sm,
-                    io,
-                    RecurrencePlanRequest {
-                        kind,
-                        dtype: io.to_mma_dtype(),
-                        decay: DecayKind::PerHead,
-                        delta_rule: false,
-                        batch: 1,
-                        seq_len: t as u32,
-                        num_heads: 1,
-                        key_dim: dk as u32,
-                        value_dim: dv as u32,
-                        conv_width: 0,
-                        has_skip: false,
-                        has_state_in: matches!(kind, RecurrenceKernelKind::ChunkState),
-                        has_state_out: matches!(kind, RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh),
-                        has_silu: false,
-                        has_bias: false,
-                        accurate,
-                        uses_pdl: false,
-                        requested_chunk_size: 0,
-                        requested_value_block: 0,
-                    },
-                )
+            let mk_spec = |kind: RecurrenceKernelKind, step_decay: bool| {
+                let base = wu_spec(sm, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
+                ChunkRecurrenceBwdSpec {
+                    requested_key_heads: 1,
+                    requested_chunks: if packed { nc as u32 } else { 0 },
+                    gated: matches!(kind, RecurrenceKernelKind::ChunkState),
+                    readout: if matches!(kind, RecurrenceKernelKind::ChunkState) { ChunkReadout::After } else { readout },
+                    step_decay,
+                    ..ChunkRecurrenceBwdSpec::plain(
+                        sm,
+                        io,
+                        RecurrencePlanRequest {
+                            kind,
+                            dtype: io.to_mma_dtype(),
+                            delta_rule: false,
+                            batch: 1,
+                            num_heads: 1,
+                            has_state_in: matches!(kind, RecurrenceKernelKind::ChunkState),
+                            has_state_out: matches!(kind, RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh),
+                            accurate,
+                            ..base.req
+                        },
+                    )
+                }
             };
             let with_table = |names: &[&'static str], mut bufs: Vec<Vec<u8>>| {
                 let mut n = names.to_vec();
@@ -7270,9 +7264,11 @@ mod tests {
             // (matching single-fp32 `dA_cumsum`), and exact `a_step` everywhere else.
             let a_ref: Vec<f64> = if matches!(regime, Regime::SteepThenMild) {
                 (0..t).map(|i| {
-                    if i % c == 0 || starts[i] { a_step[i] }
-                    else if a_step[i] <= -500.0 { a_step[i] }
-                    else { (f64::from(g_b2[i]) - f64::from(g_b2[i - 1])) * ln2 }
+                    if i % c == 0 || starts[i] || a_step[i] <= -500.0 {
+                        a_step[i]
+                    } else {
+                        (f64::from(g_b2[i]) - f64::from(g_b2[i - 1])) * ln2
+                    }
                 }).collect()
             } else {
                 a_step.clone()
@@ -7282,16 +7278,22 @@ mod tests {
             );
 
             let want_rate: f64 = want_dg.iter().zip(&beta).map(|(&dg, &b)| dg * f64::from(b)).sum();
+            let rate_l1: f64 = want_dg.iter().zip(&beta).map(|(&dg, &b)| (dg * f64::from(b)).abs()).sum();
             let got_rate: f64 = got_dg.iter().zip(&beta).map(|(&dg, &b)| f64::from(dg) * f64::from(b)).sum();
             let tol = match (io, accurate) {
                 (ReductionIoDType::F32, true) => 5e-5,
                 (ReductionIoDType::F32, false) => 5e-3,
                 _ => 2.5e-2,
             };
-            let rate_err = (got_rate - want_rate).abs() / want_rate.abs().max(1e-30);
+            // On accurate IEEE FP32 check raw relative error against `|want_rate|`; on low-precision
+            // TF32/BF16/F16 normalize by `rate_l1 = sum |dg_i * beta_i|` so random-sign cancellation
+            // across 70 tokens does not amplify a 1-ULP mantissa error while preserving full sensitivity
+            // to steep-decay cancellation (where `rate_l1` itself is `~1e-13`).
+            let rate_denom = if accurate { want_rate.abs() } else { rate_l1 }.max(1e-30);
+            let rate_err = (got_rate - want_rate).abs() / rate_denom;
             assert!(
                 rate_err <= tol,
-                "{label}: step_decay d_rate = {got_rate:e}, float64 = {want_rate:e}, rel_err = {rate_err:e} > {tol:e}"
+                "{label}: step_decay d_rate = {got_rate:e}, float64 = {want_rate:e}, l1 = {rate_l1:e}, rel_err = {rate_err:e} > {tol:e}"
             );
             let dg_scale = want_dg.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-30);
             for (i, (&gval, &wval)) in got_dg.iter().zip(&want_dg).enumerate() {
@@ -7345,6 +7347,7 @@ mod tests {
             dout[dv] = 1.0;
             let mut g_b2 = vec![-26.0f32; t];
             g_b2[0] = 0.0;
+            let base = wu_spec(TargetSm::Sm86, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
             let spec = ChunkRecurrenceBwdSpec {
                 requested_key_heads: 1,
                 step_decay: true,
@@ -7354,23 +7357,10 @@ mod tests {
                     RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         dtype: MmaDType::F16,
-                        decay: DecayKind::PerHead,
                         delta_rule: false,
                         batch: 1,
-                        seq_len: t as u32,
                         num_heads: 1,
-                        key_dim: dk as u32,
-                        value_dim: dv as u32,
-                        conv_width: 0,
-                        has_skip: false,
-                        has_state_in: false,
-                        has_state_out: false,
-                        has_silu: false,
-                        has_bias: false,
-                        accurate: false,
-                        uses_pdl: false,
-                        requested_chunk_size: 0,
-                        requested_value_block: 0,
+                        ..base.req
                     },
                 )
             };
