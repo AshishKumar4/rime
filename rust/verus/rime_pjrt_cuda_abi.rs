@@ -37,7 +37,7 @@ fn verify_driver_floor_and_ptx_monotonicity(v1: i32, v2: i32) {
 
     let p1 = driver_ptx_for_cuda_version(v1);
     let p2 = driver_ptx_for_cuda_version(v2);
-    if v1 >= SPEC_MIN_CUDA_DRIVER_VERSION && v1 <= v2 {
+    if v1 >= floor && v1 <= v2 {
         proof {
             lemma_ptx_version_monotone(v1 as int, v2 as int);
         }
