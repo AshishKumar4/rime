@@ -4254,14 +4254,24 @@ private theorem try_prefill_candidate_spec
   exact try_prefill_candidate_walk_spec facts is_bwd dtype mask block_q block_kv head_dim value_dim stages
     keeps staged values_in_key makes split accurate (walksOneTile is_bwd mask block_q.val block_kv.val)
 
+unseal Result in
+private theorem spec_eq_ok {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ P ⦄) :
+    ∃ v, m = ok v ∧ P v := by
+  cases m using Result.cases with
+  | ret v => exact ⟨v, rfl, (WP.spec_ok v).mp h⟩
+  | vis _ _ => exact absurd h (by simp)
+  | div => exact absurd h (by simp)
+
+private theorem ok_inj {α : Type} {a b : α} (h : (ok a : Result α) = ok b) : a = b := by
+  have h1 : (ok a : Result α) ⦃ x => x = a ⦄ := (WP.spec_ok a).mpr rfl
+  rw [h, WP.spec_ok] at h1
+  exact h1.symm
+
 private theorem wp_spec_with_eq {α : Type} {m : Result α} {P : α → Prop}
     (h : m ⦃ P ⦄) : m ⦃ x => P x ∧ m = ok x ⦄ := by
-  cases hm : m with
-  | ok v =>
-    rw [hm, WP.spec_ok] at h ⊢
-    exact ⟨h, rfl⟩
-  | fail _ => simp [hm] at h
-  | div => simp [hm] at h
+  obtain ⟨v, hm, hv⟩ := spec_eq_ok h
+  rw [hm, WP.spec_ok]
+  exact ⟨hv, rfl⟩
 
 /-- `decode_packed_heads` always succeeds and returns at least 1. -/
 private theorem decode_packed_heads_pos (gqa_ratio rows : Std.U32) :
@@ -4311,248 +4321,95 @@ private theorem decode_kv_splits_spec
       1 ≤ k.val ∧ (req.kind = .DecodeDirect → k.val = 1) ∧
       (req.kind = .DecodeSplitKv → req.requested_splits.val > 0 → k = req.requested_splits) ⦄ := by
   unfold codegen.attention.plan.decode_kv_splits
-  cases hkind : req.kind <;> dsimp only
-  · -- PrefillForward
+  have hdir :
+      (match req.kind with
+       | .PrefillForward => ok false
+       | .PrefillBackward => ok false
+       | .DecodeSplitKv => ok false
+       | .DecodeMerge => ok false
+       | .DecodeDirect => ok true) ⦃ b => b = true ↔ req.kind = .DecodeDirect ⦄ := by
+    cases req.kind <;> simp
+  apply WP.spec_bind hdir
+  intro b hb
+  by_cases hbt : b = true
+  · simp only [hbt, ↓reduceIte, WP.spec_ok]
+    have hd : req.kind = .DecodeDirect := hb.mp hbt
+    exact ⟨by decide, fun _ => by decide, fun h => by rw [hd] at h; cases h⟩
+  · simp only [hbt, ↓reduceIte]
+    have hnd : req.kind ≠ .DecodeDirect := fun h => hbt (hb.mpr h)
     by_cases hreq : req.requested_splits > 0#u32
     · simp only [hreq, ↓reduceIte, WP.spec_ok]
-      exact ⟨by scalar_tac, fun h => by cases h, fun h => by cases h⟩
+      exact ⟨by scalar_tac, fun h => absurd h hnd, fun _ _ => rfl⟩
     · simp only [hreq, ↓reduceIte]
-      apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-      · by_cases hp : packed > 0#u32
-        · simp only [hp, ↓reduceIte]; step*; trivial
-        · simp only [hp, ↓reduceIte, WP.spec_ok]
-      intro tile_tokens _
-      by_cases h0 : tile_tokens = 0#u32
-      · simp only [h0, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-      · simp only [h0, ↓reduceIte]
+      have hreq0 : ¬(req.requested_splits.val > 0) := by scalar_tac
+      by_cases hp : packed = 0#u32
+      · simp only [hp, ↓reduceIte, WP.spec_ok]
+        exact ⟨by decide, fun h => absurd h hnd, fun _ h => absurd h hreq0⟩
+      · simp only [hp, ↓reduceIte]
         by_cases hsq : req.seq_q = 0#u32
-        · simp only [hsq, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
+        · simp only [hsq, ↓reduceIte, WP.spec_ok]
+          exact ⟨by decide, fun h => absurd h hnd, fun _ h => absurd h hreq0⟩
         · simp only [hsq, ↓reduceIte]
           by_cases hskv : req.seq_kv = 0#u32
-          · simp only [hskv, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
+          · simp only [hskv, ↓reduceIte, WP.spec_ok]
+            exact ⟨by decide, fun h => absurd h hnd, fun _ h => absurd h hreq0⟩
           · simp only [hskv, ↓reduceIte]
             by_cases hbkv : block_kv = 0#u32
-            · simp only [hbkv, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-            · simp only [hbkv, ↓reduceIte, lift, bind_ok]
-              have htok_pos : (UScalar.cast .U64 tile_tokens).val ≠ 0 := by scalar_tac
-              have hseq_pos : 1 ≤ (UScalar.cast .U64 req.seq_q).val := by scalar_tac
-              step as ⟨i1, hi1⟩
-              step as ⟨i3, hi3⟩
-              have hi3_le : i3.val ≤ i1.val := by rw [hi3]; exact Nat.div_le_self _ _
-              step as ⟨q_tiles, _⟩
-              apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-              · by_cases hgt : packed > 1#u32
-                · simp only [hgt, ↓reduceIte]; step*; trivial
-                · simp only [hgt, ↓reduceIte, WP.spec_ok]
-              intro groups _
-              step as ⟨q_blks, _⟩
-              apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-              · split <;> simp only [WP.spec_ok]
-              intro heads _
-              step as ⟨part_ctas⟩
-              step as ⟨c1, _⟩
-              step as ⟨c2, _⟩
-              step as ⟨ctas, _⟩
-              have hskv_pos : 1 ≤ req.seq_kv.val := by scalar_tac
-              have hbkv_pos : 1 ≤ block_kv.val := by scalar_tac
-              step as ⟨i12, hi12⟩
-              step as ⟨i13, hi13⟩
-              have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
-              have hseq_le : req.seq_kv.val ≤ U32.max := by scalar_tac
-              have htiles_fit : i13.val + 1 ≤ U32.max := by omega
-              step as ⟨tiles, _⟩
-              apply WP.spec_bind (u32_saturating_mul_spec facts.multiprocessors 2#u32)
-              intro wave _
-              apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ wave)
-              intro k hk
-              exact ⟨hk.1, fun h => by cases h, fun h => by cases h⟩
-  · -- PrefillBackward
-    by_cases hreq : req.requested_splits > 0#u32
-    · simp only [hreq, ↓reduceIte, WP.spec_ok]
-      exact ⟨by scalar_tac, fun h => by cases h, fun h => by cases h⟩
-    · simp only [hreq, ↓reduceIte]
-      apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-      · by_cases hp : packed > 0#u32
-        · simp only [hp, ↓reduceIte]; step*; trivial
-        · simp only [hp, ↓reduceIte, WP.spec_ok]
-      intro tile_tokens _
-      by_cases h0 : tile_tokens = 0#u32
-      · simp only [h0, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-      · simp only [h0, ↓reduceIte]
-        by_cases hsq : req.seq_q = 0#u32
-        · simp only [hsq, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-        · simp only [hsq, ↓reduceIte]
-          by_cases hskv : req.seq_kv = 0#u32
-          · simp only [hskv, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-          · simp only [hskv, ↓reduceIte]
-            by_cases hbkv : block_kv = 0#u32
-            · simp only [hbkv, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-            · simp only [hbkv, ↓reduceIte, lift, bind_ok]
-              have htok_pos : (UScalar.cast .U64 tile_tokens).val ≠ 0 := by scalar_tac
-              have hseq_pos : 1 ≤ (UScalar.cast .U64 req.seq_q).val := by scalar_tac
-              step as ⟨i1, hi1⟩
-              step as ⟨i3, hi3⟩
-              have hi3_le : i3.val ≤ i1.val := by rw [hi3]; exact Nat.div_le_self _ _
-              step as ⟨q_tiles, _⟩
-              apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-              · by_cases hgt : packed > 1#u32
-                · simp only [hgt, ↓reduceIte]; step*; trivial
-                · simp only [hgt, ↓reduceIte, WP.spec_ok]
-              intro groups _
-              step as ⟨q_blks, _⟩
-              apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-              · split <;> simp only [WP.spec_ok]
-              intro heads _
-              step as ⟨part_ctas⟩
-              step as ⟨c1, _⟩
-              step as ⟨c2, _⟩
-              step as ⟨ctas, _⟩
-              have hskv_pos : 1 ≤ req.seq_kv.val := by scalar_tac
-              have hbkv_pos : 1 ≤ block_kv.val := by scalar_tac
-              step as ⟨i12, hi12⟩
-              step as ⟨i13, hi13⟩
-              have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
-              have hseq_le : req.seq_kv.val ≤ U32.max := by scalar_tac
-              have htiles_fit : i13.val + 1 ≤ U32.max := by omega
-              step as ⟨tiles, _⟩
-              apply WP.spec_bind (u32_saturating_mul_spec facts.multiprocessors 2#u32)
-              intro wave _
-              apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ wave)
-              intro k hk
-              exact ⟨hk.1, fun h => by cases h, fun h => by cases h⟩
-  · -- DecodeSplitKv
-    by_cases hreq : req.requested_splits > 0#u32
-    · simp only [hreq, ↓reduceIte, WP.spec_ok]
-      exact ⟨by scalar_tac, fun h => by cases h, fun _ _ => rfl⟩
-    · simp only [hreq, ↓reduceIte]
-      apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-      · by_cases hp : packed > 0#u32
-        · simp only [hp, ↓reduceIte]; step*; trivial
-        · simp only [hp, ↓reduceIte, WP.spec_ok]
-      intro tile_tokens _
-      by_cases h0 : tile_tokens = 0#u32
-      · simp only [h0, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun _ hpos => absurd hpos (by scalar_tac)⟩
-      · simp only [h0, ↓reduceIte]
-        by_cases hsq : req.seq_q = 0#u32
-        · simp only [hsq, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun _ hpos => absurd hpos (by scalar_tac)⟩
-        · simp only [hsq, ↓reduceIte]
-          by_cases hskv : req.seq_kv = 0#u32
-          · simp only [hskv, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun _ hpos => absurd hpos (by scalar_tac)⟩
-          · simp only [hskv, ↓reduceIte]
-            by_cases hbkv : block_kv = 0#u32
-            · simp only [hbkv, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun _ hpos => absurd hpos (by scalar_tac)⟩
-            · simp only [hbkv, ↓reduceIte, lift, bind_ok]
-              have htok_pos : (UScalar.cast .U64 tile_tokens).val ≠ 0 := by scalar_tac
-              have hseq_pos : 1 ≤ (UScalar.cast .U64 req.seq_q).val := by scalar_tac
-              step as ⟨i1, hi1⟩
-              step as ⟨i3, hi3⟩
-              have hi3_le : i3.val ≤ i1.val := by rw [hi3]; exact Nat.div_le_self _ _
-              step as ⟨q_tiles, _⟩
-              apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-              · by_cases hgt : packed > 1#u32
-                · simp only [hgt, ↓reduceIte]; step*; trivial
-                · simp only [hgt, ↓reduceIte, WP.spec_ok]
-              intro groups _
-              step as ⟨q_blks, _⟩
-              apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-              · split <;> simp only [WP.spec_ok]
-              intro heads _
-              step as ⟨part_ctas⟩
-              step as ⟨c1, _⟩
-              step as ⟨c2, _⟩
-              step as ⟨ctas, _⟩
-              have hskv_pos : 1 ≤ req.seq_kv.val := by scalar_tac
-              have hbkv_pos : 1 ≤ block_kv.val := by scalar_tac
-              step as ⟨i12, hi12⟩
-              step as ⟨i13, hi13⟩
-              have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
-              have hseq_le : req.seq_kv.val ≤ U32.max := by scalar_tac
-              have htiles_fit : i13.val + 1 ≤ U32.max := by omega
-              step as ⟨tiles, _⟩
-              apply WP.spec_bind (u32_saturating_mul_spec facts.multiprocessors 2#u32)
-              intro wave _
-              apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ wave)
-              intro k hk
-              exact ⟨hk.1, fun h => by cases h, fun _ hpos => absurd hpos (by scalar_tac)⟩
-  · -- DecodeMerge
-    by_cases hreq : req.requested_splits > 0#u32
-    · simp only [hreq, ↓reduceIte, WP.spec_ok]
-      exact ⟨by scalar_tac, fun h => by cases h, fun h => by cases h⟩
-    · simp only [hreq, ↓reduceIte]
-      apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-      · by_cases hp : packed > 0#u32
-        · simp only [hp, ↓reduceIte]; step*; trivial
-        · simp only [hp, ↓reduceIte, WP.spec_ok]
-      intro tile_tokens _
-      by_cases h0 : tile_tokens = 0#u32
-      · simp only [h0, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-      · simp only [h0, ↓reduceIte]
-        by_cases hsq : req.seq_q = 0#u32
-        · simp only [hsq, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-        · simp only [hsq, ↓reduceIte]
-          by_cases hskv : req.seq_kv = 0#u32
-          · simp only [hskv, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-          · simp only [hskv, ↓reduceIte]
-            by_cases hbkv : block_kv = 0#u32
-            · simp only [hbkv, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, fun h => by cases h, fun h => by cases h⟩
-            · simp only [hbkv, ↓reduceIte, lift, bind_ok]
-              have htok_pos : (UScalar.cast .U64 tile_tokens).val ≠ 0 := by scalar_tac
-              have hseq_pos : 1 ≤ (UScalar.cast .U64 req.seq_q).val := by scalar_tac
-              step as ⟨i1, hi1⟩
-              step as ⟨i3, hi3⟩
-              have hi3_le : i3.val ≤ i1.val := by rw [hi3]; exact Nat.div_le_self _ _
-              step as ⟨q_tiles, _⟩
-              apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-              · by_cases hgt : packed > 1#u32
-                · simp only [hgt, ↓reduceIte]; step*; trivial
-                · simp only [hgt, ↓reduceIte, WP.spec_ok]
-              intro groups _
-              step as ⟨q_blks, _⟩
-              apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-              · split <;> simp only [WP.spec_ok]
-              intro heads _
-              step as ⟨part_ctas⟩
-              step as ⟨c1, _⟩
-              step as ⟨c2, _⟩
-              step as ⟨ctas, _⟩
-              have hskv_pos : 1 ≤ req.seq_kv.val := by scalar_tac
-              have hbkv_pos : 1 ≤ block_kv.val := by scalar_tac
-              step as ⟨i12, hi12⟩
-              step as ⟨i13, hi13⟩
-              have hi13_le : i13.val ≤ i12.val := by rw [hi13]; exact Nat.div_le_self _ _
-              have hseq_le : req.seq_kv.val ≤ U32.max := by scalar_tac
-              have htiles_fit : i13.val + 1 ≤ U32.max := by omega
-              step as ⟨tiles, _⟩
-              apply WP.spec_bind (u32_saturating_mul_spec facts.multiprocessors 2#u32)
-              intro wave _
-              apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ wave)
-              intro k hk
-              exact ⟨hk.1, fun h => by cases h, fun h => by cases h⟩
-  · -- DecodeDirect
-    simp only [WP.spec_ok]
-    exact ⟨by decide, fun _ => by decide, fun h => by cases h⟩
+            · simp only [hbkv, ↓reduceIte, WP.spec_ok]
+              exact ⟨by decide, fun h => absurd h hnd, fun _ h => absurd h hreq0⟩
+            · simp only [hbkv, ↓reduceIte]
+              have hp_nz : packed.val ≠ 0 := by scalar_tac
+              step as ⟨tile_tokens, _⟩
+              by_cases h0 : tile_tokens = 0#u32
+              · simp only [h0, ↓reduceIte, WP.spec_ok]
+                exact ⟨by decide, fun h => absurd h hnd, fun _ h => absurd h hreq0⟩
+              · simp only [h0, ↓reduceIte, lift, bind_ok]
+                have htok_pos : (UScalar.cast .U64 tile_tokens).val ≠ 0 := by scalar_tac
+                have hseq_pos : 1 ≤ (UScalar.cast .U64 req.seq_q).val := by scalar_tac
+                step as ⟨i1, hi1⟩
+                step as ⟨i3, hi3⟩
+                have hi3_le : i3.val ≤ i1.val := by rw [hi3]; exact Nat.div_le_self _ _
+                step as ⟨q_tiles, _⟩
+                apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+                · by_cases hgt : packed > 1#u32
+                  · simp only [hgt, ↓reduceIte]
+                    step as ⟨_, _⟩
+                    trivial
+                  · simp only [hgt, ↓reduceIte, WP.spec_ok]
+                intro groups _
+                step as ⟨q_blks, _⟩
+                apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+                · split <;> simp only [WP.spec_ok]
+                intro heads _
+                step as ⟨part_ctas⟩
+                step as ⟨c1, _⟩
+                step as ⟨c2, _⟩
+                step as ⟨ctas, _⟩
+                have hskv_pos : 1 ≤ req.seq_kv.val := by scalar_tac
+                have hbkv_pos : 1 ≤ block_kv.val := by scalar_tac
+                step as ⟨i10, hi10⟩
+                step as ⟨i11, hi11⟩
+                have hi11_le : i11.val ≤ i10.val := by rw [hi11]; exact Nat.div_le_self _ _
+                have hseq_le : req.seq_kv.val ≤ U32.max := by scalar_tac
+                have htiles_fit : i11.val + 1 ≤ U32.max := by omega
+                step as ⟨tiles, _⟩
+                apply WP.spec_bind (u32_saturating_mul_spec facts.multiprocessors 2#u32)
+                intro wave _
+                apply WP.spec_mono (Rime.Facts.split_parts_spec _ tiles 1#u32 _ wave)
+                intro k hk
+                exact ⟨hk.1, fun h => absurd h hnd, fun _ h => absurd h hreq0⟩
 
-private def decodePackedVal (gqa block_q : Std.U32) : Std.U32 :=
-  match codegen.attention.plan.decode_packed_heads gqa block_q with
-  | .ok p => p
-  | _ => 1#u32
-
-private def decodeKvSplitsVal (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.legalize.NvidiaTargetFacts) (gqa packed block_q block_kv : Std.U32) : Nat :=
-  match codegen.attention.plan.decode_kv_splits req facts gqa packed block_q block_kv with
-  | .ok k => k.val
-  | _ => 1
-
-private def decodeOneWalk (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.legalize.NvidiaTargetFacts) (block_q block_kv : Std.U32) : Bool :=
+private def DecodeWalkOk (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (block_q block_kv : Std.U32)
+    (ow : Bool) : Prop :=
   if 0 < req.staged_key_bytes.val ∧ 0 < req.num_kv_heads.val then
-    match req.num_q_heads / req.num_kv_heads with
-    | .ok gqa =>
-      let packed := decodePackedVal gqa block_q
-      walksOneCachedTile req.mask (block_q.val / packed.val) block_kv.val
-        (decodeKvSplitsVal req facts gqa packed block_q block_kv)
-    | _ => false
-  else false
+    ∃ gqa packed kv_splits : Std.U32,
+      req.num_q_heads / req.num_kv_heads = ok gqa ∧
+      codegen.attention.plan.decode_packed_heads gqa block_q = ok packed ∧
+      codegen.attention.plan.decode_kv_splits req facts gqa packed block_q block_kv = ok kv_splits ∧
+      ow = walksOneCachedTile req.mask (block_q.val / packed.val) block_kv.val kv_splits.val
+  else
+    ow = false
 
 private def ReqCandOk
     (req : codegen.attention.plan.AttentionPlanRequest)
@@ -4560,10 +4417,11 @@ private def ReqCandOk
     (block_q block_kv stages : Std.U32)
     (res : codegen.attention.plan.PrefillResources) : Prop :=
   if is_bwd = false ∧ (req.kind = .DecodeDirect ∨ req.kind = .DecodeSplitKv) then
-    PrefillCandOkWalk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val
-      req.values_in_key req.makes req.split_grads req.accurate
-      (decodeOneWalk req facts block_q block_kv)
-      block_q block_kv req.head_dim req.value_dim stages res
+    ∃ ow : Bool,
+      DecodeWalkOk req facts block_q block_kv ow ∧
+      PrefillCandOkWalk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val
+        req.values_in_key req.makes req.split_grads req.accurate
+        ow block_q block_kv req.head_dim req.value_dim stages res
   else
     PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
       req.values_in_key req.makes req.split_grads req.accurate
@@ -4588,7 +4446,7 @@ private theorem reqCandOk_tile_overrides
       { req with page_size := ps, requested_block_q := rbq, requested_block_kv := rbkv, requested_stages := rst }
       facts is_bwd block_q block_kv stages res ↔
     ReqCandOk req facts is_bwd block_q block_kv stages res := by
-  simp only [ReqCandOk, decodeOneWalk, decodeKvSplitsVal, decode_kv_splits_tile_overrides]
+  simp only [ReqCandOk, DecodeWalkOk, decode_kv_splits_tile_overrides]
 
 @[step]
 private theorem try_req_candidate_spec
@@ -4600,100 +4458,72 @@ private theorem try_req_candidate_spec
       | .Err _ => True
       | .Ok res => ReqCandOk req facts is_bwd block_q block_kv stages res ⦄ := by
   unfold codegen.attention.plan.try_req_candidate
-  cases is_bwd
-  · cases hkind : req.kind
-    all_goals dsimp only
-    · -- PrefillForward
-      simpa [ReqCandOk, hkind] using
-        try_prefill_candidate_spec facts false req.dtype req.mask block_q block_kv req.head_dim req.value_dim
-          stages req.keeps_probabilities req.staged_key_bytes req.values_in_key req.makes req.split_grads req.accurate
-    · -- PrefillBackward
-      simpa [ReqCandOk, hkind] using
-        try_prefill_candidate_spec facts false req.dtype req.mask block_q block_kv req.head_dim req.value_dim
-          stages req.keeps_probabilities req.staged_key_bytes req.values_in_key req.makes req.split_grads req.accurate
-    · -- DecodeSplitKv
-      have hd_cond : (false = false ∧ (req.kind = .DecodeDirect ∨ req.kind = .DecodeSplitKv)) := ⟨rfl, Or.inr hkind⟩
-      apply WP.spec_bind (Pₘ := fun (ow : Bool) => ow = decodeOneWalk req facts block_q block_kv)
-      · by_cases hst : req.staged_key_bytes > 0#u32
-        · simp only [hst, ↓reduceIte]
-          by_cases hkv : req.num_kv_heads > 0#u32
-          · simp only [hkv, ↓reduceIte]
-            have hst_n : 0 < req.staged_key_bytes.val := by scalar_tac
-            have hkv_n : 0 < req.num_kv_heads.val := by scalar_tac
-            have hdiv : (req.num_q_heads / req.num_kv_heads) ⦃ g => g.val = req.num_q_heads.val / req.num_kv_heads.val ⦄ := by
-              step*; exact rfl
-            apply WP.spec_bind (wp_spec_with_eq hdiv)
-            rintro gqa ⟨_, hgqa_eq⟩
-            apply WP.spec_bind (wp_spec_with_eq (decode_packed_heads_pos gqa block_q))
-            rintro packed ⟨⟨hp1, _⟩, hp_eq⟩
-            step as ⟨tile_tokens, htok⟩
-            apply WP.spec_bind (wp_spec_with_eq (decode_kv_splits_spec req facts gqa packed block_q block_kv))
-            rintro kv_splits ⟨_, hkv_eq⟩
-            apply WP.spec_mono (walks_one_cached_tile_spec req.mask tile_tokens block_kv kv_splits)
-            intro b hb
-            rw [hb, htok]
-            simp only [decodeOneWalk, hst_n, hkv_n, and_self, ↓reduceIte, hgqa_eq, decodePackedVal, hp_eq,
-              decodeKvSplitsVal, hkv_eq]
-          · simp only [hkv, ↓reduceIte, WP.spec_ok]
-            have hkv_n : ¬(0 < req.num_kv_heads.val) := by scalar_tac
-            simp [decodeOneWalk, hkv_n]
-        · simp only [hst, ↓reduceIte, WP.spec_ok]
-          have hst_n : ¬(0 < req.staged_key_bytes.val) := by scalar_tac
-          simp [decodeOneWalk, hst_n]
-      intro one_walk how
-      rw [how]
-      apply WP.spec_mono (try_prefill_candidate_walk_spec facts false req.dtype .Full block_q block_kv
-        req.head_dim req.value_dim stages req.keeps_probabilities req.staged_key_bytes req.values_in_key
-        req.makes req.split_grads req.accurate (decodeOneWalk req facts block_q block_kv))
-      intro r hr
-      cases r with
-      | Err _ => trivial
-      | Ok res => simpa [ReqCandOk, hd_cond] using hr
-    · -- DecodeMerge
-      simpa [ReqCandOk, hkind] using
-        try_prefill_candidate_spec facts false req.dtype req.mask block_q block_kv req.head_dim req.value_dim
-          stages req.keeps_probabilities req.staged_key_bytes req.values_in_key req.makes req.split_grads req.accurate
-    · -- DecodeDirect
-      have hd_cond : (false = false ∧ (req.kind = .DecodeDirect ∨ req.kind = .DecodeSplitKv)) := ⟨rfl, Or.inl hkind⟩
-      apply WP.spec_bind (Pₘ := fun (ow : Bool) => ow = decodeOneWalk req facts block_q block_kv)
-      · by_cases hst : req.staged_key_bytes > 0#u32
-        · simp only [hst, ↓reduceIte]
-          by_cases hkv : req.num_kv_heads > 0#u32
-          · simp only [hkv, ↓reduceIte]
-            have hst_n : 0 < req.staged_key_bytes.val := by scalar_tac
-            have hkv_n : 0 < req.num_kv_heads.val := by scalar_tac
-            have hdiv : (req.num_q_heads / req.num_kv_heads) ⦃ g => g.val = req.num_q_heads.val / req.num_kv_heads.val ⦄ := by
-              step*; exact rfl
-            apply WP.spec_bind (wp_spec_with_eq hdiv)
-            rintro gqa ⟨_, hgqa_eq⟩
-            apply WP.spec_bind (wp_spec_with_eq (decode_packed_heads_pos gqa block_q))
-            rintro packed ⟨⟨hp1, _⟩, hp_eq⟩
-            step as ⟨tile_tokens, htok⟩
-            apply WP.spec_bind (wp_spec_with_eq (decode_kv_splits_spec req facts gqa packed block_q block_kv))
-            rintro kv_splits ⟨_, hkv_eq⟩
-            apply WP.spec_mono (walks_one_cached_tile_spec req.mask tile_tokens block_kv kv_splits)
-            intro b hb
-            rw [hb, htok]
-            simp only [decodeOneWalk, hst_n, hkv_n, and_self, ↓reduceIte, hgqa_eq, decodePackedVal, hp_eq,
-              decodeKvSplitsVal, hkv_eq]
-          · simp only [hkv, ↓reduceIte, WP.spec_ok]
-            have hkv_n : ¬(0 < req.num_kv_heads.val) := by scalar_tac
-            simp [decodeOneWalk, hkv_n]
-        · simp only [hst, ↓reduceIte, WP.spec_ok]
-          have hst_n : ¬(0 < req.staged_key_bytes.val) := by scalar_tac
-          simp [decodeOneWalk, hst_n]
-      intro one_walk how
-      rw [how]
-      apply WP.spec_mono (try_prefill_candidate_walk_spec facts false req.dtype .Full block_q block_kv
-        req.head_dim req.value_dim stages req.keeps_probabilities req.staged_key_bytes req.values_in_key
-        req.makes req.split_grads req.accurate (decodeOneWalk req facts block_q block_kv))
-      intro r hr
-      cases r with
-      | Err _ => trivial
-      | Ok res => simpa [ReqCandOk, hd_cond] using hr
-  · -- is_bwd = true
-    simpa [ReqCandOk] using
-      try_prefill_candidate_spec facts true req.dtype req.mask block_q block_kv req.head_dim req.value_dim
+  have hpair :
+      (if is_bwd
+       then ok (req, false)
+       else do
+         let (ask, b) ←
+           match req.kind with
+           | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
+           | .PrefillBackward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillBackward, false)
+           | .DecodeSplitKv => ok (codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv, true)
+           | .DecodeMerge => ok (codegen.attention.plan.AttentionScheduleKind.DecodeMerge, false)
+           | .DecodeDirect => ok (codegen.attention.plan.AttentionScheduleKind.DecodeDirect, true)
+         ok ({ req with kind := ask }, b)) ⦃ p =>
+        p.1 = req ∧ (p.2 = true ↔ is_bwd = false ∧ (req.kind = .DecodeDirect ∨ req.kind = .DecodeSplitKv)) ⦄ := by
+    cases is_bwd
+    · cases hkind : req.kind <;>
+        simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok] <;>
+        refine ⟨by cases req; cases hkind; rfl, by simp [hkind]⟩
+    · simp only [↓reduceIte, WP.spec_ok]
+      exact ⟨rfl, by simp⟩
+  apply attn_spec_bind_prod2 hpair
+  intro req1 is_decode ⟨hreq1, hdec⟩
+  subst hreq1
+  by_cases hdt : is_decode = true
+  · simp only [hdt, ↓reduceIte]
+    have hd_cond : is_bwd = false ∧ (req.kind = .DecodeDirect ∨ req.kind = .DecodeSplitKv) := hdec.mp hdt
+    apply WP.spec_bind (Pₘ := fun (ow : Bool) => DecodeWalkOk req facts block_q block_kv ow)
+    · by_cases hst : req.staged_key_bytes > 0#u32
+      · simp only [hst, ↓reduceIte]
+        by_cases hkv : req.num_kv_heads > 0#u32
+        · simp only [hkv, ↓reduceIte]
+          have hst_n : 0 < req.staged_key_bytes.val := by scalar_tac
+          have hkv_n : 0 < req.num_kv_heads.val := by scalar_tac
+          have hdiv : (req.num_q_heads / req.num_kv_heads) ⦃ _ => True ⦄ := by
+            step as ⟨_, _⟩
+            trivial
+          apply WP.spec_bind (wp_spec_with_eq hdiv)
+          rintro gqa ⟨_, hgqa_eq⟩
+          apply WP.spec_bind (wp_spec_with_eq (decode_packed_heads_pos gqa block_q))
+          rintro packed ⟨⟨hp1, _⟩, hp_eq⟩
+          step as ⟨tile_tokens, htok⟩
+          apply WP.spec_bind (wp_spec_with_eq (decode_kv_splits_spec req facts gqa packed block_q block_kv))
+          rintro kv_splits ⟨_, hkv_eq⟩
+          apply WP.spec_mono (walks_one_cached_tile_spec req.mask tile_tokens block_kv kv_splits)
+          intro b hb
+          simp only [DecodeWalkOk, hst_n, hkv_n, and_self, ↓reduceIte]
+          exact ⟨gqa, packed, kv_splits, hgqa_eq, hp_eq, hkv_eq, by rw [hb, htok]⟩
+        · simp only [hkv, ↓reduceIte, WP.spec_ok]
+          have hkv_n : ¬(0 < req.num_kv_heads.val) := by scalar_tac
+          simp only [DecodeWalkOk, hkv_n, and_false, ↓reduceIte]
+      · simp only [hst, ↓reduceIte, WP.spec_ok]
+        have hst_n : ¬(0 < req.staged_key_bytes.val) := by scalar_tac
+        simp only [DecodeWalkOk, hst_n, false_and, ↓reduceIte]
+    intro one_walk how
+    apply WP.spec_mono (try_prefill_candidate_walk_spec facts false req.dtype .Full block_q block_kv
+      req.head_dim req.value_dim stages req.keeps_probabilities req.staged_key_bytes req.values_in_key
+      req.makes req.split_grads req.accurate one_walk)
+    intro r hr
+    cases r with
+    | Err _ => trivial
+    | Ok res =>
+      simp only [ReqCandOk, hd_cond, ↓reduceIte]
+      exact ⟨one_walk, how, hr⟩
+  · simp only [hdt, ↓reduceIte]
+    have hnd : ¬(is_bwd = false ∧ (req.kind = .DecodeDirect ∨ req.kind = .DecodeSplitKv)) := fun h => hdt (hdec.mpr h)
+    simpa [ReqCandOk, hnd] using
+      try_prefill_candidate_spec facts is_bwd req.dtype req.mask block_q block_kv req.head_dim req.value_dim
         stages req.keeps_probabilities req.staged_key_bytes req.values_in_key req.makes req.split_grads req.accurate
 
 @[step]
@@ -5791,7 +5621,7 @@ private theorem decode_tile_request_spec (req : codegen.attention.plan.Attention
         has_sinks := match req.kind with | .DecodeMerge => false | _ => req.has_sinks,
         page_size := 0#u32, requested_block_q := rows } ⦄ := by
   unfold codegen.attention.plan.decode_tile_request
-  cases req.kind <;> simp only [WP.spec_ok]
+  cases req.kind <;> simp only [bind_ok, WP.spec_ok]
 
 /-- Whether a forward tile fits a decode (`decode_tile_fits`) is decided without failing. -/
 private theorem decode_tile_fits_spec (req : codegen.attention.plan.AttentionPlanRequest)
@@ -5966,10 +5796,13 @@ private theorem plan_decode_forward_spec
         req.requested_stages res).mp hcand_req
     have hd_cond : false = false ∧ (req.kind = .DecodeDirect ∨ req.kind = .DecodeSplitKv) :=
       ⟨rfl, hkind.symm⟩
-    have hcand : PrefillCandOkWalk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val
-        req.values_in_key req.makes req.split_grads req.accurate (decodeOneWalk req facts block_q block_kv)
-        block_q block_kv req.head_dim req.value_dim stages res := by
+    have hcand_ex : ∃ ow : Bool,
+        DecodeWalkOk req facts block_q block_kv ow ∧
+        PrefillCandOkWalk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val
+          req.values_in_key req.makes req.split_grads req.accurate ow
+          block_q block_kv req.head_dim req.value_dim stages res := by
       simpa [ReqCandOk, hd_cond] using hcand_req'
+    obtain ⟨ow, how, hcand⟩ := hcand_ex
     have hcand' := hcand
     obtain ⟨htiles, _, hsm_max, htp128, htp1024, htp_hw, htm_hw, htm512, _⟩ := hcand'
     have hbq_pos : block_q.val > 0 := by
@@ -6104,25 +5937,28 @@ private theorem plan_decode_forward_spec
       have := Nat.le_mul_of_pos_left kv_splits.val hheads_pos
       omega
     have hgqa_div : req.num_q_heads / req.num_kv_heads = ok gqa := by
-      have hnz : req.num_kv_heads ≠ 0#u32 := by intro h; rw [h] at hkv_pos; simp at hkv_pos
       have hd : (req.num_q_heads / req.num_kv_heads) ⦃ x => x.val = req.num_q_heads.val / req.num_kv_heads.val ⦄ := by
-        step*; exact rfl
-      cases hm : req.num_q_heads / req.num_kv_heads with
-      | ok x =>
-        rw [hm, WP.spec_ok] at hd
-        have : x = gqa := UScalar.eq_of_val_eq (by rw [hd, hgqa_eq])
-        rw [this]
-      | fail _ => simp [hm] at hd
-      | div => simp [hm] at hd
-    have how_eq : decodeOneWalk req facts block_q block_kv =
+        step as ⟨x, hx⟩
+        exact hx
+      obtain ⟨x, hx_eq, hx_val⟩ := spec_eq_ok hd
+      have : x = gqa := UScalar.eq_of_val_eq (by rw [hx_val, hgqa_eq])
+      rw [hx_eq, this]
+    have how_eq : ow =
         (decide (0 < req.staged_key_bytes.val) &&
           walksOneCachedTile req.mask (block_q.val / packed.val) block_kv.val kv_splits.val) := by
-      unfold decodeOneWalk
+      unfold DecodeWalkOk at how
       by_cases hst : 0 < req.staged_key_bytes.val
-      · simp only [hst, hkv_pos, and_self, ↓reduceIte, decide_true, Bool.true_and, hgqa_div,
-          decodePackedVal, hbq_eq_rows, hpacked_eq, decodeKvSplitsVal]
-        rw [← hbq_eq_rows, hkv_eq]
-      · simp only [hst, false_and, ↓reduceIte, decide_false, Bool.false_and]
+      · simp only [hst, hkv_pos, and_self, ↓reduceIte] at how
+        obtain ⟨gqa', packed', kv_splits', hg', hp', hk', how_val⟩ := how
+        have hg_eq : gqa' = gqa := ok_inj (hg'.symm.trans hgqa_div)
+        subst hg_eq
+        have hp_eq' : packed' = packed := ok_inj (hp'.symm.trans (hbq_eq_rows ▸ hpacked_eq))
+        subst hp_eq'
+        have hk_eq' : kv_splits' = kv_splits := ok_inj (hk'.symm.trans hkv_eq)
+        subst hk_eq'
+        simpa [hst] using how_val
+      · simp only [hst, false_and, ↓reduceIte] at how
+        simpa [hst] using how
     rw [how_eq] at hcand
     apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
     intro sm _

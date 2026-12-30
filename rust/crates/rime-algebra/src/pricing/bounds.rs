@@ -87,7 +87,7 @@ impl ExactWorkSum {
 /// The scalar counters a `Work` prices, and an `extra`, each summed exactly (`ExactSum`): the one
 /// accumulator behind both the full-work sum and the allocation-free scalar sum.
 #[derive(Debug, Clone, Default)]
-struct ScalarWorkSum {
+pub(super) struct ScalarWorkSum {
     flops: ExactSum,
     operations: ExactSum,
     exponentials: ExactSum,
@@ -148,7 +148,7 @@ impl ScalarWorkSum {
         self.extra.reset();
     }
 
-    fn add(&mut self, w: &Work, extra: f64) {
+    pub(super) fn add(&mut self, w: &Work, extra: f64) {
         self.flops.add(w.flops);
         self.operations.add(w.operations);
         self.exponentials.add(w.exponentials);
@@ -180,7 +180,7 @@ impl ScalarWorkSum {
         self.extra.add(extra);
     }
 
-    fn finish(&self) -> (ScalarWork, ExactSum) {
+    pub(super) fn finish(&self) -> (ScalarWork, ExactSum) {
         let sw = ScalarWork {
             flops: self.flops.finish(),
             operations: self.operations.finish(),

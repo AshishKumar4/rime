@@ -2917,18 +2917,18 @@ mod tests {
         // 6. Choice-sum encoding matches ScalarWorkSum bit-for-bit on compulsory_l2_bytes
         //    (no double-subtraction rounding error on `(1.0, 0.1)` and preserves explicit `(64, 64)`).
         let check_equiv = |items: &[(f64, f64)]| {
-            let mut exact = ScalarWorkSum::new();
+            let mut exact = bounds::ScalarWorkSum::default();
             let mut acc = [0.0f64; WORK_CHOICE_SUM_WIDTH];
             for &(l2, comp) in items {
                 let w = Work { l2_bytes: l2, compulsory_l2_bytes: comp, ..Work::default() };
-                exact.add(&w.scalars());
+                exact.add(&w, 0.0);
                 let row = work_choice_sums(&w, 0.0);
                 for (a, r) in acc.iter_mut().zip(row) {
                     *a += r;
                 }
             }
             let (got, _) = work_from_choice_sums(&acc, 0.0);
-            let want = exact.finish();
+            let (want, _) = exact.finish();
             assert_eq!(got.l2_bytes.to_bits(), want.l2_bytes.to_bits());
             assert_eq!(got.compulsory_l2_bytes.to_bits(), want.compulsory_l2_bytes.to_bits());
         };

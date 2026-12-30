@@ -941,8 +941,11 @@ fn decode_kv_splits(
     if req.requested_splits > 0 {
         return req.requested_splits;
     }
-    let tile_tokens = if packed > 0 { block_q / packed } else { 0 };
-    if tile_tokens == 0 || req.seq_q == 0 || req.seq_kv == 0 || block_kv == 0 {
+    if packed == 0 || req.seq_q == 0 || req.seq_kv == 0 || block_kv == 0 {
+        return 1;
+    }
+    let tile_tokens = block_q / packed;
+    if tile_tokens == 0 {
         return 1;
     }
     let q_tiles = (req.seq_q as u64 - 1) / tile_tokens as u64 + 1;
