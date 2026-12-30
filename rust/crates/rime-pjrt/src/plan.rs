@@ -1313,15 +1313,8 @@ pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
         }
         let overlaps_compute = r.read_bool()?;
         steps.push(Said {
-            kind,
-            reads,
-            writes,
-            data_reads,
-            fills,
-            write_names,
-            collective,
-            replica_groups,
-            overlaps_compute,
+            kind, reads, writes, data_reads, fills, write_names,
+            collective, replica_groups, overlaps_compute,
         });
     }
 
@@ -1555,15 +1548,8 @@ pub fn json(plan: &Plan) -> String {
     let list = |items: Vec<String>| items.join(", ");
     let steps = plan.steps.iter().map(|step| {
         let Said {
-            kind,
-            reads,
-            writes,
-            data_reads,
-            fills,
-            write_names,
-            collective,
-            replica_groups,
-            overlaps_compute,
+            kind, reads, writes, data_reads, fills, write_names,
+            collective, replica_groups, overlaps_compute,
         } = step;
         let name = step.name().map_or_else(|| "null".to_owned(), quoted);
         let names = list(write_names.iter().map(|n| n.as_deref().map_or_else(|| "null".to_owned(), quoted)).collect());
@@ -1890,7 +1876,7 @@ mod tests {
         )
         .expect("offline 2xH100 cross-node target");
         let host4 = Target { devices: vec![0, 1, 2, 3], ..Target::default() };
-        let dot2 = Dot { lhs_contract: vec![1], rhs_contract: vec![0], lhs_batch: vec![], rhs_batch: vec![] };
+        let dot2 = Dot { batch: Vec::new(), contract: vec![(1, 0)], accumulator: None, tf32: false };
 
         let build_spmd = |seed: u64,
                           n: u32,
@@ -2099,7 +2085,7 @@ mod tests {
                     let ag_exp = m.op(turn, Op::Unary(Unary::Exp), &[ag], (Element::F32, &[8, 8]));
                     let nx = m.op(
                         turn,
-                        Op::Slice { start: vec![0, 0], limit: vec![4, 8], stride: vec![1, 1] },
+                        Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
                         &[ag_exp],
                         (Element::F32, &[4, 8]),
                     );

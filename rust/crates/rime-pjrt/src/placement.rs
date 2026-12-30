@@ -369,16 +369,21 @@ impl Recording<'_> {
         }
     }
 
-    fn push_compute(
+    fn emit(
         &mut self,
         frame: &mut Frame,
         role: OpRole,
+        compute: bool,
         make: impl FnOnce(&[Tensor], &mut PlanState, usize) -> Result<Vec<Access>, Error>,
     ) -> Result<(), Error> {
         match (&mut self.mode, frame) {
             (Mode::Plan(state), Frame::Plan(pf)) => {
                 let accesses = make(self.tensors, state, pf.id)?;
-                push_plan_compute(self.tensors, state, pf, accesses);
+                if compute {
+                    push_plan_compute(self.tensors, state, pf, accesses);
+                } else {
+                    push_plan(self.tensors, pf, accesses);
+                }
                 Ok(())
             }
             (Mode::Overlap { .. }, Frame::Overlap(roles)) => {
@@ -389,24 +394,22 @@ impl Recording<'_> {
         }
     }
 
+    fn push_compute(
+        &mut self,
+        frame: &mut Frame,
+        role: OpRole,
+        make: impl FnOnce(&[Tensor], &mut PlanState, usize) -> Result<Vec<Access>, Error>,
+    ) -> Result<(), Error> {
+        self.emit(frame, role, true, make)
+    }
+
     fn push(
         &mut self,
         frame: &mut Frame,
         role: OpRole,
         make: impl FnOnce(&[Tensor], &mut PlanState, usize) -> Result<Vec<Access>, Error>,
     ) -> Result<(), Error> {
-        match (&mut self.mode, frame) {
-            (Mode::Plan(state), Frame::Plan(pf)) => {
-                let accesses = make(self.tensors, state, pf.id)?;
-                push_plan(self.tensors, pf, accesses);
-                Ok(())
-            }
-            (Mode::Overlap { .. }, Frame::Overlap(roles)) => {
-                roles.push(role);
-                Ok(())
-            }
-            _ => unreachable!(),
-        }
+        self.emit(frame, role, false, make)
     }
 
     fn launch(&mut self, frame: &mut Frame, step: &Step, kernel: &Kernel) -> Result<(), Error> {
@@ -549,7 +552,7 @@ impl Recording<'_> {
         match (&mut self.mode, parent) {
             (Mode::Plan(state), Frame::Plan(pf)) => {
                 state.frames += 1;
-                let mut child = PlanFrame { id: state.frames, ..PlanFrame::default() };
+                let child = PlanFrame { id: state.frames, ..PlanFrame::default() };
                 for &id in owner {
                     state.owners[id] = child.id;
                 }
@@ -636,7 +639,7 @@ impl Recording<'_> {
                         }
                     }
                 }
-                Action::Barrier => match (&mut self.mode, frame) {
+                Action::Barrier => match (&mut self.mode, &mut *frame) {
                     (Mode::Plan(state), Frame::Plan(pf)) => {
                         let token = state.place(pf.id, 0);
                         let mut accesses = Vec::with_capacity(step.reads.len() + 1);

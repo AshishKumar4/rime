@@ -1041,15 +1041,8 @@ fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<ri
                     None => false,
                 };
                 out.push(rime_pjrt::plan::Said {
-                    kind,
-                    reads,
-                    writes,
-                    data_reads,
-                    fills,
-                    write_names,
-                    collective,
-                    replica_groups,
-                    overlaps_compute,
+                    kind, reads, writes, data_reads, fills, write_names,
+                    collective, replica_groups, overlaps_compute,
                 });
             }
             out
