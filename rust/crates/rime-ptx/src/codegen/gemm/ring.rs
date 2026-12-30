@@ -1716,9 +1716,6 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
         body.push("add.u64 %rd_ep_ptr, %rd_b_col_s, %rd_ep_off;".into());
         body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
         body.push("L_BSW_BCS_DONE:".into());
-        if epilogue_scales.has_tensor_scale() {
-            body.push("mul.f32 %f_cs, %f_cs, %f_ab_ts;".into());
-        }
     }
 
     for ci in 0..n_chunks {
@@ -1735,13 +1732,14 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
         if ci + 1 == n_chunks {
             on_tmem_released(body);
         }
+        if epilogue_scales.has_tensor_scale() {
+            for r in &regs {
+                body.push(format!("mul.f32 {r}, {r}, %f_ab_ts;"));
+            }
+        }
         if epilogue_scales.has_b_column_scales {
             for r in &regs {
                 body.push(format!("mul.f32 {r}, {r}, %f_cs;"));
-            }
-        } else if epilogue_scales.has_tensor_scale() {
-            for r in &regs {
-                body.push(format!("mul.f32 {r}, {r}, %f_ab_ts;"));
             }
         }
         if let Some(ep) = tma_ep {
