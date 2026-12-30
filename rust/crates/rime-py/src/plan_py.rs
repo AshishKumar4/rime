@@ -25,7 +25,6 @@ mod live_plugin_plan {
 
     type IterateCb = unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int;
     type LookupPlanFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> u8;
-    type GetPlanFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> bool;
     type FreePlanFn = unsafe extern "C" fn(*mut u8, usize);
 
     unsafe extern "C" {
@@ -68,47 +67,44 @@ mod live_plugin_plan {
         paths
     }
 
-    fn lookup_in_handle(handle: *mut c_void, key: &str) -> LivePlanLookup {
+    fn lookup_in_handle(handle: *mut c_void, key: &str, legacy_is_ambiguous: bool) -> LivePlanLookup {
         // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
         let free_sym = unsafe { dlsym(handle, c"rime_pjrt_free_memory_plan_bytes".as_ptr()) };
         if free_sym.is_null() {
             return LivePlanLookup::Missing;
         }
-        // SAFETY: symbol is exported by `rime_pjrt::export_memory_plan_abi!` with this exact signature.
+        // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
+        let lookup_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_lookup".as_ptr()) };
+        if lookup_sym.is_null() {
+            // Legacy bool-only providers cannot distinguish Missing from Ambiguous and omit the
+            // per-registry ID discriminator; treat them as indeterminate on bare-fingerprint scans
+            // and skip them for exact-ID lookups rather than returning a sibling DSO's plan.
+            if legacy_is_ambiguous {
+                // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
+                let legacy_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_bytes".as_ptr()) };
+                if !legacy_sym.is_null() {
+                    return LivePlanLookup::Ambiguous;
+                }
+            }
+            return LivePlanLookup::Missing;
+        }
+        // SAFETY: symbols are exported by `rime_pjrt::export_memory_plan_abi!` with these exact signatures.
+        let lookup: LookupPlanFn = unsafe { std::mem::transmute(lookup_sym) };
+        // SAFETY: symbols are exported by `rime_pjrt::export_memory_plan_abi!` with these exact signatures.
         let free: FreePlanFn = unsafe { std::mem::transmute(free_sym) };
         let mut ptr = std::ptr::null_mut();
         let mut len = 0usize;
-        // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
-        let lookup_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_lookup".as_ptr()) };
-        let status = if !lookup_sym.is_null() {
-            // SAFETY: symbol is exported by `rime_pjrt::export_memory_plan_abi!` with this exact signature.
-            let lookup: LookupPlanFn = unsafe { std::mem::transmute(lookup_sym) };
-            // SAFETY: `key` is a valid UTF-8 byte slice and `ptr`/`len` are valid out-pointers.
-            unsafe { lookup(key.as_ptr(), key.len(), &raw mut ptr, &raw mut len) }
-        } else {
-            // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
-            let get_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_bytes".as_ptr()) };
-            if get_sym.is_null() {
-                return LivePlanLookup::Missing;
-            }
-            // SAFETY: symbol is exported by `rime_pjrt::export_memory_plan_abi!` with this exact signature.
-            let get: GetPlanFn = unsafe { std::mem::transmute(get_sym) };
-            // SAFETY: `key` is a valid UTF-8 byte slice and `ptr`/`len` are valid out-pointers.
-            if unsafe { get(key.as_ptr(), key.len(), &raw mut ptr, &raw mut len) } {
-                rime_pjrt::MEMORY_PLAN_LOOKUP_UNIQUE
-            } else {
-                rime_pjrt::MEMORY_PLAN_LOOKUP_MISSING
-            }
-        };
+        // SAFETY: `key` is a valid UTF-8 byte slice and `ptr`/`len` are valid out-pointers.
+        let status = unsafe { lookup(key.as_ptr(), key.len(), &raw mut ptr, &raw mut len) };
         match status {
             rime_pjrt::MEMORY_PLAN_LOOKUP_UNIQUE => {
                 let bytes = if len == 0 {
                     Vec::new()
                 } else {
-                    // SAFETY: `lookup`/`get` wrote a valid allocation of `len` bytes into `ptr`.
+                    // SAFETY: `lookup` wrote a valid allocation of `len` bytes into `ptr`.
                     unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
                 };
-                // SAFETY: `ptr` and `len` came directly from the matching call in this DSO.
+                // SAFETY: `ptr` and `len` came directly from the matching `lookup` call in this DSO.
                 unsafe { free(ptr, len) };
                 LivePlanLookup::Unique(bytes)
             }
@@ -154,7 +150,7 @@ mod live_plugin_plan {
         let search = |paths: Vec<CString>, seen: &mut Vec<usize>| {
             let mut found = None;
             visit_loaded_handles(paths, seen, |handle| {
-                if let LivePlanLookup::Unique(bytes) = lookup_in_handle(handle, id) {
+                if let LivePlanLookup::Unique(bytes) = lookup_in_handle(handle, id, false) {
                     found = Some(bytes);
                     return false;
                 }
@@ -177,7 +173,7 @@ mod live_plugin_plan {
         let mut seen = Vec::new();
         let mut ambiguous = false;
         visit_loaded_handles(loaded_dso_paths(), &mut seen, |handle| {
-            match lookup_in_handle(handle, fp) {
+            match lookup_in_handle(handle, fp, true) {
                 LivePlanLookup::Missing => true,
                 LivePlanLookup::Ambiguous => {
                     ambiguous = true;
