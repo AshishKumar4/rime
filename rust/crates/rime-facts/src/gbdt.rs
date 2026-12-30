@@ -454,7 +454,11 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         let other = t_dram.max(sm_other);
         let service = |l2: f64| other.max(l2) * tail + rates.kernel_gap_s;
         lean_total += service(t_l2);
-        floor += service(demand_time(w.compulsory_l2(), rates.l2_per_s, "compulsory L2 bytes")?);
+        // Chip-wide L2 slice bandwidth does not multiply by per-SM wave tail in the physical floor
+        // (`other * tail` preserves per-SM compute & underfilled split-K tail pressure, and
+        // `lean_total` stays identical to what the shipped GBDT was trained against).
+        let t_l2_floor = demand_time(w.compulsory_l2(), rates.l2_per_s, "compulsory L2 bytes")?;
+        floor += (other * tail).max(t_l2_floor) + rates.kernel_gap_s;
 
         for i in 0..8 {
             term_sums[i] += terms[i];
