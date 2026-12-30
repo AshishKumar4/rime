@@ -648,7 +648,9 @@ pub(crate) fn finish(
         crate::apart::write_out(&mut local, &viewable)?;
         narrow_exact_dots(&mut local.program);
         crate::simplify::simplify(&mut local.program)?;
-        crate::composed::promote_tgmm_dots(&mut local.program, device, deterministic)?;
+        if crate::composed::prepare_dots_for_fusion(&mut local.program, device, deterministic)? {
+            crate::simplify::simplify(&mut local.program)?;
+        }
         crate::fusion::recognize(&mut local.program, device, deterministic)?;
         for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;

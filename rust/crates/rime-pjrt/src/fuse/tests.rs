@@ -12563,7 +12563,7 @@ fn rime_no_fusion_keeps_forced_portable_contractions_out_of_native_gemm() {
     near(&found_mixed, &wanted_mixed, &compiled_mixed);
 
     // K-major `[K, M] x [K, N]` contraction marked `rime_no_fusion = "1"` must stay out of both
-    // `promote_tgmm_dots` (`rime.grouped_tgmm`) and `rime.gemm`, emitting zero native `rime.*` launches.
+    // `prepare_dots_for_fusion` (`rime.grouped_tgmm`) and `rime.gemm`, emitting zero native `rime.*` launches.
     let km_mlir = format!(
         "\"builtin.module\"() ({{
            \"func.func\"() <{{sym_name = \"main\", function_type = ({t}, {t}) -> {t_f32}}}> ({{
@@ -13001,4 +13001,93 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         0,
         "outer dp-sharded bias capture must incur zero communication",
     );
+}
+
+#[test]
+fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
+    let (rows, cols, out_cols) = (256u64, 192u64, 128u64);
+    let mut maker = Maker::new(207320);
+    let x = maker.param(Element::Bf16, &[rows, cols]);
+    let sc = maker.param(Element::F32, &[cols]);
+    let w = maker.param(Element::Bf16, &[cols, out_cols]);
+    let bias = maker.param(Element::F32, &[out_cols]);
+    let fwd_comp = row_norm_fwd_composite(&mut maker, (rows, cols), x, sc, false);
+    let y = maker.value(Element::Bf16, &[rows, cols]);
+    let msq = maker.value(Element::F32, &[rows]);
+    maker.node(0, Op::Composite(fwd_comp), &[x, sc], vec![y, msq]);
+    // Matrix-first `einsum("dv,bd->bv", w, y)`: `dot(w [cols, out_cols], y [rows, cols])`
+    // produces `[out_cols, rows]`, followed by its sole canceling `Transpose([1, 0])`.
+    let dot = Dot { contract: vec![(0, 1)], ..Dot::default() };
+    let d = maker.op(0, Op::Dot(dot), &[w, y], (Element::F32, &[out_cols, rows]));
+    let t = maker.op(0, Op::Transpose { dims: vec![1, 0] }, &[d], (Element::F32, &[rows, out_cols]));
+    let bias_b = maker.op(0, Op::Broadcast { dims: vec![1] }, &[bias], (Element::F32, &[rows, out_cols]));
+    let added = maker.op(0, Op::Binary(Binary::Add), &[t, bias_b], (Element::F32, &[rows, out_cols]));
+    let out = maker.op(0, Op::Convert, &[added], (Element::Bf16, &[rows, out_cols]));
+    let prog = maker.returns(&[out, msq]);
+
+    // Fusible canceling transpose swaps before `fusion::recognize`, unlocking bias+cast epilogue
+    // fusion into native `rime.gemm` with zero `loops` (under F2's honest TMA cost gate on B200,
+    // a single small 96 KiB consumer may keep `Plain` norm + TMA GEMM).
+    let (compiled, found, wanted) = both_on(&prog, &mut Random(207321), B200);
+    compiled.program.clone().checked().expect("fused matrix-first program must stay well-typed");
+    let names = launch_names(&compiled);
+    assert!(
+        names.contains(&"rime.row_norm_fwd")
+            && names.contains(&"rime.gemm")
+            && names.iter().all(|&n| matches!(n, "rime.row_norm_fwd" | "rime.gemm")),
+        "matrix-first dot + canceling transpose must fuse bias+cast epilogue with zero loops; got {names:?}"
+    );
+    near(&found, &wanted, &compiled);
+
+    // Paired matrix-first SwiGLU projections (`dot(w_gate, y)^T` and `dot(w_up, y)^T`) swap
+    // before `fusion::recognize`, collapsing both projections, both transposes, and `silu * up`
+    // into one `b_parts=2` `rime.gemm` launch with zero `loops`.
+    let mut m_swiglu = Maker::new(207324);
+    let sx = m_swiglu.param(Element::Bf16, &[rows, cols]);
+    let ssc = m_swiglu.param(Element::F32, &[cols]);
+    let wg = m_swiglu.param(Element::Bf16, &[cols, out_cols]);
+    let wu = m_swiglu.param(Element::Bf16, &[cols, out_cols]);
+    let sfwd = row_norm_fwd_composite(&mut m_swiglu, (rows, cols), sx, ssc, false);
+    let sy = m_swiglu.value(Element::Bf16, &[rows, cols]);
+    let smsq = m_swiglu.value(Element::F32, &[rows]);
+    m_swiglu.node(0, Op::Composite(sfwd), &[sx, ssc], vec![sy, smsq]);
+    let sdot = Dot { contract: vec![(0, 1)], ..Dot::default() };
+    let gd = m_swiglu.op(0, Op::Dot(sdot.clone()), &[wg, sy], (Element::F32, &[out_cols, rows]));
+    let gt = m_swiglu.op(0, Op::Transpose { dims: vec![1, 0] }, &[gd], (Element::F32, &[rows, out_cols]));
+    let ud = m_swiglu.op(0, Op::Dot(sdot), &[wu, sy], (Element::F32, &[out_cols, rows]));
+    let ut = m_swiglu.op(0, Op::Transpose { dims: vec![1, 0] }, &[ud], (Element::F32, &[rows, out_cols]));
+    let sig = m_swiglu.op(0, Op::Unary(Unary::Logistic), &[gt], (Element::F32, &[rows, out_cols]));
+    let silu = m_swiglu.op(0, Op::Binary(Binary::Multiply), &[gt, sig], (Element::F32, &[rows, out_cols]));
+    let sw_f32 = m_swiglu.op(0, Op::Binary(Binary::Multiply), &[silu, ut], (Element::F32, &[rows, out_cols]));
+    let sw_out = m_swiglu.op(0, Op::Convert, &[sw_f32], (Element::Bf16, &[rows, out_cols]));
+    let sw_prog = m_swiglu.returns(&[sw_out, smsq]);
+    let (sw_compiled, sw_found, sw_wanted) = both_on(&sw_prog, &mut Random(207325), B200);
+    sw_compiled.program.clone().checked().expect("fused matrix-first SwiGLU must stay well-typed");
+    let sw_names = launch_names(&sw_compiled);
+    assert_eq!(
+        sw_names,
+        vec!["rime.row_norm_fwd", "rime.gemm"],
+        "paired matrix-first SwiGLU must fuse into 1 b_parts=2 rime.gemm with zero loops; got {sw_names:?}"
+    );
+    near(&sw_found, &sw_wanted, &sw_compiled);
+
+    // When the returned consumer transpose is marked `no_fusion` (with no trailing bias/cast and
+    // output transpose bytes `f32[64, 256]` (64 KiB) strictly larger than weight transpose bytes
+    // `bf16[128, 64]` (16 KiB)), neither pre-fusion swap, `in_kernel_order`'s byte-cost swap, nor
+    // `simplify` may cancel it out of portable `loops`.
+    let mut m_blocked = Maker::new(207322);
+    let bx = m_blocked.param(Element::Bf16, &[256, 128]);
+    let bw = m_blocked.param(Element::Bf16, &[128, 64]);
+    let bdot = Dot { contract: vec![(0, 1)], ..Dot::default() };
+    let bd = m_blocked.op(0, Op::Dot(bdot), &[bw, bx], (Element::F32, &[64, 256]));
+    let bt = m_blocked.op(0, Op::Transpose { dims: vec![1, 0] }, &[bd], (Element::F32, &[256, 64]));
+    m_blocked.program.no_fusion.insert(bt);
+    let blocked = m_blocked.returns(&[bt]);
+    let (compiled_blocked, blocked_found, blocked_wanted) = both_on(&blocked, &mut Random(207323), B200);
+    let blocked_names = launch_names(&compiled_blocked);
+    assert!(
+        blocked_names.contains(&"loops"),
+        "returned no_fusion consumer transpose must remain a portable loop; got {blocked_names:?}"
+    );
+    near(&blocked_found, &blocked_wanted, &compiled_blocked);
 }
