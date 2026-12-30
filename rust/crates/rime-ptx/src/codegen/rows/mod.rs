@@ -8842,11 +8842,12 @@ mod tests {
             );
             let raw_dstreams = read_bf16s(&rb_raw.buffers[5]);
             assert_eq!(read_f32s(&rb_mix.buffers[7]), raw_dstreams, "bwd Parted(F32) vec store mismatch (cols={cols})");
+            let raw_ref = raw_dstreams.as_slice();
             let want_row_sum: Vec<f32> = (0..rows)
                 .flat_map(|r| {
                     (0..cols).map(move |c| {
-                        let a = raw_dstreams[(r * streams) * cols + c];
-                        let b = raw_dstreams[(r * streams + 1) * cols + c];
+                        let a = raw_ref[(r * streams) * cols + c];
+                        let b = raw_ref[(r * streams + 1) * cols + c];
                         bf16_to_f32(f32_to_bf16(a + b))
                     })
                 })
