@@ -21116,6 +21116,119 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn blackwell_dense_swapped_ab_1cta_2cta_kn_nk_and_splitk_match_truth() {
+        use crate::codegen::gemm::persistent::emit_stage4_gemm_with_cluster_for_test;
+        use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s,
+            run_ptx_grid_3d, swizzled_tma2d_param,
+        };
+        let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let mut b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        b300.multiprocessors = 4;
+
+        // 1-CTA (`tile_m=8, tile_n=128`, `M=1` & `M=7` OOB row clipping + `L_ZERO_A` + 2D TMA store
+        // plus unaligned `N=132` non-TMA `p_out` scalar tail), 2-CTA (`tile_m=64, tile_n=256, cl=2`,
+        // `M=53`, BOTH `b_kn=false` NK and `b_kn=true` KN), and 2-CTA F32 Split-K (`TmaReduceAdd`).
+        for &(m, n, k, tm, tn, cl, b_kn, out_dt, splits, expect_tma_out) in &[
+            (1usize, 128usize, 64usize, 8u32, 128u32, 1u32, false, GemmOutputDType::Bf16, 1u32, true),
+            (7, 136, 64, 8, 128, 1, true, GemmOutputDType::Bf16, 1, true),
+            (7, 132, 64, 8, 128, 1, false, GemmOutputDType::Bf16, 1, false),
+            (53, 256, 128, 64, 256, 2, false, GemmOutputDType::Bf16, 1, true),
+            (53, 256, 128, 64, 256, 2, true, GemmOutputDType::Bf16, 1, true),
+            (32, 256, 256, 32, 256, 2, false, GemmOutputDType::F32, 2, true),
+        ] {
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                    epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None, m: m as u32, n: n as u32, k: k as u32,
+                    groups: 1, accumulate: false, tiled_scales: false, persistent: splits == 1,
+                    uses_pdl: false, uses_clc: false, accurate: false, requested_tile_m: tm,
+                    requested_tile_n: tn, requested_tile_k: 64, requested_stages: 2,
+                    requested_splits: splits,
+                },
+                b_kn, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let (plan, kern) = emit_stage4_gemm_with_cluster_for_test(spec, b300, cl).unwrap();
+            assert!(plan::is_blackwell_dense_swapped_ab(spec.req, plan), "expected swapped-AB for {m}x{n}x{k}");
+            let stmts = kern.module.kernels[0].body.stmts().unwrap();
+            if expect_tma_out {
+                assert!(
+                    stmts.iter().any(|s| matches!(
+                        s,
+                        PtxStmt::Op { inst: PtxInst::TmaStore { .. } | PtxInst::TmaReduceAdd { .. }, .. }
+                    )),
+                    "swapped-AB {m}x{n}x{k} b_kn={b_kn} must emit 2D TmaStore/TmaReduceAdd",
+                );
+            } else {
+                assert!(
+                    stmts.iter().any(|s| matches!(
+                        s,
+                        PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                    )),
+                    "swapped-AB unaligned {m}x{n}x{k} must emit p_out coalesced v4 + scalar tail",
+                );
+            }
+            let a: Vec<f32> = (0..m)
+                .flat_map(|r| (0..k).map(move |kk| r_bf16((((r * 13 + kk * 5 + 1) % 11) as f32 - 5.0) * 0.0625)))
+                .collect();
+            let b_nk: Vec<f32> = (0..n)
+                .flat_map(|c| (0..k).map(move |kk| r_bf16((((c * 7 + kk * 3 + 2) % 9) as f32 - 4.0) * 0.0625)))
+                .collect();
+            let b_mem: Vec<f32> = if b_kn {
+                (0..k).flat_map(|kk| (0..n).map(move |c| b_nk[c * k + kk])).collect()
+            } else {
+                b_nk.clone()
+            };
+            let out_eb = out_dt.element_bytes();
+            let grid = if plan.persistent {
+                [plan.active_ctas, 1, 1]
+            } else {
+                [(n.div_ceil(tn as usize) as u32) * cl, m.div_ceil(tm as usize) as u32, splits]
+            };
+            let b_dims = if b_kn { (k as u32, n as u32) } else { (n as u32, k as u32) };
+            let out_param = if expect_tma_out {
+                ("tmap_out", swizzled_tma2d_param(&kern.formal_abi, 2, 2, (m as u32, n as u32), out_eb))
+            } else {
+                ("p_out", ParamVal::Buf(2))
+            };
+            let res = run_ptx_grid_3d(
+                &kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes,
+                &[
+                    ("tmap_a", swizzled_tma2d_param(&kern.formal_abi, 0, 0, (m as u32, k as u32), 2)),
+                    ("tmap_b", swizzled_tma2d_param(&kern.formal_abi, 1, 1, b_dims, 2)),
+                    out_param,
+                    ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b_mem), vec![0u8; m * n * (out_eb as usize)]],
+            );
+            let got: Vec<f32> = if matches!(out_dt, GemmOutputDType::Bf16) {
+                read_bf16s(&res.buffers[2])
+            } else {
+                read_f32s(&res.buffers[2])
+            };
+            for r in [0usize, m / 2, m - 1] {
+                for c in [0usize, 1, 31, 63, 64, 95, 127, n / 2, n - 1] {
+                    let dot: f64 = (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b_nk[c * k + kk])).sum();
+                    let want = if matches!(out_dt, GemmOutputDType::Bf16) {
+                        f64::from(r_bf16(dot as f32))
+                    } else {
+                        dot
+                    };
+                    let gv = f64::from(got[r * n + c]);
+                    assert!(
+                        (gv - want).abs() <= 2e-2 * want.abs().max(1.0),
+                        "swapped-AB {m}x{n}x{k} cl={cl} b_kn={b_kn} ({r},{c}): {gv} vs {want}",
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]

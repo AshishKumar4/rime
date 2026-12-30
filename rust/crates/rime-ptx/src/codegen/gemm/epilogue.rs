@@ -1341,7 +1341,8 @@ pub fn legalize_gemm_isa_request(
             NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
         );
     let transposed_wo = super::plan::is_weight_only_tcgen05(req, plan)
-        || super::plan::is_block_scaled_tcgen05_was_a(req, plan);
+        || super::plan::is_block_scaled_tcgen05_was_a(req, plan)
+        || super::plan::is_blackwell_dense_swapped_ab(req, plan);
     let legalize_req = IsaRequest {
         target_sm,
         mma_dtype: req.dtype,

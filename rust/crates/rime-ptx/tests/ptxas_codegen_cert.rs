@@ -3285,6 +3285,32 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
+            for (label, m_dim, tm, tn, b_kn, out_dt, splits) in [
+                ("gemm_s4_blackwell_swab_1cta_bf16_kn", 16u32, 16u32, 128u32, true, GemmOutputDType::Bf16, 1u32),
+                ("gemm_s4_blackwell_swab_1cta_f32_splitk", 8, 8, 128, false, GemmOutputDType::F32, 2),
+            ] {
+                let swab = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        m: m_dim,
+                        output_dtype: out_dt,
+                        epilogue: GemmEpilogue::Plain,
+                        persistent: splits == 1,
+                        requested_tile_m: tm,
+                        requested_tile_n: tn,
+                        requested_splits: splits,
+                        ..base_req
+                    },
+                    b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                })
+                .unwrap();
+                check_clean_cubin(label, &swab, sm, &swab.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+
             for (label, tm, tn, k_dim) in [
                 ("gemm_s4_blackwell_nvfp4_res2_1cta", 128u32, 128u32, 1024u32),
                 ("gemm_s4_blackwell_nvfp4_res2_2cta", 256u32, 256u32, 768u32),

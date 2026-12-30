@@ -205,6 +205,38 @@ fn blackwell_tma_epilogue_inner(
         .checked_mul(plan.stages)?
         .checked_add(gemm_stage_trailer_bytes(plan.stages))?;
     let slack = plan.smem_bytes.checked_sub(base_offset)?;
+    let out_elem = req.output_dtype.element_bytes();
+    let tma_dtype = match req.output_dtype {
+        GemmOutputDType::F32 => TmaDataType::Float32,
+        GemmOutputDType::Bf16 => TmaDataType::BFloat16,
+        GemmOutputDType::F16 => TmaDataType::Float16,
+        GemmOutputDType::F8E4M3 => TmaDataType::Uint8,
+        GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => return None,
+    };
+    if super::plan::is_blackwell_dense_swapped_ab(req, plan) {
+        if has_elem_ops || inline_stores {
+            return None;
+        }
+        let out_row_bytes = (req.n as u64).checked_mul(out_elem as u64)?;
+        if out_row_bytes < 16 || !out_row_bytes.is_multiple_of(16) {
+            return None;
+        }
+        let (chunk_m, bufs, ep_bytes) =
+            super::plan::blackwell_swapped_ab_epilogue_box(req.output_dtype, plan.tile_m, slack, true);
+        if chunk_m == 0 || bufs == 0 {
+            return None;
+        }
+        return Some(BlackwellTmaEpilogue {
+            box_rows: chunk_m,
+            atom_bytes: 128,
+            cols: 128 / out_elem,
+            bufs,
+            sub_bytes: ep_bytes / bufs,
+            base_offset,
+            swizzle: SwizzleMode::B128,
+            tma_dtype,
+        });
+    }
     let (max_row_bytes, _, _) = blackwell_epilogue_smem_box(
         req,
         exec_family,
@@ -218,7 +250,6 @@ fn blackwell_tma_epilogue_inner(
     if max_row_bytes == 0 {
         return None;
     }
-    let out_elem = req.output_dtype.element_bytes();
     let chunk = blackwell_tcgen05_drain_chunk(req, has_elem_ops, plan, cta_group);
     let atom_bytes = chunk.checked_mul(out_elem)?;
     if !matches!(atom_bytes, 32 | 64 | 128) || atom_bytes > max_row_bytes {
@@ -254,13 +285,6 @@ fn blackwell_tma_epilogue_inner(
         2u32
     } else {
         1u32
-    };
-    let tma_dtype = match req.output_dtype {
-        GemmOutputDType::F32 => TmaDataType::Float32,
-        GemmOutputDType::Bf16 => TmaDataType::BFloat16,
-        GemmOutputDType::F16 => TmaDataType::Float16,
-        GemmOutputDType::F8E4M3 => TmaDataType::Uint8,
-        GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => return None,
     };
     let swizzle = match atom_bytes {
         128 => SwizzleMode::B128,
@@ -4015,7 +4039,7 @@ fn plan_dense(
         }
     };
     let geom_tag = format!(
-        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}",
+        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}{}",
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
@@ -4026,6 +4050,7 @@ fn plan_dense(
         plan.tmem_turns,
         if plan.uses_tma { "_ta" } else { "" },
         if plan.b_uses_tma { "_tb" } else { "" },
+        if super::plan::is_blackwell_dense_swapped_ab(spec.req, plan) { "_swab" } else { "" },
     );
     let spec_key = format!(
         "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
