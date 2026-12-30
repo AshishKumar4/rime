@@ -4280,7 +4280,8 @@ fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace(
         )
     };
     let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1");
-    let wide_program = Program::read(make_mlir(256, 4096, 4096).as_bytes()).expect("matrix-first dot parses");
+    // Wave-filling M=1024 keeps unsplit `rime.gemm` with zero weight-transpose or split-K scratch.
+    let wide_program = Program::read(make_mlir(1024, 4096, 4096).as_bytes()).expect("matrix-first dot parses");
     let compiled = compile(wide_program, &Options::default(), &h100).expect("H100 compile");
     let gemms = compiled
         .steps
@@ -4295,6 +4296,22 @@ fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace(
     assert_eq!(gemms, 1, "matrix-first einsum must compile to one rime.gemm");
     assert_eq!(loops, 0, "matrix-first einsum must not emit weight or output transpose loops");
     assert_eq!(compiled.workspace, 0, "no weight-transpose workspace should be allocated");
+
+    // Original underfilled M=256 shape must likewise emit zero transpose launches or transpose
+    // workspace; only the selected split-K `rime.gemm` plan's own scratch is allowed.
+    let underfilled_program = Program::read(make_mlir(256, 4096, 4096).as_bytes()).expect("M=256 dot parses");
+    let underfilled = compile(underfilled_program, &Options::default(), &h100).expect("H100 M=256 compile");
+    assert_eq!(underfilled.steps.len(), 1, "M=256 matrix-first einsum must compile to one step");
+    let Action::Launch(k) = &underfilled.steps[0].action else {
+        panic!("expected rime.gemm launch for M=256, got {:?}", underfilled.steps[0].action);
+    };
+    assert_eq!(k.name, "rime.gemm", "M=256 matrix-first einsum must not emit transpose loops");
+    let split_scratch: u64 = k.scratch.iter().map(|&b| b.next_multiple_of(rime_graph::ALIGN)).sum();
+    assert_eq!(
+        underfilled.workspace,
+        split_scratch,
+        "M=256 matrix-first einsum workspace must hold only split-K scratch, not weight/output transpose"
+    );
 
     let h100_1sm = Target::cuda_offline("h100:1", &[("sm_count".into(), crate::Value::Integer(1))])
         .expect("1-SM h100 target");
@@ -6327,46 +6344,74 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         );
     }
 
-    // 2. Unbatched K-major `Op::Dot` (`splits == 1` on H100) + `add(0.0)` + `Broadcast -> Slice ->
-    //    Reshape` round-trip (leaving a dead Broadcast that `simplify` DCE sweeps) + `mul(scalar)` +
-    //    `bf16` cast fuses into one `rime.grouped_tgmm`, AND a companion `Op::Dot` + constant-seeded
-    //    full-tensor `DUS` + `mul(scalar)` + `bf16` fuses into one `rime.gemm` with zero `loops`
-    //    and zero workspace.
+    // 2. Unbatched K-major `Op::Dot` + `add(0.0)` + `Broadcast -> Slice -> Reshape` round-trip
+    //    (leaving a dead Broadcast that `simplify` DCE sweeps) + `mul(scalar)` + `bf16` cast fuses
+    //    into one `rime.grouped_tgmm`, AND a companion `Op::Dot` + constant-seeded full-tensor
+    //    `DUS` + `mul(scalar)` + `bf16` fuses into one `rime.gemm` with zero `loops` — zero
+    //    workspace on wave-filling `M=1024, V=2048` and split-K-scratch-only on underfilled
+    //    `M=256, V=16384`.
     {
-        let mut maker = Maker::new(207371);
-        let dy = maker.param(Element::Bf16, &[256, 16384]);
-        let h = maker.param(Element::Bf16, &[256, 2560]);
-        let w = maker.param(Element::Bf16, &[16384, 2560]);
-        let inv = maker.param(Element::F32, &[]);
-        let dw = maker.op(0, Op::Dot(dot_k.clone()), &[dy, h], (Element::F32, &[16384, 2560]));
-        let zero = maker.splat(0, Element::F32, &[16384, 2560], 0);
-        let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[16384, 2560]));
-        let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 16384, 2560]));
-        let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, 16384, 2560]));
-        let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[16384, 2560]));
-        let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[16384, 2560]));
-        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[16384, 2560]));
-        let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
-
-        let dh = maker.op(0, Op::Dot(dot_n.clone()), &[dy, w], (Element::F32, &[256, 2560]));
-        let zero_dh = maker.splat(0, Element::F32, &[256, 2560], 0);
-        let z0 = maker.splat(0, Element::S32, &[], 0);
-        let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[256, 2560]));
-        let inv_dh = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[256, 2560]));
-        let scaled_dh = maker.op(0, Op::Binary(Binary::Multiply), &[inv_dh, dh_dus], (Element::F32, &[256, 2560]));
-        let narrow_dh = maker.op(0, Op::Convert, &[scaled_dh], (Element::Bf16, &[256, 2560]));
-
-        let prog = maker.returns(&[narrow_dw, narrow_dh]);
         let h100 = Target { device: Some(DeviceTarget { sm_major: 9, sm_count: 132, ..B200 }), devices: vec![0], ..Target::default() };
-        let compiled = compile(prog, &Options::default(), &h100).expect("compile vocab TGMM+GEMM scale+cast");
-        let mut names = launch_names(&compiled);
-        names.sort_unstable();
+        let compile_vocab_pair = |seed: u64, m: u64, vocab: u64| -> Compiled {
+            let mut maker = Maker::new(seed);
+            let dy = maker.param(Element::Bf16, &[m, vocab]);
+            let h = maker.param(Element::Bf16, &[m, 2560]);
+            let w = maker.param(Element::Bf16, &[vocab, 2560]);
+            let inv = maker.param(Element::F32, &[]);
+            let dw = maker.op(0, Op::Dot(dot_k.clone()), &[dy, h], (Element::F32, &[vocab, 2560]));
+            let zero = maker.splat(0, Element::F32, &[vocab, 2560], 0);
+            let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[vocab, 2560]));
+            let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, vocab, 2560]));
+            let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, vocab, 2560]));
+            let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[vocab, 2560]));
+            let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[vocab, 2560]));
+            let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[vocab, 2560]));
+            let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[vocab, 2560]));
+
+            let dh = maker.op(0, Op::Dot(dot_n.clone()), &[dy, w], (Element::F32, &[m, 2560]));
+            let zero_dh = maker.splat(0, Element::F32, &[m, 2560], 0);
+            let z0 = maker.splat(0, Element::S32, &[], 0);
+            let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[m, 2560]));
+            let inv_dh = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[m, 2560]));
+            let scaled_dh = maker.op(0, Op::Binary(Binary::Multiply), &[inv_dh, dh_dus], (Element::F32, &[m, 2560]));
+            let narrow_dh = maker.op(0, Op::Convert, &[scaled_dh], (Element::Bf16, &[m, 2560]));
+
+            let prog = maker.returns(&[narrow_dw, narrow_dh]);
+            compile(prog, &Options::default(), &h100).expect("compile vocab TGMM+GEMM scale+cast")
+        };
+
+        let wave_filled = compile_vocab_pair(207371, 1024, 2048);
+        let mut wave_names = launch_names(&wave_filled);
+        wave_names.sort_unstable();
         assert_eq!(
-            names,
+            wave_names,
             vec!["rime.gemm", "rime.grouped_tgmm"],
-            "expected hooked rime.grouped_tgmm + rime.gemm with zero loops, got {names:?}"
+            "expected unsplit hooked rime.grouped_tgmm + rime.gemm with zero loops, got {wave_names:?}"
         );
-        assert_eq!(compiled.workspace, 0, "fused TGMM+GEMM scale+cast must allocate zero f32 workspace");
+        assert_eq!(wave_filled.workspace, 0, "wave-filling fused TGMM+GEMM scale+cast must allocate zero workspace");
+
+        let large_vocab = compile_vocab_pair(207372, 256, 16384);
+        let mut step_names: Vec<&str> = Vec::new();
+        let mut max_step_scratch = 0u64;
+        for step in &large_vocab.steps {
+            let Action::Launch(k) = &step.action else {
+                panic!("expected only fused launch steps on M=256 V=16384, got {:?}", step.action);
+            };
+            step_names.push(k.name.as_str());
+            let step_scratch: u64 = k.scratch.iter().map(|&b| b.next_multiple_of(rime_graph::ALIGN)).sum();
+            max_step_scratch = max_step_scratch.max(step_scratch);
+        }
+        step_names.sort_unstable();
+        assert_eq!(
+            step_names,
+            vec!["rime.gemm", "rime.grouped_tgmm"],
+            "M=256 V=16384 must fuse into one rime.grouped_tgmm and one rime.gemm with zero standalone loops, got {step_names:?}"
+        );
+        assert_eq!(
+            large_vocab.workspace,
+            max_step_scratch,
+            "M=256 V=16384 workspace must hold only the selected split plan's scratch, no standalone f32 scale/cast buffer"
+        );
     }
 
     // 3. `simplify` centralizes `checkpoint_name` label transfer across ALL `same`-forwarded paths
@@ -12805,6 +12850,157 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     let (_, gen_found, _) = both_as(&manual_generic, &mut Random(107), B200, true);
     assert_eq!(plain_found, plain_wanted);
     assert_eq!(plain_found, gen_found);
+
+    // 6. `sdy.manual_computation` closing over outer constants, non-constant tensors (including
+    //    both outer-`dp`-sharded zero-comm captures and outer-`tp`-sharded boundary-gathered
+    //    captures), nested `stablehlo.if`, and nested `sdy.manual_computation` over a 2x2 mesh.
+    let manual_capture_mlir = r##""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["dp"=2, "tp"=2]>, sym_name = "m"}> : () -> ()
+      "func.func"() <{
+        sym_name = "main",
+        function_type = (tensor<4x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i1>) -> tensor<4x4xf32>,
+        arg_attrs = [
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>},
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}]>},
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>},
+          {}
+        ],
+        res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>}]
+      }> ({
+      ^bb0(%x: tensor<4x4xf32>, %bias: tensor<4xf32>, %ext: tensor<4x4xf32>, %flag: tensor<i1>):
+        %c = "stablehlo.constant"() <{value = dense<1.5> : tensor<4x2xf32>}> : () -> tensor<4x2xf32>
+        %out = "sdy.manual_computation"(%x) <{
+          in_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>,
+          manual_axes = #sdy<manual_axes{"tp"}>,
+          out_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>
+        }> ({
+        ^bb0(%lx: tensor<4x2xf32>):
+          %with_c = "stablehlo.add"(%lx, %c) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+          %nested = "sdy.manual_computation"(%with_c) <{
+            in_shardings = #sdy.sharding_per_value<[<@m, [{?}, {?}]>]>,
+            manual_axes = #sdy<manual_axes{}>,
+            out_shardings = #sdy.sharding_per_value<[<@m, [{?}, {?}]>]>
+          }> ({
+          ^bb0(%nx: tensor<4x2xf32>):
+            %b2 = "stablehlo.broadcast_in_dim"(%bias) <{broadcast_dimensions = array<i64: 0>}> : (tensor<4xf32>) -> tensor<4x2xf32>
+            %sum = "stablehlo.add"(%nx, %b2) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+            "sdy.return"(%sum) : (tensor<4x2xf32>) -> ()
+          }) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+          %picked = "stablehlo.if"(%flag) ({
+            %s = "stablehlo.slice"(%ext) <{
+              limit_indices = array<i64: 4, 2>,
+              start_indices = array<i64: 0, 0>,
+              strides = array<i64: 1, 1>
+            }> : (tensor<4x4xf32>) -> tensor<4x2xf32>
+            %r = "stablehlo.add"(%nested, %s) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+            "stablehlo.return"(%r) : (tensor<4x2xf32>) -> ()
+          }, {
+            "stablehlo.return"(%nested) : (tensor<4x2xf32>) -> ()
+          }) : (tensor<i1>) -> tensor<4x2xf32>
+          "sdy.return"(%picked) : (tensor<4x2xf32>) -> ()
+        }) : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        "func.return"(%out) : (tensor<4x4xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+    let cap_prog = Program::read(manual_capture_mlir.as_bytes()).expect("read manual captures MLIR");
+    assert!(cap_prog.unknown().is_empty(), "manual captures must lift cleanly: {:?}", cap_prog.unknown());
+    let cap_in: Held = (0..4usize)
+        .map(|d| {
+            let (dp, tp) = (d / 2, d % 2);
+            let mut x = Vec::with_capacity(16);
+            let mut ext = Vec::with_capacity(16);
+            let mut bias = Vec::with_capacity(8);
+            for lr in 0..2 {
+                let r = 2 * dp + lr;
+                bias.extend_from_slice(&(((r + 1) * 100) as f32).to_le_bytes());
+                for lc in 0..2 {
+                    let c = 2 * tp + lc;
+                    x.extend_from_slice(&((10 * r + c) as f32).to_le_bytes());
+                    ext.extend_from_slice(&((1000 * r + 100 * c + 7) as f32).to_le_bytes());
+                }
+            }
+            vec![x, bias, ext, vec![1u8]]
+        })
+        .collect();
+    let (cap_dev, cap_found, cap_wanted) = compare_runs(&cap_prog, B200, true, |_| cap_in.clone());
+    assert_eq!(cap_found, cap_wanted);
+    // Only the intended TP gather for `%ext` emits communication; `%bias` stays `[2]` per rank.
+    let is_comm = |step: &Step| matches!(step.action, Action::Exchange(..) | Action::Peer(..));
+    assert_eq!(count(&cap_dev.steps, &is_comm), 1, "only `%ext` needs a TP boundary gather");
+    assert_eq!(cap_dev.tensors[cap_dev.inputs[1]].shape.dims, vec![2]);
+    assert_eq!(cap_dev.tensors[cap_dev.outputs[0]].shape.dims, vec![2, 2]);
+    for (d, row) in cap_found.iter().enumerate() {
+        let (dp, tp) = (d / 2, d % 2);
+        let mut expected = Vec::with_capacity(4);
+        for lr in 0..2 {
+            let r = 2 * dp + lr;
+            for lc in 0..2 {
+                let c = 2 * tp + lc;
+                let x = (10 * r + c) as f32;
+                let bias = ((r + 1) * 100) as f32;
+                let ext_col01 = (1000 * r + 100 * lc + 7) as f32;
+                expected.push(x + 1.5 + bias + ext_col01);
+            }
+        }
+        assert_eq!(read_f32(&row[0]), expected, "device {d} (dp={dp}, tp={tp})");
+    }
+
+    // Bias-only capture + `rime_no_fusion = "1"` marked splat constant: zero communication across
+    // all 4 devices, and the cloned local constant retains `no_fusion` metadata.
+    let bias_only_mlir = r##""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["dp"=2, "tp"=2]>, sym_name = "m"}> : () -> ()
+      "func.func"() <{
+        sym_name = "main",
+        function_type = (tensor<4x4xf32>, tensor<4xf32>) -> tensor<4x4xf32>,
+        arg_attrs = [
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>},
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}]>}
+        ],
+        res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>}]
+      }> ({
+      ^bb0(%x: tensor<4x4xf32>, %bias: tensor<4xf32>):
+        %c = "stablehlo.constant"() <{value = dense<1.5> : tensor<4x2xf32>}> {
+          mhlo.frontend_attributes = {rime_no_fusion = "1"}
+        } : () -> tensor<4x2xf32>
+        %out = "sdy.manual_computation"(%x) <{
+          in_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>,
+          manual_axes = #sdy<manual_axes{"tp"}>,
+          out_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>
+        }> ({
+        ^bb0(%lx: tensor<4x2xf32>):
+          %b2 = "stablehlo.broadcast_in_dim"(%bias) <{broadcast_dimensions = array<i64: 0>}> : (tensor<4xf32>) -> tensor<4x2xf32>
+          %s1 = "stablehlo.add"(%lx, %b2) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+          %s2 = "stablehlo.add"(%s1, %c) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+          "sdy.return"(%s2) : (tensor<4x2xf32>) -> ()
+        }) : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        "func.return"(%out) : (tensor<4x4xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+    let bias_prog = Program::read(bias_only_mlir.as_bytes()).expect("read bias-only manual capture");
+    let manual_body = bias_prog.bodies[bias_prog.main().body]
+        .nodes
+        .iter()
+        .find_map(|n| match n.op {
+            Op::Manual { body, .. } => Some(body),
+            _ => None,
+        })
+        .expect("manual node");
+    let cloned_const = bias_prog.bodies[manual_body]
+        .nodes
+        .iter()
+        .find_map(|n| matches!(n.op, Op::Constant(_)).then_some(n.results[0]))
+        .expect("cloned splat constant inside manual body");
+    assert!(
+        bias_prog.no_fusion.contains(&cloned_const),
+        "cloned splat constant must retain rime_no_fusion opt-out",
+    );
+    let (bias_dev, bias_found, bias_wanted) = both_as(&bias_prog, &mut Random(109), B200, true);
+    assert_eq!(bias_found, bias_wanted);
+    assert_eq!(
+        count(&bias_dev.steps, &is_comm),
+        0,
+        "outer dp-sharded bias capture must incur zero communication",
+    );
 }
 
 #[test]
