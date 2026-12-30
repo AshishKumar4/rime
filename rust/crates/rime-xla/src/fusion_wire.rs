@@ -4114,6 +4114,29 @@ mod tests {
         {
             let sm90 = sm90_target();
             let opts_nogate = RewriteOptions { use_cost_gate: false, ..opts };
+            let compile_b300_split_norm = |g: &Graph, tag: &str| {
+                let b300_plan = rewrite_graph_admitted(g, target, &opts_nogate).unwrap();
+                let b300_norm = b300_plan
+                    .replacements
+                    .iter()
+                    .find(|r| r.composite_name == "rime.row_norm_fwd")
+                    .unwrap_or_else(|| panic!("{tag}: b300 ungated stats_only norm missing: {b300_plan:?}"));
+                assert!(
+                    b300_norm.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())),
+                    "{tag}: b300 norm must be stats_only"
+                );
+                let b300_gemm = b300_plan
+                    .replacements
+                    .iter()
+                    .find(|r| r.composite_name == "rime.gemm")
+                    .unwrap_or_else(|| panic!("{tag}: b300 ungated prologue_a gemm missing: {b300_plan:?}"));
+                assert!(
+                    b300_gemm.attrs.iter().any(|(k, _)| k == "prologue_a"),
+                    "{tag}: b300 gemm missing prologue_a"
+                );
+                compile_rep(b300_norm);
+                compile_rep(b300_gemm);
+            };
             let add_norm_shaped = |g: &mut Graph, x: rime_fusion::ir::ValueId, w: rime_fusion::ir::ValueId, rows: u64, cols: u64, acc: bool| {
                 let mut attrs = vec![
                     ("kind".into(), AttrVal::Str("rmsnorm".into())),
@@ -4178,10 +4201,7 @@ mod tests {
                 assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
                 assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
                 assert_eq!(rep.operands.len(), 5, "must carry [x, wg, wu, msq, nw]");
-                let b300_plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
-                for r in &b300_plan.replacements {
-                    compile_rep(r);
-                }
+                compile_b300_split_norm(&g, "9a");
 
                 // Wide-N (`logical_N=2048`, 16 N-tiles) must decline splitting RMSNorm under CM02
                 // while boundary_fusion still fuses `b_parts=2` SwiGLU with TMA A.
@@ -4225,9 +4245,7 @@ mod tests {
                 assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
                 assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
                 assert_eq!(rep.operands.len(), 4, "must carry [x, wp, msq, nw]");
-                let b300_plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
-                let b300_rep = b300_plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("b300 fused packed gemm");
-                compile_rep(b300_rep);
+                compile_b300_split_norm(&g, "9b");
             }
 
             // 9c. MoE split `rime.grouped_gmm` + `rime.grouped_gmm` -> raw SwiGLU -> `Bf16`
@@ -4288,9 +4306,7 @@ mod tests {
                 assert!(rep.attrs.iter().any(|(k, v)| k == "uses_pdl" && *v == AttrVal::Bool(true)));
                 assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
                 assert_eq!(rep.operands.len(), 5, "must carry [x, wg, wu, msq, nw]");
-                let b300_plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
-                let b300_rep = b300_plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("b300 fused mxfp8 swiglu gemm");
-                compile_rep(b300_rep);
+                compile_b300_split_norm(&g, "9d");
 
                 // On Ampere (no PDL), absorbing `uses_pdl=true` from `rime.swiglu` must be declined
                 // rather than silently dropping `uses_pdl`.
@@ -4436,10 +4452,7 @@ mod tests {
                     assert!(rep.attrs.iter().any(|(k, v)| k == "hook" && *v == AttrVal::Str(sw_hook.into())));
                     assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
                     assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(x[0]), Some(wg[0]), Some(wu[0]), Some(norm[1]), Some(nw[0])]);
-                    let b300_plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
-                    for r in &b300_plan.replacements {
-                        compile_rep(r);
-                    }
+                    compile_b300_split_norm(&g, "10a");
                 }
 
                 // 10b. Dew MoE block: `row_norm_fwd -> [router rime.gemm, expert rime.grouped_gmm(gather_mode="gathered_rows", b_parts=2, epilogue="swiglu", hook, first=true), shared_expert rime.gemm(b_parts=2, epilogue="swiglu", hook)]`
@@ -4577,13 +4590,7 @@ mod tests {
                         .find(|r| r.composite_name == "rime.gemm")
                         .unwrap_or_else(|| panic!("{tag}: omitted output_dtype U8 block-quant gemm must split norm: {plan:?}"));
                     assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{tag}");
-                    let b300_plan = rewrite_graph_admitted(&g, target, &opts_nogate).unwrap();
-                    let b300_rep = b300_plan
-                        .replacements
-                        .iter()
-                        .find(|r| r.composite_name == "rime.gemm")
-                        .unwrap_or_else(|| panic!("{tag}: b300 ungated block-quant gemm missing"));
-                    compile_rep(b300_rep);
+                    compile_b300_split_norm(&g, tag);
                 }
                 {
                     let mut g = Graph::default();
