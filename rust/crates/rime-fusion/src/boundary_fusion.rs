@@ -390,7 +390,8 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
                 let AttrVal::I64(_) = v else { return None };
             }
             "transpose" | "dual_orientation" | "tiled_scales_col" | "batched" | "has_live"
-            | "fused_gated_swiglu" | "keep_activation" | "slice_planes" | "per_row_46_mae" => {
+            | "fused_gated_swiglu" | "keep_activation" | "slice_planes" | "per_row_46_mae"
+            | "ceil_pow2_scale" => {
                 if *v != AttrVal::Bool(false) {
                     return None;
                 }
@@ -432,6 +433,7 @@ pub(crate) struct ParsedBqAttrs {
     pub(crate) threads_per_block: u32,
     pub(crate) scale_group_blocks: u32,
     pub(crate) per_row_46_mae: bool,
+    pub(crate) ceil_pow2_scale: bool,
     pub(crate) decoded_dtype: Option<ReductionIoDType>,
     pub(crate) kept_dtype: Option<ReductionIoDType>,
 }
@@ -462,6 +464,7 @@ pub(crate) fn parse_block_quantize_attrs(
         threads_per_block: 0,
         scale_group_blocks: 1,
         per_row_46_mae: false,
+        ceil_pow2_scale: false,
         decoded_dtype: None,
         kept_dtype: None,
     };
@@ -537,6 +540,10 @@ pub(crate) fn parse_block_quantize_attrs(
                 }
                 parsed.per_row_46_mae = *b;
             }
+            "ceil_pow2_scale" => {
+                let AttrVal::Bool(b) = v else { return None };
+                parsed.ceil_pow2_scale = *b;
+            }
             "threads_per_block" => {
                 let AttrVal::I64(x) = v else { return None };
                 parsed.threads_per_block = u32::try_from(*x).ok()?;
@@ -558,6 +565,13 @@ pub(crate) fn parse_block_quantize_attrs(
             }
             _ => return None,
         }
+    }
+    if parsed.ceil_pow2_scale
+        && (parsed.format != BlockQuantFormat::MxFp8
+            || parsed.scale_group_blocks != 1
+            || parsed.per_row_46_mae)
+    {
+        return None;
     }
     has_format.then_some(parsed)
 }
