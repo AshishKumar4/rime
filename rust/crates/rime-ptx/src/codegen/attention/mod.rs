@@ -458,12 +458,10 @@ impl AttentionCodegenSpec {
             && splits_key_tile(self.block_kv, self.head_cols(), self.value_cols(), self.makes_key_grads())
     }
 
-    /// Whether `self` uses the Blackwell `cta_group::2` Layout B (`M=128`) 128×128 single-pass backward kernel.
-    pub fn supports_blackwell_pair_bwd(&self) -> bool {
+    fn blackwell_pair_bwd_common(&self) -> bool {
         self.direction == AttentionDirection::BackwardDkvDq
             && self.uses_cta_group_2
             && self.cluster_ctas == 2
-            && self.block_q == 128
             && self.block_kv == 128
             && self.dtype == MmaDType::Bf16
             && self.swizzle == SwizzleMode::B128
@@ -473,10 +471,9 @@ impl AttentionCodegenSpec {
             && self.value_dim.is_multiple_of(128)
             && self.head_dim <= 256
             && self.value_dim <= 256
-            && (self.stages == 1 || self.stages == 2)
+            && self.packed_heads <= 1
             && self.makes_key_grads()
             && !self.surface.delta
-            && !self.surface.separate_dq
             && !self.surface.split_grads
             && !self.surface.bias_grads
             && self.surface.bias.is_none()
@@ -485,6 +482,26 @@ impl AttentionCodegenSpec {
             && self.surface.dropout.is_none()
             && self.surface.rope_pullback.is_none()
             && self.surface.spans.is_none()
+            && self.surface.sinks.is_none()
+    }
+
+    /// Whether `self` uses the Blackwell `cta_group::2` Layout B (`M=128`) 64×128 keys-first
+    /// two-pass `dK+dV` backward kernel (`Tcgen05PairedKeys64`, `384t/CTA`, `TURNS = 2`, `stages >= 2`).
+    pub fn supports_blackwell_paired_keys64(&self) -> bool {
+        self.blackwell_pair_bwd_common()
+            && self.block_q == 64
+            && self.surface.separate_dq
+            && self.stages >= 2
+    }
+
+    /// Whether `self` uses a Blackwell `cta_group::2` Layout B (`M=128`) backward kernel
+    /// (`128×128` single-pass `pair_bwd` or `64×128` two-pass `Tcgen05PairedKeys64`).
+    pub fn supports_blackwell_pair_bwd(&self) -> bool {
+        self.supports_blackwell_paired_keys64()
+            || (self.blackwell_pair_bwd_common()
+                && self.block_q == 128
+                && !self.surface.separate_dq
+                && (self.stages == 1 || self.stages == 2))
     }
 
     /// Builds the single-source Blackwell forward layout input shared by `to_isa_request_with_facts`,
@@ -826,7 +843,10 @@ impl AttentionCodegenSpec {
             res.tmem_columns = single.columns;
         }
         if is_bwd && is_blackwell_dc && self.uses_cta_group_2 {
-            if bwd::blackwell_pair_bwd_ws_3wg(self) {
+            if let Some(pk64_smem) = bwd::blackwell_bwd_paired_keys64_for(self, facts.max_smem_bytes) {
+                res.smem_bytes = pk64_smem;
+                res.threads_per_block = 384;
+            } else if bwd::blackwell_pair_bwd_ws_3wg(self) {
                 res.threads_per_block = 384;
             }
         } else if is_bwd && is_blackwell_dc && !self.uses_cta_group_2 {
@@ -1544,7 +1564,14 @@ pub fn emit_attention_ptx_with_facts(
         }
         // Either pass of a backward: a walk of the queries, or of the keys (`AttentionCodegenSpec::walks_keys`).
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            if spec.uses_cta_group_2 {
+            if spec.supports_blackwell_paired_keys64() {
+                bwd::build_blackwell_paired_keys64_attn_bwd_kernel(
+                    spec,
+                    tmem_columns,
+                    threads_per_block,
+                    planned.isa_plan.max_smem_bytes,
+                )
+            } else if spec.uses_cta_group_2 {
                 bwd::build_blackwell_pair_attn_bwd_kernel(spec, tmem_columns, threads_per_block)
             } else if bwd::blackwell_bwd_keys_first_for(spec, planned.isa_plan.max_smem_bytes).is_some() {
                 bwd::build_blackwell_keys_first_attn_bwd_kernel(
@@ -5309,8 +5336,8 @@ pub(crate) fn fwd_causal_l2_band_copies(params: Option<(u32, u32)>, seq_kv: u32,
     bal_kv.saturating_mul(cpk).min(total)
 }
 
-fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(u32, u32)> {
-    fwd_causal_l2_band_params(
+fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
+    let (max_kv_rows, cpk) = fwd_causal_l2_band_params(
         spec.target_sm,
         spec.dtype,
         spec.head_cols(),
@@ -5320,7 +5347,8 @@ fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(u32, u32)> {
         spec.packed_heads,
         spec.kv_splits,
         spec.part_ctas(),
-    )
+    )?;
+    Some(("%r_seq_kv", max_kv_rows, cpk, 0))
 }
 
 /// Emits forward head coordinates from remapped `(%r_bid_q, %r_cg_y, %r_cg_z)` or raw `%ctaid.{x,y,z}`.
@@ -15123,7 +15151,7 @@ pub(crate) mod tests {
                     "cvta.to.global.u64 %rd_out, %rd_out;".into(),
                     "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
                 ];
-                surface::emit_causal_tile_outer_remap_banded(&mut rbody, gx, ix, true, "%r_bid_q", Some(band));
+                surface::emit_causal_tile_outer_remap_banded(&mut rbody, gx, ix, true, "%r_bid_q", Some(("%r_seq_kv", band.0, band.1, 0)));
                 rbody.extend([
                     "mov.u32 %r_t0, %ctaid.z;".into(),
                     "mov.u32 %r_t1, %nctaid.y;".into(),
@@ -15348,6 +15376,91 @@ pub(crate) mod tests {
                 ],
             );
             check_grads("pair3wg d256 st1", &res_pb256.buffers, [&ref_dq_p, &ref_dk_p, &ref_dv_p]);
+
+            // 3-WG `Tcgen05PairedKeys64` (`64x128 D=256 st=2`, `separate_dq: true`, `226 KiB`, `384t/CTA`):
+            // (a) Causal `S=256` (4 query tiles: ring wrap + `p_empty`/`q_empty`/`stats_empty` + `output_only`),
+            // (b) Causal + `softcap=true` with `seq_q=128, seq_kv=256` (empty KV block 1 `%r_tiles == 0`).
+            let pk64_d256_spec = mk_c7(
+                "rime_c7_pk64_d256_st2".into(),
+                AttentionDirection::BackwardDkvDq,
+                (64, 128, hd_p as u32, 2),
+                true,
+                AttentionMask::Causal,
+                false,
+                AttentionSurface { separate_dq: true, output_only: true, ..surf7 },
+            );
+            let k_pk64 = emit_attention_ptx(&pk64_d256_spec).expect("pk64 d256 st2 emit");
+            assert_eq!((k_pk64.threads_per_block, k_pk64.tmem_columns), (384, 512));
+            let tma_pk_q = |buf: usize, rows: usize| ParamVal::Tma4d { buf, batches: 1, rows: rows as u32, heads: 1, cols: hd_p as u32, box_rows: 32, box_cols: 64, elem_bytes: 2 };
+            let tma_pk_kv = |buf: usize, rows: usize| ParamVal::Tma4d { buf, batches: 1, rows: rows as u32, heads: 1, cols: hd_p as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 };
+            let res_pk64 = run_ptx_grid_3d(
+                &k_pk64.ptx_text,
+                [4, 1, 1],
+                k_pk64.threads_per_block,
+                k_pk64.smem_bytes,
+                &[
+                    ("tmap_q", tma_pk_q(0, s_p)), ("tmap_k", tma_pk_kv(1, s_p)),
+                    ("tmap_v", tma_pk_kv(2, s_p)), ("tmap_do", tma_pk_q(3, s_p)),
+                    ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dk", ParamVal::Buf(7)), ("ptr_dv", ParamVal::Buf(8)),
+                    ("seq_q", ParamVal::U32(s_p as u32)), ("seq_kv", ParamVal::U32(s_p as u32)),
+                    ("scale_log2e", ParamVal::F32((sc_p * log2e) as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_p), bf16_bytes(&k_p), bf16_bytes(&v_p), bf16_bytes(&do_p),
+                    f32_bytes(&ref_lse_p), vec![0u8; s_p * 4], f32_bytes(&ref_d_p),
+                    nan_bytes(s_p * hd_p), nan_bytes(s_p * hd_p),
+                ],
+            );
+            let check_dkv = |tag: &str, bufs: &[Vec<u8>], want: [&[f64]; 2], empty_from: Option<usize>| {
+                for (name, idx, w) in [("dK", 7usize, want[0]), ("dV", 8, want[1])] {
+                    let got = read_f32s(&bufs[idx]);
+                    for i in 0..w.len() {
+                        assert!(
+                            got[i].is_finite() && (f64::from(got[i]) - w[i]).abs() < 3.5e-2 * w[i].abs().max(1.0),
+                            "{tag} {name}[{i}] got={} ref={}",
+                            got[i], w[i],
+                        );
+                    }
+                    if let Some(from) = empty_from {
+                        assert!(got[from..].iter().all(|&x| x == 0.0), "{tag} empty causal KV {name} must be exact zero");
+                    }
+                }
+            };
+            check_dkv("pk64 d256 st2", &res_pk64.buffers, [&ref_dk_p, &ref_dv_p], None);
+            let (sq_pe, skv_pe, cap_pe) = (128usize, 256usize, 8.0f64);
+            let (sc_pe, ref_lse_pe, ref_d_pe, _, ref_dk_pe, ref_dv_pe) =
+                causal_bwd_ref(sq_pe, skv_pe, hd_p, Some(cap_pe), &q_p[..sq_pe * hd_p], &k_p, &v_p, &do_p[..sq_pe * hd_p]);
+            let pk64_sc_spec = mk_c7(
+                "rime_c7_pk64_d256_softcap_empty".into(),
+                AttentionDirection::BackwardDkvDq,
+                (64, 128, hd_p as u32, 2),
+                true,
+                AttentionMask::Causal,
+                true,
+                AttentionSurface { separate_dq: true, ..surf7 },
+            );
+            let k_pk64_sc = emit_attention_ptx(&pk64_sc_spec).expect("pk64 d256 softcap emit");
+            let res_pk64_sc = run_ptx_grid_3d(
+                &k_pk64_sc.ptx_text,
+                [4, 1, 1],
+                k_pk64_sc.threads_per_block,
+                k_pk64_sc.smem_bytes,
+                &[
+                    ("tmap_q", tma_pk_q(0, sq_pe)), ("tmap_k", tma_pk_kv(1, skv_pe)),
+                    ("tmap_v", tma_pk_kv(2, skv_pe)), ("tmap_do", tma_pk_q(3, sq_pe)),
+                    ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dk", ParamVal::Buf(7)), ("ptr_dv", ParamVal::Buf(8)),
+                    ("seq_q", ParamVal::U32(sq_pe as u32)), ("seq_kv", ParamVal::U32(skv_pe as u32)),
+                    ("scale_log2e", ParamVal::F32((sc_pe * log2e) as f32)), ("softcap_val", ParamVal::F32(cap_pe as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_p[..sq_pe * hd_p]), bf16_bytes(&k_p), bf16_bytes(&v_p), bf16_bytes(&do_p[..sq_pe * hd_p]),
+                    f32_bytes(&ref_lse_pe), vec![0u8; sq_pe * 4], f32_bytes(&ref_d_pe),
+                    nan_bytes(skv_pe * hd_p), nan_bytes(skv_pe * hd_p),
+                ],
+            );
+            check_dkv("pk64 d256 softcap", &res_pk64_sc.buffers, [&ref_dk_pe, &ref_dv_pe], Some(128 * hd_p));
 
             // Packed-head BSHD causal forward with global longest-first remap:
             // (a) `packed_heads = 8` (`groups = 1`) bitmask + doc-ID sparse QSA (`fwd_sparse_meta`),

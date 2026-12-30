@@ -1048,16 +1048,17 @@ pub(super) fn emit_causal_tile_outer_remap(
 }
 
 /// Like [`emit_causal_tile_outer_remap`], optionally partitioning `(y, z, inner_x)` copies into
-/// balanced L2-bounded KV-head bands (`l2_band = Some((max_kv_rows, copies_per_kv))`) using runtime
-/// `%r_seq_kv` so concurrent tiles within each band keep their `K + V` working set L2-resident while
-/// running each band longest-first.
+/// balanced L2-bounded head bands (`l2_band = Some((seq_reg, max_rows, copies_per_kv, min_band_ctas))`)
+/// using runtime `seq_reg` (`%r_seq_kv` for forward/`BackwardDq`, `%r_seq_q` for KV-stationary backward)
+/// so concurrent tiles within each band keep their shared working set L2-resident while keeping at least
+/// `min_band_ctas` logical tiles per band when `min_band_ctas > 0` so waves stay full longest-first.
 pub(super) fn emit_causal_tile_outer_remap_banded(
     body: &mut Vec<String>,
     group_x: u32,
     inner_x: u32,
     reverse_x: bool,
     dst_x: &str,
-    l2_band: Option<(u32, u32)>,
+    l2_band: Option<(&str, u32, u32, u32)>,
 ) {
     debug_assert!(group_x == 1 || group_x == 2);
     debug_assert!(inner_x >= 1);
@@ -1085,14 +1086,22 @@ pub(super) fn emit_causal_tile_outer_remap_banded(
     if inner_x > 1 {
         body.push(format!("mul.lo.u32 {dst_x}, {dst_x}, {inner_x};"));
     }
-    if let Some((max_kv_rows, copies_per_kv)) = l2_band {
+    if let Some((seq_reg, max_rows, copies_per_kv, min_band_ctas)) = l2_band {
         let cpk = copies_per_kv.max(1);
         body.extend([
-            "max.u32 %r_cg_t3, %r_seq_kv, 1;".into(),
-            format!("mov.u32 %r_cg_t2, {};", max_kv_rows.max(1)),
+            format!("max.u32 %r_cg_t3, {seq_reg}, 1;"),
+            format!("mov.u32 %r_cg_t2, {};", max_rows.max(1)),
             "div.u32 %r_cg_t2, %r_cg_t2, %r_cg_t3;".into(),
             "max.u32 %r_cg_t2, %r_cg_t2, 1;".into(),
         ]);
+        if min_band_ctas > 0 {
+            debug_assert_eq!(cpk, 1, "min_band_ctas expects per-copy banding (cpk == 1)");
+            body.extend([
+                format!("add.u32 %r_cg_t3, %r_cg_t0, {};", min_band_ctas - 1),
+                "div.u32 %r_cg_t3, %r_cg_t3, %r_cg_t0;".into(),
+                "max.u32 %r_cg_t2, %r_cg_t2, %r_cg_t3;".into(),
+            ]);
+        }
         if cpk == 1 {
             body.push(format!("mov.u32 %r_cg_y, {dst_x};"));
         } else {
