@@ -2401,7 +2401,13 @@ impl<'a> Body<'a> {
                     self.known.pop();
                 } else if full_turns > 1 {
                     let ats = self.turn_offsets(&at, stride, full_turns);
-                    self.fold_unrolled_turns(fold, stage.clone(), (banks, sums), own, (&ats, stride), lanes, preissue);
+                    self.fold_unrolled_turns(
+                        (fold, stage.clone()),
+                        (banks, sums),
+                        own,
+                        (&ats, stride),
+                        (lanes, preissue),
+                    );
                 }
                 if tail_lanes > 0 {
                     let done_tail = self.out.label();
@@ -2546,13 +2552,11 @@ impl<'a> Body<'a> {
     /// `FoldCache` (1-D or multi-dim `fold.dims` starting at `fold_first`).
     fn fold_unrolled_turns(
         &mut self,
-        fold: &'a Fold,
-        stage: std::ops::Range<usize>,
+        (fold, stage): (&'a Fold, std::ops::Range<usize>),
         (banks, sums): (&[Bank], &[Vec<String>]),
         axis_or_first: usize,
         (ats, stride): (&[String], u64),
-        steps: u64,
-        preissue: bool,
+        (steps, preissue): (u64, bool),
     ) {
         let part = self.part;
         let loads = preissue.then(|| {
@@ -2601,7 +2605,7 @@ impl<'a> Body<'a> {
         let preissue =
             preissue_half_regs.saturating_add(accum_half_regs).div_ceil(2) <= u64::from(self.thread_registers) / 2;
         self.ahead_loop(at, stride, end, |this, ats| {
-            this.fold_unrolled_turns(fold, stage.clone(), (banks, sums), axis, (ats, stride), steps, preissue);
+            this.fold_unrolled_turns((fold, stage.clone()), (banks, sums), axis, (ats, stride), (steps, preissue));
         });
     }
 

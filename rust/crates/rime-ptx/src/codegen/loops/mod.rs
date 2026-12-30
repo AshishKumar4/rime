@@ -238,7 +238,7 @@ impl Fold {
 
     pub(super) fn stage_ranges(&self) -> Result<Vec<std::ops::Range<usize>>, LoopsError> {
         if self.stages.is_empty() {
-            return Ok(vec![0..self.inits.len()]);
+            return Ok(Vec::from([0..self.inits.len()]));
         }
         let mut ranges = Vec::with_capacity(self.stages.len());
         let mut start = 0usize;
