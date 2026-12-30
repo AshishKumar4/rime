@@ -619,7 +619,7 @@ pub(crate) fn blackwell_bwd_keys_first_cfg(
         && value_dim == value_cols
         && head_cols == value_cols
         && matches!(head_cols, 64 | 128)
-        && stages >= 2
+        && stages >= 3
         && packed_heads == 1
         && key_grads
         && query_grads
@@ -698,7 +698,7 @@ struct KeysFirstSmemLayout {
 }
 
 fn keys_first_smem_layout(head_cols: u32, stages: u32, max_smem_bytes: u32) -> Option<KeysFirstSmemLayout> {
-    if stages < 2 {
+    if stages < 3 {
         return None;
     }
     let k_bytes = align_up(128u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
@@ -5293,20 +5293,12 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         wait_cta(body, "%r_bar", par, tag);
     };
     let advance_ring = |body: &mut Vec<String>, st_reg: &str, par_reg: &str| {
-        if kf_stages == 2 {
-            body.extend([
-                format!("xor.b32 {st_reg}, {st_reg}, 1;"),
-                format!("setp.eq.u32 %p_wrap, {st_reg}, 0;"),
-                format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"),
-            ]);
-        } else {
-            body.extend([
-                format!("add.u32 {st_reg}, {st_reg}, 1;"),
-                format!("setp.eq.u32 %p_wrap, {st_reg}, {kf_stages};"),
-                format!("@%p_wrap mov.u32 {st_reg}, 0;"),
-                format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"),
-            ]);
-        }
+        body.extend([
+            format!("add.u32 {st_reg}, {st_reg}, 1;"),
+            format!("setp.eq.u32 %p_wrap, {st_reg}, {kf_stages};"),
+            format!("@%p_wrap mov.u32 {st_reg}, 0;"),
+            format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"),
+        ]);
     };
 
     // MMA helpers for Warp 13 (`L_KF_MMA`).
@@ -5620,8 +5612,8 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "mov.u32 %r_turn, 0;".into(),
         "mov.u32 %r_tpar, 0;".into(),
         "mov.u32 %r_stage, 0;".into(),
-        format!("mov.u32 %r_nk_stage, {};", 2 % kf_stages),
-        format!("mov.u32 %r_nk_par, {};", u32::from(kf_stages == 2)),
+        "mov.u32 %r_nk_stage, 2;".into(),
+        "mov.u32 %r_nk_par, 0;".into(),
         "L_KF_MMA_LOOP:".into(),
         "setp.ge.u32 %p_done, %r_kidx, %r_tiles;".into(),
         "@%p_done bra L_KF_MMA_DONE;".into(),
@@ -5700,16 +5692,10 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "setp.eq.u32 %p_wrap, %r_turn, 0;".into(),
         "@%p_wrap xor.b32 %r_tpar, %r_tpar, 1;".into(),
     ]);
-    if kf_stages == 2 {
-        body.push("xor.b32 %r_stage, %r_stage, 1;".into());
-    } else {
-        body.extend([
-            "add.u32 %r_stage, %r_stage, 1;".into(),
-            format!("setp.eq.u32 %p_wrap, %r_stage, {kf_stages};"),
-            "@%p_wrap mov.u32 %r_stage, 0;".into(),
-        ]);
-    }
     body.extend([
+        "add.u32 %r_stage, %r_stage, 1;".into(),
+        format!("setp.eq.u32 %p_wrap, %r_stage, {kf_stages};"),
+        "@%p_wrap mov.u32 %r_stage, 0;".into(),
         "bra L_KF_MMA_LOOP;".into(),
         "L_KF_MMA_DONE:".into(),
         format!("add.u32 %r_bar, %r_smem32, {dk_done_bar};"),
@@ -6136,17 +6122,13 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "add.u32 %r_kidx, %r_kidx, 2;".into(),
         "xor.b32 %r_tpar, %r_tpar, 1;".into(),
     ]);
-    if kf_stages == 2 {
-        body.push("xor.b32 %r_par, %r_par, 1;".into());
-    } else {
-        body.extend([
-            "add.u32 %r_stage, %r_stage, 2;".into(),
-            format!("setp.ge.u32 %p_wrap, %r_stage, {kf_stages};"),
-            format!("@%p_wrap sub.u32 %r_stage, %r_stage, {kf_stages};"),
-            "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
-        ]);
-    }
-    body.push("bra L_KF_COMP_LOOP;".into());
+    body.extend([
+        "add.u32 %r_stage, %r_stage, 2;".into(),
+        format!("setp.ge.u32 %p_wrap, %r_stage, {kf_stages};"),
+        format!("@%p_wrap sub.u32 %r_stage, %r_stage, {kf_stages};"),
+        "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
+        "bra L_KF_COMP_LOOP;".into(),
+    ]);
 
     // Epilogue: wait all MMA + dQ drain complete, WG 0 drains dK/dV, WG 0 + WG 1 synchronize TMEM free.
     body.push("L_KF_EPILOGUE:".into());
@@ -6284,9 +6266,6 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "%r_tmem_s_row",
         "%r_tmem_dp_row",
         "%r_tmem_col",
-        "%r_mma_col",
-        "%r_mma_dp",
-        "%r_mma_a",
         "%r_step_a",
         "%r_step_b",
         "%r_row_swz",
@@ -6315,7 +6294,8 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::bank(PtxType::B32, "%r_p", 8),
         PtxRegDecl::bank(PtxType::B32, "%r_ds", 8),
-        PtxRegDecl::named(PtxType::B32, &["%r_tmem_dk", "%r_tmem_dv", "%r_idesc"]),
+        // `tcgen05.mma` takes its tensor-memory operand addresses in `.b32` registers.
+        PtxRegDecl::named(PtxType::B32, &["%r_tmem_dk", "%r_tmem_dv", "%r_mma_col", "%r_mma_dp", "%r_mma_a", "%r_idesc"]),
         PtxRegDecl::named(PtxType::U32, &u32s),
         PtxRegDecl::named(PtxType::B64, &["%rd_desc_a", "%rd_desc_b"]),
         bwd_tma_u64_regs(&["%rd_tmap_dq", "%rd_dk_ptr", "%rd_dv_ptr", "%rd_vm"]),
@@ -6324,7 +6304,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         PtxRegDecl::bank(PtxType::F32, "%f_p", 8),
         PtxRegDecl::bank(PtxType::F32, "%f_l", 8),
         PtxRegDecl::bank(PtxType::F32, "%f_d", 8),
-        PtxRegDecl::named(PtxType::F32, &["%f_st_lse", "%f_st_d", "%f_scale", "%f_scale_ln", "%f_cap", "%f_sc_z", "%f_tmp"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_st_lse", "%f_st_d", "%f_scale", "%f_scale_ln", "%f_cap", "%f_sc_z", "%f_t", "%f_tmp"]),
     ]);
     if spec.softcap {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_dcap", 8));

@@ -14333,10 +14333,10 @@ pub(crate) mod tests {
                 assert_eq!(k_bw64.tmem_columns, 512, "D=64 128x128 1-CTA/SM must upgrade to 512 TMEM for separate_dp");
                 // 4-WG `Tcgen05KeysFirst` (`64x128 st=4`, `512` threads, `512` TMEM, `tmap_dq` TMA `ReduceAdd`).
                 let k_kf64 = run_bwd6("Sm103a d64 keys_first bwd", &mk6("rime_c6_bw_d64_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 4), false, bshd_out_only), 64, 128, 2, true);
-                assert_eq!((k_kf64.threads_per_block, k_kf64.tmem_columns), (512, 512), "D=64 64x128 st>=2 must select 512t Tcgen05KeysFirst");
-                // Small-SMEM `D=64 64x128 st=1`: `2*smem <= max_smem` keeps 256 TMEM (`!separate_dp`), preserving 2-CTA residency.
-                let k_bw64_64x128 = run_bwd6("Sm103a d64 64x128 st1 non-wide bwd", &mk6("rime_c6_bw_d64_64x128", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 1), false, bshd_out_only), 64, 128, 2, false);
-                assert_eq!(k_bw64_64x128.tmem_columns, 256, "D=64 64x128 st=1 must keep 256 TMEM");
+                assert_eq!((k_kf64.threads_per_block, k_kf64.tmem_columns), (512, 512), "D=64 64x128 st>=3 must select 512t Tcgen05KeysFirst");
+                // Small-SMEM `D=64 64x128 st=2`: `2*smem <= max_smem` keeps 256 TMEM (`!separate_dp`), preserving 2-CTA residency.
+                let k_bw64_64x128 = run_bwd6("Sm103a d64 64x128 st2 non-wide bwd", &mk6("rime_c6_bw_d64_64x128", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 2), false, bshd_out_only), 64, 128, 2, false);
+                assert_eq!(k_bw64_64x128.tmem_columns, 256, "D=64 64x128 st=2 must keep 256 TMEM");
                 run_fwd6("Sm90a d64 pp fwd", &mk6("rime_c6_h_d64_fwd", TargetSm::Sm90a, AttentionDirection::Forward, (128, 64, 3), false, bshd_surf), 128, 64, 64, 64, 2);
                 run_bwd6("Sm90a d64 bwd remap+fwd", &mk6("rime_c6_h_d64_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
             } else {
@@ -14713,7 +14713,8 @@ pub(crate) mod tests {
                     let hi = (((b * sp + q0 + tile_toks as usize - 1) * hqp + h0 + pk as usize - 1) * hdp + hdp) * 4;
                     (lo, hi)
                 };
-                let expected_blocks: &[([u32; 3], (usize, usize, usize))] = if pk == 8 {
+                type ScheduledBlock = ([u32; 3], (usize, usize, usize));
+                let expected_blocks: &[ScheduledBlock] = if pk == 8 {
                     &[([0, 0, 0], (0, 80, 0)), ([1, 0, 0], (0, 80, 8)), ([2, 0, 0], (1, 80, 0)), ([4, 0, 0], (0, 64, 0))]
                 } else {
                     &[
