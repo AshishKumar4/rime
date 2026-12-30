@@ -21,51 +21,64 @@
 # later one does, not only where the machine that built it does (tools/ci/package.sh's wheel: 2.28).
 set -eu
 [ -d rust ] || exit 0
-crate=${DEW_RUST_CRATE:-rime-py}
-case "$crate" in
-  rime-py)
-    library=_rime
-    extension=$library.abi3.so
-    ;;
-  rime-xla)
-    library=rime_xla
-    extension=lib$library.so
-    ;;
-  rime-pjrt-cuda)
-    library=rime_pjrt_cuda
-    extension=lib$library.so
-    ;;
-  *)
-    echo "build_rust.sh: unsupported DEW_RUST_CRATE=$crate" >&2
-    exit 1
-    ;;
-esac
-destination=${DEW_RUST_DESTINATION:-src}/$extension
 tools=$(cd "$(dirname "$0")" && pwd)
 home=$(realpath -ms -- "${DEW_RUST_HOME:-$HOME/.cache/dew/rust}")
 export DEW_RUST_HOME="$home"
 target=$(realpath -ms -- "${CARGO_TARGET_DIR:-$home/target}")
 
+crate_meta() {
+  case "$1" in
+    rime-py)
+      library=_rime
+      extension=$library.abi3.so
+      ;;
+    rime-xla)
+      library=rime_xla
+      extension=lib$library.so
+      ;;
+    rime-pjrt-cuda)
+      library=rime_pjrt_cuda
+      extension=lib$library.so
+      ;;
+    *)
+      echo "build_rust.sh: unsupported DEW_RUST_CRATE=$1" >&2
+      exit 1
+      ;;
+  esac
+}
+
 ext_digest=$(python3 "$tools/rust_inputs.py" extension-digest)
 [ -n "$ext_digest" ] || { echo "build_rust.sh: failed to compute extension input digest" >&2; exit 1; }
-key=$({
-  printf '%s\n' "$ext_digest"
-  printf 'RUSTFLAGS=%s\nCARGO_ENCODED_RUSTFLAGS=%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}"
-  uname -m
-  echo abi3-py312
-  echo "glibc=${DEW_RUST_GLIBC:-}"
-  [ "$crate" = rime-py ] || echo "crate=$crate"
-  [ -z "${CARGO_PROFILE_RELEASE_LTO:-}" ] || printf 'LTO=%s\n' "$CARGO_PROFILE_RELEASE_LTO"
-} | sha256sum | cut -c1-32)
+
+crate_key() {
+  {
+    printf '%s\n' "$ext_digest"
+    printf 'RUSTFLAGS=%s\nCARGO_ENCODED_RUSTFLAGS=%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}"
+    uname -m
+    echo abi3-py312
+    echo "glibc=${DEW_RUST_GLIBC:-}"
+    [ "$1" = rime-py ] || echo "crate=$1"
+    [ -z "${CARGO_PROFILE_RELEASE_LTO:-}" ] || printf 'LTO=%s\n' "$CARGO_PROFILE_RELEASE_LTO"
+    [ -z "${CARGO_INCREMENTAL:-}" ] || printf 'INC=%s\n' "$CARGO_INCREMENTAL"
+    [ -z "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}" ] || printf 'CGU=%s\n' "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS"
+  } | sha256sum | cut -c1-32
+}
+
 kept_root=$(realpath -ms -- "${DEW_RUST_KEPT:-$HOME/.cache/dew/rust-artifacts}")
+staged=$home/staged
+crate=${DEW_RUST_CRATE:-rime-py}
+crate_meta "$crate"
+destination=${DEW_RUST_DESTINATION:-src}/$extension
+key=$(crate_key "$crate")
 kept=$kept_root/$key
 prebuilt=${DEW_RUST_PREBUILT:+$(realpath -ms -- "$DEW_RUST_PREBUILT")/$key}
-staged=$home/staged
 gen=$staged/$key.gen
 
-if [ -d "$destination" ] || { [ -n "$prebuilt" ] && [ -d "$prebuilt/$extension" ]; }; then
-  echo "build_rust.sh: required destination is a directory" >&2
-  exit 1
+if [ -z "${DEW_RUST_CRATES:-}" ]; then
+  if [ -d "$destination" ] || { [ -n "$prebuilt" ] && [ -d "$prebuilt/$extension" ]; }; then
+    echo "build_rust.sh: required destination is a directory" >&2
+    exit 1
+  fi
 fi
 
 ready_file() {  # path: regular non-empty file
@@ -214,6 +227,141 @@ reap_staged_nonblocking() {  # best-effort non-blocking sweep of abandoned stage
   ) 2>/dev/null || true
 }
 
+sync_sources() {
+  # The checkout's sources into the kept source directory, a file rewritten only where its bytes differ
+  # (an unchanged file keeps its time there), so cargo's fingerprints see only what changed.
+  sync_except=$(python3 "$tools/rust_inputs.py" sync-except)
+  [ -n "$sync_except" ] || { echo "build_rust.sh: failed to resolve sync exclusions" >&2; exit 1; }
+  set --
+  for sub in $sync_except; do
+    set -- "$@" --except "$sub"
+  done
+  python3 "$tools/sync_tree.py" rust "$home/src/rust" "$@"
+  if [ -f rust-toolchain.toml ]; then
+    if [ ! -f "$home/src/rust-toolchain.toml" ] || ! cmp -s rust-toolchain.toml "$home/src/rust-toolchain.toml"; then
+      rm -f "$home/src/rust-toolchain.toml"
+      cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
+    fi
+  fi
+  if [ -f licenses/highs-LICENSE ]; then
+    make_dir "$home/src/licenses"
+    if [ ! -f "$home/src/licenses/highs-LICENSE" ] || ! cmp -s licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"; then
+      rm -f "$home/src/licenses/highs-LICENSE"
+      cp licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"
+    fi
+  else
+    rm -f "$home/src/licenses/highs-LICENSE"
+  fi
+  if [ -n "${DEW_RUST_SOURCE_TIMES:-}" ] && [ -f "$tools/ci/source_times.py" ]; then
+    python3 "$tools/ci/source_times.py" restore "$DEW_RUST_SOURCE_TIMES" --root "$home/src"
+  fi
+}
+
+run_cargo_build() {
+  crates_to_build="$*"
+  set -- -q --release --locked --manifest-path rust/Cargo.toml
+  for c in $crates_to_build; do
+    set -- "$@" -p "$c"
+  done
+  if [ -n "${DEW_RUST_GLIBC:-}" ]; then
+    triple=$(uname -m)-unknown-linux-gnu
+    set -- zigbuild "$@" --target "$triple.$DEW_RUST_GLIBC"
+  else
+    set -- build "$@"
+  fi
+  (cd "$home/src" && DEW_RUST_HOME=$home DEW_HIGHS_LOCAL_ONLY=1 CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" cargo "$@")
+}
+
+if [ -n "${DEW_RUST_CRATES:-}" ]; then
+  dest_dir=${DEW_RUST_DESTINATION:-src}
+  missing=""
+  for c in $DEW_RUST_CRATES; do
+    crate_meta "$c"
+    c_key=$(crate_key "$c")
+    c_dest=$dest_dir/$extension
+    c_kept=$kept_root/$c_key
+    c_prebuilt=${DEW_RUST_PREBUILT:+$(realpath -ms -- "$DEW_RUST_PREBUILT")/$c_key}
+    if [ -d "$c_dest" ] || { [ -n "$c_prebuilt" ] && [ -d "$c_prebuilt/$extension" ]; }; then
+      echo "build_rust.sh: required destination is a directory" >&2
+      exit 1
+    fi
+    if [ -n "$c_prebuilt" ]; then
+      rc=0
+      copied_open "$c_prebuilt/$extension" "$c_dest" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        continue
+      fi
+      [ "$rc" -eq 1 ] || exit "$rc"
+    fi
+    rc=0
+    copied_open "$c_kept/$extension" "$c_dest" "${c_prebuilt:+$c_prebuilt/$extension}" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      continue
+    fi
+    [ "$rc" -eq 1 ] || exit "$rc"
+    missing="$missing $c"
+  done
+  if [ -z "$missing" ]; then
+    reap_mirror_tmp
+    reap_staged_nonblocking
+    exit 0
+  fi
+  make_dir "$home/src" "$staged"
+  stage_highs_from_mirror
+  exec 8>"$home/.build.lock"
+  flock 8
+  sync_sources
+  if [ -n "${DEW_RUST_GLIBC:-}" ]; then
+    built_dir=$target/$(uname -m)-unknown-linux-gnu/release
+  else
+    built_dir=$target/release
+  fi
+  # Separate `rime-xla` (`default = ["c-api"]`) from `rime-py`/`rime-pjrt-cuda` (`rime-xla` with
+  # `default-features = false`) so Cargo feature unification never leaks `#[unsafe(no_mangle)]`
+  # `rime-xla` C symbols into `_rime.abi3.so` or `librime_pjrt_cuda.so`.
+  non_xla=""
+  need_xla=0
+  for c in $missing; do
+    if [ "$c" = rime-xla ]; then
+      need_xla=1
+    else
+      non_xla="$non_xla $c"
+    fi
+  done
+  if [ -n "$non_xla" ]; then
+    # shellcheck disable=SC2086
+    run_cargo_build $non_xla
+    for c in $non_xla; do
+      crate_meta "$c"
+      c_key=$(crate_key "$c")
+      c_dest=$dest_dir/$extension
+      c_prebuilt=${DEW_RUST_PREBUILT:+$(realpath -ms -- "$DEW_RUST_PREBUILT")/$c_key}
+      copied_open "$built_dir/lib$library.so" "$c_dest" "${c_prebuilt:+$c_prebuilt/$extension}"
+    done
+  fi
+  if [ "$need_xla" -eq 1 ]; then
+    run_cargo_build rime-xla
+    crate_meta rime-xla
+    c_key=$(crate_key rime-xla)
+    c_dest=$dest_dir/$extension
+    c_prebuilt=${DEW_RUST_PREBUILT:+$(realpath -ms -- "$DEW_RUST_PREBUILT")/$c_key}
+    copied_open "$built_dir/lib$library.so" "$c_dest" "${c_prebuilt:+$c_prebuilt/$extension}"
+  fi
+  exec 8>&-
+  for c in $missing; do
+    crate_meta "$c"
+    key=$(crate_key "$c")
+    kept=$kept_root/$key
+    c_dest=$dest_dir/$extension
+    if ! ready_file "$kept/$extension"; then
+      publish_mirror "$c_dest"
+    fi
+  done
+  reap_mirror_tmp
+  publish_highs_mirror
+  exit 0
+fi
+
 if [ -n "$prebuilt" ]; then
   rc=0
   copied_open "$prebuilt/$extension" "$destination" || rc=$?
@@ -358,37 +506,13 @@ while [ "$pinned" -eq 0 ]; do
     continue
   fi
 
-  # The checkout's sources into the kept source directory, a file rewritten only where its bytes differ
-  # (an unchanged file keeps its time there), so cargo's fingerprints see only what changed.
-  sync_except=$(python3 "$tools/rust_inputs.py" sync-except)
-  [ -n "$sync_except" ] || { echo "build_rust.sh: failed to resolve sync exclusions" >&2; exit 1; }
-  set --
-  for sub in $sync_except; do
-    set -- "$@" --except "$sub"
-  done
-  python3 "$tools/sync_tree.py" rust "$home/src/rust" "$@"
-  if [ -f rust-toolchain.toml ]; then
-    cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
-  fi
-  if [ -f licenses/highs-LICENSE ]; then
-    make_dir "$home/src/licenses"
-    if [ ! -f "$home/src/licenses/highs-LICENSE" ] || ! cmp -s licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"; then
-      rm -f "$home/src/licenses/highs-LICENSE"
-      cp licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"
-    fi
-  else
-    rm -f "$home/src/licenses/highs-LICENSE"
-  fi
-  set -- -q --release --locked --manifest-path rust/Cargo.toml -p "$crate"
+  sync_sources
+  run_cargo_build "$crate"
   if [ -n "${DEW_RUST_GLIBC:-}" ]; then
-    triple=$(uname -m)-unknown-linux-gnu
-    set -- zigbuild "$@" --target "$triple.$DEW_RUST_GLIBC"
-    built=$target/$triple/release/lib$library.so
+    built=$target/$(uname -m)-unknown-linux-gnu/release/lib$library.so
   else
-    set -- build "$@"
     built=$target/release/lib$library.so
   fi
-  (cd "$home/src" && DEW_RUST_HOME=$home DEW_HIGHS_LOCAL_ONLY=1 CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" cargo "$@")
 
   # Create and lock the private generation object under `.staged.lock` (metadata-only), stream
   # Cargo's mutable output outside `.staged.lock` while `.build.lock` still protects `$target`, then

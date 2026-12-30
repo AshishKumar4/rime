@@ -394,15 +394,39 @@ def _render_package_init_pyi(stub_text: str) -> bytes:
     return "\n".join(lines).encode("utf-8")
 
 
-def built_library(repo_root: Path, work_dir: Path, crate: str, name: str, *, glibc: str | None) -> Path:
-    """`crate`'s shared library `name`, by `tools/build_rust.sh`, which builds both of the wheel's from one
-    source tree in one target directory, so the second reuses the first's crates."""
-    env = {**os.environ, "DEW_RUST_CRATE": crate, "DEW_RUST_DESTINATION": str(work_dir)}
+def built_libraries(
+    repo_root: Path, work_dir: Path, crates: list[str], *, glibc: str | None
+) -> dict[str, Path]:
+    """Builds `crates` in one `tools/build_rust.sh` invocation so Cargo pipelines their shared libraries
+    in parallel against one synced source tree and target directory."""
+    expected = {
+        "rime-py": "_rime.abi3.so",
+        "rime-xla": "librime_xla.so",
+        "rime-pjrt-cuda": "librime_pjrt_cuda.so",
+    }
+    for crate in crates:
+        if crate not in expected:
+            raise ValueError(f"unsupported wheel crate: {crate!r}")
+    env = {**os.environ, "DEW_RUST_DESTINATION": str(work_dir)}
+    if len(crates) == 1:
+        env["DEW_RUST_CRATE"] = crates[0]
+        env.pop("DEW_RUST_CRATES", None)
+    else:
+        env["DEW_RUST_CRATES"] = " ".join(crates)
+        env.pop("DEW_RUST_CRATE", None)
     if glibc:
         env["DEW_RUST_GLIBC"] = glibc
     work_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(["sh", str(repo_root / "tools" / "build_rust.sh")], cwd=repo_root, env=env, check=True)
-    return work_dir / name
+    return {crate: work_dir / expected[crate] for crate in crates}
+
+
+def built_library(repo_root: Path, work_dir: Path, crate: str, name: str, *, glibc: str | None) -> Path:
+    """`crate`'s shared library `name`, by `tools/build_rust.sh`."""
+    built = built_libraries(repo_root, work_dir, [crate], glibc=glibc)[crate]
+    if built.name != name:
+        raise ValueError(f"crate {crate!r} produced {built.name!r}, expected {name!r}")
+    return built
 
 
 def _render_metadata(version: str, readme_text: str) -> str:
@@ -496,21 +520,30 @@ def package_wheel(
             "(librime_pjrt_cuda.so must always be bundled)"
         )
     with tempfile.TemporaryDirectory(prefix=".rime_ext_build_", dir=out_dir) as build_dir:
-        ext_src = prebuilt_ext or built_library(
-            repo_root, Path(build_dir), "rime-py", "_rime.abi3.so", glibc=glibc
+        build_path = Path(build_dir)
+        missing_crates = [
+            crate
+            for crate, prebuilt in (
+                ("rime-py", prebuilt_ext),
+                ("rime-xla", prebuilt_xla_lib),
+                ("rime-pjrt-cuda", prebuilt_pjrt_cuda_lib),
+            )
+            if prebuilt is None
+        ]
+        built_map = (
+            built_libraries(repo_root, build_path, missing_crates, glibc=glibc)
+            if missing_crates
+            else {}
         )
+        ext_src = prebuilt_ext or built_map["rime-py"]
         ext_bytes = ext_src.read_bytes()
         plat_tag = platform_tag or default_platform_tag(glibc=glibc)
         arch = verify_extension_binary(ext_src, plat_tag, glibc=glibc, data=ext_bytes)
-        xla_src = prebuilt_xla_lib or built_library(
-            repo_root, Path(build_dir), "rime-xla", "librime_xla.so", glibc=glibc
-        )
+        xla_src = prebuilt_xla_lib or built_map["rime-xla"]
         xla_lib_bytes = verify_xla_cdylib(
             xla_src, arch, required_symbols=required_c_abi_symbols(repo_root)
         )
-        pjrt_cuda_src = prebuilt_pjrt_cuda_lib or built_library(
-            repo_root, Path(build_dir), "rime-pjrt-cuda", "librime_pjrt_cuda.so", glibc=glibc
-        )
+        pjrt_cuda_src = prebuilt_pjrt_cuda_lib or built_map["rime-pjrt-cuda"]
         pjrt_cuda_bytes = verify_pjrt_cuda_cdylib(pjrt_cuda_src, arch)
 
     pkg_dir = repo_root / "rust" / "packaging" / "rime"

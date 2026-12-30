@@ -8862,6 +8862,114 @@ mod tests {
                 4 * 2 + 1,
                 "4-stream Parted(F32)+Row(Bf16) must drain via 9 v4.b32 stores within hardware reg budget"
             );
+            // 4-stream `Parted(Bf16)` + `RowSums(F32)` backward must pass `audit_protocol` (incl.
+            // `CoalescedStores` across >=2 rows on both `dpre` and `RowSums`) and agree across
+            // aligned and misaligned (`+4`) `p_dpre`/`p_hook_o1` buffers.
+            if cols == 8 && !accurate {
+                let cot_4rs = {
+                    let mut b = Builder::new(4);
+                    let ls: Vec<_> = (0..4u8).map(|s| b.lane(s).unwrap()).collect();
+                    for &l in &ls {
+                        b.output(l, HookDtype::Bf16).unwrap();
+                    }
+                    for &l in &ls {
+                        b.output(l, HookDtype::F32).unwrap();
+                    }
+                    b.finish().unwrap()
+                };
+                let outs_4rs = [CollapsedHookOut::Parted(HookDtype::Bf16), CollapsedHookOut::RowSums(HookDtype::F32)];
+                let kb_4rs = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec { streams: 4, threads_per_block: 64, ..bwd_spec },
+                    CollapsedHooks { cotangent: Some((&cot_4rs, &outs_4rs)), ..Default::default() },
+                    b200,
+                )
+                .unwrap();
+                let audited_4rs = crate::codegen::protocol::audit_protocol(
+                    &kb_4rs.module.kernels[0], &kb_4rs.formal_abi, b200, kb_4rs.turns,
+                )
+                .expect("4-stream mhc_collapsed_norm bwd must pass protocol audit");
+                assert!(
+                    audited_4rs.defects.is_empty(),
+                    "4-stream mhc_collapsed_norm bwd must have zero overlap/CoalescedStores defects: {:?}",
+                    audited_4rs.defects
+                );
+                let run_4rs = |off_dp: usize, off_rs: usize| {
+                    let st4 = bf16_bytes(&vec![0.5f32; rows * 4 * cols]);
+                    let pre4 = f32_bytes(&[0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25]);
+                    let params = [
+                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
+                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
+                        ("p_dpre", if off_dp == 0 { ParamVal::Buf(5) } else { ParamVal::BufFrom(5, off_dp) }),
+                        ("p_dw", ParamVal::Buf(6)), ("p_hook_o0", ParamVal::Buf(7)),
+                        ("p_hook_o1", if off_rs == 0 { ParamVal::Buf(8) } else { ParamVal::BufFrom(8, off_rs) }),
+                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                    ];
+                    run_ptx_grid(
+                        &kb_4rs.ptx_text, [rows as u32, 1], kb_4rs.threads_per_block, kb_4rs.smem_bytes, &params,
+                        vec![
+                            st4, pre4, dy_b.clone(), msq_b.clone(), w_b.clone(),
+                            vec![0x5Au8; off_dp + rows * 4 * 4], vec![0u8; rows * cols * 4],
+                            vec![0u8; rows * 4 * cols * 2], vec![0x5Au8; off_rs + rows * 4 * 4],
+                        ],
+                    )
+                };
+                let r_al = run_4rs(0, 0);
+                let r_mis = run_4rs(4, 4);
+                assert_eq!(&r_mis.buffers[5][..4], &[0x5Au8; 4]);
+                assert_eq!(&r_mis.buffers[5][4..], &r_al.buffers[5][..], "4-stream misaligned dpre mismatch");
+                assert_eq!(&r_mis.buffers[8][..4], &[0x5Au8; 4]);
+                assert_eq!(&r_mis.buffers[8][4..], &r_al.buffers[8][..], "4-stream misaligned RowSums mismatch");
+
+                // 16-stream `RowSums(F8E4M3)` (16 B/row) must also pass `audit_protocol`
+                // (`CoalescedStores` via packed `v4.b32` FP8 drains) and match aligned vs `+1` unaligned.
+                let cot_16fp8 = {
+                    let mut b = Builder::new(16);
+                    for s in 0..16u8 {
+                        let l = b.lane(s).unwrap();
+                        b.output(l, HookDtype::F8E4M3).unwrap();
+                    }
+                    b.finish().unwrap()
+                };
+                let outs_16fp8 = [CollapsedHookOut::RowSums(HookDtype::F8E4M3)];
+                let kb_16fp8 = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec { streams: 16, threads_per_block: 64, ..bwd_spec },
+                    CollapsedHooks { cotangent: Some((&cot_16fp8, &outs_16fp8)), ..Default::default() },
+                    b200,
+                )
+                .unwrap();
+                let aud_16fp8 = crate::codegen::protocol::audit_protocol(
+                    &kb_16fp8.module.kernels[0], &kb_16fp8.formal_abi, b200, kb_16fp8.turns,
+                )
+                .expect("16-stream FP8 RowSums bwd must pass protocol audit");
+                assert!(
+                    aud_16fp8.defects.is_empty(),
+                    "16-stream FP8 RowSums bwd must have zero CoalescedStores defects: {:?}",
+                    aud_16fp8.defects
+                );
+                let run_16fp8 = |off_rs: usize| {
+                    let st16 = bf16_bytes(&(0..rows * 16 * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect::<Vec<_>>());
+                    let pre16 = f32_bytes(&(0..rows * 16).map(|i| 0.1 + 0.05 * ((i % 5) as f32)).collect::<Vec<_>>());
+                    let params = [
+                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
+                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
+                        ("p_dpre", ParamVal::Buf(5)), ("p_dw", ParamVal::Buf(6)),
+                        ("p_hook_o0", if off_rs == 0 { ParamVal::Buf(7) } else { ParamVal::BufFrom(7, off_rs) }),
+                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                    ];
+                    run_ptx_grid(
+                        &kb_16fp8.ptx_text, [rows as u32, 1], kb_16fp8.threads_per_block, kb_16fp8.smem_bytes, &params,
+                        vec![
+                            st16, pre16, dy_b.clone(), msq_b.clone(), w_b.clone(),
+                            vec![0u8; rows * 16 * 4], vec![0u8; rows * cols * 4],
+                            vec![0x5Au8; off_rs + rows * 16],
+                        ],
+                    )
+                };
+                let fp8_al = run_16fp8(0);
+                let fp8_mis = run_16fp8(1);
+                assert_eq!(fp8_mis.buffers[7][0], 0x5Au8);
+                assert_eq!(&fp8_mis.buffers[7][1..], &fp8_al.buffers[7][..], "16-stream misaligned FP8 RowSums mismatch");
+            }
             let rb_mix = run_bwd(
                 &kb_mix, true, Some(0), cot_bufs(vec![0u8; rows * streams * cols * 4], vec![0u8; rows * cols * 2]), rows, cols,
             );
@@ -9308,18 +9416,43 @@ mod tests {
             emit_mixed_sources_ptx_with_options(mk_spec(64, 256), tbl_opts, b200).unwrap().module.kernels[0].name,
         );
 
+        // Tight-SMEM `want_dweights` boundary (`Sm86`, 256t, `table_rows=25000` leaves exactly one
+        // 1024 B `dweights` tile past the base head): reduction scratch must stay within budget so
+        // `k_tile >= 1` still plans and emits cleanly.
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let tight_spec = MixedSourcesSpec {
+            target_sm: TargetSm::Sm86,
+            sources: 4,
+            threads_per_block: 256,
+            row_width_hint: 0,
+            ..mk_spec(256, 0)
+        };
+        let tight_opts = MixedSourcesOptions {
+            backward: true,
+            last_partial: false,
+            emit_stream: true,
+            table_rows: 25_000,
+            want_dweights: true,
+        };
+        let tight_k = emit_mixed_sources_ptx_with_options(tight_spec, tight_opts, sm86).unwrap();
+        assert!(tight_k.smem_bytes <= sm86.max_smem_bytes);
+        audit_kernel_ir(&tight_k.module.kernels[0]).unwrap();
+
         // 1. Aligned vector (`v4.f32`/`v2.b32`) vs misaligned-`p_query` (`BufFrom(pad=4)`) scalar
         //    fallback across BF16/F16/F32, Anchored/Mixture, shifted/unshifted, last_partial,
-        //    emit_stream, and table-folded + `want_dweights`: every output buffer must be bitwise equal.
-        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols) in &[
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize),
-            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12),
-            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5),
+        //    emit_stream, hardware-derived `pass1_batch > 4` (`sources = 6` in 1 chunk and
+        //    `sources = 9` across 2 uneven chunks `5 + 4` at `64t`), and table-folded +
+        //    `want_dweights`: every output buffer must be bitwise equal.
+        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols, n_src, threads) in &[
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize, 3usize, 32u32),
+            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12, 3, 32),
+            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 6, 64),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 9, 64),
         ] {
             let rows = 2usize;
-            let n_src = 3usize;
             let exp_n = if last_partial { n_src - 1 } else { n_src };
             let r_tbl = if table_rows > 0 { table_rows as usize } else { rows };
             let is_anch = matches!(kind, MixedSourcesKind::Anchored);
@@ -9335,7 +9468,7 @@ mod tests {
             let starts: Vec<f32> = (0..n_src).map(|i| 0.2 + 0.15 * (i as f32)).collect();
             let bias: Vec<f32> = (0..r_tbl * n_src * cols).map(|i| (((i * 3 + 2) % 13) as f32 - 6.0) * 0.125).collect();
             let known: Vec<f32> = (0..r_tbl * n_src).map(|i| 0.1 * ((i % 7) as f32 - 3.0)).collect();
-            let valid: Vec<f32> = vec![1.0, 1.0, 1.0];
+            let valid: Vec<f32> = vec![1.0; n_src];
             let state: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 11 + 1) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
             let anchor: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 13 + 5) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
             let dout: Vec<f32> = (0..rows * cols)
@@ -9362,8 +9495,25 @@ mod tests {
                 shifted,
                 accurate: false,
                 uses_pdl: false,
-                threads_per_block: 32,
+                threads_per_block: threads,
                 row_width_hint: cols as u32,
+            };
+            let count_bar_sync = |k: &crate::codegen::ir::GeneratedKernel| {
+                k.module.kernels[0]
+                    .body
+                    .stmts()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            crate::codegen::inst::PtxStmt::Op {
+                                inst: crate::codegen::inst::PtxInst::BarSync { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .count()
             };
             for backward in [false, true] {
                 let opts = MixedSourcesOptions {
@@ -9374,6 +9524,16 @@ mod tests {
                     want_dweights: backward && table_rows > 0,
                 };
                 let k = emit_mixed_sources_ptx_with_options(spec, opts, b200).unwrap();
+                if threads == 64 && backward && (n_src == 6 || n_src == 9) {
+                    // `n_src = 6` fits in one hardware-derived Pass-1 chunk (`<= 4` `bar.sync`);
+                    // `n_src = 9` splits into two balanced chunks `5 + 4` (`<= 5` `bar.sync`).
+                    let max_bars = if n_src == 6 { 4 } else { 5 };
+                    assert!(
+                        count_bar_sync(&k) <= max_bars,
+                        "batched MixedSources bwd (n_src={n_src}) must collapse Pass-1 barriers: got {} > {max_bars}",
+                        count_bar_sync(&k)
+                    );
+                }
                 let run_ms = |misalign_q: bool| -> Vec<Vec<u8>> {
                     let mut params: Vec<(&str, ParamVal)> = Vec::new();
                     let mut bufs: Vec<Vec<u8>> = Vec::new();
