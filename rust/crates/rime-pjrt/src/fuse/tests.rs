@@ -13930,8 +13930,27 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     );
 
     //    (b3) Axis-0 column reduction `[256, 16] -> sum[16] -> exp[16] -> broadcast[16, 256] * w`
-    //         picks `!shared` in `fold_plan` (unit-stride output rows), so `exp[16]` must stay
-    //         folded with `sum` rather than amplifying 256x into `[16, 256]`.
+    //         picks `!shared` in `fold_plan` (unit-stride output rows), so `exp[16]` must evaluate
+    //         on the `[16]` reduction grid rather than amplifying 256x onto `[16, 256]`.
+    let b200_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let exp_part_dims = |prog: &Program| -> Vec<Vec<u64>> {
+        let frame = fuse_main_frame(prog, &b200_target, &[]);
+        frame
+            .work
+            .iter()
+            .filter_map(|w| match &w.doing {
+                Doing::Loops(loops) => Some(loops),
+                _ => None,
+            })
+            .flat_map(|loops| loops.parts.iter())
+            .filter(|part| {
+                part.nodes
+                    .iter()
+                    .any(|n| matches!(n, rime_xla::loops::Node::Unary(rime_xla::loops::Unary::Exp, _)))
+            })
+            .map(|part| part.dims.clone())
+            .collect()
+    };
     let mut m_col = Maker::new(207353);
     let col_x = m_col.param(Element::F32, &[256, 16]);
     let col_w = m_col.param(Element::F32, &[16, 256]);
@@ -13939,14 +13958,33 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let col_exp = m_col.op(0, Op::Unary(Unary::Exp), &[col_sum], (Element::F32, &[16]));
     let col_exp_b = m_col.op(0, Op::Broadcast { dims: vec![0] }, &[col_exp], (Element::F32, &[16, 256]));
     let col_y = m_col.op(0, Op::Binary(Binary::Multiply), &[col_exp_b, col_w], (Element::F32, &[16, 256]));
-    let (c_col, f_col, w_col) = both_on(&m_col.returns(&[col_y]), &mut Random(207354), B200);
-    near(&f_col, &w_col, &c_col);
+    let col_prog = m_col.returns(&[col_y]);
     assert_eq!(
-        launch_names(&c_col),
-        vec!["loops", "loops"],
-        "axis-0 !shared fold epilogue exp[16] must stay in the reduction launch rather than amplifying 256x; got {:?}",
-        launch_names(&c_col)
+        exp_part_dims(&col_prog),
+        vec![vec![16]],
+        "axis-0 !shared fold epilogue exp[16] must run on [16], not amplify onto [16, 256]"
     );
+    let (c_col, f_col, w_col) = both_on(&col_prog, &mut Random(207354), B200);
+    near(&f_col, &w_col, &c_col);
+
+    //    (b4) Row reduction `[16, 256] -> a = neg(sum) (returned!) -> e = exp(a) -> broadcast * w`:
+    //         returned `a` cannot inline, so `fold_source` stops at `a` and `exp` runs on `[16]`.
+    let mut m_midret = Maker::new(207357);
+    let mr_x = m_midret.param(Element::F32, &[16, 256]);
+    let mr_w = m_midret.param(Element::F32, &[16, 256]);
+    let mr_sum = m_midret.reduce(0, mr_x, &[1], Binary::Add, 0);
+    let mr_a = m_midret.op(0, Op::Unary(Unary::Negate), &[mr_sum], (Element::F32, &[16]));
+    let mr_e = m_midret.op(0, Op::Unary(Unary::Exp), &[mr_a], (Element::F32, &[16]));
+    let mr_eb = m_midret.op(0, Op::Broadcast { dims: vec![0] }, &[mr_e], (Element::F32, &[16, 256]));
+    let mr_y = m_midret.op(0, Op::Binary(Binary::Multiply), &[mr_eb, mr_w], (Element::F32, &[16, 256]));
+    let mr_prog = m_midret.returns(&[mr_a, mr_y]);
+    assert_eq!(
+        exp_part_dims(&mr_prog),
+        vec![vec![16]],
+        "exp(a) after returned neg(sum) must evaluate on [16], never amplify 256x into [16, 256]"
+    );
+    let (c_mr, f_mr, w_mr) = both_on(&mr_prog, &mut Random(207358), B200);
+    near(&f_mr, &w_mr, &c_mr);
 
     //    (c) Returned output after a workspace producer with an intervening GEMM must NOT hoist
     //        past the GEMM (would extend the dead workspace producer across the GEMM).
@@ -14032,6 +14070,39 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         eh_loops >= 3,
         "y = sin(Slice(H)) must not sink past intervening GEMM B when earlier GEMM A forces H stored; got {:?}",
         launch_names(&c_eh)
+    );
+
+    //    (d3) Earlier GEMM A directly on `s = Slice(big)` (putting `s` in `pre_needed`):
+    //         `potential_alloc_root(s)` still resolves to `big` (128 KiB) so `y = sin(s)` does not
+    //         sink past intervening GEMM B and pin `big` via late `views.within`.
+    let mut m_vs = Maker::new(207359);
+    let vs_u = m_vs.param(Element::Bf16, &[256, 256]);
+    let vs_v = m_vs.param(Element::Bf16, &[256, 256]);
+    let vs_w0 = m_vs.param(Element::Bf16, &[256, 128]);
+    let vs_u2 = m_vs.param(Element::Bf16, &[256, 256]);
+    let vs_v2 = m_vs.param(Element::Bf16, &[256, 256]);
+    let vs_w1 = m_vs.param(Element::Bf16, &[256, 128]);
+    let vs_scale = m_vs.param(Element::Bf16, &[32, 256]);
+    let vs_big = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_u, vs_v], (Element::Bf16, &[256, 256]));
+    let vs_s = m_vs.op(
+        0,
+        Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+        &[vs_big],
+        (Element::Bf16, &[32, 256]),
+    );
+    let vs_a = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_s, vs_w0], (Element::Bf16, &[32, 128]));
+    let vs_y = m_vs.op(0, Op::Unary(Unary::Sine), &[vs_s], (Element::Bf16, &[32, 256]));
+    let vs_b = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_u2, vs_v2], (Element::Bf16, &[256, 256]));
+    let vs_z = m_vs.op(0, Op::Binary(Binary::Multiply), &[vs_y, vs_scale], (Element::Bf16, &[32, 256]));
+    let vs_c = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_y, vs_w1], (Element::Bf16, &[32, 128]));
+    let (c_vs, f_vs, w_vs) = both_on(&m_vs.returns(&[vs_a, vs_b, vs_z, vs_c]), &mut Random(207360), B200);
+    near(&f_vs, &w_vs, &c_vs);
+    let vs_loops = launch_names(&c_vs).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(
+        vs_loops,
+        2,
+        "y = sin(s) after GEMM(s, w0) must not sink past intervening GEMM B and pin views.within root big; got {:?}",
+        launch_names(&c_vs)
     );
 
     //    (e) Donated alias zero-copy preservation:

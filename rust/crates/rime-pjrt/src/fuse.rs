@@ -180,7 +180,7 @@ struct Reduction {
 
 /// Single-output `Op::Reduce` provenance for checking actual `fold_plan` eligibility on
 /// elementwise fold epilogues (`rsqrt(sum(x^2)/N + eps)`).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct ReduceSource {
     result: Value,
     input: Value,
@@ -189,6 +189,11 @@ struct ReduceSource {
     dims: Vec<usize>,
     over: Vec<u64>,
     input_rank: usize,
+    /// Intermediate values from `result` up to (not including) the current node that must all
+    /// inline without materializing.
+    path: Vec<Value>,
+    /// Non-path operand values read by intermediates along `path`.
+    extra_operands: Vec<Value>,
 }
 
 impl Reduction {
@@ -1407,13 +1412,14 @@ impl Fuser<'_> {
             fold_source: HashMap::new(),
             pre_needed: HashSet::new(),
             use_counts: HashMap::new(),
+            view_parent: HashMap::new(),
             splats,
             fuser: self,
         };
         let mut makes: Vec<(Value, Making)> = Vec::new();
-        let mut fold_source: HashMap<Value, ReduceSource> = HashMap::new();
         let mut pre_needed: HashSet<Value> = results.iter().copied().collect();
         let mut use_counts: HashMap<Value, usize> = HashMap::new();
+        let mut view_parent: HashMap<Value, Value> = HashMap::new();
         for &r in &results {
             *use_counts.entry(r).or_default() += 1;
         }
@@ -1426,64 +1432,20 @@ impl Fuser<'_> {
                     if matches!(node.op, Op::Place(Space::Device)) {
                         pre_needed.extend(&node.results);
                     }
-                    if let (Op::Reshape | Op::Bitcast | Op::BitcastBytes, [source], [result]) =
-                        (&node.op, &node.operands[..], &node.results[..])
-                        && (matches!(node.op, Op::BitcastBytes)
+                    if let (
+                        Op::Reshape | Op::Bitcast | Op::BitcastBytes | Op::Slice { .. },
+                        [source],
+                        [result],
+                    ) = (&node.op, &node.operands[..], &node.results[..])
+                    {
+                        view_parent.insert(*result, *source);
+                        if matches!(node.op, Op::BitcastBytes)
                             || pass.shape(*source).element == Element::C128
                             || pass.shape(*result).element == Element::C128
                             || (matches!(node.op, Op::Reshape)
-                                && pass.shape(*source).element != pass.shape(*result).element))
-                    {
-                        pre_needed.insert(*source);
-                    }
-                    if let (Op::Reduce { dims, .. }, &[input, init], &[result]) =
-                        (&node.op, &node.operands[..], &node.results[..])
-                    {
-                        let in_dims = &pass.shape(input).dims;
-                        let kept: Vec<usize> = (0..in_dims.len()).filter(|d| !dims.contains(d)).collect();
-                        let over: Vec<u64> = dims.iter().map(|&d| in_dims[d]).collect();
-                        if over.iter().copied().product::<u64>() > 0 {
-                            fold_source.insert(
-                                result,
-                                ReduceSource {
-                                    result,
-                                    input,
-                                    init,
-                                    kept,
-                                    dims: dims.clone(),
-                                    over,
-                                    input_rank: in_dims.len(),
-                                },
-                            );
-                        }
-                    } else if let &[result] = &node.results[..]
-                        && preserves_element_index(&node.op)
-                        && {
-                            let sh = pass.shape(result);
-                            is_cheap(&node.op)
-                                || is_sfu(&node.op, sh.element)
-                                || matches!(node.op, Op::Convert | Op::Bitcast)
-                        }
-                    {
-                        let res_count = pass.shape(result).count();
-                        let mut src: Option<&ReduceSource> = None;
-                        let mut ok = true;
-                        for &op_v in &node.operands {
-                            let op_count = pass.shape(op_v).count();
-                            if op_count > res_count {
-                                ok = false;
-                                break;
-                            }
-                            if let Some(s) = fold_source.get(&op_v) {
-                                if op_count != res_count || src.is_some_and(|prev| prev != s) {
-                                    ok = false;
-                                    break;
-                                }
-                                src = Some(s);
-                            }
-                        }
-                        if ok && let Some(s) = src.cloned() {
-                            fold_source.insert(result, s);
+                                && pass.shape(*source).element != pass.shape(*result).element)
+                        {
+                            pre_needed.insert(*source);
                         }
                     }
                     let reindexes = !preserves_element_index(&node.op);
@@ -1505,6 +1467,9 @@ impl Fuser<'_> {
                     }
                     if matches!(node.op, Op::Barrier) {
                         pre_needed.extend(&item.reads);
+                        for (&source, &result) in item.reads.iter().zip(&item.writes) {
+                            view_parent.insert(result, source);
+                        }
                     }
                     for &value in &node.results {
                         makes.push((value, Making::Stored));
@@ -1518,10 +1483,91 @@ impl Fuser<'_> {
                 }
             }
         }
+        // Build `fold_source` after `pre_needed` and `use_counts` are complete across the frame so
+        // no materialized or multi-use intermediate (`a = neg(sum)` returned or read elsewhere)
+        // can propagate fold-epilogue eligibility downstream.
+        let mut fold_source: HashMap<Value, ReduceSource> = HashMap::new();
+        for item in &work {
+            let Doing::Node(node) = &item.doing else {
+                continue;
+            };
+            if pass.is_tensor(node) || matches!(node.op, Op::Barrier) {
+                continue;
+            }
+            if let (Op::Reduce { dims, .. }, &[input, init], &[result]) =
+                (&node.op, &node.operands[..], &node.results[..])
+            {
+                let in_dims = &pass.shape(input).dims;
+                let kept: Vec<usize> = (0..in_dims.len()).filter(|d| !dims.contains(d)).collect();
+                let over: Vec<u64> = dims.iter().map(|&d| in_dims[d]).collect();
+                if over.iter().copied().product::<u64>() > 0 {
+                    fold_source.insert(
+                        result,
+                        ReduceSource {
+                            result,
+                            input,
+                            init,
+                            kept,
+                            dims: dims.clone(),
+                            over,
+                            input_rank: in_dims.len(),
+                            path: vec![result],
+                            extra_operands: Vec::new(),
+                        },
+                    );
+                }
+            } else if let &[result] = &node.results[..]
+                && preserves_element_index(&node.op)
+                && {
+                    let sh = pass.shape(result);
+                    is_cheap(&node.op)
+                        || is_sfu(&node.op, sh.element)
+                        || matches!(node.op, Op::Convert | Op::Bitcast)
+                }
+            {
+                let res_count = pass.shape(result).count();
+                let mut parent: Option<(Value, &ReduceSource)> = None;
+                let mut ok = true;
+                for &op_v in &node.operands {
+                    let op_count = pass.shape(op_v).count();
+                    if op_count > res_count {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(s) = fold_source.get(&op_v) {
+                        if op_count != res_count
+                            || pre_needed.contains(&op_v)
+                            || use_counts.get(&op_v).copied().unwrap_or(0) != 1
+                            || parent.is_some_and(|(_, prev)| prev.result != s.result)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        parent = Some((op_v, s));
+                    }
+                }
+                if ok && let Some((parent_val, s)) = parent {
+                    let mut next = s.clone();
+                    if parent_val != next.result {
+                        next.path.push(parent_val);
+                    }
+                    for &op_v in &node.operands {
+                        if op_v != parent_val
+                            && !next.path.contains(&op_v)
+                            && !next.extra_operands.contains(&op_v)
+                        {
+                            next.extra_operands.push(op_v);
+                        }
+                    }
+                    fold_source.insert(result, next);
+                }
+            }
+        }
         pass.makes.extend(makes);
         pass.fold_source = fold_source;
         pass.pre_needed = pre_needed;
         pass.use_counts = use_counts;
+        pass.view_parent = view_parent;
         // A view of an offloaded bank is a base and indices. Preserve all
         // those dependencies at a barrier without copying a slice into a
         // second host allocation just to bring it back to the device.
@@ -1575,16 +1621,7 @@ impl Fuser<'_> {
                         dependencies.insert(root);
                     }
                     work.reads = dependencies.into_iter().collect();
-                    pass.needed.extend(&work.reads);
-                    for &read in &work.reads {
-                        pass.note_elsewhere_read(read, rev_pos);
-                        pass.note_read(read, rev_pos);
-                    }
-                    if work.is_fence() {
-                        pass.fences_seen += 1;
-                    }
-                    pass.emitted_work += 1;
-                    found.push(Ok(work));
+                    pass.record_work(work, &mut found);
                 }
                 Doing::Node(ref node) if !pass.is_tensor(node) => {
                     let first = pass.groups.len();
@@ -1600,16 +1637,7 @@ impl Fuser<'_> {
                             pass.note_update(old, rev_pos);
                         }
                     }
-                    pass.needed.extend(&work.reads);
-                    for &read in &work.reads {
-                        pass.note_elsewhere_read(read, rev_pos);
-                        pass.note_read(read, rev_pos);
-                    }
-                    if work.is_fence() {
-                        pass.fences_seen += 1;
-                    }
-                    pass.emitted_work += 1;
-                    found.push(Ok(work));
+                    pass.record_work(work, &mut found);
                 }
             }
         }
@@ -3415,6 +3443,9 @@ struct Pass<'f, 'p> {
     pre_needed: HashSet<Value>,
     /// Forward consumer count per value across the frame (used to detect multi-use heavy boundaries).
     use_counts: HashMap<Value, usize>,
+    /// Direct view-op parent (`Reshape`/`Bitcast`/`BitcastBytes`/`Slice`/`Barrier`) for detecting
+    /// late `views.same`/`views.within` backing allocations before `Fuser::finish`.
+    view_parent: HashMap<Value, Value>,
     /// 0-D scalar splat constant bytes for O(1) neutral-initializer checks on parallel reductions.
     splats: &'f mut HashMap<Value, Vec<u8>>,
 }
@@ -3476,6 +3507,39 @@ impl Pass<'_, '_> {
                 .and_modify(|cur| *cur = (*cur).max(rev_pos))
                 .or_insert(rev_pos);
         }
+    }
+
+    fn record_work(&mut self, work: Work, found: &mut Vec<Result<Work, usize>>) {
+        self.needed.extend(&work.reads);
+        for &read in &work.reads {
+            self.note_elsewhere_read(read, self.rev_pos);
+            self.note_read(read, self.rev_pos);
+        }
+        if work.is_fence() {
+            self.fences_seen += 1;
+        }
+        self.emitted_work += 1;
+        found.push(Ok(work));
+    }
+
+    /// Follows both resolved `views.viewed` links and pre-scanned pure view ops
+    /// (`Reshape`/`Bitcast`/`BitcastBytes`/`Slice`/`Barrier`) to the largest underlying allocation
+    /// root that `Fuser::finish` may alias onto via `views.same`/`views.within`.
+    fn potential_alloc_root(&self, mut value: Value) -> Value {
+        let mut seen = HashSet::new();
+        while seen.insert(value) {
+            let viewed = self.fuser.views.viewed(value).0;
+            if viewed != value {
+                value = viewed;
+                continue;
+            }
+            if let Some(&parent) = self.view_parent.get(&value) {
+                value = parent;
+                continue;
+            }
+            break;
+        }
+        value
     }
 
     fn ask(&mut self, (group, part): (usize, usize), (value, at): At) {
@@ -4234,11 +4298,15 @@ impl Pass<'_, '_> {
             } else {
                 of.bytes() as u64
             };
-            let extended_of = |values: &[Value]| -> u64 {
+            let extended_of = |values: &[Value], follow_views: bool| -> u64 {
                 let mut seen_roots: HashSet<Value> = HashSet::new();
                 let mut bytes = 0u64;
                 for &v in values {
-                    let root = self.fuser.views.viewed(v).0;
+                    let root = if follow_views {
+                        self.potential_alloc_root(v)
+                    } else {
+                        self.fuser.views.viewed(v).0
+                    };
                     if !seen_roots.insert(root) || self.frame_args.contains(&root) {
                         continue;
                     }
@@ -4253,9 +4321,10 @@ impl Pass<'_, '_> {
                 }
                 bytes
             };
-            let immediate_extended = extended_of(&node.operands);
-            let leaf_extended = extended_of(&leaves);
-            if immediate_extended.max(leaf_extended) > saved_workspace_bytes {
+            let immediate_extended = extended_of(&node.operands, false);
+            let leaf_extended = extended_of(&leaves, false);
+            let alloc_root_extended = extended_of(&leaves, true);
+            if immediate_extended.max(leaf_extended).max(alloc_root_extended) > saved_workspace_bytes {
                 return None;
             }
         }
@@ -4312,9 +4381,10 @@ impl Pass<'_, '_> {
     }
 
     /// Whether `node`'s result is an elementwise epilogue of an un-needed `Op::Reduce` whose
-    /// actual [`Self::fold_within_part_plan`] (`fold_plan`, `MOST_BUFFERS`, `!split`, warp-shared
-    /// `then`) succeeds on every asking consumer part so the fold will inline and hoist `node` out
-    /// of `then` (1× per reduced row rather than once per broadcast element).
+    /// entire intermediate path stays unmaterialized/single-use and whose actual
+    /// [`Self::fold_within_part_plan`] (`fold_plan`, `MOST_BUFFERS`, `!split`, warp-shared `then`)
+    /// succeeds on every asking consumer part so the fold will inline and hoist `node` out of
+    /// `then` (1× per reduced row rather than once per broadcast element).
     fn is_hoistable_fold_epilogue(
         &self,
         node: &Node,
@@ -4324,10 +4394,15 @@ impl Pass<'_, '_> {
         let Some(src) = self.fold_source.get(&node.results[0]) else {
             return false;
         };
-        if self.needed.contains(&src.result)
-            || self.asked.contains_key(&src.result)
-            || self.shape(src.result).count() != of.count()
-        {
+        if self.shape(src.result).count() != of.count() {
+            return false;
+        }
+        if src.path.iter().any(|v| {
+            self.needed.contains(v)
+                || self.pre_needed.contains(v)
+                || self.asked.contains_key(v)
+                || self.use_counts.get(v).copied().unwrap_or(0) != 1
+        }) {
             return false;
         }
         let count: u64 = src.over.iter().product();
@@ -4339,11 +4414,13 @@ impl Pass<'_, '_> {
         let mut total_rows = 0u64;
         for (group, part, at) in asked {
             let asks = &self.groups[*group].asks;
-            let extra = node
-                .operands
+            let extra = src
+                .extra_operands
                 .iter()
-                .filter(|v| **v != src.result && !asks.contains(v))
-                .count();
+                .chain(&node.operands)
+                .filter(|v| !src.path.contains(v) && !asks.contains(v))
+                .collect::<HashSet<_>>()
+                .len();
             let Some((_, _, _, steps, _)) =
                 self.fold_within_part_plan((*group, *part, at), (&inputs, &inits), &src.over, &place, count, extra)
             else {
