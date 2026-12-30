@@ -21127,18 +21127,20 @@ mod tests {
         };
         let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
         let mut b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        b300.multiprocessors = 4;
+        b300.multiprocessors = 2;
 
-        // 1-CTA (`tile_m=8, tile_n=128`, `M=1` & `M=7` OOB row clipping + `L_ZERO_A` + 2D TMA store
-        // plus unaligned `N=132` non-TMA `p_out` scalar tail), 2-CTA (`tile_m=64, tile_n=256, cl=2`,
-        // `M=53`, BOTH `b_kn=false` NK and `b_kn=true` KN), and 2-CTA F32 Split-K (`TmaReduceAdd`).
-        for &(m, n, k, tm, tn, cl, b_kn, out_dt, splits, expect_tma_out) in &[
-            (1usize, 128usize, 64usize, 8u32, 128u32, 1u32, false, GemmOutputDType::Bf16, 1u32, true),
-            (7, 136, 64, 8, 128, 1, true, GemmOutputDType::Bf16, 1, true),
-            (7, 132, 64, 8, 128, 1, false, GemmOutputDType::Bf16, 1, false),
-            (53, 256, 128, 64, 256, 2, false, GemmOutputDType::Bf16, 1, true),
-            (53, 256, 128, 64, 256, 2, true, GemmOutputDType::Bf16, 1, true),
-            (32, 256, 256, 32, 256, 2, false, GemmOutputDType::F32, 2, true),
+        // 1-CTA (`tile_m=8, tile_n=128`: `M=1` OOB row clipping + `L_ZERO_A`, `M=8 N=512` 2-turn
+        // persistent double-buffered TMEM + 2D TMA store, `M=7 KN`, unaligned `N=132` non-TMA
+        // `p_out` scalar tail), 2-CTA (`tile_m=64, tile_n=256, cl=2`, `M=53`, BOTH NK and KN),
+        // and 2-CTA F32 Split-K (`TmaReduceAdd`).
+        for &(m, n, k, tm, tn, cl, b_kn, out_dt, splits, expect_tma_out, expect_turns) in &[
+            (1usize, 128usize, 64usize, 8u32, 128u32, 1u32, false, GemmOutputDType::Bf16, 1u32, true, 1u32),
+            (8, 512, 64, 8, 128, 1, false, GemmOutputDType::Bf16, 1, true, 2),
+            (7, 136, 64, 8, 128, 1, true, GemmOutputDType::Bf16, 1, true, 1),
+            (7, 132, 64, 8, 128, 1, false, GemmOutputDType::Bf16, 1, false, 1),
+            (53, 256, 128, 64, 256, 2, false, GemmOutputDType::Bf16, 1, true, 1),
+            (53, 256, 128, 64, 256, 2, true, GemmOutputDType::Bf16, 1, true, 1),
+            (32, 256, 256, 32, 256, 2, false, GemmOutputDType::F32, 2, true, 1),
         ] {
             let spec = Stage4GemmSpec {
                 target_sm: TargetSm::Sm103a,
@@ -21156,6 +21158,14 @@ mod tests {
             };
             let (plan, kern) = emit_stage4_gemm_with_cluster_for_test(spec, b300, cl).unwrap();
             assert!(plan::is_blackwell_dense_swapped_ab(spec.req, plan), "expected swapped-AB for {m}x{n}x{k}");
+            assert_eq!(plan.tmem_turns, expect_turns, "swapped-AB {m}x{n}x{k} tmem_turns");
+            if expect_turns == 2 {
+                assert!(
+                    plan.tmem_columns >= 2 * plan::blackwell_swapped_ab_tmem_turn_stride(tm),
+                    "2-turn swapped-AB must allocate >= 2*turn_stride TMEM cols, got {}",
+                    plan.tmem_columns,
+                );
+            }
             let stmts = kern.module.kernels[0].body.stmts().unwrap();
             if expect_tma_out {
                 assert!(
@@ -21180,8 +21190,9 @@ mod tests {
             let b_nk: Vec<f32> = (0..n)
                 .flat_map(|c| (0..k).map(move |kk| r_bf16((((c * 7 + kk * 3 + 2) % 9) as f32 - 4.0) * 0.0625)))
                 .collect();
+            let b_ref = &b_nk;
             let b_mem: Vec<f32> = if b_kn {
-                (0..k).flat_map(|kk| (0..n).map(move |c| b_nk[c * k + kk])).collect()
+                (0..k).flat_map(|kk| (0..n).map(move |c| b_ref[c * k + kk])).collect()
             } else {
                 b_nk.clone()
             };

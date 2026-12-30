@@ -4009,6 +4009,12 @@ pub const fn is_blackwell_dense_swapped_ab(req: GemmPlanRequest, plan: GemmLaunc
         && matches!(plan.tile_m, 8 | 16 | 32 | 64)
 }
 
+/// Single owner for the per-turn TMEM column stride of Blackwell dense swapped-A/B (`>= 32` so
+/// each turn starts on a 32-column-aligned TMEM bank and `plan.rs` + `ring.rs` never drift).
+pub(crate) const fn blackwell_swapped_ab_tmem_turn_stride(tile_m: u32) -> u32 {
+    if tile_m < 32 { 32 } else { tile_m }
+}
+
 /// Derives the `B128`-swizzled transpose epilogue SMEM box `(chunk_m, bufs, smem_bytes)` for
 /// Blackwell dense swapped-A/B (`128` output columns per CTA × `chunk_m` output rows per pass).
 pub const fn blackwell_swapped_ab_epilogue_box(
@@ -4106,7 +4112,7 @@ fn plan_blackwell_dense_swapped_ab(
             _ => return Err(GemmPlanError::TileUnsupportedOnFamily),
         }
     }
-    let swizzle = derive_gemm_swizzle_for_tile(req.dtype, tile_k, facts.family);
+    let swizzle = derive_gemm_swizzle(facts.family, req.dtype, tile_k);
     if matches!(swizzle, SwizzleMode::None)
         || crate::codegen::tma::tma_atom_bytes(req.dtype, swizzle, tile_k) < 32
     {
@@ -4116,10 +4122,11 @@ fn plan_blackwell_dense_swapped_ab(
     let tile = (tile_m, tile_n, tile_k, cg, cg);
     let (splits, active_ctas, grid_block_n, takes_turns) =
         gemm_grid(req, facts.family, facts, tile, persistent, false)?;
+    let turn_cols = blackwell_swapped_ab_tmem_turn_stride(tile_m);
     let (tmem_turns, tmem_columns) = if takes_turns {
-        derive_blackwell_tmem_turns(tile_m, facts.max_tmem_columns)?
+        derive_blackwell_tmem_turns(turn_cols, false, facts.max_tmem_columns)?
     } else {
-        (1, next_tmem_pow2(tile_m)?)
+        (1, next_tmem_pow2(turn_cols)?)
     };
     if tmem_columns > facts.max_tmem_columns {
         return Err(GemmPlanError::TmemBudgetExceeded);

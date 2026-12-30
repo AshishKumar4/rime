@@ -50,8 +50,9 @@ use crate::codegen::gemm::persistent::{
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     blackwell_epilogue_smem_box, blackwell_gmm_a_gather4, blackwell_gmm_uses_prefix,
-    blackwell_swapped_ab_epilogue_box, block_scale_sf_slots, block_scale_smem_bytes_per_stage,
-    gemm_stage_trailer_bytes, is_blackwell_dense_swapped_ab, tgmm_gathers,
+    blackwell_swapped_ab_epilogue_box, blackwell_swapped_ab_tmem_turn_stride,
+    block_scale_sf_slots, block_scale_smem_bytes_per_stage, gemm_stage_trailer_bytes,
+    is_blackwell_dense_swapped_ab, tgmm_gathers,
 };
 use crate::codegen::gemm::weight_only::{emit_expert_bsearch_smem, emit_expert_prefix_smem};
 use crate::codegen::gemm::staging::{
@@ -3594,7 +3595,7 @@ fn build_ws_tcgen05_kernel(
     let swapped_ab = is_blackwell_dense_swapped_ab(req, plan);
     let layout_b = super::plan::blackwell_is_layout_b(plan.exec_family(), plan.tile_m, cta_group);
     let turn_stride = if swapped_ab {
-        plan.tile_m.max(32)
+        blackwell_swapped_ab_tmem_turn_stride(plan.tile_m)
     } else if layout_b {
         plan.tile_n / 2
     } else {
