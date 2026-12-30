@@ -3257,6 +3257,7 @@ fn recover_roundtrip_manuals(
             }
         }
         let mut removed: HashSet<usize> = HashSet::new();
+        let mut peeled_lanes: HashMap<usize, BTreeSet<usize>> = HashMap::new();
         let mut replacements: HashMap<usize, Node> = HashMap::new();
         for call_idx in 0..node_count {
             if removed.contains(&call_idx) {
@@ -3267,22 +3268,25 @@ fn recover_roundtrip_manuals(
             };
             let call_operands = program.bodies[body_idx].nodes[call_idx].operands.clone();
             let call_results = program.bodies[body_idx].nodes[call_idx].results.clone();
-            // Trace operands backward through single-use `Op::Same` (e.g. VHLO conversion casts)
-            // to a single `GlobalToLocalShape` producer.
+            // Trace operands backward through positional single-use `Op::Same` lanes (e.g.
+            // variadic VHLO conversion casts) to a single `GlobalToLocalShape` producer.
             let mut g2l_idx: Option<usize> = None;
-            let mut g2l_sames: Vec<usize> = Vec::new();
+            let mut g2l_lanes: Vec<(usize, usize)> = Vec::new();
             let mut g2l_ok = true;
             if !call_operands.is_empty() {
                 let mut traced = Vec::with_capacity(call_operands.len());
                 for &arg in &call_operands {
                     let mut cur = arg;
                     while let Some(&n_idx) = def_at.get(&cur) {
+                        let node = &program.bodies[body_idx].nodes[n_idx];
                         if !removed.contains(&n_idx)
                             && use_counts.get(&cur).copied() == Some(1)
-                            && matches!(program.bodies[body_idx].nodes[n_idx].op, Op::Same)
+                            && matches!(node.op, Op::Same)
+                            && let Some(slot) = node.results.iter().position(|&r| r == cur)
+                            && !peeled_lanes.get(&n_idx).is_some_and(|s| s.contains(&slot))
                         {
-                            g2l_sames.push(n_idx);
-                            cur = program.bodies[body_idx].nodes[n_idx].operands[0];
+                            g2l_lanes.push((n_idx, slot));
+                            cur = node.operands[slot];
                         } else {
                             break;
                         }
@@ -3300,21 +3304,28 @@ fn recover_roundtrip_manuals(
                     g2l_ok = false;
                 }
             }
-            // Trace results forward through single-use `Op::Same` to a single `LocalToGlobalShape`
-            // consumer.
+            // Trace results forward through positional single-use `Op::Same` lanes to a single
+            // `LocalToGlobalShape` consumer.
             let mut l2g_idx: Option<usize> = None;
-            let mut l2g_sames: Vec<usize> = Vec::new();
+            let mut l2g_lanes: Vec<(usize, usize)> = Vec::new();
             let mut l2g_ok = true;
             if !call_results.is_empty() {
                 let mut traced = Vec::with_capacity(call_results.len());
                 for &res in &call_results {
                     let mut cur = res;
                     while let Some(&c_idx) = single_consumer.get(&cur) {
+                        let node = &program.bodies[body_idx].nodes[c_idx];
                         if !removed.contains(&c_idx)
-                            && matches!(program.bodies[body_idx].nodes[c_idx].op, Op::Same)
+                            && matches!(node.op, Op::Same)
+                            && let Some(slot) = node.operands.iter().position(|&o| o == cur)
+                            && !peeled_lanes.get(&c_idx).is_some_and(|s| s.contains(&slot))
                         {
-                            l2g_sames.push(c_idx);
-                            cur = program.bodies[body_idx].nodes[c_idx].results[0];
+                            let next_v = node.results[slot];
+                            if use_counts.get(&next_v).copied() != Some(1) {
+                                break;
+                            }
+                            l2g_lanes.push((c_idx, slot));
+                            cur = next_v;
                         } else {
                             break;
                         }
@@ -3439,8 +3450,9 @@ fn recover_roundtrip_manuals(
             if let Some(i) = l2g_idx {
                 removed.insert(i);
             }
-            removed.extend(g2l_sames);
-            removed.extend(l2g_sames);
+            for (n_idx, slot) in g2l_lanes.into_iter().chain(l2g_lanes) {
+                peeled_lanes.entry(n_idx).or_default().insert(slot);
+            }
             removed.extend(wrapper_constrains);
             replacements.insert(
                 call_idx,
@@ -3455,10 +3467,30 @@ fn recover_roundtrip_manuals(
         if !replacements.is_empty() {
             let old = std::mem::take(&mut program.bodies[body_idx].nodes);
             let mut next = Vec::with_capacity(old.len());
-            for (idx, node) in old.into_iter().enumerate() {
+            for (idx, mut node) in old.into_iter().enumerate() {
                 if let Some(replacement) = replacements.remove(&idx) {
                     next.push(replacement);
-                } else if !removed.contains(&idx) {
+                } else if removed.contains(&idx) {
+                    continue;
+                } else if let Some(lanes) = peeled_lanes.get(&idx) {
+                    // Retire a variadic `Op::Same` only when all lanes are absorbed; otherwise
+                    // preserve unabsorbed live sibling lanes intact.
+                    if lanes.len() < node.results.len() {
+                        node.operands = node
+                            .operands
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| (!lanes.contains(&i)).then_some(v))
+                            .collect();
+                        node.results = node
+                            .results
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| (!lanes.contains(&i)).then_some(v))
+                            .collect();
+                        next.push(node);
+                    }
+                } else {
                     next.push(node);
                 }
             }
@@ -3972,6 +4004,48 @@ mod tests {
         };
         assert_eq!(manual_contract(&manual_plain), manual_contract(&manual_generic));
         assert_eq!(manual_contract(&manual_plain).len(), 1);
+
+        // Variadic `builtin.unrealized_conversion_cast` between `GlobalToLocalShape`/`func.call`/
+        // `LocalToGlobalShape` preserves positional lanes `[a, b]` and keeps unabsorbed sibling
+        // lanes alive.
+        let variadic_manual = r##""builtin.module"() ({
+          "func.func"() <{
+            sym_name = "main",
+            function_type = (tensor<4xf32>, tensor<4xf32>, tensor<2xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<2xf32>)
+          }> ({
+          ^bb0(%a: tensor<4xf32>, %b: tensor<4xf32>, %extra: tensor<2xf32>):
+            %l:2 = "stablehlo.custom_call"(%a, %b) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+              mhlo.frontend_attributes = {
+                xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@m, [{\"d\"}]>, <@m, [{\"d\"}]>]>",
+                xla.sdy.manual_axes = "#sdy<manual_axes{\"d\"}>"
+              }
+            } : (tensor<4xf32>, tensor<4xf32>) -> (tensor<2xf32>, tensor<2xf32>)
+            %c:3 = "builtin.unrealized_conversion_cast"(%l#0, %l#1, %extra) : (tensor<2xf32>, tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>, tensor<2xf32>)
+            %r:2 = "func.call"(%c#0, %c#1) <{callee = @xla.sdy.manual_computation_body}> : (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)
+            %rc:2 = "builtin.unrealized_conversion_cast"(%r#0, %r#1) : (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)
+            %g:2 = "stablehlo.custom_call"(%rc#0, %rc#1) <{call_target_name = "xla.sdy.LocalToGlobalShape"}> {
+              mhlo.frontend_attributes = {
+                xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@m, [{\"d\"}]>, <@m, [{\"d\"}]>]>"
+              }
+            } : (tensor<2xf32>, tensor<2xf32>) -> (tensor<4xf32>, tensor<4xf32>)
+            "func.return"(%g#0, %g#1, %c#2) : (tensor<4xf32>, tensor<4xf32>, tensor<2xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "xla.sdy.manual_computation_body", function_type = (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)}> ({
+          ^bb0(%x0: tensor<2xf32>, %x1: tensor<2xf32>):
+            %s = "stablehlo.add"(%x0, %x1) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+            "func.return"(%s, %x1) : (tensor<2xf32>, tensor<2xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.frontend_attributes = {xla.sdy.meshes = "{m = #sdy.mesh<[\"d\"=2]>}"}, mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+        let vprog = Program::read(variadic_manual.as_bytes()).expect("variadic manual round-trip");
+        assert!(vprog.unknown().is_empty(), "unexpected unknown: {:?}", vprog.unknown());
+        assert_eq!(manual_contract(&vprog).len(), 1);
+        let main_body = &vprog.bodies[vprog.main().body];
+        let manual_node = main_body.nodes.iter().find(|n| matches!(n.op, Op::Manual { .. })).unwrap();
+        assert_eq!(manual_node.operands, vec![main_body.args[0], main_body.args[1]]);
+        // The third lane (`%extra -> %cex`) of the mixed variadic cast survives intact.
+        let kept_same = main_body.nodes.iter().find(|n| matches!(n.op, Op::Same)).unwrap();
+        assert_eq!(kept_same.operands, vec![main_body.args[2]]);
+        assert_eq!(kept_same.results, vec![main_body.results[2]]);
     }
 
     /// A module whose main takes and returns `ty`, computing `body` from `%a`.

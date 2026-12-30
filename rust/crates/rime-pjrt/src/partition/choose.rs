@@ -1168,7 +1168,13 @@ impl Reader<'_> {
                         layout.flow(from, said);
                         layout.said.entry(*result).or_insert(said);
                         let none = Held::whole(sharding.dims.len());
-                        layout.flows.push(Flow { from: (said, given(sharding)), to: (to, none), hoistable: true });
+                        layout.flows.push(Flow {
+                            from: (said, given(sharding)),
+                            to: (to, none),
+                            hoistable: true,
+                            forward: true,
+                            backward: true,
+                        });
                     }
                 }
                 _ => self.site(layout, (of, nth), node, barred, times),
