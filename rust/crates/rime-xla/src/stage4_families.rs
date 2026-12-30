@@ -1978,8 +1978,8 @@ fn build_family_plan(
                     mask, softcap, gqa_ratio, swizzle: sw, surface: surf, kv_splits: 1, packed_heads: pk,
                 }
             };
-            // Admits bitmask-sparse Blackwell BSHD GQA head packing (`packed_heads = gqa_ratio`) across forward
-            // and two-pass backward (`BackwardDq` + `BackwardDkvDq`).
+            // Single source of truth for bitmask-sparse Blackwell BSHD GQA head packing (`packed_heads = gqa_ratio`),
+            // shared between two-pass backward pricing and final selection so admitted packing never diverges.
             let admit_sparse_pack = |surf: AttentionSurface,
                                      (bq, bkv, st): (u32, u32, u32),
                                      dq_t: Option<(u32, u32, u32)>,
@@ -2388,9 +2388,30 @@ fn build_family_plan(
                             Err(err) => decline_reason = Some(format!("Stage 4 prefill attention planner declined: {err:?}")),
                         }
                         if let Ok(((_, req_dq, plan_dq), dkv_opt)) = two_res {
-                            match quote_secs("dQ pass", &req_dq, &plan_dq, 1).and_then(|t_dq| {
+                            let (main_tile, dq_t, main_sw) = match &dkv_opt {
+                                Some((_, _, p_dkv)) => (
+                                    (p_dkv.block_q, p_dkv.block_kv, p_dkv.stages),
+                                    Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages)),
+                                    p_dkv.swizzle,
+                                ),
+                                None => ((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages), None, plan_dq.swizzle),
+                            };
+                            let can_pack = admit_sparse_pack(surface_two, main_tile, dq_t, main_sw, facts)?;
+                            let pack_plan = |p: &AttentionLaunchPlan| {
+                                if can_pack {
+                                    AttentionLaunchPlan { gqa_group_tile: gqa_ratio, gqa_packed_q: true, ..*p }
+                                } else {
+                                    *p
+                                }
+                            };
+                            let priced_dq = pack_plan(&plan_dq);
+                            match quote_secs("dQ pass", &req_dq, &priced_dq, 1).and_then(|t_dq| {
                                 let t_dkv = match &dkv_opt {
-                                    Some((dkv_splits, req_dkv, plan_dkv)) => quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits)?,
+                                    Some((dkv_splits, req_dkv, plan_dkv)) => {
+                                        let priced_dkv = pack_plan(plan_dkv);
+                                        let splits = if can_pack { 1 } else { *dkv_splits };
+                                        quote_secs("dKV pass", req_dkv, &priced_dkv, splits)?
+                                    }
                                     None => 0.0,
                                 };
                                 Ok(t_dq + t_dkv)
