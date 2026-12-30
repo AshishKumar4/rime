@@ -1499,6 +1499,9 @@ mod tests {
             ("SMEM descriptor unpacked via cvt.u32.u64", vec![
                 "cvt.u32.u64 %r0, %rd1;", mma_g0, commit, wait0, store, "ret;",
             ]),
+            ("SMEM descriptor unpacked via mov.b64 tuple", vec![
+                "mov.b64 {%r0, %r1}, %rd1;", mma_g0, commit, wait0, store, "ret;",
+            ]),
             ("in-flight WGMMA accumulator read before wait_group", wgmma_case(&[
                 mma_g0, commit, "add.f32 %f0, %f0, %f1;", wait0,
             ])),

@@ -405,6 +405,10 @@ impl<'a> Followers<'a> {
                 let (moving, [a, b]) = product(true)?;
                 ([a, b, 0], Range::NarrowSource(moving))
             }
+            ScalarOp::MadWideU32 => {
+                let (moving, [a, b]) = product(true)?;
+                ([a, b, 1], Range::NarrowSource(moving))
+            }
             _ => return None,
         };
         Some(Linear { factors, range })
