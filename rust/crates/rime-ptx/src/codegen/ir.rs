@@ -1215,100 +1215,214 @@ fn check_smem_desc_hygiene(stmts: &[PtxStmt]) -> Result<(), String> {
     Ok(())
 }
 
-/// Intra-basic-block FIFO pending-group check for `wgmma.mma_async` / `wgmma.commit_group` /
-/// `wgmma.wait_group`: rejects any non-WGMMA read or write of an in-flight accumulator or
-/// register-A operand, and cross-role WGMMA overlaps between in-flight accumulators and
-/// register-A operands, before a matching `wgmma.wait_group`.
+/// CFG dataflow check for `wgmma.mma_async` / `wgmma.commit_group` / `wgmma.wait_group`:
+/// propagates open and committed FIFO WGMMA groups across typed CFG edges (labels, fallthrough,
+/// guarded and unguarded branches), joining incoming committed queues from the newest end so
+/// `wgmma.wait_group N` preserves exact soundness across diamonds and loops. Rejects any
+/// non-WGMMA read or write of an in-flight accumulator or register-A operand, and any cross-role
+/// WGMMA overlap between in-flight accumulators and register-A operands, before a matching wait.
 fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::{BTreeSet, HashMap, VecDeque};
 
-    let mut open_acc: HashSet<&str> = HashSet::new();
-    let mut open_a: HashSet<&str> = HashSet::new();
-    let mut committed: VecDeque<(HashSet<&str>, HashSet<&str>)> = VecDeque::new();
+    const MAX_COMMITTED_GROUPS: usize = 16;
 
-    for stmt in stmts {
-        match stmt {
-            PtxStmt::Label(_) => {
-                open_acc.clear();
-                open_a.clear();
-                committed.clear();
+    if !stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::WgmmaMma { .. }, .. })) {
+        return Ok(());
+    }
+
+    #[derive(Clone, Default, PartialEq, Eq)]
+    struct WgmmaState<'a> {
+        open_acc: BTreeSet<&'a str>,
+        open_a: BTreeSet<&'a str>,
+        /// Committed FIFO groups, oldest at index 0 and newest at the back.
+        committed: Vec<(BTreeSet<&'a str>, BTreeSet<&'a str>)>,
+    }
+
+    impl<'a> WgmmaState<'a> {
+        fn is_empty(&self) -> bool {
+            self.open_acc.is_empty()
+                && self.open_a.is_empty()
+                && self.committed.iter().all(|(c_acc, c_a)| c_acc.is_empty() && c_a.is_empty())
+        }
+
+        fn has_acc(&self, reg: &str) -> bool {
+            self.open_acc.contains(reg) || self.committed.iter().any(|(c_acc, _)| c_acc.contains(reg))
+        }
+
+        fn has_a(&self, reg: &str) -> bool {
+            self.open_a.contains(reg) || self.committed.iter().any(|(_, c_a)| c_a.contains(reg))
+        }
+
+        /// Joins `other` into `self`, aligning `committed` queues from the newest (back) slot so
+        /// `wgmma.wait_group N` drains every group older than the `N` newest on all incoming paths.
+        fn join_from(&mut self, other: &Self) -> bool {
+            let mut changed = false;
+            for &r in &other.open_acc {
+                changed |= self.open_acc.insert(r);
             }
-            PtxStmt::Op { guard: None, inst: PtxInst::Bra { .. } | PtxInst::Ret } => {
-                open_acc.clear();
-                open_a.clear();
-                committed.clear();
+            for &r in &other.open_a {
+                changed |= self.open_a.insert(r);
             }
-            PtxStmt::Op { inst: PtxInst::WgmmaFence, .. } => {}
-            PtxStmt::Op { inst: PtxInst::WgmmaCommit, .. } => {
-                committed.push_back((std::mem::take(&mut open_acc), std::mem::take(&mut open_a)));
+            let target_len = self.committed.len().max(other.committed.len());
+            if self.committed.len() < target_len {
+                let pad = target_len - self.committed.len();
+                let mut padded = vec![(BTreeSet::new(), BTreeSet::new()); pad];
+                padded.append(&mut self.committed);
+                self.committed = padded;
+                changed = true;
             }
-            PtxStmt::Op { inst: PtxInst::WgmmaWait { pending }, .. } => {
-                while committed.len() > *pending as usize {
-                    committed.pop_front();
+            let self_len = self.committed.len();
+            let other_len = other.committed.len();
+            for k in 0..other_len {
+                let dst = &mut self.committed[self_len - 1 - k];
+                let src = &other.committed[other_len - 1 - k];
+                for &r in &src.0 {
+                    changed |= dst.0.insert(r);
+                }
+                for &r in &src.1 {
+                    changed |= dst.1.insert(r);
                 }
             }
-            PtxStmt::Op { inst: PtxInst::WgmmaMma { acc, a, .. }, .. } => {
+            changed
+        }
+
+        fn commit(&mut self) {
+            let group = (std::mem::take(&mut self.open_acc), std::mem::take(&mut self.open_a));
+            self.committed.push(group);
+            if self.committed.len() > MAX_COMMITTED_GROUPS {
+                let (old_acc, old_a) = self.committed.remove(0);
+                self.committed[0].0.extend(old_acc);
+                self.committed[0].1.extend(old_a);
+            }
+        }
+
+        fn wait(&mut self, pending: usize) {
+            if self.committed.len() > pending {
+                self.committed.drain(..self.committed.len() - pending);
+            }
+        }
+        fn check_not_in_flight(&self, stmt: &PtxStmt, reg: &str) -> Result<(), String> {
+            if self.has_acc(reg) {
+                return Err(format!(
+                    "`{stmt}` accesses in-flight WGMMA accumulator `{reg}` before wgmma.wait_group"
+                ));
+            }
+            if self.has_a(reg) {
+                return Err(format!(
+                    "`{stmt}` accesses in-flight WGMMA register-A operand `{reg}` before wgmma.wait_group"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let mut labels: HashMap<&str, usize> = HashMap::new();
+    for (pc, stmt) in stmts.iter().enumerate() {
+        if let PtxStmt::Label(name) = stmt {
+            labels.insert(name.as_str(), pc);
+        }
+    }
+
+    let mut in_states: Vec<Option<WgmmaState<'_>>> = vec![None; stmts.len()];
+    let mut in_queue = vec![false; stmts.len()];
+    let mut worklist = VecDeque::new();
+    in_states[0] = Some(WgmmaState::default());
+    in_queue[0] = true;
+    worklist.push_back(0);
+
+    while let Some(pc) = worklist.pop_front() {
+        in_queue[pc] = false;
+        let mut state = in_states[pc].clone().expect("queued pc has entry state");
+        let stmt = &stmts[pc];
+        if let PtxStmt::Op { guard: Some(g), .. } = stmt {
+            state.check_not_in_flight(stmt, g.pred.as_str())?;
+        }
+        match stmt {
+            PtxStmt::Label(_) | PtxStmt::Op { inst: PtxInst::WgmmaFence, .. } => {}
+            PtxStmt::Op { guard: None, inst: PtxInst::WgmmaCommit } => {
+                state.commit();
+            }
+            PtxStmt::Op { guard: Some(_), inst: PtxInst::WgmmaCommit } => {
+                let mut taken = state.clone();
+                taken.commit();
+                state.join_from(&taken);
+            }
+            PtxStmt::Op { guard: None, inst: PtxInst::WgmmaWait { pending } } => {
+                state.wait(*pending as usize);
+            }
+            PtxStmt::Op { guard: Some(_), inst: PtxInst::WgmmaWait { .. } } => {}
+            PtxStmt::Op { inst: PtxInst::WgmmaMma { acc, a, b, .. }, .. } => {
                 for reg in acc {
-                    let in_flight_a = open_a.contains(reg.as_str())
-                        || committed.iter().any(|(_, c_a)| c_a.contains(reg.as_str()));
-                    if in_flight_a {
+                    if state.has_a(reg.as_str()) {
                         return Err(format!(
                             "`{stmt}` writes accumulator `{reg}` overlapping in-flight WGMMA register-A operand before wgmma.wait_group"
                         ));
                     }
                 }
-                if let WgmmaA::Regs(a_regs) = a {
-                    for reg in a_regs {
-                        let in_flight_acc = open_acc.contains(reg.as_str())
-                            || committed.iter().any(|(c_acc, _)| c_acc.contains(reg.as_str()));
-                        if in_flight_acc {
-                            return Err(format!(
-                                "`{stmt}` reads in-flight WGMMA accumulator `{reg}` as register-A operand before wgmma.wait_group"
-                            ));
+                state.check_not_in_flight(stmt, b.as_str())?;
+                match a {
+                    WgmmaA::Desc(desc) => state.check_not_in_flight(stmt, desc.as_str())?,
+                    WgmmaA::Regs(a_regs) => {
+                        for reg in a_regs {
+                            if state.has_acc(reg.as_str()) {
+                                return Err(format!(
+                                    "`{stmt}` reads in-flight WGMMA accumulator `{reg}` as register-A operand before wgmma.wait_group"
+                                ));
+                            }
                         }
+                        state.open_a.extend(a_regs.iter().map(Reg::as_str));
                     }
-                    open_a.extend(a_regs.iter().map(Reg::as_str));
                 }
-                open_acc.extend(acc.iter().map(Reg::as_str));
+                state.open_acc.extend(acc.iter().map(Reg::as_str));
             }
-            PtxStmt::Op { guard, inst } => {
-                if open_acc.is_empty()
-                    && open_a.is_empty()
-                    && committed.iter().all(|(c_acc, c_a)| c_acc.is_empty() && c_a.is_empty())
-                {
-                    continue;
-                }
-                let mut err: Option<String> = None;
-                let mut check = |reg: &str| {
-                    if err.is_some() {
-                        return;
+            PtxStmt::Op { inst, .. } => {
+                if !state.is_empty() {
+                    let mut err: Option<String> = None;
+                    inst.map_regs(&mut |_access, reg| {
+                        if err.is_none()
+                            && let Err(why) = state.check_not_in_flight(stmt, reg.as_str())
+                        {
+                            err = Some(why);
+                        }
+                    });
+                    if let Some(why) = err {
+                        return Err(why);
                     }
-                    let is_acc = open_acc.contains(reg)
-                        || committed.iter().any(|(c_acc, _)| c_acc.contains(reg));
-                    if is_acc {
-                        err = Some(format!(
-                            "`{stmt}` accesses in-flight WGMMA accumulator `{reg}` before wgmma.wait_group"
-                        ));
-                        return;
-                    }
-                    let is_a = open_a.contains(reg)
-                        || committed.iter().any(|(_, c_a)| c_a.contains(reg));
-                    if is_a {
-                        err = Some(format!(
-                            "`{stmt}` accesses in-flight WGMMA register-A operand `{reg}` before wgmma.wait_group"
-                        ));
-                    }
-                };
-                if let Some(g) = guard {
-                    check(g.pred.as_str());
-                }
-                inst.map_regs(&mut |_access, reg| {
-                    check(reg.as_str());
-                });
-                if let Some(why) = err {
-                    return Err(why);
                 }
             }
+        }
+
+        let mut push_succ = |succ: usize, out: &WgmmaState<'_>| {
+            if succ >= stmts.len() {
+                return;
+            }
+            let updated = match &mut in_states[succ] {
+                Some(existing) => existing.join_from(out),
+                slot @ None => {
+                    *slot = Some(out.clone());
+                    true
+                }
+            };
+            if updated && !in_queue[succ] {
+                in_queue[succ] = true;
+                worklist.push_back(succ);
+            }
+        };
+
+        match stmt {
+            PtxStmt::Op { guard: None, inst: PtxInst::Ret } => {}
+            PtxStmt::Op { guard: None, inst: PtxInst::Bra { target } } => {
+                if let Some(&dst) = labels.get(target.as_str()) {
+                    push_succ(dst, &state);
+                }
+            }
+            PtxStmt::Op { guard: Some(_), inst: PtxInst::Bra { target } } => {
+                push_succ(pc + 1, &state);
+                if let Some(&dst) = labels.get(target.as_str()) {
+                    push_succ(dst, &state);
+                }
+            }
+            _ => push_succ(pc + 1, &state),
         }
     }
     Ok(())
@@ -1470,6 +1584,32 @@ mod tests {
             audit(&wgmma_case(&[mma_g0, commit, commit, wait1, "add.f32 %f0, %f0, %f1;", wait0])),
             Ok(()),
         );
+        // CFG join witness matching Hopper overlapped causal GQA (`L_H_SCORED`): QK (`mma_g0`)
+        // drains on both edges while PV (`mma_g1` on `%f4..%f7` / `%r0..%r3`) stays pending across
+        // the join; reading QK (`%f0`) at `L_SCORED` is legal, and reading PV (`%f4`) is legal only
+        // after `wait_group 0`.
+        let mma_pv = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, {%r0, %r1, %r2, %r3}, %rd2, 1, 1, 1, 0;";
+        let overlapped_join = |post_join_wait: bool| -> Vec<&'static str> {
+            let mut ops = vec![
+                mma_g0,
+                commit,
+                "@%p0 bra L_SCORES_ONLY;",
+                mma_pv,
+                commit,
+                wait1,
+                "bra L_SCORED;",
+                "L_SCORES_ONLY:",
+                wait0,
+                "L_SCORED:",
+                "add.f32 %f0, %f0, %f1;",
+            ];
+            if post_join_wait {
+                ops.push(wait0);
+            }
+            ops.push("add.f32 %f4, %f4, %f5;");
+            wgmma_case(&ops)
+        };
+        assert_eq!(audit(&overlapped_join(true)), Ok(()));
         // Missing `.minnctapersm` on `setmaxnreg` must be rejected.
         assert!(audit(&[split, consumer, "ret;", producer, "ret;"]).is_err());
         assert!(
@@ -1519,6 +1659,23 @@ mod tests {
             ])),
             ("later WGMMA register-A reads in-flight accumulator", wgmma_case(&[
                 mma_g0, commit, mma_read_acc, commit, wait0,
+            ])),
+            ("guarded wait_group leaves accumulator in flight on false path", wgmma_case(&[
+                mma_g0, commit, "@%p0 wgmma.wait_group.sync.aligned 0;", "add.f32 %f0, %f0, %f1;", wait0,
+            ])),
+            ("missing wait_group across CFG join leaves PV accumulator in flight", overlapped_join(false)),
+            ("missing wait_group 1 before CFG join leaves QK accumulator in flight", wgmma_case(&[
+                mma_g0,
+                commit,
+                "@%p0 bra L_SCORES_ONLY;",
+                mma_pv,
+                commit,
+                "bra L_SCORED;",
+                "L_SCORES_ONLY:",
+                wait0,
+                "L_SCORED:",
+                "add.f32 %f0, %f0, %f1;",
+                wait0,
             ])),
         ] {
             assert!(audit(&body).is_err(), "{defect}");

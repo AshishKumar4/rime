@@ -599,6 +599,33 @@ jobs:
           assert rime.memory_plan(compiled).format == rime.MEMORY_PLAN_FORMAT
           print("PJRT_CPU_SMOKE_OK")
           PY
+          # 2b. Non-`rime_pjrt` plugin filename registered via PJRT_NAMES_AND_LIBRARY_PATHS:
+          #     rime.memory_plan(compiled) must resolve the plugin without filename substring matching.
+          custom_dir="$RUNNER_TEMP/custom-pjrt"
+          mkdir -p "$custom_dir"
+          custom_so="$custom_dir/libpjrt_custom.so"
+          cp "$("$smoke_py" -c 'import pathlib, rime; print(pathlib.Path(rime.__file__).parent / "librime_pjrt_cuda.so")')" "$custom_so"
+          JAX_PLATFORMS=cpu PJRT_NAMES_AND_LIBRARY_PATHS="custom_gpu:$custom_so" "$smoke_py" -I - <<'PY'
+          from pathlib import Path
+          import jax
+          import jax.numpy as jnp
+          from jax.experimental import topologies
+          import rime
+
+          topo = topologies.get_topology_desc("h100:1", platform="custom_gpu")
+          d = topo.devices[0]
+          compiled = jax.jit(lambda x: x + 3.0).lower(
+              jax.ShapeDtypeStruct((8,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(d))
+          ).compile()
+          maps = Path("/proc/self/maps").read_text(encoding="utf-8")
+          assert "librime_pjrt_cuda.so" not in maps and "libpjrt_custom.so" in maps
+          mp = rime.memory_plan(compiled)
+          mp_rt = rime.memory_plan(compiled.runtime_executable())
+          assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
+          assert mp_rt.temporary_bytes == mp.temporary_bytes and len(mp_rt.tensors) == len(mp.tensors)
+          print("PJRT_RENAMED_PLUGIN_PLAN_OK")
+          PY
+          rm -rf "$custom_dir"
           # 3. JAX_PLATFORMS=rime_cuda with no GPU driver: loads the plugin and fails loudly with
           #    typed JaxRuntimeError UNAVAILABLE (14, distinct from Internal=13 panics).
           env -u PJRT_NAMES_AND_LIBRARY_PATHS JAX_PLATFORMS=rime_cuda "$smoke_py" -I - <<'PY'
