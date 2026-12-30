@@ -331,8 +331,10 @@ pub enum Op {
     /// Along other axes it is as any part of the program.
     Manual { body: usize, inputs: Vec<Sharding>, outputs: Vec<Sharding>, manual: Vec<Axis> },
     Exchange(Exchange),
-    /// The number of the device that computes it, among those that run the program together.
+    /// The partition coordinate (`device % partitions`) of the device computing it.
     PartitionId,
+    /// The replica coordinate (`device / partitions`) of the device computing it.
+    ReplicaId,
     /// A token after all its operands, which are tokens.
     After,
     /// Sends its first operand to the host on `channel`, after its second, a token; its result is a token after that.
@@ -566,6 +568,11 @@ impl Program {
         &self.bodies[self.functions[function].body]
     }
 
+    /// Total logical devices across all replicas and partitions (`replicas * partitions`).
+    pub fn devices(&self) -> u32 {
+        self.replicas * self.partitions
+    }
+
     /// An empty program carrying this program's name, replica/partition counts, and link table.
     pub(crate) fn empty_like(&self) -> Self {
         Self {
@@ -611,6 +618,8 @@ struct Builder {
     origins: BTreeMap<Value, Origin>,
     /// Values marked `rime_no_fusion = "1"` on their defining op.
     no_fusion: BTreeSet<Value>,
+    /// Explicit result shardings carried by `stablehlo.custom_call @xla.sdy.FuncResultSharding`.
+    func_result_shardings: HashMap<Value, Sharding>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -632,8 +641,25 @@ impl Builder {
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
         let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
         let no_fusion = BTreeSet::new();
+        let func_result_shardings = HashMap::new();
         let (replicas, partitions) = (1, 1);
-        Self { module, shapes, known, symbols, defined, origins, no_fusion, values, bodies, open, splats, meshes, replicas, partitions }
+        Self {
+            module,
+            shapes,
+            known,
+            symbols,
+            defined,
+            origins,
+            no_fusion,
+            func_result_shardings,
+            values,
+            bodies,
+            open,
+            splats,
+            meshes,
+            replicas,
+            partitions,
+        }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -645,10 +671,15 @@ impl Builder {
         let ops: Vec<OpId> = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops).copied().collect();
         let count = |name: &str| match self.attr(root, name).map(|attr| &self.module.attrs[attr]) {
             None => Ok(1),
-            Some(Attr::Integer { value, .. }) if *value >= 1 => Ok(*value as u32),
+            Some(Attr::Integer { value, .. }) if *value >= 1 => {
+                u32::try_from(*value).map_err(|_| Error::invalid(format!("{name} is too large")))
+            }
             Some(_) => invalid(format!("{name} is no count")),
         };
         (self.replicas, self.partitions) = (count("mhlo.num_replicas")?, count("mhlo.num_partitions")?);
+        if self.replicas.checked_mul(self.partitions).is_none() {
+            return invalid("mhlo.num_replicas * mhlo.num_partitions overflows device count");
+        }
         self.meshes.devices = self.partitions;
         let mut functions = Vec::new();
         for op in ops {
@@ -669,12 +700,53 @@ impl Builder {
                 name => return invalid(format!("the module has a {name} outside its functions")),
             }
         }
-        let functions: Vec<Function> = functions
+        if let Some(raw) = field(self.frontend_attrs(root), "xla.sdy.meshes") {
+            let Attr::String(text) = &self.module.attrs[raw] else {
+                return self.unfit(root, "mhlo.frontend_attributes");
+            };
+            let (parsed, attr_id) =
+                crate::read::parse_attr(text).map_err(|why| Error::invalid(format!("xla.sdy.meshes: {why}")))?;
+            let Attr::Dict(entries) = &parsed.attrs[attr_id] else {
+                return invalid("xla.sdy.meshes is not a dictionary of meshes");
+            };
+            for (name, mesh) in entries {
+                self.meshes.add_roundtrip(name.clone(), &parsed, *mesh)?;
+            }
+        }
+        let mut functions: Vec<Function> = functions
             .into_iter()
             .map(|(op, name)| self.function(op, name))
             .collect::<Result<_, Error>>()?;
         while let Some((body, block)) = self.open.pop_front() {
             self.fill(body, block)?;
+        }
+        if !self.func_result_shardings.is_empty() {
+            for function in &mut functions {
+                let body = &self.bodies[function.body];
+                let same_of: HashMap<Value, Value> = body
+                    .nodes
+                    .iter()
+                    .filter_map(|n| match (&n.op, &n.operands[..], &n.results[..]) {
+                        (Op::Same, &[src], &[dst]) => Some((dst, src)),
+                        _ => None,
+                    })
+                    .collect();
+                for (slot, &res) in function.results.iter_mut().zip(&body.results) {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    let mut cur = res;
+                    let mut hops = 0usize;
+                    while !self.func_result_shardings.contains_key(&cur) && hops < same_of.len() {
+                        let Some(&prev) = same_of.get(&cur) else { break };
+                        cur = prev;
+                        hops += 1;
+                    }
+                    if let Some(sharding) = self.func_result_shardings.get(&cur) {
+                        *slot = Some(sharding.clone());
+                    }
+                }
+            }
         }
         let main = self.symbols.get("main").copied();
         let main = main.ok_or_else(|| Error::invalid("the program has no function named main"))?;
@@ -907,9 +979,7 @@ impl Builder {
             let all: Option<Vec<_>> = items.iter().map(one).collect();
             all.filter(|all| all.len() == count).map_or_else(|| self.unfit(op, name), Ok)
         };
-        let sharding = |attrs: &[(String, AttrId)]| -> Result<Option<Sharding>, Error> {
-            field(attrs, "sdy.sharding").map(|attr| self.meshes.sharding(&self.module, attr)).transpose()
-        };
+        let sharding = |attrs: &[(String, AttrId)]| self.attr_sharding(attrs);
         let space = |attrs: &[(String, AttrId)]| -> Result<Space, Error> {
             let Some(attr) = field(attrs, "mhlo.memory_kind") else {
                 return Ok(Space::Device);
@@ -1003,6 +1073,13 @@ impl Builder {
         }
         if self.is_no_fusion(op) {
             self.no_fusion.extend(results.iter().copied());
+        }
+        if name == "stablehlo.custom_call"
+            && let &[res] = &results[..]
+            && let Op::Constrain(sharding) = &found
+            && self.text(op, "call_target_name").ok().as_deref() == Some("xla.sdy.FuncResultSharding")
+        {
+            self.func_result_shardings.insert(res, sharding.clone());
         }
         Ok(Node { op: found, operands, results, captures: Vec::new() })
     }
@@ -1469,13 +1546,21 @@ impl Builder {
                     _ => misshapen(),
                 },
                 "builtin.unrealized_conversion_cast" => if ins == outs { Ok(Op::Same) } else { misshapen() },
-                "sdy.sharding_constraint" => {
+                "sdy.sharding_constraint" | "sdy.reshard" => {
                     let sharding = self.attr(op, "sharding").map(|attr| self.meshes.sharding(&self.module, attr));
                     let sharding = sharding.unwrap_or_else(|| self.unfit(op, "sharding"))?;
                     // Of a scalar, there is nothing to say.
-                    let op = if sharding.dims.is_empty() { Op::Same } else { Op::Constrain(sharding) };
+                    let op = if ins.first().is_some_and(|s| s.dims.is_empty()) && sharding.dims.is_empty() {
+                        Op::Same
+                    } else {
+                        Op::Constrain(sharding)
+                    };
                     if ins == outs { Ok(op) } else { misshapen() }
                 }
+                "sdy.constant" => match (ins, outs) {
+                    ([], [out]) => self.dense_constant(op, name, out)?.map_or_else(misshapen, Ok),
+                    _ => misshapen(),
+                },
                 "sdy.manual_computation" => self.manual(op, ins, outs),
                 _ => Ok(Op::Unknown(name.into())),
             };
@@ -1521,16 +1606,7 @@ impl Builder {
                 let bytes = (of.dims[dim] as i32).to_le_bytes().to_vec();
                 Some(Op::Constant(Literal { bytes, splat: true }))
             }
-            ("constant", [], [out]) => {
-                let Attr::Dense(dense) = self.value(op, "value")? else {
-                    return Ok(Op::Unknown(name.into()));
-                };
-                let (bytes, of, one) = (dense.bytes.clone(), dense.ty, out.element.bytes());
-                // Whichever way it is written, a constant is the same.
-                let splat = bytes.chunks(one).all(|element| *element == bytes[..one]) && !bytes.is_empty();
-                let bytes = if splat { bytes[..one].to_vec() } else { bytes };
-                (self.shape(of)?.as_ref() == Some(out)).then_some(Op::Constant(Literal { bytes, splat }))
-            }
+            ("constant", [], [out]) => self.dense_constant(op, name, out)?,
             ("iota", [], [out]) if number => {
                 Some(Op::Iota { dim: self.dim(op, "iota_dimension", out.dims.len())? })
             }
@@ -1674,11 +1750,16 @@ impl Builder {
             ("recv", [token], [_, after]) if *token == Shape::token() && after == token => {
                 Some(Op::Recv { channel: self.integer(op, "channel_id")? })
             }
-            // One program for all devices is one replica of it.
-            ("replica_id", [], [out]) if self.replicas == 1 && *out == Shape::scalar(Element::U32) => {
-                Some(Op::Constant(Literal { bytes: vec![0; 4], splat: true }))
-            }
-            ("partition_id", [], [out]) => (*out == Shape::scalar(Element::U32)).then_some(Op::PartitionId),
+            ("replica_id", [], [out]) if *out == Shape::scalar(Element::U32) => Some(if self.replicas == 1 {
+                Op::Constant(Literal { bytes: vec![0; 4], splat: true })
+            } else {
+                Op::ReplicaId
+            }),
+            ("partition_id", [], [out]) if *out == Shape::scalar(Element::U32) => Some(if self.partitions == 1 {
+                Op::Constant(Literal { bytes: vec![0; 4], splat: true })
+            } else {
+                Op::PartitionId
+            }),
             ("all_reduce" | "all_gather" | "reduce_scatter" | "all_to_all" | "collective_permute", _, _) => {
                 return self.exchange(op, short, ins, outs)?.map_or_else(misshapen, Ok);
             }
@@ -1686,10 +1767,19 @@ impl Builder {
             ("custom_call", [one], [out])
                 if matches!(self.text(op, "call_target_name")?.as_str(), "Sharding" | "xla.sdy.FuncResultSharding") =>
             {
-                if self.partitions > 1 {
+                if one != out {
+                    None
+                } else if self.partitions == 1 {
+                    Some(Op::Same)
+                } else if let Some(sharding) = self.custom_call_sharding(op, out)? {
+                    Some(if out.dims.is_empty() && sharding.dims.is_empty() {
+                        Op::Same
+                    } else {
+                        Op::Constrain(sharding)
+                    })
+                } else {
                     return Ok(Op::Unknown(format!("{name} that asks for a sharding")));
                 }
-                (one == out).then_some(Op::Same)
             }
             ("custom_call", [one], [out]) if self.text(op, "call_target_name")? == "annotate_device_placement" => {
                 let space = self.placement(op)?;
@@ -2416,33 +2506,79 @@ impl Builder {
         matches!((&block.ops[..], &block.args[..]), ([last], [_, second]) if self.module.ops[*last].operands == [*second])
     }
 
-    /// Which devices do `op` among each other, in as large groups.
-    fn groups(&self, op: OpId, name: &str) -> Result<Vec<Vec<u32>>, Error> {
-        self.groups_of(op, name, &|field| self.attr(op, field))
+    /// Decodes a dense constant attribute (`value`) for `stablehlo.constant` or `sdy.constant`.
+    fn dense_constant(&mut self, op: OpId, name: &str, out: &Shape) -> Result<Option<Op>, Error> {
+        let Attr::Dense(dense) = self.value(op, "value")? else {
+            return Ok(Some(Op::Unknown(name.into())));
+        };
+        let (bytes, of, one) = (dense.bytes.clone(), dense.ty, out.element.bytes());
+        // Whichever way it is written, a constant is the same.
+        let splat = bytes.chunks(one).all(|element| *element == bytes[..one]) && !bytes.is_empty();
+        let bytes = if splat { bytes[..one].to_vec() } else { bytes };
+        Ok((self.shape(of)?.as_ref() == Some(out)).then_some(Op::Constant(Literal { bytes, splat })))
     }
 
-    /// [`Self::groups`], where `attr` finds the attributes that say: `op`'s own, or those of its configuration.
-    fn groups_of(&self, op: OpId, name: &str, attr: &dyn Fn(&str) -> Option<AttrId>) -> Result<Vec<Vec<u32>>, Error> {
-        let is_set = |name: &str| match attr(name).map(|attr| &self.module.attrs[attr]) {
-            Some(Attr::Integer { value, .. }) => *value > 0,
-            Some(Attr::Bool(set)) => *set,
-            Some(Attr::Unit) => true,
-            _ => false,
-        };
-        let all = || vec![(0..self.partitions).collect()];
-        if !is_set("channel_id") {
-            // Among replicas, of which there is one.
-            return Ok((0..self.partitions).map(|device| vec![device]).collect());
+    /// Reads one [`Sharding`] from an attribute that is either `#sdy.sharding<...>` directly
+    /// or a single-element `#sdy.sharding_per_value<[<...>]>` array.
+    fn single_sharding(&self, module: &Module, attr: AttrId) -> Result<Sharding, Error> {
+        match &module.attrs[attr] {
+            Attr::Array(items) => match items[..] {
+                [one] => self.meshes.sharding(module, one),
+                _ => Err(Error::invalid("sharding list must contain exactly one sharding")),
+            },
+            _ => self.meshes.sharding(module, attr),
         }
-        if !is_set("use_global_device_ids") && !matches!(name, "all_to_all" | "collective_permute" | "ragged_all_to_all") {
-            // Among all devices of these replicas.
-            return Ok(all());
+    }
+
+    /// Extracts an explicit [`Sharding`] from an attribute list carrying either `sdy.sharding` or
+    /// round-tripped `mhlo.frontend_attributes = {xla.sdy.sharding = "..."}`.
+    fn attr_sharding(&self, attrs: &[(String, AttrId)]) -> Result<Option<Sharding>, Error> {
+        if let Some(attr) = field(attrs, "sdy.sharding") {
+            return Ok(Some(self.single_sharding(&self.module, attr)?));
         }
-        let Some(given) = attr("replica_groups") else {
-            return invalid(format!("stablehlo.{name} has no replica_groups"));
-        };
+        if let Some(fa) = field(attrs, "mhlo.frontend_attributes")
+            && let Attr::Dict(items) = &self.module.attrs[fa]
+            && let Some(raw_id) = field(items, "xla.sdy.sharding")
+        {
+            let Attr::String(text) = &self.module.attrs[raw_id] else {
+                return invalid("mhlo.frontend_attributes has an unusable xla.sdy.sharding");
+            };
+            let (parsed, attr_id) =
+                crate::read::parse_attr(text).map_err(|why| Error::invalid(format!("xla.sdy.sharding: {why}")))?;
+            return Ok(Some(self.single_sharding(&parsed, attr_id)?));
+        }
+        Ok(None)
+    }
+
+    /// Extracts an explicit [`Sharding`] carried by `stablehlo.custom_call @Sharding` or
+    /// `@xla.sdy.FuncResultSharding` via `sdy.sharding`, `mhlo.frontend_attributes["xla.sdy.sharding"]`,
+    /// or `mhlo.sharding = "{replicated}"`.
+    fn custom_call_sharding(&self, op: OpId, out: &Shape) -> Result<Option<Sharding>, Error> {
+        if let Some(sharding) = self.attr_sharding(&self.module.ops[op].attrs)? {
+            return Ok(Some(sharding));
+        }
+        if let Some(mhlo) = self.attr(op, "mhlo.sharding")
+            && let Attr::String(text) = &self.module.attrs[mhlo]
+            && text.trim() == "{replicated}"
+        {
+            return Ok(Some(Sharding {
+                dims: vec![crate::sharding::Dim::default(); out.dims.len()],
+                ..Sharding::default()
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Reads a `replica_groups` attribute whose IDs partition `0..limit` into equal-size groups.
+    fn read_group_rows(&self, op: OpId, name: &str, given: AttrId, limit: u32) -> Result<Vec<Vec<u32>>, Error> {
+        let all = || vec![(0..limit).collect()];
         let groups = match &self.module.attrs[given] {
-            Attr::Dict(fields) => self.meshes.groups(&self.module, fields)?,
+            Attr::Dict(fields) => {
+                if limit != self.partitions {
+                    return self.unfit(op, "replica_groups");
+                }
+                self.meshes.groups(&self.module, fields)?
+            }
             Attr::Dense(dense) => {
                 let rows = match &self.module.types[dense.ty] {
                     Type::Tensor { dims, .. } => dims.first().copied().flatten().unwrap_or(0) as usize,
@@ -2461,7 +2597,7 @@ impl Builder {
         };
         let mut devices = groups.concat();
         devices.sort_unstable();
-        if !devices.into_iter().eq(0..self.partitions) {
+        if !devices.into_iter().eq(0..limit) {
             return self.unfit(op, "replica_groups");
         }
         if groups.iter().any(|group| group.len() != groups[0].len()) {
@@ -2470,10 +2606,80 @@ impl Builder {
         Ok(groups)
     }
 
-    fn exchange(&self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
-        if self.replicas != 1 {
-            return Ok(Some(Op::Unknown(format!("stablehlo.{name} among replicas"))));
+    /// Which devices do `op` among each other, in as large groups.
+    fn groups(&self, op: OpId, name: &str) -> Result<Vec<Vec<u32>>, Error> {
+        self.groups_of(op, name, &|field| self.attr(op, field))
+    }
+
+    /// [`Self::groups`], where `attr` finds the attributes that say: `op`'s own, or those of its configuration.
+    fn groups_of(&self, op: OpId, name: &str, attr: &dyn Fn(&str) -> Option<AttrId>) -> Result<Vec<Vec<u32>>, Error> {
+        let is_set = |name: &str| match attr(name).map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Integer { value, .. }) => *value > 0,
+            Some(Attr::Bool(set)) => *set,
+            Some(Attr::Unit) => true,
+            _ => false,
+        };
+        let (r_count, p_count) = (self.replicas, self.partitions);
+        let total = r_count * p_count;
+        let has_channel = is_set("channel_id");
+        let global_ids = is_set("use_global_device_ids");
+        let read_replicas = || -> Result<Vec<Vec<u32>>, Error> {
+            match attr("replica_groups") {
+                Some(given) => self.read_group_rows(op, name, given, r_count),
+                None if r_count == 1 => Ok(vec![vec![0]]),
+                None => invalid(format!("stablehlo.{name} has no replica_groups")),
+            }
+        };
+        if !has_channel {
+            if global_ids {
+                return self.unfit(op, "use_global_device_ids");
+            }
+            // StableHLO `cross_replica`: each replica group runs independently on every partition.
+            let replicas = read_replicas()?;
+            let mut out = Vec::with_capacity(replicas.len() * p_count as usize);
+            for group in replicas {
+                for p in 0..p_count {
+                    out.push(group.iter().map(|&r| r * p_count + p).collect());
+                }
+            }
+            return Ok(out);
         }
+        if matches!(name, "all_to_all" | "ragged_all_to_all") {
+            let Some(given) = attr("replica_groups") else {
+                return invalid(format!("stablehlo.{name} has no replica_groups"));
+            };
+            if global_ids {
+                return self.read_group_rows(op, name, given, total);
+            }
+            // StableHLO `cross_partition`: each partition group runs independently in every replica.
+            let parts = self.read_group_rows(op, name, given, p_count)?;
+            return Ok(crate::exchange::replicate_groups(parts, r_count, p_count));
+        }
+        if !global_ids {
+            // StableHLO `cross_replica_and_partition`: partition-major Cartesian expansion
+            // `(replica_id, partition_id)` for each `partition_id in 0..P`, `replica_id in group`.
+            let replicas = read_replicas()?;
+            return Ok(replicas
+                .into_iter()
+                .map(|group| {
+                    (0..p_count)
+                        .flat_map(|p| group.iter().map(move |&r| r * p_count + p))
+                        .collect()
+                })
+                .collect());
+        }
+        // StableHLO `flattened_ids`: global device IDs `replica_id * P + partition_id`.
+        let Some(given) = attr("replica_groups") else {
+            return invalid(format!("stablehlo.{name} has no replica_groups"));
+        };
+        if r_count > 1 && matches!(&self.module.attrs[given], Attr::Dict(_)) {
+            let parts = self.read_group_rows(op, name, given, p_count)?;
+            return Ok(crate::exchange::replicate_groups(parts, r_count, p_count));
+        }
+        self.read_group_rows(op, name, given, total)
+    }
+
+    fn exchange(&self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
         let reduction = matches!(name, "all_reduce" | "reduce_scatter").then(|| self.combines(op, 0));
         let Some(by) = reduction.unwrap_or(Some(Binary::Add)) else {
             let blocks = self.module.ops[op].regions.concat();
@@ -2482,25 +2688,37 @@ impl Builder {
             return Ok(Some(Op::Unknown(format!("stablehlo.{name} by {}", inside.join(", ")))));
         };
         if name == "collective_permute" {
+            let has_channel = matches!(
+                self.attr(op, "channel_id").map(|attr| &self.module.attrs[attr]),
+                Some(Attr::Integer { value, .. }) if *value > 0
+            );
+            let (r_count, p_count) = (self.replicas, self.partitions);
+            let limit = if has_channel { p_count } else { r_count };
             let pairs = self.integers(op, "source_target_pairs")?;
             let pair = |[from, to]: &[i64; 2]| Some((u32::try_from(*from).ok()?, u32::try_from(*to).ok()?));
             let pairs: Option<Vec<(u32, u32)>> = pairs.as_chunks().0.iter().map(pair).collect();
             let once = |mut devices: Vec<u32>| {
                 devices.sort_unstable();
-                devices.windows(2).all(|pair| pair[0] != pair[1]) && devices.last().is_none_or(|id| *id < self.partitions)
+                devices.windows(2).all(|pair| pair[0] != pair[1]) && devices.last().is_none_or(|id| *id < limit)
             };
             let pairs = pairs.filter(|pairs| {
                 let (from, to) = pairs.iter().copied().unzip();
                 once(from) && once(to)
             });
             let pairs = pairs.map_or_else(|| self.unfit(op, "source_target_pairs"), Ok)?;
-            if self.is_among_replicas(op) {
-                return Ok(Some(Op::Unknown("stablehlo.collective_permute among replicas".into())));
-            }
+            let expanded: Vec<(u32, u32)> = if has_channel {
+                (0..r_count)
+                    .flat_map(|r| pairs.iter().map(move |&(from, to)| (r * p_count + from, r * p_count + to)))
+                    .collect()
+            } else {
+                (0..p_count)
+                    .flat_map(|p| pairs.iter().map(move |&(from, to)| (from * p_count + p, to * p_count + p)))
+                    .collect()
+            };
             // Those that no pair joins do not wait for each other.
-            let joined: Vec<[u32; 2]> = pairs.iter().map(|(from, to)| [*from, *to]).collect();
-            let groups = together(self.partitions, joined.iter().map(|pair| &pair[..]));
-            return Ok((ins == outs).then_some(Op::Exchange(Exchange { kind: Kind::Permute(pairs), groups })));
+            let joined: Vec<[u32; 2]> = expanded.iter().map(|&(from, to)| [from, to]).collect();
+            let groups = together(r_count * p_count, joined.iter().map(|pair| &pair[..]));
+            return Ok((ins == outs).then_some(Op::Exchange(Exchange { kind: Kind::Permute(expanded), groups })));
         }
         let groups = self.groups(op, name)?;
         let count = groups.first().map_or(1, |group| group.len() as u64);
@@ -2551,9 +2769,6 @@ impl Builder {
     /// configuration says. Each device has as many updates for each of its group.
     fn ragged(&self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
         let name = "ragged_all_to_all";
-        if self.replicas != 1 {
-            return Ok(Some(Op::Unknown(format!("{name} among replicas"))));
-        }
         let ([operand, output, offsets @ ..], [result]) = (ins, outs) else {
             return Ok(None);
         };
@@ -2830,12 +3045,6 @@ impl Builder {
             }
             _ => self.unfit(op, "backend_config"),
         }
-    }
-
-    /// Whether `op` is among replicas, and not among the devices of one.
-    fn is_among_replicas(&self, op: OpId) -> bool {
-        let channel = self.attr(op, "channel_id").map(|attr| &self.module.attrs[attr]);
-        self.partitions > 1 && !matches!(channel, Some(Attr::Integer { value, .. }) if *value > 0)
     }
 
     fn reduce(&mut self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
@@ -3336,12 +3545,22 @@ mod tests {
                 let program = Program::read(&crate::fixtures::read(&format!("{name}.{form}")));
                 let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
                 let unknown = program.unknown();
-                // Without Shardy's own operations, what each device does is hidden in calls that nothing here knows.
+                // Only `manual` in plain VHLO still relies on round-trip GlobalToLocalShape/LocalToGlobalShape.
                 let split = matches!(*name, "manual" | "quantized" | "sharded");
-                assert_eq!(unknown.is_empty(), !split || form != "1.9.0.plain.mlirbc", "{name}.{form}: {unknown:?}");
+                assert_eq!(
+                    unknown.is_empty(),
+                    *name != "manual" || form != "1.9.0.plain.mlirbc",
+                    "{name}.{form}: {unknown:?}"
+                );
                 assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
             }
         }
+        // Plain VHLO 1.9.0 round-trip sharding metadata matches generic `sdy` ops directly.
+        let sharded_generic = Program::read(&crate::fixtures::read("sharded.generic.mlir")).unwrap();
+        let sharded_plain = Program::read(&crate::fixtures::read("sharded.1.9.0.plain.mlirbc")).unwrap();
+        let param_shardings = |p: &Program| p.main().params.iter().map(|a| a.sharding.clone()).collect::<Vec<_>>();
+        assert_eq!(param_shardings(&sharded_plain), param_shardings(&sharded_generic));
+        assert_eq!(sharded_plain.main().results, sharded_generic.main().results);
     }
 
     /// A module whose main takes and returns `ty`, computing `body` from `%a`.

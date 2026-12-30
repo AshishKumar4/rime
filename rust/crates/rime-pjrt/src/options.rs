@@ -32,6 +32,15 @@ impl Which {
     }
 }
 
+impl Options {
+    /// Total logical device count (`replicas * partitions`), failing on overflow.
+    pub(crate) fn devices_count(&self) -> Result<u32, Error> {
+        self.replicas
+            .checked_mul(self.partitions)
+            .ok_or_else(|| Error::invalid(format!("{} replicas of {} partitions overflow device count", self.replicas, self.partitions)))
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -103,7 +112,7 @@ const TOPOLOGY_TYPE_URL: &str = "type.googleapis.com/rime.pjrt.TopologyDescripti
 /// Payload key for `stream_executor.MemoryAllocationFailure` (`xla/stream_executor/error_payloads.proto`).
 pub const MEMORY_ALLOCATION_FAILURE_KEY: &str = "tf-allocator-allocation-error";
 
-fn write_varint_field(out: &mut Vec<u8>, field_number: u8, value: u64) {
+pub(crate) fn write_varint_field(out: &mut Vec<u8>, field_number: u8, value: u64) {
     if value == 0 {
         return;
     }
@@ -111,7 +120,7 @@ fn write_varint_field(out: &mut Vec<u8>, field_number: u8, value: u64) {
     write_varint(out, value);
 }
 
-fn write_bytes_field(out: &mut Vec<u8>, field_number: u8, bytes: &[u8]) {
+pub(crate) fn write_bytes_field(out: &mut Vec<u8>, field_number: u8, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }

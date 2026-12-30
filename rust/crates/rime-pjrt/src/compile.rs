@@ -432,10 +432,11 @@ impl Tensor {
     }
 
     /// Its elements in row-major order, where they are the same in every run of the program's device number `device`.
-    pub fn content(&self, device: u32) -> Result<Option<Vec<u8>>, Error> {
+    pub fn content(&self, device: u32, partitions: u32) -> Result<Option<Vec<u8>>, Error> {
         let bytes = |constant: &Constant| match constant {
             Constant::Literal(elements) => literal(elements, &self.shape),
-            Constant::Device => Ok(device.to_le_bytes().to_vec()),
+            Constant::Device => Ok((device % partitions).to_le_bytes().to_vec()),
+            Constant::Replica => Ok((device / partitions).to_le_bytes().to_vec()),
         };
         self.constant.as_ref().map(bytes).transpose()
     }
@@ -533,7 +534,7 @@ pub enum Until {
 /// Compiles `program` for `target`.
 pub fn compile(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
     fit(&program, options)?;
-    let assigned = target.assigned_devices(program.partitions, &options.devices);
+    let assigned = target.assigned_devices(program.devices(), &options.devices);
     let (limit, device_ordinal) = target.memory_for(assigned);
     let fits = |compiled: &Compiled| limit.is_none_or(|most| compiled.bytes() <= most);
     let mut least: Option<u64> = None;
@@ -554,12 +555,13 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     })
 }
 
-/// Refuses `options` that ask `program` to run as another program does: over replicas, or over other partitions than
-/// it is for. Its compile and a load of what it compiled to read them alike.
+/// Refuses `options` that ask `program` to run with different replica or partition counts than
+/// it was built for. Its compile and a load of what it compiled to read them alike.
 pub(crate) fn fit(program: &Program, options: &Options) -> Result<(), Error> {
-    if options.replicas != 1 || program.replicas != 1 {
-        let replicas = options.replicas.max(program.replicas);
-        return Err(Error::unimplemented(format!("programs for {replicas} replicas")));
+    options.devices_count()?;
+    if options.replicas != program.replicas {
+        let (asked, own) = (options.replicas, program.replicas);
+        return Err(Error::invalid(format!("a program for {own} replicas is to be compiled for {asked}")));
     }
     if options.partitions != program.partitions {
         let (asked, own) = (options.partitions, program.partitions);
@@ -592,7 +594,7 @@ fn each_way(
     take: &mut dyn FnMut(Compiled) -> Option<Compiled>,
 ) -> Result<Option<Compiled>, Error> {
     let fingerprint = to_hex(&fingerprint(program, options, target));
-    let assigned = target.assigned_devices(program.partitions, &options.devices);
+    let assigned = target.assigned_devices(program.devices(), &options.devices);
     let (limit, _) = target.memory_for(assigned);
     let narrowed = (assigned != target.devices.as_slice() || limit != target.memory).then(|| Target {
         devices: assigned.to_vec(),
@@ -2067,7 +2069,7 @@ impl Placer<'_> {
     ) -> Result<(), Error> {
         let updates = work.required_updates();
         let Work { reads, writes, doing, folded } = work;
-        if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
+        if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId, .. })) {
             return Ok(());
         }
         let mut from = self.all(&reads);
@@ -2358,7 +2360,7 @@ impl Placer<'_> {
 
     fn plan(&self, steps: &[Step]) -> Result<Schedule, Error> {
         if self.device.is_some() {
-            return crate::placement::device(steps, &self.tensors, &self.memory, self.program.partitions);
+            return crate::placement::device(steps, &self.tensors, &self.memory, self.program.devices());
         }
         let ops = steps.iter().map(|step| self.accesses(step)).collect();
         let graph = rime_graph::Program { tensors: self.memory.clone(), ops };

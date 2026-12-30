@@ -33,6 +33,114 @@ pub(super) fn emit_strided_lane_sum(body: &mut Vec<String>, value: &str, tmp: &s
     }
 }
 
+/// Inclusive upward Hillis-Steele warp prefix scan of `reg` over aligned sub-warps of `2 * max_delta`
+/// lanes (`lane_reg` holds the lane index within the sub-warp, `0..2*max_delta`).
+pub(super) fn emit_warp_scan_up_f32(
+    body: &mut Vec<String>,
+    reg: &str,
+    tmp: &str,
+    lane_reg: &str,
+    max_delta: u32,
+) {
+    let mut delta = 1u32;
+    while delta <= max_delta {
+        body.push(format!("mov.b32 %b_shfl_in, {reg};"));
+        body.push(format!("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"));
+        body.push(format!("mov.b32 {tmp}, %b_shfl_out;"));
+        body.push(format!("setp.ge.u32 %p_in, {lane_reg}, {delta};"));
+        body.push(format!("@%p_in add.f32 {reg}, {reg}, {tmp};"));
+        delta *= 2;
+    }
+}
+
+/// Exclusive shift up by 1 within an aligned sub-warp (`lane_reg == 0` gets `0.0`).
+pub(super) fn emit_warp_shift_up1_f32(body: &mut Vec<String>, src: &str, dst: &str, lane_reg: &str) {
+    body.push(format!("mov.b32 %b_shfl_in, {src};"));
+    body.push("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, 1, 0, 0xffffffff;".into());
+    body.push(format!("mov.b32 {dst}, %b_shfl_out;"));
+    body.push(format!("setp.eq.u32 %p_in, {lane_reg}, 0;"));
+    body.push(format!("@%p_in mov.f32 {dst}, 0f00000000;"));
+}
+
+/// Sums 4 warps' `[4, 64]` FP32 partials stored at `scratch` into `dst` shifted by +1 token
+/// (`dst = sum_w scratch[w, tid - 1]` for `1 <= tid < 64`, `0.0` at `tid == 0` and `tid >= 64`).
+/// Leaves `%p_rowok = (tid < 64)` set for callers that write all 64 slots immediately after.
+pub(super) fn emit_sum_4warps_shifted_64(body: &mut Vec<String>, scratch: &str, dst: &str) {
+    body.push(format!("mov.f32 {dst}, 0f00000000;"));
+    body.push("setp.ge.u32 %p_in, %r_tid, 1;".into());
+    body.push("setp.lt.u32 %p_rowok, %r_tid, 64;".into());
+    body.push("and.pred %p_in, %p_in, %p_rowok;".into());
+    body.push("sub.u32 %r_idx, %r_tid, 1;".into());
+    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+    body.push(format!("add.u32 %r_saddr, {scratch}, %r_soff;"));
+    for w in 0..4u32 {
+        let off = w * 256;
+        let src = if off == 0 { "[%r_saddr]".to_string() } else { format!("[%r_saddr + {off}]") };
+        body.push(format!("@%p_in ld.shared.f32 %f_tmp, {src};"));
+        body.push(format!("@%p_in add.f32 {dst}, {dst}, %f_tmp;"));
+    }
+}
+
+/// Direction of a 64-element zero-subtraction scan across warps 0 and 1 (`emit_scan_64_f32`).
+#[derive(Clone, Copy)]
+pub(super) enum ScanDir {
+    ForwardExcl,
+    ReverseIncl,
+    ReverseExcl,
+}
+
+/// Zero-subtraction 64-element FP32 scan across threads `0..63` (warps 0 & 1 of a 128-thread CTA).
+///
+/// Reads `src_base[src_off + 4 * tid]` for `tid < 64`, places the scanned value in `dst_reg` on
+/// threads `0..63` (`0.0` on `64..127`), and uses 4 bytes at `(carry_base, carry_off)` across one
+/// CTA `bar.sync 0`. All 128 threads must enter uniformly.
+pub(super) fn emit_scan_64_f32(
+    body: &mut Vec<String>,
+    dir: ScanDir,
+    (src_base, src_off): (&str, u32),
+    (carry_base, carry_off): (&str, u32),
+    dst_reg: &str,
+) {
+    let reverse = !matches!(dir, ScanDir::ForwardExcl);
+    let carry = if carry_off == 0 { format!("[{carry_base}]") } else { format!("[{carry_base} + {carry_off}]") };
+    body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
+    body.push(format!("mov.f32 {dst_reg}, 0f00000000;"));
+    body.push("shl.b32 %r_soff, %r_tid, 2;".into());
+    body.push(format!("add.u32 %r_saddr, {src_base}, %r_soff;"));
+    let src = if src_off == 0 { "[%r_saddr]".to_string() } else { format!("[%r_saddr + {src_off}]") };
+    body.push(format!("@%p_in ld.shared.f32 {dst_reg}, {src};"));
+    if reverse {
+        for delta in [1u32, 2, 4, 8, 16] {
+            body.push(format!("mov.b32 %b_shfl_in, {dst_reg};"));
+            body.push(format!("shfl.sync.down.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+            body.push("mov.b32 %f_tmp, %b_shfl_out;".into());
+            body.push(format!("setp.lt.u32 %p_in, %r_lane, {};", 32 - delta));
+            body.push(format!("@%p_in add.f32 {dst_reg}, {dst_reg}, %f_tmp;"));
+        }
+    } else {
+        emit_warp_scan_up_f32(body, dst_reg, "%f_tmp", "%r_lane", 16);
+    }
+    let writer_tid = if reverse { 32 } else { 31 };
+    body.push(format!("setp.eq.u32 %p_in, %r_tid, {writer_tid};"));
+    body.push(format!("@%p_in st.shared.f32 {carry}, {dst_reg};"));
+    match dir {
+        ScanDir::ForwardExcl => emit_warp_shift_up1_f32(body, dst_reg, dst_reg, "%r_lane"),
+        ScanDir::ReverseExcl => {
+            body.push(format!("mov.b32 %b_shfl_in, {dst_reg};"));
+            body.push("shfl.sync.down.b32 %b_shfl_out, %b_shfl_in, 1, 31, 0xffffffff;".into());
+            body.push(format!("mov.b32 {dst_reg}, %b_shfl_out;"));
+            body.push("setp.eq.u32 %p_in, %r_lane, 31;".into());
+            body.push(format!("@%p_in mov.f32 {dst_reg}, 0f00000000;"));
+        }
+        ScanDir::ReverseIncl => {}
+    }
+    body.push("bar.sync 0;".into());
+    let receiver_warp = if reverse { 0 } else { 1 };
+    body.push(format!("setp.eq.u32 %p_in, %r_warp, {receiver_warp};"));
+    body.push(format!("@%p_in ld.shared.f32 %f_tmp, {carry};"));
+    body.push(format!("@%p_in add.f32 {dst_reg}, {dst_reg}, %f_tmp;"));
+}
+
 /// A normalized head's inverse length, in `%f_inv`. The accurate form rounds the root and division separately.
 pub(super) fn emit_inverse_norm(body: &mut Vec<String>, total: &str, eps_bits: u32, accurate: bool) {
     body.push(format!("add.f32 %f_inv, {total}, 0f{eps_bits:08x};"));
