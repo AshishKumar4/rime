@@ -3117,9 +3117,12 @@ impl Pass<'_, '_> {
             let mut cursor = 0;
             while cursor < pending.len() {
                 let (group, part, at) = pending[cursor].clone();
-                if let Op::Concatenate { dim } = node.op
-                    && let Some((axis, pieces)) = self.concat_split_pieces(group, part, dim, &at, &node.operands)
-                {
+                let split = match &node.op {
+                    Op::Concatenate { dim } => self.concat_split_pieces(group, part, *dim, &at, &node.operands),
+                    Op::Pad { low, interior } => self.pad_split_pieces(group, part, node, (low, interior), &at),
+                    _ => None,
+                };
+                if let Some((axis, pieces)) = split {
                     let (new_parts, new_extents) = self.split_part_along(group, part, axis, &pieces);
                     Self::shift_asks_for_split(
                         &mut pending,
@@ -3249,6 +3252,116 @@ impl Pass<'_, '_> {
         !asked.is_empty()
     }
 
+    /// Whether splitting `(group, part)` along `axis` into `pieces` preserves 16-byte store
+    /// vectorization whenever `axis` is the innermost vector dimension.
+    fn split_pieces_preserve_vec(&self, group: usize, part: usize, axis: usize, pieces: &[(u64, u64)]) -> bool {
+        let grp = &self.groups[group];
+        let open = &grp.parts[part];
+        if axis + 1 != open.dims.len() {
+            return true;
+        }
+        let min_elem_bytes = open
+            .stores
+            .iter()
+            .map(|put| self.shape(grp.results[put.result]).element.bytes() as u64)
+            .min()
+            .unwrap_or(16)
+            .max(1);
+        let vec_lanes = (16 / min_elem_bytes).max(1);
+        !(vec_lanes > 1
+            && open.dims[axis].is_multiple_of(vec_lanes)
+            && pieces.iter().any(|&(_, len)| !len.is_multiple_of(vec_lanes)))
+    }
+
+    /// Splits a span `[base, base + span)` along a zero-interior `Op::Pad` axis into up to three
+    /// non-empty `(local_shift, piece_len)` intervals (`low_pad`, `data`, `high_pad`), returning
+    /// `None` when the whole span stays inside a single region.
+    fn pad_axis_pieces(base: i128, span: u64, low: i64, src_size: u64) -> Option<Vec<(u64, u64)>> {
+        let span_end = base.checked_add(i128::from(span))?;
+        let in_lo = i128::from(low);
+        let in_hi = in_lo.checked_add(i128::from(src_size))?;
+        let mut pieces = Vec::with_capacity(3);
+        for (lo, hi) in [
+            (base, span_end.min(in_lo)),
+            (base.max(in_lo), span_end.min(in_hi)),
+            (base.max(in_hi), span_end),
+        ] {
+            if lo < hi {
+                pieces.push((u64::try_from(lo - base).ok()?, u64::try_from(hi - lo).ok()?));
+            }
+        }
+        (pieces.len() > 1).then_some(pieces)
+    }
+
+    /// Splits a non-folding consumer part asking for a zero-interior `Op::Pad` along its single
+    /// innermost vector axis (`axis + 1 == open.dims.len()`), eliminating `Start::Padded` scalar
+    /// loads and dead-branch reads on padded strips without orthogonal Cartesian part growth.
+    fn pad_split_pieces(
+        &self,
+        group: usize,
+        part: usize,
+        node: &Node,
+        (low, interior): (&[i64], &[u64]),
+        at: &[Index],
+    ) -> Option<(usize, Vec<(u64, u64)>)> {
+        let src_shape = self.shape(node.operands[0]);
+        let open = &self.groups[group].parts[part];
+        if src_shape.count() == 0 || open.fold.is_some() || open.dims.is_empty() {
+            return None;
+        }
+        let inner_axis = open.dims.len() - 1;
+        for d in (0..low.len()).rev() {
+            if interior[d] != 0 {
+                continue;
+            }
+            let Some((axis, base_off)) = at.get(d).and_then(Index::dim_offset) else {
+                continue;
+            };
+            if axis != inner_axis {
+                continue;
+            }
+            if let Some(pieces) = Self::pad_axis_pieces(i128::from(base_off), open.dims[axis], low[d], src_shape.dims[d])
+                && self.split_pieces_preserve_vec(group, part, axis, &pieces)
+            {
+                return Some((axis, pieces));
+            }
+        }
+        None
+    }
+
+    /// Selects one zero-interior padded axis for a standalone `Fuser::root` `Op::Pad`: prefers an
+    /// aligned innermost axis (rescuing 16-byte vectorization), else the outermost padded axis
+    /// (separating zero-read pad strips from contiguous data without degrading inner alignment).
+    fn pad_root_split_pieces(
+        &self,
+        group: usize,
+        part: usize,
+        node: &Node,
+        (low, interior): (&[i64], &[u64]),
+    ) -> Option<(usize, Vec<(u64, u64)>)> {
+        let src_shape = self.shape(node.operands[0]);
+        let open = &self.groups[group].parts[part];
+        let rank = open.dims.len();
+        if src_shape.count() == 0 || rank == 0 {
+            return None;
+        }
+        let inner = rank - 1;
+        if interior[inner] == 0
+            && let Some(pieces) = Self::pad_axis_pieces(0, open.dims[inner], low[inner], src_shape.dims[inner])
+            && self.split_pieces_preserve_vec(group, part, inner, &pieces)
+        {
+            return Some((inner, pieces));
+        }
+        for d in 0..inner {
+            if interior[d] == 0
+                && let Some(pieces) = Self::pad_axis_pieces(0, open.dims[d], low[d], src_shape.dims[d])
+            {
+                return Some((d, pieces));
+            }
+        }
+        None
+    }
+
     /// When a non-folding `Open` part asks for an `Op::Concatenate { dim }` along its innermost
     /// unit-stride vector axis spanning multiple operands (e.g. RoPE `Concat(q_lo, q_hi)` feeding
     /// `Convert` or KV-cache `Scatter`), returns `(axis, pieces)` (`(local_shift, piece_len)`) so
@@ -3293,22 +3406,7 @@ impl Pass<'_, '_> {
             }
             first = end;
         }
-        if pieces.len() <= 1 {
-            return None;
-        }
-        // Preserve 16-byte store vectorization on the innermost dimension.
-        let min_elem_bytes = open
-            .stores
-            .iter()
-            .map(|put| self.shape(grp.results[put.result]).element.bytes() as u64)
-            .min()
-            .unwrap_or(16)
-            .max(1);
-        let vec_lanes = (16 / min_elem_bytes).max(1);
-        if vec_lanes > 1
-            && open.dims[axis].is_multiple_of(vec_lanes)
-            && pieces.iter().any(|&(_, len)| !len.is_multiple_of(vec_lanes))
-        {
+        if pieces.len() <= 1 || !self.split_pieces_preserve_vec(group, part, axis, &pieces) {
             return None;
         }
         Some((axis, pieces))
@@ -3699,6 +3797,19 @@ impl Pass<'_, '_> {
                     let from = (node.operands[0], own.clone());
                     self.groups[group].parts[0].known.insert((node.results[0], own), Made::Same(from.clone()));
                     self.ask((group, 0), from);
+                } else if let Op::Pad { low, interior } = op
+                    && let Some((axis, pieces)) = self.pad_root_split_pieces(group, 0, node, (low, interior))
+                {
+                    let (new_parts, new_extents) = self.split_part_along(group, 0, axis, &pieces);
+                    for (idx, (&sub_part, &(shift, _))) in new_parts.iter().zip(&pieces).enumerate() {
+                        let shifted = Index::dim(axis).plus(&Index::constant(shift as i64));
+                        let ext = &new_extents[idx];
+                        let sub_at: Vec<Index> = own
+                            .iter()
+                            .map(|ix| ix.with_dims(&|d| if d == axis { shifted.clone() } else { Index::dim(d) }, ext))
+                            .collect();
+                        self.compute((group, sub_part), node, sub_at);
+                    }
                 } else {
                     self.compute((group, 0), node, own);
                 }

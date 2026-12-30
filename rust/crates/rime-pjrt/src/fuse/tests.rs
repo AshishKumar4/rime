@@ -11059,47 +11059,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     // - Q RoPE, K scatter, and residual add split into >= 6 select-free 64-wide parts;
     // - `pad_out` folds away `Select`/`Start::Padded`;
     // - `odd_out` keeps 1 unsplit `Select` part because 3 is not 16-byte aligned.
-    let loop_target = rime_xla::loops::LoopTarget::new(
-        b300.device.as_ref().expect("b300 device"),
-        b300.sku().as_deref(),
-    )
-    .expect("loop target");
-    let fuse_frame = |program: &Program, donated: &[(usize, usize)]| -> crate::frames::Frame {
-        let mut local = crate::partition::partition(program, &opts, &b300, true).expect("partition b300");
-        crate::simplify::simplify(&mut local.program).expect("simplify");
-        let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let hosted = crate::spaces::hosted(&local.program).expect("hosted");
-        let mut fresh = HashMap::new();
-        let main = crate::frames::frames(
-            &mut local,
-            &hosted,
-            Some(loop_target.parallelism()),
-            (&b300, false),
-            &mut without,
-            &mut declined,
-            &mut refused,
-        )
-        .expect("frames");
-        let viewable: HashSet<Value> = main.args.iter().copied().collect();
-        let constants = crate::flat::constants(&local.program);
-        let aliases: Vec<(Value, Value)> = donated
-            .iter()
-            .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
-            .collect();
-        let mut fuser = Fuser {
-            program: &mut local.program,
-            parallel: loop_target.parallelism(),
-            views: Views::default(),
-            constants,
-            viewable: &viewable,
-            updated: HashMap::new(),
-            refused: BTreeSet::new(),
-            hosted: &hosted,
-            fresh: &mut fresh,
-        };
-        fuser.frame(main, &aliases)
-    };
-    let fused_frame = fuse_frame(&prog, &[(1, 4), (2, 6)]);
+    let fused_frame = fuse_main_frame(&prog, &b300, &[(1, 4), (2, 6)]);
     let mut split_64_parts = 0usize;
     let mut select_parts_128 = 0usize;
     let mut pad_selects = 0usize;
@@ -12021,5 +11981,159 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
             compile(m.returns(&[y]), &opts, &b300_target).is_err(),
             "missing required kind attr on strided rime.row_norm_fwd must still be declined by Stage 4"
         );
+    }
+}
+
+/// Standalone and consumer-fused zero-interior `Op::Pad` (including negative truncating `low`,
+/// innermost-axis vocab/feature padding, and outer-axis row padding) split into separate aligned
+/// data and zero-read pad parts so loads and stores stay 16-byte vectorized with exact Host parity.
+/// Runs `partition -> simplify -> frames -> Fuser::frame` on `program` for `target`, returning the
+/// fused main `Frame` for structural inspection of `Doing::Loops` parts without duplicating setup.
+fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)]) -> crate::frames::Frame {
+    let opts = Options::default();
+    let loop_target = rime_xla::loops::LoopTarget::new(
+        target.device.as_ref().expect("target device"),
+        target.sku().as_deref(),
+    )
+    .expect("loop target");
+    let mut local = crate::partition::partition(program, &opts, target, true).expect("partition");
+    crate::simplify::simplify(&mut local.program).expect("simplify");
+    let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+    let mut fresh = HashMap::new();
+    let main = crate::frames::frames(
+        &mut local,
+        &hosted,
+        Some(loop_target.parallelism()),
+        (target, false),
+        &mut without,
+        &mut declined,
+        &mut refused,
+    )
+    .expect("frames");
+    let viewable: HashSet<Value> = main.args.iter().copied().collect();
+    let constants = crate::flat::constants(&local.program);
+    let aliases: Vec<(Value, Value)> = donated
+        .iter()
+        .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
+        .collect();
+    let mut fuser = Fuser {
+        program: &mut local.program,
+        parallel: loop_target.parallelism(),
+        views: Views::default(),
+        constants,
+        viewable: &viewable,
+        updated: HashMap::new(),
+        refused: BTreeSet::new(),
+        hosted: &hosted,
+        fresh: &mut fresh,
+    };
+    fuser.frame(main, &aliases)
+}
+
+#[test]
+fn pad_splits_into_vectorized_data_and_zero_read_pad_parts() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300 = Target::cuda_offline("b300:1", &[]).expect("b300");
+    let fused_loops = |program: &Program| -> Vec<rime_xla::loops::Loops> {
+        fuse_main_frame(program, &b300, &[])
+            .work
+            .into_iter()
+            .filter_map(|w| match w.doing {
+                crate::frames::Doing::Loops(loops) => Some(loops),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Standalone innermost-axis BF16 pad `[32, 64] -> [32, 80]` (`low=[0, 8], high=[0, 8]`)
+    //    splits into 3 aligned parts (`[8, 64, 8]`): zero `Node::Start` in any part, zero loads
+    //    of `x` in the two pad strips, and full 16B alignment on the data strip.
+    {
+        let mut m = Maker::new(81);
+        let x = m.param(Element::Bf16, &[32, 64]);
+        let pad_v = m.param(Element::Bf16, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, 8], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::Bf16, &[32, 80]),
+        );
+        let prog = m.returns(&[padded]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 3, "innermost Pad [32,64]->[32,80] must split into 3 parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Start { .. }))),
+            "split Pad must eliminate all Start::Padded clamps"
+        );
+        let pad_only_parts = loops[0]
+            .parts
+            .iter()
+            .filter(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Load { input, .. } if loops[0].inputs[*input].count > 1)))
+            .count();
+        assert_eq!(pad_only_parts, 2, "both low and high pad strips must read zero elements from x");
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(launch_names(&compiled), vec!["loops"]);
+        assert_eq!(found, wanted, "innermost-axis Pad [32,64]->[32,80] must match Host");
+    }
+
+    // 2. Consumer-fused `Convert(Pad(x))` with negative truncating `low = [0, -8]` on `[16, 72]`
+    //    BF16 -> `[16, 80]` F32 splits `[0..64)` data + `[64..80)` pad in one vectorized launch.
+    {
+        let mut m = Maker::new(82);
+        let x = m.param(Element::Bf16, &[16, 72]);
+        let pad_v = m.param(Element::Bf16, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, -8], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::Bf16, &[16, 80]),
+        );
+        let wide = m.op(0, Op::Convert, &[padded], (Element::F32, &[16, 80]));
+        let prog = m.returns(&[wide]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 2, "fused Convert(Pad) with negative low must split into 2 parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Start { .. }))),
+            "fused Convert(Pad) must eliminate Start::Padded"
+        );
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(launch_names(&compiled), vec!["loops"]);
+        assert_eq!(found, wanted, "fused Convert(Pad) with negative low must match Host");
+    }
+
+    // 3. Standalone outer-axis pad `[32, 64] -> [48, 64]` (`low=[8, 0], high=[8, 0]`) splits into
+    //    3 parts so padded rows read zero elements from `x`, and misaligned innermost pad `[16, 63] ->
+    //    [16, 64]` still executes bit-exact without breaking store alignment.
+    {
+        let mut m = Maker::new(83);
+        let x = m.param(Element::F32, &[32, 64]);
+        let pad_v = m.param(Element::F32, &[]);
+        let out_outer = m.op(
+            0,
+            Op::Pad { low: vec![8, 0], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::F32, &[48, 64]),
+        );
+        let x_odd = m.param(Element::Bf16, &[16, 63]);
+        let pad_h = m.param(Element::Bf16, &[]);
+        let out_odd = m.op(
+            0,
+            Op::Pad { low: vec![0, 0], interior: vec![0, 0] },
+            &[x_odd, pad_h],
+            (Element::Bf16, &[16, 64]),
+        );
+        let prog = m.returns(&[out_outer, out_odd]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(
+            loops[0].parts.len(),
+            4,
+            "outer-axis Pad must split into 3 parts while misaligned odd-innermost Pad stays 1 part"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "outer-axis and odd-innermost Pad must match Host");
     }
 }
