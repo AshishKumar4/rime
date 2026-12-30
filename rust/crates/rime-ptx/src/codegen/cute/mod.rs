@@ -38,7 +38,10 @@ pub use mma::{
 mod tests {
     use super::*;
     use crate::codegen::inst::parse_ptx_body;
-    use crate::codegen::ir::{KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, audit_kernel_ir};
+    use crate::codegen::ir::{
+        KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl,
+        PtxType, audit_kernel_ir,
+    };
     use crate::codegen::machine::launch::{ParamVal, read_u32s, run_ptx_grid};
 
     /// Executes `emit_composed_addr` inside the PTX interpreter across 2-mode row-bank and 3-mode
@@ -91,7 +94,7 @@ mod tests {
             ]);
             let kernel = PtxKernel {
                 name: format!("test_cute_{tag}"),
-                params: vec![PtxParam { name: "p_out".into(), kind: PtxParamKind::U64 }],
+                params: vec![PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) }],
                 directives: KernelDirectives {
                     reqntid: Some([32, 1, 1]),
                     maxntid: None,
@@ -110,10 +113,14 @@ mod tests {
                 body: body.into(),
             };
             audit_kernel_ir(&kernel).unwrap_or_else(|e| panic!("{tag}: audit failed: {e}"));
-            let ptx = format!(
-                ".version 8.5\n.target sm_90a\n.address_size 64\n\n{}",
-                kernel.render()
-            );
+            let ptx = PtxModule {
+                ptx_version: (8, 5),
+                target_sm: rime_facts::TargetSm::Sm90a,
+                kernels: vec![kernel],
+                mma_throughput: false,
+            }
+            .emit_text()
+            .unwrap();
             let out = run_ptx_grid(
                 &ptx,
                 [1, 1],

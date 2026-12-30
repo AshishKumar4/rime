@@ -188,7 +188,19 @@ pub(super) fn emit_query_exponent(
     if let Some((column, width, tma_g)) = keys {
         if tma_g {
             body.push(format!("shl.b32 %r_idx, {column}, 2;"));
-            emit_tma_tile_addr(body, addr, "%r_g_addr", at, "%r_idx", CHUNK, width * 4);
+            let layout = tile_layout(
+                width * 4,
+                tile_swizzle(width * 4),
+                tile_atom_bytes(width * 4),
+                CHUNK,
+                true,
+            );
+            emit_composed_addr(
+                body,
+                &layout,
+                (addr, "%r_g_addr"),
+                (at, "%r_idx", "%r_cm_cg", "%r_cm_cl"),
+            );
         } else {
             body.push(format!("mad.lo.u32 %r_idx, {at}, {width}, {column};"));
             body.push(format!("mad.lo.u32 {addr}, %r_idx, 4, %r_g_addr;"));
