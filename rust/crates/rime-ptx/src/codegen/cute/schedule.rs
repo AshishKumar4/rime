@@ -923,7 +923,6 @@ pub fn lower_verified_schedule(
     let mut max_loop_depth = 0usize;
     let mut active_loops: Vec<(usize, u32, u64)> = Vec::new();
     let mut loop_counter = 0usize;
-    let mut deferred_ring_arrivals: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
     let mut consumer_ring_view_off: BTreeMap<BufferId, (u32, u32, u32)> = BTreeMap::new();
     let mut hazards = RoleSmemHazards::default();
 
@@ -977,9 +976,6 @@ pub fn lower_verified_schedule(
                     continue;
                 }
                 if deferred_tx_ring_barriers.contains(barrier) {
-                    let entry = deferred_ring_arrivals.entry((*barrier, *slot)).or_insert((0, role));
-                    entry.0 += 1;
-                    entry.1 = role;
                     continue;
                 }
                 let off = barrier_offsets[barrier] + slot * 8;
@@ -998,11 +994,9 @@ pub fn lower_verified_schedule(
                     emit_legacy_mbar_fallback(target, has_partial_role, *scope, &mut body, &mut hazards)?;
                     continue;
                 }
-                if deferred_tx_ring_barriers.contains(barrier)
-                    && let Some((count, prod_role)) = deferred_ring_arrivals.remove(&(*barrier, *slot))
-                {
-                    let bar_spec = barrier_specs[barrier];
-                    let off = barrier_offsets[barrier] + slot * 8;
+                if let Some(&(bar, fslot, count, prod_role)) = access_plan.ring_full_flushes.get(&op_idx) {
+                    let bar_spec = barrier_specs[&bar];
+                    let off = barrier_offsets[&bar] + fslot * 8;
                     flush_deferred_ring_arrivals(
                         &mut body,
                         role_of(prod_role),
@@ -1068,24 +1062,20 @@ pub fn lower_verified_schedule(
             } => {
                 if *for_producer {
                     if supports_mbarrier_parity(target)
-                        && let Some(&(_, _, full_bar, _)) = ring_smem.get(ring)
-                        && deferred_tx_ring_barriers.contains(&full_bar)
+                        && let Some(&(bar, fslot, count, prod_role)) =
+                            access_plan.ring_full_flushes.get(&op_idx)
                     {
-                        if let Some((count, prod_role)) =
-                            deferred_ring_arrivals.remove(&(full_bar, *slot))
-                        {
-                            let bar_spec = barrier_specs[&full_bar];
-                            let off = barrier_offsets[&full_bar] + slot * 8;
-                            flush_deferred_ring_arrivals(
-                                &mut body,
-                                role_of(prod_role),
-                                &skip,
-                                count,
-                                off,
-                                bar_spec.scope,
-                                &mut hazards,
-                            )?;
-                        }
+                        let bar_spec = barrier_specs[&bar];
+                        let off = barrier_offsets[&bar] + fslot * 8;
+                        flush_deferred_ring_arrivals(
+                            &mut body,
+                            role_of(prod_role),
+                            &skip,
+                            count,
+                            off,
+                            bar_spec.scope,
+                            &mut hazards,
+                        )?;
                     }
                 } else {
                     consumer_ring_view_off.retain(|_, &mut (r, s, _)| !(r == *ring && s == *slot));
@@ -2159,6 +2149,53 @@ mod tests {
             }
         }
 
+        // Scoped `bar.warp.sync` transitive visibility: lane 0 writes SMEM -> sync 0x3 (lanes 0,1)
+        // -> sync 0x6 (lanes 1,2) -> lane 2 reads passes, while omitting sync 0x6 reports a race.
+        for (with_relay, expect_ok) in [(true, true), (false, false)] {
+            let mut lines = vec![
+                "mov.u32 %r_t, %tid.x;",
+                "mov.u64 %rd_s, smem_relay;",
+                "cvt.u32.u64 %r_s, %rd_s;",
+                "setp.eq.u32 %p_w, %r_t, 0;",
+                "@%p_w st.shared.u32 [%r_s], 42;",
+                "setp.lt.u32 %p_g1, %r_t, 2;",
+                "@%p_g1 bar.warp.sync 0x00000003;",
+            ];
+            if with_relay {
+                lines.extend([
+                    "setp.ge.u32 %p_lo, %r_t, 1;",
+                    "setp.le.u32 %p_hi, %r_t, 2;",
+                    "and.pred %p_g2, %p_lo, %p_hi;",
+                    "@%p_g2 bar.warp.sync 0x00000006;",
+                ]);
+            }
+            lines.extend([
+                "setp.eq.u32 %p_r, %r_t, 2;",
+                "@%p_r ld.shared.u32 %r_v, [%r_s];",
+                "@%p_r ld.param.u64 %rd_o, [p_out];",
+                "@%p_r cvta.to.global.u64 %rd_o, %rd_o;",
+                "@%p_r st.global.u32 [%rd_o], %r_v;",
+                "ret;",
+            ]);
+            let stmts = crate::codegen::inst::parse_ptx_body(&lines.join("\n")).expect("parse relay");
+            let res = crate::codegen::machine::launch::try_run_ptx_stmts(
+                &stmts,
+                Some("smem_relay"),
+                [1, 1, 1],
+                [1, 1, 1],
+                32,
+                16,
+                &[("p_out", ParamVal::Buf(0))],
+                vec![vec![0u8; 4]],
+            );
+            if expect_ok {
+                let out = res.expect("transitive bar.warp.sync relay must pass");
+                assert_eq!(u32::from_le_bytes(out.buffers[0][..4].try_into().unwrap()), 42);
+            } else {
+                assert!(res.is_err(), "disjoint bar.warp.sync mask must report a race");
+            }
+        }
+
         // Same-role early `BarrierWait` before `RingRelease(P)` (`Acquire(P)->Arrive->Copy->Wait->Release(P)->Acquire(C)`)
         // must flush deferred ring arrivals before waiting and execute cleanly without deadlock.
         let early_wait = KernelSchedule {
@@ -2205,6 +2242,37 @@ mod tests {
             ],
             requires_gradient_barrier: false,
         };
+        // Two-role plain SMEM write by P between early Wait(C) (which already flushed the ring
+        // full barrier) and Release(P) is NOT published to C and must be caught as InterRoleDataRace.
+        let mut early_wait_race = early_wait.clone();
+        early_wait_race.block = [64, 1, 1];
+        early_wait_race.roles = vec![
+            RoleSpec { id: 0, kind: RoleKind::Producer, threads: 32, reg_target: None },
+            RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 32, reg_target: None },
+        ];
+        early_wait_race.rings[0].consumer_role = 1;
+        early_wait_race.views.push(TensorView::row_major(4, ScalarDType::F32, vec![8, 4], &["k", "n"], MemorySpace::Smem, false));
+        for idx in [5usize, 7, 8, 9] {
+            match &mut early_wait_race.ops[idx] {
+                ScheduleOp::BarrierWait { role, .. }
+                | ScheduleOp::RingAcquire { role, .. }
+                | ScheduleOp::RingRelease { role, .. } => *role = 1,
+                ScheduleOp::Product { rhs, role, .. } => {
+                    *rhs = 4;
+                    *role = 1;
+                }
+                _ => {}
+            }
+        }
+        early_wait_race.ops.insert(
+            6,
+            ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 128, role: 0, multicast_mask: 0 },
+        );
+        assert!(matches!(
+            NvidiaPtxLowerer.lower(&early_wait_race, &TargetSm::Sm103a),
+            Err(ScheduleLowerError::OpContract(ScheduleContractError::InterRoleDataRace { view: 4, writer_role: 0, reader_role: 1 }))
+        ));
+
         let lowered_ew = NvidiaPtxLowerer.lower(&early_wait, &TargetSm::Sm103a).expect("early ring wait lowers");
         audit_protocol(&lowered_ew.kernel, &lowered_ew.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0)
             .expect("audit_protocol early ring wait");

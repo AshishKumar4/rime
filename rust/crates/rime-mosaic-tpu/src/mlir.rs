@@ -370,7 +370,13 @@ pub fn lower_verified_tpu_schedule(
     schedule: &KernelSchedule,
     target: TargetSm,
 ) -> Result<TpuLoweredArtifact, TpuLowerError> {
-    let (caps, report, access_plan, active) = verify_tpu_schedule(schedule, target)?;
+    let verified = verify_tpu_schedule(schedule, target)?;
+    let (caps, report, access_plan, active) = (
+        verified.caps,
+        verified.report,
+        verified.access_plan,
+        verified.active,
+    );
     let schedule = active.as_ref();
     let block_spec = derive_tpu_block_spec(schedule, caps);
 

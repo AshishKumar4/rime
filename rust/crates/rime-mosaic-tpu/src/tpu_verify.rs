@@ -44,12 +44,21 @@ pub enum TpuVerifyError {
     InvalidRingSpace { ring_id: u32, space: MemorySpace },
 }
 
+/// Certified TPU schedule bundle returned by [`verify_tpu_schedule`].
+#[derive(Debug, Clone)]
+pub struct VerifiedTpuSchedule<'a> {
+    pub caps: TpuCapabilities,
+    pub report: VerifiedReport,
+    pub access_plan: ScheduleAccessPlan,
+    pub active: std::borrow::Cow<'a, KernelSchedule>,
+}
+
 /// Validates `schedule` against `target`'s pinned `rime-facts` [`TpuCapabilities`], the shared
 /// Aeneas-verified `verify_schedule` core, and [`validate_schedule_op_contracts`].
-pub fn verify_tpu_schedule<'a>(
-    schedule: &'a KernelSchedule,
+pub fn verify_tpu_schedule(
+    schedule: &KernelSchedule,
     target: TargetSm,
-) -> Result<(TpuCapabilities, VerifiedReport, ScheduleAccessPlan, std::borrow::Cow<'a, KernelSchedule>), TpuVerifyError> {
+) -> Result<VerifiedTpuSchedule<'_>, TpuVerifyError> {
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| TpuVerifyError::TargetLookup(e.to_string()))?;
     let caps = TpuCapabilities::from_target_spec(target, &spec)
@@ -160,5 +169,10 @@ pub fn verify_tpu_schedule<'a>(
     let report = verify_schedule(sched, caps.to_schedule_capabilities())
         .map_err(TpuVerifyError::ScheduleVerify)?;
     let access_plan = validate_schedule_op_contracts(sched).map_err(TpuVerifyError::OpContract)?;
-    Ok((caps, report, access_plan, active))
+    Ok(VerifiedTpuSchedule {
+        caps,
+        report,
+        access_plan,
+        active,
+    })
 }

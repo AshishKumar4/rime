@@ -2442,8 +2442,10 @@ struct Warp {
     touches: Apart,
     /// Per lane, its last failed barrier poll and [`Machine::completions`] at that time.
     polled: [(usize, u64); LANES],
-    /// Per-lane synchronization groups formed by partial-warp `bar.warp.sync` (`(group_mask, time)`).
-    group_meets: Vec<(u32, u32)>,
+    /// Bounded transitive per-lane visibility clock (`lane_seen[reader][writer] = max warp time
+    /// observed`) populated only when partial-warp `bar.warp.sync` executes; cleared on full
+    /// warp convergence.
+    lane_seen: Option<Box<[[u32; LANES]; LANES]>>,
     /// What the warp knew at the end of each of its past times, from time 1.
     past: Vec<Knowledge>,
     /// Laps taken of each of the program's loops.
@@ -2558,7 +2560,7 @@ impl Warp {
             waits: Apart::NOBODY,
             touches: Apart::NOBODY,
             polled: [(usize::MAX, 0); LANES],
-            group_meets: Vec::new(),
+            lane_seen: None,
             past: Vec::new(),
             laps: vec![0; program.loops.len()],
             alike_tries: vec![alike::Tries::default(); program.loops.len()],
@@ -2723,12 +2725,13 @@ impl Warp {
         }
         self.met = std::array::from_fn(|lane| self.fenced_by(lane, false));
         self.cluster_met = std::array::from_fn(|lane| self.fenced_by(lane, true));
-        self.group_meets.clear();
+        self.lane_seen = None;
         self.epoch += 1;
     }
 
-    /// The lanes of `group` synchronized via `bar.warp.sync`: each lane in `group` now observes
-    /// what any other lane in `group` did, without exposing those accesses to lanes outside `group`.
+    /// The lanes of `group` synchronized via `bar.warp.sync`: joins their transitive per-lane
+    /// visibility clocks and partial async clocks without exposing accesses to lanes outside
+    /// `group`.
     fn converge_group(&mut self, group: u32) {
         if group == ALL_LANES {
             self.converge();
@@ -2743,7 +2746,21 @@ impl Warp {
             clock.acquire(&joined);
             join(&mut clock.tmem, &joined.tmem);
         });
-        self.group_meets.push((group, self.now));
+        let seen = self
+            .lane_seen
+            .get_or_insert_with(|| Box::new([[0u32; LANES]; LANES]));
+        for l in lanes(group) {
+            seen[l][l] = seen[l][l].max(self.now);
+        }
+        let mut merged = [0u32; LANES];
+        for l in lanes(group) {
+            for k in 0..LANES {
+                merged[k] = merged[k].max(seen[l][k]);
+            }
+        }
+        for l in lanes(group) {
+            seen[l] = merged;
+        }
     }
 
     /// Everything the lanes of `mask` have observed, together.
@@ -3342,7 +3359,9 @@ impl<'a> Machine<'a> {
         self.coverage.executed[pc] = true;
         self.check_declared(op)?;
         let warp = self.warp_comp(c, w) as usize;
-        let all = if op.inst.is_collective() && !matches!(op.inst, PtxInst::Shfl { .. }) {
+        let all = if op.inst.is_collective()
+            && !matches!(op.inst, PtxInst::Shfl { .. } | PtxInst::BarWarpSync { .. })
+        {
             ALL_LANES
         } else {
             on
@@ -3783,10 +3802,8 @@ impl<'a> Machine<'a> {
                 || warp.epoch > event.epoch
                 || (event.lane != MANY_LANES
                     && by.lane != MANY_LANES
-                    && warp.group_meets.iter().any(|&(g, t)| {
-                        (g >> event.lane) & 1 == 1
-                            && (g >> by.lane) & 1 == 1
-                            && t > event.time
+                    && warp.lane_seen.as_deref().is_some_and(|seen| {
+                        seen[usize::from(by.lane)][usize::from(event.lane)] > event.time
                     }));
             // Of its own warp's accesses, a clock's `sync` does not say whose they are.
             return match view {

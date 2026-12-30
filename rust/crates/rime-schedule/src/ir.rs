@@ -541,7 +541,7 @@ impl KernelSchedule {
                 ScheduleOp::MaskedStart { .. } => scope_stack.push(2),
                 ScheduleOp::MaskedEnd { .. } => {
                     if scope_stack.pop() != Some(2) {
-                        return Err(crate::verify::VerifyFailure::UnbalancedMask);
+                        return Err(crate::verify::VerifyFailure::UnbalancedMaskedRegion);
                     }
                 }
                 _ => {}
@@ -551,7 +551,7 @@ impl KernelSchedule {
             return Err(if *top == 1 {
                 crate::verify::VerifyFailure::UnbalancedLoop
             } else {
-                crate::verify::VerifyFailure::UnbalancedMask
+                crate::verify::VerifyFailure::UnbalancedMaskedRegion
             });
         }
         if !has_zero_loop {
@@ -652,6 +652,10 @@ pub struct ScheduleAccessPlan {
     pub consumer_ring_bindings:
         std::collections::BTreeMap<usize, std::collections::BTreeMap<BufferId, u64>>,
     pub tmem_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
+    /// Authoritative publication site (`op_idx` of either an early `BarrierWait` or
+    /// `RingRelease(for_producer: true)`) where deferred full-ring barrier arrivals flush:
+    /// `(barrier_id, slot, arrival_count, producer_role)`.
+    pub ring_full_flushes: std::collections::BTreeMap<usize, (BarrierId, u32, u32, RoleId)>,
 }
 
 #[derive(Default)]
@@ -907,6 +911,15 @@ pub fn validate_schedule_op_contracts(
     let mut live_tmem_order: Vec<TmemAllocId> = Vec::new();
     let mut tmem_view_owner: std::collections::BTreeMap<BufferId, TmemSliceBinding> =
         std::collections::BTreeMap::new();
+    let mut ring_by_full_bar: std::collections::BTreeMap<BarrierId, RingId> =
+        std::collections::BTreeMap::new();
+    for ring in &schedule.rings {
+        ring_by_full_bar.insert(ring.full_barrier, ring.id);
+    }
+    let mut pending_ring_full: std::collections::BTreeMap<(BarrierId, u32), (RingId, u32, RoleId)> =
+        std::collections::BTreeMap::new();
+    let mut flushed_ring_slots: std::collections::BTreeSet<(RingId, u32)> =
+        std::collections::BTreeSet::new();
     let mut hb = InterRoleHb::new(&schedule.roles);
 
     let check_readable = |init: &std::collections::BTreeSet<BufferId>,
@@ -942,8 +955,24 @@ pub fn validate_schedule_op_contracts(
                 hb.sync_all(epoch);
             }
             ScheduleOp::LoopStart { .. } | ScheduleOp::LoopEnd { .. } => {}
-            ScheduleOp::BarrierArrive { barrier, slot, .. } => hb.arrive_bar(*barrier, *slot, role),
-            ScheduleOp::BarrierWait { barrier, slot, .. } => hb.wait_bar(*barrier, *slot, role),
+            ScheduleOp::BarrierArrive { barrier, slot, .. } => {
+                if let Some(&rid) = ring_by_full_bar.get(barrier) {
+                    let e = pending_ring_full.entry((*barrier, *slot)).or_insert((rid, 0, role));
+                    e.1 += 1;
+                    e.2 = role;
+                } else {
+                    hb.arrive_bar(*barrier, *slot, role);
+                }
+            }
+            ScheduleOp::BarrierWait { barrier, slot, .. } => {
+                if let Some((rid, count, prod_role)) = pending_ring_full.remove(&(*barrier, *slot)) {
+                    plan.ring_full_flushes
+                        .insert(op_idx, (*barrier, *slot, count, prod_role));
+                    hb.publish_ring(rid, *barrier, *slot, prod_role);
+                    flushed_ring_slots.insert((rid, *slot));
+                }
+                hb.wait_bar(*barrier, *slot, role);
+            }
             ScheduleOp::RingAcquire { ring, slot, for_producer, .. } => {
                 let r = find_ring(*ring)?;
                 if *slot >= r.stages {
@@ -955,6 +984,7 @@ pub fn validate_schedule_op_contracts(
                 }
                 if *for_producer {
                     ready_slots.remove(&(*ring, *slot));
+                    flushed_ring_slots.remove(&(*ring, *slot));
                     ring_fills.insert((*ring, *slot), RingSlotFill::default());
                 } else {
                     hb.acquire_ring(*ring, *slot, role);
@@ -978,7 +1008,14 @@ pub fn validate_schedule_op_contracts(
             ScheduleOp::RingRelease { ring, slot, for_producer, .. } => {
                 let r_spec = find_ring(*ring)?;
                 if *for_producer {
-                    hb.publish_ring(*ring, r_spec.full_barrier, *slot, role);
+                    if let Some((rid, count, prod_role)) =
+                        pending_ring_full.remove(&(r_spec.full_barrier, *slot))
+                    {
+                        plan.ring_full_flushes
+                            .insert(op_idx, (r_spec.full_barrier, *slot, count, prod_role));
+                        hb.publish_ring(rid, r_spec.full_barrier, *slot, prod_role);
+                        flushed_ring_slots.insert((rid, *slot));
+                    }
                     if let Some(fill) = ring_fills.remove(&(*ring, *slot)) {
                         for (&vid, &written) in &fill.view_written {
                             let expected = find_view(vid)?.bytes();
@@ -1051,6 +1088,13 @@ pub fn validate_schedule_op_contracts(
 
                 if let Some(rid) = ring {
                     let r = find_ring(*rid)?;
+                    if flushed_ring_slots.contains(&(*rid, *slot)) {
+                        return Err(ScheduleContractError::RingSlotConflict {
+                            ring: *rid,
+                            slot: *slot,
+                            detail: "ring copy after full barrier already flushed".into(),
+                        });
+                    }
                     if *slot >= r.stages {
                         return Err(ScheduleContractError::RingSlotConflict {
                             ring: *rid, slot: *slot, detail: format!("slot >= ring stages {}", r.stages),
@@ -1119,7 +1163,6 @@ pub fn validate_schedule_op_contracts(
                     fill.view_start.entry(*dst).or_insert(slot_off);
                     fill.view_written.insert(*dst, next_dst);
                     fill.cursor = next_slot;
-                    hb.publish_ring(*rid, r.full_barrier, *slot, role);
                     plan.ring_copies.insert(op_idx, RingCopyPlan {
                         src: *src, dst: *dst, ring: *rid, slot: *slot,
                         src_byte_offset: src_off, dst_slot_byte_offset: slot_off, bytes: *bytes,
