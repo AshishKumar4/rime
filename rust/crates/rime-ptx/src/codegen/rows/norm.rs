@@ -17,9 +17,9 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, Pt
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    RowAbiTables, RowHookRole, check_param_budget, declare_rms_cotangent_outputs, declare_sides,
-    emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at, emit_program_preloaded_at,
-    emit_store_row_output, hooks_symbol_tag, validate_row_program,
+    RowAbiTables, RowHookRole, RowHookSite, check_param_budget, declare_rms_cotangent_outputs,
+    declare_sides, emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at,
+    emit_program_preloaded_at, emit_store_row_output, hooks_symbol_tag, validate_row_program,
 };
 use crate::codegen::rows::plan::{
     ResidualMode, RowCacheTier, RowLaunchPlan, RowNormEpilogue, RowNormKind, RowNormSpec,
@@ -1089,25 +1089,13 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
     let emit_fwd_epilogue_hook_vec = |body: &mut Vec<String>, count: usize, hcol_init: String, tag: &str| {
         if let Some(ep) = ops.epilogue_hook {
             let vec_sides = col_vector_sides(ep, count as u32);
+            let site = RowHookSite::standard(RowHookRole::Formed, "%r_hcol", spec.accurate);
             body.push(hcol_init);
             for (i, &xr) in X_VEC_REGS[..count].iter().enumerate() {
                 if i > 0 {
                     body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                 }
-                let outs = emit_program_preloaded_at(
-                    body,
-                    ep,
-                    RowHookRole::Formed,
-                    &[xr],
-                    "%r_row",
-                    "%r_hcol",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
-                    &vec_sides,
-                    i as u32,
-                    tag,
-                );
+                let outs = emit_program_preloaded_at(body, ep, site, &[xr], &vec_sides, i as u32, tag);
                 if let Some(res_reg) = outs.first() {
                     body.push(format!("mov.f32 {xr}, {res_reg};"));
                 }
@@ -2756,6 +2744,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         |body: &mut Vec<String>, count: usize, hcol_init: String, use_elems_store: bool, tag: &str| {
             if let (Some(prog), Some(dts)) = (cotangent, &cot_io_dtypes) {
                 let vec_sides = col_vector_sides(prog, count as u32);
+                let site = RowHookSite::standard(RowHookRole::Cotangent, "%r_hcol", spec.accurate);
                 body.push(hcol_init);
                 for (i, &xr) in X_VEC_REGS[..count].iter().enumerate() {
                     if i > 0 {
@@ -2764,18 +2753,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                     body.push(format!("mov.f32 %f_std, {xr};"));
                     emit_round_to_io_f32(body, "%f_std", spec.io_dtype);
                     let outs = emit_program_preloaded_at(
-                        body,
-                        prog,
-                        RowHookRole::Cotangent,
-                        &["%f_std"],
-                        "%r_row",
-                        "%r_hcol",
-                        "%r_rows",
-                        "%r_cols",
-                        spec.accurate,
-                        &vec_sides,
-                        i as u32,
-                        tag,
+                        body, prog, site, &["%f_std"], &vec_sides, i as u32, tag,
                     );
                     // Reuse now-dead `X_VEC_REGS` in place for output 0 so single-output hooks
                     // (e.g. `dx + d_res`) add zero `%f_hko` vector register pressure.
@@ -3344,19 +3322,9 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                     }
                     body.push("mul.f32 %f_ypre, %f_ypre, %f_gact;".into());
                 }
+                let ep_site = RowHookSite::standard(RowHookRole::Formed, "%r_hcol", spec.accurate);
                 let outs = emit_program_preloaded_at(
-                    body,
-                    ep,
-                    RowHookRole::Formed,
-                    &["%f_ypre"],
-                    "%r_row",
-                    "%r_hcol",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
-                    &ep_vec_sides,
-                    i as u32,
-                    ep_tag,
+                    body, ep, ep_site, &["%f_ypre"], &ep_vec_sides, i as u32, ep_tag,
                 );
                 if let Some(slope_reg) = outs.first() {
                     body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));

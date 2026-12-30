@@ -6024,6 +6024,30 @@ mod tests {
                     bf16_bytes(&w_exp),
                     2,
                 );
+                let el_bias_pro = {
+                    let mut b = Builder::new(2);
+                    let (g, u) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+                    let s = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+                    let gu = b.binary(Binary::Mul, g, u).unwrap();
+                    let y = b.binary(Binary::Add, gu, s).unwrap();
+                    b.output(y, HookDtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let (e_rows, e_cols) = (2usize, 32usize);
+                let e_in: Vec<f32> = (0..e_rows * 2 * e_cols).map(|i| bf16_to_f32(f32_to_bf16(((i % 15) as f32 - 7.0) * 0.2))).collect();
+                let e_side: Vec<f32> = (0..e_rows * e_cols).map(|i| bf16_to_f32(f32_to_bf16(((i % 11) as f32 - 5.0) * 0.15))).collect();
+                let mut e_exp = vec![0f32; e_rows * e_cols];
+                for r in 0..e_rows {
+                    for c in 0..e_cols {
+                        e_exp[r * e_cols + c] = bf16_to_f32(f32_to_bf16(
+                            e_in[r * 2 * e_cols + c] * e_in[r * 2 * e_cols + e_cols + c] + e_side[r * e_cols + c],
+                        ));
+                    }
+                }
+                check_pr_kept(
+                    ReductionIoDType::Bf16, 32, &el_bias_pro, e_rows, e_cols,
+                    bf16_bytes(&e_in), Some(bf16_bytes(&e_side)), &e_exp, bf16_bytes(&e_exp), 2,
+                );
                 let f32_pro = {
                     let mut b = Builder::new(2);
                     let (g, u) = (b.lane(0).unwrap(), b.lane(1).unwrap());

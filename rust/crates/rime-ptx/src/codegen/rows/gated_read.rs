@@ -23,11 +23,11 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    CollapsedHookOut, CollapsedHooks, OUTPUT_REG, RowAbiTables, RowHookRole, check_param_budget,
-    declare_collapsed_cotangent_outputs, declare_sides, emit_load_output_ptrs, emit_load_side_ptrs,
-    emit_pack_hook_out_elem, emit_program_at, emit_program_preloaded_at, emit_store_parted_output,
-    emit_store_row_output, emit_vec_store_b32, hook_out_io_dtype, hooks_symbol_tag,
-    target_thread_reg_budget, validate_collapsed_hooks, validate_row_program,
+    CollapsedHookOut, CollapsedHooks, OUTPUT_REG, RowAbiTables, RowHookRole, RowHookSite,
+    check_param_budget, declare_collapsed_cotangent_outputs, declare_sides, emit_load_output_ptrs,
+    emit_load_side_ptrs, emit_pack_hook_out_elem, emit_program_at, emit_program_preloaded_at,
+    emit_store_parted_output, emit_store_row_output, emit_vec_store_b32, hook_out_io_dtype,
+    hooks_symbol_tag, target_thread_reg_budget, validate_collapsed_hooks, validate_row_program,
 };
 use crate::codegen::rows::plan::{
     GateActivation, MAX_ABI_STREAM_DIVISOR, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
@@ -716,19 +716,16 @@ pub fn emit_gated_read_ptx_with_facts(
                         body.push("add.u32 %r_cflat, %r_cflat, 1;".into());
                     }
                     let reg = format!("%f_vs{e}");
+                    let sp_site = RowHookSite {
+                        role: RowHookRole::Formed,
+                        row: "%r_row",
+                        col: "%r_cflat",
+                        rows: "%r_rows",
+                        cols: "%r_wcols",
+                        accurate: spec.accurate,
+                    };
                     let outs = emit_program_preloaded_at(
-                        body,
-                        prog,
-                        RowHookRole::Formed,
-                        &[reg.as_str()],
-                        "%r_row",
-                        "%r_cflat",
-                        "%r_rows",
-                        "%r_wcols",
-                        spec.accurate,
-                        &sp_vec_sides,
-                        e,
-                        &tag,
+                        body, prog, sp_site, &[reg.as_str()], &sp_vec_sides, e, &tag,
                     );
                     if let Some(res_reg) = outs.first() {
                         crate::codegen::hooks::emit::emit_round(
@@ -893,19 +890,9 @@ pub fn emit_gated_read_ptx_with_facts(
                 } else {
                     body.push(format!("add.u32 %r_ce, %r_col, {e};"));
                 }
+                let cot_site = RowHookSite::standard(RowHookRole::Cotangent, "%r_ce", spec.accurate);
                 let hook_regs = emit_program_preloaded_at(
-                    &mut body,
-                    prog,
-                    RowHookRole::Cotangent,
-                    &lane_refs,
-                    "%r_row",
-                    "%r_ce",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
-                    &cot_vec_sides,
-                    e,
-                    "GRC",
+                    &mut body, prog, cot_site, &lane_refs, &cot_vec_sides, e, "GRC",
                 );
                 for (slot_idx, (&dt, hreg)) in cot_slot_dts.iter().zip(&hook_regs).enumerate() {
                     emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);

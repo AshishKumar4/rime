@@ -21,7 +21,7 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    OUTPUT_REG, RowHookRole, check_param_budget, emit_load_output_ptrs,
+    OUTPUT_REG, RowHookRole, RowHookSite, check_param_budget, emit_load_output_ptrs,
     emit_load_row_col_vector_sides, emit_load_side_ptrs, emit_pack_hook_out_elem,
     emit_program_where_preloaded, emit_store_parted_output, emit_store_row_output,
     emit_store_rowsum_lane, emit_store_rowsum_output, emit_vec_store_b32, hook_out_io_dtype,
@@ -630,20 +630,8 @@ pub fn emit_row_map_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_cols, %r_cols; cvt.u64.u32 %rd_tid, %r_tid;".into());
     if has_held {
         // Hoist column-invariant nodes (row-indexed masks/scales, constants) once per row.
-        emit_program_where_preloaded(
-            &mut body,
-            program,
-            RowHookRole::Cotangent,
-            &[],
-            "%r_row",
-            "0",
-            "%r_rows",
-            "%r_cols",
-            spec.accurate,
-            |i| held[i],
-            &[],
-            0,
-        );
+        let site0 = RowHookSite::standard(RowHookRole::Cotangent, "0", spec.accurate);
+        emit_program_where_preloaded(&mut body, program, site0, &[], |i| held[i], &[], 0);
     }
     let uses_smem = total_rowsums > 0 && plan.warps_per_block > 1;
     if total_rowsums > 0 {
@@ -702,32 +690,10 @@ pub fn emit_row_map_ptx_with_facts(
             } else {
                 body.push(format!("add.u32 %r_ce, %r_col, {e};"));
             }
-            emit_load_row_col_vector_sides(
-                &mut body,
-                program,
-                RowHookRole::Cotangent,
-                "%r_row",
-                "%r_ce",
-                "%r_rows",
-                "%r_cols",
-                spec.accurate,
-                &vec_sides,
-                e,
-                "RM",
-            );
+            let vsite = RowHookSite::standard(RowHookRole::Cotangent, "%r_ce", spec.accurate);
+            emit_load_row_col_vector_sides(&mut body, program, vsite, &vec_sides, e, "RM");
             let out_regs = emit_program_where_preloaded(
-                &mut body,
-                program,
-                RowHookRole::Cotangent,
-                &[],
-                "%r_row",
-                "%r_ce",
-                "%r_rows",
-                "%r_cols",
-                spec.accurate,
-                |i| !held[i],
-                &vec_sides,
-                e,
+                &mut body, program, vsite, &[], |i| !held[i], &vec_sides, e,
             );
             for (slot_idx, (&dt, hreg)) in slot_dts.iter().zip(&out_regs).enumerate() {
                 emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);
@@ -769,19 +735,9 @@ pub fn emit_row_map_ptx_with_facts(
 
     body.push("L_rm_col: setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra L_rm_end;".into());
     body.push("cvt.u32.u64 %r_col, %rd_col;".into());
+    let sc_site = RowHookSite::standard(RowHookRole::Cotangent, "%r_col", spec.accurate);
     let out_regs = emit_program_where_preloaded(
-        &mut body,
-        program,
-        RowHookRole::Cotangent,
-        &[],
-        "%r_row",
-        "%r_col",
-        "%r_rows",
-        "%r_cols",
-        spec.accurate,
-        |i| !held[i],
-        &[],
-        0,
+        &mut body, program, sc_site, &[], |i| !held[i], &[], 0,
     );
     let mut k = 0usize;
     let mut rs_slot = 0usize;
