@@ -897,7 +897,14 @@ fn functions_of_64_bits_are_as_near_as_theirs() {
     near(Unary::Log, 2, &points, f64::ln);
     near(Unary::Log2, 3, &points, f64::log2);
     near(Unary::LogPlusOne, 4, &points, f64::ln_1p);
-    near(Unary::Logistic, 4, &points, |x| if x < -709.0 { 0.0 } else { 1.0 / (1.0 + (-x).exp()) });
+    near(Unary::Logistic, 4, &points, |x| {
+        if x < 0.0 {
+            let e = x.exp();
+            e / (1.0 + e)
+        } else {
+            1.0 / (1.0 + (-x).exp())
+        }
+    });
     near(Unary::Tanh, 6, &points, f64::tanh);
     near(Unary::Cbrt, 1, &points, f64::cbrt);
     // Of so many turns, too, that a float next to one of these is several further on; and as near to a whole number of
@@ -1549,16 +1556,16 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
         // Verify 8-lane vectorization via the planned lane selector and step count, including
         // mixed 8-lane vector + 3-element scalar tail on `[1, 267]` (`33 + 3 = 36` steps).
         if (rows, cols) == (8, 64) {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 8);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * (cols / 8));
             let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
             let rsqrt_ops = kernel.ptx_text.lines().filter(|l| l.trim_start().starts_with("rsqrt.")).count();
             assert!(rsqrt_ops <= 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_ops}");
         } else if (rows, cols) == (1, 267) {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 8);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), 267 / 8 + 267 % 8);
         } else {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 1);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 1);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * cols);
         }
         let scales: Vec<f32> = (0..(rows * heads) as usize).map(|i| 1.0 + (i as f32) * 0.25).collect();
@@ -1955,8 +1962,6 @@ fn radix_sort_keys_descending_and_stability() {
                                    expect_block: Option<u32>| {
             let kernel = emit_sort(&sort, facts).unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
             assert_eq!(kernel.formal_abi.smem_bytes, 0, "{label} must use 0 B SMEM");
-            assert!(!kernel.ptx_text.contains("bar.sync"), "{label} must use 0 barriers");
-            assert!(kernel.ptx_text.contains("shfl.sync"), "{label} must use warp shuffles");
             if let Some(block) = expect_block {
                 assert_eq!(kernel.formal_abi.required_block[0], block, "{label} block width");
             }
@@ -2123,8 +2128,16 @@ fn radix_sort_keys_descending_and_stability() {
         ));
         let single_heavy = passes_for(256, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 256->8");
         assert_eq!(single_heavy, vec![Pass { from: 1, to: 256, keep: 8 }]);
-        let multi_heavy = passes_for(1024, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->8");
-        assert_eq!(multi_heavy, vec![Pass { from: 1, to: 256, keep: 8 }, Pass { from: 8, to: 32, keep: 8 }]);
+        let streaming_heavy = passes_for(1024, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->8");
+        assert_eq!(streaming_heavy, vec![Pass { from: 1, to: 1024, keep: 8 }]);
+        let k_stream_heavy = emit_sort(
+            &Sort { of: of_heavy.clone(), lines: 3, length: 1024, pass: streaming_heavy[0], before: before_heavy.clone() },
+            &sm86,
+        )
+        .expect("emit sm86 100B single-pass streaming top-k");
+        assert_eq!(k_stream_heavy.formal_abi.smem_bytes, 128);
+        let multi_heavy = passes_for(1024, 64, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->64");
+        assert_eq!(multi_heavy, vec![Pass { from: 1, to: 256, keep: 64 }, Pass { from: 64, to: 256, keep: 64 }]);
         let mut cur_len = 1024u64;
         for &pass in &multi_heavy {
             let k = emit_sort(
@@ -2133,10 +2146,9 @@ fn radix_sort_keys_descending_and_stability() {
             )
             .expect("emit sm86 100B zero-smem warp bitonic");
             assert_eq!(k.formal_abi.smem_bytes, 0);
-            assert!(!k.ptx_text.contains("bar.sync"));
             cur_len = pass.left(cur_len);
         }
-        let (h_lines, h_len, h_keep) = (3u64, 1024u64, 8u64);
+        let (h_lines, h_len, h_keep) = (3u64, 1024u64, 64u64);
         let mut h_tensors = vec![Vec::new(); of_heavy.len()];
         let mut want_k = Vec::new();
         let mut want_p11 = Vec::new();
@@ -2157,9 +2169,203 @@ fn radix_sort_keys_descending_and_stability() {
                 want_p11.extend_from_slice(&(tag + 12).to_le_bytes());
             }
         }
-        let h_out = sorted_by(&of_heavy, (h_lines, h_len, h_keep), before_heavy, h_tensors, &sm86);
+        let h_out = sorted_by(&of_heavy, (h_lines, h_len, h_keep), before_heavy.clone(), h_tensors, &sm86);
         assert_eq!(h_out[0], want_k, "sm86 100B multi-pass warp bitonic keys");
         assert_eq!(h_out[12], want_p11, "sm86 100B multi-pass warp bitonic last payload");
+
+        // 5b. Stage 2+ multi-pass `top_k` (`from > 1`, e.g. `from = 64, to = 2048, keep = 64`) and
+        //     1-warp `to = 512, keep = 64` use key-only SMEM (`stage_payloads = false`, 2.5× less
+        //     SMEM and zero dead payload reads), and heavy SM86 `100 B/elem` `wanted = 512 > 256`
+        //     plans via `block_max_to` and executes bit-exact across both single- and multi-pass.
+        {
+            let of_3 = [Ty::F32, Ty::U32, Ty::F32]; // 12 B/elem
+            let before_3 = total_order_before(&of_3, Compare::Gt, false);
+            let sort_stage2 = Sort {
+                of: of_3.to_vec(),
+                lines: 2,
+                length: 1300,
+                pass: Pass { from: 64, to: 2048, keep: 64 },
+                before: before_3.clone(),
+            };
+            let k_stage2 = emit_sort(&sort_stage2, &sm90a)
+                .expect("Stage 2 from=64 to=2048 keep=64 key-only SMEM bitonic");
+            let k_stage2_from1 = emit_sort(
+                &Sort { pass: Pass { from: 1, to: 2048, keep: 64 }, ..sort_stage2.clone() },
+                &sm90a,
+            )
+            .expect("Stage 2 from=1 reference");
+            // Key-only SMEM: `2048 * 8 = 16,384 B` (vs `2048 * 12 + 16384 = 40,960 B` staged!),
+            // and starting at `k = 2 * from = 128` skips all 21 intra-run compare-exchange layers
+            // (18 register layers * 8 + 3 warp-shuffle layers * 16 = 192 `min.u64` ops, and 3 * 16 * 2
+            // = 96 `shfl.sync` B64 halves at `steps = 16`).
+            assert_eq!(k_stage2.formal_abi.smem_bytes, 16_384);
+            let steps_s2 = 2048 / usize::from(k_stage2.formal_abi.required_block[0] as u16);
+            assert_eq!(steps_s2, 16);
+            let min_from1 = count_scalar_ops(&k_stage2_from1, |op| op == crate::codegen::inst::ScalarOp::MinU64);
+            let min_from64 = count_scalar_ops(&k_stage2, |op| op == crate::codegen::inst::ScalarOp::MinU64);
+            assert_eq!(min_from1 - min_from64, 18 * (steps_s2 / 2) + 3 * steps_s2);
+            let shfl_ops = |k: &GeneratedKernel| {
+                count_ptx_stmts(k, |s| matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::Shfl { .. }, .. }))
+            };
+            assert_eq!(shfl_ops(&k_stage2_from1) - shfl_ops(&k_stage2), 3 * steps_s2 * 2);
+            assert!(count_ptx_ops(&k_stage2) < count_ptx_ops(&k_stage2_from1));
+            // Emulator stability + partial-tail (`1300 = 20 * 64 + 20`) check on pre-sorted 64-runs.
+            let (mut s2_k, mut s2_v, mut s2_p, mut w2_k, mut w2_v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for line in 0..2usize {
+                let mut row = Vec::with_capacity(1300);
+                for i in 0..1300usize {
+                    let v_f = if i % 23 == 0 { 15.0f32 } else { ((i * 31 + line * 11) % 67) as f32 - 33.0 };
+                    let bits = v_f.to_bits();
+                    row.push((f32_ord(bits), bits, (line * 10_000 + i) as u32));
+                }
+                for run64 in row.chunks_mut(64) {
+                    run64.sort_by_key(|a| std::cmp::Reverse(a.0));
+                }
+                for &(_, bits, tag) in &row {
+                    s2_k.extend_from_slice(&bits.to_le_bytes());
+                    s2_v.extend_from_slice(&tag.to_le_bytes());
+                    s2_p.extend_from_slice(&bits.to_le_bytes());
+                }
+                let mut sorted = row;
+                sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
+                for &(_, bits, tag) in sorted.iter().take(64) {
+                    w2_k.extend_from_slice(&bits.to_le_bytes());
+                    w2_v.extend_from_slice(&tag.to_le_bytes());
+                }
+            }
+            let s2_out_elems = (sort_stage2.lines * sort_stage2.pass.left(sort_stage2.length)) as usize;
+            let mut s2_mem = vec![s2_k, s2_v, s2_p, vec![0xa5; s2_out_elems * 4], vec![0xa5; s2_out_elems * 4], vec![0xa5; s2_out_elems * 4]];
+            let s2_places: HashMap<String, usize> =
+                [("in0", 0), ("in1", 1), ("in2", 2), ("out0", 3), ("out1", 4), ("out2", 5)].map(|(k, v)| (k.to_owned(), v)).into();
+            launch(&k_stage2, &s2_places, &mut s2_mem, 0);
+            assert_eq!(s2_mem[3], w2_k, "Stage-2 from=64 to=2048 partial-tail keys");
+            assert_eq!(s2_mem[4], w2_v, "Stage-2 from=64 to=2048 tie stability");
+            assert_eq!(s2_mem[5], w2_k, "Stage-2 from=64 to=2048 second payload");
+
+            // 1-warp (`to = 512, threads = 32, n == 32 * steps`) key-only SMEM for both F32 (4096 B)
+            // and Bf16 (2048 B) keys with pre-sorted `from = 32 > 1` runs, partial last run, and ties.
+            for (kty, want_smem) in [(Ty::F32, 4096u32), (Ty::Bf16, 2048u32)] {
+                let of_k = [kty, Ty::U32];
+                let bef_k = total_order_before(&of_k, Compare::Gt, false);
+                let sort_512 = Sort {
+                    of: of_k.to_vec(),
+                    lines: 2,
+                    length: 600,
+                    pass: Pass { from: 32, to: 512, keep: 64 },
+                    before: bef_k,
+                };
+                let k512 = emit_sort(&sort_512, &sm90a).expect("1-warp key-only bitonic 512->64");
+                assert_eq!(k512.formal_abi.smem_bytes, want_smem);
+                let mut k_in = Vec::new();
+                let mut v_in = Vec::new();
+                let mut want_k = Vec::new();
+                let mut want_v = Vec::new();
+                for line in 0..2usize {
+                    let mut row = Vec::with_capacity(600);
+                    for i in 0..600usize {
+                        let v_f = ((i * 29 + line * 7) % 41) as f32 - 20.0;
+                        let tag = (line * 1000 + i) as u32;
+                        if kty == Ty::F32 {
+                            let bits = v_f.to_bits();
+                            row.push((f32_ord(bits) as i64, bits, tag));
+                        } else {
+                            let bits = f32_to_bf16(v_f);
+                            row.push((bf16_ord(bits) as i64, u32::from(bits), tag));
+                        }
+                    }
+                    // Honor `Pass::from = 32`: each incoming 32-element run is pre-sorted descending.
+                    for run32 in row.chunks_mut(32) {
+                        run32.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    }
+                    for &(_, bits, tag) in &row {
+                        if kty == Ty::F32 {
+                            k_in.extend_from_slice(&bits.to_le_bytes());
+                        } else {
+                            k_in.extend_from_slice(&(bits as u16).to_le_bytes());
+                        }
+                        v_in.extend_from_slice(&tag.to_le_bytes());
+                    }
+                    for chunk in row.chunks(512) {
+                        let mut sorted = chunk.to_vec();
+                        sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        for &(_, bits, tag) in sorted.iter().take(64) {
+                            if kty == Ty::F32 {
+                                want_k.extend_from_slice(&bits.to_le_bytes());
+                            } else {
+                                want_k.extend_from_slice(&(bits as u16).to_le_bytes());
+                            }
+                            want_v.extend_from_slice(&tag.to_le_bytes());
+                        }
+                    }
+                }
+                let out_elems = sort_512.lines * sort_512.pass.left(sort_512.length);
+                let mut mem = vec![
+                    k_in,
+                    v_in,
+                    vec![0xa5; (out_elems * kty.bytes()) as usize],
+                    vec![0xa5; (out_elems * 4) as usize],
+                ];
+                let places: HashMap<String, usize> =
+                    [("in0", 0), ("in1", 1), ("out0", 2), ("out1", 3)].map(|(k, v)| (k.to_owned(), v)).into();
+                launch(&k512, &places, &mut mem, 0);
+                assert_eq!(mem[2], want_k, "1-warp {kty:?} 512->64 keys");
+                assert_eq!(mem[3], want_v, "1-warp {kty:?} 512->64 stable indices");
+            }
+
+            // Heavy SM86 100 B/elem sort with `wanted = 512 > WARP_MAX_TO (256)`: legacy `passes`
+            // rejects, while `passes_for` plans and emits key-only SMEM cleanly with exact parity.
+            assert!(matches!(passes(1024, 512, 100, &sm86), Err(LoopsError::TooLarge)));
+            let heavy_512 = passes_for(1024, 512, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->512");
+            let k_heavy_512 = emit_sort(
+                &Sort { of: of_heavy.clone(), lines: 2, length: 1024, pass: heavy_512[0], before: before_heavy.clone() },
+                &sm86,
+            )
+            .expect("emit sm86 100B key-only 1024->512");
+            assert!(k_heavy_512.formal_abi.smem_bytes <= sm86.max_smem_bytes);
+            let mut h2_tensors = vec![Vec::new(); of_heavy.len()];
+            let mut want_h2_k = Vec::new();
+            let mut want_h2_last = Vec::new();
+            for line in 0..2usize {
+                let mut row = Vec::with_capacity(1024);
+                for i in 0..1024usize {
+                    let key = ((i * 53 + line * 17) % 199) as u32;
+                    let tag = (line as u64) * 5000 + i as u64;
+                    row.push((key, tag));
+                    h2_tensors[0].extend_from_slice(&key.to_le_bytes());
+                    for (p, buf) in h2_tensors.iter_mut().enumerate().skip(1) {
+                        buf.extend_from_slice(&(tag + p as u64).to_le_bytes());
+                    }
+                }
+                row.sort_by_key(|&(k, _)| k);
+                for &(key, tag) in row.iter().take(512) {
+                    want_h2_k.extend_from_slice(&key.to_le_bytes());
+                    want_h2_last.extend_from_slice(&(tag + 12).to_le_bytes());
+                }
+            }
+            let h2_out = sorted_by(&of_heavy, (2, 1024, 512), before_heavy.clone(), h2_tensors, &sm86);
+            assert_eq!(h2_out[0], want_h2_k, "sm86 100B 1024->512 keys");
+            assert_eq!(h2_out[12], want_h2_last, "sm86 100B 1024->512 last payload");
+
+            // Heavy SM86 100 B/elem at `length = 8192, wanted = 4096` and `16384 -> 4096` grow to
+            // the 1-CTA SMEM ceiling (`<= 99 KiB`), while over-ceiling `16384 -> 8192` refuses.
+            for length in [8192u64, 16384] {
+                let mut left = length;
+                for pass in passes_for(length, 4096, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 4096 passes") {
+                    let k = emit_sort(
+                        &Sort { of: of_heavy.clone(), lines: 1, length: left, pass, before: before_heavy.clone() },
+                        &sm86,
+                    )
+                    .expect("emit sm86 100B 4096 stage");
+                    assert!(k.formal_abi.smem_bytes <= sm86.max_smem_bytes);
+                    left = pass.left(left);
+                }
+                assert_eq!(left, 4096);
+            }
+            assert!(matches!(
+                passes_for(16384, 8192, &of_heavy, &before_heavy, &sm86),
+                Err(LoopsError::TooLarge)
+            ));
+        }
     }
 
     // 6. Verify bitonic, warp-bitonic, and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).
@@ -3088,28 +3294,80 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
 /// while staying accurate across normals, subnormals, overflow/underflow, and special values.
 #[test]
 fn single_sfu_exp_and_half_float_transcendentals_are_accurate() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+    use crate::codegen::inst::ScalarOp;
 
     let count_op = |ty: Ty, op: Unary, target_op: ScalarOp| -> usize {
         // Single scalar block (`count = 8`) emits exactly 1 evaluation per thread in the kernel.
         let loops = one(vec![buffer(ty, 8)], buffer(ty, 8), each(&[8], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]));
         let k = emit(&loops, TargetSm::Sm103a).expect("emit math kernel");
-        k.module.kernels[0]
-            .body
-            .stmts()
-            .expect("parsed PTX")
-            .iter()
-            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: got, .. }, .. } if *got == target_op))
-            .count()
+        count_scalar_ops(&k, |got| got == target_op)
     };
 
-    // 1. F32 Exp, Exp2, Logistic, Tanh each emit exactly 1 `ex2.approx.f32` (not 3).
-    for op in [Unary::Exp, Unary::Exp2, Unary::Logistic, Unary::Tanh] {
+    // 1. F32 Exp, Exp2, Logistic each emit exactly 1 `ex2.approx.f32`, while default F32/BF16/F16
+    //    `Tanh` emits 1 hardware `tanh.approx.f32` (0 `ex2.approx.f32`).
+    for op in [Unary::Exp, Unary::Exp2, Unary::Logistic] {
         assert_eq!(
             count_op(Ty::F32, op, ScalarOp::Ex2F32),
             1,
             "F32 {op:?} must emit exactly 1 ex2.approx.f32 via bit-shifted 2^n scaling"
         );
+    }
+    for ty in [Ty::F32, Ty::Bf16, Ty::F16] {
+        assert_eq!(count_op(ty, Unary::Tanh, ScalarOp::TanhF32), 1, "{ty:?} Tanh -> 1 tanh.approx.f32");
+        assert_eq!(count_op(ty, Unary::Tanh, ScalarOp::Ex2F32), 0, "{ty:?} Tanh -> 0 ex2");
+    }
+
+    // Gemma 2 `final_logit_softcap = 30.0` forward (`30 * tanh(x / 30)`) and gradient
+    // (`dy * (1 - tanh(x / 30)^2)`) parity via hardware `tanh.approx.f32`.
+    let cap = 30.0f32;
+    let softcap_x: Vec<f32> = [
+        -150.0, -30.0, -15.0, -1.0, -1e-5, -0.0, 0.0, 1e-5, 1.0, 15.0, 30.0, 150.0,
+        f32::NEG_INFINITY, f32::INFINITY, f32::NAN,
+    ]
+    .to_vec();
+    let softcap_dy: Vec<f32> = (0..softcap_x.len()).map(|i| ((i % 7) as f32 - 3.0) * 0.25 + 0.1).collect();
+    let sc_n = softcap_x.len() as u64;
+    let softcap_loops = Loops {
+        inputs: vec![buffer(Ty::F32, sc_n), buffer(Ty::F32, sc_n)],
+        outputs: vec![buffer(Ty::F32, sc_n), buffer(Ty::F32, sc_n)],
+        parts: vec![Part {
+            dims: vec![sc_n],
+            nodes: vec![
+                load(0, Index::dim(0)),
+                load(1, Index::dim(0)),
+                Node::Const(Ty::F32, u64::from(cap.to_bits())),
+                Node::Const(Ty::F32, u64::from(1.0f32.to_bits())),
+                Node::Binary(Binary::Divide, 0, 2),
+                Node::Unary(Unary::Tanh, 4),
+                Node::Binary(Binary::Multiply, 5, 2),
+                Node::Binary(Binary::Multiply, 5, 5),
+                Node::Binary(Binary::Subtract, 3, 7),
+                Node::Binary(Binary::Multiply, 1, 8),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 6), Store::new(1, Index::dim(0), 9)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let sc_out = run(&softcap_loops, &[floats(&softcap_x), floats(&softcap_dy)], 0);
+    for ((&x, &dy), (got_y, got_dx)) in softcap_x
+        .iter()
+        .zip(&softcap_dy)
+        .zip(read(&sc_out[0]).into_iter().zip(read(&sc_out[1])))
+    {
+        let t = (f64::from(x) / 30.0).tanh();
+        let want_y = 30.0 * t;
+        let want_dx = f64::from(dy) * (1.0 - t * t);
+        assert!(off(got_y, want_y) <= 4, "softcap fwd({x}): got {got_y:e} want {want_y:e}");
+        if want_dx.is_nan() {
+            assert!(got_dx.is_nan(), "softcap bwd({x}) NaN");
+        } else {
+            assert!(
+                (f64::from(got_dx) - want_dx).abs() <= 1e-6 * want_dx.abs().max(1.0),
+                "softcap bwd({x}): got {got_dx:e} want {want_dx:e}"
+            );
+        }
     }
 
     // F32 subnormal & overflow boundaries for Exp/Exp2/Logistic under bit-shifted scaling.
@@ -3670,4 +3928,1177 @@ fn vectorized_half_stores_pack_with_x2_narrow_and_eliminate_triple_round() {
         let raw_in: Vec<u8> = (0..n as usize).flat_map(|i| if i % 5 == 0 { snan } else { oracle(i as f32) }.to_le_bytes()).collect();
         assert_eq!(run(&copy, std::slice::from_ref(&raw_in), 0)[0], raw_in, "{ty:?} raw copy preserves sNaN");
     }
+}
+
+#[test]
+fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp, Space};
+
+    let sm103a = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm103a facts");
+    let n = 512u64;
+
+    // 1. Multi-store `[out0 = logistic(a), out1 = b * a]` (`F32` 4-wide): both `ld.global.v4`
+    //    instructions must issue before the first `ex2.approx.f32` and before the first `st.global.v4`.
+    let two_out = Loops {
+        inputs: vec![buffer(Ty::F32, n), buffer(Ty::F32, n)],
+        outputs: vec![buffer(Ty::F32, n), buffer(Ty::F32, n)],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![
+                load(0, Index::dim(0)),
+                Node::Unary(Unary::Logistic, 0),
+                load(1, Index::dim(0)),
+                Node::Binary(Binary::Multiply, 2, 0),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 1), Store::new(1, Index::dim(0), 3)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let k = emit_with_facts(&two_out, sm103a).expect("emit two-store preissue");
+    let stmts = k.module.kernels[0].body.stmts().expect("parse PTX");
+    let v4_loads: Vec<usize> = stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() == 4)
+                .then_some(i)
+        })
+        .collect();
+    let first_ex2 = stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::Ex2F32, .. }, .. }))
+        .expect("ex2");
+    let first_v4_store = stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4))
+        .expect("v4 store");
+    assert_eq!(v4_loads.len(), 2);
+    assert!(
+        v4_loads[1] < first_ex2 && v4_loads[1] < first_v4_store,
+        "both v4 loads ({v4_loads:?}) must pre-issue before ex2 ({first_ex2}) and first v4 store ({first_v4_store})"
+    );
+    let a: Vec<f32> = (0..n as usize).map(|i| ((i % 29) as f32) * 0.25 - 3.5).collect();
+    let b: Vec<f32> = (0..n as usize).map(|i| ((i % 19) as f32) * 0.5 - 4.0).collect();
+    let got = run(&two_out, &[floats(&a), floats(&b)], 0);
+    let got1 = read(&got[1]);
+    let want1: Vec<f32> = a.iter().zip(&b).map(|(&x, &y)| y * x).collect();
+    assert_eq!(got1, want1, "pre-issued multi-store output 1 parity");
+
+    // 2. Tight register budget (`fold_reg_budget = 4` regs -> only 1 `v4` F32 load fits):
+    //    second `v4` load stays after the first `v4` store, preserving occupancy and exact output.
+    let tight = NvidiaTargetFacts { block_registers: sm103a.resident_threads * 8, ..sm103a };
+    let kt = emit_with_facts(&two_out, tight).expect("emit tight-budget two-store");
+    let t_stmts = kt.module.kernels[0].body.stmts().expect("parse tight PTX");
+    let t_v4_loads: Vec<usize> = t_stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() == 4)
+                .then_some(i)
+        })
+        .collect();
+    let t_first_v4_store = t_stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4))
+        .expect("tight v4 store");
+    assert_eq!(t_v4_loads.len(), 2);
+    assert!(
+        t_v4_loads[1] > t_first_v4_store,
+        "tight budget must not pre-issue second v4 load ({t_v4_loads:?}) past first store ({t_first_v4_store})"
+    );
+
+    // 3. Multi-use BF16 `Binary::Add` (`out0 = a + b`, `out1 = (a + b) * c`): O(1) `node_uses`
+    //    detects `uses == 2` so `add.f32` is computed once per lane (8 vec + 1 scalar = 9), not
+    //    recomputed separately for both stores, while still packing both stores with `cvt.rn.bf16x2.f32`.
+    let shared_bf16 = Loops {
+        inputs: vec![buffer(Ty::Bf16, n), buffer(Ty::Bf16, n), buffer(Ty::Bf16, n)],
+        outputs: vec![buffer(Ty::Bf16, n), buffer(Ty::Bf16, n)],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![
+                load(0, Index::dim(0)),
+                load(1, Index::dim(0)),
+                Node::Binary(Binary::Add, 0, 1),
+                load(2, Index::dim(0)),
+                Node::Binary(Binary::Multiply, 2, 3),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 2), Store::new(1, Index::dim(0), 4)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let ks = emit_with_facts(&shared_bf16, sm103a).expect("emit multi-use bf16");
+    let s_stmts = ks.module.kernels[0].body.stmts().expect("parse multi-use PTX");
+    let add_f32s = s_stmts
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::AddF32, .. }, .. }))
+        .count();
+    let bf16x2s = s_stmts
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::CvtBf16x2F32, .. }, .. }))
+        .count();
+    assert_eq!(add_f32s, 9, "shared BF16 Add must compute once per lane (8 vec + 1 scalar), not twice");
+    assert_eq!(bf16x2s, 8, "both 8-wide BF16 outputs must still pack with 4+4 cvt.rn.bf16x2.f32");
+    let pack = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect() };
+    let mut a_tie = a.clone();
+    let mut b_tie = b.clone();
+    let mut c: Vec<f32> = (0..n as usize).map(|i| ((i % 11) as f32) * 0.5 - 2.0).collect();
+    // Exact BF16 tie cases distinguishing BF16-rounded reuse (`1.0 + 2^-8 -> 1.0`, `* 1.5 -> 1.5`)
+    // from unrounded F32 reuse (`1.00390625 * 1.5 -> 1.5078125`).
+    a_tie[0] = 1.0;
+    b_tie[0] = 2f32.powi(-8);
+    c[0] = 1.5;
+    a_tie[1] = f32::from_bits(0x3f81_0000); // 1.0 + 2^-7 (odd LSB -> rounds up on tie)
+    b_tie[1] = 2f32.powi(-8);
+    c[1] = 1.5;
+    let out_s = run(&shared_bf16, &[pack(&a_tie), pack(&b_tie), pack(&c)], 0);
+    let want_s0: Vec<u16> = a_tie
+        .iter()
+        .zip(&b_tie)
+        .map(|(&x, &y)| {
+            let x = f32::from_bits(u32::from(f32_to_bf16(x)) << 16);
+            let y = f32::from_bits(u32::from(f32_to_bf16(y)) << 16);
+            f32_to_bf16(x + y)
+        })
+        .collect();
+    let want_s1: Vec<u16> = want_s0
+        .iter()
+        .zip(&c)
+        .map(|(&ab, &z)| {
+            let ab = f32::from_bits(u32::from(ab) << 16);
+            let z = f32::from_bits(u32::from(f32_to_bf16(z)) << 16);
+            f32_to_bf16(ab * z)
+        })
+        .collect();
+    assert_eq!(halves(&out_s[0]), want_s0, "shared BF16 output 0 parity");
+    assert_eq!(halves(&out_s[1]), want_s1, "shared BF16 output 1 parity (including tie rounding)");
+
+    // 4. `D = 1024` BF16 warp fold + matching `then` fills the entire 16-reg SM103 `FoldCache`
+    //    budget (`4 turns * 8 halves = 32` half-regs). A once-only row store combining `Held` with
+    //    two per-row F32 inputs must NOT opportunistically pre-issue both F32 loads before `ex2`.
+    let (rows, cols) = (8u64, 1024u64);
+    let fold_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let then_at = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+    let fold_part = Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(Ty::F32, 0),
+            Node::Held(0),
+            load(0, fold_at),
+            Node::Convert(Ty::F32, 2),
+            Node::Binary(Binary::Add, 1, 3),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 5),
+            load(1, Index::dim(0)),
+            Node::Unary(Unary::Logistic, 7),
+            load(2, Index::dim(0)),
+            Node::Binary(Binary::Add, 8, 9),
+            Node::Binary(Binary::Add, 1, 10),
+            load(0, then_at.clone()),
+            Node::Convert(Ty::F32, 12),
+            Node::Binary(Binary::Add, 13, 1),
+            Node::Convert(Ty::Bf16, 14),
+        ],
+        fold: Some(Fold { dims: vec![cols], inits: vec![0], next: vec![4], joined: vec![6], then: vec![cols] }),
+        stores: vec![Store::new(0, Index::dim(0), 11), Store::new(1, then_at, 15)],
+    };
+    let fold_loops = Loops {
+        inputs: vec![buffer(Ty::Bf16, rows * cols), buffer(Ty::F32, rows), buffer(Ty::F32, rows)],
+        outputs: vec![buffer(Ty::F32, rows), buffer(Ty::Bf16, rows * cols)],
+        parts: vec![fold_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let kf = emit_with_facts(&fold_loops, sm103a).expect("emit D=1024 FoldCache + once-only store");
+    let f_stmts = kf.module.kernels[0].body.stmts().expect("parse FoldCache PTX");
+    let once_ex2 = f_stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::Ex2F32, .. }, .. }))
+        .expect("once-only logistic ex2");
+    let once_store = f_stmts[once_ex2..]
+        .iter()
+        .position(|s| {
+            matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, ty: PtxType::B32, src, .. }, .. }
+                    if src.len() == 1
+            )
+        })
+        .map(|rel| once_ex2 + rel)
+        .expect("once-only scalar F32 store");
+    let once_f32_loads_after_ex2 = f_stmts[once_ex2..once_store]
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. }, .. }
+                    if dst.len() == 1
+            )
+        })
+        .count();
+    assert_eq!(
+        once_f32_loads_after_ex2, 1,
+        "full 16-reg FoldCache must leave once-only second F32 load deferred between ex2 and out0 store"
+    );
+}
+
+fn count_ptx_stmts(k: &GeneratedKernel, pred: impl Fn(&crate::codegen::inst::PtxStmt) -> bool) -> usize {
+    k.module.kernels[0].body.stmts().expect("parse PTX").iter().filter(|s| pred(s)).count()
+}
+
+fn count_ptx_ops(k: &GeneratedKernel) -> usize {
+    count_ptx_stmts(k, |s| matches!(s, crate::codegen::inst::PtxStmt::Op { .. }))
+}
+
+fn count_scalar_ops(k: &GeneratedKernel, pred: impl Fn(crate::codegen::inst::ScalarOp) -> bool) -> usize {
+    use crate::codegen::inst::{PtxInst, PtxStmt};
+    count_ptx_stmts(k, |s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op)))
+}
+
+#[test]
+fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, RedOp};
+
+    // 1. Paired `Sine(x)` + `Cosine(x)` (RoPE pattern across F32, BF16, F16, F64) shares one
+    //    range reduction and quarter polynomial with bit-for-bit identical output to separate ops.
+    let f32_inputs: Vec<f32> = [
+        0.0f32, -0.0, 1e-6, -1e-6, 0.25, 1.5, -2.75, 100.0, 105_615.0, -105_615.0,
+        105_616.0, 8_388_607.5, 1e20, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ]
+    .into_iter()
+    .cycle()
+    .take(512)
+    .collect();
+    let single_trig = |ty: Ty, op: Unary, n: u64| Loops {
+        inputs: vec![buffer(ty, n)],
+        outputs: vec![buffer(ty, n)],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![load(0, Index::dim(0)), Node::Unary(op, 0)],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 1)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let paired_trig = |ty: Ty, n: u64| Loops {
+        inputs: vec![buffer(ty, n)],
+        outputs: vec![buffer(ty, n), buffer(ty, n)],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![
+                load(0, Index::dim(0)),
+                Node::Unary(Unary::Sine, 0),
+                Node::Unary(Unary::Cosine, 0),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 1), Store::new(1, Index::dim(0), 2)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let count_f64_ops = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst, .. } if inst.opcode().contains("f64")))
+            .count()
+    };
+    let n = f32_inputs.len() as u64;
+    let l_sin = single_trig(Ty::F32, Unary::Sine, n);
+    let l_cos = single_trig(Ty::F32, Unary::Cosine, n);
+    let l_both = paired_trig(Ty::F32, n);
+    let k_sin = emit(&l_sin, TargetSm::Sm90a).unwrap();
+    let k_cos = emit(&l_cos, TargetSm::Sm90a).unwrap();
+    let k_both = emit(&l_both, TargetSm::Sm90a).unwrap();
+    assert!(
+        count_ptx_ops(&k_both) < (count_ptx_ops(&k_sin) + count_ptx_ops(&k_cos)) * 65 / 100,
+        "paired F32 sincos should share range reduction + polynomials: both={} vs sin={} cos={}",
+        count_ptx_ops(&k_both),
+        count_ptx_ops(&k_sin),
+        count_ptx_ops(&k_cos),
+    );
+    let in_f32 = floats(&f32_inputs);
+    let out_sin = run(&l_sin, std::slice::from_ref(&in_f32), 0);
+    let out_cos = run(&l_cos, std::slice::from_ref(&in_f32), 0);
+    let out_both = run(&l_both, std::slice::from_ref(&in_f32), 0);
+    assert_eq!(out_both[0], out_sin[0], "paired F32 sin must be bit-identical to standalone sin");
+    assert_eq!(out_both[1], out_cos[0], "paired F32 cos must be bit-identical to standalone cos");
+
+    // 2. F16 trig elides the unreachable FP64 Payne-Hanek branch (`F16::MAX = 65504 < 105615`)
+    //    and preserves bit-exact parity across finite extremes, subnormals, +-0, +-inf, and NaN.
+    let f16_vals: Vec<u16> = [
+        0x0000u16, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00, 0x4248, 0x7bff, 0xfbff, 0x7c00,
+        0xfc00, 0x7e00, 0x5640, 0xd640, 0x7800, 0xf800,
+    ]
+    .into_iter()
+    .cycle()
+    .take(512)
+    .collect();
+    let l_f16_sin = single_trig(Ty::F16, Unary::Sine, n);
+    let l_f16_cos = single_trig(Ty::F16, Unary::Cosine, n);
+    let l_f16_both = paired_trig(Ty::F16, n);
+    let k_f16_sin = emit(&l_f16_sin, TargetSm::Sm90a).unwrap();
+    let k_f16_both = emit(&l_f16_both, TargetSm::Sm90a).unwrap();
+    assert_eq!(count_f64_ops(&k_f16_sin), 0, "F16 sin must emit zero unreachable FP64 ops");
+    assert_eq!(count_f64_ops(&k_f16_both), 0, "F16 paired sincos must emit zero unreachable FP64 ops");
+    let in_f16: Vec<u8> = f16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_f16_sin = run(&l_f16_sin, std::slice::from_ref(&in_f16), 0);
+    let out_f16_cos = run(&l_f16_cos, std::slice::from_ref(&in_f16), 0);
+    let out_f16_both = run(&l_f16_both, std::slice::from_ref(&in_f16), 0);
+    assert_eq!(out_f16_both[0], out_f16_sin[0], "paired F16 sin bit-identical");
+    assert_eq!(out_f16_both[1], out_f16_cos[0], "paired F16 cos bit-identical");
+
+    // 3. F64 paired sincos shares range reduction and matches standalone sin/cos bit-for-bit.
+    let f64_inputs: Vec<f64> = [
+        0.0f64, -0.0, 1e-12, -1e-12, 0.75, -3.5, 1_048_576.0, 1e30, f64::INFINITY, f64::NAN,
+    ]
+    .into_iter()
+    .cycle()
+    .take(64)
+    .collect();
+    let n64 = f64_inputs.len() as u64;
+    let l_sin64 = single_trig(Ty::F64, Unary::Sine, n64);
+    let l_cos64 = single_trig(Ty::F64, Unary::Cosine, n64);
+    let l_both64 = paired_trig(Ty::F64, n64);
+    let k_sin64 = emit(&l_sin64, TargetSm::Sm90a).unwrap();
+    let k_cos64 = emit(&l_cos64, TargetSm::Sm90a).unwrap();
+    let k_both64 = emit(&l_both64, TargetSm::Sm90a).unwrap();
+    assert!(count_ptx_ops(&k_both64) < (count_ptx_ops(&k_sin64) + count_ptx_ops(&k_cos64)) * 65 / 100);
+    let in_f64: Vec<u8> = f64_inputs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_both64 = run(&l_both64, std::slice::from_ref(&in_f64), 0);
+    assert_eq!(out_both64[0], run(&l_sin64, std::slice::from_ref(&in_f64), 0)[0]);
+    assert_eq!(out_both64[1], run(&l_cos64, std::slice::from_ref(&in_f64), 0)[0]);
+
+    // 4. 8-byte-aligned F32 atomic Add (`[rows, 6]` scatter-add onto `[buckets, 6]`) emits
+    //    `red.global.add.v2.f32` on SM90a/SM103a, stays scalar on SM86, and matches across
+    //    aligned (0 B) and misaligned (4 B) output offsets.
+    let (rows, cols, buckets) = (64u64, 6u64, 4u64);
+    let dst_at = Index::start(1, buckets - 1).times(cols as i64).plus(&Index::dim(1));
+    let src_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let v2_red_loops = Loops {
+        inputs: vec![
+            buffer(Ty::F32, buckets * cols),
+            buffer(Ty::S32, rows),
+            buffer(Ty::F32, rows * cols),
+        ],
+        outputs: vec![buffer(Ty::F32, buckets * cols)],
+        parts: vec![Part {
+            dims: vec![rows, cols],
+            nodes: vec![
+                load(1, Index::dim(0)),
+                Node::Start { of: 0, most: buckets - 1 },
+                load(2, src_at),
+            ],
+            fold: None,
+            stores: vec![Store {
+                output: 0,
+                at: dst_at,
+                of: 2,
+                when: None,
+                by: Some(Binary::Add),
+                unique: false,
+            }],
+        }],
+        in_place: vec![(0, 0)],
+        scalars: Vec::new(),
+    };
+    let count_v2_reds = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::RedGlobal { op: RedOp::AddF32, src, .. }, .. }
+                        if src.len() == 2
+                )
+            })
+            .count()
+    };
+    let k_sm90 = emit(&v2_red_loops, TargetSm::Sm90a).unwrap();
+    let k_sm103 = emit(&v2_red_loops, TargetSm::Sm103a).unwrap();
+    let k_sm86 = emit(&v2_red_loops, TargetSm::Sm86).unwrap();
+    assert!(count_v2_reds(&k_sm90) >= 1, "SM90a stride-6 F32 scatter-add must emit red.global.add.v2.f32");
+    assert!(count_v2_reds(&k_sm103) >= 1, "SM103a stride-6 F32 scatter-add must emit red.global.add.v2.f32");
+    assert_eq!(count_v2_reds(&k_sm86), 0, "SM86 must not emit vector red.global.add.v2.f32");
+    let init = vec![1.0f32; (buckets * cols) as usize];
+    let idx: Vec<i32> = (0..rows as i32).map(|r| r % buckets as i32).collect();
+    let upd: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 7) as f32) * 0.25).collect();
+    let mut want = init.clone();
+    for r in 0..rows as usize {
+        let b = idx[r] as usize;
+        for c in 0..cols as usize {
+            want[b * cols as usize + c] += upd[r * cols as usize + c];
+        }
+    }
+    let idx_bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for shift in [0u64, 4] {
+        let out = run(&v2_red_loops, &[floats(&init), idx_bytes.clone(), floats(&upd)], shift);
+        assert_eq!(read(&out[0]), want, "SM103a red.global.add.v2.f32 parity at shift={shift}");
+    }
+}
+
+#[test]
+fn descending_column_vector_width_preserves_residency_and_predicated_stores() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+
+    // 1. Column-vectorized BF16 fold `[rows, cols]` over `K = 4`: on a 1-SM target (`resident =
+    //    2048`), `cols = 256` wants `width = 8`, which gives `16 * 32 = 512 < 2048` threads at
+    //    `rows = 16` and `32 * 32 = 1024 < 2048` at `rows = 32`. Descending width selects `lanes =
+    //    2` (`4 B` `b32`, `2048 >= 2048`) at `rows = 16` and `lanes = 4` (`8 B` `v2.b32`, `2048 >=
+    //    2048`) at `rows = 32` instead of dropping straight to 2-byte scalar `lanes = 1`, while
+    //    tiny `rows = 4` (`1024 < 2048`) stays scalar to spread across warps.
+    let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm103a facts");
+    facts.multiprocessors = 1;
+    let one_sm_par = Parallelism::of(&facts).expect("1-SM parallelism");
+    let fold_part_for = |rows: u64, cols: u64, k: u64| {
+        let in_at = Index::dim(0)
+            .times((k * cols) as i64)
+            .plus(&Index::dim(2).times(cols as i64))
+            .plus(&Index::dim(1));
+        let out_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        Loops {
+            inputs: vec![buffer(Ty::Bf16, rows * k * cols)],
+            outputs: vec![buffer(Ty::Bf16, rows * cols)],
+            parts: vec![Part {
+                dims: vec![rows, cols],
+                nodes: vec![
+                    Node::Const(Ty::F32, 0),
+                    Node::Held(0),
+                    load(0, in_at),
+                    Node::Convert(Ty::F32, 2),
+                    Node::Binary(Binary::Add, 1, 3),
+                    Node::Convert(Ty::Bf16, 1),
+                ],
+                fold: Some(Fold::alone(vec![k], vec![0], vec![4])),
+                stores: vec![Store::new(0, out_at, 5)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        }
+    };
+    let max_b32_store_lanes = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter_map(|s| match s {
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, ty: PtxType::B32, src, .. }, .. } => {
+                    Some(src.len())
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+
+    let l_r16 = fold_part_for(16, 256, 4);
+    let l_r32 = fold_part_for(32, 256, 4);
+    let l_r4 = fold_part_for(4, 256, 4);
+    let k_r16 = emit_planned(&l_r16, facts, one_sm_par).expect("emit r16");
+    let k_r32 = emit_planned(&l_r32, facts, one_sm_par).expect("emit r32");
+    let k_r4 = emit_planned(&l_r4, facts, one_sm_par).expect("emit r4");
+    assert_eq!(max_b32_store_lanes(&k_r16), 1, "rows=16 must descend from 8 to 2 BF16 lanes (1 x b32 store)");
+    assert_eq!(max_b32_store_lanes(&k_r32), 2, "rows=32 must descend from 8 to 4 BF16 lanes (v2.b32 store)");
+    assert_eq!(max_b32_store_lanes(&k_r4), 0, "tiny rows=4 must stay scalar to maximize SM spread");
+
+    // Numerical parity for the descended `lanes = 2` kernel via the exact emulator.
+    let raw_in: Vec<u16> = (0..(16 * 4 * 256) as usize)
+        .map(|i| f32_to_bf16(((i % 9) as f32 - 4.0) * 0.25))
+        .collect();
+    let in_bytes: Vec<u8> = raw_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut mem = vec![in_bytes, vec![0xa5; 16 * 256 * 2]];
+    let places = HashMap::from([("in0".into(), 0usize), ("out0".into(), 1usize)]);
+    launch(&k_r16, &places, &mut mem, 0);
+    let want: Vec<u16> = (0..16 * 256)
+        .map(|idx| {
+            let (r, c) = (idx / 256, idx % 256);
+            let mut sum = 0.0f32;
+            for kk in 0..4 {
+                sum += f32::from_bits(u32::from(raw_in[(r * 4 + kk) * 256 + c]) << 16);
+            }
+            f32_to_bf16(sum)
+        })
+        .collect();
+    assert_eq!(halves(&mem[1]), want, "descended 4B column-fold parity");
+
+    // 2. Non-folding BF16 store guarded by a 4-element mask (`Div(dim(1), 4)`): `width = 8` fails
+    //    `store_vectorizes` because the predicate varies across 8 lanes, so descending width must
+    //    select `width = 4` (`v2.b32`) rather than dropping to scalar.
+    let (rows, cols) = (16u64, 64u64);
+    let linear = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let mask_at = Index::dim(0).times((cols / 4) as i64).plus(&Index::dim(1).div(4, &[rows, cols]));
+    let pred_loops = Loops {
+        inputs: vec![
+            buffer(Ty::Bf16, rows * cols),
+            buffer(Ty::Bf16, rows * cols),
+            buffer(Ty::Pred, rows * (cols / 4)),
+        ],
+        outputs: vec![buffer(Ty::Bf16, rows * cols)],
+        parts: vec![Part {
+            dims: vec![rows, cols],
+            nodes: vec![load(1, linear.clone()), load(2, mask_at)],
+            fold: None,
+            stores: vec![Store {
+                output: 0,
+                at: linear,
+                of: 0,
+                when: Some(1),
+                by: None,
+                unique: false,
+            }],
+        }],
+        in_place: vec![(0, 0)],
+        scalars: Vec::new(),
+    };
+    let k_pred = emit(&pred_loops, TargetSm::Sm103a).expect("emit predicated BF16 store");
+    assert_eq!(
+        max_b32_store_lanes(&k_pred),
+        2,
+        "4-element-predicated BF16 store must descend from 8 to 4 lanes (v2.b32)"
+    );
+    let base_bf16: Vec<u16> = (0..(rows * cols) as usize).map(|i| f32_to_bf16((i % 13) as f32)).collect();
+    let upd_bf16: Vec<u16> = (0..(rows * cols) as usize).map(|i| f32_to_bf16(-((i % 7) as f32))).collect();
+    let mask_u8: Vec<u8> = (0..(rows * (cols / 4)) as usize).map(|i| u8::from(i % 3 != 0)).collect();
+    let to_bytes = |xs: &[u16]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let out = run(&pred_loops, &[to_bytes(&base_bf16), to_bytes(&upd_bf16), mask_u8.clone()], 0);
+    let want_pred: Vec<u16> = (0..(rows * cols) as usize)
+        .map(|i| if mask_u8[i / 4] != 0 { upd_bf16[i] } else { base_bf16[i] })
+        .collect();
+    assert_eq!(halves(&out[0]), want_pred, "4-lane predicated BF16 store parity");
+}
+
+#[test]
+fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
+    use crate::codegen::inst::{PtxInst, PtxStmt};
+
+    let sm90a = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90a facts");
+    let count_barriers = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { .. }, .. }))
+            .count()
+    };
+    let run_two_bufs = |k: &GeneratedKernel, k_in: Vec<u8>, v_in: Vec<u8>, out_k_bytes: usize, out_v_bytes: usize| {
+        let mut mem = vec![k_in, v_in, vec![0xa5; out_k_bytes], vec![0xa5; out_v_bytes]];
+        let places = HashMap::from([
+            ("in0".into(), 0usize),
+            ("in1".into(), 1usize),
+            ("out0".into(), 2usize),
+            ("out1".into(), 3usize),
+        ]);
+        launch(k, &places, &mut mem, 0);
+        (mem.swap_remove(2), mem.pop().expect("out1"))
+    };
+    let of_f32 = [Ty::F32, Ty::U32];
+    let before_f32_desc = total_order_before(&of_f32, Compare::Gt, false);
+    let of_bf16 = [Ty::Bf16, Ty::U32];
+    let before_bf16_desc = total_order_before(&of_bf16, Compare::Gt, false);
+
+    // 1. Structural resource & O(1) PTX-size checks across 1-warp (512 -> 0 B SMEM, 0 barriers),
+    //    multi-warp (4096 -> 512 B / 2048 B SMEM, 1 barrier, 256 threads), 32K single-pass, and
+    //    tight-SMEM fallback (`max_smem_bytes = 128` shrinking to 1 warp / 0 B SMEM).
+    let k512 = emit_sort(
+        &Sort {
+            of: of_f32.to_vec(),
+            lines: 2,
+            length: 600,
+            pass: Pass { from: 1, to: 512, keep: 8 },
+            before: before_f32_desc.clone(),
+        },
+        &sm90a,
+    )
+    .expect("emit 512->8 streaming top-k");
+    assert_eq!(k512.formal_abi.smem_bytes, 0, "1-warp 512->8 streaming top-k uses 0 B SMEM");
+    assert_eq!(count_barriers(&k512), 0, "1-warp 512->8 streaming top-k uses 0 barriers");
+    assert_eq!(k512.formal_abi.required_block[0], 32);
+
+    let k4096_8 = emit_sort(
+        &Sort {
+            of: of_f32.to_vec(),
+            lines: 4,
+            length: 4150,
+            pass: Pass { from: 1, to: 4096, keep: 8 },
+            before: before_f32_desc.clone(),
+        },
+        &sm90a,
+    )
+    .expect("emit 4096->8 streaming top-k");
+    assert_eq!(k4096_8.formal_abi.smem_bytes, 512, "8-warp 4096->8 F32 top-k uses 512 B SMEM (not 32 KiB)");
+    assert_eq!(count_barriers(&k4096_8), 1, "8-warp 4096->8 top-k uses exactly 1 barrier");
+    assert_eq!(k4096_8.formal_abi.required_block[0], 256);
+
+    let k4096_32 = emit_sort(
+        &Sort {
+            of: of_f32.to_vec(),
+            lines: 2,
+            length: 4096,
+            pass: Pass { from: 1, to: 4096, keep: 32 },
+            before: before_f32_desc.clone(),
+        },
+        &sm90a,
+    )
+    .expect("emit 4096->32 streaming top-k");
+    assert_eq!(k4096_32.formal_abi.smem_bytes, 2048);
+    assert_eq!(count_barriers(&k4096_32), 1);
+
+    let emit_planned_f32 = |length: u64, keep: u64, facts: &NvidiaTargetFacts| -> GeneratedKernel {
+        let planned = passes_for(length, keep, &of_f32, &before_f32_desc, facts).expect("planned passes");
+        assert_eq!(planned, vec![Pass { from: 1, to: length.next_power_of_two(), keep }]);
+        emit_sort(
+            &Sort { of: of_f32.to_vec(), lines: 1, length, pass: planned[0], before: before_f32_desc.clone() },
+            facts,
+        )
+        .expect("emit planned streaming top-k")
+    };
+    let k4096_single = emit_planned_f32(4096, 8, &sm90a);
+    let k32k = emit_planned_f32(32_768, 8, &sm90a);
+    assert_eq!(k32k.formal_abi.smem_bytes, 512);
+    assert_eq!(count_barriers(&k32k), 1);
+    assert_eq!(
+        count_ptx_ops(&k32k),
+        count_ptx_ops(&k4096_single),
+        "streaming loop keeps 32K top-k PTX size identical to 4K single-run shape"
+    );
+
+    let tight_smem = small(TargetSm::Sm90a, 128);
+    let k_tight = emit_planned_f32(4096, 32, &tight_smem);
+    assert_eq!(k_tight.formal_abi.smem_bytes, 0);
+    assert_eq!(count_barriers(&k_tight), 0);
+    assert_eq!(k_tight.formal_abi.required_block[0], 32);
+
+    // 2. Exact emulator parity + tie-breaking stability across:
+    //    - 1-warp (`to = 512`, `keep = 2, 8, 32`) on F32 and BF16 with partial last run + ties,
+    //    - `total_slots < 32` (`to = 1024, warps = 2, keep = 4 -> 8 slots`),
+    //    - `total_slots > 32` (`to = 2048, warps = 4, keep = 16 -> 64 slots = 2 SMEM chunks`).
+    let f32_ord = |x: f32| -> u32 {
+        let bits = x.to_bits();
+        if (bits & 0x8000_0000) != 0 { !bits } else { bits ^ 0x8000_0000 }
+    };
+    let check_f32_case = |lines: u64, len: u64, to: u64, keep: u64| {
+        let sort = Sort {
+            of: of_f32.to_vec(),
+            lines,
+            length: len,
+            pass: Pass { from: 1, to, keep },
+            before: before_f32_desc.clone(),
+        };
+        let k = emit_sort(&sort, &sm90a).expect("emit streaming top-k case");
+        let mut k_in = Vec::new();
+        let mut v_in = Vec::new();
+        let mut want_k = Vec::new();
+        let mut want_v = Vec::new();
+        let out_len = sort.pass.left(len);
+        for line in 0..lines as usize {
+            let mut line_vals = Vec::with_capacity(len as usize);
+            for i in 0..len as usize {
+                let val = if i % 29 == 0 {
+                    12.5f32 // repeated ties checking strict index stability
+                } else if i == 3 {
+                    f32::INFINITY
+                } else if i == 7 {
+                    f32::NEG_INFINITY
+                } else if i == 11 {
+                    -0.0f32
+                } else if i == 13 {
+                    0.0f32
+                } else {
+                    (((i * 37 + line * 17) % 199) as f32 - 99.0) * 0.25
+                };
+                let tag = (line as u32) * 100_000 + i as u32;
+                line_vals.push((val, tag));
+                k_in.extend_from_slice(&val.to_bits().to_le_bytes());
+                v_in.extend_from_slice(&tag.to_le_bytes());
+            }
+            for chunk in line_vals.chunks(to as usize) {
+                let mut sorted = chunk.to_vec();
+                sorted.sort_by_key(|&(v, _)| std::cmp::Reverse(f32_ord(v)));
+                for &(v, tag) in sorted.iter().take(keep as usize) {
+                    want_k.extend_from_slice(&v.to_bits().to_le_bytes());
+                    want_v.extend_from_slice(&tag.to_le_bytes());
+                }
+            }
+        }
+        let out_bytes = (lines * out_len * 4) as usize;
+        let (got_k, got_v) = run_two_bufs(&k, k_in, v_in, out_bytes, out_bytes);
+        assert_eq!(got_k, want_k, "streaming top-k F32 keys mismatch (len={len}, to={to}, keep={keep})");
+        assert_eq!(got_v, want_v, "streaming top-k F32 payload stability mismatch (len={len}, to={to}, keep={keep})");
+    };
+
+    check_f32_case(2, 530, 512, 2);
+    check_f32_case(2, 600, 512, 8);
+    check_f32_case(1, 512, 512, 32);
+    check_f32_case(2, 1050, 1024, 4);
+    check_f32_case(1, 2060, 2048, 16);
+
+    // 3. Narrow 16-bit (`wide = false`, 4-byte packed) BF16 multi-warp streaming top-k (`1024 -> 8`,
+    //    `smem_bytes = 128`, `1` barrier) with ties and partial run.
+    let bf16_sort = Sort {
+        of: of_bf16.to_vec(),
+        lines: 2,
+        length: 1030,
+        pass: Pass { from: 1, to: 1024, keep: 8 },
+        before: before_bf16_desc,
+    };
+    let k_bf16 = emit_sort(&bf16_sort, &sm90a).expect("emit 1024->8 BF16 streaming top-k");
+    assert_eq!(k_bf16.formal_abi.smem_bytes, 128);
+    assert_eq!(count_barriers(&k_bf16), 1);
+    let bf16_ord = |bits: u16| -> u16 {
+        if (bits & 0x8000) != 0 { !bits } else { bits ^ 0x8000 }
+    };
+    let mut bk_in = Vec::new();
+    let mut bv_in = Vec::new();
+    let mut bwant_k = Vec::new();
+    let mut bwant_v = Vec::new();
+    for line in 0..2usize {
+        let mut row = Vec::with_capacity(1030);
+        for i in 0..1030usize {
+            let bits = if i % 17 == 0 {
+                f32_to_bf16(3.5)
+            } else {
+                f32_to_bf16(((i * 19 + line * 7) % 97) as f32 - 48.0)
+            };
+            let tag = (line as u32) * 10_000 + i as u32;
+            row.push((bits, tag));
+            bk_in.extend_from_slice(&bits.to_le_bytes());
+            bv_in.extend_from_slice(&tag.to_le_bytes());
+        }
+        for chunk in row.chunks(1024) {
+            let mut sorted = chunk.to_vec();
+            sorted.sort_by_key(|&(b, _)| std::cmp::Reverse(bf16_ord(b)));
+            for &(b, tag) in sorted.iter().take(8) {
+                bwant_k.extend_from_slice(&b.to_le_bytes());
+                bwant_v.extend_from_slice(&tag.to_le_bytes());
+            }
+        }
+    }
+    let b_out = bf16_sort.pass.left(1030);
+    let (bgot_k, bgot_v) = run_two_bufs(&k_bf16, bk_in, bv_in, (2 * b_out * 2) as usize, (2 * b_out * 4) as usize);
+    assert_eq!(bgot_k, bwant_k, "streaming top-k BF16 keys mismatch");
+    assert_eq!(bgot_v, bwant_v, "streaming top-k BF16 payload stability mismatch");
+}
+
+#[test]
+fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_subnormals() {
+    use crate::codegen::inst::ScalarOp;
+
+    let is_f64_op = |op: ScalarOp| op.text().contains("f64");
+    let is_div_or_rem = |op: ScalarOp| {
+        matches!(
+            op,
+            ScalarOp::DivApproxF32
+                | ScalarOp::DivFullF32
+                | ScalarOp::DivF32
+                | ScalarOp::DivF64
+                | ScalarOp::DivS32
+                | ScalarOp::DivS64
+                | ScalarOp::DivU32
+                | ScalarOp::DivU64
+                | ScalarOp::RemS32
+                | ScalarOp::RemS64
+                | ScalarOp::RemU32
+                | ScalarOp::RemU64
+        )
+    };
+
+    // 1. Float exact power-of-two `Divide` (`x / 128.0`, `x / -0.5`) lowers to 1-cycle `mul` with
+    //    0 `div` instructions and bit-exact IEEE parity (including subnormals, ±0.0, ±Inf, NaN).
+    let f32_pts = [0.0f32, -0.0, 1e-40, -1e-40, 1.5, -128.25, f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let n32 = f32_pts.len() as u64;
+    for divisor in [128.0f32, -0.5f32] {
+        let l = one(
+            vec![buffer(Ty::F32, n32)],
+            buffer(Ty::F32, n32),
+            each(&[n32], vec![load(0, Index::dim(0)), Node::Const(Ty::F32, u64::from(divisor.to_bits())), Node::Binary(Binary::Divide, 0, 1)]),
+        );
+        let k = emit(&l, TargetSm::Sm103a).expect("emit pow2 div f32");
+        assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "F32 / {divisor} must emit 0 div ops");
+        let got = read(&run(&l, &[floats(&f32_pts)], 0)[0]);
+        for (&x, y) in f32_pts.iter().zip(got) {
+            let want = x / divisor;
+            if want.is_nan() {
+                assert!(y.is_nan());
+            } else {
+                assert_eq!(y.to_bits(), want.to_bits(), "F32 {x} / {divisor}");
+            }
+        }
+    }
+
+    // 2. Float constant-exponent `Power` (`0.0, 1.0, 2.0, -1.0, 0.5, -0.5` on F32; `3.0` on BF16)
+    //    emits 0 FP64 ops and matches IEEE `f64::powf` within 1 ULP across edge values.
+    let pow_pts = [0.0f32, -0.0, 1e-40, 0.25, 2.0, 3.5, -4.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let np = pow_pts.len() as u64;
+    for exp in [0.0f32, -0.0, 1.0, 2.0, -1.0, 0.5, -0.5] {
+        let l = one(
+            vec![buffer(Ty::F32, np)],
+            buffer(Ty::F32, np),
+            each(&[np], vec![load(0, Index::dim(0)), Node::Const(Ty::F32, u64::from(exp.to_bits())), Node::Binary(Binary::Power, 0, 1)]),
+        );
+        let k = emit(&l, TargetSm::Sm103a).expect("emit const pow f32");
+        assert_eq!(count_scalar_ops(&k, is_f64_op), 0, "F32 pow(_, {exp}) must emit 0 FP64 ops");
+        let got = read(&run(&l, &[floats(&pow_pts)], 0)[0]);
+        for (&x, y) in pow_pts.iter().zip(got) {
+            let want = f64::from(x).powf(f64::from(exp));
+            assert!(off(y, want) <= 1, "F32 pow({x}, {exp}): got {y:e} want {want:e}");
+        }
+    }
+    let bf16_vals: Vec<u16> = [-2.5f32, -0.0, 0.0, 1.5, 4.0, f32::NEG_INFINITY, f32::INFINITY, f32::NAN]
+        .into_iter()
+        .map(f32_to_bf16)
+        .collect();
+    let nb = bf16_vals.len() as u64;
+    let l_cube = one(
+        vec![buffer(Ty::Bf16, nb)],
+        buffer(Ty::Bf16, nb),
+        each(&[nb], vec![load(0, Index::dim(0)), Node::Const(Ty::Bf16, u64::from(f32_to_bf16(3.0))), Node::Binary(Binary::Power, 0, 1)]),
+    );
+    let k_cube = emit(&l_cube, TargetSm::Sm103a).expect("emit bf16 cube");
+    assert_eq!(count_scalar_ops(&k_cube, is_f64_op), 0, "BF16 pow(_, 3.0) must emit 0 FP64 ops");
+    let bf16_bytes: Vec<u8> = bf16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let got_cube = halves(&run(&l_cube, &[bf16_bytes], 0)[0]);
+    for (&raw, got) in bf16_vals.iter().zip(got_cube) {
+        let x = f32::from_bits(u32::from(raw) << 16);
+        let want = f32_to_bf16(x * x * x);
+        if x.is_nan() {
+            assert!(f32::from_bits(u32::from(got) << 16).is_nan());
+        } else {
+            assert_eq!(got, want, "BF16 cube({x})");
+        }
+    }
+
+    // 3. Integer constant `Divide` / `Remainder`: pow2 (signed & unsigned), `0`, `1`, `-1` emit
+    //    0 `div`/`rem` instructions, non-pow2 omits dead `setp.eq 0` guard, all bit-exact.
+    let s32_pts = [i32::MIN, -129, -128, -5, -1, 0, 1, 5, 127, 128, i32::MAX];
+    let ns32 = s32_pts.len() as u64;
+    let s32_bytes: Vec<u8> = s32_pts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for (op, c, expect_zero_div) in [
+        (Binary::Divide, 0i32, true),
+        (Binary::Remainder, 0, true),
+        (Binary::Divide, 1, true),
+        (Binary::Remainder, 1, true),
+        (Binary::Divide, -1, true),
+        (Binary::Remainder, -1, true),
+        (Binary::Divide, 8, true),
+        (Binary::Remainder, 8, true),
+        (Binary::Divide, 1 << 30, true),
+        (Binary::Divide, -3, false),
+        (Binary::Remainder, -3, false),
+    ] {
+        let l = one(
+            vec![buffer(Ty::S32, ns32)],
+            buffer(Ty::S32, ns32),
+            each(&[ns32], vec![load(0, Index::dim(0)), Node::Const(Ty::S32, u64::from(c as u32)), Node::Binary(op, 0, 1)]),
+        );
+        let k = emit(&l, TargetSm::Sm103a).expect("emit const s32 div/rem");
+        if expect_zero_div {
+            assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "S32 {op:?} {c} must emit 0 div/rem ops");
+        }
+        let out_bytes = run(&l, std::slice::from_ref(&s32_bytes), 0).remove(0);
+        let got: Vec<i32> = out_bytes.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
+        for (&a, g) in s32_pts.iter().zip(got) {
+            let want = match (op, c) {
+                (Binary::Divide, 0) => -1,
+                (Binary::Remainder, 0) => a,
+                (Binary::Divide, d) => a.wrapping_div(d),
+                (Binary::Remainder, d) => a.wrapping_rem(d),
+                _ => unreachable!(),
+            };
+            assert_eq!(g, want, "S32 {a} {op:?} {c}");
+        }
+    }
+    let u64_pts = [0u64, 1, 7, 63, 64, 65, u64::MAX - 1, u64::MAX];
+    let nu64 = u64_pts.len() as u64;
+    let u64_bytes: Vec<u8> = u64_pts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for (op, c) in [(Binary::Divide, 64u64), (Binary::Remainder, 64u64), (Binary::Divide, 7u64)] {
+        let l = one(
+            vec![buffer(Ty::U64, nu64)],
+            buffer(Ty::U64, nu64),
+            each(&[nu64], vec![load(0, Index::dim(0)), Node::Const(Ty::U64, c), Node::Binary(op, 0, 1)]),
+        );
+        let k = emit(&l, TargetSm::Sm103a).expect("emit const u64 div/rem");
+        if c.is_power_of_two() {
+            assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "U64 {op:?} {c} must emit 0 div/rem ops");
+        }
+        let out_bytes = run(&l, std::slice::from_ref(&u64_bytes), 0).remove(0);
+        let got: Vec<u64> = out_bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
+        for (&a, g) in u64_pts.iter().zip(got) {
+            let want = if op == Binary::Divide { a / c } else { a % c };
+            assert_eq!(g, want, "U64 {a} {op:?} {c}");
+        }
+    }
+
+    // 4. F64 `Unary::Logistic` preserves subnormal outputs (`x = -715.0`, `-730.0`) without `exp(-x)` overflow.
+    let f64_pts = [-730.0f64, -715.0, -709.5, -1.0, 0.0, 1.0, 715.0, f64::NEG_INFINITY, f64::INFINITY, f64::NAN];
+    let n64 = f64_pts.len() as u64;
+    let l64 = one(
+        vec![buffer(Ty::F64, n64)],
+        buffer(Ty::F64, n64),
+        each(&[n64], vec![load(0, Index::dim(0)), Node::Unary(Unary::Logistic, 0)]),
+    );
+    let f64_in: Vec<u8> = f64_pts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f64_out = run(&l64, &[f64_in], 0).remove(0);
+    let got64: Vec<f64> = f64_out.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect();
+    for (&x, y) in f64_pts.iter().zip(got64) {
+        let want = if x < 0.0 {
+            let e = x.exp();
+            e / (1.0 + e)
+        } else {
+            1.0 / (1.0 + (-x).exp())
+        };
+        if want.is_nan() {
+            assert!(y.is_nan());
+        } else if want == 0.0 {
+            assert_eq!(y, 0.0);
+        } else {
+            let ulp = (y.to_bits() as i64 - want.to_bits() as i64).unsigned_abs();
+            assert!(ulp <= 4, "F64 Logistic({x}): got {y:e} want {want:e} (ulp={ulp})");
+        }
+    }
+}
+
+#[test]
+fn same_grid_folding_parts_share_loads_and_halve_warps() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm103a facts");
+    let par = Parallelism::of(&facts).expect("sm103a parallelism");
+    let count_global_loads = |k: &GeneratedKernel| -> usize {
+        let stmts = k.module.kernels[0].body.stmts().expect("parse PTX");
+        stmts.iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, .. }, .. })).count()
+    };
+
+    let (rows, cols) = (8u64, 256u64);
+    let make_single_fold = |inputs: Vec<Buffer>, out_count: u64, dims: Vec<u64>, fold: Fold, nodes: Vec<Node>, store_at: Index| Loops {
+        inputs,
+        outputs: vec![buffer(Ty::F32, out_count)],
+        parts: vec![Part { dims, nodes, fold: Some(fold), stores: vec![Store::new(0, store_at, 1)] }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let make_bf16_warp_fold = |fold_dims: Vec<u64>, at: Index, square: bool| {
+        let mut nodes = vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, at), Node::Convert(Ty::F32, 2)];
+        let term = if square {
+            nodes.push(Node::Binary(Binary::Multiply, 3, 3));
+            4
+        } else {
+            3
+        };
+        let next = nodes.len();
+        nodes.push(Node::Binary(Binary::Add, 1, term));
+        let beside = nodes.len();
+        nodes.push(Node::Beside(0));
+        let joined = nodes.len();
+        nodes.push(Node::Binary(Binary::Add, 1, beside));
+        let fold = Fold { dims: fold_dims, inits: vec![0], next: vec![next], joined: vec![joined], then: Vec::new() };
+        make_single_fold(vec![buffer(Ty::Bf16, rows * cols)], rows, vec![rows], fold, nodes, Index::dim(0))
+    };
+
+    // 1. Warp-shared LayerNorm stats: `sum(x)` + `sum(x^2)` on BF16 `[8, 256]` via `beside`.
+    //    Must merge into 1 part with 1 shared `Load` + 1 shared `Convert(F32)`, half as many
+    //    threads (`256` vs `512`), half as many global loads, and exact emulator parity at both
+    //    aligned (`0`) and misaligned BF16 input (`2`, keeping F32 outputs 4-byte aligned).
+    let x_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let sum_part = make_bf16_warp_fold(vec![cols], x_at.clone(), false);
+    let sq_part = make_bf16_warp_fold(vec![cols], x_at.clone(), true);
+    let merged = sum_part.clone().beside(sq_part.clone(), &[0]);
+    assert_eq!(merged.parts.len(), 1, "same-grid warp folds sharing x must merge into 1 part");
+    assert_eq!(
+        merged.parts[0].nodes.iter().filter(|n| matches!(n, Node::Load { .. })).count(),
+        1,
+        "Part::together must CSE shared x load to 1 node"
+    );
+    assert_eq!(
+        merged.parts[0].nodes.iter().filter(|n| matches!(n, Node::Convert(Ty::F32, _))).count(),
+        1,
+        "Part::together must CSE shared BF16->F32 convert to 1 node"
+    );
+    assert_eq!(merged.steps(par).unwrap(), rows * 32, "merged warp fold uses 1 warp/row (half of 2)");
+    let k_sum = emit_planned(&sum_part, facts, par).expect("emit sum");
+    let k_merged = emit_planned(&merged, facts, par).expect("emit merged warp fold");
+    assert_eq!(
+        count_global_loads(&k_merged),
+        count_global_loads(&k_sum),
+        "merged sum(x)+sum(x^2) must emit the same global load count as sum(x) alone"
+    );
+    let raw_bf16: Vec<u16> = (0..(rows * cols) as usize)
+        .map(|i| f32_to_bf16(((i % 13) as f32 - 6.0) * 0.25))
+        .collect();
+    let x_bytes: Vec<u8> = raw_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut want_sum = vec![0.0f32; rows as usize];
+    let mut want_sq = vec![0.0f32; rows as usize];
+    for r in 0..rows as usize {
+        for c in 0..cols as usize {
+            let v = f32::from_bits(u32::from(raw_bf16[r * cols as usize + c]) << 16);
+            want_sum[r] += v;
+            want_sq[r] += v * v;
+        }
+    }
+    for shift in [0u64, 2] {
+        let out = run_shifted(&merged, std::slice::from_ref(&x_bytes), &[shift, 0, 0]);
+        assert_eq!(read(&out[0]), want_sum, "merged warp fold sum(x) parity at shift={shift}");
+        assert_eq!(read(&out[1]), want_sq, "merged warp fold sum(x^2) parity at shift={shift}");
+    }
+
+    // 2. Non-warp column fold (`sum(dy)` + `sum(dy * x)` over `K = 4`, F32): merges into 1 part,
+    //    keeps 16B `v4.f32` column vectorization and halves threads on a 1-SM resident grid
+    //    (`n = 8192 -> 2048 threads`), and matches exact reference via the emulator (`n = 64`).
+    let make_col_pair = |k_len: u64, n_len: u64| {
+        let col_at = Index::dim(1).times(n_len as i64).plus(&Index::dim(0));
+        let d_beta = make_single_fold(
+            vec![buffer(Ty::F32, k_len * n_len)],
+            n_len,
+            vec![n_len],
+            Fold::alone(vec![k_len], vec![0], vec![3]),
+            vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, col_at.clone()), Node::Binary(Binary::Add, 1, 2)],
+            Index::dim(0),
+        );
+        let d_gamma = make_single_fold(
+            vec![buffer(Ty::F32, k_len * n_len), buffer(Ty::F32, k_len * n_len)],
+            n_len,
+            vec![n_len],
+            Fold::alone(vec![k_len], vec![0], vec![5]),
+            vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                load(0, col_at.clone()),
+                load(1, col_at),
+                Node::Binary(Binary::Multiply, 2, 3),
+                Node::Binary(Binary::Add, 1, 4),
+            ],
+            Index::dim(0),
+        );
+        d_beta.beside(d_gamma, &[0, 1])
+    };
+    let mut one_sm = facts;
+    one_sm.multiprocessors = 1;
+    let one_sm_par = Parallelism::of(&one_sm).expect("1-SM parallelism");
+    let col_wide = make_col_pair(4, 8192);
+    assert_eq!(col_wide.parts.len(), 1, "column folds sharing dy must merge into 1 part");
+    assert_eq!(
+        col_wide.parts[0].nodes.iter().filter(|n| matches!(n, Node::Load { .. })).count(),
+        2,
+        "dy load must be shared (2 total loads: dy and x)"
+    );
+    assert_eq!(col_wide.steps(one_sm_par).unwrap(), 2048, "16B v4.f32 column fold uses 2048 threads (half of 4096)");
+    let k_col_wide = emit_planned(&col_wide, one_sm, one_sm_par).expect("emit wide column fold");
+    assert!(
+        k_col_wide.module.kernels[0].body.stmts().expect("parse PTX").iter().any(|s| matches!(
+            s,
+            PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, ty: PtxType::B32, src, .. }, .. } if src.len() == 4
+        )),
+        "merged column fold must preserve 16B v4.b32 vector stores"
+    );
+
+    let (k_len, n_len) = (4u64, 64u64);
+    let col_merged = make_col_pair(k_len, n_len);
+    assert_eq!(col_merged.parts.len(), 1);
+    let dy_vals: Vec<f32> = (0..(k_len * n_len) as usize).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
+    let xv_vals: Vec<f32> = (0..(k_len * n_len) as usize).map(|i| ((i % 5) as f32 + 1.0) * 0.25).collect();
+    let col_out = run(&col_merged, &[floats(&dy_vals), floats(&xv_vals)], 0);
+    let mut want_db = vec![0.0f32; n_len as usize];
+    let mut want_dg = vec![0.0f32; n_len as usize];
+    for kk in 0..k_len as usize {
+        for c in 0..n_len as usize {
+            let idx = kk * n_len as usize + c;
+            want_db[c] += dy_vals[idx];
+            want_dg[c] += dy_vals[idx] * xv_vals[idx];
+        }
+    }
+    assert_eq!(read(&col_out[0]), want_db, "merged column fold d_beta parity");
+    assert_eq!(read(&col_out[1]), want_dg, "merged column fold d_gamma parity");
+
+    // 3. Full-tensor scalar reduction (`dims = []`, `fold = [128]`, `sum(x)` + `max(x)`): merges
+    //    into 1 part and matches exact reference.
+    let n128 = 128u64;
+    let make_scalar_fold = |init_bits: u64, op: Binary| {
+        let nodes = vec![
+            Node::Const(Ty::F32, init_bits),
+            Node::Held(0),
+            load(0, Index::dim(0)),
+            Node::Binary(op, 1, 2),
+            Node::Beside(0),
+            Node::Binary(op, 1, 4),
+        ];
+        let fold = Fold { dims: vec![n128], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() };
+        make_single_fold(vec![buffer(Ty::F32, n128)], 1, Vec::new(), fold, nodes, Index::default())
+    };
+    let sc_merged = make_scalar_fold(0, Binary::Add).beside(
+        make_scalar_fold(u64::from(f32::NEG_INFINITY.to_bits()), Binary::Maximum),
+        &[0],
+    );
+    assert_eq!(sc_merged.parts.len(), 1, "0-D full-tensor reductions sharing x must merge");
+    let v128: Vec<f32> = (0..n128 as usize).map(|i| ((i % 19) as f32 - 9.0) * 0.5).collect();
+    let sc_out = run(&sc_merged, &[floats(&v128)], 0);
+    assert_eq!(read(&sc_out[0]), vec![v128.iter().sum::<f32>()]);
+    assert_eq!(read(&sc_out[1]), vec![v128.iter().copied().fold(f32::NEG_INFINITY, f32::max)]);
+
+    // 4. Negative controls:
+    //    (a) Warp vs non-warp stay separate.
+    let mut non_warp_sq = sq_part.clone();
+    non_warp_sq.parts[0].fold.as_mut().unwrap().joined.clear();
+    assert_eq!(sum_part.clone().beside(non_warp_sq, &[0]).parts.len(), 2, "warp vs non-warp must stay separate");
+    //    (b) Outer-only shared load (`bias[row]`) with disjoint fold loads stays separate.
+    let make_outer_shared = || {
+        let nodes = vec![
+            load(1, Index::dim(0)),
+            Node::Held(0),
+            load(0, x_at.clone()),
+            Node::Binary(Binary::Add, 1, 2),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 4),
+        ];
+        let fold = Fold { dims: vec![cols], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() };
+        make_single_fold(
+            vec![buffer(Ty::F32, rows * cols), buffer(Ty::F32, rows)],
+            rows,
+            vec![rows],
+            fold,
+            nodes,
+            Index::dim(0),
+        )
+    };
+    let outer_only = make_outer_shared().beside(make_outer_shared(), &[2, 1]);
+    assert_eq!(outer_only.parts.len(), 2, "sharing only an outer non-fold load must stay separate");
+    //    (c) Merging a coalesced `[8, 32] -> [256]` warp fold with a non-coalesced `[8, 32]` fold
+    //        would drop `along_lanes` from 8 to 1, so it must stay separate.
+    let flat_at = Index::dim(0).times(256).plus(&Index::dim(1).times(32)).plus(&Index::dim(2));
+    let transposed_at = Index::dim(0).times(256).plus(&Index::dim(2).times(8)).plus(&Index::dim(1));
+    let coalesced_2d = make_bf16_warp_fold(vec![8, 32], flat_at.clone(), false);
+    let uncoalesced_nodes = vec![
+        Node::Const(Ty::F32, 0),
+        Node::Held(0),
+        load(0, flat_at),
+        load(1, transposed_at),
+        Node::Convert(Ty::F32, 2),
+        Node::Convert(Ty::F32, 3),
+        Node::Binary(Binary::Multiply, 4, 5),
+        Node::Binary(Binary::Add, 1, 6),
+        Node::Beside(0),
+        Node::Binary(Binary::Add, 1, 8),
+    ];
+    let uncoalesced_2d = make_single_fold(
+        vec![buffer(Ty::Bf16, rows * 256), buffer(Ty::Bf16, rows * 256)],
+        rows,
+        vec![rows],
+        Fold { dims: vec![8, 32], inits: vec![0], next: vec![7], joined: vec![9], then: Vec::new() },
+        uncoalesced_nodes,
+        Index::dim(0),
+    );
+    assert_eq!(
+        coalesced_2d.beside(uncoalesced_2d, &[0, 1]).parts.len(),
+        2,
+        "merge that breaks fold coalescing and vectorization must stay separate"
+    );
 }

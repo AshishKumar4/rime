@@ -90,25 +90,36 @@ fn plan_passes(
     length: u64,
     wanted: u64,
     bytes: u64,
-    radix_key: bool,
+    radix_packed_bytes: Option<u64>,
     facts: &NvidiaTargetFacts,
 ) -> Result<Vec<Pass>, LoopsError> {
     let wanted = wanted.max(1).next_power_of_two();
-    let tile = match tile(bytes, facts) {
-        Ok(tile) => tile,
-        Err(err) if radix_key => {
-            if wanted == 1 {
-                bitonic::keep_one_max_to(facts).ok_or(err)?
-            } else if u64::from(facts.max_threads_per_block) >= 32
-                && wanted <= bitonic::WARP_MAX_TO
-                && (length <= bitonic::WARP_MAX_TO || wanted < bitonic::WARP_MAX_TO)
-            {
-                bitonic::WARP_MAX_TO
-            } else {
-                return Err(err);
+    let tile = if radix_packed_bytes.is_some()
+        && (2..=bitonic::TOP_K_MAX_KEEP).contains(&wanted)
+        && let Some(top_k_tile) = bitonic::top_k_max_to(facts)
+    {
+        top_k_tile
+    } else {
+        match tile(bytes, facts) {
+            Ok(tile) => tile,
+            Err(err) => {
+                let Some(packed_bytes) = radix_packed_bytes else {
+                    return Err(err);
+                };
+                if wanted == 1 {
+                    bitonic::keep_one_max_to(facts).ok_or(err)?
+                } else if u64::from(facts.max_threads_per_block) >= 32
+                    && wanted <= bitonic::WARP_MAX_TO
+                    && (length <= bitonic::WARP_MAX_TO || wanted < bitonic::WARP_MAX_TO)
+                {
+                    bitonic::WARP_MAX_TO
+                } else if let Some(btile) = bitonic::block_tile_for(length, wanted, packed_bytes, facts) {
+                    btile
+                } else {
+                    return Err(err);
+                }
             }
         }
-        Err(err) => return Err(err),
     };
     let (mut left, mut from) = (length, 1);
     let mut passes = Vec::new();
@@ -124,11 +135,12 @@ fn plan_passes(
 /// The passes that leave the first `wanted` elements of a line of `length` in order, or somewhat more, where those at one
 /// place take `bytes` bytes (conservative when the comparator is unknown).
 pub fn passes(length: u64, wanted: u64, bytes: u64, facts: &NvidiaTargetFacts) -> Result<Vec<Pass>, LoopsError> {
-    plan_passes(length, wanted, bytes, false, facts)
+    plan_passes(length, wanted, bytes, None, facts)
 }
 
 /// Comparator-aware pass planning: allows eligible single-key `<= 32`-bit radix sorts (zero-SMEM
-/// warp bitonic / `keep == 1`) to plan even when heavy payloads exceed legacy SMEM `tile(bytes, facts)`.
+/// warp bitonic, `keep == 1`, or key-only SMEM block bitonic) to plan even when heavy payloads
+/// exceed legacy double-buffered SMEM `tile(bytes, facts)`.
 pub fn passes_for(
     length: u64,
     wanted: u64,
@@ -140,8 +152,8 @@ pub fn passes_for(
         return Err(LoopsError::TooLarge);
     }
     let bytes = of.iter().map(|ty| ty.bytes()).sum();
-    let radix_key = bitonic::match_radix_key(of, before).is_some();
-    plan_passes(length, wanted, bytes, radix_key, facts)
+    let radix_packed_bytes = bitonic::match_radix_key(of, before).map(bitonic::RadixKey::packed_bytes);
+    plan_passes(length, wanted, bytes, radix_packed_bytes, facts)
 }
 
 impl Sort {
@@ -269,28 +281,29 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     };
     sorter.block = sorter.v("mov.u32", &["%ctaid.x"]);
     sorter.thread = sorter.v("mov.u32", &["%tid.x"]);
-    let blocks = if let Some(plan) = bitonic {
+    let (blocks, turns) = if let Some(plan) = bitonic {
         match plan.mode {
-            bitonic::BitonicMode::KeepOne => sorter.bitonic_keep_one(runs, plan.rk),
-            bitonic::BitonicMode::Warp => sorter.bitonic_warp_sorted(runs, plan.rk),
-            bitonic::BitonicMode::Block => sorter.bitonic_sorted(runs, plan.rk),
+            bitonic::BitonicMode::KeepOne => (sorter.bitonic_keep_one(runs, plan.rk), 0),
+            bitonic::BitonicMode::Warp => (sorter.bitonic_warp_sorted(runs, plan.rk), 0),
+            bitonic::BitonicMode::TopK => sorter.bitonic_top_k(runs, plan.rk),
+            bitonic::BitonicMode::Block { stage_payloads } => (sorter.bitonic_sorted(runs, plan.rk, stage_payloads), 0),
         }
     } else if inside {
-        sorter.sorted(runs)?
+        (sorter.sorted(runs)?, 0)
     } else {
-        sorter.merged()?
+        (sorter.merged()?, 0)
     };
     sorter.put("ret;".into());
     let threads = sorter.threads;
     let steps = blocks.checked_mul(threads).ok_or(LoopsError::TooLarge)?;
     let registers = sorter.body.out.registers();
-    // Its loops walk the line in shared memory.
+    // Its loops walk the line in shared memory (or stream fixed chunks in `BitonicMode::TopK`).
     let written = Written {
         body: sorter.body.out.text,
         registers,
         params,
         steps,
-        turns: 0,
+        turns,
         fold_edges: Vec::new(),
         shared_bytes: 0,
     };

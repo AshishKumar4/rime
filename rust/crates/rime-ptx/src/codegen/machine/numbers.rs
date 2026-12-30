@@ -145,6 +145,7 @@ pub fn run(
             writable: true,
             initialized: true,
             is_scratch: false,
+            unique_writes: false,
             async_rows: true,
         }).collect(),
         vector_reductions: true,

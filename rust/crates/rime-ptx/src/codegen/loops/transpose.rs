@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use super::index::Atom;
 use super::math::Bank;
 use super::sort::SHARED;
-use super::write::{Body, is_half, moved_as, moved_in, place};
+use super::write::{Body, is_half, live_half_regs, moved_as, moved_in, place};
 use super::{BLOCK, CUDA_MAX_GRID_X, Index, Loops, LoopsError, Node, Parallelism, Part, Ty};
 
 /// Tile width along both `r_dim` and `c_dim` (one warp wide).
@@ -369,6 +369,11 @@ impl<'a> Body<'a> {
         self.counters[plan.c_dim] = c_store;
 
         let no_turns = vec![false; part.stores.len()];
+        let seeded_half_regs: u64 = plan
+            .staged
+            .iter()
+            .map(|st| live_half_regs(st.ty))
+            .fold(0u64, u64::saturating_add);
         let col_step_bytes = TILE_ROWS_PER_ITER * 4;
         for k in 0..TILE_ITERS {
             let sub_r = if k == 0 {
@@ -424,8 +429,9 @@ impl<'a> Body<'a> {
                 }
             }
             // Reuse `stores_once` so any `in_place` input read by a later store (e.g. two-output
-            // `[x.T, old_y + x.T]` where output 0 aliases `y`) is preloaded before any store writes.
-            self.stores_once(&no_turns, 1);
+            // `[x.T, old_y + x.T]` where output 0 aliases `y`) is preloaded before any store writes,
+            // charging the already-seeded transposed tile registers against the preload budget.
+            self.stores_once(&no_turns, 1, seeded_half_regs);
             self.pop_scope();
             if let Some(lbl) = skip {
                 self.out.put(format!("{lbl}:"));

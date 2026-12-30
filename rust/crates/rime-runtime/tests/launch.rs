@@ -2636,3 +2636,245 @@ fn small_inflight_uploads_pack_into_one_pinned_slab_and_recycle() {
     drop((t_pair, s_pair, fresh_pair, t_d2h, s_d2h, fresh_d2h, big, med_bufs, small_bufs, stream, gpu));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn graph_builder_elides_unnecessary_empty_nodes_and_keeps_mxn_join() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let empty_count = |driver: &mut Driver, since: usize| -> usize {
+        driver.journal()[since..]
+            .iter()
+            .filter(|line| line.as_str() == "empty-node")
+            .count()
+    };
+
+    // 1. Linear barrier chain, 1-to-N fan-out barrier, N-to-1 fan-in barrier, and pure-barrier
+    //    step emit ZERO `CU_GRAPH_NODE_TYPE_EMPTY` nodes while preserving exact execution order.
+    let src_a = gpu.uninitialized(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let src_b = gpu.uninitialized(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let dst_a = gpu.uninitialized(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let dst_b = gpu.uninitialized(&mut stream, BufferDType::U8, &[16]).unwrap();
+    src_a.write(&mut stream, &[11u8; 16]).unwrap();
+    src_b.write(&mut stream, &[22u8; 16]).unwrap();
+    stream.synchronize().unwrap();
+
+    let make_step = || {
+        let mut step = Step::new();
+        let sa = step.tensor(&src_a);
+        let sb = step.tensor(&src_b);
+        let da = step.tensor(&dst_a);
+        let db = step.tensor(&dst_b);
+        let w1 = step.workspace(BufferDType::U8, &[16]).unwrap();
+        let w2 = step.workspace(BufferDType::U8, &[16]).unwrap();
+        (step, sa, sb, da, db, w1, w2)
+    };
+
+    let (mut linear, sa, sb, da, db, mid_a, mid_b) = make_step();
+    let mid_c = linear.workspace(BufferDType::U8, &[16]).unwrap();
+    // 1-to-2 fan-out through a barrier (`mid_a` -> `da` and `mid_c`): zero empty nodes.
+    linear.copy(sa, mid_a).unwrap();
+    linear.barrier(&[mid_a]).unwrap();
+    linear.copy(mid_a, da).unwrap();
+    linear.copy(mid_a, mid_c).unwrap();
+    linear.copy(sb, mid_b).unwrap();
+    // 2-to-1 fan-in through a barrier (`da`, `mid_b` -> `db`): zero empty nodes.
+    linear.barrier(&[da, mid_b]).unwrap();
+    linear.copy(mid_b, db).unwrap();
+    let before_linear = driver.journal().len();
+    let mut g_linear = gpu.compile(&mut stream, linear).unwrap();
+    stream.replay(&mut g_linear).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(empty_count(&mut driver, before_linear), 0, "1-to-N and N-to-1 barriers must emit 0 empty nodes");
+    assert_eq!(dst_a.to_host::<u8>(&mut stream).unwrap(), [11u8; 16]);
+    assert_eq!(dst_b.to_host::<u8>(&mut stream).unwrap(), [22u8; 16]);
+
+    // Pure barrier-only step (0 real nodes) builds and replays cleanly with 0 empty nodes.
+    let mut bare = Step::new();
+    let bare_a = bare.tensor(&src_a);
+    bare.barrier(&[bare_a]).unwrap();
+    let before_bare = driver.journal().len();
+    let mut g_bare = gpu.compile(&mut stream, bare).unwrap();
+    stream.replay(&mut g_bare).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(empty_count(&mut driver, before_bare), 0, "barrier-only step must emit 0 empty nodes");
+
+    // 2. True M x N (`M = 2, N = 2`) barrier inserts exactly ONE join empty node (both directly
+    //    and across consecutive `Barrier1(2->1) -> Barrier2(1->2)`), avoiding `M * N` edges.
+    //    Overwrite sources with distinct bytes so dst_a/dst_b prove this replay actually ran.
+    src_a.write(&mut stream, &[33u8; 16]).unwrap();
+    src_b.write(&mut stream, &[44u8; 16]).unwrap();
+    stream.synchronize().unwrap();
+    let (mut mxn, sa, sb, da, db, w1, w2) = make_step();
+    mxn.copy(sa, w1).unwrap();
+    mxn.copy(sb, w2).unwrap();
+    mxn.barrier(&[w1, w2]).unwrap();
+    mxn.barrier(&[w1, w2]).unwrap();
+    mxn.copy(w1, da).unwrap();
+    mxn.copy(w2, db).unwrap();
+    let before_mxn = driver.journal().len();
+    let mut g_mxn = gpu.compile(&mut stream, mxn).unwrap();
+    stream.replay(&mut g_mxn).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        empty_count(&mut driver, before_mxn),
+        1,
+        "chained 2-to-2 barriers must collapse to exactly 1 empty join node"
+    );
+    assert_eq!(dst_a.to_host::<u8>(&mut stream).unwrap(), [33u8; 16]);
+    assert_eq!(dst_b.to_host::<u8>(&mut stream).unwrap(), [44u8; 16]);
+
+    drop((g_mxn, g_bare, g_linear, dst_b, dst_a, src_b, src_a, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn graph_incremental_bind_reuses_fixed_launches_across_retry_and_single_arg_relocation() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let kernel = load(&gpu, &norm());
+
+    let [fixed_x, fixed_y, fixed_sum] = norm_buffers(&gpu, &mut stream);
+    let [arg_x_a, arg_y_a, arg_sum_a] = norm_buffers(&gpu, &mut stream);
+    let [arg_x_b, arg_y_b, arg_sum_b] = norm_buffers(&gpu, &mut stream);
+    let wrong_shape = gpu.zeros(&mut stream, BufferDType::Bf16, &[4, 2560]).unwrap();
+    stream.synchronize().unwrap();
+
+    // Mix a static non-argument launch (bound once during `prepare`) with an argument launch
+    // (bound on first replay), then verify rejected first replay, successful retry, single-arg
+    // relocation (fast path skipping dirty sort/dedup), and multi-arg relocation.
+    let mut step = Step::new();
+    let [fx, fy, fsum] = [&fixed_x, &fixed_y, &fixed_sum].map(|t| step.tensor(t));
+    let ws_y = step.workspace(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let ax = step.argument(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let ay = step.argument(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let asum = step.argument(BufferDType::F32, &[3]).unwrap();
+    step.launch(&kernel, &[fx], &[ws_y, fsum], &[EPS]).unwrap();
+    step.copy(ws_y, fy).unwrap();
+    step.launch(&kernel, &[ax], &[ay, asum], &[EPS]).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+
+    // First attempt fails validation (wrong argument shape) before building.
+    assert!(stream.replay_with(&mut graph, &[&wrong_shape, &arg_y_a, &arg_sum_a], None).is_err());
+
+    let assert_replay = |driver: &mut Driver, stream: &mut Stream, graph: &mut Graph, args: [&Tensor; 3]| {
+        let before = driver.launches().len();
+        stream.replay_with(graph, &args, None).unwrap();
+        stream.synchronize().unwrap();
+        let all = driver.launches();
+        let recent = &all[before..];
+        assert_eq!(recent.len(), 2);
+        let has_fixed = recent.iter().any(|l| {
+            let p = pointers(l);
+            p[0] == address(&fixed_x) && p[2] == address(&fixed_sum)
+        });
+        let has_arg = recent.iter().any(|l| {
+            let p = pointers(l);
+            p[..3] == [address(args[0]), address(args[1]), address(args[2])]
+        });
+        assert!(has_fixed, "static fixed launch must keep its pre-bound pointers");
+        assert!(has_arg, "argument launch must carry relocated argument pointers");
+    };
+
+    // Retry builds and executes both fixed and argument launches; then single-arg and multi-arg relocations.
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_a, &arg_sum_a]);
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_b, &arg_y_a, &arg_sum_a]);
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_b, &arg_sum_b]);
+
+    drop((graph, wrong_shape, arg_sum_b, arg_y_b, arg_x_b, arg_sum_a, arg_y_a, arg_x_a, fixed_sum, fixed_y, fixed_x, kernel, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn graph_workspace_remap_failure_preserves_bindings_and_pinned_read_lease_excludes_writers() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    gpu.share_workspace().unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // 1. Build -> replay on (src_a, dst_a) -> trim workspace -> fail VMM remap on (src_b, dst_b) ->
+    //    clear fault -> replay on the SAME (src_b, dst_b): `dst_b` must receive `src_b`'s bytes
+    //    and `dst_a` must stay completely untouched (no stale-address launch corruption).
+    const COUNT: u64 = 1 << 16; // 256 KiB of F32 -> 2 MiB workspace granule
+    let (src_a, dst_a, mut graph) = copy_through_workspace(&gpu, &mut stream, COUNT);
+    let src_b = gpu.uninitialized(&mut stream, BufferDType::F32, &[COUNT]).unwrap();
+    let dst_b = gpu.uninitialized(&mut stream, BufferDType::F32, &[COUNT]).unwrap();
+    let vals_a = vec![11.0f32; COUNT as usize];
+    let vals_b = vec![22.0f32; COUNT as usize];
+    let sentinel_a = vec![77.0f32; COUNT as usize];
+    let sentinel_b = vec![88.0f32; COUNT as usize];
+    src_a.write(&mut stream, &vals_a).unwrap();
+    src_b.write(&mut stream, &vals_b).unwrap();
+    stream.replay_with(&mut graph, &[&src_a, &dst_a], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(dst_a.to_host::<f32>(&mut stream).unwrap(), vals_a);
+
+    assert!(gpu.trim_workspace().unwrap(), "idle workspace must trim back to 0 mapped bytes");
+    assert_eq!(gpu.workspace_memory().mapped, 0);
+    dst_a.write(&mut stream, &sentinel_a).unwrap();
+    dst_b.write(&mut stream, &sentinel_b).unwrap();
+    stream.synchronize().unwrap();
+
+    driver.set(b"stand_in_refuse_allocs", 8);
+    let err = stream.replay_with(&mut graph, &[&src_b, &dst_b], None).unwrap_err();
+    driver.set(b"stand_in_refuse_allocs", 0);
+    assert!(matches!(err, RuntimeError::OutOfMemory { host: false, .. }), "unexpected remap err: {err:?}");
+
+    // Replaying with the exact same new tensors after remap recovers must rebind CUDA graph nodes
+    // to (src_b, dst_b) and leave old `dst_a` untouched.
+    stream.replay_with(&mut graph, &[&src_b, &dst_b], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(dst_b.to_host::<f32>(&mut stream).unwrap(), vals_b, "new dst_b must receive src_b");
+    assert_eq!(dst_a.to_host::<f32>(&mut stream).unwrap(), sentinel_a, "old dst_a must remain untouched");
+
+    // 2. `Tensor::try_lease_pinned_read` holds a non-blocking dedicated-identity host read lease
+    //    without syncing or allocating, rejecting unwaited writes on *any* stream and excluding
+    //    subsequent writes on both the same stream and other streams while allowing concurrent reads.
+    let mut other = gpu.stream().unwrap();
+    let pinned = gpu.pinned(BufferDType::U8, &[64]).unwrap();
+    pinned.write(&mut stream, &[42u8; 64]).unwrap();
+    assert!(
+        matches!(
+            pinned.try_lease_pinned_read(8, 16),
+            Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
+        ),
+        "unwaited write on same stream must block try_lease_pinned_read"
+    );
+    stream.synchronize().unwrap();
+    let before_pins = driver.journal().len();
+    let lease = pinned.try_lease_pinned_read(8, 16).unwrap().expect("pinned read lease");
+    let lease2 = pinned.try_lease_pinned_read(24, 16).unwrap().expect("concurrent read lease");
+    assert_eq!(lease.as_slice(), &[42u8; 16]);
+    assert_eq!(lease2.as_slice(), &[42u8; 16]);
+    assert!(
+        !driver.journal()[before_pins..].iter().any(|l| l.starts_with("pin ") || l.contains("Sync")),
+        "try_lease_pinned_read must not allocate staging or synchronize"
+    );
+    for writer in [&mut stream, &mut other] {
+        assert!(
+            matches!(
+                pinned.write(writer, &[99u8; 64]),
+                Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
+            ),
+            "active pinned read lease must exclude every GPU writer (same and cross stream)"
+        );
+    }
+    drop(lease);
+    assert!(
+        matches!(
+            pinned.write(&mut stream, &[99u8; 64]),
+            Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
+        ),
+        "remaining concurrent read lease must keep excluding writers"
+    );
+    drop(lease2);
+    pinned.write(&mut stream, &[99u8; 64]).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(pinned.to_host::<u8>(&mut other).unwrap(), [99u8; 64]);
+    assert!(matches!(pinned.try_lease_pinned_read(60, 8), Err(RuntimeError::Outside { .. })));
+    assert!(src_a.try_lease_pinned_read(0, 16).unwrap().is_none());
+
+    drop((pinned, other, graph, dst_b, src_b, dst_a, src_a, stream, gpu));
+    driver.assert_no_misuse();
+}

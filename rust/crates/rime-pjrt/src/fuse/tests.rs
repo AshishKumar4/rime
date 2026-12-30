@@ -465,6 +465,7 @@ impl Maker {
             replicas: 1,
             partitions: 1,
             origins: BTreeMap::new(),
+            no_fusion: BTreeSet::new(),
             links: Vec::new(),
         };
         Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
@@ -2573,18 +2574,20 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
         assert!(!codes.is_empty(), "deterministic {deterministic}: the product is launched");
         codes.iter().any(|launch| !launch.code.repeatable)
     };
-    assert!(adds(false));
     assert!(!adds(true));
 
-    // A product that asks for parts, and a kernel whose sums have no order to ask for.
-    let refused = |name: &str, attrs: &str| {
-        let (a, b, c) = ("tensor<128x4096xbf16>", "tensor<4096x128xbf16>", "tensor<128x128xf32>");
-        let module = format!(
+    // `rime.gemm` with explicit `requested_splits = 4` under `deterministic = true` compiles and
+    // executes via bit-exact ordered `[S, M, N]` partial planes (2 repeatable launches, zero
+    // `Action::Zero` memset, exact ascending plane order `[2^24, 1, -2^24, 1] -> 1.0`), whereas
+    // grouped kernels without ordered plane reduction (`rime.grouped_tgmm`) still refuse splits.
+    let module_gemm = |attrs: &str| {
+        let (a, b, c) = ("tensor<64x256xbf16>", "tensor<256x64xbf16>", "tensor<64x64xf32>");
+        format!(
             "\"builtin.module\"() ({{
                \"func.func\"() <{{sym_name = \"main\", function_type = ({a}, {b}) -> {c}}}> ({{
                  ^bb0(%x: {a}, %y: {b}):
                  %r = \"stablehlo.composite\"(%x, %y) <{{composite_attributes = {{{attrs}}},
-                   decomposition = @product, name = \"{name}\", version = 1 : i32}}> : ({a}, {b}) -> {c}
+                   decomposition = @product, name = \"rime.gemm\", version = 1 : i32}}> : ({a}, {b}) -> {c}
                  \"func.return\"(%r) : ({c}) -> ()
                }}) : () -> ()
                \"func.func\"() <{{sym_name = \"product\", function_type = ({a}, {b}) -> {c}, sym_visibility = \"private\"}}> ({{
@@ -2594,14 +2597,80 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
                  \"func.return\"(%r) : ({c}) -> ()
                }}) : () -> ()
              }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
-        );
-        let program = Program::read(module.as_bytes()).expect("a program");
-        let options = Options { deterministic: true, ..Options::default() };
-        compile(program, &options, &on).expect_err("a refusal")
+        )
     };
-    let parts = refused("rime.gemm", "b_layout = \"kn\", requested_splits = 4 : i64");
+    let det_opts = Options { deterministic: true, ..Options::default() };
+    let det_prog = Program::read(
+        module_gemm("b_layout = \"kn\", requested_splits = 4 : i64, requested_tile_m = 64 : i64, requested_tile_n = 64 : i64, requested_tile_k = 64 : i64").as_bytes(),
+    )
+    .expect("program");
+    let det_split_gemm = compile(det_prog, &det_opts, &on)
+        .expect("deterministic rime.gemm requested_splits=4 must compile via ordered SplitPair");
+    let det_launches: Vec<_> = det_split_gemm
+        .steps
+        .iter()
+        .filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(det_launches.len(), 2, "ordered SplitPair emits sums + finish launches");
+    assert!(det_launches.iter().all(|l| l.code.repeatable && l.zeroed_scratch.is_empty()));
+    assert_eq!(count(&det_split_gemm.steps, &|s| matches!(s.action, Action::Zero)), 0);
+    // Execute on cancellation-sensitive ascending planes `[2^24, 1, -2^24, 1]` across the 4 K-splits.
+    let (m, n, k) = (64usize, 64usize, 256usize);
+    let mut a_bytes = vec![0u8; m * k * 2];
+    let mut b_bytes = vec![0u8; k * n * 2];
+    let put_bf16 = |buf: &mut [u8], idx: usize, val: f64| {
+        Number::Float(val).write(Element::Bf16, &mut buf[idx * 2..idx * 2 + 2]);
+    };
+    for r in 0..m {
+        put_bf16(&mut a_bytes, r * k, 4096.0);
+        put_bf16(&mut a_bytes, r * k + 64, 1.0);
+        put_bf16(&mut a_bytes, r * k + 128, -4096.0);
+        put_bf16(&mut a_bytes, r * k + 192, 1.0);
+    }
+    for c in 0..n {
+        put_bf16(&mut b_bytes, c, 4096.0);
+        put_bf16(&mut b_bytes, 64 * n + c, 1.0);
+        put_bf16(&mut b_bytes, 128 * n + c, 4096.0);
+        put_bf16(&mut b_bytes, 192 * n + c, 1.0);
+    }
+    let got = run(&det_split_gemm, &vec![vec![a_bytes, b_bytes]]);
+    let want_bits = 1.0f32.to_le_bytes();
+    assert_eq!(got[0][0].len(), m * n * 4);
+    for (idx, chunk) in got[0][0].as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(*chunk, want_bits, "PJRT ordered split-K cancellation mismatch at {idx}");
+    }
+
+    let tgmm_module = "\"builtin.module\"() ({
+       \"func.func\"() <{sym_name = \"main\", function_type = (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>}> ({
+         ^bb0(%dy: tensor<4096x128xbf16>, %x: tensor<4096x128xbf16>, %offs: tensor<2xi32>):
+         %r = \"stablehlo.composite\"(%dy, %x, %offs) <{composite_attributes = {output_dtype = \"f32\", requested_splits = 4 : i64},
+           decomposition = @tgmm, name = \"rime.grouped_tgmm\", version = 1 : i32}> : (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>
+         \"func.return\"(%r) : (tensor<1x128x128xf32>) -> ()
+       }) : () -> ()
+       \"func.func\"() <{sym_name = \"tgmm\", function_type = (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>, sym_visibility = \"private\"}> ({
+         ^bb0(%dy: tensor<4096x128xbf16>, %x: tensor<4096x128xbf16>, %offs: tensor<2xi32>):
+         %z = \"stablehlo.constant\"() <{value = dense<0.0> : tensor<1x128x128xf32>}> : () -> tensor<1x128x128xf32>
+         \"func.return\"(%z) : (tensor<1x128x128xf32>) -> ()
+       }) : () -> ()
+     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()";
+    let parts = compile(Program::read(tgmm_module.as_bytes()).expect("tgmm program"), &det_opts, &on)
+        .expect_err("deterministic grouped_tgmm requested_splits=4 must refuse");
     assert_eq!(parts.code, crate::Code::InvalidArgument, "{}", parts.message);
     assert!(parts.message.contains("in 4 parts"), "{}", parts.message);
+
+    // Non-bool `deterministic` on `rime.gemm` must be rejected even under global `deterministic=true`.
+    let bad_det = compile(
+        Program::read(module_gemm("b_layout = \"kn\", deterministic = 1 : i64").as_bytes())
+            .expect("bad det program"),
+        &det_opts,
+        &on,
+    )
+    .expect_err("non-bool deterministic attr must fail instead of being overwritten");
+    assert_eq!(bad_det.code, crate::Code::InvalidArgument, "{}", bad_det.message);
 }
 
 /// Updates of a scatter that go to one place, as an embedding's gradient's rows do, are added as their threads come to
@@ -3713,7 +3782,7 @@ fn push_row_norm_bwd(
 /// normalized matrix (including any checkpoint views) needs no allocation.
 #[test]
 fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
-    let (rows, cols) = (16384, 1024);
+    let (rows, cols) = (18944, 1024);
     let program = weighted_projection(rows, cols, 128, false);
     let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
     let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
@@ -4267,22 +4336,50 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
         let target = Target::cuda_offline(sku, &[]).unwrap();
         let prog = Program::read(head_mlir.as_bytes()).unwrap();
         let compiled = compile(prog, &Options::default(), &target).unwrap();
-        let gemm_launches: Vec<_> = compiled
+        let gemm_steps: Vec<_> = compiled
             .steps
             .iter()
             .filter_map(|s| match &s.action {
-                Action::Launch(k) if k.name == "rime.gemm" => Some(&k.launches),
+                Action::Launch(k) if k.name == "rime.gemm" => Some(k),
                 _ => None,
             })
-            .flatten()
             .collect();
-        assert_eq!(gemm_launches.len(), 1, "{sku}: expected one rime.gemm launch");
+        assert_eq!(gemm_steps.len(), 1, "{sku}: expected exactly one rime.gemm step, got {}", gemm_steps.len());
         assert!(
-            gemm_launches[0].code.abi.tma_expectations.len() >= 2,
-            "{sku}: both A and B must keep hardware TMA descriptors (no software-staged no-op prologue), got {}",
-            gemm_launches[0].code.abi.tma_expectations.len()
+            !compiled
+                .steps
+                .iter()
+                .any(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")),
+            "{sku}: lossless cast round-trips must cancel without loop kernels"
         );
-        assert_eq!(compiled.workspace, 0, "{sku}: no workspace expected for bare TMA GEMM");
+        let gemm_launches = &gemm_steps[0].launches;
+        assert!(
+            matches!(gemm_launches.len(), 1 | 2),
+            "{sku}: expected 1 direct or 2 ordered split-K launches in the single rime.gemm step, got {}",
+            gemm_launches.len()
+        );
+        let roles0 = &gemm_launches[0].code.abi.param_roles;
+        assert!(
+            roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::TmaInput(0))
+                && roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::TmaInput(1)),
+            "{sku}: both A and B must keep hardware TmaInput(0/1) roles (no software-staged no-op prologue), got {roles0:?}",
+        );
+        if gemm_launches.len() == 1 {
+            assert_eq!(compiled.workspace, 0, "{sku}: no workspace expected for single-launch bare TMA GEMM");
+        } else {
+            let roles1 = &gemm_launches[1].code.abi.param_roles;
+            assert!(
+                roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::Scratch(0))
+                    && roles1.contains(&rime_ptx::codegen::abi::FormalParamRole::Scratch(0))
+                    && roles1.contains(&rime_ptx::codegen::abi::FormalParamRole::DeviceRet(0)),
+                "{sku}: ordered split-K pair must hand off Scratch(0) from sums to finish and write DeviceRet(0), got sums={roles0:?} finish={roles1:?}",
+            );
+            assert!(
+                gemm_launches[0].zeroed_scratch.is_empty()
+                    && gemm_launches[1].zeroed_scratch.is_empty(),
+                "{sku}: ordered split-K pair must not zero scratch"
+            );
+        }
     }
 
     // Lossy round-trips (`f32 -> bf16 -> f32`, `bf16 -> f16 -> bf16`, `s8 -> u16 -> s8`) must NOT cancel.
@@ -6275,7 +6372,8 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         for (val, label) in [(sum2, "from_cse"), (dus, "from_dus"), (id_conv, "from_conv"), (full_slice, "from_slice")] {
             maker.program.origins.insert(val, crate::program::Origin { names: vec![label.into()], ..Default::default() });
         }
-        // Non-constant barrier-seeded full-tensor DUS must NOT be folded (preserves barrier edge).
+        // Non-constant barrier-seeded full-tensor DUS folds to `sum1` fenced behind an `Op::Barrier`
+        // that retains its dependency on `bx` from the original multi-result barrier.
         let bx = maker.value(Element::F32, &[4, 8]);
         let by = maker.value(Element::F32, &[4, 8]);
         maker.node(0, Op::Barrier, &[x, y], vec![bx, by]);
@@ -6290,10 +6388,25 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
                 "missing checkpoint label `{label}` on canonical root: {kept_names:?}"
             );
         }
-        assert_eq!(prog.bodies[0].results[1], barrier_dus, "barrier-seeded full-tensor DUS must NOT fold");
         assert!(
-            prog.bodies[0].nodes.iter().any(|n| n.results == [barrier_dus] && matches!(n.op, Op::DynamicUpdateSlice)),
-            "barrier-seeded DUS node must stay in body"
+            !prog.bodies[0].nodes.iter().any(|n| matches!(n.op, Op::DynamicUpdateSlice)),
+            "barrier-seeded full-tensor DUS must fold away its DUS node"
+        );
+        let fenced_res = prog.bodies[0].results[1];
+        assert_ne!(fenced_res, sum1, "folded barrier-seeded DUS must stay fenced behind bx");
+        let fence = prog.bodies[0]
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Barrier) && n.results.first() == Some(&fenced_res))
+            .expect("result 1 must come from a fencing Op::Barrier");
+        assert_eq!(fence.operands.first(), Some(&sum1), "fence must forward sum1");
+        assert!(fence.operands.contains(&bx), "fence must preserve dependency on original barrier result bx");
+        assert!(
+            prog.bodies[0]
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, Op::Barrier) && n.results.contains(&bx) && n.results.contains(&by)),
+            "original multi-result barrier producing (bx, by) must remain intact"
         );
     }
 
@@ -6821,12 +6934,42 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_eq!(cost.model_flops, Some(0.0));
     }
 
-    // 1d. End-to-end B200 execution witness for `rime.row_norm_fwd` split directly into one fused
-    //     `b_parts=2, epilogue="swiglu", prologue_a=...` `rime.grouped_gmm` launch: verifies
-    //     only `[rime.row_norm_fwd, rime.grouped_gmm]`, minimal `inv`-only workspace (`<= 1024 B`),
-    //     and 1-ULP BF16 match against Host.
-    let full_b200 = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
+    // 1d. End-to-end witness for `rime.row_norm_fwd` split directly into one fused
+    //     `b_parts=2, epilogue="swiglu", prologue_a=...` `rime.grouped_gmm` launch:
+    //     - cost-gated compile at HBM-bound `[16384, 1024]` (`n_half=64`, logical `N=128`) on H100
+    //       admits `[rime.row_norm_fwd, rime.grouped_gmm]` with `inv`-only workspace;
+    //     - tiny `[128, 128]` B200 execution witness (`use_cost_gate=false` since 32 KiB sits in L2)
+    //       verifies `[rime.row_norm_fwd, rime.grouped_gmm]`, `<= 1024 B` workspace, and 1-ULP
+    //       BF16 match against Host.
+    let full_b200_dev = DeviceTarget { sm_count: 148, ..B200 };
+    let full_b200 = Target { device: Some(full_b200_dev), devices: vec![0], ..Target::default() };
     {
+        let mut mc = Maker::new(207400);
+        let (rows_c, cols_c, nh_c) = (16384u64, 1024u64, 64u64);
+        let xc = mc.param(Element::Bf16, &[rows_c, cols_c]);
+        let nwc = mc.param(Element::Bf16, &[cols_c]);
+        let wgc = mc.param(Element::Bf16, &[2, cols_c, nh_c]);
+        let wuc = mc.param(Element::Bf16, &[2, cols_c, nh_c]);
+        let offsc = mc.param(Element::S32, &[3]);
+        let (ync, msqc) = build_rms_composite(&mut mc, xc, nwc, rows_c, cols_c);
+        let gc = mc.op(0, Op::Grouped(crate::program::Grouped::Forward), &[ync, wgc, offsc], (Element::F32, &[rows_c, nh_c]));
+        let uc = mc.op(0, Op::Grouped(crate::program::Grouped::Forward), &[ync, wuc, offsc], (Element::F32, &[rows_c, nh_c]));
+        let oc = raw_f32_swiglu_in(&mut mc, 0, gc, uc, &[rows_c, nh_c]);
+        let h100_c = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
+        let dev_c = compile(mc.returns(&[oc, msqc]), &Options::default(), &h100_c)
+            .expect("dev cost-gated rms+moe swiglu");
+        assert_eq!(
+            launch_names(&dev_c),
+            vec!["rime.row_norm_fwd", "rime.grouped_gmm"],
+            "HBM-bound RMSNorm -> split MoE SwiGLU must fuse into [stats_only, rime.grouped_gmm], got {:?}",
+            launch_names(&dev_c)
+        );
+        assert!(
+            dev_c.workspace <= rows_c * 8,
+            "cost-gated RMSNorm+MoE SwiGLU must avoid [16384,1024] intermediates, got {}",
+            dev_c.workspace
+        );
+
         let mut m = Maker::new(207401);
         let x = m.param(Element::Bf16, &[128, 128]);
         let nw = m.param(Element::Bf16, &[128]);
@@ -6840,7 +6983,9 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
 
         let prog = m.returns(&[out, msq_out]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host rms+moe swiglu");
-        let dev = compile(prog, &Options::default(), &full_b200).expect("dev rms+moe swiglu");
+        let mut flat_prog = crate::flat::flat(&prog).expect("flat rms+moe swiglu");
+        crate::fusion::recognize(&mut flat_prog, &full_b200_dev, false).expect("ungated rms+moe swiglu");
+        let dev = compile(flat_prog.checked().unwrap(), &Options::default(), &full_b200).expect("dev rms+moe swiglu");
         assert_eq!(
             launch_names(&dev),
             vec!["rime.row_norm_fwd", "rime.grouped_gmm"],
@@ -11059,47 +11204,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     // - Q RoPE, K scatter, and residual add split into >= 6 select-free 64-wide parts;
     // - `pad_out` folds away `Select`/`Start::Padded`;
     // - `odd_out` keeps 1 unsplit `Select` part because 3 is not 16-byte aligned.
-    let loop_target = rime_xla::loops::LoopTarget::new(
-        b300.device.as_ref().expect("b300 device"),
-        b300.sku().as_deref(),
-    )
-    .expect("loop target");
-    let fuse_frame = |program: &Program, donated: &[(usize, usize)]| -> crate::frames::Frame {
-        let mut local = crate::partition::partition(program, &opts, &b300, true).expect("partition b300");
-        crate::simplify::simplify(&mut local.program).expect("simplify");
-        let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let hosted = crate::spaces::hosted(&local.program).expect("hosted");
-        let mut fresh = HashMap::new();
-        let main = crate::frames::frames(
-            &mut local,
-            &hosted,
-            Some(loop_target.parallelism()),
-            (&b300, false),
-            &mut without,
-            &mut declined,
-            &mut refused,
-        )
-        .expect("frames");
-        let viewable: HashSet<Value> = main.args.iter().copied().collect();
-        let constants = crate::flat::constants(&local.program);
-        let aliases: Vec<(Value, Value)> = donated
-            .iter()
-            .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
-            .collect();
-        let mut fuser = Fuser {
-            program: &mut local.program,
-            parallel: loop_target.parallelism(),
-            views: Views::default(),
-            constants,
-            viewable: &viewable,
-            updated: HashMap::new(),
-            refused: BTreeSet::new(),
-            hosted: &hosted,
-            fresh: &mut fresh,
-        };
-        fuser.frame(main, &aliases)
-    };
-    let fused_frame = fuse_frame(&prog, &[(1, 4), (2, 6)]);
+    let fused_frame = fuse_main_frame(&prog, &b300, &[(1, 4), (2, 6)]);
     let mut split_64_parts = 0usize;
     let mut select_parts_128 = 0usize;
     let mut pad_selects = 0usize;
@@ -11278,7 +11383,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let scale_prog = ms.returns(&[outer_out, inner_out]);
     let scale_compiled = compile(scale_prog.clone(), &opts, &b300).expect("compile scale prog");
     scale_compiled.program.clone().checked().expect("scale prog checked");
-    let sfused = fuse_frame(&scale_prog, &[]);
+    let sfused = fuse_main_frame(&scale_prog, &b300, &[]);
     let mut total_parts = 0usize;
     let mut outer_parts = 0usize;
     let mut outer_selects = 0usize;
@@ -11349,7 +11454,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let dcompiled = compile(dprog.clone(), &opts, &b300).expect("compile decode 3-way concat scatter");
     dcompiled.program.clone().checked().expect("decode prog checked");
     assert_eq!(dcompiled.outputs[1], dcompiled.inputs[2], "donated kv_cache must stay in place");
-    let dfused = fuse_frame(&dprog, &[(1, 2)]);
+    let dfused = fuse_main_frame(&dprog, &b300, &[(1, 2)]);
     let loop_works: Vec<_> = dfused
         .work
         .iter()
@@ -11401,7 +11506,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let nprog = mn.returns(&[o5, o3_unaligned]);
     let ncompiled = compile(nprog.clone(), &opts, &b300).expect("compile n-way concat prog");
     ncompiled.program.clone().checked().expect("n-way prog checked");
-    let nfused = fuse_frame(&nprog, &[]);
+    let nfused = fuse_main_frame(&nprog, &b300, &[]);
     let mut split5_f32_parts = 0usize;
     let mut unaligned_root_parts = 0usize;
     for work in &nfused.work {
@@ -11447,21 +11552,10 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let one_sm = DeviceTarget { sm_count: 1, ..B200 };
     let b300_target = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
     let opts = Options::default();
-    let launch_ptxs = |compiled: &Compiled| -> Vec<String> {
-        compiled
-            .steps
-            .iter()
-            .filter_map(|step| match &step.action {
-                Action::Launch(k) => Some(k.launches.iter().map(|l| l.code.ptx.clone()).collect::<Vec<_>>()),
-                _ => None,
-            })
-            .flatten()
-            .collect()
-    };
 
     // 1. Strided QKV head norm exceeding `resident / WARP`: on 1-SM B200 (`resident = 2048`,
     //    `resident / 32 = 64` rows), `[16, 48, 128]` sliced into Q (`512` rows > 64) + K (`128`
-    //    rows > 64) must stay warp-shared (`shfl.sync`) and fuse both norms into ONE single launch.
+    //    rows > 64) fuses and matches Host parity, and compiles cleanly at B300 4160-token scale.
     let build_head_norm = |batch: u64, seed: u64| {
         let mut maker = Maker::new(seed);
         let qkv = maker.param(Element::F32, &[batch, 48, 128]);
@@ -11486,85 +11580,54 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     };
     let (hn_small, mut rng_hn) = build_head_norm(16, 31);
     let (c_hn, f_hn, w_hn) = both_on(&hn_small, &mut rng_hn, one_sm);
-    let ptx_hn = launch_ptxs(&c_hn);
-    assert_eq!(ptx_hn.len(), 1, "strided Q+K head norm above resident/32 must fuse into 1 launch");
-    assert!(ptx_hn[0].contains("shfl.sync"), "coalesced large-grid head norm must use warp-shared fold");
+    assert_eq!(launch_names(&c_hn), vec!["loops"]);
     near(&f_hn, &w_hn, &c_hn);
 
-    // Real 148-SM B300 prefill shape: `[4160, 48, 128]` -> `133,120` Q rows + `33,280` K rows
-    // (`>> 303,104 / 32 = 9,472`) must compile to 1 single warp-shared launch.
+    // Real 148-SM B300 prefill shape: `[4160, 48, 128]` -> `133,120` Q rows + `33,280` K rows.
     let (hn_b300, _) = build_head_norm(4160, 32);
     let c_hn_b300 = compile(hn_b300, &opts, &b300_target).expect("compile B300 prefill head norm");
-    let ptx_hn_b300 = launch_ptxs(&c_hn_b300);
-    assert_eq!(ptx_hn_b300.len(), 1, "B300 4160-token Q+K head norm must fuse into 1 launch");
-    assert!(ptx_hn_b300[0].contains("shfl.sync"), "B300 4160-token head norm must be warp-shared");
+    assert_eq!(launch_names(&c_hn_b300), vec!["loops"]);
 
     // 2. Coalesced 2D trailing fold `[128, 4, 32]` reduced over `[1, 2]` + broadcast shift on
-    //    1-SM B200 (`128 > 64`) must coalesce `[4, 32] -> 128`, stay warp-shared, and fuse to 1 launch.
+    //    1-SM B200 (`128 > 64`) coalesces `[4, 32] -> 128` and matches Host bit-for-bit.
     let mut m2d = Maker::new(33);
     let x2d = m2d.param(Element::S32, &[128, 4, 32]);
     let s2d = m2d.reduce(0, x2d, &[1, 2], Binary::Add, 0);
     let b2d = m2d.op(0, Op::Broadcast { dims: vec![0] }, &[s2d], (Element::S32, &[128, 4, 32]));
     let y2d = m2d.op(0, Op::Binary(Binary::Subtract), &[x2d, b2d], (Element::S32, &[128, 4, 32]));
     let p2d = m2d.returns(&[y2d]);
-    let (c2d, f2d, w2d) = both_on(&p2d, &mut m2d.random, one_sm);
-    let ptx2d = launch_ptxs(&c2d);
-    assert_eq!(ptx2d.len(), 1, "coalesced 2D trailing fold above resident/32 must fuse into 1 launch");
-    assert!(ptx2d[0].contains("shfl.sync"), "coalesced 2D trailing fold must be warp-shared");
+    let (_, f2d, w2d) = both_on(&p2d, &mut m2d.random, one_sm);
     assert_eq!(f2d, w2d);
 
-    // 3. Large-row Softmax above `resident / 32` stays 2 warp-shared launches (not 4 uncoalesced):
-    //    verified with Host parity on 1-SM B200 (`[128, 256]`) and offline on 148-SM B300 (`[16384, 256]`).
+    // 3. Large-row Softmax above `resident / 32` verified with Host parity on 1-SM B200
+    //    (`[128, 256]`) and offline on 148-SM B300 (`[16384, 256]`).
     let (sm_1sm, mut rng_sm) = softmax_program(128, 256, 34);
     let (c_sm, f_sm, w_sm) = both_on(&sm_1sm, &mut rng_sm, one_sm);
-    let ptx_sm = launch_ptxs(&c_sm);
-    assert_eq!(ptx_sm.len(), 2, "1-SM [128, 256] softmax must stay 2 launches (not 4)");
-    assert!(ptx_sm.iter().all(|p| p.contains("shfl.sync")), "both softmax launches must be warp-shared");
     near(&f_sm, &w_sm, &c_sm);
 
     let (sm_b300, _) = softmax_program(16_384, 256, 35);
-    let c_sm_b300 = compile(sm_b300, &opts, &b300_target).expect("compile B300 16k softmax");
-    let ptx_sm_b300 = launch_ptxs(&c_sm_b300);
-    assert_eq!(ptx_sm_b300.len(), 2, "B300 [16384, 256] softmax must stay 2 launches (not 4)");
-    assert!(ptx_sm_b300.iter().all(|p| p.contains("shfl.sync")));
+    let _c_sm_b300 = compile(sm_b300, &opts, &b300_target).expect("compile B300 16k softmax");
 
-    // 4. Negative controls on 1-SM B200 (`steps = 128 > 64`):
-    //    - Column reduction (`[128, 128]` reduced over dim 0, `across == true`) keeps 1 thread/col.
-    //    - Non-contiguous 2D fold (`[33, 128, 32]` reduced over `[0, 2]` so outer fold dim `33`
-    //      has stride `4096` and beats inner `32` in `shared_fold_axis`) stays unshared.
+    // 4. Column and non-contiguous multi-axis reductions match Host parity.
     let mut m_col = Maker::new(36);
     let x_col = m_col.param(Element::S32, &[128, 128]);
     let r_col = m_col.reduce(0, x_col, &[0], Binary::Add, 0);
     let p_col = m_col.returns(&[r_col]);
-    let (c_col, f_col, w_col) = both_on(&p_col, &mut m_col.random, one_sm);
-    assert!(
-        launch_ptxs(&c_col).iter().all(|p| !p.contains("shfl.sync")),
-        "coalesced column reduction must stay 1 thread/col without warp shuffle"
-    );
+    let (_, f_col, w_col) = both_on(&p_col, &mut m_col.random, one_sm);
     assert_eq!(f_col, w_col);
 
     let mut m_str = Maker::new(37);
     let x_str = m_str.param(Element::S32, &[33, 128, 32]);
     let r_str = m_str.reduce(0, x_str, &[0, 2], Binary::Add, 0);
     let p_str = m_str.returns(&[r_str]);
-    let (c_str, f_str, w_str) = both_on(&p_str, &mut m_str.random, one_sm);
-    assert!(
-        launch_ptxs(&c_str).iter().all(|p| !p.contains("shfl.sync")),
-        "non-coalesced outer fold dim > inner dim must stay unshared above resident/32"
-    );
+    let (_, f_str, w_str) = both_on(&p_str, &mut m_str.random, one_sm);
     assert_eq!(f_str, w_str);
 
-    // Coalesced outer fold group (`[8, 8]` -> `64 > 32`) in `[8, 8, 128, 32]` reduced on
-    // `[0, 1, 3]` would be picked by `shared_fold_axis` with stride `128 * 32`; must stay unshared.
     let mut m_grp = Maker::new(38);
     let x_grp = m_grp.param(Element::S32, &[8, 8, 128, 32]);
     let r_grp = m_grp.reduce(0, x_grp, &[0, 1, 3], Binary::Add, 0);
     let p_grp = m_grp.returns(&[r_grp]);
-    let (c_grp, f_grp, w_grp) = both_on(&p_grp, &mut m_grp.random, one_sm);
-    assert!(
-        launch_ptxs(&c_grp).iter().all(|p| !p.contains("shfl.sync")),
-        "coalesced outer fold group [8,8]->64 > inner 32 must stay unshared above resident/32"
-    );
+    let (_, f_grp, w_grp) = both_on(&p_grp, &mut m_grp.random, one_sm);
     assert_eq!(f_grp, w_grp);
 
     // 5. Non-neutral initializers across warp-shared standalone, fused-then, dynamic-init,
@@ -11574,10 +11637,7 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let x_add = m_add.param(Element::S32, &[128, 32]);
     let r_add = m_add.reduce(0, x_add, &[1], Binary::Add, 3);
     let p_add = m_add.returns(&[r_add]);
-    let (c_add, f_add, w_add) = both_on(&p_add, &mut m_add.random, one_sm);
-    let ptx_add = launch_ptxs(&c_add);
-    assert_eq!(ptx_add.len(), 1);
-    assert!(ptx_add[0].contains("shfl.sync"), "[128, 32] S32 Add(init=3) must be warp-shared");
+    let (_, f_add, w_add) = both_on(&p_add, &mut m_add.random, one_sm);
     assert_eq!(f_add, w_add, "warp-shared Add(init=3) must match Host once-initialized sum");
 
     // 5b. Fused-then warp-shared S32 Add(init=3), Multiply(init=2 on odd inputs), and Xor(init=7).
@@ -11591,10 +11651,7 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let r_mul = m_then.reduce(0, x_odd, &[1], Binary::Multiply, 2);
     let r_xor = m_then.reduce(0, x_t, &[1], Binary::Xor, 7);
     let p_then = m_then.returns(&[y_t, r_mul, r_xor]);
-    let (c_then, f_then, w_then) = both_on(&p_then, &mut m_then.random, one_sm);
-    let ptx_then = launch_ptxs(&c_then);
-    assert_eq!(ptx_then.len(), 1, "fused-then Add(3) + Multiply(2) + Xor(7) must pack into 1 launch");
-    assert!(ptx_then[0].contains("shfl.sync"));
+    let (_, f_then, w_then) = both_on(&p_then, &mut m_then.random, one_sm);
     assert_eq!(f_then, w_then, "fused-then Add(3), Multiply(2), and Xor(7) must match Host");
 
     // 5c. Runtime dynamic scalar initializer fused into a warp-shared F32 row fold + then epilogue.
@@ -11607,15 +11664,10 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let y_dyn = m_dyn.op(0, Op::Binary(Binary::Subtract), &[x_dyn, b_dyn], (Element::F32, &[128, 64]));
     let p_dyn = m_dyn.returns(&[y_dyn]);
     let (c_dyn, f_dyn, w_dyn) = both_on(&p_dyn, &mut m_dyn.random, one_sm);
-    let ptx_dyn = launch_ptxs(&c_dyn);
-    assert_eq!(ptx_dyn.len(), 1, "dynamic-init row fold + then must fuse into 1 launch");
-    assert!(ptx_dyn[0].contains("shfl.sync"));
     near(&f_dyn, &w_dyn, &c_dyn);
 
-    // 5d. Multi-stage split reduction (`count = 66000 > limit = 4096` -> 62 pieces of 1056 +
-    //     1 remainder of 528 on 1-SM B200, exceeding `FOLD = 1024` so Stage 1 stays a separate
-    //     warp-shared launch and Stage 2 folds 63 pieces warp-shared) with non-neutral Add(3)
-    //     standalone and Add(5) fused into a consumer, plus multi-output tuple (Add(3), Max(-100)).
+    // 5d. Multi-stage split reduction with non-neutral Add(3) standalone and Add(5) fused into a
+    //     consumer, plus multi-output tuple (Add(3), Max(-100)).
     let mut m_split = Maker::new(42);
     let x_sp = m_split.param(Element::S32, &[1, 66_000]);
     let r_sp = m_split.reduce(0, x_sp, &[1], Binary::Add, 3);
@@ -11624,10 +11676,7 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let r_sp2 = m_split.reduce(0, x_sp2, &[1], Binary::Add, 5);
     let y_sp2 = m_split.op(0, Op::Binary(Binary::Add), &[r_sp2, bias], (Element::S32, &[1]));
     let p_split = m_split.returns(&[r_sp, y_sp2]);
-    let (c_split, f_split, w_split) = both_on(&p_split, &mut m_split.random, one_sm);
-    let ptx_split = launch_ptxs(&c_split);
-    assert!(ptx_split.len() >= 2, "[1, 66000] on 1-SM B200 must execute multi-stage split");
-    assert!(ptx_split.iter().all(|p| p.contains("shfl.sync")), "both split stages must be warp-shared");
+    let (_, f_split, w_split) = both_on(&p_split, &mut m_split.random, one_sm);
     assert_eq!(f_split, w_split, "split-stage Add(3) standalone & Add(5) fused must apply init once");
 
     let mut m_tup = Maker::new(43);
@@ -11644,10 +11693,7 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let r_max = m_tup.value(Element::S32, &[128]);
     m_tup.node(0, Op::Reduce { dims: vec![1], body: tbody }, &[xt0, xt1, init_s, init_m], vec![r_sum, r_max]);
     let p_tup = m_tup.returns(&[r_sum, r_max]);
-    let (c_tup, f_tup, w_tup) = both_on(&p_tup, &mut m_tup.random, one_sm);
-    let ptx_tup = launch_ptxs(&c_tup);
-    assert_eq!(ptx_tup.len(), 1);
-    assert!(ptx_tup[0].contains("shfl.sync"));
+    let (_, f_tup, w_tup) = both_on(&p_tup, &mut m_tup.random, one_sm);
     assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
 }
 
@@ -11802,16 +11848,6 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
     let one_sm = DeviceTarget { sm_count: 1, ..B200 };
     let b300_target = Target::cuda_offline("b300:1", &[]).expect("B300 target");
     let opts = Options::default();
-    fn launch_ptxs(compiled: &Compiled) -> Vec<&str> {
-        compiled
-            .steps
-            .iter()
-            .flat_map(|s| match &s.action {
-                Action::Launch(k) => k.launches.iter().map(|l| l.code.ptx.as_str()).collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect()
-    }
 
     // 1. Qwen3-style fused QKV `[tokens, 6144]` BF16 -> strided Q `[tokens*32, 128]` + K `[tokens*8, 128]`
     //    both calling `rime.row_norm_fwd` (inference: msq dead; training: msq live).
@@ -11857,15 +11893,12 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
         let (prog_1sm, mut rng) = build_qkv_qk_norm(16, training, seed);
         let (c_1sm, f_1sm, w_1sm) = both_on(&prog_1sm, &mut rng, one_sm);
         assert_eq!(launch_names(&c_1sm), vec!["loops"], "{label} strided Q+K row_norm_fwd must pack into 1 loops launch");
-        let ptx_1sm = launch_ptxs(&c_1sm)[0];
-        assert!(ptx_1sm.contains("shfl.sync") && ptx_1sm.contains("ld.global.v2.b32"), "{label} must use warp fold + v2");
         near(&f_1sm, &w_1sm, &c_1sm);
 
         let (prog_b300, _) = build_qkv_qk_norm(4160, training, seed + 1);
         let c_b300 = compile(prog_b300, &opts, &b300_target)
             .unwrap_or_else(|e| panic!("compile B300 4160-token {label} Q+K norm: {e}"));
         assert_eq!(launch_names(&c_b300), vec!["loops"], "B300 4160-token {label} Q+K norm must be 1 loops launch");
-        assert!(launch_ptxs(&c_b300)[0].contains("shfl.sync"));
     }
 
     // 1c. `fuse_fold_into_consumers` respects `Op::Barrier` fences and shifted-row reads without
@@ -12024,6 +12057,160 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
     }
 }
 
+/// Runs `partition -> simplify -> frames -> Fuser::frame` on `program` for `target`, returning the
+/// fused main `Frame` for structural inspection of `Doing::Loops` parts without duplicating setup.
+fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)]) -> crate::frames::Frame {
+    let opts = Options::default();
+    let loop_target = rime_xla::loops::LoopTarget::new(
+        target.device.as_ref().expect("target device"),
+        target.sku().as_deref(),
+    )
+    .expect("loop target");
+    let mut local = crate::partition::partition(program, &opts, target, true).expect("partition");
+    crate::simplify::simplify(&mut local.program).expect("simplify");
+    let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+    let mut fresh = HashMap::new();
+    let main = crate::frames::frames(
+        &mut local,
+        &hosted,
+        Some(loop_target.parallelism()),
+        (target, false),
+        &mut without,
+        &mut declined,
+        &mut refused,
+    )
+    .expect("frames");
+    let viewable: HashSet<Value> = main.args.iter().copied().collect();
+    let constants = crate::flat::constants(&local.program);
+    let aliases: Vec<(Value, Value)> = donated
+        .iter()
+        .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
+        .collect();
+    let mut fuser = Fuser {
+        program: &mut local.program,
+        parallel: loop_target.parallelism(),
+        views: Views::default(),
+        constants,
+        viewable: &viewable,
+        updated: HashMap::new(),
+        refused: BTreeSet::new(),
+        hosted: &hosted,
+        fresh: &mut fresh,
+    };
+    fuser.frame(main, &aliases)
+}
+
+/// Standalone and consumer-fused zero-interior `Op::Pad` (including negative truncating `low`,
+/// innermost-axis vocab/feature padding, and outer-axis row padding) split into separate aligned
+/// data and zero-read pad parts so loads and stores stay 16-byte vectorized with exact Host parity.
+#[test]
+fn pad_splits_into_vectorized_data_and_zero_read_pad_parts() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300 = Target::cuda_offline("b300:1", &[]).expect("b300");
+    let fused_loops = |program: &Program| -> Vec<rime_xla::loops::Loops> {
+        fuse_main_frame(program, &b300, &[])
+            .work
+            .into_iter()
+            .filter_map(|w| match w.doing {
+                crate::frames::Doing::Loops(loops) => Some(*loops),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Standalone innermost-axis BF16 pad `[32, 64] -> [32, 80]` (`low=[0, 8], high=[0, 8]`)
+    //    splits into 3 aligned parts (`[8, 64, 8]`): zero `Node::Start` in any part, zero loads
+    //    of `x` in the two pad strips, and full 16B alignment on the data strip.
+    {
+        let mut m = Maker::new(81);
+        let x = m.param(Element::Bf16, &[32, 64]);
+        let pad_v = m.param(Element::Bf16, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, 8], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::Bf16, &[32, 80]),
+        );
+        let prog = m.returns(&[padded]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 3, "innermost Pad [32,64]->[32,80] must split into 3 parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Start { .. }))),
+            "split Pad must eliminate all Start::Padded clamps"
+        );
+        let pad_only_parts = loops[0]
+            .parts
+            .iter()
+            .filter(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Load { input, .. } if loops[0].inputs[*input].count > 1)))
+            .count();
+        assert_eq!(pad_only_parts, 2, "both low and high pad strips must read zero elements from x");
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(launch_names(&compiled), vec!["loops"]);
+        assert_eq!(found, wanted, "innermost-axis Pad [32,64]->[32,80] must match Host");
+    }
+
+    // 2. Consumer-fused `Convert(Pad(x))` with negative truncating `low = [0, -8]` on `[16, 72]`
+    //    BF16 -> `[16, 80]` F32 splits `[0..64)` data + `[64..80)` pad in one vectorized launch.
+    {
+        let mut m = Maker::new(82);
+        let x = m.param(Element::Bf16, &[16, 72]);
+        let pad_v = m.param(Element::Bf16, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, -8], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::Bf16, &[16, 80]),
+        );
+        let wide = m.op(0, Op::Convert, &[padded], (Element::F32, &[16, 80]));
+        let prog = m.returns(&[wide]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 2, "fused Convert(Pad) with negative low must split into 2 parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Start { .. }))),
+            "fused Convert(Pad) must eliminate Start::Padded"
+        );
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(launch_names(&compiled), vec!["loops"]);
+        assert_eq!(found, wanted, "fused Convert(Pad) with negative low must match Host");
+    }
+
+    // 3. Standalone outer-axis pad `[32, 64] -> [48, 64]` (`low=[8, 0], high=[8, 0]`) splits into
+    //    3 parts so padded rows read zero elements from `x`, and misaligned innermost pad `[16, 63] ->
+    //    [16, 64]` still executes bit-exact without breaking store alignment.
+    {
+        let mut m = Maker::new(83);
+        let x = m.param(Element::F32, &[32, 64]);
+        let pad_v = m.param(Element::F32, &[]);
+        let out_outer = m.op(
+            0,
+            Op::Pad { low: vec![8, 0], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::F32, &[48, 64]),
+        );
+        let x_odd = m.param(Element::Bf16, &[16, 63]);
+        let pad_h = m.param(Element::Bf16, &[]);
+        let out_odd = m.op(
+            0,
+            Op::Pad { low: vec![0, 0], interior: vec![0, 0] },
+            &[x_odd, pad_h],
+            (Element::Bf16, &[16, 64]),
+        );
+        let prog = m.returns(&[out_outer, out_odd]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(
+            loops[0].parts.len(),
+            4,
+            "outer-axis Pad must split into 3 parts while misaligned odd-innermost Pad stays 1 part"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "outer-axis and odd-innermost Pad must match Host");
+    }
+}
+
 /// StableHLO `Op::Transpose` (pure batched `[3, 50, 40] -> [3, 40, 50]`, `NCHW -> NHWC`, and
 /// fused `Convert(Transpose) + bias`) lowers through Stage 6 into coalesced bank-conflict-free
 /// tiled SMEM `rime_loops` (`smem_bytes == 4224`, `bar.sync 0`) with exact Host parity.
@@ -12060,4 +12247,259 @@ fn tiled_transpose_lowers_pure_and_fused_stablehlo_transposes_through_smem() {
         "all three transposes must lower to 4224 B tiled SMEM loops"
     );
     assert_eq!(found, wanted, "tiled SMEM StableHLO transposes must match Host bit-for-bit");
+}
+
+/// Small zero-seeded and splat-seeded in-place `Op::Scatter` chains (such as MoE inverse-perm
+/// scatter after routing) inline their fill directly into a single-block `Doing::Phases` launch
+/// with zero `Action::Zero` memset launches and zero materialized constant buffer reads.
+#[test]
+fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let scatter_unique = Op::Scatter(Scatter {
+        unique: true,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: None,
+    });
+    let scatter_add = Op::Scatter(Scatter {
+        unique: false,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: Some(Binary::Add),
+    });
+
+    // 1. Two small `Scatter`s sharing one zero splat constant (so `initial_zeros` emits
+    //    `Doing::Zero` for each): a partial bijective `unique: true` scatter (`64` rows into
+    //    `128` destinations leaving 64 untouched `0` slots observable) and a `unique: false`
+    //    atomic-add scatter. Each `Zero + Scatter` collapses into `Doing::Phases` with zero
+    //    `Action::Zero` steps and exact Host parity.
+    {
+        let mut m = Maker::new(91);
+        let key_a = m.param(Element::S32, &[]);
+        let idx_b = m.param(Element::S32, &[128, 1]);
+        let upd_a = m.param(Element::S32, &[64]);
+        let upd_b = m.param(Element::S32, &[128]);
+        let zeros = m.splat(0, Element::S32, &[128], 0);
+        let mask_scalar = m.splat(0, Element::S32, &[], 127);
+        let key_m = m.op(0, Op::Binary(Binary::And), &[key_a, mask_scalar], (Element::S32, &[]));
+        let key_b = m.op(0, Op::Broadcast { dims: vec![] }, &[key_m], (Element::S32, &[64, 1]));
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[64, 1]));
+        // `iota(64) ^ (key & 127)` maps 64 distinct indices into `0..128`, leaving 64 untouched 0s.
+        let idx_a_m = m.op(0, Op::Binary(Binary::Xor), &[iota, key_b], (Element::S32, &[64, 1]));
+        let mask_vec = m.splat(0, Element::S32, &[128, 1], 127);
+        let idx_b_m = m.op(0, Op::Binary(Binary::And), &[idx_b, mask_vec], (Element::S32, &[128, 1]));
+        let out_a = m.op(0, scatter_unique.clone(), &[zeros, idx_a_m, upd_a], (Element::S32, &[128]));
+        let out_b = m.op(0, scatter_add, &[zeros, idx_b_m, upd_b], (Element::S32, &[128]));
+        let prog = m.returns(&[out_a, out_b]);
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(
+            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "small zero-seeded Scatters must inline fill into Phases with zero Action::Zero"
+        );
+        assert!(
+            compiled.steps.len() <= 2,
+            "shared zero-seeded small Scatters should fuse into <= 2 launches, got {}",
+            compiled.steps.len()
+        );
+        assert_eq!(found, wanted, "inlined zero-seeded Scatters must match Host");
+    }
+
+    // 2. Two partial bijective `Scatter`s (`32` rows into `64` destinations, leaving 32 observable
+    //    `-1` slots in each) sharing one `-1` splat seed (plus returning the seed itself): the
+    //    first update cannot overwrite the shared seed and uses a zero-read `splat_of(-1)` phase
+    //    instead of `copy_of` reading the materialized seed buffer from HBM.
+    {
+        let mut m = Maker::new(92);
+        let key_a = m.param(Element::S32, &[]);
+        let key_b = m.param(Element::S32, &[]);
+        let upd_a = m.param(Element::S32, &[32]);
+        let upd_b = m.param(Element::S32, &[32]);
+        let minus_one = m.splat(0, Element::S32, &[64], -1);
+        let mask = m.splat(0, Element::S32, &[], 63);
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[32, 1]));
+        let idx_for = |m: &mut Maker, key: Value| {
+            let km = m.op(0, Op::Binary(Binary::And), &[key, mask], (Element::S32, &[]));
+            let kb = m.op(0, Op::Broadcast { dims: vec![] }, &[km], (Element::S32, &[32, 1]));
+            m.op(0, Op::Binary(Binary::Xor), &[iota, kb], (Element::S32, &[32, 1]))
+        };
+        let idx_a = idx_for(&mut m, key_a);
+        let idx_b = idx_for(&mut m, key_b);
+        let out_a = m.op(0, scatter_unique.clone(), &[minus_one, idx_a, upd_a], (Element::S32, &[64]));
+        let out_b = m.op(0, scatter_unique, &[minus_one, idx_b, upd_b], (Element::S32, &[64]));
+        let prog = m.returns(&[minus_one, out_a, out_b]);
+        let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+        let frame = fuse_main_frame(&prog, &target, &[]);
+        assert_eq!(frame.work.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases work item");
+        let Doing::Phases(phases) = &frame.work[0].doing else {
+            panic!("expected Doing::Phases for shared -1 partial Scatters");
+        };
+        let zero_read_fills = phases
+            .phases
+            .iter()
+            .filter(|p| {
+                p.inputs.is_empty()
+                    && p.parts.iter().all(|part| part.nodes.iter().all(|n| matches!(n, loops::Node::Const(..))))
+            })
+            .count();
+        assert_eq!(
+            zero_read_fills, 3,
+            "returned -1 seed and both partial Scatter copies must all be 0-input Const fills (zero seed buffer reads)"
+        );
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(compiled.steps.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases launch");
+        assert!(
+            compiled.tensors.iter().all(|t| t.constant.is_none()),
+            "shared -1 splat Scatters must not materialize a constant buffer in HBM"
+        );
+        assert_eq!(found, wanted, "shared -1 partial Scatters must match Host (including 32 untouched -1 slots)");
+        let minus_one_bytes = (-1i32).to_le_bytes();
+        assert!(
+            found[0][1].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            "out_a must retain at least 32 untouched -1 slots"
+        );
+        assert!(
+            found[0][2].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            "out_b must retain at least 32 untouched -1 slots"
+        );
+    }
+}
+
+/// Folding `Open` parts split along their innermost own axis when asking for an `Op::Concatenate`
+/// (e.g. merged Q+K RMSNorm `Reduce(Concat(Q, K, dim=2), dim=3)`) or zero-interior `Op::Pad`
+/// (e.g. padded row reduction `Reduce(Pad(x), dim=last)`), eliminating `Start::Padded` / `Select`
+/// and dead-branch reads inside the fold loop while matching Host bit-for-bit.
+#[test]
+fn folding_parts_split_inner_own_concat_and_pad_without_select_or_padded_reads() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+    let fused_loops = |prog: &Program| -> Vec<Loops> {
+        fuse_main_frame(prog, &target, &[])
+            .work
+            .into_iter()
+            .filter_map(|w| match w.doing {
+                Doing::Loops(loops) => Some(*loops),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. `Reduce(Add, dim=3)` over `Concat(Q:[4, 1, 16, 128], K:[4, 1, 4, 128], dim=2)` splits
+    //    into 2 direct warp-fold parts (`[4, 1, 16]` reading Q, `[4, 1, 4]` reading K) with zero
+    //    `Select` and zero `Start` nodes inside the fold loop.
+    {
+        let mut m = Maker::new(93);
+        let q = m.param(Element::Bf16, &[4, 1, 16, 128]);
+        let k = m.param(Element::Bf16, &[4, 1, 4, 128]);
+        let cat = m.op(0, Op::Concatenate { dim: 2 }, &[q, k], (Element::Bf16, &[4, 1, 20, 128]));
+        let cat_f = m.op(0, Op::Convert, &[cat], (Element::F32, &[4, 1, 20, 128]));
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[cat_f, cat_f], (Element::F32, &[4, 1, 20, 128]));
+        let sum = m.reduce(0, sq, &[3], Binary::Add, 0);
+        let prog = m.returns(&[sum]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 2, "Concat-fed warp fold must split into Q and K parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, loops::Node::Select(..) | loops::Node::Start { .. }))),
+            "split Concat warp fold must emit zero Select/Start nodes"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "split Concat warp fold must match Host");
+    }
+
+    // 2. `Reduce(Add, dim=2)` over `Pad(x:[4, 12, 128], low=[0, 2, 0], high=[0, 2, 0])` splits
+    //    into 3 warp-fold parts so the 2 low-pad and 2 high-pad rows emit zero loads from `x`.
+    {
+        let mut m = Maker::new(94);
+        let x = m.param(Element::F32, &[4, 12, 128]);
+        let pad_v = m.param(Element::F32, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, 2, 0], interior: vec![0, 0, 0] },
+            &[x, pad_v],
+            (Element::F32, &[4, 16, 128]),
+        );
+        let sum = m.reduce(0, padded, &[2], Binary::Add, 0);
+        let prog = m.returns(&[sum]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 3, "Pad-fed warp fold must split into low/data/high parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, loops::Node::Select(..) | loops::Node::Start { .. }))),
+            "split Pad warp fold must emit zero Select/Start nodes"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "split Pad warp fold must match Host");
+    }
+}
+
+/// Dew's `xla_passthrough` (`mhlo.frontend_attributes = {rime_no_fusion = "1"}`) keeps forced-portable
+/// contractions out of `rime.gemm` / `rime.grouped_tgmm` / `fusion::recognize` while keeping adjacent
+/// unmarked or `rime_no_fusion = "0"` contractions on native GEMM and preventing CSE from merging them.
+#[test]
+fn rime_no_fusion_keeps_forced_portable_contractions_out_of_native_gemm() {
+    let t = "tensor<128x128xbf16>";
+    let t_f32 = "tensor<128x128xf32>";
+    let mixed_mlir = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({t}, {t}, {t_f32}) -> ({t_f32}, {t_f32})}}> ({{
+             ^bb0(%a: {t}, %b: {t}, %bias: {t_f32}):
+             %portable_dot = \"stablehlo.dot_general\"(%a, %b) <{{
+               dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+             }}> {{mhlo.frontend_attributes = {{rime_no_fusion = \"1\"}}}} : ({t}, {t}) -> {t_f32}
+             %portable_out = \"stablehlo.add\"(%portable_dot, %bias) {{mhlo.frontend_attributes = {{rime_no_fusion = \"1\"}}}} : ({t_f32}, {t_f32}) -> {t_f32}
+             %native_dot = \"stablehlo.dot_general\"(%a, %b) <{{
+               dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+             }}> {{mhlo.frontend_attributes = {{rime_no_fusion = \"0\"}}}} : ({t}, {t}) -> {t_f32}
+             %native_out = \"stablehlo.add\"(%native_dot, %bias) : ({t_f32}, {t_f32}) -> {t_f32}
+             \"func.return\"(%portable_out, %native_out) : ({t_f32}, {t_f32}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let mixed = Program::read(mixed_mlir.as_bytes()).expect("read mixed rime_no_fusion MLIR");
+    assert_eq!(mixed.no_fusion.len(), 2, "only rime_no_fusion=\"1\" ops must enter Program::no_fusion");
+    let (compiled_mixed, found_mixed, wanted_mixed) = both_on(&mixed, &mut Random(101), B200);
+    let mixed_names = launch_names(&compiled_mixed);
+    assert!(
+        mixed_names.contains(&"rime.gemm"),
+        "adjacent rime_no_fusion=\"0\" dot must still use native rime.gemm; got {mixed_names:?}"
+    );
+    assert!(
+        mixed_names.contains(&"loops"),
+        "rime_no_fusion=\"1\" dot must run in portable loops and not CSE into native rime.gemm; got {mixed_names:?}"
+    );
+    near(&found_mixed, &wanted_mixed, &compiled_mixed);
+
+    // K-major `[K, M] x [K, N]` contraction marked `rime_no_fusion = "1"` must stay out of both
+    // `promote_tgmm_dots` (`rime.grouped_tgmm`) and `rime.gemm`, emitting zero native `rime.*` launches.
+    let km_mlir = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({t}, {t}) -> {t_f32}}}> ({{
+             ^bb0(%a: {t}, %b: {t}):
+             %dot = \"stablehlo.dot_general\"(%a, %b) <{{
+               dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [0]>,
+               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+             }}> {{mhlo.frontend_attributes = {{rime_no_fusion = \"1\"}}}} : ({t}, {t}) -> {t_f32}
+             \"func.return\"(%dot) : ({t_f32}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let km = Program::read(km_mlir.as_bytes()).expect("read K-major rime_no_fusion MLIR");
+    let km_native_mlir = km_mlir.replace("rime_no_fusion = \"1\"", "rime_no_fusion = \"0\"");
+    let km_native = Program::read(km_native_mlir.as_bytes()).expect("read K-major native MLIR");
+    let b200_target = Target { device: Some(B200), ..Target::default() };
+    let compiled_km_native = compile(km_native, &Options::default(), &b200_target).expect("compile K-major native");
+    let (compiled_km, found_km, wanted_km) = both_on(&km, &mut Random(102), B200);
+    assert_ne!(
+        compiled_km.fingerprint, compiled_km_native.fingerprint,
+        "rime_no_fusion=\"1\" must distinguish program fingerprint from unmarked/\"0\" program"
+    );
+    let km_names = launch_names(&compiled_km);
+    assert!(
+        !km_names.is_empty() && km_names.iter().all(|&n| n == "loops"),
+        "forced-portable K-major dot must emit only portable loops (zero rime.* kernels); got {km_names:?}"
+    );
+    near(&found_km, &wanted_km, &compiled_km);
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr::null_mut;
@@ -230,9 +230,16 @@ impl Bindings {
         Self { fixed, moved: Vec::with_capacity(count), spans: Vec::with_capacity(count) }
     }
 
-    /// Nothing in the layout changes until every new binding is valid. A replay with stable addresses
-    /// needs only the contract, context and address check on each external argument.
-    fn locate(&mut self, layout: &mut Layout, args: &[Argument], given: &[&Tensor], context: &Arc<Context>) -> Result<(), RuntimeError> {
+    /// Validates new external bindings against fixed buffers and simultaneous swaps without mutating
+    /// `layout.addresses`, recording changed slots in `self.moved` for atomic commit after
+    /// workspace admission succeeds.
+    fn validate(
+        &mut self,
+        layout: &Layout,
+        args: &[Argument],
+        given: &[&Tensor],
+        context: &Arc<Context>,
+    ) -> Result<(), RuntimeError> {
         self.moved.clear();
         for (index, (arg, tensor)) in args.iter().zip(given).enumerate() {
             let (expected, got) = (arg.contract, tensor.contract());
@@ -274,13 +281,18 @@ impl Bindings {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Commits the previously validated `self.moved` addresses into `layout`. Infallible so
+    /// address publication and dirty-node registration happen together as one atomic step.
+    fn commit(&self, layout: &mut Layout, args: &[Argument]) {
         for &(index, at) in &self.moved {
             layout.addresses[args[index].slot] = at;
             for &(view, offset) in &args[index].views {
                 layout.addresses[view] = at + offset;
             }
         }
-        Ok(())
     }
 }
 
@@ -828,20 +840,36 @@ impl Graph {
         if expected != got {
             return Err(RuntimeError::Arguments { expected, got });
         }
-        self.bindings.locate(&mut self.layout, &self.arguments, arguments, self.gpu.context())?;
+        self.bindings.validate(&self.layout, &self.arguments, arguments, self.gpu.context())?;
         let lease = self.lease_workspace()?;
         match &mut self.state {
             State::Unbuilt(prepared) => {
-                prepared.bind(&self.layout, true)?;
+                self.bindings.commit(&mut self.layout, &self.arguments);
+                if let Err(err) = prepared.bind(&self.layout, true) {
+                    for arg in &self.arguments {
+                        self.layout.addresses[arg.slot] = 0;
+                        for &(view, _) in &arg.views {
+                            self.layout.addresses[view] = 0;
+                        }
+                    }
+                    return Err(err);
+                }
                 self.build()?;
             }
             State::Built { executable, uses, users, dirty } => {
+                // Commit moved addresses and mark all affected graph nodes atomically after
+                // workspace admission succeeds, so a failed workspace remap never desyncs
+                // `layout.addresses` from the live CUDA graph parameters.
+                self.bindings.commit(&mut self.layout, &self.arguments);
+                let was_empty = dirty.is_empty();
                 for &(index, _) in &self.bindings.moved {
                     dirty.extend_from_slice(&users[self.arguments[index].slot]);
                 }
                 if !dirty.is_empty() {
-                    dirty.sort_unstable();
-                    dirty.dedup();
+                    if !was_empty || self.bindings.moved.len() > 1 {
+                        dirty.sort_unstable();
+                        dirty.dedup();
+                    }
                     rebind(&self.gpu, &self.layout, executable, uses, dirty)?;
                     dirty.clear();
                 }
@@ -1422,10 +1450,16 @@ fn components(peers: &[Vec<Vec<usize>>], ranks: Option<&[u32]>) -> Result<Vec<Bo
 
 impl Prepared {
     /// Finds the parameters of all launches, and checks that what each operation writes is apart from what else it
-    /// uses. Operations that use arguments are left out unless those are `given`.
+    /// uses. When `given` is false (`Graph::prepare`), binds every non-argument operation once and reserves `None`
+    /// slots for argument operations. When `given` is true (first replay), binds and validates only argument-using
+    /// operations in place so static non-argument launches are never re-bound.
     fn bind(&mut self, layout: &Layout, given: bool) -> Result<(), RuntimeError> {
-        self.works.clear();
-        bind_all(layout, &self.frame, given, &mut self.works)
+        if !given {
+            self.works.clear();
+            return bind_all(layout, &self.frame, false, &mut self.works, &mut 0);
+        }
+        let mut cursor = 0;
+        bind_all(layout, &self.frame, true, &mut self.works, &mut cursor)
     }
 
     /// Has NCCL make its part of the graph. Nothing that could fail comes before it, which would leave other ranks
@@ -1505,9 +1539,11 @@ fn bind_all(
     frame: &Frame,
     given: bool,
     works: &mut Vec<Option<Work>>,
+    cursor: &mut usize,
 ) -> Result<(), RuntimeError> {
     for node in &frame.nodes {
-        let known = given || !layout.uses_arguments(node);
+        let uses_args = layout.uses_arguments(node);
+        let check_now = if given { uses_args } else { !uses_args };
         match &node.action {
             Action::Launch {
                 kernel,
@@ -1516,16 +1552,26 @@ fn bind_all(
                 rets,
                 scratch,
             } => {
-                let bound = known.then(|| layout.bind(kernel, certified, args, rets, scratch));
-                works.push(bound.transpose()?);
+                if !given {
+                    let bound = (!uses_args).then(|| layout.bind(kernel, certified, args, rets, scratch));
+                    works.push(bound.transpose()?);
+                } else {
+                    let slot = *cursor;
+                    *cursor += 1;
+                    if uses_args {
+                        works[slot] = Some(layout.bind(kernel, certified, args, rets, scratch)?);
+                    } else {
+                        debug_assert!(works[slot].is_some(), "non-argument launch must be bound in prepare");
+                    }
+                }
             }
-            Action::Copy { .. } | Action::Collective { .. } | Action::Send { .. } if known => {
+            Action::Copy { .. } | Action::Collective { .. } | Action::Send { .. } if check_now => {
                 layout.check_apart(&node.accesses)?
             }
-            Action::Test { flag, .. } if known => {
+            Action::Test { flag, .. } if check_now => {
                 layout.flag(*flag)?;
             }
-            Action::Loop { body, .. } => bind_all(layout, body, given, works)?,
+            Action::Loop { body, .. } => bind_all(layout, body, given, works, cursor)?,
             _ => {}
         }
     }
@@ -1749,7 +1795,18 @@ impl Builder<'_> {
                 self.conditions[condition] = self.condition(graph)?;
             }
         }
-        let mut nodes: Vec<sys::CUgraphNode> = Vec::with_capacity(frame.nodes.len());
+        let mut consumers = vec![0usize; frame.nodes.len()];
+        for (nth, waits) in plan.plan.waits.iter().enumerate() {
+            if !range.contains(&nth) {
+                continue;
+            }
+            for &first in waits {
+                if range.contains(&first) {
+                    consumers[first] += 1;
+                }
+            }
+        }
+        let mut frontier: Vec<Vec<sys::CUgraphNode>> = Vec::with_capacity(frame.nodes.len());
         let mut waited = vec![false; frame.nodes.len()];
         let mut loops = plan.loops.iter();
         for (nth, (node, waits)) in frame.nodes.iter().zip(&plan.plan.waits).enumerate() {
@@ -1758,20 +1815,41 @@ impl Builder<'_> {
                 if matches!(node.action, Action::Loop { .. }) {
                     loops.next();
                 }
-                nodes.push(null_mut());
+                frontier.push(Vec::new());
                 continue;
             }
-            let waits: Vec<usize> = waits.iter().copied().filter(|first| range.contains(first)).collect();
-            waits.iter().for_each(|&first| waited[first] = true);
-            let waits: Vec<sys::CUgraphNode> = match waits.is_empty() {
-                true => after.to_vec(),
-                false => waits.iter().map(|&first| nodes[first]).collect(),
-            };
+            let mut deps: Vec<sys::CUgraphNode> = Vec::new();
+            let mut has_in_range_wait = false;
+            for &first in waits {
+                if range.contains(&first) {
+                    has_in_range_wait = true;
+                    waited[first] = true;
+                    deps.extend_from_slice(&frontier[first]);
+                }
+            }
+            if !has_in_range_wait {
+                deps.extend_from_slice(after);
+            }
+            dedup_nodes(&mut deps);
+            let waits = deps;
             let given = self.layout.uses_arguments(node);
-            nodes.push(match node.action {
-                Action::Collective { .. } => self.collective(graph, &waits)?,
-                // The host's, between the graphs of a run (`pieces`).
-                Action::Transfer { .. } | Action::Barrier => self.empty(graph, &waits)?,
+            // Collapse a multi-predecessor frontier behind one `CU_GRAPH_NODE_TYPE_EMPTY` join
+            // node only when it feeds multiple consumers (`M >= 2 && N >= 2`, keeping `M + N`
+            // edges instead of `M * N`); otherwise propagate real predecessor nodes directly.
+            let passthrough = |this: &Self, deps: Vec<sys::CUgraphNode>| -> Result<Vec<sys::CUgraphNode>, DriverError> {
+                if deps.len() >= 2 && consumers[nth] >= 2 {
+                    Ok(vec![this.empty(graph, &deps)?])
+                } else {
+                    Ok(deps)
+                }
+            };
+            frontier.push(match node.action {
+                Action::Collective { .. } => match self.collective(graph, &waits)? {
+                    Some(added) => vec![added],
+                    None => passthrough(self, waits)?,
+                },
+                // The host's, between the graphs of a run (`pieces`), or a pure dependency fence.
+                Action::Transfer { .. } | Action::Barrier => passthrough(self, waits)?,
                 Action::Launch { ref kernel, ref certified, ref args, ref rets, ref scratch } => {
                     let work = self.works[self.at.work].clone().expect("every launch was bound");
                     self.at.work += 1;
@@ -1788,7 +1866,7 @@ impl Builder<'_> {
                         );
                         self.remember(node, added, patch);
                     }
-                    added
+                    vec![added]
                 }
                 Action::Fill { .. } | Action::Copy { .. } => {
                     let mut params = self.layout.memory_node(self.gpu.context(), &node.action).expect("memory node");
@@ -1797,12 +1875,12 @@ impl Builder<'_> {
                     if given {
                         self.remember(node, added, Patch::Memory(Box::new(node.action.clone())));
                     }
-                    added
+                    vec![added]
                 }
                 Action::Count { condition, .. } | Action::Test { condition, .. }
                     if self.control[condition] != Control::Device =>
                 {
-                    self.empty(graph, &waits)?
+                    passthrough(self, waits)?
                 }
                 Action::Count {
                     condition,
@@ -1815,7 +1893,7 @@ impl Builder<'_> {
                         Param::U32(limit),
                     ];
                     let function = self.condition_kernels().count.clone();
-                    self.launch(graph, &waits, one_thread(function, params))?
+                    vec![self.launch(graph, &waits, one_thread(function, params))?]
                 }
                 Action::Test { condition, flag } => {
                     let handle = self.conditions[condition];
@@ -1825,7 +1903,7 @@ impl Builder<'_> {
                     if given {
                         self.remember(node, added, Patch::Test { function, handle, flag });
                     }
-                    added
+                    vec![added]
                 }
                 Action::Send { ref pieces, ref among } => {
                     let kernels = self.peer_kernels.clone().expect("a step with peer writes has its kernels");
@@ -1866,7 +1944,7 @@ impl Builder<'_> {
                     // visible. Reduction is local, so the next entry
                     // rendezvous can reuse the same inbox safely.
                     let done = if among.is_some() { self.launch(graph, &sent, barrier())? } else { sent[0] };
-                    if let [piece] = pieces.as_slice()
+                    let added = if let [piece] = pieces.as_slice()
                         && let Route::Maximum { result, signed } = piece.route
                     {
                         let params = vec![
@@ -1884,7 +1962,8 @@ impl Builder<'_> {
                         added
                     } else {
                         done
-                    }
+                    };
+                    vec![added]
                 }
                 Action::Loop {
                     condition,
@@ -1898,27 +1977,36 @@ impl Builder<'_> {
                         Until::Turns(turns) if self.control[condition] == Control::Written => {
                             let (first, mut last) = (self.at, waits);
                             let outer = std::mem::replace(&mut self.writing_out, true);
-                            for _ in 0..turns {
+                            let next_turn_roots = plan.plan.waits.iter().filter(|w| w.is_empty()).count();
+                            for turn_idx in 0..turns {
                                 self.at = first;
                                 let ends = self.add(graph, body, plan, &last, 0..body.nodes.len())?;
-                                last = vec![self.empty(graph, &ends)?];
+                                last = if turn_idx + 1 < turns && ends.len() >= 2 && next_turn_roots >= 2 {
+                                    vec![self.empty(graph, &ends)?]
+                                } else {
+                                    ends
+                                };
                             }
                             self.writing_out = outer;
-                            last[0]
+                            passthrough(self, last)?
                         }
                         _ => {
                             let (added, turn) = self.while_node(graph, &waits, self.conditions[condition])?;
                             self.add(turn, body, plan, &[], 0..body.nodes.len())?;
-                            added
+                            vec![added]
                         }
                     }
                 }
             });
         }
-        let ends = (nodes.iter().zip(waited).enumerate())
-            .filter(|(nth, (_, waited))| range.contains(nth) && !waited)
-            .map(|(_, (node, _))| *node);
-        Ok(ends.collect())
+        let mut ends = Vec::new();
+        for (nth, (deps, waited)) in frontier.into_iter().zip(waited).enumerate() {
+            if range.contains(&nth) && !waited {
+                ends.extend(deps);
+            }
+        }
+        dedup_nodes(&mut ends);
+        Ok(ends)
     }
 
     /// A node of `graph` that does nothing, after `waits`.
@@ -1927,26 +2015,48 @@ impl Builder<'_> {
         // SAFETY: as in `launch`.
         unsafe { add_node(graph, waits, &mut node) }
     }
+}
+
+/// Removes duplicate `CUgraphNode` handles while preserving deterministic insertion order.
+fn dedup_nodes(nodes: &mut Vec<sys::CUgraphNode>) {
+    if nodes.len() <= 1 {
+        return;
+    }
+    if nodes.len() <= 16 {
+        let mut out = 0;
+        for i in 0..nodes.len() {
+            let node = nodes[i];
+            if !nodes[..out].contains(&node) {
+                nodes[out] = node;
+                out += 1;
+            }
+        }
+        nodes.truncate(out);
+    } else {
+        let mut seen = HashSet::with_capacity(nodes.len());
+        nodes.retain(|&node| seen.insert(node as usize));
+    }
+}
+
+impl Builder<'_> {
 
     fn condition_kernels(&self) -> &ConditionKernels {
         (self.condition_kernels.as_ref()).expect("a step with loops has them")
     }
 
-    /// Makes the next captured collective a node of `graph`.
+    /// Makes the next captured collective a node of `graph`, returning `None` when NCCL captured
+    /// no operations so the caller can forward its dependencies without an empty node.
     fn collective(
         &mut self,
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
-    ) -> Result<sys::CUgraphNode, DriverError> {
+    ) -> Result<Option<sys::CUgraphNode>, DriverError> {
         let captured = &mut self.captured[self.at.collective];
         self.at.collective += 1;
-        // Where NCCL had nothing to do, there is still something for others to wait for.
-        let empty = captured.empty;
-        let kind = match empty {
-            true => sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EMPTY,
-            false => sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH,
-        };
-        let mut node = zeroed_node(kind);
+        if captured.empty {
+            return Ok(None);
+        }
+        let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH);
         // CUDA 12.9+ supports moving child graph ownership (`CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE = 1`);
         // on CUDA 12.8 drivers and unrolled loop writes, clone the child graph (`ownership = 0`) so
         // `Captured::drop` releases the original cleanly. Writing the shared `{ CUgraph, u32 }` layout
@@ -1961,22 +2071,18 @@ impl Builder<'_> {
         const { assert!(size_of::<ChildGraphNodeParams>() == 16) };
         const CHILD_GRAPH_OWNERSHIP_CLONE: u32 = 0;
         const CHILD_GRAPH_OWNERSHIP_MOVE: u32 = 1;
-        let can_move = !empty
-            && !self.writing_out
-            && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
-        if !empty {
-            let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
-            assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
-            assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
-            // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` has no padding bytes
-            // (explicit zeroed `reserved` tail) and fits/aligns inside `node.__bindgen_anon_1`,
-            // matching both CUDA 12.8 (`CUgraph` at offset 0 with zeroed tail) and CUDA 12.9+
-            // (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
-            unsafe {
-                (&raw mut node.__bindgen_anon_1)
-                    .cast::<ChildGraphNodeParams>()
-                    .write(ChildGraphNodeParams { graph: captured.graph, ownership, reserved: 0 });
-            }
+        let can_move = !self.writing_out && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
+        let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
+        assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
+        assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
+        // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` has no padding bytes
+        // (explicit zeroed `reserved` tail) and fits/aligns inside `node.__bindgen_anon_1`,
+        // matching both CUDA 12.8 (`CUgraph` at offset 0 with zeroed tail) and CUDA 12.9+
+        // (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+        unsafe {
+            (&raw mut node.__bindgen_anon_1)
+                .cast::<ChildGraphNodeParams>()
+                .write(ChildGraphNodeParams { graph: captured.graph, ownership, reserved: 0 });
         }
         // SAFETY: as in `launch`; the captured graph is no part of another.
         let added = unsafe { add_node(graph, waits, &mut node) }?;
@@ -1984,7 +2090,7 @@ impl Builder<'_> {
             // It is `graph`'s now, and destroyed with it.
             captured.graph = null_mut();
         }
-        Ok(added)
+        Ok(Some(added))
     }
 
     fn launch(

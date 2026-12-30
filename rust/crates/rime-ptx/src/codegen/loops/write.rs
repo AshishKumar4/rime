@@ -10,7 +10,7 @@ use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
 use super::transpose::{self, TransposePlan};
 use super::{Parallelism, StreamGrid};
-use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
+use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, Unary, reduction};
 use crate::codegen::ir::PtxRegDecl;
 use crate::codegen::legalize::NvidiaTargetFacts;
 
@@ -226,7 +226,8 @@ fn store_vectorizes(
     let per = (VECTOR / ty.bytes()).min(width);
     let alike = store.when.is_none_or(|when| !needs[when].axis);
     let has = if allow_by {
-        store.unique || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32) && per == 4)
+        store.unique
+            || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32) && matches!(per, 2 | 4))
     } else {
         store.by.is_none()
     };
@@ -252,9 +253,32 @@ fn stores_vectorize(
         .all(|store| store_vectorizes(store, outputs, (axis, width), (extents, needs), (true, sums, streaming)))
 }
 
-/// Exact non-folding column vector lane width that [`shares`] selects for a simplified `part`
+/// Widest power-of-two column vector width `<= max_width` along `axis` that satisfies
+/// `stores_vectorize` and keeps `outer * Shares::vectors(extent, width) >= min_threads`
+/// (descending `width -> width/2 -> ... -> 2` instead of dropping straight to scalar `1`).
+fn select_column_lanes(
+    part: &Part,
+    outputs: &[Buffer],
+    (axis, extent, outer): (usize, u64, u64),
+    (extents, max_width): (&[u64], u64),
+    (sums, min_threads): (bool, u64),
+) -> u64 {
+    let mut width = max_width;
+    while width > 1 {
+        if min_threads == 0 || outer.saturating_mul(Shares::vectors(extent, width)) >= min_threads {
+            let vec_needs = needs_of(part, Some(axis), true, width);
+            if stores_vectorize(part, outputs, (axis, width), (extents, &vec_needs), (sums, false)) {
+                return width;
+            }
+        }
+        width /= 2;
+    }
+    1
+}
+
+/// Exact column vector lane width that [`shares`] selects for a simplified `part`
 /// (with `vectorize_non_folding = true`), returning `1` when any store forces scalar emission.
-pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
+fn column_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
     let Some((&extent, prefix)) = part.dims.split_last() else {
         return 1;
     };
@@ -262,14 +286,66 @@ pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffe
     let extents = part.extents();
     let raw_needs = needs_of(part, Some(axis), true, 1);
     let width = column_vector_width(part, (inputs, outputs), (axis, extent), (&extents, &raw_needs));
-    if width == 1 {
-        return 1;
-    }
-    let vec_needs = needs_of(part, Some(axis), true, width);
-    if stores_vectorize(part, outputs, (axis, width), (&extents, &vec_needs), (false, false)) {
-        width
+    select_column_lanes(part, outputs, (axis, extent, 1), (&extents, width), (false, 0))
+}
+
+/// Aligned vector width and largest vectorized input byte count along the innermost fold axis
+/// of `part` (after warp balancing and live-load recheck), returning `(1, 0)` when scalar.
+fn fold_along_width(part: &Part, inputs: &[Buffer], warp: bool) -> (u64, u64) {
+    let Some(fold_spec) = part.fold.as_ref() else {
+        return (1, 0);
+    };
+    let Some(&extent) = fold_spec.dims.last() else {
+        return (1, 0);
+    };
+    let along_fold = part.dims.len() + fold_spec.dims.len() - 1;
+    let extents = part.extents();
+    let reached = part.reached(&fold_spec.next);
+    let raw_needs = needs_of(part, Some(along_fold), true, 1);
+    let live_fold_loads = || {
+        part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
+            Node::Load { input, at } => Some((at, &inputs[*input])),
+            _ => None,
+        })
+    };
+    let width = aligned_vector_width(
+        live_fold_loads().map(|(at, buf)| (at, buf.ty.bytes())),
+        std::iter::empty(),
+        (along_fold, extent),
+        (&extents, &raw_needs),
+    );
+    let width = if warp && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1) {
+        let balanced = warp_balanced_lanes(width, extent);
+        if extent.is_multiple_of(balanced) { balanced } else { width }
     } else {
-        1
+        width
+    };
+    // Re-check live fold-load eligibility at the balanced lane cap (e.g. a 64-element `Pred`
+    // warp fold balances to `lanes = 2`, where `2 * 1 B < 4 B` cannot emit any vector load).
+    let cap = max_pow2_at_most(width);
+    let whole = live_fold_loads()
+        .filter(|(at, buffer)| best_vector_lanes(at, along_fold, buffer.ty.bytes(), cap, &extents, &raw_needs).is_some())
+        .map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes()))
+        .max()
+        .unwrap_or(0);
+    if width > 1 && whole > 0 { (width, whole) } else { (1, 0) }
+}
+
+/// Target-independent vectorization and warp-utilization summary `(col_lanes, fold_lanes,
+/// shared_warp_lanes)` for a simplified `part`, used by `Loops::share_same_grid_parts` to
+/// guarantee merged parts never lose vector width or warp lane utilization.
+pub(super) fn part_vector_profile(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> (u64, u64, u64) {
+    match &part.fold {
+        None => (column_lanes(part, inputs, outputs), 1, 0),
+        Some(fold) if !fold.joined.is_empty() => {
+            let (along, _) = fold_along_width(part, inputs, true);
+            let shared = shared_fold_axis(&fold.dims).map_or(0, |ax| fold.dims[ax]).min(WARP);
+            (1, along, shared)
+        }
+        Some(_) => {
+            let (along, _) = fold_along_width(part, inputs, false);
+            (column_lanes(part, inputs, outputs), along, 0)
+        }
     }
 }
 
@@ -328,52 +404,33 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
             }).max_by_key(|(bytes, _)| *bytes)
         });
         let (largest, stream) = candidates.map_or((largest, None), |(bytes, grid)| (bytes, Some(grid)));
-        let width = stream.map_or(width, |grid| grid.lanes);
-        if stream.is_none()
-            && (width == 1
-                || if part.fold.is_some() {
-                    outer.saturating_mul(Shares::vectors(extent, width)) < device.resident
-                } else {
-                    !vectorize_non_folding
-                })
-        {
+        if let Some(grid) = stream {
+            let width = grid.lanes;
+            let vec_needs = needs_of(part, Some(axis), true, width);
+            let whole = stores_vectorize(part, &loops.outputs, (axis, width), (&extents, &vec_needs), (device.sums, true));
+            return whole.then_some((axis, width, largest, Some(grid)));
+        }
+        if part.fold.is_none() && !vectorize_non_folding {
             return None;
         }
-        let vec_needs = needs_of(part, Some(axis), true, width);
-        let whole = stores_vectorize(part, &loops.outputs, (axis, width), (&extents, &vec_needs), (device.sums, stream.is_some()));
-        whole.then_some((axis, width, largest, stream))
-    });
-    let along_it = fold.and_then(|extent| {
-        let fold_spec = part.fold.as_ref()?;
-        let reached = part.reached(&fold_spec.next);
-        let raw_needs = needs_of(part, Some(along_fold), true, 1);
-        let live_fold_loads = || {
-            part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
-                Node::Load { input, at } => Some((at, &loops.inputs[*input])),
-                _ => None,
-            })
-        };
-        let width = aligned_vector_width(
-            live_fold_loads().map(|(at, buf)| (at, buf.ty.bytes())),
-            std::iter::empty(),
-            (along_fold, extent),
-            (&extents, &raw_needs),
+        let min_threads = if part.fold.is_some() { device.resident } else { 0 };
+        let chosen = select_column_lanes(
+            part,
+            &loops.outputs,
+            (axis, extent, outer),
+            (&extents, width),
+            (device.sums, min_threads),
         );
-        let width = if warp && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1) {
-            let balanced = warp_balanced_lanes(width, extent);
-            if extent.is_multiple_of(balanced) { balanced } else { width }
-        } else {
-            width
-        };
-        // Re-check live fold-load eligibility at the balanced lane cap (e.g. a 64-element `Pred`
-        // warp fold balances to `lanes = 2`, where `2 * 1 B < 4 B` cannot emit any vector load).
-        let cap = max_pow2_at_most(width);
-        let whole = live_fold_loads()
-            .filter(|(at, buffer)| best_vector_lanes(at, along_fold, buffer.ty.bytes(), cap, &extents, &raw_needs).is_some())
-            .map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes()))
-            .max()
-            .unwrap_or(0);
-        (width > 1 && whole > 0 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
+        if chosen <= 1 {
+            return None;
+        }
+        let vec_needs = needs_of(part, Some(axis), true, chosen);
+        let largest = widest(axis, chosen, &vec_needs);
+        Some((axis, chosen, largest, None))
+    });
+    let along_it = fold.and_then(|_| {
+        let (width, whole) = fold_along_width(part, &loops.inputs, warp);
+        (width > 1 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
     });
     let (axis, lanes, folds, streaming) = if let Some(width) = along_it {
         (Some(along_fold), width, true, None)
@@ -434,6 +491,8 @@ enum Known {
     Atom(Atom, u64, bool),
     /// The address of the element that a node loads, or a store stores, in the first step of the vector.
     Address(usize, bool),
+    /// Shared `(operand, step, is_cos)` result for a paired `Sine`/`Cosine` on the same operand.
+    SinCos(usize, u64, bool),
 }
 
 /// What a node depends on.
@@ -455,7 +514,7 @@ fn fold_reg_budget(facts: &NvidiaTargetFacts) -> u64 {
 /// Live 16-bit half-register equivalents occupied by one loaded element of `ty` in `Body::load`:
 /// `Bf16`/`F16` stay packed in `Bank::B16` (1 half-reg), 64-bit values take 2 32-bit regs
 /// (4 half-regs), and all other types unpack into 1 32-bit/predicate register (2 half-regs).
-const fn live_half_regs(ty: Ty) -> u64 {
+pub(super) const fn live_half_regs(ty: Ty) -> u64 {
     match ty {
         Ty::Bf16 | Ty::F16 => 1,
         Ty::S64 | Ty::U64 | Ty::F64 => 4,
@@ -495,6 +554,54 @@ fn then_preissue_loads(part: &Part, roots: &[usize], needs: &[Needs]) -> Vec<usi
         .collect()
 }
 
+/// Direct consumer counts per node in `part` (across node operands, stores, and fold roots),
+/// computed once per part so `half_store_f32` checks single-consumer eligibility in O(1).
+fn node_use_counts(part: &Part) -> Vec<u32> {
+    let mut uses = vec![0u32; part.nodes.len()];
+    let mut bump = |idx: usize| {
+        if let Some(slot) = uses.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+    };
+    for node in &part.nodes {
+        for op in operands(node) {
+            bump(op);
+        }
+    }
+    for store in &part.stores {
+        bump(store.of);
+        if let Some(when) = store.when {
+            bump(when);
+        }
+        for start in store.at.starts() {
+            bump(start);
+        }
+    }
+    if let Some(fold) = &part.fold {
+        for &n in fold.inits.iter().chain(&fold.next).chain(&fold.joined) {
+            bump(n);
+        }
+    }
+    uses
+}
+
+/// Operands that feed both a live `Unary::Sine` and a live `Unary::Cosine` in `part`,
+/// allowing both to share one range reduction and quarter polynomial via `Writer::sincos`.
+fn paired_sincos(part: &Part, uses: &[u32]) -> Vec<bool> {
+    let mut mask = vec![0u8; part.nodes.len()];
+    for (nth, node) in part.nodes.iter().enumerate() {
+        if uses[nth] == 0 {
+            continue;
+        }
+        match node {
+            Node::Unary(Unary::Sine, a) => mask[*a] |= 1,
+            Node::Unary(Unary::Cosine, a) => mask[*a] |= 2,
+            _ => {}
+        }
+    }
+    mask.into_iter().map(|m| m == 3).collect()
+}
+
 /// Register cache carrying unrolled warp-fold loads (`1..=AHEAD` full-warp turns) into a matching
 /// unrolled `then` epilogue (e.g. `D = 64..1024` BF16 Q/K-norm/RMSNorm, `D = 64..512` F32 router
 /// softmax) so shared inputs are read from HBM once within the target SM's register budget.
@@ -506,6 +613,7 @@ struct FoldCache {
     recording: bool,
     preissue_fold: bool,
     preissue_then: bool,
+    cached_half_regs: u64,
     allowed: HashSet<(usize, Index)>,
     regs: HashMap<(u64, usize, Index, u64), String>,
 }
@@ -513,6 +621,7 @@ struct FoldCache {
 pub(super) struct Body<'a> {
     pub(super) out: Writer,
     fold_reg_budget: u64,
+    thread_registers: u32,
     loops: &'a Loops,
     /// The base address of each input and output.
     pub(super) inputs: Vec<String>,
@@ -524,6 +633,8 @@ pub(super) struct Body<'a> {
     part: &'a Part,
     extents: Vec<u64>,
     types: Vec<Ty>,
+    node_uses: Vec<u32>,
+    sincos_paired: Vec<bool>,
     needs: Vec<Needs>,
     axis: Option<usize>,
     lanes: u64,
@@ -879,6 +990,7 @@ impl<'a> Body<'a> {
         let body = Self {
             out,
             fold_reg_budget: fold_reg_budget(facts),
+            thread_registers: facts.thread_registers,
             loops,
             inputs,
             outputs,
@@ -887,6 +999,8 @@ impl<'a> Body<'a> {
             part: &loops.parts[0],
             extents: Vec::new(),
             types: Vec::new(),
+            node_uses: Vec::new(),
+            sincos_paired: Vec::new(),
             needs: Vec::new(),
             axis: None,
             lanes: 1,
@@ -911,6 +1025,8 @@ impl<'a> Body<'a> {
         self.part = part;
         self.extents = part.extents();
         self.types = part.types(&loops.inputs, &loops.scalars)?;
+        self.node_uses = node_use_counts(part);
+        self.sincos_paired = paired_sincos(part, &self.node_uses);
         self.lanes = 1;
         self.needs = needs_of(part, None, true, 1);
         self.known = vec![HashMap::new()];
@@ -1012,6 +1128,8 @@ impl<'a> Body<'a> {
         self.part = part;
         self.extents = part.extents();
         self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
+        self.node_uses = node_use_counts(part);
+        self.sincos_paired = paired_sincos(part, &self.node_uses);
         (self.axis, self.folds) = (shares.axis, shares.folds);
         self.stream_lanes = shares.streaming.map(|grid| grid.lanes);
         self.lanes = shares.lanes;
@@ -1230,6 +1348,7 @@ impl<'a> Body<'a> {
             recording: true,
             preissue_fold,
             preissue_then,
+            cached_half_regs,
             allowed,
             regs: HashMap::new(),
         })
@@ -1307,7 +1426,7 @@ impl<'a> Body<'a> {
         self.known.pop();
     }
 
-    fn emit_stores_once(&mut self, turns: &[bool], count: u64) {
+    fn emit_stores_once(&mut self, turns: &[bool], count: u64, live_cached_half_regs: u64) {
         if turns.iter().all(|&t| t) {
             return;
         }
@@ -1318,7 +1437,7 @@ impl<'a> Body<'a> {
             let first = self.out.op(Bank::Pred, if self.wide { "setp.eq.u64" } else { "setp.eq.u32" }, &[&lane, "0"]);
             self.out.put(format!("@!{first} bra {once};"));
         }
-        self.stores_once(turns, count);
+        self.stores_once(turns, count, live_cached_half_regs);
         self.out.put(format!("{once}:"));
         // What only the first thread of the warp worked out, the others have not.
         if self.warp.is_some() {
@@ -1344,8 +1463,14 @@ impl<'a> Body<'a> {
         let part = self.part;
         // Of those that store at each turn after the fold, the threads of a warp that shares it take every 32nd.
         let turns: Vec<bool> = part.stores.iter().map(|store| self.turns(store)).collect();
-        self.emit_stores_once(&turns, count);
-        if turns.contains(&true) {
+        let has_turns = turns.contains(&true);
+        let live_cached_half_regs = if has_turns {
+            fold_cache.as_ref().map_or(0, |cache| cache.cached_half_regs)
+        } else {
+            0
+        };
+        self.emit_stores_once(&turns, count, live_cached_half_regs);
+        if has_turns {
             self.after_fold(&turns, count, fold_cache);
         }
     }
@@ -1549,6 +1674,8 @@ impl<'a> Body<'a> {
         self.part = part;
         self.extents = part.extents();
         self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
+        self.node_uses = node_use_counts(part);
+        self.sincos_paired = paired_sincos(part, &self.node_uses);
         self.axis = None;
         self.folds = false;
         self.stream_lanes = None;
@@ -1571,18 +1698,80 @@ impl<'a> Body<'a> {
     }
 
     /// The stores that are once for each of `count` steps, those that are not of `turns`.
-    pub(super) fn stores_once(&mut self, turns: &[bool], count: u64) {
+    /// `live_cached_half_regs` accounts for registers already held live across this block
+    /// (`FoldCache` awaiting `after_fold` or tiled transpose SMEM-seeded loads).
+    pub(super) fn stores_once(&mut self, turns: &[bool], count: u64, live_cached_half_regs: u64) {
         let part = self.part;
-        // What it takes from memory that stores go to, before any of them.
-        let in_place = |input: &usize| self.loops.in_place.iter().any(|(_, updated)| updated == input);
-        let old = part.nodes.iter().enumerate().filter(|(nth, node)| {
-            let at_turns = self.needs[*nth].fold || self.needs[*nth].then;
-            matches!(node, Node::Load { input, .. } if in_place(input)) && !at_turns
-        });
-        for (nth, _) in old.collect::<Vec<_>>() {
+        // 1. Mandatory preloads: every `in_place` input must be read before any store writes.
+        let in_place = |input: usize| self.loops.in_place.iter().any(|&(_, updated)| updated == input);
+        let mut preloaded = vec![false; part.nodes.len()];
+        let mut used_half_regs = live_cached_half_regs;
+        let old: Vec<usize> = part
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(nth, node)| {
+                let at_turns = self.needs[nth].fold || self.needs[nth].then;
+                (matches!(node, Node::Load { input, .. } if in_place(*input)) && !at_turns).then_some(nth)
+            })
+            .collect();
+        for nth in old {
+            preloaded[nth] = true;
             let steps = if self.needs[nth].axis { count } else { 1 };
+            used_half_regs = used_half_regs.saturating_add(steps.saturating_mul(live_half_regs(self.types[nth])));
             for step in 0..steps {
                 if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+            }
+        }
+        // 2. Opportunistic latency-hiding preloads: overlap unconditional non-`Start` global loads
+        //    across multi-input compute (e.g. `silu(gate) * up`) and multi-store parts (where PTX
+        //    pointer aliasing otherwise prevents `ptxas` from hoisting later stores' loads above
+        //    earlier stores), strictly bounded by `fold_reg_budget` to preserve occupancy.
+        let active_stores = turns.iter().filter(|&&t| !t).count();
+        let uncond_roots: Vec<usize> = part
+            .stores
+            .iter()
+            .enumerate()
+            .filter(|&(nth, store)| !turns[nth] && store.when.is_none() && store.by.is_none())
+            .flat_map(|(_, store)| store.at.starts().into_iter().chain([store.of]))
+            .collect();
+        if !uncond_roots.is_empty() {
+            let reached = part.reached(&uncond_roots);
+            let budget_half_regs = self.fold_reg_budget.saturating_mul(2);
+            let candidates: Vec<usize> = part
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(nth, node)| {
+                    if !reached[nth] || preloaded[nth] || self.needs[nth].fold || self.needs[nth].then {
+                        return None;
+                    }
+                    let Node::Load { at, .. } = node else {
+                        return None;
+                    };
+                    if at.depends(&|atom| matches!(atom, Atom::Start(..))) {
+                        return None;
+                    }
+                    let already = if is_half(self.types[nth]) {
+                        self.find(&Known::Raw(nth, 0)).is_some()
+                    } else {
+                        self.find(&Known::Node(nth, 0)).is_some()
+                    };
+                    (!already).then_some(nth)
+                })
+                .collect();
+            if candidates.len() > 1 || (candidates.len() == 1 && active_stores > 1) {
+                for nth in candidates {
+                    let steps = if self.needs[nth].axis { count } else { 1 };
+                    let cost = steps.saturating_mul(live_half_regs(self.types[nth]));
+                    if used_half_regs.saturating_add(cost) > budget_half_regs {
+                        continue;
+                    }
+                    used_half_regs = used_half_regs.saturating_add(cost);
+                    for step in 0..steps {
+                        if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+                    }
+                }
             }
         }
         for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| !turns[*nth]) {
@@ -1907,8 +2096,22 @@ impl<'a> Body<'a> {
         (stride, end): (u64, u64),
         steps: u64,
     ) {
+        let held_dep = depends_on_held(self.part);
+        let loads = fold_preissue_loads(self.part, fold, &self.needs, &held_dep);
+        let preissue_half_regs = loads
+            .iter()
+            .map(|&nth| self.load_half_regs(nth, &self.needs, steps))
+            .fold(0u64, u64::saturating_add)
+            .saturating_mul(AHEAD);
+        let accum_half_regs = fold
+            .inits
+            .iter()
+            .map(|&init| steps.saturating_mul(live_half_regs(self.types[init])))
+            .fold(0u64, u64::saturating_add);
+        let preissue =
+            preissue_half_regs.saturating_add(accum_half_regs).div_ceil(2) <= u64::from(self.thread_registers) / 2;
         self.ahead_loop(at, stride, end, |this, ats| {
-            this.fold_unrolled_turns(fold, (banks, sums), axis, ats, steps, true);
+            this.fold_unrolled_turns(fold, (banks, sums), axis, ats, steps, preissue);
         });
     }
 
@@ -2213,11 +2416,9 @@ impl<'a> Body<'a> {
                         | Binary::Divide
                         | Binary::Maximum
                         | Binary::Minimum
-                ) && !self.part.nodes.iter().any(|other| operands(other).contains(&node))
-                    && self.part.stores.iter().filter(|s| s.of == node).count() <= 1 =>
+                ) && self.node_uses[node] <= 1 =>
             {
-                let (a, b) = (self.node(*a, step), self.node(*b, step));
-                self.out.binary(*op, Ty::F32, &a, &b)
+                self.emit_binary(*op, Ty::F32, *a, *b, step)
             }
             _ => self.node(node, step),
         }
@@ -2230,11 +2431,11 @@ impl<'a> Body<'a> {
         let exclusive = by.filter(|_| *unique);
         let atomic = by.filter(|_| !unique);
         // Emit 4-, 8-, or 16-byte vectorized stores (`b32`/`v2.b32`/`v4.b32`/`v2.b64`) whenever
-        // `per` aligns cleanly; atomic reductions stay 4-wide F32 (`red.global.add.v4.f32`).
+        // `per` aligns cleanly; atomic reductions emit 2- or 4-wide F32 (`red.global.add.v{2,4}.f32`).
         let vec_per = if self.vectors && !self.folds {
             self.axis
                 .and_then(|axis| best_vector_lanes(at, axis, ty.bytes(), count, &self.extents, &self.needs))
-                .filter(|&per| atomic.is_none() || (per == 4 && ty == Ty::F32))
+                .filter(|&per| atomic.is_none() || (matches!(per, 2 | 4) && ty == Ty::F32))
         } else {
             None
         };
@@ -2300,8 +2501,8 @@ impl<'a> Body<'a> {
             }
             let statement = if let Some(op) = atomic.and_then(|by| reduction(by, ty)) {
                 if vectors {
-                    // Sums of floats of 32 bits, the only ones that have vectors.
-                    format!("red.global.add.v4.f32 {to}, {{{}}};", values.join(", "))
+                    // Sums of floats of 32 bits, the only ones that have vectors (v2 or v4).
+                    format!("red.global.add.v{per}.f32 {to}, {{{}}};", values.join(", "))
                 } else {
                     format!("red.global.{} {to}, {};", op.text(), values[0])
                 }
@@ -2437,6 +2638,22 @@ impl<'a> Body<'a> {
         register
     }
 
+    fn emit_binary(&mut self, op: Binary, eval_ty: Ty, a: usize, b: usize, step: u64) -> String {
+        let const_b = match self.part.nodes[b] {
+            Node::Const(rhs_ty, bits) => Some((rhs_ty, bits)),
+            _ => None,
+        };
+        let a_reg = self.node(a, step);
+        if let Some(rhs) = const_b
+            && let Some(val) = self.out.binary_const(op, eval_ty, &a_reg, rhs)
+        {
+            val
+        } else {
+            let b_reg = self.node(b, step);
+            self.out.binary(op, eval_ty, &a_reg, &b_reg)
+        }
+    }
+
     /// The register that holds node `node`, in step `step` of the vector.
     fn node(&mut self, node: usize, step: u64) -> String {
         let step = if self.needs[node].axis { step } else { 0 };
@@ -2478,15 +2695,25 @@ impl<'a> Body<'a> {
             // Where the axis is the fold's there is one, which each step takes from the step before it.
             Node::Held(held) => self.held[*held][if self.folds { 0 } else { step as usize }].clone(),
             Node::Beside(held) => self.beside[*held].clone(),
+            Node::Unary(op @ (Unary::Sine | Unary::Cosine), a) if self.sincos_paired[*a] => {
+                let is_cos = *op == Unary::Cosine;
+                if let Some(reg) = self.find(&Known::SinCos(*a, step, is_cos)) {
+                    reg
+                } else {
+                    let of = self.types[*a];
+                    let arg = self.node(*a, step);
+                    let [sin, cos] = self.out.sincos(of, &arg);
+                    self.know(Known::SinCos(*a, step, false), &sin);
+                    self.know(Known::SinCos(*a, step, true), &cos);
+                    if is_cos { cos } else { sin }
+                }
+            }
             Node::Unary(op, a) => {
                 let of = self.types[*a];
                 let a = self.node(*a, step);
                 self.out.unary(*op, of, &a)
             }
-            Node::Binary(op, a, b) => {
-                let (a, b) = (self.node(*a, step), self.node(*b, step));
-                self.out.binary(*op, ty, &a, &b)
-            }
+            Node::Binary(op, a, b) => self.emit_binary(*op, ty, *a, *b, step),
             Node::Compare(op, a, b) => {
                 let of = self.types[*a];
                 let (a, b) = (self.node(*a, step), self.node(*b, step));

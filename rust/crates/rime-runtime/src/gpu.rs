@@ -8,7 +8,7 @@ use cuda_core::{
     Context, DeviceAllocation, DriverError, Event, ForeignOwner, IntoResult, MemPool,
     RawDeviceBuffer, malloc_from_pool_async, sys,
 };
-use rime_ptx::codegen::tma::BufferDType;
+use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::communicator::Network;
 use crate::error::{INVALID_CONTEXT, oom};
@@ -54,6 +54,9 @@ pub struct Gpu {
     tracker: Arc<MemoryTracker>,
     transfers: Arc<Transfers>,
     events: Arc<EventPool>,
+    /// Dedicated never-submitted stream identity for CPU reads of `Space::PinnedHost` tensors,
+    /// distinct from every user stream so read leases exclude all GPU writers (same or other stream).
+    host_read: Arc<Mutex<Option<Arc<cuda_core::Stream>>>>,
 }
 
 /// Peer access belongs to a pool, even if another GPU handle in the
@@ -102,7 +105,18 @@ impl Gpu {
             tracker: Arc::default(),
             transfers: Arc::default(),
             events: Arc::default(),
+            host_read: Arc::default(),
         })
+    }
+
+    fn host_read_stream(&self) -> Result<Arc<cuda_core::Stream>, RuntimeError> {
+        let mut slot = self.host_read.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stream) = slot.as_ref() {
+            return Ok(Arc::clone(stream));
+        }
+        let stream = self.context.new_stream()?;
+        *slot = Some(Arc::clone(&stream));
+        Ok(stream)
     }
 
     /// Has the graphs compiled after this share one workspace, as large as the largest of them needs, which grows and
@@ -355,16 +369,21 @@ impl Gpu {
         })
     }
 
+    fn make_pinned_tensor(&self, contract: BufferContract, bytes: usize, memory: Arc<PinnedMemory>) -> Result<Tensor, RuntimeError> {
+        let host = memory.host.cast::<u8>();
+        let reader = self.host_read_stream()?;
+        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        tensor.set_host(host, reader);
+        tensor.portable = true;
+        Ok(tensor)
+    }
+
     /// A tensor of zeros in the host's memory, pinned and mapped into the device's addresses, which its kernels and
     /// copies reach as they do its own (CUDA's unified addressing).
     pub fn pinned(&self, dtype: BufferDType, dims: &[u64]) -> Result<Tensor, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
         let memory = Self::pinned_memory(&self.context, bytes, Weak::new(), true)?;
-        let host = memory.host.cast::<u8>();
-        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
-        tensor.set_host(host);
-        tensor.portable = true;
-        Ok(tensor)
+        self.make_pinned_tensor(contract, bytes, memory)
     }
 
     /// A tensor in pinned, device-mapped host memory initialized directly from `data` on the CPU
@@ -379,14 +398,10 @@ impl Gpu {
         let (contract, bytes) = contract(dtype, dims)?;
         check_bytes(contract, bytes, size_of_val(data))?;
         let memory = Self::pinned_memory(&self.context, bytes, Weak::new(), false)?;
-        let host = memory.host.cast::<u8>();
         let src = cast_slice(data);
         // SAFETY: `memory` is freshly allocated with `bytes == src.len()` bytes and not yet shared.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), memory.host.cast::<u8>(), bytes) };
-        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
-        tensor.set_host(host);
-        tensor.portable = true;
-        Ok(tensor)
+        self.make_pinned_tensor(contract, bytes, memory)
     }
 
     /// `bytes` bytes of the host's memory that copies from the device's go to, and the host reads: see [`Staging`].

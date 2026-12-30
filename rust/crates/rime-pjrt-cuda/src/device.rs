@@ -568,28 +568,28 @@ impl Memory for CudaMemory {
             return Ok(self.device.ends.delivery(after, |then| then(&[])));
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
-        let (staging, mut work) = if tensor.is_pinned_host() && after.is_ok() {
-            let mut work = lock(&self.device.work);
-            work.release_finished().map_err(failed)?;
-            let direct = {
-                let mut reads = lock(&self.device.reads);
-                tensor.read_pinned_to_host(&mut reads, at, len)
-            };
-            match direct {
-                Ok(Some(bytes)) => {
-                    drop(work);
-                    return Ok(self.device.ends.delivery(after, move |then| then(&bytes)));
+        // For an already-ready `pinned_host` buffer (`after.is_ok()`, after `end_of` released any
+        // prior `work` write lease), lease the pinned source directly without touching the main
+        // `device.work` submission lock, syncing, or double-copying through an intermediate Vec.
+        // Deliver synchronously inside `Delivery` (outside `Buffer::memory`'s lock) and drop the
+        // lease immediately before returning `Event::over(Ok(()))` so subsequent writes/donations
+        // after `read_then` returns never race a background thread.
+        if tensor.is_pinned_host() && after.is_ok() {
+            match tensor.try_lease_pinned_read(at, len) {
+                Ok(Some(lease)) => {
+                    return Ok(Box::new(move |then| {
+                        then(lease.as_slice());
+                        drop(lease);
+                        Event::over(Ok(()))
+                    }));
                 }
                 Ok(None)
-                | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {
-                    (self.device.gpu.transfer_staging(len).map_err(failed)?, work)
-                }
+                | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {}
                 Err(err) => return Err(failed(err)),
             }
-        } else {
-            let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
-            (staging, lock(&self.device.work))
-        };
+        }
+        let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
+        let mut work = lock(&self.device.work);
         staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
         let marker = work.mark().map_err(failed)?;
         drop(work);
@@ -2396,8 +2396,9 @@ mod tests {
             let (pinned, offload) = cuda.duplicate(&other, (0, Space::PinnedHost), &ready).unwrap();
             let (restored, on_device) = cuda.duplicate(&pinned, (device, Space::Device), &offload).unwrap();
             offload.wait().unwrap();
-            // Direct zero-DMA read and ready `start_read` snapshot on `Space::PinnedHost`,
-            // ensuring a later overwrite does not mutate the already-snapshotted `start_read` bytes.
+            // Direct zero-DMA read and ready `start_read` lease on `Space::PinnedHost`:
+            // while the `PinnedReadLease` is live, concurrent GPU writes are rejected; once
+            // delivered synchronously, the lease drops immediately so subsequent writes succeed.
             let mut pin_got = [0; 6];
             pinned.read(1, &mut pin_got).unwrap();
             assert_eq!(pin_got, [device as u8; 6]);
@@ -2405,12 +2406,14 @@ mod tests {
             assert!(pinned.start_read(0, usize::MAX, &Event::over(Ok(()))).is_err());
             let (pin_tell, pin_told) = channel();
             let pin_delivery = pinned.start_read(2, 4, &offload).unwrap();
+            assert!(pinned.write(&[0x55; 8]).is_err(), "active pinned read lease must exclude GPU writes");
+            let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
+            assert!(pin_done.is_ok(), "ready pinned_host delivery completes synchronously and drops its lease");
             let pin_overwrite = pinned.write(&[0x55; 8]).unwrap();
             // Even a safe `Memory` caller passing an already-ready event while `pin_overwrite` is
             // still queued on `work` orders cleanly without racing via lease check + fallback.
             let (after_tell, after_told) = channel();
             let after_delivery = pinned.start_read(0, 4, &Event::over(Ok(()))).unwrap();
-            let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
             let after_done = after_delivery(Box::new(move |bytes| after_tell.send(bytes.to_vec()).unwrap()));
             pin_done.wait().unwrap();
             pin_overwrite.wait().unwrap();
@@ -2620,6 +2623,30 @@ mod tests {
         let (pool_now, pool_most) = held.pool.expect("pool stats");
         assert!(pool_now >= held.in_use && pool_most >= pool_now);
         drop((src, dst, graph));
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device or the stand-in driver"]
+    fn ready_pinned_host_start_read_delivers_without_work_lock_or_staging() {
+        let cuda = Cuda::open().expect("open cuda backend");
+        let dev = cuda.device(0).expect("device 0");
+        let payload: Vec<u8> = (0u8..64).collect();
+        let (mem, ready) = cuda
+            .allocate_from_host(0, Space::PinnedHost, &payload)
+            .expect("pinned host buffer");
+        assert!(ready.is_ok(), "pinned_host allocation is immediately ready");
+        // Hold the main GPU submission lock across the entire async read + delivery so any
+        // attempt by `start_read` to lock `device.work` deadlocks immediately.
+        let _hold_work = lock(&dev.work);
+        let delivery = mem.start_read(8, 24, &ready).expect("start_read ready pinned_host");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        let done = delivery(Box::new(move |bytes| {
+            lock(&sink).extend_from_slice(bytes);
+        }));
+        done.wait().expect("pinned delivery completes without work lock");
+        assert_eq!(*lock(&got), payload[8..32]);
+        drop(_hold_work);
     }
 
     #[test]

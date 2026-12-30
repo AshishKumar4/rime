@@ -3195,17 +3195,12 @@ mod tests {
                 ],
                 ..dyn_buf_spec
             }],
-            scratch_specs: vec![FormalScratchSpec {
-                min_align: 16,
-                size_factors: [
-                    ScratchFactor::GridDim(0),
-                    ScratchFactor::Fixed(512),
-                    ScratchFactor::One,
-                    ScratchFactor::One,
-                ],
-                needs_initialized: false,
-                writes_output: true,
-            }],
+            scratch_specs: vec![FormalScratchSpec::new(
+                16,
+                [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
+                false,
+                true,
+            )],
             allowed_aliases: Vec::new(),
             zeroed_ret_indices: Vec::new(),
             required_block: [128, 1, 1],

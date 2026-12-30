@@ -40,8 +40,8 @@ use std::sync::OnceLock;
 
 pub(crate) use affine::{
     AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, effective_dim_rule,
-    only_reads_from, only_reduces_into, verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
-    verify_reduction_bounds_sound,
+    only_reads_from, only_reduces_into, verify_affine_scratch_coverage,
+    verify_affine_scratch_coverage_classified, verify_reduction_bounds_sound,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
@@ -1722,6 +1722,8 @@ pub(crate) struct Buffer {
     pub(crate) initialized: bool,
     /// Whether this buffer is a kernel-declared scratch workspace (strictly bounds/provenance checked).
     pub(crate) is_scratch: bool,
+    /// Whether this scratch contracts that every byte is written at most once across all threads and clusters.
+    pub(crate) unique_writes: bool,
     /// Whether each of its rows starts where `cp.async` copies from, at a multiple of its smallest copy, wherever the
     /// ABI lets its extents be: registers carry rows that do not.
     pub(crate) async_rows: bool,
@@ -1985,25 +1987,39 @@ impl Bytes {
     }
 }
 
-/// Sparse set of half-open byte intervals `[start, end)` for O(touched ranges) cross-cluster
-/// scratch race detection without allocating full-buffer bitmaps.
+/// Sparse set of half-open byte intervals `[start, end)` for O(touched ranges) scratch race
+/// detection without allocating full-buffer bitmaps. Also records the earliest byte written by two
+/// overlapping intervals so write-once producer contracts (`Buffer::unique_writes`) catch exact
+/// intra-cluster duplicate/cross-lane write overlaps.
 #[derive(Debug, Clone, Default)]
-struct Spans(Vec<(usize, usize)>);
+struct Spans {
+    ranges: Vec<(usize, usize)>,
+    overlap: Option<usize>,
+}
 
 impl Spans {
+    fn note_overlap(&mut self, byte: usize) {
+        self.overlap = Some(self.overlap.map_or(byte, |cur| cur.min(byte)));
+    }
+
     fn insert(&mut self, span: Range<usize>) {
         if span.start >= span.end {
             return;
         }
-        if let Some(last) = self.0.last_mut()
+        if let Some(last) = self.ranges.last_mut()
             && span.start <= last.1
             && last.0 <= span.end
         {
+            let lo = span.start.max(last.0);
+            let hi = span.end.min(last.1);
             last.0 = last.0.min(span.start);
             last.1 = last.1.max(span.end);
+            if lo < hi {
+                self.note_overlap(lo);
+            }
             return;
         }
-        self.0.push((span.start, span.end));
+        self.ranges.push((span.start, span.end));
     }
 
     fn insert_lanes(&mut self, mask: u32, at: &[u64; LANES], bytes: u32) {
@@ -2011,29 +2027,32 @@ impl Spans {
     }
 
     fn normalize(&mut self) {
-        if self.0.len() <= 1 {
+        if self.ranges.len() <= 1 {
             return;
         }
-        self.0.sort_unstable_by_key(|&(s, _)| s);
+        self.ranges.sort_unstable_by_key(|&(s, _)| s);
         let mut write = 0usize;
-        for i in 1..self.0.len() {
-            let (s, e) = self.0[i];
-            if s <= self.0[write].1 {
-                self.0[write].1 = self.0[write].1.max(e);
+        for i in 1..self.ranges.len() {
+            let (s, e) = self.ranges[i];
+            if s <= self.ranges[write].1 {
+                if s < self.ranges[write].1 {
+                    self.note_overlap(s);
+                }
+                self.ranges[write].1 = self.ranges[write].1.max(e);
             } else {
                 write += 1;
-                self.0[write] = (s, e);
+                self.ranges[write] = (s, e);
             }
         }
-        self.0.truncate(write + 1);
+        self.ranges.truncate(write + 1);
     }
 
     /// First overlapping byte between two normalized interval lists.
     fn first_intersection(&self, other: &Self) -> Option<usize> {
         let (mut i, mut j) = (0, 0);
-        while i < self.0.len() && j < other.0.len() {
-            let (a0, a1) = self.0[i];
-            let (b0, b1) = other.0[j];
+        while i < self.ranges.len() && j < other.ranges.len() {
+            let (a0, a1) = self.ranges[i];
+            let (b0, b1) = other.ranges[j];
             let lo = a0.max(b0);
             if lo < a1.min(b1) {
                 return Some(lo);
@@ -2051,14 +2070,17 @@ impl Spans {
     /// the same translation, so normalized spans stay ordered.
     fn translated(&self, by: u64) -> Self {
         let moved = |offset: usize| (offset as u64).wrapping_add(by) as usize;
-        Self(self.0.iter().map(|&(start, end)| (moved(start), moved(end))).collect())
+        Self {
+            ranges: self.ranges.iter().map(|&(start, end)| (moved(start), moved(end))).collect(),
+            overlap: self.overlap.map(moved),
+        }
     }
 
     fn union_with(&mut self, other: &Self) {
-        if other.0.is_empty() {
+        if other.ranges.is_empty() {
             return;
         }
-        self.0.extend_from_slice(&other.0);
+        self.ranges.extend_from_slice(&other.ranges);
         self.normalize();
     }
 }
@@ -2116,12 +2138,18 @@ pub(crate) struct Moves {
     pub(crate) launches: [usize; 2],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScratchRace {
+    CrossCluster(usize),
+    DuplicateWrite(usize),
+}
+
 #[derive(Debug, Clone, Default)]
 struct ScratchClusterAccess {
     any_written: Spans,
     any_read: Spans,
     any_added: Spans,
-    race: Option<usize>,
+    race: Option<ScratchRace>,
 }
 
 /// How an instruction uses bytes of a scratch buffer: reads them, writes them, or adds to them (`red`, `atom`), which
@@ -2137,11 +2165,17 @@ impl ScratchClusterAccess {
     /// Takes in a cluster's bytes `written`, `read` and `added` to, noting the first byte it races on with those before:
     /// one cluster's write of a byte another writes, reads or adds to, or its read of a byte another adds to. Clusters
     /// adding to the same bytes do not race, each add whole.
-    fn merge(&mut self, written: &Spans, read: &Spans, added: &Spans, prior_race: Option<usize>) {
+    fn merge(&mut self, written: &Spans, read: &Spans, added: &Spans, prior_race: Option<ScratchRace>) {
         if self.race.is_none() {
             let before = [(&self.any_written, written), (&self.any_written, read), (&self.any_read, written)];
             let adds = [(&self.any_written, added), (&self.any_read, added), (&self.any_added, written), (&self.any_added, read)];
-            self.race = prior_race.or_else(|| before.into_iter().chain(adds).find_map(|(had, has)| had.first_intersection(has)));
+            self.race = prior_race.or_else(|| {
+                before
+                    .into_iter()
+                    .chain(adds)
+                    .find_map(|(had, has)| had.first_intersection(has))
+                    .map(ScratchRace::CrossCluster)
+            });
         }
         self.any_written.union_with(written);
         self.any_read.union_with(read);
@@ -2257,13 +2291,13 @@ impl Coverage {
         self.pipelines.stores.end_launch(std::mem::take(&mut launch.stores));
     }
 
-    /// First `(buffer_index, byte_offset)` where two distinct clusters raced on a scratch buffer.
-    pub(crate) fn scratch_race(&self, index: usize) -> Option<(usize, usize)> {
+    /// First `(buffer_index, race)` where a scratch buffer experienced a cross-cluster or duplicate-write race.
+    pub(crate) fn scratch_race(&self, index: usize) -> Option<(usize, ScratchRace)> {
         self.launches[index]
             .scratch_access
             .iter()
             .enumerate()
-            .find_map(|(buf, slot)| slot.as_ref()?.race.map(|byte| (buf, byte)))
+            .find_map(|(buf, slot)| slot.as_ref()?.race.map(|race| (buf, race)))
     }
 
     /// The first byte of `buffer` that nothing in launch `index` wrote, unless what it wrote depends on data.
@@ -5006,13 +5040,21 @@ impl<'a> Machine<'a> {
                 w.normalize();
                 r.normalize();
                 a.normalize();
+                // For write-once producer scratches (`unique_writes`), any overlapping intra-cluster
+                // write span violates the disjoint-plane contract at its earliest overlapping byte.
+                let intra_race = self.launch.buffers[buffer]
+                    .unique_writes
+                    .then_some(w.overlap)
+                    .flatten();
                 let clusters = std::iter::once((self.index, 0)).chain(self.followers.offsets(buffer));
                 for (index, by) in clusters {
                     let acc = self.coverage.launches[index].scratch_access[buffer].as_mut().unwrap();
+                    let race = intra_race
+                        .map(|b| ScratchRace::DuplicateWrite((b as u64).wrapping_add(by) as usize));
                     if by == 0 {
-                        acc.merge(w, r, a, None);
+                        acc.merge(w, r, a, race);
                     } else {
-                        acc.merge(&w.translated(by), &r.translated(by), &a.translated(by), None);
+                        acc.merge(&w.translated(by), &r.translated(by), &a.translated(by), race);
                     }
                 }
             }
