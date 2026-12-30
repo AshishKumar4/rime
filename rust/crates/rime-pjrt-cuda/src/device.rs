@@ -24,22 +24,10 @@ use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, 
 use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Rendezvous, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
-/// Minimum CUDA driver version supported by `rime_cuda` (CUDA 12.8 / NVIDIA driver 570+).
-const MIN_CUDA_DRIVER_VERSION: i32 = 12_080;
-
-/// Maps a live CUDA 12.8+ driver version (`cuDriverGetVersion`: `major * 1000 + minor * 10`) to
-/// its maximum supported PTX ISA (`12.8 -> 8.7`, `12.9 -> 8.8`, `13.x -> 9.x`, `14+ -> 10.0`).
-fn driver_ptx_for_cuda_version(version: i32) -> (u16, u16) {
-    let major = version / 1000;
-    let minor = ((version % 1000) / 10).max(0) as u16;
-    match (major, minor) {
-        (12, 8) => (8, 7),
-        (12, 9..) => (8, 8),
-        (13, m) => (9, m),
-        (14.., _) => (10, 0),
-        _ => (8, 7),
-    }
-}
+use crate::cuda_abi::{
+    MIN_CUDA_DRIVER_VERSION, check_driver_floor_ok, checked_row_bytes, collective_element_count,
+    comm_id_byte_range, driver_ptx_for_cuda_version, validate_foreign_device_span,
+};
 
 fn driver_too_old_error(version: i32) -> Error {
     Error::unavailable(format!(
@@ -50,7 +38,7 @@ fn driver_too_old_error(version: i32) -> Error {
 }
 
 fn check_driver_floor(version: i32) -> Result<(), Error> {
-    if version < MIN_CUDA_DRIVER_VERSION {
+    if !check_driver_floor_ok(version) {
         Err(driver_too_old_error(version))
     } else {
         Ok(())
@@ -416,6 +404,11 @@ impl Backend for Cuda {
         stream: Option<u64>,
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
         let device = Arc::clone(self.device(device)?);
+        if !validate_foreign_device_span(address, bytes) {
+            return Err(Error::invalid(format!(
+                "invalid foreign CUDA device buffer span ({address:#x}, {bytes} bytes)"
+            )));
+        }
         let context = Arc::clone(device.gpu.context());
         let owner = Arc::new(Foreign {
             address, bytes, context, release: Mutex::new(Some(release)), calls: device.ends.calls.clone(),
@@ -991,9 +984,18 @@ fn join(
     if !nccl.is_empty() {
         let all: Vec<u32> = (0..compiled.program.devices()).collect();
         let ids = peer.gather(&all, ids)?;
+        let nccl_count = nccl.len();
         for (nth, (group, ranks)) in nccl.into_iter().enumerate() {
             if group.contains(&peer.own()) {
-                let id = CommunicatorId::from_bytes(&ids[group[0] as usize].as_chunks().0[nth]);
+                let leader = ids
+                    .get(group[0] as usize)
+                    .ok_or_else(|| Error::internal("communicator leader rank out of bounds"))?;
+                let (start, end) = comm_id_byte_range(nth, nccl_count, leader.len(), CommunicatorId::BYTES)
+                    .ok_or_else(|| Error::internal("communicator ID payload truncated"))?;
+                let raw: [u8; CommunicatorId::BYTES] = leader[start..end]
+                    .try_into()
+                    .map_err(|_| Error::internal("communicator ID byte length mismatch"))?;
+                let id = CommunicatorId::from_bytes(&raw);
                 let comm = match remote {
                     None => gpu.join(&id, &ranks(), own).map_err(failed)?,
                     Some(loss) => {
@@ -1279,7 +1281,11 @@ impl Writer<'_> {
             return step.copy(output, result);
         };
         let rows_of = &shapes[0];
-        let row_bytes = rows_of.dims[1..].iter().product::<u64>() * rows_of.element.bytes() as u64;
+        let tail_dims = rows_of.dims.get(1..).ok_or_else(|| {
+            RuntimeError::Collective("ragged all-to-all operand must have rank >= 1".into())
+        })?;
+        let row_bytes = checked_row_bytes(tail_dims, rows_of.element.bytes() as u64)
+            .ok_or_else(|| RuntimeError::Collective("ragged all-to-all row byte stride overflows".into()))?;
         let offsets = |tensor: usize| -> Result<Value, RuntimeError> {
             values[tensor].ok_or_else(|| RuntimeError::Collective("a ragged all-to-all of no updates".into()))
         };
@@ -1313,7 +1319,15 @@ impl Writer<'_> {
         for (element, [from, to]) in pairs {
             // What is only moved is bytes, whatever they are of.
             let (dtype, size) = if reduces { (dtype(*element)?, element.bytes() as u64) } else { (BufferDType::U8, 1) };
-            let see = |(tensor, value): &(usize, Value)| step.view(*value, dtype, &[self.bytes(*tensor) / size]);
+            let see = |(tensor, value): &(usize, Value)| {
+                let count = collective_element_count(self.bytes(*tensor), size).ok_or_else(|| {
+                    RuntimeError::Collective(format!(
+                        "collective tensor byte length {} is not divisible by element width {size}",
+                        self.bytes(*tensor)
+                    ))
+                })?;
+                step.view(*value, dtype, &[count])
+            };
             seen.push((see(from)?, see(to)?));
         }
         let group = what.group(self.own);
@@ -3076,5 +3090,24 @@ mod tests {
             rime_pjrt::options::read_memory_allocation_failure(&host_oom.payloads[0].1).unwrap(),
             (2, 4096, true, "CUDA pinned host".to_owned()),
         );
+
+        // Verified CUDA PJRT boundary invariants (`cuda_abi`): foreign span bounds, communicator
+        // ID slicing, collective element divisibility, and overflow-checked ragged row strides.
+        assert!(validate_foreign_device_span(0, 0));
+        assert!(!validate_foreign_device_span(0, 64));
+        assert!(!validate_foreign_device_span(u64::MAX - 7, 16));
+        assert!(validate_foreign_device_span(0x1000, 4096));
+        assert_eq!(
+            comm_id_byte_range(1, 2, 2 * CommunicatorId::BYTES, CommunicatorId::BYTES),
+            Some((CommunicatorId::BYTES, 2 * CommunicatorId::BYTES)),
+        );
+        assert_eq!(comm_id_byte_range(1, 2, CommunicatorId::BYTES, CommunicatorId::BYTES), None);
+        assert_eq!(comm_id_byte_range(2, 2, 4 * CommunicatorId::BYTES, CommunicatorId::BYTES), None);
+        assert_eq!(collective_element_count(16, 4), Some(4));
+        assert_eq!(collective_element_count(14, 4), None);
+        assert_eq!(collective_element_count(16, 0), None);
+        assert_eq!(checked_row_bytes(&[4, 8], 2), Some(64));
+        assert_eq!(checked_row_bytes(&[u64::MAX, 0], 4), Some(0));
+        assert_eq!(checked_row_bytes(&[u64::MAX / 2, 4], 2), None);
     }
 }
