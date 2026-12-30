@@ -881,7 +881,7 @@ impl Part {
             }
         });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
-            if let Some(content) = compiled.tensors[tensor].content(peer.own())? {
+            if let Some(content) = compiled.tensors[tensor].content(peer.own(), compiled.program.partitions)? {
                 let constant = device.gpu.from_host(&mut stream, BufferDType::U8, &[bytes(tensor)], &content);
                 *value = Some(step.tensor(&constant.map_err(failed)?));
             } else if value.is_none() && compiled.tensors[tensor].space == Space::PinnedHost {
@@ -922,7 +922,7 @@ impl Part {
         let writes = compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0));
         let graph = if writes || hosted {
             let graph = if compiled.communicates() {
-                device.gpu.compile_among(&mut stream, step, exchange_all(peer, compiled.program.partitions))
+                device.gpu.compile_among(&mut stream, step, exchange_all(peer, compiled.program.devices()))
             } else {
                 device.gpu.compile(&mut stream, step)
             };
@@ -989,7 +989,7 @@ fn join(
         }
     }
     if !nccl.is_empty() {
-        let all: Vec<u32> = (0..compiled.program.partitions).collect();
+        let all: Vec<u32> = (0..compiled.program.devices()).collect();
         let ids = peer.gather(&all, ids)?;
         for (nth, (group, ranks)) in nccl.into_iter().enumerate() {
             if group.contains(&peer.own()) {
@@ -1586,7 +1586,7 @@ impl CudaProgram {
             }
             if part.hosted && team.distributed() && let Some(graph) = &mut part.graph {
                 graph.get_mut().unwrap_or_else(PoisonError::into_inner)
-                    .coordinate_distributed(peer.own() as usize, team.ranks(), exchange_all(&peer, compiled.program.partitions))
+                    .coordinate_distributed(peer.own() as usize, team.ranks(), exchange_all(&peer, compiled.program.devices()))
                     .map_err(failed)?;
             }
             Ok(part)

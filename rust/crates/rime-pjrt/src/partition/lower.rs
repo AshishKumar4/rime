@@ -322,7 +322,12 @@ impl Writer<'_> {
                     (Kind::AllToAll { split: split_dim, concat: concat_dim }, axes)
                 }
             };
-            let what = Exchange { kind, groups: self.grid.groups(&axes) };
+            let groups = crate::exchange::replicate_groups(
+                self.grid.groups(&axes),
+                self.from.replicas,
+                self.from.partitions,
+            );
+            let what = Exchange { kind, groups };
             value = self.op(scope, Op::Exchange(what), &[value], (element, dims));
         }
         Ok(value)

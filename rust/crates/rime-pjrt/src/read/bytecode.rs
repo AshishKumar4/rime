@@ -543,7 +543,8 @@ impl<'a> Reader<'a> {
             }
             ("builtin", "module") => &[("sym_name", true), ("sym_visibility", true)],
             ("sdy", "mesh") => &[("mesh", false), ("sym_name", false)],
-            ("sdy", "sharding_constraint") => &[("sharding", false)],
+            ("sdy", "sharding_constraint" | "reshard") => &[("sharding", false)],
+            ("sdy", "constant") => &[("value", false)],
             ("sdy", "manual_computation") => {
                 &[("in_shardings", false), ("manual_axes", false), ("out_shardings", false)]
             }

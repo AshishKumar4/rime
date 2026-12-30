@@ -61,6 +61,62 @@ impl Exchange {
         };
         group.iter().map(giver).collect()
     }
+
+    /// Whether every communication group stays strictly within one partition (`d % partitions`)
+    /// and applies the identical replica-level pattern on every partition `0..partitions`.
+    /// Such a pure cross-replica exchange is partition-invariant during Shardy partitioning.
+    pub(crate) fn is_uniform_cross_replica(&self, partitions: u32) -> bool {
+        if partitions <= 1 {
+            return true;
+        }
+        let mut by_part: Vec<Vec<Vec<u32>>> = vec![Vec::new(); partitions as usize];
+        for group in &self.groups {
+            let Some(&first) = group.first() else { continue };
+            let part = first % partitions;
+            if group.iter().any(|&d| d % partitions != part) {
+                return false;
+            }
+            by_part[part as usize].push(group.iter().map(|&d| d / partitions).collect());
+        }
+        for groups in &mut by_part {
+            groups.sort_unstable();
+        }
+        if by_part.windows(2).any(|w| w[0] != w[1]) {
+            return false;
+        }
+        if let Kind::Permute(pairs) = &self.kind {
+            let mut pairs_by_part: Vec<Vec<(u32, u32)>> = vec![Vec::new(); partitions as usize];
+            for &(from, to) in pairs {
+                let part = from % partitions;
+                if to % partitions != part {
+                    return false;
+                }
+                pairs_by_part[part as usize].push((from / partitions, to / partitions));
+            }
+            for ps in &mut pairs_by_part {
+                ps.sort_unstable();
+            }
+            if pairs_by_part.windows(2).any(|w| w[0] != w[1]) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Replicates per-partition groups (`0..partitions`) across all `replicas` replicas into flat
+/// global device IDs `r * partitions + p`.
+pub(crate) fn replicate_groups(parts: Vec<Vec<u32>>, replicas: u32, partitions: u32) -> Vec<Vec<u32>> {
+    if replicas <= 1 {
+        return parts;
+    }
+    let mut out = Vec::with_capacity(parts.len() * replicas as usize);
+    for r in 0..replicas {
+        for group in &parts {
+            out.push(group.iter().map(|&p| r * partitions + p).collect());
+        }
+    }
+    out
 }
 
 /// All of `devices` devices in groups: together are those that are in one of `some`, and those that are with either.
