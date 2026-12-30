@@ -1020,10 +1020,10 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
 /// heads (`AttentionCodegenSpec::packed_heads`) is one group of a key head's query heads, over `(query tiles * groups, B,
 /// Hkv * splits * parts)`, `%r_q_head` its first and `%r_q_row_base` (which the caller set from `%ctaid.x`) its first
 /// query.
-/// Registers used by [`emit_causal_tile_outer_remap`] (`%r_cg_y`, `%r_cg_z`, `%r_cg_t0`, `%r_cg_t1`).
+/// Registers used by [`emit_causal_tile_outer_remap`] / [`emit_causal_tile_outer_remap_banded`].
 pub(super) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
     if active {
-        vec![PtxRegDecl::named(PtxType::U32, &["%r_cg_y", "%r_cg_z", "%r_cg_t0", "%r_cg_t1"])]
+        vec![PtxRegDecl::named(PtxType::U32, &["%r_cg_y", "%r_cg_z", "%r_cg_t0", "%r_cg_t1", "%r_cg_t2", "%r_cg_t3"])]
     } else {
         Vec::new()
     }
@@ -1043,6 +1043,21 @@ pub(super) fn emit_causal_tile_outer_remap(
     inner_x: u32,
     reverse_x: bool,
     dst_x: &str,
+) {
+    emit_causal_tile_outer_remap_banded(body, group_x, inner_x, reverse_x, dst_x, None);
+}
+
+/// Like [`emit_causal_tile_outer_remap`], optionally partitioning `(y, z, inner_x)` copies into
+/// balanced L2-bounded KV-head bands (`l2_band = Some((max_kv_rows, copies_per_kv))`) using runtime
+/// `%r_seq_kv` so concurrent tiles within each band keep their `K + V` working set L2-resident while
+/// running each band longest-first.
+pub(super) fn emit_causal_tile_outer_remap_banded(
+    body: &mut Vec<String>,
+    group_x: u32,
+    inner_x: u32,
+    reverse_x: bool,
+    dst_x: &str,
+    l2_band: Option<(u32, u32)>,
 ) {
     debug_assert!(group_x == 1 || group_x == 2);
     debug_assert!(inner_x >= 1);
@@ -1070,11 +1085,53 @@ pub(super) fn emit_causal_tile_outer_remap(
     if inner_x > 1 {
         body.push(format!("mul.lo.u32 {dst_x}, {dst_x}, {inner_x};"));
     }
-    body.extend([
-        format!("div.u32 %r_cg_y, %r_cg_t1, {dst_x};"),
-        format!("mul.lo.u32 {dst_x}, %r_cg_y, {dst_x};"),
-        format!("sub.u32 %r_cg_t1, %r_cg_t1, {dst_x};"),
-    ]);
+    if let Some((max_kv_rows, copies_per_kv)) = l2_band {
+        let cpk = copies_per_kv.max(1);
+        body.extend([
+            "max.u32 %r_cg_t3, %r_seq_kv, 1;".into(),
+            format!("mov.u32 %r_cg_t2, {};", max_kv_rows.max(1)),
+            "div.u32 %r_cg_t2, %r_cg_t2, %r_cg_t3;".into(),
+            "max.u32 %r_cg_t2, %r_cg_t2, 1;".into(),
+        ]);
+        if cpk == 1 {
+            body.push(format!("mov.u32 %r_cg_y, {dst_x};"));
+        } else {
+            body.push(format!("add.u32 %r_cg_y, {dst_x}, {};", cpk - 1));
+            emit_divide(body, "%r_cg_y", "%r_cg_y", cpk);
+        }
+        body.extend([
+            "min.u32 %r_cg_t2, %r_cg_t2, %r_cg_y;".into(),
+            "add.u32 %r_cg_t3, %r_cg_y, %r_cg_t2;".into(),
+            "sub.u32 %r_cg_t3, %r_cg_t3, 1;".into(),
+            "div.u32 %r_cg_t3, %r_cg_t3, %r_cg_t2;".into(),
+            "add.u32 %r_cg_t2, %r_cg_y, %r_cg_t3;".into(),
+            "sub.u32 %r_cg_t2, %r_cg_t2, 1;".into(),
+            "div.u32 %r_cg_t2, %r_cg_t2, %r_cg_t3;".into(),
+        ]);
+        if cpk > 1 {
+            body.push(format!("mul.lo.u32 %r_cg_t2, %r_cg_t2, {cpk};"));
+        }
+        body.extend([
+            format!("min.u32 %r_cg_t2, %r_cg_t2, {dst_x};"),
+            "mul.lo.u32 %r_cg_t3, %r_cg_t2, %r_cg_t0;".into(),
+            "div.u32 %r_cg_y, %r_cg_t1, %r_cg_t3;".into(),
+            "mul.lo.u32 %r_cg_t3, %r_cg_y, %r_cg_t3;".into(),
+            "sub.u32 %r_cg_t1, %r_cg_t1, %r_cg_t3;".into(),
+            "mul.lo.u32 %r_cg_t3, %r_cg_y, %r_cg_t2;".into(),
+            format!("sub.u32 {dst_x}, {dst_x}, %r_cg_t3;"),
+            format!("min.u32 {dst_x}, {dst_x}, %r_cg_t2;"),
+            format!("div.u32 %r_cg_y, %r_cg_t1, {dst_x};"),
+            format!("mul.lo.u32 {dst_x}, %r_cg_y, {dst_x};"),
+            format!("sub.u32 %r_cg_t1, %r_cg_t1, {dst_x};"),
+            "add.u32 %r_cg_t1, %r_cg_t1, %r_cg_t3;".into(),
+        ]);
+    } else {
+        body.extend([
+            format!("div.u32 %r_cg_y, %r_cg_t1, {dst_x};"),
+            format!("mul.lo.u32 {dst_x}, %r_cg_y, {dst_x};"),
+            format!("sub.u32 %r_cg_t1, %r_cg_t1, {dst_x};"),
+        ]);
+    }
     if reverse_x {
         body.extend([
             "sub.u32 %r_cg_t0, %r_cg_t0, 1;".into(),

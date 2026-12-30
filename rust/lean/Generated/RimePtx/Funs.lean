@@ -8080,7 +8080,7 @@ def codegen.attention.plan.blackwell_rows_hold
     if uses_cta_group_2
     then if is_bwd
          then ok (rows = 64#u32)
-         else ok false
+         else ok (rows = 256#u32)
     else
       if rows = 64#u32
       then ok true
