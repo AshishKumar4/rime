@@ -416,8 +416,7 @@ impl Writer {
                 let is_neg = self.p("setp.lt.f32", &[a, &f32_bits(0.0)]);
                 self.v("selp.b32", &[&neg_val, &rcp, &is_neg])
             }
-            Unary::Tanh if ty == Ty::Bf16 => self.v("tanh.approx.f32", &[a]),
-            Unary::Tanh => self.tanh(a),
+            Unary::Tanh => self.v("tanh.approx.f32", &[a]),
             Unary::Log if half => {
                 let lg2 = self.v("lg2.approx.f32", &[a]);
                 self.v("mul.f32", &[&lg2, &f32_bits(std::f32::consts::LN_2)])
@@ -638,29 +637,6 @@ impl Writer {
             if wide { (Bank::B64, "mov.b64", "fma.rn.f64") } else { (Bank::B32, "mov.b32", "fma.rn.f32") };
         let first = self.op(bank, mov, &[&bits(factors[0])]);
         factors[1..].iter().fold(first, |sum, factor| self.op(bank, fma, &[&sum, x, &bits(*factor)]))
-    }
-
-    /// By its power series near 0, where `1 - 2 / (e^2x + 1)` would cancel.
-    fn tanh(&mut self, a: &str) -> String {
-        let size = self.v("abs.f32", &[a]);
-        let twice = self.v("add.f32", &[&size, &size]);
-        let exp = self.exp(&twice);
-        let sum = self.v("add.f32", &[&exp, &f32_bits(1.0)]);
-        let part = self.v("rcp.approx.f32", &[&sum]);
-        let far = self.v("fma.rn.f32", &[&part, &f32_bits(-2.0), &f32_bits(1.0)]);
-        let square = self.v("mul.f32", &[a, a]);
-        const SERIES: [f64; 5] =
-            [-5.704_988_7e-3, 2.063_908_9e-2, -5.373_971_6e-2, 1.333_144_2e-1, -3.333_328_2e-1];
-        let series = self.polynomial(false, &square, &SERIES);
-        let series = self.v("mul.f32", &[&series, &square]);
-        let near = self.v("fma.rn.f32", &[&series, &size, &size]);
-        let is_near = self.p("setp.lt.f32", &[&size, &f32_bits(0.625)]);
-        let val = self.v("selp.b32", &[&near, &far, &is_near]);
-        let sign = self.v("and.b32", &[a, "0x80000000"]);
-        let val = self.v("or.b32", &[&val, &sign]);
-        // Whatever the sign bit was, no number stays none.
-        let none = self.p("setp.nan.f32", &[a, a]);
-        self.v("selp.b32", &[a, &val, &none])
     }
 
     /// `n` and `m` with `x = 2^n m`, where `m` is from the root of a half to that of 2.
@@ -1157,10 +1133,16 @@ impl Writer {
             Unary::LogPlusOne => self.log_plus_one(a),
             Unary::Sine | Unary::Cosine | Unary::Tan => self.waves(op, a),
             Unary::Logistic => {
-                let minus = self.w("neg.f64", &[a]);
+                // Compute `e = exp(-|a|) <= 1` so `exp` never overflows on negative inputs
+                // (preserving subnormal outputs like `sigmoid(-715.0)` in F64).
+                let abs = self.w("abs.f64", &[a]);
+                let minus = self.w("neg.f64", &[&abs]);
                 let exp = self.exp_f64(&minus);
                 let sum = self.w("add.f64", &[&exp, &f64_bits(1.0)]);
-                self.w("div.rn.f64", &[&f64_bits(1.0), &sum])
+                let rcp = self.w("div.rn.f64", &[&f64_bits(1.0), &sum]);
+                let neg_val = self.w("mul.f64", &[&exp, &rcp]);
+                let is_neg = self.p("setp.lt.f64", &[a, &f64_bits(0.0)]);
+                self.w("selp.b64", &[&neg_val, &rcp, &is_neg])
             }
             Unary::Tanh => {
                 // `t / (t + 2)` with `t = e^2a - 1`, which cancels nowhere.
@@ -1216,6 +1198,181 @@ impl Writer {
                 self.w("selp.b64", &[&next, &whole, &half])
             }
         }
+    }
+
+    /// Specializes `Binary` operations when the RHS is a compile-time `Node::Const(rhs_ty, bits)`:
+    /// - Exact normal power-of-two float `Divide` -> `mul.f32`/`mul.f64` by exact reciprocal (0 ULP),
+    /// - Common float `Power` exponents (`0, 1, 2, -1, 0.5, -0.5`, plus `3` on 16-bit floats) ->
+    ///   native multiply/divide/sqrt with exact IEEE corner-case fixups (zero FP64 on F32/BF16/F16),
+    /// - Integer `Divide`/`Remainder` by constant -> shift/mask (unsigned pow2), 4-op branchless
+    ///   signed pow2, `0`/`1`/`-1` identities, or direct `div`/`rem` without a dead `== 0` guard.
+    pub(super) fn binary_const(
+        &mut self,
+        op: Binary,
+        ty: Ty,
+        a: &str,
+        (rhs_ty, bits): (Ty, u64),
+    ) -> Option<String> {
+        if ty == Ty::E2m1 || ty == Ty::Pred {
+            return None;
+        }
+        if ty.is_float() {
+            let c = match rhs_ty {
+                Ty::F64 => f64::from_bits(bits),
+                Ty::F32 => f64::from(f32::from_bits(bits as u32)),
+                Ty::Bf16 => f64::from(f32::from_bits((bits as u32) << 16)),
+                Ty::F16 => f64::from(f32::from_bits(widened(bits as u16))),
+                _ => return None,
+            };
+            return match op {
+                Binary::Divide => {
+                    if ty == Ty::F64 {
+                        let inv = 1.0 / c;
+                        let exact_pow2 = c.is_normal()
+                            && inv.is_normal()
+                            && (c.to_bits() & ((1u64 << 52) - 1)) == 0;
+                        exact_pow2.then(|| self.w("mul.f64", &[a, &f64_bits(inv)]))
+                    } else {
+                        let c32 = c as f32;
+                        let inv32 = 1.0f32 / c32;
+                        let exact_pow2 = c32.is_normal()
+                            && inv32.is_normal()
+                            && (c32.to_bits() & 0x007f_ffff) == 0;
+                        exact_pow2.then(|| {
+                            let val = self.v("mul.f32", &[a, &f32_bits(inv32)]);
+                            self.rounded(ty, val)
+                        })
+                    }
+                }
+                Binary::Power => self.float_power_const(ty, a, c),
+                _ => None,
+            };
+        }
+        if !matches!(op, Binary::Divide | Binary::Remainder) || rhs_ty != ty {
+            return None;
+        }
+        let c: i128 = match ty {
+            Ty::S8 => i128::from(bits as u8 as i8),
+            Ty::S16 => i128::from(bits as u16 as i16),
+            Ty::S32 => i128::from(bits as u32 as i32),
+            Ty::S64 => i128::from(bits as i64),
+            Ty::U8 => i128::from(bits as u8),
+            Ty::U16 => i128::from(bits as u16),
+            Ty::U32 => i128::from(bits as u32),
+            Ty::U64 => i128::from(bits),
+            _ => return None,
+        };
+        Some(self.int_div_rem_const(op, ty, a, c))
+    }
+
+    fn float_power_const(&mut self, ty: Ty, a: &str, c: f64) -> Option<String> {
+        let is_f64 = ty == Ty::F64;
+        if c == 0.0 {
+            return Some(if is_f64 {
+                self.w("mov.b64", &[&f64_bits(1.0)])
+            } else {
+                self.v("mov.b32", &[&f32_bits(1.0)])
+            });
+        }
+        if c == 1.0 {
+            return Some(a.to_owned());
+        }
+        if c == 2.0 {
+            return Some(if is_f64 {
+                self.w("mul.f64", &[a, a])
+            } else {
+                let sq = self.v("mul.f32", &[a, a]);
+                self.rounded(ty, sq)
+            });
+        }
+        if c == 3.0 && matches!(ty, Ty::Bf16 | Ty::F16) {
+            let sq = self.v("mul.f32", &[a, a]);
+            let cube = self.v("mul.f32", &[&sq, a]);
+            return Some(self.rounded(ty, cube));
+        }
+        if c == -1.0 {
+            return Some(if is_f64 {
+                self.w("div.rn.f64", &[&f64_bits(1.0), a])
+            } else {
+                let inv = self.v("div.full.f32", &[&f32_bits(1.0), a]);
+                self.rounded(ty, inv)
+            });
+        }
+        if c == 0.5 || c == -0.5 {
+            let neg_half = c < 0.0;
+            if is_f64 {
+                let root = self.w("sqrt.rn.f64", &[a]);
+                let val = if neg_half { self.w("div.rn.f64", &[&f64_bits(1.0), &root]) } else { root };
+                let zero = self.p("setp.eq.f64", &[a, &f64_bits(0.0)]);
+                let at_zero = f64_bits(if neg_half { f64::INFINITY } else { 0.0 });
+                let val = self.w("selp.b64", &[&at_zero, &val, &zero]);
+                let neg_inf = self.p("setp.eq.f64", &[a, &f64_bits(f64::NEG_INFINITY)]);
+                let at_ninf = f64_bits(if neg_half { 0.0 } else { f64::INFINITY });
+                return Some(self.w("selp.b64", &[&at_ninf, &val, &neg_inf]));
+            }
+            let val = if neg_half {
+                if ty == Ty::F16 {
+                    self.v("rsqrt.approx.f32", &[a])
+                } else {
+                    let root = self.v("sqrt.rn.f32", &[a]);
+                    self.v("div.full.f32", &[&f32_bits(1.0), &root])
+                }
+            } else {
+                let sqrt_op = if matches!(ty, Ty::Bf16 | Ty::F16) { "sqrt.approx.f32" } else { "sqrt.rn.f32" };
+                self.v(sqrt_op, &[a])
+            };
+            let zero = self.p("setp.eq.f32", &[a, &f32_bits(0.0)]);
+            let at_zero = f32_bits(if neg_half { f32::INFINITY } else { 0.0 });
+            let val = self.v("selp.b32", &[&at_zero, &val, &zero]);
+            let neg_inf = self.p("setp.eq.f32", &[a, &f32_bits(f32::NEG_INFINITY)]);
+            let at_ninf = f32_bits(if neg_half { 0.0 } else { f32::INFINITY });
+            let val = self.v("selp.b32", &[&at_ninf, &val, &neg_inf]);
+            return Some(self.rounded(ty, val));
+        }
+        None
+    }
+
+    fn int_div_rem_const(&mut self, op: Binary, ty: Ty, a: &str, c: i128) -> String {
+        let is_div = op == Binary::Divide;
+        if c == 0 {
+            return if is_div { self.constant(ty, u64::MAX) } else { a.to_owned() };
+        }
+        if c == 1 {
+            return if is_div { a.to_owned() } else { self.constant(ty, 0) };
+        }
+        if ty.is_signed() && c == -1 {
+            return if is_div { self.unary(Unary::Negate, ty, a) } else { self.constant(ty, 0) };
+        }
+        let wide = Bank::of(ty) == Bank::B64;
+        let (bank, bits, reg_bits) = if wide { (Bank::B64, "64", 64u32) } else { (Bank::B32, "32", 32u32) };
+        if !ty.is_signed() {
+            let u = c as u64;
+            if u.is_power_of_two() {
+                let k = u.trailing_zeros();
+                return if is_div {
+                    self.op(bank, &format!("shr.u{bits}"), &[a, &k.to_string()])
+                } else {
+                    self.op(bank, &format!("and.b{bits}"), &[a, &format!("{:#x}", u - 1)])
+                };
+            }
+            let imm = format!("{u:#x}");
+            return self.op(bank, &format!("{}.u{bits}", if is_div { "div" } else { "rem" }), &[a, &imm]);
+        }
+        if c > 1 && (c as u64).is_power_of_two() {
+            let k = (c as u64).trailing_zeros();
+            let sign = self.op(bank, &format!("shr.s{bits}"), &[a, &(reg_bits - 1).to_string()]);
+            let bias = self.op(bank, &format!("shr.u{bits}"), &[&sign, &(reg_bits - k).to_string()]);
+            let adj = self.op(bank, &format!("add.u{bits}"), &[a, &bias]);
+            let q = self.op(bank, &format!("shr.s{bits}"), &[&adj, &k.to_string()]);
+            return if is_div {
+                q
+            } else {
+                let scaled = self.op(bank, &format!("shl.b{bits}"), &[&q, &k.to_string()]);
+                self.op(bank, &format!("sub.u{bits}"), &[a, &scaled])
+            };
+        }
+        let imm = if wide { format!("{:#x}", c as i64 as u64) } else { format!("{:#x}", c as i32 as u32) };
+        self.op(bank, &format!("{}.s{bits}", if is_div { "div" } else { "rem" }), &[a, &imm])
     }
 
     pub(super) fn binary(&mut self, op: Binary, ty: Ty, a: &str, b: &str) -> String {

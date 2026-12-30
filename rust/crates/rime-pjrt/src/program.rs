@@ -70,6 +70,9 @@ pub struct Program {
     pub partitions: u32,
     /// Where values were made, of those the program says it of.
     pub origins: BTreeMap<Value, Origin>,
+    /// Values produced by operations marked `mhlo.frontend_attributes = {rime_no_fusion = "1"}`
+    /// (forced portable; excluded from native-kernel fusion and tensor-core absorption).
+    pub no_fusion: BTreeSet<Value>,
     /// The bytes a second that each way of the links between devices along an axis carries, where the program says it
     /// (`rime.links`, by its meshes' names of axes), as its caller measured them.
     pub links: Vec<(Vec<u32>, f64)>,
@@ -181,6 +184,11 @@ impl Program {
             }
         }
         if saw_name { RematState::Original } else { RematState::Missing }
+    }
+
+    /// Whether `node` carries `mhlo.frontend_attributes = {rime_no_fusion = "1"}`.
+    pub(crate) fn is_no_fusion(&self, node: &Node) -> bool {
+        !self.no_fusion.is_empty() && node.results.iter().any(|v| self.no_fusion.contains(v))
     }
 }
 
@@ -531,6 +539,7 @@ impl Program {
             replicas: self.replicas,
             partitions: self.partitions,
             origins: BTreeMap::new(),
+            no_fusion: BTreeSet::new(),
             links: self.links.clone(),
         }
     }
@@ -562,6 +571,8 @@ struct Builder {
     defined: Vec<OpId>,
     /// Where the values made so far were made.
     origins: BTreeMap<Value, Origin>,
+    /// Values marked `rime_no_fusion = "1"` on their defining op.
+    no_fusion: BTreeSet<Value>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -582,8 +593,9 @@ impl Builder {
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
         let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
+        let no_fusion = BTreeSet::new();
         let (replicas, partitions) = (1, 1);
-        Self { module, shapes, known, symbols, defined, origins, values, bodies, open, splats, meshes, replicas, partitions }
+        Self { module, shapes, known, symbols, defined, origins, no_fusion, values, bodies, open, splats, meshes, replicas, partitions }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -638,6 +650,7 @@ impl Builder {
             main,
             bodies: self.bodies,
             origins: self.origins,
+            no_fusion: self.no_fusion,
             links,
         };
         own_constants(&mut program);
@@ -930,7 +943,23 @@ impl Builder {
         if origin != Origin::default() {
             self.origins.extend(results.iter().map(|value| (*value, origin.clone())));
         }
+        if self.is_no_fusion(op) {
+            self.no_fusion.extend(results.iter().copied());
+        }
         Ok(Node { op: found, operands, results, captures: Vec::new() })
+    }
+
+    fn frontend_attrs(&self, op: OpId) -> &[(String, AttrId)] {
+        match self.attr(op, "mhlo.frontend_attributes").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Dict(items)) => items,
+            _ => &[],
+        }
+    }
+
+    /// Whether `op` carries Dew's forced-portable opt-out `mhlo.frontend_attributes = {rime_no_fusion = "1"}`.
+    fn is_no_fusion(&self, op: OpId) -> bool {
+        field(self.frontend_attrs(op), "rime_no_fusion")
+            .is_some_and(|attr| matches!(&self.module.attrs[attr], Attr::String(value) if value == "1"))
     }
 
     /// Where `op` was made, as its location says, and the names `checkpoint_name` gave it, which JAX writes among XLA's
@@ -939,12 +968,9 @@ impl Builder {
         let at = self.module.ops[op].location;
         let name = at.and_then(|at| self.module.location_name(at)).map(str::to_owned);
         let source = at.and_then(|at| self.module.location_source(at)).map(|(file, line)| (file.to_owned(), line));
-        let annotations = match self.attr(op, "mhlo.frontend_attributes").map(|attr| &self.module.attrs[attr]) {
-            Some(Attr::Dict(items)) => items.iter().map(|(key, _)| key.as_str()).collect(),
-            _ => Vec::new(),
-        };
         let checkpoint = |key: &str| key.strip_prefix("checkpoint_name.")?.split_once('.').map(|(_, name)| name.to_owned());
-        Origin { name, source, names: annotations.into_iter().filter_map(checkpoint).collect() }
+        let names = self.frontend_attrs(op).iter().filter_map(|(key, _)| checkpoint(key)).collect();
+        Origin { name, source, names }
     }
 
     /// `node`, which `op` was read as, or where that is others put together, those.
@@ -1266,6 +1292,16 @@ impl Builder {
                 propagate_slice(nodes);
                 for body in &self.bodies[known_bodies..] {
                     propagate_slice(&body.nodes);
+                }
+            }
+        }
+        if let Some(nodes) = &done && self.is_no_fusion(op) {
+            for inner in nodes {
+                self.no_fusion.extend(inner.results.iter().copied());
+            }
+            for body in &self.bodies[known_bodies..] {
+                for inner in &body.nodes {
+                    self.no_fusion.extend(inner.results.iter().copied());
                 }
             }
         }
@@ -1623,7 +1659,7 @@ impl Builder {
                 let name = self.text(op, "name")?;
                 let version = self.attr(op, "version").map_or(Ok(0), |_| self.integer(op, "version"))?;
                 let version = u32::try_from(version).or_else(|_| self.unfit(op, "version"))?;
-                if name == "chlo.ragged_dot" && version == 1 && let Some(kind) = self.grouped(op, ins, outs) {
+                if name == "chlo.ragged_dot" && version == 1 && !self.is_no_fusion(op) && let Some(kind) = self.grouped(op, ins, outs) {
                     return Ok(Op::Grouped(kind));
                 }
                 match self.settings(op, &name)? {

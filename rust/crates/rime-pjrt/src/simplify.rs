@@ -64,6 +64,7 @@ struct BodyNodeKey {
     op: OpKey,
     reads: Vec<BodyVal>,
     result_shapes: Vec<Shape>,
+    no_fusion: bool,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -133,6 +134,7 @@ struct Key {
     operands: Vec<Value>,
     captures: Vec<Value>,
     results: Vec<Shape>,
+    no_fusion: bool,
 }
 
 /// A gather of whole slices only replicates and reorders dimensions.
@@ -1573,7 +1575,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             // resulting contraction preserves output free-dimension order and lands natively in a
             // tensor-core kernel (`rime.gemm`, `rime.batched_gemm`, `rime.syrk`, or 1-group
             // `rime.grouped_tgmm`), independent of precision narrowing.
-            if let (Op::Dot(dot), &[a, b], &[dst]) = (&node.op, &node.operands[..], &node.results[..]) {
+            if let (Op::Dot(dot), &[a, b], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && !program.is_no_fusion(&node)
+            {
                 let (rank_a, rank_b) = (program.values[a].dims.len(), program.values[b].dims.len());
                 let ta = transposes
                     .get(&a)
@@ -2935,7 +2939,8 @@ fn key(
     }
     let results = node.results.iter().map(|value| program.values[*value].clone()).collect();
     let op = op_key(program, &node.op, bodies);
-    Some(Key { op, operands: node.operands.clone(), captures: node.captures.clone(), results })
+    let no_fusion = program.is_no_fusion(node);
+    Some(Key { op, operands: node.operands.clone(), captures: node.captures.clone(), results, no_fusion })
 }
 
 /// Exhaustive, `format!`-free op key matching `what`/`body_text` equivalence while interning
@@ -3034,7 +3039,7 @@ fn body_key(program: &Program, body_id: usize, bodies: &mut BodyInterner) -> Bod
             names.insert(result, names.len());
             result_shapes.push(program.values[result].clone());
         }
-        nodes.push(BodyNodeKey { op, reads, result_shapes });
+        nodes.push(BodyNodeKey { op, reads, result_shapes, no_fusion: program.is_no_fusion(node) });
     }
     let results = body
         .results
