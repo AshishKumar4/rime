@@ -571,10 +571,17 @@ impl Memory for CudaMemory {
         // For an already-ready `pinned_host` buffer (`after.is_ok()`, after `end_of` released any
         // prior `work` write lease), lease the pinned source directly without touching the main
         // `device.work` submission lock, syncing, or double-copying through an intermediate Vec.
+        // Deliver synchronously inside `Delivery` (outside `Buffer::memory`'s lock) and drop the
+        // lease immediately before returning `Event::over(Ok(()))` so subsequent writes/donations
+        // after `read_then` returns never race a background thread.
         if tensor.is_pinned_host() && after.is_ok() {
             match tensor.try_lease_pinned_read(at, len) {
                 Ok(Some(lease)) => {
-                    return Ok(self.device.ends.delivery(after, move |then| then(lease.as_slice())));
+                    return Ok(Box::new(move |then| {
+                        then(lease.as_slice());
+                        drop(lease);
+                        Event::over(Ok(()))
+                    }));
                 }
                 Ok(None)
                 | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {}
@@ -2389,8 +2396,9 @@ mod tests {
             let (pinned, offload) = cuda.duplicate(&other, (0, Space::PinnedHost), &ready).unwrap();
             let (restored, on_device) = cuda.duplicate(&pinned, (device, Space::Device), &offload).unwrap();
             offload.wait().unwrap();
-            // Direct zero-DMA read and ready `start_read` snapshot on `Space::PinnedHost`,
-            // ensuring a later overwrite does not mutate the already-snapshotted `start_read` bytes.
+            // Direct zero-DMA read and ready `start_read` lease on `Space::PinnedHost`:
+            // while the `PinnedReadLease` is live, concurrent GPU writes are rejected; once
+            // delivered synchronously, the lease drops immediately so subsequent writes succeed.
             let mut pin_got = [0; 6];
             pinned.read(1, &mut pin_got).unwrap();
             assert_eq!(pin_got, [device as u8; 6]);
@@ -2398,12 +2406,14 @@ mod tests {
             assert!(pinned.start_read(0, usize::MAX, &Event::over(Ok(()))).is_err());
             let (pin_tell, pin_told) = channel();
             let pin_delivery = pinned.start_read(2, 4, &offload).unwrap();
+            assert!(pinned.write(&[0x55; 8]).is_err(), "active pinned read lease must exclude GPU writes");
+            let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
+            assert!(pin_done.is_ok(), "ready pinned_host delivery completes synchronously and drops its lease");
             let pin_overwrite = pinned.write(&[0x55; 8]).unwrap();
             // Even a safe `Memory` caller passing an already-ready event while `pin_overwrite` is
             // still queued on `work` orders cleanly without racing via lease check + fallback.
             let (after_tell, after_told) = channel();
             let after_delivery = pinned.start_read(0, 4, &Event::over(Ok(()))).unwrap();
-            let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
             let after_done = after_delivery(Box::new(move |bytes| after_tell.send(bytes.to_vec()).unwrap()));
             pin_done.wait().unwrap();
             pin_overwrite.wait().unwrap();
