@@ -619,6 +619,21 @@ struct RoundtripBoundary {
     manual_axes: Option<RoundtripAxes>,
 }
 
+type PairsAndGroups = (Vec<(u32, u32)>, Vec<Vec<u32>>);
+
+fn remap_body_map<V>(map: &mut HashMap<(usize, usize), V>, body_idx: usize, old_to_new: &[Option<usize>]) {
+    let keys: Vec<(usize, usize)> = map.keys().copied().filter(|&(b, _)| b == body_idx).collect();
+    let mut moved = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(val) = map.remove(&key)
+            && let Some(new_idx) = old_to_new.get(key.1).copied().flatten()
+        {
+            moved.push(((body_idx, new_idx), val));
+        }
+    }
+    map.extend(moved);
+}
+
 #[derive(Default)]
 struct RoundtripManuals {
     g2l: HashMap<(usize, usize), RoundtripBoundary>,
@@ -631,22 +646,10 @@ struct RoundtripManuals {
 
 impl RoundtripManuals {
     fn remap_body(&mut self, body_idx: usize, old_to_new: &[Option<usize>]) {
-        fn remap_map<V>(map: &mut HashMap<(usize, usize), V>, body_idx: usize, old_to_new: &[Option<usize>]) {
-            let keys: Vec<(usize, usize)> = map.keys().copied().filter(|&(b, _)| b == body_idx).collect();
-            let mut moved = Vec::with_capacity(keys.len());
-            for key in keys {
-                if let Some(val) = map.remove(&key)
-                    && let Some(new_idx) = old_to_new.get(key.1).copied().flatten()
-                {
-                    moved.push(((body_idx, new_idx), val));
-                }
-            }
-            map.extend(moved);
-        }
-        remap_map(&mut self.g2l, body_idx, old_to_new);
-        remap_map(&mut self.l2g, body_idx, old_to_new);
-        remap_map(&mut self.call_axes, body_idx, old_to_new);
-        remap_map(&mut self.sharding_wrappers, body_idx, old_to_new);
+        remap_body_map(&mut self.g2l, body_idx, old_to_new);
+        remap_body_map(&mut self.l2g, body_idx, old_to_new);
+        remap_body_map(&mut self.call_axes, body_idx, old_to_new);
+        remap_body_map(&mut self.sharding_wrappers, body_idx, old_to_new);
     }
 }
 
@@ -834,9 +837,15 @@ impl Builder {
             no_fusion: self.no_fusion,
             links,
         };
-        lower_maps(&mut program, &self.maps, &mut self.device_transfers, &mut self.roundtrip_manuals)?;
-        lower_device_transfers(&mut program, &self.device_transfers, &mut self.roundtrip_manuals)?;
-        recover_roundtrip_manuals(&mut program, &self.meshes, &self.module, &self.roundtrip_manuals)?;
+        lower_device_transfers(&mut program, &self.device_transfers, &mut self.maps, &mut self.roundtrip_manuals)?;
+        recover_roundtrip_manuals(
+            &mut program,
+            &self.meshes,
+            &self.module,
+            &self.roundtrip_manuals,
+            &mut self.maps,
+        )?;
+        lower_maps(&mut program, &self.maps)?;
         own_constants(&mut program);
         lift_manual_captures(&mut program)?;
         program.checked()
@@ -2425,11 +2434,17 @@ impl Builder {
                         }
                     }
                     Some("xla.sdy.GlobalToLocalShape") if matches!(node.op, Op::Unknown(_)) => {
+                        if node.operands.len() != node.results.len() {
+                            return invalid("xla.sdy.GlobalToLocalShape operand and result counts differ");
+                        }
                         let shardings = self.parse_roundtrip_shardings(op, "xla.sdy.in_shardings", None)?;
                         let manual_axes = self.parse_roundtrip_axes(op)?;
                         self.roundtrip_manuals.g2l.insert((body, at), RoundtripBoundary { shardings, manual_axes });
                     }
                     Some("xla.sdy.LocalToGlobalShape") if matches!(node.op, Op::Unknown(_)) => {
+                        if node.operands.len() != node.results.len() {
+                            return invalid("xla.sdy.LocalToGlobalShape operand and result counts differ");
+                        }
                         let shardings = self.parse_roundtrip_shardings(op, "xla.sdy.out_shardings", Some("sdy.sharding"))?;
                         let manual_axes = self.parse_roundtrip_axes(op)?;
                         self.roundtrip_manuals.l2g.insert((body, at), RoundtripBoundary { shardings, manual_axes });
@@ -2949,7 +2964,7 @@ impl Builder {
         op: OpId,
         cross_partition: bool,
         require_nonempty: bool,
-    ) -> Result<(Vec<(u32, u32)>, Vec<Vec<u32>>), Error> {
+    ) -> Result<PairsAndGroups, Error> {
         let (r_count, p_count) = (self.replicas, self.partitions);
         let limit = if cross_partition { p_count } else { r_count };
         if let Some(attr) = self.attr(op, "source_target_pairs")
@@ -3447,13 +3462,9 @@ struct MapLift<'a> {
     scalar_bcasts: HashMap<Value, Value>,
 }
 
-/// Lowers validated `stablehlo.map` operations after all function bodies have been parsed.
-fn lower_maps(
-    program: &mut Program,
-    maps: &HashMap<(usize, usize), usize>,
-    transfers: &mut HashMap<(usize, usize), DeviceTransferInfo>,
-    manuals: &mut RoundtripManuals,
-) -> Result<(), Error> {
+/// Lowers validated `stablehlo.map` operations inner-first after device transfers and round-trip
+/// manuals have resolved all placeholders in every body.
+fn lower_maps(program: &mut Program, maps: &HashMap<(usize, usize), usize>) -> Result<(), Error> {
     if maps.is_empty() {
         return Ok(());
     }
@@ -3463,12 +3474,12 @@ fn lower_maps(
         args: &[Value],
         ctx: &mut MapLift<'_>,
         out: &mut Vec<Node>,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>, Error> {
         let body_args = program.bodies[body_idx].args.clone();
         let body_nodes = program.bodies[body_idx].nodes.clone();
         let body_results = program.bodies[body_idx].results.clone();
         if body_args.len() != args.len() || body_results.len() != 1 {
-            return None;
+            return Ok(None);
         }
         let mut env: HashMap<Value, Value> = body_args.into_iter().zip(args.iter().copied()).collect();
         fn resolve(
@@ -3477,17 +3488,18 @@ fn lower_maps(
             ctx: &mut MapLift<'_>,
             v: Value,
             out: &mut Vec<Node>,
-        ) -> Option<Value> {
+        ) -> Result<Option<Value>, Error> {
             if let Some(&mapped) = env.get(&v) {
-                return Some(mapped);
+                return Ok(Some(mapped));
             }
             if !program.values[v].dims.is_empty() {
-                return None;
+                return Ok(None);
             }
             if let Some(&bcast) = ctx.scalar_bcasts.get(&v) {
-                return Some(bcast);
+                return Ok(Some(bcast));
             }
             let shape = Shape { element: program.values[v].element, dims: ctx.target_dims.to_vec() };
+            shape.check()?;
             let fresh = crate::flat::value(program, shape);
             if let Some(o) = ctx.origin {
                 program.origins.entry(fresh).or_insert_with(|| o.clone());
@@ -3502,29 +3514,37 @@ fn lower_maps(
                 captures: Vec::new(),
             });
             ctx.scalar_bcasts.insert(v, fresh);
-            Some(fresh)
+            Ok(Some(fresh))
         }
         let count: u64 = ctx.target_dims.iter().product();
         for node in body_nodes {
             if let Op::Call { function } = node.op {
                 let mut call_args = Vec::with_capacity(node.operands.len());
                 for op_v in node.operands {
-                    call_args.push(resolve(program, &env, ctx, op_v, out)?);
+                    let Some(mapped) = resolve(program, &env, ctx, op_v, out)? else {
+                        return Ok(None);
+                    };
+                    call_args.push(mapped);
                 }
                 if node.results.len() != 1 {
-                    return None;
+                    return Ok(None);
                 }
                 let callee = program.functions[function].body;
-                let res = lift_scalar_body(program, callee, &call_args, ctx, out)?;
+                let Some(res) = lift_scalar_body(program, callee, &call_args, ctx, out)? else {
+                    return Ok(None);
+                };
                 env.insert(node.results[0], res);
                 continue;
             }
             if !node.results.iter().all(|&r| program.values[r].dims.is_empty()) {
-                return None;
+                return Ok(None);
             }
             let mut operands = Vec::with_capacity(node.operands.len());
             for op_v in node.operands {
-                operands.push(resolve(program, &env, ctx, op_v, out)?);
+                let Some(mapped) = resolve(program, &env, ctx, op_v, out)? else {
+                    return Ok(None);
+                };
+                operands.push(mapped);
             }
             let lifted_op = match node.op {
                 Op::Constant(lit) => {
@@ -3546,11 +3566,12 @@ fn lower_maps(
                 | Op::Bitcast
                 | Op::Barrier
                 | Op::Same) => op,
-                _ => return None,
+                _ => return Ok(None),
             };
             let mut results = Vec::with_capacity(node.results.len());
             for old_r in node.results {
                 let shape = Shape { element: program.values[old_r].element, dims: ctx.target_dims.to_vec() };
+                shape.check()?;
                 let fresh = crate::flat::value(program, shape);
                 if let Some(o) = ctx.origin {
                     program.origins.entry(fresh).or_insert_with(|| o.clone());
@@ -3566,41 +3587,11 @@ fn lower_maps(
         resolve(program, &env, ctx, body_results[0], out)
     }
 
-    // Validate calls for acyclicity first, then compute a post-order traversal including `maps`
-    // edges so nested `stablehlo.map` regions inside another `map` or callee lower inner-first.
-    let _ = check_calls(program)?;
-    let n_bodies = program.bodies.len();
-    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n_bodies];
-    for (b, body) in program.bodies.iter().enumerate() {
-        for (idx, node) in body.nodes.iter().enumerate() {
-            if let Op::Call { function } | Op::Composite(Composite { function, .. }) = node.op {
-                deps[b].push(program.functions[function].body);
-            }
-            deps[b].extend(node.op.bodies());
-            if let Some(&map_body) = maps.get(&(b, idx)) {
-                deps[b].push(map_body);
-            }
-        }
-    }
-    let mut state = vec![0u8; n_bodies];
-    let mut post_order = Vec::with_capacity(n_bodies);
-    fn dfs(u: usize, deps: &[Vec<usize>], state: &mut [u8], post: &mut Vec<usize>) {
-        if state[u] != 0 {
-            return;
-        }
-        state[u] = 1;
-        for &v in &deps[u] {
-            dfs(v, deps, state, post);
-        }
-        state[u] = 2;
-        post.push(u);
-    }
-    for b in 0..n_bodies {
-        dfs(b, &deps, &mut state, &mut post_order);
-    }
-
+    // Validate all call and map edges together (rejecting recursive cycles through `map` bodies)
+    // and walk inner bodies before enclosing callers.
+    let order = check_calls_with(program, Some(maps))?;
     let mut copier: Option<crate::flat::Copier> = None;
-    for body_idx in post_order {
+    for body_idx in order.into_iter().rev() {
         let mut body_maps: HashMap<usize, usize> = maps
             .iter()
             .filter_map(|(&(b, idx), &map_body)| (b == body_idx).then_some((idx, map_body)))
@@ -3610,11 +3601,8 @@ fn lower_maps(
         }
         let old = std::mem::take(&mut program.bodies[body_idx].nodes);
         let mut next = Vec::with_capacity(old.len());
-        let mut old_to_new: Vec<Option<usize>> = vec![None; old.len()];
-        let mut modified = false;
         for (idx, node) in old.into_iter().enumerate() {
             let Some(map_body) = body_maps.remove(&idx) else {
-                old_to_new[idx] = Some(next.len());
                 next.push(node);
                 continue;
             };
@@ -3642,7 +3630,6 @@ fn lower_maps(
                 }
                 next.extend(copied.nodes);
                 next.push(Node { op: Op::Same, operands: vec![mapped_ret], results: vec![map_res], captures: Vec::new() });
-                modified = true;
             } else {
                 let mut lifted = Vec::new();
                 let mut ctx = MapLift {
@@ -3651,7 +3638,7 @@ fn lower_maps(
                     no_fusion,
                     scalar_bcasts: HashMap::new(),
                 };
-                if let Some(mapped_ret) = lift_scalar_body(program, map_body, &node.operands, &mut ctx, &mut lifted) {
+                if let Some(mapped_ret) = lift_scalar_body(program, map_body, &node.operands, &mut ctx, &mut lifted)? {
                     next.extend(lifted);
                     next.push(Node {
                         op: Op::Same,
@@ -3659,36 +3646,23 @@ fn lower_maps(
                         results: vec![map_res],
                         captures: Vec::new(),
                     });
-                    modified = true;
                 } else {
-                    old_to_new[idx] = Some(next.len());
                     next.push(node);
                 }
             }
         }
         program.bodies[body_idx].nodes = next;
-        if modified {
-            manuals.remap_body(body_idx, &old_to_new);
-            let keys: Vec<(usize, usize)> = transfers.keys().copied().filter(|&(b, _)| b == body_idx).collect();
-            let mut moved = Vec::with_capacity(keys.len());
-            for key in keys {
-                if let Some(val) = transfers.remove(&key)
-                    && let Some(new_idx) = old_to_new.get(key.1).copied().flatten()
-                {
-                    moved.push(((body_idx, new_idx), val));
-                }
-            }
-            transfers.extend(moved);
-        }
     }
     Ok(())
 }
 
 /// Lowers matched same-body device-to-device `stablehlo.send`/`stablehlo.recv` pairs into
-/// `Op::Exchange(Kind::Permute)` + token `Op::After` nodes while preserving fence and token order.
+/// token-linked `Op::Exchange(Kind::Permute)` + `Op::After` nodes while preserving nested-capture,
+/// fence, and token ordering invariants.
 fn lower_device_transfers(
     program: &mut Program,
     transfers: &HashMap<(usize, usize), DeviceTransferInfo>,
+    maps: &mut HashMap<(usize, usize), usize>,
     manuals: &mut RoundtripManuals,
 ) -> Result<(), Error> {
     if transfers.is_empty() {
@@ -3727,6 +3701,43 @@ fn lower_device_transfers(
                 | Op::Unknown(_)
         )
     }
+    /// True when `node` (or any nested body reachable from it, including unlowered `map` bodies,
+    /// before `find_captures` runs) references any value in `set`.
+    fn node_uses_any(
+        program: &Program,
+        node: &Node,
+        set: &HashSet<Value>,
+        maps: &HashMap<(usize, usize), usize>,
+        site: (usize, usize),
+    ) -> bool {
+        if node.operands.iter().any(|o| set.contains(o)) {
+            return true;
+        }
+        let mut stack: Vec<usize> = node.op.bodies();
+        if let Some(&map_body) = maps.get(&site) {
+            stack.push(map_body);
+        }
+        let mut seen = HashSet::new();
+        while let Some(b) = stack.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            let body = &program.bodies[b];
+            if body.results.iter().any(|v| set.contains(v)) {
+                return true;
+            }
+            for (idx, inner) in body.nodes.iter().enumerate() {
+                if inner.operands.iter().any(|o| set.contains(o)) {
+                    return true;
+                }
+                stack.extend(inner.op.bodies());
+                if let Some(&mb) = maps.get(&(b, idx)) {
+                    stack.push(mb);
+                }
+            }
+        }
+        false
+    }
     fn after_tokens(tokens: &[Value], result: Value) -> Node {
         let mut unique = Vec::with_capacity(tokens.len());
         for &tok in tokens {
@@ -3736,44 +3747,81 @@ fn lower_device_transfers(
         }
         Node { op: Op::After, operands: unique, results: vec![result], captures: Vec::new() }
     }
+    fn join_token(program: &mut Program, a: Value, b: Value, out: &mut Vec<Node>) -> Value {
+        if a == b {
+            return a;
+        }
+        let joined = crate::flat::value(program, Shape::token());
+        out.push(after_tokens(&[a, b], joined));
+        joined
+    }
+    fn rename_in_node(program: &mut Program, node: &mut Node, from: Value, to: Value, maps: &HashMap<(usize, usize), usize>, site: (usize, usize)) {
+        for op_v in &mut node.operands {
+            if *op_v == from {
+                *op_v = to;
+            }
+        }
+        let mut stack = node.op.bodies();
+        if let Some(&mb) = maps.get(&site) {
+            stack.push(mb);
+        }
+        let mut seen = HashSet::new();
+        let sub = HashMap::from([(from, to)]);
+        while let Some(b) = stack.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            let nested: Vec<usize> = program.bodies[b]
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, _)| maps.get(&(b, i)).copied())
+                .collect();
+            stack.extend(nested);
+            rename(program, &[b], &sub);
+        }
+    }
     #[derive(Clone, Copy)]
     enum Placement {
         AtSend,
-        AtRecv,
+        AtRecv { send_tok_used_mid: bool },
         AtSendAfterRecv,
     }
     for (body_idx, pairs) in by_body {
-        let nodes = &program.bodies[body_idx].nodes;
         let mut valid_pairs = Vec::with_capacity(pairs.len());
-        for (ch, s_idx, r_idx) in pairs {
-            let s_info = &transfers[&(body_idx, s_idx)];
-            let r_info = &transfers[&(body_idx, r_idx)];
-            if s_info.pairs != r_info.pairs || s_info.groups != r_info.groups {
-                return invalid(format!(
-                    "stablehlo.send and stablehlo.recv source_target_pairs differ on channel {ch}"
-                ));
+        {
+            let nodes = &program.bodies[body_idx].nodes;
+            for (ch, s_idx, r_idx) in pairs {
+                let s_info = &transfers[&(body_idx, s_idx)];
+                let r_info = &transfers[&(body_idx, r_idx)];
+                if s_info.pairs != r_info.pairs || s_info.groups != r_info.groups {
+                    return invalid(format!(
+                        "stablehlo.send and stablehlo.recv source_target_pairs differ on channel {ch}"
+                    ));
+                }
+                let send_data = &nodes[s_idx].operands[..nodes[s_idx].operands.len() - 1];
+                let recv_data = &nodes[r_idx].results[..nodes[r_idx].results.len() - 1];
+                if send_data.len() != recv_data.len()
+                    || send_data
+                        .iter()
+                        .zip(recv_data)
+                        .any(|(&a, &b)| program.values[a] != program.values[b])
+                {
+                    return invalid(format!(
+                        "stablehlo.send and stablehlo.recv tensor shapes differ on channel {ch}"
+                    ));
+                }
+                valid_pairs.push((ch, s_idx, r_idx));
             }
-            let send_data = &nodes[s_idx].operands[..nodes[s_idx].operands.len() - 1];
-            let recv_data = &nodes[r_idx].results[..nodes[r_idx].results.len() - 1];
-            if send_data.len() != recv_data.len()
-                || send_data
-                    .iter()
-                    .zip(recv_data)
-                    .any(|(&a, &b)| program.values[a] != program.values[b])
-            {
-                return invalid(format!(
-                    "stablehlo.send and stablehlo.recv tensor shapes differ on channel {ch}"
-                ));
-            }
-            valid_pairs.push((ch, s_idx, r_idx));
         }
-        // Iteratively determine the largest set of lowerable pairs whose fence and token ordering
-        // remain exact.
+        // Iteratively determine the largest set of lowerable pairs whose fence, nested-capture,
+        // and token ordering remain exact.
         let mut active: Vec<(i64, usize, usize)> = valid_pairs;
         let placements: Vec<(i64, usize, usize, Placement)> = loop {
             let active_nodes: HashSet<usize> = active.iter().flat_map(|&(_, s, r)| [s, r]).collect();
             let mut kept = Vec::with_capacity(active.len());
             let mut resolved = Vec::with_capacity(active.len());
+            let nodes = &program.bodies[body_idx].nodes;
             for &(ch, s_idx, r_idx) in &active {
                 let placement = if s_idx < r_idx {
                     let has_mid_fence = (s_idx + 1..r_idx).any(|i| is_body_fence(&nodes[i].op));
@@ -3786,11 +3834,14 @@ fn lower_device_transfers(
                             need_recv.extend(nodes[i].operands.iter().copied());
                         }
                     }
-                    // Forward closure of `send_tok_out` inside `(s_idx, r_idx)`.
+                    // Forward closure of `send_tok_out` inside `(s_idx, r_idx)`, including nested
+                    // `While`/`Case`/`Manual`/`map` captures before `find_captures` runs.
                     let mut tainted = HashSet::from([nodes[s_idx].results[0]]);
+                    let mut send_tok_used_mid = false;
                     let mut blocked_at_recv = false;
                     for (i, mid) in nodes.iter().enumerate().take(r_idx).skip(s_idx + 1) {
-                        if mid.operands.iter().any(|o| tainted.contains(o)) {
+                        if node_uses_any(program, mid, &tainted, maps, (body_idx, i)) {
+                            send_tok_used_mid = true;
                             if is_body_fence(&mid.op) && !active_nodes.contains(&i) {
                                 blocked_at_recv = true;
                                 break;
@@ -3801,15 +3852,15 @@ fn lower_device_transfers(
                     if !has_mid_fence && !has_mid_recv_dep {
                         Some(Placement::AtSend)
                     } else if !blocked_at_recv {
-                        Some(Placement::AtRecv)
+                        Some(Placement::AtRecv { send_tok_used_mid })
                     } else {
                         None
                     }
                 } else {
                     let has_mid_fence = (r_idx + 1..s_idx).any(|i| is_body_fence(&nodes[i].op));
                     let recv_outs: HashSet<Value> = nodes[r_idx].results.iter().copied().collect();
-                    let used_before_send =
-                        (r_idx + 1..=s_idx).any(|i| nodes[i].operands.iter().any(|o| recv_outs.contains(o)));
+                    let used_before_send = (r_idx + 1..=s_idx)
+                        .any(|i| node_uses_any(program, &nodes[i], &recv_outs, maps, (body_idx, i)));
                     (!has_mid_fence && !used_before_send).then_some(Placement::AtSendAfterRecv)
                 };
                 if let Some(p) = placement {
@@ -3826,52 +3877,73 @@ fn lower_device_transfers(
             continue;
         }
         let mut emit_at: HashMap<usize, Vec<Node>> = HashMap::new();
+        let mut post_renames: Vec<(usize, Value, Value)> = Vec::new();
         for (_, s_idx, r_idx, placement) in placements {
             let s_info = &transfers[&(body_idx, s_idx)];
-            let send_node = &nodes[s_idx];
-            let recv_node = &nodes[r_idx];
-            let send_data = send_node.operands[..send_node.operands.len() - 1].to_vec();
-            let send_tok_in = *send_node.operands.last().expect("send token");
-            let send_tok_out = send_node.results[0];
-            let recv_tok_in = recv_node.operands[0];
-            let recv_data = recv_node.results[..recv_node.results.len() - 1].to_vec();
-            let recv_tok_out = *recv_node.results.last().expect("recv token");
-            let exchange = (!send_data.is_empty()).then(|| Node {
-                op: Op::Exchange(Exchange {
-                    kind: Kind::Permute(s_info.pairs.clone()),
-                    groups: s_info.groups.clone(),
-                }),
-                operands: send_data,
-                results: recv_data,
-                captures: Vec::new(),
-            });
+            let (send_data, send_tok_in, send_tok_out, recv_tok_in, recv_data, recv_tok_out) = {
+                let nodes = &program.bodies[body_idx].nodes;
+                let send_node = &nodes[s_idx];
+                let recv_node = &nodes[r_idx];
+                (
+                    send_node.operands[..send_node.operands.len() - 1].to_vec(),
+                    *send_node.operands.last().expect("send token"),
+                    send_node.results[0],
+                    recv_node.operands[0],
+                    recv_node.results[..recv_node.results.len() - 1].to_vec(),
+                    *recv_node.results.last().expect("recv token"),
+                )
+            };
+            // Always carry a real token pair `(tok_pre, tok_post)` through `Op::Exchange` so:
+            // (a) a recv whose data is unused but whose token feeds a host callback keeps the
+            //     exchange live in `Frame::drop_unused`, and
+            // (b) two identical permutations separated by a host token fence never coalesce in
+            //     `Frame::join`.
+            let make_exchange = |mut ops: Vec<Value>, tok_in: Value, mut ress: Vec<Value>, tok_out: Value| {
+                ops.push(tok_in);
+                ress.push(tok_out);
+                Node {
+                    op: Op::Exchange(Exchange {
+                        kind: Kind::Permute(s_info.pairs.clone()),
+                        groups: s_info.groups.clone(),
+                    }),
+                    operands: ops,
+                    results: ress,
+                    captures: Vec::new(),
+                }
+            };
             match placement {
                 Placement::AtSend => {
                     let mut at_send = Vec::with_capacity(2);
-                    if let Some(ex) = exchange {
-                        at_send.push(ex);
-                    }
-                    at_send.push(after_tokens(&[send_tok_in], send_tok_out));
+                    let tok_pre = if recv_tok_in == send_tok_out {
+                        send_tok_in
+                    } else {
+                        join_token(program, send_tok_in, recv_tok_in, &mut at_send)
+                    };
+                    at_send.push(make_exchange(send_data, tok_pre, recv_data, send_tok_out));
                     emit_at.insert(s_idx, at_send);
-                    emit_at.insert(r_idx, vec![after_tokens(&[recv_tok_in, send_tok_out], recv_tok_out)]);
+                    emit_at.insert(r_idx, vec![after_tokens(&[send_tok_out], recv_tok_out)]);
                 }
-                Placement::AtRecv => {
-                    emit_at.insert(s_idx, vec![after_tokens(&[send_tok_in], send_tok_out)]);
-                    let mut at_recv = Vec::with_capacity(2);
-                    if let Some(ex) = exchange {
-                        at_recv.push(ex);
+                Placement::AtRecv { send_tok_used_mid } => {
+                    let mut at_recv = Vec::with_capacity(3);
+                    let tok_pre = join_token(program, send_tok_in, recv_tok_in, &mut at_recv);
+                    at_recv.push(make_exchange(send_data, tok_pre, recv_data, recv_tok_out));
+                    if send_tok_used_mid {
+                        emit_at.insert(s_idx, vec![after_tokens(&[send_tok_in], send_tok_out)]);
+                        let send_tok_post = crate::flat::value(program, Shape::token());
+                        at_recv.push(after_tokens(&[recv_tok_out], send_tok_post));
+                        post_renames.push((r_idx, send_tok_out, send_tok_post));
+                    } else {
+                        emit_at.insert(s_idx, Vec::new());
+                        at_recv.push(after_tokens(&[recv_tok_out], send_tok_out));
                     }
-                    at_recv.push(after_tokens(&[send_tok_in, recv_tok_in], recv_tok_out));
                     emit_at.insert(r_idx, at_recv);
                 }
                 Placement::AtSendAfterRecv => {
                     emit_at.insert(r_idx, Vec::new());
                     let mut at_send = Vec::with_capacity(3);
-                    if let Some(ex) = exchange {
-                        at_send.push(ex);
-                    }
-                    at_send.push(after_tokens(&[send_tok_in], send_tok_out));
-                    at_send.push(after_tokens(&[send_tok_in, recv_tok_in], recv_tok_out));
+                    let tok_pre = join_token(program, send_tok_in, recv_tok_in, &mut at_send);
+                    at_send.push(make_exchange(send_data, tok_pre, recv_data, send_tok_out));
+                    at_send.push(after_tokens(&[send_tok_out], recv_tok_out));
                     emit_at.insert(s_idx, at_send);
                 }
             }
@@ -3879,16 +3951,40 @@ fn lower_device_transfers(
         let old = std::mem::take(&mut program.bodies[body_idx].nodes);
         let mut next = Vec::with_capacity(old.len() + emit_at.len());
         let mut old_to_new: Vec<Option<usize>> = vec![None; old.len()];
-        for (idx, node) in old.into_iter().enumerate() {
-            if let Some(repls) = emit_at.remove(&idx) {
+        for (idx, mut node) in old.into_iter().enumerate() {
+            for &(after_r, from, to) in &post_renames {
+                if idx > after_r {
+                    rename_in_node(program, &mut node, from, to, maps, (body_idx, idx));
+                }
+            }
+            if let Some(mut repls) = emit_at.remove(&idx) {
+                for &(after_r, from, to) in &post_renames {
+                    if idx > after_r {
+                        for inner in &mut repls {
+                            for op_v in &mut inner.operands {
+                                if *op_v == from {
+                                    *op_v = to;
+                                }
+                            }
+                        }
+                    }
+                }
                 next.extend(repls);
             } else {
                 old_to_new[idx] = Some(next.len());
                 next.push(node);
             }
         }
+        for &(_, from, to) in &post_renames {
+            for res in &mut program.bodies[body_idx].results {
+                if *res == from {
+                    *res = to;
+                }
+            }
+        }
         program.bodies[body_idx].nodes = next;
         manuals.remap_body(body_idx, &old_to_new);
+        remap_body_map(maps, body_idx, &old_to_new);
     }
     Ok(())
 }
@@ -3901,14 +3997,15 @@ fn recover_roundtrip_manuals(
     meshes: &Meshes,
     module: &Module,
     manuals: &RoundtripManuals,
+    maps: &mut HashMap<(usize, usize), usize>,
 ) -> Result<(), Error> {
     if manuals.g2l.is_empty() && manuals.l2g.is_empty() && manuals.call_axes.is_empty() {
         return Ok(());
     }
-    // Validate call shapes and reject recursive cycles before expanding/cloning any body, and
-    // walk callees before callers so nested round-trip manuals inside shared callees are
-    // reconstructed before any caller clones them.
-    let order = check_calls(program)?;
+    // Validate call and map edges before expanding/cloning any body, and walk inner bodies
+    // before enclosing callers so nested round-trip manuals (including inside 0-D `map` bodies
+    // or shared callees) are reconstructed before any caller copies them.
+    let order = check_calls_with(program, Some(maps))?;
     let mut use_counts: HashMap<Value, usize> = HashMap::new();
     let mut const_literals: HashMap<Value, Literal> = HashMap::new();
     let mut same_src: HashMap<Value, Value> = HashMap::new();
@@ -3934,7 +4031,9 @@ fn recover_roundtrip_manuals(
         }
     }
     let local_const = |program: &Program, mut v: Value| -> Option<Literal> {
-        if program.values[v].count() == 0 {
+        // Never fabricate a zero-element constant for `!stablehlo.token` (`Shape::token()` is
+        // `Pred[0]`): an explicit `dense<> : tensor<0xi1>` still resolves via `const_literals`.
+        if program.values[v].count() == 0 && program.values[v] != Shape::token() {
             return Some(Literal { bytes: Vec::new(), splat: false });
         }
         for _ in 0..=same_src.len() {
@@ -4316,7 +4415,30 @@ fn recover_roundtrip_manuals(
                 rename(program, &[manual_body], &arg_subs);
             }
             if !const_inits.is_empty() {
+                let shift = const_inits.len();
                 program.bodies[manual_body].nodes.splice(0..0, const_inits);
+                if manual_body == callee_body {
+                    let keys: Vec<(usize, usize)> = maps.keys().copied().filter(|&(b, _)| b == manual_body).collect();
+                    let mut shifted = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        if let Some(mb) = maps.remove(&key) {
+                            shifted.push(((manual_body, key.1 + shift), mb));
+                        }
+                    }
+                    maps.extend(shifted);
+                } else {
+                    let copied_maps: Vec<((usize, usize), usize)> = maps
+                        .iter()
+                        .filter_map(|(&(b, i), &mb)| (b == callee_body).then_some(((manual_body, i + shift), mb)))
+                        .collect();
+                    maps.extend(copied_maps);
+                }
+            } else if manual_body != callee_body {
+                let copied_maps: Vec<((usize, usize), usize)> = maps
+                    .iter()
+                    .filter_map(|(&(b, i), &mb)| (b == callee_body).then_some(((manual_body, i), mb)))
+                    .collect();
+                maps.extend(copied_maps);
             }
             // Align `manual_body.results` with `l2g.operands` in exact slot order, materializing
             // local constants for constant-folded or zero-element boundary outputs.
@@ -4450,8 +4572,10 @@ fn recover_roundtrip_manuals(
         if !replacements.is_empty() || !removed.is_empty() {
             let old = std::mem::take(&mut program.bodies[body_idx].nodes);
             let mut next = Vec::with_capacity(old.len());
+            let mut old_to_new: Vec<Option<usize>> = vec![None; old.len()];
             for (idx, mut node) in old.into_iter().enumerate() {
                 if let Some(replacement) = replacements.remove(&idx) {
+                    old_to_new[idx] = Some(next.len());
                     next.push(replacement);
                 } else if removed.contains(&idx) {
                     continue;
@@ -4471,13 +4595,16 @@ fn recover_roundtrip_manuals(
                             .enumerate()
                             .filter_map(|(i, v)| (!lanes.contains(&i)).then_some(v))
                             .collect();
+                        old_to_new[idx] = Some(next.len());
                         next.push(node);
                     }
                 } else {
+                    old_to_new[idx] = Some(next.len());
                     next.push(node);
                 }
             }
             program.bodies[body_idx].nodes = next;
+            remap_body_map(maps, body_idx, &old_to_new);
         }
     }
     Ok(())
@@ -4679,6 +4806,13 @@ fn binary(name: &str) -> Option<(Binary, &'static [Class])> {
 /// Checks what only the whole program shows: that calls and bodies take and return what their operations say, and
 /// that no function calls itself, by whatever way. The bodies, each before those it is computed by.
 fn check_calls(program: &Program) -> Result<Vec<usize>, Error> {
+    check_calls_with(program, None)
+}
+
+fn check_calls_with(
+    program: &Program,
+    maps: Option<&HashMap<(usize, usize), usize>>,
+) -> Result<Vec<usize>, Error> {
     let shapes = |values: &[Value]| -> Vec<&Shape> { values.iter().map(|value| &program.values[*value]).collect() };
     let fits = |body: usize, args: &[&Shape], results: &[&Shape]| {
         let body = &program.bodies[body];
@@ -4691,7 +4825,11 @@ fn check_calls(program: &Program) -> Result<Vec<usize>, Error> {
     // The bodies each body is computed by.
     let mut within: Vec<Vec<usize>> = vec![Vec::new(); program.bodies.len()];
     for (at, body) in program.bodies.iter().enumerate() {
-        for node in &body.nodes {
+        for (idx, node) in body.nodes.iter().enumerate() {
+            if let Some(&map_body) = maps.and_then(|m| m.get(&(at, idx))) {
+                within[at].push(map_body);
+                continue;
+            }
             let (ins, outs) = (shapes(&node.operands), shapes(&node.results));
             let inner = match &node.op {
                 Op::Call { function } | Op::Composite(Composite { function, .. }) => {

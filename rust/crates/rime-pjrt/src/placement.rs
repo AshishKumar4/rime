@@ -817,4 +817,40 @@ mod tests {
         );
         assert!(!check_inner(nccl_loop), "NCCL AllReduce dynamic loop must cut cross-loop overlap");
     }
+
+    #[test]
+    fn uneven_multi_rank_peer_groups_get_distinct_placement_classes() {
+        let shape = |dims: &[u64]| Shape { element: Element::U32, dims: dims.to_vec() };
+        let tensor = |dims: &[u64]| Tensor {
+            shape: shape(dims),
+            constant: None,
+            space: Space::Device,
+            in_workspace: false,
+            origin: None,
+            within: None,
+        };
+        let tensors = vec![tensor(&[1]), tensor(&[1])];
+        let memory = vec![Memory::Elsewhere; tensors.len()];
+        let steps = vec![Step {
+            action: Action::Peer(
+                Exchange {
+                    kind: Kind::AllReduce(Binary::Maximum),
+                    groups: vec![vec![0, 1, 2], vec![3, 4]],
+                },
+                vec![shape(&[1])],
+            ),
+            reads: vec![0],
+            writes: vec![1],
+            definitions: Vec::new(),
+            assembling: Vec::new(),
+            recomputed: false,
+        }];
+        let Schedule::Device { classes, placements } =
+            device(&steps, &tensors, &memory, 5).expect("uneven [3, 2] Peer device schedule")
+        else {
+            panic!("expected device schedule");
+        };
+        assert_eq!(classes, vec![0, 0, 0, 1, 1], "groups of sizes 3 and 2 must not share a Peer class");
+        assert_eq!(placements.len(), 2);
+    }
 }

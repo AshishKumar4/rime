@@ -13055,8 +13055,8 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
         let found = run(&compiled, &inputs);
         let wanted = run(&host, &inputs);
         assert_eq!(found, wanted, "{label}: device vs interpreter mismatch");
-        for rank in 0..3 {
-            assert_eq!(f32_vals(&found[rank][0]), vec![6.0, 60.0], "{label} rank {rank}");
+        for (rank, out) in found.iter().enumerate().take(3) {
+            assert_eq!(f32_vals(&out[0]), vec![6.0, 60.0], "{label} rank {rank}");
         }
         assert_eq!(f32_vals(&found[3][0]), vec![4.0, 40.0], "{label} singleton rank 3");
     }
@@ -13231,6 +13231,89 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
     let fence_prog = Program::read(sandwiched_fence.as_bytes()).expect("sandwiched fence parses");
     assert!(!fence_prog.unknown().is_empty(), "sandwiched host transfer must block lowering");
 
+    // (c) Nested `Case` capturing `send_tok_out` must block moving `send` across it.
+    let case_capture_send = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>, tensor<i1>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>, %p: tensor<i1>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %t1 = "stablehlo.send"(%x, %t0) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %t_mid = "stablehlo.if"(%p) ({
+          %th = "stablehlo.send"(%x, %t1) <{
+            channel_handle = #stablehlo.channel_handle<handle = 9, type = 2>,
+            is_host_transfer = true
+          }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+          "stablehlo.return"(%th) : (!stablehlo.token) -> ()
+        }, {
+          "stablehlo.return"(%t1) : (!stablehlo.token) -> ()
+        }) : (tensor<i1>) -> !stablehlo.token
+        %y, %t2 = "stablehlo.recv"(%t_mid) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        "func.return"(%y) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let case_prog = Program::read(case_capture_send.as_bytes()).expect("case-capture send parses");
+    assert!(!case_prog.unknown().is_empty(), "Case capturing send_tok_out must block lowering");
+
+    // (d) Token-only live `recv` (unused data, live output token feeding host send) keeps the
+    //     exchange alive, and two identical permutations separated by a host token fence stay
+    //     distinct (never merged across the host callback by `Frame::join`).
+    let token_fence_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>, %z: tensor<2xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %t1 = "stablehlo.send"(%x, %t0) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %dead_y, %t2 = "stablehlo.recv"(%t1) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        %t3 = "stablehlo.send"(%z, %t2) <{
+          channel_handle = #stablehlo.channel_handle<handle = 7, type = 2>,
+          is_host_transfer = true
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %t4 = "stablehlo.send"(%z, %t3) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %y2, %t5 = "stablehlo.recv"(%t4) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        "func.return"(%y2) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let tf_prog = Program::read(token_fence_mlir.as_bytes()).expect("read token-fenced permutations");
+    assert!(tf_prog.unknown().is_empty());
+    let tf_opts = Options { replicas: 1, partitions: 2, ..Options::default() };
+    let tf_dev = compile(
+        tf_prog,
+        &tf_opts,
+        &Target { device: Some(B200), devices: vec![0, 1], ..Target::default() },
+    )
+    .expect("compile token-fenced permutations");
+    let perm_steps = tf_dev
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::Permute(_))))
+        .count();
+    assert_eq!(
+        perm_steps, 2,
+        "token-only live recv must stay alive and host-separated identical permutations must not merge",
+    );
+
     // 3. `recover_roundtrip_manuals` with zero-element / constant-folded boundary lanes, unused
     //    `GlobalToLocalShape` lane, standalone constant-folded `LocalToGlobalShape`, and dead `g2l`.
     let roundtrip_zero_mlir = r##""builtin.module"() ({
@@ -13303,10 +13386,66 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
     assert!(rt_prog.unknown().is_empty(), "zero-lane roundtrip must recover cleanly: {:?}", rt_prog.unknown());
     let (_, rt_found, rt_wanted) = both_as(&rt_prog, &mut Random(111), B200, true);
     assert_eq!(rt_found, rt_wanted);
-    for rank in 0..4 {
-        assert!(rt_found[rank][1].is_empty(), "zero-element output must stay 0 bytes");
-        assert_eq!(f32_vals(&rt_found[rank][2]), vec![7.0, 7.0], "standalone constant l2g rank {rank}");
+    for (rank, out) in rt_found.iter().enumerate() {
+        assert!(out[1].is_empty(), "zero-element output must stay 0 bytes");
+        assert_eq!(f32_vals(&out[2]), vec![7.0, 7.0], "standalone constant l2g rank {rank}");
     }
+    // Malformed `GlobalToLocalShape` (1 operand, 2 results) must return InvalidArgument, never panic.
+    let bad_g2l_arity = r##""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4x4xf32>) -> tensor<4x2xf32>}> ({
+      ^bb0(%x: tensor<4x4xf32>):
+        %a, %b = "stablehlo.custom_call"(%x) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+          mhlo.frontend_attributes = {
+            xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x4xf32>) -> (tensor<4x2xf32>, tensor<4x2xf32>)
+        "func.return"(%b) : (tensor<4x2xf32>) -> ()
+      }) : () -> ()
+    }) {
+      mhlo.frontend_attributes = {xla.sdy.meshes = "{mesh = #sdy.mesh<[\"dp\"=2, \"tp\"=2]>}"},
+      mhlo.num_partitions = 4 : i32,
+      mhlo.num_replicas = 1 : i32
+    } : () -> ()"##;
+    assert_eq!(Program::read(bad_g2l_arity.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+    // A `!stablehlo.token` bypassing `GlobalToLocalShape` must NOT be fabricated as an empty constant.
+    let token_bypass_g2l = r##""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4x4xf32>) -> tensor<4x4xf32>}> ({
+      ^bb0(%x: tensor<4x4xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %lx = "stablehlo.custom_call"(%x) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+          mhlo.frontend_attributes = {
+            xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x4xf32>) -> tensor<4x2xf32>
+        %ly = "func.call"(%lx, %t0) <{callee = @tok_body}> : (tensor<4x2xf32>, !stablehlo.token) -> tensor<4x2xf32>
+        %gy = "stablehlo.custom_call"(%ly) <{call_target_name = "xla.sdy.LocalToGlobalShape"}> {
+          mhlo.frontend_attributes = {
+            xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x2xf32>) -> tensor<4x4xf32>
+        "func.return"(%gy) : (tensor<4x4xf32>) -> ()
+      }) : () -> ()
+      "func.func"() <{sym_name = "tok_body", function_type = (tensor<4x2xf32>, !stablehlo.token) -> tensor<4x2xf32>}> ({
+      ^bb0(%a: tensor<4x2xf32>, %t: !stablehlo.token):
+        %th = "stablehlo.send"(%a, %t) <{
+          channel_handle = #stablehlo.channel_handle<handle = 5, type = 2>,
+          is_host_transfer = true
+        }> : (tensor<4x2xf32>, !stablehlo.token) -> !stablehlo.token
+        "func.return"(%a) : (tensor<4x2xf32>) -> ()
+      }) : () -> ()
+    }) {
+      mhlo.frontend_attributes = {xla.sdy.meshes = "{mesh = #sdy.mesh<[\"dp\"=2, \"tp\"=2]>}"},
+      mhlo.num_partitions = 4 : i32,
+      mhlo.num_replicas = 1 : i32
+    } : () -> ()"##;
+    let tok_rt = Program::read(token_bypass_g2l.as_bytes()).expect("token bypass parses");
+    assert!(
+        !tok_rt.unknown().is_empty(),
+        "token bypassing GlobalToLocalShape must not be erased as an empty constant",
+    );
 
     // 4. `stablehlo.map`: 2-input mixed-dtype 2D map calling an inner helper + capturing an outer
     //    scalar constant (fusing into 1 `loops` launch), plus 0-D scalar map and bad `dimensions`.
@@ -13353,4 +13492,17 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
     );
     let bad_map_dims = map_mlir.replace("array<i64: 0, 1>", "array<i64: 1, 0>");
     assert_eq!(Program::read(bad_map_dims.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+    // Recursive `stablehlo.map` calling its enclosing function must be rejected cleanly.
+    let rec_map = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<f32>) -> tensor<f32>}> ({
+      ^bb0(%x: tensor<f32>):
+        %r = "stablehlo.map"(%x) <{dimensions = array<i64>}> ({
+        ^bb0(%a: tensor<f32>):
+          %c = "func.call"(%a) <{callee = @main}> : (tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%c) : (tensor<f32>) -> ()
+        }) : (tensor<f32>) -> tensor<f32>
+        "func.return"(%r) : (tensor<f32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    assert_eq!(Program::read(rec_map.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
 }
