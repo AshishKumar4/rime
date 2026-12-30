@@ -590,8 +590,7 @@ pub fn parse_sass_listing(listing: &str) -> SassAudit {
                 audit.warpgroup_depbars += 1;
                 let imm = parts
                     .flat_map(|tok| tok.split(','))
-                    .filter(|t| !t.is_empty())
-                    .next_back()
+                    .rfind(|t| !t.is_empty())
                     .and_then(parse_sass_imm);
                 if imm == Some(0) {
                     audit.warpgroup_depbar_zero += 1;
@@ -605,10 +604,10 @@ pub fn parse_sass_listing(listing: &str) -> SassAudit {
                     }
                     pending_wgmma = 0;
                 } else {
+                    // A partial wait (`DEPBAR > 0`) cannot establish how many MMA instructions
+                    // sit in the remaining group(s): keep `pending_wgmma` as the issue count since
+                    // the last zero drain, and break any active single-drain serialization streak.
                     serialized_run = 0;
-                    if let Some(remain) = imm {
-                        pending_wgmma = pending_wgmma.min(remain);
-                    }
                 }
             }
         } else if op == "MOV.SPILL" || op.starts_with("MOV.SPILL.") {
@@ -926,6 +925,35 @@ mod tests {
         assert_eq!(r.wgmma_single_drains, 0);
         assert_eq!(r.max_serialized_wgmma_run, 0);
         assert!(!r.is_wgmma_serialized());
+
+        // Partial wait (`DEPBAR 0x1`) after two pipelined MMAs must NOT clamp `pending_wgmma`
+        // down to 1 and falsely count the subsequent `DEPBAR 0x0` as a solitary drain, and must
+        // break any active single-drain streak.
+        let partial_wait = "\
+            /*0010*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ ;\n\
+            /*0020*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*0030*/ WARPGROUP.DEPBAR.LE gsb0, 0x1 ;\n\
+            /*0040*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n\
+            /*0050*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*0060*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let pw = parse_sass_listing(partial_wait);
+        assert_eq!(pw.wgmma_mma_ops, 3);
+        assert_eq!(pw.warpgroup_depbars, 3);
+        assert_eq!(pw.warpgroup_depbar_zero, 2);
+        assert_eq!(pw.wgmma_single_drains, 1);
+        assert_eq!(pw.max_serialized_wgmma_run, 1);
+        assert!(!pw.is_wgmma_serialized());
+
+        let partial_breaks_streak = "\
+            /*0010*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ ;\n\
+            /*0020*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n\
+            /*0030*/ WARPGROUP.DEPBAR.LE gsb0, 0x1 ;\n\
+            /*0040*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*0050*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let pbs = parse_sass_listing(partial_breaks_streak);
+        assert_eq!(pbs.wgmma_single_drains, 2);
+        assert_eq!(pbs.max_serialized_wgmma_run, 1);
+        assert!(!pbs.is_wgmma_serialized());
 
         // Serialized run followed by a pipelined pair MUST still flag serialization,
         // even when control-word comment lines sit between instructions.
