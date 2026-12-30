@@ -1192,14 +1192,32 @@ fn backward_tiles(
     }
 }
 
-/// SMEM bytes of `stages` stages: the layout holds one, and each other repeats its operands.
-fn chunk_bwd_smem_bytes(layout: ChunkBwdSmemLayout, stages: u32) -> Result<u32, RecurrencePlanError> {
+/// SMEM bytes of `stages` stages: the layout holds one, and a second stage repeats `s_off - g_off`
+/// for `ChunkBwdDqDh` or `do_off - q_off` (the copied `(Q, K)` key-stripe pair) for striped
+/// `ChunkBwdWyKey`.
+fn chunk_bwd_smem_bytes(
+    layout: ChunkBwdSmemLayout,
+    stages: u32,
+    is_wy_key: bool,
+) -> Result<u32, RecurrencePlanError> {
     if stages <= 1 {
         return Ok(layout.total_bytes);
     }
-    let stage = match layout.s_off.checked_sub(layout.g_off) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+    let stage = if is_wy_key {
+        match layout.do_off.checked_sub(layout.q_off) {
+            Some(v) => {
+                if v == 0 {
+                    return Err(RecurrencePlanError::SmemBudgetExceeded);
+                }
+                v
+            }
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        }
+    } else {
+        match layout.s_off.checked_sub(layout.g_off) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        }
     };
     match layout.total_bytes.checked_add(stage) {
         Some(v) => Ok(v),
@@ -1242,7 +1260,7 @@ fn chunk_bwd_tmem_cols(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     let layout = resident_backward_tiles_mode(req, facts, is_wy_key, chunk_size, vb, striped)?;
-    let smem_bytes = chunk_bwd_smem_bytes(layout, stages)?;
+    let smem_bytes = chunk_bwd_smem_bytes(layout, stages, is_wy_key)?;
     if smem_bytes > facts.max_smem_bytes {
         return Err(RecurrencePlanError::SmemBudgetExceeded);
     }
@@ -1285,8 +1303,8 @@ fn pick_chunk_bwd_vb(
 }
 
 /// The widest value block that fits, for every CTA of a head repeats the work on its keys. `ChunkBwdDqDh` copies
-/// the next chunk's operands while it works on one if a second stage fits beside it. The chunks of `ChunkBwdWyKey`
-/// are launched apart.
+/// the next chunk's operands while it works on one if a second stage fits beside it; striped `ChunkBwdWyKey`
+/// double-buffers its copied `(Q, K)` key-stripe pair when a second pair fits beside it.
 #[allow(clippy::collapsible_if)] // The proofs' extraction takes no `let` chains.
 fn pick_chunk_bwd_stages(
     req: RecurrencePlanRequest,
@@ -1296,7 +1314,12 @@ fn pick_chunk_bwd_stages(
     striped: bool,
 ) -> Result<(u32, u32, u32, u32), RecurrencePlanError> {
     let (vb, smem, tmem) = pick_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, striped)?;
-    if !is_wy_key {
+    let try_two = if is_wy_key {
+        if striped { vb == req.value_dim } else { false }
+    } else {
+        true
+    };
+    if try_two {
         if let Ok((vb, smem, tmem)) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, vb, 2, striped) {
             return Ok((2, vb, smem, tmem));
         }

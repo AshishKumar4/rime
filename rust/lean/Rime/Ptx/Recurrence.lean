@@ -280,6 +280,14 @@ def residentStageBytes (facts : codegen.legalize.NvidiaTargetFacts) (dtype : cod
   chunkBwdStageBytes decay delta (reuseInputs facts false dtype decay delta c dk vb vb striped)
     c dk vb (chunkElemBytes dtype) striped
 
+/-- Extra SMEM bytes of a second async stage (`ChunkBwdDqDh`'s per-chunk ring or striped
+`ChunkBwdWyKey`'s double-buffered `(Q, K)` key-stripe pair). -/
+def chunkBwdExtraStageBytes (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
+    (dtype : codegen.ir.MmaDType) (decay : codegen.recurrence.DecayKind) (delta : Bool)
+    (c dk vb : Nat) (striped : Bool) : Nat :=
+  if is_wy_key = true then 2 * alignUp1024 (c * dk * chunkElemBytes dtype)
+  else residentStageBytes facts dtype decay delta c dk vb striped
+
 /-- Blackwell TMEM columns that hold values at once, before power-of-2 rounding: a slice of at most 64 and,
 for `ChunkBwdDqDh` (`is_wy_key = false`) but with `PerKeyDim`, the Gram matrix beside it. The slices of
 `ChunkBwdWyKey` have up to `chunk_size` columns. -/
@@ -2188,7 +2196,8 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     16 ≤ p.value_block.val ∧ p.value_block.val ≤ chunkBwdMaxVb true striped ∧ p.value_block.val % 16 = 0 ∧
     req.value_dim.val % p.value_block.val = 0 ∧
     (req.seq_len.val + 63) / 64 ≤ 2147483647 ∧ req.batch.val * req.num_heads.val ≤ 65535 ∧
-    p.smem_bytes.val = residentBytes facts true req.dtype req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val req.value_dim.val striped ∧
+    p.smem_bytes.val = residentBytes facts true req.dtype req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val req.value_dim.val striped +
+      (if p.stages.val ≤ 1 then 0 else 2 * alignUp1024 (p.chunk_size.val * req.key_dim.val * chunkElemBytes req.dtype)) ∧
     p.smem_bytes.val % 128 = 0 ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧ chunkBwdTmemMin true req.decay p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
@@ -3431,29 +3440,57 @@ private theorem rec_u32_checked_sub_some {a b r : U32} (h : U32.checked_sub a b 
 
 @[step]
 private theorem chunk_bwd_smem_bytes_spec
-    (lay : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) :
-    codegen.recurrence.plan.chunk_bwd_smem_bytes lay stages ⦃ r =>
+    (lay : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) (is_wy_key : Bool) :
+    codegen.recurrence.plan.chunk_bwd_smem_bytes lay stages is_wy_key ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok b => b.val = lay.total_bytes.val +
-          (if stages.val ≤ 1 then 0 else lay.s_off.val - lay.g_off.val) ⦄ := by
+          (if stages.val ≤ 1 then 0
+           else if is_wy_key = true then lay.do_off.val - lay.q_off.val
+           else lay.s_off.val - lay.g_off.val) ∧
+          (¬ stages.val ≤ 1 → is_wy_key = true → lay.q_off.val < lay.do_off.val) ⦄ := by
   unfold codegen.recurrence.plan.chunk_bwd_smem_bytes
   by_cases h : stages <= 1#u32
   · have h' : stages.val ≤ 1 := by scalar_tac
     simp only [h, h', ↓reduceIte, WP.spec_ok, Nat.add_zero]
+    exact ⟨rfl, fun hn _ => absurd h' hn⟩
   · have h' : ¬ stages.val ≤ 1 := by scalar_tac
-    simp only [h, h', ↓reduceIte, lift, bind_ok]
-    cases hs : U32.checked_sub lay.s_off lay.g_off with
-    | none => simp only [WP.spec_ok]
-    | some v =>
-      have hv := rec_u32_checked_sub_some hs
-      dsimp only
-      cases ha : U32.checked_add lay.total_bytes v with
+    simp only [h, h', ↓reduceIte]
+    cases is_wy_key
+    · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok]
+      cases hs : U32.checked_sub lay.s_off lay.g_off with
       | none => simp only [WP.spec_ok]
-      | some b =>
-        have hb := ptx_u32_checked_add_some ha
-        simp only [WP.spec_ok]
-        omega
+      | some v =>
+        have hv := rec_u32_checked_sub_some hs
+        dsimp only
+        cases ha : U32.checked_add lay.total_bytes v with
+        | none => simp only [WP.spec_ok]
+        | some b =>
+          have hb := ptx_u32_checked_add_some ha
+          simp only [WP.spec_ok]
+          exact ⟨by omega, fun _ hc => by cases hc⟩
+    · simp only [↓reduceIte, lift, bind_ok]
+      cases hs : U32.checked_sub lay.do_off lay.q_off with
+      | none => simp only [WP.spec_ok]
+      | some v =>
+        have hv := rec_u32_checked_sub_some hs
+        have hle : lay.q_off.val ≤ lay.do_off.val := by
+          have hbv := U32.checked_sub_bv_spec lay.do_off lay.q_off
+          rw [hs] at hbv
+          exact hbv.1
+        dsimp only
+        by_cases h0 : v = 0#u32
+        · simp only [h0, ↓reduceIte, WP.spec_ok]
+        · have hv_pos : v.val > 0 := by
+            have hne : v.val ≠ 0 := fun hzv => h0 (by rw [UScalar.eq_equiv_bv_eq]; exact BitVec.eq_of_toNat_eq hzv)
+            omega
+          simp only [h0, ↓reduceIte]
+          cases ha : U32.checked_add lay.total_bytes v with
+          | none => simp only [WP.spec_ok]
+          | some b =>
+            have hb := ptx_u32_checked_add_some ha
+            simp only [WP.spec_ok]
+            exact ⟨by omega, fun _ _ => by omega⟩
 
 @[step]
 private theorem chunk_bwd_tmem_cols_spec
@@ -3498,8 +3535,7 @@ private theorem chunk_bwd_tmem_cols_spec
 private theorem try_chunk_bwd_vb_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (is_wy_key : Bool) (chunk_size vb stages : Std.U32) (striped : Bool)
-    (hst : is_wy_key = true → stages.val ≤ 1) :
+    (is_wy_key : Bool) (chunk_size vb stages : Std.U32) (striped : Bool) :
     codegen.recurrence.plan.try_chunk_bwd_vb req facts is_wy_key chunk_size vb stages striped ⦃ r =>
       match r with
       | .Err _ => True
@@ -3508,7 +3544,7 @@ private theorem try_chunk_bwd_vb_spec
         req.value_dim.val % t.1.val = 0 ∧
         t.2.1.val = residentBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val
             req.value_dim.val striped +
-          (if stages.val ≤ 1 then 0 else residentStageBytes facts req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val striped) ∧
+          (if stages.val ≤ 1 then 0 else chunkBwdExtraStageBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val striped) ∧
         t.2.1.val % 128 = 0 ∧ (is_wy_key = false → t.2.1.val % 1024 = 0) ∧ t.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.val ≤ 512 ∧
         (facts.family = .BlackwellTcgen05Tmem →
@@ -3558,36 +3594,56 @@ private theorem try_chunk_bwd_vb_spec
               have hsm : sm.val = residentBytes facts is_wy_key req.dtype req.decay req.delta_rule
                     chunk_size.val req.key_dim.val vb.val req.value_dim.val striped +
                   (if stages.val ≤ 1 then 0
-                   else residentStageBytes facts req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val vb.val striped) ∧
+                   else chunkBwdExtraStageBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val vb.val striped) ∧
                   sm.val % 128 = 0 ∧ (is_wy_key = false → sm.val % 1024 = 0) := by
                 by_cases h1 : stages.val ≤ 1
                 · simp only [h1, ↓reduceIte, Nat.add_zero] at hrb ⊢
-                  exact ⟨by rw [hrb]; exact htot, by rw [hrb]; exact htot_mod.1, fun h => by rw [hrb]; exact htot_mod.2 h⟩
-                · have hwy : is_wy_key = false := by
-                    cases hw : is_wy_key
-                    · rfl
-                    · exact absurd (hst hw) h1
-                  have tmod := htot_mod.2 hwy
-                  subst hwy
-                  obtain ⟨_, hg, hsf, hst_ok⟩ := hr.2.1 rfl
-                  have hstage : lay.s_off.val - lay.g_off.val =
-                      residentStageBytes facts req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val vb.val striped ∧
-                      lay.s_off.val % 1024 = 0 := by
-                    cases striped
-                    · obtain ⟨hq, hk, hdo, hw, hs, hs_mod, _⟩ := hsf rfl
-                      refine ⟨?_, hs_mod⟩
-                      unfold residentStageBytes chunkBwdStageBytes
-                      simp only [reuseInputs, wyOverlay, wySingle, Bool.false_and, Bool.or_false,
-                        Bool.false_eq_true, ↓reduceIte] at *
-                      omega
-                    · obtain ⟨hdo, hw, hs, hs_mod, _⟩ := hst_ok rfl
-                      refine ⟨?_, hs_mod⟩
-                      unfold residentStageBytes chunkBwdStageBytes
-                      simp only [reuseInputs, wyOverlay, wySingle, Bool.false_and, Bool.or_false, ↓reduceIte] at *
-                      omega
-                  have hs_mod := hstage.2
-                  simp only [h1, ↓reduceIte] at hrb ⊢
-                  exact ⟨by rw [hrb, hstage.1, htot], by rw [hrb]; omega, fun _ => by rw [hrb]; omega⟩
+                  exact ⟨by rw [hrb.1]; exact htot, by rw [hrb.1]; exact htot_mod.1, fun h => by rw [hrb.1]; exact htot_mod.2 h⟩
+                · cases hw : is_wy_key
+                  · have tmod := htot_mod.2 hw
+                    obtain ⟨_, hg, hsf, hst_ok⟩ := hr.2.1 hw
+                    have hstage : lay.s_off.val - lay.g_off.val =
+                        residentStageBytes facts req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val vb.val striped ∧
+                        lay.s_off.val % 1024 = 0 := by
+                      cases striped
+                      · obtain ⟨hq, hk, hdo, hw0, hs, hs_mod, _⟩ := hsf rfl
+                        refine ⟨?_, hs_mod⟩
+                        unfold residentStageBytes chunkBwdStageBytes
+                        simp only [reuseInputs, wyOverlay, wySingle, Bool.false_and, Bool.or_false,
+                          Bool.false_eq_true, ↓reduceIte] at *
+                        omega
+                      · obtain ⟨hdo, hw0, hs, hs_mod, _⟩ := hst_ok rfl
+                        refine ⟨?_, hs_mod⟩
+                        unfold residentStageBytes chunkBwdStageBytes
+                        simp only [reuseInputs, wyOverlay, wySingle, Bool.false_and, Bool.or_false, ↓reduceIte] at *
+                        omega
+                    have hs_mod := hstage.2
+                    have hrb1 := hrb.1
+                    simp only [h1, hw, Bool.false_eq_true, ↓reduceIte] at hrb1 ⊢
+                    unfold chunkBwdExtraStageBytes
+                    simp only [Bool.false_eq_true, ↓reduceIte]
+                    exact ⟨by rw [hrb1, hstage.1, htot], by rw [hrb1]; omega, fun _ => by rw [hrb1]; omega⟩
+                  · have hlt := hrb.2 h1 hw
+                    have hrb1 := hrb.1
+                    simp only [h1, hw, ↓reduceIte] at hrb1 ⊢
+                    obtain ⟨_, _, _, _, _, _, hov, hnov⟩ := hr.2.2 hw
+                    have hstage : lay.do_off.val - lay.q_off.val =
+                        2 * alignUp1024 (chunk_size.val * req.key_dim.val * chunkElemBytes req.dtype) := by
+                      cases ho : wyOverlay true vb.val req.value_dim.val striped
+                      · obtain ⟨_, _, _, _, _, _, _, hk, hdo, _⟩ := hnov ho
+                        cases hru : reuseInputs facts true req.dtype req.decay req.delta_rule
+                            chunk_size.val req.key_dim.val vb.val req.value_dim.val striped
+                        · simp only [hru, prefetchedBytes, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hk hdo
+                          omega
+                        · simp only [hru, prefetchedBytes, Nat.le_refl, decide_true, Bool.and_self, ↓reduceIte] at hk hdo
+                          omega
+                      · obtain ⟨hq0, _, hdo0, _⟩ := hov ho
+                        omega
+                    have hal : alignUp1024 (chunk_size.val * req.key_dim.val * chunkElemBytes req.dtype) % 1024 = 0 := by
+                      unfold alignUp1024 alignUp; omega
+                    unfold chunkBwdExtraStageBytes
+                    simp only [↓reduceIte]
+                    exact ⟨by rw [hrb1, hstage, htot], by rw [hrb1, hstage]; omega, fun hc => by cases hc⟩
               obtain ⟨hsm_eq, hsm128, hsm_mod⟩ := hsm
               by_cases hgt : sm > facts.max_smem_bytes
               · simp only [hgt, ↓reduceIte, WP.spec_ok]
@@ -3631,17 +3687,16 @@ private theorem pick_chunk_bwd_vb_spec
         req.value_dim.val % t.1.val = 0 ∧
         t.2.1.val = residentBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val
             req.value_dim.val striped +
-          (if (1#u32 : U32).val ≤ 1 then 0 else residentStageBytes facts req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val striped) ∧
+          (if (1#u32 : U32).val ≤ 1 then 0 else chunkBwdExtraStageBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val striped) ∧
         t.2.1.val % 128 = 0 ∧ (is_wy_key = false → t.2.1.val % 1024 = 0) ∧ t.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.val ≤ 512 ∧
         (facts.family = .BlackwellTcgen05Tmem →
           32 ≤ t.2.2.val ∧
           chunkBwdTmemMin is_wy_key req.decay chunk_size.val t.1.val ≤ t.2.2.val) ⦄ := by
-  have hst : is_wy_key = true → (1#u32 : U32).val ≤ 1 := fun _ => by decide
   unfold codegen.recurrence.plan.pick_chunk_bwd_vb
   by_cases hreq : req.requested_value_block > 0#u32
   · simp only [hreq, ↓reduceIte]
-    exact try_chunk_bwd_vb_spec req facts is_wy_key chunk_size req.requested_value_block 1#u32 striped hst
+    exact try_chunk_bwd_vb_spec req facts is_wy_key chunk_size req.requested_value_block 1#u32 striped
   · simp only [hreq, ↓reduceIte]
     step as ⟨r, hr⟩
     cases r with
@@ -3658,7 +3713,7 @@ private theorem pick_chunk_bwd_vb_spec
           step as ⟨r3, hr3⟩
           cases r3 with
           | Ok _ => rw [WP.spec_ok]; exact hr3
-          | Err _ => exact try_chunk_bwd_vb_spec req facts is_wy_key chunk_size 16#u32 1#u32 striped hst
+          | Err _ => exact try_chunk_bwd_vb_spec req facts is_wy_key chunk_size 16#u32 1#u32 striped
 
 @[step]
 private theorem pick_chunk_bwd_stages_spec
@@ -3669,12 +3724,12 @@ private theorem pick_chunk_bwd_stages_spec
       match r with
       | .Err _ => True
       | .Ok t =>
-        1 ≤ t.1.val ∧ t.1.val ≤ 2 ∧ (is_wy_key = true → t.1.val ≤ 1) ∧
+        1 ≤ t.1.val ∧ t.1.val ≤ 2 ∧
         16 ≤ t.2.1.val ∧ t.2.1.val ≤ chunkBwdMaxVb is_wy_key striped ∧ t.2.1.val % 16 = 0 ∧
         req.value_dim.val % t.2.1.val = 0 ∧
         t.2.2.1.val = residentBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.2.1.val
             req.value_dim.val striped +
-          (if t.1.val ≤ 1 then 0 else residentStageBytes facts req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.2.1.val striped) ∧
+          (if t.1.val ≤ 1 then 0 else chunkBwdExtraStageBytes facts is_wy_key req.dtype req.decay req.delta_rule chunk_size.val req.key_dim.val t.2.1.val striped) ∧
         t.2.2.1.val % 128 = 0 ∧ (is_wy_key = false → t.2.2.1.val % 1024 = 0) ∧
         t.2.2.1.val ≤ facts.max_smem_bytes.val ∧
         t.2.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.2.val ≤ 512 ∧
@@ -3690,27 +3745,44 @@ private theorem pick_chunk_bwd_stages_spec
     rcases t with ⟨vb, sm, tm⟩
     simp only [rec_try_branch_ok, bind_ok]
     dsimp only at hr
-    cases is_wy_key
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      apply WP.spec_bind (try_chunk_bwd_vb_spec req facts false chunk_size vb 2#u32 striped (fun h => by cases h))
+    cases is_wy_key <;> cases striped <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+    · apply WP.spec_bind (try_chunk_bwd_vb_spec req facts false chunk_size vb 2#u32 false)
       intro r1 hr1
       cases r1 with
       | Ok t1 =>
-        rcases t1 with ⟨vb1, sm1, tm1⟩
-        dsimp only at hr1
-        change ok (core.result.Result.Ok (2#u32, vb1, sm1, tm1)) ⦃ _ ⦄
-        rw [WP.spec_ok]
-        exact ⟨by dsimp only; decide, by dsimp only; decide, (fun h => by cases h),
-          by simpa only [eq_self_iff_true] using hr1⟩
+        rcases t1 with ⟨vb1, sm1, tm1⟩; dsimp only at hr1
+        change ok (core.result.Result.Ok (2#u32, vb1, sm1, tm1)) ⦃ _ ⦄; rw [WP.spec_ok]
+        exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [eq_self_iff_true] using hr1⟩
       | Err _ =>
-        change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄
-        rw [WP.spec_ok]
-        exact ⟨by dsimp only; decide, by dsimp only; decide, (fun _ => by dsimp only; decide),
-          by simpa only [eq_self_iff_true] using hr⟩
-    · simp only [↓reduceIte]
-      change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄
-      rw [WP.spec_ok]
-      exact ⟨by dsimp only; decide, by dsimp only; decide, (fun _ => by dsimp only; decide), hr⟩
+        change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
+        exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [eq_self_iff_true] using hr⟩
+    · apply WP.spec_bind (try_chunk_bwd_vb_spec req facts false chunk_size vb 2#u32 true)
+      intro r1 hr1
+      cases r1 with
+      | Ok t1 =>
+        rcases t1 with ⟨vb1, sm1, tm1⟩; dsimp only at hr1
+        change ok (core.result.Result.Ok (2#u32, vb1, sm1, tm1)) ⦃ _ ⦄; rw [WP.spec_ok]
+        exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [eq_self_iff_true] using hr1⟩
+      | Err _ =>
+        change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
+        exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [eq_self_iff_true] using hr⟩
+    · change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
+      exact ⟨by dsimp only; decide, by dsimp only; decide, hr⟩
+    · by_cases hvb : vb = req.value_dim
+      · simp only [hvb, decide_true, ↓reduceIte, bind_ok]
+        apply WP.spec_bind (try_chunk_bwd_vb_spec req facts true chunk_size req.value_dim 2#u32 true)
+        intro r1 hr1
+        cases r1 with
+        | Ok t1 =>
+          rcases t1 with ⟨vb1, sm1, tm1⟩; dsimp only at hr1
+          change ok (core.result.Result.Ok (2#u32, vb1, sm1, tm1)) ⦃ _ ⦄; rw [WP.spec_ok]
+          exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [eq_self_iff_true] using hr1⟩
+        | Err _ =>
+          change ok (core.result.Result.Ok (1#u32, req.value_dim, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
+          exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [hvb, eq_self_iff_true] using hr⟩
+      · simp only [hvb, decide_false, Bool.false_eq_true, ↓reduceIte, bind_ok]
+        change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
+        exact ⟨by dsimp only; decide, by dsimp only; decide, hr⟩
 
 set_option maxHeartbeats 600000 in
 private theorem plan_chunk_bwd_core_spec
@@ -3866,7 +3938,9 @@ private theorem plan_chunk_bwd_core_spec
                     simp only [rec_try_branch_ok, bind_ok]
                     rcases val with ⟨st, vb, sm, tm⟩
                     dsimp only at hr
-                    obtain ⟨hst1, hst2, hst_wy, hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm128, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
+                    obtain ⟨hst1, hst2, hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm128, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
+                    unfold chunkBwdExtraStageBytes at hsm1024
+                    simp only [Bool.false_eq_true, ↓reduceIte] at hsm1024
                     change (do
                       let v_limit ← if bh ≤ UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
                           ok codegen.recurrence.plan.CUDA_MAX_GRID_X
@@ -3948,8 +4022,9 @@ private theorem plan_chunk_bwd_core_spec
                       simp only [rec_try_branch_ok, bind_ok]
                       rcases val with ⟨st, vb, sm, tm⟩
                       dsimp only at hr
-                      obtain ⟨hst1, hst2, hst_wy, hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm128, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
-                      simp only [hst_wy, ↓reduceIte, Nat.add_zero] at hsm1024
+                      obtain ⟨hst1, hst2, hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm128, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
+                      unfold chunkBwdExtraStageBytes at hsm1024
+                      simp only [↓reduceIte] at hsm1024
                       change ok (core.result.Result.Ok
                         ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
                            conv_width := 0#u32, stages := st, threads_per_block := 128#u32,

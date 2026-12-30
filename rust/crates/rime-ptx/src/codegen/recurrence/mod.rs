@@ -2688,7 +2688,7 @@ mod tests {
             let layout =
                 plan::resident_backward_tiles_mode(wy_tile(req, stripe, vq), facts, true, c, vq, striped).unwrap();
             let emitted = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
-            assert_eq!(emitted.smem_bytes, layout.total_bytes, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
+            assert_eq!(emitted.smem_bytes, planned.smem_bytes, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
             let has_cp_async_16 = crate::codegen::machine::launch::parse_ptx_kernel_body(&emitted.ptx_text)
                 .expect("parsed emitted PTX")
                 .stmts
@@ -2708,9 +2708,10 @@ mod tests {
         // A B300's single value block of its keys whole lays its state over its scores and copies nothing ahead.
         assert_eq!(launch(TargetSm::Sm103a, head, 64, 128, 128), (false, true, false, false));
         // Keys in stripes keep their scores and copy ahead into tiles of their own: a B300's of a keywise decay,
-        // whose whole keys' layout exceeds its shared memory, and an A100's.
+        // whose whole keys' layout exceeds its shared memory, an A100's, and an A10's (`Dv=16` double-buffers `(Q, K)`).
         assert_eq!(launch(TargetSm::Sm103a, DecayKind::PerKeyDim, 256, 128, 128), (true, false, true, true));
         assert_eq!(launch(TargetSm::Sm80, head, 256, 64, 64), (true, false, true, true));
+        assert_eq!(launch(TargetSm::Sm86, head, 256, 16, 16), (true, false, true, true));
         // A Hopper launch and a B300 launch streaming two value blocks reserve none and copy nothing ahead.
         assert_eq!(launch(TargetSm::Sm90a, head, 64, 128, 128), (false, true, false, false));
         assert_eq!(launch(TargetSm::Sm103a, head, 64, 256, 128), (false, false, false, false));
