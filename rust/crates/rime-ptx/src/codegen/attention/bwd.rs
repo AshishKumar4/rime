@@ -779,10 +779,19 @@ pub(super) fn blackwell_bwd_keys_first_for(spec: &AttentionCodegenSpec, max_smem
 }
 
 /// Derived header and tile byte offsets for `Tcgen05KeysFirst` at exact `stages >= 2`.
-struct KeysFirstSmemLayout {
+struct KfHeaderLayout {
+    q_full_off: u32,
+    q_empty_off: u32,
+    stats_full_off: u32,
+    stats_empty_off: u32,
     tmem_slot_off: u32,
     slots_off: u32,
     stats_off: u32,
+    hdr_bytes: u32,
+}
+
+struct KeysFirstSmemLayout {
+    hdr: KfHeaderLayout,
     k_off: u32,
     v_off: u32,
     q_slots_off: u32,
@@ -795,12 +804,25 @@ struct KeysFirstSmemLayout {
 /// 64 × F32 `LSE` (`[0..256)`), 64 × F32 `D` (`[256..512)`), and 64 × F32 `lse_tail` (`[512..768)`).
 const KF_STATS_STAGE_BYTES: u32 = 768;
 
-fn kf_smem_header_layout(bar_end: u32, warp_slots_bytes: u32, stages: u32) -> Option<(u32, u32, u32, u32)> {
-    let tmem_slot_off = bar_end.checked_add(32u32.checked_mul(stages)?)?;
+fn kf_smem_header_layout(q_full_off: u32, warp_slots_bytes: u32, stages: u32) -> Option<KfHeaderLayout> {
+    let stage_bar = 8u32.checked_mul(stages)?;
+    let q_empty_off = q_full_off.checked_add(stage_bar)?;
+    let stats_full_off = q_empty_off.checked_add(stage_bar)?;
+    let stats_empty_off = stats_full_off.checked_add(stage_bar)?;
+    let tmem_slot_off = stats_empty_off.checked_add(stage_bar)?;
     let slots_off = align_up(tmem_slot_off.checked_add(4)?, 8);
     let stats_off = align_up(slots_off.checked_add(warp_slots_bytes)?, 16);
     let hdr_bytes = align_up(stats_off.checked_add(stages.checked_mul(KF_STATS_STAGE_BYTES)?)?, 1024);
-    Some((tmem_slot_off, slots_off, stats_off, hdr_bytes))
+    Some(KfHeaderLayout {
+        q_full_off,
+        q_empty_off,
+        stats_full_off,
+        stats_empty_off,
+        tmem_slot_off,
+        slots_off,
+        stats_off,
+        hdr_bytes,
+    })
 }
 
 fn keys_first_smem_layout(head_cols: u32, stages: u32, max_smem_bytes: u32) -> Option<KeysFirstSmemLayout> {
@@ -811,9 +833,9 @@ fn keys_first_smem_layout(head_cols: u32, stages: u32, max_smem_bytes: u32) -> O
     let q_bytes = align_up(64u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
     let dq_bytes = align_up(64u32.checked_mul(head_cols)?.checked_mul(4)?, 1024);
     let stage_bytes = q_bytes.checked_mul(2)?;
-    let (tmem_slot_off, slots_off, stats_off, hdr_bytes) = kf_smem_header_layout(104, 128, stages)?;
+    let hdr = kf_smem_header_layout(104, 128, stages)?;
     let mut sm = SmemStorage::new(1024).ok()?;
-    let _ = sm.tile(1, hdr_bytes, 1).ok()?;
+    let _ = sm.tile(1, hdr.hdr_bytes, 1).ok()?;
     let k_off = sm.tile(1, k_bytes, 1).ok()?;
     let v_off = sm.tile(1, k_bytes, 1).ok()?;
     let q_slots_off = sm.tile(stages, stage_bytes, 1).ok()?;
@@ -821,9 +843,7 @@ fn keys_first_smem_layout(head_cols: u32, stages: u32, max_smem_bytes: u32) -> O
     let dq_off = sm.tile(1, dq_bytes, 1).ok()?;
     let total_bytes = sm.bytes();
     (total_bytes <= max_smem_bytes).then_some(KeysFirstSmemLayout {
-        tmem_slot_off,
-        slots_off,
-        stats_off,
+        hdr,
         k_off,
         v_off,
         q_slots_off,
@@ -846,9 +866,7 @@ pub(crate) fn blackwell_bwd_keys_first_smem(
 /// Derived header and tile byte offsets for `Tcgen05PairedKeys64` (`cta_group::2`, `M=128`, `64x128`,
 /// `!adds_dq` two-pass `dK+dV`, `TURNS = 2`, `stages >= 2`).
 struct PairedKeys64SmemLayout {
-    tmem_slot_off: u32,
-    slots_off: u32,
-    stats_off: u32,
+    hdr: KfHeaderLayout,
     k_off: u32,
     v_off: u32,
     p_t_off: u32,
@@ -873,18 +891,16 @@ fn paired_keys64_smem_layout(
     let q_row_bytes = align_up(32u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
     let do_row_bytes = align_up(32u32.checked_mul(value_cols)?.checked_mul(2)?, 1024);
     let stage_bytes = q_row_bytes.checked_add(do_row_bytes)?.checked_mul(2)?;
-    let (tmem_slot_off, slots_off, stats_off, hdr_bytes) = kf_smem_header_layout(64, 96, stages)?;
+    let hdr = kf_smem_header_layout(64, 96, stages)?;
     let mut sm = SmemStorage::new(1024).ok()?;
-    let _ = sm.tile(1, hdr_bytes, 1).ok()?;
+    let _ = sm.tile(1, hdr.hdr_bytes, 1).ok()?;
     let k_off = sm.tile(1, k_bytes, 1).ok()?;
     let v_off = sm.tile(1, v_bytes, 1).ok()?;
     let p_t_off = sm.tile(2, 16_384, 1).ok()?;
     let q_slots_off = sm.tile(stages, stage_bytes, 1).ok()?;
     let total_bytes = sm.bytes();
     (total_bytes <= max_smem_bytes).then_some(PairedKeys64SmemLayout {
-        tmem_slot_off,
-        slots_off,
-        stats_off,
+        hdr,
         k_off,
         v_off,
         p_t_off,
@@ -5615,7 +5631,8 @@ fn emit_kf_64col_vis_mask(body: &mut Vec<String>, spec: &AttentionCodegenSpec, q
             "setp.ne.u32 %p_m2, %r_half, 0;".into(),
             "selp.b32 %r_vm0, %r_vm1, %r_vm0, %p_m2;".into(),
             "setp.eq.u32 %p_vm, %r_vm0, 0xFFFFFFFF;".into(),
-            "vote.sync.all.pred %p_vm, %p_vm, 0xffffffff;".into(),
+            "vote.sync.ballot.b32 %r_vm_t, %p_vm, 0xffffffff;".into(),
+            "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
         ]);
     } else {
         emit_bwd_warp_all_vis(body);
@@ -5755,6 +5772,25 @@ fn emit_kf_8col_alu(
     }
 }
 
+/// Shared loop mode `(walk_order, causal_remap, ex2)` for Blackwell keys-first backward kernels.
+fn kf_loop_mode(spec: &AttentionCodegenSpec) -> (TileWalkOrder, bool, &'static str) {
+    (
+        TileWalkOrder::of(spec),
+        can_causal_bwd_grid_remap(spec),
+        if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" },
+    )
+}
+
+/// Advances a keys-first stage ring index `st_reg` modulo `stages`, flipping `par_reg` on wrap.
+fn emit_kf_advance_ring(body: &mut Vec<String>, stages: u32, st_reg: &str, par_reg: &str) {
+    body.extend([
+        format!("add.u32 {st_reg}, {st_reg}, 1;"),
+        format!("setp.eq.u32 %p_wrap, {st_reg}, {stages};"),
+        format!("@%p_wrap mov.u32 {st_reg}, 0;"),
+        format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"),
+    ]);
+}
+
 /// Releases `stats_empty[%r_stage]` from Compute WG lane 0 whenever another tile will reuse that stage.
 fn emit_kf_release_stats_empty(body: &mut Vec<String>, stages: u32, stats_empty_off: u32, skip_lbl: &str) {
     body.extend([
@@ -5874,32 +5910,21 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     let head_cols = spec.head_cols();
     let kf_stages = spec.stages;
     let KeysFirstSmemLayout {
-        tmem_slot_off, slots_off, stats_off, k_off, v_off, q_slots_off, ds_off, dq_off, ..
+        hdr: KfHeaderLayout {
+            q_full_off, q_empty_off, stats_full_off, stats_empty_off, tmem_slot_off, slots_off, stats_off, ..
+        },
+        k_off, v_off, q_slots_off, ds_off, dq_off, ..
     } = keys_first_smem_layout(head_cols, kf_stages, max_smem_bytes)
         .expect("legalized Tcgen05KeysFirst SMEM fits");
     let k_bytes = align_up(128 * head_cols * 2, 1024);
     let q_bytes = align_up(64 * head_cols * 2, 1024);
     let stage_bytes = q_bytes * 2;
 
-    // Header barriers & SMEM stats slots derived by `keys_first_smem_layout`.
-    let kv_bar = 0u32;
-    let dk_done_bar = 8u32;
-    let dq_done_bar = 16u32;
-    let s_full_off = 24u32;
-    let dp_full_off = 40u32;
-    let p_full_off = 56u32;
-    let dq_full_off = 72u32;
-    let dq_empty_off = 88u32;
-    let q_full_off = 104u32;
-    let q_empty_off = q_full_off + 8 * kf_stages;
-    let stats_full_off = q_empty_off + 8 * kf_stages;
-    let stats_empty_off = stats_full_off + 8 * kf_stages;
-
-    let dv_tmem_off = head_cols;
-    let s0_tmem_off = 2 * head_cols;
-    let walk_order = TileWalkOrder::of(spec);
-    let causal_remap = can_causal_bwd_grid_remap(spec);
-    let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    // Header barriers derived by `keys_first_smem_layout`.
+    let (kv_bar, dk_done_bar, dq_done_bar) = (0u32, 8u32, 16u32);
+    let (s_full_off, dp_full_off, p_full_off, dq_full_off, dq_empty_off) = (24u32, 40u32, 56u32, 72u32, 88u32);
+    let (dv_tmem_off, s0_tmem_off) = (head_cols, 2 * head_cols);
+    let (walk_order, causal_remap, ex2) = kf_loop_mode(spec);
 
     let wait_cta = |body: &mut Vec<String>, bar_reg: &str, par: &str, tag: &str| {
         body.extend([
@@ -5911,14 +5936,6 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     let wait_off = |body: &mut Vec<String>, off: u32, par: &str, tag: &str| {
         body.push(format!("add.u32 %r_bar, %r_smem32, {off};"));
         wait_cta(body, "%r_bar", par, tag);
-    };
-    let advance_ring = |body: &mut Vec<String>, st_reg: &str, par_reg: &str| {
-        body.extend([
-            format!("add.u32 {st_reg}, {st_reg}, 1;"),
-            format!("setp.eq.u32 %p_wrap, {st_reg}, {kf_stages};"),
-            format!("@%p_wrap mov.u32 {st_reg}, 0;"),
-            format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"),
-        ]);
     };
 
     // MMA helpers for Warp 13 (`L_KF_MMA`).
@@ -6146,7 +6163,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     body.push("L_KF_LD_ST_GO:".into());
     emit_kf_stats_stage_load(&mut body, spec, stats_off, stats_full_off, ("%r_q", "%r_bid_bh", "%r_stage"), "KF_LD");
     body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    advance_ring(&mut body, "%r_stage", "%r_par");
+    emit_kf_advance_ring(&mut body, kf_stages, "%r_stage", "%r_par");
     body.push("bra L_KF_LD_LOOP;".into());
 
     // ============================================================================================
@@ -6270,7 +6287,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         format!("add.u32 %r_bar, %r_bar, {dp_full_off};"),
     ]);
     emit_kf_ss_sq(&mut body, "%r_v_addr", "%r_do_addr", "%r_mma_col", "%r_bar");
-    advance_ring(&mut body, "%r_nk_stage", "%r_nk_par");
+    emit_kf_advance_ring(&mut body, kf_stages, "%r_nk_stage", "%r_nk_par");
     body.extend([
         "L_KF_MMA_NEXT:".into(),
         "add.u32 %r_kidx, %r_kidx, 1;".into(),
@@ -6819,30 +6836,19 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     let (half_d, half_dv) = (head_cols / 2, value_cols / 2);
     let pk_stages = spec.stages;
     let PairedKeys64SmemLayout {
-        tmem_slot_off, slots_off, stats_off, k_off, v_off, p_t_off, q_slots_off,
-        q_row_bytes, do_row_bytes, stage_bytes, ..
+        hdr: KfHeaderLayout {
+            q_full_off, q_empty_off, stats_full_off, stats_empty_off, tmem_slot_off, slots_off, stats_off, ..
+        },
+        k_off, v_off, p_t_off, q_slots_off, q_row_bytes, do_row_bytes, stage_bytes, ..
     } = paired_keys64_smem_layout(head_cols, value_cols, pk_stages, max_smem_bytes)
         .expect("legalized Tcgen05PairedKeys64 SMEM fits");
     let k_bytes = align_up(64 * head_cols * 2, 1024);
     let v_bytes = align_up(64 * value_cols * 2, 1024);
 
-    // Header mbarriers inside `[0 .. tmem_slot_off)`:
-    let kv_bar = 0u32;
-    let dk_done_bar = 8u32;
-    let s_full_off = 16u32;
-    let p_full_off = 32u32;
-    let p_empty_off = 48u32;
-    let q_full_off = 64u32;
-    let q_empty_off = q_full_off + 8 * pk_stages;
-    let stats_full_off = q_empty_off + 8 * pk_stages;
-    let stats_empty_off = stats_full_off + 8 * pk_stages;
-
-    // Layout B TMEM offsets (`dK [0..half_d) | dV [+half_dv) | Turn 0 S/dP [64] | Turn 1 S/dP [64]`).
-    let dv_tmem_off = half_d;
-    let s0_tmem_off = half_d + half_dv;
-    let walk_order = TileWalkOrder::of(spec);
-    let causal_remap = can_causal_bwd_grid_remap(spec);
-    let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    // Header mbarriers inside `[0 .. tmem_slot_off)` + Layout B TMEM offsets (`dK | dV | Turn 0 | Turn 1`).
+    let (kv_bar, dk_done_bar, s_full_off, p_full_off, p_empty_off) = (0u32, 8u32, 16u32, 32u32, 48u32);
+    let (dv_tmem_off, s0_tmem_off) = (half_d, half_d + half_dv);
+    let (walk_order, causal_remap, ex2) = kf_loop_mode(spec);
 
     let wait_bar = |body: &mut Vec<String>, bar_reg: &str, par: &str, cluster: bool, tag: &str| {
         let scope = if cluster { "cluster" } else { "cta" };
@@ -6850,14 +6856,6 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             format!("L_PK64_W_{tag}:"),
             format!("mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_done, [{bar_reg}], {par};"),
             format!("@!%p_done bra L_PK64_W_{tag};"),
-        ]);
-    };
-    let advance_ring = |body: &mut Vec<String>, st_reg: &str, par_reg: &str| {
-        body.extend([
-            format!("add.u32 {st_reg}, {st_reg}, 1;"),
-            format!("setp.eq.u32 %p_wrap, {st_reg}, {pk_stages};"),
-            format!("@%p_wrap mov.u32 {st_reg}, 0;"),
-            format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"),
         ]);
     };
     let emit_sdp_pair = |body: &mut Vec<String>, q_reg: &str, do_reg: &str, s_tmem: &str, bar_reg: &str| {
@@ -7009,7 +7007,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     body.push("L_PK64_LD_ST_GO:".into());
     emit_kf_stats_stage_load(&mut body, spec, stats_off, stats_full_off, ("%r_q", "%r_bid_bh", "%r_stage"), "PK64_LD");
     body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    advance_ring(&mut body, "%r_stage", "%r_par");
+    emit_kf_advance_ring(&mut body, pk_stages, "%r_stage", "%r_par");
     body.push("bra L_PK64_LD_LOOP;".into());
 
     // ---- Warp 9 (CTA 0 Leader MMA Issuer, 40 regs): 2-turn lookahead S^T/dP^T + dV/dK ----
@@ -7063,7 +7061,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         format!("add.u32 %r_bar, %r_bar, {s_full_off};"),
     ]);
     emit_sdp_pair(&mut body, "%r_q_addr", "%r_do_addr", "%r_mma_s", "%r_bar");
-    advance_ring(&mut body, "%r_nk_stage", "%r_nk_par");
+    emit_kf_advance_ring(&mut body, pk_stages, "%r_nk_stage", "%r_nk_par");
     body.extend([
         "L_PK64_MMA_NO_LA:".into(),
         "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
