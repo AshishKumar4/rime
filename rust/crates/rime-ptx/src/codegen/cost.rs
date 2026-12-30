@@ -5207,37 +5207,14 @@ fn backward_attention_work_with_grid_waves(
     } else {
         1.5
     };
-    let bwd_bits_l2 = if surface.has_key_bits {
-        // 1. Pre-walk chunk scan (`bwd.rs:emit_scan_active_q_chunk`): once per `(tile, gqa_split)` before the
-        //    CTA's inner `bwd_gqa_group` loop, scanning `block_kv / 32` 4-byte words across `tile_tokens` rows.
-        let scan_words = if plan.block_kv.is_multiple_of(32) { f64::from(plan.block_kv / 32) } else { 0.0 };
-        let scan_l2 = split_ctas
-            * (tiles.iter().sum::<u64>() as f64)
-            * gqa_split_f
-            * f64::from(tile_tokens)
-            * scan_words
-            * 4.0
-            * active_heads;
-        // 2. Per-visit bitmask loads (`surface::emit_span_bits`): `ceil(block_kv / 32)` aligned words (+1 when
-        //    `block_kv` is not 32-aligned) for the `tile_tokens` distinct query-token rows per visited tile.
-        let visit_words = f64::from(plan.block_kv.div_ceil(32) + u32::from(!plan.block_kv.is_multiple_of(32)));
-        let visit_l2 = split_ctas * walked * f64::from(tile_tokens) * visit_words * 4.0 * active_heads;
-        scan_l2 + visit_l2
-    } else {
-        0.0
-    };
-    let bwd_sparse_ops = (if surface.has_key_bits { 3.0 } else { 0.0 } + if surface.has_key_ids { 3.0 } else { 0.0 })
-        * scores
-        * q_sfu_mult;
     work.exponentials = scores * q_sfu_mult;
-    work.operations = 7.0 * scores * q_sfu_mult + split_ops + bwd_sparse_ops;
+    work.operations = 7.0 * scores * q_sfu_mult + split_ops;
     work.conversions = 2.0 * scores * q_sfu_mult;
     work.device_bytes = kv_bytes + q_bytes + dk_dv_dram + dq_dram_bytes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
     work.l2_bytes = split_ctas * pair_stage_l2_mult * walked * stage_bytes * active_heads
         + held_bytes * gqa_split_f
         + dk_dv_l2
-        + dq_l2_bytes
-        + bwd_bits_l2;
+        + dq_l2_bytes;
     let base_red = default_bwd_global_reduction(plan.family);
     if !walks_keys && makes.query_grads && makes.adds_query_grads {
         let dq_route = if dq_bulk { BwdGlobalReduction::Bulk } else { base_red };
@@ -5375,11 +5352,7 @@ fn backward_attention_work_with_grid_waves(
     } else {
         (0.0, 0.0, 0.0, 0.0)
     };
-    let bwd_bar_mult = if is_bw && !walks_keys && !blackwell_pair && !split_bf16_128 {
-        // Standard 1-CTA Blackwell `BackwardDkvDq` emits 2 CTA barriers (`S->P`, `dP->dS`) plus 1 TMEM-drain
-        // barrier when `adds_query_grads` holds; `split_bf16_128` and `BackwardDq` emit 1.
-        2.0 + f64::from(u32::from(makes.adds_query_grads))
-    } else if blackwell_pair
+    let bwd_bar_mult = if blackwell_pair
         || matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
     {
         2.0
@@ -5388,9 +5361,7 @@ fn backward_attention_work_with_grid_waves(
     };
     let waited = Chain {
         products: longest * mmas_per_step * split_mult,
-        columns: longest
-            * (q_mma_mult * ((if hopper_two_walk { 3.0 } else { 2.0 }) * block_kv + dq_widths)
-                + kv_mma_mult * chain_key_widths),
+        columns: longest * ((if hopper_two_walk { 3.0 } else { 2.0 }) * block_kv + chain_key_widths + dq_widths),
         barriers: longest * chain_walks * bwd_bar_mult,
         whole_copies: 1.0,
         whole_copy_bytes: held_cta_bytes,
@@ -12486,7 +12457,7 @@ mod tests {
             "packed dKV at S=16 must walk 1 tile (group=1), not 8 sequential GQA heads"
         );
         // At causal `S=4096, D=256` with real `spans.bits`+`spans.ids`, packing 8 shared-mask GQA heads
-        // eliminates 8x bitmask L2 scans, 8x K/V reloads, and 8x dK/dV atomics without discounting dense FLOPs.
+        // eliminates 8x K/V reloads and 8x dK/dV atomics without discounting dense FLOPs.
         let bits_surf = AttentionSurface {
             spans: Some(crate::codegen::attention::KeySpans { runs: 1, ids: true, bits: true }),
             ..pk_surf
