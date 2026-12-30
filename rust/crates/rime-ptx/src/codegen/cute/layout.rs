@@ -89,8 +89,9 @@ pub fn composed_pitch(composed: &ComposedLayout) -> u32 {
 }
 
 /// Emits `dst = base + composed.crd2idx(row * row_bytes + col_bytes)` bit-for-bit without mutating
-/// `row` or `col_bytes`. `dst`, `tmp_a`, and `tmp_b` may be overwritten (`tmp_a`/`tmp_b` must be
-/// distinct from `dst`, `base`, `row`, and `col_bytes` when `num_atoms > 1`).
+/// `row` or `col_bytes` (`swizzle(offset + layout(idx))`, matching `rime-cute/src/swizzle.rs`).
+/// `dst`, `tmp_a`, and `tmp_b` may be overwritten (`tmp_a`/`tmp_b` must be distinct from `dst`,
+/// `base`, `row`, and `col_bytes` when `num_atoms > 1`).
 pub fn emit_composed_addr(
     body: &mut Vec<String>,
     composed: &ComposedLayout,
@@ -104,7 +105,6 @@ pub fn emit_composed_addr(
         let atom_stride = flat.modes[1].stride as u32;
         if num_atoms <= 1 {
             body.push(format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {col_bytes};"));
-            emit_swizzle(body, dst, tmp_a, composed.swizzle);
         } else {
             if atom_bytes.is_power_of_two() {
                 let shift = atom_bytes.trailing_zeros();
@@ -115,18 +115,29 @@ pub fn emit_composed_addr(
                 body.push(format!("rem.u32 {tmp_b}, {col_bytes}, {atom_bytes};"));
             }
             body.push(format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {tmp_b};"));
-            emit_swizzle(body, dst, tmp_b, composed.swizzle);
             body.push(format!("mad.lo.u32 {dst}, {tmp_a}, {atom_stride}, {dst};"));
         }
     } else {
         let row_bytes = flat.modes[0].shape as u32;
         body.push(format!("mad.lo.u32 {dst}, {row}, {row_bytes}, {col_bytes};"));
-        emit_swizzle(body, dst, tmp_a, composed.swizzle);
     }
     if composed.offset != 0 {
         body.push(format!("add.u32 {dst}, {dst}, {};", composed.offset as u32));
     }
+    emit_swizzle(body, dst, tmp_a, composed.swizzle);
     body.push(format!("add.u32 {dst}, {dst}, {base};"));
+}
+
+/// Applies the 16-byte row-bank XOR permutation derived from `rime-cute`'s row swizzle in place on
+/// a 128-byte-aligned shared address `dst` (keeps `base` dead before swizzle on tight-register GPUs).
+pub fn emit_row_swizzle(
+    body: &mut Vec<String>,
+    dst: &str,
+    row: &str,
+    tmp: &str,
+    row_bytes: u32,
+) {
+    crate::codegen::tma::emit_row_bank_swizzle(body, dst, row, tmp, row_bytes);
 }
 
 /// Derives the constant 64-bit shared-memory matrix descriptor template (`start = 0`) for

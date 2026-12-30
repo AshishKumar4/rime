@@ -30,8 +30,9 @@ use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaSyncCoordRegs, MmaSyncScale, TileRows, TiledMma, TmaCopy, WgmmaA,
     emit_composed_addr, emit_cp_async, emit_cp_async_commit, emit_cp_async_wait,
     emit_elected_tma_issue, emit_ldmatrix, emit_mma_sync_atom, emit_mma_sync_coords,
-    emit_smem_desc_monotonic_step, emit_tma_tile_atoms_offset, emit_wgmma_atom, emit_wgmma_commit,
-    emit_wgmma_fence, emit_wgmma_wait, mma_operand_type, smem_desc_template, tile_layout,
+    emit_row_swizzle, emit_smem_desc_monotonic_step, emit_tma_tile_atoms_offset, emit_wgmma_atom,
+    emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type, smem_desc_template,
+    tile_layout,
 };
 use crate::codegen::prefetch::{
     Copies, StepRing, emit_shared_ring, with_ring_registers,
@@ -667,12 +668,12 @@ pub(super) fn bank_bits(row_bytes: u32) -> (u32, u32) {
 }
 
 fn emit_bank_address(body: &mut Vec<String>, dst: &str, row: &str, row_bytes: u32) {
-    crate::codegen::tma::emit_row_bank_swizzle(body, dst, row, "%r_cm_o", row_bytes);
+    emit_row_swizzle(body, dst, row, "%r_cm_o", row_bytes);
 }
 
 /// The same address for staging, elementwise updates and matrix reads. Matrix tiles start on KiB
 /// boundaries; Hopper TMA/WGMMA tiles lower directly through `codegen::cute::tile_layout` +
-/// `emit_composed_addr`.
+/// `emit_composed_addr`, and non-Hopper tiles through `codegen::cute::emit_row_swizzle`.
 pub(super) fn emit_tile_addr(
     body: &mut Vec<String>,
     core_matrix: bool,
@@ -695,14 +696,6 @@ pub(super) fn emit_tile_addr(
             &layout,
             ("%r_saddr", base),
             (row, col_bytes, "%r_cm_cg", "%r_cm_cl"),
-        );
-    } else if row_bytes.is_power_of_two() {
-        let layout = tile_layout(row_bytes, SwizzleMode::None, 0, phys_rows, false);
-        emit_composed_addr(
-            body,
-            &layout,
-            ("%r_saddr", base),
-            (row, col_bytes, "%r_cm_o", "%r_cm_cl"),
         );
     } else {
         body.push(format!("mad.lo.u32 %r_saddr, {row}, {row_bytes}, {col_bytes};"));

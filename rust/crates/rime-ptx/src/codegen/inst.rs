@@ -878,12 +878,9 @@ impl Tcgen05Kind {
 }
 
 spelled! {
-    /// Blackwell `tcgen05.mma` collector-buffer lifecycle hint (PTX ISA 8.8+ §9.7.16.10).
+    /// Blackwell `tcgen05.mma` A-collector lifecycle hint (PTX ISA §9.7.18; `.collector::b0..b3`
+    /// is restricted to `.mma.ws.cta_group::1` and rejected on ordinary `tcgen05.mma`).
     Tcgen05Collector {
-        B0Fill = "collector::b0::fill",
-        B0Use = "collector::b0::use",
-        B0LastUse = "collector::b0::lastuse",
-        B0Discard = "collector::b0::discard",
         AFill = "collector::a::fill",
         AUse = "collector::a::use",
         ALastUse = "collector::a::lastuse",
@@ -892,7 +889,7 @@ spelled! {
 }
 
 spelled! {
-    /// Blackwell `tcgen05.{ld,st}` register-to-TMEM transfer shape (PTX ISA §9.7.16.8).
+    /// Blackwell `tcgen05.{ld,st}` register-to-TMEM transfer shape (PTX ISA §9.7.18).
     Tcgen05LdShape {
         S32x32b = "32x32b",
         S16x256b = "16x256b",
@@ -913,6 +910,14 @@ impl Tcgen05LdShape {
         match self {
             Self::S32x32b => 1,
             Self::S16x256b => 8,
+        }
+    }
+
+    /// Maximum legal `.x{rep}` repetition factor per PTX ISA §9.7.18 (`128` for `32x32b`, `32` for `16x256b`).
+    pub const fn max_rep(self) -> usize {
+        match self {
+            Self::S32x32b => 128,
+            Self::S16x256b => 32,
         }
     }
 }
@@ -1111,7 +1116,6 @@ pub enum PtxInst<R = Reg> {
         group: u32,
         kind: Tcgen05Kind,
         collector: Option<Tcgen05Collector>,
-        ashift: bool,
         dst: Addr<R>,
         a: Tcgen05A<R>,
         b: R,
@@ -1361,12 +1365,11 @@ impl<R> PtxInst<R> {
                 columns: *columns,
             },
             Self::Tcgen05Fence { after_sync } => PtxInst::Tcgen05Fence { after_sync: *after_sync },
-            Self::Tcgen05Mma { group, kind, collector, ashift, dst, a, b, idesc, scales, accumulate } => {
+            Self::Tcgen05Mma { group, kind, collector, dst, a, b, idesc, scales, accumulate } => {
                 PtxInst::Tcgen05Mma {
                     group: *group,
                     kind: *kind,
                     collector: *collector,
-                    ashift: *ashift,
                     dst: dst.map(f),
                     a: match a {
                         Tcgen05A::Desc(desc) => Tcgen05A::Desc(f(Use, desc)),
@@ -1715,11 +1718,8 @@ impl<R> PtxInst<R> {
                 "tcgen05.fence::{}_thread_sync",
                 if *after_sync { "after" } else { "before" }
             ),
-            Self::Tcgen05Mma { group, kind, collector, ashift, .. } => {
+            Self::Tcgen05Mma { group, kind, collector, .. } => {
                 let mut op = format!("tcgen05.mma.cta_group::{group}.{}", kind.text());
-                if *ashift {
-                    op.push_str(".ashift");
-                }
                 if let Some(c) = collector {
                     op.push('.');
                     op.push_str(c.text());
@@ -2196,19 +2196,31 @@ fn parse_tcgen05(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         "wait::st.sync.aligned" => return Some(PtxInst::Tcgen05Wait { store: true }),
         _ => {}
     }
+    let parse_ld_st = |after: &str| -> Option<(Tcgen05LdShape, usize)> {
+        let mut parts = after.split('.');
+        let shape = Tcgen05LdShape::from_text(parts.next()?)?;
+        let rep = parts.next()?.strip_prefix('x')?.parse::<usize>().ok()?;
+        if parts.next()? != "b32" || parts.next().is_some() {
+            return None;
+        }
+        if !rep.is_power_of_two() || rep > shape.max_rep() {
+            return None;
+        }
+        Some((shape, rep))
+    };
     if let Some(after) = rest.strip_prefix("ld.sync.aligned.") {
-        let shape = Tcgen05LdShape::from_text(after.split('.').next()?)?;
+        let (shape, rep) = parse_ld_st(after)?;
         let dst = args.regs()?;
-        if dst.is_empty() || !dst.len().is_multiple_of(shape.regs_per_rep()) {
+        if dst.len() != rep * shape.regs_per_rep() {
             return None;
         }
         return Some(PtxInst::Tcgen05Ld { shape, dst, addr: args.addr()? });
     }
     if let Some(after) = rest.strip_prefix("st.sync.aligned.") {
-        let shape = Tcgen05LdShape::from_text(after.split('.').next()?)?;
+        let (shape, rep) = parse_ld_st(after)?;
         let addr = args.addr()?;
         let src = args.regs()?;
-        if src.is_empty() || !src.len().is_multiple_of(shape.regs_per_rep()) {
+        if src.len() != rep * shape.regs_per_rep() {
             return None;
         }
         return Some(PtxInst::Tcgen05St { shape, addr, src });
@@ -2239,19 +2251,18 @@ fn parse_tcgen05(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         }),
         "cp" => Some(PtxInst::Tcgen05Cp { group, dst: args.addr()?, src: args.reg()? }),
         "mma" => {
-            let (base, collector) = if let Some((head, tail)) = modifiers.split_once(".collector::") {
+            let (kind_text, collector) = if let Some((head, tail)) = modifiers.split_once(".collector::") {
                 let col_text = format!("collector::{tail}");
                 (head, Some(Tcgen05Collector::from_text(&col_text)?))
             } else {
                 (modifiers, None)
             };
-            let (kind_text, ashift) = match base.strip_suffix(".ashift") {
-                Some(head) => (head, true),
-                None => (base, false),
-            };
             let kind = Tcgen05Kind::from_text(kind_text)?;
             let dst = args.addr()?;
             let a = args.tcgen05_a()?;
+            if collector.is_some() && !matches!(a, Tcgen05A::Desc(_)) {
+                return None;
+            }
             let (b, idesc) = (args.reg()?, args.reg()?);
             let scales = if kind.is_block_scaled() {
                 Some(Box::new([args.addr()?, args.addr()?]))
@@ -2262,7 +2273,6 @@ fn parse_tcgen05(opcode: &str, args: &mut Args) -> Option<PtxInst> {
                 group,
                 kind,
                 collector,
-                ashift,
                 dst,
                 a,
                 b,

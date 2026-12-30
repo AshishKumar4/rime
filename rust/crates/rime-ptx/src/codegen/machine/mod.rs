@@ -2771,19 +2771,21 @@ struct Tmem {
     freed: bool,
 }
 
-/// Tensor-memory cells: `columns`, in the rows of the warps `slots`. A cell is one column of one warp, and
-/// the cells of a warp lie side by side in its [`Shadow`].
+/// Tensor-memory cells: `columns`, in the 16-row half-warp ranges `half_slots` (`2 * slot` = rows
+/// `0..16`, `2 * slot + 1` = rows `16..32` of warp `slot`). Full-warp operations (`32x32b`, MMA,
+/// `cp`) cover both halves; `16x256b` covers only the addressed half so lower-half stores never
+/// authorize upper-half reads.
 #[derive(Debug, Clone)]
 struct Cells {
     columns: Range<usize>,
-    slots: Range<usize>,
+    half_slots: Range<usize>,
 }
 
 impl Cells {
-    /// The cells of each warp, touched by whoever issues operations on them.
+    /// The cells of each 16-row half-warp, touched by whoever issues operations on them.
     fn parts(&self) -> impl Iterator<Item = Part> {
-        self.slots.clone().flat_map(|slot| {
-            let first = slot * TMEM_COLUMNS as usize;
+        self.half_slots.clone().flat_map(|half| {
+            let first = half * TMEM_COLUMNS as usize;
             parts(first + self.columns.start..first + self.columns.end, WHOLE, MANY_LANES)
         })
     }
@@ -4583,8 +4585,8 @@ impl<'a> Machine<'a> {
         };
         let (row, at) = (semantics::tmem_lane(at), semantics::tmem_column(at));
         let expected = slot.unwrap_or(0) * LANES;
-        let row_ok = row as usize == expected || (allow_half_row && row as usize == expected + 16);
-        if !row_ok {
+        let upper_half = allow_half_row && row as usize == expected + 16;
+        if row as usize != expected && !upper_half {
             return Err(format!("names tensor-memory row {row}, not {expected}"));
         }
         let end = u64::from(at) + u64::from(columns);
@@ -4594,11 +4596,13 @@ impl<'a> Machine<'a> {
                 tmem.columns, tmem.base
             ));
         }
-        let slots = match slot {
-            Some(slot) => slot..slot + 1,
-            None => 0..GROUP_WARPS,
+        let half_slots = match (slot, allow_half_row, upper_half) {
+            (Some(slot), true, false) => (slot * 2)..(slot * 2 + 1),
+            (Some(slot), true, true) => (slot * 2 + 1)..(slot * 2 + 2),
+            (Some(slot), false, _) => (slot * 2)..(slot * 2 + 2),
+            (None, _, _) => 0..(GROUP_WARPS * 2),
         };
-        Ok(Cells { columns: at as usize..(at + columns) as usize, slots })
+        Ok(Cells { columns: at as usize..(at + columns) as usize, half_slots })
     }
 
     /// Whether every one of `cells` holds something, once `by` was found to come after their writes, and after
@@ -6062,7 +6066,7 @@ impl<'a> Machine<'a> {
                 self.shared_write(c, leader, (at, 4), access, None, Val::known(base.into()))?;
                 let cta = &mut self.ctas[c];
                 cta.tmem = Some(Tmem { base, columns: *columns, freed: false });
-                cta.cells = Shadow::new(TMEM_COLUMNS as usize * GROUP_WARPS);
+                cta.cells = Shadow::new(TMEM_COLUMNS as usize * GROUP_WARPS * 2);
                 cta.holds_alloc_permit = true;
             }
             PtxInst::Tcgen05Relinquish { .. } => self.ctas[c].holds_alloc_permit = false,

@@ -21,7 +21,7 @@ pub use copy::{
 pub use layout::{
     ComposedLayout, FlatLayout, IntTuple, Layout, SmemMatrixDesc, SmemStorage, Swizzle,
     SwizzleMode, composed_atom_bytes, composed_pitch, composed_row_bytes, decode_smem_matrix_desc,
-    emit_composed_addr, emit_smem_desc_base, emit_smem_desc_monotonic_step,
+    emit_composed_addr, emit_row_swizzle, emit_smem_desc_base, emit_smem_desc_monotonic_step,
     emit_smem_desc_u32_step, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
     encode_tcgen05_smem_desc_abs, row_layout, smem_desc_template, smem_desc_template_abs,
     smem_desc_template_for_layout, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo, tile_layout,
@@ -49,10 +49,21 @@ mod tests {
     /// bit-for-bit equality with `rime_cute::ComposedLayout::crd2idx`.
     #[test]
     fn composed_addr_matches_cute_crd2idx_bit_for_bit() {
+        let mut b128_off128 = tile_layout(128, SwizzleMode::B128, 128, 32, true);
+        b128_off128.offset = 128;
+        let mut b128_multi_off = tile_layout(256, SwizzleMode::B128, 128, 16, true);
+        b128_multi_off.offset = 128;
+        let mut b64_off = tile_layout(128, SwizzleMode::B64, 64, 16, true);
+        b64_off.offset = 64;
+        // Direct check: B128 with offset=128, row=0, col=0 => swizzle(128) = 144 (not 128).
+        assert_eq!(b128_off128.crd2idx(0).unwrap(), 144);
         let cases: &[(&str, ComposedLayout, u32, u32)] = &[
             ("tma_b128_single", tile_layout(128, SwizzleMode::B128, 128, 64, true), 64, 128),
             ("tma_b128_multi", tile_layout(256, SwizzleMode::B128, 128, 64, true), 64, 256),
+            ("tma_b128_off128", b128_off128, 32, 128),
+            ("tma_b128_multi_off128", b128_multi_off, 16, 256),
             ("tma_b64_multi", tile_layout(192, SwizzleMode::B64, 64, 32, true), 32, 192),
+            ("tma_b64_off64", b64_off, 16, 128),
             ("tma_b32_single", tile_layout(32, SwizzleMode::B32, 32, 16, true), 16, 32),
             ("bank_row_64", tile_layout(64, SwizzleMode::None, 0, 32, false), 32, 64),
             ("bank_row_128", tile_layout(128, SwizzleMode::None, 0, 32, false), 32, 128),
@@ -162,7 +173,7 @@ mod tests {
         assert_eq!((dec_bw.lbo, dec_bw.sbo), swizzle_mn_major_lbo_sbo(SwizzleMode::B128, 64));
 
         let mut body = Vec::new();
-        // 1. Blackwell tcgen05.mma: SS, TS, 2-CTA collector, ashift, block-scaled 1X/2X/4X/K96.
+        // 1. Blackwell tcgen05.mma: SS, TS, 1-CTA/2-CTA legal `.collector::a::*`, block-scaled.
         let tc1 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 1, 128, 128, 16, false), [1, 1, 1], [1, 1, 4]).unwrap();
         let tc2 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 2, 256, 128, 16, false), [1, 1, 1], [1, 1, 4]).unwrap();
         let tc_nv = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::NvFp4, 2, 256, 128, 64, true), [1, 1, 1], [1, 1, 1]).unwrap();
@@ -171,23 +182,23 @@ mod tests {
         emit_tcgen05_mma(&mut body, tc1, Tcgen05Operands {
             pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
             b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-            scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::B0Fill), ashift: false,
+            scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::AFill),
         });
         emit_tcgen05_mma(&mut body, tc1, Tcgen05Operands {
             pred: None, d_tmem: "%r_td", a: Tcgen05A::TmemAddr("%r_ta"),
             b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-            scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::B0Use), ashift: true,
+            scale_tmem: None, kind: Tcgen05Kind::F16, collector: None,
         });
         emit_tcgen05_mma(&mut body, tc2, Tcgen05Operands {
             pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
             b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-            scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::B0LastUse), ashift: false,
+            scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::ALastUse),
         });
         emit_tcgen05_mma(&mut body, tc_nv, Tcgen05Operands {
             pred: None, d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
             b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
             scale_tmem: Some(("%r_sfa", "%r_sfb")), kind: Tcgen05Kind::Mxf4Nvf4Block16,
-            collector: Some(Tcgen05Collector::B0Discard), ashift: false,
+            collector: Some(Tcgen05Collector::ADiscard),
         });
         emit_tcgen05_commit(&mut body, 1, Some("%p_mma"), "%r_bar", None);
         emit_tcgen05_commit(&mut body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mcast"));
@@ -231,5 +242,69 @@ mod tests {
         emit_vec_global_store(&mut body, CopyAtom::StgVec { bytes: 8 }, "%rd_g", &["%r_b0", "%r_b1"], None);
 
         parse_ptx_body(&body).expect("every codegen::cute instruction must parse cleanly in inst.rs");
+
+        // Negative parser gates: reject illegal `.collector::b0` on ordinary `tcgen05.mma`,
+        // `.collector::a` on TS-form, mismatched `xN` vs register count, and illegal `16x256b.x64`.
+        for bad in [
+            "tcgen05.mma.cta_group::1.kind::f16.collector::b0::fill [%r_td], %rd_da, %rd_db, %r_id, %p_acc;",
+            "tcgen05.mma.cta_group::1.kind::f16.collector::a::fill [%r_td], [%r_ta], %rd_db, %r_id, %p_acc;",
+            "tcgen05.ld.sync.aligned.32x32b.x4.b32 {%f0, %f1}, [%r_td];",
+            "tcgen05.st.sync.aligned.16x256b.x2.b32 [%r_td], {%f0, %f1, %f2, %f3};",
+        ] {
+            assert!(parse_ptx_body(&[bad.to_string()]).is_err(), "expected parser to reject `{bad}`");
+        }
+        let regs_256: Vec<String> = (0..256).map(|i| format!("%f{i}")).collect();
+        let bad_x64 = format!("tcgen05.ld.sync.aligned.16x256b.x64.b32 {{{}}}, [%r_td];", regs_256.join(", "));
+        assert!(parse_ptx_body(&[bad_x64]).is_err(), "expected parser to reject illegal 16x256b.x64");
+
+        // Half-row TMEM tracking: storing the lower 16 rows (`row = 0`) of `16x256b` authorizes
+        // reading `%r_lo` (lower half) but MUST reject reading unwritten `%r_hi` (upper half).
+        let run_half_row = |read_upper: bool| {
+            let rd_addr = if read_upper { "%r_hi" } else { "%r_lo" };
+            let lines: Vec<String> = vec![
+                "ld.param.u64 %rd_out, [p_out];".into(),
+                "cvta.to.global.u64 %rd_out, %rd_out;".into(),
+                "mov.u64 %rd_s, smem_half;".into(),
+                "cvt.u32.u64 %r_s, %rd_s;".into(),
+                "shr.u32 %r_w, %tid.x, 5;".into(),
+                "setp.eq.u32 %p_w0, %r_w, 0;".into(),
+                "setp.eq.u32 %p_t0, %tid.x, 0;".into(),
+                "@%p_w0 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_s], 32;".into(),
+                "bar.sync 0;".into(),
+                "ld.shared.u32 %r_base, [%r_s];".into(),
+                "shl.b32 %r_lo, %r_w, 21;".into(),
+                "or.b32 %r_lo, %r_lo, %r_base;".into(),
+                "add.u32 %r_hi, %r_lo, 0x00100000;".into(),
+                "mov.b32 %r0, 42;".into(),
+                "mov.b32 %r1, 43;".into(),
+                "mov.b32 %r2, 44;".into(),
+                "mov.b32 %r3, 45;".into(),
+                "tcgen05.st.sync.aligned.16x256b.x1.b32 [%r_lo], {%r0, %r1, %r2, %r3};".into(),
+                "tcgen05.wait::st.sync.aligned;".into(),
+                format!("tcgen05.ld.sync.aligned.16x256b.x1.b32 {{%r0, %r1, %r2, %r3}}, [{rd_addr}];"),
+                "tcgen05.wait::ld.sync.aligned;".into(),
+                "@%p_t0 st.global.u32 [%rd_out], %r0;".into(),
+                "tcgen05.fence::before_thread_sync;".into(),
+                "bar.sync 0;".into(),
+                "tcgen05.fence::after_thread_sync;".into(),
+                "@%p_w0 tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_base, 32;".into(),
+                "ret;".into(),
+            ];
+            let stmts = parse_ptx_body(&lines).unwrap();
+            crate::codegen::machine::launch::try_run_ptx_stmts(
+                &stmts,
+                Some("smem_half"),
+                [1, 1, 1],
+                [1, 1, 1],
+                128,
+                64,
+                &[("p_out", ParamVal::Buf(0))],
+                vec![vec![0u8; 4]],
+            )
+        };
+        let ok = run_half_row(false).expect("reading written lower half 16x256b must succeed");
+        assert_eq!(read_u32s(&ok.buffers[0])[0], 42);
+        let err = run_half_row(true).expect_err("lower-half 16x256b store must not authorize unwritten upper-half read");
+        assert!(err.contains("nothing wrote"), "{err}");
     }
 }

@@ -1,6 +1,6 @@
 //! CuTe [`TiledMma`] PTX lowering across all three NVIDIA tensor-core generations:
 //! - Blackwell (`sm_100a`/`sm_103a`): `tcgen05.mma` (SS & TS, 1-CTA & 2-CTA, unscaled &
-//!   block-scaled `1X`/`2X`/`4X`/`K96 block16`, `.collector::b0::*`, `.ashift`) + `tcgen05.commit`.
+//!   block-scaled `1X`/`2X`/`4X`/`K96 block16`, `.collector::a::*`) + `tcgen05.commit`.
 //! - Hopper (`sm_90a`): `wgmma.mma_async` (SS & RS, disjoint accumulator prefixes, arbitrary
 //!   `m64n{8..256}k{16,32}`) + `wgmma.{fence,commit_group,wait_group}`.
 //! - Ampere/Ada/SM120 (`sm_80`/`sm_86`/`sm_89`/`sm_120a`): `mma.sync.aligned.m16n8k{8,16,32,64}`
@@ -55,10 +55,9 @@ pub struct Tcgen05Operands<'a> {
     pub scale_tmem: Option<(&'a str, &'a str)>,
     /// Exact `tcgen05.mma` product kind (`kind::f16`, `kind::tf32`, `kind::f8f6f4`, or block-scaled).
     pub kind: Tcgen05Kind,
-    /// Optional collector-buffer lifecycle hint (`.collector::b0::{fill,use,lastuse,discard}`).
+    /// Optional SMEM A-collector lifecycle hint (`.collector::a::{fill,use,lastuse,discard}`).
+    /// Only legal when `a` is `Tcgen05A::SmemDesc`.
     pub collector: Option<Tcgen05Collector>,
-    /// Optional `.ashift` modifier.
-    pub ashift: bool,
 }
 
 /// Derives the canonical 32-bit Blackwell `tcgen05.mma` instruction descriptor (`idesc`) from a
@@ -94,10 +93,11 @@ pub fn emit_tcgen05_mma(body: &mut Vec<String>, tiled: TiledMma, ops: Tcgen05Ope
         "TiledMma block_scaled flag must match Tcgen05Kind"
     );
     let mut op = format!("tcgen05.mma.cta_group::{cta_group}.{}", ops.kind.text());
-    if ops.ashift {
-        op.push_str(".ashift");
-    }
     if let Some(col) = ops.collector {
+        assert!(
+            matches!(ops.a, Tcgen05A::SmemDesc(_)),
+            "tcgen05.mma .collector::a::* requires A in shared memory"
+        );
         op.push('.');
         op.push_str(col.text());
     }

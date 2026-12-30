@@ -258,9 +258,14 @@ pub fn emit_tcgen05_ld(
     tmem_col_reg: &str,
 ) {
     let per = shape.regs_per_rep();
-    debug_assert!(!dst_regs.is_empty() && dst_regs.len().is_multiple_of(per));
+    assert!(!dst_regs.is_empty() && dst_regs.len().is_multiple_of(per));
     let rep = dst_regs.len() / per;
-    debug_assert!(rep.is_power_of_two() && rep <= 128);
+    assert!(
+        rep.is_power_of_two() && rep <= shape.max_rep(),
+        "illegal tcgen05.ld.{}.x{rep} (max x{})",
+        shape.text(),
+        shape.max_rep()
+    );
     body.push(format!(
         "tcgen05.ld.sync.aligned.{}.x{rep}.b32 {{{}}}, [{tmem_col_reg}];",
         shape.text(),
@@ -277,9 +282,14 @@ pub fn emit_tcgen05_st(
     src_regs: &[&str],
 ) {
     let per = shape.regs_per_rep();
-    debug_assert!(!src_regs.is_empty() && src_regs.len().is_multiple_of(per));
+    assert!(!src_regs.is_empty() && src_regs.len().is_multiple_of(per));
     let rep = src_regs.len() / per;
-    debug_assert!(rep.is_power_of_two() && rep <= 128);
+    assert!(
+        rep.is_power_of_two() && rep <= shape.max_rep(),
+        "illegal tcgen05.st.{}.x{rep} (max x{})",
+        shape.text(),
+        shape.max_rep()
+    );
     body.push(format!(
         "tcgen05.st.sync.aligned.{}.x{rep}.b32 [{tmem_col_reg}], {{{}}};",
         shape.text(),
