@@ -4259,10 +4259,11 @@ mod tests {
         bad_dense_oob.keep_oob_logsumexp = true;
         assert!(bad_dense_oob.encode().is_err());
 
-        // Dense Split-K F32 (`128x128x16384` on B300): explicit `requested_splits=4` (non-deterministic)
-        // runs the single-launch atomic path populating `zeroed_output_indices == [0]` directly from
-        // `FormalKernelAbi::zeroed_ret_indices`, while automatic selection uses zero-memset ordered
-        // `SplitPair` (`2` launches) whenever it beats atomic + memset.
+        // Dense Split-K (`128x128x16384` on B300):
+        // - explicit `requested_splits=4` and automatic non-deterministic `F32` use single-launch
+        //   hardware TMA bulk atomic reduction (`zeroed_output_indices == [0]`);
+        // - `deterministic=true` `F32` and automatic `Bf16` output use 2-launch zero-memset ordered
+        //   `SplitPair` (`len() == 2`, `zeroed_scratch_regions.is_empty()`).
         let (_, splitk_atomic) = plan_and_compile_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
@@ -4276,7 +4277,7 @@ mod tests {
         );
         assert_eq!(splitk_atomic.zeroed_output_indices, vec![0]);
 
-        let (_, splitk_auto) = plan_and_compile_launches_standalone(
+        let (_, splitk_f32_auto) = plan_and_compile_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -4287,8 +4288,26 @@ mod tests {
             Vec::new(),
             false,
         );
-        assert_eq!(splitk_auto.len(), 2);
-        assert!(splitk_auto[0].zeroed_scratch_regions.is_empty());
+        assert_eq!(splitk_f32_auto.zeroed_output_indices, vec![0]);
+
+        for (out_dt, attrs) in [
+            (Dtype::F32, vec![("deterministic".into(), AttrValue::Bool(true))]),
+            (Dtype::Bf16, vec![("output_dtype".into(), AttrValue::Str("bf16".into()))]),
+        ] {
+            let (_, splitk_ord) = plan_and_compile_launches_standalone(
+                COMPOSITE_STAGE4_GEMM,
+                b300,
+                vec![
+                    tensor(Dtype::Bf16, &[128, 16384], false),
+                    tensor(Dtype::Bf16, &[128, 16384], false),
+                ],
+                vec![tensor(out_dt, &[128, 128], false)],
+                attrs,
+                false,
+            );
+            assert_eq!(splitk_ord.len(), 2);
+            assert!(splitk_ord[0].zeroed_scratch_regions.is_empty());
+        }
 
         // TMA cannot load an N-minor B of 17 columns. It is staged beside A, which TMA loads, with a queue of tiles
         // (`uses_clc=true`, 1 launch) and without (`uses_clc=false`, ordered partial-plane SplitPair beating scalar

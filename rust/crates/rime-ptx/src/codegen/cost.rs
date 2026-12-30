@@ -1472,15 +1472,24 @@ impl HookReadProfile {
                         let compulsory = sm_side.map_or(0.0, |ext| {
                             ext.compulsory_sector_miss_frac(side, entry, sectors)
                         });
-                        // Convert CTA-wide 32 B sectors into warp LDG dependency rounds: a 32-lane
-                        // warp covers `4` rows (8 lanes/row at `K>=64`), fetching 1 sector per
-                        // warp LDG for column-broadcast row vectors (`msq`) and up to 4 sectors in
-                        // parallel across the warp's 4 rows / `.v4` vector loads otherwise.
+                        // Convert CTA-wide 32 B sectors into warp LDG dependency rounds from the
+                        // exact `staging.rs:634` settle lane layout (`lanes_per_row = columns /
+                        // hold_piece`, `rows_per_warp = 32 / lanes_per_row`): each lane loads 16 B
+                        // on vectorized column sides (`preloaded_vec`) or `side.dtype.bytes()`
+                        // scalar, fetching `row_sectors_per_ldg` sectors per row per warp LDG.
+                        let lanes_per_row = u64::from((columns / hold_piece.max(1)).clamp(1, 32));
+                        let rows_per_warp = (32 / lanes_per_row).max(1);
+                        let lane_bytes =
+                            if preloaded_vec { 16u64 } else { u64::from(side.dtype.bytes()) };
+                        let row_sectors_per_ldg =
+                            (lanes_per_row.saturating_mul(lane_bytes) / 32).min(sectors).max(1);
                         let sectors_per_warp_ldg =
                             if matches!(col_ax, crate::codegen::hooks::Axis::Broadcast) {
                                 1.0
+                            } else if matches!(row_ax, crate::codegen::hooks::Axis::Broadcast) {
+                                row_sectors_per_ldg as f64
                             } else {
-                                4.0
+                                rows_per_warp.saturating_mul(row_sectors_per_ldg) as f64
                             };
                         let rounds_per_elem =
                             (sectors as f64 / f64::from(columns)) / sectors_per_warp_ldg;
@@ -13791,5 +13800,121 @@ mod tests {
             ..request(128, u32::MAX - 15, 128)
         };
         let _ = cheapest_gemm_request_for_layout(near_max_n, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()));
+
+        // 8. Grouped bank tile selection on skinny M/G=4 (`128` experts, `512` gathered rows):
+        //    - B300 BF16 KN (`gather4` + TMA W) keeps deep 9-stage `(64, 128, 64)` over shallow
+        //      5-stage `(64, 256, 64)` since `gather4` is hardware-pipelined, not software-staged;
+        //    - H100 WeightOnlyMxFp8 defers wide `N=128` at `tile_m=16`, keeping high-occupancy
+        //      `(16, 64, 64)` (128 threads, 528 active CTAs);
+        //    - H100 NVFP4 `4x1024x512` (`M=24, F32`) keeps `_weight_only` ahead of `_read_bank`.
+        {
+            use crate::codegen::gemm::epilogue::GemmEpilogueScales;
+            use crate::codegen::gemm::grouped::{GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called};
+            let gmm_base = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                gather_mode: GemmGatherMode::GatheredRows,
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: true,
+                groups: 128,
+                ..request(512, 768, 2048)
+            };
+            let b300_bf16 = plan_grouped_gmm_called(
+                GroupedGemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: gmm_base,
+                    b_kn: true,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                b300,
+                GroupedCall::default(),
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            assert_eq!(
+                (b300_bf16.tile_m, b300_bf16.tile_n, b300_bf16.tile_k, b300_bf16.stages),
+                (64, 128, 64, 9),
+                "B300 gathered BF16 128-expert bank must keep deep 9-stage (64,128,64) ring"
+            );
+            let h100_mx = plan_grouped_gmm_called(
+                GroupedGemmSpec {
+                    target_sm: TargetSm::Sm90a,
+                    req: GemmPlanRequest { scale_mode: GemmScaleMode::WeightOnlyMxFp8, ..gmm_base },
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                h100,
+                GroupedCall::default(),
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            assert_eq!(
+                (h100_mx.tile_m, h100_mx.tile_n, h100_mx.tile_k, h100_mx.threads_per_block),
+                (16, 64, 64, 128),
+                "H100 WeightOnlyMxFp8 128-expert bank must keep 128-thread (16,64,64) occupancy"
+            );
+            let nv_req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::F32,
+                groups: 4,
+                ..request(24, 512, 1024)
+            };
+            let nv_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                gather_mode: GemmGatherMode::GatheredRows,
+                persistent: true,
+                uses_pdl: true,
+                ..nv_req
+            };
+            let wo_spec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest { scale_mode: GemmScaleMode::WeightOnlyNvFp4, ..nv_req },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let nv_prog =
+                crate::codegen::gemm::staging::test_nvfp4_read_program(16, true, None, Some(1.0 / 256.0));
+            let nv_pack = crate::codegen::gemm::hooked::Packing::parse("g16 w2 p4.1.0").unwrap();
+            let nv_hooks = Hooks {
+                a: None,
+                b: Some(Read { stored: Stored::Packed(nv_pack), program: &nv_prog }),
+                epilogue: None,
+            };
+            let rb_spec = GroupedGemmSpec { req: nv_req, ..wo_spec };
+            let wo_p = plan_grouped_gmm_called(wo_spec, h100, GroupedCall::default())
+                .unwrap()
+                .launch_plan
+                .unwrap();
+            let rb_p = plan_grouped_gmm_called(
+                rb_spec,
+                h100,
+                GroupedCall { hooks: nv_hooks, ..GroupedCall::default() },
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            let wo_q = gemm_product_seconds(&wo_spec.req, &wo_p, &h100, false, Hooks::default(), false)
+                .unwrap()
+                .unwrap();
+            let rb_q = gemm_product_seconds(&rb_spec.req, &rb_p, &h100, false, nv_hooks, false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                wo_q < rb_q,
+                "H100 NVFP4 4x1024x512 _weight_only ({:.3} us) must beat _read_bank ({:.3} us)",
+                wo_q * 1e6,
+                rb_q * 1e6,
+            );
+        }
     }
 }
