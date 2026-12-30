@@ -260,17 +260,6 @@ fn splat_int_val(program: &Program, known: &HashMap<Value, Literal>, v: Value) -
     (lit.splat && el.is_integer()).then(|| Number::read(el, &lit.bytes).integer(el))
 }
 
-const fn eval_cmp_i128(op: Compare, lhs: i128, rhs: i128) -> bool {
-    match op {
-        Compare::Eq => lhs == rhs,
-        Compare::Ne => lhs != rhs,
-        Compare::Lt => lhs < rhs,
-        Compare::Le => lhs <= rhs,
-        Compare::Gt => lhs > rhs,
-        Compare::Ge => lhs >= rhs,
-    }
-}
-
 /// Evaluates `x <op> rhs` when `x` is a provably non-negative signed integer (`x >= 0`).
 const fn compare_nonneg(op: Compare, rhs: i128) -> Option<bool> {
     match op {
@@ -476,7 +465,18 @@ fn algebraic_identity(
         }
     };
     let compare_bool_const = |op: Compare, p: Value, rhs: i128, all_ops: [Value; 2], const_op: Value| {
-        match (eval_cmp_i128(op, 0, rhs), eval_cmp_i128(op, 1, rhs)) {
+        let holds = |lhs: i128| {
+            matches!(
+                (op, lhs.cmp(&rhs)),
+                (Compare::Eq, std::cmp::Ordering::Equal)
+                    | (Compare::Ne, std::cmp::Ordering::Less | std::cmp::Ordering::Greater)
+                    | (Compare::Lt, std::cmp::Ordering::Less)
+                    | (Compare::Le, std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                    | (Compare::Gt, std::cmp::Ordering::Greater)
+                    | (Compare::Ge, std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+        };
+        match (holds(0), holds(1)) {
             (false, false) => Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), all_ops.to_vec())),
             (true, true) => Some(IdentityRewrite::Const(splat_lit(Element::Pred, 1), all_ops.to_vec())),
             (false, true) if same_space(p) => Some(IdentityRewrite::Forward(p, vec![const_op])),
