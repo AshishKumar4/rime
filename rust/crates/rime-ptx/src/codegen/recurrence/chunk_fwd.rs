@@ -1232,14 +1232,14 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
                     body.push(format!("selp.b32 %r_pk{p}, %r_pk{p}, 0, %p_doc;"));
                 }
                 if fused_kg_ks {
-                    emit_ks_v4_pair(body, p, &format!("%r_ks{p}"), docs, "%p_in");
+                    emit_ks_v4_pair(body, p, &format!("%b_ks{p}"), docs, "%p_in");
                 }
             }
             emit_row_address(body, "%rd_dst", "%r_lr", token_stride(hv, dk) * 2, "%r_lc", 16);
             body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
             body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
             if fused_kg_ks {
-                body.push("st.shared.v4.b32 [%r_aptr], {%r_ks0, %r_ks1, %r_ks2, %r_ks3};".into());
+                body.push("st.shared.v4.b32 [%r_aptr], {%b_ks0, %b_ks1, %b_ks2, %b_ks3};".into());
             }
         });
         if !fused_kg_ks {
@@ -1356,7 +1356,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow", "%r_lm_atcol", "%r_i",
         "%r_d", "%r_lr", "%r_lc", "%r_lcb", "%r_dcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff", "%r_saddr", "%r_aptr",
         "%r_row", "%r_cvt", "%r_cm_rg", "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da", "%r_db", "%r_ar",
-        "%r_ac", "%r_br", "%r_ld", "%r_ks0", "%r_ks1", "%r_ks2", "%r_ks3",
+        "%r_ac", "%r_br", "%r_ld",
     ];
     let u64s = [
         "%rd_k", "%rd_v", "%rd_beta", "%rd_g", "%rd_r", "%rd_w", "%rd_u", "%rd_a", "%rd_kg", "%rd_smem", "%rd_row", "%rd_tok",
@@ -1365,6 +1365,9 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg"];
     let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, family, dtype, slice_widths);
+    if fused_kg_ks {
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_ks0", "%b_ks1", "%b_ks2", "%b_ks3"]));
+    }
     if by_key {
         reg_decls.extend(gram::registers(0));
     }
