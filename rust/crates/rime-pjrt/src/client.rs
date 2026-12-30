@@ -2254,8 +2254,20 @@ pub(crate) fn strided(
     let mut index = vec![0; outer];
     let mut at = 0;
     loop {
-        let there: i64 = index.iter().zip(strides).map(|(at, stride): (&u64, _)| *at as i64 * stride).sum();
-        copy(at, there as isize, run);
+        let mut there = 0i64;
+        for (&ix, &stride) in index.iter().zip(strides) {
+            let ix_i64 = i64::try_from(ix)
+                .map_err(|_| Error::invalid(format!("the strides {strides:?} lead outside of any buffer")))?;
+            let term = ix_i64
+                .checked_mul(stride)
+                .ok_or_else(|| Error::invalid(format!("the strides {strides:?} lead outside of any buffer")))?;
+            there = there
+                .checked_add(term)
+                .ok_or_else(|| Error::invalid(format!("the strides {strides:?} lead outside of any buffer")))?;
+        }
+        let there_isize = isize::try_from(there)
+            .map_err(|_| Error::invalid(format!("the strides {strides:?} lead outside of any buffer")))?;
+        copy(at, there_isize, run);
         at += run;
         let Some(dim) = (0..outer).rev().find(|dim| index[*dim] + 1 < dims[*dim]) else {
             return Ok(());
