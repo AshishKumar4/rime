@@ -4147,7 +4147,23 @@ impl<'a> Machine<'a> {
             bits(words).next().map(|word| part.page * PAGE + word)
         });
         let after = |earlier| self.shared_order(c, by, earlier);
-        let blocked = smem.blocked(parts(), &[Kind::Write, Kind::Read], overlap, after);
+        // Check WAR (`Kind::Read`) directly, and WAW (`Kind::Write`) either directly or — for an
+        // async overwrite of an async write — transitively via a validated completed async read
+        // covering those exact bytes (`w < r < by`), without exporting barrier visibility.
+        let read_blocked = smem.blocked(parts(), &[Kind::Read], overlap, after);
+        let write_blocked = smem.blocked_writes(parts(), overlap, after, |page_idx, words, bmask, w| {
+            if by.proxy == Proxy::Async && self.events.get(w).proxy == Proxy::Async {
+                smem.pages[page_idx].first_uncovered_by_read(words, bmask, |r| {
+                    self.events.get(r).proxy == Proxy::Async && after(r)
+                })
+            } else {
+                Some(words.trailing_zeros() as usize)
+            }
+        });
+        let blocked = match (read_blocked, write_blocked) {
+            (Some(r), Some(w)) => Some(if r.0 <= w.0 { r } else { w }),
+            (a, b) => a.or(b),
+        };
         if let Some(word) = barrier
             && blocked.is_none_or(|(blocked, _, _)| word <= blocked)
         {

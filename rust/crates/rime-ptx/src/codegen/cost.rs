@@ -3618,18 +3618,8 @@ pub fn gemm_product_delta_seconds(
     let same_read = |a: Option<Read<'_>>, b: Option<Read<'_>>| {
         a.map(|r| (r.stored, r.program)) == b.map(|r| (r.stored, r.program))
     };
-    let same_product = bare.req.kind == fused.req.kind
-        && bare.req.dtype == fused.req.dtype
-        && bare.req.epilogue == fused.req.epilogue
-        && bare.req.scale_mode == fused.req.scale_mode
-        && bare.req.gather_mode == fused.req.gather_mode
-        && bare.req.m == fused.req.m
-        && bare.req.n == fused.req.n
-        && bare.req.k == fused.req.k
-        && bare.req.groups == fused.req.groups
-        && bare.req.tiled_scales == fused.req.tiled_scales
-        && bare.req.accumulate == fused.req.accumulate
-        && bare.req.accurate == fused.req.accurate;
+    let same_product =
+        *bare.req == GemmPlanRequest { output_dtype: bare.req.output_dtype, ..*fused.req };
     let same_drain_route = |bare_d: DrainMode, fused_d: DrainMode| -> bool {
         let fam = bare.plan.exec_family();
         match fam {
@@ -15846,7 +15836,24 @@ mod tests {
                 ("mxfp8_w", GemmScaleMode::WeightOnlyMxFp8),
                 ("nvfp4_w", GemmScaleMode::WeightOnlyNvFp4),
             ] {
+                let pass1_tile_ns = |n_val: u32| -> Vec<u32> {
+                    let req = GemmPlanRequest {
+                        scale_mode: sm_mode, groups: 4, ..GemmPlanRequest { m: 24, n: n_val, k: 256, ..gmm_base }
+                    };
+                    let (_, choices, _) = rank_dense_gemm_tiles_pass(
+                        req, &b300, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE),
+                        DrainMode::default(), None, false,
+                    ).unwrap();
+                    choices.into_iter().filter_map(|c| match c {
+                        Some((_, tn, _, _, _)) => Some(tn),
+                        None => derive_gemm_tile_for_mode(
+                            req, &b300, (false, 1), GemmReads::NONE, DrainMode::default(), 0,
+                        ).ok().map(|(_, p, _)| p.tile_n),
+                    }).collect()
+                };
                 for n_narrow in [16u32, 32] {
+                    let ns = pass1_tile_ns(n_narrow);
+                    assert!(ns.contains(&32) && !ns.contains(&64), "N={n_narrow} {tag} pass 1 must admit 32 and defer 64: {ns:?}");
                     let b300_narrow = plan_gmm(
                         b300,
                         GemmPlanRequest {
@@ -15860,16 +15867,10 @@ mod tests {
                         "B300 narrow N={n_narrow} {tag} must stay on mma.sync (16,32,64): {b300_narrow:?}"
                     );
                 }
-                let b300_n48 = plan_gmm(
-                    b300,
-                    GemmPlanRequest {
-                        scale_mode: sm_mode, groups: 4, ..GemmPlanRequest { m: 24, n: 48, k: 256, ..gmm_base }
-                    },
-                    false,
-                );
+                let n48_pass1 = pass1_tile_ns(48);
                 assert!(
-                    matches!(b300_n48.tile_n, 32 | 64),
-                    "B300 N=48 {tag} lets both 2x32 and 1x64 (=64 padded cols) compete: {b300_n48:?}"
+                    n48_pass1.contains(&32) && n48_pass1.contains(&64),
+                    "B300 N=48 {tag} pass 1 must admit BOTH 2x32 and 1x64 (=64 padded cols): {n48_pass1:?}"
                 );
                 let b300_pinned64 = plan_gmm(
                     b300,
