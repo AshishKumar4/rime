@@ -373,35 +373,68 @@ fn emit_bq_unpack_v4_to_f32(
 
 /// Unpacks `parts` packed `.b32` part lanes (`%b_p{p}_{w}`) at element `i` into FP32 `lane_regs`
 /// with optional `rounded_to` quantization (shared by vectorized untransposed and `per_row_46_mae`).
-fn emit_bq_unpack_part_lanes(
+/// Unpacks packed `input_parts` vectors, evaluates a `BlockQuantize` prologue at lane `i`,
+/// and rounds its output into `dst` (zeroing if the prologue has no output).
+fn emit_bq_eval_prologue_lane(
     body: &mut Vec<String>,
-    io_dtype: ReductionIoDType,
-    rounded_to: Option<ReductionIoDType>,
-    parts: usize,
-    i: usize,
-    lane_regs: &[&str],
+    spec: BlockQuantizeSpec,
+    prog: &Program,
+    site: RowHookSite<'_>,
+    lanes: &[&str],
+    preloaded: &[(u8, u32)],
+    (i, tag, dst): (usize, &str, &str),
 ) {
-    for (p, &lreg) in lane_regs.iter().take(parts).enumerate() {
-        match io_dtype {
+    for (p, &lreg) in lanes.iter().enumerate() {
+        match spec.io_dtype {
             ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                let cvt = if matches!(io_dtype, ReductionIoDType::Bf16) {
+                let cvt = if matches!(spec.io_dtype, ReductionIoDType::Bf16) {
                     "cvt.f32.bf16"
                 } else {
                     "cvt.f32.f16"
                 };
                 let w = i / 2;
                 body.push(format!("mov.b32 {{%h0, %h1}}, %b_p{p}_{w};"));
-                let hreg = if i % 2 == 0 { "%h0" } else { "%h1" };
+                let hreg = if i.is_multiple_of(2) { "%h0" } else { "%h1" };
                 body.push(format!("{cvt} {lreg}, {hreg};"));
             }
             ReductionIoDType::F32 => {
                 body.push(format!("mov.b32 {lreg}, %b_p{p}_{i};"));
             }
         }
-        if let Some(rt) = rounded_to {
+        if let Some(rt) = spec.rounded_to {
             emit_round_to_io_f32(body, lreg, rt);
         }
     }
+    let outs = emit_program_preloaded_at(body, prog, site, lanes, preloaded, i as u32, tag);
+    if let Some(out_reg) = outs.first() {
+        crate::codegen::hooks::emit::emit_round(body, prog.outputs()[0].dtype, out_reg, dst);
+    } else {
+        body.push(format!("mov.f32 {dst}, 0f00000000;"));
+    }
+}
+
+/// Emits the shared NVFP4 E4M3 scale-from-peak sequence using the standard `BlockQuantize` registers.
+fn emit_nvfp4_default_scale(body: &mut Vec<String>) {
+    emit_nvfp4_scale_from_peak(
+        body,
+        "%r_peak",
+        "%f_tscale",
+        "%r_stored",
+        "%f_inv",
+        "%p_pos",
+        "%f_enc",
+        "%f_held",
+        "%f_held6",
+        "%f_ratio",
+        "%f_dec",
+        "%f_den",
+        "%r_st_bits",
+        "%b_f16x2",
+        "%p_i0",
+        "%p_i1",
+        "%p_inv",
+        true,
+    );
 }
 
 /// Stores `count` (`4`, `8`, or `16`) `.f32` values (`{f_pfx}0..count`) to `[%rd_ptr]` in `kept_dt`
@@ -1460,26 +1493,7 @@ pub fn emit_block_quantize_ptx_with_options(
         } else {
             body.push(format!("mov.b32 %r_abs, {val_reg}; and.b32 %r_abs, %r_abs, 0x7fffffff;"));
             emit_subwarp_max_u32(body, "%r_abs", "%r_peak", true);
-            emit_nvfp4_scale_from_peak(
-                body,
-                "%r_peak",
-                "%f_tscale",
-                "%r_stored",
-                "%f_inv",
-                "%p_pos",
-                "%f_enc",
-                "%f_held",
-                "%f_held6",
-                "%f_ratio",
-                "%f_dec",
-                "%f_den",
-                "%r_st_bits",
-                "%b_f16x2",
-                "%p_i0",
-                "%p_i1",
-                "%p_inv",
-                true,
-            );
+            emit_nvfp4_default_scale(body);
             body.push(format!("mul.f32 %f_sc, {val_reg}, %f_inv; selp.f32 %f_sc, %f_sc, 0f00000000, %p_pos;"));
         }
         body.push("mov.b32 %b_shfl_in, %f_sc;".into());
@@ -1857,31 +1871,15 @@ pub fn emit_block_quantize_ptx_with_options(
                 } else {
                     body.push(format!("add.u32 %r_fcol, %r_along, {i};"));
                 }
-                emit_bq_unpack_part_lanes(
+                emit_bq_eval_prologue_lane(
                     &mut body,
-                    spec.io_dtype,
-                    spec.rounded_to,
-                    parts as usize,
-                    i,
-                    &lane_regs,
-                );
-                let outs = emit_program_preloaded_at(
-                    &mut body,
+                    spec,
                     prog,
                     pro_site,
                     &lane_regs[..parts as usize],
                     &pro_vec_sides,
-                    i as u32,
-                    "BQV",
+                    (i, "BQV", &format!("%f_v{i}")),
                 );
-                if let Some(out_reg) = outs.first() {
-                    crate::codegen::hooks::emit::emit_round(
-                        &mut body,
-                        prog.outputs()[0].dtype,
-                        out_reg,
-                        &format!("%f_v{i}"),
-                    );
-                }
             }
         } else {
             if spec.has_live {
@@ -2055,26 +2053,7 @@ pub fn emit_block_quantize_ptx_with_options(
                     ));
                 }
                 emit_subwarp_max_lanes(&mut body, lanes_per_blk);
-                emit_nvfp4_scale_from_peak(
-                    &mut body,
-                    "%r_peak",
-                    "%f_tscale",
-                    "%r_stored",
-                    "%f_inv",
-                    "%p_pos",
-                    "%f_enc",
-                    "%f_held",
-                    "%f_held6",
-                    "%f_ratio",
-                    "%f_dec",
-                    "%f_den",
-                    "%r_st_bits",
-                    "%b_f16x2",
-                    "%p_i0",
-                    "%p_i1",
-                    "%p_inv",
-                    true,
-                );
+                emit_nvfp4_default_scale(&mut body);
                 body.push(format!("@!%p_in bra {next_lbl};"));
                 for p in 0..(vec_elems as usize / 2) {
                     body.push(format!(
@@ -2181,7 +2160,7 @@ pub fn emit_block_quantize_ptx_with_options(
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_v", 4));
         if opts.prologue.is_some() || spec.fused_gated_swiglu {
             for p in 0..parts as usize {
-                reg_decls.push(PtxRegDecl::bank(PtxType::B32, &format!("%b_p{p}_"), 4));
+                reg_decls.push(PtxRegDecl::bank(PtxType::B32, format!("%b_p{p}_"), 4));
             }
         }
         if is_fp4 {
@@ -2553,27 +2532,15 @@ fn emit_block_quantize_per_row_46_ptx(
                 } else {
                     body.push(format!("add.u32 %r_fcol, %r_col, {idx};"));
                 }
-                emit_bq_unpack_part_lanes(
+                emit_bq_eval_prologue_lane(
                     &mut body,
-                    spec.io_dtype,
-                    spec.rounded_to,
-                    parts as usize,
-                    i,
-                    &lane_regs,
+                    spec,
+                    prog,
+                    pro_site,
+                    &lane_regs[..parts as usize],
+                    &pro_vec_sides,
+                    (i, &format!("BQF{half}"), &format!("%f_q{idx}")),
                 );
-                let outs = emit_program_preloaded_at(
-                    &mut body, prog, pro_site, &lane_regs[..parts as usize], &pro_vec_sides, i as u32, &format!("BQF{half}"),
-                );
-                if let Some(out_reg) = outs.first() {
-                    crate::codegen::hooks::emit::emit_round(
-                        &mut body,
-                        prog.outputs()[0].dtype,
-                        out_reg,
-                        &format!("%f_q{idx}"),
-                    );
-                } else {
-                    body.push(format!("mov.f32 %f_q{idx}, 0f00000000;"));
-                }
             }
         }
     } else {

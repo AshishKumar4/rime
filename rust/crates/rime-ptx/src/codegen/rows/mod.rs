@@ -10868,29 +10868,30 @@ mod tests {
             ("nvfp4_bf16_acc_linear", ReductionIoDType::Bf16, BlockQuantFormat::NvFp4, false, false, false, true, false, 2, 256),
             ("nvfp4_f32_acc_gated_kept", ReductionIoDType::F32, BlockQuantFormat::NvFp4, false, true, true, true, false, 2, 128),
         ];
+        let make_spec = |io_dtype, format, tiled_scales, fused_gated_swiglu, keep_activation, accurate| BlockQuantizeSpec {
+            target_sm: sm,
+            io_dtype,
+            format,
+            transpose: false,
+            tiled_scales,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: true,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu,
+            keep_activation,
+            accurate,
+            uses_pdl: false,
+            threads_per_block: 32,
+        };
         for &(label, io_dt, fmt, tiled, gated, keep, accurate, cp2, rows, cols) in cases {
             let is_fp4 = matches!(fmt, BlockQuantFormat::NvFp4);
             let parts = if gated { 2 } else { 1 };
             let blk = if is_fp4 { 16 } else { 32 };
             let vec_elems = 16 / io_dt.element_bytes();
-            let spec = BlockQuantizeSpec {
-                target_sm: sm,
-                io_dtype: io_dt,
-                format: fmt,
-                transpose: false,
-                tiled_scales: tiled,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: true,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
-                fused_gated_swiglu: gated,
-                keep_activation: keep,
-                accurate,
-                uses_pdl: false,
-                threads_per_block: 32,
-            };
+            let spec = make_spec(io_dt, fmt, tiled, gated, keep, accurate);
             let opts = BlockQuantizeOptions { ceil_pow2_scale: cp2, ..Default::default() };
             let k = emit_block_quantize_ptx_with_options(spec, opts, facts).unwrap();
             let audited = crate::codegen::protocol::audit_protocol(
@@ -10948,6 +10949,7 @@ mod tests {
         // 2. 2-part prologue with both `Index::ROW` F32 and `Index::COL` F32 + BF16 sides +
         //    `kept_dtype=F32` + `has_live=true` (past-live row runs `prologue(0, 0)`): aligned
         //    vectorized (`col_vector_sides` + `ld.global.v4`) matches unaligned scalar bit-for-bit.
+        use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index};
         let mut pb = Builder::new(2);
         let l0 = pb.lane(0).unwrap();
         let l1 = pb.lane(1).unwrap();
@@ -10963,24 +10965,7 @@ mod tests {
 
         let (rows, cols) = (3usize, 128usize);
         let k_pro = emit_block_quantize_ptx_with_options(
-            BlockQuantizeSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                format: BlockQuantFormat::NvFp4,
-                transpose: false,
-                tiled_scales: false,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: true,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
-                fused_gated_swiglu: false,
-                keep_activation: false,
-                accurate: false,
-                uses_pdl: false,
-                threads_per_block: 32,
-            },
+            make_spec(ReductionIoDType::Bf16, BlockQuantFormat::NvFp4, false, false, false, false),
             BlockQuantizeOptions {
                 prologue: Some(&pro),
                 input_parts: 2,
@@ -11090,25 +11075,23 @@ mod tests {
             )
         };
 
-        // 1. DeepSeek V3 (`E=256, G=8, P=32, groups_per_token=4, top_k=8`, `Sigmoid`+`Top2` and
-        //    `Softmax`+`Max`) with non-multiple `rows=19` at `W=8` (256t, `grid.x = 3`, CTA 2 has
-        //    5 tail inactive warps crossing both CTA-SMEM histogram barriers): bit-exact parity vs 32t.
-        for (label, score_fn, gscore, eps_val) in [
-            ("packed_256_sig_top2_w8_hist", RouterScore::Sigmoid, RouterGroupScore::Top2, 0.05f32),
-            ("packed_256_sm_max_w8_hist", RouterScore::Softmax, RouterGroupScore::Max, 0.0f32),
-        ] {
-            let (rows, experts, top_k) = (19usize, 256usize, 8usize);
+        let make_grouped = |score_function,
+                            expert_groups,
+                            groups_per_token,
+                            group_score,
+                            excluded_group_score_bits,
+                            eps: f32,
+                            top_k: usize| {
             let opts = RouterOptions {
-                score_function: score_fn,
+                score_function,
                 has_bias: true,
-                bias_in_weights: false,
-                expert_groups: 8,
-                groups_per_token: 4,
-                group_score: gscore,
-                excluded_group_score_bits: Some(0.0f32.to_bits()),
-                weight_sum_epsilon_bits: eps_val.to_bits(),
-                weight_sum_min_bits: 0.0f32.to_bits(),
+                expert_groups,
+                groups_per_token,
+                group_score,
+                excluded_group_score_bits,
+                weight_sum_epsilon_bits: eps.to_bits(),
                 atomic_counts: true,
+                ..Default::default()
             };
             let base = RouterSpec {
                 target_sm: sm,
@@ -11119,6 +11102,18 @@ mod tests {
                 uses_pdl: false,
                 threads_per_block: 32,
             };
+            (base, opts)
+        };
+
+        // 1. DeepSeek V3 (`E=256, G=8, P=32, groups_per_token=4, top_k=8`, `Sigmoid`+`Top2` and
+        //    `Softmax`+`Max`) with non-multiple `rows=19` at `W=8` (256t, `grid.x = 3`, CTA 2 has
+        //    5 tail inactive warps crossing both CTA-SMEM histogram barriers): bit-exact parity vs 32t.
+        for (label, score_fn, gscore, eps_val) in [
+            ("packed_256_sig_top2_w8_hist", RouterScore::Sigmoid, RouterGroupScore::Top2, 0.05f32),
+            ("packed_256_sm_max_w8_hist", RouterScore::Softmax, RouterGroupScore::Max, 0.0f32),
+        ] {
+            let (rows, experts, top_k) = (19usize, 256usize, 8usize);
+            let (base, opts) = make_grouped(score_fn, 8, 4, gscore, Some(0.0f32.to_bits()), eps_val, top_k);
             let k1 = emit_router_ptx_with_options(base, opts, facts).unwrap();
             let k8 = emit_router_ptx_with_options(
                 RouterSpec { threads_per_block: 256, ..base },
@@ -11149,27 +11144,7 @@ mod tests {
         // 2. Runtime `P > 32` fallback (`E=144, G=4, P=36, rows=6, W=4 -> grid.x=2`): exercises
         //    multi-row `L_general` (`L_row_loop`) across both full (4-row) and tail (2-row) CTAs.
         let (rows, experts, top_k) = (6usize, 144usize, 4usize);
-        let opts = RouterOptions {
-            score_function: RouterScore::Softmax,
-            has_bias: true,
-            bias_in_weights: false,
-            expert_groups: 4,
-            groups_per_token: 2,
-            group_score: RouterGroupScore::Top2,
-            excluded_group_score_bits: None,
-            weight_sum_epsilon_bits: 0.0f32.to_bits(),
-            weight_sum_min_bits: 0.0f32.to_bits(),
-            atomic_counts: true,
-        };
-        let base = RouterSpec {
-            target_sm: sm,
-            top_k: top_k as u32,
-            renormalize: true,
-            emit_counts: true,
-            accurate: true,
-            uses_pdl: false,
-            threads_per_block: 32,
-        };
+        let (base, opts) = make_grouped(RouterScore::Softmax, 4, 2, RouterGroupScore::Top2, None, 0.0, top_k);
         let k1 = emit_router_ptx_with_options(base, opts, facts).unwrap();
         let k4 = emit_router_ptx_with_options(
             RouterSpec { threads_per_block: 128, ..base },
