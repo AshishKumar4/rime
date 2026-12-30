@@ -5474,17 +5474,90 @@ fn blackwell_fwd_reg_resident_cap(
         .map_or(1, |v| v.min(u64::from(u32::MAX)) as u32)
 }
 
+/// Exact greedy min-load (LPT) dispatch of `count` identical jobs of weight `w` onto `loads`
+/// without any job-count cutoff: binary-searches the exact water-level `T` where every SM below `T`
+/// jumps by `ceil((T - load) / w)` steps of `w` into `[T, T + w)`, then assigns the remaining
+/// `count - used` jobs to SMs sitting at `T`. Bit-exact to popping the min-heap `count` times.
+fn dispatch_identical_lpt(loads: &mut [u128], w: u128, count: u64) {
+    if count == 0 || w == 0 || loads.is_empty() {
+        return;
+    }
+    if count <= 4 {
+        for _ in 0..count {
+            if let Some(slot) = loads.iter_mut().min() {
+                *slot += w;
+            }
+        }
+        return;
+    }
+    let count128 = u128::from(count);
+    let min_l = loads.iter().copied().min().unwrap_or(0);
+    let need = |t: u128, loads: &[u128]| -> u128 {
+        let mut total = 0u128;
+        for &l in loads {
+            if l < t {
+                total = total.saturating_add((t - l).div_ceil(w));
+                if total > count128 {
+                    return total;
+                }
+            }
+        }
+        total
+    };
+    let mut lo = min_l;
+    let mut hi = min_l.saturating_add(count128.saturating_mul(w)).saturating_add(1);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if need(mid, loads) <= count128 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut used = 0u128;
+    for l in loads.iter_mut() {
+        if *l < lo {
+            let steps = (lo - *l).div_ceil(w);
+            *l += steps * w;
+            used += steps;
+        }
+    }
+    let mut rem = count128 - used;
+    for l in loads.iter_mut() {
+        if rem == 0 {
+            break;
+        }
+        if *l == lo {
+            *l += w;
+            rem -= 1;
+        }
+    }
+    debug_assert_eq!(rem, 0);
+}
+
+/// Band width (in head copies) of Ampere's L2-banded causal KV-stationary remap (`bwd.rs:13996-14011`):
+/// single global band when `total_ctas <= 256`, else `max(128 / n_kv, 1).min(copies)` heads per band.
+fn ampere_bwd_causal_band_heads(n_kv: u64, copies: u64) -> u64 {
+    let n = n_kv.max(1);
+    let c = copies.max(1);
+    if n.saturating_mul(c) <= 256 {
+        c
+    } else {
+        (128 / n).max(1).min(c)
+    }
+}
+
 /// Derived longest-first causal multi-wave metrics from the actual tile-length distribution `tiles`
-/// (each repeated `copies_per_tile` times across `wave_slots = sms * resident`):
-/// - `chain_tiles`: mean per-wave max `(tile * scale).div_ceil(turns_div)` across hardware waves;
-/// - `tail_imbalance`: `Some(imbalance)` (`>= 1.0`) ONLY on remapped non-uniform (`max_t > min_t`)
-///   multi-wave launches with a partial final wave (`rem = total_progs % wave_slots > 0`), equal to
-///   `lpt_busiest_sm_work / mean_sm_work` under greedy longest-processing-time-first (LPT) SM dispatch
-///   (matching asynchronous GPU GigaThread block scheduling with no inter-wave barrier).
-///   Returns `None` for uniform, single-wave, exact-multiple, or unremapped launches.
+/// emitted in head bands of size `band_heads` (`== copies_per_tile` for global remap, or
+/// [`ampere_bwd_causal_band_heads`] for Ampere KV-stationary backward) across `wave_slots = sms * resident`:
+/// - `chain_tiles`: mean per-wave maximum `(tile * scale).div_ceil(turns_div)` across hardware waves;
+/// - `tail_imbalance`: `Some(peak_sm / mean_sm)` (`>= 1.0`) on remapped non-uniform (`max_t > min_t`)
+///   multi-wave launches under exact greedy min-load SM dispatch in emitted band order (no cutoff).
+///   Returns `None` for uniform, single-wave, or unremapped launches.
 fn causal_wave_schedule(
     tiles: &[u64],
     copies_per_tile: u64,
+    band_heads: u64,
     wave_slots: u64,
     sms: u64,
     scale: u64,
@@ -5497,51 +5570,70 @@ fn causal_wave_schedule(
     let max_t = tiles.iter().copied().max().unwrap_or(0);
     let min_t = tiles.iter().copied().min().unwrap_or(0);
     let copies = copies_per_tile.max(1);
-    let total_progs = (tiles.len() as u64).saturating_mul(copies);
+    let n_tiles = tiles.len() as u64;
+    let total_progs = n_tiles.saturating_mul(copies);
     if max_t == min_t || wave_slots == 0 || total_progs <= wave_slots {
         return (max_t.saturating_mul(scale).div_ceil(div) as f64, None);
     }
     let mut desc: Vec<u64> = tiles.to_vec();
     desc.sort_unstable_by(|a, b| b.cmp(a));
+    let band_h = band_heads.clamp(1, copies);
+    let band_size = band_h.saturating_mul(n_tiles);
     let waves = total_progs.div_ceil(wave_slots);
     let mut sum = 0u128;
     for w in 0..waves {
-        let prog_idx = w.saturating_mul(wave_slots);
-        let tile_idx = (prog_idx / copies) as usize;
-        sum += u128::from(desc[tile_idx.min(desc.len() - 1)].saturating_mul(scale).div_ceil(div));
+        let start = w.saturating_mul(wave_slots);
+        let end = start.saturating_add(wave_slots).min(total_progs);
+        let start_band = start / band_size;
+        let end_band = (end - 1) / band_size;
+        let wave_max = if start_band == end_band {
+            let cur_h = band_h.min(copies.saturating_sub(start_band.saturating_mul(band_h))).max(1);
+            let tile_idx = ((start % band_size) / cur_h) as usize;
+            desc[tile_idx.min(desc.len() - 1)]
+        } else {
+            // Crossing a band boundary includes the start of the next band (`desc[0] == max_t`).
+            desc[0]
+        };
+        sum += u128::from(wave_max.saturating_mul(scale).div_ceil(div));
     }
     let chain_tiles = (sum as f64) / (waves as f64);
-    let rem = total_progs % wave_slots;
-    let imbalance = if rem > 0 && sms > 0 {
+    let imbalance = if sms > 0 {
         let total_work: u128 = desc.iter().map(|&t| u128::from(t)).sum::<u128>() * u128::from(copies);
         if total_work == 0 {
             None
         } else {
             let mean_sm = total_work as f64 / sms as f64;
-            let busiest_sm = if total_progs <= 16_384 && sms <= 1024 {
+            let peak = if band_h < copies && band_h <= 4 {
                 use std::cmp::Reverse;
                 use std::collections::BinaryHeap;
                 let mut heap: BinaryHeap<Reverse<u128>> = (0..sms).map(|_| Reverse(0u128)).collect();
-                let mut uniform_add = 0u128;
-                let full_rounds = copies / sms;
-                let rem_copies = copies % sms;
-                for &t in &desc {
-                    let wt = u128::from(t);
-                    uniform_add += wt * u128::from(full_rounds);
-                    for _ in 0..rem_copies {
-                        if let Some(Reverse(load)) = heap.pop() {
-                            heap.push(Reverse(load + wt));
+                let mut rem_heads = copies;
+                while rem_heads > 0 {
+                    let cur_h = rem_heads.min(band_h);
+                    for &t in &desc {
+                        let wt = u128::from(t);
+                        for _ in 0..cur_h {
+                            if let Some(Reverse(load)) = heap.pop() {
+                                heap.push(Reverse(load + wt));
+                            }
                         }
                     }
+                    rem_heads -= cur_h;
                 }
-                let peak = heap.into_iter().map(|Reverse(v)| v).max().unwrap_or(0);
-                (peak + uniform_add) as f64
+                heap.into_iter().map(|Reverse(v)| v).max().unwrap_or(0)
             } else {
-                // For very large grids (`> 16,384` CTAs), Graham's LPT tail bound is bounded by
-                // `mean_sm + (1 - 1/sms) * min_t`.
-                mean_sm + (1.0 - 1.0 / sms as f64) * (min_t as f64)
+                let mut loads = vec![0u128; sms as usize];
+                let mut rem_heads = copies;
+                while rem_heads > 0 {
+                    let cur_h = rem_heads.min(band_h);
+                    for &t in &desc {
+                        dispatch_identical_lpt(&mut loads, u128::from(t), cur_h);
+                    }
+                    rem_heads -= cur_h;
+                }
+                loads.into_iter().max().unwrap_or(0)
             };
-            Some((busiest_sm / mean_sm).max(1.0))
+            Some((peak as f64 / mean_sm).max(1.0))
         }
     } else {
         None
@@ -5557,7 +5649,7 @@ fn causal_wave_chain_tiles(
     scale: u64,
     turns_div: u64,
 ) -> f64 {
-    causal_wave_schedule(tiles, copies_per_tile, wave_slots, 0, scale, turns_div).0
+    causal_wave_schedule(tiles, copies_per_tile, copies_per_tile, wave_slots, 0, scale, turns_div).0
 }
 
 fn normalized_decode_plan(
@@ -5776,7 +5868,15 @@ fn attention_work_with_grid_waves(
     let (longest, tail_imbalance) = if is_decode || persistent_batch_ctas > 0 {
         (max_tiles_u64 as f64, None)
     } else {
-        causal_wave_schedule(&tiles, copies_per_tile, wave_slots, u64::from(facts.multiprocessors), 1, 1)
+        causal_wave_schedule(
+            &tiles,
+            copies_per_tile,
+            copies_per_tile,
+            wave_slots,
+            u64::from(facts.multiprocessors),
+            1,
+            1,
+        )
     };
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
@@ -6215,7 +6315,17 @@ fn backward_attention_work_with_grid_waves(
     let gqa_raw = u64::from(gqa_raw_u32);
     let gqa = (gqa_raw / gqa_splits).max(1);
     let walked = (tiles.iter().sum::<u64>() * gqa_raw) as f64;
-    let (longest, tail_imbalance) = causal_wave_schedule(&tiles, copies_per_tile, wave_slots, sms, gqa, 1);
+    let bwd_band_heads = if matches!(
+        plan.family,
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+    ) && !walks_keys
+    {
+        ampere_bwd_causal_band_heads(tiles.len() as u64, copies_per_tile)
+    } else {
+        copies_per_tile
+    };
+    let (longest, tail_imbalance) =
+        causal_wave_schedule(&tiles, copies_per_tile, bwd_band_heads, wave_slots, sms, gqa, 1);
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let active_heads = if walks_keys {
@@ -6562,7 +6672,7 @@ fn backward_attention_work_with_grid_waves(
     // roles: each compute WG walks `ceil(tiles_in_wave * gqa / 2)` turns per integral wave maximum,
     // exposing `S^T`/`dP^T`/`dQ^T` (`3 * block_q` TMEM cols) per turn while `dV`/`dK` accumulate in TMEM.
     let (chain_products, chain_columns, chain_barriers) = if bw_keys_first {
-        let kf_turns = causal_wave_schedule(&tiles, copies_per_tile, wave_slots, 0, gqa, 2).0;
+        let kf_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_band_heads, wave_slots, 0, gqa, 2).0;
         (
             (2.0 * kf_turns + 3.0) * split_mult,
             kf_turns * (3.0 * block_q) + chain_key_widths,
@@ -14159,6 +14269,61 @@ mod tests {
         let main_only = analytic_seconds_of_entries(&split_entries[1..], &sm103, split_imb).unwrap();
         let both_got = analytic_seconds_of_entries(&split_entries, &sm103, split_imb).unwrap();
         assert!((both_got - (zero_only + main_only)).abs() < 1e-12, "zero-fill entry must remain unrounded");
+
+        // Exact water-filling LPT equalization witness (`H100 132 SMs`, `B=5, Hq=32, S=384, bq=bkv=128, D=128, st=2`):
+        // `[3, 2, 1] × 160` -> after 3s+2s `[5×48, 6×28, 7×56]`, then 160 ones equalize to `[7×96, 8×36]` (peak 8, NOT 9).
+        let eq_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            batch: 5, seq_q: 384, seq_kv: 384, num_q_heads: 32, num_kv_heads: 8,
+            head_dim: 128, value_dim: 128, mask: AttentionMask::Causal,
+            requested_block_q: 128, requested_block_kv: 128, requested_stages: 2, requested_splits: 0,
+            ..mk_bwd_req(384, 128, 128, AttentionMask::Causal)
+        };
+        let eq_plan = derive_attention_plan(eq_req, sm90).unwrap();
+        let eq_imb = attention_launch_entries_with_grid_and_balance(
+            &eq_req, &eq_plan, (1, 1), AttentionCostSurface::default(), &sm90,
+        ).unwrap().unwrap().tail_imbalance;
+        let want_eq_imb = 8.0 / (960.0 / 132.0);
+        assert!(
+            eq_imb.is_some_and(|v| (v - want_eq_imb).abs() < 1e-9),
+            "H100 [3,2,1]x160 LPT peak must be 8 (imbalance={want_eq_imb:.6}), got {eq_imb:?}",
+        );
+
+        // Ampere banded causal backward witness (`bwd.rs:13985-14021`): 64 KV tiles × 8 heads = 512 CTAs
+        // emits four 2-head bands of 128 CTAs (not a global 8-head sort), raising per-wave chain from 32.5 to 50.5
+        // and matching exact step-by-step greedy SM dispatch in emitted band order.
+        let band64: Vec<u64> = (1..=64).collect();
+        let bh = ampere_bwd_causal_band_heads(64, 8);
+        assert_eq!(bh, 2, "64 KV tiles × 8 heads emits 2-head bands");
+        let (banded_chain, banded_imb) = causal_wave_schedule(&band64, 8, bh, 72, 72, 1, 1);
+        let (global_chain, _) = causal_wave_schedule(&band64, 8, 8, 72, 72, 1, 1);
+        assert!((banded_chain - 50.5).abs() < 1e-9, "banded chain={banded_chain}, global={global_chain}");
+        assert!((global_chain - 32.5).abs() < 1e-9);
+        let mut ref_loads = vec![0u64; 72];
+        for _band in 0..4 {
+            for t in (1u64..=64).rev() {
+                for _h in 0..2 {
+                    *ref_loads.iter_mut().min().unwrap() += t;
+                }
+            }
+        }
+        let want_banded_imb = (*ref_loads.iter().max().unwrap() as f64) / ((64.0 * 65.0 / 2.0 * 8.0) / 72.0);
+        assert!(
+            banded_imb.is_some_and(|v| (v - want_banded_imb).abs() < 1e-9),
+            "banded LPT imbalance must match emitted band order {want_banded_imb:.6}, got {banded_imb:?}",
+        );
+        // Verify the real A10 `64x64 D=128 st=1` backward launch carries that exact banded imbalance.
+        let a10_band_req = AttentionPlanRequest {
+            requested_block_q: 64, requested_block_kv: 64, requested_stages: 1, ..det_req
+        };
+        let a10_band_plan = derive_attention_plan(a10_band_req, sm86).unwrap();
+        let a10_band_imb = attention_launch_entries_with_grid_and_balance(
+            &a10_band_req, &a10_band_plan, (1, 1), out_only_cost, &sm86,
+        ).unwrap().unwrap().tail_imbalance;
+        assert!(
+            a10_band_imb.is_some_and(|v| (v - want_banded_imb).abs() < 1e-9),
+            "A10 64x64 D=128 causal bwd must price emitted 2-head band order {want_banded_imb:.6}, got {a10_band_imb:?}",
+        );
 
         let pk_dq_spec = AttentionCodegenSpec {
             symbol: "packed_prefill_dq_cost".into(),
