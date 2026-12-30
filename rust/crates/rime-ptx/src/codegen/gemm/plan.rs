@@ -4010,23 +4010,12 @@ fn plan_gemm_rows_cluster_once(
             smem_bytes,
         ))
     {
-        let tiles_m_u64 = if matches!(req.kind, GemmKernelKind::GroupedGmm) {
-            balanced_grouped_m_tiles(req.m, req.groups, tile_m)
-        } else {
-            ((req.m - 1) / tile_m + 1) as u64
-        };
-        let tiles_m = if tiles_m_u64 > u32::MAX as u64 {
-            u32::MAX
-        } else {
-            tiles_m_u64 as u32
-        };
-        let tiles_n = (req.n - 1) / tile_n + 1;
         let double_ctas = derive_gemm_active_ctas(
             true,
             facts.multiprocessors.saturating_mul(2),
             cluster_ctas,
-            tiles_m.saturating_mul(splits),
-            tiles_n,
+            1,
+            1,
         );
         if can_launch(double_ctas as u64, 1, 1) {
             double_ctas

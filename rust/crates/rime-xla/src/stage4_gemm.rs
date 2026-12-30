@@ -349,7 +349,9 @@ impl Stage4GemmPlan {
     /// Table of deferred architectures (each entry retires once native measurements match or beat
     /// the reference):
     /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
-    /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
+    /// - `Sm100a` (B200): Blackwell dense BF16.
+    /// - `Sm103a` (B300): small/skinny or FP32-output dense BF16; large compute-bound BF16-output
+    ///   products (`M >= 2048, N >= 1024, K >= 1024`) stay on Rime's 2-CTA persistent schedule.
     /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose planned launch splits K
     ///   (`lp.splits > 1`), shrinks below full 2-warpgroup wide-N WGMMA (`lp.warpgroups < 2` or
     ///   `lp.tile_n < 192`), or leaves `> 15%` of SMs idle on the final wave on the selected tile.
@@ -358,7 +360,11 @@ impl Stage4GemmPlan {
         launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
     ) -> bool {
         let arch_deferred = match self.target_sm {
-            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a => true,
+            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a => true,
+            TargetSm::Sm103a => !(matches!(self.req.output_dtype, GemmOutputDType::Bf16)
+                && self.req.m >= 2048
+                && self.req.n >= 1024
+                && self.req.k >= 1024),
             TargetSm::Sm90a => launch.is_some_and(|lp| {
                 let sms = u64::from(self.sm_count.max(1));
                 let m_tiles = u64::from(self.req.m.div_ceil(lp.tile_m));
@@ -3219,22 +3225,24 @@ mod tests {
         // standalone PJRT plans always stay on Rime.
         let a10 = target(8, 6, false, 101_376, 72, 1);
         let b200 = target(10, 0, true, 232_448, 148, 8);
-        for (label, dev, m, n, k, want_accept) in [
-            ("sm_80", a100, 256u64, 256u64, 512u64, false),
-            ("sm_86", a10, 256, 256, 512, false),
-            ("sm_100a", b200, 256, 256, 512, false),
-            ("sm_103a", b300, 256, 256, 512, false),
-            ("sm_90a_skinny", h100, 128, 4096, 512, true),
-            ("sm_90a_filled", h100, 4096, 4096, 4096, true),
-            ("sm_90a_subwave_256", h100, 256, 4096, 12288, false),
-            ("sm_90a_subwave_512", h100, 512, 4096, 4096, false),
-            ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false),
+        for (label, dev, m, n, k, want_accept_bf16, want_accept_f32) in [
+            ("sm_80", a100, 256u64, 256u64, 512u64, false, false),
+            ("sm_86", a10, 256, 256, 512, false, false),
+            ("sm_100a", b200, 256, 256, 512, false, false),
+            ("sm_103a_small", b300, 256, 256, 512, false, false),
+            ("sm_103a_large", b300, 4096, 4096, 4096, true, false),
+            ("sm_90a_skinny", h100, 128, 4096, 512, true, true),
+            ("sm_90a_filled", h100, 4096, 4096, 4096, true, true),
+            ("sm_90a_subwave_256", h100, 256, 4096, 12288, false, false),
+            ("sm_90a_subwave_512", h100, 512, 4096, 4096, false, false),
+            ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false, false),
         ] {
             for (out_dt, out_tag, b_kn, splits) in [
                 (Dtype::Bf16, "bf16", false, 0i64),
                 (Dtype::Bf16, "bf16", true, 1),
                 (Dtype::F32, "f32", false, 0),
             ] {
+                let want_accept = if out_dt == Dtype::F32 { want_accept_f32 } else { want_accept_bf16 };
                 let mut attrs = vec![
                     ("output_dtype".into(), AttrValue::Str(out_tag.into())),
                     ("b_layout".into(), AttrValue::Str(if b_kn { "kn" } else { "nk" }.into())),
