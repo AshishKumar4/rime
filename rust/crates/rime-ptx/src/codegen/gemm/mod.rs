@@ -20619,17 +20619,43 @@ mod tests {
             assert_eq!(gplanned.formal_abi.smem_bytes, gk.smem_bytes);
             assert_eq!(gplanned.launch_plan.unwrap().smem_bytes, gk.smem_bytes);
             let gstmts = gk.module.kernels[0].body.stmts().unwrap();
+            let (mut ld_a_banks, mut ld_b_banks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            let (mut mma_a_banks, mut mma_b_banks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            let (mut prev_a_ld, mut prev_b_ld): (Option<&[crate::codegen::inst::Reg]>, Option<&[crate::codegen::inst::Reg]>) = (None, None);
+            let (mut a_overlap, mut b_overlap) = (false, false);
+            for s in gstmts {
+                match s {
+                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 4 => {
+                        ld_a_banks.insert(dst.as_slice());
+                        prev_a_ld = Some(dst.as_slice());
+                    }
+                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 2 => {
+                        ld_b_banks.insert(dst.as_slice());
+                        prev_b_ld = Some(dst.as_slice());
+                    }
+                    PtxStmt::Op { inst: PtxInst::MmaSync { a, b, .. }, .. } => {
+                        mma_a_banks.insert(a.as_slice());
+                        mma_b_banks.insert(b.as_slice());
+                        if prev_a_ld.is_some_and(|p| p.iter().all(|r| !a.contains(r))) {
+                            a_overlap = true;
+                        }
+                        if prev_b_ld.is_some_and(|p| p.iter().all(|r| !b.contains(r))) {
+                            b_overlap = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             assert!(
-                gstmts.iter().any(|s| matches!(
-                    s,
-                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. }
-                        if dst.len() == 4 && dst.iter().any(|r| r == "%r_fa8")
-                )) && gstmts.iter().any(|s| matches!(
-                    s,
-                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. }
-                        if dst.len() == 2 && dst.iter().any(|r| r == "%r_fb2")
-                )),
-                "{sm:?} {out_dt:?} N={n_cols} grouped mma.sync must emit A/B ping-pong ldmatrix",
+                ld_a_banks.len() >= 4
+                    && ld_b_banks.len() >= 2
+                    && mma_a_banks == ld_a_banks
+                    && mma_b_banks == ld_b_banks
+                    && a_overlap
+                    && b_overlap,
+                "{sm:?} {out_dt:?} N={n_cols} grouped mma.sync must ping-pong disjoint A/B ldmatrix banks (a={} b={} ov={a_overlap}/{b_overlap})",
+                ld_a_banks.len(),
+                ld_b_banks.len(),
             );
             let ga: Vec<f32> = (0..m_tot)
                 .flat_map(|r| (0..k_dim).map(move |kk| r_bf16((((r * 17 + kk * 5 + 1) % 13) as f32 - 6.0) * 0.0625)))
