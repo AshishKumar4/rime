@@ -2559,6 +2559,19 @@ def schedule_staged_address(row: int, column_bytes: int, row_bytes: int, swizzle
 def schedule_wavefronts(addresses: Sequence[int], width: int) -> int: ...
 def schedule_fragment_swizzle(rows: int, columns: int, itemsize: int) -> int: ...
 
+class TpuLoweredScheduleDict(TypedDict):
+    mlir_text: str
+    mlir_blake3_hex: str
+    vmem_bytes: int
+    dma_semaphores: int
+    mxu_tile: tuple[int, int]
+    vreg_tile: tuple[int, int]
+
+def schedule_lower_tpu_mlir(
+    schedule: Mapping[str, object],
+    target: str,
+) -> TpuLoweredScheduleDict: ...
+
 # Stage 4 (`rime-ptx::codegen`) bindings
 class GeneratedKernelDict(TypedDict):
     symbol: str

@@ -4,8 +4,8 @@
 //! Pipeline invariants:
 //! 1. Every schedule passes BOTH `rime_schedule::verify::verify_schedule` against
 //!    `TargetCapabilities` (derived from `rime_facts::catalog::target_for_sm(target)`) AND
-//!    `rime_schedule::ir::validate_schedule_op_contracts` (exact shapes, copy extents, GMEM
-//!    directionality, `aliased_input` roots, TMEM liveness, and full on-chip initialization).
+//!    `rime_schedule::ir::validate_schedule_op_contracts` (producing the single authoritative
+//!    `ScheduleAccessPlan` for ring offsets, consumer bindings, and per-allocation TMEM slices).
 //! 2. Shared-memory views, multi-stage rings, mbarrier slots, and Blackwell TMEM address cells
 //!    are packed into one 128-byte-aligned `rime_cute::SmemStorage` arena checked against
 //!    `caps.max_smem_bytes`.
@@ -106,12 +106,85 @@ struct RoleSpan {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LiveTmemAlloc {
-    alloc_id: u32,
-    reg_slot: usize,
-    ncols: u32,
-    next_col: u32,
-    gen_id: u64,
+struct RoleCtx {
+    id: u32,
+    idx: usize,
+    span: RoleSpan,
+    multi_role: bool,
+}
+
+/// Centralized same-role SMEM RAW / WAR / WAW hazard tracker across warps of a role.
+/// Preserved across `mbarrier.try_wait` (which only orders against the arriving producer, never
+/// between sibling warps of the waiting role) and cleared strictly on real role/CTA barriers.
+#[derive(Default)]
+struct RoleSmemHazards {
+    reads: BTreeMap<u32, BTreeSet<BufferId>>,
+    writes: BTreeMap<u32, BTreeSet<BufferId>>,
+}
+
+impl RoleSmemHazards {
+    fn sync_if_needed(
+        &mut self,
+        body: &mut Vec<String>,
+        ctx: RoleCtx,
+        reads: &[BufferId],
+        writes: &[BufferId],
+    ) -> Result<(), ScheduleLowerError> {
+        let raw = self
+            .writes
+            .get(&ctx.id)
+            .is_some_and(|w| reads.iter().any(|b| w.contains(b)));
+        let war = self
+            .reads
+            .get(&ctx.id)
+            .is_some_and(|r| writes.iter().any(|b| r.contains(b)));
+        let waw = self
+            .writes
+            .get(&ctx.id)
+            .is_some_and(|w| writes.iter().any(|b| w.contains(b)));
+        if raw || war || waw {
+            emit_role_sync(body, ctx.multi_role, ctx.span, ctx.idx)?;
+            self.clear_role(ctx.id);
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, role: u32, reads: &[BufferId], writes: &[BufferId]) {
+        if !reads.is_empty() {
+            self.reads.entry(role).or_default().extend(reads.iter().copied());
+        }
+        if !writes.is_empty() {
+            self.writes.entry(role).or_default().extend(writes.iter().copied());
+        }
+    }
+
+    fn clear_role(&mut self, role: u32) {
+        if let Some(s) = self.reads.get_mut(&role) {
+            s.clear();
+        }
+        if let Some(s) = self.writes.get_mut(&role) {
+            s.clear();
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.reads.clear();
+        self.writes.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.reads.values().all(BTreeSet::is_empty) && self.writes.values().all(BTreeSet::is_empty)
+    }
+}
+
+fn filter_smem_views(
+    view_storage: &BTreeMap<BufferId, ViewStorage>,
+    ids: &[BufferId],
+) -> Vec<BufferId> {
+    ids.iter()
+        .copied()
+        .filter(|id| matches!(view_storage.get(id), Some(ViewStorage::Smem { .. })))
+        .collect()
 }
 
 const fn scalar_dtype_to_buffer(dt: ScalarDType) -> BufferDType {
@@ -149,7 +222,11 @@ fn ptx_version_for_target(target: TargetSm) -> Result<(u32, u32), ScheduleLowerE
             "target {target} has no CUDA PTX architecture"
         )));
     }
-    let min_isa = target.min_ptx_isa();
+    let Some(min_isa) = target.min_ptx_isa() else {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "target {target} has no minimum PTX ISA"
+        )));
+    };
     let floor = if maj >= 10 {
         (8, 8)
     } else if maj == 9 {
@@ -157,7 +234,7 @@ fn ptx_version_for_target(target: TargetSm) -> Result<(u32, u32), ScheduleLowerE
     } else {
         (8, 0)
     };
-    Ok(if min_isa >= floor { min_isa } else { floor })
+    Ok(min_isa.max(floor))
 }
 
 fn supports_mbarrier_parity(target: TargetSm) -> bool {
@@ -172,7 +249,6 @@ fn is_col_major_2d(view: &TensorView) -> bool {
     view.major_to_minor.len() == 2 && view.major_to_minor[0] == 1 && view.major_to_minor[1] == 0
 }
 
-/// Computes `(logical_row_major_strides, physical_layout_strides)` in elements for `view`.
 fn view_strides_u32(view: &TensorView) -> Result<(Vec<u32>, Vec<u32>), ScheduleLowerError> {
     let rank = view.shape.len();
     let mut log_s = vec![1u32; rank];
@@ -199,8 +275,9 @@ fn view_strides_u32(view: &TensorView) -> Result<(Vec<u32>, Vec<u32>), ScheduleL
     Ok((log_s, phys_s))
 }
 
-/// Emits physical element address of `logical_idx_reg` (row-major logical element index in
-/// `0..view.elements()`) honoring arbitrary N-D `view.major_to_minor` strides.
+/// Emits physical element address of `logical_idx_reg` honoring arbitrary N-D `major_to_minor`
+/// strides while skipping singleton (`shape[a] <= 1`) axes so remainder coordinates are never
+/// consumed twice.
 fn emit_nd_logical_elem_addr(
     body: &mut Vec<String>,
     view: &TensorView,
@@ -211,15 +288,18 @@ fn emit_nd_logical_elem_addr(
     dst_smem: &str,
 ) -> Result<bool, ScheduleLowerError> {
     let (log_s, phys_s) = view_strides_u32(view)?;
-    let phys_idx_reg = if log_s == phys_s {
+    let non_unit: Vec<usize> = (0..view.shape.len())
+        .filter(|&a| view.shape[a] > 1)
+        .collect();
+    let phys_idx_reg = if non_unit.iter().all(|&a| log_s[a] == phys_s[a]) {
         logical_idx_reg
     } else {
         body.push(format!("mov.u32 %r_lrem, {logical_idx_reg};"));
         body.push("mov.u32 %r_pidx, 0;".into());
-        for a in 0..view.shape.len() {
+        for (pos, &a) in non_unit.iter().enumerate() {
             let ls = log_s[a];
             let ps = phys_s[a];
-            if ls == 1 {
+            if pos + 1 == non_unit.len() {
                 body.push(format!("mad.lo.u32 %r_pidx, %r_lrem, {ps}, %r_pidx;"));
             } else {
                 body.push(format!("div.u32 %r_lcoord, %r_lrem, {ls};"));
@@ -341,6 +421,34 @@ fn emit_role_local_tid(body: &mut Vec<String>, span: RoleSpan, dst: &str) {
     }
 }
 
+fn emit_tmem_warp_pred(body: &mut Vec<String>, span: RoleSpan) {
+    body.push(format!("setp.ge.u32 %p_r0, %r_tid, {};", span.start));
+    body.push(format!(
+        "setp.lt.u32 %p_r1, %r_tid, {};",
+        span.start.saturating_add(32)
+    ));
+    body.push("and.pred %p_r0, %p_r0, %p_r1;".into());
+}
+
+fn emit_tmem_col_base(body: &mut Vec<String>, tmem_slot: usize, col_off: u32) {
+    body.push("shr.u32 %r_row, %r_tid, 5;".into());
+    body.push("shl.b32 %r_off, %r_row, 21;".into());
+    body.push(format!("or.b32 %r_off, %r_off, %r_tmem{tmem_slot};"));
+    if col_off > 0 {
+        body.push(format!("add.u32 %r_off, %r_off, {col_off};"));
+    }
+}
+
+fn emit_gmem_byte_addr(body: &mut Vec<String>, param_reg_idx: usize, idx_reg: &str, base_off: u32) {
+    if base_off > 0 {
+        body.push(format!("add.u32 %r_tmp, {idx_reg}, {base_off};"));
+        body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
+    } else {
+        body.push(format!("cvt.u64.u32 %rd_off, {idx_reg};"));
+    }
+    body.push(format!("add.u64 %rd_a, %rd_buf{param_reg_idx}, %rd_off;"));
+}
+
 fn emit_role_sync(
     body: &mut Vec<String>,
     multi_role: bool,
@@ -370,9 +478,10 @@ fn emit_role_sync(
     Ok(())
 }
 
-/// Verifies `schedule` against `target`'s `TargetCapabilities` and op contracts, derives
-/// `FormalKernelAbi` + 128B-aligned `SmemStorage`, emits certified PTX via `codegen::cute::{sync, copy}`,
-/// and validates via `audit_kernel_ir`, `abi.validate_self()`, and `verify_ptx_header_matches_abi()`.
+/// Verifies `schedule` against `target`'s `TargetCapabilities` and shared `ScheduleAccessPlan`,
+/// derives `FormalKernelAbi` + 128B-aligned `SmemStorage`, emits certified PTX via
+/// `codegen::cute::{sync, copy}`, and validates via `audit_kernel_ir`, `abi.validate_self()`, and
+/// `verify_ptx_header_matches_abi()`.
 pub fn lower_verified_schedule(
     schedule: &KernelSchedule,
     target: TargetSm,
@@ -382,7 +491,8 @@ pub fn lower_verified_schedule(
         .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
     let caps = TargetCapabilities::from_target_spec(&spec);
     let report = verify_schedule(schedule, caps).map_err(ScheduleLowerError::Verify)?;
-    validate_schedule_op_contracts(schedule).map_err(ScheduleLowerError::OpContract)?;
+    let access_plan =
+        validate_schedule_op_contracts(schedule).map_err(ScheduleLowerError::OpContract)?;
 
     if schedule.grid != [1, 1, 1] {
         return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -578,7 +688,6 @@ pub fn lower_verified_schedule(
         });
     }
 
-    // Ring SMEM staging areas + barrier slot counts + tracked-tx ring full-barrier set.
     let mut ring_smem: BTreeMap<u32, (u32, u32, u32, u32)> = BTreeMap::new();
     let mut barrier_slots: BTreeMap<u32, u32> = BTreeMap::new();
     let mut barrier_specs: BTreeMap<u32, &rime_schedule::ir::BarrierSpec> = BTreeMap::new();
@@ -588,27 +697,24 @@ pub fn lower_verified_schedule(
     }
     let mut deferred_tx_ring_barriers: BTreeSet<u32> = BTreeSet::new();
     for ring in &schedule.rings {
-        if ring.space == MemorySpace::Vmem {
-            return Err(ScheduleLowerError::UnsupportedFeature(
-                "VMEM rings require the TPU Mosaic backend, not rime-ptx".into(),
-            ));
+        if ring.space != MemorySpace::Smem {
+            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                "ring {} space {:?} requires non-SMEM backend",
+                ring.id, ring.space
+            )));
         }
-        if ring.space == MemorySpace::Smem {
-            let bps = u32::try_from(ring.bytes_per_stage).map_err(|_| {
-                ScheduleLowerError::SmemOverflow {
-                    needed: ring.bytes_per_stage,
-                    limit: caps.max_smem_bytes,
-                }
+        let bps = u32::try_from(ring.bytes_per_stage).map_err(|_| ScheduleLowerError::SmemOverflow {
+            needed: ring.bytes_per_stage,
+            limit: caps.max_smem_bytes,
+        })?;
+        let off = smem
+            .tile(ring.stages, bps.max(1), 1)
+            .map_err(|_| ScheduleLowerError::SmemOverflow {
+                needed: u64::from(smem.bytes())
+                    .saturating_add(u64::from(ring.stages) * u64::from(bps)),
+                limit: caps.max_smem_bytes,
             })?;
-            let off = smem
-                .tile(ring.stages, bps.max(1), 1)
-                .map_err(|_| ScheduleLowerError::SmemOverflow {
-                    needed: u64::from(smem.bytes())
-                        .saturating_add(u64::from(ring.stages) * u64::from(bps)),
-                    limit: caps.max_smem_bytes,
-                })?;
-            ring_smem.insert(ring.id, (off, bps, ring.full_barrier, ring.empty_barrier));
-        }
+        ring_smem.insert(ring.id, (off, bps, ring.full_barrier, ring.empty_barrier));
         for bar_id in [ring.full_barrier, ring.empty_barrier] {
             let entry = barrier_slots.entry(bar_id).or_insert(1);
             *entry = (*entry).max(ring.stages);
@@ -629,7 +735,6 @@ pub fn lower_verified_schedule(
         }
     }
 
-    // Barrier storage in SMEM (`8` bytes per slot) + dynamic per-(barrier, slot) parity regs.
     let mut barrier_offsets: BTreeMap<u32, u32> = BTreeMap::new();
     let mut barrier_parity_reg: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut total_bar_slots = 0u32;
@@ -656,7 +761,6 @@ pub fn lower_verified_schedule(
         }
     }
 
-    // TMEM alloc SMEM cells (`4` bytes each) when schedule allocates TMEM.
     let mut tmem_cells: BTreeMap<u32, (usize, u32)> = BTreeMap::new();
     let mut tmem_ids = Vec::new();
     for op in &schedule.ops {
@@ -682,6 +786,13 @@ pub fn lower_verified_schedule(
             tmem_cells.insert(alloc_id, (idx, cell_base + (idx as u32) * 4));
         }
     }
+    // PTX ISA §9.7.18.7.1 prohibits any `tcgen05.alloc` after `tcgen05.relinquish_alloc_permit`:
+    // relinquish strictly once after the final dynamic TMEM allocation (and outside any loop).
+    let last_tmem_alloc_idx = schedule
+        .ops
+        .iter()
+        .rposition(|op| matches!(op, ScheduleOp::TmemAlloc { .. }));
+    let mut pending_tmem_relinquish: Option<(u8, RoleSpan)> = None;
 
     let smem_bytes = smem.bytes();
     if u64::from(smem_bytes) > caps.max_smem_bytes {
@@ -729,56 +840,22 @@ pub fn lower_verified_schedule(
     }
 
     let mut max_loop_depth = 0usize;
-    let mut active_loops: Vec<(usize, u32)> = Vec::new();
+    let mut active_loops: Vec<(usize, u32, u32)> = Vec::new();
     let mut loop_counter = 0usize;
-
-    // Exact per-(ring, slot) producer fill tracking & consumer-acquire-bound active view offsets.
     let mut deferred_ring_arrivals: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-    let mut ring_slot_cursor: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-    let mut ring_slot_view_bytes: BTreeMap<(u32, u32, BufferId), u32> = BTreeMap::new();
-    let mut ring_slot_bindings: BTreeMap<(u32, u32), BTreeMap<BufferId, u32>> = BTreeMap::new();
-    let mut consumer_ring_view_off: BTreeMap<BufferId, u32> = BTreeMap::new();
-
-    // Same-role SMEM RAW (write->read) and WAR (read->write) hazard tracking across warps.
-    let mut smem_dirty_role: BTreeMap<u32, BTreeSet<BufferId>> = BTreeMap::new();
-    let mut smem_read_role: BTreeMap<u32, BTreeSet<BufferId>> = BTreeMap::new();
-    let sync_role_smem =
-        |body: &mut Vec<String>,
-         dirty_map: &mut BTreeMap<u32, BTreeSet<BufferId>>,
-         read_map: &mut BTreeMap<u32, BTreeSet<BufferId>>,
-         role: u32,
-         role_idx: usize,
-         span: RoleSpan,
-         reads: &[BufferId],
-         writes: &[BufferId]|
-         -> Result<(), ScheduleLowerError> {
-            let raw = dirty_map
-                .get(&role)
-                .is_some_and(|set| reads.iter().any(|b| set.contains(b)));
-            let war = read_map
-                .get(&role)
-                .is_some_and(|set| writes.iter().any(|b| set.contains(b)));
-            if raw || war {
-                emit_role_sync(body, multi_role, span, role_idx)?;
-                if let Some(set) = dirty_map.get_mut(&role) {
-                    set.clear();
-                }
-                if let Some(set) = read_map.get_mut(&role) {
-                    set.clear();
-                }
-            }
-            Ok(())
-        };
-
-    // Live TMEM allocations & allocation-generation-bound view column slices.
-    let mut live_tmem: Vec<LiveTmemAlloc> = Vec::new();
-    let mut next_tmem_gen = 1u64;
-    let mut view_tmem_alloc: BTreeMap<BufferId, (u32, usize, u32, u32, u64)> = BTreeMap::new();
+    let mut consumer_ring_view_off: BTreeMap<BufferId, (u32, u32, u32)> = BTreeMap::new();
+    let mut hazards = RoleSmemHazards::default();
 
     for (op_idx, op) in schedule.ops.iter().enumerate() {
         let skip = format!("L_OP_SKIP_{op_idx}");
         let role = op.role();
         let (role_idx, span) = role_of(role);
+        let role_ctx = RoleCtx {
+            id: role,
+            idx: role_idx,
+            span,
+            multi_role,
+        };
         match op {
             ScheduleOp::BarrierInit { barrier, .. } => {
                 if !supports_mbarrier_parity(target) {
@@ -815,8 +892,7 @@ pub fn lower_verified_schedule(
                 } else {
                     emit_bar_sync(&mut body, 0);
                 }
-                smem_dirty_role.clear();
-                smem_read_role.clear();
+                hazards.clear_all();
             }
             ScheduleOp::BarrierArrive {
                 barrier,
@@ -831,8 +907,7 @@ pub fn lower_verified_schedule(
                         )));
                     }
                     emit_bar_sync(&mut body, 0);
-                    smem_dirty_role.clear();
-                smem_read_role.clear();
+                    hazards.clear_all();
                     continue;
                 }
                 if deferred_tx_ring_barriers.contains(barrier) {
@@ -842,12 +917,7 @@ pub fn lower_verified_schedule(
                 let off = barrier_offsets[barrier] + slot * 8;
                 emit_role_guard_enter(&mut body, multi_role, span, &skip);
                 emit_role_sync(&mut body, multi_role, span, role_idx)?;
-                if let Some(set) = smem_dirty_role.get_mut(&role) {
-                    set.clear();
-                }
-                if let Some(set) = smem_read_role.get_mut(&role) {
-                    set.clear();
-                }
+                hazards.clear_role(role);
                 body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                 body.push(format!("@!%p_r0 bra {skip};"));
                 body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
@@ -868,8 +938,7 @@ pub fn lower_verified_schedule(
                         )));
                     }
                     emit_bar_sync(&mut body, 0);
-                    smem_dirty_role.clear();
-                smem_read_role.clear();
+                    hazards.clear_all();
                     continue;
                 }
                 emit_role_guard_enter(&mut body, multi_role, span, &skip);
@@ -886,12 +955,8 @@ pub fn lower_verified_schedule(
                 )
                 .map_err(ScheduleLowerError::UnsupportedFeature)?;
                 body.push(format!("xor.b32 %r_bpar{pidx}, %r_bpar{pidx}, 1;"));
-                if let Some(set) = smem_dirty_role.get_mut(&role) {
-                    set.clear();
-                }
-                if let Some(set) = smem_read_role.get_mut(&role) {
-                    set.clear();
-                }
+                // Deliberately preserve `hazards` for `role`: `mbarrier.try_wait` orders against
+                // the arriving producer, NOT between sibling warps of `role`.
                 if multi_role {
                     body.push(format!("{skip}:"));
                 }
@@ -902,6 +967,7 @@ pub fn lower_verified_schedule(
                         .map_err(ScheduleLowerError::UnsupportedFeature)?;
                 } else if *space == MemorySpace::Smem {
                     emit_bar_sync(&mut body, 0);
+                    hazards.clear_all();
                 }
             }
             ScheduleOp::RingAcquire {
@@ -910,13 +976,15 @@ pub fn lower_verified_schedule(
                 for_producer,
                 ..
             } => {
-                if *for_producer {
-                    ring_slot_cursor.insert((*ring, *slot), 0);
-                    ring_slot_view_bytes.retain(|&(r, s, _), _| !(r == *ring && s == *slot));
-                    ring_slot_bindings.insert((*ring, *slot), BTreeMap::new());
-                } else if let Some(bound) = ring_slot_bindings.get(&(*ring, *slot)) {
-                    for (&vid, &off) in bound {
-                        consumer_ring_view_off.insert(vid, off);
+                if !*for_producer
+                    && let Some(bound) = access_plan.consumer_ring_bindings.get(&op_idx)
+                {
+                    let (base, bps, _, _) = ring_smem[ring];
+                    for (&vid, &slot_off) in bound {
+                        let off32 = u32::try_from(slot_off).map_err(|_| {
+                            ScheduleLowerError::UnsupportedFeature("ring offset exceeds u32".into())
+                        })?;
+                        consumer_ring_view_off.insert(vid, (*ring, *slot, base + slot * bps + off32));
                     }
                 }
             }
@@ -939,9 +1007,7 @@ pub fn lower_verified_schedule(
                             let off = barrier_offsets[&full_bar] + slot * 8;
                             emit_role_guard_enter(&mut body, multi_role, span, &skip);
                             emit_role_sync(&mut body, multi_role, span, role_idx)?;
-                            if let Some(set) = smem_dirty_role.get_mut(&role) {
-                                set.clear();
-                            }
+                            hazards.clear_role(role);
                             body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                             body.push(format!("@!%p_r0 bra {skip};"));
                             body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
@@ -952,11 +1018,8 @@ pub fn lower_verified_schedule(
                             body.push(format!("{skip}:"));
                         }
                     }
-                    ring_slot_cursor.insert((*ring, *slot), 0);
-                } else if let Some(bound) = ring_slot_bindings.get(&(*ring, *slot)) {
-                    for &vid in bound.keys() {
-                        consumer_ring_view_off.remove(&vid);
-                    }
+                } else {
+                    consumer_ring_view_off.retain(|_, &mut (r, s, _)| !(r == *ring && s == *slot));
                 }
             }
             ScheduleOp::TmemAlloc {
@@ -969,25 +1032,19 @@ pub fn lower_verified_schedule(
                     ScheduleLowerError::UnsupportedFeature(format!("invalid TMEM cols: {e}"))
                 })?;
                 let (slot, cell_off) = tmem_cells[alloc_id];
-                body.push(format!("setp.ge.u32 %p_r0, %r_tid, {};", span.start));
-                body.push(format!(
-                    "setp.lt.u32 %p_r1, %r_tid, {};",
-                    span.start.saturating_add(32)
-                ));
-                body.push("and.pred %p_r0, %p_r0, %p_r1;".into());
+                emit_tmem_warp_pred(&mut body, span);
                 body.push(format!("add.u32 %r_saddr, %r_smem, {cell_off};"));
                 emit_tmem_alloc(&mut body, *cta_group, "%r_saddr", ncols, Some("%p_r0"));
-                emit_tmem_relinquish_alloc_permit(&mut body, *cta_group, Some("%p_r0"));
+                if Some(op_idx) == last_tmem_alloc_idx {
+                    if active_loops.is_empty() {
+                        emit_tmem_relinquish_alloc_permit(&mut body, *cta_group, Some("%p_r0"));
+                    } else {
+                        pending_tmem_relinquish = Some((*cta_group, span));
+                    }
+                }
                 emit_bar_sync(&mut body, 0);
+                hazards.clear_all();
                 body.push(format!("ld.shared.u32 %r_tmem{slot}, [%r_saddr];"));
-                live_tmem.push(LiveTmemAlloc {
-                    alloc_id: *alloc_id,
-                    reg_slot: slot,
-                    ncols,
-                    next_col: 0,
-                    gen_id: next_tmem_gen,
-                });
-                next_tmem_gen += 1;
             }
             ScheduleOp::ClusterPeerRelease { .. } => {
                 emit_tmem_sync_barrier(&mut body, schedule.cta_group);
@@ -1003,12 +1060,7 @@ pub fn lower_verified_schedule(
                 })?;
                 let (slot, _) = tmem_cells[alloc_id];
                 emit_tmem_sync_barrier(&mut body, *cta_group);
-                body.push(format!("setp.ge.u32 %p_r0, %r_tid, {};", span.start));
-                body.push(format!(
-                    "setp.lt.u32 %p_r1, %r_tid, {};",
-                    span.start.saturating_add(32)
-                ));
-                body.push("and.pred %p_r0, %p_r0, %p_r1;".into());
+                emit_tmem_warp_pred(&mut body, span);
                 emit_tmem_dealloc(
                     &mut body,
                     *cta_group,
@@ -1016,8 +1068,6 @@ pub fn lower_verified_schedule(
                     ncols,
                     Some("%p_r0"),
                 );
-                live_tmem.retain(|a| a.alloc_id != *alloc_id);
-                view_tmem_alloc.retain(|_, v| v.0 != *alloc_id);
             }
             ScheduleOp::AsyncCopy {
                 src,
@@ -1036,17 +1086,10 @@ pub fn lower_verified_schedule(
                 let dst_v = view_by_id[dst];
                 let src_st = view_storage[src];
                 let dst_st = view_storage[dst];
+                let smem_reads = filter_smem_views(&view_storage, std::slice::from_ref(src));
+                let smem_writes = filter_smem_views(&view_storage, std::slice::from_ref(dst));
                 emit_role_guard_enter(&mut body, multi_role, span, &skip);
-                sync_role_smem(
-                    &mut body,
-                    &mut smem_dirty_role,
-                    &mut smem_read_role,
-                    role,
-                    role_idx,
-                    span,
-                    if matches!(src_st, ViewStorage::Smem { .. }) { &[*src] } else { &[] },
-                    if matches!(dst_st, ViewStorage::Smem { .. }) { &[*dst] } else { &[] },
-                )?;
+                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
                 let l_cp = format!("L_CP_{op_idx}");
                 let l_cpe = format!("L_CPE_{op_idx}");
                 match (src_st, dst_st) {
@@ -1059,29 +1102,24 @@ pub fn lower_verified_schedule(
                         ViewStorage::Smem { offset: dst_off },
                     ) => {
                         let (src_byte_off, smem_dst_base) = if let Some(rid) = ring {
+                            let cp = access_plan.ring_copies[&op_idx];
                             let (base, bps, _, _) = ring_smem[rid];
-                            let cur = *ring_slot_cursor.get(&(*rid, *slot)).unwrap_or(&0);
-                            let dst_base = base + slot * bps + cur;
-                            let prev_v_bytes = *ring_slot_view_bytes
-                                .get(&(*rid, *slot, *dst))
-                                .unwrap_or(&0);
-                            ring_slot_bindings
-                                .entry((*rid, *slot))
-                                .or_default()
-                                .entry(*dst)
-                                .or_insert(dst_base);
-                            ring_slot_cursor.insert((*rid, *slot), cur + copy_bytes);
-                            ring_slot_view_bytes
-                                .insert((*rid, *slot, *dst), prev_v_bytes + copy_bytes);
-                            (prev_v_bytes, dst_base)
+                            let s_off = u32::try_from(cp.src_byte_offset).map_err(|_| {
+                                ScheduleLowerError::UnsupportedFeature("ring src offset exceeds u32".into())
+                            })?;
+                            let d_off = u32::try_from(cp.dst_slot_byte_offset).map_err(|_| {
+                                ScheduleLowerError::UnsupportedFeature("ring dst offset exceeds u32".into())
+                            })?;
+                            (s_off, base + slot * bps + d_off)
                         } else {
                             consumer_ring_view_off.remove(dst);
                             (0u32, dst_off)
                         };
                         emit_role_local_tid(&mut body, span, "%r_i");
-                        let aligned_for_cp_async =
-                            copy_bytes.is_multiple_of(4) && src_byte_off.is_multiple_of(4) && smem_dst_base.is_multiple_of(4);
-                        if aligned_for_cp_async {
+                        let aligned_cp = copy_bytes.is_multiple_of(4)
+                            && src_byte_off.is_multiple_of(4)
+                            && smem_dst_base.is_multiple_of(4);
+                        if aligned_cp {
                             let width: u8 = if copy_bytes.is_multiple_of(16)
                                 && src_byte_off.is_multiple_of(16)
                                 && smem_dst_base.is_multiple_of(16)
@@ -1091,25 +1129,15 @@ pub fn lower_verified_schedule(
                                 4
                             };
                             let w32 = u32::from(width);
-                            if !src_out {
-                                let cur = &mut arg_starts[usize::from(src_slot)];
-                                *cur = (*cur).max(width);
-                            } else {
-                                let cur = &mut ret_starts[usize::from(src_slot)];
-                                *cur = (*cur).max(width);
-                            }
+                            let starts = if src_out { &mut ret_starts } else { &mut arg_starts };
+                            let cur = &mut starts[usize::from(src_slot)];
+                            *cur = (*cur).max(width);
                             let chunks = copy_bytes / w32;
                             body.push(format!("{l_cp}:"));
                             body.push(format!("setp.ge.u32 %p_done, %r_i, {chunks};"));
                             body.push(format!("@%p_done bra {l_cpe};"));
                             body.push(format!("mul.lo.u32 %r_off, %r_i, {w32};"));
-                            if src_byte_off > 0 {
-                                body.push(format!("add.u32 %r_tmp, %r_off, {src_byte_off};"));
-                                body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
-                            } else {
-                                body.push("cvt.u64.u32 %rd_off, %r_off;".into());
-                            }
-                            body.push(format!("add.u64 %rd_a, %rd_buf{src_p}, %rd_off;"));
+                            emit_gmem_byte_addr(&mut body, src_p, "%r_off", src_byte_off);
                             body.push(format!("add.u32 %r_saddr, %r_smem, {smem_dst_base};"));
                             body.push("add.u32 %r_saddr, %r_saddr, %r_off;".into());
                             emit_cp_async(
@@ -1131,13 +1159,7 @@ pub fn lower_verified_schedule(
                             body.push(format!("{l_cp}:"));
                             body.push(format!("setp.ge.u32 %p_done, %r_i, {copy_bytes};"));
                             body.push(format!("@%p_done bra {l_cpe};"));
-                            if src_byte_off > 0 {
-                                body.push(format!("add.u32 %r_tmp, %r_i, {src_byte_off};"));
-                                body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
-                            } else {
-                                body.push("cvt.u64.u32 %rd_off, %r_i;".into());
-                            }
-                            body.push(format!("add.u64 %rd_a, %rd_buf{src_p}, %rd_off;"));
+                            emit_gmem_byte_addr(&mut body, src_p, "%r_i", src_byte_off);
                             body.push("ld.global.u8 %r_tmp, [%rd_a];".into());
                             body.push(format!("add.u32 %r_saddr, %r_smem, {smem_dst_base};"));
                             body.push("add.u32 %r_saddr, %r_saddr, %r_i;".into());
@@ -1146,7 +1168,6 @@ pub fn lower_verified_schedule(
                             body.push(format!("bra {l_cp};"));
                             body.push(format!("{l_cpe}:"));
                         }
-                        smem_dirty_role.entry(role).or_default().insert(*dst);
                     }
                     (ViewStorage::Tmem, ViewStorage::Gmem { .. } | ViewStorage::Smem { .. }) => {
                         if multi_role || total_threads != 128 || src_v.dtype != ScalarDType::F32 {
@@ -1160,29 +1181,11 @@ pub fn lower_verified_schedule(
                                 src_v.shape
                             )));
                         }
-                        let n_cols = u32::try_from(src_v.shape[1]).map_err(|_| {
-                            ScheduleLowerError::UnsupportedFeature("TMEM cols exceed u32".into())
-                        })?;
-                        let &(_, tmem_slot, col_off, bound_cols, _) =
-                            view_tmem_alloc.get(src).ok_or_else(|| {
-                                ScheduleLowerError::UnsupportedFeature(format!(
-                                    "TMEM view {} has no live TmemAlloc binding",
-                                    src_v.id
-                                ))
-                            })?;
-                        if n_cols != bound_cols {
-                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                                "TMEM view {} cols {n_cols} != bound cols {bound_cols}",
-                                src_v.id
-                            )));
-                        }
+                        let binding = access_plan.tmem_bindings[&op_idx];
+                        let (tmem_slot, _) = tmem_cells[&binding.alloc_id];
+                        let n_cols = binding.cols;
                         let dst_col_major = is_col_major_2d(dst_v);
-                        body.push("shr.u32 %r_row, %r_tid, 5;".into());
-                        body.push("shl.b32 %r_off, %r_row, 21;".into());
-                        body.push(format!("or.b32 %r_off, %r_off, %r_tmem{tmem_slot};"));
-                        if col_off > 0 {
-                            body.push(format!("add.u32 %r_off, %r_off, {col_off};"));
-                        }
+                        emit_tmem_col_base(&mut body, tmem_slot, binding.col_offset);
                         body.push("mov.u32 %r_col, 0;".into());
                         body.push(format!("{l_cp}:"));
                         body.push(format!("setp.ge.u32 %p_done, %r_col, {n_cols};"));
@@ -1214,21 +1217,44 @@ pub fn lower_verified_schedule(
                         body.push("add.u32 %r_col, %r_col, 1;".into());
                         body.push(format!("bra {l_cp};"));
                         body.push(format!("{l_cpe}:"));
-                        if matches!(dst_st, ViewStorage::Smem { .. }) {
-                            smem_dirty_role.entry(role).or_default().insert(*dst);
-                        }
                     }
                     (ViewStorage::Smem { .. }, ViewStorage::Gmem { .. })
                     | (ViewStorage::Smem { .. }, ViewStorage::Smem { .. })
                     | (ViewStorage::Gmem { .. }, ViewStorage::Gmem { .. }) => {
                         let smem_src_base = match src_st {
                             ViewStorage::Smem { offset } => Some(
-                                ring.and_then(|rid| ring_smem.get(&rid).copied())
-                                    .map(|(base, bps, _, _)| base + slot * bps)
-                                    .or_else(|| consumer_ring_view_off.get(src).copied())
+                                consumer_ring_view_off
+                                    .get(src)
+                                    .map(|&(_, _, off)| off)
                                     .unwrap_or(offset),
                             ),
                             _ => None,
+                        };
+                        let smem_dst_base = if let Some(rid) = ring {
+                            let cp = access_plan.ring_copies[&op_idx];
+                            let (base, bps, _, _) = ring_smem[rid];
+                            let d_off = u32::try_from(cp.dst_slot_byte_offset).map_err(|_| {
+                                ScheduleLowerError::UnsupportedFeature("ring dst offset exceeds u32".into())
+                            })?;
+                            Some(base + slot * bps + d_off)
+                        } else {
+                            match dst_st {
+                                ViewStorage::Smem { offset } => {
+                                    consumer_ring_view_off.remove(dst);
+                                    Some(offset)
+                                }
+                                _ => None,
+                            }
+                        };
+                        let src_byte_off = if ring.is_some() {
+                            u32::try_from(access_plan.ring_copies[&op_idx].src_byte_offset)
+                                .map_err(|_| {
+                                    ScheduleLowerError::UnsupportedFeature(
+                                        "ring src offset exceeds u32".into(),
+                                    )
+                                })?
+                        } else {
+                            0u32
                         };
                         emit_role_local_tid(&mut body, span, "%r_i");
                         body.push(format!("{l_cp}:"));
@@ -1236,34 +1262,28 @@ pub fn lower_verified_schedule(
                         body.push(format!("@%p_done bra {l_cpe};"));
                         match (src_st, smem_src_base) {
                             (ViewStorage::Smem { .. }, Some(sbase)) => {
-                                body.push(format!("add.u32 %r_saddr, %r_smem, {sbase};"));
+                                let base = sbase + src_byte_off;
+                                body.push(format!("add.u32 %r_saddr, %r_smem, {base};"));
                                 body.push("add.u32 %r_saddr, %r_saddr, %r_i;".into());
                                 body.push("ld.shared.u8 %r_tmp, [%r_saddr];".into());
                             }
                             (ViewStorage::Gmem { param_reg_idx: sp, .. }, _) => {
-                                body.push("cvt.u64.u32 %rd_off, %r_i;".into());
-                                body.push(format!("add.u64 %rd_a, %rd_buf{sp}, %rd_off;"));
+                                emit_gmem_byte_addr(&mut body, sp, "%r_i", src_byte_off);
                                 body.push("ld.global.u8 %r_tmp, [%rd_a];".into());
                             }
                             _ => unreachable!(),
                         }
-                        match dst_st {
-                            ViewStorage::Gmem { param_reg_idx: dp, .. } => {
-                                body.push("cvt.u64.u32 %rd_off, %r_i;".into());
-                                body.push(format!("add.u64 %rd_a, %rd_buf{dp}, %rd_off;"));
+                        match (dst_st, smem_dst_base) {
+                            (ViewStorage::Gmem { param_reg_idx: dp, .. }, _) => {
+                                emit_gmem_byte_addr(&mut body, dp, "%r_i", 0);
                                 body.push("st.global.u8 [%rd_a], %r_tmp;".into());
                             }
-                            ViewStorage::Smem { offset: dst_off } => {
-                                consumer_ring_view_off.remove(dst);
-                                body.push(format!("add.u32 %r_saddr, %r_smem, {dst_off};"));
+                            (ViewStorage::Smem { .. }, Some(dbase)) => {
+                                body.push(format!("add.u32 %r_saddr, %r_smem, {dbase};"));
                                 body.push("add.u32 %r_saddr, %r_saddr, %r_i;".into());
                                 body.push("st.shared.u8 [%r_saddr], %r_tmp;".into());
-                                smem_dirty_role.entry(role).or_default().insert(*dst);
                             }
                             _ => unreachable!(),
-                        }
-                        if matches!(src_st, ViewStorage::Smem { .. }) {
-                            smem_read_role.entry(role).or_default().insert(*src);
                         }
                         body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                         body.push(format!("bra {l_cp};"));
@@ -1275,6 +1295,7 @@ pub fn lower_verified_schedule(
                         )));
                     }
                 }
+                hazards.record(role, &smem_reads, &smem_writes);
                 if multi_role {
                     body.push(format!("{skip}:"));
                 }
@@ -1286,7 +1307,9 @@ pub fn lower_verified_schedule(
                     ScheduleLowerError::UnsupportedFeature("GenericStore size exceeds u32".into())
                 })?;
                 consumer_ring_view_off.remove(dst);
+                let smem_writes = filter_smem_views(&view_storage, std::slice::from_ref(dst));
                 emit_role_guard_enter(&mut body, multi_role, span, &skip);
+                hazards.sync_if_needed(&mut body, role_ctx, &[], &smem_writes)?;
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_gs = format!("L_GS_{op_idx}");
                 let l_gse = format!("L_GSE_{op_idx}");
@@ -1298,11 +1321,9 @@ pub fn lower_verified_schedule(
                         body.push(format!("add.u32 %r_saddr, %r_smem, {offset};"));
                         body.push("add.u32 %r_saddr, %r_saddr, %r_i;".into());
                         body.push("st.shared.u8 [%r_saddr], 0;".into());
-                        smem_dirty_role.entry(role).or_default().insert(*dst);
                     }
                     ViewStorage::Gmem { param_reg_idx, .. } => {
-                        body.push("cvt.u64.u32 %rd_off, %r_i;".into());
-                        body.push(format!("add.u64 %rd_a, %rd_buf{param_reg_idx}, %rd_off;"));
+                        emit_gmem_byte_addr(&mut body, param_reg_idx, "%r_i", 0);
                         body.push("st.global.u8 [%rd_a], 0;".into());
                     }
                     other => {
@@ -1314,6 +1335,7 @@ pub fn lower_verified_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_gs};"));
                 body.push(format!("{l_gse}:"));
+                hazards.record(role, &[], &smem_writes);
                 if multi_role {
                     body.push(format!("{skip}:"));
                 }
@@ -1333,21 +1355,14 @@ pub fn lower_verified_schedule(
                 let lhs_st = view_storage[lhs];
                 let rhs_st = view_storage[rhs];
                 let acc_st = view_storage[acc];
-                let lhs_ring = consumer_ring_view_off.get(lhs).copied();
-                let rhs_ring = consumer_ring_view_off.get(rhs).copied();
+                let lhs_ring = consumer_ring_view_off.get(lhs).map(|&(_, _, off)| off);
+                let rhs_ring = consumer_ring_view_off.get(rhs).map(|&(_, _, off)| off);
                 let lhs_col = is_col_major_2d(lhs_v);
                 let rhs_col = is_col_major_2d(rhs_v);
+                let smem_reads = filter_smem_views(&view_storage, &[*lhs, *rhs]);
+                let smem_writes = filter_smem_views(&view_storage, std::slice::from_ref(acc));
                 emit_role_guard_enter(&mut body, multi_role, span, &skip);
-                sync_role_smem(
-                    &mut body,
-                    &mut smem_dirty_role,
-                    &mut smem_read_role,
-                    role,
-                    role_idx,
-                    span,
-                    &[*lhs, *rhs],
-                    if matches!(acc_st, ViewStorage::Smem { .. }) { &[*acc] } else { &[] },
-                )?;
+                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
                 let emit_k_dot =
                     |body: &mut Vec<String>, row_reg: &str, l_k: &str, l_ke: &str| -> Result<(), ScheduleLowerError> {
                         body.push("mov.f32 %f_acc, 0f00000000;".into());
@@ -1390,41 +1405,11 @@ pub fn lower_verified_schedule(
                             "TMEM Product requires Blackwell uniform 128-thread M=128 F32 accumulator".into(),
                         ));
                     }
-                    let (tmem_slot, col_off) = if let Some(&(aid, slot, coff, bcols, gen)) =
-                        view_tmem_alloc.get(acc)
-                        && live_tmem.iter().any(|a| a.alloc_id == aid && a.gen_id == gen)
-                        && bcols == *n
-                    {
-                        (slot, coff)
-                    } else {
-                        let alloc = live_tmem.last_mut().ok_or_else(|| {
-                            ScheduleLowerError::UnsupportedFeature(
-                                "TMEM Product requires a live TmemAlloc".into(),
-                            )
-                        })?;
-                        let coff = alloc.next_col;
-                        if coff.saturating_add(*n) > alloc.ncols {
-                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                                "TMEM Product needs [{coff}..{}) > alloc {} cols",
-                                coff.saturating_add(*n),
-                                alloc.ncols
-                            )));
-                        }
-                        alloc.next_col = coff + *n;
-                        view_tmem_alloc.insert(
-                            *acc,
-                            (alloc.alloc_id, alloc.reg_slot, coff, *n, alloc.gen_id),
-                        );
-                        (alloc.reg_slot, coff)
-                    };
+                    let binding = access_plan.tmem_bindings[&op_idx];
+                    let (tmem_slot, _) = tmem_cells[&binding.alloc_id];
                     let l_col = format!("L_TC_{op_idx}");
                     let l_cole = format!("L_TCE_{op_idx}");
-                    body.push("shr.u32 %r_row, %r_tid, 5;".into());
-                    body.push("shl.b32 %r_off, %r_row, 21;".into());
-                    body.push(format!("or.b32 %r_off, %r_off, %r_tmem{tmem_slot};"));
-                    if col_off > 0 {
-                        body.push(format!("add.u32 %r_off, %r_off, {col_off};"));
-                    }
+                    emit_tmem_col_base(&mut body, tmem_slot, binding.col_offset);
                     body.push("mov.u32 %r_col, 0;".into());
                     body.push(format!("{l_col}:"));
                     body.push(format!("setp.ge.u32 %p_done, %r_col, {n};"));
@@ -1463,15 +1448,8 @@ pub fn lower_verified_schedule(
                     body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                     body.push(format!("bra {l_mn};"));
                     body.push(format!("{l_mne}:"));
-                    if matches!(acc_st, ViewStorage::Smem { .. }) {
-                        smem_dirty_role.entry(role).or_default().insert(*acc);
-                    }
                 }
-                for &(vid, st) in &[(*lhs, lhs_st), (*rhs, rhs_st)] {
-                    if matches!(st, ViewStorage::Smem { .. }) {
-                        smem_read_role.entry(role).or_default().insert(vid);
-                    }
-                }
+                hazards.record(role, &smem_reads, &smem_writes);
                 if multi_role {
                     body.push(format!("{skip}:"));
                 }
@@ -1483,7 +1461,7 @@ pub fn lower_verified_schedule(
                 let dst_v = view_by_id[dst];
                 let src_st = view_storage[src];
                 let dst_st = view_storage[dst];
-                let src_ring = consumer_ring_view_off.get(src).copied();
+                let src_ring = consumer_ring_view_off.get(src).map(|&(_, _, off)| off);
                 consumer_ring_view_off.remove(dst);
                 let ax = *axis as usize;
                 let reduce_len = u32::try_from(src_v.shape[ax]).map_err(|_| {
@@ -1499,17 +1477,10 @@ pub fn lower_verified_schedule(
                 let dst_elems = u32::try_from(dst_v.elements()).map_err(|_| {
                     ScheduleLowerError::UnsupportedFeature("Reduce dst elements exceed u32".into())
                 })?;
+                let smem_reads = filter_smem_views(&view_storage, std::slice::from_ref(src));
+                let smem_writes = filter_smem_views(&view_storage, std::slice::from_ref(dst));
                 emit_role_guard_enter(&mut body, multi_role, span, &skip);
-                sync_role_smem(
-                    &mut body,
-                    &mut smem_dirty_role,
-                    &mut smem_read_role,
-                    role,
-                    role_idx,
-                    span,
-                    &[*src],
-                    if matches!(dst_st, ViewStorage::Smem { .. }) { &[*dst] } else { &[] },
-                )?;
+                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_o = format!("L_RO_{op_idx}");
                 let l_oe = format!("L_ROE_{op_idx}");
@@ -1531,13 +1502,7 @@ pub fn lower_verified_schedule(
                 body.push(format!("@%p_kdone bra {l_re};"));
                 body.push(format!("mad.lo.u32 %r_idx, %r_k, {inner_stride}, %r_off;"));
                 let s_glob = emit_nd_logical_elem_addr(
-                    &mut body,
-                    src_v,
-                    src_st,
-                    src_ring,
-                    "%r_idx",
-                    "%rd_a",
-                    "%r_saddr",
+                    &mut body, src_v, src_st, src_ring, "%r_idx", "%rd_a", "%r_saddr",
                 )?;
                 emit_load_as_f32(&mut body, s_glob, if s_glob { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
                 body.push("add.f32 %f_acc, %f_acc, %f_a;".into());
@@ -1545,24 +1510,13 @@ pub fn lower_verified_schedule(
                 body.push(format!("bra {l_r};"));
                 body.push(format!("{l_re}:"));
                 let d_glob = emit_nd_logical_elem_addr(
-                    &mut body,
-                    dst_v,
-                    dst_st,
-                    None,
-                    "%r_i",
-                    "%rd_a",
-                    "%r_saddr",
+                    &mut body, dst_v, dst_st, None, "%r_i", "%rd_a", "%r_saddr",
                 )?;
                 emit_store_from_f32(&mut body, d_glob, if d_glob { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_acc")?;
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_o};"));
                 body.push(format!("{l_oe}:"));
-                if matches!(dst_st, ViewStorage::Smem { .. }) {
-                    smem_dirty_role.entry(role).or_default().insert(*dst);
-                }
-                if matches!(src_st, ViewStorage::Smem { .. }) {
-                    smem_read_role.entry(role).or_default().insert(*src);
-                }
+                hazards.record(role, &smem_reads, &smem_writes);
                 if multi_role {
                     body.push(format!("{skip}:"));
                 }
@@ -1579,22 +1533,15 @@ pub fn lower_verified_schedule(
                 let st_st = view_storage[state];
                 let in_st = view_storage[input];
                 let out_st = view_storage[output];
-                let st_ring = consumer_ring_view_off.get(state).copied();
-                let in_ring = consumer_ring_view_off.get(input).copied();
+                let st_ring = consumer_ring_view_off.get(state).map(|&(_, _, off)| off);
+                let in_ring = consumer_ring_view_off.get(input).map(|&(_, _, off)| off);
                 let elems = u32::try_from(st_v.elements()).map_err(|_| {
                     ScheduleLowerError::UnsupportedFeature("ScanStep elements exceed u32".into())
                 })?;
+                let smem_reads = filter_smem_views(&view_storage, &[*state, *input]);
+                let smem_writes = filter_smem_views(&view_storage, &[*state, *output]);
                 emit_role_guard_enter(&mut body, multi_role, span, &skip);
-                sync_role_smem(
-                    &mut body,
-                    &mut smem_dirty_role,
-                    &mut smem_read_role,
-                    role,
-                    role_idx,
-                    span,
-                    &[*state, *input],
-                    &[*state, *output],
-                )?;
+                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_s = format!("L_SC_{op_idx}");
                 let l_se = format!("L_SCE_{op_idx}");
@@ -1614,12 +1561,7 @@ pub fn lower_verified_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_s};"));
                 body.push(format!("{l_se}:"));
-                if matches!(st_st, ViewStorage::Smem { .. }) {
-                    smem_dirty_role.entry(role).or_default().insert(*state);
-                }
-                if matches!(out_st, ViewStorage::Smem { .. }) {
-                    smem_dirty_role.entry(role).or_default().insert(*output);
-                }
+                hazards.record(role, &smem_reads, &smem_writes);
                 if multi_role {
                     body.push(format!("{skip}:"));
                 }
@@ -1630,17 +1572,10 @@ pub fn lower_verified_schedule(
                 let elems = u32::try_from(out_v.elements()).map_err(|_| {
                     ScheduleLowerError::UnsupportedFeature("Elementwise elements exceed u32".into())
                 })?;
+                let smem_reads = filter_smem_views(&view_storage, inputs);
+                let smem_writes = filter_smem_views(&view_storage, std::slice::from_ref(output));
                 emit_role_guard_enter(&mut body, multi_role, span, &skip);
-                sync_role_smem(
-                    &mut body,
-                    &mut smem_dirty_role,
-                    &mut smem_read_role,
-                    role,
-                    role_idx,
-                    span,
-                    inputs,
-                    if matches!(out_st, ViewStorage::Smem { .. }) { &[*output] } else { &[] },
-                )?;
+                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_e = format!("L_EW_{op_idx}");
                 let l_ee = format!("L_EWE_{op_idx}");
@@ -1651,7 +1586,7 @@ pub fn lower_verified_schedule(
                 for inp in inputs {
                     let iv = view_by_id[inp];
                     let ist = view_storage[inp];
-                    let iring = consumer_ring_view_off.get(inp).copied();
+                    let iring = consumer_ring_view_off.get(inp).map(|&(_, _, off)| off);
                     let ig = emit_nd_logical_elem_addr(&mut body, iv, ist, iring, "%r_i", "%rd_a", "%r_saddr")?;
                     emit_load_as_f32(&mut body, ig, if ig { "%rd_a" } else { "%r_saddr" }, iv.dtype, "%f_a")?;
                     body.push("add.f32 %f_acc, %f_acc, %f_a;".into());
@@ -1662,22 +1597,23 @@ pub fn lower_verified_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_e};"));
                 body.push(format!("{l_ee}:"));
-                if matches!(out_st, ViewStorage::Smem { .. }) {
-                    smem_dirty_role.entry(role).or_default().insert(*output);
-                }
+                hazards.record(role, &smem_reads, &smem_writes);
                 if multi_role {
                     body.push(format!("{skip}:"));
                 }
             }
             ScheduleOp::RematBarrier { .. } => {
                 emit_bar_sync(&mut body, 0);
-                smem_dirty_role.clear();
-                smem_read_role.clear();
+                hazards.clear_all();
             }
             ScheduleOp::LoopStart {
                 trip_count_hint, ..
             } => {
                 let trips = u32::try_from((*trip_count_hint).max(1)).unwrap_or(u32::MAX);
+                if smem_bytes > 0 && (!hazards.is_empty() || trips > 1) {
+                    emit_bar_sync(&mut body, 0);
+                    hazards.clear_all();
+                }
                 let depth = active_loops.len();
                 let id = loop_counter;
                 loop_counter += 1;
@@ -1686,13 +1622,25 @@ pub fn lower_verified_schedule(
                 body.push(format!("L_LP_{id}:"));
                 body.push(format!("setp.ge.u32 %p_done, %r_lp{depth}, {trips};"));
                 body.push(format!("@%p_done bra L_LPE_{id};"));
-                active_loops.push((id, depth as u32));
+                active_loops.push((id, depth as u32, trips));
             }
             ScheduleOp::LoopEnd { .. } => {
-                if let Some((id, depth)) = active_loops.pop() {
+                if let Some((id, depth, trips)) = active_loops.pop() {
+                    if smem_bytes > 0 && (!hazards.is_empty() || trips > 1) {
+                        emit_bar_sync(&mut body, 0);
+                        hazards.clear_all();
+                    }
                     body.push(format!("add.u32 %r_lp{depth}, %r_lp{depth}, 1;"));
                     body.push(format!("bra L_LP_{id};"));
                     body.push(format!("L_LPE_{id}:"));
+                    if active_loops.is_empty()
+                        && let Some((cta_group, rel_span)) = pending_tmem_relinquish.take()
+                    {
+                        emit_tmem_warp_pred(&mut body, rel_span);
+                        emit_tmem_relinquish_alloc_permit(&mut body, cta_group, Some("%p_r0"));
+                        emit_bar_sync(&mut body, 0);
+                        hazards.clear_all();
+                    }
                 }
             }
             ScheduleOp::MaskedStart { .. } | ScheduleOp::MaskedEnd { .. } => unreachable!(),
@@ -1863,14 +1811,82 @@ mod tests {
         }
     }
 
+    fn ws_2slot_ring_schedule() -> KernelSchedule {
+        KernelSchedule {
+            name: "sched_ws_2slot_2arr_gemm".into(),
+            family: KernelFamily::Gemm,
+            variant: LaunchVariant::Main,
+            precision: PrecisionMode::FastDefault,
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            cluster: [1, 1, 1],
+            cta_group: 1,
+            roles: vec![
+                RoleSpec { id: 0, kind: RoleKind::Producer, threads: 64, reg_target: None },
+                RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 64, reg_target: None },
+            ],
+            views: vec![
+                TensorView::row_major(0, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![8, 4], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(3, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(4, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(5, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(6, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Smem, false),
+            ],
+            barriers: vec![
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 2, track_tx_bytes: true },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+            ],
+            rings: vec![RingSpec {
+                id: 0,
+                space: MemorySpace::Smem,
+                stages: 2,
+                bytes_per_stage: 128,
+                full_barrier: 0,
+                empty_barrier: 1,
+                producer_role: 0,
+                consumer_role: 1,
+            }],
+            ops: vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 64, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 64, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 64, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: Some(0), slot: 1, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 64, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: Some(0), slot: 1, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },
+                ScheduleOp::Product { lhs: 5, rhs: 2, acc: 6, m: 4, n: 4, k: 8, cta_group: 1, role: 1 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
+                ScheduleOp::AsyncCopy { src: 6, dst: 3, ring: None, slot: 0, bytes: 64, role: 1, multicast_mask: 0 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 1, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 1 },
+                ScheduleOp::Product { lhs: 5, rhs: 2, acc: 6, m: 4, n: 4, k: 8, cta_group: 1, role: 1 },
+                ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 1 },
+                ScheduleOp::AsyncCopy { src: 6, dst: 4, ring: None, slot: 0, bytes: 64, role: 1, multicast_mask: 0 },
+            ],
+            requires_gradient_barrier: false,
+        }
+    }
+
     fn to_f32_bytes(xs: &[f32]) -> Vec<u8> {
         xs.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
 
     #[test]
     fn lowers_and_executes_verified_schedule_with_exact_numerics_and_rejects_unsound() {
-        // 1. Unsound schedules (missing proxy fence, multi-CTA grid, MNK mismatch, src shorter
-        //    than copy bytes, aliased_input conflict, prefix copy into larger dst) are rejected.
+        // 1. Contract & verifier rejections: missing proxy fence, multi-CTA grid, MNK mismatch,
+        //    src shorter than copy bytes, GMEM `aliased_input` conflict, short ring source OOB,
+        //    and post-release ring view read.
         let mut bad_fence = gemm_smem_schedule();
         bad_fence.ops.insert(1, ScheduleOp::GenericStore { dst: 3, space: MemorySpace::Smem, role: 0 });
         assert!(matches!(
@@ -1892,20 +1908,57 @@ mod tests {
             Err(ScheduleLowerError::OpContract(_))
         ));
         let mut bad_copy = gemm_smem_schedule();
-        bad_copy.views[0].shape = vec![4, 4]; // 64 B src < 128 B copy into 128 B dst
+        bad_copy.views[0].shape = vec![4, 4];
         assert!(matches!(
             lower_verified_schedule(&bad_copy, TargetSm::Sm103a),
             Err(ScheduleLowerError::OpContract(_))
         ));
+        // Legal GMEM `aliased_input` (passes `verify.rs:410`) with matching MNK shapes caught
+        // specifically by `OpContract` when `Product` writes directly into the GMEM output
+        // aliasing its `lhs` input.
         let mut bad_alias = gemm_smem_schedule();
-        bad_alias.views[5].aliased_input = Some(3);
+        bad_alias.views[1].shape = vec![8, 8];
+        bad_alias.views[2].shape = vec![4, 8];
+        bad_alias.views[2].aliased_input = Some(0);
+        bad_alias.ops = vec![ScheduleOp::Product {
+            lhs: 0,
+            rhs: 1,
+            acc: 2,
+            m: 4,
+            n: 8,
+            k: 8,
+            cta_group: 1,
+            role: 0,
+        }];
+        match lower_verified_schedule(&bad_alias, TargetSm::Sm103a) {
+            Err(ScheduleLowerError::OpContract(msg)) => assert!(msg.contains("aliases"), "{msg}"),
+            other => panic!("expected OpContract alias error, got {other:?}"),
+        }
+        // Two 64 B ring copies from a 64 B source into a 128 B ring view must fail `OpContract`.
+        let mut bad_ring_src = ws_2slot_ring_schedule();
+        bad_ring_src.views[0].shape = vec![4, 4];
         assert!(matches!(
-            lower_verified_schedule(&bad_alias, TargetSm::Sm103a),
+            lower_verified_schedule(&bad_ring_src, TargetSm::Sm103a),
+            Err(ScheduleLowerError::OpContract(_))
+        ));
+        // Reading a ring-staged view after consumer `RingRelease` must fail `OpContract`.
+        let mut bad_after_release = ws_2slot_ring_schedule();
+        bad_after_release.ops.push(ScheduleOp::Product {
+            lhs: 5,
+            rhs: 2,
+            acc: 6,
+            m: 4,
+            n: 4,
+            k: 8,
+            cta_group: 1,
+            role: 1,
+        });
+        assert!(matches!(
+            lower_verified_schedule(&bad_after_release, TargetSm::Sm103a),
             Err(ScheduleLowerError::OpContract(_))
         ));
 
-        // 2. Valid staged GEMM schedule lowers cleanly across Sm80, Sm90a, and Sm103a, passes
-        //    symbolic `audit_protocol`, and matches exact F32 matrix product on `run_ptx_grid`.
+        // 2. Valid staged GEMM across Sm80, Sm90a, Sm103a (audit_protocol + exact run_ptx_grid).
         let sched = gemm_smem_schedule();
         let a: Vec<f32> = (0..32).map(|i| ((i / 8) as f32 + 1.0) * 0.5 + ((i % 8) as f32) * 0.25).collect();
         let a1: Vec<f32> = (0..32).map(|i| ((i / 8) as f32) * 0.25 - ((i % 8) as f32) * 0.125 + 2.0).collect();
@@ -1948,79 +2001,15 @@ mod tests {
             }
         }
 
-        // 3. Cross-warp (64t Producer + 64t Consumer = 128t), multi-slot (fill slot 0 AND slot 1
-        //    with distinct inputs A0/A1 before consuming slot 0 THEN slot 1), multi-arrival
-        //    (expected_arrivals=2 with two 64 B copies per slot): passes `audit_protocol` AND
-        //    produces distinct exact `C0 = A0 @ B` and `C1 = A1 @ B`!
-        let ws_ring = KernelSchedule {
-            name: "sched_ws_2slot_2arr_gemm".into(),
-            family: KernelFamily::Gemm,
-            variant: LaunchVariant::Main,
-            precision: PrecisionMode::FastDefault,
-            grid: [1, 1, 1],
-            block: [128, 1, 1],
-            cluster: [1, 1, 1],
-            cta_group: 1,
-            roles: vec![
-                RoleSpec { id: 0, kind: RoleKind::Producer, threads: 64, reg_target: None },
-                RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 64, reg_target: None },
-            ],
-            views: vec![
-                TensorView::row_major(0, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Gmem, false),
-                TensorView::row_major(1, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Gmem, false),
-                TensorView::row_major(2, ScalarDType::F32, vec![8, 4], &["k", "n"], MemorySpace::Gmem, false),
-                TensorView::row_major(3, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true),
-                TensorView::row_major(4, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true),
-                TensorView::row_major(5, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Smem, false),
-                TensorView::row_major(6, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Smem, false),
-            ],
-            barriers: vec![
-                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 2, track_tx_bytes: true },
-                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-            ],
-            rings: vec![RingSpec {
-                id: 0,
-                space: MemorySpace::Smem,
-                stages: 2,
-                bytes_per_stage: 128,
-                full_barrier: 0,
-                empty_barrier: 1,
-                producer_role: 0,
-                consumer_role: 1,
-            }],
-            ops: vec![
-                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
-                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-                // Fill slot 0 with A0 via two 64B tracked arrivals/copies.
-                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
-                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 64, masked_drain: false },
-                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
-                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 64, masked_drain: false },
-                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
-                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
-                // Fill slot 1 with A1 BEFORE consumer touches slot 0!
-                ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: true, role: 0 },
-                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 64, masked_drain: false },
-                ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: Some(0), slot: 1, bytes: 64, role: 0, multicast_mask: 0 },
-                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 64, masked_drain: false },
-                ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: Some(0), slot: 1, bytes: 64, role: 0, multicast_mask: 0 },
-                ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },
-                // Consume slot 0 -> C0 (must read A0, NOT A1!).
-                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
-                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },
-                ScheduleOp::Product { lhs: 5, rhs: 2, acc: 6, m: 4, n: 4, k: 8, cta_group: 1, role: 1 },
-                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
-                ScheduleOp::AsyncCopy { src: 6, dst: 3, ring: None, slot: 0, bytes: 64, role: 1, multicast_mask: 0 },
-                // Consume slot 1 -> C1 (must read A1!).
-                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 1, phase: 0 },
-                ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 1 },
-                ScheduleOp::Product { lhs: 5, rhs: 2, acc: 6, m: 4, n: 4, k: 8, cta_group: 1, role: 1 },
-                ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 1 },
-                ScheduleOp::AsyncCopy { src: 6, dst: 4, ring: None, slot: 0, bytes: 64, role: 1, multicast_mask: 0 },
-            ],
-            requires_gradient_barrier: false,
-        };
+        // 3. Cross-warp 2-slot 2-arrival ring with WAR sync preserved across BarrierWait.
+        let ws_ring = ws_2slot_ring_schedule();
         let lowered_ws = NvidiaPtxLowerer.lower(&ws_ring, &TargetSm::Sm103a).expect("lower ws 2slot");
+        // Verify consumer role emits `bar.sync 2, 64;` before reusing SMEM acc view 6 across slots.
+        assert!(
+            lowered_ws.ptx_text.matches("bar.sync 2, 64;").count() >= 3,
+            "consumer must emit RAW + WAR role barriers across both slots:\n{}",
+            lowered_ws.ptx_text
+        );
         audit_protocol(
             &lowered_ws.kernel,
             &lowered_ws.abi,
@@ -2049,10 +2038,12 @@ mod tests {
             assert!((got1[i] - want1[i]).abs() < 1e-5, "slot1 C1[{i}] got={} want={}", got1[i], want1[i]);
         }
 
-        // 4. Column-major (`major_to_minor=[1,0]`) Reduce axis 1 on `[[1,2,3],[4,5,6]]` must yield
-        //    `[6, 15]` (NOT row-major `[7, 14]`), plus ScanStep + Elementwise.
+        // 4. Column-major (`[2, 3]` `major_to_minor=[1, 0]`) Reduce + singleton trailing-dim
+        //    (`[2, 1]` `major_to_minor=[1, 0]`) Elementwise (zero OOB) + ScanStep.
         let mut col_in = TensorView::row_major(0, ScalarDType::F32, vec![2, 3], &["r", "c"], MemorySpace::Gmem, false);
         col_in.major_to_minor = vec![1, 0];
+        let mut singleton_bias = TensorView::row_major(1, ScalarDType::F32, vec![2, 1], &["r", "u"], MemorySpace::Gmem, false);
+        singleton_bias.major_to_minor = vec![1, 0];
         let col_rse = KernelSchedule {
             name: "sched_colmajor_reduce_scan_ew".into(),
             family: KernelFamily::Reduction,
@@ -2065,7 +2056,7 @@ mod tests {
             roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
             views: vec![
                 col_in,
-                TensorView::row_major(1, ScalarDType::F32, vec![2], &["r"], MemorySpace::Gmem, false),
+                singleton_bias,
                 TensorView::row_major(2, ScalarDType::F32, vec![2], &["r"], MemorySpace::Gmem, true),
                 TensorView::row_major(3, ScalarDType::F32, vec![2], &["r"], MemorySpace::Smem, false),
                 TensorView::row_major(4, ScalarDType::F32, vec![2], &["r"], MemorySpace::Smem, false),
@@ -2093,9 +2084,8 @@ mod tests {
             0,
         )
         .expect("audit_protocol col rse");
-        // Logical [[1, 2, 3], [4, 5, 6]] stored column-major is [1, 4, 2, 5, 3, 6].
-        let col_mat = vec![1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0];
-        let bias = vec![0.5f32, -1.0];
+        let col_mat = [1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0];
+        let bias = [0.5f32, -1.0];
         let out_rse = run_ptx_grid(
             &lowered_rse.ptx_text,
             [1, 1],
@@ -2108,9 +2098,11 @@ mod tests {
             ],
             vec![to_f32_bytes(&col_mat), to_f32_bytes(&bias), vec![0u8; 8]],
         );
-        assert_eq!(read_f32s(&out_rse.buffers[2]), vec![6.5, 14.0]);
+        assert_eq!(read_f32s(&out_rse.buffers[2]), [6.5, 14.0]);
 
-        // 5. Blackwell TMEM 128x8 @ 8x4 = 128x4 nonzero matmul + prefix-drain rejection witness.
+        // 5. Blackwell TMEM 128x8 @ 8x4 = 128x4 with two disjoint column slices in one CTA alloc
+        //    (executed live + `audit_protocol`), plus dual-TmemAlloc single-relinquish & per-alloc
+        //    dealloc contract witness.
         let tmem_sched = KernelSchedule {
             name: "sched_blackwell_tmem_128x4".into(),
             family: KernelFamily::Gemm,
@@ -2128,6 +2120,8 @@ mod tests {
                 TensorView::row_major(3, ScalarDType::F32, vec![128, 8], &["m", "k"], MemorySpace::Smem, false),
                 TensorView::row_major(4, ScalarDType::F32, vec![8, 4], &["k", "n"], MemorySpace::Smem, false),
                 TensorView::row_major(5, ScalarDType::F32, vec![128, 4], &["m", "n"], MemorySpace::Tmem, false),
+                TensorView::row_major(6, ScalarDType::F32, vec![128, 4], &["m", "n"], MemorySpace::Tmem, false),
+                TensorView::row_major(7, ScalarDType::F32, vec![128, 4], &["m", "n"], MemorySpace::Gmem, true),
             ],
             barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
             rings: vec![],
@@ -2139,7 +2133,9 @@ mod tests {
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 4, k: 8, cta_group: 1, role: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: 128, n: 4, k: 8, cta_group: 1, role: 0 },
                 ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 2048, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 6, dst: 7, ring: None, slot: 0, bytes: 2048, role: 0, multicast_mask: 0 },
                 ScheduleOp::TmemDealloc { alloc_id: 0, columns: 32, cta_group: 1, role: 0 },
             ],
             requires_gradient_barrier: false,
@@ -2148,7 +2144,7 @@ mod tests {
         bad_tmem_drain.views[2].shape = vec![1];
         bad_tmem_drain.views[2].dim_names = vec!["x".into()];
         bad_tmem_drain.views[2].major_to_minor = vec![0];
-        if let ScheduleOp::AsyncCopy { bytes, .. } = &mut bad_tmem_drain.ops[7] {
+        if let ScheduleOp::AsyncCopy { bytes, .. } = &mut bad_tmem_drain.ops[8] {
             *bytes = 4;
         }
         assert!(matches!(
@@ -2181,20 +2177,56 @@ mod tests {
                 ("p_arg_0", ParamVal::Buf(0)),
                 ("p_arg_1", ParamVal::Buf(1)),
                 ("p_ret_0", ParamVal::Buf(2)),
+                ("p_ret_1", ParamVal::Buf(3)),
             ],
-            vec![to_f32_bytes(&a_tm), to_f32_bytes(&b_tm), vec![0u8; 2048]],
+            vec![to_f32_bytes(&a_tm), to_f32_bytes(&b_tm), vec![0u8; 2048], vec![0u8; 2048]],
         )
-        .expect("Blackwell TMEM matmul executes cleanly");
-        let got_tm = read_f32s(&out_tm.buffers[2]);
+        .expect("Blackwell two-slice TMEM matmul executes cleanly");
+        let got_tm0 = read_f32s(&out_tm.buffers[2]);
+        let got_tm1 = read_f32s(&out_tm.buffers[3]);
         for r in 0..128 {
             for c in 0..4 {
                 let want_rc: f32 = (0..8).map(|k| a_tm[r * 8 + k] * b_tm[k * 4 + c]).sum();
-                assert!(
-                    (got_tm[r * 4 + c] - want_rc).abs() < 1e-4,
-                    "TMEM C[{r},{c}] mismatch: got={} want={want_rc}",
-                    got_tm[r * 4 + c]
-                );
+                assert!((got_tm0[r * 4 + c] - want_rc).abs() < 1e-4);
+                assert!((got_tm1[r * 4 + c] - want_rc).abs() < 1e-4);
             }
         }
+
+        // Dual TmemAlloc: relinquish appears strictly ONCE after final alloc, and deallocating
+        // alloc 0 preserves alloc 1's view 6 while invalidating alloc 0's view 5.
+        let mut dual_tmem = tmem_sched.clone();
+        dual_tmem.ops = vec![
+            ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+            ScheduleOp::TmemAlloc { alloc_id: 0, columns: 32, cta_group: 1, role: 0 },
+            ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 4096, role: 0, multicast_mask: 0 },
+            ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 128, role: 0, multicast_mask: 0 },
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+            ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+            ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 4, k: 8, cta_group: 1, role: 0 },
+            ScheduleOp::TmemAlloc { alloc_id: 1, columns: 32, cta_group: 1, role: 0 },
+            ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: 128, n: 4, k: 8, cta_group: 1, role: 0 },
+            ScheduleOp::TmemDealloc { alloc_id: 0, columns: 32, cta_group: 1, role: 0 },
+            ScheduleOp::AsyncCopy { src: 6, dst: 7, ring: None, slot: 0, bytes: 2048, role: 0, multicast_mask: 0 },
+            ScheduleOp::TmemDealloc { alloc_id: 1, columns: 32, cta_group: 1, role: 0 },
+        ];
+        let lowered_dual = NvidiaPtxLowerer
+            .lower(&dual_tmem, &TargetSm::Sm103a)
+            .expect("dual tmem alloc lowers with single relinquish");
+        assert_eq!(lowered_dual.peak_tmem_columns, 64);
+        assert_eq!(
+            lowered_dual.ptx_text.matches("tcgen05.relinquish_alloc_permit").count(),
+            1
+        );
+        let last_alloc_pos = lowered_dual.ptx_text.rfind("tcgen05.alloc.").unwrap();
+        let rel_pos = lowered_dual.ptx_text.find("tcgen05.relinquish_alloc_permit").unwrap();
+        assert!(rel_pos > last_alloc_pos, "relinquish must follow final tcgen05.alloc");
+        let mut use_freed_tmem = dual_tmem;
+        if let ScheduleOp::AsyncCopy { src, .. } = &mut use_freed_tmem.ops[10] {
+            *src = 5; // owned by already-deallocated alloc_id 0
+        }
+        assert!(matches!(
+            NvidiaPtxLowerer.lower(&use_freed_tmem, &TargetSm::Sm103a),
+            Err(ScheduleLowerError::OpContract(_))
+        ));
     }
 }

@@ -654,6 +654,7 @@ dependencies = [
  "rime-facts",
  "rime-ffi",
  "rime-highs",
+ "rime-mosaic-tpu",
  "rime-pjrt",
  "rime-ptx",
  "rime-schedule",

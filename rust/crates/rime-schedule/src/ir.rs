@@ -531,11 +531,54 @@ impl KernelSchedule {
     }
 }
 
-/// Validates operand/output shapes, exact copy extents, GMEM directionality, `aliased_input`
-/// aliasing, TMEM allocation liveness, and full on-chip buffer initialization across every
-/// [`ScheduleOp`] in `schedule`. Shared by both NVIDIA (`rime-ptx`) and TPU (`rime-mosaic-tpu`)
-/// lowerers so neither backend relies on liveness-only checks.
-pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), String> {
+/// Checked byte offsets for one ring-staged [`ScheduleOp::AsyncCopy`], derived once by
+/// [`validate_schedule_op_contracts`] and consumed by every backend lowerer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingCopyPlan {
+    pub src: BufferId,
+    pub dst: BufferId,
+    pub ring: RingId,
+    pub slot: u32,
+    pub src_byte_offset: u64,
+    pub dst_slot_byte_offset: u64,
+    pub bytes: u64,
+}
+
+/// Checked TMEM column slice owned by a specific live [`ScheduleOp::TmemAlloc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmemSliceBinding {
+    pub alloc_id: TmemAllocId,
+    pub col_offset: u32,
+    pub cols: u32,
+}
+
+/// Verified per-op ring copy offsets, consumer-acquire view bindings, and per-allocation TMEM
+/// slices produced by [`validate_schedule_op_contracts`]. Shared across both NVIDIA (`rime-ptx`)
+/// and TPU (`rime-mosaic-tpu`) lowerers so neither backend duplicates slot or lifetime tracking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScheduleAccessPlan {
+    pub ring_copies: std::collections::BTreeMap<usize, RingCopyPlan>,
+    pub consumer_ring_bindings:
+        std::collections::BTreeMap<usize, std::collections::BTreeMap<BufferId, u64>>,
+    pub tmem_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
+}
+
+#[derive(Default)]
+struct RingSlotFill {
+    cursor: u64,
+    active_view: Option<BufferId>,
+    closed_views: std::collections::BTreeSet<BufferId>,
+    view_start: std::collections::BTreeMap<BufferId, u64>,
+    view_written: std::collections::BTreeMap<BufferId, u64>,
+    src_written: std::collections::BTreeMap<BufferId, u64>,
+}
+
+/// Validates operand/output shapes, exact copy extents, contiguous per-source/per-view ring slot
+/// fills, consumer-scoped ring readiness, GMEM directionality, `aliased_input` roots, and
+/// per-allocation TMEM lifetimes across every [`ScheduleOp`] in `schedule`.
+pub fn validate_schedule_op_contracts(
+    schedule: &KernelSchedule,
+) -> Result<ScheduleAccessPlan, String> {
     let find_view = |id: BufferId| -> Result<&TensorView, String> {
         schedule
             .views
@@ -550,8 +593,21 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
             .find(|r| r.id == id)
             .ok_or_else(|| format!("unknown ring {id}"))
     };
-    // Canonical physical storage root resolving `aliased_input` chains so an output buffer
-    // aliasing an operand via `aliased_input` is caught as a conflict.
+    for ring in &schedule.rings {
+        if !matches!(ring.space, MemorySpace::Smem | MemorySpace::Vmem) {
+            return Err(format!(
+                "ring {} space {:?} must be Smem or Vmem",
+                ring.id, ring.space
+            ));
+        }
+        if ring.stages == 0 || ring.bytes_per_stage == 0 {
+            return Err(format!(
+                "ring {} requires positive stages and bytes_per_stage",
+                ring.id
+            ));
+        }
+    }
+
     let canonical_root = |mut id: BufferId| -> BufferId {
         for _ in 0..schedule.views.len() {
             if let Some(v) = schedule.views.iter().find(|v| v.id == id)
@@ -565,28 +621,38 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
         id
     };
 
-    // Only read-only GMEM inputs start initialized; GMEM outputs and all on-chip views
-    // (SMEM/VMEM/TMEM/Reg) must be fully written before being read.
+    let mut plan = ScheduleAccessPlan::default();
+    // Static initialization: only read-only GMEM inputs start initialized. Ring-staged views never
+    // enter `initialized`; their readability is strictly scoped to consumer `RingAcquire..RingRelease`.
     let mut initialized: std::collections::BTreeSet<BufferId> = schedule
         .views
         .iter()
         .filter(|v| v.space == MemorySpace::Gmem && !v.is_output)
         .map(|v| v.id)
         .collect();
-    // Track per-(ring, slot) cumulative bytes written to each staged view so prefix copies never
-    // falsely mark a larger view initialized.
-    let mut ring_slot_written: std::collections::BTreeMap<(RingId, u32, BufferId), u64> =
+    let mut ring_fills: std::collections::BTreeMap<(RingId, u32), RingSlotFill> =
         std::collections::BTreeMap::new();
-    let mut ring_slot_total: std::collections::BTreeMap<(RingId, u32), u64> =
+    let mut ready_slots: std::collections::BTreeMap<
+        (RingId, u32),
+        std::collections::BTreeMap<BufferId, u64>,
+    > = std::collections::BTreeMap::new();
+    let mut consumer_active: std::collections::BTreeMap<BufferId, (RingId, u32, u64)> =
         std::collections::BTreeMap::new();
-    let mut live_tmem_views: std::collections::BTreeSet<BufferId> =
-        std::collections::BTreeSet::new();
+
+    // Per-`alloc_id` TMEM liveness (`alloc_id -> (ncols, next_col)`) and view ownership so
+    // deallocating one allocation invalidates ONLY the views bound to it.
+    let mut live_tmem_allocs: std::collections::BTreeMap<TmemAllocId, (u32, u32)> =
+        std::collections::BTreeMap::new();
+    let mut live_tmem_order: Vec<TmemAllocId> = Vec::new();
+    let mut tmem_view_owner: std::collections::BTreeMap<BufferId, TmemSliceBinding> =
+        std::collections::BTreeMap::new();
 
     let check_readable = |init: &std::collections::BTreeSet<BufferId>,
+                          active: &std::collections::BTreeMap<BufferId, (RingId, u32, u64)>,
                           view: &TensorView,
                           op_name: &str|
      -> Result<(), String> {
-        if !init.contains(&view.id) {
+        if !init.contains(&view.id) && !active.contains_key(&view.id) {
             return Err(format!(
                 "{op_name} reads uninitialized {:?} view {}",
                 view.space, view.id
@@ -604,7 +670,7 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
         Ok(())
     };
 
-    for op in &schedule.ops {
+    for (op_idx, op) in schedule.ops.iter().enumerate() {
         match op {
             ScheduleOp::RingAcquire {
                 ring,
@@ -612,17 +678,67 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                 for_producer,
                 ..
             } => {
+                let r = find_ring(*ring)?;
+                if *slot >= r.stages {
+                    return Err(format!("RingAcquire slot {slot} >= ring {} stages {}", r.id, r.stages));
+                }
                 if *for_producer {
-                    ring_slot_total.insert((*ring, *slot), 0);
-                    ring_slot_written.retain(|&(r, s, _), _| !(r == *ring && s == *slot));
+                    ready_slots.remove(&(*ring, *slot));
+                    ring_fills.insert((*ring, *slot), RingSlotFill::default());
+                } else if let Some(bound) = ready_slots.get(&(*ring, *slot)) {
+                    for (&vid, &off) in bound {
+                        consumer_active.insert(vid, (*ring, *slot, off));
+                    }
+                    plan.consumer_ring_bindings.insert(op_idx, bound.clone());
                 }
             }
-            ScheduleOp::TmemDealloc { .. } => {
-                // Any TMEM view written under the deallocated region is no longer initialized.
-                for v in &live_tmem_views {
-                    initialized.remove(v);
+            ScheduleOp::RingRelease {
+                ring,
+                slot,
+                for_producer,
+                ..
+            } => {
+                let _ = find_ring(*ring)?;
+                if *for_producer {
+                    if let Some(fill) = ring_fills.remove(&(*ring, *slot)) {
+                        for (&vid, &written) in &fill.view_written {
+                            let expected = find_view(vid)?.bytes();
+                            if written != expected {
+                                return Err(format!(
+                                    "ring {ring} slot {slot} released with partial view {vid}: {written} B != {expected} B"
+                                ));
+                            }
+                        }
+                        if !fill.view_start.is_empty() {
+                            ready_slots.insert((*ring, *slot), fill.view_start);
+                        }
+                    }
+                } else {
+                    consumer_active.retain(|_, &mut (r, s, _)| !(r == *ring && s == *slot));
                 }
-                live_tmem_views.clear();
+            }
+            ScheduleOp::TmemAlloc {
+                alloc_id, columns, ..
+            } => {
+                if live_tmem_allocs.contains_key(alloc_id) {
+                    return Err(format!("duplicate live TmemAlloc {alloc_id}"));
+                }
+                live_tmem_allocs.insert(*alloc_id, (*columns, 0));
+                live_tmem_order.push(*alloc_id);
+            }
+            ScheduleOp::TmemDealloc { alloc_id, .. } => {
+                live_tmem_allocs.remove(alloc_id);
+                live_tmem_order.retain(|&id| id != *alloc_id);
+                let mut dead_views = Vec::new();
+                for (&vid, binding) in &tmem_view_owner {
+                    if binding.alloc_id == *alloc_id {
+                        dead_views.push(vid);
+                    }
+                }
+                for vid in dead_views {
+                    tmem_view_owner.remove(&vid);
+                    initialized.remove(&vid);
+                }
             }
             ScheduleOp::AsyncCopy {
                 src,
@@ -634,7 +750,7 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
             } => {
                 let sv = find_view(*src)?;
                 let dv = find_view(*dst)?;
-                check_readable(&initialized, sv, "AsyncCopy src")?;
+                check_readable(&initialized, &consumer_active, sv, "AsyncCopy src")?;
                 check_writable(dv, "AsyncCopy dst")?;
                 if *bytes == 0 || *bytes > sv.bytes() || *bytes > dv.bytes() {
                     return Err(format!(
@@ -647,26 +763,84 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                 }
                 if let Some(rid) = ring {
                     let r = find_ring(*rid)?;
-                    let slot_sum = ring_slot_total.entry((*rid, *slot)).or_insert(0);
-                    let next_sum = slot_sum.checked_add(*bytes).ok_or_else(|| {
-                        format!("AsyncCopy ring {rid} slot {slot} byte total overflows u64")
-                    })?;
-                    if next_sum > r.bytes_per_stage {
+                    if *slot >= r.stages {
+                        return Err(format!("AsyncCopy slot {slot} >= ring {rid} stages {}", r.stages));
+                    }
+                    if dv.space != r.space {
                         return Err(format!(
-                            "AsyncCopy ring {rid} slot {slot} total {next_sum} B exceeds bytes_per_stage={}",
+                            "AsyncCopy ring {rid} ({:?}) cannot stage into {:?} view {}",
+                            r.space, dv.space, dv.id
+                        ));
+                    }
+                    let fill = ring_fills.entry((*rid, *slot)).or_default();
+                    if let Some(prev) = fill.active_view
+                        && prev != *dst
+                    {
+                        let prev_expected = find_view(prev)?.bytes();
+                        let prev_written = fill.view_written.get(&prev).copied().unwrap_or(0);
+                        if prev_written != prev_expected {
+                            return Err(format!(
+                                "ring {rid} slot {slot} switched from view {prev} ({prev_written}/{prev_expected} B) to {dst}"
+                            ));
+                        }
+                        fill.closed_views.insert(prev);
+                        fill.active_view = None;
+                    }
+                    if fill.closed_views.contains(dst) {
+                        return Err(format!(
+                            "ring {rid} slot {slot} interleaves non-contiguous copies into view {dst}"
+                        ));
+                    }
+                    let src_off = fill.src_written.get(src).copied().unwrap_or(0);
+                    let next_src = src_off.checked_add(*bytes).ok_or_else(|| {
+                        format!("AsyncCopy src({}) byte cursor overflows u64", sv.id)
+                    })?;
+                    if next_src > sv.bytes() {
+                        return Err(format!(
+                            "AsyncCopy ring {rid} slot {slot} reads [{src_off}..{next_src}) past src({})={} B",
+                            sv.id,
+                            sv.bytes()
+                        ));
+                    }
+                    let dst_written = fill.view_written.get(dst).copied().unwrap_or(0);
+                    let next_dst = dst_written.checked_add(*bytes).ok_or_else(|| {
+                        format!("AsyncCopy dst({}) byte cursor overflows u64", dv.id)
+                    })?;
+                    if next_dst > dv.bytes() {
+                        return Err(format!(
+                            "AsyncCopy ring {rid} slot {slot} writes {next_dst} B past dst({})={} B",
+                            dv.id,
+                            dv.bytes()
+                        ));
+                    }
+                    let slot_off = fill.cursor;
+                    let next_slot = slot_off.checked_add(*bytes).ok_or_else(|| {
+                        format!("AsyncCopy ring {rid} slot {slot} cursor overflows u64")
+                    })?;
+                    if next_slot > r.bytes_per_stage {
+                        return Err(format!(
+                            "AsyncCopy ring {rid} slot {slot} total {next_slot} B exceeds bytes_per_stage={}",
                             r.bytes_per_stage
                         ));
                     }
-                    *slot_sum = next_sum;
-                    let view_sum = ring_slot_written.entry((*rid, *slot, *dst)).or_insert(0);
-                    *view_sum = view_sum.saturating_add(*bytes);
-                    if *view_sum >= dv.bytes() {
-                        initialized.insert(*dst);
-                    }
+                    fill.active_view = Some(*dst);
+                    fill.view_start.entry(*dst).or_insert(slot_off);
+                    fill.view_written.insert(*dst, next_dst);
+                    fill.src_written.insert(*src, next_src);
+                    fill.cursor = next_slot;
+                    plan.ring_copies.insert(
+                        op_idx,
+                        RingCopyPlan {
+                            src: *src,
+                            dst: *dst,
+                            ring: *rid,
+                            slot: *slot,
+                            src_byte_offset: src_off,
+                            dst_slot_byte_offset: slot_off,
+                            bytes: *bytes,
+                        },
+                    );
                 } else {
-                    // Non-ring full-tensor transfer must match the destination extent (and source
-                    // extent for TMEM drains) so a partial prefix never silently leaves tail bytes
-                    // uninitialized or drains past destination storage.
                     if *bytes != dv.bytes() || (sv.space == MemorySpace::Tmem && *bytes != sv.bytes()) {
                         return Err(format!(
                             "non-ring AsyncCopy bytes={bytes} must match full dst({})={} B (src({})={} B)",
@@ -676,12 +850,20 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                             sv.bytes()
                         ));
                     }
+                    if sv.space == MemorySpace::Tmem {
+                        let binding = tmem_view_owner.get(src).copied().ok_or_else(|| {
+                            format!("TMEM drain src({}) has no live TmemAlloc binding", sv.id)
+                        })?;
+                        plan.tmem_bindings.insert(op_idx, binding);
+                    }
+                    consumer_active.remove(dst);
                     initialized.insert(*dst);
                 }
             }
             ScheduleOp::GenericStore { dst, .. } => {
                 let dv = find_view(*dst)?;
                 check_writable(dv, "GenericStore")?;
+                consumer_active.remove(dst);
                 initialized.insert(*dst);
             }
             ScheduleOp::Product {
@@ -703,8 +885,8 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                         "Product accumulator view {acc} aliases an operand (direct or via aliased_input)"
                     ));
                 }
-                check_readable(&initialized, lv, "Product lhs")?;
-                check_readable(&initialized, rv, "Product rhs")?;
+                check_readable(&initialized, &consumer_active, lv, "Product lhs")?;
+                check_readable(&initialized, &consumer_active, rv, "Product rhs")?;
                 let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
                 if lv.shape != [m64, k64] || rv.shape != [k64, n64] || av.shape != [m64, n64] {
                     return Err(format!(
@@ -713,8 +895,37 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                     ));
                 }
                 if av.space == MemorySpace::Tmem {
-                    live_tmem_views.insert(*acc);
+                    let binding = if let Some(&existing) = tmem_view_owner.get(acc)
+                        && live_tmem_allocs.contains_key(&existing.alloc_id)
+                        && existing.cols == *n
+                    {
+                        existing
+                    } else {
+                        let &alloc_id = live_tmem_order.last().ok_or_else(|| {
+                            "Product TMEM accumulator requires a live TmemAlloc".to_string()
+                        })?;
+                        let (ncols, next_col) = live_tmem_allocs
+                            .get_mut(&alloc_id)
+                            .ok_or_else(|| format!("missing live TmemAlloc {alloc_id}"))?;
+                        let col_offset = *next_col;
+                        if col_offset.saturating_add(*n) > *ncols {
+                            return Err(format!(
+                                "Product TMEM view {acc} needs cols [{col_offset}..{}) > TmemAlloc({alloc_id}) {ncols}",
+                                col_offset.saturating_add(*n)
+                            ));
+                        }
+                        *next_col = col_offset + *n;
+                        let b = TmemSliceBinding {
+                            alloc_id,
+                            col_offset,
+                            cols: *n,
+                        };
+                        tmem_view_owner.insert(*acc, b);
+                        b
+                    };
+                    plan.tmem_bindings.insert(op_idx, binding);
                 }
+                consumer_active.remove(acc);
                 initialized.insert(*acc);
             }
             ScheduleOp::Reduce {
@@ -728,7 +939,7 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                         "Reduce output view {dst} aliases input {src} (direct or via aliased_input)"
                     ));
                 }
-                check_readable(&initialized, sv, "Reduce src")?;
+                check_readable(&initialized, &consumer_active, sv, "Reduce src")?;
                 let ax = *axis as usize;
                 if ax >= sv.shape.len() {
                     return Err(format!("Reduce axis {axis} out of range for rank {}", sv.shape.len()));
@@ -741,6 +952,7 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                         dv.elements()
                     ));
                 }
+                consumer_active.remove(dst);
                 initialized.insert(*dst);
             }
             ScheduleOp::ScanStep {
@@ -754,8 +966,8 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                 let outv = find_view(*output)?;
                 check_writable(stv, "ScanStep state")?;
                 check_writable(outv, "ScanStep output")?;
-                check_readable(&initialized, stv, "ScanStep state")?;
-                check_readable(&initialized, inv, "ScanStep input")?;
+                check_readable(&initialized, &consumer_active, stv, "ScanStep state")?;
+                check_readable(&initialized, &consumer_active, inv, "ScanStep input")?;
                 if stv.elements() != inv.elements() || stv.elements() != outv.elements() {
                     return Err(format!(
                         "ScanStep element mismatch: state={} input={} output={}",
@@ -764,6 +976,7 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                         outv.elements()
                     ));
                 }
+                consumer_active.remove(output);
                 initialized.insert(*state);
                 initialized.insert(*output);
             }
@@ -775,7 +988,7 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                 check_writable(ov, "Elementwise output")?;
                 for &inp in inputs {
                     let iv = find_view(inp)?;
-                    check_readable(&initialized, iv, "Elementwise input")?;
+                    check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;
                     if iv.elements() != ov.elements() {
                         return Err(format!(
                             "Elementwise input({inp}) elements {} != output({output}) elements {}",
@@ -784,12 +997,13 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                         ));
                     }
                 }
+                consumer_active.remove(output);
                 initialized.insert(*output);
             }
             _ => {}
         }
     }
-    Ok(())
+    Ok(plan)
 }
 
 /// Unified device-agnostic backend lowering contract implemented by both `rime-ptx` (NVIDIA PTX)

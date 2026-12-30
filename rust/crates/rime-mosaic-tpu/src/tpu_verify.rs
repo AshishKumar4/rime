@@ -16,7 +16,7 @@
 
 use rime_facts::TargetSm;
 use rime_schedule::ir::{
-    KernelSchedule, MemorySpace, ScalarDType, ScheduleOp, TpuCapabilities,
+    KernelSchedule, MemorySpace, ScalarDType, ScheduleAccessPlan, ScheduleOp, TpuCapabilities,
     validate_schedule_op_contracts,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
@@ -49,7 +49,7 @@ pub enum TpuVerifyError {
 pub fn verify_tpu_schedule(
     schedule: &KernelSchedule,
     target: TargetSm,
-) -> Result<(TpuCapabilities, VerifiedReport), TpuVerifyError> {
+) -> Result<(TpuCapabilities, VerifiedReport, ScheduleAccessPlan), TpuVerifyError> {
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| TpuVerifyError::TargetLookup(e.to_string()))?;
     let caps = TpuCapabilities::from_target_spec(target, &spec)
@@ -122,6 +122,17 @@ pub fn verify_tpu_schedule(
                     op: "LoopStart(trip_count_hint > 1) without explicit loop-indexed tile map",
                 });
             }
+            ScheduleOp::Product { acc, .. } => {
+                if let Some(av) = schedule.views.iter().find(|v| v.id == *acc)
+                    && av.dtype.bits() != 32
+                {
+                    return Err(TpuVerifyError::UnsupportedDtype {
+                        view_id: av.id,
+                        dtype: av.dtype,
+                        target,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -143,6 +154,6 @@ pub fn verify_tpu_schedule(
 
     let report = verify_schedule(schedule, caps.to_schedule_capabilities())
         .map_err(TpuVerifyError::ScheduleVerify)?;
-    validate_schedule_op_contracts(schedule).map_err(TpuVerifyError::OpContract)?;
-    Ok((caps, report))
+    let access_plan = validate_schedule_op_contracts(schedule).map_err(TpuVerifyError::OpContract)?;
+    Ok((caps, report, access_plan))
 }
