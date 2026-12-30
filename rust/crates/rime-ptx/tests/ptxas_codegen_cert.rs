@@ -4762,19 +4762,23 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 }
                 if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
                     use rime_ptx::codegen::hooks::{Axis as HAxis, Binary as HBinary, Builder as HBuilder, Dtype as HDtype, Index as HIndex};
-                    let mut hb = HBuilder::new(1);
-                    let acc = hb.lane(0).unwrap();
-                    let rs = hb.side(HDtype::F32, HIndex::ROW).unwrap();
-                    let ts0 = hb.side(HDtype::F32, HIndex { group: true, row: HAxis::Broadcast, col: HAxis::Broadcast }).unwrap();
-                    let ts1 = hb.side(HDtype::F32, HIndex { group: true, row: HAxis::Broadcast, col: HAxis::Broadcast }).unwrap();
-                    let sel = hb.side(HDtype::F32, HIndex { group: false, row: HAxis::Broadcast, col: HAxis::EACH }).unwrap();
-                    let d = hb.binary(HBinary::Sub, ts1, ts0).unwrap();
-                    let st = hb.binary(HBinary::Mul, sel, d).unwrap();
-                    let gts = hb.binary(HBinary::Add, ts0, st).unwrap();
-                    let sc = hb.binary(HBinary::Mul, rs, gts).unwrap();
-                    let y = hb.binary(HBinary::Mul, acc, sc).unwrap();
-                    hb.output(y, HDtype::Bf16).unwrap();
-                    let bparts_hook = hb.finish().unwrap();
+                    let bparts_hook = {
+                        let gidx = HIndex { group: true, row: HAxis::Broadcast, col: HAxis::Broadcast };
+                        let mut hb = HBuilder::new(1);
+                        let (acc, rs, t0, t1, sel) = (
+                            hb.lane(0).unwrap(),
+                            hb.side(HDtype::F32, HIndex::ROW).unwrap(),
+                            hb.side(HDtype::F32, gidx).unwrap(),
+                            hb.side(HDtype::F32, gidx).unwrap(),
+                            hb.side(HDtype::F32, HIndex::COL).unwrap(),
+                        );
+                        let rt0 = hb.binary(HBinary::Mul, rs, t0).unwrap();
+                        let st1 = hb.binary(HBinary::Mul, sel, t1).unwrap();
+                        let sc = hb.binary(HBinary::Add, rt0, st1).unwrap();
+                        let y = hb.binary(HBinary::Mul, acc, sc).unwrap();
+                        hb.output(y, HDtype::Bf16).unwrap();
+                        hb.finish().unwrap()
+                    };
                     let facts_bs = NvidiaTargetFacts::for_sm(sm).unwrap();
                     for (tag, dt, scale_mode, m_rows, req_tm, req_tn, tiled_in) in [
                         ("gmm_nvfp4_bparts2_wasa", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 64u32, 16u32, 128u32, true),

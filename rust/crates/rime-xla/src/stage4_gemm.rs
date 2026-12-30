@@ -3509,16 +3509,18 @@ mod tests {
         // -> `[M, 2I]`) with `gathered_rows`, `first`, and `[M]`/`[G]`/`[G]`/`[2I]` epilogue hook.
         let split_hook = {
             use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let grp = Index { group: true, row: Axis::Broadcast, col: Axis::Broadcast };
             let mut b = Builder::new(1);
-            let acc = b.lane(0).unwrap();
-            let rs = b.side(HookDtype::F32, Index::ROW).unwrap();
-            let ts0 = b.side(HookDtype::F32, Index { group: true, row: Axis::Broadcast, col: Axis::Broadcast }).unwrap();
-            let ts1 = b.side(HookDtype::F32, Index { group: true, row: Axis::Broadcast, col: Axis::Broadcast }).unwrap();
-            let sel = b.side(HookDtype::F32, Index::COL).unwrap();
-            let diff = b.binary(Binary::Sub, ts1, ts0).unwrap();
-            let step = b.binary(Binary::Mul, sel, diff).unwrap();
-            let gts = b.binary(Binary::Add, ts0, step).unwrap();
-            let sc = b.binary(Binary::Mul, rs, gts).unwrap();
+            let (acc, rs, ts0, ts1, sel) = (
+                b.lane(0).unwrap(),
+                b.side(HookDtype::F32, Index::ROW).unwrap(),
+                b.side(HookDtype::F32, grp).unwrap(),
+                b.side(HookDtype::F32, grp).unwrap(),
+                b.side(HookDtype::F32, Index::COL).unwrap(),
+            );
+            let gts = b.binary(Binary::Add, ts0, ts1).unwrap();
+            let row_gts = b.binary(Binary::Mul, rs, gts).unwrap();
+            let sc = b.binary(Binary::Mul, row_gts, sel).unwrap();
             let y = b.binary(Binary::Mul, acc, sc).unwrap();
             b.output(y, HookDtype::Bf16).unwrap();
             b.finish().unwrap().canonical()

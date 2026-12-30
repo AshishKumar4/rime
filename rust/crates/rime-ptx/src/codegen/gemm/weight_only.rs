@@ -1674,11 +1674,6 @@ pub(crate) fn build_tcgen05_weight_only(
             ],
         ),
     ];
-    if parted {
-        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_hi"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_bcol_loc"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_tmap_w1", "%rd_sfb1_all"]));
-    }
     finish_was_a_kernel(kernel_name, params, plan, ctas_per_sm, call, reg_decls, body)
 }
 

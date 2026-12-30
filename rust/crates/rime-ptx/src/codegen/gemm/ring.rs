@@ -4003,12 +4003,7 @@ fn build_ws_tcgen05_kernel(
                 );
             };
             emit_tma_plane(&mut body, "%r_sbase", "%r_arow", "%r_bcol");
-            if plain_parted_bs {
-        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bpart1"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_dcol_sf", "%r_bcol_loc"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_sfb0", "%rd_sfb1", "%rd_sfb1_all"]));
-    }
-    if residual2 {
+            if residual2 {
                 body.push(format!("add.u32 %r_sbase1, %r_sbase, {half_stage};"));
                 body.push("add.u32 %r_arow1, %r_arow, %r_M;".into());
                 body.push("add.u32 %r_bcol1, %r_bcol, %r_N;".into());
@@ -4146,12 +4141,7 @@ fn build_ws_tcgen05_kernel(
                 ("%r_dcol", "%r_N")
             };
             emit_sf_plane(&mut body, ("%r_arow", a_lim_reg), gather_a, (sf_dcol, sf_blim), ("ws", "L_WS_SF_SLOT"));
-            if plain_parted_bs {
-        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bpart1"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_dcol_sf", "%r_bcol_loc"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_sfb0", "%rd_sfb1", "%rd_sfb1_all"]));
-    }
-    if residual2 {
+            if residual2 {
                 body.push(format!(
                     "mul.lo.u32 %r_kblk, %r_kidx, {};",
                     plan.tile_k / blk_size
@@ -4298,12 +4288,7 @@ fn build_ws_tcgen05_kernel(
     if is_block_scaled_in {
         let total_panels = sf_slots * (1 + sfb_chunks);
         emit_mma_copy_block_scales(&mut body, cta_mod, a_bytes + b_bytes, sf_tmem_off, total_panels, desc_sf_template, "L_MMA_CP");
-        if plain_parted_bs {
-        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bpart1"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_dcol_sf", "%r_bcol_loc"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_sfb0", "%rd_sfb1", "%rd_sfb1_all"]));
-    }
-    if residual2 {
+        if residual2 {
             emit_mma_copy_block_scales(&mut body, cta_mod, half_stage + a_bytes + b_bytes, sf_tmem_off + sf_slots * sub_sf_cols, total_panels, desc_sf_template, "L_MMA_CP1");
         }
     }

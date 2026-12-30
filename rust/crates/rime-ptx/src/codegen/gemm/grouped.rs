@@ -4154,6 +4154,7 @@ pub fn plan_grouped_gmm_called(
             && spec.b_parts == 2
             && (!matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
                 || !matches!(req.epilogue, GemmEpilogue::Plain)
+                || !plan.b_uses_tma
                 || !req.n.is_multiple_of(2)
                 || !(req.n / 2).is_multiple_of(plan.tile_n))
         {
