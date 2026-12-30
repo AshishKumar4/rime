@@ -4061,20 +4061,22 @@ pub const fn block_scaled_was_a_occupancy(
     if occ >= 1 { occ } else { 1 }
 }
 
+type WasATrailer = (u32, u32, u32, u32, u32, u32);
+
 const fn block_scaled_was_a_min_base(
     tile_m: u32,
     stages: u32,
     stage_stride: u32,
     groups: u32,
     max_smem_bytes: u32,
-) -> Result<((u32, u32, u32, u32, u32, u32), u32, u32), GemmPlanError> {
+) -> Result<(WasATrailer, u32, u32), GemmPlanError> {
+    let Some(ring) = stage_stride.checked_mul(stages) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
     let min_ep = weight_only_tcgen05_min_ep_rows(tile_m);
     let Ok((ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0)) =
         weight_only_tcgen05_trailer_layout_for_ep(tile_m, 128, min_ep, stages, groups)
     else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(ring) = stage_stride.checked_mul(stages) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
     let Some(base0) = ring.checked_add(tr0) else {

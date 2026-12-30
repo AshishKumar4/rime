@@ -10668,34 +10668,28 @@ private theorem block_scaled_was_a_min_base_spec
         t.2.1.val = stage_stride.val * stages.val ∧
         t.2.1.val + t.1.2.2.2.2.2.val ≤ max_smem_bytes.val ⦄ := by
   unfold codegen.gemm.plan.block_scaled_was_a_min_base
-  apply WP.spec_bind (weight_only_tcgen05_min_ep_rows_spec tile_m htm)
-  intro min_ep ⟨hmep, _⟩
-  apply WP.spec_bind (weight_only_tcgen05_trailer_layout_for_ep_spec tile_m 128#u32 min_ep stages groups hmep (by decide))
-  intro r hr
-  cases r with
-  | Err _ => simp only [WP.spec_ok]
-  | Ok t =>
-    rcases t with ⟨ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0⟩
-    dsimp only at hr
-    change (do
-      let o ← lift (U32.checked_mul stage_stride stages)
-      match o with
-      | none => ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-      | some ring =>
-        let o1 ← lift (U32.checked_add ring tr0)
-        match o1 with
+  simp only [lift, bind_ok]
+  cases hm : U32.checked_mul stage_stride stages with
+  | none => simp only [WP.spec_ok]
+  | some ring =>
+    have hring : ring.val = stage_stride.val * stages.val := u32_checked_mul_some_gemm hm
+    dsimp only
+    apply WP.spec_bind (weight_only_tcgen05_min_ep_rows_spec tile_m htm)
+    intro min_ep ⟨hmep, _⟩
+    apply WP.spec_bind (weight_only_tcgen05_trailer_layout_for_ep_spec tile_m 128#u32 min_ep stages groups hmep (by decide))
+    intro r hr
+    cases r with
+    | Err _ => simp only [WP.spec_ok]
+    | Ok t =>
+      rcases t with ⟨ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0⟩
+      dsimp only at hr
+      change (match U32.checked_add ring tr0 with
         | none => ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
         | some base0 =>
           if base0 > max_smem_bytes then
             ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
           else
             ok (core.result.Result.Ok ((min_ep, ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0), ring, base0))) ⦃ _ ⦄
-    simp only [lift, bind_ok]
-    cases hm : U32.checked_mul stage_stride stages with
-    | none => simp only [WP.spec_ok]
-    | some ring =>
-      have hring : ring.val = stage_stride.val * stages.val := u32_checked_mul_some_gemm hm
-      dsimp only
       cases ha : U32.checked_add ring tr0 with
       | none => simp only [WP.spec_ok]
       | some base0 =>
