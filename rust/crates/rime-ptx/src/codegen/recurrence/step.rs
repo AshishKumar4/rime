@@ -1593,8 +1593,9 @@ fn emit_bwd_col_dot_loop(
                 format!("{val_prefix}2"),
                 format!("{val_prefix}3"),
             ];
-            emit_guarded_v4_store_f32(
+            emit_guarded_v4_f32(
                 body,
+                true,
                 "%rd_ptr",
                 [&r[0], &r[1], &r[2], &r[3]],
                 &format!("{label}_ST"),
