@@ -400,12 +400,13 @@ fn template(
 fn pipelined(ring: &RingSkeleton) -> Template {
     let RingSkeleton { tag, stages, stride, kt, refills } = ring;
     let lines: Vec<String> = if *stages > 1 {
+        let prefill = stages - 1;
         let mut lines = vec![
             "mov.u32 %r_stage, 0;".into(),
             "mov.u32 %r_pstage, 0;".into(),
             "mov.u32 %r_pk, 0;".into(),
             format!("L_PRE_{tag}:"),
-            format!("setp.ge.u32 %p_kdone, %r_pk, {stages};"),
+            format!("setp.ge.u32 %p_kdone, %r_pk, {prefill};"),
             format!("@%p_kdone bra L_PRE_DONE_{tag};"),
             format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
             format!("@!%p_pref bra L_PRE_COM_{tag};"),
@@ -422,28 +423,37 @@ fn pipelined(ring: &RingSkeleton) -> Template {
             format!("setp.ge.u32 %p_kdone, %r_kidx, {kt};"),
             format!("@%p_kdone bra L_K_DONE_{tag};"),
             format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
-            format!("cp.async.wait_group {};", stages - 1),
-            "bar.sync 0;".into(),
-            "<compute>".into(),
+            format!("cp.async.wait_group {};", stages - 2),
             "bar.sync 0;".into(),
         ];
         if *refills {
             lines.extend([
-                format!("add.u32 %r_pk, %r_kidx, {stages};"),
+                format!("add.u32 %r_pk, %r_kidx, {prefill};"),
                 format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
                 format!("@!%p_pref bra L_REF_COM_{tag};"),
+                format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
                 "<issue>".into(),
                 format!("L_REF_COM_{tag}:"),
             ]);
         }
+        lines.push("cp.async.commit_group;".into());
+        if *refills {
+            lines.extend([
+                "add.u32 %r_pstage, %r_pstage, 1;".into(),
+                format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"),
+                "@%p_wrap mov.u32 %r_pstage, 0;".into(),
+            ]);
+        }
         lines.extend([
-            "cp.async.commit_group;".into(),
+            "<compute>".into(),
             "add.u32 %r_stage, %r_stage, 1;".into(),
             format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
             "@%p_wrap mov.u32 %r_stage, 0;".into(),
             "add.u32 %r_kidx, %r_kidx, 1;".into(),
             format!("bra L_K_LOOP_{tag};"),
             format!("L_K_DONE_{tag}:"),
+            "cp.async.wait_group 0;".into(),
+            "bar.sync 0;".into(),
         ]);
         lines
     } else {
@@ -1618,11 +1628,11 @@ mod tests {
             ("a deleted commit", edited(&ring4, "cp.async.commit_group;", &[], false), &rings4),
             ("an extra commit", edited(&ring4, "cp.async.commit_group;", &["cp.async.commit_group;"], true), &rings4),
             ("a guarded commit", edited(&ring4, "cp.async.commit_group;", &["@%p_row cp.async.commit_group;"], false), &rings4),
-            ("a shallower wait", edited(&ring4, "cp.async.wait_group 3;", &["cp.async.wait_group 2;"], false), &rings4),
-            ("a deleted wait", edited(&ring4, "cp.async.wait_group 3;", &[], false), &rings4),
+            ("a shallower wait", edited(&ring4, "cp.async.wait_group 2;", &["cp.async.wait_group 1;"], false), &rings4),
+            ("a deleted wait", edited(&ring4, "cp.async.wait_group 2;", &[], false), &rings4),
             ("a guarded wait", edited(&ring1, "cp.async.wait_group 0;", &["@%p_row cp.async.wait_group 0;"], false), &rings1),
             ("a deleted barrier after the wait", without_nth(&ring4, "bar.sync 0;", 0), &rings4),
-            ("a deleted release", without_nth(&ring4, "bar.sync 0;", 1), &rings4),
+            ("a deleted exit drain barrier", without_nth(&ring4, "bar.sync 0;", 1), &rings4),
             ("a deleted wrap", edited(&ring4, "@%p_wrap mov.u32 %r_stage, 0;", &[], false), &rings4),
             ("a deleted start", edited(&ring1, "mov.u32 %r_stage, 0;", &[], false), &rings1),
             ("a start skipped by a branch", prefixed(&ring1, "@%p_row bra L_TILE;"), &rings1),

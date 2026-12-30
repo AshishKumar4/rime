@@ -346,11 +346,22 @@ impl Stage4GemmPlan {
     /// the reference):
     /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
     /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
+    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose default 2-warpgroup `128×256` tile
+    ///   grid leaves `> 15%` of SMs idle on the final wave (`tiles / (waves * sm_count) < 0.85`).
     fn is_plain_bf16_dense_deferred_to_reference(&self) -> bool {
-        matches!(
-            self.target_sm,
-            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a
-        ) && matches!(self.req.kind, GemmKernelKind::Dense)
+        let arch_deferred = match self.target_sm {
+            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a => true,
+            TargetSm::Sm90a => {
+                let sms = u64::from(self.sm_count.max(1));
+                let tiles = u64::from(self.req.m.div_ceil(128))
+                    .saturating_mul(u64::from(self.req.n.div_ceil(256)));
+                let waves = tiles.div_ceil(sms).max(1);
+                self.req.m > 128 && tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85)
+            }
+            _ => false,
+        };
+        arch_deferred
+            && matches!(self.req.kind, GemmKernelKind::Dense)
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
             && !self.computes_more_than_its_product()
@@ -3156,16 +3167,22 @@ mod tests {
         assert!(!b300_full.tma_descriptors[0].is_result && !b300_full.tma_descriptors[1].is_result);
         assert!(b300_full.tma_descriptors[2].is_result);
         // Plain unhooked ungrouped BF16 dense products on sm_80/sm_86/sm_100a/sm_103a defer to XLA's
-        // native reference under `plan_region` (for both BF16 and F32 outputs, nk and kn, splits 0/1),
-        // while Hopper (`sm_90a`), hooked/fused/grouped/packed/accumulated, and standalone plans stay on Rime.
+        // native reference under `plan_region` (for both BF16 and F32 outputs, nk and kn, splits 0/1);
+        // on Hopper (`sm_90a`), `M <= 128` and wave-filled (`>= 85%`) grids stay on Rime while sub-wave
+        // `M > 128` grids defer until natively closed. Hooked/fused/grouped/packed/accumulated and
+        // standalone PJRT plans always stay on Rime.
         let a10 = target(8, 6, false, 101_376, 72, 1);
         let b200 = target(10, 0, true, 232_448, 148, 8);
-        for (label, dev, want_accept) in [
-            ("sm_80", a100, false),
-            ("sm_86", a10, false),
-            ("sm_100a", b200, false),
-            ("sm_103a", b300, false),
-            ("sm_90a", h100, true),
+        for (label, dev, m, n, k, want_accept) in [
+            ("sm_80", a100, 256u64, 256u64, 512u64, false),
+            ("sm_86", a10, 256, 256, 512, false),
+            ("sm_100a", b200, 256, 256, 512, false),
+            ("sm_103a", b300, 256, 256, 512, false),
+            ("sm_90a_skinny", h100, 128, 4096, 512, true),
+            ("sm_90a_filled", h100, 1024, 4096, 512, true),
+            ("sm_90a_subwave_256", h100, 256, 4096, 512, false),
+            ("sm_90a_subwave_512", h100, 512, 4096, 512, false),
+            ("sm_90a_subwave_24576", h100, 256, 24576, 512, false),
         ] {
             for (out_dt, out_tag, b_kn, splits) in [
                 (Dtype::Bf16, "bf16", false, 0i64),
@@ -3184,10 +3201,10 @@ mod tests {
                     composite_version: 1,
                     target: dev,
                     operands: vec![
-                        tensor(Dtype::Bf16, &[256, 512], false),
-                        tensor(Dtype::Bf16, if b_kn { &[512, 256] } else { &[256, 512] }, false),
+                        tensor(Dtype::Bf16, &[m, k], false),
+                        tensor(Dtype::Bf16, if b_kn { &[k, n] } else { &[n, k] }, false),
                     ],
-                    results: vec![tensor(out_dt, &[256, 256], false)],
+                    results: vec![tensor(out_dt, &[m, n], false)],
                     attrs,
                     has_inplace_accumulator: false,
                 };

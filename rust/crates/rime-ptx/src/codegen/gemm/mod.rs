@@ -20117,6 +20117,199 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ampere_single_barrier_smem_v4_epilogue_and_blackwell_role_sink_witness() {
+        use crate::codegen::gemm::hooked::{Read as HookRead, Stored as HookStored};
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index as HookIdx};
+        use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
+        };
+
+        // 1. Ampere (Sm80/Sm86) persistent mma.sync: single-barrier S-1 overlapped ring +
+        //    warp-local SMEM-coalesced `st.global.v4.b32` epilogue (aligned fast path + unaligned tail).
+        for &(sm, out_dt, m, n, k) in &[
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 192usize, 192usize, 128usize),
+            (TargetSm::Sm86, GemmOutputDType::F32, 192, 192, 128),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 135, 135, 96),
+        ] {
+            let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            facts.multiprocessors = 2;
+            let spec = Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                    epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: m as u32, n: n as u32, k: k as u32, groups: 1,
+                    accumulate: false, tiled_scales: false, persistent: true,
+                    uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 32,
+                    requested_stages: 3, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            let stmts = kern.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                )),
+                "{sm:?} {out_dt:?} must emit 16 B st.global.v4.b32 warp-local SMEM epilogue",
+            );
+            let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+            let a: Vec<f32> = (0..m * k).map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625)).collect();
+            let b: Vec<f32> = (0..n * k).map(|i| r_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.0625)).collect();
+            let out_bytes = m * n * (out_dt.element_bytes() as usize);
+            let params = [
+                ("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1)), ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+            ];
+            let res = run_ptx_grid(
+                &kern.ptx_text, [kern.launch_plan.unwrap().active_ctas, 1],
+                kern.threads_per_block, kern.smem_bytes, &params,
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; out_bytes]],
+            );
+            for r in [0usize, 7, 15, 64, m - 1] {
+                for c in [0usize, 1, 7, 63, 64, n - 1] {
+                    let exp: f64 = (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b[c * k + kk])).sum();
+                    let got = if matches!(out_dt, GemmOutputDType::Bf16) {
+                        f64::from(read_bf16s(&res.buffers[2])[r * n + c])
+                    } else {
+                        f64::from(read_f32s(&res.buffers[2])[r * n + c])
+                    };
+                    let tol = if matches!(out_dt, GemmOutputDType::Bf16) { 2e-2 } else { 2e-3 };
+                    assert!((got - exp).abs() <= tol * exp.abs().max(1.0), "{sm:?} {out_dt:?} ({m}x{n}) ({r},{c}): {got} vs {exp}");
+                }
+            }
+        }
+
+        // 2. Blackwell role-private param sinking (epilogue params stay out of pre-dispatch header)
+        //    and single-fence `L_AUX_K` under hooked prologue staging.
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let gmm = emit_grouped_gmm_ptx_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::SwigluPacked,
+                    scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::GatheredRows,
+                    m: 1024, n: 256, k: 256, groups: 8, accumulate: false, tiled_scales: false,
+                    persistent: true, uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
+                    requested_stages: 0, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            b300,
+            GroupedCall::default(),
+        )
+        .unwrap();
+        let gmm_stmts = gmm.module.kernels[0].body.stmts().unwrap();
+        let init_bar = gmm_stmts
+            .iter()
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .expect("init bar.sync 0 before role dispatch");
+        assert!(
+            !gmm_stmts[..init_bar].iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Param, addr, .. }, .. }
+                    if matches!(addr.base.as_str(), "p_out" | "p_gather")
+            )),
+            "epilogue/TMA pointers must be sunk past init bar.sync 0 / role dispatch",
+        );
+
+        let scale_a = {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let s = b.side(HookDtype::F32, HookIdx { group: false, row: Axis::EACH, col: Axis::Broadcast }).unwrap();
+            let y = b.binary(Binary::Mul, x, s).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let mut b300_1 = b300;
+        b300_1.multiprocessors = 1;
+        let hooked_k = emit_stage4_gemm_ptx_hooked(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                    m: 128, n: 128, k: 128, groups: 1, accumulate: false, tiled_scales: false,
+                    persistent: true, uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
+                    requested_stages: 2, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            b300_1,
+            Hooks {
+                a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(HookDtype::Bf16) }),
+                ..Hooks::default()
+            },
+        )
+        .unwrap();
+        let hstmts = hooked_k.module.kernels[0].body.stmts().unwrap();
+        // Verify zero redundant proxy fence after settle release (no second ProxyFence without an
+        // intervening shared-memory write or barrier/branch reset).
+        let mut seen_fence_since_write = false;
+        for s in hstmts {
+            match s {
+                PtxStmt::Label(_) => seen_fence_since_write = false,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Shared, .. } | PtxInst::CpAsync { .. }, .. } => {
+                    seen_fence_since_write = false;
+                }
+                PtxStmt::Op { inst: PtxInst::ProxyFence { cluster: false }, .. } => {
+                    assert!(
+                        !seen_fence_since_write,
+                        "redundant consecutive fence.proxy.async.shared::cta with no intervening SMEM write",
+                    );
+                    seen_fence_since_write = true;
+                }
+                _ => {}
+            }
+        }
+        let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let a: Vec<f32> = (0..128 * 128).map(|i| r_bf16((((i * 3 + 1) % 9) as f32 - 4.0) * 0.125)).collect();
+        let b: Vec<f32> = (0..128 * 128).map(|i| r_bf16((((i * 5 + 2) % 7) as f32 - 3.0) * 0.125)).collect();
+        let row_s: Vec<f32> = (0..128).map(|r| 0.5 + (r % 4) as f32 * 0.25).collect();
+        let tma_for = |pname: &str, buf: usize| {
+            let idx = hooked_k.module.kernels[0].params.iter().position(|p| p.name == pname).unwrap();
+            let exp = hooked_k.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == idx).unwrap();
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf, rows: 128, cols: 128, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: 2,
+                }),
+                exp.swizzle,
+            )
+        };
+        let has_tmap_out = hooked_k.module.kernels[0].params.iter().any(|p| p.name == "tmap_out");
+        let params = [
+            ("p_a", ParamVal::Buf(0)),
+            ("tmap_b", tma_for("tmap_b", 1)),
+            if has_tmap_out { ("tmap_out", tma_for("tmap_out", 2)) } else { ("p_out", ParamVal::Buf(2)) },
+            ("p_m", ParamVal::U32(128)), ("p_n", ParamVal::U32(128)), ("p_k", ParamVal::U32(128)),
+            ("p_hook_a0", ParamVal::Buf(3)),
+        ];
+        let res = run_ptx_grid(
+            &hooked_k.ptx_text, [1, 1], hooked_k.threads_per_block, hooked_k.smem_bytes, &params,
+            vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; 128 * 128 * 2], row_s.iter().flat_map(|v| v.to_le_bytes()).collect()],
+        );
+        let got = read_bf16s(&res.buffers[2]);
+        for r in [0usize, 31, 64, 127] {
+            for c in [0usize, 17, 63, 127] {
+                let exp: f64 = (0..128).map(|kk| f64::from(r_bf16(a[r * 128 + kk] * row_s[r])) * f64::from(b[c * 128 + kk])).sum();
+                let gv = f64::from(got[r * 128 + c]);
+                assert!((gv - exp).abs() <= 2e-2 * exp.abs().max(1.0), "hooked L_AUX_K ({r},{c}): {gv} vs {exp}");
+            }
+        }
+    }
 }
 
 #[cfg(kani)]

@@ -169,15 +169,18 @@ where
     // A ring as deep as the launch's steps where they are known (`steps`, a depth its ABI pins): slots past them would
     // only hold the empty groups the waits count, so each wait drains more than the step it reads.
     let stages = steps.map_or(stages, |kt| stages.min(kt.max(1)));
-    // Whether the loop issues the steps past those its prologue issued: never where its prologue's reach them all.
-    let refills = steps.is_none_or(|kt| kt > stages);
+    // For `stages > 1`, the prologue prefills `stages - 1` slots so slot `stages - 1` stays free for overlapped
+    // refill before `emit_compute_stage` with a single `bar.sync 0` per K-step; `stages > 1` always refills unless
+    // `steps <= stages - 1` (impossible once clamped to `kt.max(1)`).
+    let refills = stages > 1 && steps.is_none_or(|kt| kt > stages - 1);
     let ring = RingSkeleton { tag: tag.into(), stages, stride: stage_stride, kt: kt_reg.into(), refills };
     if stages > 1 {
+        let prefill = stages - 1;
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_pstage, 0;".into());
         body.push("mov.u32 %r_pk, 0;".into());
         body.push(format!("L_PRE_{tag}:"));
-        body.push(format!("setp.ge.u32 %p_kdone, %r_pk, {stages};"));
+        body.push(format!("setp.ge.u32 %p_kdone, %r_pk, {prefill};"));
         body.push(format!("@%p_kdone bra L_PRE_DONE_{tag};"));
         body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
         body.push(format!("@!%p_pref bra L_PRE_COM_{tag};"));
@@ -195,24 +198,31 @@ where
         body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {kt_reg};"));
         body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push(format!("cp.async.wait_group {};", stages - 1));
+        body.push(format!("cp.async.wait_group {};", stages - 2));
         body.push("bar.sync 0;".into());
-        emit_compute_stage(body, "%r_kidx", "%r_sbase");
-        emit_slot_release(body, false);
         if refills {
-            body.push(format!("add.u32 %r_pk, %r_kidx, {stages};"));
+            body.push(format!("add.u32 %r_pk, %r_kidx, {prefill};"));
             body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
             body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
-            emit_issue_stage(body, "%r_pk", "%r_sbase", "%r_pbar", &format!("{tag}_M"));
+            body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
+            emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
             body.push(format!("L_REF_COM_{tag}:"));
         }
         body.push("cp.async.commit_group;".into());
+        if refills {
+            body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
+            body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
+        }
+        emit_compute_stage(body, "%r_kidx", "%r_sbase");
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push(format!("bra L_K_LOOP_{tag};"));
         body.push(format!("L_K_DONE_{tag}:"));
+        body.push("cp.async.wait_group 0;".into());
+        body.push("bar.sync 0;".into());
         return ring;
     }
     body.push("mov.u32 %r_kidx, 0;".into());
@@ -3225,73 +3235,12 @@ fn build_ws_tcgen05_kernel(
         body.push("griddepcontrol.wait;".into());
     }
 
-    // 0. Parameter loads (Dense vs GroupedGmm).
-    if a_uses_tma {
-        body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
-        body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
-    } else {
-        body.push("ld.param.u64 %rd_a, [p_a];".into());
-        body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
-    }
+    // 0. Shared parameter loads (role-private 64-bit pointers are sunk into L_ROLE_TMA / L_ROLE_AUX /
+    //    L_ROLE_EPILOGUE to keep uniform registers off unrelated roles and prevent UR spills).
     if is_gmm {
-        if b_uses_tma {
-            body.push("mov.u64 %rd_tmap_w, tmap_w;".into());
-            body.push("cvta.param.u64 %rd_tmap_w, %rd_tmap_w;".into());
-        } else {
-            body.push("ld.param.u64 %rd_w, [p_w];".into());
-            body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
-        }
         body.push("ld.param.u64 %rd_off, [p_offsets];".into());
         body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
         emit_load_first(&mut body, bg);
-        emit_load_scatter(&mut body, call.scatter);
-    } else if b_uses_tma {
-        body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
-        body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
-    } else {
-        body.push("ld.param.u64 %rd_b, [p_b];".into());
-        body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
-    }
-    emit_load_b_part(&mut body, cfg.b_parts, b_uses_tma, if is_gmm { "w" } else { "b" });
-    if is_block_scaled_in || has_step_scales {
-        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
-        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
-        let sfb_reg = if is_gmm { "%rd_sfb_all" } else { "%rd_sfb" };
-        body.push(format!("ld.param.u64 {sfb_reg}, [p_sfb];"));
-        body.push(format!("cvta.to.global.u64 {sfb_reg}, {sfb_reg};"));
-    }
-    if has_gather {
-        body.push("ld.param.u64 %rd_gath, [p_gather];".into());
-        body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
-    }
-    if req.epilogue.has_bias() {
-        let bias_reg = if is_gmm { "%rd_bias_all" } else { "%rd_bias" };
-        body.push(format!("ld.param.u64 {bias_reg}, [p_bias];"));
-        body.push(format!("cvta.to.global.u64 {bias_reg}, {bias_reg};"));
-    }
-    if req.epilogue.has_residual() {
-        body.push("ld.param.u64 %rd_res, [p_residual];".into());
-        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
-    }
-    if req.accumulate {
-        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
-        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
-    }
-    emit_load_epilogue_scales(&mut body, cfg.epilogue_scales, is_gmm);
-    if cfg.tma_ep.is_some() {
-        body.push("mov.u64 %rd_tmap_out, tmap_out;".into());
-        body.push("cvta.param.u64 %rd_tmap_out, %rd_tmap_out;".into());
-    } else {
-        let out_param = if cfg.legacy_params { "out_ptr" } else { "p_out" };
-        body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
-        body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    }
-    hooks.loads(&mut body);
-    if req.output_dtype.is_block_quant() {
-        body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
-        body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
-    }
-    if is_gmm {
         body.push("ld.param.u32 %r_G, [p_groups];".into());
         body.push("ld.param.u32 %r_N, [p_n];".into());
         body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -3304,11 +3253,6 @@ fn build_ws_tcgen05_kernel(
             plan.tile_m,
             plan.tile_k,
         );
-        if matches!(req.output_dtype, GemmOutputDType::NvFp4)
-            && !cfg.epilogue_scales.has_out_tensor_scale_buf
-        {
-            body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
-        }
     }
     emit_gated_rows(&mut body, is_swiglu, cfg.b_parts);
     emit_step_scale_row(&mut body, tiled_steps);
@@ -3816,6 +3760,17 @@ fn build_ws_tcgen05_kernel(
         }
     };
 
+    let emit_load_sf_ptrs = |body: &mut Vec<String>| {
+        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
+        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
+        let sfb_reg = if is_gmm { "%rd_sfb_all" } else { "%rd_sfb" };
+        body.push(format!("ld.param.u64 {sfb_reg}, [p_sfb];"));
+        body.push(format!("cvta.to.global.u64 {sfb_reg}, {sfb_reg};"));
+    };
+    let emit_load_gather = |body: &mut Vec<String>| {
+        body.push("ld.param.u64 %rd_gath, [p_gather];".into());
+        body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
+    };
     // 2. Role dispatch (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA, `warps 6..7` aux/rejoin).
     body.push("setp.lt.u32 %p_role, %r_warp, 4;".into());
     body.push("@%p_role bra L_ROLE_EPILOGUE;".into());
@@ -3841,6 +3796,32 @@ fn build_ws_tcgen05_kernel(
         if !plan.uses_clc && staging.is_empty() && !a_gather4 {
             body.push("elect.sync _|%p_role, 0xffffffff;".into());
             body.push("@!%p_role bra L_REJOIN;".into());
+        }
+        if a_uses_tma {
+            body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
+            body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
+        } else if !a_copied {
+            body.push("ld.param.u64 %rd_a, [p_a];".into());
+            body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
+        }
+        if is_gmm {
+            if b_uses_tma {
+                body.push("mov.u64 %rd_tmap_w, tmap_w;".into());
+                body.push("cvta.param.u64 %rd_tmap_w, %rd_tmap_w;".into());
+            } else {
+                body.push("ld.param.u64 %rd_w, [p_w];".into());
+                body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
+            }
+        } else if b_uses_tma {
+            body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
+            body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
+        } else {
+            body.push("ld.param.u64 %rd_b, [p_b];".into());
+            body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
+        }
+        emit_load_b_part(&mut body, cfg.b_parts, b_uses_tma, if is_gmm { "w" } else { "b" });
+        if has_gather && (a_gather4 || (!a_uses_tma && !a_copied)) {
+            emit_load_gather(&mut body);
         }
         if a_gather4 {
             body.push(format!("add.u32 %r_g4_buf, %r_smem, {gathered_rows_off};"));
@@ -4000,6 +3981,17 @@ fn build_ws_tcgen05_kernel(
         body.push("sub.u32 %r_tid, %r_tid, 192;".into());
         body.push("shl.b32 %r_t16, %r_tid, 4;".into());
         if a_copied {
+            body.push("ld.param.u64 %rd_a, [p_a];".into());
+            body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
+        }
+        if is_block_scaled_in {
+            emit_load_sf_ptrs(&mut body);
+        }
+        if has_gather && (a_copied || is_block_scaled_in) {
+            emit_load_gather(&mut body);
+        }
+        hooks.loads_operands(&mut body);
+        if a_copied {
             // Its pieces copied whole where the operand and its rows start 16 bytes apart.
             body.push(format!("add.u32 %r_gathered, %r_smem, {gathered_rows_off};"));
             body.push("cvt.u32.u64 %r_tmp, %rd_a;".into());
@@ -4011,7 +4003,7 @@ fn build_ws_tcgen05_kernel(
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_par, 0;".into());
         emit_role_init(&mut body);
-        emit_role_begin(&mut body, "AUX", "L_REJOIN", true, false, true);
+        emit_role_begin(&mut body, "AUX", "L_REJOIN", true, false, is_block_scaled_in);
         if a_copied {
             emit_cache_gathered_rows(
                 &mut body,
@@ -4115,8 +4107,14 @@ fn build_ws_tcgen05_kernel(
                 emit_sf_plane(&mut body, ("%r_arow1", "%r_m2"), None, ("%r_dcol1", "%r_n2"), ("ws1", "L_WS_SF_SLOT1"));
             }
         }
+        // `staging.emit_settle` already issues `fence.proxy.async.shared::cta` after all staged
+        // operand writes (and any prior `a_copied` stores); emit a trailing fence only when no
+        // settle ran or block-scale writes followed it.
+        let needs_tail_fence = staging.is_empty() || is_block_scaled_in;
         if aux_writes {
-            body.push("fence.proxy.async.shared::cta;".into());
+            if needs_tail_fence {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             if a_copied {
@@ -4125,7 +4123,9 @@ fn build_ws_tcgen05_kernel(
             }
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
         } else {
-            body.push("fence.proxy.async.shared::cta;".into());
+            if needs_tail_fence {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
             body.push("bar.warp.sync 0xffffffff;".into());
             body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
@@ -4341,6 +4341,48 @@ fn build_ws_tcgen05_kernel(
     // ROLE 4: Epilogue Consumer (warps 0..3, threads 0..127; preserves `%r_tid` TMEM row map!)
     // ============================================================================================
     body.push("L_ROLE_EPILOGUE:".into());
+    if is_gmm {
+        emit_load_scatter(&mut body, call.scatter);
+    }
+    if has_step_scales {
+        emit_load_sf_ptrs(&mut body);
+        if has_gather {
+            emit_load_gather(&mut body);
+        }
+    }
+    if req.epilogue.has_bias() {
+        let bias_reg = if is_gmm { "%rd_bias_all" } else { "%rd_bias" };
+        body.push(format!("ld.param.u64 {bias_reg}, [p_bias];"));
+        body.push(format!("cvta.to.global.u64 {bias_reg}, {bias_reg};"));
+    }
+    if req.epilogue.has_residual() {
+        body.push("ld.param.u64 %rd_res, [p_residual];".into());
+        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+    }
+    if req.accumulate {
+        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
+        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+    }
+    emit_load_epilogue_scales(&mut body, cfg.epilogue_scales, is_gmm);
+    if cfg.tma_ep.is_some() {
+        body.push("mov.u64 %rd_tmap_out, tmap_out;".into());
+        body.push("cvta.param.u64 %rd_tmap_out, %rd_tmap_out;".into());
+    } else {
+        let out_param = if cfg.legacy_params { "out_ptr" } else { "p_out" };
+        body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
+        body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    }
+    hooks.loads_epilogue(&mut body);
+    if req.output_dtype.is_block_quant() {
+        body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
+        body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
+    }
+    if !is_gmm
+        && matches!(req.output_dtype, GemmOutputDType::NvFp4)
+        && !cfg.epilogue_scales.has_out_tensor_scale_buf
+    {
+        body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
+    }
     if layout_b {
         body.push("and.b32 %r_lrow, %r_tid, 63;".into());
         body.push("setp.eq.u32 %p_row_base, %r_tid, %r_tid;".into());
