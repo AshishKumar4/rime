@@ -2455,7 +2455,7 @@ fn per_index_wide_addressing_and_disjoint_multipart_inplace_update() {
                 match op {
                     ScalarOp::DivU32 | ScalarOp::RemU32 => div_rem_u32 += 1,
                     ScalarOp::DivU64 | ScalarOp::RemU64 => div_rem_u64 += 1,
-                    ScalarOp::MulWideU32 => mul_wide_u32 += 1,
+                    ScalarOp::MulWideU32 | ScalarOp::MadWideU32 => mul_wide_u32 += 1,
                     ScalarOp::MulLoU64 | ScalarOp::MadLoU64 => mul_u64 += 1,
                     _ => {}
                 }
@@ -5266,5 +5266,80 @@ fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
             .map(|c| data[r * g_cols as usize + idxs[r * g_cols as usize + c] as usize])
             .sum();
         assert_eq!(got_sums[r], want, "dynamic Start inside AHEAD-unrolled fold row {r}");
+    }
+}
+
+#[test]
+fn wide_shuffle_uses_mov_b64_pack_and_addresses_use_mad_wide_u32() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+
+    // 1. 64-bit warp reduction (F64 sum + U64 xor) uses `mov.b64 {lo, hi}` / `mov.b64 dst, {lo, hi}`
+    //    pair pack/unpack (0 `shr.u64`/`shl.b64`/`or.b64` shuffle scaffolding) and matches exact math.
+    let (rows, cols) = (4u64, 64u64);
+    let idx = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
+    let fold64 = |slot: usize, ty: Ty, op: Binary| Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(ty, 0),
+            Node::Held(0),
+            load(slot, idx.clone()),
+            Node::Binary(op, 1, 2),
+            Node::Beside(0),
+            Node::Binary(op, 1, 4),
+        ],
+        fold: Some(Fold {
+            dims: vec![cols],
+            inits: vec![0],
+            next: vec![3],
+            joined: vec![5],
+            then: Vec::new(),
+        }),
+        stores: vec![Store { output: slot, of: 1, at: Index::dim(0), when: None, by: None, unique: false }],
+    };
+    let loops = Loops {
+        inputs: vec![buffer(Ty::F64, rows * cols), buffer(Ty::U64, rows * cols)],
+        outputs: vec![buffer(Ty::F64, rows), buffer(Ty::U64, rows)],
+        parts: vec![fold64(0, Ty::F64, Binary::Add), fold64(1, Ty::U64, Binary::Xor)],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let k = emit(&loops, target).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed PTX");
+        let (mut unpack64, mut pack64, mut mad_wide, mut shift_or_64) = (0usize, 0usize, 0usize, 0usize);
+        for stmt in stmts {
+            if let PtxStmt::Op { inst, .. } = stmt {
+                match inst {
+                    PtxInst::Unpack { wide: true, .. } => unpack64 += 1,
+                    PtxInst::Pack { wide: true, .. } => pack64 += 1,
+                    PtxInst::Scalar { op: ScalarOp::MadWideU32, .. } => mad_wide += 1,
+                    PtxInst::Scalar { op: ScalarOp::ShrU64 | ScalarOp::ShlB64 | ScalarOp::OrB64, .. } => {
+                        shift_or_64 += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(unpack64 >= 10 && pack64 >= 10, "{target:?}: expected mov.b64 pair shuffle, got ({unpack64}, {pack64})");
+        assert_eq!(shift_or_64, 0, "{target:?}: B64 shuffle must not emit shr.u64/shl.b64/or.b64");
+        assert!(mad_wide >= 2, "{target:?}: narrow element addresses must use mad.wide.u32, got {mad_wide}");
+    }
+
+    let f64_in: Vec<f64> = (0..(rows * cols) as usize)
+        .map(|i| (((i * 19) % 23) as f64 - 11.0) * 0.125)
+        .collect();
+    let u64_in: Vec<u64> = (0..(rows * cols) as u64)
+        .map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (i << 33) ^ 0x1234_5678_9abc_def0)
+        .collect();
+    let f64_bytes: Vec<u8> = f64_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let u64_bytes: Vec<u8> = u64_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let got = run(&loops, &[f64_bytes, u64_bytes], 0);
+    let got_f64: Vec<f64> = got[0].as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)).collect();
+    let got_u64: Vec<u64> = got[1].as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect();
+    for r in 0..rows as usize {
+        let want_f64: f64 = f64_in[r * cols as usize..(r + 1) * cols as usize].iter().sum();
+        let want_u64: u64 = u64_in[r * cols as usize..(r + 1) * cols as usize].iter().fold(0, |a, &b| a ^ b);
+        assert_eq!(got_f64[r].to_bits(), want_f64.to_bits(), "row {r} f64 sum mismatch");
+        assert_eq!(got_u64[r], want_u64, "row {r} u64 xor mismatch");
     }
 }

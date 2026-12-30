@@ -189,6 +189,7 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::MulLoU64 => sem::mul_lo(64, a, b),
         ScalarOp::MulHiU64 => sem::mul_hi(64, a, b),
         ScalarOp::MulWideU32 => sem::mul_wide(a, b),
+        ScalarOp::MadWideU32 => sem::mul_wide(a, b).wrapping_add(c),
         ScalarOp::MadLoU32 => sem::mad_lo(32, a, b, c),
         ScalarOp::MadLoU64 => sem::mad_lo(64, a, b, c),
         ScalarOp::DivU32 => sem::int_div(false, 32, a, b),

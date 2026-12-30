@@ -616,11 +616,11 @@ impl OpBufferMask {
 /// Instructions that propagate a base address without inspecting its value: sums, differences,
 /// copies, selects between addresses, and a product added to an address.
 fn ptr_goes_on(op: &Op) -> bool {
-    use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MovB64, MovU64, SelpB64, SubU64};
+    use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MadWideU32, MovB64, MovU64, SelpB64, SubU64};
     matches!(
         op.inst,
         PtxInst::Scalar {
-            op: AddU64 | SubU64 | MovU64 | MovB64 | CvtaGlobalU64 | MadLoU64 | SelpB64,
+            op: AddU64 | SubU64 | MovU64 | MovB64 | CvtaGlobalU64 | MadLoU64 | MadWideU32 | SelpB64,
             ..
         }
     )
@@ -1109,8 +1109,8 @@ impl<'a> Program<'a> {
                     (if b_off { a & PTR_PROVENANCE_MASK } else { 0 })
                         | (if (a_off && b_off) || ptr_diff { MAY_OFFSET_BIT } else { 0 })
                 }
-                // `mad.lo.u64 d, a, b, c`: `a * b` is always an offset, so provenance follows `c`.
-                PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of_one(held, op.srcs[2]),
+                // `mad.{lo.u64,wide.u32} d, a, b, c`: `a * b` is always an offset, so provenance follows `c`.
+                PtxInst::Scalar { op: ScalarOp::MadLoU64 | ScalarOp::MadWideU32, .. } => of_one(held, op.srcs[2]),
                 // `ptr + ptr` is never a valid address, so an operand's pointer provenance flows
                 // through `add.u64` only when the other operand may be an offset.
                 PtxInst::Scalar { op: ScalarOp::AddU64, .. } => {
@@ -1349,7 +1349,7 @@ impl<'a> Program<'a> {
                     .fold(0, |bits, reg| bits | held[place[*reg as usize]])
             };
             looks |= match &op.inst {
-                PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(&op.srcs[..2]),
+                PtxInst::Scalar { op: ScalarOp::MadLoU64 | ScalarOp::MadWideU32, .. } => of(&op.srcs[..2]),
                 PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(&op.srcs[2..]),
                 _ if ptr_goes_on(op) => 0,
                 _ => of(&op.srcs) | of(&op.decides),
@@ -5210,9 +5210,9 @@ impl<'a> Machine<'a> {
                     regs.note_uniform(*dst);
                 }
             }
-            PtxInst::Unpack { dst, src } => {
+            PtxInst::Unpack { wide, dst, src } => {
                 let regs = &mut self.ctas[c].warps[w].regs;
-                let bits = 32 / dst.len() as u32;
+                let bits = (if *wide { 64 } else { 32 }) / dst.len() as u32;
                 let low = (1u64 << bits) - 1;
                 let same = regs.same(*src, mask);
                 let vals: [Val; LANES] = std::array::from_fn(|lane| regs.get(*src, lane));
@@ -5235,9 +5235,9 @@ impl<'a> Machine<'a> {
                     self.followers.same(warp, reg, mask);
                 }
             }
-            PtxInst::Pack { dst, srcs } => {
+            PtxInst::Pack { wide, dst, srcs } => {
                 let regs = &mut self.ctas[c].warps[w].regs;
-                let bits = 32 / srcs.len() as u32;
+                let bits = (if *wide { 64 } else { 32 }) / srcs.len() as u32;
                 let same: Option<Vec<Val>> = srcs.iter().map(|reg| regs.same(*reg, mask)).collect();
                 if let Some(parts) = same {
                     regs.fill(*dst, mask, packed(parts.into_iter(), bits));
