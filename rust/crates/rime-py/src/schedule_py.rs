@@ -18,7 +18,8 @@ use rime_schedule::plan::{
     dq_strip_width, entry_registers, halved_blocks, live_registers_tiles, moves_registers,
     peak_registers, plan_resources, price_schedule_launch, producers_stepped, program_shared, read_schedule_launch,
     raise_ceiling, raised_registers, register_allocation, register_programs, role_registers,
-    role_split_holds, select_launch_plan, shared_programs, snake_band, staged_address,
+    role_split_holds, schedule_to_ranker_graph as rs_schedule_to_ranker_graph, select_launch_plan,
+    shared_programs, snake_band, staged_address,
     stated_producer, swizzle_columns, swizzle_for, thread_programs, thread_share, wavefronts,
     widest_swizzle_bytes, fragment_swizzle,
 };
@@ -835,8 +836,26 @@ fn schedule_fragment_swizzle(rows: u32, columns: u32, itemsize: u32) -> PyResult
     fragment_swizzle(rows, columns, itemsize).map_err(val_err)
 }
 
+#[pyfunction]
+fn schedule_to_ranker_graph<'py>(
+    py: Python<'py>,
+    schedule: &Bound<'_, PyDict>,
+    target: &Bound<'_, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sched = parse_schedule(schedule)?;
+    let handle = extract_target(target)?;
+    let caps = TargetCapabilities::from_target_spec(handle.priced.spec());
+    let graph = rs_schedule_to_ranker_graph(&sched, caps).map_err(val_err)?;
+    let out = PyDict::new(py);
+    out.set_item("node_features", graph.node_features)?;
+    out.set_item("edges", graph.edges)?;
+    out.set_item("global_features", graph.global_features)?;
+    Ok(out)
+}
+
 pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(schedule_verify_and_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_to_ranker_graph, m)?)?;
     m.add_function(wrap_pyfunction!(schedule_derive_fitting_tile, m)?)?;
     m.add_function(wrap_pyfunction!(schedule_model_check_protocols, m)?)?;
     m.add_function(wrap_pyfunction!(schedule_role_registers, m)?)?;
