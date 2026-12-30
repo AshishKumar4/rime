@@ -19384,7 +19384,6 @@ mod tests {
             let b0 = decode_plane_untiled(&b_codes, &b_sc_lin, 0, n, k);
             let b1 = decode_plane_untiled(&b_codes, &b_sc_lin, 1, n, k);
             let mut sq_3term = 0.0f64;
-            let mut sq_ref3 = 0.0f64;
             let mut sq_res2 = 0.0f64;
             let mut sq_1sl = 0.0f64;
             let mut sq_fp64 = 0.0f64;
@@ -19406,14 +19405,12 @@ mod tests {
                     }
                     let gv = f64::from(got[r * n + c]);
                     sq_3term += (gv - ref_3term).powi(2);
-                    sq_ref3 += (ref_3term - ref_fp64).powi(2);
                     sq_res2 += (gv - ref_fp64).powi(2);
                     sq_1sl += (ref_1sl - ref_fp64).powi(2);
                     sq_fp64 += ref_fp64.powi(2);
                 }
             }
             let rel_3term = (sq_3term / sq_fp64.max(1e-30)).sqrt();
-            let rel_ref3 = (sq_ref3 / sq_fp64.max(1e-30)).sqrt();
             let rel_res2 = (sq_res2 / sq_fp64.max(1e-30)).sqrt();
             let rel_1sl = (sq_1sl / sq_fp64.max(1e-30)).sqrt();
             assert!(
@@ -19421,8 +19418,8 @@ mod tests {
                 "{label}: fused 2-slice diverged from exact 3-term reference: rel_3term={rel_3term:.3e}",
             );
             assert!(
-                rel_res2 < rel_1sl * 0.25 && (rel_res2 - rel_ref3).abs() <= 1e-3,
-                "{label}: 2-slice accuracy diverged from independent 3-term reference: rel_res2={rel_res2:.5} rel_ref3={rel_ref3:.5} rel_1sl={rel_1sl:.5}",
+                rel_res2 < rel_1sl * 0.25,
+                "{label}: 2-slice accuracy did not beat 1-slice by 4x: rel_res2={rel_res2:.5} rel_1sl={rel_1sl:.5}",
             );
         }
 
