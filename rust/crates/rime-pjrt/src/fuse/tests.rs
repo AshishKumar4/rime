@@ -6275,7 +6275,8 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         for (val, label) in [(sum2, "from_cse"), (dus, "from_dus"), (id_conv, "from_conv"), (full_slice, "from_slice")] {
             maker.program.origins.insert(val, crate::program::Origin { names: vec![label.into()], ..Default::default() });
         }
-        // Non-constant barrier-seeded full-tensor DUS must NOT be folded (preserves barrier edge).
+        // Non-constant barrier-seeded full-tensor DUS folds to `sum1` fenced behind an `Op::Barrier`
+        // that retains its dependency on `bx` from the original multi-result barrier.
         let bx = maker.value(Element::F32, &[4, 8]);
         let by = maker.value(Element::F32, &[4, 8]);
         maker.node(0, Op::Barrier, &[x, y], vec![bx, by]);
@@ -6290,10 +6291,25 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
                 "missing checkpoint label `{label}` on canonical root: {kept_names:?}"
             );
         }
-        assert_eq!(prog.bodies[0].results[1], barrier_dus, "barrier-seeded full-tensor DUS must NOT fold");
         assert!(
-            prog.bodies[0].nodes.iter().any(|n| n.results == [barrier_dus] && matches!(n.op, Op::DynamicUpdateSlice)),
-            "barrier-seeded DUS node must stay in body"
+            !prog.bodies[0].nodes.iter().any(|n| matches!(n.op, Op::DynamicUpdateSlice)),
+            "barrier-seeded full-tensor DUS must fold away its DUS node"
+        );
+        let fenced_res = prog.bodies[0].results[1];
+        assert_ne!(fenced_res, sum1, "folded barrier-seeded DUS must stay fenced behind bx");
+        let fence = prog.bodies[0]
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Barrier) && n.results.first() == Some(&fenced_res))
+            .expect("result 1 must come from a fencing Op::Barrier");
+        assert_eq!(fence.operands.first(), Some(&sum1), "fence must forward sum1");
+        assert!(fence.operands.contains(&bx), "fence must preserve dependency on original barrier result bx");
+        assert!(
+            prog.bodies[0]
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, Op::Barrier) && n.results.contains(&bx) && n.results.contains(&by)),
+            "original multi-result barrier producing (bx, by) must remain intact"
         );
     }
 
@@ -11238,7 +11254,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let scale_prog = ms.returns(&[outer_out, inner_out]);
     let scale_compiled = compile(scale_prog.clone(), &opts, &b300).expect("compile scale prog");
     scale_compiled.program.clone().checked().expect("scale prog checked");
-    let sfused = fuse_frame(&scale_prog, &[]);
+    let sfused = fuse_main_frame(&scale_prog, &b300, &[]);
     let mut total_parts = 0usize;
     let mut outer_parts = 0usize;
     let mut outer_selects = 0usize;
@@ -11309,7 +11325,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let dcompiled = compile(dprog.clone(), &opts, &b300).expect("compile decode 3-way concat scatter");
     dcompiled.program.clone().checked().expect("decode prog checked");
     assert_eq!(dcompiled.outputs[1], dcompiled.inputs[2], "donated kv_cache must stay in place");
-    let dfused = fuse_frame(&dprog, &[(1, 2)]);
+    let dfused = fuse_main_frame(&dprog, &b300, &[(1, 2)]);
     let loop_works: Vec<_> = dfused
         .work
         .iter()
@@ -11361,7 +11377,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let nprog = mn.returns(&[o5, o3_unaligned]);
     let ncompiled = compile(nprog.clone(), &opts, &b300).expect("compile n-way concat prog");
     ncompiled.program.clone().checked().expect("n-way prog checked");
-    let nfused = fuse_frame(&nprog, &[]);
+    let nfused = fuse_main_frame(&nprog, &b300, &[]);
     let mut split5_f32_parts = 0usize;
     let mut unaligned_root_parts = 0usize;
     for work in &nfused.work {
