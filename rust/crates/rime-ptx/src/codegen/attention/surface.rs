@@ -791,7 +791,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             preds.extend(["%p_b_v4", "%p_b_skip"].map(String::from));
         }
         if matches!(bias, Bias::Band { bf16: true, .. }) {
-            b32s.extend(["%r_bw0", "%r_bw1", "%r_bw2", "%r_bw3", "%r_bu0", "%r_bu1"].map(String::from));
+            b32s.extend(["%r_bw0", "%r_bw1", "%r_bw2", "%r_bw3", "%r_bu0", "%r_bu1", "%r_bu2"].map(String::from));
             u16s.push("%uh_bias".into());
         }
         for slot in slots {
@@ -2617,22 +2617,6 @@ pub(super) fn emit_band_bias_tile(
                 format!("fma.rn.f32 %f_s{}, %f_bv1, {LOG2E}, %f_s{};", col0 + 1, col0 + 1),
             ]);
         };
-        let emit_v4_run = |body: &mut Vec<String>, start_col: u32, end_col: u32, ptr_base_col: u32| {
-            let mut c = start_col;
-            while c + 8 <= end_col {
-                let off = (c - ptr_base_col) * 2;
-                if off == 0 {
-                    body.push("ld.global.v4.b32 {%r_bw0, %r_bw1, %r_bw2, %r_bw3}, [%rd_sf_ptr];".into());
-                } else {
-                    body.push(format!("ld.global.v4.b32 {{%r_bw0, %r_bw1, %r_bw2, %r_bw3}}, [%rd_sf_ptr + {off}];"));
-                }
-                emit_pair(body, "%r_bw0", c);
-                emit_pair(body, "%r_bw1", c + 2);
-                emit_pair(body, "%r_bw2", c + 4);
-                emit_pair(body, "%r_bw3", c + 6);
-                c += 8;
-            }
-        };
         let emit_v2_at = |body: &mut Vec<String>, col: u32, ptr_base_col: u32| {
             let off = (col - ptr_base_col) * 2;
             if off == 0 {
@@ -2643,125 +2627,49 @@ pub(super) fn emit_band_bias_tile(
             emit_pair(body, "%r_bw0", col);
             emit_pair(body, "%r_bw1", col + 2);
         };
-        let emit_b32_at = |body: &mut Vec<String>, col: u32, ptr_base_col: u32| {
-            let off = (col - ptr_base_col) * 2;
-            if off == 0 {
-                body.push("ld.global.b32 %r_bw0, [%rd_sf_ptr];".into());
-            } else {
-                body.push(format!("ld.global.b32 %r_bw0, [%rd_sf_ptr + {off}];"));
-            }
-            emit_pair(body, "%r_bw0", col);
-        };
-        let emit_b16_at = |body: &mut Vec<String>, col: u32, ptr_base_col: u32| {
-            let off = (col - ptr_base_col) * 2;
-            if off == 0 {
-                body.push("ld.global.u16 %uh_bias, [%rd_sf_ptr];".into());
-            } else {
-                body.push(format!("ld.global.u16 %uh_bias, [%rd_sf_ptr + {off}];"));
-            }
-            body.extend([
-                "cvt.u32.u16 %r_bu0, %uh_bias;".into(),
-                "shl.b32 %r_bu0, %r_bu0, 16;".into(),
-                "mov.b32 %f_bv0, %r_bu0;".into(),
-                format!("fma.rn.f32 %f_s{col}, %f_bv0, {LOG2E}, %f_s{col};"),
-            ]);
-        };
-        if let Some(max_c0) = width.checked_sub(block_kv)
-            && block_kv >= 16
-            && block_kv.is_multiple_of(8)
+        if let Some(max_c0) = width.checked_sub(block_kv + 4)
+            && block_kv >= 8
+            && block_kv.is_multiple_of(4)
         {
+            // Zero-divergence convergent BF16 BandBias across all 8 two-byte alignments:
+            // requires `(row & 7) == 0` and `bias_c <= width - block_kv - 4` so
+            // `base8 = row + (bias_c & ~3) * 2` is 8-byte aligned and every
+            // `[base8 + k*8 .. +8)` for `k <= block_kv / 4` stays strictly within `[row, row + width*2)`.
             body.extend([
                 format!("setp.le.u32 %p_bias, %r_bias_c, {max_c0};"),
                 format!("@!%p_bias bra L_BAND_SCALAR_{slot};"),
-                "mul.wide.u32 %rd_sf, %r_bias_c, 2;".into(),
-                format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
-                "cvt.u32.u64 %r_b_al, %rd_sf_ptr;".into(),
-                "and.b32 %r_b_al, %r_b_al, 15;".into(),
+                format!("cvt.u32.u64 %r_b_al, {row};"),
+                "and.b32 %r_b_al, %r_b_al, 7;".into(),
                 "setp.eq.u32 %p_b_v4, %r_b_al, 0;".into(),
-                format!("@!%p_b_v4 bra L_BAND_AL8_{slot};"),
-            ]);
-            emit_v4_run(body, 0, block_kv, 0);
-            body.push(format!("bra L_BAND_DONE_{slot};"));
-
-            body.extend([
-                format!("L_BAND_AL8_{slot}:"),
-                "setp.eq.u32 %p_b_v4, %r_b_al, 8;".into(),
-                format!("@!%p_b_v4 bra L_BAND_AL12_{slot};"),
-            ]);
-            emit_v2_at(body, 0, 0);
-            emit_v4_run(body, 4, block_kv - 4, 0);
-            emit_v2_at(body, block_kv - 4, 0);
-            body.push(format!("bra L_BAND_DONE_{slot};"));
-
-            body.extend([
-                format!("L_BAND_AL12_{slot}:"),
-                "setp.eq.u32 %p_b_v4, %r_b_al, 12;".into(),
-                format!("@!%p_b_v4 bra L_BAND_AL4_{slot};"),
-            ]);
-            emit_b32_at(body, 0, 0);
-            emit_v4_run(body, 2, block_kv - 6, 0);
-            emit_v2_at(body, block_kv - 6, 0);
-            emit_b32_at(body, block_kv - 2, 0);
-            body.push(format!("bra L_BAND_DONE_{slot};"));
-
-            body.extend([
-                format!("L_BAND_AL4_{slot}:"),
-                "setp.eq.u32 %p_b_v4, %r_b_al, 4;".into(),
-                format!("@!%p_b_v4 bra L_BAND_ODD_{slot};"),
-            ]);
-            emit_b32_at(body, 0, 0);
-            emit_v2_at(body, 2, 0);
-            emit_v4_run(body, 6, block_kv - 2, 0);
-            emit_b32_at(body, block_kv - 2, 0);
-            body.push(format!("bra L_BAND_DONE_{slot};"));
-
-            // Odd 2-byte alignments (`%r_b_al ∈ {2, 6, 10, 14}`): peel col 0 (`u16`), advance pointer
-            // by 2 bytes to 4-byte alignment, issue `(block_kv/8 - 1)` 128-bit `v4.b32` loads, then
-            // peel tail edges + final col `block_kv - 1` (`u16`).
-            body.push(format!("L_BAND_ODD_{slot}:"));
-            emit_b16_at(body, 0, 0);
-            body.extend([
-                "add.u64 %rd_sf_ptr, %rd_sf_ptr, 2;".into(),
-                "setp.eq.u32 %p_b_v4, %r_b_al, 14;".into(),
-                format!("@!%p_b_v4 bra L_BAND_O2_{slot};"),
-            ]);
-            emit_v4_run(body, 1, block_kv - 7, 1);
-            emit_v2_at(body, block_kv - 7, 1);
-            emit_b32_at(body, block_kv - 3, 1);
-            emit_b16_at(body, block_kv - 1, 1);
-            body.push(format!("bra L_BAND_DONE_{slot};"));
-
-            body.extend([
-                format!("L_BAND_O2_{slot}:"),
-                "setp.eq.u32 %p_b_v4, %r_b_al, 2;".into(),
-                format!("@!%p_b_v4 bra L_BAND_O6_{slot};"),
-            ]);
-            emit_b32_at(body, 1, 1);
-            emit_v2_at(body, 3, 1);
-            emit_v4_run(body, 7, block_kv - 1, 1);
-            emit_b16_at(body, block_kv - 1, 1);
-            body.push(format!("bra L_BAND_DONE_{slot};"));
-
-            body.extend([
-                format!("L_BAND_O6_{slot}:"),
-                "setp.eq.u32 %p_b_v4, %r_b_al, 6;".into(),
-                format!("@!%p_b_v4 bra L_BAND_O10_{slot};"),
-            ]);
-            emit_v2_at(body, 1, 1);
-            emit_v4_run(body, 5, block_kv - 3, 1);
-            emit_b32_at(body, block_kv - 3, 1);
-            emit_b16_at(body, block_kv - 1, 1);
-            body.push(format!("bra L_BAND_DONE_{slot};"));
-
-            body.extend([
-                format!("L_BAND_O10_{slot}:"),
-                "setp.eq.u32 %p_b_v4, %r_b_al, 10;".into(),
                 format!("@!%p_b_v4 bra L_BAND_SCALAR_{slot};"),
+                "and.b32 %r_b_al, %r_bias_c, 3;".into(),
+                "sub.u32 %r_kv_tok, %r_bias_c, %r_b_al;".into(),
+                "mul.wide.u32 %rd_sf, %r_kv_tok, 2;".into(),
+                format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
+                "setp.ge.u32 %p_b_v4, %r_b_al, 2;".into(),
+                "and.b32 %r_b_al, %r_b_al, 1;".into(),
+                "shl.b32 %r_b_al, %r_b_al, 4;".into(),
+                "ld.global.v2.b32 {%r_bw0, %r_bw1}, [%rd_sf_ptr];".into(),
             ]);
-            emit_b32_at(body, 1, 1);
-            emit_v4_run(body, 3, block_kv - 5, 1);
-            emit_v2_at(body, block_kv - 5, 1);
-            emit_b16_at(body, block_kv - 1, 1);
+            let n_chunks = block_kv / 4;
+            for ch in 0..n_chunks {
+                let next_off = (ch + 1) * 8;
+                let (a0, a1, b0, b1) = if ch % 2 == 0 {
+                    ("%r_bw0", "%r_bw1", "%r_bw2", "%r_bw3")
+                } else {
+                    ("%r_bw2", "%r_bw3", "%r_bw0", "%r_bw1")
+                };
+                body.extend([
+                    format!("ld.global.v2.b32 {{{b0}, {b1}}}, [%rd_sf_ptr + {next_off}];"),
+                    format!("selp.b32 %r_bu0, {a1}, {a0}, %p_b_v4;"),
+                    format!("selp.b32 %r_bu1, {b0}, {a1}, %p_b_v4;"),
+                    format!("selp.b32 %r_bu2, {b1}, {b0}, %p_b_v4;"),
+                    format!("shf.r.clamp.b32 {a0}, %r_bu0, %r_bu1, %r_b_al;"),
+                    format!("shf.r.clamp.b32 {a1}, %r_bu1, %r_bu2, %r_b_al;"),
+                ]);
+                emit_pair(body, a0, ch * 4);
+                emit_pair(body, a1, ch * 4 + 2);
+            }
             body.extend([
                 format!("bra L_BAND_DONE_{slot};"),
                 format!("L_BAND_SCALAR_{slot}:"),

@@ -6430,51 +6430,65 @@ pub fn emit_mixed_sources_ptx_with_options(
             }
         }
         body.push("L_ffwd_p1:".into());
-        for s in 0..n_src {
-            let need_sc_s = s >= pre;
-            if need_sc_s {
-                body.push("mov.f32 %f_acc0, 0f00000000; mov.f32 %f_acc1, 0f00000000;".into());
-                body.push(format!("@!%p_active bra L_ffwd_wr_{s};"));
-                for h in 0..n_halves {
-                    let p0 = 2 * h;
-                    let p1 = p0 + 1;
-                    emit_unpack_pair(&mut body, &format!("%b_rv_{s}_{p0}"), &format!("%b_rv_{s}_{p1}"), &VS);
-                    for i in 0..4 {
-                        let qi = h * 4 + i;
-                        body.push(format!("mul.f32 %f_tmp, %f_rq{qi}, %f_kw; selp.f32 %f_tmp, 0f00000000, %f_tmp, %p_nz;"));
-                        body.push(format!("fma.rn.f32 %f_acc0, %f_v{i}, %f_v{i}, %f_acc0; fma.rn.f32 %f_acc1, %f_v{i}, %f_tmp, %f_acc1;"));
-                    }
-                }
-                body.push(format!("L_ffwd_wr_{s}:"));
-                emit_warp_sum(&mut body, "%f_acc0");
-                emit_warp_sum(&mut body, "%f_acc1");
-                body.push(format!("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_ffwd_sn_{s};"));
-                body.push(format!("mul.lo.u32 %r_off, %r_warp, {fwd_slots}; add.u32 %r_off, %r_off, {}; shl.b32 %r_off, %r_off, 2; add.u32 %r_saddr, %r_bred_base, %r_off;", s * 2));
-                body.push("st.shared.f32 [%r_saddr], %f_acc0; st.shared.f32 [%r_saddr + 4], %f_acc1;".into());
-                body.push(format!("L_ffwd_sn_{s}:"));
+        if opts.emit_stats {
+            body.push("mov.f32 %f_dq0, 0f00000000; mov.f32 %f_dq1, 0f00000000; mov.f32 %f_dq2, 0f00000000; mov.f32 %f_dq3, 0f00000000;".into());
+            if n_halves == 2 {
+                body.push("mov.f32 %f_dv0, 0f00000000; mov.f32 %f_dv1, 0f00000000; mov.f32 %f_dv2, 0f00000000; mov.f32 %f_dv3, 0f00000000;".into());
             }
         }
-        if opts.emit_stats {
-            body.push("mov.f32 %f_acc2, 0f00000000;".into());
-            body.push("@!%p_active bra L_ffwd_ssq_w;".into());
-            for h in 0..n_halves {
-                let p0 = 2 * h;
-                let p1 = p0 + 1;
-                body.push("mov.f32 %f_dq0, 0f00000000; mov.f32 %f_dq1, 0f00000000; mov.f32 %f_dq2, 0f00000000; mov.f32 %f_dq3, 0f00000000;".into());
-                for s in 0..n_src {
+        for s in 0..n_src {
+            let need_sc_s = s >= pre;
+            if need_sc_s || opts.emit_stats {
+                if need_sc_s {
+                    body.push("mov.f32 %f_acc0, 0f00000000; mov.f32 %f_acc1, 0f00000000;".into());
+                }
+                body.push(format!("@!%p_active bra L_ffwd_wr_{s};"));
+                if opts.emit_stats {
                     let s4 = s * 4;
                     if s4 == 0 {
                         body.push("ld.shared.f32 %f_om, [%r_st_base];".into());
                     } else {
                         body.push(format!("ld.shared.f32 %f_om, [%r_st_base + {s4}];"));
                     }
+                }
+                for h in 0..n_halves {
+                    let p0 = 2 * h;
+                    let p1 = p0 + 1;
                     emit_unpack_pair(&mut body, &format!("%b_rv_{s}_{p0}"), &format!("%b_rv_{s}_{p1}"), &VS);
-                    for i in 0..4 {
-                        body.push(format!("fma.rn.f32 %f_dq{i}, %f_om, %f_v{i}, %f_dq{i};"));
+                    if need_sc_s {
+                        for i in 0..4 {
+                            let qi = h * 4 + i;
+                            body.push(format!("mul.f32 %f_tmp, %f_rq{qi}, %f_kw; selp.f32 %f_tmp, 0f00000000, %f_tmp, %p_nz;"));
+                            body.push(format!("fma.rn.f32 %f_acc0, %f_v{i}, %f_v{i}, %f_acc0; fma.rn.f32 %f_acc1, %f_v{i}, %f_tmp, %f_acc1;"));
+                        }
+                    }
+                    if opts.emit_stats {
+                        let dst = if h == 0 { "%f_dq" } else { "%f_dv" };
+                        for i in 0..4 {
+                            body.push(format!("fma.rn.f32 {dst}{i}, %f_om, %f_v{i}, {dst}{i};"));
+                        }
                     }
                 }
+                body.push(format!("L_ffwd_wr_{s}:"));
+                if need_sc_s {
+                    emit_warp_sum(&mut body, "%f_acc0");
+                    emit_warp_sum(&mut body, "%f_acc1");
+                    body.push(format!("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_ffwd_sn_{s};"));
+                    body.push(format!("mul.lo.u32 %r_off, %r_warp, {fwd_slots}; add.u32 %r_off, %r_off, {}; shl.b32 %r_off, %r_off, 2; add.u32 %r_saddr, %r_bred_base, %r_off;", s * 2));
+                    body.push("st.shared.f32 [%r_saddr], %f_acc0; st.shared.f32 [%r_saddr + 4], %f_acc1;".into());
+                    body.push(format!("L_ffwd_sn_{s}:"));
+                }
+            }
+        }
+        if opts.emit_stats {
+            body.push("mov.f32 %f_acc2, 0f00000000;".into());
+            body.push("@!%p_active bra L_ffwd_ssq_w;".into());
+            for i in 0..4 {
+                body.push(format!("fma.rn.f32 %f_acc2, %f_dq{i}, %f_dq{i}, %f_acc2;"));
+            }
+            if n_halves == 2 {
                 for i in 0..4 {
-                    body.push(format!("fma.rn.f32 %f_acc2, %f_dq{i}, %f_dq{i}, %f_acc2;"));
+                    body.push(format!("fma.rn.f32 %f_acc2, %f_dv{i}, %f_dv{i}, %f_acc2;"));
                 }
             }
             body.push("L_ffwd_ssq_w:".into());

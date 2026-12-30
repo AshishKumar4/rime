@@ -352,7 +352,14 @@ impl Stage4GemmPlan {
                 && whole
                 && self.req.groups == 1
                 && matches!(self.req.gather_mode, GemmGatherMode::None));
+        let sm103_large_bf16_on_rime = matches!(self.target_sm, TargetSm::Sm103a)
+            && matches!(self.req.kind, GemmKernelKind::Dense)
+            && matches!(self.req.output_dtype, GemmOutputDType::Bf16)
+            && self.req.m >= 2048
+            && self.req.n >= 1024
+            && self.req.k >= 1024;
         rime_ptx::codegen::cost::is_plain_bf16_dense_deferred_target(self.target_sm)
+            && !sm103_large_bf16_on_rime
             && is_plain_kind
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)

@@ -4004,11 +4004,20 @@ pub const fn is_plain_bf16_dense_deferred_target(target_sm: rime_facts::TargetSm
 }
 
 /// Whether an unhooked dense BF16 request defers to the native reference library on `facts`.
+/// On `sm_103a`, large compute-bound BF16-output training products (`M >= 2048, N >= 1024, K >= 1024`)
+/// stay on Rime's faster 2-CTA persistent schedule; smaller/skinny or FP32-output products still defer.
 pub const fn is_plain_bf16_dense_deferred_request(
     req: &GemmPlanRequest,
     facts: &NvidiaTargetFacts,
 ) -> bool {
+    let sm103_large_bf16_on_rime = matches!(facts.target_sm, rime_facts::TargetSm::Sm103a)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.output_dtype, GemmOutputDType::Bf16)
+        && req.m >= 2048
+        && req.n >= 1024
+        && req.k >= 1024;
     is_plain_bf16_dense_deferred_target(facts.target_sm)
+        && !sm103_large_bf16_on_rime
         && matches!(req.kind, GemmKernelKind::Dense)
         && matches!(req.dtype, MmaDType::Bf16)
         && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
@@ -5726,7 +5735,8 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             0
         };
-        let in_flight_k = eff_stages.saturating_mul(plan.tile_k).min(red_k);
+        let in_flight_cap = req.dtype.tcgen05_k().saturating_mul(16).max(plan.tile_k);
+        let in_flight_k = eff_stages.saturating_mul(plan.tile_k).min(red_k).min(in_flight_cap);
         let padded_k = k_steps.saturating_mul(plan.tile_k);
         (ring_starved, sw_tile_key, padded_k, std::cmp::Reverse(in_flight_k), k_steps)
     };
@@ -5957,7 +5967,7 @@ fn rank_dense_gemm_tiles_pass(
             req, *facts, b_layout.0, b_layout.1,
         ) && matches!(tile_m, 8 | 16 | 32 | 64);
         let clusters: &[u32] = if wasa_tile {
-            if tile_m == 8 { &[1] } else { &[1, 2] }
+            if req.requested_tile_n == 256 { &[2] } else { &[1] }
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && tile_m == 128
             && matches!(req.kind, GemmKernelKind::Dense)
@@ -5983,10 +5993,8 @@ fn rank_dense_gemm_tiles_pass(
         let n_iter: Vec<u32> = if wasa_tile {
             if req.requested_tile_n > 0 {
                 vec![req.requested_tile_n]
-            } else if tile_m == 8 {
-                vec![128]
             } else {
-                vec![128, 256]
+                vec![128]
             }
         } else {
             sides(req.requested_tile_n, n_step, max_n).collect()
@@ -16539,12 +16547,12 @@ mod tests {
         );
 
         // 9. Skewed multi-group quantized MoE (`M=4096, G=128`, mean=32 rows/group): 4-quantile
-        //    tile skew + L2-overflow DRAM weight re-reads select `tile_m=64, cta_group=2,
-        //    tile_n=256` over `tile_m=32` on both NVFP4 and MXFP8, while `M=512` and `M=8` stay
-        //    on skinny weight-first tiles (`(8, 128)` or `(16, 256)`).
+        //    tile skew + L2-overflow DRAM weight re-reads select `tile_m=64, cl=1, tile_n=128,
+        //    tile_k=256` (2 CTAs/SM, zero cluster lockstep stalls) over `tile_m=32` on both NVFP4
+        //    and MXFP8, while `M=512` and `M=8` stay on skinny `(8|16, 128)` weight-first tiles.
         for (m, n, dtype, scale_mode, exact_pair) in [
-            (4096u32, 2304u32, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, Some((64u32, 256u32))),
-            (4096, 2304, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, Some((64, 256))),
+            (4096u32, 2304u32, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, Some((64u32, 128u32))),
+            (4096, 2304, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, Some((64, 128))),
             (512, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, None),
             (8, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, None),
         ] {
@@ -16582,8 +16590,8 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!((lp.tile_m, lp.tile_n), (8, 128) | (16, 256)),
-                    "B300 MoE {dtype:?} M={m} G=128 should select skinny (8,128) or (16,256), got {lp:?}",
+                    matches!((lp.tile_m, lp.tile_n), (8, 128) | (16, 128)),
+                    "B300 MoE {dtype:?} M={m} G=128 should select skinny (8|16,128), got {lp:?}",
                 );
             }
         }

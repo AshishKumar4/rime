@@ -16986,7 +16986,8 @@ pub(crate) mod tests {
             };
             let emitted = emit_attention_ptx(&bf16_spec)
                 .expect("Blackwell BF16 Bias::Band forward must certify");
-            assert!(emitted.ptx_text.contains("ld.global.v4.b32"));
+            assert!(emitted.ptx_text.contains("ld.global.v2.b32"));
+            assert!(emitted.ptx_text.contains("shf.r.clamp.b32"));
             assert!(emitted.ptx_text.contains("ld.global.u16 %uh_bias"));
             let tma_qkv = |buf: usize, rows: usize| ParamVal::Tma3d {
                 buf,

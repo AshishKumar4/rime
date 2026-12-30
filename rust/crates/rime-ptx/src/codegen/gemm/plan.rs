@@ -4338,30 +4338,18 @@ fn plan_block_scaled_was_a_gmm(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         (2u32, 256u32)
-    } else if requested_cluster == 1 || req.requested_tile_n == 128 || tile_m == 8 {
+    } else if requested_cluster == 1 || req.requested_tile_n == 128 || tile_m == 8 || req.requested_tile_n == 0 {
         if req.requested_tile_n > 0 && req.requested_tile_n != 128 {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         (1u32, 128u32)
-    } else if req.requested_tile_n > 0 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    } else if req.n >= 256 {
-        (2u32, 256u32)
     } else {
-        (1u32, 128u32)
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
     };
     let local_m = tile_m / cta_group;
     let is_fp4 = req.dtype.is_block_scaled_fp4();
     let tile_k = if req.requested_tile_k > 0 {
         req.requested_tile_k
-    } else if is_fp4 {
-        if req.k > 256 {
-            512
-        } else if req.k > 128 {
-            256
-        } else {
-            128
-        }
     } else if req.k > 128 {
         256
     } else {
