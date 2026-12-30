@@ -1193,6 +1193,8 @@ impl<'t, 'm> Parser<'t, 'm> {
                     Attr::Dict(fields) if name == "channel_handle" => {
                         let handle = fields.iter().find(|(field, _)| field == "handle");
                         flat.extend(handle.map(|(_, handle)| ("channel_id".into(), *handle)));
+                        let kind = fields.iter().find(|(field, _)| field == "type");
+                        flat.extend(kind.map(|(_, kind)| ("channel_type".into(), *kind)));
                     }
                     Attr::Dict(fields) if name.ends_with("dimension_numbers") => flat.extend(fields.iter().cloned()),
                     _ => flat.push((name, attr)),

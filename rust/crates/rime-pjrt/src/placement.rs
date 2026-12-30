@@ -46,10 +46,10 @@ pub(super) fn unplanned(why: PlanError) -> Error {
 }
 
 pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], ranks: u32) -> Result<Schedule, Error> {
-    // Only a permutation's source/destination roles and a singleton group
-    // change a rank's recorded accesses. EP and FSDP usually need one plan.
+    // Only a permutation's source/destination roles and a group's size (singleton vs multi-rank,
+    // and uneven multi-rank `Action::Peer` word buffers) change a rank's recorded accesses.
     let mut roles = vec![Vec::new(); ranks as usize];
-    fn groups(steps: &[Step], roles: &mut [Vec<(bool, bool, bool)>]) {
+    fn groups(steps: &[Step], roles: &mut [Vec<(usize, bool, bool)>]) {
         for step in steps {
             match &step.action {
                 Action::Loop { steps, .. } => groups(steps, roles),
@@ -59,7 +59,7 @@ pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], rank
                         for (nth, &rank) in group.iter().enumerate() {
                             let sends = from.is_empty() || from.contains(&Some(nth));
                             let gets = from.is_empty() || from[nth].is_some();
-                            roles[rank as usize].push((group.len() > 1, sends, gets));
+                            roles[rank as usize].push((group.len(), sends, gets));
                         }
                     }
                 }
