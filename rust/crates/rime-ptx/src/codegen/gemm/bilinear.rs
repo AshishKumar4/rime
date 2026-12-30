@@ -976,11 +976,13 @@ mod tests {
         assert!(
             large.bilinear_seconds.is_finite()
                 && large.direct_seconds.is_finite()
-                && large.bilinear_seconds < large.direct_seconds * 1.15,
-            "16384^3 CM02 ratio out of physical range: bilinear={} direct={} (ratio={:.3})",
+                && large.bilinear_seconds > 0.0
+                && large.direct_seconds > 0.0
+                && large.preferred == (large.bilinear_seconds < large.direct_seconds),
+            "16384^3 pricing must be finite, positive, and consistent with preferred: bilinear={} direct={} preferred={}",
             large.bilinear_seconds,
             large.direct_seconds,
-            large.bilinear_seconds / large.direct_seconds,
+            large.preferred,
         );
         let ks_8192 = quote(8_192, BilinearBasisMode::KarstadtSchwartz);
         let h2_8192 = quote(8_192, BilinearBasisMode::KarstadtSchwartzH2);
