@@ -469,7 +469,8 @@ impl PlannedTensor {
     }
 }
 
-/// One step in execution order with its operand/result tensor indices and producer names.
+/// One step in execution order with its operand/result tensor indices, producer names, and
+/// collective metadata (for `"exchange"` steps).
 #[pyclass(name = "PlannedStep", module = "_rime", frozen)]
 pub struct PlannedStep {
     #[pyo3(get)]
@@ -481,6 +482,11 @@ pub struct PlannedStep {
     #[pyo3(get)]
     name: Option<String>,
     write_names: Py<PyTuple>,
+    #[pyo3(get)]
+    collective: Option<&'static str>,
+    replica_groups: Py<PyTuple>,
+    #[pyo3(get)]
+    overlaps_compute: bool,
 }
 
 #[pymethods]
@@ -509,6 +515,11 @@ impl PlannedStep {
     fn write_names(&self, py: Python<'_>) -> Py<PyTuple> {
         self.write_names.clone_ref(py)
     }
+
+    #[getter]
+    fn replica_groups(&self, py: Python<'_>) -> Py<PyTuple> {
+        self.replica_groups.clone_ref(py)
+    }
 }
 
 impl PlannedStep {
@@ -519,20 +530,40 @@ impl PlannedStep {
         let data_reads = PyTuple::new(py, &step.data_reads)?.unbind();
         let fills = PyTuple::new(py, &step.fills)?.unbind();
         let write_names = PyTuple::new(py, &step.write_names)?.unbind();
+        let groups: Vec<Py<PyTuple>> = step
+            .replica_groups
+            .iter()
+            .map(|group| Ok(PyTuple::new(py, group)?.unbind()))
+            .collect::<PyResult<_>>()?;
+        let replica_groups = PyTuple::new(py, groups)?.unbind();
         Py::new(
             py,
-            Self { kind: step.kind, reads, writes, data_reads, fills, name, write_names },
+            Self {
+                kind: step.kind,
+                reads,
+                writes,
+                data_reads,
+                fills,
+                name,
+                write_names,
+                collective: step.collective,
+                replica_groups,
+                overlaps_compute: step.overlaps_compute,
+            },
         )
     }
 }
 
-/// A counted/dynamic loop spanning `[start, end]` with its stacked state lifetimes.
+/// A counted/dynamic loop spanning `[start, end]` with its static trip count (where known) and
+/// stacked state lifetimes.
 #[pyclass(name = "PlannedLoop", module = "_rime", frozen)]
 pub struct PlannedLoop {
     #[pyo3(get)]
     start: usize,
     #[pyo3(get)]
     end: usize,
+    #[pyo3(get)]
+    trip_count: Option<u32>,
     stacked: Py<PyTuple>,
     stack_lifetimes: Py<PyTuple>,
 }
@@ -559,7 +590,10 @@ impl PlannedLoop {
             .map(|life| TensorLifetime::from_rust(py, life))
             .collect::<PyResult<_>>()?;
         let stack_lifetimes = PyTuple::new(py, lives)?.unbind();
-        Py::new(py, Self { start: lp.start, end: lp.end, stacked, stack_lifetimes })
+        Py::new(
+            py,
+            Self { start: lp.start, end: lp.end, trip_count: lp.trip_count, stacked, stack_lifetimes },
+        )
     }
 }
 
@@ -919,7 +953,18 @@ fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<ri
                 let map = as_mapping(py, &seq.get_item(si)?, &what)?;
                 check_allowed_keys(
                     &map,
-                    &["kind", "reads", "writes", "data_reads", "fills", "name", "write_names"],
+                    &[
+                        "kind",
+                        "reads",
+                        "writes",
+                        "data_reads",
+                        "fills",
+                        "name",
+                        "write_names",
+                        "collective",
+                        "replica_groups",
+                        "overlaps_compute",
+                    ],
                     &what,
                 )?;
                 let kind_raw = match get_opt(py, &map, "kind")? {
@@ -976,7 +1021,29 @@ fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<ri
                         None => vec![None; writes.len()],
                     },
                 };
-                out.push(rime_pjrt::plan::Said { kind, reads, writes, data_reads, fills, write_names });
+                let collective = match get_opt(py, &map, "collective")? {
+                    Some(v) => match extract_opt_str(&v, &format!("{what}.collective"))? {
+                        Some(raw) => Some(rime_pjrt::plan::collective_kind(&raw).ok_or_else(|| {
+                            val_err(format!("unknown collective kind {raw:?} in {what}"))
+                        })?),
+                        None => None,
+                    },
+                    None => None,
+                };
+                let replica_groups = match get_opt(py, &map, "replica_groups")? {
+                    Some(v) => extract_seq(py, &v, &format!("{what}.replica_groups"), |g, label| {
+                        extract_seq(py, g, label, extract_uint::<u32>)
+                    })?,
+                    None => Vec::new(),
+                };
+                let overlaps_compute = match get_opt(py, &map, "overlaps_compute")? {
+                    Some(v) => extract_bool(&v, &format!("{what}.overlaps_compute"))?,
+                    None => false,
+                };
+                out.push(rime_pjrt::plan::Said {
+                    kind, reads, writes, data_reads, fills, write_names,
+                    collective, replica_groups, overlaps_compute,
+                });
             }
             out
         }
@@ -1103,7 +1170,11 @@ fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<ri
             for li in 0..len {
                 let what = format!("loops[{li}]");
                 let map = as_mapping(py, &seq.get_item(li)?, &what)?;
-                check_allowed_keys(&map, &["start", "end", "stacked", "stack_lifetimes"], &what)?;
+                check_allowed_keys(
+                    &map,
+                    &["start", "end", "trip_count", "stacked", "stack_lifetimes"],
+                    &what,
+                )?;
                 let start = match get_opt(py, &map, "start")? {
                     Some(s) => extract_uint::<usize>(&s, &format!("{what}.start"))?,
                     None => return Err(val_err(format!("{what} missing required key 'start'"))),
@@ -1111,6 +1182,10 @@ fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<ri
                 let end = match get_opt(py, &map, "end")? {
                     Some(e) => extract_uint::<usize>(&e, &format!("{what}.end"))?,
                     None => return Err(val_err(format!("{what} missing required key 'end'"))),
+                };
+                let trip_count = match get_opt(py, &map, "trip_count")? {
+                    Some(t) if !t.is_none() => Some(extract_uint::<u32>(&t, &format!("{what}.trip_count"))?),
+                    _ => None,
                 };
                 let stacked = match get_opt(py, &map, "stacked")? {
                     Some(s) => extract_seq(py, &s, &format!("{what}.stacked"), extract_uint::<usize>)?,
@@ -1133,7 +1208,7 @@ fn parse_plan_records(py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<ri
                         lives
                     }
                 };
-                out.push(rime_pjrt::plan::Looped { start, end, stacked, stack_lifetimes });
+                out.push(rime_pjrt::plan::Looped { start, end, trip_count, stacked, stack_lifetimes });
             }
             out
         }
