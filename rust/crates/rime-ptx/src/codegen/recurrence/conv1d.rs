@@ -964,7 +964,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
                 body.push(format!("fma.rn.f32 %f_ss, {a}, {a}, %f_ss;"));
             }
             emit_head_sum(&mut body, sum, "%f_ss", "%f_tot", threads);
-            emit_inverse_norm(&mut body, "%f_tot", spec.norm_eps_bits, req.accurate);
+            emit_inverse_norm(&mut body, "%f_inv", "%f_tot", spec.norm_eps_bits, req.accurate);
             for a in &pre {
                 body.push(format!("mul.f32 {a}, {a}, %f_inv;"));
             }
@@ -1228,7 +1228,7 @@ fn emit_token_gradient(
             body.push(format!("fma.rn.f32 %f_ss, {a}, {a}, %f_ss;"));
         }
         emit_head_sum(body, sum, "%f_ss", "%f_tot", layout.threads);
-        emit_inverse_norm(body, "%f_tot", spec.norm_eps_bits, spec.req.accurate);
+        emit_inverse_norm(body, "%f_inv", "%f_tot", spec.norm_eps_bits, spec.req.accurate);
         for a in act {
             body.push(format!("mul.f32 {a}, {a}, %f_inv;"));
         }
