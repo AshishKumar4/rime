@@ -13313,9 +13313,13 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
     let map_mlir = r#""builtin.module"() ({
       "func.func"() <{sym_name = "scale_add", function_type = (tensor<f32>, tensor<f32>) -> tensor<f32>}> ({
       ^bb0(%u: tensor<f32>, %v: tensor<f32>):
-        %two = "stablehlo.constant"() <{value = dense<2.0> : tensor<f32>}> : () -> tensor<f32>
-        %p = "stablehlo.multiply"(%u, %two) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-        %s = "stablehlo.add"(%p, %v) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+        %s = "stablehlo.map"(%u, %v) <{dimensions = array<i64>}> ({
+        ^bb0(%mu: tensor<f32>, %mv: tensor<f32>):
+          %two = "stablehlo.constant"() <{value = dense<2.0> : tensor<f32>}> : () -> tensor<f32>
+          %p = "stablehlo.multiply"(%mu, %two) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          %sum = "stablehlo.add"(%p, %mv) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%sum) : (tensor<f32>) -> ()
+        }) : (tensor<f32>, tensor<f32>) -> tensor<f32>
         "func.return"(%s) : (tensor<f32>) -> ()
       }) : () -> ()
       "func.func"() <{sym_name = "main", function_type = (tensor<4x8xf32>, tensor<4x8xi32>, tensor<f32>) -> (tensor<4x8xf32>, tensor<f32>)}> ({

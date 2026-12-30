@@ -1936,11 +1936,12 @@ impl Builder {
                 let [block] = blocks.as_slice() else {
                     return invalid("stablehlo.map has no region of one block");
                 };
-                let block_args = &self.module.blocks[*block].args;
+                let block = *block;
+                let block_args = self.module.blocks[block].args.clone();
                 if block_args.len() != ins.len() {
                     return misshapen();
                 }
-                for (&arg_id, inp) in block_args.iter().zip(ins) {
+                for (arg_id, inp) in block_args.into_iter().zip(ins) {
                     if !self.is_tensor_value(arg_id) {
                         return misshapen();
                     }
@@ -1949,25 +1950,23 @@ impl Builder {
                         return misshapen();
                     }
                 }
-                let Some(&last_op) = self.module.blocks[*block].ops.last() else {
+                let Some(&last_op) = self.module.blocks[block].ops.last() else {
                     return invalid("stablehlo.map computation returns nothing");
                 };
                 if !matches!(self.module.ops[last_op].name.as_str(), "stablehlo.return" | "func.return") {
                     return invalid(format!("stablehlo.map computation ends in {}", self.module.ops[last_op].name));
                 }
-                let [ret_id] = self.module.ops[last_op].operands.as_slice() else {
+                let &[ret_id] = self.module.ops[last_op].operands.as_slice() else {
                     return misshapen();
                 };
-                if !self.is_tensor_value(*ret_id)
-                    || self.shape(self.module.values[*ret_id])?.as_ref() != Some(&Shape::scalar(out.element))
+                let ret_ty = self.module.values[ret_id];
+                if !self.is_tensor_value(ret_id)
+                    || self.shape(ret_ty)?.as_ref() != Some(&Shape::scalar(out.element))
                 {
                     return misshapen();
                 }
-                if rank > 0
-                    && let Some(other) = self.other_than_each(op)
-                {
-                    return Ok(Op::Unknown(format!("{name} by {other}")));
-                }
+                // Record the map region directly so nested `stablehlo.map` (inline or via
+                // `func.call`) lowers inner-first in `lower_maps` before lifted-op validation.
                 let map_body = self.region(op, 0)?;
                 self.pending_map = Some(map_body);
                 return Ok(Op::Unknown(name.into()));
@@ -3472,7 +3471,13 @@ fn lower_maps(
             return None;
         }
         let mut env: HashMap<Value, Value> = body_args.into_iter().zip(args.iter().copied()).collect();
-        let resolve = |program: &mut Program, ctx: &mut MapLift<'_>, v: Value, out: &mut Vec<Node>| -> Option<Value> {
+        fn resolve(
+            program: &mut Program,
+            env: &HashMap<Value, Value>,
+            ctx: &mut MapLift<'_>,
+            v: Value,
+            out: &mut Vec<Node>,
+        ) -> Option<Value> {
             if let Some(&mapped) = env.get(&v) {
                 return Some(mapped);
             }
@@ -3498,13 +3503,13 @@ fn lower_maps(
             });
             ctx.scalar_bcasts.insert(v, fresh);
             Some(fresh)
-        };
+        }
         let count: u64 = ctx.target_dims.iter().product();
         for node in body_nodes {
             if let Op::Call { function } = node.op {
                 let mut call_args = Vec::with_capacity(node.operands.len());
                 for op_v in node.operands {
-                    call_args.push(resolve(program, ctx, op_v, out)?);
+                    call_args.push(resolve(program, &env, ctx, op_v, out)?);
                 }
                 if node.results.len() != 1 {
                     return None;
@@ -3519,7 +3524,7 @@ fn lower_maps(
             }
             let mut operands = Vec::with_capacity(node.operands.len());
             for op_v in node.operands {
-                operands.push(resolve(program, ctx, op_v, out)?);
+                operands.push(resolve(program, &env, ctx, op_v, out)?);
             }
             let lifted_op = match node.op {
                 Op::Constant(lit) => {
@@ -3558,7 +3563,7 @@ fn lower_maps(
             }
             out.push(Node { op: lifted_op, operands, results, captures: Vec::new() });
         }
-        resolve(program, ctx, body_results[0], out)
+        resolve(program, &env, ctx, body_results[0], out)
     }
 
     // Validate calls for acyclicity first, then compute a post-order traversal including `maps`
