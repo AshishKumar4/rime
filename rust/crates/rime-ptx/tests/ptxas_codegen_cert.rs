@@ -1188,7 +1188,7 @@ ptxas: &Path, version: Version) -> Report {
             for bf16 in [false, true] {
                 let dspec = AttentionCodegenSpec {
                     symbol: format!(
-                        "rime_attn_fwd_decode_band{}_carried_{sm:?}",
+                        "rime_attn_fwd_decode_band{}_carried_{sm:?}_cutlass",
                         if bf16 { "_bf16" } else { "" }
                     ),
                     target_sm: sm,
@@ -5504,6 +5504,99 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
         })
         .unwrap();
         check_clean_cubin(tag, &bdir, sm, &bdir.module.kernels[0].name, ptxas, &scratch, &mut report);
+    }
+    // Blackwell striped `LDG.E.128` vector FlashDecoding with BF16 `BandBias` + `Sinks::Query` + `_cutlass`
+    // (`gqa=3`, `Hq=24, Hkv=8, D=128`, `page_size=64`) and Split-K `BatchedGemm` (`B=3, M=64, N=64, K=4608`).
+    for sm in [TargetSm::Sm100a, TargetSm::Sm103a] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let vband = rime_ptx::codegen::attention::decode::emit_flash_decode_direct_ptx_with_options(
+            FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: AttentionPlanRequest {
+                    kind: AttentionScheduleKind::DecodeDirect,
+                    dtype: MmaDType::Bf16,
+                    batch: 64,
+                    seq_q: 1,
+                    seq_kv: 1024,
+                    num_q_heads: 24,
+                    num_kv_heads: 8,
+                    head_dim: 128,
+                    value_dim: 128,
+                    page_size: 64,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    has_sinks: true,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: true,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 1,
+                    keeps_probabilities: false,
+                    staged_key_bytes: 0,
+                    values_in_key: false,
+                    makes: GRADIENTS_MADE,
+                    split_grads: false,
+                },
+                kv_head_major_pages: true,
+                has_spans: true,
+            },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions {
+                query_sinks: true,
+                band_bias: Some(rime_ptx::codegen::attention::decode::DecodeBandBias {
+                    width: 1024,
+                    rows: true,
+                    heads: true,
+                    queries: true,
+                    origin_rows: true,
+                    bf16: true,
+                }),
+            },
+            facts,
+        )
+        .unwrap();
+        check_clean_cubin(
+            "attn_decode_direct_bf16_band_qsinks_cutlass",
+            &vband,
+            sm,
+            &vband.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
+        let bg_sp = rime_ptx::codegen::gemm::emit_batched_gemm_ptx_with_facts(
+            rime_ptx::codegen::gemm::BatchedGemmSpec {
+                target_sm: sm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                batch: 3,
+                m: 64,
+                n: 64,
+                k: 4608,
+                a_km: false,
+                b_kn: false,
+                accumulate: false,
+                uses_pdl: false,
+                accurate: false,
+            },
+            facts,
+        )
+        .unwrap();
+        check_clean_cubin(
+            "bgemm_bf16_f32_splitk_3x64x64x4608",
+            &bg_sp,
+            sm,
+            &bg_sp.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
     }
     // QSA's selection packed as bits (row 20095), bare and with each query's own run and the documents' ids.
     for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {

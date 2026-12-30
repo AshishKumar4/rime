@@ -55,6 +55,25 @@ pub struct FlashDecodeSpec {
     pub has_spans: bool,
 }
 
+/// Band bias surface descriptor for Stage 4 vector FlashDecoding (`FlashDecodeOptions::band_bias`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DecodeBandBias {
+    pub width: u32,
+    pub rows: bool,
+    pub heads: bool,
+    pub queries: bool,
+    pub origin_rows: bool,
+    pub bf16: bool,
+}
+
+/// Extended surface options for Stage 4 vector FlashDecoding (`DecodeDirect` and `DecodeSplitKv`):
+/// per-query sinks (`[B, Sq, Hq]`) and additive `BandBias` (`[B|1, Hq|1, Sq|1, width]` F32 or BF16).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FlashDecodeOptions {
+    pub query_sinks: bool,
+    pub band_bias: Option<DecodeBandBias>,
+}
+
 /// Emits 16B-vectorized (`LDG.E.128`) unpack of 4× `b32` words (`src[0..4]`) into FP32
 /// registers (`%f_u0..%f_u7` for BF16/F16, `%f_u0..%f_u3` for F32).
 fn emit_unpack_ldg128_to_f32_from(body: &mut Vec<String>, io_dtype: ReductionIoDType, src: [&str; 4]) {
@@ -137,12 +156,20 @@ pub fn plan_flash_decode_split_kv_with_facts(
     spec: FlashDecodeSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
+    plan_flash_decode_split_kv_with_options(spec, FlashDecodeOptions::default(), facts)
+}
+
+pub fn plan_flash_decode_split_kv_with_options(
+    spec: FlashDecodeSpec,
+    opts: FlashDecodeOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeSplitKv)
         || facts.target_sm != spec.target_sm
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    plan_flash_decode_core(spec, facts, false)
+    plan_flash_decode_core(spec, opts, facts, false)
 }
 
 /// Emits GQA-packed FlashDecoding Split-KV kernel using caller-supplied hardware facts.
@@ -150,12 +177,20 @@ pub fn emit_flash_decode_split_kv_ptx_with_facts(
     spec: FlashDecodeSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    emit_flash_decode_split_kv_ptx_with_options(spec, FlashDecodeOptions::default(), facts)
+}
+
+pub fn emit_flash_decode_split_kv_ptx_with_options(
+    spec: FlashDecodeSpec,
+    opts: FlashDecodeOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeSplitKv)
         || facts.target_sm != spec.target_sm
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
-    emit_flash_decode_core(spec, facts, false)
+    emit_flash_decode_core(spec, opts, facts, false)
 }
 
 /// Emits fused single-launch direct FlashDecoding kernel (`kv_splits = 1`, direct normalized
@@ -175,12 +210,20 @@ pub fn plan_flash_decode_direct_with_facts(
     spec: FlashDecodeSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
+    plan_flash_decode_direct_with_options(spec, FlashDecodeOptions::default(), facts)
+}
+
+pub fn plan_flash_decode_direct_with_options(
+    spec: FlashDecodeSpec,
+    opts: FlashDecodeOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeDirect)
         || facts.target_sm != spec.target_sm
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    plan_flash_decode_core(spec, facts, true)
+    plan_flash_decode_core(spec, opts, facts, true)
 }
 
 /// Emits fused single-launch direct FlashDecoding kernel using caller-supplied hardware facts.
@@ -188,23 +231,38 @@ pub fn emit_flash_decode_direct_ptx_with_facts(
     spec: FlashDecodeSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    emit_flash_decode_direct_ptx_with_options(spec, FlashDecodeOptions::default(), facts)
+}
+
+pub fn emit_flash_decode_direct_ptx_with_options(
+    spec: FlashDecodeSpec,
+    opts: FlashDecodeOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeDirect)
         || facts.target_sm != spec.target_sm
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
-    emit_flash_decode_core(spec, facts, true)
+    emit_flash_decode_core(spec, opts, facts, true)
 }
 
 /// Shared emission-free planner for both `DecodeSplitKv` (`is_direct = false`) and
 /// `DecodeDirect` (`is_direct = true`).
 fn plan_flash_decode_core(
     spec: FlashDecodeSpec,
+    opts: FlashDecodeOptions,
     facts: NvidiaTargetFacts,
     is_direct: bool,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+    }
+    if opts.query_sinks && !spec.req.has_sinks {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if opts.band_bias.is_some_and(|b| b.width == 0) {
+        return Err(AttentionPlanError::InvalidDimensions);
     }
     let plan = derive_vector_decode_plan(spec.req, facts)?;
     let req = spec.req;
@@ -218,9 +276,28 @@ fn plan_flash_decode_core(
     let mode_tag = if is_direct { "direct" } else { "split" };
     let hm_tag = if spec.kv_head_major_pages { "_hm" } else { "" };
     let spn_tag = if spec.has_spans { "_spn" } else { "" };
+    let sink_tag = if !req.has_sinks {
+        ""
+    } else if opts.query_sinks {
+        "_qsnk"
+    } else {
+        "_sink"
+    };
+    let band_tag = match opts.band_bias {
+        None => String::new(),
+        Some(bb) => format!(
+            "_band{}_{}{}{}{}{}",
+            bb.width,
+            u8::from(bb.rows),
+            u8::from(bb.heads),
+            u8::from(bb.queries),
+            u8::from(bb.origin_rows),
+            if bb.bf16 { "b" } else { "f" },
+        ),
+    };
 
     let spec_key = format!(
-        "rime_attn_decode_{mode_tag}{hm_tag}{spn_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}_{}",
+        "rime_attn_decode_{mode_tag}{hm_tag}{spn_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         req.num_kv_heads,
         plan.gqa_ratio,
@@ -231,15 +308,29 @@ fn plan_flash_decode_core(
         plan.page_size,
         mask_tag,
         if req.softcap { "_cap" } else { "" },
-        if req.has_sinks { "_sink" } else { "" },
+        sink_tag,
+        band_tag,
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         arch,
     );
-    let kernel_name = crate::codegen::ir::kernel_symbol(
+    let base_name = crate::codegen::ir::kernel_symbol(
         &format!("rime_attn_decode_{}", spec.io_dtype.tag()),
         &spec_key,
     );
+    let elem_b = spec.io_dtype.element_bytes();
+    let kernel_name = if matches!(
+        spec.target_sm,
+        TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+    ) && (req.head_dim * elem_b).is_multiple_of(16)
+        && (req.value_dim * elem_b).is_multiple_of(16)
+        && req.head_dim <= 256
+        && req.value_dim <= 256
+    {
+        format!("{base_name}_cutlass")
+    } else {
+        base_name
+    };
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
@@ -354,13 +445,60 @@ fn plan_flash_decode_core(
         arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
+    if let Some(bb) = opts.band_bias {
+        let own = |yes: bool, dim: DimConstraint| if yes { dim } else { DimConstraint::Fixed(1) };
+        let b_mask = if bb.bf16 { dtype_bit(BufferDType::Bf16) } else { f32_mask };
+        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: b_mask,
+            rank: Some(4),
+            dims: [
+                own(bb.rows, eq_b),
+                own(bb.heads, eq_hq),
+                own(bb.queries, eq_sq),
+                DimConstraint::Fixed(bb.width.into()),
+                d_any,
+            ],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+
+        params.push(PtxParam {
+            name: "p_band_origins".into(),
+            kind: PtxParamKind::Scalar(PtxType::U64),
+        });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: s32_mask,
+            rank: Some(2),
+            dims: [own(bb.origin_rows, eq_b), eq_sq, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
     if req.has_sinks {
         params.push(PtxParam {
             name: "p_sinks".into(),
             kind: PtxParamKind::Scalar(PtxType::U64),
         });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+        let sink_spec = if opts.query_sinks {
+            FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(3),
+                dims: [eq_b, eq_sq, eq_hq, d_any, DimConstraint::AnyPos],
+                same_dtype_as_arg: None,
+            }
+        } else {
+            FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(1),
+                dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos],
+                same_dtype_as_arg: None,
+            }
+        };
+        arg_specs.push(sink_spec);
         scalar_rules.push(ScalarParamRule::Any);
     }
 
@@ -501,12 +639,13 @@ fn plan_flash_decode_core(
 
 fn emit_flash_decode_core(
     spec: FlashDecodeSpec,
+    opts: FlashDecodeOptions,
     facts: NvidiaTargetFacts,
     is_direct: bool,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
-    let planned = plan_flash_decode_core(spec, facts, is_direct)?;
+    let planned = plan_flash_decode_core(spec, opts, facts, is_direct)?;
     let plan = planned.launch_plan;
-    let kernel = build_vec_gqa_decode_kernel(spec, plan, facts, planned.kernel_name, planned.params, is_direct);
+    let kernel = build_vec_gqa_decode_kernel(spec, opts, plan, facts, planned.kernel_name, planned.params, is_direct);
     certify_kernel(
         Emitter::Decode,
         facts,
@@ -524,6 +663,7 @@ fn emit_decode_common_prologue(
     req: AttentionPlanRequest,
     plan: AttentionLaunchPlan,
     has_spans: bool,
+    band_bias: Option<DecodeBandBias>,
     exact_softcap: bool,
 ) {
     let is_paged = plan.page_size > 0;
@@ -549,6 +689,12 @@ fn emit_decode_common_prologue(
     if is_paged {
         body.push("ld.param.u64 %rd_pt, [p_page_table];".into());
         body.push("cvta.to.global.u64 %rd_pt, %rd_pt;".into());
+    }
+    if band_bias.is_some() {
+        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
+        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
+        body.push("ld.param.u64 %rd_band_o, [p_band_origins];".into());
+        body.push("cvta.to.global.u64 %rd_band_o, %rd_band_o;".into());
     }
     if req.has_sinks {
         body.push("ld.param.u64 %rd_sinks, [p_sinks];".into());
@@ -578,6 +724,16 @@ fn emit_decode_common_prologue(
     body.push("@%p_oob bra L_EXIT;".into());
     body.push("setp.ge.u32 %p_oob, %r_qi, %r_Sq;".into());
     body.push("@%p_oob bra L_EXIT;".into());
+    if let Some(bb) = band_bias {
+        if bb.origin_rows {
+            emit_row(body, "%r_b", &[("%r_Sq", "%r_qi")]);
+            emit_row_address(body, "%rd_ptr", "%rd_band_o", 4);
+        } else {
+            body.push("mul.wide.u32 %rd_off, %r_qi, 4;".into());
+            body.push("add.u64 %rd_ptr, %rd_band_o, %rd_off;".into());
+        }
+        body.push("ld.global.u32 %r_band_o, [%rd_ptr];".into());
+    }
     if req.softcap {
         emit_softcap_prologue_f32(body, "%f_scale", "%f_cap", exact_softcap);
     }
@@ -768,24 +924,52 @@ fn emit_paged_kv_row(
 /// Live 32-bit register budget inside the striped `L_KV_LOOP`: `%f_ro` output accumulators, optional
 /// `%f_rq` query cache, per-head `m`/`l`/`dot`/`al`/`p` banks, prefetched `K`/`V` + unpack scratch,
 /// and loop/address scalars (calibrated to `ptxas` 168 regs on `sm_80` BF16 GQA8 paged+softcap).
-const fn striped_live_regs(g_blk: u32, vec_elems: u32, hold_q: bool) -> u32 {
+const fn striped_live_regs(g_blk: u32, vec_elems: u32, hold_q: bool, has_band: bool) -> u32 {
     let o_regs = g_blk * vec_elems;
     let q_regs = if hold_q { o_regs } else { 0 };
-    o_regs + q_regs + 5 * g_blk + vec_elems + 56
+    let band_regs = if has_band { 2 * g_blk + 3 } else { 0 };
+    o_regs + q_regs + band_regs + 5 * g_blk + vec_elems + 56
 }
 
-/// Vectorized `LDG.E.128` KV-once GQA-packed FlashDecoding kernel (`g_blk = plan.gqa_group_tile`
-/// query heads staged once into SMEM, streaming each K/V token ONCE per `g_blk` heads).
-///
-/// When `K` and `V` are 16-byte aligned, each key needs at most 32 lanes (`D <= 256` in 16-bit,
-/// `D <= 128` in FP32), and `striped_live_regs` fits within the launch-occupancy register ceiling
-/// (`MIN_CTAS = 2`), keys are striped across `subwarps = threads / sub_lanes` independent subwarps
-/// (P1-7): all 128 lanes stay active, dot products reduce via in-warp `shfl.sync.bfly.b32` with ZERO
-/// CTA barriers inside the KV loop, `O` accumulates in registers, `Q` stays register-resident when
-/// `Q + O` fits the higher `MIN_CTAS + 1` occupancy ceiling (else 16B-vectorized `ld.shared.v4.f32`),
-/// and subwarps merge once after `L_KV_DONE`.
+fn emit_decode_band_bias(
+    body: &mut Vec<String>,
+    bb: DecodeBandBias,
+    g: u32,
+    striped: bool,
+) {
+    body.extend([
+        "sub.u32 %r_bc, %r_k, %r_band_o;".into(),
+        format!("setp.lt.u32 %p_bc, %r_bc, {};", bb.width),
+        format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+        "and.pred %p_bc, %p_bc, %p_gok;".into(),
+    ]);
+    if striped {
+        body.push("and.pred %p_bc, %p_bc, %p_kval;".into());
+    }
+    if bb.bf16 {
+        body.extend([
+            "mov.u16 %uh0, 0;".into(),
+            "mul.wide.u32 %rd_off, %r_bc, 2;".into(),
+            format!("add.u64 %rd_ptr, %rd_brow{g}, %rd_off;"),
+            "@%p_bc ld.global.u16 %uh0, [%rd_ptr];".into(),
+            "cvt.u32.u16 %r_u0, %uh0;".into(),
+            "shl.b32 %r_u0, %r_u0, 16;".into(),
+            "mov.b32 %f_bias, %r_u0;".into(),
+        ]);
+    } else {
+        body.extend([
+            "mov.f32 %f_bias, 0f00000000;".into(),
+            "mul.wide.u32 %rd_off, %r_bc, 4;".into(),
+            format!("add.u64 %rd_ptr, %rd_brow{g}, %rd_off;"),
+            "@%p_bc ld.global.f32 %f_bias, [%rd_ptr];".into(),
+        ]);
+    }
+    body.push("fma.rn.f32 %f_score, %f_bias, 0f3fb8aa3b, %f_score;".into());
+}
+
 fn build_vec_gqa_decode_kernel(
     spec: FlashDecodeSpec,
+    opts: FlashDecodeOptions,
     plan: AttentionLaunchPlan,
     facts: NvidiaTargetFacts,
     kernel_name: String,
@@ -794,6 +978,7 @@ fn build_vec_gqa_decode_kernel(
 ) -> PtxKernel {
     const MIN_CTAS: u32 = 2;
     let req = spec.req;
+    let has_band = opts.band_bias.is_some();
     let elem_bytes = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
     let warps = threads / 32;
@@ -821,9 +1006,9 @@ fn build_vec_gqa_decode_kernel(
         && sub_lanes <= 32
         && threads.is_multiple_of(sub_lanes)
         && threads / sub_lanes >= 2
-        && striped_live_regs(g_blk, vec_elems, false) <= launch_reg_budget;
+        && striped_live_regs(g_blk, vec_elems, false, has_band) <= launch_reg_budget;
     let subwarps = if striped { threads / sub_lanes } else { 1 };
-    let q_in_regs = striped && striped_live_regs(g_blk, vec_elems, true) <= q_reg_budget;
+    let q_in_regs = striped && striped_live_regs(g_blk, vec_elems, true, has_band) <= q_reg_budget;
     let q_smem_off: u32 = 128;
     let q_head_stride_bytes: u32 = dqk * 4;
     let o_smem_off: u32 = q_smem_off + g_blk * q_head_stride_bytes;
@@ -838,7 +1023,7 @@ fn build_vec_gqa_decode_kernel(
     body.push(
         "// Stage 4 KV-once LDG.E.128 GQA-packed FlashDecoding (contiguous & paged KV)".into(),
     );
-    emit_decode_common_prologue(&mut body, req, plan, spec.has_spans, exact_softcap);
+    emit_decode_common_prologue(&mut body, req, plan, spec.has_spans, opts.band_bias, exact_softcap);
 
     body.push("mov.u64 %rd_smem, smem_dec;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
@@ -881,10 +1066,35 @@ fn build_vec_gqa_decode_kernel(
 
     // 1. Stage Q[g = 0..gcur, 0..dqk] into SMEM ONCE, zero O[0..gcur, 0..dv], init `(m_g, l_g)`.
     for g in 0..g_blk {
+        if opts.band_bias.is_some() {
+            body.push(format!("mov.u64 %rd_brow{g}, %rd_bias;"));
+        }
         body.push(format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"));
         body.push(format!("@!%p_gok bra L_INIT_SKIP_{g};"));
         body.push(format!("add.u32 %r_gi, %r_gbase, {g};"));
         body.push(format!("mad.lo.u32 %r_hq, %r_hkv, {gqa}, %r_gi;"));
+        if let Some(bb) = opts.band_bias {
+            match (bb.rows, bb.heads) {
+                (false, false) => body.push("mov.u32 %r_tmp, 0;".into()),
+                (false, true) => body.push("mov.u32 %r_tmp, %r_hq;".into()),
+                (true, false) => body.push("mov.u32 %r_tmp, %r_b;".into()),
+                (true, true) => body.push(format!("mad.lo.u32 %r_tmp, %r_b, {h_q}, %r_hq;")),
+            }
+            if bb.queries {
+                body.extend([
+                    "mul.wide.u32 %rd_off, %r_tmp, %r_Sq;".into(),
+                    "cvt.u64.u32 %rd_ptr, %r_qi;".into(),
+                    "add.u64 %rd_off, %rd_off, %rd_ptr;".into(),
+                ]);
+            } else {
+                body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
+            }
+            let row_bytes = u64::from(bb.width) * if bb.bf16 { 2u64 } else { 4u64 };
+            body.extend([
+                format!("mul.lo.u64 %rd_off, %rd_off, {row_bytes};"),
+                format!("add.u64 %rd_brow{g}, %rd_bias, %rd_off;"),
+            ]);
+        }
         emit_row(&mut body, "%r_b", &[("%r_Sq", "%r_qi"), (&h_q.to_string(), "%r_hq")]);
         emit_row_address(&mut body, "%rd_qrow", "%rd_q", u64::from(dqk * elem_bytes));
         let q_goff = g * q_head_stride_bytes;
@@ -974,8 +1184,13 @@ fn build_vec_gqa_decode_kernel(
                 body.push("and.pred %p_sp0, %p_sp0, %p_tmp;".into());
             }
             body.push(format!("@!%p_sp0 bra L_ASINK_{g};"));
-            body.push("mul.wide.u32 %rd_off, %r_hq, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_sinks, %rd_off;".into());
+            if opts.query_sinks {
+                emit_row(&mut body, "%r_b", &[("%r_Sq", "%r_qi"), (&h_q.to_string(), "%r_hq")]);
+                emit_row_address(&mut body, "%rd_ptr", "%rd_sinks", 4);
+            } else {
+                body.push("mul.wide.u32 %rd_off, %r_hq, 4;".into());
+                body.push("add.u64 %rd_ptr, %rd_sinks, %rd_off;".into());
+            }
             body.push(format!("ld.global.f32 %f_m{g}, [%rd_ptr];"));
             body.push(format!("mul.f32 %f_m{g}, %f_m{g}, 0f3fb8aa3b;"));
             body.push(format!("mov.f32 %f_l{g}, 0f3f800000;"));
@@ -1168,6 +1383,9 @@ fn build_vec_gqa_decode_kernel(
                 emit_softcap_tanh_f32(&mut body, "%f_score", None, exact_softcap);
             } else {
                 body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
+            }
+            if let Some(bb) = opts.band_bias {
+                emit_decode_band_bias(&mut body, bb, g, true);
             }
             body.extend([
                 format!("max.f32 %f_mnew, %f_m{g}, %f_score;"),
@@ -1536,6 +1754,9 @@ fn build_vec_gqa_decode_kernel(
         } else {
             body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
         }
+        if let Some(bb) = opts.band_bias {
+            emit_decode_band_bias(&mut body, bb, g, false);
+        }
         body.push(format!("max.f32 %f_mnew, %f_m{g}, %f_score;"));
         body.push(format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"));
         body.push(format!("{ex2} %f_al{g}, %f_tmp;"));
@@ -1736,6 +1957,13 @@ fn build_vec_gqa_decode_kernel(
     ];
     if is_paged {
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_pidx_cur"]));
+    }
+    if has_band {
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bc"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_band_o", "%r_bc"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_bias", "%rd_band_o"]));
+        reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_brow", g_blk));
+        reg_decls.push(PtxRegDecl::named(PtxType::F32, &["%f_bias"]));
     }
     if striped {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%r_vv0", "%r_vv1", "%r_vv2", "%r_vv3"]));
@@ -2657,6 +2885,218 @@ mod plan_only_tests {
                 raw_outs[idx] = payload;
             }
             assert_eq!(raw_outs[0], raw_outs[1], "{tag}: aligned 16B store and shifted scalar fallback must match bit-for-bit");
+        }
+    }
+
+    /// Behavioral float64 witness for vector FlashDecoding with BF16/F32 `DecodeBandBias`,
+    /// per-query `Sinks::Query` (`[B, Sq, Hq]`), 1-run `spans`, head-major paged KV, and GQA=3
+    /// (covering both `DecodeDirect` and `DecodeSplitKv` on Blackwell striped `LDG.E.128`).
+    #[test]
+    fn vector_flash_decode_band_bias_and_query_sinks_behavioral_ptx_eval() {
+        use crate::codegen::abi::KernelParamBinding;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
+            run_ptx_grid_3d, s32_bytes,
+        };
+        use crate::codegen::tma::BufferContract;
+
+        let sm = TargetSm::Sm103a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let (batch, sq, hq, hkv, d, page_size, max_pages, num_pages, band_w) =
+            (2usize, 1usize, 6usize, 2usize, 128usize, 16usize, 4usize, 10usize, 32usize);
+        let scale = 1.0f64 / (d as f64).sqrt();
+        let scale_log2e = (scale * std::f64::consts::LOG2_E) as f32;
+        let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let q: Vec<f32> = (0..batch * sq * hq * d)
+            .map(|i| r_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.0625))
+            .collect();
+        let k_pool: Vec<f32> = (0..hkv * num_pages * page_size * d)
+            .map(|i| r_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.0625))
+            .collect();
+        let v_pool: Vec<f32> = (0..hkv * num_pages * page_size * d)
+            .map(|i| r_bf16((((i * 5 + 1) % 19) as f32 - 9.0) * 0.0625))
+            .collect();
+        let page_table: Vec<i32> = vec![3, 1, 7, 5, 2, 8, 4, 0];
+        let kv_lens: Vec<i32> = vec![41, 29];
+        let span_start: Vec<i32> = vec![5, 0];
+        let span_end: Vec<i32> = vec![39, 25];
+        let band_f32: Vec<f32> = (0..batch * hq * sq * band_w)
+            .map(|i| r_bf16((((i * 13 + 7) % 29) as f32 - 14.0) * 0.0625))
+            .collect();
+        let origins: Vec<i32> = vec![11, -3];
+        let sinks: Vec<f32> = (0..batch * sq * hq)
+            .map(|i| ((i * 3) as f32) * 0.25 - 1.0)
+            .collect();
+
+        for bf16_band in [true, false] {
+            let spec = FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: AttentionPlanRequest {
+                    kind: AttentionScheduleKind::DecodeDirect,
+                    dtype: MmaDType::Bf16,
+                    batch: batch as u32,
+                    seq_q: sq as u32,
+                    seq_kv: (max_pages * page_size) as u32,
+                    num_q_heads: hq as u32,
+                    num_kv_heads: hkv as u32,
+                    head_dim: d as u32,
+                    value_dim: d as u32,
+                    page_size: page_size as u32,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    has_sinks: true,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 1,
+                    keeps_probabilities: false,
+                    staged_key_bytes: 0,
+                    values_in_key: false,
+                    makes: crate::codegen::attention::GRADIENTS_MADE,
+                    split_grads: false,
+                },
+                kv_head_major_pages: true,
+                has_spans: true,
+            };
+            let opts = FlashDecodeOptions {
+                query_sinks: true,
+                band_bias: Some(DecodeBandBias {
+                    width: band_w as u32,
+                    rows: true,
+                    heads: true,
+                    queries: true,
+                    origin_rows: true,
+                    bf16: bf16_band,
+                }),
+            };
+            let emitted = emit_flash_decode_direct_ptx_with_options(spec, opts, facts)
+                .unwrap_or_else(|e| panic!("emit decode band bf16={bf16_band}: {e}"));
+            assert!(emitted.module.kernels[0].name.ends_with("_cutlass"));
+            let band_dt = if bf16_band { BufferDType::Bf16 } else { BufferDType::F32 };
+            let launch = emitted
+                .formal_abi
+                .eval_launch(
+                    sm,
+                    &[
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [hkv as u64, num_pages as u64, page_size as u64, d as u64, 1] },
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [hkv as u64, num_pages as u64, page_size as u64, d as u64, 1] },
+                        BufferContract { dtype: BufferDType::S32, rank: 2, dims: [batch as u64, sq as u64, 1, 1, 1] },
+                        BufferContract { dtype: BufferDType::S32, rank: 2, dims: [batch as u64, sq as u64, 1, 1, 1] },
+                        BufferContract { dtype: BufferDType::S32, rank: 1, dims: [batch as u64, 1, 1, 1, 1] },
+                        BufferContract { dtype: BufferDType::S32, rank: 2, dims: [batch as u64, max_pages as u64, 1, 1, 1] },
+                        BufferContract { dtype: band_dt, rank: 4, dims: [batch as u64, hq as u64, sq as u64, band_w as u64, 1] },
+                        BufferContract { dtype: BufferDType::S32, rank: 2, dims: [batch as u64, sq as u64, 1, 1, 1] },
+                        BufferContract { dtype: BufferDType::F32, rank: 3, dims: [batch as u64, sq as u64, hq as u64, 1, 1] },
+                    ],
+                    &[
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
+                        BufferContract { dtype: BufferDType::F32, rank: 3, dims: [batch as u64, hq as u64, sq as u64, 1, 1] },
+                    ],
+                    &[
+                        KernelParamBinding::ScalarF32Bits(scale_log2e.to_bits()),
+                        KernelParamBinding::ScalarF32Bits(0),
+                    ],
+                    None,
+                )
+                .unwrap();
+            let band_bytes = if bf16_band { bf16_bytes(&band_f32) } else { f32_bytes(&band_f32) };
+            let bufs = vec![
+                bf16_bytes(&q),
+                bf16_bytes(&k_pool),
+                bf16_bytes(&v_pool),
+                s32_bytes(&span_start),
+                s32_bytes(&span_end),
+                s32_bytes(&kv_lens),
+                s32_bytes(&page_table),
+                band_bytes,
+                s32_bytes(&origins),
+                f32_bytes(&sinks),
+                vec![0xAAu8; batch * sq * hq * d * 2],
+                vec![0xAAu8; batch * hq * sq * 4],
+            ];
+            let params = [
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_span_start", ParamVal::Buf(3)),
+                ("p_span_end", ParamVal::Buf(4)),
+                ("p_kv_lens", ParamVal::Buf(5)),
+                ("p_page_table", ParamVal::Buf(6)),
+                ("p_bias", ParamVal::Buf(7)),
+                ("p_band_origins", ParamVal::Buf(8)),
+                ("p_sinks", ParamVal::Buf(9)),
+                ("p_po", ParamVal::Buf(10)),
+                ("p_plse", ParamVal::Buf(11)),
+                ("p_batch", ParamVal::U32(batch as u32)),
+                ("p_seq_q", ParamVal::U32(sq as u32)),
+                ("p_kv_stride", ParamVal::U32(page_size as u32)),
+                ("p_max_pages", ParamVal::U32(max_pages as u32)),
+                ("p_num_pages", ParamVal::U32(num_pages as u32)),
+                ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                ("p_softcap", ParamVal::F32(0.0)),
+            ];
+            let res = run_ptx_grid_3d(
+                &emitted.ptx_text,
+                launch.grid(),
+                emitted.threads_per_block,
+                emitted.smem_bytes,
+                &params,
+                bufs,
+            );
+            let got_o = read_bf16s(&res.buffers[10]);
+            for b in 0..batch {
+                let lo = span_start[b].max(0) as usize;
+                let hi = (span_end[b].min(kv_lens[b])).max(lo as i32) as usize;
+                let orig = origins[b];
+                for h in 0..hq {
+                    let kv_h = h / (hq / hkv);
+                    let sink_val = f64::from(sinks[b * hq + h]);
+                    let mut scores = Vec::with_capacity(hi - lo);
+                    let mut max_s = sink_val;
+                    for ki in lo..hi {
+                        let pg = page_table[b * max_pages + ki / page_size] as usize;
+                        let off = ki % page_size;
+                        let k_base = ((kv_h * num_pages + pg) * page_size + off) * d;
+                        let mut dot = 0.0f64;
+                        for dd in 0..d {
+                            dot += f64::from(q[(b * hq + h) * d + dd]) * f64::from(k_pool[k_base + dd]);
+                        }
+                        let mut s = dot * scale;
+                        let col = (ki as i32) - orig;
+                        if col >= 0 && (col as usize) < band_w {
+                            s += f64::from(band_f32[(b * hq + h) * band_w + (col as usize)]);
+                        }
+                        max_s = max_s.max(s);
+                        scores.push((pg, off, s));
+                    }
+                    let mut denom = (sink_val - max_s).exp();
+                    let exps: Vec<(usize, usize, f64)> = scores
+                        .into_iter()
+                        .map(|(pg, off, s)| {
+                            let e = (s - max_s).exp();
+                            denom += e;
+                            (pg, off, e)
+                        })
+                        .collect();
+                    for dd in 0..d {
+                        let mut want = 0.0f64;
+                        for &(pg, off, e) in &exps {
+                            let v_base = ((kv_h * num_pages + pg) * page_size + off) * d;
+                            want += (e / denom) * f64::from(v_pool[v_base + dd]);
+                        }
+                        let g = f64::from(got_o[(b * hq + h) * d + dd]);
+                        assert!(
+                            (g - want).abs() < 2e-2 * want.abs().max(1.0),
+                            "decode band bf16={bf16_band} b={b} h={h} d={dd}: got={g} want={want}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

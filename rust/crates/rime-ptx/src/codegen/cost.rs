@@ -4677,7 +4677,8 @@ pub fn batched_gemm_tc_seconds(
     let programs = i64::try_from(
         tiles_m
             .saturating_mul(tiles_n)
-            .saturating_mul(u64::from(spec.batch)),
+            .saturating_mul(u64::from(spec.batch))
+            .saturating_mul(u64::from(plan.splits.max(1))),
     )
     .unwrap_or(i64::MAX);
     let b = f64::from(spec.batch);
