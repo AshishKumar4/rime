@@ -276,9 +276,9 @@ fn select_column_lanes(
     1
 }
 
-/// Exact non-folding column vector lane width that [`shares`] selects for a simplified `part`
+/// Exact column vector lane width that [`shares`] selects for a simplified `part`
 /// (with `vectorize_non_folding = true`), returning `1` when any store forces scalar emission.
-pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
+fn column_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
     let Some((&extent, prefix)) = part.dims.split_last() else {
         return 1;
     };
@@ -287,6 +287,66 @@ pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffe
     let raw_needs = needs_of(part, Some(axis), true, 1);
     let width = column_vector_width(part, (inputs, outputs), (axis, extent), (&extents, &raw_needs));
     select_column_lanes(part, outputs, (axis, extent, 1), (&extents, width), (false, 0))
+}
+
+/// Aligned vector width and largest vectorized input byte count along the innermost fold axis
+/// of `part` (after warp balancing and live-load recheck), returning `(1, 0)` when scalar.
+fn fold_along_width(part: &Part, inputs: &[Buffer], warp: bool) -> (u64, u64) {
+    let Some(fold_spec) = part.fold.as_ref() else {
+        return (1, 0);
+    };
+    let Some(&extent) = fold_spec.dims.last() else {
+        return (1, 0);
+    };
+    let along_fold = part.dims.len() + fold_spec.dims.len() - 1;
+    let extents = part.extents();
+    let reached = part.reached(&fold_spec.next);
+    let raw_needs = needs_of(part, Some(along_fold), true, 1);
+    let live_fold_loads = || {
+        part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
+            Node::Load { input, at } => Some((at, &inputs[*input])),
+            _ => None,
+        })
+    };
+    let width = aligned_vector_width(
+        live_fold_loads().map(|(at, buf)| (at, buf.ty.bytes())),
+        std::iter::empty(),
+        (along_fold, extent),
+        (&extents, &raw_needs),
+    );
+    let width = if warp && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1) {
+        let balanced = warp_balanced_lanes(width, extent);
+        if extent.is_multiple_of(balanced) { balanced } else { width }
+    } else {
+        width
+    };
+    // Re-check live fold-load eligibility at the balanced lane cap (e.g. a 64-element `Pred`
+    // warp fold balances to `lanes = 2`, where `2 * 1 B < 4 B` cannot emit any vector load).
+    let cap = max_pow2_at_most(width);
+    let whole = live_fold_loads()
+        .filter(|(at, buffer)| best_vector_lanes(at, along_fold, buffer.ty.bytes(), cap, &extents, &raw_needs).is_some())
+        .map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes()))
+        .max()
+        .unwrap_or(0);
+    if width > 1 && whole > 0 { (width, whole) } else { (1, 0) }
+}
+
+/// Target-independent vectorization and warp-utilization summary `(col_lanes, fold_lanes,
+/// shared_warp_lanes)` for a simplified `part`, used by `Loops::share_same_grid_parts` to
+/// guarantee merged parts never lose vector width or warp lane utilization.
+pub(super) fn part_vector_profile(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> (u64, u64, u64) {
+    match &part.fold {
+        None => (column_lanes(part, inputs, outputs), 1, 0),
+        Some(fold) if !fold.joined.is_empty() => {
+            let (along, _) = fold_along_width(part, inputs, true);
+            let shared = shared_fold_axis(&fold.dims).map_or(0, |ax| fold.dims[ax]).min(WARP);
+            (1, along, shared)
+        }
+        Some(_) => {
+            let (along, _) = fold_along_width(part, inputs, false);
+            (column_lanes(part, inputs, outputs), along, 0)
+        }
+    }
 }
 
 /// How the steps of one part are shared out. A split fold's long pieces and
@@ -368,37 +428,9 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
         let largest = widest(axis, chosen, &vec_needs);
         Some((axis, chosen, largest, None))
     });
-    let along_it = fold.and_then(|extent| {
-        let fold_spec = part.fold.as_ref()?;
-        let reached = part.reached(&fold_spec.next);
-        let raw_needs = needs_of(part, Some(along_fold), true, 1);
-        let live_fold_loads = || {
-            part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
-                Node::Load { input, at } => Some((at, &loops.inputs[*input])),
-                _ => None,
-            })
-        };
-        let width = aligned_vector_width(
-            live_fold_loads().map(|(at, buf)| (at, buf.ty.bytes())),
-            std::iter::empty(),
-            (along_fold, extent),
-            (&extents, &raw_needs),
-        );
-        let width = if warp && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1) {
-            let balanced = warp_balanced_lanes(width, extent);
-            if extent.is_multiple_of(balanced) { balanced } else { width }
-        } else {
-            width
-        };
-        // Re-check live fold-load eligibility at the balanced lane cap (e.g. a 64-element `Pred`
-        // warp fold balances to `lanes = 2`, where `2 * 1 B < 4 B` cannot emit any vector load).
-        let cap = max_pow2_at_most(width);
-        let whole = live_fold_loads()
-            .filter(|(at, buffer)| best_vector_lanes(at, along_fold, buffer.ty.bytes(), cap, &extents, &raw_needs).is_some())
-            .map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes()))
-            .max()
-            .unwrap_or(0);
-        (width > 1 && whole > 0 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
+    let along_it = fold.and_then(|_| {
+        let (width, whole) = fold_along_width(part, &loops.inputs, warp);
+        (width > 1 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
     });
     let (axis, lanes, folds, streaming) = if let Some(width) = along_it {
         (Some(along_fold), width, true, None)
@@ -461,6 +493,54 @@ enum Known {
     Address(usize, bool),
     /// Shared `(operand, step, is_cos)` result for a paired `Sine`/`Cosine` on the same operand.
     SinCos(usize, u64, bool),
+    /// Loop-invariant tensor row/slice base pointer `(base_reg, inv_index, elem_bytes)` hoisted
+    /// before a fold or `then` loop.
+    LoopBase(String, Index, u64),
+}
+
+fn atom_outer_only(atom: &Atom, outer_dims: usize, exclude_axis: Option<usize>) -> bool {
+    match atom {
+        Atom::Dim(d) => *d < outer_dims && exclude_axis != Some(*d),
+        Atom::Start(..) => false,
+        Atom::Div(inner, _) | Atom::Mod(inner, _) => {
+            inner.terms.iter().all(|(a, _)| atom_outer_only(a, outer_dims, exclude_axis))
+        }
+    }
+}
+
+/// Splits `at` into `(inv, var)` where `inv` depends strictly on outer part dimensions
+/// (`0..outer_dims`, excluding any vectorized outer column axis) and `var` holds the remaining
+/// inner-loop terms and constant. Only splits when `at.constant >= 0` and all term factors are
+/// positive so both halves remain non-negative under unsigned PTX arithmetic.
+fn split_invariant_index(at: &Index, outer_dims: usize, exclude_axis: Option<usize>) -> Option<(Index, Index)> {
+    if at.constant < 0 || at.terms.iter().any(|&(_, c)| c <= 0) {
+        return None;
+    }
+    let mut inv_terms = Vec::new();
+    let mut var_terms = Vec::new();
+    for (atom, coeff) in &at.terms {
+        if atom_outer_only(atom, outer_dims, exclude_axis) {
+            inv_terms.push((atom.clone(), *coeff));
+        } else {
+            var_terms.push((atom.clone(), *coeff));
+        }
+    }
+    if inv_terms.is_empty() || var_terms.is_empty() {
+        return None;
+    }
+    Some((
+        Index { terms: inv_terms, constant: 0 },
+        Index { terms: var_terms, constant: at.constant },
+    ))
+}
+
+/// Active unrolled-turn address sharing across an [`AHEAD`]-unrolled fold or `then` batch:
+/// turn 0 records `(turn0_addr, stride_bytes_per_elem)` for linear accesses; turns `t >= 1`
+/// reuse `turn0_addr` with immediate PTX byte offsets `[addr + off]`.
+struct UnrollBatch {
+    dim: usize,
+    turn_offset: u64,
+    addrs: HashMap<(usize, bool), (String, i64)>,
 }
 
 /// What a node depends on.
@@ -589,6 +669,7 @@ struct FoldCache {
 pub(super) struct Body<'a> {
     pub(super) out: Writer,
     fold_reg_budget: u64,
+    thread_registers: u32,
     loops: &'a Loops,
     /// The base address of each input and output.
     pub(super) inputs: Vec<String>,
@@ -626,6 +707,7 @@ pub(super) struct Body<'a> {
     /// `alignment` is non-empty (dropped otherwise so no dead alignment guard is ever emitted).
     unaligned_branches: Vec<(usize, String)>,
     fold_cache: Option<FoldCache>,
+    unroll: Option<UnrollBatch>,
 }
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
@@ -957,6 +1039,7 @@ impl<'a> Body<'a> {
         let body = Self {
             out,
             fold_reg_budget: fold_reg_budget(facts),
+            thread_registers: facts.thread_registers,
             loops,
             inputs,
             outputs,
@@ -973,6 +1056,7 @@ impl<'a> Body<'a> {
             alignment: BTreeMap::new(),
             unaligned_branches: Vec::new(),
             fold_cache: None,
+            unroll: None,
             folds: false,
             counters: Vec::new(),
             vectors: false,
@@ -1103,6 +1187,7 @@ impl<'a> Body<'a> {
         self.counters = vec![String::new(); self.extents.len()];
         self.known = vec![HashMap::new()];
         self.fold_cache = None;
+        self.unroll = None;
         let along = shares.along(part);
         let mut left = step.to_owned();
         self.warp = None;
@@ -1411,14 +1496,43 @@ impl<'a> Body<'a> {
         }
     }
 
-    fn hoist_then_invariant(&mut self, roots: &[usize], count: u64) {
+    fn hoist_loop_base(&mut self, base: &str, at: &Index, bytes: u64) {
+        let outer_dims = self.part.dims.len();
+        let exclude_axis = self.axis.filter(|&a| a < outer_dims);
+        let Some((inv, _)) = split_invariant_index(at, outer_dims, exclude_axis) else {
+            return;
+        };
+        let key = Known::LoopBase(base.to_owned(), inv.clone(), bytes);
+        if self.find(&key).is_some() {
+            return;
+        }
+        let wide = self.index_is_wide(&inv);
+        let idx = self.index_in(&inv, 0, wide);
+        let ptr = self.element_address_in(base, &idx, bytes, wide);
+        self.know(key, &ptr);
+    }
+
+    fn hoist_then_invariant(&mut self, roots: &[usize], turns: &[bool], count: u64) {
         let part = self.part;
         let reached = part.reached(roots);
-        let same: Vec<usize> = (0..part.nodes.len()).filter(|nth| reached[*nth] && !self.needs[*nth].then).collect();
-        for nth in same {
-            let steps = if self.needs[nth].axis { count } else { 1 };
-            for step in 0..steps {
-                if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+        for nth in 0..part.nodes.len() {
+            if !reached[nth] {
+                continue;
+            }
+            if !self.needs[nth].then {
+                let steps = if self.needs[nth].axis { count } else { 1 };
+                for step in 0..steps {
+                    if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+                }
+            } else if let Node::Load { input, at } = &part.nodes[nth] {
+                let base = self.inputs[*input].clone();
+                self.hoist_loop_base(&base, at, self.types[nth].bytes());
+            }
+        }
+        for (nth, store) in part.stores.iter().enumerate() {
+            if turns[nth] {
+                let base = self.outputs[store.output].clone();
+                self.hoist_loop_base(&base, &store.at, self.loops.outputs[store.output].ty.bytes());
             }
         }
     }
@@ -1464,7 +1578,7 @@ impl<'a> Body<'a> {
         let part = self.part;
         let ends = |(_, store): (usize, &Store)| [Some(store.of), store.when].into_iter().flatten();
         let roots: Vec<usize> = part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]).flat_map(ends).collect();
-        self.hoist_then_invariant(&roots, count);
+        self.hoist_then_invariant(&roots, turns, count);
         let then = part.fold.as_ref().map_or(&[][..], |fold| &fold.then[..]);
         let (_, first) = zones(part);
         let all: u64 = then.iter().product();
@@ -1594,7 +1708,7 @@ impl<'a> Body<'a> {
             let ats: Vec<String> = (0..unrolled_turns)
                 .map(|t| if t == 0 { at.clone() } else { self.index_op("add", &[&at, &(t * stride).to_string()]) })
                 .collect();
-            self.then_unrolled_turns(turns, (roots, lanes), (then, first), &ats, preissue);
+            self.then_unrolled_turns(turns, (roots, lanes), (then, first), (&ats, stride), preissue);
         } else if whole > 0 && whole <= WARP {
             let past = (whole < WARP).then(|| {
                 let label = self.out.label();
@@ -1801,10 +1915,12 @@ impl<'a> Body<'a> {
     }
 
     /// Runs `ats` turns either with all eligible loads pre-issued ahead of the turns (`loads`)
-    /// or turn-by-turn, updating `fold_cache.turn` at each turn.
+    /// or turn-by-turn, updating `fold_cache.turn` and sharing turn-0 linear base addresses via
+    /// immediate PTX offsets across the batch when `unroll_stride` is provided.
     fn unrolled_turns<S, E>(
         &mut self,
         ats: &[String],
+        unroll_stride: Option<(usize, u64)>,
         loads: Option<(&[usize], u64)>,
         mut set_turn: S,
         mut emit_turn: E,
@@ -1812,11 +1928,17 @@ impl<'a> Body<'a> {
         S: FnMut(&mut Self, &String),
         E: FnMut(&mut Self),
     {
+        let prev_unroll = self.unroll.take();
+        self.unroll = unroll_stride.map(|(dim, _)| UnrollBatch { dim, turn_offset: 0, addrs: HashMap::new() });
+        let stride = unroll_stride.map_or(0, |(_, s)| s);
         if let Some((loads, count)) = loads {
             let mut loaded = Vec::with_capacity(ats.len());
             for (t, turn_at) in ats.iter().enumerate() {
                 if let Some(cache) = &mut self.fold_cache {
                     cache.turn = t as u64;
+                }
+                if let Some(u) = &mut self.unroll {
+                    u.turn_offset = t as u64 * stride;
                 }
                 set_turn(self, turn_at);
                 loaded.push(self.preissue_loads(loads, count));
@@ -1824,6 +1946,9 @@ impl<'a> Body<'a> {
             for (t, (turn_at, loaded_known)) in ats.iter().zip(loaded).enumerate() {
                 if let Some(cache) = &mut self.fold_cache {
                     cache.turn = t as u64;
+                }
+                if let Some(u) = &mut self.unroll {
+                    u.turn_offset = t as u64 * stride;
                 }
                 set_turn(self, turn_at);
                 self.known.push(loaded_known);
@@ -1835,12 +1960,16 @@ impl<'a> Body<'a> {
                 if let Some(cache) = &mut self.fold_cache {
                     cache.turn = t as u64;
                 }
+                if let Some(u) = &mut self.unroll {
+                    u.turn_offset = t as u64 * stride;
+                }
                 set_turn(self, turn_at);
                 self.known.push(HashMap::new());
                 emit_turn(self);
                 self.known.pop();
             }
         }
+        self.unroll = prev_unroll;
     }
 
     /// Shared unrolled `then` turn emitter used by both `then_ahead` and unrolled `FoldCache`.
@@ -1849,13 +1978,15 @@ impl<'a> Body<'a> {
         turns: &[bool],
         (roots, count): (&[usize], u64),
         (then, first): (&[u64], usize),
-        ats: &[String],
+        (ats, stride): (&[String], u64),
         preissue: bool,
     ) {
         let part = self.part;
         let loads = preissue.then(|| then_preissue_loads(part, roots, &self.needs));
+        let unroll_stride = (then.len() == 1).then_some((first, stride));
         self.unrolled_turns(
             ats,
+            unroll_stride,
             loads.as_deref().map(|l| (l, count)),
             |this, turn_at| this.then_counters((then, first), turn_at),
             |this| {
@@ -1898,7 +2029,7 @@ impl<'a> Body<'a> {
         (at, by, all): (&str, u64, u64),
     ) {
         self.ahead_loop(at, by, all, |this, ats| {
-            this.then_unrolled_turns(turns, (roots, count), (then, first), ats, true);
+            this.then_unrolled_turns(turns, (roots, count), (then, first), (ats, by), true);
         });
     }
 
@@ -1954,7 +2085,7 @@ impl<'a> Body<'a> {
                             let ats: Vec<String> = (0..unrolled_turns)
                                 .map(|t| if t == 0 { at.clone() } else { self.index_op("add", &[&at, &(t * stride).to_string()]) })
                                 .collect();
-                            self.fold_unrolled_turns(fold, (banks, sums), axis, &ats, steps, preissue);
+                            self.fold_unrolled_turns(fold, (banks, sums), axis, (&ats, stride), steps, preissue);
                         } else if whole > 0 && whole <= WARP {
                             let past = (whole < WARP).then(|| {
                                 let label = self.out.label();
@@ -2033,7 +2164,7 @@ impl<'a> Body<'a> {
         fold: &'a Fold,
         (banks, sums): (&[Bank], &[Vec<String>]),
         axis: usize,
-        ats: &[String],
+        (ats, stride): (&[String], u64),
         steps: u64,
         preissue: bool,
     ) {
@@ -2044,6 +2175,7 @@ impl<'a> Body<'a> {
         });
         self.unrolled_turns(
             ats,
+            Some((axis, stride)),
             loads.as_deref().map(|l| (l, steps)),
             |this, turn_at| this.counters[axis].clone_from(turn_at),
             |this| this.fold_once(fold, banks, sums, steps),
@@ -2062,8 +2194,22 @@ impl<'a> Body<'a> {
         (stride, end): (u64, u64),
         steps: u64,
     ) {
+        let held_dep = depends_on_held(self.part);
+        let loads = fold_preissue_loads(self.part, fold, &self.needs, &held_dep);
+        let preissue_half_regs = loads
+            .iter()
+            .map(|&nth| self.load_half_regs(nth, &self.needs, steps))
+            .fold(0u64, u64::saturating_add)
+            .saturating_mul(AHEAD);
+        let accum_half_regs = fold
+            .inits
+            .iter()
+            .map(|&init| steps.saturating_mul(live_half_regs(self.types[init])))
+            .fold(0u64, u64::saturating_add);
+        let preissue =
+            preissue_half_regs.saturating_add(accum_half_regs).div_ceil(2) <= u64::from(self.thread_registers) / 2;
         self.ahead_loop(at, stride, end, |this, ats| {
-            this.fold_unrolled_turns(fold, (banks, sums), axis, ats, steps, true);
+            this.fold_unrolled_turns(fold, (banks, sums), axis, (ats, stride), steps, preissue);
         });
     }
 
@@ -2157,7 +2303,8 @@ impl<'a> Body<'a> {
         self.known.pop();
     }
 
-    /// Works out what `next` needs that no turn of the fold changes.
+    /// Works out what `next` needs that no turn of the fold changes (keeping half-floats compact
+    /// in `Bank::B16` and hoisting outer-dimension tensor base pointers before the fold loop).
     fn before_loop(&mut self, next: &[usize], count: u64) {
         let part = self.part;
         let mut left = next.to_vec();
@@ -2167,8 +2314,15 @@ impl<'a> Body<'a> {
                 continue;
             }
             if !self.needs[node].fold {
-                (0..if self.needs[node].axis { count } else { 1 }).for_each(|step| drop(self.node(node, step)));
+                let steps = if self.needs[node].axis { count } else { 1 };
+                for step in 0..steps {
+                    if is_half(self.types[node]) { self.raw(node, step) } else { self.node(node, step) };
+                }
                 continue;
+            }
+            if let Node::Load { input, at } = &part.nodes[node] {
+                let base = self.inputs[*input].clone();
+                self.hoist_loop_base(&base, at, self.types[node].bytes());
             }
             left.extend(operands(&part.nodes[node]));
         }
@@ -2188,7 +2342,8 @@ impl<'a> Body<'a> {
     }
 
     /// Where the element at `at` of the buffer at `base` is, in step `step` of the vector: a register, and how many
-    /// bytes from there.
+    /// bytes from there. Reuses hoisted outer-dimension `LoopBase` pointers and shares turn-0 linear
+    /// addresses via immediate offsets across unrolled `AHEAD` turns.
     pub(super) fn address(&mut self, key: (usize, bool), at: &Index, (base, bytes): (&str, u64), step: u64) -> (String, i64) {
         let by = self.axis.map_or(Some(0), |axis| {
             if self.lanes > 1 {
@@ -2197,13 +2352,44 @@ impl<'a> Body<'a> {
                 factor(at, axis, &self.needs)
             }
         });
+        if let Some(step_stride) = by
+            && let Some(u) = &self.unroll
+            && u.turn_offset > 0
+            && let Some((turn0_addr, turn_stride_bytes)) = u.addrs.get(&key)
+            && let Some(turn_bytes) = i64::try_from(u.turn_offset).ok().and_then(|t| t.checked_mul(*turn_stride_bytes))
+            && let Some(step_bytes) = step_stride.checked_mul(step as i64).and_then(|e| e.checked_mul(bytes as i64))
+            && let Some(total) = turn_bytes.checked_add(step_bytes)
+            && i32::try_from(total).is_ok()
+        {
+            return (turn0_addr.clone(), total);
+        }
         let known = by.is_some().then(|| self.find(&Known::Address(key.0, key.1))).flatten();
         let address = known.unwrap_or_else(|| {
-            let wide = self.index_is_wide(at);
-            let index = self.index_in(at, if by.is_some() { 0 } else { step }, wide);
-            let address = self.element_address_in(base, &index, bytes, wide);
+            let outer_dims = self.part.dims.len();
+            let exclude_axis = self.axis.filter(|&a| a < outer_dims);
+            let address = if let Some((inv, var)) = split_invariant_index(at, outer_dims, exclude_axis)
+                && let Some(inv_base) = self.find(&Known::LoopBase(base.to_owned(), inv, bytes))
+            {
+                let wide = self.index_is_wide(&var);
+                let index = self.index_in(&var, if by.is_some() { 0 } else { step }, wide);
+                self.element_address_in(&inv_base, &index, bytes, wide)
+            } else {
+                let wide = self.index_is_wide(at);
+                let index = self.index_in(at, if by.is_some() { 0 } else { step }, wide);
+                self.element_address_in(base, &index, bytes, wide)
+            };
             if by.is_some() {
                 self.know(Known::Address(key.0, key.1), &address);
+                if let Some(u) = &mut self.unroll
+                    && u.turn_offset == 0
+                    && !at.depends(&|atom| {
+                        matches!(atom, Atom::Start(node, _) if self.needs[*node].fold || self.needs[*node].then)
+                    })
+                    && let Some(c) = at.factor(u.dim)
+                    && let Some(stride_bytes) = c.checked_mul(bytes as i64)
+                {
+                    u.addrs.insert(key, (address.clone(), stride_bytes));
+                }
             }
             address
         });
@@ -2370,8 +2556,7 @@ impl<'a> Body<'a> {
                         | Binary::Minimum
                 ) && self.node_uses[node] <= 1 =>
             {
-                let (a, b) = (self.node(*a, step), self.node(*b, step));
-                self.out.binary(*op, Ty::F32, &a, &b)
+                self.emit_binary(*op, Ty::F32, *a, *b, step)
             }
             _ => self.node(node, step),
         }
@@ -2591,6 +2776,22 @@ impl<'a> Body<'a> {
         register
     }
 
+    fn emit_binary(&mut self, op: Binary, eval_ty: Ty, a: usize, b: usize, step: u64) -> String {
+        let const_b = match self.part.nodes[b] {
+            Node::Const(rhs_ty, bits) => Some((rhs_ty, bits)),
+            _ => None,
+        };
+        let a_reg = self.node(a, step);
+        if let Some(rhs) = const_b
+            && let Some(val) = self.out.binary_const(op, eval_ty, &a_reg, rhs)
+        {
+            val
+        } else {
+            let b_reg = self.node(b, step);
+            self.out.binary(op, eval_ty, &a_reg, &b_reg)
+        }
+    }
+
     /// The register that holds node `node`, in step `step` of the vector.
     fn node(&mut self, node: usize, step: u64) -> String {
         let step = if self.needs[node].axis { step } else { 0 };
@@ -2650,10 +2851,7 @@ impl<'a> Body<'a> {
                 let a = self.node(*a, step);
                 self.out.unary(*op, of, &a)
             }
-            Node::Binary(op, a, b) => {
-                let (a, b) = (self.node(*a, step), self.node(*b, step));
-                self.out.binary(*op, ty, &a, &b)
-            }
+            Node::Binary(op, a, b) => self.emit_binary(*op, ty, *a, *b, step),
             Node::Compare(op, a, b) => {
                 let of = self.types[*a];
                 let (a, b) = (self.node(*a, step), self.node(*b, step));

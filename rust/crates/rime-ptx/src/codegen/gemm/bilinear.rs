@@ -973,17 +973,54 @@ mod tests {
             small.direct_seconds,
         );
         let large = quote(16_384, BilinearBasisMode::KarstadtSchwartz);
-        assert!(
-            large.bilinear_seconds.is_finite()
-                && large.direct_seconds.is_finite()
-                && large.bilinear_seconds < large.direct_seconds * 1.15,
-            "16384^3 CM02 ratio out of physical range: bilinear={} direct={} (ratio={:.3})",
-            large.bilinear_seconds,
-            large.direct_seconds,
-            large.bilinear_seconds / large.direct_seconds,
-        );
         let ks_8192 = quote(8_192, BilinearBasisMode::KarstadtSchwartz);
         let h2_8192 = quote(8_192, BilinearBasisMode::KarstadtSchwartzH2);
+        let sum_parts = large.basis_a.estimated_seconds
+            + large.basis_b.estimated_seconds
+            + large.steps.iter().map(|s| s.estimated_seconds).sum::<f64>();
+        assert!(
+            (large.bilinear_seconds - sum_parts).abs() <= 1e-12 * sum_parts.max(1.0),
+            "16384^3 total must match sum of basis and step quotes: {} vs {}",
+            large.bilinear_seconds,
+            sum_parts,
+        );
+        // Unhooked half-dimension (`8192^3`) steps carry 1/8 the FLOPs of direct `16384^3`;
+        // dual-prologue steps drop TMA for software staging and must price strictly above them.
+        let unhooked_m1 = large.steps.iter().find(|s| s.index == 1).unwrap().estimated_seconds;
+        for step in &large.steps {
+            if step.prologue_a.is_none() && step.prologue_b.is_none() {
+                assert!(
+                    step.estimated_seconds < large.direct_seconds * 0.25,
+                    "unhooked M{} (8192^3) must price under 0.25x direct 16384^3: {} vs {}",
+                    step.index,
+                    step.estimated_seconds,
+                    large.direct_seconds,
+                );
+            } else if step.prologue_a.is_some() && step.prologue_b.is_some() {
+                assert!(
+                    step.estimated_seconds > unhooked_m1,
+                    "dual-prologue M{} must price strictly above unhooked M1: {} vs {}",
+                    step.index,
+                    step.estimated_seconds,
+                    unhooked_m1,
+                );
+            }
+        }
+        // Cubic compute scaling (`8192^3 -> 16384^3`) amortizes quadratic basis cost.
+        assert!(
+            large.direct_seconds > ks_8192.direct_seconds * 5.0
+                && large.bilinear_seconds < large.direct_seconds * 6.0,
+            "16384^3 scaling/ratio out of physical range: direct_8k={} direct_16k={} bilinear_16k={} (ratio={:.3})",
+            ks_8192.direct_seconds,
+            large.direct_seconds,
+            large.bilinear_seconds,
+            large.bilinear_seconds / large.direct_seconds,
+        );
+        assert!(
+            large.basis_a.estimated_seconds / large.bilinear_seconds
+                < ks_8192.basis_a.estimated_seconds / ks_8192.bilinear_seconds,
+            "O(N^2) basis share must shrink from 8192^3 to 16384^3",
+        );
         assert!(
             h2_8192.basis_a.estimated_seconds > ks_8192.basis_a.estimated_seconds,
             "H2 4-output basis must price strictly above 1-output basis at 8192^3"

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use cuda_core::bytemuck::{AnyBitPattern, NoUninit, cast_slice};
 use cuda_core::{DeviceBuffer, DeviceCopy, DriverError, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
@@ -12,8 +14,40 @@ struct HostPtr(*const u8);
 // across threads for the entire lifetime of `Tensor::storage`.
 unsafe impl Send for HostPtr {}
 // SAFETY: Shared references to `HostPtr` only read the raw pointer value; every dereference
-// synchronizes the stream and acquires a read lease on `Tensor::storage` first.
+// acquires a read lease on `Tensor::storage` via a dedicated never-submitted `reader` stream.
 unsafe impl Sync for HostPtr {}
+
+#[derive(Clone, Debug)]
+struct PinnedHost {
+    ptr: HostPtr,
+    /// Dedicated never-submitted stream identity distinct from every user stream so
+    /// `RawDeviceBuffer::acquire(&reader, false, false)` rejects any active writer on *any*
+    /// stream (including the caller's own stream) and blocks every GPU writer until released.
+    reader: Arc<cuda_core::Stream>,
+}
+
+/// Active read lease directly over a `Space::PinnedHost` tensor's host-mapped memory
+/// (`[at..at + len)`). Keeps the dedicated-identity read lease alive (dropped before backing
+/// storage and reader stream) so no GPU stream — same or other — can acquire a write lease while
+/// the host copies directly into caller memory outside any GPU submission lock.
+pub struct PinnedReadLease {
+    _lease: Box<dyn Send>,
+    _reader: Arc<cuda_core::Stream>,
+    _storage: RawDeviceBuffer,
+    ptr: HostPtr,
+    at: usize,
+    len: usize,
+}
+
+impl PinnedReadLease {
+    /// Host-mapped byte slice `[at..at + len)` held under the active read lease.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `_storage` keeps the pinned host allocation alive, `_lease` holds an active
+        // read lease on the dedicated never-submitted `_reader` stream (excluding all GPU writers),
+        // and `try_lease_pinned_read` validated `at + len <= self._storage.len_bytes()`.
+        unsafe { std::slice::from_raw_parts(self.ptr.0.add(self.at), self.len) }
+    }
+}
 
 /// Device memory with the element type and shape a kernel's ABI is checked against.
 ///
@@ -23,12 +57,12 @@ unsafe impl Sync for HostPtr {}
 pub struct Tensor {
     contract: BufferContract,
     storage: RawDeviceBuffer,
-    /// Host pointer when backed by portable device-mapped pinned host memory (`Gpu::pinned*`).
-    host: Option<HostPtr>,
+    /// Host pointer + dedicated reader identity when backed by pinned host memory (`Gpu::pinned*`).
+    host: Option<PinnedHost>,
     /// The allocation is mapped into every CUDA context.
     pub(crate) portable: bool,
     /// The runtime can grant peers access only for pools it owns.
-    pub(crate) pool: Option<std::sync::Arc<crate::gpu::Pool>>,
+    pub(crate) pool: Option<Arc<crate::gpu::Pool>>,
 }
 
 impl Tensor {
@@ -62,8 +96,8 @@ impl Tensor {
         Ok(Self { contract, storage, host: None, portable: false, pool: None })
     }
 
-    pub(crate) fn set_host(&mut self, ptr: *const u8) {
-        self.host = Some(HostPtr(ptr));
+    pub(crate) fn set_host(&mut self, ptr: *const u8, reader: Arc<cuda_core::Stream>) {
+        self.host = Some(PinnedHost { ptr: HostPtr(ptr), reader });
     }
 
     /// Whether this tensor resides in device-mapped pinned host memory directly readable on CPU.
@@ -71,9 +105,8 @@ impl Tensor {
         self.host.is_some()
     }
 
-    /// Acquires a read lease on `stream`, synchronizes `stream`, and invokes `read` on the
-    /// pinned host slice `[at..at + len)` while keeping the read lease alive through completion
-    /// so no concurrent stream can acquire a write lease during the CPU read.
+    /// Synchronizes `stream` (releasing any prior write leases held by `stream`), acquires a
+    /// dedicated host-read lease excluding every GPU stream, and invokes `read` on `[at..at + len)`.
     fn with_pinned_host_slice(
         &self,
         stream: &mut Stream,
@@ -85,22 +118,18 @@ impl Tensor {
         if at.checked_add(len).is_none_or(|end| end > bytes) {
             return Err(RuntimeError::Outside { at, len, bytes });
         }
-        let Some(ptr) = self.host else {
+        let Some(host) = &self.host else {
             return Ok(false);
         };
         if self.storage.context() != stream.raw().context() {
             return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into());
         }
-        let lease = stream.wait_with(|raw| {
-            let lease = self.storage.acquire(raw, false, false)?;
-            raw.synchronize()?;
-            Ok(lease)
-        })?;
-        // SAFETY: `lease` holds an active read lease on `self.storage` through the entire CPU
-        // read (preventing concurrent cross-stream writers), `raw.synchronize()` completed every
-        // prior GPU write on `stream`, `ptr.0` owns `bytes` pinned bytes for the lifetime of
-        // `self.storage`, and `at + len <= bytes`.
-        let src = unsafe { std::slice::from_raw_parts(ptr.0.add(at), len) };
+        stream.synchronize()?;
+        let lease = self.storage.acquire(&host.reader, false, false)?;
+        // SAFETY: `lease` holds an active read lease on `host.reader` (distinct from every user
+        // stream, excluding all GPU writers), `host.ptr.0` owns `bytes` pinned bytes for the
+        // lifetime of `self.storage`, and `at + len <= bytes`.
+        let src = unsafe { std::slice::from_raw_parts(host.ptr.0.add(at), len) };
         let res = read(src);
         drop(lease);
         res?;
@@ -108,9 +137,9 @@ impl Tensor {
     }
 
     /// Copies `[at..at + into.len())` directly from host RAM when this tensor resides in
-    /// device-mapped pinned host memory, acquiring and holding a read lease on `stream` across
-    /// `stream.synchronize()` and the CPU copy. Returns `Ok(true)` if copied directly in host RAM,
-    /// or `Ok(false)` for device-only tensors.
+    /// device-mapped pinned host memory, synchronizing `stream` and holding a dedicated host read
+    /// lease across the CPU copy. Returns `Ok(true)` if copied directly in host RAM, or `Ok(false)`
+    /// for device-only tensors.
     pub fn copy_pinned_to_host(
         &self,
         stream: &mut Stream,
@@ -123,26 +152,33 @@ impl Tensor {
         })
     }
 
-    /// Snapshots `[at..at + len)` directly from host RAM when this tensor resides in
-    /// device-mapped pinned host memory, validating bounds and acquiring the read lease before
-    /// fallibly reserving host memory (`RuntimeError::OutOfMemory { host: true, .. }` on OOM).
-    pub fn read_pinned_to_host(
+    /// Acquires a non-blocking host read lease over `[at..at + len)` in host-mapped pinned memory
+    /// without synchronizing any GPU stream or allocating/copying into an intermediate buffer.
+    /// Uses a dedicated never-submitted stream identity so *every* active GPU writer (including on
+    /// the caller's own stream) returns `Err(CUDA_ERROR_NOT_READY)` and *every* GPU stream is
+    /// excluded from acquiring a write lease until the returned [`PinnedReadLease`] drops.
+    /// Returns `Ok(None)` for device-only tensors or `Err(Outside)` if the slice exceeds bounds.
+    pub fn try_lease_pinned_read(
         &self,
-        stream: &mut Stream,
         at: usize,
         len: usize,
-    ) -> Result<Option<Vec<u8>>, RuntimeError> {
-        let mut out = Vec::<u8>::new();
-        let copied = self.with_pinned_host_slice(stream, at, len, |src| {
-            out.try_reserve_exact(len).map_err(|_| RuntimeError::OutOfMemory {
-                device: self.storage.context().cu_device(),
-                bytes: len as u64,
-                host: true,
-            })?;
-            out.extend_from_slice(src);
-            Ok(())
-        })?;
-        Ok(copied.then_some(out))
+    ) -> Result<Option<PinnedReadLease>, RuntimeError> {
+        let bytes = self.storage.len_bytes();
+        if at.checked_add(len).is_none_or(|end| end > bytes) {
+            return Err(RuntimeError::Outside { at, len, bytes });
+        }
+        let Some(host) = &self.host else {
+            return Ok(None);
+        };
+        let lease = self.storage.acquire(&host.reader, false, false)?;
+        Ok(Some(PinnedReadLease {
+            _lease: Box::new(lease),
+            _reader: Arc::clone(&host.reader),
+            _storage: self.storage.clone(),
+            ptr: host.ptr,
+            at,
+            len,
+        }))
     }
 
     pub fn contract(&self) -> BufferContract {

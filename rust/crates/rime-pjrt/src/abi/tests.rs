@@ -1006,43 +1006,75 @@ fn device_memory_stats_reports_separate_and_combined_peaks() {
 
 #[test]
 fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_empty() {
-    let read_cost = |executable: *mut PJRT_Executable| -> (crate::plan::Plan, HashMap<String, f32>) {
+    let fetch_live_plan = |id: &str| -> Option<crate::plan::Plan> {
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0usize;
+        // SAFETY: `id` is a valid UTF-8 slice and `ptr`/`len` are valid stack outputs.
+        let found = unsafe { super::memory_plan_bytes(id.as_ptr(), id.len(), &raw mut ptr, &raw mut len) };
+        if !found {
+            return None;
+        }
+        // SAFETY: `memory_plan_bytes` returned `true`, populating `(ptr, len)` for `free_memory_plan_bytes`.
+        let raw = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+        };
+        unsafe { super::free_memory_plan_bytes(ptr, len) };
+        Some(crate::plan::decode_report_bytes(&raw).expect("valid binary RMPL report"))
+    };
+    let read_cost = |executable: *mut PJRT_Executable| -> (String, HashMap<String, f32>) {
         let first = get!(Executable_GetCostAnalysis(PJRT_Executable_GetCostAnalysis_Args { executable }));
         let second = get!(Executable_GetCostAnalysis(PJRT_Executable_GetCostAnalysis_Args { executable }));
         assert_eq!(first.num_properties, second.num_properties);
         assert_eq!(first.properties, second.properties, "lazy OnceLock must return stable pointer");
         let props = list(first.properties, first.num_properties);
-        let mut plan = None;
+        let mut plan_id = None;
         let mut floats = HashMap::new();
         for prop in props {
             let key = string(prop.name, prop.name_size);
-            if key == crate::plan::COST_ANALYSIS_KEY {
+            assert_ne!(
+                key,
+                crate::plan::COST_ANALYSIS_KEY,
+                "cost_analysis must not eagerly build/base64-encode full rime.memory_plan"
+            );
+            if key == crate::plan::PLAN_ID_COST_ANALYSIS_KEY {
                 assert_eq!(prop.type_, PJRT_NamedValue_kString);
                 // SAFETY: `type_` was just checked to be `PJRT_NamedValue_kString`.
-                let payload = string(unsafe { prop.value.string_value }, prop.value_size);
-                plan = Some(crate::plan::decode_report(&payload).expect("valid encoded memory plan"));
+                plan_id = Some(string(unsafe { prop.value.string_value }, prop.value_size));
             } else {
                 assert_eq!(prop.type_, PJRT_NamedValue_kFloat, "unexpected non-float property `{key}`");
                 // SAFETY: `type_` was just checked to be `PJRT_NamedValue_kFloat`.
                 floats.insert(key, unsafe { prop.value.float_value });
             }
         }
-        (plan.expect("cost_analysis must carry rime.memory_plan"), floats)
+        (plan_id.expect("cost_analysis must carry rime.memory_plan_id"), floats)
     };
-    let read_plan = |executable: *mut PJRT_Executable| -> crate::plan::Plan {
-        let (plan, floats) = read_cost(executable);
+    let read_plan = |executable: *mut PJRT_Executable| -> (String, crate::plan::Plan) {
+        let (plan_id, floats) = read_cost(executable);
         assert_eq!(floats.get(crate::plan::FLOPS_KEY), Some(&0.0));
         assert_eq!(floats.get(crate::plan::HARDWARE_FLOPS_KEY), Some(&0.0));
         assert_eq!(floats.get(crate::plan::MODEL_FLOPS_KEY), Some(&0.0));
         assert_eq!(floats.get(crate::plan::BOUNDED_FLOPS_KEY), Some(&0.0));
         assert_eq!(floats.get(crate::plan::UNSIZED_LAUNCHES_KEY), Some(&0.0));
-        plan
+        let plan = fetch_live_plan(&plan_id).expect("live executable must resolve via memory_plan_bytes");
+        (plan_id, plan)
     };
 
     // 1. Live compiled executable.
     let client = open();
     let (live_exec, live_loaded) = add_one(client);
-    let live_plan = read_plan(live_exec);
+    let fp_args = get!(LoadedExecutable_Fingerprint(PJRT_LoadedExecutable_Fingerprint_Args {
+        executable: live_loaded,
+    }));
+    let live_fp = string(fp_args.executable_fingerprint, fp_args.executable_fingerprint_size);
+    let (live_id, live_plan) = read_plan(live_exec);
+    assert_ne!(live_id, live_fp, "executable plan_id must be executable-specific");
+    assert_eq!(
+        fetch_live_plan(&live_fp),
+        Some(live_plan.clone()),
+        "unambiguous single live executable must resolve directly by fingerprint"
+    );
     assert_eq!(live_plan.format, crate::plan::FORMAT);
     assert!(!live_plan.tensors.is_empty());
 
@@ -1066,14 +1098,34 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
         loaded_executable: cached_loaded,
     }))
     .executable;
-    let cached_plan = read_plan(cached_exec);
+    let (cached_id, cached_plan) = read_plan(cached_exec);
+    assert_ne!(cached_id, live_id, "distinct live handles must receive distinct plan IDs");
     assert_eq!(cached_plan, live_plan);
+    assert!(
+        fetch_live_plan(&live_fp).is_none(),
+        "ambiguous fingerprint with two live handles must return None so callers fall through to plan_id"
+    );
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: cached_exec }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: cached_loaded }));
+    assert!(fetch_live_plan(&cached_id).is_none());
+    assert_eq!(
+        fetch_live_plan(&live_fp),
+        Some(live_plan.clone()),
+        "once duplicate handle drops, remaining live handle resolves cleanly by fingerprint again"
+    );
+    assert!(
+        fetch_live_plan(&live_id).is_some(),
+        "destroying duplicate cached handle must keep live handle registered"
+    );
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: live_exec }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: live_loaded }));
+    assert!(
+        fetch_live_plan(&live_id).is_none() && fetch_live_plan(&live_fp).is_none(),
+        "destroying all handles for an executable must unregister its live memory plan"
+    );
 
-    // 4. Offline compile-only executable (`TopologyDescription_Create` + `PJRT_Compile`).
+    // 4. Offline compile-only executable (`TopologyDescription_Create` + `PJRT_Compile`), plus
+    //    disambiguation of two concurrent executables sharing one fingerprint with distinct origins.
     let topo_name = "offline_host:2";
     let topo = get!(TopologyDescription_Create(PJRT_TopologyDescription_Create_Args {
         topology_name: topo_name.as_ptr().cast(),
@@ -1086,9 +1138,42 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
         program: &raw const program,
     }))
     .executable;
-    let offline_plan = read_plan(offline_exec);
+    let (offline_id, offline_plan) = read_plan(offline_exec);
     assert_eq!(offline_plan, live_plan);
+
+    let mlir_with_origin = |tag: &str| {
+        format!(
+            r#""builtin.module"() ({{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}}> ({{
+                ^bb0(%x: tensor<4xf32>):
+                %y = "stablehlo.add"(%x, %x) {{mhlo.frontend_attributes = {{checkpoint_name.0.{tag} = ""}}}} : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                "func.return"(%y) : (tensor<4xf32>) -> ()
+              }}) : () -> ()
+            }}) : () -> ()"#
+        )
+    };
+    let src_a = mlir_with_origin("alpha_ckpt");
+    let src_b = mlir_with_origin("beta_ckpt");
+    let prog_a = mlir_program(&src_a);
+    let prog_b = mlir_program(&src_b);
+    let exec_a = get!(Compile(PJRT_Compile_Args { topology: topo, program: &raw const prog_a })).executable;
+    let exec_b = get!(Compile(PJRT_Compile_Args { topology: topo, program: &raw const prog_b })).executable;
+    let (id_a, plan_a) = read_plan(exec_a);
+    let (id_b, plan_b) = read_plan(exec_b);
+    assert_ne!(id_a, id_b);
+    let fp_a = id_a.split_once(':').expect("plan id format").1;
+    let fp_b = id_b.split_once(':').expect("plan id format").1;
+    assert_eq!(fp_a, fp_b, "origin-only difference shares fingerprint");
+    assert!(fetch_live_plan(fp_a).is_none(), "ambiguous shared fingerprint must not guess between plans");
+    let names_of = |p: &crate::plan::Plan| -> Vec<String> {
+        p.tensors.iter().flat_map(|t| t.lifetimes.iter().flat_map(|l| l.origin.names.clone())).collect()
+    };
+    assert!(names_of(&plan_a).contains(&"alpha_ckpt".to_owned()) && !names_of(&plan_a).contains(&"beta_ckpt".to_owned()));
+    assert!(names_of(&plan_b).contains(&"beta_ckpt".to_owned()) && !names_of(&plan_b).contains(&"alpha_ckpt".to_owned()));
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exec_a }));
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exec_b }));
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: offline_exec }));
+    assert!(fetch_live_plan(&offline_id).is_none());
 
     // 5. Zero-tensor executable produces an empty MemoryPlan, not an error.
     let empty_prog = mlir_program(
@@ -1103,13 +1188,14 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
         program: &raw const empty_prog,
     }))
     .executable;
-    let empty_plan = read_plan(empty_exec);
+    let (empty_id, empty_plan) = read_plan(empty_exec);
     assert_eq!(empty_plan.format, crate::plan::FORMAT);
     assert_eq!(empty_plan.temporary_bytes, 0);
     assert!(empty_plan.tensors.is_empty());
     assert!(empty_plan.steps.is_empty());
     assert!(empty_plan.loops.is_empty());
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: empty_exec }));
+    assert!(fetch_live_plan(&empty_id).is_none());
     get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: topo }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }

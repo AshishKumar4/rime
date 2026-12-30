@@ -960,11 +960,9 @@ fn build_stage4_gemm_abi_and_params(
         dense_a_box_rows(&req, &plan) / plan.blackwell_a_mcast_peers()
     };
 
-    let mut params = Vec::with_capacity(16);
-    let mut param_roles = Vec::with_capacity(16);
-    let mut scalar_rules = Vec::with_capacity(16);
-    let mut tma_expectations = Vec::new();
-    let mut allowed_aliases = Vec::new();
+    let (mut params, mut param_roles, mut scalar_rules) =
+        (Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16));
+    let (mut tma_expectations, mut allowed_aliases) = (Vec::new(), Vec::new());
 
     // A finish reads none of A and B, whose extents alone it takes from its first two arguments.
     if launch.multiplies() {

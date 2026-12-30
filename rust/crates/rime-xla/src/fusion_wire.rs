@@ -1284,19 +1284,8 @@ mod tests {
         let hresp_b300 = rewrite_computation(&hdec).expect("rewrite rank-17 computation on sm_103a");
         assert!(hresp_b300.plan.replacements.is_empty(), "plain BF16 dot on sm_103a must defer to XLA");
 
-        let h100_t = DeviceTarget {
-            sm_major: 9,
-            sm_minor: 0,
-            arch_suffix: ArchSuffix::Accelerated,
-            sm_count: 132,
-            clock_mhz: 1980,
-            smem_per_block_optin: 227 * 1024,
-            l2_bytes: 50 * 1024 * 1024,
-            driver_ptx_major: 9,
-            driver_ptx_minor: 0,
-        };
         let hresp = rewrite_computation(&GraphRewriteRequest {
-            target: h100_t,
+            target: sm90_target(),
             options: RewriteOptions::default(),
             graph: hg,
         })
@@ -2646,7 +2635,7 @@ mod tests {
         // consumers rematerializing `rsqrt(msq)`.
         let mut ag = Graph::default();
         let (_, ax) = ag.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [split_rows, 1024])]);
-        let (_, asc) = ag.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+        let (_, asc) = ag.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
         let (_, aw) = ag.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
         let (_, anorm) = ag.push_node(
             Op::Composite {

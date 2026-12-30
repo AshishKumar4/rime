@@ -2952,7 +2952,9 @@ fn emit_ring_rejoin_dealloc(body: &mut Vec<String>, cluster_sync: bool, cta_mod:
 }
 
 /// The K96 instructions issue eight times per complete group of three
-/// K stages. The emitter and the cost model share the admission rule.
+/// K stages. Because each triple holds two stages simultaneously across
+/// the K-boundary, pipelined TMA overlap (`LoadsInFlight`) requires at
+/// least three ring stages. The emitter and cost model share this rule.
 pub(crate) fn k96_triples(target: TargetSm, req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool) -> bool {
     use super::plan::GemmKernelKind;
     matches!(target, TargetSm::Sm103a)
@@ -2963,7 +2965,7 @@ pub(crate) fn k96_triples(target: TargetSm, req: GemmPlanRequest, plan: GemmLaun
         && !b_kn
         && plan.swizzle == SwizzleMode::B128
         && plan.tile_k == 256
-        && plan.stages >= 2
+        && plan.stages >= 3
 }
 
 /// Family-specific configuration driving the ONE unified Blackwell 256-thread 3-role `RingPipeline`.
@@ -4743,11 +4745,12 @@ fn build_ws_tcgen05_kernel(
     }
     if residual2 {
         reg_decls.push(PtxRegDecl::named(
+            PtxType::B32,
+            &["%r_tmem_sfa1", "%r_tmem_sfb1"],
+        ));
+        reg_decls.push(PtxRegDecl::named(
             PtxType::U32,
-            &[
-                "%r_sbase1", "%r_arow1", "%r_bcol1", "%r_dcol1",
-                "%r_m2", "%r_n2", "%r_tmem_sfa1", "%r_tmem_sfb1",
-            ],
+            &["%r_sbase1", "%r_arow1", "%r_bcol1", "%r_dcol1", "%r_m2", "%r_n2"],
         ));
         reg_decls.push(PtxRegDecl::named(PtxType::B64, &["%rd_da1", "%rd_db1"]));
     }
