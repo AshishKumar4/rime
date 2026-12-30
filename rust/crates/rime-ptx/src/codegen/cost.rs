@@ -1862,6 +1862,32 @@ fn block_scaled_row_bytes(dtype: MmaDType, depth: u32) -> f64 {
         + f64::from(depth.div_ceil(block_scale_block_size(dtype)))
 }
 
+/// Role 1 (`X + sfb + sfa`, 32 threads) SMEM/L2 work for Blackwell transposed `W`-as-`A`
+/// native block-scaled grouped GEMM (`weight_only::build_tcgen05_block_scaled_was_a`).
+fn was_a_role1_work(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    tiles_m: i64,
+    steps: f64,
+    a_lying: f64,
+) -> Work {
+    let element = f64::from(req.dtype.element_bits()) / 8.0;
+    let sf_both = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
+        req.dtype,
+        plan.tile_k,
+    )) * 1024.0;
+    let row_b = f64::from(plan.tile_k) * element;
+    let sf_blk = block_scale_block_size(req.dtype);
+    // Role 1 predicates W-scale global loads on `col < N` and `kblk < kblks`, so each M-tile
+    // reads only valid `req.n * ceil(req.k / sf_blk)` scale bytes from L2 (not padded tile_n/tile_k).
+    let w_sf_l2 = (tiles_m as f64) * f64::from(req.n) * f64::from(req.k.div_ceil(sf_blk));
+    Work {
+        shared_bytes: steps * (f64::from(plan.tile_m) * row_b + sf_both),
+        l2_bytes: a_lying + w_sf_l2,
+        ..Work::default()
+    }
+}
+
 /// The weight bank stores a byte scale per block alongside the codes.
 /// Shared-memory padding between rows never crosses the device link.
 fn weight_bytes(mode: GemmScaleMode, depth: u32) -> f64 {
@@ -2395,20 +2421,7 @@ fn gemm_work_slices(
     } else if tcgen05_wasa {
         // `weight_only::build_tcgen05_block_scaled_was_a`: Role 1 (32 threads) loads X + sfb +
         // sfa via vectorized `v4`/`v2` loads while Role 2 issues hardware 3D TMA `W` (`tma_ring_service`).
-        let sf_both = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
-            req.dtype,
-            plan.tile_k,
-        )) * 1024.0;
-        let row_b = f64::from(plan.tile_k) * element;
-        let sf_blk = block_scale_block_size(req.dtype);
-        // Role 1 predicates W-scale global loads on `col < N` and `kblk < kblks`, so each M-tile
-        // reads only valid `req.n * ceil(req.k / sf_blk)` scale bytes from L2 (not padded tile_n/tile_k).
-        let w_sf_l2 = (tiles_m as f64) * f64::from(req.n) * f64::from(req.k.div_ceil(sf_blk));
-        let op_work = Work {
-            shared_bytes: steps * (f64::from(plan.tile_m) * row_b + sf_both),
-            l2_bytes: a_lying + w_sf_l2,
-            ..Work::default()
-        };
+        let op_work = was_a_role1_work(req, plan, tiles_m, steps, a_lying);
         if let Some(ch) = staged_producer_chain(
             facts,
             programs,
@@ -14756,13 +14769,37 @@ mod tests {
                 svc_full.load_busy_s,
             );
             let narrow_n_plan = crate::codegen::gemm::plan::derive_gemm_plan(narrow_n_req, b300).unwrap();
-            let (full_w_work, _) = gemm_launch_geometry(&full_x_req, &full_x_plan, &b300, GemmReads::NONE).unwrap();
-            let (narrow_w_work, _) = gemm_launch_geometry(&narrow_n_req, &narrow_n_plan, &b300, GemmReads::NONE).unwrap();
+            let (narrow_w_work, (progs, res, _, _)) =
+                gemm_launch_geometry(&narrow_n_req, &narrow_n_plan, &b300, GemmReads::NONE).unwrap();
+            // Verify Role 1's actual producer work and chain directly against valid `64 * 72`
+            // W-scale bytes per M-tile (`128` M-tiles × `64` valid cols × `72` NVFP4 K-blocks),
+            // NOT padded `128 * 80` (`128` tile_n × `5 * 16` padded K-blocks).
+            let a_lying_n64 = f64::from(narrow_n_req.m) * block_scaled_row_bytes(MmaDType::NvFp4, narrow_n_req.k);
+            let role1_n64 = was_a_role1_work(&narrow_n_req, &narrow_n_plan, 128, 128.0 * 5.0, a_lying_n64);
+            let expected_valid_w_sf = 128.0 * 64.0 * 72.0;
             assert!(
-                narrow_w_work.l2_bytes < full_w_work.l2_bytes,
-                "N=64 K=1152 W-as-A must bill valid 64x72 W scales, not padded 128x80: n64={} n128={}",
-                narrow_w_work.l2_bytes,
-                full_w_work.l2_bytes,
+                (role1_n64.l2_bytes - (a_lying_n64 + expected_valid_w_sf)).abs() < 1e-6,
+                "Role 1 N=64 K=1152 must read exact 64x72 valid W scales/M-tile: got {} want {}",
+                role1_n64.l2_bytes - a_lying_n64,
+                expected_valid_w_sf,
+            );
+            let expected_ch = staged_producer_chain(
+                &b300,
+                progs,
+                res,
+                &role1_n64,
+                StagedProducerParams::plain(
+                    narrow_n_plan.threads_per_block,
+                    32,
+                    f64::from(128 / narrow_n_req.dtype.element_bits()),
+                ),
+            )
+            .unwrap();
+            assert!(
+                narrow_w_work.chains.iter().any(|c| (c.seconds - expected_ch.seconds).abs() < 1e-12),
+                "gemm_launch_geometry must emit the exact Role 1 chain for valid 64x72 W scales: expected={:.6e} chains={:?}",
+                expected_ch.seconds,
+                narrow_w_work.chains,
             );
 
             // (d) MXFP4 block-scaled rows use /32 scale factor cadence, not NVFP4's /16.

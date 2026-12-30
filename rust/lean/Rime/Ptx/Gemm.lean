@@ -10500,6 +10500,7 @@ private theorem balanced_grouped_m_tiles_spec (m groups tile_m : Std.U32) :
         step as ⟨t_base, _⟩
         have hbase_le : (core.convert.num.FromU64U32.from base).val + (1#u64 : U64).val ≤ U64.max := by
           have h1 : (core.convert.num.FromU64U32.from base).val = base.val := by scalar_tac
+          have h1u : (1#u64 : U64).val = 1 := rfl
           have h2 : base.val ≤ U32.max := by scalar_tac
           have h3 : U32.max + 1 ≤ U64.max := by rw [U32.max_eq, U64.max_eq]; decide
           omega
@@ -11013,11 +11014,11 @@ private theorem block_scaled_was_a_pick_stages_spec
     cases core.option.Option.is_some ch
     · simp only [Bool.false_eq_true, ↓reduceIte]
       exact block_scaled_was_a_scan_stages_spec
-        tile_m stage_stride_bytes groups tmem_columns (1#u32, max_auto) facts.max_smem_bytes facts htm (by decide) hma
+        tile_m stage_stride_bytes groups tmem_columns (1#u32, max_auto) facts.max_smem_bytes facts htm (by dsimp; decide) hma
     · simp only [↓reduceIte, WP.spec_ok]; exact hch
   · simp only [↓reduceIte]
     exact block_scaled_was_a_scan_stages_spec
-      tile_m stage_stride_bytes groups tmem_columns (1#u32, max_auto) facts.max_smem_bytes facts htm (by decide) hma
+      tile_m stage_stride_bytes groups tmem_columns (1#u32, max_auto) facts.max_smem_bytes facts htm (by dsimp; decide) hma
 
 set_option maxHeartbeats 800000 in
 private theorem plan_block_scaled_was_a_gmm_spec
@@ -11246,7 +11247,7 @@ private theorem plan_block_scaled_was_a_gmm_spec
             (fun h => by rw [hfam] at h; cases h),
             (fun h => by cases h),
             (fun h => whole_as_asked h hsp1),
-            (fun h => by rw [hgm] at h; rcases h with h | h | h <;> cases h), by decide,
+            (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide,
             (fun h => absurd (Or.inr (Or.inl (Or.inl hgm))) h)⟩
         cases is_fp4
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
