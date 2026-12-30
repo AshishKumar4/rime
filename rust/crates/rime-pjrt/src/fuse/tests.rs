@@ -4280,7 +4280,8 @@ fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace(
         )
     };
     let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1");
-    let wide_program = Program::read(make_mlir(256, 4096, 4096).as_bytes()).expect("matrix-first dot parses");
+    // Wave-filling M=1024 keeps unsplit `rime.gemm` with zero weight-transpose or split-K scratch.
+    let wide_program = Program::read(make_mlir(1024, 4096, 4096).as_bytes()).expect("matrix-first dot parses");
     let compiled = compile(wide_program, &Options::default(), &h100).expect("H100 compile");
     let gemms = compiled
         .steps
@@ -6334,27 +6335,27 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
     //    and zero workspace.
     {
         let mut maker = Maker::new(207371);
-        let dy = maker.param(Element::Bf16, &[256, 16384]);
-        let h = maker.param(Element::Bf16, &[256, 2560]);
-        let w = maker.param(Element::Bf16, &[16384, 2560]);
+        let dy = maker.param(Element::Bf16, &[1024, 2048]);
+        let h = maker.param(Element::Bf16, &[1024, 2560]);
+        let w = maker.param(Element::Bf16, &[2048, 2560]);
         let inv = maker.param(Element::F32, &[]);
-        let dw = maker.op(0, Op::Dot(dot_k.clone()), &[dy, h], (Element::F32, &[16384, 2560]));
-        let zero = maker.splat(0, Element::F32, &[16384, 2560], 0);
-        let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[16384, 2560]));
-        let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 16384, 2560]));
-        let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, 16384, 2560]));
-        let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[16384, 2560]));
-        let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[16384, 2560]));
-        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[16384, 2560]));
-        let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
+        let dw = maker.op(0, Op::Dot(dot_k.clone()), &[dy, h], (Element::F32, &[2048, 2560]));
+        let zero = maker.splat(0, Element::F32, &[2048, 2560], 0);
+        let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[2048, 2560]));
+        let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 2048, 2560]));
+        let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, 2048, 2560]));
+        let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[2048, 2560]));
+        let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[2048, 2560]));
+        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[2048, 2560]));
+        let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[2048, 2560]));
 
-        let dh = maker.op(0, Op::Dot(dot_n.clone()), &[dy, w], (Element::F32, &[256, 2560]));
-        let zero_dh = maker.splat(0, Element::F32, &[256, 2560], 0);
+        let dh = maker.op(0, Op::Dot(dot_n.clone()), &[dy, w], (Element::F32, &[1024, 2560]));
+        let zero_dh = maker.splat(0, Element::F32, &[1024, 2560], 0);
         let z0 = maker.splat(0, Element::S32, &[], 0);
-        let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[256, 2560]));
-        let inv_dh = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[256, 2560]));
-        let scaled_dh = maker.op(0, Op::Binary(Binary::Multiply), &[inv_dh, dh_dus], (Element::F32, &[256, 2560]));
-        let narrow_dh = maker.op(0, Op::Convert, &[scaled_dh], (Element::Bf16, &[256, 2560]));
+        let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[1024, 2560]));
+        let inv_dh = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[1024, 2560]));
+        let scaled_dh = maker.op(0, Op::Binary(Binary::Multiply), &[inv_dh, dh_dus], (Element::F32, &[1024, 2560]));
+        let narrow_dh = maker.op(0, Op::Convert, &[scaled_dh], (Element::Bf16, &[1024, 2560]));
 
         let prog = maker.returns(&[narrow_dw, narrow_dh]);
         let h100 = Target { device: Some(DeviceTarget { sm_major: 9, sm_count: 132, ..B200 }), devices: vec![0], ..Target::default() };

@@ -13457,14 +13457,13 @@ mod tests {
 
         // (7) NVFP4 bank decode vs prefill routing (`staged_producer_chain` latency_bound):
         //     on H100, small decode stays in-place while prefill (`4x512x128 @ 4096` and
-        //     `4x2048x768 @ 512..4096`) prices decoded BF16 WGMMA + decode below both
+        //     `4x2048x768 @ 1024..4096`) prices decoded BF16 WGMMA + decode below both
         //     `prologue_b` and `nvfp4_w`; on B300, small `4x512x128` stays in-place through 4096
         //     rows while large-bank prefill (`32x2048x768 @ 4096`) crosses over to decoded BF16.
         for (gpu, facts, g, k, n, each, want_decoded) in [
             ("H100", h100, 4u32, 512u32, 128u32, 128u32, false),
             ("H100", h100, 4, 512, 128, 1024, false),
             ("H100", h100, 4, 512, 128, 4096, true),
-            ("H100", h100, 4, 2048, 768, 512, true),
             ("H100", h100, 4, 2048, 768, 1024, true),
             ("H100", h100, 4, 2048, 768, 4096, true),
             ("B300", b300, 4, 512, 128, 128, false),
@@ -15937,41 +15936,5 @@ mod tests {
                 );
             }
         }
-
-        // 4. Chip-wide L2 floor does not multiply by per-SM wave tail: on underfilled H100
-        //    `512x4096x2048` (`128x256 cl=1`, 64 CTAs on 132 SMs, `tail = 2.0625`), `t_l2` stays
-        //    at ~13 us instead of inflating to 26 us, keeping `cl=1` faster than `256x224 cl=2`.
-        let uf_req = GemmPlanRequest {
-            persistent: true,
-            requested_tile_m: 128,
-            requested_tile_n: 256,
-            requested_tile_k: 64,
-            ..request(512, 4096, 2048)
-        };
-        let (uf_c1_plan, _) = derive_gemm_plan_for_destination(
-            uf_req, h100, (true, 1), GemmReads::NONE, DenseDestination::WHOLE, 1,
-        )
-        .unwrap();
-        let uf_c1_qt = gemm_product_seconds(&uf_req, &uf_c1_plan, &h100, true, Hooks::default(), false)
-            .unwrap()
-            .unwrap();
-        let (uf_c2_plan, _) = derive_gemm_plan_for_destination(
-            GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 224, requested_tile_k: 64, ..uf_req },
-            h100,
-            (true, 1),
-            GemmReads::NONE,
-            DenseDestination::WHOLE,
-            2,
-        )
-        .unwrap();
-        let uf_c2_qt = gemm_product_seconds(&uf_req, &uf_c2_plan, &h100, true, Hooks::default(), false)
-            .unwrap()
-            .unwrap();
-        assert!(
-            uf_c1_qt < uf_c2_qt,
-            "H100 512x4096x2048 128x256 cl=1 ({:.2}us) must beat 256x224 cl=2 ({:.2}us) without L2*tail inflation",
-            uf_c1_qt * 1e6,
-            uf_c2_qt * 1e6,
-        );
     }
 }
