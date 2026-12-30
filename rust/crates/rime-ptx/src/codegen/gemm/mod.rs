@@ -20582,6 +20582,110 @@ mod tests {
                 assert!((gv - exp).abs() <= 2e-2 * exp.abs().max(1.0), "gathered hooked GMM ({r},{c}): {gv} vs {exp}");
             }
         }
+
+        // 4. Ampere/Ada grouped mma.sync (`build_gmm_mma_sync`): shared warp-local SMEM-coalesced
+        //    `st.global.v4.b32` plain epilogue (aligned + unaligned tail across ragged groups).
+        for &(sm, out_dt, n_cols) in &[
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 128usize),
+            (TargetSm::Sm86, GemmOutputDType::F32, 64usize),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 70usize),
+        ] {
+            let mut f = NvidiaTargetFacts::for_sm(sm).unwrap();
+            f.multiprocessors = 2;
+            let (m_tot, k_dim) = (40usize, 64usize);
+            let offs: [u32; 4] = [0, 13, 13, 35];
+            let gk = emit_grouped_gmm_ptx_called(
+                GroupedGemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                        epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+                        gather_mode: GemmGatherMode::None,
+                        m: m_tot as u32, n: n_cols as u32, k: k_dim as u32, groups: 3,
+                        accumulate: false, tiled_scales: false, persistent: true,
+                        uses_pdl: false, uses_clc: false, accurate: false,
+                        requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 32,
+                        requested_stages: 3, requested_splits: 1,
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
+                },
+                f,
+                GroupedCall::default(),
+            )
+            .unwrap();
+            assert!(
+                gk.module.kernels[0].body.stmts().unwrap().iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                )),
+                "{sm:?} {out_dt:?} grouped mma.sync must emit st.global.v4.b32",
+            );
+            let ga: Vec<f32> = (0..m_tot * k_dim).map(|i| r_bf16((((i * 5 + 1) % 13) as f32 - 6.0) * 0.0625)).collect();
+            let gw: Vec<f32> = (0..3 * n_cols * k_dim).map(|i| r_bf16((((i * 7 + 3) % 11) as f32 - 5.0) * 0.0625)).collect();
+            let gp = [
+                ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)), ("p_offsets", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)), ("p_groups", ParamVal::U32(3)),
+                ("p_n", ParamVal::U32(n_cols as u32)), ("p_k", ParamVal::U32(k_dim as u32)),
+                ("p_m_src", ParamVal::U32(m_tot as u32)), ("p_m_out", ParamVal::U32(m_tot as u32)),
+            ];
+            let gr = run_ptx_grid(
+                &gk.ptx_text, [grid_x_of(&gk), 1], gk.threads_per_block, gk.smem_bytes, &gp,
+                vec![
+                    bf16_bytes(&ga), bf16_bytes(&gw),
+                    offs.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![0xCDu8; m_tot * n_cols * (out_dt.element_bytes() as usize)],
+                ],
+            );
+            for r in [0usize, 12, 13, 34, 35, 39] {
+                let grp = if r < 13 { Some(0usize) } else if r < 35 { Some(2usize) } else { None };
+                for c in [0usize, 7, n_cols / 2, n_cols - 1] {
+                    let want = grp.map_or(0.0, |g| {
+                        (0..k_dim).map(|kk| f64::from(ga[r * k_dim + kk]) * f64::from(gw[(g * n_cols + c) * k_dim + kk])).sum()
+                    });
+                    let got = if matches!(out_dt, GemmOutputDType::Bf16) {
+                        f64::from(read_bf16s(&gr.buffers[3])[r * n_cols + c])
+                    } else {
+                        f64::from(read_f32s(&gr.buffers[3])[r * n_cols + c])
+                    };
+                    let tol = if matches!(out_dt, GemmOutputDType::Bf16) { 2e-2 } else { 2e-3 };
+                    assert!((got - want).abs() <= tol * want.abs().max(1.0), "gmm smem_v4 {sm:?} {out_dt:?} n={n_cols} ({r},{c}): {got} vs {want}");
+                }
+            }
+        }
+
+        // 5. Blackwell TGMM role-private param sinking: `p_dw`/`p_acc_in` stay out of pre-dispatch header.
+        let tgmm = emit_grouped_tgmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedTgmm, dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::F32, epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                    m: 256, n: 128, k: 128, groups: 2, accumulate: true, tiled_scales: false,
+                    persistent: true, uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
+                    requested_stages: 2, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            b300_1,
+        )
+        .unwrap();
+        let tstmts = tgmm.module.kernels[0].body.stmts().unwrap();
+        let tg_bar = tstmts
+            .iter()
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .expect("TGMM init bar.sync 0");
+        assert!(
+            !tstmts[..tg_bar].iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Param, addr, .. }, .. }
+                    if matches!(&addr.base, Operand::Symbol(sym) if matches!(sym.as_str(), "p_dw" | "p_acc_in"))
+            )),
+            "TGMM epilogue pointers must be sunk past init bar.sync 0 / role dispatch",
+        );
     }
 }
 

@@ -2604,13 +2604,41 @@ fn build_gmm_mma_sync(
     body.push(format!("mad.lo.u32 %r_rbase, %r_wmi, {warp_m}, %r_grp;"));
     body.push("add.u32 %r_rbase, %r_arow, %r_rbase;".into());
     let warp_out_n = if is_gated { warp_n / 2 } else { warp_n };
-    body.push(format!("mad.lo.u32 %r_cbase, %r_wni, {warp_out_n}, %r_pr;"));
-    body.push("add.u32 %r_cbase, %r_bcol, %r_cbase;".into());
+    body.push(format!("mad.lo.u32 %r_cbase_tile, %r_wni, {warp_out_n}, %r_bcol;"));
+    body.push("add.u32 %r_cbase, %r_cbase_tile, %r_pr;".into());
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
     let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let eff_atoms = if is_gated { n_atoms / 2 } else { n_atoms };
+    let smem_v4_cfg = crate::codegen::gemm::epilogue::MmaSyncSmemV4Epilogue {
+        out_dtype: req.output_dtype,
+        warp_m,
+        warp_out_n,
+        n_atoms,
+        eff_atoms,
+        row_lim_reg: "%r_gend",
+        ldo_reg: "%r_N",
+        pair_b32: "%b_qf16x2",
+        scratch_u32: ("%r_ps0", "%r_ps1"),
+        vec_b32: ["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
+    };
+    let smem_v4_ep = !w_uses_tma
+        && !ws_cp
+        && !is_gated
+        && !call.scatter
+        && !req.accumulate
+        && hooked.is_none()
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !spec.epilogue_scales.has_input_scales()
+        && matches!(
+            req.output_dtype,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+        )
+        && smem_v4_cfg.fits(4, plan.smem_bytes);
+    if smem_v4_ep {
+        smem_v4_cfg.emit_guard(&mut body);
+    }
     for mi in 0..m_atoms {
         body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
         body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
@@ -2618,6 +2646,9 @@ fn build_gmm_mma_sync(
         body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_gend;".into());
         let s0 = emit_scattered_row(&mut body, call.scatter, "%r_gr0", Some("%p_r0_ok"), "%r_sr0");
         let s1 = emit_scattered_row(&mut body, call.scatter, "%r_gr1", Some("%p_r1_ok"), "%r_sr1");
+        if smem_v4_ep {
+            smem_v4_cfg.emit_mi(&mut body, mi, "G");
+        }
         for ni in 0..eff_atoms {
             let fb = (mi * n_atoms + ni) * 4;
             if is_gated {
@@ -2679,6 +2710,12 @@ fn build_gmm_mma_sync(
                 }
             }
         }
+        if smem_v4_ep {
+            body.push(format!("L_EPV4_DONE_G_{mi}:"));
+        }
+    }
+    if smem_v4_ep {
+        body.push("bar.sync 0;".into());
     }
     body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
     body.push("bra L_TILE_IN_GRP;".into());
@@ -4359,13 +4396,16 @@ pub fn emit_grouped_gmm_ptx_called(
 
 /// Loads a `tgmm`'s operands as `loads` reads them: the tensor map of each TMA loads (`tmap_a` of `dY` to
 /// `%rd_tmap_a`, `tmap_b` of `X` to `%rd_tmap_b`), the address of each other (`p_dy` to `%rd_dy`, `p_x` to `%rd_x`).
-pub(crate) fn emit_load_tgmm_operands(body: &mut Vec<String>, loads: TgmmLoads) {
+pub(crate) fn emit_load_tgmm_operands_kind(body: &mut Vec<String>, loads: TgmmLoads, want_tma: Option<bool>) {
     let [a_tma, b_tma] = match loads {
         TgmmLoads::KMajor => [true; 2],
         TgmmLoads::MnMajor { a, b } => [a.tma, b.tma],
         TgmmLoads::Transposed => [false; 2],
     };
     for (tma, map, pointer) in [(a_tma, "a", "dy"), (b_tma, "b", "x")] {
+        if want_tma.is_some_and(|w| w != tma) {
+            continue;
+        }
         if tma {
             body.push(format!("mov.u64 %rd_tmap_{map}, tmap_{map};"));
             body.push(format!("cvta.param.u64 %rd_tmap_{map}, %rd_tmap_{map};"));
@@ -4374,6 +4414,10 @@ pub(crate) fn emit_load_tgmm_operands(body: &mut Vec<String>, loads: TgmmLoads) 
             body.push(format!("cvta.to.global.u64 %rd_{pointer}, %rd_{pointer};"));
         }
     }
+}
+
+pub(crate) fn emit_load_tgmm_operands(body: &mut Vec<String>, loads: TgmmLoads) {
+    emit_load_tgmm_operands_kind(body, loads, None);
 }
 
 /// A `tgmm`'s MN-major operands `(a, b)` (`TgmmLoads::MnMajor`) as the staging threads copy them

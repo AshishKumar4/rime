@@ -34,7 +34,7 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group,
     emit_bank_group, emit_gmm_tma_atoms, emit_load_first, extend_bank_group_registers,
-    emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_pos_ceil_div_u32,
+    emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands_kind, emit_pos_ceil_div_u32,
     emit_scattered_row, emit_tgmm_grid_setup, emit_tgmm_mn_rows_copy,
     emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, scatter_registers,
     tgmm_copy_registers, tgmm_element, tgmm_mn_copies, tgmm_reads, tgmm_stage_registers,
@@ -5304,24 +5304,10 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    emit_load_tgmm_operands(&mut body, loads);
+    // Role-private 64-bit pointers (`tmap_{a,b}`, `p_{dy,x}`, `p_sfa`/`p_sfb`, gathers, `p_dw`,
+    // `p_acc_in`, epilogue scales, hooks) are sunk into L_ROLE_TMA / L_ROLE_AUX / L_ROLE_EPILOGUE.
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    if is_block_scaled_in || has_step_scales {
-        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
-        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
-        body.push("ld.param.u64 %rd_sfb, [p_sfb];".into());
-        body.push("cvta.to.global.u64 %rd_sfb, %rd_sfb;".into());
-    }
-    emit_load_tgmm_gathers(&mut body, gathers);
-    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
-    if req.accumulate {
-        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
-        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
-    }
-    body.push("ld.param.u64 %rd_dw, [p_dw];".into());
-    hooks.loads(&mut body);
-    body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -5458,8 +5444,18 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     // ROLE 1 (TMA): warp 4 issues 2D TMA / `tile::gather4` `lhs`/`rhs` -> `full_bars` or `tma_done`
     // ============================================================================================
+    let emit_tgmm_sf_ptrs = |body: &mut Vec<String>| {
+        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
+        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
+        body.push("ld.param.u64 %rd_sfb, [p_sfb];".into());
+        body.push("cvta.to.global.u64 %rd_sfb, %rd_sfb;".into());
+    };
     if uses_tma {
         body.push("L_ROLE_TMA:".into());
+        emit_load_tgmm_operands_kind(&mut body, loads, Some(true));
+        if has_g4 {
+            emit_load_tgmm_gathers(&mut body, gathers);
+        }
         if has_g4 {
             body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
             body.push(format!("add.u32 %r_g4_buf, %r_smem, {gather_buf_off};"));
@@ -5652,6 +5648,14 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     if has_aux_stager {
     body.push("L_ROLE_AUX:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
+    emit_load_tgmm_operands_kind(&mut body, loads, Some(false));
+    if is_block_scaled_in {
+        emit_tgmm_sf_ptrs(&mut body);
+    }
+    if !uses_tma || !copied.is_empty() || is_block_scaled_in {
+        emit_load_tgmm_gathers(&mut body, gathers);
+    }
+    hooks.loads_operands(&mut body);
     // Tail-only MN-major TMA zeroer (`mn_direct_interior`): skips interior full stages and wakes
     // only on tiles whose `(send - sstart) % tile_k != 0`, tracking per-stage parity in `%r_tstep`.
     let emit_mn_tail_zeroer =
@@ -6069,6 +6073,17 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ROLE 4: Epilogue Consumer (warps 0..3) — early `tmem_empty` release + `st.global.v4` / `red`
     // ============================================================================================
     body.push("L_ROLE_EPILOGUE:".into());
+    if has_step_scales {
+        emit_tgmm_sf_ptrs(&mut body);
+    }
+    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
+    if req.accumulate {
+        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
+        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+    }
+    body.push("ld.param.u64 %rd_dw, [p_dw];".into());
+    body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
+    hooks.loads_epilogue(&mut body);
     emit_tcgen05_local_row_map(
         &mut body, local_m, "%r_tid", "%r_warp", "%r_lrow", "%p_row_base", "%r_tmp",
     );
