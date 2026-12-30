@@ -5406,7 +5406,7 @@ pub(super) fn derive_batched_gemm_plan(
         && k_tiles >= 8
         && out_plane_bytes <= 16 * 1024 * 1024
     {
-        let max_by_grid = (CUDA_MAX_GRID_YZ / batch.max(1)).max(1);
+        let max_by_grid = (crate::codegen::abi::CUDA_MAX_GRID_Y / batch.max(1)).max(1);
         let max_by_k = (k_tiles / 2).max(1);
         let target = (u64::from(facts.multiprocessors) / out_tiles.max(1)).max(1);
         let cap = max_by_grid.min(max_by_k).min(32);

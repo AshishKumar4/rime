@@ -20329,7 +20329,7 @@ mod tests {
     fn ampere_single_barrier_smem_v4_epilogue_and_blackwell_role_sink_witness() {
         use crate::codegen::gemm::hooked::{Read as HookRead, Stored as HookStored};
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index as HookIdx};
-        use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+        use crate::codegen::inst::{Operand, PtxInst, PtxStmt, Space};
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
         };
@@ -20376,7 +20376,7 @@ mod tests {
                 ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
             ];
             let res = run_ptx_grid(
-                &kern.ptx_text, [kern.launch_plan.unwrap().active_ctas, 1],
+                &kern.ptx_text, [grid_x_of(&kern), 1],
                 kern.threads_per_block, kern.smem_bytes, &params,
                 vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; out_bytes]],
             );
@@ -20425,7 +20425,7 @@ mod tests {
             !gmm_stmts[..init_bar].iter().any(|s| matches!(
                 s,
                 PtxStmt::Op { inst: PtxInst::Load { space: Space::Param, addr, .. }, .. }
-                    if matches!(addr.base.as_str(), "p_out" | "p_gather")
+                    if matches!(&addr.base, Operand::Symbol(sym) if matches!(sym.as_str(), "p_out" | "p_gather"))
             )),
             "epilogue/TMA pointers must be sunk past init bar.sync 0 / role dispatch",
         );
@@ -20457,7 +20457,7 @@ mod tests {
             },
             b300_1,
             Hooks {
-                a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(HookDtype::Bf16) }),
+                a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
                 ..Hooks::default()
             },
         )

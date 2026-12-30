@@ -3981,20 +3981,10 @@ mod tests {
             let params = [
                 ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: m as u32, cols: k as u32, box_rows: ta.box_dim[1], box_cols: ta.box_dim[0], elem_bytes: 2 }), ta.swizzle)),
                 ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: n as u32, cols: k as u32, box_rows: tb.box_dim[1], box_cols: tb.box_dim[0], elem_bytes: 2 }), tb.swizzle)),
-                ("p_out", ParamVal::Buf(2)),
-                ("p_batch", ParamVal::U32(batch as u32)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
+                ("p_out", ParamVal::Buf(2)), ("p_batch", ParamVal::U32(batch as u32)),
+                ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
             ];
-            let res = run_ptx_grid_3d(
-                &gk.ptx_text,
-                grid,
-                gk.threads_per_block,
-                gk.smem_bytes,
-                &params,
-                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; batch * m * n * 4]],
-            );
+            let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; batch * m * n * 4]]);
             let got = read_f32s(&res.buffers[2]);
             for bi in 0..batch {
                 for r in 0..m {
