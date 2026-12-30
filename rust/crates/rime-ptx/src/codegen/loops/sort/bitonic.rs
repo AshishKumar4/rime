@@ -211,6 +211,20 @@ fn pack_subgroup_threads(runs: u64, group_lanes: u64, max_block_threads: u64, ma
 /// Maximum `to` run width handled by zero-SMEM subgroup/warp register bitonic sort.
 pub(super) const WARP_MAX_TO: u64 = (32 * OWN) / 2;
 
+/// Maximum `keep` supported by [`BitonicMode::TopK`].
+pub(super) const TOP_K_MAX_KEEP: u64 = 32;
+
+/// Maximum `to` run width handled by [`BitonicMode::TopK`] without requiring a legacy SMEM tile:
+/// it streams `to / threads` chunks in a loop and can shrink to one warp (`0 B` SMEM), so any SM
+/// with `max_threads_per_block >= 32` supports up to `32_768 < u16::MAX`.
+pub(super) const fn top_k_max_to(facts: &NvidiaTargetFacts) -> Option<u64> {
+    if facts.max_threads_per_block < 32 {
+        None
+    } else {
+        Some((u16::MAX as u64).div_ceil(2))
+    }
+}
+
 /// Maximum `to` run width handled by `BitonicMode::KeepOne` without requiring a legacy SMEM tile.
 pub(super) fn keep_one_max_to(facts: &NvidiaTargetFacts) -> Option<u64> {
     let preferred_warps = (u64::from(facts.max_threads_per_block).min(BLOCK)) / 32;
@@ -301,7 +315,11 @@ pub(super) fn plan_bitonic(
     // Streaming warp-subgroup bitonic top-k tournament for `2 <= keep <= 32` and `to >= 32 * OWN`
     // (`to <= 32768`): cuts SMEM from 32-64 KiB down to 0-2 KiB, barriers from ~36 to 0-1, and
     // compare-exchanges by ~10x while staying <= 256 threads for full occupancy.
-    if (2..=32).contains(&keep) && to >= 32 * OWN && to < u16::MAX as u64 && runs <= max_grid {
+    if (2..=TOP_K_MAX_KEEP).contains(&keep)
+        && to >= 32 * OWN
+        && top_k_max_to(facts).is_some_and(|max_to| to <= max_to)
+        && runs <= max_grid
+    {
         let mut threads = (to / OWN).clamp(32, max_keep_one_threads);
         while threads > 32 && ((threads / 32) * keep * rk.packed_bytes()).next_multiple_of(128) > max_smem {
             threads /= 2;
@@ -824,20 +842,26 @@ impl Sorter<'_> {
 
         // Phase 1: stream `chunks` coalesced loads of `threads` elements, maintaining each
         // `m`-lane subgroup's exact running ascending top-`m` in a single packed register.
+        // Stopping at CTA-uniform `base < run.count` skips dead sentinel chunks on partial runs.
         let mut best = self.load_packed_key(rk, wide, sentinel, &key_base, &run, &thread);
         self.emit_subgroup_bitonic_sort(&layout, &mut best, &lane, m, true);
         if chunks > 1 {
-            let idx = self.v("add.u32", &[&thread, &threads.to_string()]);
+            let base = self.own(&threads.to_string());
+            let loop_done = self.body.out.label();
+            let enter = self.p("setp.lt.u32", &[&base, &run.count]);
+            self.put(format!("@!{enter} bra {loop_done};"));
             let loop_lbl = self.body.out.label();
             self.put(format!("{loop_lbl}:"));
+            let idx = self.v("add.u32", &[&thread, &base]);
             let mut cand = self.load_packed_key(rk, wide, sentinel, &key_base, &run, &idx);
             self.emit_subgroup_bitonic_sort(&layout, &mut cand, &lane, m, false);
             let mut merged = self.min_packed(wide, &best, &cand);
             self.emit_subgroup_bitonic_merge(&layout, &mut merged, &lane, m, true);
             self.body.set(packed_bank, &best, &merged);
-            self.put(format!("add.u32 {idx}, {idx}, {threads};"));
-            let more = self.p("setp.lt.u32", &[&idx, &to.to_string()]);
+            self.put(format!("add.u32 {base}, {base}, {threads};"));
+            let more = self.p("setp.lt.u32", &[&base, &run.count]);
             self.put(format!("@{more} bra {loop_lbl};"));
+            self.put(format!("{loop_done}:"));
         }
 
         // Phase 1b: fold all `32 / m` subgroups within each warp down to lanes `0..m`.

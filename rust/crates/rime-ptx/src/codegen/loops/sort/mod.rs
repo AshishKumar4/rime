@@ -94,23 +94,30 @@ fn plan_passes(
     facts: &NvidiaTargetFacts,
 ) -> Result<Vec<Pass>, LoopsError> {
     let wanted = wanted.max(1).next_power_of_two();
-    let tile = match tile(bytes, facts) {
-        Ok(tile) => tile,
-        Err(err) => {
-            let Some(packed_bytes) = radix_packed_bytes else {
-                return Err(err);
-            };
-            if wanted == 1 {
-                bitonic::keep_one_max_to(facts).ok_or(err)?
-            } else if u64::from(facts.max_threads_per_block) >= 32
-                && wanted <= bitonic::WARP_MAX_TO
-                && (length <= bitonic::WARP_MAX_TO || wanted < bitonic::WARP_MAX_TO)
-            {
-                bitonic::WARP_MAX_TO
-            } else if let Some(btile) = bitonic::block_tile_for(length, wanted, packed_bytes, facts) {
-                btile
-            } else {
-                return Err(err);
+    let tile = if radix_packed_bytes.is_some()
+        && (2..=bitonic::TOP_K_MAX_KEEP).contains(&wanted)
+        && let Some(top_k_tile) = bitonic::top_k_max_to(facts)
+    {
+        top_k_tile
+    } else {
+        match tile(bytes, facts) {
+            Ok(tile) => tile,
+            Err(err) => {
+                let Some(packed_bytes) = radix_packed_bytes else {
+                    return Err(err);
+                };
+                if wanted == 1 {
+                    bitonic::keep_one_max_to(facts).ok_or(err)?
+                } else if u64::from(facts.max_threads_per_block) >= 32
+                    && wanted <= bitonic::WARP_MAX_TO
+                    && (length <= bitonic::WARP_MAX_TO || wanted < bitonic::WARP_MAX_TO)
+                {
+                    bitonic::WARP_MAX_TO
+                } else if let Some(btile) = bitonic::block_tile_for(length, wanted, packed_bytes, facts) {
+                    btile
+                } else {
+                    return Err(err);
+                }
             }
         }
     };

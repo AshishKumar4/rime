@@ -2123,8 +2123,16 @@ fn radix_sort_keys_descending_and_stability() {
         ));
         let single_heavy = passes_for(256, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 256->8");
         assert_eq!(single_heavy, vec![Pass { from: 1, to: 256, keep: 8 }]);
-        let multi_heavy = passes_for(1024, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->8");
-        assert_eq!(multi_heavy, vec![Pass { from: 1, to: 256, keep: 8 }, Pass { from: 8, to: 32, keep: 8 }]);
+        let streaming_heavy = passes_for(1024, 8, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->8");
+        assert_eq!(streaming_heavy, vec![Pass { from: 1, to: 1024, keep: 8 }]);
+        let k_stream_heavy = emit_sort(
+            &Sort { of: of_heavy.clone(), lines: 3, length: 1024, pass: streaming_heavy[0], before: before_heavy.clone() },
+            &sm86,
+        )
+        .expect("emit sm86 100B single-pass streaming top-k");
+        assert_eq!(k_stream_heavy.formal_abi.smem_bytes, 128);
+        let multi_heavy = passes_for(1024, 64, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->64");
+        assert_eq!(multi_heavy, vec![Pass { from: 1, to: 256, keep: 64 }, Pass { from: 64, to: 256, keep: 64 }]);
         let mut cur_len = 1024u64;
         for &pass in &multi_heavy {
             let k = emit_sort(
@@ -2136,7 +2144,7 @@ fn radix_sort_keys_descending_and_stability() {
             assert!(!k.ptx_text.contains("bar.sync"));
             cur_len = pass.left(cur_len);
         }
-        let (h_lines, h_len, h_keep) = (3u64, 1024u64, 8u64);
+        let (h_lines, h_len, h_keep) = (3u64, 1024u64, 64u64);
         let mut h_tensors = vec![Vec::new(); of_heavy.len()];
         let mut want_k = Vec::new();
         let mut want_p11 = Vec::new();
@@ -4310,43 +4318,38 @@ fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
     assert_eq!(k4096_32.formal_abi.smem_bytes, 2048);
     assert_eq!(count_barriers(&k4096_32), 1);
 
-    let k32k = emit_sort(
-        &Sort {
-            of: of_f32.to_vec(),
-            lines: 1,
-            length: 32_768,
-            pass: Pass { from: 1, to: 32_768, keep: 8 },
-            before: before_f32_desc.clone(),
-        },
-        &sm90a,
-    )
-    .expect("emit 32768->8 single-pass streaming top-k");
+    let count_ops = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { .. }))
+            .count()
+    };
+    let emit_planned_f32 = |length: u64, keep: u64, facts: &NvidiaTargetFacts| -> GeneratedKernel {
+        let planned = passes_for(length, keep, &of_f32, &before_f32_desc, facts).expect("planned passes");
+        assert_eq!(planned, vec![Pass { from: 1, to: length.next_power_of_two(), keep }]);
+        emit_sort(
+            &Sort { of: of_f32.to_vec(), lines: 1, length, pass: planned[0], before: before_f32_desc.clone() },
+            facts,
+        )
+        .expect("emit planned streaming top-k")
+    };
+    let k4096_single = emit_planned_f32(4096, 8, &sm90a);
+    let k32k = emit_planned_f32(32_768, 8, &sm90a);
     assert_eq!(k32k.formal_abi.smem_bytes, 512);
     assert_eq!(count_barriers(&k32k), 1);
-    let k32k_ops = k32k
-        .module
-        .kernels[0]
-        .body
-        .stmts()
-        .expect("parse 32K PTX")
-        .iter()
-        .filter(|s| matches!(s, PtxStmt::Op { .. }))
-        .count();
-    assert!(k32k_ops < 400, "streaming loop keeps 32K top-k PTX O(1), got {k32k_ops} ops");
+    assert_eq!(
+        count_ops(&k32k),
+        count_ops(&k4096_single),
+        "streaming loop keeps 32K top-k PTX size identical to 4K single-run shape"
+    );
 
     let tight_smem = small(TargetSm::Sm90a, 128);
-    let k_tight = emit_sort(
-        &Sort {
-            of: of_f32.to_vec(),
-            lines: 1,
-            length: 4096,
-            pass: Pass { from: 1, to: 4096, keep: 32 },
-            before: before_f32_desc.clone(),
-        },
-        &tight_smem,
-    )
-    .expect("tight-SMEM 4096->32 shrinks to 1 warp");
+    let k_tight = emit_planned_f32(4096, 32, &tight_smem);
     assert_eq!(k_tight.formal_abi.smem_bytes, 0);
+    assert_eq!(count_barriers(&k_tight), 0);
     assert_eq!(k_tight.formal_abi.required_block[0], 32);
 
     // 2. Exact emulator parity + tie-breaking stability across:
