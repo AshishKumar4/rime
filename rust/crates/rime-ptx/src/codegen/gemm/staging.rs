@@ -47,7 +47,7 @@ type FixedWordPlan = (Vec<(usize, u32)>, Vec<Vec<(usize, u32)>>);
 const FETCH_ARRIVALS: u32 = 2 * FETCH_LANES;
 
 /// Bytes a raw slot keeps for a row of `row_bytes`, which may start anywhere in its first piece.
-const fn raw_row_bytes(row_bytes: u32) -> u32 {
+pub(crate) const fn raw_row_bytes(row_bytes: u32) -> u32 {
     row_bytes.next_multiple_of(16) + 16
 }
 

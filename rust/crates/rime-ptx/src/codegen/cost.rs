@@ -2096,6 +2096,7 @@ fn gemm_work(
     };
 
     let mut extra_prod_chains: Vec<Chain> = Vec::new();
+    let mut fetch_chain_secs: f64 = 0.0;
     let wo_packed_ring = crate::codegen::gemm::plan::weight_only_tcgen05_uses_packed_ring(
         *req, *plan, *facts,
     );
@@ -2219,6 +2220,7 @@ fn gemm_work(
             + f64::from(u8::from(b_staged)) * (staged_b_elems * element);
         if a_staged || b_staged {
             copier_threads = settle_threads_for(family);
+            let mut fetch_work = Work::default();
             let elem_bytes = (req.dtype.element_bits() / 8).max(1);
             let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
             let a_row_fill =
@@ -2234,6 +2236,29 @@ fn gemm_work(
                 if !is_staged {
                     continue;
                 }
+                // Price Warp 4's 32-thread `staging.rs::emit_fetch` loop (`FETCH_LANES = 32`),
+                // issuing coalesced `cp.async.cg` chunks across `r_steps * c_steps` iterations.
+                let fetch_inner = if allow_hold { plan.tile_k } else { plan.tile_n };
+                let raw_row_b = raw
+                    .unwrap_or(RawOperand::Elements(req.dtype))
+                    .row_bytes(fetch_inner)?;
+                let raw_stride = crate::codegen::gemm::staging::raw_row_bytes(raw_row_b);
+                let total_chunks = (raw_stride / 16).max(1);
+                let fetch_rows = if allow_hold { op_rows } else { plan.tile_k };
+                let lanes_per_row = if allow_hold && raw_row_b >= 32 {
+                    if total_chunks >= 4 { 4u32 } else { 2u32 }
+                } else {
+                    1u32
+                };
+                let rows_per_step = 32 / lanes_per_row;
+                let r_steps = fetch_rows.div_ceil(rows_per_step);
+                let c_steps = total_chunks.div_ceil(lanes_per_row);
+                fetch_work.control += steps
+                    * 32.0
+                    * (f64::from(r_steps) * 14.0
+                        + f64::from(r_steps.saturating_mul(c_steps)) * 8.0);
+                fetch_work.shared_bytes += raw_staged_bytes + steps * f64::from(fetch_rows) * 4.0;
+                fetch_work.l2_bytes += raw_staged_bytes;
                 // Share `staging::settle_packed_plan` (`reuse_group` + `scaled_e2m1`) so packed
                 // reads (`g16` NVFP4) distribute `(row, group)` items across `copier_threads`,
                 // reuse held scales across `packing.group`, and use paired `prmt.b32`/HW decode.
@@ -2324,6 +2349,23 @@ fn gemm_work(
                 }
             }
             producer_work.l2_bytes = moved + extra_l2_bytes;
+            if let Some(ch) = staged_producer_chain(
+                facts,
+                programs,
+                resident,
+                &fetch_work,
+                StagedProducerParams {
+                    cta_threads: plan.threads_per_block,
+                    copier_threads: 32,
+                    copier_ilp: 4.0,
+                    l1_stall_ops: 0.0,
+                    l2_stall_ops: 0.0,
+                    inline_consumer: false,
+                },
+            ) {
+                fetch_chain_secs = ch.seconds;
+                extra_prod_chains.push(ch);
+            }
         }
         if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             // `ring.rs::L_AUX_K` runs on the same 64-thread auxiliary stager (`SETTLE_THREADS`)
@@ -2897,9 +2939,12 @@ fn gemm_work(
         && !tcgen05_wasa;
     let aux_step_s = if aux_staged_tma {
         let cta_steps = f64::from(gemm_cta_k_steps(req, plan).max(1));
-        prod_chain.map_or(0.0, |c| c.seconds / cta_steps)
+        (
+            fetch_chain_secs / cta_steps,
+            prod_chain.map_or(0.0, |c| c.seconds / cta_steps),
+        )
     } else {
-        0.0
+        (0.0, 0.0)
     };
     if let Some(ring_svc) = tma_ring_service(req, plan, facts, reads, b_kn, programs, resident, aux_step_s) {
         chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
@@ -3013,7 +3058,7 @@ fn tma_ring_service(
     b_kn: bool,
     programs: i64,
     resident: i64,
-    aux_step_s: f64,
+    aux_step_s: (f64, f64),
 ) -> Option<TmaRingService> {
     let exec_family = plan.exec_family();
     if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
@@ -3194,16 +3239,23 @@ fn tma_ring_service(
         f64::from(pinned.and_then(|p| p.sync_mbarrier_latency).unwrap_or(0)) / loaded_clock_hz
     };
 
-    // When a non-TMA staged operand (`stages_rows`) runs `L_AUX_K` fetch + settle serially before
-    // `full_bars` can arrive, its per-step settle + extra `raw_full` barrier extends producer
-    // completion while keeping hardware L2/TMA `load_busy_s` separate.
-    let aux_bar_s = if aux_step_s > 0.0 {
+    // When a non-TMA staged operand (`stages_rows`) runs Warp 4 `emit_fetch` (`fetch_step_s`) ->
+    // `raw_bars` (`aux_bar_s`) -> Warps 6..7 `emit_settle_read` (`settle_step_s`) -> `full_bars`
+    // (`aux_bar_s`), fetch and settle pipeline across stages in steady state (`busy = max`), while
+    // a single stage's completion latency executes them in series (`done = fetch + bar + settle + bar`).
+    let (fetch_step_s, settle_step_s) = aux_step_s;
+    let has_aux = fetch_step_s > 0.0 || settle_step_s > 0.0;
+    let aux_bar_s = if has_aux {
         f64::from(pinned.and_then(|p| p.sync_mbarrier_latency).unwrap_or(0)) / loaded_clock_hz
     } else {
         0.0
     };
-    let step_prod_busy = load_busy_s.max(aux_step_s);
-    let step_prod_done = load_done_s.max(aux_step_s + aux_bar_s);
+    let step_prod_busy = load_busy_s.max(fetch_step_s).max(settle_step_s);
+    let step_prod_done = if has_aux {
+        load_done_s.max(fetch_step_s) + aux_bar_s + settle_step_s + aux_bar_s
+    } else {
+        load_done_s
+    };
 
     let step_timing = |macs: u64, inst_num: u64, inst_den: u64| -> (f64, bool) {
         let mac_cyc =
@@ -3496,22 +3548,30 @@ fn plain_bf16_dense_reference_seconds(
     work.kernels = 1.0;
     let target = priced_target(facts).ok()?;
     let sms = i64::from(facts.multiprocessors.max(1));
-    let tile_m = if req.m <= 64 { 64 } else { 128 };
-    let tiles = i64::from(req.m.div_ceil(tile_m).saturating_mul(req.n.div_ceil(128)).max(1));
-    let mut best_s = launch_seconds(&work, tiles, &target, 1, 8.0, None);
-    if tiles < sms && req.k >= 512 {
-        let max_splits = i64::from(req.k / 256).max(1);
-        let splits = (sms / tiles).max(1).min(max_splits);
-        if splits > 1 {
-            // Split-K fills idle SMs at the cost of FP32 partial write+read and a finish launch.
-            let reduce_bytes = 2.0 * (splits as f64) * m * n * 4.0;
-            let mut split_work = work;
-            split_work.device_bytes = base_bytes + reduce_bytes;
-            split_work.l2_bytes = base_bytes + reduce_bytes;
-            split_work.kernels = 2.0;
-            let split_s = launch_seconds(&split_work, tiles * splits, &target, 1, 8.0, None);
-            if split_s.is_finite() {
-                best_s = best_s.min(split_s);
+    let mut best_s = f64::INFINITY;
+    for &(tile_m, tile_n) in &[(64u32, 128u32), (128, 128), (128, 256), (256, 256)] {
+        if (tile_m > 128 && req.m < 256) || (tile_n > 128 && req.n < 256) {
+            continue;
+        }
+        let tiles = i64::from(req.m.div_ceil(tile_m).saturating_mul(req.n.div_ceil(tile_n)).max(1));
+        let direct_s = launch_seconds(&work, tiles, &target, 1, 8.0, None);
+        if direct_s.is_finite() {
+            best_s = best_s.min(direct_s);
+        }
+        if tiles < sms && req.k >= 512 {
+            let max_splits = i64::from(req.k / 256).max(1);
+            let splits = (sms / tiles).max(1).min(max_splits);
+            if splits > 1 {
+                // Split-K fills idle SMs at the cost of FP32 partial write+read and a finish launch.
+                let reduce_bytes = 2.0 * (splits as f64) * m * n * 4.0;
+                let mut split_work = work;
+                split_work.device_bytes = base_bytes + reduce_bytes;
+                split_work.l2_bytes = base_bytes + reduce_bytes;
+                split_work.kernels = 2.0;
+                let split_s = launch_seconds(&split_work, tiles * splits, &target, 1, 8.0, None);
+                if split_s.is_finite() {
+                    best_s = best_s.min(split_s);
+                }
             }
         }
     }
@@ -3519,9 +3579,11 @@ fn plain_bf16_dense_reference_seconds(
 }
 
 /// Effective unfused runtime in seconds for a bare product baseline: calls
-/// [`gemm_product_seconds_for_split`] and, whenever `req` qualifies as a plain unhooked BF16 dense
-/// product deferred to the native reference library, takes `min(rime_bare, reference_roofline)` so
-/// fusion gates never capture a slower hooked Rime GEMM by pricing the unfused path as Rime bare.
+/// [`gemm_product_seconds_for_split`] and, whenever the underlying unhooked matmul qualifies as a
+/// plain BF16 dense product deferred to the native reference library (including when an epilogue
+/// hook is already attached, e.g. dual-output cast before `rms_split_fusion`), bounds the baseline
+/// by `reference_roofline (+ unfused epilogue)` so fusion gates never capture a slower hooked Rime
+/// kernel by overpricing the unfused path.
 #[allow(clippy::too_many_arguments)]
 pub fn bare_dense_product_seconds_for_split(
     req: &GemmPlanRequest,
@@ -3545,12 +3607,47 @@ pub fn bare_dense_product_seconds_for_split(
         pair,
         split_kind,
     )?;
-    if hooks.is_empty()
+    if hooks.a.is_none()
+        && hooks.b.is_none()
         && !epilogue_scales.any()
         && !is_scattered
-        && let Some(ref_s) = plain_bf16_dense_reference_seconds(req, facts)
     {
-        return Ok(rime_s.map(|r| r.min(ref_s)).or(Some(ref_s)));
+        if hooks.epilogue.is_none() {
+            if let Some(ref_s) = plain_bf16_dense_reference_seconds(req, facts) {
+                return Ok(rime_s.map(|r| r.min(ref_s)).or(Some(ref_s)));
+            }
+        } else if let Some(ep_prog) = hooks.epilogue
+            && !req.output_dtype.is_block_quant()
+        {
+            let plain_req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16,
+                ..*req
+            };
+            if let Some(ref_s) = plain_bf16_dense_reference_seconds(&plain_req, facts)
+                && let Ok(target) = priced_target(facts)
+                && let Some(rate) = target.spec().memory_rate().filter(|&r| r > 0.0)
+            {
+                let m = f64::from(req.m);
+                let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+                let mut ep_bytes = m * f64::from(req.n) * 2.0
+                    + side_footprint_bytes(ep_prog, [req.m, out_n], 1) as f64;
+                for made in ep_prog.outputs() {
+                    let written = made.summed.map_or(out_n, |span| out_n.div_ceil(span.into()));
+                    ep_bytes += m * f64::from(written) * f64::from(made.dtype.bytes());
+                }
+                let pinned_gap = sku_of(facts.target_sm)
+                    .and_then(rime_facts::catalog::pinned_facts_for)
+                    .and_then(|p| p.launch_kernel_gap_ps)
+                    .map_or(0.0, |ps| (ps as f64) * 1e-12);
+                let launch = target
+                    .spec()
+                    .fixed_seconds()
+                    .or_else(|| target.spec().launch_seconds())
+                    .unwrap_or(pinned_gap);
+                let unfused_s = ref_s + launch + ep_bytes / rate;
+                return Ok(rime_s.map(|r| r.min(unfused_s)).or(Some(unfused_s)));
+            }
+        }
     }
     Ok(rime_s)
 }
@@ -4990,7 +5087,7 @@ fn rank_dense_gemm_tiles_pass(
         let res = gemm_resident_ctas(&req, plan, facts, reads);
         let bw_ring_starved = plan.cluster_ctas == 1
             && (bw_c1_ring_starved(plan)
-                || tma_ring_service(&req, plan, facts, reads, b_layout.0, progs, res, 0.0)
+                || tma_ring_service(&req, plan, facts, reads, b_layout.0, progs, res, (0.0, 0.0))
                     .is_some_and(|svc| svc.ring_starved));
         let ampere_ring_starved = ampere_ring_starved_fn(plan);
         let ring_starved = hopper_drains_each_step(&req, plan, plan.exec_family())
@@ -13150,10 +13247,10 @@ mod tests {
         let p_k512 = crate::codegen::gemm::plan::derive_gemm_plan(fp4_req(512), b300).unwrap();
         let p_k768 = crate::codegen::gemm::plan::derive_gemm_plan(fp4_req(768), b300).unwrap();
         let p_k1024 = crate::codegen::gemm::plan::derive_gemm_plan(fp4_req(1024), b300).unwrap();
-        let s256 = tma_ring_service(&fp4_req(256), &p_k256, &b300, GemmReads::NONE, false, 512, 1, 0.0).unwrap().seconds;
-        let s512 = tma_ring_service(&fp4_req(512), &p_k512, &b300, GemmReads::NONE, false, 512, 1, 0.0).unwrap().seconds;
-        let s768 = tma_ring_service(&fp4_req(768), &p_k768, &b300, GemmReads::NONE, false, 512, 1, 0.0).unwrap().seconds;
-        let s1024 = tma_ring_service(&fp4_req(1024), &p_k1024, &b300, GemmReads::NONE, false, 512, 1, 0.0).unwrap().seconds;
+        let s256 = tma_ring_service(&fp4_req(256), &p_k256, &b300, GemmReads::NONE, false, 512, 1, (0.0, 0.0)).unwrap().seconds;
+        let s512 = tma_ring_service(&fp4_req(512), &p_k512, &b300, GemmReads::NONE, false, 512, 1, (0.0, 0.0)).unwrap().seconds;
+        let s768 = tma_ring_service(&fp4_req(768), &p_k768, &b300, GemmReads::NONE, false, 512, 1, (0.0, 0.0)).unwrap().seconds;
+        let s1024 = tma_ring_service(&fp4_req(1024), &p_k1024, &b300, GemmReads::NONE, false, 512, 1, (0.0, 0.0)).unwrap().seconds;
         let k64_step = s512 - s256;
         let tail_step = s1024 - s768;
         assert!((tail_step - k64_step).abs() <= 1e-12, "K=1024 tail ({tail_step}) must match K64 step ({k64_step})");
@@ -13171,8 +13268,8 @@ mod tests {
         let pw_plan = crate::codegen::gemm::plan::derive_gemm_plan(pw_req, b300).unwrap();
         let pw_res = gemm_resident_ctas(&pw_req, &pw_plan, &b300, GemmReads::NONE);
         assert_eq!(pw_res, 2, "nonpersistent 3-stage 64x192x64 must actually fit 2 resident CTAs/SM");
-        let svc_148 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 148, pw_res, 0.0).unwrap();
-        let svc_149 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 149, pw_res, 0.0).unwrap();
+        let svc_148 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 148, pw_res, (0.0, 0.0)).unwrap();
+        let svc_149 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 149, pw_res, (0.0, 0.0)).unwrap();
         let l2_only_149 = 32_768.0 / (21_081_600_000_000.0 / 149.0);
         assert!(
             svc_149.load_busy_s > l2_only_149 + 15e-9 && svc_149.load_busy_s > svc_148.load_busy_s + 15e-9,
@@ -13194,9 +13291,9 @@ mod tests {
         assert!(!crate::codegen::gemm::plan::blackwell_gmm_a_gather4(uf_gath_req, uf_gath_plan));
         let uf_res = gemm_resident_ctas(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE);
         assert_eq!(uf_res, 1);
-        let svc_32_dense = tma_ring_service(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE, false, 32, uf_res, 0.0).unwrap();
-        let svc_32_hook = tma_ring_service(&uf_dense_req, &uf_hook_plan, &b300, uf_hook_reads, false, 32, uf_res, 0.0).unwrap();
-        let svc_32_gath = tma_ring_service(&uf_gath_req, &uf_gath_plan, &b300, GemmReads::NONE, false, 32, uf_res, 0.0).unwrap();
+        let svc_32_dense = tma_ring_service(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE, false, 32, uf_res, (0.0, 0.0)).unwrap();
+        let svc_32_hook = tma_ring_service(&uf_dense_req, &uf_hook_plan, &b300, uf_hook_reads, false, 32, uf_res, (0.0, 0.0)).unwrap();
+        let svc_32_gath = tma_ring_service(&uf_gath_req, &uf_gath_plan, &b300, GemmReads::NONE, false, 32, uf_res, (0.0, 0.0)).unwrap();
         assert!(
             svc_32_dense.load_busy_s > svc_32_hook.load_busy_s + 25e-9
                 && (svc_32_gath.load_busy_s - svc_32_hook.load_busy_s).abs() < 1e-12,

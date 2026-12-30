@@ -4806,8 +4806,11 @@ fn build_ws_tcgen05_kernel(
                 "L_WS_SF_SLOT",
             );
         }
+        let needs_trailing_fence = is_block_scaled_in || a_copied || staging.is_empty();
         if aux_writes {
-            body.push("fence.proxy.async.shared::cta;".into());
+            if needs_trailing_fence {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             if a_copied {
@@ -4816,7 +4819,9 @@ fn build_ws_tcgen05_kernel(
             }
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
         } else {
-            body.push("fence.proxy.async.shared::cta;".into());
+            if needs_trailing_fence {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
             body.push("bar.warp.sync 0xffffffff;".into());
             body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
