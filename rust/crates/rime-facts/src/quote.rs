@@ -149,17 +149,11 @@ pub fn fused_scale(spec: &TargetSpec) -> f64 {
 }
 
 /// What `launches` of a kernel `family` on `sku` are quoted at, of Rime's `analytic` price for them: that price times
-/// the residual the calibration predicts from the launches, and never less than their physics bound. A SKU that
-/// `nvgpu-lean` has no facts of has neither features nor a physics bound, and is quoted at its analytic price.
+/// the residual the calibration predicts from the launches, and never less than their physics bound (using each
+/// launch's [`Work::compulsory_l2`] for compulsory L2 demand while keeping full `l2_bytes` in the features). A SKU
+/// that `nvgpu-lean` has no facts of has neither features nor a physics bound, and is quoted at its analytic price.
 pub fn quote(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
-    quote_demand(sku, family, launches, analytic, |work| work.l2_bytes)
-}
-
-/// Quote tiled work whose L2 estimate repeats operand reads at every
-/// tile. As in NV.Bounds.Work, only the distinct bytes contribute
-/// compulsory demand. Keep all estimated transfers in the features.
-pub fn quote_tiled(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
-    quote_demand(sku, family, launches, analytic, |work| work.l2_bytes.min(work.device_bytes))
+    Ok(quote_demand_with_features_from(sku, family, launches, analytic)?.0)
 }
 
 fn quote_demand_with_features_from<T: LaunchFeatureView>(
@@ -167,25 +161,13 @@ fn quote_demand_with_features_from<T: LaunchFeatureView>(
     family: &str,
     launches: &[T],
     analytic: f64,
-    compulsory_l2: impl Fn(&crate::work::Work) -> f64,
 ) -> Result<(f64, Option<[f64; RESIDUAL_FEATURE_COUNT]>), BoundsError> {
     let Some(facts) = pinned_facts_for(sku) else {
         return Ok((analytic, None));
     };
-    let (physics, features) =
-        launch_features_from(facts, launches, Some(analytic), None, compulsory_l2)?;
+    let (physics, features) = launch_features_from(facts, launches, Some(analytic), None)?;
     let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
     Ok((estimate.mu_seconds.max(physics), Some(features)))
-}
-
-fn quote_demand(
-    sku: &str,
-    family: &str,
-    launches: &[LaunchFeatureInput],
-    analytic: f64,
-    compulsory_l2: impl Fn(&crate::work::Work) -> f64,
-) -> Result<f64, BoundsError> {
-    Ok(quote_demand_with_features_from(sku, family, launches, analytic, compulsory_l2)?.0)
 }
 
 /// What a planner ranks `launches` by among the other candidates of one decision, the lowest first: comparable within
@@ -279,7 +261,7 @@ pub fn quote_calibrated_from<T: LaunchFeatureView>(
         return Ok(physics_seconds);
     }
     let (seconds, extracted_features) =
-        quote_demand_with_features_from(&sku, family, launches, physics_seconds, |w| w.l2_bytes)?;
+        quote_demand_with_features_from(&sku, family, launches, physics_seconds)?;
     let Some(prof) = profile else {
         return Ok(seconds);
     };
@@ -428,7 +410,7 @@ pub fn quote_emitted(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gbdt::{extract_residual_features, launch_features};
+    use crate::gbdt::extract_residual_features;
     use crate::work::Work;
 
     /// A target names the SKU of its device kind, a GH200 its own though the catalog prices sm90 as an H100's, and a
@@ -538,13 +520,17 @@ mod tests {
         let a = 256.0 * 12288.0 * 2.0;
         let b = 4096.0 * 12288.0 * 2.0;
         let output = 256.0 * 4096.0 * 2.0;
-        repeated.work = Work { device_bytes: a + b + output, l2_bytes: a * 32.0 + b * 4.0 + output, ..Work::default() };
-        let facts = pinned_facts_for("h100").unwrap();
-        let launches = &[repeated];
-        let (all, features) = extract_residual_features("h100", launches, None, None).unwrap();
-        let (compulsory, scored) = launch_features(facts, launches, None, None, |w| w.device_bytes).unwrap();
+        let distinct = a + b + output;
+        let repeated_l2 = a * 32.0 + b * 4.0 + output;
+        repeated.work = Work { device_bytes: distinct, l2_bytes: repeated_l2, ..Work::default() };
+        let (all, features) = extract_residual_features("h100", std::slice::from_ref(&repeated), None, None).unwrap();
+        let mut tiled = repeated;
+        tiled.work.compulsory_l2_bytes = distinct;
+        let (compulsory, scored) = extract_residual_features("h100", std::slice::from_ref(&tiled), None, None).unwrap();
         assert!(compulsory < all);
         assert_eq!(features, scored);
+        let q_tiled = quote("h100", "gemm", std::slice::from_ref(&tiled), compulsory).unwrap();
+        assert!(q_tiled >= compulsory && q_tiled < all);
     }
 
     /// Where the calibration has learnt a cell, what launches are like moves their quote, and not only their price.
