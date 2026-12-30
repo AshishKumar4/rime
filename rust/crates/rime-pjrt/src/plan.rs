@@ -1896,22 +1896,23 @@ mod tests {
             prog
         };
 
-        // 1. Overlapped AllGather (4 devices, groups [[0, 1], [2, 3]]) beside an independent GEMM
-        //    launch on `y @ w`: CUDA reports `overlaps_compute = true`; Host reports `false`.
+        // 1. Overlapped AllGather (4 devices, groups [[0, 1], [2, 3]]) in a diamond with an
+        //    independent GEMM (`y_dot = y @ w`, `out = y_dot @ ag`, so `y_dot` must precede `out`
+        //    while remaining independent of `ag`): CUDA reports `overlaps_compute = true`; Host `false`.
         let prog_overlap = build_spmd(
             213281,
             4,
-            &[(Element::F32, &[4, 8]), (Element::F32, &[32, 32]), (Element::F32, &[32, 32])],
+            &[(Element::F32, &[16, 32]), (Element::F32, &[32, 32]), (Element::F32, &[32, 32])],
             &|m, args| {
                 let ag = m.op(
                     0,
                     Op::Exchange(Exchange { kind: ExchangeKind::AllGather { dim: 0 }, groups: vec![vec![0, 1], vec![2, 3]] }),
                     &[args[0]],
-                    (Element::F32, &[8, 8]),
+                    (Element::F32, &[32, 32]),
                 );
                 let y_dot = m.op(0, Op::Dot(dot2.clone()), &[args[1], args[2]], (Element::F32, &[32, 32]));
-                let ag_out = m.op(0, Op::Unary(Unary::Exp), &[ag], (Element::F32, &[8, 8]));
-                vec![ag_out, y_dot]
+                let out = m.op(0, Op::Dot(dot2.clone()), &[y_dot, ag], (Element::F32, &[32, 32]));
+                vec![out]
             },
         );
         let opts4 = Options { partitions: 4, ..Options::default() };
@@ -2079,7 +2080,7 @@ mod tests {
         let prog_loop_ov = build_spmd(
             213285,
             2,
-            &[(Element::F32, &[4, 8]), (Element::F32, &[32, 32]), (Element::F32, &[32, 32])],
+            &[(Element::F32, &[16, 32]), (Element::F32, &[32, 32]), (Element::F32, &[32, 32])],
             &|m, args| {
                 let i0 = m.splat(0, Element::S32, &[], 0);
                 let w = args[2];
@@ -2088,15 +2089,15 @@ mod tests {
                         turn,
                         Op::Exchange(Exchange { kind: ExchangeKind::AllGather { dim: 0 }, groups: vec![vec![0, 1]] }),
                         &[st[0]],
-                        (Element::F32, &[8, 8]),
+                        (Element::F32, &[32, 32]),
                     );
-                    let ny = m.op(turn, Op::Dot(dot2.clone()), &[st[1], w], (Element::F32, &[32, 32]));
-                    let ag_exp = m.op(turn, Op::Unary(Unary::Exp), &[ag], (Element::F32, &[8, 8]));
+                    let y_dot = m.op(turn, Op::Dot(dot2.clone()), &[st[1], w], (Element::F32, &[32, 32]));
+                    let ny = m.op(turn, Op::Dot(dot2.clone()), &[y_dot, ag], (Element::F32, &[32, 32]));
                     let nx = m.op(
                         turn,
                         Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
-                        &[ag_exp],
-                        (Element::F32, &[4, 8]),
+                        &[ny],
+                        (Element::F32, &[16, 32]),
                     );
                     vec![nx, ny]
                 });
