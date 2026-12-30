@@ -72,6 +72,11 @@ vstd::prelude::verus! {
         exists|i: int| 0 <= i < ranges.len() && ranges[i].0 <= addr && addr < ranges[i].1
     }
 
+    /// Whether `addr` falls inside at least one range among `ranges[0..n]`.
+    pub open spec fn addr_in_prefix(ranges: Seq<(u64, u64)>, n: int, addr: u64) -> bool {
+        exists|k: int| 0 <= k < n && ranges[k].0 <= addr && addr < ranges[k].1
+    }
+
     /// Sorted `(at, bytes, written)` spans that never wrap past `u64::MAX`.
     pub open spec fn spans_sorted_nonwrapping(spans: Seq<(u64, u64, bool)>) -> bool {
         (forall|i: int| 0 <= i < spans.len() ==> (spans[i].0 as nat) + (spans[i].1 as nat) <= u64::MAX as nat)
@@ -105,23 +110,23 @@ vstd::prelude::verus! {
         ensures
             ((bytes + (g - bytes % g)) as nat) % g == 0,
     {
-        let q: int = (bytes / g) as int;
-        let r: int = (bytes % g) as int;
+        let bi: int = bytes as int;
         let gi: int = g as int;
-        assert(bytes as int == q * gi + r && 0 < r < gi) by (nonlinear_arith)
+        let q: int = bi / gi;
+        let r: int = bi % gi;
+        assert(bi == q * gi + r && 0 < r && r < gi) by (nonlinear_arith)
             requires
                 gi > 0,
-                q == (bytes / g) as int,
-                r == (bytes % g) as int,
-                bytes % g != 0;
-        assert((bytes as int) + (gi - r) == (q + 1) * gi) by (nonlinear_arith)
+                bi >= 0,
+                q == bi / gi,
+                r == bi % gi,
+                r != 0;
+        assert(bi + (gi - r) == (q + 1) * gi) by (nonlinear_arith)
             requires
-                bytes as int == q * gi + r;
-        assert((((q + 1) * gi) as nat) % g == 0) by (nonlinear_arith)
+                bi == q * gi + r;
+        assert(((q + 1) * gi) % gi == 0) by (nonlinear_arith)
             requires
-                gi > 0,
-                q >= 0,
-                g as int == gi;
+                gi > 0;
     }
 
     proof fn lemma_no_smaller_multiple(bytes: nat, g: nat, cand: nat)
@@ -133,33 +138,64 @@ vstd::prelude::verus! {
         ensures
             cand >= bytes + (g - bytes % g),
     {
-        let q_b: int = (bytes / g) as int;
-        let r_b: int = (bytes % g) as int;
-        let q_c: int = (cand / g) as int;
+        let bi: int = bytes as int;
+        let ci: int = cand as int;
         let gi: int = g as int;
-        assert(bytes as int == q_b * gi + r_b && 0 < r_b < gi) by (nonlinear_arith)
+        let q_b: int = bi / gi;
+        let r_b: int = bi % gi;
+        let q_c: int = ci / gi;
+        assert(bi == q_b * gi + r_b && 0 < r_b && r_b < gi && ci == q_c * gi) by (nonlinear_arith)
             requires
                 gi > 0,
-                q_b == (bytes / g) as int,
-                r_b == (bytes % g) as int,
-                bytes % g != 0;
-        assert(cand as int == q_c * gi) by (nonlinear_arith)
-            requires
-                gi > 0,
-                q_c == (cand / g) as int,
-                cand % g == 0;
+                bi >= 0,
+                ci >= 0,
+                q_b == bi / gi,
+                r_b == bi % gi,
+                r_b != 0,
+                q_c == ci / gi,
+                ci % gi == 0;
         assert(q_c >= q_b + 1) by (nonlinear_arith)
             requires
                 gi > 0,
                 r_b > 0,
                 q_c * gi >= q_b * gi + r_b;
-        assert(q_c * gi >= (q_b + 1) * gi) by (nonlinear_arith)
+        assert(ci >= bi + (gi - r_b)) by (nonlinear_arith)
             requires
                 gi > 0,
+                bi == q_b * gi + r_b,
+                ci == q_c * gi,
                 q_c >= q_b + 1;
-        assert((q_b + 1) * gi == (bytes as int) + (gi - r_b)) by (nonlinear_arith)
+    }
+
+    proof fn lemma_align_up_unique(bytes: nat, g: nat, s1: nat, s2: nat)
+        requires
+            align_up_spec(bytes, g, s1),
+            align_up_spec(bytes, g, s2),
+        ensures
+            s1 == s2,
+    {
+        let bi: int = bytes as int;
+        let gi: int = g as int;
+        let i1: int = s1 as int;
+        let i2: int = s2 as int;
+        let q1: int = i1 / gi;
+        let q2: int = i2 / gi;
+        assert(i1 == q1 * gi && i2 == q2 * gi) by (nonlinear_arith)
             requires
-                bytes as int == q_b * gi + r_b;
+                gi > 0,
+                q1 == i1 / gi,
+                q2 == i2 / gi,
+                i1 % gi == 0,
+                i2 % gi == 0;
+        assert(q1 == q2) by (nonlinear_arith)
+            requires
+                gi > 0,
+                i1 == q1 * gi,
+                i2 == q2 * gi,
+                bi <= i1,
+                i1 < bi + gi,
+                bi <= i2,
+                i2 < bi + gi;
     }
 
     proof fn lemma_aligned_sum_multiple(a: nat, b: nat, g: nat)
@@ -170,26 +206,52 @@ vstd::prelude::verus! {
         ensures
             (a + b) % g == 0,
     {
-        let qa: int = (a / g) as int;
-        let qb: int = (b / g) as int;
+        let ai: int = a as int;
+        let bi: int = b as int;
         let gi: int = g as int;
-        assert(a as int == qa * gi && b as int == qb * gi) by (nonlinear_arith)
+        let qa: int = ai / gi;
+        let qb: int = bi / gi;
+        assert(ai == qa * gi && bi == qb * gi) by (nonlinear_arith)
             requires
                 gi > 0,
-                qa == (a / g) as int,
-                qb == (b / g) as int,
-                a % g == 0,
-                b % g == 0;
-        assert((a + b) as int == (qa + qb) * gi) by (nonlinear_arith)
+                qa == ai / gi,
+                qb == bi / gi,
+                ai % gi == 0,
+                bi % gi == 0;
+        assert(ai + bi == (qa + qb) * gi) by (nonlinear_arith)
             requires
-                a as int == qa * gi,
-                b as int == qb * gi;
-        assert((((qa + qb) * gi) as nat) % g == 0) by (nonlinear_arith)
+                ai == qa * gi,
+                bi == qb * gi;
+        assert(((qa + qb) * gi) % gi == 0) by (nonlinear_arith)
             requires
-                gi > 0,
-                qa >= 0,
-                qb >= 0,
-                g as int == gi;
+                gi > 0;
+    }
+
+    proof fn lemma_addr_in_push(old_s: Seq<(u64, u64)>, elem: (u64, u64), addr: u64)
+        ensures
+            addr_in_ranges(old_s.push(elem), addr)
+                <==> (addr_in_ranges(old_s, addr) || (elem.0 <= addr && addr < elem.1)),
+    {
+        let new_s = old_s.push(elem);
+        if addr_in_ranges(new_s, addr) {
+            let idx = choose|idx: int| 0 <= idx < new_s.len() && new_s[idx].0 <= addr && addr < new_s[idx].1;
+            if idx < old_s.len() {
+                assert(old_s[idx] == new_s[idx]);
+                assert(addr_in_ranges(old_s, addr));
+            } else {
+                assert(new_s[idx] == elem);
+            }
+        }
+        if addr_in_ranges(old_s, addr) {
+            let idx = choose|idx: int| 0 <= idx < old_s.len() && old_s[idx].0 <= addr && addr < old_s[idx].1;
+            assert(new_s[idx] == old_s[idx]);
+            assert(addr_in_ranges(new_s, addr));
+        }
+        if elem.0 <= addr && addr < elem.1 {
+            let idx = old_s.len() as int;
+            assert(new_s[idx] == elem);
+            assert(addr_in_ranges(new_s, addr));
+        }
     }
 }
 
@@ -354,15 +416,33 @@ pub fn plan_slab_bump(
         return None;
     }
     let start = if unique { 0 } else { offset };
-    let Some(stride) = align_up_granularity(bytes, align) else {
-        return None;
+    let stride = match align_up_granularity(bytes, align) {
+        Some(s) if s <= capacity => s,
+        Some(s) => {
+            proof! {
+                assert forall|cand: nat| align_up_spec(bytes as nat, align as nat, cand)
+                    implies (start as nat) + cand > capacity as nat
+                by {
+                    lemma_align_up_unique(bytes as nat, align as nat, s as nat, cand);
+                };
+            }
+            return None;
+        }
+        None => return None,
     };
-    let Some(next_offset) = start.checked_add(stride) else {
-        return None;
+    let next_offset = match start.checked_add(stride) {
+        Some(n) if n <= capacity => n,
+        _ => {
+            proof! {
+                assert forall|cand: nat| align_up_spec(bytes as nat, align as nat, cand)
+                    implies (start as nat) + cand > capacity as nat
+                by {
+                    lemma_align_up_unique(bytes as nat, align as nat, stride as nat, cand);
+                };
+            }
+            return None;
+        }
     };
-    if next_offset > capacity {
-        return None;
-    }
     proof! {
         assert(start % align == 0);
         assert(stride % align == 0);
@@ -478,7 +558,7 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
             i < n ==> cur_start <= sorted@[i as int].0,
             forall|addr: u64|
                 (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
-                    <==> (exists|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1),
+                    <==> #[trigger] addr_in_prefix(sorted@, i as int, addr),
         decreases n - i,
     ))]
     while i < n {
@@ -489,21 +569,22 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
             proof! {
                 assert forall|addr: u64|
                     (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
-                        <==> (exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1)
+                        <==> #[trigger] addr_in_prefix(sorted@, (i as int) + 1, addr)
                 by {
+                    let prev_in = addr_in_prefix(sorted@, i as int, addr);
+                    assert(prev_in <==> (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < prev_end)));
                     if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end) {
                         if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < prev_end) {
                             let k = choose|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1;
                             assert(0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1);
                         } else {
-                            assert(prev_end <= addr && addr < cur_end);
                             assert(sorted@[i as int].0 <= addr && addr < sorted@[i as int].1);
                         }
                     }
-                    if exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1 {
+                    if addr_in_prefix(sorted@, (i as int) + 1, addr) {
                         let k = choose|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1;
                         if k < i as int {
-                            assert(addr_in_ranges(out@, addr) || (cur_start <= addr && addr < prev_end));
+                            assert(addr_in_prefix(sorted@, i as int, addr));
                         } else {
                             assert(cur_start <= start && start <= addr && addr < end && end <= cur_end);
                         }
@@ -516,34 +597,27 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
             cur_start = start;
             cur_end = end;
             proof! {
-                let prev_len: int = out@.len() - 1;
-                assert(out@[prev_len] == prev);
+                let old_out = out@.drop_last();
+                assert(out@ =~= old_out.push(prev));
                 assert forall|addr: u64|
                     (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
-                        <==> (exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1)
+                        <==> #[trigger] addr_in_prefix(sorted@, (i as int) + 1, addr)
                 by {
+                    lemma_addr_in_push(old_out, prev, addr);
+                    let prev_in = addr_in_prefix(sorted@, i as int, addr);
+                    assert(prev_in <==> (addr_in_ranges(old_out, addr) || (prev.0 <= addr && addr < prev.1)));
                     if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end) {
                         if cur_start <= addr && addr < cur_end {
                             assert(sorted@[i as int].0 <= addr && addr < sorted@[i as int].1);
                         } else {
-                            let idx = choose|idx: int| 0 <= idx < out@.len() && out@[idx].0 <= addr && addr < out@[idx].1;
-                            if idx < prev_len {
-                                assert(exists|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1);
-                            } else {
-                                assert(prev.0 <= addr && addr < prev.1);
-                                assert(exists|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1);
-                            }
+                            let k = choose|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1;
+                            assert(0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1);
                         }
                     }
-                    if exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1 {
+                    if addr_in_prefix(sorted@, (i as int) + 1, addr) {
                         let k = choose|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1;
                         if k < i as int {
-                            if prev.0 <= addr && addr < prev.1 {
-                                assert(out@[prev_len].0 <= addr && addr < out@[prev_len].1);
-                            } else {
-                                let idx = choose|idx: int| 0 <= idx < prev_len && out@[idx].0 <= addr && addr < out@[idx].1;
-                                assert(out@[idx].0 <= addr && addr < out@[idx].1);
-                            }
+                            assert(addr_in_prefix(sorted@, i as int, addr));
                         } else {
                             assert(cur_start <= addr && addr < cur_end);
                         }
@@ -553,28 +627,16 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
         }
         i += 1;
     }
-    out.push((cur_start, cur_end));
+    let last = (cur_start, cur_end);
+    out.push(last);
     proof! {
-        let last_len: int = out@.len() - 1;
-        assert(out@[last_len] == (cur_start, cur_end));
+        let old_out = out@.drop_last();
+        assert(out@ =~= old_out.push(last));
         assert forall|addr: u64| addr_in_ranges(out@, addr) <==> addr_in_ranges(sorted@, addr) by {
-            if addr_in_ranges(out@, addr) {
-                let idx = choose|idx: int| 0 <= idx < out@.len() && out@[idx].0 <= addr && addr < out@[idx].1;
-                if idx < last_len {
-                    assert(addr_in_ranges(sorted@, addr));
-                } else {
-                    assert(cur_start <= addr && addr < cur_end);
-                    assert(addr_in_ranges(sorted@, addr));
-                }
-            }
-            if addr_in_ranges(sorted@, addr) {
-                if cur_start <= addr && addr < cur_end {
-                    assert(out@[last_len].0 <= addr && addr < out@[last_len].1);
-                } else {
-                    let idx = choose|idx: int| 0 <= idx < last_len && out@[idx].0 <= addr && addr < out@[idx].1;
-                    assert(out@[idx].0 <= addr && addr < out@[idx].1);
-                }
-            }
+            lemma_addr_in_push(old_out, last, addr);
+            let fin_in = addr_in_prefix(sorted@, n as int, addr);
+            assert(fin_in <==> (addr_in_ranges(old_out, addr) || (last.0 <= addr && addr < last.1)));
+            assert(fin_in <==> addr_in_ranges(sorted@, addr));
         };
     }
     out
@@ -631,7 +693,7 @@ pub fn find_sorted_range_overlap(ranges: &[(u64, u64)], at: u64, bytes: u64) -> 
             assert(e > at);
             assert(s as nat >= (at as nat) + (bytes as nat));
             assert forall|i: int| 0 <= i < ranges@.len()
-                ==> !intervals_overlap_spec(at, bytes, ranges@[i].0, (ranges@[i].1 - ranges@[i].0) as u64)
+                implies !intervals_overlap_spec(at, bytes, ranges@[i].0, (ranges@[i].1 - ranges@[i].0) as u64)
             by {
                 if i < lo as int {
                     assert(ranges@[i].1 <= at);
@@ -706,8 +768,9 @@ pub fn find_sorted_spans_write_overlap(spans: &[(u64, u64, bool)]) -> Option<Spa
                 }
             }
             proof! {
-                assert forall|j: int| 0 <= j < k ==> !spans_write_conflict_pair(spans@, j, k as int)
-                    && !spans_write_conflict_pair(spans@, k as int, j)
+                assert forall|j: int| 0 <= j < k
+                    implies !spans_write_conflict_pair(spans@, j, k as int)
+                        && !spans_write_conflict_pair(spans@, k as int, j)
                 by {
                     if spans@[j].1 > 0 && (spans@[j].2 || written) {
                         assert(spans@[j].0 <= at);

@@ -186,16 +186,34 @@ fn verify_graph_bindings_disjointness(
         }
         None => {
             proof {
-                assert forall|i: int, addr: u64|
-                    0 <= i < raw_fixed@.len()
-                        && raw_fixed@[i].0 <= addr
-                        && addr < raw_fixed@[i].1
-                        ==> !(at <= addr && (addr as nat) < (at as nat) + (bytes as nat))
+                assert forall|i: int| 0 <= i < raw_fixed@.len()
+                    implies !intervals_overlap_spec(
+                        at,
+                        bytes,
+                        raw_fixed@[i].0,
+                        (raw_fixed@[i].1 - raw_fixed@[i].0) as u64,
+                    )
                 by {
-                    assert(addr_in_ranges(raw_fixed@, addr));
-                    assert(addr_in_ranges(merged@, addr));
-                    let m = choose|m: int| 0 <= m < merged@.len() && merged@[m].0 <= addr && addr < merged@[m].1;
-                    assert(!intervals_overlap_spec(at, bytes, merged@[m].0, (merged@[m].1 - merged@[m].0) as u64));
+                    if intervals_overlap_spec(
+                        at,
+                        bytes,
+                        raw_fixed@[i].0,
+                        (raw_fixed@[i].1 - raw_fixed@[i].0) as u64,
+                    ) {
+                        let s = raw_fixed@[i].0;
+                        let witness: u64 = if at >= s { at } else { s };
+                        assert(raw_fixed@[i].0 <= witness && witness < raw_fixed@[i].1);
+                        assert(addr_in_ranges(raw_fixed@, witness));
+                        assert(addr_in_ranges(merged@, witness));
+                        let m = choose|m: int|
+                            0 <= m < merged@.len() && merged@[m].0 <= witness && witness < merged@[m].1;
+                        assert(intervals_overlap_spec(
+                            at,
+                            bytes,
+                            merged@[m].0,
+                            (merged@[m].1 - merged@[m].0) as u64,
+                        ));
+                    }
                 };
             }
         }
