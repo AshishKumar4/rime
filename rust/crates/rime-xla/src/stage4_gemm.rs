@@ -316,10 +316,8 @@ impl Stage4GemmPlan {
                 && whole
                 && self.req.groups == 1
                 && matches!(self.req.gather_mode, GemmGatherMode::None));
-        matches!(
-            self.target_sm,
-            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a
-        ) && is_plain_kind
+        rime_ptx::codegen::cost::is_plain_bf16_dense_deferred_target(self.target_sm)
+            && is_plain_kind
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
             && !self.computes_more_than_its_product()

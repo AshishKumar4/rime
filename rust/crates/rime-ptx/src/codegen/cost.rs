@@ -3375,6 +3375,100 @@ pub fn gemm_product_seconds_for(
     )
 }
 
+/// Whether a plain, unhooked, ungrouped BF16 dense product on `target_sm` is deferred by
+/// `rime-xla` to the native reference library (cuBLASLt / Triton) when unfused.
+/// Single source of truth shared between `stage4_gemm.rs` and `rime-fusion` cost gates.
+pub const fn is_plain_bf16_dense_deferred_target(target_sm: rime_facts::TargetSm) -> bool {
+    matches!(
+        target_sm,
+        rime_facts::TargetSm::Sm80
+            | rime_facts::TargetSm::Sm86
+            | rime_facts::TargetSm::Sm100a
+            | rime_facts::TargetSm::Sm103a
+    )
+}
+
+/// Hardware-derived reference runtime in seconds for a plain, unhooked BF16 dense product on a
+/// deferred architecture (`is_plain_bf16_dense_deferred_target`): prices compulsory DRAM traffic,
+/// `2 * M * N * K` 16-bit tensor-core FLOPs, and wave-saturated launch overhead from `rime-facts`
+/// so fusion gates compare hooked Rime kernels honestly against the unfused reference path.
+fn plain_bf16_dense_reference_seconds(
+    req: &GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> Option<f64> {
+    if !is_plain_bf16_dense_deferred_target(facts.target_sm)
+        || !matches!(req.kind, GemmKernelKind::Dense)
+        || !matches!(req.dtype, MmaDType::Bf16)
+        || !matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
+        || !matches!(req.epilogue, GemmEpilogue::Plain)
+        || !matches!(req.scale_mode, GemmScaleMode::None)
+        || req.accumulate
+        || !req.persistent
+        || req.uses_clc
+        || req.uses_pdl
+        || req.requested_tile_m != 0
+        || req.requested_tile_n != 0
+        || req.requested_tile_k != 0
+        || req.requested_stages != 0
+        || req.requested_splits > 1
+    {
+        return None;
+    }
+    let m = f64::from(req.m);
+    let n = f64::from(req.n);
+    let k = f64::from(req.k);
+    let flops = 2.0 * m * n * k;
+    let out_eb = f64::from(req.output_dtype.element_bytes());
+    let bytes = 2.0 * (m * k + n * k) + out_eb * (m * n);
+    let mut work = products_of(MmaDType::Bf16, flops)?;
+    work.device_bytes = bytes;
+    work.l2_bytes = bytes;
+    work.kernels = 1.0;
+    let target = priced_target(facts).ok()?;
+    let sms = i64::from(facts.multiprocessors.max(1));
+    let tiles = i64::from(req.m.div_ceil(128).saturating_mul(req.n.div_ceil(128)).max(1));
+    let programs = tiles.max(sms);
+    let secs = launch_seconds(&work, programs, &target, 1, 8.0, None);
+    secs.is_finite().then_some(secs)
+}
+
+/// Effective unfused runtime in seconds for a bare product baseline: calls
+/// [`gemm_product_seconds_for_split`] and, whenever `req` qualifies as a plain unhooked BF16 dense
+/// product deferred to the native reference library, takes `min(rime_bare, reference_roofline)` so
+/// fusion gates never capture a slower hooked Rime GEMM by pricing the unfused path as Rime bare.
+#[allow(clippy::too_many_arguments)]
+pub fn bare_dense_product_seconds_for_split(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    epilogue_scales: crate::codegen::gemm::epilogue::GemmEpilogueScales,
+    is_scattered: bool,
+    pair: bool,
+    split_kind: SplitPriceKind,
+) -> Result<Option<f64>, GemmPlanError> {
+    let rime_s = gemm_product_seconds_for_split(
+        req,
+        plan,
+        facts,
+        b_kn,
+        hooks,
+        epilogue_scales,
+        is_scattered,
+        pair,
+        split_kind,
+    )?;
+    if hooks.is_empty()
+        && !epilogue_scales.any()
+        && !is_scattered
+        && let Some(ref_s) = plain_bf16_dense_reference_seconds(req, facts)
+    {
+        return Ok(rime_s.map(|r| r.min(ref_s)).or(Some(ref_s)));
+    }
+    Ok(rime_s)
+}
+
 /// [`gemm_product_seconds_for`] parameterized by [`SplitPriceKind`] so `plan_pair`, XLA, and
 /// fusion quotes price both zero-memset independent `[splits, M, N]` partials and atomic+memset
 /// split pairs on equal terms.
@@ -14523,5 +14617,39 @@ mod tests {
         assert!(blackwell_relays_2cta_peer(&bs_dense_req, &bs_dense_plan, GemmReads::NONE));
         let bs_chains = gemm_chains(&bs_dense_req, &bs_dense_plan, bs_dense_plan.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
         assert!(bs_chains[0].barriers >= f64::from(gemm_cta_k_steps(&bs_dense_req, &bs_dense_plan)));
+
+        // 8. Deferred plain BF16 dense baseline (`bare_dense_product_seconds_for_split`) prices
+        //    B300 `512x2304x2304` against the hardware/cuBLASLt reference floor (<= Rime bare),
+        //    while non-deferred Hopper (`sm_90a`) stays on Rime bare pricing.
+        let def_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: true,
+            uses_pdl: false,
+            ..request(512, 2304, 2304)
+        };
+        let def_plan = crate::codegen::gemm::plan::derive_gemm_plan(def_req, b300).unwrap();
+        let rime_bare = gemm_product_seconds_for_split(
+            &def_req, &def_plan, &b300, false, Hooks::default(), Default::default(), false, false, SplitPriceKind::Atomic,
+        )
+        .unwrap()
+        .unwrap();
+        let eff_bare = bare_dense_product_seconds_for_split(
+            &def_req, &def_plan, &b300, false, Hooks::default(), Default::default(), false, false, SplitPriceKind::Atomic,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(eff_bare <= rime_bare && eff_bare > 0.0 && eff_bare < 15e-6, "got eff_bare={eff_bare:.3e} rime_bare={rime_bare:.3e}");
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let h100_plan = crate::codegen::gemm::plan::derive_gemm_plan(def_req, h100).unwrap();
+        assert_eq!(
+            bare_dense_product_seconds_for_split(
+                &def_req, &h100_plan, &h100, false, Hooks::default(), Default::default(), false, false, SplitPriceKind::Atomic,
+            )
+            .unwrap(),
+            gemm_product_seconds_for_split(
+                &def_req, &h100_plan, &h100, false, Hooks::default(), Default::default(), false, false, SplitPriceKind::Atomic,
+            )
+            .unwrap(),
+        );
     }
 }

@@ -3572,9 +3572,9 @@ pub(crate) const fn mixed_sources_fast_reg_est(
             52 + 8 * opts.stream_norm_bwd as u32 - 4 * saved_skip
         }
     } else if vlen == 8 {
-        56 + 8 * (opts.emit_stats || opts.last_partial) as u32
+        56
     } else {
-        40 + 4 * (opts.emit_stats || opts.last_partial) as u32
+        40
     };
     base + sources.saturating_mul(vlen / 2)
 }
@@ -6283,26 +6283,6 @@ pub fn emit_mixed_sources_ptx_with_options(
         }
         let out_is_io = spec.shifted && !opts.emit_stats;
         let str_is_io = opts.emit_stats || spec.shifted;
-        body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes}; mul.wide.u32 %rd_fcoff, %r_col, 4;"));
-        if explicit_n > 0 && !opts.split_sources {
-            body.push("ld.param.u64 %rd_src_row, [p_sources]; cvta.to.global.u64 %rd_src_row, %rd_src_row; add.u64 %rd_src_row, %rd_src_row, %rd_coff;".into());
-        }
-        if has_state {
-            body.push("ld.param.u64 %rd_state_row, [p_state]; cvta.to.global.u64 %rd_state_row, %rd_state_row; add.u64 %rd_state_row, %rd_state_row, %rd_coff;".into());
-        }
-        if opts.last_partial {
-            body.push("ld.param.u64 %rd_anch_row, [p_anchor]; cvta.to.global.u64 %rd_anch_row, %rd_anch_row; add.u64 %rd_anch_row, %rd_anch_row, %rd_coff;".into());
-        }
-        body.push(format!(
-            "ld.param.u64 %rd_out_row, [p_out]; cvta.to.global.u64 %rd_out_row, %rd_out_row; add.u64 %rd_out_row, %rd_out_row, {};",
-            if out_is_io { "%rd_coff" } else { "%rd_fcoff" }
-        ));
-        if opts.emit_stream {
-            body.push(format!(
-                "ld.param.u64 %rd_strout_row, [p_stream_out]; cvta.to.global.u64 %rd_strout_row, %rd_strout_row; add.u64 %rd_strout_row, %rd_strout_row, {};",
-                if str_is_io { "%rd_coff" } else { "%rd_fcoff" }
-            ));
-        }
         body.push("L_ffwd_init_dn: bar.sync 0;".into());
         body.push("setp.eq.u32 %p_oob, %r_wrows, 0; @%p_oob bra L_exit;".into());
         body.push("setp.gt.u32 %p_oob, %r_wrows, %r_rows; @%p_oob bra L_exit;".into());
@@ -6320,6 +6300,7 @@ pub fn emit_mixed_sources_ptx_with_options(
         body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
         body.push(format!("mul.lo.u64 %rd_row_off, %rd_row_el, {elem_bytes};"));
         body.push("shl.b64 %rd_row_f_off, %rd_row_el, 2;".into());
+        body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes}; mul.wide.u32 %rd_fcoff, %r_col, 4;"));
 
         // Front-load ALL `n_src` sources back-to-back into packed registers (one single HBM pass!).
         body.push("@!%p_active bra L_ffwd_p1;".into());
@@ -6330,7 +6311,7 @@ pub fn emit_mixed_sources_ptx_with_options(
                     emit_ld_io_v(&mut body, &format!("%b_rv_{s}_"), "%rd_ptr");
                 }
             } else {
-                body.push(format!("mul.lo.u64 %rd_tmp, %rd_row_off, {explicit_n}; add.u64 %rd_ptr, %rd_src_row, %rd_tmp;"));
+                body.push(format!("mul.lo.u64 %rd_tmp, %rd_row_off, {explicit_n}; ld.param.u64 %rd_base, [p_sources]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;"));
                 for s in 0..explicit_n {
                     if s > 0 {
                         body.push("add.u64 %rd_ptr, %rd_ptr, %rd_d_bytes;".into());
@@ -6341,9 +6322,9 @@ pub fn emit_mixed_sources_ptx_with_options(
         }
         if opts.last_partial {
             let s = n_src - 1;
-            body.push("add.u64 %rd_ptr, %rd_state_row, %rd_row_off;".into());
+            body.push("ld.param.u64 %rd_base, [p_state]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_off; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
             emit_ld_io_v(&mut body, "%b_rdo", "%rd_ptr");
-            body.push("add.u64 %rd_ptr, %rd_anch_row, %rd_row_off;".into());
+            body.push("ld.param.u64 %rd_base, [p_anchor]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_off; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
             emit_ld_io_v(&mut body, "%b_vp", "%rd_ptr");
             for h in 0..n_halves {
                 let p0 = 2 * h;
@@ -6507,7 +6488,7 @@ pub fn emit_mixed_sources_ptx_with_options(
             body.push("ld.shared.f32 %f_sinv, [%r_sinv_off];".into());
         }
         if spec.shifted && !opts.last_partial {
-            body.push("add.u64 %rd_ptr, %rd_state_row, %rd_row_off;".into());
+            body.push("ld.param.u64 %rd_base, [p_state]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_off; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
             emit_ld_io_v(&mut body, "%b_rdo", "%rd_ptr");
         }
         for h in 0..n_halves {
@@ -6574,22 +6555,22 @@ pub fn emit_mixed_sources_ptx_with_options(
             if out_is_io {
                 body.push(format!("{pack_2} %b_vp{p0}, %f_dv1, %f_dv0; {pack_2} %b_vp{p1}, %f_dv3, %f_dv2;"));
             } else if h == 0 {
-                body.push("add.u64 %rd_ptr, %rd_out_row, %rd_row_f_off; st.global.v4.f32 [%rd_ptr], {%f_dv0, %f_dv1, %f_dv2, %f_dv3};".into());
+                body.push("ld.param.u64 %rd_base, [p_out]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_f_off; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff; st.global.v4.f32 [%rd_ptr], {%f_dv0, %f_dv1, %f_dv2, %f_dv3};".into());
             } else {
-                body.push("add.u64 %rd_ptr, %rd_out_row, %rd_row_f_off; st.global.v4.f32 [%rd_ptr + 16], {%f_dv0, %f_dv1, %f_dv2, %f_dv3};".into());
+                body.push("ld.param.u64 %rd_base, [p_out]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_f_off; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff; st.global.v4.f32 [%rd_ptr + 16], {%f_dv0, %f_dv1, %f_dv2, %f_dv3};".into());
             }
             if opts.emit_stream {
                 if str_is_io {
                     body.push(format!("{pack_2} %b_rdn{p0}, %f_dq1, %f_dq0; {pack_2} %b_rdn{p1}, %f_dq3, %f_dq2;"));
                 } else if h == 0 {
-                    body.push("add.u64 %rd_ptr, %rd_strout_row, %rd_row_f_off; st.global.v4.f32 [%rd_ptr], {%f_dq0, %f_dq1, %f_dq2, %f_dq3};".into());
+                    body.push("ld.param.u64 %rd_base, [p_stream_out]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_f_off; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff; st.global.v4.f32 [%rd_ptr], {%f_dq0, %f_dq1, %f_dq2, %f_dq3};".into());
                 } else {
-                    body.push("add.u64 %rd_ptr, %rd_strout_row, %rd_row_f_off; st.global.v4.f32 [%rd_ptr + 16], {%f_dq0, %f_dq1, %f_dq2, %f_dq3};".into());
+                    body.push("ld.param.u64 %rd_base, [p_stream_out]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_f_off; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff; st.global.v4.f32 [%rd_ptr + 16], {%f_dq0, %f_dq1, %f_dq2, %f_dq3};".into());
                 }
             }
         }
         if out_is_io {
-            body.push("add.u64 %rd_ptr, %rd_out_row, %rd_row_off;".into());
+            body.push("ld.param.u64 %rd_base, [p_out]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_off; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
             if vlen == 8 {
                 body.push("st.global.v4.b32 [%rd_ptr], {%b_vp0, %b_vp1, %b_vp2, %b_vp3};".into());
             } else {
@@ -6597,7 +6578,7 @@ pub fn emit_mixed_sources_ptx_with_options(
             }
         }
         if opts.emit_stream && str_is_io {
-            body.push("add.u64 %rd_ptr, %rd_strout_row, %rd_row_off;".into());
+            body.push("ld.param.u64 %rd_base, [p_stream_out]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_ptr, %rd_base, %rd_row_off; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
             if vlen == 8 {
                 body.push("st.global.v4.b32 [%rd_ptr], {%b_rdn0, %b_rdn1, %b_rdn2, %b_rdn3};".into());
             } else {

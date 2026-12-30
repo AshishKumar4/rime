@@ -14,8 +14,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    SplitPriceKind, batched_gemm_seconds, batched_gemm_unfused_simt_seconds,
-    gemm_product_seconds_for_split, syrk_seconds,
+    SplitPriceKind, bare_dense_product_seconds_for_split, batched_gemm_seconds,
+    batched_gemm_unfused_simt_seconds, gemm_product_seconds_for_split, syrk_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
@@ -2406,7 +2406,7 @@ fn try_fuse_matmul_inner(
                     fused_split_kind.unwrap_or(SplitPriceKind::Atomic),
                 )
                 .ok()??;
-                let bare_s = gemm_product_seconds_for_split(
+                let bare_s = bare_dense_product_seconds_for_split(
                     &bare_req,
                     bare.launch_plan.as_ref()?,
                     &target,
@@ -3315,7 +3315,22 @@ fn score_existing_saved_seconds(
         return Some(0.0);
     }
     let fused_s = quote_existing_gemm(fused.0, fused.1, &target, opts, fused.2, fused.3)?;
-    let bare_s = quote_existing_gemm(bare.0, bare.1, &target, opts, bare.2, bare.3)?;
+    let bare_s = if opts.b_parts == 1 {
+        bare_dense_product_seconds_for_split(
+            bare.0,
+            bare.1.launch_plan.as_ref()?,
+            &target,
+            opts.b_kn,
+            bare.2,
+            opts.epilogue_scales,
+            opts.scatter,
+            bare.3.is_some(),
+            bare.3.unwrap_or(SplitPriceKind::Atomic),
+        )
+        .ok()??
+    } else {
+        quote_existing_gemm(bare.0, bare.1, &target, opts, bare.2, bare.3)?
+    };
     let saved = unfused_extra_s - (fused_s - bare_s);
     (saved > 0.0).then_some(saved)
 }

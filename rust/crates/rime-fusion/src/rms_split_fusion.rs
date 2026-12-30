@@ -15,8 +15,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    BlockQuantizePriceOpts, RowPriceSpec, SplitPriceKind, block_quantize_price_opts,
-    gated_read_price_opts, gemm_product_seconds_for_split, resolve_row_plan_seconds,
+    BlockQuantizePriceOpts, RowPriceSpec, SplitPriceKind, bare_dense_product_seconds_for_split,
+    block_quantize_price_opts, gated_read_price_opts, gemm_product_seconds_for_split,
+    resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::hooked::{
@@ -788,18 +789,33 @@ fn try_split_row_norm(
                     fused_split.unwrap_or(SplitPriceKind::Atomic),
                 )
                 .ok()?;
-                let bare_secs = gemm_product_seconds_for_split(
-                    &bare_req,
-                    bare_k.launch_plan.as_ref()?,
-                    &target,
-                    prod.b_kn,
-                    hooks_bare,
-                    prod.epilogue_scales,
-                    prod.scatter,
-                    bare_split.is_some(),
-                    bare_split.unwrap_or(SplitPriceKind::Atomic),
-                )
-                .ok()?;
+                let bare_secs = if prod.b_parts == 1 {
+                    bare_dense_product_seconds_for_split(
+                        &bare_req,
+                        bare_k.launch_plan.as_ref()?,
+                        &target,
+                        prod.b_kn,
+                        hooks_bare,
+                        prod.epilogue_scales,
+                        prod.scatter,
+                        bare_split.is_some(),
+                        bare_split.unwrap_or(SplitPriceKind::Atomic),
+                    )
+                    .ok()?
+                } else {
+                    gemm_product_seconds_for_split(
+                        &bare_req,
+                        bare_k.launch_plan.as_ref()?,
+                        &target,
+                        prod.b_kn,
+                        hooks_bare,
+                        prod.epilogue_scales,
+                        prod.scatter,
+                        bare_split.is_some(),
+                        bare_split.unwrap_or(SplitPriceKind::Atomic),
+                    )
+                    .ok()?
+                };
                 let replace_idx = usize::from(!prod.is_a);
                 let mut operands: Vec<SlotShape> = node
                     .operands

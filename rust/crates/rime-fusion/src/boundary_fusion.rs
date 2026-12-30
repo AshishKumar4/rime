@@ -22,7 +22,9 @@
 
 use std::collections::HashSet;
 
-use rime_ptx::codegen::cost::{SplitPriceKind, gemm_product_seconds_for_split};
+use rime_ptx::codegen::cost::{
+    SplitPriceKind, bare_dense_product_seconds_for_split, gemm_product_seconds_for_split,
+};
 use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType, GemmScaleMode};
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::Program as HookProgram;
@@ -1048,18 +1050,33 @@ impl SwigluQuantFusion {
         let quote_one = |b_kn: bool| -> Option<f64> {
             let opts = GemmLaunchOptions { first, ..GemmLaunchOptions::plain(b_kn) };
             let (planned, split_kind) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
-            gemm_product_seconds_for_split(
-                &bare_req,
-                planned.launch_plan.as_ref()?,
-                &target,
-                b_kn,
-                Hooks::default(),
-                Default::default(),
-                false,
-                split_kind.is_some(),
-                split_kind.unwrap_or(SplitPriceKind::Atomic),
-            )
-            .ok()?
+            if self.b_parts == 1 {
+                bare_dense_product_seconds_for_split(
+                    &bare_req,
+                    planned.launch_plan.as_ref()?,
+                    &target,
+                    b_kn,
+                    Hooks::default(),
+                    Default::default(),
+                    false,
+                    split_kind.is_some(),
+                    split_kind.unwrap_or(SplitPriceKind::Atomic),
+                )
+                .ok()?
+            } else {
+                gemm_product_seconds_for_split(
+                    &bare_req,
+                    planned.launch_plan.as_ref()?,
+                    &target,
+                    b_kn,
+                    Hooks::default(),
+                    Default::default(),
+                    false,
+                    split_kind.is_some(),
+                    split_kind.unwrap_or(SplitPriceKind::Atomic),
+                )
+                .ok()?
+            }
         };
         if self.b_parts == 2 {
             let first = quote_one(self.bare_b_kns[0])?;
