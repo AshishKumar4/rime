@@ -2274,6 +2274,13 @@ fn build_gmm_mma_sync(
     } else {
         TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
     };
+    let dbl_a = !has_step_scales
+        && !is_block_scaled_in
+        && a_read.is_none()
+        && b_read.is_none()
+        && m_atoms <= 2
+        && n_atoms >= 2
+        && k_subtiles >= 2;
     let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
             if a_read.is_some() || b_read.is_some() {
                 body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {tile_k};"));
@@ -2294,6 +2301,43 @@ fn build_gmm_mma_sync(
                 let warp_out_n_s = if is_gated { warp_n / 2 } else { warp_n };
                 body.push(format!("mad.lo.u32 %r_cbase_tile, %r_wni, {warp_out_n_s}, %r_bcol;"));
                 body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
+            }
+            if dbl_a {
+                let load_a = |body: &mut Vec<String>, ks: u32, mi: u32, slot: u32| {
+                    let a_in = mi * 16 * atom_bytes_a + (ks % subtiles_per_atom_a) * k_sub_stride_bytes;
+                    let a_atom_off = (ks / subtiles_per_atom_a) * a_swz_atom_bytes;
+                    crate::codegen::gemm::epilogue::emit_mma_sync_load_a_x4(
+                        body, req.dtype, sbase, "%r_swz_r", (a_uses_tma, swizzle_a, a_row_swz), (a_in, a_atom_off), slot,
+                    );
+                };
+                let load_b = |body: &mut Vec<String>, ks: u32, ni: u32, fb: [&str; 2]| {
+                    let b_atom_idx = ks / subtiles_per_atom_w;
+                    let b_sub = (ks % subtiles_per_atom_w) * k_sub_stride_bytes;
+                    let b_atom_off = a_region + b_atom_idx * b_swz_atom_bytes;
+                    if let Some(n_minor) = n_minor {
+                        n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), fb);
+                    } else {
+                        let b_in = ni * 8 * atom_bytes_w + b_sub;
+                        body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+                        if b_in > 0 {
+                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in};"));
+                        }
+                        emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz_r", w_uses_tma, swizzle_w, w_row_swz);
+                        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
+                        body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                        body.push(format!(
+                            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{},{}}}, [%r_baddr];",
+                            fb[0], fb[1]
+                        ));
+                    }
+                    if req.dtype == MmaDType::Tf32 {
+                        crate::codegen::attention::emit_tf32_nearest(body, &fb);
+                    }
+                };
+                crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles(
+                    body, req.dtype, (m_atoms, n_atoms, k_subtiles), load_a, load_b,
+                );
+                return;
             }
             let m_blk = m_atoms.min(4);
             for ks in 0..k_subtiles {
@@ -2969,11 +3013,15 @@ fn build_gmm_mma_sync(
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-        PtxRegDecl::bank(PtxType::B32, "%r_fa", (m_atoms.min(4) * 4).max(4)),
+        PtxRegDecl::bank(
+            PtxType::B32,
+            "%r_fa",
+            if dbl_a { 16 } else { (m_atoms.min(4) * 4).max(4) },
+        ),
         PtxRegDecl::bank(PtxType::B32, "%r_sfab", m_atoms.clamp(1, 4)),
         PtxRegDecl::named(
             PtxType::B32,
-            &["%r_fb0", "%r_fb1", "%r_sfa", "%r_sfb", "%b_qf16x2"],
+            &["%r_fb0", "%r_fb1", "%r_fb2", "%r_fb3", "%r_sfa", "%r_sfb", "%b_qf16x2"],
         ),
         PtxRegDecl::named(
             PtxType::U32,

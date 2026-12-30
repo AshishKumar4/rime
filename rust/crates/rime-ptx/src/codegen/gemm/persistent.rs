@@ -3131,34 +3131,11 @@ fn build_stage4_mma_sync(
                 let dbl_b = !is_block_scaled_in && b_read.is_none() && n_atoms >= 2;
                 let dbl_a = dbl_b && a_read.is_none() && m_atoms <= 2 && k_subtiles >= 2;
                 let emit_load_a_plain = |body: &mut Vec<String>, ks: u32, mi: u32, slot: u32| {
-                    let atom = ks / subtiles_per_atom;
-                    let inner = ks % subtiles_per_atom;
-                    let sub_off = inner * k_sub_stride_bytes;
-                    let a_blk_off = atom * a_swz_atom_bytes;
-                    let a_in_atom = mi * 16 * atom_bytes + sub_off;
-                    let fa_regs = [
-                        format!("%r_fa{}", slot * 4),
-                        format!("%r_fa{}", slot * 4 + 1),
-                        format!("%r_fa{}", slot * 4 + 2),
-                        format!("%r_fa{}", slot * 4 + 3),
-                    ];
-                    body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
-                    if a_in_atom > 0 {
-                        body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
-                    }
-                    emit_mma_sync_row_swizzle(body, "%r_aaddr", "%r_swz", uses_tma, swizzle, a_row_swz);
-                    if a_blk_off > 0 {
-                        body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
-                    }
-                    body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
-                    body.push(format!(
-                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [%r_aaddr];",
-                        fa_regs[0], fa_regs[1], fa_regs[2], fa_regs[3]
-                    ));
-                    if req.dtype == MmaDType::Tf32 {
-                        let refs = [fa_regs[0].as_str(), fa_regs[1].as_str(), fa_regs[2].as_str(), fa_regs[3].as_str()];
-                        crate::codegen::attention::emit_tf32_nearest(body, &refs);
-                    }
+                    let a_in_atom = mi * 16 * atom_bytes + (ks % subtiles_per_atom) * k_sub_stride_bytes;
+                    let a_blk_off = (ks / subtiles_per_atom) * a_swz_atom_bytes;
+                    crate::codegen::gemm::epilogue::emit_mma_sync_load_a_x4(
+                        body, req.dtype, sbase, "%r_swz", (uses_tma, swizzle, a_row_swz), (a_in_atom, a_blk_off), slot,
+                    );
                 };
                 let emit_load_b_plain = |body: &mut Vec<String>, ks: u32, ni: u32, fb: [&str; 2]| {
                     let atom = ks / subtiles_per_atom;
@@ -3174,41 +3151,14 @@ fn build_stage4_mma_sync(
                         crate::codegen::attention::emit_tf32_nearest(body, &fb);
                     }
                 };
-                let fb_pair = |bank: u32| -> [&'static str; 2] {
-                    if bank & 1 == 0 { ["%r_fb0", "%r_fb1"] } else { ["%r_fb2", "%r_fb3"] }
-                };
                 if dbl_a {
-                    for mi in 0..m_atoms {
-                        emit_load_a_plain(body, 0, mi, mi);
-                    }
-                    for ks in 0..k_subtiles {
-                        let a_base = (ks & 1) * 2;
-                        emit_load_b_plain(body, ks, 0, fb_pair(0));
-                        for ni in 0..n_atoms {
-                            let cur_fb = fb_pair(ni);
-                            if ni + 1 < n_atoms {
-                                emit_load_b_plain(body, ks, ni + 1, fb_pair(ni + 1));
-                            } else if ks + 1 < k_subtiles {
-                                let next_a_base = ((ks + 1) & 1) * 2;
-                                for mi in 0..m_atoms {
-                                    emit_load_a_plain(body, ks + 1, mi, next_a_base + mi);
-                                }
-                            }
-                            let b_list = format!("{{{},{}}}", cur_fb[0], cur_fb[1]);
-                            for mi in 0..m_atoms {
-                                let slot = a_base + mi;
-                                let a_list = format!(
-                                    "{{%r_fa{},%r_fa{},%r_fa{},%r_fa{}}}",
-                                    slot * 4, slot * 4 + 1, slot * 4 + 2, slot * 4 + 3
-                                );
-                                let fbase = (mi * n_atoms + ni) * 4;
-                                let d_reg = format!("{{%f{fbase},%f{},%f{},%f{}}}", fbase + 1, fbase + 2, fbase + 3);
-                                body.push(req.dtype.mma_sync_instruction(
-                                    &d_reg, &a_list, &b_list, &d_reg, "%r_sfa", "%r_sfb",
-                                ));
-                            }
-                        }
-                    }
+                    crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles(
+                        body,
+                        req.dtype,
+                        (m_atoms, n_atoms, k_subtiles),
+                        emit_load_a_plain,
+                        emit_load_b_plain,
+                    );
                 } else {
                 for ks in 0..k_subtiles {
                     let atom = ks / subtiles_per_atom;
