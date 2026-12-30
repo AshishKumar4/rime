@@ -1282,6 +1282,11 @@ pub fn schedule_to_ranker_graph(
         let rf = (r.reg_target.unwrap_or(0) as f64) / max_regs;
         role_map.insert(r.id, (tf, rf));
     }
+    let ring_full_barrier: BTreeMap<u32, u32> = schedule
+        .rings
+        .iter()
+        .map(|ring| (ring.id, ring.full_barrier))
+        .collect();
     let default_role = ((block_threads as f64) / max_threads, 0.0);
 
     let mut node_features = Vec::with_capacity(schedule.ops.len());
@@ -1344,13 +1349,26 @@ pub fn schedule_to_ranker_graph(
                 (2, 0.0, 0.0, 0.0)
             }
             ScheduleOp::AsyncCopy {
-                src, dst, bytes, ..
+                src,
+                dst,
+                ring,
+                slot,
+                bytes,
+                ..
             } => {
                 if let Some(&prev) = last_writer.get(src) {
                     edge_set.insert((prev, idx));
                 }
                 if let Some(&prev) = last_proxy_fence.get(&role) {
                     edge_set.insert((prev, idx));
+                }
+                if let Some(ring_id) = ring
+                    && let Some(&fb) = ring_full_barrier.get(ring_id)
+                {
+                    barrier_arrivals
+                        .entry((fb, *slot))
+                        .or_default()
+                        .push(idx);
                 }
                 last_writer.insert(*dst, idx);
                 (3, ((*bytes as f64) + 1.0).ln(), 0.0, 0.0)
@@ -2090,12 +2108,12 @@ mod tests {
             ScheduleOp::BarrierInit { barrier: 0, role: 0 },                                                // 0
             ScheduleOp::BarrierInit { barrier: 1, role: 0 },                                                // 1
             ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },            // 2
-            ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 0, bytes: 16_384, role: 0, multicast_mask: 0 }, // 3
-            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16_384, masked_drain: false }, // 4
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16_384, masked_drain: false }, // 3
+            ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 0, bytes: 16_384, role: 0, multicast_mask: 0 }, // 4
             ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },                      // 5
             ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: true, role: 0 },            // 6
-            ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 1, bytes: 16_384, role: 0, multicast_mask: 0 }, // 7
-            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 16_384, masked_drain: false }, // 8
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 16_384, masked_drain: false }, // 7
+            ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 1, bytes: 16_384, role: 0, multicast_mask: 0 }, // 8
             ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },                      // 9
             ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },          // 10
             ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },           // 11
@@ -2106,9 +2124,12 @@ mod tests {
         ];
         crate::verify::verify_schedule(&ring_sched, caps).expect("valid 2-slot ring witness");
         let g_ring = schedule_to_ranker_graph(&ring_sched, caps).unwrap();
-        assert!(g_ring.edges.contains(&(4, 10)), "slot-0 arrive must link to slot-0 wait");
-        assert!(!g_ring.edges.contains(&(8, 10)), "slot-1 arrive must NOT link to slot-0 wait");
-        assert!(g_ring.edges.contains(&(8, 13)), "slot-1 arrive must link to slot-1 wait");
+        assert!(g_ring.edges.contains(&(3, 10)), "slot-0 arrive must link to slot-0 wait");
+        assert!(g_ring.edges.contains(&(4, 10)), "slot-0 async copy must link to slot-0 wait");
+        assert!(!g_ring.edges.contains(&(7, 10)), "slot-1 arrive must NOT link to slot-0 wait");
+        assert!(!g_ring.edges.contains(&(8, 10)), "slot-1 async copy must NOT link to slot-0 wait");
+        assert!(g_ring.edges.contains(&(7, 13)), "slot-1 arrive must link to slot-1 wait");
+        assert!(g_ring.edges.contains(&(8, 13)), "slot-1 async copy must link to slot-1 wait");
     }
 }
 
