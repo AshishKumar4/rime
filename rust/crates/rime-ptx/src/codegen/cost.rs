@@ -3627,9 +3627,7 @@ pub fn gemm_product_delta_seconds(
             bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
             bare_drain, false, |sku, fam, launches, analytic| {
                 bare_launch_a = analytic;
-                let q = quote(sku, fam, launches, analytic)?;
-                bare_launch_q = q;
-                Ok::<f64, rime_facts::BoundsError>(q)
+                quote(sku, fam, launches, analytic).inspect(|&q| bare_launch_q = q)
             },
         )? else {
             return Ok(None);

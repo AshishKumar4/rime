@@ -6027,7 +6027,7 @@ mod tests {
     /// first would have put it there. The first warp of a group runs on from what the group does together.
     #[test]
     fn a_poll_that_may_fail_waits_for_nothing() {
-        let kernel = |again: &str| {
+        let kernel = |sem: &str, again: &str| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
@@ -6040,7 +6040,7 @@ mod tests {
                  bar.sync 0;
                  wgmma.fence.sync.aligned;
                  @%p1 st.shared.u32 [%r1+8], %r1;
-                 @%p1 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p1 mbarrier.arrive.{sem}.cta.shared::cta.b64 _, [%r1];
                  @%p2 bra L_JOIN;
                  L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
                  {again}
@@ -6051,8 +6051,11 @@ mod tests {
                  ret;"
             ))
         };
-        assert_eq!(kernel("@!%p3 bra L_POLL;"), Ok(()));
-        assert!(kernel("").is_err());
+        assert_eq!(kernel("release", "@!%p3 bra L_POLL;"), Ok(()));
+        assert!(kernel("release", "").is_err());
+        let relaxed_race = kernel("relaxed", "@!%p3 bra L_POLL;")
+            .expect_err("relaxed arrive must not release generic st.shared");
+        assert!(relaxed_race.contains("a write"), "{relaxed_race}");
     }
 
     /// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
@@ -6104,6 +6107,15 @@ mod tests {
         // The group still takes in what was copied before an arrival.
         let waited = format!("{NOINC} {COMMIT} @!%p1 cp.async.wait_group 0; @!%p1 ld.shared.f32 %f1, [%r2];");
         assert_eq!(kernel(32, COPY, &waited), Ok(()));
+        // A waited `cp.async` group is published by `.release` arrive, never by `.relaxed` arrive.
+        let cp_wait = format!("{COMMIT} @!%p1 cp.async.wait_group 0;");
+        assert_eq!(kernel(32, COPY, &format!("{cp_wait} @!%p1 {ARRIVE}")), Ok(()));
+        let cp_relaxed = format!(
+            "{cp_wait} @!%p1 mbarrier.arrive.relaxed.cta.shared::cta.b64 _, [%r1];"
+        );
+        let relaxed_cp_race = kernel(32, COPY, &cp_relaxed)
+            .expect_err("relaxed arrive must not publish waited cp.async copies to another warp");
+        assert!(relaxed_cp_race.contains("a write"), "{relaxed_cp_race}");
         let others = "setp.gt.u32 %p3, %r0, 30; @!%p3 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
         let race = kernel(31, COPY, others).expect_err("no arrival is for what thread 31 copies");
         assert!(race.contains("a write"), "{race}");

@@ -3903,18 +3903,20 @@ impl<'a> Machine<'a> {
         clock
     }
 
-    /// The clock lanes `mask` publish on a `.relaxed` `mbarrier.arrive`: carries completed
-    /// warpgroup/async synchronizations (`sync[warps..]`, `over`) and `word_of_operation`, without
-    /// releasing generic-proxy memory writes (`sync[..warps]`, `proxy`, `cluster_proxy`, `fenced`).
+    /// The clock lanes `mask` publish on a `.relaxed` `mbarrier.arrive`: carries only this
+    /// warpgroup's own completed async `wgmma.wait_group` read ordering (`group_comp`) plus
+    /// barrier-phase progress (`over` / `word_of_operation`), publishing NO memory writes
+    /// (`warp_comp`, `copy_comp`, `barrier_comp`, `proxy`, `cluster_proxy`, or `fenced`).
     fn release_relaxed(&mut self, c: usize, w: usize, mask: u32) -> Clock {
+        let own_group = self.group_comp(c, w);
         let word = self.word_of_operation((c, w), mask);
         let Clock { over, .. } = self.before_now((c, w), mask);
-        let warps = self.ctas.len() * self.n_warps();
         let warp = &mut self.ctas[c].warps[w];
         let known = warp.observed(mask);
-        let mut sync = vec![0; known.sync.len()];
-        if warps < known.sync.len() {
-            sync[warps..].copy_from_slice(&known.sync[warps..]);
+        let mut sync = Vec::new();
+        let group_done = at(&known.sync, own_group);
+        if group_done > 0 {
+            raise(&mut sync, own_group, group_done);
         }
         let mut clock = Clock {
             sync,
