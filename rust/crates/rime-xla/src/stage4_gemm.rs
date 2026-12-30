@@ -196,6 +196,9 @@ pub struct Stage4GemmPlan {
     pub b_parts: u8,
     pub epilogue_scales: GemmEpilogueScales,
     pub input_tiled_scales: bool,
+    /// When `true` on block-scaled `GroupedGmm`, weight block scales (`p_sfb`/`p_sfb1`) use
+    /// Blackwell 128×4 tiled rank-5 layout independently of flat rank-2 activation scales (`p_sfa`).
+    pub b_tiled_scales: bool,
     /// The element programs a dense or grouped GEMM runs (`PlanHooks`).
     pub hooks: PlanHooks,
     /// Whether a grouped GEMM's matrices are a bank's from its operand `first` on (`GroupedCall::first`), its
@@ -235,6 +238,7 @@ impl Stage4GemmPlan {
             b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
+            b_tiled_scales: false,
             hooks: PlanHooks::default(),
             first: false,
             shared_matrix: false,
@@ -468,6 +472,16 @@ impl Stage4GemmPlan {
         {
             return Err(
                 "input_tiled_scales=true requires block-scaled MXFP8/NVFP4 dense or grouped GEMM, or step scales"
+                    .into(),
+            );
+        }
+        if self.b_tiled_scales
+            && (!is_block_scaled_in
+                || !matches!(self.req.kind, GemmKernelKind::GroupedGmm)
+                || self.input_tiled_scales)
+        {
+            return Err(
+                "b_tiled_scales=true requires block-scaled GroupedGmm with flat activation scales"
                     .into(),
             );
         }
@@ -717,6 +731,7 @@ impl Stage4GemmPlan {
                     first: self.first,
                     scatter: self.scatter,
                     shared_matrix: self.shared_matrix,
+                    b_tiled_scales: self.b_tiled_scales,
                 },
             ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
@@ -905,7 +920,8 @@ impl Stage4GemmPlan {
             || self.shared_matrix
             || self.scatter
             || self.b_parts != 1
-            || self.deterministic;
+            || self.deterministic
+            || self.b_tiled_scales;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             write_wire(&mut out, &self.b_kn)?;
             out.push(self.epilogue_scales.to_mask());
@@ -933,10 +949,11 @@ impl Stage4GemmPlan {
                     write_wire(&mut out, program)?;
                 }
                 // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`,
-                // bit 2: `shared_matrix`), omitted when all are default (`0`).
+                // bit 2: `shared_matrix`, bit 3: `b_tiled_scales`), omitted when all are default (`0`).
                 let tail_flags = u8::from(self.deterministic)
                     | if self.b_parts == 2 { 0x02 } else { 0 }
-                    | if self.shared_matrix { 0x04 } else { 0 };
+                    | if self.shared_matrix { 0x04 } else { 0 }
+                    | if self.b_tiled_scales { 0x08 } else { 0 };
                 if tail_flags != 0 {
                     out.push(tail_flags);
                 }
@@ -997,6 +1014,7 @@ impl Stage4GemmPlan {
         let mut scatter = false;
         let mut b_parts = 1;
         let mut deterministic = false;
+        let mut b_tiled_scales = false;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -1058,7 +1076,7 @@ impl Stage4GemmPlan {
                 }
                 if cur.remaining() > 0 {
                     let tail_flags = cur.read_u8()?;
-                    if tail_flags == 0 || (tail_flags & !0x07) != 0 {
+                    if tail_flags == 0 || (tail_flags & !0x0F) != 0 {
                         return Err(XlaError::Wire(format!(
                             "non-canonical Stage4GemmPlan tail flags {tail_flags:#x}"
                         )));
@@ -1068,6 +1086,7 @@ impl Stage4GemmPlan {
                         b_parts = 2;
                     }
                     shared_matrix = (tail_flags & 0x04) != 0;
+                    b_tiled_scales = (tail_flags & 0x08) != 0;
                 }
                 (flags & 0x01) != 0
             } else {
@@ -1122,6 +1141,7 @@ impl Stage4GemmPlan {
             deterministic,
             epilogue_scales,
             input_tiled_scales,
+            b_tiled_scales,
             hooks,
             first,
             shared_matrix,
@@ -1662,12 +1682,16 @@ fn build_gemm_plan(
                 );
             let input_tiled_scales = tiled_steps
                 || (is_bs_in && req.operands.get(scale_op_idx).is_some_and(|s| s.dims.len() == 4));
+            let b_tiled_scales = !input_tiled_scales
+                && is_bs_in
+                && matches!(kind, GemmKernelKind::GroupedGmm)
+                && req.operands.get(scale_op_idx + 1).is_some_and(|s| s.dims.len() == 5);
             let out_tiled_scales = if output_dtype.is_block_quant() {
                 tiled_scales
             } else {
-                if tiled_scales && !(input_tiled_scales && is_bs_in) {
+                if tiled_scales && !((input_tiled_scales || b_tiled_scales) && is_bs_in) {
                     return Ok(Err(
-                        "tiled_scales=true requires either block-quantized output_dtype or rank-4 tiled input scales"
+                        "tiled_scales=true requires either block-quantized output_dtype or tiled input scales"
                             .into(),
                     ));
                 }
@@ -1732,6 +1756,7 @@ fn build_gemm_plan(
                 b_parts,
                 epilogue_scales,
                 input_tiled_scales,
+                b_tiled_scales,
                 hooks,
                 first,
                 shared_matrix,
@@ -1953,6 +1978,7 @@ fn build_gemm_plan(
                 b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
+                b_tiled_scales: false,
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
                 first: false,
                 shared_matrix: false,
@@ -4746,6 +4772,53 @@ mod tests {
         let dec_rpa = Stage4GemmPlan::decode(&rpa_plan.backend_config).unwrap();
         assert!(dec_rpa.round_pre_act);
         assert_eq!(dec_rpa.encode().unwrap(), rpa_plan.backend_config);
+
+        // Per-operand tiled weight scales (`b_tiled_scales`): rank-2 flat X_scales + rank-5 tiled
+        // W_scales inferred automatically with zero new wire attrs, round-tripping cleanly (for
+        // both `b_parts=1` and `b_parts=2`) and emitting 2D TMA X + 3D TMA W(s).
+        let (bts_plan, bts_comp) = plan_and_compile(
+            COMPOSITE_GROUPED_GMM,
+            b300,
+            vec![
+                tensor(Dtype::U8, &[512, 1152], false),
+                tensor(Dtype::U8, &[128, 2304, 1152], false),
+                tensor(Dtype::S32, &[129], false),
+                tensor(Dtype::F8E4M3Fn, &[512, 144], false),
+                tensor(Dtype::F8E4M3Fn, &[128, 18, 36, 32, 16], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[512, 2304], false)],
+            vec![("scale_mode".into(), AttrValue::Str("nvfp4".into()))],
+            false,
+        );
+        let dec_bts = Stage4GemmPlan::decode(&bts_plan.backend_config).unwrap();
+        assert!(!dec_bts.input_tiled_scales && dec_bts.b_tiled_scales);
+        assert_eq!(dec_bts.encode().unwrap(), bts_plan.backend_config);
+        assert!(bts_comp.entry_symbol.starts_with("rime_gmm_nvfp4_"));
+        assert_eq!(bts_comp.tma_descriptors.len(), 2, "ungathered NVFP4 W-as-A uses 2D TMA X + 3D TMA W");
+        let (bts_p2_plan, bts_p2_comp) = plan_and_compile(
+            COMPOSITE_GROUPED_GMM,
+            b300,
+            vec![
+                tensor(Dtype::U8, &[512, 1024], false),
+                tensor(Dtype::U8, &[128, 512, 1024], false),
+                tensor(Dtype::U8, &[128, 512, 1024], false),
+                tensor(Dtype::S32, &[129], false),
+                tensor(Dtype::F8E4M3Fn, &[512, 128], false),
+                tensor(Dtype::F8E4M3Fn, &[128, 4, 32, 32, 16], false),
+                tensor(Dtype::F8E4M3Fn, &[128, 4, 32, 32, 16], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[512, 1024], false)],
+            vec![
+                ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+                ("b_parts".into(), AttrValue::I64(2)),
+            ],
+            false,
+        );
+        let dec_bts_p2 = Stage4GemmPlan::decode(&bts_p2_plan.backend_config).unwrap();
+        assert_eq!(dec_bts_p2.b_parts, 2);
+        assert!(!dec_bts_p2.input_tiled_scales && dec_bts_p2.b_tiled_scales);
+        assert_eq!(dec_bts_p2.encode().unwrap(), bts_p2_plan.backend_config);
+        assert_eq!(bts_p2_comp.tma_descriptors.len(), 3, "ungathered b_parts=2 NVFP4 W-as-A uses 2D TMA X + 2x 3D TMA W");
         let bad_plain_rpa = RegionPlanRequest {
             composite_name: COMPOSITE_STAGE4_GEMM.into(),
             composite_version: 1,

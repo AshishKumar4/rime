@@ -551,6 +551,11 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
             decide.push(*map);
             decide
         }
+        PtxInst::BulkLoad { dst, bar, bytes, .. } => {
+            let mut decide: Vec<u32> = bases(&[dst, bar]);
+            decide.push(reg_of(bytes));
+            decide
+        }
         PtxInst::TmaStore { map, src, .. } => {
             let mut decide: Vec<u32> = bases(&[src]);
             decide.push(*map);
@@ -653,6 +658,7 @@ fn global_access_of(op: &Op) -> Option<(u32, u32)> {
         | PtxInst::LoadAcquireU32 { addr, .. }
         | PtxInst::StoreReleaseU32 { addr, .. } => Some((reg_of(&addr.base), 4)),
         PtxInst::CpAsync { src, bytes, .. } => Some((reg_of(&src.base), *bytes)),
+        PtxInst::BulkLoad { src, .. } => Some((reg_of(&src.base), 16)),
         _ => None,
     }
 }
@@ -716,6 +722,7 @@ impl<'a> Program<'a> {
                 && matches!(
                     inst,
                     PtxInst::TmaLoad { .. }
+                        | PtxInst::BulkLoad { .. }
                         | PtxInst::TmaStore { .. }
                         | PtxInst::TmaReduceAdd { .. }
                         | PtxInst::BulkCommit
@@ -783,6 +790,7 @@ impl<'a> Program<'a> {
                 inst,
                 PtxInst::Load { space: Space::Global, .. }
                     | PtxInst::CpAsync { .. }
+                    | PtxInst::BulkLoad { .. }
                     | PtxInst::RedGlobal { .. }
                     | PtxInst::AtomGlobalCas { .. }
                     | PtxInst::AtomGlobalAddU32 { .. }
@@ -978,6 +986,7 @@ impl<'a> Program<'a> {
                     | PtxInst::LoadAcquireU32 { .. }
                     | PtxInst::StoreReleaseU32 { .. }
                     | PtxInst::CpAsync { .. }
+                    | PtxInst::BulkLoad { .. }
             );
             op.differs = global || any(&may, &op.uses) || any(&may, &op.defs);
         }
@@ -5607,6 +5616,12 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
+            PtxInst::BulkLoad { dst, src, bytes, bar } => {
+                for lane in lanes(mask) {
+                    self.bulk_load((c, w, lane), pc, (dst, src, bytes, bar))?;
+                }
+                Ok(Next::Advance)
+            }
             PtxInst::TmaStore { map, coords, src } => {
                 for lane in lanes(mask) {
                     self.tma_store((c, w, lane), (*map, coords, src))?;
@@ -7084,6 +7099,46 @@ impl<'a> Machine<'a> {
             }
             self.deliver(sig_cta, by, bar_off, eff_shape.bytes())?;
         }
+        Ok(())
+    }
+
+    /// 1D TMA bulk copy (`cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes`):
+    /// copies `bytes` (positive multiple of 16) from global `src` into CTA shared `dst` and delivers
+    /// `bytes` of `complete_tx` onto `bar`.
+    fn bulk_load(
+        &mut self,
+        place: (usize, usize, usize),
+        pc: usize,
+        (dst, src, bytes, bar): (&Addr<u32>, &Addr<u32>, &Operand<u32>, &Addr<u32>),
+    ) -> Step<()> {
+        let (c, w, lane) = place;
+        let nbytes_u64 = self.known_operand(place, bytes, "a bulk copy byte count")?;
+        let nbytes = u32::try_from(nbytes_u64)
+            .map_err(|_| "bulk copy byte count overflows u32".to_string())?;
+        if nbytes == 0 || !nbytes.is_multiple_of(16) {
+            return Err(format!(
+                "cp.async.bulk byte count {nbytes} must be a positive multiple of 16"
+            ));
+        }
+        let from = self.global_addr(place, src);
+        let src_base_reg = reg_of(&src.base);
+        self.check_global_access(src_base_reg, from, 16, nbytes, false, false)?;
+        if let Some(tally) = self.tally.as_deref_mut() {
+            if from.is_known() {
+                tally.global(from.bits, u64::from(nbytes), Global::Copy);
+            }
+            tally.shared(u64::from(nbytes));
+        }
+        let at = self.shared_addr(place, dst)?;
+        self.check_aligned(at, 16)?;
+        let bar_off = self.shared_addr(place, bar)?;
+        let by = self.agent(c, w, lane, Proxy::Async);
+        let index = self.visible_barrier(c, by, bar_off)?;
+        let pieces = [(at, nbytes)];
+        self.note_load(place, pc, index, &pieces, (nbytes, 1 << c))?;
+        let access = self.phase_access(index);
+        self.shared_write(c, by, (at, nbytes), access, None, Val::unknown(pc))?;
+        self.deliver(c, by, bar_off, nbytes)?;
         Ok(())
     }
 

@@ -469,6 +469,18 @@ impl Numbers {
                     results.shared.push((c, machine.shared_addr((c, w, lane), dst)?, moved));
                 }
             }
+            PtxInst::BulkLoad { dst, src, bytes, .. } => {
+                for lane in lanes(mask) {
+                    let nbytes = known(lane, bytes)? as usize;
+                    let mut moved = vec![0u8; nbytes];
+                    if nbytes > 0
+                        && let Some(from) = self.global(machine, (c, w, lane), src, nbytes)?
+                    {
+                        moved.copy_from_slice(from);
+                    }
+                    results.shared.push((c, machine.shared_addr((c, w, lane), dst)?, moved));
+                }
+            }
             PtxInst::TmaLoad { dst, map, coords, peers, gather4, .. } => {
                 for lane in lanes(mask) {
                     let map = &self.maps[&(((held(lane, *map)? ^ PARAM_BASE) >> PARAM_SHIFT) as usize)];

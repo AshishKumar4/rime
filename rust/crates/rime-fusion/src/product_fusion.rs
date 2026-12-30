@@ -4454,6 +4454,7 @@ fn plan_gemm_launch_full(
                     first: opts.first,
                     scatter: opts.scatter,
                     shared_matrix: opts.shared_matrix,
+                    b_tiled_scales: false,
                 },
             )
             .ok()

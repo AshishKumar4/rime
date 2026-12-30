@@ -4911,7 +4911,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                             facts_bs,
                             GroupedCall {
                                 hooks: Hooks { epilogue: Some(&bparts_hook), ..Hooks::default() },
-                                first: true, scatter: false, shared_matrix: false,
+                                first: true, scatter: false, shared_matrix: false, b_tiled_scales: false,
                             },
                         )
                         .unwrap();
@@ -4920,6 +4920,40 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                             &k_bp,
                             sm,
                             &k_bp.module.kernels[0].name,
+                            ptxas,
+                            &scratch,
+                            &mut report,
+                        );
+                    }
+                    for (label, dtype, scale_mode, gather_mode, m, n, k, tile_m, tile_n, tile_k, b_parts, b_tiled) in [
+                        ("wasa_nvfp4_cg2_k512_bts", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 512u32, 2304u32, 2304u32, 32u32, 256u32, 512u32, 1u8, true),
+                        ("wasa_nvfp4_cg2_k512_gath", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 2304u32, 64u32, 256u32, 512u32, 1u8, false),
+                        ("wasa_nvfp4_c1_m8_k512_bts", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 8u32, 2304u32, 1152u32, 8u32, 128u32, 512u32, 1u8, true),
+                        ("wasa_mxfp8_cg2_k256_bts", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, GemmGatherMode::None, 4096u32, 2304u32, 2304u32, 64u32, 256u32, 256u32, 1u8, true),
+                        ("wasa_nvfp4_cg2_k512_p2_bts", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 512u32, 2048u32, 2048u32, 32u32, 256u32, 512u32, 2u8, true),
+                    ] {
+                        let k_wasa = emit_grouped_gmm_ptx_called(
+                            GroupedGemmSpec {
+                                target_sm: sm,
+                                req: GemmPlanRequest {
+                                    kind: GemmKernelKind::GroupedGmm, dtype,
+                                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                                    scale_mode, gather_mode, m, n, k, groups: 128, persistent: true,
+                                    uses_pdl: true, requested_tile_m: tile_m,
+                                    requested_tile_n: tile_n, requested_tile_k: tile_k, ..base_req
+                                },
+                                b_kn: false, b_parts, epilogue_scales: GemmEpilogueScales::default(),
+                                input_tiled_scales: false, round_pre_act: false,
+                            },
+                            facts_bs,
+                            GroupedCall { b_tiled_scales: b_tiled, ..GroupedCall::default() },
+                        )
+                        .unwrap();
+                        check_clean_cubin(
+                            label,
+                            &k_wasa,
+                            sm,
+                            &k_wasa.module.kernels[0].name,
                             ptxas,
                             &scratch,
                             &mut report,

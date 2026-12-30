@@ -3152,7 +3152,7 @@ fn emit_mma_tfull_and_loop_tail(
 fn emit_stage_block_scale_slots(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    input_tiled_scales: bool,
+    tiled_scales: (bool, bool),
     tile_n: u32,
     local_n: u32,
     is_swiglu: bool,
@@ -3180,7 +3180,7 @@ fn emit_stage_block_scale_slots(
         emit_stage_block_scales_to_smem(
             body,
             dtype,
-            input_tiled_scales,
+            tiled_scales,
             tile_n,
             local_n,
             is_swiglu,
@@ -3536,6 +3536,7 @@ struct WsTcgen05Config {
     req: GemmPlanRequest,
     epilogue_scales: GemmEpilogueScales,
     input_tiled_scales: bool,
+    b_tiled_scales: bool,
     round_pre_act: bool,
     b_kn: bool,
     /// The buffers B lies in side by side (`Stage4GemmSpec::b_parts`): a gated pair's values apart in `2`.
@@ -4092,7 +4093,7 @@ fn build_ws_tcgen05_kernel(
                 }
                 if setup_sfb_ptr && is_block_scaled_in {
                     let sfb_n_reg = if plain_parted_bs { "%r_part_n" } else { "%r_N" };
-                    if cfg.input_tiled_scales {
+                    if cfg.input_tiled_scales || cfg.b_tiled_scales {
                         body.push(format!("add.u32 %r_tmp, {sfb_n_reg}, 127;"));
                         body.push("shr.u32 %r_tmp, %r_tmp, 7;".into());
                         body.push("add.u32 %r_sb_k, %r_kblks, 3;".into());
@@ -4680,7 +4681,7 @@ fn build_ws_tcgen05_kernel(
                 emit_stage_block_scale_slots(
                     body,
                     req.dtype,
-                    cfg.input_tiled_scales,
+                    (cfg.input_tiled_scales, cfg.input_tiled_scales || cfg.b_tiled_scales),
                     plan.tile_n,
                     local_n,
                     is_swiglu,
@@ -5519,6 +5520,7 @@ fn dense_ws_config(
         req: spec.req,
         epilogue_scales: spec.epilogue_scales,
         input_tiled_scales: spec.input_tiled_scales,
+        b_tiled_scales: false,
         round_pre_act: spec.round_pre_act,
         b_kn: spec.b_kn,
         b_parts: spec.b_parts,
@@ -5687,6 +5689,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
             req: spec.req,
             epilogue_scales: spec.epilogue_scales,
             input_tiled_scales: spec.input_tiled_scales,
+            b_tiled_scales: call.b_tiled_scales,
             round_pre_act: spec.round_pre_act,
             b_kn: spec.b_kn,
             b_parts: spec.b_parts,
@@ -6481,7 +6484,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             emit_stage_block_scale_slots(
                 &mut body,
                 req.dtype,
-                spec.input_tiled_scales,
+                (spec.input_tiled_scales, spec.input_tiled_scales),
                 tile_n,
                 local_n,
                 false,

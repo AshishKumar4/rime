@@ -635,7 +635,7 @@ fn inst_global_base(inst: &PtxInst<u32>) -> Option<u32> {
         | PtxInst::AtomGlobalAddU32 { addr, .. }
         | PtxInst::LoadAcquireU32 { addr, .. }
         | PtxInst::StoreReleaseU32 { addr, .. } => Some(reg_of(&addr.base)),
-        PtxInst::CpAsync { src, .. } => Some(reg_of(&src.base)),
+        PtxInst::CpAsync { src, .. } | PtxInst::BulkLoad { src, .. } => Some(reg_of(&src.base)),
         _ => None,
     }
 }
@@ -839,6 +839,17 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
                 offset: src.offset,
                 bytes,
                 align: *cp_bytes,
+                write: false,
+                reads_prior: true,
+            })
+        }
+        PtxInst::BulkLoad { src, bytes, .. } => {
+            let nbytes = regs[reg_of(bytes) as usize].is_const_int().map_or(16, |n| n as u32);
+            Some(GlobalAccess {
+                base_reg: reg_of(&src.base),
+                offset: src.offset,
+                bytes: nbytes,
+                align: 16,
                 write: false,
                 reads_prior: true,
             })
