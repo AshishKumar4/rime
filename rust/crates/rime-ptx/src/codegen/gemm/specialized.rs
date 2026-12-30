@@ -20,8 +20,8 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::cute::{
-    self, CopyAtom, MmaAtom, Tcgen05A, Tcgen05LdShape, Tcgen05Operands, TmaClusterMode,
-    TmaCopyMode, WgmmaA,
+    self, CopyAtom, MmaAtom, Tcgen05A, Tcgen05Collector, Tcgen05LdShape, Tcgen05Operands,
+    TmaClusterMode, TmaCopyMode, WgmmaA,
 };
 use crate::codegen::gemm::persistent::SplitPair;
 use crate::codegen::prefetch::{
@@ -589,9 +589,22 @@ fn build_spec_blackwell(
                     }
                     "%r_tmem_p"
                 };
+                // Reuse shared `A` across `P >= 2` chained projections via Blackwell's hardware
+                // A-collector buffer (`fill -> use* -> lastuse`), cutting A SMEM reads by `P`×.
+                let collector = if p_cnt > 1 {
+                    Some(if p == 0 {
+                        Tcgen05Collector::AFill
+                    } else if p + 1 < p_cnt {
+                        Tcgen05Collector::AUse
+                    } else {
+                        Tcgen05Collector::ALastUse
+                    })
+                } else {
+                    None
+                };
                 cute::emit_tcgen05_mma(body, tc_tiled, Tcgen05Operands {
                     pred: None, d_tmem: tmem_dst, a: Tcgen05A::SmemDesc(da), b_desc: db,
-                    idesc_reg: "%r_idesc", acc_pred: "%p_acc", scale_tmem: None, kind: tc_kind, collector: None,
+                    idesc_reg: "%r_idesc", acc_pred: "%p_acc", scale_tmem: None, kind: tc_kind, collector,
                 });
             },
         );
