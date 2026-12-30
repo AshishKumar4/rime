@@ -1030,6 +1030,7 @@ def canonical_parameter_key(
     domain: str,
     sized: bool = True,
     placed: bool = True,
+    own: bool = True,
     resolve: Callable[[object], object] | None = None,
     stated_functions: type | None = None,
     unstated: type[BaseException] | None = None,
