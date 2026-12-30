@@ -4872,17 +4872,7 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             0
         };
-        let in_flight_k = if plan.uses_cta_group_2 {
-            let raw = eff_stages.saturating_mul(plan.tile_k).min(red_k);
-            let sat = req.dtype.tcgen05_k().saturating_mul(16);
-            if eff_stages >= 2 {
-                raw.min(sat.max(plan.tile_k))
-            } else {
-                raw.min(sat.saturating_sub(1))
-            }
-        } else {
-            eff_stages.saturating_mul(plan.tile_k).min(red_k)
-        };
+        let in_flight_k = eff_stages.saturating_mul(plan.tile_k).min(red_k);
         let padded_k = k_steps.saturating_mul(plan.tile_k);
         (ring_starved, sw_tile_key, padded_k, std::cmp::Reverse(in_flight_k), k_steps)
     };
@@ -4943,7 +4933,7 @@ fn rank_dense_gemm_tiles_pass(
         && reads.b.is_none()
         && !drain.elem_ops
         && crate::codegen::gemm::plan::blackwell_dense_swapped_ab_eligible(req, *facts, b_layout.1)
-        && req.m <= 64;
+        && req.m <= 32;
     let wasa_eligible = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && reads.a.is_none()
         && reads.b.is_none()
@@ -4991,8 +4981,12 @@ fn rank_dense_gemm_tiles_pass(
     } else {
         match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let mut ms = if wasa_eligible || swapped_ab_eligible {
+            let mut ms = if wasa_eligible {
                 vec![8, 16, 32, 64, 128]
+            } else if swapped_ab_eligible {
+                // Cover skinny `M <= 32` in one swapped-AB M-tile without slicing into smaller
+                // M-tiles that redundantly re-read B across L2.
+                vec![req.m.next_power_of_two().clamp(8, 32), 64, 128]
             } else {
                 vec![64, 128]
             };
@@ -15439,7 +15433,8 @@ mod tests {
             sm100_1sm,
         )
         .expect("1-SM Blackwell unpinned auto plan must select a legal single-CTA tile");
-        assert_eq!((sm1_auto.cluster_ctas, sm1_auto.uses_cta_group_2, sm1_auto.active_ctas), (1, false, 1));
+        // Shallow K=256 fits 2 resident CTAs on 1 SM via `blackwell_shallow_2cta_fits`.
+        assert_eq!((sm1_auto.cluster_ctas, sm1_auto.uses_cta_group_2, sm1_auto.active_ctas), (1, false, 2));
 
         // 6. Full-domain side DRAM accounting vs per-SM tile-aligned L1 slice: a dense K=8192 FP32
         //    column side at splits=4 still bills all 32768 B to `work.device_bytes`, while a

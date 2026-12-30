@@ -3384,6 +3384,7 @@ fn build_batched_blackwell(
                 && add_in.is_none()
                 && (!matches!(spec.epilogue, GemmEpilogue::Plain) || spec.accumulate);
             if smem_ep.is_some() {
+                body.push("fence.proxy.async.shared::cta;".into());
                 body.push("bar.sync 0;".into());
                 body.push("and.b32 %r_lane, %r_tid, 31;".into());
                 if tile_m == 64 {

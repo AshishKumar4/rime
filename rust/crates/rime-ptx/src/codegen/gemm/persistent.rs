@@ -3480,12 +3480,14 @@ fn build_stage4_mma_sync(
     let ep_row_bytes = warp_out_n * ep_elem_bytes;
     let ep_row_stride = ep_row_bytes + 16;
     let ep_warp_slice = 16 * ep_row_stride;
+    let out_n_ep = if is_swiglu { req.n / 2 } else { req.n };
     let smem_v4_ep = !uses_tma
         && !req.accumulate
         && !atomic_split
         && plain_pair
         && ep_row_bytes >= 16
         && ep_row_bytes.is_multiple_of(16)
+        && (out_n_ep * ep_elem_bytes).is_multiple_of(16)
         && (ep_row_bytes / 16).is_power_of_two()
         && (ep_row_bytes / 16) <= 32
         && (warps_m * warps_n).saturating_mul(ep_warp_slice) <= plan.smem_bytes;

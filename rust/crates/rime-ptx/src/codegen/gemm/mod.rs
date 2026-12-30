@@ -9030,7 +9030,7 @@ mod tests {
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
         let res = run_ptx_grid(
             &kernel.ptx_text,
-            [1, 1],
+            [plan.active_ctas, 1],
             kernel.threads_per_block,
             kernel.smem_bytes,
             &[
@@ -9708,6 +9708,7 @@ mod tests {
         req.requested_tile_m = 64;
         req.requested_tile_n = 32;
         req.requested_tile_k = 64;
+        req.requested_splits = 1;
         let kernel = emit_stage4_gemm_ptx_hooked(
             Stage4GemmSpec {
                 target_sm: TargetSm::Sm80,
@@ -9816,6 +9817,7 @@ mod tests {
         req.requested_tile_m = 64;
         req.requested_tile_n = 64;
         req.requested_tile_k = 64;
+        req.requested_splits = 1;
         let kernel = emit_stage4_gemm_ptx_hooked(
             Stage4GemmSpec {
                 target_sm: TargetSm::Sm80,
@@ -11321,7 +11323,8 @@ mod tests {
         assert_eq!(plan.threads_per_block, 256);
         assert_eq!(plan.stages, 3);
         assert_eq!(plan.tmem_turns, 2);
-        assert_eq!(plan.active_ctas, 1);
+        // Shallow K=256 (4 K-tiles, 4 total tiles) runs 2 resident CTAs on 1 SM via `blackwell_shallow_2cta_fits`.
+        assert_eq!(plan.active_ctas, 2);
 
         let k = emit_stage4_gemm_ptx_with_facts(
             Stage4GemmSpec {
@@ -11349,7 +11352,7 @@ mod tests {
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
         let res = run_ptx_grid(
             &k.ptx_text,
-            [1, 1],
+            [plan.active_ctas, 1],
             k.threads_per_block,
             k.smem_bytes,
             &[
@@ -20721,8 +20724,12 @@ mod tests {
             ("p_m_src", ParamVal::U32(gm_src as u32)), ("p_m_out", ParamVal::U32(gm_out as u32)),
             ("p_hook_a0", ParamVal::Buf(5)),
         ];
+        let gath_grid_x = match gath_hooked.formal_abi.grid_rules[0] {
+            crate::codegen::abi::GridDimRule::Fixed(count) => count,
+            _ => 1,
+        };
         let gres = run_ptx_grid(
-            &gath_hooked.ptx_text, [1, 1], gath_hooked.threads_per_block, gath_hooked.smem_bytes, &gparams,
+            &gath_hooked.ptx_text, [gath_grid_x, 1], gath_hooked.threads_per_block, gath_hooked.smem_bytes, &gparams,
             vec![
                 bf16_bytes(&ga), bf16_bytes(&gw),
                 goff.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -21333,7 +21340,7 @@ mod tests {
             };
             let b_dims = if b_kn { (k as u32, n as u32) } else { (n as u32, k as u32) };
             let out_param = if expect_tma_out {
-                ("tmap_out", swizzled_tma2d_param(&kern.formal_abi, 2, 2, (m as u32, n as u32), out_eb))
+                ("tmap_out", ParamVal::Writable(Box::new(swizzled_tma2d_param(&kern.formal_abi, 2, 2, (m as u32, n as u32), out_eb))))
             } else {
                 ("p_out", ParamVal::Buf(2))
             };
