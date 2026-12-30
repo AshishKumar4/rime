@@ -14989,25 +14989,23 @@ mod tests {
             };
             let pair256_spec = AttentionCodegenSpec {
                 symbol: "bw_pair_256x128_d256".into(),
-                target_sm: TargetSm::Sm103a,
-                direction: AttentionDirection::Forward,
-                dtype: MmaDType::Bf16,
                 block_q: 256,
                 block_kv: 128,
                 head_dim: 256,
                 value_dim: 256,
                 stages: 2,
                 cluster_ctas: 2,
-                allow_nonportable_cluster: false,
                 uses_cta_group_2: true,
                 uses_pdl: true,
-                mask: AttentionMask::Causal,
-                softcap: false,
                 gqa_ratio: 1,
-                swizzle: SwizzleMode::B128,
-                surface: AttentionSurface { layout: crate::codegen::attention::AttentionLayout::Bshd, heads: 32, narrow_output: true, ..AttentionSurface::default() },
-                kv_splits: 1,
                 packed_heads: 1,
+                surface: AttentionSurface {
+                    layout: crate::codegen::attention::AttentionLayout::Bshd,
+                    heads: 32,
+                    narrow_output: true,
+                    ..AttentionSurface::default()
+                },
+                ..pk_fwd_spec.clone()
             };
             let p_pair = plan_attention_with_facts(&pair256_spec, sm103).unwrap().to_launch_plan();
             let pair_launch = attention_launch_entries_with_grid_and_balance(

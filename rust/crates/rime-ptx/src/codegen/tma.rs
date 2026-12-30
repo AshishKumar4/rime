@@ -1313,8 +1313,10 @@ pub fn emit_tma_tile_atoms_offset(
     at: TileRows<'_>,
     copy: TmaCopy<'_>,
 ) {
-    let args = ((dtype, swizzle), (inner_elems, pitch, rows, outer_box), (dst_reg, tmap_reg));
-    emit_tma_tile_atoms_inner(body, args.0, args.1, args.2, col_base_reg.map(|b| (b, tmp_col_reg)), (at, copy), false);
+    emit_tma_tile_atoms_inner(
+        body, (dtype, swizzle), (inner_elems, pitch, rows, outer_box), (dst_reg, tmap_reg),
+        col_base_reg.map(|b| (b, tmp_col_reg)), (at, copy), false,
+    );
 }
 
 /// Like [`emit_tma_tile_atoms_offset`], rolling `num_atoms >= 5` into a `.pragma "nounroll"` loop
