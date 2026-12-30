@@ -652,7 +652,17 @@ pub(crate) fn finish(
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let mut stacks = stacks::analyze(&local.program);
-    let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
+    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
+        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
+    let mut main = frames(
+        &mut local,
+        &hosted,
+        loops.as_ref().map(LoopTarget::parallelism),
+        (target, deterministic),
+        &mut without,
+        &mut declined,
+        &mut refused,
+    )?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
     let unknown = crate::frames::unknown(&local.program, &main);
     if !unknown.is_empty() {
@@ -668,8 +678,6 @@ pub(crate) fn finish(
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
     }
     let mut views = Views::default();
-    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
-        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
     if let Some(device) = &loops {
         let refused = BTreeSet::new();
         let hosted = &hosted;

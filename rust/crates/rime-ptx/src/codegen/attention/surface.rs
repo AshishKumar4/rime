@@ -1195,13 +1195,37 @@ pub(super) fn emit_bias_rows_zero(body: &mut Vec<String>, spec: &AttentionCodege
 }
 
 /// `dst = src / by` for a constant `by`.
-fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
+pub(super) fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
     if by == 1 {
         body.push(format!("mov.u32 {dst}, {src};"));
     } else if by.is_power_of_two() {
         body.push(format!("shr.u32 {dst}, {src}, {};", by.trailing_zeros()));
     } else {
         body.push(format!("div.u32 {dst}, {src}, {by};"));
+    }
+}
+
+/// `(q, r) = (src / by, src % by)` for a constant `by > 0` (`q` and `r` must be distinct; either may alias `src`).
+pub(super) fn emit_div_rem_const(body: &mut Vec<String>, (q, r): (&str, &str), src: &str, by: u32) {
+    debug_assert_ne!(q, r, "quotient and remainder must be distinct registers");
+    debug_assert!(by > 0, "divisor must be positive");
+    if by == 1 {
+        if q != src {
+            body.push(format!("mov.u32 {q}, {src};"));
+        }
+        body.push(format!("mov.u32 {r}, 0;"));
+    } else if by.is_power_of_two() {
+        let shift = by.trailing_zeros();
+        let mask = by - 1;
+        if q == src {
+            body.extend([format!("and.b32 {r}, {src}, {mask};"), format!("shr.u32 {q}, {src}, {shift};")]);
+        } else {
+            body.extend([format!("shr.u32 {q}, {src}, {shift};"), format!("and.b32 {r}, {src}, {mask};")]);
+        }
+    } else if q == src {
+        body.extend([format!("rem.u32 {r}, {src}, {by};"), format!("div.u32 {q}, {src}, {by};")]);
+    } else {
+        body.extend([format!("div.u32 {q}, {src}, {by};"), format!("rem.u32 {r}, {src}, {by};")]);
     }
 }
 

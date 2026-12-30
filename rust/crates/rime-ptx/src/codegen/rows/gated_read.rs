@@ -22,9 +22,10 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    CollapsedHookOut, CollapsedHooks, RowAbiTables, RowHookRole, check_param_budget,
+    CollapsedHookOut, CollapsedHooks, OUTPUT_REG, RowAbiTables, RowHookRole, check_param_budget,
     declare_collapsed_cotangent_outputs, declare_sides, emit_load_output_ptrs, emit_load_side_ptrs,
-    emit_program_at, emit_store_parted_output, emit_store_row_output, hooks_symbol_tag,
+    emit_pack_hook_out_elem, emit_program_at, emit_store_parted_output, emit_store_row_output,
+    emit_vec_store_b32, hook_out_io_dtype, hooks_symbol_tag, target_thread_reg_budget,
     validate_collapsed_hooks, validate_row_program,
 };
 use crate::codegen::rows::plan::{
@@ -81,11 +82,17 @@ pub struct GatedReadHooks<'a> {
 /// Stage 5 cost gating (`rms_split_fusion.rs`), and `cost.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GatedReadPriceOpts {
-    /// True when `streams_prologue` or `cotangent` disables the 128-bit `v4.b32` fast path.
+    /// True when `streams_prologue` or `cotangent` hooks are attached.
     pub has_hooks: bool,
     /// When `Some(bytes_per_elem)`, backward replaces the `[R, ways * C]` `d_streams` store with
     /// cotangent hook outputs writing `bytes_per_elem` bytes per `(row, col)` element.
     pub cotangent_out_bytes_per_elem: Option<u32>,
+    /// Max element byte width across vectorizable (`Bf16`/`F16`/`F32`) cotangent outputs (`0` when none).
+    pub cotangent_vec_max_bytes: u32,
+    /// Number of narrow (16-bit) cotangent output lanes needing an even-element staging float.
+    pub cotangent_narrow_out_slots: u32,
+    /// True when any cotangent output has a non-vectorizable dtype (outside `Bf16`/`F16`/`F32`).
+    pub cotangent_unvectorizable: bool,
     /// Total distinct bytes read by cotangent hook side operands across `[rows, cols]`.
     pub cotangent_side_bytes: u64,
     /// Per-element narrow (`< 4 B`) conversions from cotangent hook outputs and side/entry reads.
@@ -96,34 +103,110 @@ impl GatedReadHooks<'_> {
     pub(crate) const fn has_any(&self) -> bool {
         self.streams_prologue.is_some() || self.cotangent.is_some()
     }
-}
 
-/// Vector width (`16 / max_element_bytes` for contiguous, hookless BF16/F16/F32, uniform or
-/// mixed-dtype; `1` otherwise) shared between [`emit_gated_read_ptx_with_facts`],
-/// [`gated_read_launch_plan`], and cost-model candidate warp generation.
-pub(crate) const fn gated_read_vec_elems(spec: GatedReadSpec, has_hooks: bool) -> u32 {
-    if spec.run_cols == 0 && !has_hooks {
-        let io_b = spec.io_dtype.element_bytes();
-        let up_b = spec.up_dtype.element_bytes();
-        let out_b = spec.out_dtype.element_bytes();
-        let max_b = if io_b >= up_b && io_b >= out_b {
-            io_b
-        } else if up_b >= out_b {
-            up_b
-        } else {
-            out_b
+    /// Shape-independent layout & vectorization metadata shared by kernel planning and `cost.rs`.
+    pub(crate) fn layout_price_opts(&self, ways: u32) -> GatedReadPriceOpts {
+        let mut opts = GatedReadPriceOpts {
+            has_hooks: self.has_any(),
+            ..GatedReadPriceOpts::default()
         };
-        16 / max_b
-    } else {
-        1
+        if let Some((_, outs)) = self.cotangent {
+            let mut out_bytes = 0u32;
+            let mut max_elem = 0u32;
+            let mut narrow_slots = 0u32;
+            let mut unvec = false;
+            for &out in outs {
+                let (lanes, dt) = match out {
+                    CollapsedHookOut::Row(d) => (1u32, d),
+                    CollapsedHookOut::Parted(d) => (ways, d),
+                    CollapsedHookOut::RowSums(d) => (0u32, d),
+                };
+                out_bytes = out_bytes.saturating_add(lanes.saturating_mul(dt.bytes()));
+                match hook_out_io_dtype(dt) {
+                    Some(io) => {
+                        let eb = io.element_bytes();
+                        max_elem = max_elem.max(eb);
+                        if eb < 4 {
+                            narrow_slots = narrow_slots.saturating_add(lanes);
+                        }
+                    }
+                    None => unvec = true,
+                }
+            }
+            opts.cotangent_out_bytes_per_elem = Some(out_bytes);
+            opts.cotangent_vec_max_bytes = max_elem;
+            opts.cotangent_narrow_out_slots = narrow_slots;
+            opts.cotangent_unvectorizable = unvec;
+        }
+        opts
     }
 }
 
-/// Validates static `GatedReadSpec` parameters and derives the launch plan for `has_hooks`
+const fn gated_read_packed_reg_budget(
+    opts: GatedReadPriceOpts,
+    threads: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    target_thread_reg_budget(threads, facts)
+        .saturating_sub(48u32.saturating_add(opts.cotangent_narrow_out_slots))
+}
+
+/// Compile-time vector width (`4` or `8` for contiguous BF16/F16/F32 forward/backward, including
+/// hooked `streams_prologue` and hardware-register-bounded `cotangent` outputs; `1` otherwise)
+/// shared between [`emit_gated_read_ptx_with_facts`], [`gated_read_launch_plan`], and `cost.rs`.
+pub(crate) const fn gated_read_vec_elems(
+    spec: GatedReadSpec,
+    opts: GatedReadPriceOpts,
+    threads: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    if spec.run_cols > 0 || opts.cotangent_unvectorizable {
+        return 1;
+    }
+    let io_b = spec.io_dtype.element_bytes();
+    let up_b = spec.up_dtype.element_bytes();
+    let out_b = spec.out_dtype.element_bytes();
+    let mut max_b = if io_b >= up_b { io_b } else { up_b };
+    if out_b > max_b {
+        max_b = out_b;
+    }
+    if opts.cotangent_vec_max_bytes > max_b {
+        max_b = opts.cotangent_vec_max_bytes;
+    }
+    let base_v = 16 / max_b;
+    let Some(cot_bpe) = opts.cotangent_out_bytes_per_elem else {
+        return base_v;
+    };
+    let budget = gated_read_packed_reg_budget(opts, threads, facts);
+    let per_col_bytes = spec.ways * io_b + cot_bpe;
+    let mut v = base_v;
+    while v >= 4 {
+        if (per_col_bytes * v) / 4 <= budget {
+            return v;
+        }
+        v /= 2;
+    }
+    1
+}
+
+/// Runtime effective vector width for `cols` columns (`v` when `cols % v == 0`, else scalar `1`),
+/// shared across launch warp derivation, `cost.rs` register pricing, and warp candidate filtering.
+pub(crate) const fn gated_read_runtime_vec_elems(
+    spec: GatedReadSpec,
+    opts: GatedReadPriceOpts,
+    threads: u32,
+    cols: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    let v = gated_read_vec_elems(spec, opts, threads, facts);
+    if cols > 0 && cols.is_multiple_of(v) { v } else { 1 }
+}
+
+/// Validates static `GatedReadSpec` parameters and derives the launch plan for `opts`
 /// without requiring full hook ASTs, shared between kernel planning and `cost.rs`.
 pub(crate) fn gated_read_launch_plan(
     spec: GatedReadSpec,
-    has_hooks: bool,
+    opts: GatedReadPriceOpts,
     facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
@@ -143,14 +226,16 @@ pub(crate) fn gated_read_launch_plan(
         spec.threads_per_block,
         facts,
     )?;
-    let vlen = gated_read_vec_elems(spec, has_hooks);
-    let warps = if spec.threads_per_block == 0 && spec.row_width_hint > 0 {
-        let width = if spec.row_width_hint.is_multiple_of(vlen) { vlen } else { 1 };
-        plan.warps_per_block.min(spec.row_width_hint.div_ceil(width * 32).max(1))
-    } else {
-        plan.warps_per_block
-    };
+    let mut warps = plan.warps_per_block;
+    if spec.threads_per_block == 0 && spec.row_width_hint > 0 {
+        for _ in 0..2 {
+            let width = gated_read_runtime_vec_elems(spec, opts, warps * 32, spec.row_width_hint, facts);
+            warps = plan.warps_per_block.min(spec.row_width_hint.div_ceil(width * 32).max(1));
+        }
+    }
     let threads = warps * 32;
+    let vlen = gated_read_vec_elems(spec, opts, threads, facts);
+    let has_hooks = opts.has_hooks;
     let reg_budget = if spec.backward {
         if spec.has_other || has_hooks || spec.ways > 4 || spec.accurate {
             96
@@ -204,7 +289,7 @@ pub(crate) fn validate_gated_read_spec(
             return Err(RowSpecError::InvalidChainConfig);
         }
     }
-    gated_read_launch_plan(spec, hooks.has_any(), facts)
+    gated_read_launch_plan(spec, hooks.layout_price_opts(spec.ways), facts)
 }
 
 fn plan_gated_read_inner(
@@ -452,6 +537,15 @@ pub fn emit_gated_read_ptx_with_facts(
     );
 
     let mut body = Vec::with_capacity(256);
+    let emit_streams_prologue_reg = |body: &mut Vec<String>, prog: &Program, reg: &str| {
+        let outs = emit_program_at(
+            body, prog, RowHookRole::Formed, &[reg], "%r_row", "%r_cflat", "%r_rows", "%r_wcols",
+            spec.accurate,
+        );
+        if let Some(res_reg) = outs.first() {
+            crate::codegen::hooks::emit::emit_round(body, prog.outputs()[0].dtype, res_reg, reg);
+        }
+    };
     body.push("// Stage 4 fused hyper-connection gated read".into());
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -525,13 +619,15 @@ pub fn emit_gated_read_ptx_with_facts(
     };
 
     let contiguous = run_cols == 0;
-    // Coalesced 128-bit (`v4.b32`) / 64-bit (`v2.b32` for narrower mixed-dtype operands) fast path
-    // for contiguous, hookless BF16/F16/F32 forward & backward (uniform or mixed-dtype).
+    // Coalesced 128-bit (`v4.b32`) / 64-bit (`v2.b32`) fast path for contiguous BF16/F16/F32
+    // forward & backward (uniform or mixed-dtype), including `streams_prologue` and `cotangent`.
     let vec_elems: u32 = plan.vec_elems;
     let can_vec16 = vec_elems > 1;
+    let mut cot_slot_dts: Vec<ReductionIoDType> = Vec::new();
+    let mut cot_out_count = 0usize;
     if can_vec16 {
         // Runtime alignment check: `cols % vec_elems == 0` (also guarantees stream-stride alignment)
-        // AND every row base aligned to its own vector transaction width (`8 B` or `16 B`).
+        // AND every row/output base aligned to its own vector transaction width (`8 B` or `16 B`).
         let up_align = vec_elems * up_bytes;
         let io_align = vec_elems * io_bytes;
         let out_align = vec_elems * out_bytes;
@@ -543,7 +639,32 @@ pub fn emit_gated_read_ptx_with_facts(
         } else {
             emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_dr_row", out_align);
             emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_dup_row", up_align);
-            emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_dst_row", io_align);
+            if let Some((_, outs)) = hooks.cotangent {
+                cot_out_count = outs.len();
+                for (out_idx, out_kind) in outs.iter().enumerate() {
+                    let dt = hook_out_io_dtype(out_kind.dtype()).expect("vectorized cotangent output");
+                    let eb = dt.element_bytes();
+                    let row_mult = match out_kind {
+                        CollapsedHookOut::Row(_) => {
+                            cot_slot_dts.push(dt);
+                            eb
+                        }
+                        CollapsedHookOut::Parted(_) => {
+                            for _ in 0..ways {
+                                cot_slot_dts.push(dt);
+                            }
+                            ways * eb
+                        }
+                        CollapsedHookOut::RowSums(_) => unreachable!("validated above"),
+                    };
+                    body.push(format!(
+                        "mul.lo.u64 %rd_tmp, %rd_row_el, {row_mult}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
+                    ));
+                    emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkor{out_idx}"), vec_elems * eb);
+                }
+            } else {
+                emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_dst_row", io_align);
+            }
             if spec.has_other {
                 emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_oth_row", io_align);
             }
@@ -560,11 +681,7 @@ pub fn emit_gated_read_ptx_with_facts(
             }
         };
         let emit_vec_st_b32 = |body: &mut Vec<String>, ptr: &str, pfx: &str, dt: ReductionIoDType| {
-            match (vec_elems * dt.element_bytes()) / 4 {
-                4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
-                2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
-                other => unreachable!("unsupported gated_read vector word count: {other}"),
-            }
+            emit_vec_store_b32(body, ptr, pfx, vec_elems, dt);
         };
         let emit_unpack_vec = |body: &mut Vec<String>, r_pfx: &str, f_pfx: &str, dt: ReductionIoDType| {
             match dt {
@@ -601,6 +718,22 @@ pub fn emit_gated_read_ptx_with_facts(
                 }
             }
         };
+        let emit_vec_streams_prologue = |body: &mut Vec<String>, s_imm: Option<u32>| {
+            if let Some(prog) = hooks.streams_prologue {
+                match s_imm {
+                    Some(0) => body.push("mov.u32 %r_cflat, %r_col;".into()),
+                    Some(s) => body.push(format!("mad.lo.u32 %r_cflat, %r_cols, {s}, %r_col;")),
+                    None => body.push("mad.lo.u32 %r_cflat, %r_s, %r_cols, %r_col;".into()),
+                }
+                for e in 0..vec_elems {
+                    if e > 0 {
+                        body.push("add.u32 %r_cflat, %r_cflat, 1;".into());
+                    }
+                    let reg = format!("%f_vs{e}");
+                    emit_streams_prologue_reg(body, prog, &reg);
+                }
+            }
+        };
         let emit_prefetch_pair = |body: &mut Vec<String>, nxt_u: &str, nxt_s: &str| {
             body.push("add.u64 %rd_up_p, %rd_up_p, %rd_d_up;".into());
             body.push("add.u64 %rd_st_p, %rd_st_p, %rd_d_io;".into());
@@ -632,9 +765,15 @@ pub fn emit_gated_read_ptx_with_facts(
                 body.push(format!("add.f32 {st_reg}, {st_reg}, {oth};"));
             }
         };
-        let emit_stream_body = |body: &mut Vec<String>, cur_u: &str, cur_s: &str, advance: bool| {
+        let emit_stream_body = |body: &mut Vec<String>,
+                                cur_u: &str,
+                                cur_s: &str,
+                                advance: bool,
+                                s_imm: Option<u32>,
+                                cot_dst_pfx: Option<&str>| {
             emit_unpack_vec(body, cur_u, "%f_vu", spec.up_dtype);
             emit_unpack_vec(body, cur_s, "%f_vs", spec.io_dtype);
+            emit_vec_streams_prologue(body, s_imm);
             if !spec.backward {
                 for e in 0..vec_elems {
                     emit_vec_fwd_elem(body, &format!("%f_vu{e}"), &format!("%f_vs{e}"), &format!("%f_va{e}"));
@@ -655,11 +794,19 @@ pub fn emit_gated_read_ptx_with_facts(
                     );
                 }
                 emit_pack_vec(body, "%f_vu", cur_u, spec.up_dtype);
-                emit_pack_vec(body, "%f_vs", cur_s, spec.io_dtype);
                 emit_vec_st_b32(body, "%rd_dup_p", cur_u, spec.up_dtype);
-                emit_vec_st_b32(body, "%rd_dst_p", cur_s, spec.io_dtype);
+                if let Some(hds_pfx) = cot_dst_pfx {
+                    // Pack rounded `d_streams` directly into the per-stream cotangent input bank.
+                    emit_pack_vec(body, "%f_vs", hds_pfx, spec.io_dtype);
+                } else {
+                    emit_pack_vec(body, "%f_vs", cur_s, spec.io_dtype);
+                    emit_vec_st_b32(body, "%rd_dst_p", cur_s, spec.io_dtype);
+                }
                 if advance {
-                    body.push("add.u64 %rd_dup_p, %rd_dup_p, %rd_d_up; add.u64 %rd_dst_p, %rd_dst_p, %rd_d_io;".into());
+                    body.push("add.u64 %rd_dup_p, %rd_dup_p, %rd_d_up;".into());
+                    if cot_dst_pfx.is_none() {
+                        body.push("add.u64 %rd_dst_p, %rd_dst_p, %rd_d_io;".into());
+                    }
                     if spec.has_other {
                         body.push("add.u64 %rd_oth_p, %rd_oth_p, %rd_d_io;".into());
                     }
@@ -669,6 +816,9 @@ pub fn emit_gated_read_ptx_with_facts(
         // 64-bit column cursor avoids u32 wrap on valid large rows near `u32::MAX` elements.
         body.push(format!("mul.wide.u32 %rd_col64, %r_tid, {vec_elems};"));
         body.push("L_vcol: setp.ge.u64 %p_done, %rd_col64, %rd_cols64; @%p_done bra L_exit;".into());
+        if hooks.has_any() {
+            body.push("cvt.u32.u64 %r_col, %rd_col64;".into());
+        }
         body.push(format!("mul.lo.u64 %rd_cio, %rd_col64, {io_bytes};"));
         body.push(format!("mul.lo.u64 %rd_cup, %rd_col64, {up_bytes};"));
         body.push(format!("mul.lo.u64 %rd_cout, %rd_col64, {out_bytes};"));
@@ -680,13 +830,15 @@ pub fn emit_gated_read_ptx_with_facts(
             body.push("add.u64 %rd_ptr, %rd_dr_row, %rd_cout;".into());
             emit_vec_ld_b32(&mut body, "%r_vo", "%rd_ptr", spec.out_dtype);
             body.push("add.u64 %rd_dup_p, %rd_dup_row, %rd_cup;".into());
-            body.push("add.u64 %rd_dst_p, %rd_dst_row, %rd_cio;".into());
+            if hooks.cotangent.is_none() {
+                body.push("add.u64 %rd_dst_p, %rd_dst_row, %rd_cio;".into());
+            }
             if spec.has_other {
                 body.push("add.u64 %rd_oth_p, %rd_oth_row, %rd_cio;".into());
             }
         }
         // Issue stream 0 (`up`, `streams`) load (overlapped with `d_read` on backward), then run
-        // a 2-stage software-pipelined walk (unrolled for `ways <= 8`, paired loop + tail for `ways > 8`).
+        // a 2-stage software-pipelined walk.
         body.push("add.u64 %rd_up_p, %rd_up_row, %rd_cup;".into());
         body.push("add.u64 %rd_st_p, %rd_st_row, %rd_cio;".into());
         emit_vec_ld_b32(&mut body, "%r_vu", "%rd_up_p", spec.up_dtype);
@@ -698,14 +850,110 @@ pub fn emit_gated_read_ptx_with_facts(
                 emit_round_to_io_f32(&mut body, &format!("%f_va{e}"), spec.out_dtype);
             }
         }
-        if ways <= 8 {
+        if let Some((prog, outs)) = hooks.cotangent {
             for s in 0..ways {
                 let (cur_u, cur_s) = if (s & 1) == 0 { ("%r_vu", "%r_vs") } else { ("%r_pu", "%r_ps") };
                 let (nxt_u, nxt_s) = if (s & 1) == 0 { ("%r_pu", "%r_ps") } else { ("%r_vu", "%r_vs") };
                 if s + 1 < ways {
                     emit_prefetch_pair(&mut body, nxt_u, nxt_s);
                 }
-                emit_stream_body(&mut body, cur_u, cur_s, s + 1 < ways);
+                let hds_pfx = format!("%r_hds{s}_");
+                emit_stream_body(&mut body, cur_u, cur_s, s + 1 < ways, Some(s), Some(&hds_pfx));
+            }
+            let lane_names: Vec<String> = (0..ways).map(|s| format!("%f_ds{s}")).collect();
+            let lane_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
+            for e in 0..vec_elems {
+                for s in 0..ways {
+                    match spec.io_dtype {
+                        ReductionIoDType::F32 => {
+                            body.push(format!("mov.b32 %f_ds{s}, %r_hds{s}_{e};"));
+                        }
+                        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+                            let cvt = if matches!(spec.io_dtype, ReductionIoDType::Bf16) {
+                                "cvt.f32.bf16"
+                            } else {
+                                "cvt.f32.f16"
+                            };
+                            let p = e / 2;
+                            let h = if (e & 1) == 0 { "%h0" } else { "%h1" };
+                            body.push(format!("mov.b32 {{%h0, %h1}}, %r_hds{s}_{p}; {cvt} %f_ds{s}, {h};"));
+                        }
+                    }
+                }
+                if e == 0 {
+                    body.push("mov.u32 %r_ce, %r_col;".into());
+                } else {
+                    body.push(format!("add.u32 %r_ce, %r_col, {e};"));
+                }
+                let hook_regs = emit_program_at(
+                    &mut body,
+                    prog,
+                    RowHookRole::Cotangent,
+                    &lane_refs,
+                    "%r_row",
+                    "%r_ce",
+                    "%r_rows",
+                    "%r_cols",
+                    spec.accurate,
+                );
+                for (slot_idx, (&dt, hreg)) in cot_slot_dts.iter().zip(&hook_regs).enumerate() {
+                    emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);
+                }
+            }
+            let mut cursor = 0usize;
+            for (out_idx, out_kind) in outs.iter().enumerate() {
+                match *out_kind {
+                    CollapsedHookOut::Row(d) => {
+                        let dt = hook_out_io_dtype(d).expect("vectorized cotangent output");
+                        let eb = dt.element_bytes();
+                        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {eb}; add.u64 %rd_ptr, %rd_hkor{out_idx}, %rd_tmp;"));
+                        emit_vec_st_b32(&mut body, "%rd_ptr", &format!("%r_ho{cursor}_"), dt);
+                        cursor += 1;
+                    }
+                    CollapsedHookOut::Parted(d) => {
+                        let dt = hook_out_io_dtype(d).expect("vectorized cotangent output");
+                        let eb = dt.element_bytes();
+                        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {eb}; add.u64 %rd_ptr, %rd_hkor{out_idx}, %rd_tmp;"));
+                        if ways > 1 {
+                            body.push(format!("mul.lo.u64 %rd_s64, %rd_cols64, {eb};"));
+                        }
+                        for s in 0..ways {
+                            if s > 0 {
+                                body.push("add.u64 %rd_ptr, %rd_ptr, %rd_s64;".into());
+                            }
+                            emit_vec_st_b32(&mut body, "%rd_ptr", &format!("%r_ho{}_", cursor + s as usize), dt);
+                        }
+                        cursor += ways as usize;
+                    }
+                    CollapsedHookOut::RowSums(_) => unreachable!("validated above"),
+                }
+            }
+        } else if hooks.streams_prologue.is_some() {
+            // Compact runtime loop keeps `streams_prologue` PTX size O(vec_elems) for any `ways`.
+            let up_words = (vec_elems * up_bytes) / 4;
+            let io_words = (vec_elems * io_bytes) / 4;
+            body.push("mov.u32 %r_s, 0;".into());
+            body.push(format!("L_vs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_vse;"));
+            body.push(format!("add.u32 %r_snext, %r_s, 1; setp.lt.u32 %p_vnxt, %r_snext, {ways}; @!%p_vnxt bra L_vnopf;"));
+            emit_prefetch_pair(&mut body, "%r_pu", "%r_ps");
+            body.push("L_vnopf:".into());
+            emit_stream_body(&mut body, "%r_vu", "%r_vs", true, None, None);
+            body.push("@!%p_vnxt bra L_vse;".into());
+            for w in 0..up_words {
+                body.push(format!("mov.b32 %r_vu{w}, %r_pu{w};"));
+            }
+            for w in 0..io_words {
+                body.push(format!("mov.b32 %r_vs{w}, %r_ps{w};"));
+            }
+            body.push("mov.u32 %r_s, %r_snext; bra L_vs; L_vse:".into());
+        } else if ways <= 8 {
+            for s in 0..ways {
+                let (cur_u, cur_s) = if (s & 1) == 0 { ("%r_vu", "%r_vs") } else { ("%r_pu", "%r_ps") };
+                let (nxt_u, nxt_s) = if (s & 1) == 0 { ("%r_pu", "%r_ps") } else { ("%r_vu", "%r_vs") };
+                if s + 1 < ways {
+                    emit_prefetch_pair(&mut body, nxt_u, nxt_s);
+                }
+                emit_stream_body(&mut body, cur_u, cur_s, s + 1 < ways, Some(s), None);
             }
         } else {
             let pairs = ways / 2;
@@ -713,18 +961,18 @@ pub fn emit_gated_read_ptx_with_facts(
             body.push("mov.u32 %r_s, 0;".into());
             body.push(format!("L_vp: setp.ge.u32 %p_sd, %r_s, {}; @%p_sd bra L_vpe;", pairs - 1));
             emit_prefetch_pair(&mut body, "%r_pu", "%r_ps");
-            emit_stream_body(&mut body, "%r_vu", "%r_vs", true);
+            emit_stream_body(&mut body, "%r_vu", "%r_vs", true, None, None);
             emit_prefetch_pair(&mut body, "%r_vu", "%r_vs");
-            emit_stream_body(&mut body, "%r_pu", "%r_ps", true);
+            emit_stream_body(&mut body, "%r_pu", "%r_ps", true, None, None);
             body.push("add.u32 %r_s, %r_s, 1; bra L_vp; L_vpe:".into());
             emit_prefetch_pair(&mut body, "%r_pu", "%r_ps");
-            emit_stream_body(&mut body, "%r_vu", "%r_vs", true);
+            emit_stream_body(&mut body, "%r_vu", "%r_vs", true, None, None);
             if odd {
                 emit_prefetch_pair(&mut body, "%r_vu", "%r_vs");
-                emit_stream_body(&mut body, "%r_pu", "%r_ps", true);
-                emit_stream_body(&mut body, "%r_vu", "%r_vs", false);
+                emit_stream_body(&mut body, "%r_pu", "%r_ps", true, None, None);
+                emit_stream_body(&mut body, "%r_vu", "%r_vs", false, None, None);
             } else {
-                emit_stream_body(&mut body, "%r_pu", "%r_ps", false);
+                emit_stream_body(&mut body, "%r_pu", "%r_ps", false, None, None);
             }
         }
         if !spec.backward {
@@ -753,25 +1001,7 @@ pub fn emit_gated_read_ptx_with_facts(
     let emit_streams_prologue = |body: &mut Vec<String>| {
         if let Some(prog) = hooks.streams_prologue {
             body.push("mad.lo.u32 %r_cflat, %r_s, %r_cols, %r_col;".into());
-            let outs = emit_program_at(
-                body,
-                prog,
-                RowHookRole::Formed,
-                &["%f_st"],
-                "%r_row",
-                "%r_cflat",
-                "%r_rows",
-                "%r_wcols",
-                spec.accurate,
-            );
-            if let Some(res_reg) = outs.first() {
-                crate::codegen::hooks::emit::emit_round(
-                    body,
-                    prog.outputs()[0].dtype,
-                    res_reg,
-                    "%f_st",
-                );
-            }
+            emit_streams_prologue_reg(body, prog, "%f_st");
         }
     };
 
@@ -946,42 +1176,70 @@ pub fn emit_gated_read_ptx_with_facts(
         for s in 0..ways {
             f32_regs.push(format!("%f_ds{s}"));
         }
+        if can_vec16 {
+            for (slot_idx, &dt) in cot_slot_dts.iter().enumerate() {
+                if !matches!(dt, ReductionIoDType::F32) {
+                    f32_regs.push(format!("%f_ho_ev{slot_idx}"));
+                }
+            }
+        }
+    }
+    let mut u64_regs: Vec<String> = vec![
+        "%rd_up", "%rd_st", "%rd_out", "%rd_dr", "%rd_oth", "%rd_dup", "%rd_dst",
+        "%rd_cols64", "%rd_d_io", "%rd_d_up", "%rd_row_el", "%rd_row_io", "%rd_row_up", "%rd_row_out",
+        "%rd_st_off", "%rd_up_off", "%rd_up_row", "%rd_st_row", "%rd_out_row", "%rd_dr_row",
+        "%rd_oth_row", "%rd_dup_row", "%rd_dst_row", "%rd_col64", "%rd_cio", "%rd_cup", "%rd_cout",
+        "%rd_al", "%rd_s64", "%rd_in_run", "%rd_uoff", "%rd_tmp", "%rd_ptr",
+        "%rd_up_p", "%rd_st_p", "%rd_dup_p", "%rd_dst_p", "%rd_oth_p",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut b32_regs: Vec<String> = vec![
+        "%b_cvt",
+        "%r_vu0", "%r_vu1", "%r_vu2", "%r_vu3",
+        "%r_vs0", "%r_vs1", "%r_vs2", "%r_vs3",
+        "%r_pu0", "%r_pu1", "%r_pu2", "%r_pu3",
+        "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3",
+        "%r_vo0", "%r_vo1", "%r_vo2", "%r_vo3",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if can_vec16 && hooks.cotangent.is_some() {
+        for out_idx in 0..cot_out_count {
+            u64_regs.push(format!("%rd_hkor{out_idx}"));
+        }
+        let io_words = (vec_elems * io_bytes) / 4;
+        for s in 0..ways {
+            for w in 0..io_words {
+                b32_regs.push(format!("%r_hds{s}_{w}"));
+            }
+        }
+        for (slot_idx, &dt) in cot_slot_dts.iter().enumerate() {
+            let words = (vec_elems * dt.element_bytes()) / 4;
+            for w in 0..words {
+                b32_regs.push(format!("%r_ho{slot_idx}_{w}"));
+            }
+        }
     }
     let f32_refs: Vec<&str> = f32_regs.iter().map(String::as_str).collect();
+    let u64_refs: Vec<&str> = u64_regs.iter().map(String::as_str).collect();
+    let b32_refs: Vec<&str> = b32_regs.iter().map(String::as_str).collect();
     let reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &f32_refs),
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_s", "%r_run", "%r_in_run",
-                "%r_cvt", "%r_wcols", "%r_cflat", "%r_vtmp", "%r_vchk",
+                "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_s", "%r_snext", "%r_ce",
+                "%r_run", "%r_in_run", "%r_cvt", "%r_wcols", "%r_cflat", "%r_vtmp", "%r_vchk",
             ],
         ),
-        PtxRegDecl::named(
-            PtxType::U64,
-            &[
-                "%rd_up", "%rd_st", "%rd_out", "%rd_dr", "%rd_oth", "%rd_dup", "%rd_dst",
-                "%rd_cols64", "%rd_d_io", "%rd_d_up", "%rd_row_el", "%rd_row_io", "%rd_row_up", "%rd_row_out",
-                "%rd_st_off", "%rd_up_off", "%rd_up_row", "%rd_st_row", "%rd_out_row", "%rd_dr_row",
-                "%rd_oth_row", "%rd_dup_row", "%rd_dst_row", "%rd_col64", "%rd_cio", "%rd_cup", "%rd_cout",
-                "%rd_al", "%rd_s64", "%rd_in_run", "%rd_uoff", "%rd_tmp", "%rd_ptr",
-                "%rd_up_p", "%rd_st_p", "%rd_dup_p", "%rd_dst_p", "%rd_oth_p",
-            ],
-        ),
-        PtxRegDecl::named(
-            PtxType::B32,
-            &[
-                "%b_cvt",
-                "%r_vu0", "%r_vu1", "%r_vu2", "%r_vu3",
-                "%r_vs0", "%r_vs1", "%r_vs2", "%r_vs3",
-                "%r_pu0", "%r_pu1", "%r_pu2", "%r_pu3",
-                "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3",
-                "%r_vo0", "%r_vo1", "%r_vo2", "%r_vo3",
-            ],
-        ),
+        PtxRegDecl::named(PtxType::U64, &u64_refs),
+        PtxRegDecl::named(PtxType::B32, &b32_refs),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_sd", "%p_sig_zero"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_sd", "%p_vnxt", "%p_sig_zero"]),
     ];
 
     finalize_planned_row_kernel(

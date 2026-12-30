@@ -2282,7 +2282,8 @@ fn what_is_made_of_a_fold_is_made_where_it_is_folded() {
     let program = maker.returns(&[y]);
     let (compiled, found, want) = both(&program, &mut maker.random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
-    assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert_eq!(compiled.workspace, 0, "dead intermediate fold output tanh must be elided");
     near(&found, &want, &compiled);
 }
 
@@ -3763,6 +3764,60 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
             let tol = if is_f32 { 5e-2 * e.abs().max(1.0) } else { 2e-2 * e.abs().max(1.0) };
             assert!((g - e).abs() <= tol, "output {out_idx}[{i}]: got {g} want {e}");
         }
+    }
+}
+
+#[test]
+fn pjrt_fusion_adapter_preserves_gather_and_reverse_for_severed_side_cost_gate() {
+    let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
+    for (kind, expect_hooked) in [("gather", false), ("reverse", false), ("param", true)] {
+        let mut m = Maker::new(41);
+        let a = m.param(Element::Bf16, &[128, 32]);
+        let b = m.param(Element::Bf16, &[32, 256]);
+        let dot_op = Op::Dot(Dot { contract: vec![(1, 0)], ..Dot::default() });
+        let dot = m.op(0, dot_op, &[a, b], (Element::F32, &[128, 256]));
+        let make_side = |m: &mut Maker| match kind {
+            "gather" => {
+                let tbl = m.param(Element::F32, &[4, 256]);
+                let idx = m.param(Element::S32, &[128]);
+                let g = Gather {
+                    from: vec![
+                        Along { start: Some(0), at: None, size: 1 },
+                        Along { start: None, at: Some(1), size: 256 },
+                    ],
+                    starts: vec![Some(0)],
+                };
+                m.op(0, Op::Gather(g), &[tbl, idx], (Element::F32, &[128, 256]))
+            }
+            "reverse" => {
+                let src = m.param(Element::F32, &[128, 256]);
+                m.op(0, Op::Reverse { dims: vec![0] }, &[src], (Element::F32, &[128, 256]))
+            }
+            "param" => m.param(Element::F32, &[128, 256]),
+            _ => unreachable!(),
+        };
+        let s0 = make_side(&mut m);
+        let s1 = make_side(&mut m);
+        let add0 = m.op(0, Op::Binary(Binary::Add), &[dot, s0], (Element::F32, &[128, 256]));
+        let add1 = m.op(0, Op::Binary(Binary::Add), &[add0, s1], (Element::F32, &[128, 256]));
+        let out = m.op(0, Op::Convert, &[add1], (Element::Bf16, &[128, 256]));
+        let mut prog = m.returns(&[out]);
+        crate::fusion::recognize(&mut prog, &device, false).unwrap();
+        let gemm = prog
+            .body_of(prog.main)
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.gemm" => Some(c),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected recognized rime.gemm for kind={kind}"));
+        let has_hook = gemm.attrs.iter().any(|(k, _)| k == "hook");
+        assert_eq!(
+            has_hook, expect_hooked,
+            "PJRT fusion adapter hook gate mismatch for kind={kind}: {:?}",
+            gemm.attrs
+        );
     }
 }
 
@@ -6220,7 +6275,8 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         for (val, label) in [(sum2, "from_cse"), (dus, "from_dus"), (id_conv, "from_conv"), (full_slice, "from_slice")] {
             maker.program.origins.insert(val, crate::program::Origin { names: vec![label.into()], ..Default::default() });
         }
-        // Non-constant barrier-seeded full-tensor DUS must NOT be folded (preserves barrier edge).
+        // Non-constant barrier-seeded full-tensor DUS folds to `sum1` fenced behind an `Op::Barrier`
+        // that retains its dependency on `bx` from the original multi-result barrier.
         let bx = maker.value(Element::F32, &[4, 8]);
         let by = maker.value(Element::F32, &[4, 8]);
         maker.node(0, Op::Barrier, &[x, y], vec![bx, by]);
@@ -6235,10 +6291,25 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
                 "missing checkpoint label `{label}` on canonical root: {kept_names:?}"
             );
         }
-        assert_eq!(prog.bodies[0].results[1], barrier_dus, "barrier-seeded full-tensor DUS must NOT fold");
         assert!(
-            prog.bodies[0].nodes.iter().any(|n| n.results == [barrier_dus] && matches!(n.op, Op::DynamicUpdateSlice)),
-            "barrier-seeded DUS node must stay in body"
+            !prog.bodies[0].nodes.iter().any(|n| matches!(n.op, Op::DynamicUpdateSlice)),
+            "barrier-seeded full-tensor DUS must fold away its DUS node"
+        );
+        let fenced_res = prog.bodies[0].results[1];
+        assert_ne!(fenced_res, sum1, "folded barrier-seeded DUS must stay fenced behind bx");
+        let fence = prog.bodies[0]
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Barrier) && n.results.first() == Some(&fenced_res))
+            .expect("result 1 must come from a fencing Op::Barrier");
+        assert_eq!(fence.operands.first(), Some(&sum1), "fence must forward sum1");
+        assert!(fence.operands.contains(&bx), "fence must preserve dependency on original barrier result bx");
+        assert!(
+            prog.bodies[0]
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, Op::Barrier) && n.results.contains(&bx) && n.results.contains(&by)),
+            "original multi-result barrier producing (bx, by) must remain intact"
         );
     }
 
@@ -11004,39 +11075,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     // - Q RoPE, K scatter, and residual add split into >= 6 select-free 64-wide parts;
     // - `pad_out` folds away `Select`/`Start::Padded`;
     // - `odd_out` keeps 1 unsplit `Select` part because 3 is not 16-byte aligned.
-    let loop_target = rime_xla::loops::LoopTarget::new(
-        b300.device.as_ref().expect("b300 device"),
-        b300.sku().as_deref(),
-    )
-    .expect("loop target");
-    let fuse_frame = |program: &Program, donated: &[(usize, usize)]| -> crate::frames::Frame {
-        let mut local = crate::partition::partition(program, &opts, &b300, true).expect("partition b300");
-        crate::simplify::simplify(&mut local.program).expect("simplify");
-        let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let hosted = crate::spaces::hosted(&local.program).expect("hosted");
-        let mut fresh = HashMap::new();
-        let main = crate::frames::frames(&mut local, (&b300, false), &mut without, &mut declined, &mut refused)
-            .expect("frames");
-        let viewable: HashSet<Value> = main.args.iter().copied().collect();
-        let constants = crate::flat::constants(&local.program);
-        let aliases: Vec<(Value, Value)> = donated
-            .iter()
-            .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
-            .collect();
-        let mut fuser = Fuser {
-            program: &mut local.program,
-            parallel: loop_target.parallelism(),
-            views: Views::default(),
-            constants,
-            viewable: &viewable,
-            updated: HashMap::new(),
-            refused: BTreeSet::new(),
-            hosted: &hosted,
-            fresh: &mut fresh,
-        };
-        fuser.frame(main, &aliases)
-    };
-    let fused_frame = fuse_frame(&prog, &[(1, 4), (2, 6)]);
+    let fused_frame = fuse_main_frame(&prog, &b300, &[(1, 4), (2, 6)]);
     let mut split_64_parts = 0usize;
     let mut select_parts_128 = 0usize;
     let mut pad_selects = 0usize;
@@ -11215,7 +11254,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let scale_prog = ms.returns(&[outer_out, inner_out]);
     let scale_compiled = compile(scale_prog.clone(), &opts, &b300).expect("compile scale prog");
     scale_compiled.program.clone().checked().expect("scale prog checked");
-    let sfused = fuse_frame(&scale_prog, &[]);
+    let sfused = fuse_main_frame(&scale_prog, &b300, &[]);
     let mut total_parts = 0usize;
     let mut outer_parts = 0usize;
     let mut outer_selects = 0usize;
@@ -11286,7 +11325,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let dcompiled = compile(dprog.clone(), &opts, &b300).expect("compile decode 3-way concat scatter");
     dcompiled.program.clone().checked().expect("decode prog checked");
     assert_eq!(dcompiled.outputs[1], dcompiled.inputs[2], "donated kv_cache must stay in place");
-    let dfused = fuse_frame(&dprog, &[(1, 2)]);
+    let dfused = fuse_main_frame(&dprog, &b300, &[(1, 2)]);
     let loop_works: Vec<_> = dfused
         .work
         .iter()
@@ -11338,7 +11377,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let nprog = mn.returns(&[o5, o3_unaligned]);
     let ncompiled = compile(nprog.clone(), &opts, &b300).expect("compile n-way concat prog");
     ncompiled.program.clone().checked().expect("n-way prog checked");
-    let nfused = fuse_frame(&nprog, &[]);
+    let nfused = fuse_main_frame(&nprog, &b300, &[]);
     let mut split5_f32_parts = 0usize;
     let mut unaligned_root_parts = 0usize;
     for work in &nfused.work {
@@ -11586,4 +11625,753 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     assert_eq!(ptx_tup.len(), 1);
     assert!(ptx_tup[0].contains("shfl.sync"));
     assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
+}
+
+/// Production `composed::sort` shares `rime-ptx`'s radix-key recognition via `sort_passes_for`:
+/// on SM86 (`99 KiB` SMEM), a `3 x 256` `U32` key + `12 x U64` payload (`100 B/elem`) top-8 sort
+/// takes the direct single-launch `0 B`-SMEM warp-bitonic path (zero separate gathers), while a
+/// non-radix `U64` key of the same width stays conservative and lowers cleanly via index gathers.
+#[test]
+fn sm86_wide_payload_radix_sort_uses_direct_zero_smem_warp_bitonic() {
+    let sm86 = Target::cuda_offline("sm86:1", &[])
+        .expect("sm86 offline target")
+        .device
+        .expect("sm86 device");
+    let build_sort_top8 = |key_el: Element, seed: u64| -> (Program, Random) {
+        let mut m = Maker::new(seed);
+        let mut operands = Vec::with_capacity(13);
+        let mut arg_shapes = Vec::with_capacity(26);
+        let key_in = m.param(key_el, &[3, 256]);
+        operands.push(key_in);
+        let k_sc = m.value(key_el, &[]);
+        arg_shapes.extend([k_sc, k_sc]);
+        let u64_sc = m.value(Element::U64, &[]);
+        for _ in 0..12 {
+            operands.push(m.param(Element::U64, &[3, 256]));
+            arg_shapes.extend([u64_sc, u64_sc]);
+        }
+        let less = m.body(&arg_shapes);
+        let (a0, a1) = (m.program.bodies[less].args[0], m.program.bodies[less].args[1]);
+        let cmp = m.op(less, Op::Compare(Compare::Lt), &[a0, a1], (Element::Pred, &[]));
+        m.program.bodies[less].results = vec![cmp];
+        let mut sorted_vals = Vec::with_capacity(13);
+        for &op in &operands {
+            let el = m.program.values[op].element;
+            sorted_vals.push(m.value(el, &[3, 256]));
+        }
+        m.node(0, Op::Sort { dim: 1, body: less }, &operands, sorted_vals.clone());
+        let mut top8 = Vec::with_capacity(13);
+        for v in sorted_vals {
+            let el = m.program.values[v].element;
+            top8.push(m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[v], (el, &[3, 8])));
+        }
+        (m.returns(&top8), m.random)
+    };
+
+    // 1. Direct zero-SMEM warp bitonic on SM86 (`U32` key + `12 x U64` = 100 B/elem): 1 launch,
+    //    0 B SMEM, 0 barriers, 0 separate gather loops, exact Host parity.
+    let (prog_u32, mut rng_u32) = build_sort_top8(Element::U32, 861);
+    let (c_u32, f_u32, w_u32) = both_on(&prog_u32, &mut rng_u32, sm86);
+    assert_eq!(launch_names(&c_u32), vec!["sort"], "SM86 100B radix sort must pick direct single-launch warp bitonic");
+    let sort_launch = c_u32
+        .steps
+        .iter()
+        .find_map(|s| match &s.action {
+            Action::Launch(k) if k.name == "sort" => k.launches.first(),
+            _ => None,
+        })
+        .expect("sort launch");
+    assert_eq!(sort_launch.code.abi.smem_bytes, 0);
+    assert!(!sort_launch.code.ptx.contains("bar.sync"));
+    assert!(sort_launch.code.ptx.contains("shfl.sync"));
+    assert_eq!(f_u32, w_u32);
+
+    // 2. Non-radix `U64` key + `12 x U64` (104 B/elem) on SM86 stays conservative on `is_fetched=false`
+    //    and lowers via `is_fetched=true` (`sort` + `loops` gathers) with exact Host parity.
+    let (prog_u64, mut rng_u64) = build_sort_top8(Element::U64, 862);
+    let (c_u64, f_u64, w_u64) = both_on(&prog_u64, &mut rng_u64, sm86);
+    let names_u64 = launch_names(&c_u64);
+    assert!(
+        names_u64.contains(&"sort") && names_u64.contains(&"loops"),
+        "SM86 104B non-radix U64 sort must stay conservative and use index gathers, got {names_u64:?}"
+    );
+    assert_eq!(f_u64, w_u64);
+
+    // 3a. Valid scalar comparator wrapped in singleton `[1]` reshapes (`[] -> [1]`, compare `[1]`,
+    //     `[1] -> []`) normalizes to the same scalar lookup key, hits zero-SMEM warp bitonic, and
+    //     matches Host output parity.
+    let mut m_s1 = Maker::new(863);
+    let x_s1 = m_s1.param(Element::U32, &[3, 256]);
+    let s_s1 = m_s1.value(Element::U32, &[]);
+    let less_s1 = m_s1.body(&[s_s1, s_s1]);
+    let [sa0, sa1] = m_s1.program.bodies[less_s1].args[..] else { unreachable!() };
+    let r0 = m_s1.op(less_s1, Op::Reshape, &[sa0], (Element::U32, &[1]));
+    let r1 = m_s1.op(less_s1, Op::Reshape, &[sa1], (Element::U32, &[1]));
+    let rc = m_s1.op(less_s1, Op::Compare(Compare::Lt), &[r0, r1], (Element::Pred, &[1]));
+    let rb = m_s1.op(less_s1, Op::Reshape, &[rc], (Element::Pred, &[]));
+    m_s1.program.bodies[less_s1].results = vec![rb];
+    let sorted_s1 = m_s1.value(Element::U32, &[3, 256]);
+    m_s1.node(0, Op::Sort { dim: 1, body: less_s1 }, &[x_s1], vec![sorted_s1]);
+    let (c_s1, f_s1, w_s1) = both_on(&m_s1.returns(&[sorted_s1]), &mut m_s1.random, sm86);
+    assert_eq!(launch_names(&c_s1), vec!["sort"]);
+    assert_eq!(f_s1, w_s1, "singleton-reshaped comparator must sort with exact Host parity");
+
+    // 3b. Genuinely unsupported multi-element `[2]` comparator intermediate refuses cleanly with
+    //     `Unimplemented` instead of panicking.
+    let sm86_target = Target::cuda_offline("sm86:1", &[]).expect("sm86 target");
+    let mut m_multi = Maker::new(864);
+    let x_m = m_multi.param(Element::U32, &[3, 256]);
+    let s_m = m_multi.value(Element::U32, &[]);
+    let less_m = m_multi.body(&[s_m, s_m]);
+    let [ma0, ma1] = m_multi.program.bodies[less_m].args[..] else { unreachable!() };
+    let b0 = m_multi.op(less_m, Op::Broadcast { dims: vec![] }, &[ma0], (Element::U32, &[2]));
+    let b1 = m_multi.op(less_m, Op::Broadcast { dims: vec![] }, &[ma1], (Element::U32, &[2]));
+    let mc = m_multi.op(less_m, Op::Compare(Compare::Lt), &[b0, b1], (Element::Pred, &[2]));
+    let ms = m_multi.op(less_m, Op::Slice { start: vec![0], stride: vec![1] }, &[mc], (Element::Pred, &[1]));
+    let mr = m_multi.op(less_m, Op::Reshape, &[ms], (Element::Pred, &[]));
+    m_multi.program.bodies[less_m].results = vec![mr];
+    let sorted_m = m_multi.value(Element::U32, &[3, 256]);
+    m_multi.node(0, Op::Sort { dim: 1, body: less_m }, &[x_m], vec![sorted_m]);
+    let err = compile(m_multi.returns(&[sorted_m]), &Options::default(), &sm86_target)
+        .expect_err("multi-element comparator intermediates must be refused cleanly");
+    assert_eq!(err.code, crate::Code::Unimplemented, "unexpected error: {err:?}");
+}
+
+/// Parallel multi-stage reductions (such as global gradient-norm `sum(g_i^2)` across many
+/// independent parameter tensors) pack at their true DAG depth in `beside()` instead of
+/// serializing Stage 1 of tensor `i+1` into Stage 2 of tensor `i` (`N+1` launches -> 2 launches),
+/// while never hoisting shrinking loops across non-`Loops` barriers/kernels.
+#[test]
+fn parallel_split_reductions_pack_by_dag_depth_in_beside() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let mut m = Maker::new(901);
+    let mut partials = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let g = m.param(Element::S32, &[1, 66_000]);
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[g, g], (Element::S32, &[1, 66_000]));
+        let s = m.reduce(0, sq, &[1], Binary::Add, 0);
+        partials.push(s);
+    }
+    let mut total = partials[0];
+    for &p in &partials[1..] {
+        total = m.op(0, Op::Binary(Binary::Add), &[total, p], (Element::S32, &[1]));
+    }
+    let prog = m.returns(&[total]);
+    let (c, f, w) = both_on(&prog, &mut m.random, one_sm);
+    let names = launch_names(&c);
+    assert!(
+        names.len() <= 3,
+        "16 parallel split-fold grad norms must pack by DAG depth into <=3 launches, got {}",
+        names.len()
+    );
+    assert_eq!(f, w, "DAG-depth packed parallel split reductions must match Host exactly");
+}
+
+/// Plain `rime.row_norm_fwd` on a sole-use non-contiguous row-contiguous `Op::Slice` (such as
+/// Qwen3 QK-norm sliced from fused `[tokens, 6144]` QKV) inlines into warp-shared `FoldCache`
+/// `rime_loops`, eliminating the strided copy kernel + temp buffer and packing Q-norm and K-norm
+/// into one single launch, while contiguous/multi-use/accurate/unaligned calls stay on `rime.row_norm_fwd`.
+#[test]
+fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
+    use crate::program::Setting;
+
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300_target = Target::cuda_offline("b300:1", &[]).expect("B300 target");
+    let opts = Options::default();
+    fn launch_ptxs(compiled: &Compiled) -> Vec<&str> {
+        compiled
+            .steps
+            .iter()
+            .flat_map(|s| match &s.action {
+                Action::Launch(k) => k.launches.iter().map(|l| l.code.ptx.as_str()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    // 1. Qwen3-style fused QKV `[tokens, 6144]` BF16 -> strided Q `[tokens*32, 128]` + K `[tokens*8, 128]`
+    //    both calling `rime.row_norm_fwd` (inference: msq dead; training: msq live).
+    let build_qkv_qk_norm = |tokens: u64, training: bool, seed: u64| -> (Program, Random) {
+        let mut m = Maker::new(seed);
+        let qkv = m.param(Element::Bf16, &[tokens, 6144]);
+        let w_dt = if training { Element::Bf16 } else { Element::F32 };
+        let wq = m.param(w_dt, &[128]);
+        let wk = m.param(w_dt, &[128]);
+        let q_sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+            &[qkv],
+            (Element::Bf16, &[tokens, 4096]),
+        );
+        let q_2d = m.op(0, Op::Reshape, &[q_sl], (Element::Bf16, &[tokens * 32, 128]));
+        let q_comp = row_norm_fwd_composite(&mut m, (tokens * 32, 128), q_2d, wq, training);
+        let yq = m.value(Element::Bf16, &[tokens * 32, 128]);
+        let msq_q = m.value(Element::F32, &[tokens * 32]);
+        m.node(0, Op::Composite(q_comp), &[q_2d, wq], vec![yq, msq_q]);
+
+        let k_sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 4096], stride: vec![1, 1] },
+            &[qkv],
+            (Element::Bf16, &[tokens, 1024]),
+        );
+        let k_2d = m.op(0, Op::Reshape, &[k_sl], (Element::Bf16, &[tokens * 8, 128]));
+        let k_comp = row_norm_fwd_composite(&mut m, (tokens * 8, 128), k_2d, wk, training);
+        let yk = m.value(Element::Bf16, &[tokens * 8, 128]);
+        let msq_k = m.value(Element::F32, &[tokens * 8]);
+        m.node(0, Op::Composite(k_comp), &[k_2d, wk], vec![yk, msq_k]);
+
+        let rets: Vec<Value> = if training { vec![yq, msq_q, yk, msq_k] } else { vec![yq, yk] };
+        (m.returns(&rets), m.random)
+    };
+
+    // 1a & 1b. Both inference (msq dead) and training (msq live, fused via
+    //          `fuse_fold_into_consumers` with lane-0 `emit_stores_once` + `FoldCache` replay)
+    //          inline Q-norm + K-norm and pack into 1 single warp-shared loops launch (0 copy!),
+    //          verified on 1-SM B200 Host parity and 148-SM B300 `4160`-token real admission shape.
+    for (label, training, seed) in [("inference", false, 61u64), ("training", true, 63)] {
+        let (prog_1sm, mut rng) = build_qkv_qk_norm(16, training, seed);
+        let (c_1sm, f_1sm, w_1sm) = both_on(&prog_1sm, &mut rng, one_sm);
+        assert_eq!(launch_names(&c_1sm), vec!["loops"], "{label} strided Q+K row_norm_fwd must pack into 1 loops launch");
+        let ptx_1sm = launch_ptxs(&c_1sm)[0];
+        assert!(ptx_1sm.contains("shfl.sync") && ptx_1sm.contains("ld.global.v2.b32"), "{label} must use warp fold + v2");
+        near(&f_1sm, &w_1sm, &c_1sm);
+
+        let (prog_b300, _) = build_qkv_qk_norm(4160, training, seed + 1);
+        let c_b300 = compile(prog_b300, &opts, &b300_target)
+            .unwrap_or_else(|e| panic!("compile B300 4160-token {label} Q+K norm: {e}"));
+        assert_eq!(launch_names(&c_b300), vec!["loops"], "B300 4160-token {label} Q+K norm must be 1 loops launch");
+        assert!(launch_ptxs(&c_b300)[0].contains("shfl.sync"));
+    }
+
+    // 1c. `fuse_fold_into_consumers` respects `Op::Barrier` fences and shifted-row reads without
+    //     miscompiling or losing Host parity: `msq` crosses a barrier before `y` reads it.
+    {
+        let mut m = Maker::new(69);
+        let x = m.param(Element::Bf16, &[16, 128]);
+        let x32 = m.op(0, Op::Convert, &[x], (Element::F32, &[16, 128]));
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[x32, x32], (Element::F32, &[16, 128]));
+        let sum = m.reduce(0, sq, &[1], Binary::Add, 0);
+        let fenced = m.op(0, Op::Barrier, &[sum], (Element::F32, &[16]));
+        let bcast = m.op(0, Op::Broadcast { dims: vec![0] }, &[fenced], (Element::F32, &[16, 128]));
+        let y = m.op(0, Op::Binary(Binary::Add), &[x32, bcast], (Element::F32, &[16, 128]));
+        let p = m.returns(&[y, fenced]);
+        let (c, f, w) = both_on(&p, &mut m.random, one_sm);
+        assert_eq!(launch_names(&c).len(), 2, "Op::Barrier must prevent fold-into-consumer merge");
+        near(&f, &w, &c);
+    }
+
+    // 2. Negative controls: contiguous full input, ALIGN-aligned dim-0 slice, multi-use slice,
+    //    `accurate=true`, odd outer stride `[16, 129]`, and singleton-from-wider `[4, 128, 1]`
+    //    from `[4, 256, 2]` must all stay on `rime.row_norm_fwd`.
+    let check_stays_row_norm = |label: &str, prog: Program| {
+        let compiled = compile(prog, &opts, &b300_target).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let names = launch_names(&compiled);
+        assert!(names.contains(&"rime.row_norm_fwd"), "{label} must stay on rime.row_norm_fwd, got {names:?}");
+    };
+
+    // 2a. Contiguous full input.
+    {
+        let mut m = Maker::new(64);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let comp = row_norm_fwd_composite(&mut m, (128, 128), x, w, false);
+        let y = m.value(Element::Bf16, &[128, 128]);
+        let msq = m.value(Element::F32, &[128]);
+        m.node(0, Op::Composite(comp), &[x, w], vec![y, msq]);
+        check_stays_row_norm("contiguous full input", m.returns(&[y]));
+    }
+    // 2b. Contiguous ALIGN-aligned dim-0 slice (`offset = 2*128*2 = 512 B % 256 == 0`).
+    {
+        let mut m = Maker::new(65);
+        let x = m.param(Element::Bf16, &[8, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![2, 0], stride: vec![1, 1] }, &[x], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("aligned contiguous dim-0 slice", m.returns(&[y]));
+    }
+    // 2c. Multi-use strided slice (`sl` also returned directly).
+    {
+        let mut m = Maker::new(66);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("multi-use strided slice", m.returns(&[y, sl]));
+    }
+    // 2d. `accurate = true` on strided slice.
+    {
+        let mut m = Maker::new(67);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.push(("accurate".into(), Setting::Bool(true)));
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("accurate=true strided slice", m.returns(&[y]));
+    }
+    // 2e. Odd outer stride (`129 * 2 = 258 B`, not 4-byte aligned).
+    {
+        let mut m = Maker::new(68);
+        let qkv = m.param(Element::Bf16, &[16, 129]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm("odd outer stride slice", m.returns(&[y]));
+    }
+    // 2f. Singleton trailing slice out of wider dim (`[4, 256, 2] -> [4, 128, 1] -> [4, 128]` has stride 2).
+    {
+        let mut m = Maker::new(69);
+        let src = m.param(Element::Bf16, &[4, 256, 2]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[src],
+            (Element::Bf16, &[4, 128, 1]),
+        );
+        let r = m.op(0, Op::Reshape, &[sl], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), r, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[r, w], vec![y, msq]);
+        check_stays_row_norm("non-unit stride via trailing singleton slice", m.returns(&[y]));
+    }
+    // 2g. Contiguous 3D slice `[2, 8, 128]` -> `[1, 4, 128]` starting `[1, 2, 0]` (`offset = 2560 B % 256 == 0`).
+    {
+        let mut m = Maker::new(70);
+        let src = m.param(Element::Bf16, &[2, 8, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(
+            0,
+            Op::Slice { start: vec![1, 2, 0], stride: vec![1, 1, 1] },
+            &[src],
+            (Element::Bf16, &[1, 4, 128]),
+        );
+        let r = m.op(0, Op::Reshape, &[sl], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), r, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[r, w], vec![y, msq]);
+        check_stays_row_norm("contiguous 3D ALIGN-aligned slice", m.returns(&[y]));
+    }
+    // 2h. Explicit launch overrides (`threads_per_block`, `uses_pdl`) on a strided slice stay on `rime.row_norm_fwd`.
+    for (label, attr) in [
+        ("explicit threads_per_block override", ("threads_per_block", Setting::Integer(256))),
+        ("explicit uses_pdl override", ("uses_pdl", Setting::Bool(true))),
+    ] {
+        let mut m = Maker::new(71);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.push((attr.0.into(), attr.1));
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm(label, m.returns(&[y]));
+    }
+    // 2i. Malformed `rime.row_norm_fwd` (missing required `kind` attr) on a strided slice is still declined.
+    {
+        let mut m = Maker::new(72);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.retain(|(k, _)| k != "kind");
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        assert!(
+            compile(m.returns(&[y]), &opts, &b300_target).is_err(),
+            "missing required kind attr on strided rime.row_norm_fwd must still be declined by Stage 4"
+        );
+    }
+}
+
+/// Runs `partition -> simplify -> frames -> Fuser::frame` on `program` for `target`, returning the
+/// fused main `Frame` for structural inspection of `Doing::Loops` parts without duplicating setup.
+fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)]) -> crate::frames::Frame {
+    let opts = Options::default();
+    let loop_target = rime_xla::loops::LoopTarget::new(
+        target.device.as_ref().expect("target device"),
+        target.sku().as_deref(),
+    )
+    .expect("loop target");
+    let mut local = crate::partition::partition(program, &opts, target, true).expect("partition");
+    crate::simplify::simplify(&mut local.program).expect("simplify");
+    let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+    let mut fresh = HashMap::new();
+    let main = crate::frames::frames(
+        &mut local,
+        &hosted,
+        Some(loop_target.parallelism()),
+        (target, false),
+        &mut without,
+        &mut declined,
+        &mut refused,
+    )
+    .expect("frames");
+    let viewable: HashSet<Value> = main.args.iter().copied().collect();
+    let constants = crate::flat::constants(&local.program);
+    let aliases: Vec<(Value, Value)> = donated
+        .iter()
+        .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
+        .collect();
+    let mut fuser = Fuser {
+        program: &mut local.program,
+        parallel: loop_target.parallelism(),
+        views: Views::default(),
+        constants,
+        viewable: &viewable,
+        updated: HashMap::new(),
+        refused: BTreeSet::new(),
+        hosted: &hosted,
+        fresh: &mut fresh,
+    };
+    fuser.frame(main, &aliases)
+}
+
+/// Standalone and consumer-fused zero-interior `Op::Pad` (including negative truncating `low`,
+/// innermost-axis vocab/feature padding, and outer-axis row padding) split into separate aligned
+/// data and zero-read pad parts so loads and stores stay 16-byte vectorized with exact Host parity.
+#[test]
+fn pad_splits_into_vectorized_data_and_zero_read_pad_parts() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300 = Target::cuda_offline("b300:1", &[]).expect("b300");
+    let fused_loops = |program: &Program| -> Vec<rime_xla::loops::Loops> {
+        fuse_main_frame(program, &b300, &[])
+            .work
+            .into_iter()
+            .filter_map(|w| match w.doing {
+                crate::frames::Doing::Loops(loops) => Some(*loops),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Standalone innermost-axis BF16 pad `[32, 64] -> [32, 80]` (`low=[0, 8], high=[0, 8]`)
+    //    splits into 3 aligned parts (`[8, 64, 8]`): zero `Node::Start` in any part, zero loads
+    //    of `x` in the two pad strips, and full 16B alignment on the data strip.
+    {
+        let mut m = Maker::new(81);
+        let x = m.param(Element::Bf16, &[32, 64]);
+        let pad_v = m.param(Element::Bf16, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, 8], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::Bf16, &[32, 80]),
+        );
+        let prog = m.returns(&[padded]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 3, "innermost Pad [32,64]->[32,80] must split into 3 parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Start { .. }))),
+            "split Pad must eliminate all Start::Padded clamps"
+        );
+        let pad_only_parts = loops[0]
+            .parts
+            .iter()
+            .filter(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Load { input, .. } if loops[0].inputs[*input].count > 1)))
+            .count();
+        assert_eq!(pad_only_parts, 2, "both low and high pad strips must read zero elements from x");
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(launch_names(&compiled), vec!["loops"]);
+        assert_eq!(found, wanted, "innermost-axis Pad [32,64]->[32,80] must match Host");
+    }
+
+    // 2. Consumer-fused `Convert(Pad(x))` with negative truncating `low = [0, -8]` on `[16, 72]`
+    //    BF16 -> `[16, 80]` F32 splits `[0..64)` data + `[64..80)` pad in one vectorized launch.
+    {
+        let mut m = Maker::new(82);
+        let x = m.param(Element::Bf16, &[16, 72]);
+        let pad_v = m.param(Element::Bf16, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, -8], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::Bf16, &[16, 80]),
+        );
+        let wide = m.op(0, Op::Convert, &[padded], (Element::F32, &[16, 80]));
+        let prog = m.returns(&[wide]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 2, "fused Convert(Pad) with negative low must split into 2 parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Start { .. }))),
+            "fused Convert(Pad) must eliminate Start::Padded"
+        );
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(launch_names(&compiled), vec!["loops"]);
+        assert_eq!(found, wanted, "fused Convert(Pad) with negative low must match Host");
+    }
+
+    // 3. Standalone outer-axis pad `[32, 64] -> [48, 64]` (`low=[8, 0], high=[8, 0]`) splits into
+    //    3 parts so padded rows read zero elements from `x`, and misaligned innermost pad `[16, 63] ->
+    //    [16, 64]` still executes bit-exact without breaking store alignment.
+    {
+        let mut m = Maker::new(83);
+        let x = m.param(Element::F32, &[32, 64]);
+        let pad_v = m.param(Element::F32, &[]);
+        let out_outer = m.op(
+            0,
+            Op::Pad { low: vec![8, 0], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::F32, &[48, 64]),
+        );
+        let x_odd = m.param(Element::Bf16, &[16, 63]);
+        let pad_h = m.param(Element::Bf16, &[]);
+        let out_odd = m.op(
+            0,
+            Op::Pad { low: vec![0, 0], interior: vec![0, 0] },
+            &[x_odd, pad_h],
+            (Element::Bf16, &[16, 64]),
+        );
+        let prog = m.returns(&[out_outer, out_odd]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(
+            loops[0].parts.len(),
+            4,
+            "outer-axis Pad must split into 3 parts while misaligned odd-innermost Pad stays 1 part"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "outer-axis and odd-innermost Pad must match Host");
+    }
+}
+
+/// StableHLO `Op::Transpose` (pure batched `[3, 50, 40] -> [3, 40, 50]`, `NCHW -> NHWC`, and
+/// fused `Convert(Transpose) + bias`) lowers through Stage 6 into coalesced bank-conflict-free
+/// tiled SMEM `rime_loops` (`smem_bytes == 4224`, `bar.sync 0`) with exact Host parity.
+#[test]
+fn tiled_transpose_lowers_pure_and_fused_stablehlo_transposes_through_smem() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let mut m = Maker::new(73);
+    let x = m.param(Element::Bf16, &[3, 50, 40]);
+    let t_batched = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[x], (Element::Bf16, &[3, 40, 50]));
+
+    let w = m.param(Element::Bf16, &[96, 64]);
+    let bias = m.param(Element::F32, &[96]);
+    let wt = m.op(0, Op::Transpose { dims: vec![1, 0] }, &[w], (Element::Bf16, &[64, 96]));
+    let wt32 = m.op(0, Op::Convert, &[wt], (Element::F32, &[64, 96]));
+    let bias_b = m.op(0, Op::Broadcast { dims: vec![1] }, &[bias], (Element::F32, &[64, 96]));
+    let fused = m.op(0, Op::Binary(Binary::Add), &[wt32, bias_b], (Element::F32, &[64, 96]));
+
+    let nchw = m.param(Element::F32, &[2, 32, 8, 8]);
+    let nhwc = m.op(0, Op::Transpose { dims: vec![0, 2, 3, 1] }, &[nchw], (Element::F32, &[2, 8, 8, 32]));
+
+    let prog = m.returns(&[t_batched, fused, nhwc]);
+    let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+    let launches: Vec<_> = compiled
+        .steps
+        .iter()
+        .flat_map(|s| match &s.action {
+            Action::Launch(k) => k.launches.iter().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(!launches.is_empty());
+    assert!(
+        launches.iter().all(|l| l.code.abi.smem_bytes == 4224),
+        "all three transposes must lower to 4224 B tiled SMEM loops"
+    );
+    assert_eq!(found, wanted, "tiled SMEM StableHLO transposes must match Host bit-for-bit");
+}
+
+/// Small zero-seeded and splat-seeded in-place `Op::Scatter` chains (such as MoE inverse-perm
+/// scatter after routing) inline their fill directly into a single-block `Doing::Phases` launch
+/// with zero `Action::Zero` memset launches and zero materialized constant buffer reads.
+#[test]
+fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let scatter_unique = Op::Scatter(Scatter {
+        unique: true,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: None,
+    });
+    let scatter_add = Op::Scatter(Scatter {
+        unique: false,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: Some(Binary::Add),
+    });
+
+    // 1. Two small `Scatter`s sharing one zero splat constant (so `initial_zeros` emits
+    //    `Doing::Zero` for each): a partial bijective `unique: true` scatter (`64` rows into
+    //    `128` destinations leaving 64 untouched `0` slots observable) and a `unique: false`
+    //    atomic-add scatter. Each `Zero + Scatter` collapses into `Doing::Phases` with zero
+    //    `Action::Zero` steps and exact Host parity.
+    {
+        let mut m = Maker::new(91);
+        let key_a = m.param(Element::S32, &[]);
+        let idx_b = m.param(Element::S32, &[128, 1]);
+        let upd_a = m.param(Element::S32, &[64]);
+        let upd_b = m.param(Element::S32, &[128]);
+        let zeros = m.splat(0, Element::S32, &[128], 0);
+        let mask_scalar = m.splat(0, Element::S32, &[], 127);
+        let key_m = m.op(0, Op::Binary(Binary::And), &[key_a, mask_scalar], (Element::S32, &[]));
+        let key_b = m.op(0, Op::Broadcast { dims: vec![] }, &[key_m], (Element::S32, &[64, 1]));
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[64, 1]));
+        // `iota(64) ^ (key & 127)` maps 64 distinct indices into `0..128`, leaving 64 untouched 0s.
+        let idx_a_m = m.op(0, Op::Binary(Binary::Xor), &[iota, key_b], (Element::S32, &[64, 1]));
+        let mask_vec = m.splat(0, Element::S32, &[128, 1], 127);
+        let idx_b_m = m.op(0, Op::Binary(Binary::And), &[idx_b, mask_vec], (Element::S32, &[128, 1]));
+        let out_a = m.op(0, scatter_unique.clone(), &[zeros, idx_a_m, upd_a], (Element::S32, &[128]));
+        let out_b = m.op(0, scatter_add, &[zeros, idx_b_m, upd_b], (Element::S32, &[128]));
+        let prog = m.returns(&[out_a, out_b]);
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(
+            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "small zero-seeded Scatters must inline fill into Phases with zero Action::Zero"
+        );
+        assert!(
+            compiled.steps.len() <= 2,
+            "shared zero-seeded small Scatters should fuse into <= 2 launches, got {}",
+            compiled.steps.len()
+        );
+        assert_eq!(found, wanted, "inlined zero-seeded Scatters must match Host");
+    }
+
+    // 2. Two partial bijective `Scatter`s (`32` rows into `64` destinations, leaving 32 observable
+    //    `-1` slots in each) sharing one `-1` splat seed (plus returning the seed itself): the
+    //    first update cannot overwrite the shared seed and uses a zero-read `splat_of(-1)` phase
+    //    instead of `copy_of` reading the materialized seed buffer from HBM.
+    {
+        let mut m = Maker::new(92);
+        let key_a = m.param(Element::S32, &[]);
+        let key_b = m.param(Element::S32, &[]);
+        let upd_a = m.param(Element::S32, &[32]);
+        let upd_b = m.param(Element::S32, &[32]);
+        let minus_one = m.splat(0, Element::S32, &[64], -1);
+        let mask = m.splat(0, Element::S32, &[], 63);
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[32, 1]));
+        let idx_for = |m: &mut Maker, key: Value| {
+            let km = m.op(0, Op::Binary(Binary::And), &[key, mask], (Element::S32, &[]));
+            let kb = m.op(0, Op::Broadcast { dims: vec![] }, &[km], (Element::S32, &[32, 1]));
+            m.op(0, Op::Binary(Binary::Xor), &[iota, kb], (Element::S32, &[32, 1]))
+        };
+        let idx_a = idx_for(&mut m, key_a);
+        let idx_b = idx_for(&mut m, key_b);
+        let out_a = m.op(0, scatter_unique.clone(), &[minus_one, idx_a, upd_a], (Element::S32, &[64]));
+        let out_b = m.op(0, scatter_unique, &[minus_one, idx_b, upd_b], (Element::S32, &[64]));
+        let prog = m.returns(&[minus_one, out_a, out_b]);
+        let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+        let frame = fuse_main_frame(&prog, &target, &[]);
+        assert_eq!(frame.work.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases work item");
+        let Doing::Phases(phases) = &frame.work[0].doing else {
+            panic!("expected Doing::Phases for shared -1 partial Scatters");
+        };
+        let zero_read_fills = phases
+            .phases
+            .iter()
+            .filter(|p| {
+                p.inputs.is_empty()
+                    && p.parts.iter().all(|part| part.nodes.iter().all(|n| matches!(n, loops::Node::Const(..))))
+            })
+            .count();
+        assert_eq!(
+            zero_read_fills, 3,
+            "returned -1 seed and both partial Scatter copies must all be 0-input Const fills (zero seed buffer reads)"
+        );
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(compiled.steps.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases launch");
+        assert!(
+            compiled.tensors.iter().all(|t| t.constant.is_none()),
+            "shared -1 splat Scatters must not materialize a constant buffer in HBM"
+        );
+        assert_eq!(found, wanted, "shared -1 partial Scatters must match Host (including 32 untouched -1 slots)");
+        let minus_one_bytes = (-1i32).to_le_bytes();
+        assert!(
+            found[0][1].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            "out_a must retain at least 32 untouched -1 slots"
+        );
+        assert!(
+            found[0][2].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            "out_b must retain at least 32 untouched -1 slots"
+        );
+    }
+}
+
+/// Folding `Open` parts split along their innermost own axis when asking for an `Op::Concatenate`
+/// (e.g. merged Q+K RMSNorm `Reduce(Concat(Q, K, dim=2), dim=3)`) or zero-interior `Op::Pad`
+/// (e.g. padded row reduction `Reduce(Pad(x), dim=last)`), eliminating `Start::Padded` / `Select`
+/// and dead-branch reads inside the fold loop while matching Host bit-for-bit.
+#[test]
+fn folding_parts_split_inner_own_concat_and_pad_without_select_or_padded_reads() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+    let fused_loops = |prog: &Program| -> Vec<Loops> {
+        fuse_main_frame(prog, &target, &[])
+            .work
+            .into_iter()
+            .filter_map(|w| match w.doing {
+                Doing::Loops(loops) => Some(*loops),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. `Reduce(Add, dim=3)` over `Concat(Q:[4, 1, 16, 128], K:[4, 1, 4, 128], dim=2)` splits
+    //    into 2 direct warp-fold parts (`[4, 1, 16]` reading Q, `[4, 1, 4]` reading K) with zero
+    //    `Select` and zero `Start` nodes inside the fold loop.
+    {
+        let mut m = Maker::new(93);
+        let q = m.param(Element::Bf16, &[4, 1, 16, 128]);
+        let k = m.param(Element::Bf16, &[4, 1, 4, 128]);
+        let cat = m.op(0, Op::Concatenate { dim: 2 }, &[q, k], (Element::Bf16, &[4, 1, 20, 128]));
+        let cat_f = m.op(0, Op::Convert, &[cat], (Element::F32, &[4, 1, 20, 128]));
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[cat_f, cat_f], (Element::F32, &[4, 1, 20, 128]));
+        let sum = m.reduce(0, sq, &[3], Binary::Add, 0);
+        let prog = m.returns(&[sum]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 2, "Concat-fed warp fold must split into Q and K parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, loops::Node::Select(..) | loops::Node::Start { .. }))),
+            "split Concat warp fold must emit zero Select/Start nodes"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "split Concat warp fold must match Host");
+    }
+
+    // 2. `Reduce(Add, dim=2)` over `Pad(x:[4, 12, 128], low=[0, 2, 0], high=[0, 2, 0])` splits
+    //    into 3 warp-fold parts so the 2 low-pad and 2 high-pad rows emit zero loads from `x`.
+    {
+        let mut m = Maker::new(94);
+        let x = m.param(Element::F32, &[4, 12, 128]);
+        let pad_v = m.param(Element::F32, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, 2, 0], interior: vec![0, 0, 0] },
+            &[x, pad_v],
+            (Element::F32, &[4, 16, 128]),
+        );
+        let sum = m.reduce(0, padded, &[2], Binary::Add, 0);
+        let prog = m.returns(&[sum]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 3, "Pad-fed warp fold must split into low/data/high parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, loops::Node::Select(..) | loops::Node::Start { .. }))),
+            "split Pad warp fold must emit zero Select/Start nodes"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "split Pad warp fold must match Host");
+    }
 }

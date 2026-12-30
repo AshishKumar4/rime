@@ -253,22 +253,136 @@ enum IdentityRewrite {
     Const(Literal, Vec<Value>),
 }
 
-/// Recognizes bit-exact integer/`Pred` algebraic identities and value-exact (`!bit_observed`)
-/// floating-point multiplicative identities (`* 1.0`, `/ 1.0`).
-fn algebraic_identity(
+/// Reads the integer value of a splat constant `v` when known and integer-typed.
+fn splat_int_val(program: &Program, known: &HashMap<Value, Literal>, v: Value) -> Option<i128> {
+    let lit = known.get(&v)?;
+    let el = program.values[v].element;
+    (lit.splat && el.is_integer()).then(|| Number::read(el, &lit.bytes).integer(el))
+}
+
+/// Evaluates `x <op> rhs` when `x` is a provably non-negative signed integer (`x >= 0`).
+const fn compare_nonneg(op: Compare, rhs: i128) -> Option<bool> {
+    match op {
+        Compare::Lt if rhs <= 0 => Some(false),
+        Compare::Ge if rhs <= 0 => Some(true),
+        Compare::Le if rhs < 0 => Some(false),
+        Compare::Gt if rhs < 0 => Some(true),
+        Compare::Eq if rhs < 0 => Some(false),
+        Compare::Ne if rhs < 0 => Some(true),
+        _ => None,
+    }
+}
+
+const fn flip_compare(op: Compare) -> Compare {
+    match op {
+        Compare::Lt => Compare::Gt,
+        Compare::Le => Compare::Ge,
+        Compare::Gt => Compare::Lt,
+        Compare::Ge => Compare::Le,
+        Compare::Eq => Compare::Eq,
+        Compare::Ne => Compare::Ne,
+    }
+}
+
+/// Records signed-integer results of `node` that are mathematically guaranteed `>= 0`
+/// (ignoring overflow-prone ops like `Add`/`Multiply`/`Abs` and divide-by-zero).
+fn record_nonneg(
     program: &Program,
     node: &Node,
     known: &HashMap<Value, Literal>,
-    nots: &HashMap<Value, Value>,
-    bit_observed: &HashSet<Value>,
+    nonneg: &mut HashSet<Value>,
+) {
+    if matches!(node.op, Op::Barrier) {
+        for (&op, &res) in node.operands.iter().zip(&node.results) {
+            if nonneg.contains(&op) {
+                nonneg.insert(res);
+            }
+        }
+        return;
+    }
+    let [dst] = node.results[..] else { return };
+    let dst_shape = &program.values[dst];
+    let dst_el = dst_shape.element;
+    if !dst_el.is_signed() {
+        return;
+    }
+    let Some(max_signed) = dst_el.most() else { return };
+    let is_nonneg = match (&node.op, &node.operands[..]) {
+        (Op::Constant(lit), []) => {
+            lit.splat && Number::read(dst_el, &lit.bytes).integer(dst_el) >= 0
+        }
+        (Op::Iota { dim }, []) => {
+            let ext = dst_shape.dims[*dim];
+            ext == 0 || i128::from(ext - 1) <= max_signed
+        }
+        (
+            Op::Reshape
+            | Op::Broadcast { .. }
+            | Op::Transpose { .. }
+            | Op::Slice { .. }
+            | Op::Reverse { .. }
+            | Op::Place(_)
+            | Op::Same,
+            &[src],
+        ) => program.values[src].element == dst_el && nonneg.contains(&src),
+        (Op::Gather(_), &[src, _]) => program.values[src].element == dst_el && nonneg.contains(&src),
+        (Op::DynamicSlice, [src, ..]) => program.values[*src].element == dst_el && nonneg.contains(src),
+        (Op::Concatenate { .. }, ops) => ops
+            .iter()
+            .all(|v| program.values[*v].count() == 0 || nonneg.contains(v)),
+        (Op::Pad { .. }, &[src, pad_val]) => nonneg.contains(&src) && nonneg.contains(&pad_val),
+        (Op::Select, &[_, yes, no]) => nonneg.contains(&yes) && nonneg.contains(&no),
+        (Op::DynamicUpdateSlice, [base, upd, ..]) => nonneg.contains(base) && nonneg.contains(upd),
+        (Op::Scatter(s), &[base, _, upd]) => s.by.is_none() && nonneg.contains(&base) && nonneg.contains(&upd),
+        (Op::Binary(Binary::Maximum | Binary::And), &[a, b]) => nonneg.contains(&a) || nonneg.contains(&b),
+        (Op::Binary(Binary::Minimum | Binary::Or | Binary::Xor), &[a, b]) => {
+            nonneg.contains(&a) && nonneg.contains(&b)
+        }
+        (Op::Binary(Binary::ShiftRightArithmetic), &[a, _]) => nonneg.contains(&a),
+        (Op::Binary(Binary::ShiftRightLogical), &[a, b]) => {
+            nonneg.contains(&a) || splat_int_val(program, known, b).is_some_and(|k| k >= 1)
+        }
+        (Op::Binary(Binary::Divide), &[a, b]) => {
+            nonneg.contains(&a) && splat_int_val(program, known, b).is_some_and(|d| d > 0)
+        }
+        (Op::Binary(Binary::Remainder), &[a, _]) => nonneg.contains(&a),
+        (Op::Unary(Unary::Popcnt | Unary::LeadingZeros), &[_]) => i128::from(dst_el.width()) <= max_signed,
+        (Op::Unary(Unary::Sign), &[a]) => nonneg.contains(&a),
+        (Op::Convert, &[src]) => {
+            let src_el = program.values[src].element;
+            src_el == Element::Pred || (dst_el.holds(src_el) && (!src_el.is_signed() || nonneg.contains(&src)))
+        }
+        _ => false,
+    };
+    if is_nonneg {
+        nonneg.insert(dst);
+    }
+}
+
+/// Read-only per-body facts consulted by [`algebraic_identity`].
+struct IdentityCtx<'a> {
+    known: &'a HashMap<Value, Literal>,
+    unaries: &'a HashMap<Value, (Unary, Value)>,
+    nonneg: &'a HashSet<Value>,
+    rems: &'a HashMap<Value, Value>,
+    ne_preds: &'a HashMap<Value, (Value, i128)>,
+    hosted: &'a HashSet<Value>,
+    bit_observed: &'a HashSet<Value>,
+}
+
+/// Recognizes bit-exact integer/`Pred` algebraic identities, bit-exact unary involutions/
+/// idempotences (`Not(Not)`, `Negate(Negate)`, `Abs(Abs)`), signed non-negative comparisons,
+/// and value-exact (`!bit_observed`) floating-point identities (`* 1.0`, `/ 1.0`, `Negate(Negate)`, `Abs(Abs)`).
+fn algebraic_identity(
+    program: &Program,
+    node: &Node,
+    ctx: &IdentityCtx<'_>,
 ) -> Option<IdentityRewrite> {
+    let IdentityCtx { known, unaries, nonneg, rems, ne_preds, hosted, bit_observed } = *ctx;
     let [dst] = node.results[..] else { return None };
     let dst_el = program.values[dst].element;
-    let int_val = |v: Value| {
-        let lit = known.get(&v)?;
-        (lit.splat && program.values[v].element.is_integer())
-            .then(|| Number::read(program.values[v].element, &lit.bytes).integer(program.values[v].element))
-    };
+    let same_space = |orig: Value| hosted.contains(&dst) == hosted.contains(&orig);
+    let int_val = |v: Value| splat_int_val(program, known, v);
     let bool_val = |v: Value| {
         let lit = known.get(&v)?;
         (lit.splat && program.values[v].element == Element::Pred).then(|| lit.bytes[0] != 0)
@@ -280,8 +394,27 @@ fn algebraic_identity(
         })
     };
     match (&node.op, &node.operands[..]) {
-        (Op::Unary(Unary::Not), &[x]) if dst_el == Element::Pred => {
-            nots.get(&x).map(|&orig| IdentityRewrite::Forward(orig, Vec::new()))
+        (Op::Unary(Unary::Not), &[x]) if dst_el == Element::Pred || dst_el.is_integer() => {
+            match unaries.get(&x) {
+                Some(&(Unary::Not, orig)) if same_space(orig) => Some(IdentityRewrite::Forward(orig, Vec::new())),
+                _ => None,
+            }
+        }
+        (Op::Unary(Unary::Negate), &[x])
+            if dst_el.is_integer() || (dst_el.class() == Class::Float && !bit_observed.contains(&dst)) =>
+        {
+            match unaries.get(&x) {
+                Some(&(Unary::Negate, orig)) if same_space(orig) => Some(IdentityRewrite::Forward(orig, Vec::new())),
+                _ => None,
+            }
+        }
+        (Op::Unary(Unary::Abs), &[x])
+            if dst_el.is_integer() || (dst_el.class() == Class::Float && !bit_observed.contains(&dst)) =>
+        {
+            match unaries.get(&x) {
+                Some(&(Unary::Abs, _)) if same_space(x) => Some(IdentityRewrite::Forward(x, Vec::new())),
+                _ => None,
+            }
         }
         (Op::Select, &[p, yes, no])
             if dst_el == Element::Pred && program.values[p].dims == program.values[dst].dims =>
@@ -299,6 +432,20 @@ fn algebraic_identity(
             let truth = matches!(op, Compare::Eq | Compare::Le | Compare::Ge);
             Some(IdentityRewrite::Const(splat_lit(Element::Pred, i64::from(truth)), vec![a]))
         }
+        (Op::Compare(op), &[a, b]) if program.values[a].element.is_signed() => {
+            let truth = if nonneg.contains(&a)
+                && let Some(rhs) = int_val(b)
+            {
+                compare_nonneg(*op, rhs)
+            } else if nonneg.contains(&b)
+                && let Some(lhs) = int_val(a)
+            {
+                compare_nonneg(flip_compare(*op), lhs)
+            } else {
+                None
+            };
+            truth.map(|t| IdentityRewrite::Const(splat_lit(Element::Pred, i64::from(t)), vec![a, b]))
+        }
         (Op::Binary(op), &[a, b]) if dst_el.is_integer() => match op {
             Binary::Add | Binary::Or | Binary::Xor if int_val(b) == Some(0) => {
                 Some(IdentityRewrite::Forward(a, vec![b]))
@@ -314,13 +461,19 @@ fn algebraic_identity(
             Binary::Multiply if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
             Binary::Multiply if int_val(a) == Some(1) => Some(IdentityRewrite::Forward(b, vec![a])),
             Binary::Divide if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
+            Binary::Divide if int_val(a) == Some(0) && int_val(b).is_some_and(|d| d != 0) => {
+                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+            }
+            Binary::Remainder if int_val(b) == Some(1) || int_val(a) == Some(0) => {
+                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+            }
             Binary::Multiply | Binary::And if int_val(a) == Some(0) || int_val(b) == Some(0) => {
                 Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
             }
             Binary::And | Binary::Or | Binary::Maximum | Binary::Minimum if a == b => {
                 Some(IdentityRewrite::Forward(a, Vec::new()))
             }
-            Binary::Subtract | Binary::Xor if a == b => {
+            Binary::Subtract | Binary::Xor | Binary::Remainder if a == b => {
                 Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a]))
             }
             _ => None,
@@ -329,6 +482,24 @@ fn algebraic_identity(
             Binary::And if bool_val(b) == Some(true) => Some(IdentityRewrite::Forward(a, vec![b])),
             Binary::And if bool_val(a) == Some(true) => Some(IdentityRewrite::Forward(b, vec![a])),
             Binary::And if bool_val(a) == Some(false) || bool_val(b) == Some(false) => {
+                Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
+            }
+            // For signed `x >= 0`, `Sign(x) != +1` holds iff `x == 0`, which implies both `x == 0`
+            // and `Remainder(x, d) == 0`. Collapses JAX `floor_divide(nonneg, pos)` -> `Divide`
+            // and `mod(nonneg, pos)` -> `Remainder` across KV-cache and MoE indexing.
+            Binary::And if {
+                let is_zero_contradiction = |p: Value, q: Value| -> bool {
+                    let Some(&(lhs_p, 1)) = ne_preds.get(&p) else { return false };
+                    let Some(&(Unary::Sign, x)) = unaries.get(&lhs_p) else { return false };
+                    if !nonneg.contains(&x) {
+                        return false;
+                    }
+                    let Some(&(r, 0)) = ne_preds.get(&q) else { return false };
+                    r == x || rems.get(&r) == Some(&x)
+                };
+                is_zero_contradiction(a, b) || is_zero_contradiction(b, a)
+            } =>
+            {
                 Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
             }
             Binary::Or | Binary::Xor if bool_val(b) == Some(false) => Some(IdentityRewrite::Forward(a, vec![b])),
@@ -880,6 +1051,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
     let mut known: HashMap<Value, Literal> = HashMap::new();
+    let mut nonneg: HashSet<Value> = HashSet::new();
     let mut pre_known: HashMap<Value, Literal> = HashMap::new();
     let mut pure_operands: HashMap<Value, Vec<Value>> = HashMap::new();
     let mut barrier_peers: HashMap<Value, Vec<Value>> = HashMap::new();
@@ -1006,13 +1178,17 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut bodies = BodyInterner::default();
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut broadcasts: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
-        let mut nots: HashMap<Value, Value> = HashMap::new();
+        let mut unaries: HashMap<Value, (Unary, Value)> = HashMap::new();
+        let mut rems: HashMap<Value, Value> = HashMap::new();
+        let mut ne_preds: HashMap<Value, (Value, i128)> = HashMap::new();
         let mut converts: HashMap<Value, Value> = HashMap::new();
         let mut same_bytes: HashMap<Value, Value> = HashMap::new();
         let mut concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
         let mut slices: HashMap<Value, (Value, Vec<u64>, Vec<u64>)> = HashMap::new();
+        let mut pads: HashMap<Value, (Value, Value, Vec<i64>, Vec<u64>)> = HashMap::new();
         let mut duses: HashMap<Value, (Value, Value, Vec<u64>)> = HashMap::new();
         let mut reverses: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
+        let mut rev_defs: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut prefix_reshapes: HashMap<Value, (Value, usize)> = HashMap::new();
         let mut fenced_banks: HashMap<Value, Vec<(Value, Vec<u64>)>> = HashMap::new();
         let mut gather_defs: HashMap<Value, Node> = HashMap::new();
@@ -1027,10 +1203,12 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 seen.clear();
                 transposes.clear();
                 broadcasts.clear();
-                nots.clear();
+                unaries.clear();
                 converts.clear();
                 same_bytes.clear();
                 slices.clear();
+                pads.clear();
+                rev_defs.clear();
                 gather_defs.clear();
                 gather_memo.clear();
                 // Decompose any pure disjoint full-coverage dim-0 DUS or `Concatenate` bank fenced
@@ -1147,6 +1325,82 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 node.op = Op::transpose(composed, &program.values[orig].dims);
                 node.operands[0] = orig;
             }
+            // Fold `Transpose(Broadcast(orig, bdims), perm)` into one monotone `Broadcast` when
+            // the permuted broadcast dimensions remain strictly increasing (or cancel to `orig`).
+            if let (Op::Transpose { dims: outer }, &[mid], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && let Some((orig, bdims)) = broadcasts.get(&mid).cloned()
+                && hosted.contains(&dst) == hosted.contains(&orig)
+            {
+                let mut inv = vec![0usize; outer.len()];
+                for (i, &d) in outer.iter().enumerate() {
+                    inv[d] = i;
+                }
+                let new_bdims: Vec<usize> = bdims.iter().map(|&d| inv[d]).collect();
+                if new_bdims.windows(2).all(|w| w[0] < w[1]) {
+                    if program.values[orig].dims == program.values[dst].dims
+                        && new_bdims.iter().copied().eq(0..program.values[orig].dims.len())
+                    {
+                        record_same(dst, orig, &mut same, &mut order_dependent);
+                        continue;
+                    }
+                    node.op = Op::Broadcast { dims: new_bdims };
+                    node.operands = vec![orig];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                }
+            }
+            // Simplify `Reverse`: drop size-0/1 axes, cancel/compose `Reverse(Reverse)` via axis
+            // symmetric difference, and drop axes invariant under `Op::Broadcast`.
+            if let (Op::Reverse { dims }, &[src], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+            {
+                let mut cur = src;
+                let mut cur_dims: Vec<usize> = dims
+                    .iter()
+                    .copied()
+                    .filter(|&d| program.values[dst].dims[d] > 1)
+                    .collect();
+                let mut changed = cur_dims.len() != dims.len();
+                if let Some((orig, inner)) = rev_defs.get(&cur).cloned()
+                    && hosted.contains(&dst) == hosted.contains(&orig)
+                {
+                    let mut merged: Vec<usize> = Vec::with_capacity(cur_dims.len() + inner.len());
+                    for d in inner.into_iter().chain(cur_dims) {
+                        if let Some(pos) = merged.iter().position(|&x| x == d) {
+                            merged.swap_remove(pos);
+                        } else if program.values[dst].dims[d] > 1 {
+                            merged.push(d);
+                        }
+                    }
+                    merged.sort_unstable();
+                    cur = orig;
+                    cur_dims = merged;
+                    changed = true;
+                }
+                if let Some((orig, bdims)) = broadcasts.get(&cur)
+                    && hosted.contains(&dst) == hosted.contains(orig)
+                {
+                    let before = cur_dims.len();
+                    cur_dims.retain(|&d| {
+                        bdims
+                            .iter()
+                            .enumerate()
+                            .any(|(k, &bd)| bd == d && program.values[*orig].dims[k] > 1)
+                    });
+                    changed |= cur_dims.len() != before;
+                }
+                if cur_dims.is_empty() {
+                    record_same(dst, cur, &mut same, &mut order_dependent);
+                    continue;
+                }
+                if changed {
+                    node.op = Op::Reverse { dims: cur_dims };
+                    node.operands = vec![cur];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                }
+            }
             // Fold explicit operand `Op::Transpose` directly into tensor-core `Op::Dot` when the
             // resulting contraction preserves output free-dimension order and lands natively in a
             // tensor-core kernel (`rime.gemm`, `rime.batched_gemm`, `rime.syrk`, or 1-group
@@ -1201,6 +1455,36 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     }
                 }
             }
+            // Canonicalize `Select(Not(p), yes, no)` -> `Select(p, no, yes)` before constant/
+            // identical-arm elimination and CSE so negated predicates do not split CSE or leak `Not`.
+            if let (Op::Select, [predicate, yes, no]) = (&node.op, &node.operands[..])
+                && let Some(&(Unary::Not, orig_p)) = unaries.get(predicate)
+                && hosted.contains(predicate) == hosted.contains(&orig_p)
+            {
+                node.operands = vec![orig_p, *no, *yes];
+                mark_order_dependent(&node, &mut order_dependent);
+                record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+            }
+            // Strip redundant `Negate` inside `Abs(Negate(x))` -> `Abs(x)` (bit-exact on integers,
+            // value-exact on `!bit_observed` floats/complex) so `Abs(Negate(Abs(y)))` also folds.
+            if let (Op::Unary(Unary::Abs), &[x], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && (program.values[dst].element.is_integer()
+                    || (program.values[dst].element.class() == Class::Float && !bit_observed.contains(&dst)))
+                && let Some(&(Unary::Negate, orig)) = unaries.get(&x)
+                && hosted.contains(&dst) == hosted.contains(&orig)
+            {
+                node.operands = vec![orig];
+                mark_order_dependent(&node, &mut order_dependent);
+                record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+            }
+            // Fold size-1 `Op::Iota { dim }` directly into splat zero (`0` / `+0.0`).
+            if let (Op::Iota { dim }, [], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && program.values[dst].dims[*dim] == 1
+                && program.values[dst].count() > 0
+            {
+                let lit = Literal { bytes: vec![0; program.values[dst].element.bytes()], splat: true };
+                node.op = Op::Constant(lit);
+            }
             // An optimizer may select a whole parameter bank against its old value. A
             // uniform predicate or identical alternatives need no data from the other arm.
             // Resolve the name here, before donation and before the last-use analysis.
@@ -1232,8 +1516,17 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     continue;
                 }
             }
-            // Bit-exact integer/`Pred` identities and value-exact (`!bit_observed`) float `* 1` / `/ 1`.
-            if let Some(rewrite) = algebraic_identity(program, &node, &known, &nots, &bit_observed) {
+            // Bit-exact integer/`Pred` identities and value-exact (`!bit_observed`) float identities.
+            let id_ctx = IdentityCtx {
+                known: &known,
+                unaries: &unaries,
+                nonneg: &nonneg,
+                rems: &rems,
+                ne_preds: &ne_preds,
+                hosted: &hosted,
+                bit_observed: &bit_observed,
+            };
+            if let Some(rewrite) = algebraic_identity(program, &node, &id_ctx) {
                 let dst = node.results[0];
                 match rewrite {
                     IdentityRewrite::Forward(value, discarded) => {
@@ -1336,6 +1629,24 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
                 }
             }
+            // Collapse `Reshape(Broadcast(scalar, []))` directly into `Broadcast(scalar, [])`
+            // (or `scalar` when 0-D) so downstream broadcast rules still see the scalar source.
+            if let (Op::Reshape, &[mid], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && let Some((orig, bdims)) = broadcasts.get(&mid)
+                && bdims.is_empty()
+                && program.values[*orig].dims.is_empty()
+                && hosted.contains(&dst) == hosted.contains(orig)
+            {
+                let orig = *orig;
+                if program.values[dst].dims.is_empty() {
+                    record_same(dst, orig, &mut same, &mut order_dependent);
+                    continue;
+                }
+                node.op = Op::Broadcast { dims: Vec::new() };
+                node.operands = vec![orig];
+                mark_order_dependent(&node, &mut order_dependent);
+                record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+            }
             // Compose back-to-back `Op::Broadcast` into one direct broadcast.
             if let (Op::Broadcast { dims: outer }, &[mid], &[dst]) =
                 (&node.op, &node.operands[..], &node.results[..])
@@ -1360,18 +1671,83 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     continue;
                 }
             }
-            // Fold a constant-seeded, constant-indexed full-tensor `DynamicUpdateSlice` directly
-            // to its update tensor: StableHLO clamps every start index to 0 when `upd` fills `old`,
-            // and constant `old` + `starts` carry no barrier or side-effect ordering edges. Keep
-            // host-offloaded stacks intact.
+            // Fold full-tensor or zero-sized `DynamicUpdateSlice`, full-tensor `DynamicSlice`, and
+            // zero-width identity `Pad` directly to their live source (StableHLO clamps dynamic
+            // starts to `[0, 0]` on full-tensor slices/updates), fencing discarded order-dependent
+            // operands while keeping host-offloaded stacks intact.
             if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [dst]) =
                 (&node.op, &node.operands[..], &node.results[..])
                 && !hosted.contains(dst)
-                && program.values[*upd] == program.values[*dst]
-                && known.contains_key(old)
-                && starts.iter().all(|s| known.contains_key(s))
             {
-                record_same(*dst, *upd, &mut same, &mut order_dependent);
+                let folded_dus = if program.values[*upd] == program.values[*dst] && !hosted.contains(upd) {
+                    let mut discarded = Vec::with_capacity(1 + starts.len());
+                    discarded.push(*old);
+                    discarded.extend_from_slice(starts);
+                    Some((*upd, discarded))
+                } else if program.values[*upd].count() == 0 && !hosted.contains(old) {
+                    let mut discarded = Vec::with_capacity(1 + starts.len());
+                    discarded.push(*upd);
+                    discarded.extend_from_slice(starts);
+                    Some((*old, discarded))
+                } else {
+                    None
+                };
+                if let Some((val, discarded)) = folded_dus {
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        val,
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    record_same(*dst, fenced, &mut same, &mut order_dependent);
+                    continue;
+                }
+            }
+            if let (Op::DynamicSlice, [src, starts @ ..], [dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && !hosted.contains(dst)
+                && !hosted.contains(src)
+                && program.values[*src] == program.values[*dst]
+            {
+                let fenced = fence_discarded_order(
+                    program,
+                    &mut kept,
+                    *src,
+                    starts,
+                    &mut hosted,
+                    &mut order_dependent,
+                    &pure_operands,
+                    &mut barrier_peers,
+                    &mut gather_memo,
+                );
+                record_same(*dst, fenced, &mut same, &mut order_dependent);
+                continue;
+            }
+            if let (Op::Pad { low, interior }, &[src, pad_val], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && !hosted.contains(&dst)
+                && !hosted.contains(&src)
+                && low.iter().all(|&l| l == 0)
+                && interior.iter().all(|&i| i == 0)
+                && program.values[src].dims == program.values[dst].dims
+            {
+                let fenced = fence_discarded_order(
+                    program,
+                    &mut kept,
+                    src,
+                    &[pad_val],
+                    &mut hosted,
+                    &mut order_dependent,
+                    &pure_operands,
+                    &mut barrier_peers,
+                    &mut gather_memo,
+                );
+                record_same(dst, fenced, &mut same, &mut order_dependent);
                 continue;
             }
             // Lower constant-start `DynamicSlice` to static `Slice` before slice/concat/DUS rules.
@@ -1391,6 +1767,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 let mut cur_stride = stride.clone();
                 let mut reshaped = false;
                 let mut bank_hit = false;
+                let mut pad_fill: Option<(Value, Value)> = None;
                 let mut discarded = Vec::new();
                 if !cur_dims.contains(&0) {
                     loop {
@@ -1412,6 +1789,72 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                             cur_stride = next_stride;
                             bank_hit = true;
                             continue;
+                        }
+                        if !hosted.contains(&dst)
+                            && let Some((p_src, p_val, low, interior)) = pads.get(&cur).cloned()
+                        {
+                            let src_dims = &program.values[p_src].dims;
+                            let mut all_pad = false;
+                            let mut all_in = true;
+                            let mut next_start = Vec::with_capacity(cur_dims.len());
+                            let mut next_stride = Vec::with_capacity(cur_dims.len());
+                            for d in 0..cur_dims.len() {
+                                let Some(span) = (cur_dims[d] - 1).checked_mul(cur_stride[d]) else {
+                                    all_in = false;
+                                    break;
+                                };
+                                let s_lo = i128::from(cur_start[d]);
+                                let s_hi = s_lo + i128::from(span);
+                                let step = i128::from(interior[d]) + 1;
+                                let in_lo = i128::from(low[d]);
+                                if src_dims[d] == 0 {
+                                    all_pad = true;
+                                    break;
+                                }
+                                let in_hi = in_lo + i128::from(src_dims[d] - 1) * step;
+                                let stride_aligned = cur_dims[d] == 1 || i128::from(cur_stride[d]) % step == 0;
+                                let in_same_gap = step > 1
+                                    && s_lo >= in_lo
+                                    && s_hi <= in_hi
+                                    && (s_lo - in_lo).rem_euclid(step) != 0
+                                    && (s_lo - in_lo).div_euclid(step) == (s_hi - in_lo).div_euclid(step);
+                                if s_hi < in_lo
+                                    || s_lo > in_hi
+                                    || in_same_gap
+                                    || (step > 1 && stride_aligned && (s_lo - in_lo).rem_euclid(step) != 0)
+                                {
+                                    all_pad = true;
+                                    break;
+                                }
+                                if s_lo >= in_lo
+                                    && s_hi <= in_hi
+                                    && stride_aligned
+                                    && (s_lo - in_lo) % step == 0
+                                    && let Ok(ns) = u64::try_from((s_lo - in_lo) / step)
+                                    && let Ok(nst) = u64::try_from(if cur_dims[d] == 1 {
+                                        1
+                                    } else {
+                                        i128::from(cur_stride[d]) / step
+                                    })
+                                {
+                                    next_start.push(ns);
+                                    next_stride.push(nst);
+                                } else {
+                                    all_in = false;
+                                }
+                            }
+                            if all_pad {
+                                pad_fill = Some((p_val, p_src));
+                                break;
+                            }
+                            if all_in {
+                                discarded.push(p_val);
+                                cur = p_src;
+                                cur_start = next_start;
+                                cur_stride = next_stride;
+                                bank_hit = true;
+                                continue;
+                            }
                         }
                         if let Some((old, upd, dus_start)) = duses.get(&cur).cloned() {
                             match slice_vs_update(
@@ -1512,7 +1955,28 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         break;
                     }
                 }
-                if bank_hit {
+                if let Some((p_val, p_src)) = pad_fill {
+                    discarded.push(p_src);
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        p_val,
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    if orig_out_dims.is_empty() {
+                        record_same(dst, fenced, &mut same, &mut order_dependent);
+                        continue;
+                    }
+                    node.op = Op::Broadcast { dims: Vec::new() };
+                    node.operands = vec![fenced];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                } else if bank_hit {
                     if !discarded.is_empty() {
                         cur = fence_discarded_order(
                             program,
@@ -1729,6 +2193,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     }
                     known.insert(v, literal.clone());
                 }
+                record_nonneg(program, &node, &known, &mut nonneg);
                 if let Some(key) = key(program, &node, &mut bodies, &mut transfers_cache) {
                     if let Some(first) = seen.get(&key) {
                         for (&from, &to) in node.results.iter().zip(first.iter()) {
@@ -1744,10 +2209,26 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let (Op::Broadcast { dims }, &[src]) = (&node.op, &node.operands[..]) {
                     broadcasts.insert(node.results[0], (src, dims.clone()));
                 }
-                if let (Op::Unary(Unary::Not), &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
-                    && program.values[dst].element == Element::Pred
+                if let (Op::Unary(op @ (Unary::Not | Unary::Negate | Unary::Abs | Unary::Sign)), &[src], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
                 {
-                    nots.insert(dst, src);
+                    unaries.insert(dst, (*op, src));
+                }
+                if let (Op::Binary(Binary::Remainder), &[lhs, _], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && program.values[dst].element.is_signed()
+                {
+                    rems.insert(dst, lhs);
+                }
+                if let (Op::Compare(Compare::Ne), &[lhs, rhs], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && program.values[lhs].element.is_signed()
+                {
+                    if let Some(c) = splat_int_val(program, &known, rhs) {
+                        ne_preds.insert(dst, (lhs, c));
+                    } else if let Some(c) = splat_int_val(program, &known, lhs) {
+                        ne_preds.insert(dst, (rhs, c));
+                    }
                 }
                 if let (Op::Convert, &[src]) = (&node.op, &node.operands[..])
                     && program.values[src].element.value_round_trips_in(program.values[node.results[0]].element)
@@ -1768,6 +2249,14 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let (Op::Slice { start, stride }, &[src]) = (&node.op, &node.operands[..]) {
                     slices.insert(node.results[0], (src, start.clone(), stride.clone()));
                 }
+                if let (Op::Pad { low, interior, .. }, &[src, pad_val], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(&dst)
+                    && !hosted.contains(&src)
+                    && !hosted.contains(&pad_val)
+                {
+                    pads.insert(dst, (src, pad_val, low.clone(), interior.clone()));
+                }
                 if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [dst]) =
                     (&node.op, &node.operands[..], &node.results[..])
                     && !hosted.contains(dst)
@@ -1778,10 +2267,11 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
                 if let (Op::Reverse { dims }, &[src], &[dst]) =
                     (&node.op, &node.operands[..], &node.results[..])
-                    && !hosted.contains(&dst)
-                    && !live_non_slice.contains(&dst)
                 {
-                    reverses.insert(dst, (src, dims.clone()));
+                    rev_defs.insert(dst, (src, dims.clone()));
+                    if !hosted.contains(&dst) && !live_non_slice.contains(&dst) {
+                        reverses.insert(dst, (src, dims.clone()));
+                    }
                 }
                 if let (Op::Reshape, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
                     && !hosted.contains(&dst)
@@ -2597,12 +3087,7 @@ mod tests {
 
     #[test]
     fn singleton_and_constant_gather_slice_broadcast_and_algebraic_identities_match_host() {
-        use std::rc::Rc;
-
-        use crate::compile::{Target, compile};
-        use crate::eval::{Alone, node as eval_node};
-        use crate::fuse::tests::{Maker, run};
-        use crate::options::Options;
+        use crate::fuse::tests::Maker;
 
         let mut m = Maker::new(187790);
         let one_row = m.param(Element::F32, &[1, 4]);
@@ -2745,8 +3230,6 @@ mod tests {
             "float Add(fv, +0.0) must NOT be simplified away (preserves -0.0 + +0.0 = +0.0)"
         );
 
-        let opts = Options::default();
-        let after = compile(simp, &opts, &Target::default()).expect("compile simplified");
         let f32s = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let inputs = vec![vec![
@@ -2757,6 +3240,19 @@ mod tests {
             vec![0u8, 1, 0, 1],
             f32s(&[-0.0, -2.5, f32::NEG_INFINITY, f32::INFINITY]),
         ]];
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            inputs,
+            "simplified program must match raw unsimplified evaluator bit-for-bit",
+        );
+    }
+
+    fn assert_simplified_matches_raw(orig: &Program, simp: Program, inputs: Vec<Vec<Vec<u8>>>, msg: &str) {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::run;
+        use crate::options::Options;
+
         let main_body = orig.body_of(orig.main);
         let call = Node {
             op: Op::Call { function: orig.main },
@@ -2765,12 +3261,381 @@ mod tests {
             captures: Vec::new(),
         };
         let raw_ins: Vec<Rc<Vec<u8>>> = inputs[0].iter().cloned().map(Rc::new).collect();
-        let want: Vec<Vec<u8>> = eval_node(&orig, &call, raw_ins, &Alone(0), None)
+        let want: Vec<Vec<u8>> = eval::node(orig, &call, raw_ins, &Alone(0), None)
             .expect("eval unsimplified")
             .into_iter()
             .map(|b| (*b).clone())
             .collect();
+        let after = compile(simp, &Options::default(), &Target::default()).expect("compile simplified");
         let got = run(&after, &inputs);
-        assert_eq!(got[0], want, "simplified program must match raw unsimplified evaluator bit-for-bit");
+        assert_eq!(got[0], want, "{msg}");
+    }
+
+    #[test]
+    fn whole_graph_layout_and_pad_simplifications_match_unsimplified_eval() {
+        use crate::fuse::tests::Maker;
+
+        let mut m = Maker::new(71);
+        let vec4 = m.param(Element::F32, &[4]);
+        let mat = m.param(Element::F32, &[2, 4]);
+        let pad_v = m.param(Element::F32, &[]);
+        let pred = m.param(Element::Pred, &[4]);
+        let alt_a = m.param(Element::F32, &[4]);
+        let alt_b = m.param(Element::F32, &[4]);
+
+        // 1. `Transpose(Broadcast(vec4, [1]), [0, 2, 1])` -> monotone `Broadcast(vec4, [2])`,
+        //    plus negative control `Transpose(Broadcast(mat, [0, 2]), [2, 1, 0])` (`new_bdims = [2, 0]`,
+        //    non-monotone) stays `Transpose`.
+        let b_vec = m.op(0, Op::Broadcast { dims: vec![1] }, &[vec4], (Element::F32, &[2, 4, 3]));
+        let out_tb = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[b_vec], (Element::F32, &[2, 3, 4]));
+        let b_mat = m.op(0, Op::Broadcast { dims: vec![0, 2] }, &[mat], (Element::F32, &[2, 3, 4]));
+        let out_tb_swap = m.op(0, Op::Transpose { dims: vec![2, 1, 0] }, &[b_mat], (Element::F32, &[4, 3, 2]));
+
+        // 2. `Select(Not(pred), alt_a, alt_b)` -> `Select(pred, alt_b, alt_a)` (CSEs with direct
+        //    `Select(pred, alt_b, alt_a)` and eliminates `Not`).
+        let not_p = m.op(0, Op::Unary(Unary::Not), &[pred], (Element::Pred, &[4]));
+        let out_sel_not = m.op(0, Op::Select, &[not_p, alt_a, alt_b], (Element::F32, &[4]));
+        let out_sel_dir = m.op(0, Op::Select, &[pred, alt_b, alt_a], (Element::F32, &[4]));
+
+        // 3. `Reshape(Broadcast(scalar, []))` -> `Broadcast(scalar, [])` directly on `pad_v`.
+        let b_sc = m.op(0, Op::Broadcast { dims: vec![] }, &[pad_v], (Element::F32, &[2, 3]));
+        let out_rb = m.op(0, Op::Reshape, &[b_sc], (Element::F32, &[6]));
+
+        // 4. `Reverse`: double-reverse cancels (`[0, 1]` then `[1, 0]` -> `mat`), and reversing
+        //    along a broadcast-added axis (`dim 0` of `Broadcast(vec4, [1])`) cancels to broadcast.
+        let rev1 = m.op(0, Op::Reverse { dims: vec![0, 1] }, &[mat], (Element::F32, &[2, 4]));
+        let out_rev_cancel = m.op(0, Op::Reverse { dims: vec![1, 0] }, &[rev1], (Element::F32, &[2, 4]));
+        let b_rev = m.op(0, Op::Broadcast { dims: vec![1] }, &[vec4], (Element::F32, &[3, 4]));
+        let out_rev_bcast = m.op(0, Op::Reverse { dims: vec![0] }, &[b_rev], (Element::F32, &[3, 4]));
+
+        // 5. `Slice(Pad)` with negative `low` and `interior > 0`:
+        //    - interior-aligned data slice pulls straight onto `mat` (drops `Pad`),
+        //    - strictly-in-pad border slice and interior-gap slice fold to `Broadcast(pad_v)`,
+        //    - partial slice overlapping both data and pad keeps `Pad`.
+        //    `mat [2, 4]` padded with `low=[-1, 2], high=[2, 1], interior=[0, 1]` -> `[3, 10]`:
+        //      dim 0: `src[1]` at `0`, high-pad at `1..=2`;
+        //      dim 1: low-pad at `0..=1`, `src` at `2, 4, 6, 8`, interior-pad at `3, 5, 7`, high-pad at `9`.
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![-1, 2], interior: vec![0, 1] },
+            &[mat, pad_v],
+            (Element::F32, &[3, 10]),
+        );
+        let out_pad_data = m.op(
+            0,
+            Op::Slice { start: vec![0, 2], stride: vec![1, 2] },
+            &[padded],
+            (Element::F32, &[1, 4]),
+        );
+        let out_pad_border = m.op(
+            0,
+            Op::Slice { start: vec![1, 0], stride: vec![1, 1] },
+            &[padded],
+            (Element::F32, &[2, 4]),
+        );
+        let out_pad_gap = m.op(
+            0,
+            Op::Slice { start: vec![0, 3], stride: vec![1, 2] },
+            &[padded],
+            (Element::F32, &[1, 3]),
+        );
+        let out_pad_mixed = m.op(
+            0,
+            Op::Slice { start: vec![0, 1], stride: vec![1, 1] },
+            &[padded],
+            (Element::F32, &[2, 4]),
+        );
+
+        let orig = m.returns(&[
+            out_tb,
+            out_tb_swap,
+            out_sel_not,
+            out_sel_dir,
+            out_rb,
+            out_rev_cancel,
+            out_rev_bcast,
+            out_pad_data,
+            out_pad_border,
+            out_pad_gap,
+            out_pad_mixed,
+        ]);
+        let mut simp = orig.clone();
+        simplify(&mut simp).expect("simplify");
+
+        let body = simp.body_of(simp.main);
+        let ops: Vec<&Op> = body.nodes.iter().map(|n| &n.op).collect();
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Transpose { .. })).count(),
+            1,
+            "monotone Transpose(Broadcast) must fold while non-monotone Transpose stays: {ops:?}"
+        );
+        assert!(!ops.iter().any(|op| matches!(op, Op::Unary(Unary::Not))), "Select(Not) must eliminate Not: {ops:?}");
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Select)).count(),
+            1,
+            "Select(Not(p), a, b) must canonicalize and CSE with Select(p, b, a): {ops:?}"
+        );
+        assert!(!ops.iter().any(|op| matches!(op, Op::Reshape)), "Reshape(Broadcast(scalar)) must fold: {ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, Op::Reverse { .. })), "both Reverses must cancel: {ops:?}");
+        assert_eq!(body.results[5], mat, "double reverse must forward directly to mat");
+        let pad_data_node = body.nodes.iter().find(|n| n.results == [out_pad_data]).expect("pad data slice");
+        assert_eq!(pad_data_node.operands, [mat], "interior-aligned Slice(Pad) must slice mat directly");
+        for (name, res) in [("border", out_pad_border), ("gap", out_pad_gap)] {
+            let n = body.nodes.iter().find(|n| n.results == [res]).expect(name);
+            assert!(
+                matches!(n.op, Op::Broadcast { ref dims } if dims.is_empty()) && n.operands == [pad_v],
+                "{name} Slice(Pad) must fold to Broadcast(pad_v), got {n:?}"
+            );
+        }
+        assert!(ops.iter().any(|op| matches!(op, Op::Pad { .. })), "partial mixed Slice(Pad) must retain Pad");
+
+        let f32s = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs = vec![vec![
+            f32s(&[1.25, -2.5, 3.75, -0.0]),
+            f32s(&[10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0]),
+            f32s(&[-7.5]),
+            vec![1u8, 0, 1, 0],
+            f32s(&[1.0, 2.0, 3.0, 4.0]),
+            f32s(&[5.0, 6.0, 7.0, 8.0]),
+        ]];
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            inputs,
+            "layout/pad simplifications must match raw evaluator bit-for-bit",
+        );
+
+        // 6. Dynamic-start full-tensor DUS/DS, empty DUS, identity Pad, size-1 Iota, same-gap
+        //    contiguous Slice(Pad), and unary involutions (`Not(Not)` on ints, `Negate(Negate)`,
+        //    `Abs(Negate(Abs))`) all simplify cleanly and match raw eval bit-for-bit.
+        let mut m2 = Maker::new(72);
+        let a = m2.param(Element::S32, &[4]);
+        let b = m2.param(Element::S32, &[4]);
+        let dyn_start = m2.param(Element::S32, &[]);
+        let pad_zero = m2.param(Element::S32, &[]);
+        let fv = m2.param(Element::F32, &[4]);
+        let empty = m2.param(Element::S32, &[0]);
+
+        let out_full_dus = m2.op(0, Op::DynamicUpdateSlice, &[a, b, dyn_start], (Element::S32, &[4]));
+        let out_empty_dus = m2.op(0, Op::DynamicUpdateSlice, &[a, empty, dyn_start], (Element::S32, &[4]));
+        let out_full_ds = m2.op(0, Op::DynamicSlice, &[a, dyn_start], (Element::S32, &[4]));
+        let out_id_pad = m2.op(
+            0,
+            Op::Pad { low: vec![0], interior: vec![0] },
+            &[a, pad_zero],
+            (Element::S32, &[4]),
+        );
+        let out_iota1 = m2.op(0, Op::Iota { dim: 0 }, &[], (Element::F32, &[1, 3]));
+        let pad_gap3 = m2.op(
+            0,
+            Op::Pad { low: vec![0], interior: vec![3] },
+            &[a, pad_zero],
+            (Element::S32, &[13]),
+        );
+        let out_same_gap = m2.op(
+            0,
+            Op::Slice { start: vec![1], stride: vec![1] },
+            &[pad_gap3],
+            (Element::S32, &[3]),
+        );
+        let not1 = m2.op(0, Op::Unary(Unary::Not), &[a], (Element::S32, &[4]));
+        let out_not2 = m2.op(0, Op::Unary(Unary::Not), &[not1], (Element::S32, &[4]));
+        let neg1 = m2.op(0, Op::Unary(Unary::Negate), &[a], (Element::S32, &[4]));
+        let out_neg2 = m2.op(0, Op::Unary(Unary::Negate), &[neg1], (Element::S32, &[4]));
+        let abs1 = m2.op(0, Op::Unary(Unary::Abs), &[a], (Element::S32, &[4]));
+        let neg_abs = m2.op(0, Op::Unary(Unary::Negate), &[abs1], (Element::S32, &[4]));
+        let out_abs_chain = m2.op(0, Op::Unary(Unary::Abs), &[neg_abs], (Element::S32, &[4]));
+        let fneg1 = m2.op(0, Op::Unary(Unary::Negate), &[fv], (Element::F32, &[4]));
+        let fneg2 = m2.op(0, Op::Unary(Unary::Negate), &[fneg1], (Element::F32, &[4]));
+        let zero_f = m2.splat(0, Element::F32, &[4], 0);
+        let out_fneg_cmp = m2.op(0, Op::Compare(Compare::Gt), &[fneg2, zero_f], (Element::Pred, &[4]));
+
+        let orig2 = m2.returns(&[
+            out_full_dus,
+            out_empty_dus,
+            out_full_ds,
+            out_id_pad,
+            out_iota1,
+            out_same_gap,
+            out_not2,
+            out_neg2,
+            out_abs_chain,
+            out_fneg_cmp,
+        ]);
+        let mut simp2 = orig2.clone();
+        simplify(&mut simp2).expect("simplify2");
+        let body2 = simp2.body_of(simp2.main);
+        assert_eq!(body2.results[0], b, "full-tensor dynamic DUS -> upd");
+        assert_eq!(body2.results[1], a, "zero-sized DUS -> old");
+        assert_eq!(body2.results[2], a, "full-tensor dynamic DS -> src");
+        assert_eq!(body2.results[3], a, "identity Pad -> src");
+        assert_eq!(body2.results[6], a, "integer Not(Not(a)) -> a");
+        assert_eq!(body2.results[7], a, "integer Negate(Negate(a)) -> a");
+        assert_eq!(body2.results[8], abs1, "Abs(Negate(Abs(a))) -> Abs(a)");
+        assert!(
+            !body2.nodes.iter().any(|n| matches!(
+                n.op,
+                Op::DynamicUpdateSlice | Op::DynamicSlice | Op::Pad { .. } | Op::Iota { .. } | Op::Unary(Unary::Not | Unary::Negate)
+            )),
+            "all redundant DUS/DS/Pad/Iota/Not/Negate must be eliminated: {:?}",
+            body2.nodes.iter().map(|n| &n.op).collect::<Vec<_>>()
+        );
+
+        let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs2 = vec![vec![
+            i32s(&[i32::MIN, -7, 0, 42]),
+            i32s(&[1, 2, 3, 4]),
+            i32s(&[99]),
+            i32s(&[-11]),
+            f32s(&[-0.0, -2.5, 3.0, f32::NAN]),
+            Vec::new(),
+        ]];
+        assert_simplified_matches_raw(
+            &orig2,
+            simp2,
+            inputs2,
+            "DUS/DS/Pad/Iota/unary simplifications must match raw eval bit-for-bit",
+        );
+    }
+
+    #[test]
+    fn signed_nonneg_dataflow_elides_negative_index_wraparound_and_respects_overflow_bounds() {
+        use crate::fuse::tests::Maker;
+        let mut m = Maker::new(95);
+        let x = m.param(Element::S32, &[4]);
+        let y = m.param(Element::S32, &[4]);
+        let u16_in = m.param(Element::U16, &[4]);
+        let pred_in = m.param(Element::Pred, &[4]);
+        let zero = m.splat(0, Element::S32, &[4], 0);
+        let neg_one = m.splat(0, Element::S32, &[4], -1);
+        let mask = m.splat(0, Element::S32, &[4], 63);
+        let four = m.splat(0, Element::S32, &[4], 4);
+        let one = m.splat(0, Element::S32, &[4], 1);
+        let dim_size = m.splat(0, Element::S32, &[4], 128);
+
+        // Positive JAX wraparound pattern `select(idx < 0, idx + 128, idx)` on provably non-negative
+        // producers (`Iota`, `Maximum(x, 0)`, `And(x, 63)`, `Remainder`, `Divide(.., 4)`,
+        // `ShiftRightLogical(x, 1)`, `Convert(U16 -> S32)`, `Convert(Pred -> S32)`, `Popcnt`).
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[4]));
+        let clamped = m.op(0, Op::Binary(Binary::Maximum), &[x, zero], (Element::S32, &[4]));
+        let masked = m.op(0, Op::Binary(Binary::And), &[x, mask], (Element::S32, &[4]));
+        let rem_v = m.op(0, Op::Binary(Binary::Remainder), &[clamped, y], (Element::S32, &[4]));
+        let div_pos = m.op(0, Op::Binary(Binary::Divide), &[clamped, four], (Element::S32, &[4]));
+        let srl_v = m.op(0, Op::Binary(Binary::ShiftRightLogical), &[x, one], (Element::S32, &[4]));
+        let from_u16 = m.op(0, Op::Convert, &[u16_in], (Element::S32, &[4]));
+        let from_pred = m.op(0, Op::Convert, &[pred_in], (Element::S32, &[4]));
+        let pop_v = m.op(0, Op::Unary(Unary::Popcnt), &[x], (Element::S32, &[4]));
+        let sel_nn = m.op(0, Op::Select, &[pred_in, iota, masked], (Element::S32, &[4]));
+        let mut wrap = |v: Value| -> Value {
+            let lt0 = m.op(0, Op::Compare(Compare::Lt), &[v, zero], (Element::Pred, &[4]));
+            let shifted = m.op(0, Op::Binary(Binary::Add), &[v, dim_size], (Element::S32, &[4]));
+            m.op(0, Op::Select, &[lt0, shifted, v], (Element::S32, &[4]))
+        };
+        let w_sel = wrap(sel_nn);
+        let w_rem = wrap(rem_v);
+        let w_div = wrap(div_pos);
+        let w_srl = wrap(srl_v);
+        let w_u16 = wrap(from_u16);
+        let w_pred = wrap(from_pred);
+        let w_pop = wrap(pop_v);
+        let cmp_ge0 = m.op(0, Op::Compare(Compare::Ge), &[clamped, zero], (Element::Pred, &[4]));
+        let cmp_ne_m1 = m.op(0, Op::Compare(Compare::Ne), &[clamped, neg_one], (Element::Pred, &[4]));
+        let cmp_m1_lt = m.op(0, Op::Compare(Compare::Lt), &[neg_one, clamped], (Element::Pred, &[4]));
+
+        // JAX `floor_divide(nonneg, 64)` -> `Divide(nonneg, 64)` and `mod(nonneg, 64)` ->
+        // `Remainder(nonneg, 64)`, plus `Remainder(x, 1) -> 0`, `Remainder(x, x) -> 0`, and
+        // `Divide(0, 64) -> 0`, while negative-divisor `floor_divide(nonneg, -4)` must NOT fold.
+        let sixty_four = m.splat(0, Element::S32, &[4], 64);
+        let neg_four = m.splat(0, Element::S32, &[4], -4);
+        let q64 = m.op(0, Op::Binary(Binary::Divide), &[clamped, sixty_four], (Element::S32, &[4]));
+        let s_cl = m.op(0, Op::Unary(Unary::Sign), &[clamped], (Element::S32, &[4]));
+        let s_64 = m.op(0, Op::Unary(Unary::Sign), &[sixty_four], (Element::S32, &[4]));
+        let ne_sign = m.op(0, Op::Compare(Compare::Ne), &[s_cl, s_64], (Element::Pred, &[4]));
+        let r64 = m.op(0, Op::Binary(Binary::Remainder), &[clamped, sixty_four], (Element::S32, &[4]));
+        let r64_nz = m.op(0, Op::Compare(Compare::Ne), &[r64, zero], (Element::Pred, &[4]));
+        let fdiv_adj = m.op(0, Op::Binary(Binary::And), &[ne_sign, r64_nz], (Element::Pred, &[4]));
+        let q64_m1 = m.op(0, Op::Binary(Binary::Subtract), &[q64, one], (Element::S32, &[4]));
+        let out_fdiv = m.op(0, Op::Select, &[fdiv_adj, q64_m1, q64], (Element::S32, &[4]));
+
+        let s_r64 = m.op(0, Op::Unary(Unary::Sign), &[r64], (Element::S32, &[4]));
+        let mod_ne_sign = m.op(0, Op::Compare(Compare::Ne), &[s_r64, s_64], (Element::Pred, &[4]));
+        let mod_adj = m.op(0, Op::Binary(Binary::And), &[r64_nz, mod_ne_sign], (Element::Pred, &[4]));
+        let r64_p64 = m.op(0, Op::Binary(Binary::Add), &[r64, sixty_four], (Element::S32, &[4]));
+        let out_mod = m.op(0, Op::Select, &[mod_adj, r64_p64, r64], (Element::S32, &[4]));
+
+        let out_rem1 = m.op(0, Op::Binary(Binary::Remainder), &[x, one], (Element::S32, &[4]));
+        let out_rem_self = m.op(0, Op::Binary(Binary::Remainder), &[y, y], (Element::S32, &[4]));
+        let out_div0 = m.op(0, Op::Binary(Binary::Divide), &[zero, sixty_four], (Element::S32, &[4]));
+
+        // Negative control: `floor_divide(clamped, -4)` (`sign(-4) == -1 != 1`) must NOT fold.
+        let q_neg = m.op(0, Op::Binary(Binary::Divide), &[clamped, neg_four], (Element::S32, &[4]));
+        let s_neg4 = m.op(0, Op::Unary(Unary::Sign), &[neg_four], (Element::S32, &[4]));
+        let ne_sign_neg = m.op(0, Op::Compare(Compare::Ne), &[s_cl, s_neg4], (Element::Pred, &[4]));
+        let r_neg = m.op(0, Op::Binary(Binary::Remainder), &[clamped, neg_four], (Element::S32, &[4]));
+        let r_neg_nz = m.op(0, Op::Compare(Compare::Ne), &[r_neg, zero], (Element::Pred, &[4]));
+        let fdiv_neg_adj = m.op(0, Op::Binary(Binary::And), &[ne_sign_neg, r_neg_nz], (Element::Pred, &[4]));
+        let q_neg_m1 = m.op(0, Op::Binary(Binary::Subtract), &[q_neg, one], (Element::S32, &[4]));
+        let out_fdiv_neg = m.op(0, Op::Select, &[fdiv_neg_adj, q_neg_m1, q_neg], (Element::S32, &[4]));
+
+        // Soundness negative controls (MUST NOT fold):
+        // - `Add(nonneg, nonneg)` can overflow negative (`i32::MAX + 1 == i32::MIN`),
+        // - `Divide(nonneg, y)` can return `-1` when `y == 0` or negative when `y < 0`,
+        // - `Abs(x)` is negative for `x == i32::MIN`,
+        // - `Iota` on `S8` of length `200 > 127` wraps negative.
+        let sum_ovf = m.op(0, Op::Binary(Binary::Add), &[clamped, clamped], (Element::S32, &[4]));
+        let cmp_ovf = m.op(0, Op::Compare(Compare::Lt), &[sum_ovf, zero], (Element::Pred, &[4]));
+        let div_unk = m.op(0, Op::Binary(Binary::Divide), &[clamped, y], (Element::S32, &[4]));
+        let cmp_div_unk = m.op(0, Op::Compare(Compare::Lt), &[div_unk, zero], (Element::Pred, &[4]));
+        let abs_v = m.op(0, Op::Unary(Unary::Abs), &[x], (Element::S32, &[4]));
+        let cmp_abs = m.op(0, Op::Compare(Compare::Lt), &[abs_v, zero], (Element::Pred, &[4]));
+        let iota_s8 = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S8, &[200]));
+        let zero_s8 = m.splat(0, Element::S8, &[200], 0);
+        let cmp_s8 = m.op(0, Op::Compare(Compare::Lt), &[iota_s8, zero_s8], (Element::Pred, &[200]));
+
+        let orig = m.returns(&[
+            w_sel, w_rem, w_div, w_srl, w_u16, w_pred, w_pop, cmp_ge0, cmp_ne_m1, cmp_m1_lt,
+            out_fdiv, out_mod, out_rem1, out_rem_self, out_div0, out_fdiv_neg,
+            cmp_ovf, cmp_div_unk, cmp_abs, cmp_s8,
+        ]);
+        let mut simp = orig.clone();
+        simplify(&mut simp).expect("simplify nonneg");
+        let body = simp.body_of(simp.main);
+        assert_eq!(body.results[0], sel_nn, "Select(nonneg < 0, +128, nonneg) must fold to sel_nn");
+        assert_eq!(body.results[1], rem_v, "Remainder(nonneg, y) wraparound must fold");
+        assert_eq!(body.results[2], div_pos, "Divide(nonneg, 4) wraparound must fold");
+        assert_eq!(body.results[3], srl_v, "ShiftRightLogical(x, 1) wraparound must fold");
+        assert_eq!(body.results[4], from_u16, "Convert(U16 -> S32) wraparound must fold");
+        assert_eq!(body.results[5], from_pred, "Convert(Pred -> S32) wraparound must fold");
+        assert_eq!(body.results[6], pop_v, "Popcnt(x) wraparound must fold");
+        assert_eq!(body.results[10], q64, "floor_divide(nonneg, 64) must collapse directly to Divide");
+        assert_eq!(body.results[11], r64, "mod(nonneg, 64) must collapse directly to Remainder");
+        assert_ne!(body.results[15], q_neg, "floor_divide(nonneg, -4) must NOT collapse to Divide");
+        for (idx, label) in [(12, "Remainder(x, 1)"), (13, "Remainder(y, y)"), (14, "Divide(0, 64)")] {
+            let r = body.results[idx];
+            assert!(
+                body.nodes.iter().any(|n| n.results == [r] && matches!(n.op, Op::Constant(_))),
+                "{label} must fold to constant 0"
+            );
+        }
+        let remaining_compares = body.nodes.iter().filter(|n| matches!(n.op, Op::Compare(_))).count();
+        assert_eq!(
+            remaining_compares, 5,
+            "exactly 5 compares must remain (4 overflow/sign controls + r_neg != 0 in floor_divide(-4), since Sign(nonneg) != -1 folds to true)"
+        );
+
+        let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let u16s = |xs: &[u16]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs = vec![vec![
+            i32s(&[i32::MIN, -1, 0, i32::MAX]),
+            i32s(&[0, -3, 5, -1]),
+            u16s(&[0, 1, 32768, 65535]),
+            vec![0, 1, 1, 0],
+        ]];
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            inputs,
+            "signed nonneg simplification must match raw eval on MIN/MAX/0/-1",
+        );
     }
 }

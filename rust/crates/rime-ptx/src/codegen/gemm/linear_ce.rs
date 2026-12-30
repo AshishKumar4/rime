@@ -1020,14 +1020,14 @@ fn build_linear_ce_hopper(
             a_bytes,
         );
     }));
-    body.push("L_PROD_EXIT:".into());
-    body.push("ret;".into());
-
     // Consumer warpgroup(s): WGMMA K-loop -> 4-lane butterfly online softmax -> store summaries.
-    body.push("L_CONSUMER:".into());
-    body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
-    body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
-    body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
+    let a_cwg_reg = crate::codegen::ir::emit_hopper_consumer_entry(
+        &mut body,
+        cons_inc_regs,
+        consumer_wgs,
+        cwg_a_stride_bytes,
+        false,
+    );
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
@@ -1047,7 +1047,7 @@ fn build_linear_ce_hopper(
             })
             .collect();
         crate::codegen::ir::emit_smem_desc_steps(
-            body, "%r_sbase", Some("%r_cwg_a"), (desc_a, desc_b), &offsets, |body, _, da, db| {
+            body, "%r_sbase", a_cwg_reg, (desc_a, desc_b), &offsets, |body, _, da, db| {
                 body.push(format_hopper_wgmma_ss_inst(req.dtype, plan.tile_n, wk, &acc_tuple, da, db));
             },
         );

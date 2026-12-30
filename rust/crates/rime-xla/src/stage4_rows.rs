@@ -44,6 +44,7 @@ use rime_ptx::codegen::rows::{
     plan_mixed_sources_with_options, plan_router_with_options, plan_row_chain_with_facts,
     plan_row_map_with_facts, plan_row_norm_bwd_with_operands, plan_row_norm_fwd_with_operands,
     plan_sinkhorn_with_facts, plan_swiglu_with_facts, plan_top_k_mask_with_width,
+    row_map_price_opts,
     validate_row_chain_ops, validate_row_chain_spec,
 };
 
@@ -651,17 +652,15 @@ impl Stage4RowsPlan {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                slices,
                 per_row_46_mae,
                 row_width_hint,
                 ..
             } => {
-                let (rows, raw_cols) = if spec.batched {
-                    let b = *op0?.dims.first()?;
-                    let m = *op0?.dims.get(1)?;
-                    let k = *op0?.dims.get(2)?;
-                    (u32::try_from(b.checked_mul(m)?).ok()?, k)
+                let (batch, rows, raw_cols) = if spec.batched {
+                    (dim_u32(op0, 0)?, dim_u32(op0, 1)?, *op0?.dims.get(2)?)
                 } else {
-                    (dim_u32(op0, 0)?, *op0?.dims.get(1)?)
+                    (1, dim_u32(op0, 0)?, *op0?.dims.get(1)?)
                 };
                 let parts = if spec.fused_gated_swiglu { 2u64 } else { u64::from((*input_parts).max(1)) };
                 if raw_cols == 0 || !raw_cols.is_multiple_of(parts) {
@@ -677,7 +676,8 @@ impl Stage4RowsPlan {
                         scale_group_blocks: *scale_group_blocks,
                         per_row_46_mae: *per_row_46_mae,
                         row_width_hint: *row_width_hint,
-                        prologue: block_quantize_price_opts(prologue.as_ref(), rows, cols),
+                        prologue: block_quantize_price_opts(prologue.as_ref(), rows, cols)
+                            .with_batch_and_slices(batch, slices),
                     },
                     rows,
                     cols,
@@ -733,33 +733,10 @@ impl Stage4RowsPlan {
                         };
                     }
                 }
-                let io_bytes: u32 = program
-                    .sides()
-                    .iter()
-                    .filter(|s| !matches!(s.index.row, Axis::Broadcast) && !matches!(s.index.col, Axis::Broadcast))
-                    .map(|s| s.dtype.bytes())
-                    .sum::<u32>()
-                    + outputs
-                        .iter()
-                        .map(|o| match *o {
-                            RowMapOut::Row(d) => d.bytes(),
-                            RowMapOut::Parted { parts, dtype } => u32::from(parts) * dtype.bytes(),
-                            RowMapOut::RowSums { .. } => 0,
-                        })
-                        .sum::<u32>();
-                let row_sums: u32 = outputs
-                    .iter()
-                    .map(|o| match *o {
-                        RowMapOut::RowSums { count, .. } => u32::from(count),
-                        _ => 0,
-                    })
-                    .sum();
                 Some((
                     RowPriceSpec::RowMap {
                         spec: *spec,
-                        io_bytes,
-                        row_sums,
-                        ops: (program.nodes().len() as u32).max(1),
+                        opts: row_map_price_opts(program, outputs),
                     },
                     rows_opt?,
                     cols_opt?,
@@ -3944,7 +3921,7 @@ mod tests {
         assert!(matches!(norm.payload, CompiledKernelPayload::Ptx(ref p) if p.contains(&norm.entry_symbol)));
 
         // 1b. Narrow gated RMSNorm forward (BF16 [133120, 128], weight BF16 [128], gate BF16 [133120, 128])
-        //     must lower to the zero-SMEM multi-row warp-per-row kernel (<= 256 threads, zero bar.sync).
+        //     must lower to the zero-SMEM multi-row warp-per-row kernel (64..=512 threads, zero bar.sync).
         let narrow_gated = plan_and_compile(
             COMPOSITE_ROW_NORM_FWD,
             vec![
@@ -3966,7 +3943,7 @@ mod tests {
         assert!(narrow_gated.entry_symbol.starts_with("rime_rows_rmsnorm_fwd_bf16_"), "{}", narrow_gated.entry_symbol);
         assert_ne!(narrow_gated.entry_symbol, norm.entry_symbol);
         assert_eq!(narrow_gated.shared_memory_bytes, 0);
-        assert!((32..=256).contains(&narrow_gated.block_dims[0]), "{:?}", narrow_gated.block_dims);
+        assert!((64..=512).contains(&narrow_gated.block_dims[0]), "{:?}", narrow_gated.block_dims);
         let warps = narrow_gated.block_dims[0] / 32;
         assert_eq!(narrow_gated.grid_dims, [133_120u32.div_ceil(warps), 1, 1]);
         assert!(matches!(narrow_gated.payload, CompiledKernelPayload::Ptx(ref p) if !p.contains("bar.sync")));

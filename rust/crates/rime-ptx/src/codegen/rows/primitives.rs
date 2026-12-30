@@ -727,6 +727,36 @@ pub fn emit_subwarp_max_u32(
     }
 }
 
+/// Reduces the first `warps` lanes of a warp via butterfly shuffle (`delta < warp_pow2`) and
+/// broadcasts lane 0's result to all 32 lanes (`shfl.sync.idx.b32`) when `warp_pow2 < 32`.
+pub(crate) fn emit_warp_prefix_reduce_f32(
+    body: &mut Vec<String>,
+    val_reg: &str,
+    out_reg: &str,
+    op: ReduceOp,
+    warps: u32,
+) {
+    let op_inst = op.inst();
+    let warp_pow2 = warps.checked_next_power_of_two().unwrap_or(32);
+    for delta in [16u32, 8, 4, 2, 1] {
+        if delta < warp_pow2 {
+            body.push(format!("mov.b32 %b_shfl_in, {val_reg};"));
+            body.push(format!(
+                "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+            ));
+            body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
+            body.push(format!("{op_inst} {val_reg}, {val_reg}, %f_shfl;"));
+        }
+    }
+    if warp_pow2 < 32 {
+        body.push(format!("mov.b32 %b_shfl_in, {val_reg};"));
+        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+        body.push(format!("mov.b32 {out_reg}, %b_shfl_out;"));
+    } else if out_reg != val_reg {
+        body.push(format!("mov.f32 {out_reg}, {val_reg};"));
+    }
+}
+
 /// Emits warp-butterfly + shared-memory cross-warp reduction of `val_reg` into `out_reg`
 /// (broadcast to every thread in the CTA via `smem_base + slot_offset`), with WAR-safe barrier.
 fn emit_block_reduce_f32_inner(
@@ -739,7 +769,6 @@ fn emit_block_reduce_f32_inner(
     trailing_barrier: bool,
 ) {
     let (val_reg, out_reg) = regs;
-    let op_inst = op.inst();
     let identity_hex = op.identity_hex();
     emit_warp_reduce_f32(body, val_reg, out_reg, op);
     if warps > 1 {
@@ -758,24 +787,7 @@ fn emit_block_reduce_f32_inner(
         body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
         body.push("ld.shared.f32 %f_wacc, [%r_saddr];".into());
         body.push(format!("L_{tag}_skip_wload:"));
-        let warp_pow2 = warps.checked_next_power_of_two().unwrap_or(32);
-        for delta in [16u32, 8, 4, 2, 1] {
-            if delta < warp_pow2 {
-                body.push("mov.b32 %b_shfl_in, %f_wacc;".into());
-                body.push(format!(
-                    "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-                ));
-                body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
-                body.push(format!("{op_inst} %f_wacc, %f_wacc, %f_shfl;"));
-            }
-        }
-        if warp_pow2 < 32 {
-            body.push("mov.b32 %b_shfl_in, %f_wacc;".into());
-            body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
-            body.push(format!("mov.b32 {out_reg}, %b_shfl_out;"));
-        } else {
-            body.push(format!("mov.f32 {out_reg}, %f_wacc;"));
-        }
+        emit_warp_prefix_reduce_f32(body, "%f_wacc", out_reg, op, warps);
         if trailing_barrier {
             body.push("bar.sync 0;".into());
         }
