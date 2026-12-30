@@ -1210,20 +1210,24 @@ fn eval_narrow(op: ScalarOp, s: &[Source<'_>; 3]) -> Option<Words> {
         CvtU32U16)
 }
 
-/// Those of 64 bits and two operands, as low and high halves.
+/// Those of 64 bits, as low and high halves.
 fn eval_wide(op: ScalarOp, s: &[Source<'_>; 3]) -> Option<(Words, Words)> {
     #[inline(always)]
-    fn rows([a, b, _]: &[Source<'_>; 3], of: impl Fn([u64; 3]) -> u64) -> (Words, Words) {
-        let (a_lo, a_hi, b_lo, b_hi) = (a.lo(), a.hi(), b.lo(), b.hi());
+    fn rows([a, b, c]: &[Source<'_>; 3], of: impl Fn([u64; 3]) -> u64) -> (Words, Words) {
+        let (a_lo, a_hi, b_lo, b_hi, c_lo, c_hi) = (a.lo(), a.hi(), b.lo(), b.hi(), c.lo(), c.hi());
         let whole = |lo: u32, hi: u32| u64::from(hi) << 32 | u64::from(lo);
         let (mut lo, mut hi) = ([0; LANES], [0; LANES]);
         for lane in 0..LANES {
-            let val = of([whole(a_lo[lane], a_hi[lane]), whole(b_lo[lane], b_hi[lane]), 0]);
+            let val = of([
+                whole(a_lo[lane], a_hi[lane]),
+                whole(b_lo[lane], b_hi[lane]),
+                whole(c_lo[lane], c_hi[lane]),
+            ]);
             (lo[lane], hi[lane]) = (val as u32, (val >> 32) as u32);
         }
         (lo, hi)
     }
-    each!(op, rows(s), AddU64 SubU64 MulWideU32 MulLoU64 ShlB64 ShrU64 OrB64 MovU64 CvtaParamU64 CvtaGlobalU64)
+    each!(op, rows(s), AddU64 SubU64 MulWideU32 MulLoU64 MadWideU32 MadLoU64 ShlB64 ShrU64 OrB64 MovU64 CvtaParamU64 CvtaGlobalU64)
 }
 
 /// The predicates of [`eval_scalar`] on integers, as a mask. Lanes that do not run get bits that mean nothing.

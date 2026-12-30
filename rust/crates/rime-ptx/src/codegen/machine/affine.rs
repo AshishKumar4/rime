@@ -384,6 +384,34 @@ fn eval_affine_mul_add(
     }
 }
 
+fn eval_affine_add_u64(a: Sym, b: Sym, is_add: bool, max_idx: [i128; 4]) -> Sym {
+    let u64_max = i128::from(u64::MAX);
+    let (
+        Sym::Affine { buf: abuf, base: ab, coeff: ac },
+        Sym::Affine { buf: bbuf, base: bb, coeff: bc },
+    ) = (a, b)
+    else {
+        return Sym::Unknown;
+    };
+    let res_buf = match (abuf, bbuf, is_add) {
+        (None, None, _) => None,
+        (Some(p), None, _) => Some(p),
+        (None, Some(p), true) => Some(p),
+        (Some(p1), Some(p2), false) if p1 == p2 => None,
+        _ => return Sym::Unknown,
+    };
+    if !fits_range(ab, ac, max_idx, 0, u64_max) || !fits_range(bb, bc, max_idx, 0, u64_max) {
+        return Sym::Unknown;
+    }
+    let sign = if is_add { 1 } else { -1 };
+    match add_affine(ab, ac, bb, bc, sign) {
+        Some((rb, rc)) if fits_range(rb, rc, max_idx, 0, u64_max) => {
+            Sym::Affine { buf: res_buf, base: rb, coeff: rc }
+        }
+        _ => Sym::Unknown,
+    }
+}
+
 fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4]) -> Sym {
     let get = |i: usize| srcs.get(i).map_or(Sym::Unknown, |&r| regs[r as usize]);
     let (a, b, c) = (get(0), get(1), get(2));
@@ -445,10 +473,16 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4])
         }
         ScalarOp::MulLoU32 => eval_affine_mul_add(a, b, None, u32_max, u32_max, max_idx),
         ScalarOp::MulWideU32 => eval_affine_mul_add(a, b, None, u32_max, u64_max, max_idx),
-        ScalarOp::MadWideU32 => eval_affine_mul_add(a, b, Some(c), u32_max, u64_max, max_idx),
+        ScalarOp::MadWideU32 => {
+            let prod = eval_affine_mul_add(a, b, None, u32_max, u64_max, max_idx);
+            eval_affine_add_u64(prod, c, true, max_idx)
+        }
         ScalarOp::MadLoU32 => eval_affine_mul_add(a, b, Some(c), u32_max, u32_max, max_idx),
         ScalarOp::MulLoU64 => eval_affine_mul_add(a, b, None, u64_max, u64_max, max_idx),
-        ScalarOp::MadLoU64 => eval_affine_mul_add(a, b, Some(c), u64_max, u64_max, max_idx),
+        ScalarOp::MadLoU64 => {
+            let prod = eval_affine_mul_add(a, b, None, u64_max, u64_max, max_idx);
+            eval_affine_add_u64(prod, c, true, max_idx)
+        }
         ScalarOp::ShlB32 | ScalarOp::ShlB64 => {
             let (Sym::Affine { buf: None, base: ab, coeff: ac }, Some(shift_bits)) =
                 (a, b.is_const_int())
@@ -469,31 +503,7 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4])
             }
         }
         ScalarOp::AddU64 | ScalarOp::SubU64 => {
-            let (
-                Sym::Affine { buf: abuf, base: ab, coeff: ac },
-                Sym::Affine { buf: bbuf, base: bb, coeff: bc },
-            ) = (a, b)
-            else {
-                return Sym::Unknown;
-            };
-            let is_add = matches!(op, ScalarOp::AddU64);
-            let res_buf = match (abuf, bbuf, is_add) {
-                (None, None, _) => None,
-                (Some(p), None, _) => Some(p),
-                (None, Some(p), true) => Some(p),
-                (Some(p1), Some(p2), false) if p1 == p2 => None,
-                _ => return Sym::Unknown,
-            };
-            if !fits_range(ab, ac, max_idx, 0, u64_max) || !fits_range(bb, bc, max_idx, 0, u64_max) {
-                return Sym::Unknown;
-            }
-            let sign = if is_add { 1 } else { -1 };
-            match add_affine(ab, ac, bb, bc, sign) {
-                Some((rb, rc)) if fits_range(rb, rc, max_idx, 0, u64_max) => {
-                    Sym::Affine { buf: res_buf, base: rb, coeff: rc }
-                }
-                _ => Sym::Unknown,
-            }
+            eval_affine_add_u64(a, b, matches!(op, ScalarOp::AddU64), max_idx)
         }
         ScalarOp::AndB32 | ScalarOp::OrB32 | ScalarOp::XorB32 => {
             let (Some(av), Some(bv)) = (a.is_const_int(), b.is_const_int()) else {
@@ -5725,6 +5735,35 @@ mod tests {
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         run_affine(&lines, [1, 1, 1], 32, u64::from(trip) * 256, false, false)
             .expect("a reverse walk over every checkpoint the forward walk wrote must certify");
+
+        // The fused 64-bit address MAD forms (`mad.wide.u32` and `mad.lo.u64` on a pointer base)
+        // must preserve buffer provenance through `run_affine` identically to `mul + add`.
+        for (label, fused) in [
+            ("mad.wide.u32", vec!["mad.wide.u32 %rd_ptr, %r_k, 256, %rd_base;"]),
+            ("mad.lo.u64", vec!["cvt.u64.u32 %rd_k, %r_k;", "mad.lo.u64 %rd_ptr, %rd_k, 256, %rd_base;"]),
+        ] {
+            let rewrite = |first: u32| -> Vec<String> {
+                let mut out = Vec::new();
+                for line in checkpoints_read_back(first, trip) {
+                    if line == "mul.wide.u32 %rd_k, %r_k, 256;" {
+                        out.extend(fused.iter().map(|s| (*s).to_string()));
+                    } else if line != "add.u64 %rd_ptr, %rd_base, %rd_k;" {
+                        out.push(line);
+                    }
+                }
+                out
+            };
+            let ok_lines = rewrite(0);
+            let ok_refs: Vec<&str> = ok_lines.iter().map(String::as_str).collect();
+            run_affine(&ok_refs, [1, 1, 1], 32, u64::from(trip) * 256, false, false)
+                .unwrap_or_else(|e| panic!("{label} fused checkpoints must certify: {e}"));
+            let bad_lines = rewrite(1);
+            let bad_refs: Vec<&str> = bad_lines.iter().map(String::as_str).collect();
+            assert!(
+                run_affine(&bad_refs, [1, 1, 1], 32, u64::from(trip) * 256, false, false).is_err(),
+                "{label} fused checkpoints missing turn 0 must still be rejected",
+            );
+        }
 
         // The forward walk from its second turn writes no first checkpoint: the reverse walk's last read is of
         // bytes nothing wrote, and the joined lattice holds none of them.
