@@ -6465,8 +6465,8 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         let mut body = vec![
             "ld.param.u64 %rd_g, [p_g]; cvta.to.global.u64 %rd_g, %rd_g;".into(),
             "mov.u64 %rd_s, smem_cute; cvt.u32.u64 %r_sm, %rd_s;".into(),
-            "mov.u32 %r_lane, %tid.x; and.b32 %r_lane, %r_lane, 31; shr.u32 %r_warp, %tid.x, 5;".into(),
-            "mov.u32 %r_sz, 16; setp.lt.u32 %p_in, %tid.x, 16;".into(),
+            "mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into(),
+            "mov.u32 %r_sz, 16; setp.lt.u32 %p_in, %r_tid, 16;".into(),
             "mov.f32 %f_c0, 0f00000000; mov.f32 %f_c1, 0f00000000; mov.f32 %f_c2, 0f00000000; mov.f32 %f_c3, 0f00000000;".into(),
         ];
         emit_mma_sync_coords(&mut body, "%r_lane", "%r_warp", 1, MmaSyncCoordRegs {
@@ -6494,7 +6494,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
             vec![PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) }],
             vec![
                 PtxRegDecl::named(PtxType::U64, &["%rd_g", "%rd_s"]),
-                PtxRegDecl::named(PtxType::U32, &["%r_sm", "%r_lane", "%r_warp", "%r_sz", "%r_grp", "%r_cl", "%r_c2", "%r_r0", "%r_r1", "%r_ar", "%r_ac", "%r_br", "%r_bc", "%r_tr", "%r_tc", "%r_dst", "%r_ta", "%r_tb"]),
+                PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_sm", "%r_lane", "%r_warp", "%r_sz", "%r_grp", "%r_cl", "%r_c2", "%r_r0", "%r_r1", "%r_ar", "%r_ac", "%r_br", "%r_bc", "%r_tr", "%r_tc", "%r_dst", "%r_ta", "%r_tb"]),
                 PtxRegDecl::named(PtxType::B32, &["%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1"]),
                 PtxRegDecl::named(PtxType::F32, &["%f_c0", "%f_c1", "%f_c2", "%f_c3"]),
                 PtxRegDecl::named(PtxType::Pred, &["%p_in"]),
@@ -6562,7 +6562,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
             tmem_init.into(),
             extra.into(),
             "mov.u32 %r_c0, 0; mov.u32 %r_c1, 0; mov.u32 %r_y1, 1; mov.u32 %r_y2, 2; mov.u32 %r_y3, 3;".into(),
-            "setp.eq.u32 %p_mma, %tid.x, 0; setp.ne.u32 %p_acc, %tid.x, 0;".into(),
+            "mov.u32 %r_tid, %tid.x; setp.eq.u32 %p_mma, %r_tid, 0; setp.ne.u32 %p_acc, %r_tid, 0;".into(),
         ];
         let emit_tc = |body: &mut Vec<String>, tiled, a, scale_tmem, kind, collector| {
             emit_tcgen05_mma(body, tiled, Tcgen05Operands {
@@ -6597,7 +6597,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 vec![
                     PtxRegDecl::named(PtxType::U64, &["%rd_out", "%rd_tm", "%rd_s"]),
                     PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
-                    PtxRegDecl::named(PtxType::U32, &["%r_sm", "%r_bar", "%r_c0", "%r_c1", "%r_y1", "%r_y2", "%r_y3"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_sm", "%r_bar", "%r_c0", "%r_c1", "%r_y1", "%r_y2", "%r_y3"]),
                     PtxRegDecl::named(PtxType::B32, &["%r_td", "%r_ta", "%r_id", "%r0", "%r1", "%r2", "%r3", "%r4", "%r5", "%r6", "%r7"]),
                     PtxRegDecl::named(PtxType::Pred, &["%p_mma", "%p_acc"]),
                 ],
@@ -6627,7 +6627,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                     PtxRegDecl::named(PtxType::U64, &["%rd_out", "%rd_tm", "%rd_s"]),
                     PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
                     PtxRegDecl::named(PtxType::U16, &["%rh_mc"]),
-                    PtxRegDecl::named(PtxType::U32, &["%r_sm", "%r_bar", "%r_c0", "%r_c1", "%r_y1", "%r_y2", "%r_y3"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_sm", "%r_bar", "%r_c0", "%r_c1", "%r_y1", "%r_y2", "%r_y3"]),
                     PtxRegDecl::named(PtxType::B32, &["%r_td", "%r_sfa", "%r_sfb", "%r_id"]),
                     PtxRegDecl::named(PtxType::Pred, &["%p_mma", "%p_acc"]),
                 ],
