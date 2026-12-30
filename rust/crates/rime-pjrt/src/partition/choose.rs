@@ -330,7 +330,13 @@ impl Speeds {
     /// mesh. A new basis can cross several original coordinates at once.
     pub(crate) fn link_rate(&self, groups: &[Vec<u32>]) -> f64 {
         self.links.iter().filter_map(|(axis, speed)| {
-            let crosses = groups.iter().any(|g| g.windows(2).any(|pair| axis[pair[0] as usize] != axis[pair[1] as usize]));
+            let n = axis.len();
+            if n == 0 {
+                return None;
+            }
+            let crosses = groups.iter().any(|g| {
+                g.windows(2).any(|pair| axis[pair[0] as usize % n] != axis[pair[1] as usize % n])
+            });
             crosses.then_some(*speed)
         }).reduce(f64::min).unwrap_or(self.link)
     }
@@ -473,7 +479,17 @@ impl Layout {
             let (reads, writes) = site.tensors.split_at(node.operands.len());
             let partition = match &node.op {
                 Op::PartitionId | Op::Recv { .. } | Op::CustomCall(_) => distinct.clone(),
-                Op::Exchange(what) => crate::alike::received(what, grid.devices),
+                Op::Exchange(what) if !what.is_uniform_cross_replica(grid.devices) => {
+                    let recv = crate::alike::received(what, program.devices());
+                    if program.replicas == 1 {
+                        recv
+                    } else {
+                        let p = grid.devices;
+                        crate::alike::by((0..p).map(|part| {
+                            (0..program.replicas).map(|r| recv[(r * p + part) as usize]).collect::<Vec<_>>()
+                        }))
+                    }
+                }
                 _ => {
                     for &class in reads { next[class].extend_from_slice(writes); }
                     continue;
@@ -1170,10 +1186,15 @@ impl Reader<'_> {
         if let Op::Exchange(what) = &node.op {
             // A collective combines complete local shards. Only axes
             // constant throughout each group may shard it further.
+            let parts = self.grid.devices;
             for axis in 0..self.grid.layout.modes.len() {
                 if barred.contains(&axis) { continue; }
                 let places = self.grid.places(&[axis]);
-                if what.groups.iter().any(|group| group.windows(2).any(|pair| places[pair[0] as usize] != places[pair[1] as usize])) {
+                if what.groups.iter().any(|group| {
+                    group
+                        .windows(2)
+                        .any(|pair| places[(pair[0] % parts) as usize] != places[(pair[1] % parts) as usize])
+                }) {
                     barred.insert(axis);
                 }
             }

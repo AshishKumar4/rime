@@ -543,7 +543,8 @@ impl<'a> Reader<'a> {
             }
             ("builtin", "module") => &[("sym_name", true), ("sym_visibility", true)],
             ("sdy", "mesh") => &[("mesh", false), ("sym_name", false)],
-            ("sdy", "sharding_constraint") => &[("sharding", false)],
+            ("sdy", "sharding_constraint" | "reshard") => &[("sharding", false)],
+            ("sdy", "constant") => &[("value", false)],
             ("sdy", "manual_computation") => {
                 &[("in_shardings", false), ("manual_axes", false), ("out_shardings", false)]
             }
@@ -827,5 +828,24 @@ mod tests {
             reader.builtin_attr(3, 8, &mut data_i32).unwrap(),
             Some(Attr::Integer { ty: 1, value: 7 })
         );
+    }
+
+    #[test]
+    fn sdy_reshard_and_constant_bytecode_properties_decode() {
+        let reader = Reader {
+            version: version::NEWEST,
+            strings: Vec::new(),
+            dialects: Vec::new(),
+            op_names: Vec::new(),
+            // AttrId 0 -> prefix-varint 0x01, AttrId 1 -> prefix-varint 0x03.
+            properties: vec![Cursor::new(&[0x01u8]), Cursor::new(&[0x03u8])],
+            named: Vec::new(),
+            module: Module {
+                attrs: vec![Attr::Unit, Attr::Unit],
+                ..Module::default()
+            },
+        };
+        assert_eq!(reader.properties("sdy", "reshard", 0).unwrap(), vec![("sharding".into(), 0)]);
+        assert_eq!(reader.properties("sdy", "constant", 1).unwrap(), vec![("value".into(), 1)]);
     }
 }
