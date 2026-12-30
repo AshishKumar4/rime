@@ -7818,7 +7818,7 @@ private theorem blackwell_shallow_2cta_target_stages_spec
   · cases req.kind <;> rw [WP.spec_ok] <;>
       exact ⟨rfl, fun h => by first | exact Or.inl rfl | exact Or.inr rfl | cases h⟩
   rintro ⟨gkk, b⟩ ⟨hgkk, hkind⟩
-  dsimp only at hgkk hkind ⊢; subst hgkk
+  dsimp +zeta only at hgkk hkind ⊢; subst hgkk
   cases b
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; omega
   simp only [↓reduceIte]
@@ -8729,7 +8729,10 @@ private theorem blackwell_epilogue_slack_smem_spec
   · by_cases hm1 : max_res <= 1#u32
     · simp only [hm1, ↓reduceIte, WP.spec_ok]
     · simp only [hm1, ↓reduceIte]
-      simp only [lift, bind_ok]
+      rw [show lift (core.num.U32.saturating_add base_smem facts.reserved_smem_per_cta) =
+          ok (core.num.U32.saturating_add base_smem facts.reserved_smem_per_cta) from rfl, bind_ok]
+      rw [show lift (U32.checked_div facts.smem_per_sm (core.num.U32.saturating_add base_smem facts.reserved_smem_per_cta)) =
+          ok (U32.checked_div facts.smem_per_sm (core.num.U32.saturating_add base_smem facts.reserved_smem_per_cta)) from rfl, bind_ok]
       apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
       · cases U32.checked_div facts.smem_per_sm (core.num.U32.saturating_add base_smem facts.reserved_smem_per_cta) <;>
           simp only [WP.spec_ok]
@@ -8742,7 +8745,8 @@ private theorem blackwell_epilogue_slack_smem_spec
     · simp only [hr1, ↓reduceIte]
       have hrpos : res_tier.val > 0 := by scalar_tac
       step as ⟨half_smem, _⟩
-      simp only [lift, bind_ok]
+      rw [show lift (core.num.U32.saturating_sub half_smem facts.reserved_smem_per_cta) =
+          ok (core.num.U32.saturating_sub half_smem facts.reserved_smem_per_cta) from rfl, bind_ok]
       by_cases hlt : core.num.U32.saturating_sub half_smem facts.reserved_smem_per_cta < facts.max_smem_bytes
       · simp only [hlt, ↓reduceIte, WP.spec_ok]; scalar_tac
       · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact le_refl _
@@ -12230,10 +12234,9 @@ private theorem swapped_ab_tmem_spec
     | Ok val =>
       obtain ⟨turns, cols⟩ := val
       simp only [try_branch_ok, bind_ok]
-      dsimp only at hr ⊢
+      dsimp +zeta only at hr ⊢
       obtain ⟨ht, hcmax, hc512, hvalid⟩ := hr
       have h32 : 32 ≤ cols.val := by rcases hvalid with h | h | h | h | h <;> omega
-      dsimp only
       by_cases hgt : cols > max_tmem_columns
       · rw [ite_eq_left hgt]; exact (WP.spec_ok _).mpr trivial
       · rw [ite_eq_right hgt]; exact (WP.spec_ok _).mpr ⟨ht, h32, hcmax, hc512, fun h => by cases h⟩
@@ -12449,7 +12452,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
   intro ep_slack hslack
   step as ⟨t_ep, hep_le⟩
   rcases t_ep with ⟨_, _, ep_smem⟩
-  dsimp only at hep_le ⊢
+  dsimp +zeta only at hep_le ⊢
   by_cases hep0 : ep_smem = 0#u32
   · rw [ite_eq_left hep0]; exact (WP.spec_ok _).mpr trivial
   rw [ite_eq_right hep0]
@@ -12541,6 +12544,7 @@ private theorem gemm_try_double_ctas_spec
         (¬ GemmTmemTakesTurns req f (decide (cta_group = 2#u32)) tile_m.val tile_n.val
             cluster_ctas.val splits.val res.1.val persistent → res.2.1.val = 1) ⦄ := by
   unfold codegen.gemm.plan.gemm_try_double_ctas
+  dsimp +zeta only
   cases persistent
   · rw [ite_eq_right (by decide)]; exact (WP.spec_ok _).mpr ⟨hact, hcmax, hc512, hturns, hc32, hcur_turns⟩
   rw [ite_eq_left rfl]
@@ -13336,7 +13340,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
       · rw [ite_eq_right hat]; exact (WP.spec_ok _).mpr trivial
     · rw [ite_eq_right hgt]; exact hbody hhop_b
   clear hbody
-  dsimp only
+  dsimp +zeta only
   cases f
   · dsimp only; rw [bind_ok, ite_eq_right (by decide)]; exact hcont (fun h => by cases h)
   · dsimp only; rw [bind_ok, ite_eq_left rfl]

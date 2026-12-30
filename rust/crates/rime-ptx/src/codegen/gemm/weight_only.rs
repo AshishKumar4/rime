@@ -2595,7 +2595,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             body.push(format!("setp.lt.u32 %p_v, %r_pid, {tile_m};"));
             body.push("@!%p_v bra L_BSXG_DONE;".into());
         }
-        emit_was_a_gather_row_load_store(body, "%r_pid");
+        emit_was_a_gather_row_load_store(&mut body, "%r_pid");
         if tile_m < 64 {
             body.push("L_BSXG_DONE:".into());
         }
