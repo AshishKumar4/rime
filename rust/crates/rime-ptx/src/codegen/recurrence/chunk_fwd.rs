@@ -65,7 +65,7 @@ use crate::codegen::rows::primitives::io_to_buffer_dtype;
 use crate::codegen::tma::{TmaDataType, emit_elected_tma_issue};
 
 
-/// Loads 8 consecutive per-key-dim exponents (`g[row, col..col+8]`) into `(lo, hi)`.
+/// Loads 8 consecutive per-key-dim exponents (`g[row, col..col+8]`) into `gates[0..8]`.
 fn emit_load_g_pair(
     body: &mut Vec<String>,
     readout: ChunkReadout,
@@ -73,9 +73,9 @@ fn emit_load_g_pair(
     col: &str,
     dk: u32,
     tma_g: bool,
-    lo: &[&str],
-    hi: &[&str],
+    gates: &[&str],
 ) {
+    let (lo, hi) = gates.split_at(4);
     emit_query_exponent(body, readout, row, Some((col, dk, tma_g)), lo, "%r_saddr");
     body.push(format!("add.u32 %r_dc, {col}, 4;"));
     emit_query_exponent(body, readout, row, Some(("%r_dc", dk, tma_g)), hi, "%r_saddr");
@@ -1222,7 +1222,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
             body.push("shl.b32 %r_d, %r_lc, 3;".into());
             emit_load_g_pair(
                 &mut body, ChunkReadout::After, &(c - 1).to_string(), "%r_d", dk, uses_tma,
-                &STAGE_F32[0..4], &STAGE_F32[4..8],
+                &STAGE_F32[0..8],
             );
         }
         body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", token_stride(hv, dk) * 2));
@@ -1232,12 +1232,12 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
             if !hoist_end {
                 emit_load_g_pair(
                     body, ChunkReadout::After, &(c - 1).to_string(), "%r_d", dk, uses_tma,
-                    &STAGE_F32[0..4], &STAGE_F32[4..8],
+                    &STAGE_F32[0..8],
                 );
             }
             emit_load_g_pair(
                 body, ChunkReadout::After, "%r_lr", "%r_d", dk, uses_tma,
-                &STAGE_F32[8..12], &STAGE_F32[12..16],
+                &STAGE_F32[8..16],
             );
             if fused_kg_ks {
                 body.push("shl.b32 %r_soff, %r_lr, 2; add.u32 %r_saddr, %r_b_addr, %r_soff;".into());
@@ -1320,7 +1320,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
                 body.push("shl.b32 %r_d, %r_lc, 3;".into());
                 emit_load_g_pair(
                     body, ChunkReadout::After, "%r_lr", "%r_d", dk, uses_tma,
-                    &STAGE_F32[8..12], &STAGE_F32[12..16],
+                    &STAGE_F32[8..16],
                 );
                 body.push("shl.b32 %r_soff, %r_lr, 2; add.u32 %r_saddr, %r_b_addr, %r_soff;".into());
                 body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
@@ -2866,7 +2866,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 body.push("shl.b32 %r_d, %r_lc, 3;".into());
                 emit_load_g_pair(
                     body, spec.readout, "%r_lr", "%r_d", dk, uses_tma,
-                    &STAGE_F32[0..4], &STAGE_F32[4..8],
+                    &STAGE_F32[0..8],
                 );
                 body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
                 emit_tile_addr(body, core_matrix, "%r_q_addr", "%r_lr", "%r_lcb", c, dk_pad * eb);
@@ -3454,10 +3454,10 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
                 body.push(format!("shl.b32 %r_d, %r_lc, 3; min.u32 %r_d, %r_d, {};", dk - 8));
                 emit_load_g_pair(
                     body, ChunkReadout::After, "%r_lr", "%r_d", dk, false,
-                    &STAGE_F32[0..4], &STAGE_F32[4..8],
+                    &STAGE_F32[0..8],
                 );
-                for k in 0..8usize {
-                    body.push(format!("{ex2} {}, {};", STAGE_F32[k], STAGE_F32[k]));
+                for gate in &STAGE_F32[..8] {
+                    body.push(format!("{ex2} {gate}, {gate};"));
                 }
             }
             DecayKind::PerHead => {
@@ -3642,8 +3642,8 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             vec_at(body, g_vec, "%r_dc");
             body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", STAGE_F32[0..4].join(", ")));
             body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr + 16];", STAGE_F32[4..8].join(", ")));
-            for k in 0..8usize {
-                body.push(format!("{ex2} {}, {}; mul.f32 {}, {}, {};", STAGE_F32[k], STAGE_F32[k], factors[k], factors[k], STAGE_F32[k]));
+            for (g, f) in STAGE_F32[..8].iter().zip(factors) {
+                body.push(format!("{ex2} {g}, {g}; mul.f32 {f}, {f}, {g};"));
             }
         }
         emit_each_element(body, c, c / 8, THREADS, tag, |body| {
