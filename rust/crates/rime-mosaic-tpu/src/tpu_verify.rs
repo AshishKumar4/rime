@@ -49,7 +49,7 @@ pub enum TpuVerifyError {
 pub fn verify_tpu_schedule(
     schedule: &KernelSchedule,
     target: TargetSm,
-) -> Result<(TpuCapabilities, VerifiedReport, ScheduleAccessPlan), TpuVerifyError> {
+) -> Result<(TpuCapabilities, VerifiedReport, ScheduleAccessPlan, KernelSchedule), TpuVerifyError> {
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| TpuVerifyError::TargetLookup(e.to_string()))?;
     let caps = TpuCapabilities::from_target_spec(target, &spec)
@@ -152,8 +152,10 @@ pub fn verify_tpu_schedule(
         });
     }
 
-    let report = verify_schedule(schedule, caps.to_schedule_capabilities())
-        .map_err(TpuVerifyError::ScheduleVerify)?;
-    let access_plan = validate_schedule_op_contracts(schedule).map_err(TpuVerifyError::OpContract)?;
-    Ok((caps, report, access_plan))
+    let sched_caps = caps.to_schedule_capabilities();
+    let _ = verify_schedule(schedule, sched_caps).map_err(TpuVerifyError::ScheduleVerify)?;
+    let active = schedule.without_zero_trip_loops();
+    let report = verify_schedule(&active, sched_caps).map_err(TpuVerifyError::ScheduleVerify)?;
+    let access_plan = validate_schedule_op_contracts(&active).map_err(TpuVerifyError::OpContract)?;
+    Ok((caps, report, access_plan, active))
 }

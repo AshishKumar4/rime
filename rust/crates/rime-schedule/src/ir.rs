@@ -497,37 +497,50 @@ impl KernelSchedule {
 
     /// Checked total static + ring VMEM bytes requested by this schedule (`None` on overflow).
     pub fn checked_total_vmem_bytes(&self) -> Option<u64> {
-        let mut total: Option<u64> = Some(0u64);
-        let mut ri = 0usize;
-        while total.is_some() && ri < self.rings.len() {
-            if self.rings[ri].space == MemorySpace::Vmem {
-                let ring_bytes = self.rings[ri]
-                    .bytes_per_stage
-                    .checked_mul(self.rings[ri].stages as u64);
-                total = match (total, ring_bytes) {
-                    (Some(t), Some(rb)) => t.checked_add(rb),
-                    _ => None,
-                };
-            }
-            ri += 1;
-        }
-        let mut vi = 0usize;
-        while total.is_some() && vi < self.views.len() {
-            if self.views[vi].space == MemorySpace::Vmem {
-                let v_bytes = self.views[vi].checked_bytes();
-                total = match (total, v_bytes) {
-                    (Some(t), Some(vb)) => t.checked_add(vb),
-                    _ => None,
-                };
-            }
-            vi += 1;
-        }
-        total
+        let ring_sum = self
+            .rings
+            .iter()
+            .filter(|r| r.space == MemorySpace::Vmem)
+            .try_fold(0u64, |acc, r| {
+                r.bytes_per_stage
+                    .checked_mul(u64::from(r.stages))
+                    .and_then(|rb| acc.checked_add(rb))
+            })?;
+        self.views
+            .iter()
+            .filter(|v| v.space == MemorySpace::Vmem)
+            .try_fold(ring_sum, |acc, v| v.checked_bytes().and_then(|vb| acc.checked_add(vb)))
     }
 
     /// Total static + ring VMEM bytes requested by this schedule.
     pub fn total_vmem_bytes(&self) -> u64 {
         self.checked_total_vmem_bytes().unwrap_or(u64::MAX)
+    }
+
+    /// Returns a clone with statically dead zero-trip loop regions (`LoopStart { trip_count_hint: 0 }`
+    /// through their matching `LoopEnd`) removed, so contract validation, liveness checks, and
+    /// backend emission never treat unreachable loop bodies as executed.
+    pub fn without_zero_trip_loops(&self) -> Self {
+        let mut live_ops = Vec::with_capacity(self.ops.len());
+        let mut dead_depth = 0usize;
+        for op in &self.ops {
+            if dead_depth > 0 {
+                match op {
+                    ScheduleOp::LoopStart { .. } => dead_depth += 1,
+                    ScheduleOp::LoopEnd { .. } => dead_depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if matches!(op, ScheduleOp::LoopStart { trip_count_hint: 0, .. }) {
+                dead_depth = 1;
+                continue;
+            }
+            live_ops.push(op.clone());
+        }
+        let mut out = self.clone();
+        out.ops = live_ops;
+        out
     }
 }
 
@@ -614,6 +627,169 @@ fn merge_hb(
     }
 }
 
+fn is_mutable_shared(v: &TensorView) -> bool {
+    matches!(v.space, MemorySpace::Smem | MemorySpace::Vmem | MemorySpace::Tmem)
+        || (v.space == MemorySpace::Gmem && v.is_output)
+}
+
+type ConsumerActiveMap = std::collections::BTreeMap<BufferId, (RingId, u32, u64, RoleId)>;
+
+struct InterRoleHb {
+    role_hb: std::collections::BTreeMap<RoleId, std::collections::BTreeMap<RoleId, usize>>,
+    bar_hb: std::collections::BTreeMap<(BarrierId, u32), std::collections::BTreeMap<RoleId, usize>>,
+    ring_hb: std::collections::BTreeMap<(RingId, u32), std::collections::BTreeMap<RoleId, usize>>,
+    last_write: std::collections::BTreeMap<BufferId, (RoleId, usize)>,
+    reads: std::collections::BTreeMap<BufferId, std::collections::BTreeMap<RoleId, usize>>,
+}
+
+impl InterRoleHb {
+    fn new(roles: &[RoleSpec]) -> Self {
+        let role_hb = if roles.is_empty() {
+            [(0, std::collections::BTreeMap::new())].into_iter().collect()
+        } else {
+            roles
+                .iter()
+                .map(|r| (r.id, std::collections::BTreeMap::new()))
+                .collect()
+        };
+        Self {
+            role_hb,
+            bar_hb: std::collections::BTreeMap::new(),
+            ring_hb: std::collections::BTreeMap::new(),
+            last_write: std::collections::BTreeMap::new(),
+            reads: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn tick(&mut self, role: RoleId, epoch: usize) {
+        self.role_hb.entry(role).or_default().insert(role, epoch);
+    }
+
+    fn sync_all(&mut self, epoch: usize) {
+        let mut merged = std::collections::BTreeMap::new();
+        for (&r, m) in &self.role_hb {
+            merge_hb(&mut merged, m);
+            let e = merged.entry(r).or_insert(0);
+            if epoch > *e {
+                *e = epoch;
+            }
+        }
+        for m in self.role_hb.values_mut() {
+            merge_hb(m, &merged);
+        }
+    }
+
+    fn arrive_bar(&mut self, bar: BarrierId, slot: u32, role: RoleId) {
+        let snap = self.role_hb.entry(role).or_default().clone();
+        merge_hb(self.bar_hb.entry((bar, slot)).or_default(), &snap);
+    }
+
+    fn wait_bar(&mut self, bar: BarrierId, slot: u32, role: RoleId) {
+        if let Some(snap) = self.bar_hb.get(&(bar, slot)).cloned() {
+            merge_hb(self.role_hb.entry(role).or_default(), &snap);
+        }
+    }
+
+    fn publish_ring(&mut self, ring: RingId, full_bar: BarrierId, slot: u32, role: RoleId) {
+        let snap = self.role_hb.entry(role).or_default().clone();
+        merge_hb(self.ring_hb.entry((ring, slot)).or_default(), &snap);
+        merge_hb(self.bar_hb.entry((full_bar, slot)).or_default(), &snap);
+    }
+
+    fn acquire_ring(&mut self, ring: RingId, slot: u32, role: RoleId) {
+        if let Some(snap) = self.ring_hb.get(&(ring, slot)).cloned() {
+            merge_hb(self.role_hb.entry(role).or_default(), &snap);
+        }
+    }
+
+    fn clear_view(&mut self, vid: BufferId) {
+        self.last_write.remove(&vid);
+        self.reads.remove(&vid);
+    }
+
+    fn check_read(
+        &mut self,
+        active: &ConsumerActiveMap,
+        view: &TensorView,
+        reader: RoleId,
+        epoch: usize,
+    ) -> Result<(), ScheduleContractError> {
+        if let Some(&(_, _, _, owner)) = active.get(&view.id) {
+            if owner != reader {
+                return Err(ScheduleContractError::InterRoleDataRace {
+                    view: view.id,
+                    writer_role: owner,
+                    reader_role: reader,
+                });
+            }
+            return Ok(());
+        }
+        if !is_mutable_shared(view) {
+            return Ok(());
+        }
+        if let Some(&(writer, w_epoch)) = self.last_write.get(&view.id)
+            && writer != reader
+            && self.role_hb.get(&reader).and_then(|m| m.get(&writer)).copied().unwrap_or(0) < w_epoch
+        {
+            return Err(ScheduleContractError::InterRoleDataRace {
+                view: view.id,
+                writer_role: writer,
+                reader_role: reader,
+            });
+        }
+        self.reads.entry(view.id).or_default().insert(reader, epoch);
+        Ok(())
+    }
+
+    fn check_write(
+        &mut self,
+        view: &TensorView,
+        writer: RoleId,
+        epoch: usize,
+        active_owner: Option<RoleId>,
+    ) -> Result<(), ScheduleContractError> {
+        if let Some(owner) = active_owner {
+            if owner != writer {
+                return Err(ScheduleContractError::InterRoleDataRace {
+                    view: view.id,
+                    writer_role: owner,
+                    reader_role: writer,
+                });
+            }
+            return Ok(());
+        }
+        if !is_mutable_shared(view) {
+            return Ok(());
+        }
+        if let Some(&(prev_w, w_epoch)) = self.last_write.get(&view.id)
+            && prev_w != writer
+            && self.role_hb.get(&writer).and_then(|m| m.get(&prev_w)).copied().unwrap_or(0) < w_epoch
+        {
+            return Err(ScheduleContractError::InterRoleDataRace {
+                view: view.id,
+                writer_role: prev_w,
+                reader_role: writer,
+            });
+        }
+        if let Some(rd_map) = self.reads.get(&view.id) {
+            for (&rd_role, &rd_epoch) in rd_map {
+                if rd_role != writer
+                    && self.role_hb.get(&writer).and_then(|m| m.get(&rd_role)).copied().unwrap_or(0) < rd_epoch
+                {
+                    return Err(ScheduleContractError::InterRoleDataRace {
+                        view: view.id,
+                        writer_role: writer,
+                        reader_role: rd_role,
+                    });
+                }
+            }
+        }
+        self.last_write.insert(view.id, (writer, epoch));
+        self.reads.remove(&view.id);
+        Ok(())
+    }
+}
+
 /// Validates operand/output shapes, exact copy extents, contiguous per-source/per-view ring slot
 /// fills, consumer-scoped ring readiness, non-overlapping active consumer bindings, GMEM
 /// directionality & output coverage, `aliased_input` roots, per-allocation TMEM lifetimes, and
@@ -676,54 +852,16 @@ pub fn validate_schedule_op_contracts(
         (RingId, u32),
         std::collections::BTreeMap<BufferId, u64>,
     > = std::collections::BTreeMap::new();
-    let mut consumer_active: std::collections::BTreeMap<BufferId, (RingId, u32, u64)> =
-        std::collections::BTreeMap::new();
-
-    // Per-`alloc_id` TMEM liveness (`alloc_id -> (ncols, next_col)`) and view ownership.
+    let mut consumer_active = ConsumerActiveMap::new();
     let mut live_tmem_allocs: std::collections::BTreeMap<TmemAllocId, (u32, u32)> =
         std::collections::BTreeMap::new();
     let mut live_tmem_order: Vec<TmemAllocId> = Vec::new();
     let mut tmem_view_owner: std::collections::BTreeMap<BufferId, TmemSliceBinding> =
         std::collections::BTreeMap::new();
-
-    // Inter-role happens-before tracking for non-ring on-chip (`Smem | Vmem | Tmem`) views.
-    let all_roles: Vec<RoleId> = if schedule.roles.is_empty() {
-        vec![0]
-    } else {
-        schedule.roles.iter().map(|r| r.id).collect()
-    };
-    let mut role_hb: std::collections::BTreeMap<RoleId, std::collections::BTreeMap<RoleId, usize>> =
-        all_roles
-            .iter()
-            .map(|&r| (r, std::collections::BTreeMap::new()))
-            .collect();
-    let mut bar_hb: std::collections::BTreeMap<(BarrierId, u32), std::collections::BTreeMap<RoleId, usize>> =
-        std::collections::BTreeMap::new();
-    let mut ring_hb: std::collections::BTreeMap<(RingId, u32), std::collections::BTreeMap<RoleId, usize>> =
-        std::collections::BTreeMap::new();
-    let mut static_last_write: std::collections::BTreeMap<BufferId, (RoleId, usize)> =
-        std::collections::BTreeMap::new();
-    let mut static_reads: std::collections::BTreeMap<BufferId, std::collections::BTreeMap<RoleId, usize>> =
-        std::collections::BTreeMap::new();
-
-    let sync_all_roles =
-        |rhb: &mut std::collections::BTreeMap<RoleId, std::collections::BTreeMap<RoleId, usize>>,
-         epoch: usize| {
-            let mut merged = std::collections::BTreeMap::new();
-            for (&r, m) in rhb.iter() {
-                merge_hb(&mut merged, m);
-                let e = merged.entry(r).or_insert(0);
-                if epoch > *e {
-                    *e = epoch;
-                }
-            }
-            for m in rhb.values_mut() {
-                merge_hb(m, &merged);
-            }
-        };
+    let mut hb = InterRoleHb::new(&schedule.roles);
 
     let check_readable = |init: &std::collections::BTreeSet<BufferId>,
-                          active: &std::collections::BTreeMap<BufferId, (RingId, u32, u64)>,
+                          active: &ConsumerActiveMap,
                           view: &TensorView,
                           op_name: &'static str|
      -> Result<(), ScheduleContractError> {
@@ -745,114 +883,19 @@ pub fn validate_schedule_op_contracts(
         }
         Ok(())
     };
-    let is_shared_onchip = |v: &TensorView| {
-        matches!(v.space, MemorySpace::Smem | MemorySpace::Vmem | MemorySpace::Tmem)
-    };
-    let check_inter_role_read =
-        |rhb: &std::collections::BTreeMap<RoleId, std::collections::BTreeMap<RoleId, usize>>,
-         lw: &std::collections::BTreeMap<BufferId, (RoleId, usize)>,
-         reads: &mut std::collections::BTreeMap<BufferId, std::collections::BTreeMap<RoleId, usize>>,
-         active: &std::collections::BTreeMap<BufferId, (RingId, u32, u64)>,
-         view: &TensorView,
-         reader: RoleId,
-         epoch: usize|
-         -> Result<(), ScheduleContractError> {
-            if !is_shared_onchip(view) || active.contains_key(&view.id) {
-                return Ok(());
-            }
-            if let Some(&(writer, w_epoch)) = lw.get(&view.id)
-                && writer != reader
-            {
-                let seen = rhb
-                    .get(&reader)
-                    .and_then(|m| m.get(&writer))
-                    .copied()
-                    .unwrap_or(0);
-                if seen < w_epoch {
-                    return Err(ScheduleContractError::InterRoleDataRace {
-                        view: view.id,
-                        writer_role: writer,
-                        reader_role: reader,
-                    });
-                }
-            }
-            reads.entry(view.id).or_default().insert(reader, epoch);
-            Ok(())
-        };
-    let check_inter_role_write =
-        |rhb: &std::collections::BTreeMap<RoleId, std::collections::BTreeMap<RoleId, usize>>,
-         lw: &mut std::collections::BTreeMap<BufferId, (RoleId, usize)>,
-         reads: &mut std::collections::BTreeMap<BufferId, std::collections::BTreeMap<RoleId, usize>>,
-         view: &TensorView,
-         writer: RoleId,
-         epoch: usize,
-         is_ring_slice: bool|
-         -> Result<(), ScheduleContractError> {
-            if !is_shared_onchip(view) || is_ring_slice {
-                return Ok(());
-            }
-            if let Some(&(prev_w, w_epoch)) = lw.get(&view.id)
-                && prev_w != writer
-            {
-                let seen = rhb
-                    .get(&writer)
-                    .and_then(|m| m.get(&prev_w))
-                    .copied()
-                    .unwrap_or(0);
-                if seen < w_epoch {
-                    return Err(ScheduleContractError::InterRoleDataRace {
-                        view: view.id,
-                        writer_role: prev_w,
-                        reader_role: writer,
-                    });
-                }
-            }
-            if let Some(rd_map) = reads.get(&view.id) {
-                for (&rd_role, &rd_epoch) in rd_map {
-                    if rd_role != writer {
-                        let seen = rhb
-                            .get(&writer)
-                            .and_then(|m| m.get(&rd_role))
-                            .copied()
-                            .unwrap_or(0);
-                        if seen < rd_epoch {
-                            return Err(ScheduleContractError::InterRoleDataRace {
-                                view: view.id,
-                                writer_role: writer,
-                                reader_role: rd_role,
-                            });
-                        }
-                    }
-                }
-            }
-            lw.insert(view.id, (writer, epoch));
-            reads.remove(&view.id);
-            Ok(())
-        };
 
     for (op_idx, op) in schedule.ops.iter().enumerate() {
         let epoch = op_idx + 1;
         let role = op.role();
-        role_hb.entry(role).or_default().insert(role, epoch);
+        hb.tick(role, epoch);
         match op {
-            ScheduleOp::BarrierInit { .. } | ScheduleOp::RematBarrier { .. } => {
-                sync_all_roles(&mut role_hb, epoch);
+            ScheduleOp::BarrierInit { .. } | ScheduleOp::RematBarrier { .. }
+            | ScheduleOp::LoopStart { .. } | ScheduleOp::LoopEnd { .. } => {
+                hb.sync_all(epoch);
             }
-            ScheduleOp::BarrierArrive { barrier, slot, .. } => {
-                let r_snap = role_hb.entry(role).or_default().clone();
-                merge_hb(bar_hb.entry((*barrier, *slot)).or_default(), &r_snap);
-            }
-            ScheduleOp::BarrierWait { barrier, slot, .. } => {
-                if let Some(b_snap) = bar_hb.get(&(*barrier, *slot)).cloned() {
-                    merge_hb(role_hb.entry(role).or_default(), &b_snap);
-                }
-            }
-            ScheduleOp::RingAcquire {
-                ring,
-                slot,
-                for_producer,
-                ..
-            } => {
+            ScheduleOp::BarrierArrive { barrier, slot, .. } => hb.arrive_bar(*barrier, *slot, role),
+            ScheduleOp::BarrierWait { barrier, slot, .. } => hb.wait_bar(*barrier, *slot, role),
+            ScheduleOp::RingAcquire { ring, slot, for_producer, .. } => {
                 let r = find_ring(*ring)?;
                 if *slot >= r.stages {
                     return Err(ScheduleContractError::RingSlotConflict {
@@ -865,12 +908,10 @@ pub fn validate_schedule_op_contracts(
                     ready_slots.remove(&(*ring, *slot));
                     ring_fills.insert((*ring, *slot), RingSlotFill::default());
                 } else {
-                    if let Some(r_snap) = ring_hb.get(&(*ring, *slot)).cloned() {
-                        merge_hb(role_hb.entry(role).or_default(), &r_snap);
-                    }
+                    hb.acquire_ring(*ring, *slot, role);
                     if let Some(bound) = ready_slots.get(&(*ring, *slot)) {
                         for (&vid, &off) in bound {
-                            if let Some(&(existing_ring, existing_slot, _)) = consumer_active.get(&vid)
+                            if let Some(&(existing_ring, existing_slot, _, _)) = consumer_active.get(&vid)
                                 && (existing_ring, existing_slot) != (*ring, *slot)
                             {
                                 return Err(ScheduleContractError::RingActiveViewCollision {
@@ -879,23 +920,16 @@ pub fn validate_schedule_op_contracts(
                                     new_ring: *ring,
                                 });
                             }
-                            consumer_active.insert(vid, (*ring, *slot, off));
+                            consumer_active.insert(vid, (*ring, *slot, off, role));
                         }
                         plan.consumer_ring_bindings.insert(op_idx, bound.clone());
                     }
                 }
             }
-            ScheduleOp::RingRelease {
-                ring,
-                slot,
-                for_producer,
-                ..
-            } => {
+            ScheduleOp::RingRelease { ring, slot, for_producer, .. } => {
                 let r_spec = find_ring(*ring)?;
                 if *for_producer {
-                    let r_snap = role_hb.entry(role).or_default().clone();
-                    merge_hb(ring_hb.entry((*ring, *slot)).or_default(), &r_snap);
-                    merge_hb(bar_hb.entry((r_spec.full_barrier, *slot)).or_default(), &r_snap);
+                    hb.publish_ring(*ring, r_spec.full_barrier, *slot, role);
                     if let Some(fill) = ring_fills.remove(&(*ring, *slot)) {
                         for (&vid, &written) in &fill.view_written {
                             let expected = find_view(vid)?.bytes();
@@ -914,12 +948,10 @@ pub fn validate_schedule_op_contracts(
                         }
                     }
                 } else {
-                    consumer_active.retain(|_, &mut (r, s, _)| !(r == *ring && s == *slot));
+                    consumer_active.retain(|_, &mut (r, s, _, _)| !(r == *ring && s == *slot));
                 }
             }
-            ScheduleOp::TmemAlloc {
-                alloc_id, columns, ..
-            } => {
+            ScheduleOp::TmemAlloc { alloc_id, columns, .. } => {
                 if live_tmem_allocs.contains_key(alloc_id) {
                     return Err(ScheduleContractError::TmemLifetimeError {
                         detail: format!("duplicate live TmemAlloc {alloc_id}"),
@@ -927,60 +959,35 @@ pub fn validate_schedule_op_contracts(
                 }
                 live_tmem_allocs.insert(*alloc_id, (*columns, 0));
                 live_tmem_order.push(*alloc_id);
-                sync_all_roles(&mut role_hb, epoch);
+                hb.sync_all(epoch);
             }
             ScheduleOp::TmemDealloc { alloc_id, .. } => {
                 live_tmem_allocs.remove(alloc_id);
                 live_tmem_order.retain(|&id| id != *alloc_id);
-                let mut dead_views = Vec::new();
-                for (&vid, binding) in &tmem_view_owner {
-                    if binding.alloc_id == *alloc_id {
-                        dead_views.push(vid);
-                    }
-                }
-                for vid in dead_views {
+                let dead: Vec<BufferId> = tmem_view_owner
+                    .iter()
+                    .filter_map(|(&vid, b)| (b.alloc_id == *alloc_id).then_some(vid))
+                    .collect();
+                for vid in dead {
                     tmem_view_owner.remove(&vid);
                     initialized.remove(&vid);
-                    static_last_write.remove(&vid);
-                    static_reads.remove(&vid);
+                    hb.clear_view(vid);
                 }
-                sync_all_roles(&mut role_hb, epoch);
+                hb.sync_all(epoch);
             }
-            ScheduleOp::AsyncCopy {
-                src,
-                dst,
-                ring,
-                slot,
-                bytes,
-                ..
-            } => {
+            ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
                 let sv = find_view(*src)?;
                 let dv = find_view(*dst)?;
                 check_readable(&initialized, &consumer_active, sv, "AsyncCopy src")?;
                 check_writable(dv, "AsyncCopy dst")?;
-                check_inter_role_read(
-                    &role_hb,
-                    &static_last_write,
-                    &mut static_reads,
-                    &consumer_active,
-                    sv,
-                    role,
-                    epoch,
-                )?;
+                hb.check_read(&consumer_active, sv, role, epoch)?;
                 if sv.space == MemorySpace::Tmem {
                     if sv.shape != dv.shape {
-                        return Err(ScheduleContractError::TmemDrainShapeMismatch {
-                            src: sv.id,
-                            dst: dv.id,
-                        });
+                        return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id });
                     }
                     if *bytes != dv.bytes() {
                         return Err(ScheduleContractError::CopyExtentMismatch {
-                            src: sv.id,
-                            dst: dv.id,
-                            bytes: *bytes,
-                            src_bytes: sv.bytes(),
-                            dst_bytes: dv.bytes(),
+                            src: sv.id, dst: dv.id, bytes: *bytes, src_bytes: sv.bytes(), dst_bytes: dv.bytes(),
                         });
                     }
                     let binding = tmem_view_owner.get(src).copied().ok_or_else(|| {
@@ -990,30 +997,21 @@ pub fn validate_schedule_op_contracts(
                     })?;
                     plan.tmem_bindings.insert(op_idx, binding);
                 } else if *bytes == 0 || *bytes > sv.bytes() || *bytes > dv.bytes() {
-                    return Err(ScheduleContractError::CopyOutOfBounds {
-                        src: sv.id,
-                        dst: dv.id,
-                        bytes: *bytes,
-                    });
+                    return Err(ScheduleContractError::CopyOutOfBounds { src: sv.id, dst: dv.id, bytes: *bytes });
                 }
 
                 if let Some(rid) = ring {
                     let r = find_ring(*rid)?;
                     if *slot >= r.stages {
                         return Err(ScheduleContractError::RingSlotConflict {
-                            ring: *rid,
-                            slot: *slot,
-                            detail: format!("slot >= ring stages {}", r.stages),
+                            ring: *rid, slot: *slot, detail: format!("slot >= ring stages {}", r.stages),
                         });
                     }
                     if dv.space != r.space {
                         return Err(ScheduleContractError::RingSlotConflict {
                             ring: *rid,
                             slot: *slot,
-                            detail: format!(
-                                "ring {:?} cannot stage into {:?} view {}",
-                                r.space, dv.space, dv.id
-                            ),
+                            detail: format!("ring {:?} cannot stage into {:?} view {}", r.space, dv.space, dv.id),
                         });
                     }
                     let fill = ring_fills.entry((*rid, *slot)).or_default();
@@ -1026,9 +1024,7 @@ pub fn validate_schedule_op_contracts(
                             return Err(ScheduleContractError::RingSlotConflict {
                                 ring: *rid,
                                 slot: *slot,
-                                detail: format!(
-                                    "switched from view {prev} ({prev_written}/{prev_expected} B) to {dst}"
-                                ),
+                                detail: format!("switched from view {prev} ({prev_written}/{prev_expected} B) to {dst}"),
                             });
                         }
                         fill.closed_views.insert(prev);
@@ -1036,9 +1032,7 @@ pub fn validate_schedule_op_contracts(
                     }
                     if fill.closed_views.contains(dst) {
                         return Err(ScheduleContractError::RingSlotConflict {
-                            ring: *rid,
-                            slot: *slot,
-                            detail: format!("interleaved non-contiguous copies into view {dst}"),
+                            ring: *rid, slot: *slot, detail: format!("interleaved non-contiguous copies into view {dst}"),
                         });
                     }
                     let src_off = if sv.space == MemorySpace::Tmem {
@@ -1046,90 +1040,47 @@ pub fn validate_schedule_op_contracts(
                     } else {
                         let cur_s = fill.src_written.get(src).copied().unwrap_or(0);
                         let next_s = cur_s.checked_add(*bytes).ok_or(
-                            ScheduleContractError::CopyOutOfBounds {
-                                src: sv.id,
-                                dst: dv.id,
-                                bytes: *bytes,
-                            },
+                            ScheduleContractError::CopyOutOfBounds { src: sv.id, dst: dv.id, bytes: *bytes },
                         )?;
                         if next_s > sv.bytes() {
-                            return Err(ScheduleContractError::CopyOutOfBounds {
-                                src: sv.id,
-                                dst: dv.id,
-                                bytes: next_s,
-                            });
+                            return Err(ScheduleContractError::CopyOutOfBounds { src: sv.id, dst: dv.id, bytes: next_s });
                         }
                         fill.src_written.insert(*src, next_s);
                         cur_s
                     };
                     let dst_written = fill.view_written.get(dst).copied().unwrap_or(0);
                     let next_dst = dst_written.checked_add(*bytes).ok_or(
-                        ScheduleContractError::CopyOutOfBounds {
-                            src: sv.id,
-                            dst: dv.id,
-                            bytes: *bytes,
-                        },
+                        ScheduleContractError::CopyOutOfBounds { src: sv.id, dst: dv.id, bytes: *bytes },
                     )?;
                     if next_dst > dv.bytes() {
-                        return Err(ScheduleContractError::CopyOutOfBounds {
-                            src: sv.id,
-                            dst: dv.id,
-                            bytes: next_dst,
-                        });
+                        return Err(ScheduleContractError::CopyOutOfBounds { src: sv.id, dst: dv.id, bytes: next_dst });
                     }
                     let slot_off = fill.cursor;
                     let next_slot = slot_off.checked_add(*bytes).ok_or_else(|| {
                         ScheduleContractError::RingSlotConflict {
-                            ring: *rid,
-                            slot: *slot,
-                            detail: "slot cursor overflow".into(),
+                            ring: *rid, slot: *slot, detail: "slot cursor overflow".into(),
                         }
                     })?;
                     if next_slot > r.bytes_per_stage {
                         return Err(ScheduleContractError::RingSlotConflict {
-                            ring: *rid,
-                            slot: *slot,
-                            detail: format!(
-                                "total {next_slot} B exceeds bytes_per_stage={}",
-                                r.bytes_per_stage
-                            ),
+                            ring: *rid, slot: *slot, detail: format!("total {next_slot} B exceeds bytes_per_stage={}", r.bytes_per_stage),
                         });
                     }
                     fill.active_view = Some(*dst);
                     fill.view_start.entry(*dst).or_insert(slot_off);
                     fill.view_written.insert(*dst, next_dst);
                     fill.cursor = next_slot;
-                    plan.ring_copies.insert(
-                        op_idx,
-                        RingCopyPlan {
-                            src: *src,
-                            dst: *dst,
-                            ring: *rid,
-                            slot: *slot,
-                            src_byte_offset: src_off,
-                            dst_slot_byte_offset: slot_off,
-                            bytes: *bytes,
-                        },
-                    );
+                    plan.ring_copies.insert(op_idx, RingCopyPlan {
+                        src: *src, dst: *dst, ring: *rid, slot: *slot,
+                        src_byte_offset: src_off, dst_slot_byte_offset: slot_off, bytes: *bytes,
+                    });
                 } else {
                     if *bytes != dv.bytes() {
                         return Err(ScheduleContractError::CopyExtentMismatch {
-                            src: sv.id,
-                            dst: dv.id,
-                            bytes: *bytes,
-                            src_bytes: sv.bytes(),
-                            dst_bytes: dv.bytes(),
+                            src: sv.id, dst: dv.id, bytes: *bytes, src_bytes: sv.bytes(), dst_bytes: dv.bytes(),
                         });
                     }
-                    check_inter_role_write(
-                        &role_hb,
-                        &mut static_last_write,
-                        &mut static_reads,
-                        dv,
-                        role,
-                        epoch,
-                        false,
-                    )?;
+                    hb.check_write(dv, role, epoch, None)?;
                     consumer_active.remove(dst);
                     initialized.insert(*dst);
                 }
@@ -1137,74 +1088,31 @@ pub fn validate_schedule_op_contracts(
             ScheduleOp::GenericStore { dst, .. } => {
                 let dv = find_view(*dst)?;
                 check_writable(dv, "GenericStore")?;
-                check_inter_role_write(
-                    &role_hb,
-                    &mut static_last_write,
-                    &mut static_reads,
-                    dv,
-                    role,
-                    epoch,
-                    false,
-                )?;
+                hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
                 initialized.insert(*dst);
             }
-            ScheduleOp::Product {
-                lhs,
-                rhs,
-                acc,
-                m,
-                n,
-                k,
-                ..
-            } => {
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
                 let lv = find_view(*lhs)?;
                 let rv = find_view(*rhs)?;
                 let av = find_view(*acc)?;
                 check_writable(av, "Product acc")?;
                 let acc_root = canonical_root(*acc);
                 if acc_root == canonical_root(*lhs) {
-                    return Err(ScheduleContractError::AliasConflict {
-                        op: "Product",
-                        output: *acc,
-                        input: *lhs,
-                    });
+                    return Err(ScheduleContractError::AliasConflict { op: "Product", output: *acc, input: *lhs });
                 }
                 if acc_root == canonical_root(*rhs) {
-                    return Err(ScheduleContractError::AliasConflict {
-                        op: "Product",
-                        output: *acc,
-                        input: *rhs,
-                    });
+                    return Err(ScheduleContractError::AliasConflict { op: "Product", output: *acc, input: *rhs });
                 }
                 check_readable(&initialized, &consumer_active, lv, "Product lhs")?;
                 check_readable(&initialized, &consumer_active, rv, "Product rhs")?;
-                check_inter_role_read(
-                    &role_hb,
-                    &static_last_write,
-                    &mut static_reads,
-                    &consumer_active,
-                    lv,
-                    role,
-                    epoch,
-                )?;
-                check_inter_role_read(
-                    &role_hb,
-                    &static_last_write,
-                    &mut static_reads,
-                    &consumer_active,
-                    rv,
-                    role,
-                    epoch,
-                )?;
+                hb.check_read(&consumer_active, lv, role, epoch)?;
+                hb.check_read(&consumer_active, rv, role, epoch)?;
                 let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
                 if lv.shape != [m64, k64] || rv.shape != [k64, n64] || av.shape != [m64, n64] {
                     return Err(ScheduleContractError::ShapeMismatch {
                         op: "Product",
-                        detail: format!(
-                            "MNK=({m},{n},{k}) vs lhs={:?} rhs={:?} acc={:?}",
-                            lv.shape, rv.shape, av.shape
-                        ),
+                        detail: format!("MNK=({m},{n},{k}) vs lhs={:?} rhs={:?} acc={:?}", lv.shape, rv.shape, av.shape),
                     });
                 }
                 if av.space == MemorySpace::Tmem {
@@ -1234,87 +1142,42 @@ pub fn validate_schedule_op_contracts(
                             });
                         }
                         *next_col = col_offset + *n;
-                        let b = TmemSliceBinding {
-                            alloc_id,
-                            col_offset,
-                            cols: *n,
-                        };
+                        let b = TmemSliceBinding { alloc_id, col_offset, cols: *n };
                         tmem_view_owner.insert(*acc, b);
                         b
                     };
                     plan.tmem_bindings.insert(op_idx, binding);
                 }
-                check_inter_role_write(
-                    &role_hb,
-                    &mut static_last_write,
-                    &mut static_reads,
-                    av,
-                    role,
-                    epoch,
-                    false,
-                )?;
+                hb.check_write(av, role, epoch, None)?;
                 consumer_active.remove(acc);
                 initialized.insert(*acc);
             }
-            ScheduleOp::Reduce {
-                src, dst, axis, ..
-            } => {
+            ScheduleOp::Reduce { src, dst, axis, .. } => {
                 let sv = find_view(*src)?;
                 let dv = find_view(*dst)?;
                 check_writable(dv, "Reduce dst")?;
                 if canonical_root(*dst) == canonical_root(*src) {
-                    return Err(ScheduleContractError::AliasConflict {
-                        op: "Reduce",
-                        output: *dst,
-                        input: *src,
-                    });
+                    return Err(ScheduleContractError::AliasConflict { op: "Reduce", output: *dst, input: *src });
                 }
                 check_readable(&initialized, &consumer_active, sv, "Reduce src")?;
-                check_inter_role_read(
-                    &role_hb,
-                    &static_last_write,
-                    &mut static_reads,
-                    &consumer_active,
-                    sv,
-                    role,
-                    epoch,
-                )?;
+                hb.check_read(&consumer_active, sv, role, epoch)?;
                 let ax = *axis as usize;
                 if ax >= sv.shape.len() {
                     return Err(ScheduleContractError::ShapeMismatch {
-                        op: "Reduce",
-                        detail: format!("axis {axis} out of range for rank {}", sv.shape.len()),
+                        op: "Reduce", detail: format!("axis {axis} out of range for rank {}", sv.shape.len()),
                     });
                 }
                 let expected = sv.elements() / sv.shape[ax].max(1);
                 if dv.elements() != expected {
                     return Err(ScheduleContractError::ShapeMismatch {
-                        op: "Reduce",
-                        detail: format!(
-                            "dst({}) elements {} != expected {expected}",
-                            dv.id,
-                            dv.elements()
-                        ),
+                        op: "Reduce", detail: format!("dst({}) elements {} != expected {expected}", dv.id, dv.elements()),
                     });
                 }
-                check_inter_role_write(
-                    &role_hb,
-                    &mut static_last_write,
-                    &mut static_reads,
-                    dv,
-                    role,
-                    epoch,
-                    false,
-                )?;
+                hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
                 initialized.insert(*dst);
             }
-            ScheduleOp::ScanStep {
-                state,
-                input,
-                output,
-                ..
-            } => {
+            ScheduleOp::ScanStep { state, input, output, .. } => {
                 let stv = find_view(*state)?;
                 let inv = find_view(*input)?;
                 let outv = find_view(*output)?;
@@ -1322,55 +1185,18 @@ pub fn validate_schedule_op_contracts(
                 check_writable(outv, "ScanStep output")?;
                 check_readable(&initialized, &consumer_active, stv, "ScanStep state")?;
                 check_readable(&initialized, &consumer_active, inv, "ScanStep input")?;
-                check_inter_role_read(
-                    &role_hb,
-                    &static_last_write,
-                    &mut static_reads,
-                    &consumer_active,
-                    stv,
-                    role,
-                    epoch,
-                )?;
-                check_inter_role_read(
-                    &role_hb,
-                    &static_last_write,
-                    &mut static_reads,
-                    &consumer_active,
-                    inv,
-                    role,
-                    epoch,
-                )?;
+                hb.check_read(&consumer_active, stv, role, epoch)?;
+                hb.check_read(&consumer_active, inv, role, epoch)?;
                 if stv.elements() != inv.elements() || stv.elements() != outv.elements() {
                     return Err(ScheduleContractError::ShapeMismatch {
                         op: "ScanStep",
-                        detail: format!(
-                            "state={} input={} output={}",
-                            stv.elements(),
-                            inv.elements(),
-                            outv.elements()
-                        ),
+                        detail: format!("state={} input={} output={}", stv.elements(), inv.elements(), outv.elements()),
                     });
                 }
-                let state_is_ring = consumer_active.contains_key(state);
-                check_inter_role_write(
-                    &role_hb,
-                    &mut static_last_write,
-                    &mut static_reads,
-                    stv,
-                    role,
-                    epoch,
-                    state_is_ring,
-                )?;
-                check_inter_role_write(
-                    &role_hb,
-                    &mut static_last_write,
-                    &mut static_reads,
-                    outv,
-                    role,
-                    epoch,
-                    false,
-                )?;
-                if !state_is_ring {
+                let state_ring_owner = consumer_active.get(state).map(|&(_, _, _, r)| r);
+                hb.check_write(stv, role, epoch, state_ring_owner)?;
+                hb.check_write(outv, role, epoch, None)?;
+                if state_ring_owner.is_none() {
                     initialized.insert(*state);
                 }
                 consumer_active.remove(output);
@@ -1379,8 +1205,7 @@ pub fn validate_schedule_op_contracts(
             ScheduleOp::Elementwise { inputs, output, .. } => {
                 if inputs.is_empty() {
                     return Err(ScheduleContractError::ShapeMismatch {
-                        op: "Elementwise",
-                        detail: "requires at least one input".into(),
+                        op: "Elementwise", detail: "requires at least one input".into(),
                     });
                 }
                 let ov = find_view(*output)?;
@@ -1388,46 +1213,22 @@ pub fn validate_schedule_op_contracts(
                 for &inp in inputs {
                     let iv = find_view(inp)?;
                     check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;
-                    check_inter_role_read(
-                        &role_hb,
-                        &static_last_write,
-                        &mut static_reads,
-                        &consumer_active,
-                        iv,
-                        role,
-                        epoch,
-                    )?;
+                    hb.check_read(&consumer_active, iv, role, epoch)?;
                     if iv.elements() != ov.elements() {
                         return Err(ScheduleContractError::ShapeMismatch {
                             op: "Elementwise",
-                            detail: format!(
-                                "input({inp}) elements {} != output({output}) elements {}",
-                                iv.elements(),
-                                ov.elements()
-                            ),
+                            detail: format!("input({inp}) elements {} != output({output}) elements {}", iv.elements(), ov.elements()),
                         });
                     }
                 }
-                check_inter_role_write(
-                    &role_hb,
-                    &mut static_last_write,
-                    &mut static_reads,
-                    ov,
-                    role,
-                    epoch,
-                    false,
-                )?;
+                hb.check_write(ov, role, epoch, None)?;
                 consumer_active.remove(output);
                 initialized.insert(*output);
-            }
-            ScheduleOp::LoopStart { .. } | ScheduleOp::LoopEnd { .. } => {
-                sync_all_roles(&mut role_hb, epoch);
             }
             _ => {}
         }
     }
 
-    // Verify every declared GMEM output view was actually written by the schedule.
     for v in &schedule.views {
         if v.space == MemorySpace::Gmem && v.is_output && !initialized.contains(&v.id) {
             return Err(ScheduleContractError::UnwrittenOutput { view: v.id });

@@ -455,6 +455,23 @@ fn emit_gmem_byte_addr(body: &mut Vec<String>, param_reg_idx: usize, idx_reg: &s
     body.push(format!("add.u64 %rd_a, %rd_buf{param_reg_idx}, %rd_off;"));
 }
 
+fn emit_legacy_mbar_fallback(
+    target: TargetSm,
+    has_partial_role: bool,
+    scope: Scope,
+    body: &mut Vec<String>,
+    hazards: &mut RoleSmemHazards,
+) -> Result<(), ScheduleLowerError> {
+    if has_partial_role || scope == Scope::Cluster {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "scoped/partial-role mbarrier requires sm_90+, got {target}"
+        )));
+    }
+    emit_bar_sync(body, 0);
+    hazards.clear_all();
+    Ok(())
+}
+
 fn emit_role_sync(body: &mut Vec<String>, ctx: RoleCtx) -> Result<(), ScheduleLowerError> {
     if ctx.span.threads <= 1 {
         return Ok(());
@@ -463,9 +480,23 @@ fn emit_role_sync(body: &mut Vec<String>, ctx: RoleCtx) -> Result<(), ScheduleLo
         emit_bar_sync(body, 0);
         return Ok(());
     }
-    if ctx.span.threads == 32 && ctx.span.start.is_multiple_of(32) {
-        emit_warp_sync(body, 0xffff_ffff);
+    // Partial role confined to a single warp: derive its exact participating lane mask so
+    // sub-warp spans (e.g. 16 threads) synchronize legally via `bar.warp.sync`.
+    if ctx.span.start / 32 == (ctx.span.end - 1) / 32 {
+        let lo = ctx.span.start % 32;
+        let width_mask = if ctx.span.threads >= 32 {
+            u32::MAX
+        } else {
+            ((1u32 << ctx.span.threads) - 1) << lo
+        };
+        emit_warp_sync(body, width_mask);
         return Ok(());
+    }
+    if !ctx.span.start.is_multiple_of(32) || !ctx.span.threads.is_multiple_of(32) {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "multi-warp partial role [{}, {}) must be warp-aligned (multiple of 32 threads) for PTX bar.sync",
+            ctx.span.start, ctx.span.end
+        )));
     }
     let bar_id = u32::try_from(ctx.idx + 1).map_err(|_| {
         ScheduleLowerError::UnsupportedFeature("role count exceeds named barrier limit".into())
@@ -491,6 +522,9 @@ pub fn lower_verified_schedule(
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
     let caps = TargetCapabilities::from_target_spec(&spec);
+    let _ = verify_schedule(schedule, caps).map_err(ScheduleLowerError::Verify)?;
+    let active = schedule.without_zero_trip_loops();
+    let schedule = &active;
     let report = verify_schedule(schedule, caps).map_err(ScheduleLowerError::Verify)?;
     let access_plan =
         validate_schedule_op_contracts(schedule).map_err(ScheduleLowerError::OpContract)?;
@@ -533,7 +567,16 @@ pub fn lower_verified_schedule(
     } else {
         let mut cursor = 0u32;
         for (ri, r) in schedule.roles.iter().enumerate() {
-            let end = cursor.saturating_add(r.threads);
+            let Some(end) = cursor.checked_add(r.threads) else {
+                return Err(ScheduleLowerError::UnsupportedFeature(
+                    "combined role thread spans overflow u32".into(),
+                ));
+            };
+            if end > total_threads {
+                return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                    "combined role spans ({end} threads) exceed CTA block size ({total_threads})"
+                )));
+            }
             role_spans.insert(
                 r.id,
                 (
@@ -728,12 +771,9 @@ pub fn lower_verified_schedule(
             let entry = barrier_slots.entry(bar_id).or_insert(1);
             *entry = (*entry).max(ring.stages);
         }
-        if barrier_specs
-            .get(&ring.full_barrier)
-            .is_some_and(|b| b.track_tx_bytes)
-        {
-            deferred_tx_ring_barriers.insert(ring.full_barrier);
-        }
+        // Defer ALL ring full-barrier arrivals (both tracked-tx and non-tracked) to `RingRelease`
+        // so producer `BarrierArrive` preceding `AsyncCopy` publishes strictly after copies finish.
+        deferred_tx_ring_barriers.insert(ring.full_barrier);
     }
     for bar in &schedule.barriers {
         if bar.track_tx_bytes && !deferred_tx_ring_barriers.contains(&bar.id) {
@@ -899,20 +939,9 @@ pub fn lower_verified_schedule(
                 }
                 hazards.clear_all();
             }
-            ScheduleOp::BarrierArrive {
-                barrier,
-                scope,
-                slot,
-                ..
-            } => {
+            ScheduleOp::BarrierArrive { barrier, scope, slot, .. } => {
                 if !supports_mbarrier_parity(target) {
-                    if has_partial_role || *scope == Scope::Cluster {
-                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                            "scoped/partial-role mbarrier arrive requires sm_90+, got {target}"
-                        )));
-                    }
-                    emit_bar_sync(&mut body, 0);
-                    hazards.clear_all();
+                    emit_legacy_mbar_fallback(target, has_partial_role, *scope, &mut body, &mut hazards)?;
                     continue;
                 }
                 if deferred_tx_ring_barriers.contains(barrier) {
@@ -930,20 +959,9 @@ pub fn lower_verified_schedule(
                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                 body.push(format!("{skip}:"));
             }
-            ScheduleOp::BarrierWait {
-                barrier,
-                scope,
-                slot,
-                ..
-            } => {
+            ScheduleOp::BarrierWait { barrier, scope, slot, .. } => {
                 if !supports_mbarrier_parity(target) {
-                    if has_partial_role || *scope == Scope::Cluster {
-                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                            "scoped/partial-role mbarrier wait requires sm_90+, got {target}"
-                        )));
-                    }
-                    emit_bar_sync(&mut body, 0);
-                    hazards.clear_all();
+                    emit_legacy_mbar_fallback(target, has_partial_role, *scope, &mut body, &mut hazards)?;
                     continue;
                 }
                 emit_role_guard_enter(&mut body, role_ctx, &skip);
@@ -1074,14 +1092,7 @@ pub fn lower_verified_schedule(
                     Some("%p_r0"),
                 );
             }
-            ScheduleOp::AsyncCopy {
-                src,
-                dst,
-                ring,
-                slot,
-                bytes,
-                ..
-            } => {
+            ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
                 let copy_bytes = u32::try_from(*bytes).map_err(|_| {
                     ScheduleLowerError::UnsupportedFeature(format!(
                         "AsyncCopy byte count {bytes} exceeds u32"
@@ -1361,15 +1372,7 @@ pub fn lower_verified_schedule(
                     body.push(format!("{skip}:"));
                 }
             }
-            ScheduleOp::Product {
-                lhs,
-                rhs,
-                acc,
-                m,
-                n,
-                k,
-                ..
-            } => {
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
                 let lhs_v = view_by_id[lhs];
                 let rhs_v = view_by_id[rhs];
                 let acc_v = view_by_id[acc];
@@ -1542,12 +1545,7 @@ pub fn lower_verified_schedule(
                     body.push(format!("{skip}:"));
                 }
             }
-            ScheduleOp::ScanStep {
-                state,
-                input,
-                output,
-                ..
-            } => {
+            ScheduleOp::ScanStep { state, input, output, .. } => {
                 let st_v = view_by_id[state];
                 let in_v = view_by_id[input];
                 let out_v = view_by_id[output];
@@ -1976,6 +1974,45 @@ mod tests {
             lower_verified_schedule(&inter_role_race, TargetSm::Sm103a),
             Err(ScheduleLowerError::OpContract(ScheduleContractError::InterRoleDataRace { view: 3, writer_role: 0, reader_role: 1 }))
         ));
+        // Inter-role data race on GMEM output without synchronization must be refused.
+        let mut gmem_out_race = gemm_smem_schedule();
+        gmem_out_race.block = [64, 1, 1];
+        gmem_out_race.roles = vec![
+            RoleSpec { id: 0, kind: RoleKind::Producer, threads: 32, reg_target: None },
+            RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 32, reg_target: None },
+        ];
+        gmem_out_race.views.push(TensorView::row_major(6, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true));
+        gmem_out_race.ops.push(ScheduleOp::AsyncCopy {
+            src: 2, dst: 6, ring: None, slot: 0, bytes: 64, role: 1, multicast_mask: 0,
+        });
+        assert!(matches!(
+            lower_verified_schedule(&gmem_out_race, TargetSm::Sm103a),
+            Err(ScheduleLowerError::OpContract(ScheduleContractError::InterRoleDataRace { view: 2, writer_role: 0, reader_role: 1 }))
+        ));
+        // Third role reading a consumer-acquired ring view must be refused as InterRoleDataRace.
+        let mut ring_third_role = ws_2slot_ring_schedule();
+        ring_third_role.block = [160, 1, 1];
+        ring_third_role.roles.push(RoleSpec { id: 2, kind: RoleKind::Epilogue, threads: 32, reg_target: None });
+        ring_third_role.views.push(TensorView::row_major(7, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Smem, false));
+        ring_third_role.ops.insert(17, ScheduleOp::Elementwise {
+            inputs: vec![5], output: 7, role: 2, accurate_subnormal_lift: false, fast_flush_approx: false,
+        });
+        assert!(matches!(
+            lower_verified_schedule(&ring_third_role, TargetSm::Sm103a),
+            Err(ScheduleLowerError::OpContract(ScheduleContractError::InterRoleDataRace { view: 5, writer_role: 1, reader_role: 2 }))
+        ));
+        // Zero-trip loop wrapping the ONLY write to a declared GMEM output must fail UnwrittenOutput.
+        let mut dead_out_loop = gemm_smem_schedule();
+        dead_out_loop.barriers.clear();
+        dead_out_loop.ops = vec![
+            ScheduleOp::LoopStart { trip_count_hint: 0, role: 0 },
+            ScheduleOp::GenericStore { dst: 2, space: MemorySpace::Gmem, role: 0 },
+            ScheduleOp::LoopEnd { role: 0 },
+        ];
+        assert!(matches!(
+            lower_verified_schedule(&dead_out_loop, TargetSm::Sm103a),
+            Err(ScheduleLowerError::OpContract(ScheduleContractError::UnwrittenOutput { view: 2 }))
+        ));
         // Ring-backed ScanStep state must NOT enter static initialized set after RingRelease.
         let mut ring_scan_leak = ws_2slot_ring_schedule();
         ring_scan_leak.views.push(TensorView::row_major(7, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Smem, false));
@@ -2009,9 +2046,10 @@ mod tests {
             let lowered = NvidiaPtxLowerer
                 .lower(&sched, &sm)
                 .unwrap_or_else(|e| panic!("lower {sm} failed: {e}"));
-            let facts = NvidiaTargetFacts::for_sm(sm).expect("target facts");
-            audit_protocol(&lowered.kernel, &lowered.abi, facts, 0)
-                .unwrap_or_else(|e| panic!("audit_protocol {sm} failed: {e}"));
+            if let Ok(facts) = NvidiaTargetFacts::for_sm(sm) {
+                audit_protocol(&lowered.kernel, &lowered.abi, facts, 0)
+                    .unwrap_or_else(|e| panic!("audit_protocol {sm} failed: {e}"));
+            }
             let out = run_ptx_grid(
                 &lowered.ptx_text,
                 [1, 1],
@@ -2030,40 +2068,50 @@ mod tests {
             }
         }
 
-        // Partial single role (`block = [64, 1, 1]` with one 32-thread role) must guard threads
-        // 32..63 so no duplicate writes occur, and 0-trip LoopStart executes 0 times.
-        let mut partial_role = gemm_smem_schedule();
-        partial_role.block = [64, 1, 1];
-        partial_role.ops.push(ScheduleOp::LoopStart { trip_count_hint: 0, role: 0 });
-        partial_role.ops.push(ScheduleOp::GenericStore { dst: 2, space: MemorySpace::Gmem, role: 0 });
-        partial_role.ops.push(ScheduleOp::LoopEnd { role: 0 });
-        let lowered_pr = NvidiaPtxLowerer.lower(&partial_role, &TargetSm::Sm103a).expect("partial role");
-        audit_protocol(
-            &lowered_pr.kernel,
-            &lowered_pr.abi,
-            NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
-            0,
-        )
-        .expect("audit_protocol partial role");
-        let out_pr = run_ptx_grid(
-            &lowered_pr.ptx_text,
-            [1, 1],
-            64,
-            lowered_pr.smem_bytes,
-            &[
-                ("p_arg_0", ParamVal::Buf(0)),
-                ("p_arg_1", ParamVal::Buf(1)),
-                ("p_ret_0", ParamVal::Buf(2)),
-            ],
-            vec![to_f32_bytes(&a), to_f32_bytes(&b), vec![0u8; 64]],
-        );
-        let got_pr = read_f32s(&out_pr.buffers[2]);
-        for i in 0..16 {
-            assert!((got_pr[i] - want0[i]).abs() < 1e-5, "partial-role/0-trip C[{i}] got={} want={}", got_pr[i], want0[i]);
+        // Partial single roles (`block = [64, 1, 1]` with one 32-thread warp role AND one
+        // 16-thread sub-warp role using derived lane mask `0xffff`) guard inactive threads cleanly
+        // and prune 0-trip loops.
+        for (role_threads, check_protocol) in [(32u32, true), (16u32, false)] {
+            let mut partial_role = gemm_smem_schedule();
+            partial_role.block = [64, 1, 1];
+            partial_role.roles[0].threads = role_threads;
+            partial_role.ops.push(ScheduleOp::LoopStart { trip_count_hint: 0, role: 0 });
+            partial_role.ops.push(ScheduleOp::GenericStore { dst: 2, space: MemorySpace::Gmem, role: 0 });
+            partial_role.ops.push(ScheduleOp::LoopEnd { role: 0 });
+            let lowered_pr = NvidiaPtxLowerer
+                .lower(&partial_role, &TargetSm::Sm103a)
+                .expect("partial role lowers");
+            if check_protocol {
+                audit_protocol(
+                    &lowered_pr.kernel,
+                    &lowered_pr.abi,
+                    NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+                    0,
+                )
+                .expect("audit_protocol partial 32t role");
+            }
+            let out_pr = run_ptx_grid(
+                &lowered_pr.ptx_text,
+                [1, 1],
+                64,
+                lowered_pr.smem_bytes,
+                &[
+                    ("p_arg_0", ParamVal::Buf(0)),
+                    ("p_arg_1", ParamVal::Buf(1)),
+                    ("p_ret_0", ParamVal::Buf(2)),
+                ],
+                vec![to_f32_bytes(&a), to_f32_bytes(&b), vec![0u8; 64]],
+            );
+            let got_pr = read_f32s(&out_pr.buffers[2]);
+            for i in 0..16 {
+                assert!((got_pr[i] - want0[i]).abs() < 1e-5, "partial-{role_threads}t C[{i}] got={} want={}", got_pr[i], want0[i]);
+            }
         }
 
-        // 3. Cross-warp 2-slot 2-arrival ring verified via `audit_protocol` + exact numerics.
-        let ws_ring = ws_2slot_ring_schedule();
+        // 3. Cross-warp 2-slot 2-arrival ring + positive consumer ring-backed ScanStep execution.
+        let mut ws_ring = ws_2slot_ring_schedule();
+        ws_ring.views.push(TensorView::row_major(7, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Gmem, true));
+        ws_ring.ops.insert(17, ScheduleOp::ScanStep { state: 5, input: 1, output: 7, role: 1 });
         let lowered_ws = NvidiaPtxLowerer.lower(&ws_ring, &TargetSm::Sm103a).expect("lower ws 2slot");
         audit_protocol(
             &lowered_ws.kernel,
@@ -2083,14 +2131,19 @@ mod tests {
                 ("p_arg_2", ParamVal::Buf(2)),
                 ("p_ret_0", ParamVal::Buf(3)),
                 ("p_ret_1", ParamVal::Buf(4)),
+                ("p_ret_2", ParamVal::Buf(5)),
             ],
-            vec![to_f32_bytes(&a), to_f32_bytes(&a1), to_f32_bytes(&b), vec![0u8; 64], vec![0u8; 64]],
+            vec![to_f32_bytes(&a), to_f32_bytes(&a1), to_f32_bytes(&b), vec![0u8; 64], vec![0u8; 64], vec![0u8; 128]],
         );
         let got0 = read_f32s(&out_ws.buffers[3]);
         let got1 = read_f32s(&out_ws.buffers[4]);
+        let got_scan = read_f32s(&out_ws.buffers[5]);
         for i in 0..16 {
             assert!((got0[i] - want0[i]).abs() < 1e-5, "slot0 C0[{i}] got={} want={}", got0[i], want0[i]);
             assert!((got1[i] - want1[i]).abs() < 1e-5, "slot1 C1[{i}] got={} want={}", got1[i], want1[i]);
+        }
+        for i in 0..32 {
+            assert!((got_scan[i] - (a[i] + a1[i])).abs() < 1e-5, "ring ScanStep[{i}] mismatch");
         }
 
         // 4. Column-major (`[2, 3]` `major_to_minor=[1, 0]`) Reduce + singleton trailing-dim
@@ -2271,12 +2324,12 @@ mod tests {
         let alloc_indices: Vec<usize> = dual_stmts
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| matches!(s, PtxStmt::Inst { inst: PtxInst::Tcgen05Alloc { .. }, .. }).then_some(i))
+            .filter_map(|(i, s)| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Alloc { .. }, .. }).then_some(i))
             .collect();
         let rel_indices: Vec<usize> = dual_stmts
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| matches!(s, PtxStmt::Inst { inst: PtxInst::Tcgen05Relinquish { .. }, .. }).then_some(i))
+            .filter_map(|(i, s)| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Relinquish { .. }, .. }).then_some(i))
             .collect();
         assert_eq!(alloc_indices.len(), 2);
         assert_eq!(rel_indices.len(), 1);

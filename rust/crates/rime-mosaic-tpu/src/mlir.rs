@@ -21,6 +21,14 @@ use crate::layout::{
 };
 use crate::tpu_verify::{TpuVerifyError, verify_tpu_schedule};
 
+struct PendingDma {
+    dst_view: BufferId,
+    src_ssa: String,
+    src_ty: String,
+    dst_ssa: String,
+    dst_ty: String,
+}
+
 const DMA_SEM_TY: &str = "memref<!tpu.dma_semaphore, #tpu.memory_space<semaphore_mem>>";
 const SYNC_SEM_TY: &str = "memref<!tpu.semaphore, #tpu.memory_space<semaphore_mem>>";
 
@@ -362,7 +370,8 @@ pub fn lower_verified_tpu_schedule(
     schedule: &KernelSchedule,
     target: TargetSm,
 ) -> Result<TpuLoweredArtifact, TpuLowerError> {
-    let (caps, report, access_plan) = verify_tpu_schedule(schedule, target)?;
+    let (caps, report, access_plan, active) = verify_tpu_schedule(schedule, target)?;
+    let schedule = &active;
     let block_spec = derive_tpu_block_spec(schedule, caps);
 
     let mut tile_layouts = Vec::with_capacity(schedule.views.len());
@@ -515,8 +524,7 @@ pub fn lower_verified_tpu_schedule(
     };
 
     let mut loop_depth = 0usize;
-    let mut pending_dmas: BTreeMap<(u32, u32), Vec<(BufferId, String, String, String, String)>> =
-        BTreeMap::new();
+    let mut pending_dmas: BTreeMap<(u32, u32), Vec<PendingDma>> = BTreeMap::new();
     let mut ring_slot_slices: BTreeMap<(u32, u32), BTreeMap<BufferId, (String, String)>> =
         BTreeMap::new();
     let mut consumer_ring_slice: BTreeMap<BufferId, (u32, u32, String, String)> = BTreeMap::new();
@@ -542,10 +550,11 @@ pub fn lower_verified_tpu_schedule(
             ScheduleOp::BarrierWait { barrier, slot, .. } => {
                 let (sem, sem_ty) = &sem_slot_ssa[&(*barrier, *slot)];
                 if let Some(dmas) = pending_dmas.remove(&(*barrier, *slot)) {
-                    for (_, src_ssa, src_ty, dst_ssa, dst_ty) in dmas {
+                    for dma in dmas {
                         let _ = writeln!(
                             out,
-                            "{indent}tpu.wait_dma source({src_ssa} : {src_ty}) target({dst_ssa} : {dst_ty}) target_semaphore({sem} : {sem_ty}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>"
+                            "{indent}tpu.wait_dma source({} : {}) target({} : {}) target_semaphore({sem} : {sem_ty}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>",
+                            dma.src_ssa, dma.src_ty, dma.dst_ssa, dma.dst_ty
                         );
                     }
                 } else {
@@ -584,14 +593,7 @@ pub fn lower_verified_tpu_schedule(
                     consumer_ring_slice.retain(|_, &mut (r, s, _, _)| !(r == *ring && s == *slot));
                 }
             }
-            ScheduleOp::AsyncCopy {
-                src,
-                dst,
-                ring,
-                slot,
-                bytes,
-                ..
-            } => {
+            ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
                 let sv = view_by_id[src];
                 let dv = view_by_id[dst];
                 if *bytes != sv.bytes() || *bytes != dv.bytes() {
@@ -640,13 +642,13 @@ pub fn lower_verified_tpu_schedule(
                         out,
                         "{indent}tpu.enqueue_dma source({src_ssa} : {src_ty}) target({slice} : {dst_ty}) target_semaphore({sem} : {sem_ty}) <{{priority = 0 : i32, strict_ordering = false}}>"
                     );
-                    pending_dmas.entry((*fb, *slot)).or_default().push((
-                        *dst,
+                    pending_dmas.entry((*fb, *slot)).or_default().push(PendingDma {
+                        dst_view: *dst,
                         src_ssa,
                         src_ty,
-                        slice.clone(),
-                        dst_ty.clone(),
-                    ));
+                        dst_ssa: slice.clone(),
+                        dst_ty: dst_ty.clone(),
+                    });
                     ring_slot_slices
                         .entry((*rid, *slot))
                         .or_default()
@@ -686,7 +688,7 @@ pub fn lower_verified_tpu_schedule(
                 // awaited before the remat/gradient barrier boundary.
                 if pending_dmas
                     .values()
-                    .any(|list| list.iter().any(|(vid, _, _, _, _)| vid == buffer))
+                    .any(|list| list.iter().any(|d| d.dst_view == *buffer))
                 {
                     return Err(TpuLowerError::Lower(format!(
                         "RematBarrier on view {buffer} while a ring DMA into {buffer} is still pending; BarrierWait must precede RematBarrier"
@@ -698,15 +700,7 @@ pub fn lower_verified_tpu_schedule(
                 );
                 let _ = writeln!(out, "{indent}\"tpu.trace_stop\"() : () -> ()");
             }
-            ScheduleOp::Product {
-                lhs,
-                rhs,
-                acc,
-                m,
-                n,
-                k,
-                ..
-            } => {
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
                 let lhs_v = view_by_id[lhs];
                 let rhs_v = view_by_id[rhs];
                 let acc_v = view_by_id[acc];
@@ -796,12 +790,7 @@ pub fn lower_verified_tpu_schedule(
                     "{indent}vector.store {vo}, {dst_ssa}[{d_idxs}] : {dst_ty}, {dst_vty}"
                 );
             }
-            ScheduleOp::ScanStep {
-                state,
-                input,
-                output,
-                ..
-            } => {
+            ScheduleOp::ScanStep { state, input, output, .. } => {
                 let st_v = view_by_id[state];
                 let in_v = view_by_id[input];
                 let out_v = view_by_id[output];
