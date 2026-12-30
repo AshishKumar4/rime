@@ -13821,13 +13821,14 @@ mod tests {
                     "{gpu} D={hd} output_only bwd must select q_2frag tile {want_b:?}, got ({}, {}, {})",
                     b_plan.block_q, b_plan.block_kv, b_plan.stages,
                 );
+                let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, b_req.makes);
                 let kv_2f = crate::codegen::attention::bwd::mma_sync_bwd_kv_2frag_shape(
-                    false, b_req.dtype, b_req.split_grads, false, b_plan.threads_per_block, b_plan.block_kv,
-                    b_plan.head_dim, b_plan.value_dim,
+                    false, walks_keys, b_req.makes.key_grads, b_req.dtype, b_req.split_grads, false,
+                    b_plan.threads_per_block, b_plan.block_kv, b_plan.head_dim, b_plan.value_dim,
                 );
                 assert!(
                     crate::codegen::attention::bwd::mma_sync_bwd_q_2frag_shape(
-                        kv_2f, true, b_req.dtype, b_plan.stages, b_req.mask, b_req.softcap,
+                        kv_2f, b_req.makes.adds_query_grads, b_req.dtype, b_plan.stages, b_req.mask, b_req.softcap,
                         b_plan.gqa_group_tile, b_plan.block_q, b_plan.block_kv,
                         b_req.head_dim, b_plan.head_dim, b_req.value_dim, b_plan.value_dim,
                     ),
