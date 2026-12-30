@@ -4190,7 +4190,8 @@ pub fn plan_grouped_gmm_called(
             spec.epilogue_scales,
             hooks,
             crate::codegen::cost::PairMode::Whole,
-        ),
+        )
+        .with_b_tiled_scales(spec.input_tiled_scales || call.b_tiled_scales),
         None,
         admit_plan,
     )?;

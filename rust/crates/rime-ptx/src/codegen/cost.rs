@@ -409,6 +409,7 @@ pub(crate) struct DrainMode {
     pub(crate) has_b_col_scales: bool,
     pub(crate) has_input_scales: bool,
     pub(crate) blocks_was_a_vec16: bool,
+    pub(crate) b_tiled_scales: bool,
 }
 
 impl DrainMode {
@@ -430,7 +431,12 @@ impl DrainMode {
             has_input_scales: whole && scales.has_input_scales(),
             blocks_was_a_vec16: whole
                 && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
+            b_tiled_scales: false,
         }
+    }
+
+    pub(crate) const fn with_b_tiled_scales(self, b_tiled_scales: bool) -> Self {
+        Self { b_tiled_scales, ..self }
     }
 
     pub(crate) const fn dense_destination(self) -> DenseDestination {
@@ -859,19 +865,23 @@ fn gemm_chains_with_decode(
             let direct_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
             if direct_wasa {
                 // `weight_only::build_tcgen05_block_scaled_was_a` runs Warps 4..5 (64 threads:
-                // X when gathered + sfb + sfa/tail via vectorized `v4`/`v2` loads, 2 proxy
+                // X when gathered + sfb + flat sfa via vectorized `v4`/`v2` loads, 2 proxy
                 // fences/step) concurrently with Warp 6 (hardware 3D TMA `W`, optional 2D TMA
-                // `X` and 1D bulk TMA `sfa`).
-                let x_is_tma = plan.uses_tma && !matches!(req.gather_mode, GemmGatherMode::GatheredRows);
-                let sf_both = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
+                // `X` and 1D bulk TMA `sfa` when `drain.b_tiled_scales`).
+                let x_is_tma = plan.uses_tma
+                    && !matches!(
+                        req.gather_mode,
+                        crate::codegen::gemm::plan::GemmGatherMode::GatheredRows
+                    );
+                let sf_fenced = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
                     req.dtype,
                     plan.tile_k,
-                )) * 1024.0;
+                )) * if drain.b_tiled_scales { 512.0 } else { 1024.0 };
                 let x_fenced = if x_is_tma { 0.0 } else { f64::from(local_a_rows) * placed };
                 producers.push((
                     Chain {
                         fences: 2.0 * steps,
-                        fence_bytes: steps * (x_fenced + sf_both),
+                        fence_bytes: steps * (x_fenced + sf_fenced),
                         barriers: steps,
                         ..Chain::default()
                     },
@@ -931,10 +941,13 @@ fn gemm_chains_with_decode(
             // `tcgen05.mma` per CTA (`M<=64 cta_group::1` or `M=128 cta_group::2` Layout B) issue
             // half the MACs per CTA, while `N_mma < 32` cannot issue faster than the 32-column
             // TMEM floor. `weight_only_tcgen05` transposes operands (`M_mma = tile_n`, `N_mma = tile_m`).
-            let bw_columns = if tcgen05_wo {
+            let tcgen05_swab = crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(*req, *plan);
+            let bw_columns = if tcgen05_wo || tcgen05_swab {
+                // Both `weight_only_tcgen05` and `blackwell_dense_swapped_ab` transpose operands
+                // into `tcgen05.mma` (`M_mma = tile_n`, `N_mma = tile_m`, local M = `tile_n / cta_div`).
                 mma_steps
                     * f64::from(plan.tile_m.max(32))
-                    * (f64::from(plan.tile_n.clamp(64, 128)) / 128.0)
+                    * (f64::from((plan.tile_n / cta_div).clamp(64, 128)) / 128.0)
             } else {
                 let bw_m_scale = f64::from((plan.tile_m / cta_div).clamp(64, 128)) / 128.0;
                 mma_steps * f64::from(plan.tile_n.max(32)) * bw_m_scale * slice_mma_mult
@@ -1949,35 +1962,56 @@ fn block_scaled_row_bytes(dtype: MmaDType, depth: u32) -> f64 {
         + f64::from(depth.div_ceil(block_scale_block_size(dtype)))
 }
 
-/// Role 1 (`X` when gathered + `sfb` + `sfa`, Warps 4..5 = 64 threads) SMEM/L2 work for Blackwell
-/// transposed `W`-as-`A` native block-scaled grouped GEMM (`weight_only::build_tcgen05_block_scaled_was_a`).
+/// Aggregate Role 1 (Warps 4..5 = 64 threads) SMEM/L2 work across all physical CTAs
+/// (`programs = clusters * cta_div`, which `staged_producer_chain` divides per physical CTA)
+/// for Blackwell transposed `W`-as-`A` native block-scaled grouped GEMM
+/// (`weight_only::build_tcgen05_block_scaled_was_a`).
+///
+/// - X codes (`!x_is_tma`): split across `cta_div` peers per cluster (`local_m` each -> `tile_m`
+///   per cluster, repeated per N-tile). When `x_is_tma` (`plan.uses_tma && !GatheredRows`), Warp 6
+///   issues 2D TMA for X (zero Role 1 X-code work).
+/// - X scales (`sfb`): every physical CTA loads all `tile_m` X-scale rows per N-tile (`cta_div * tiles_n`).
+/// - W scales (`sfa`): split across `cta_div` peers (`local_n` each -> `req.n` per M-tile); moved
+///   to Warp 6 1D bulk TMA (`0` Role 1 work) when `b_tiled_scales`.
 fn was_a_role1_work(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     tiles_m: i64,
+    tiles_n: i64,
     steps: f64,
-    a_lying: f64,
+    b_tiled_scales: bool,
 ) -> Work {
     let cta_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-    let local_m = plan.tile_m / cta_div;
-    let x_is_tma = plan.uses_tma && !matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let x_is_tma = plan.uses_tma
+        && !matches!(
+            req.gather_mode,
+            crate::codegen::gemm::plan::GemmGatherMode::GatheredRows
+        );
     let element = f64::from(req.dtype.element_bits()) / 8.0;
-    let sf_both = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
+    let sf_slots = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
         req.dtype,
         plan.tile_k,
-    )) * 1024.0;
+    ));
     let row_b = f64::from(plan.tile_k) * element;
-    let x_smem = if x_is_tma { 0.0 } else { f64::from(local_m) * row_b };
+    let x_smem = if x_is_tma { 0.0 } else { f64::from(plan.tile_m) * row_b };
+    let sf_sfb_smem = f64::from(cta_div) * sf_slots * 512.0;
+    let sf_sfa_smem = if b_tiled_scales { 0.0 } else { f64::from(cta_div) * sf_slots * 512.0 };
     let sf_blk = block_scale_block_size(req.dtype);
     let k_sf = f64::from(req.k.div_ceil(sf_blk));
-    // Role 1 predicates W-scale global loads on `col < N` and `kblk < kblks`, so each M-tile
-    // reads only valid `req.n * ceil(req.k / sf_blk)` scale bytes from L2 (split across `cta_div`).
-    // When X uses 2D TMA (`x_is_tma`), Warps 4..5 only read X's valid scales (`req.m * k_sf`).
-    let x_l2 = if x_is_tma { f64::from(req.m) * k_sf } else { a_lying } / f64::from(cta_div);
-    let w_sf_l2 = (tiles_m as f64) * f64::from(req.n) * k_sf / f64::from(cta_div);
+    let x_code_l2 = if x_is_tma {
+        0.0
+    } else {
+        (tiles_n as f64) * f64::from(req.m) * f64::from(req.k) * element
+    };
+    let x_sf_l2 = f64::from(cta_div) * (tiles_n as f64) * f64::from(req.m) * k_sf;
+    let w_sf_l2 = if b_tiled_scales {
+        0.0
+    } else {
+        (tiles_m as f64) * f64::from(req.n) * k_sf
+    };
     Work {
-        shared_bytes: steps * (x_smem + sf_both),
-        l2_bytes: x_l2 + w_sf_l2,
+        shared_bytes: steps * (x_smem + sf_sfb_smem + sf_sfa_smem),
+        l2_bytes: x_code_l2 + x_sf_l2 + w_sf_l2,
         ..Work::default()
     }
 }
@@ -2517,8 +2551,8 @@ fn gemm_work_slices(
     } else if tcgen05_wasa {
         // `weight_only::build_tcgen05_block_scaled_was_a`: Warps 4..5 (64 threads) load X (when
         // gathered) + sfb + flat sfa via vectorized `v4`/`v2` loads while Warp 6 issues hardware
-        // 3D TMA `W` (+ 2D TMA `X` when ungathered, + 1D bulk TMA `sfa` when tiled).
-        let op_work = was_a_role1_work(req, plan, tiles_m, steps, a_lying);
+        // 3D TMA `W` (+ 2D TMA `X` when ungathered, + 1D bulk TMA `sfa` when `drain.b_tiled_scales`).
+        let op_work = was_a_role1_work(req, plan, tiles_m, tiles_n, steps, drain.b_tiled_scales);
         if let Some(ch) = staged_producer_chain(
             facts,
             programs,
@@ -2970,10 +3004,19 @@ fn gemm_work_slices(
                 tensor.control += vecs;
             }
             BlackwellDrainKind::WasATranspose { vec_bytes, full_n_cols, partial_n_cols } => {
-                // TMEM -> SMEM writes every padded tile row (`area * 4 B`), while SMEM -> global
-                // predicates reads on valid rows (`req.m * req.n * 4 B`, both halves when gated).
-                let write_bytes = area as f64 * 4.0;
-                let read_bytes = f64::from(req.m) * f64::from(req.n) * 4.0;
+                // TMEM -> SMEM writes every padded tile row (`area * ep_eb`), while SMEM -> global
+                // predicates reads on valid rows (`req.m * req.n * ep_eb`, both halves when gated).
+                let ep_eb = if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan)
+                {
+                    f64::from(crate::codegen::gemm::plan::block_scaled_was_a_ep_elem_bytes(
+                        *req,
+                        drain.elem_ops,
+                    ))
+                } else {
+                    4.0
+                };
+                let write_bytes = area as f64 * ep_eb;
+                let read_bytes = f64::from(req.m) * f64::from(req.n) * ep_eb;
                 extra_l1_bytes += write_bytes + read_bytes;
                 let elem_bytes = f64::from(req.output_dtype.element_bytes().max(1));
                 let store_ops = f64::from(req.m)
@@ -3605,8 +3648,10 @@ pub fn gemm_product_seconds_for(
     gemm_product_seconds_mode(req, plan, facts, b_kn, hooks, epilogue_scales, mode)
 }
 
-/// [`gemm_product_seconds_for`] with an explicit split-K [`PairMode`] (`Whole`, `Atomic`, or `Ordered`).
-pub fn gemm_product_seconds_mode(
+/// [`gemm_product_seconds_mode`] with explicit `b_tiled_scales` (for block-scaled `W`-as-`A`
+/// `GroupedGmm` whose tiled W scales move from Role 1 to Warp 6 1D bulk TMA).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_product_seconds_mode_tiled(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
@@ -3614,8 +3659,10 @@ pub fn gemm_product_seconds_mode(
     hooks: Hooks<'_>,
     epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
     mode: PairMode,
+    b_tiled_scales: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let drain = DrainMode::from_epilogue(epilogue_scales, hooks, mode);
+    let drain = DrainMode::from_epilogue(epilogue_scales, hooks, mode)
+        .with_b_tiled_scales(b_tiled_scales);
     product_price_inner(
         req,
         plan,
@@ -3626,6 +3673,19 @@ pub fn gemm_product_seconds_mode(
         false,
         quote,
     )
+}
+
+/// [`gemm_product_seconds_for`] with an explicit split-K [`PairMode`] (`Whole`, `Atomic`, or `Ordered`).
+pub fn gemm_product_seconds_mode(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
+    mode: PairMode,
+) -> Result<Option<f64>, GemmPlanError> {
+    gemm_product_seconds_mode_tiled(req, plan, facts, b_kn, hooks, epilogue_scales, mode, false)
 }
 
 /// Prices a single-kernel fused 2-slice residual NVFP4 Blackwell launch (`A0@B0 + A0@B1 + A1@B0`,
@@ -4773,15 +4833,21 @@ fn rank_dense_gemm_tiles_pass(
             } else {
                 has_part_rows = true;
             }
-            // On clean unhooked dense Blackwell products with wide 64-aligned N, search 64-col
-            // tiles rather than 8-col odd widths (`240`/`224`) that pad waves on power-of-two N.
-            let n_step = if matches!(req.kind, GemmKernelKind::Dense)
+            // On clean unhooked/unscaled/ungated dense Blackwell products with wide 64-aligned N,
+            // search 64-col tiles in pass 1 while preserving 8-col alternatives in pass 2.
+            let n_step = if !part_rows_only
+                && matches!(req.kind, GemmKernelKind::Dense)
                 && req.requested_tile_n == 0
                 && reads.a.is_none()
                 && reads.b.is_none()
+                && !drain.elem_ops
+                && !drain.has_input_scales
+                && matches!(req.scale_mode, GemmScaleMode::None)
+                && !req.epilogue.is_gated_packed()
                 && out_n >= 128
                 && out_n.is_multiple_of(64)
             {
+                has_part_rows = true;
                 64
             } else {
                 8
@@ -15786,7 +15852,7 @@ mod tests {
             // W-scale bytes per M-tile (`128` M-tiles × `64` valid cols × `72` NVFP4 K-blocks),
             // NOT padded `128 * 80` (`128` tile_n × `5 * 16` padded K-blocks).
             let a_lying_n64 = f64::from(narrow_n_req.m) * block_scaled_row_bytes(MmaDType::NvFp4, narrow_n_req.k);
-            let role1_n64 = was_a_role1_work(&narrow_n_req, &narrow_n_plan, 128, 128.0 * 5.0, a_lying_n64);
+            let role1_n64 = was_a_role1_work(&narrow_n_req, &narrow_n_plan, 128, 1, 128.0 * 5.0, false);
             let expected_valid_w_sf = 128.0 * 64.0 * 72.0;
             assert!(
                 (role1_n64.l2_bytes - (a_lying_n64 + expected_valid_w_sf)).abs() < 1e-6,
@@ -16060,6 +16126,98 @@ mod tests {
             assert!(
                 crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(skinny_dense_req, skinny_dense_lp),
                 "B300 skinny dense 16x4096x4096 should select swapped-AB, got {skinny_dense_lp:?}",
+            );
+
+            // Swapped-AB `16x256x64` fully pinned (`cl=0` auto-promotes to `cl=2`) and prices
+            // `bw_columns == 32` columns/step (NOT 128).
+            let swab_2cta_req = GemmPlanRequest {
+                requested_tile_m: 16,
+                requested_tile_n: 256,
+                requested_tile_k: 64,
+                ..skinny_dense_req
+            };
+            let swab_2cta_lp = plan_stage4_gemm_with_facts(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: swab_2cta_req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                b300,
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            assert!(
+                swab_2cta_lp.uses_cta_group_2
+                    && crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(swab_2cta_req, swab_2cta_lp),
+                "fully pinned 16x256x64 swapped-AB must resolve to 2-CTA: {swab_2cta_lp:?}",
+            );
+            let swab_chains = gemm_chains(
+                &swab_2cta_req,
+                &swab_2cta_lp,
+                b300.family,
+                GemmReads::NONE,
+                DrainMode::default(),
+                true,
+            )
+            .unwrap();
+            let k_steps_swab = f64::from(4096u32 / 64);
+            assert!(
+                (swab_chains[0].columns - k_steps_swab * 32.0).abs() < 1e-6,
+                "swapped-AB 16x256 must price 32 cols/step, got {}",
+                swab_chains[0].columns / k_steps_swab,
+            );
+
+            // 2-CTA multi-N W-as-A Role 1 aggregate work: X scales repeat per peer & N-tile,
+            // W scales split across peers and drop to 0 when `b_tiled_scales = true`, and
+            // BF16 plain 2B transpose charges half the SMEM epilogue bytes of hooked 4B.
+            let wasa_2cta_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::F8E4M3,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                gather_mode: GemmGatherMode::GatheredRows,
+                groups: 128,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: 64,
+                requested_tile_n: 256,
+                requested_tile_k: 256,
+                requested_stages: 2,
+                requested_splits: 1,
+                ..request(4096, 512, 512)
+            };
+            let wasa_2cta_plan = crate::codegen::gemm::plan::derive_gemm_plan_for_b_cluster(
+                wasa_2cta_req, b300, false, GemmReads::NONE, 2,
+            )
+            .unwrap();
+            assert!(wasa_2cta_plan.uses_cta_group_2);
+            let r1_flat = was_a_role1_work(&wasa_2cta_req, &wasa_2cta_plan, 128, 2, 128.0 * 2.0 * 2.0, false);
+            let r1_tiled = was_a_role1_work(&wasa_2cta_req, &wasa_2cta_plan, 128, 2, 128.0 * 2.0 * 2.0, true);
+            let k_sf = f64::from(512u32 / 32);
+            let exp_x_codes = 2.0 * 4096.0 * 512.0;
+            let exp_x_sf = 2.0 * 2.0 * 4096.0 * k_sf;
+            let exp_w_sf = 128.0 * 512.0 * k_sf;
+            assert!((r1_flat.l2_bytes - (exp_x_codes + exp_x_sf + exp_w_sf)).abs() < 1e-3);
+            assert!((r1_tiled.l2_bytes - (exp_x_codes + exp_x_sf)).abs() < 1e-3);
+            let (w_plain_ep, _) = gemm_launch_geometry_with_hooks(
+                &wasa_2cta_req, &wasa_2cta_plan, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false,
+                DrainMode::default(),
+            ).unwrap();
+            let (w_hook_ep, _) = gemm_launch_geometry_with_hooks(
+                &wasa_2cta_req, &wasa_2cta_plan, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false,
+                DrainMode { elem_ops: true, ..DrainMode::default() },
+            ).unwrap();
+            assert!(
+                w_plain_ep.shared_bytes < w_hook_ep.shared_bytes,
+                "plain BF16 2B W-as-A transpose must charge less SMEM than hooked 4B: plain={} hook={}",
+                w_plain_ep.shared_bytes,
+                w_hook_ep.shared_bytes,
             );
         }
     }

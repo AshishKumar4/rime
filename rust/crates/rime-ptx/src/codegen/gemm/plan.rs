@@ -4301,7 +4301,9 @@ const fn is_swapped_ab_request(
     {
         return false;
     }
-    if requested_cluster == 2 {
+    let want_2cta =
+        requested_cluster == 2 || (requested_cluster == 0 && req.requested_tile_n == 256);
+    if want_2cta {
         facts.supports_cta_group_2
             && blackwell_max_active_clusters(facts.multiprocessors, 2) > 0
             && matches!(req.requested_tile_m, 16 | 32 | 64)
@@ -4320,7 +4322,11 @@ fn plan_blackwell_dense_swapped_ab(
     rows: GemmRows,
     requested_cluster: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
-    let cg = if requested_cluster == 2 { 2u32 } else { 1u32 };
+    let cg = if requested_cluster == 2 || (requested_cluster == 0 && req.requested_tile_n == 256) {
+        2u32
+    } else {
+        1u32
+    };
     let tile_m = req.requested_tile_m;
     let tile_n = 128 * cg;
     let local_m = tile_m / cg;
