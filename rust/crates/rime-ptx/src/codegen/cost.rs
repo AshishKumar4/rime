@@ -13983,13 +13983,13 @@ mod tests {
         let out_only_cost = AttentionCostSurface::from_surface(&out_only_bshd, MmaDType::Bf16, 1);
         assert!(!out_only_cost.has_mma_sync_bwd_q2f_extras, "output_only must admit q_2frag backward on Ampere");
         for (gpu, hw, batch, seq, hd, mask, want_fwd, want_bwd) in [
-            ("A100", sm80, 1u32, 4096u32, 64u32, AttentionMask::Causal, &[(128u32, 64u32, 1u32)][..], Some((128u32, 128u32, 2u32))),
-            ("A100", sm80, 1, 4096, 128, AttentionMask::Causal, &[(128, 64, 1)][..], Some((64, 128, 2))),
-            ("A100", sm80, 1, 4096, 256, AttentionMask::Causal, &[(128, 96, 1)][..], None),
-            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, &[(128, 128, 1)][..], None),
-            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, &[(128, 128, 1), (64, 64, 2)][..], Some((64, 128, 2))),
-            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, &[(128, 64, 1)][..], Some((64, 64, 1))),
-            ("A10", sm86, 1, 4096, 256, AttentionMask::Causal, &[(64, 64, 1)][..], None),
+            ("A100", sm80, 1u32, 4096u32, 64u32, AttentionMask::Causal, Some((128u32, 64u32, 1u32)), Some((128u32, 128u32, 2u32))),
+            ("A100", sm80, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some((64, 128, 2))),
+            ("A100", sm80, 1, 4096, 256, AttentionMask::Causal, Some((128, 96, 1)), None),
+            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, Some((128, 128, 1)), None),
+            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, None, Some((64, 128, 2))),
+            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some((64, 64, 1))),
+            ("A10", sm86, 1, 4096, 256, AttentionMask::Causal, Some((64, 64, 1)), None),
         ] {
             let f_req = AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillForward,
@@ -14011,15 +14011,37 @@ mod tests {
                 f_req, (1, 1), AttentionCostSurface::default(), &hw, |_| Ok(()),
             ).unwrap();
             let got_fwd = (f_plan.block_q, f_plan.block_kv, f_plan.stages);
-            assert!(
-                want_fwd.contains(&got_fwd),
-                "{gpu} D={hd} {mask:?} fwd must select one of {want_fwd:?}, got {got_fwd:?}",
-            );
-            if f_plan.stages == 1 {
+            if let Some(want_f) = want_fwd {
+                assert_eq!(
+                    got_fwd, want_f,
+                    "{gpu} D={hd} {mask:?} fwd must select split-KV tile {want_f:?}, got {got_fwd:?}",
+                );
                 assert!(
                     mma_sync_fwd_split_kv_frags(&f_req, &f_plan, AttentionCostSurface::default()).is_some(),
-                    "{gpu} D={hd} winning st=1 forward plan must execute split-KV schedule",
+                    "{gpu} D={hd} {mask:?} winning forward plan must execute split-KV schedule",
                 );
+            } else {
+                // A10 D=64 Causal trades 1.5% causal diagonal overshoot on `128x128 st=1` split-KV against
+                // 2-stage `64x64 st=2`: verify both contenders are admitted and the selector picks the faster one.
+                let surf = AttentionCostSurface::default();
+                let p_split = derive_attention_plan(
+                    AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 128, requested_stages: 1, ..f_req },
+                    hw,
+                ).unwrap();
+                assert!(
+                    mma_sync_fwd_split_kv_frags(&f_req, &p_split, surf).is_some(),
+                    "A10 D=64 128x128 st=1 contender must execute split-KV schedule",
+                );
+                let p_st2 = derive_attention_plan(
+                    AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, requested_stages: 2, ..f_req },
+                    hw,
+                ).unwrap();
+                let t_split = attention_analytic_seconds_with_grid(&f_req, &p_split, (1, 1), surf, &hw).unwrap().unwrap();
+                let t_st2 = attention_analytic_seconds_with_grid(&f_req, &p_st2, (1, 1), surf, &hw).unwrap().unwrap();
+                let t_win = attention_analytic_seconds_with_grid(&f_req, &f_plan, (1, 1), surf, &hw).unwrap().unwrap();
+                let expected = if t_split <= t_st2 { (128, 128, 1) } else { (64, 64, 2) };
+                assert_eq!(got_fwd, expected, "A10 D=64 Causal must pick faster contender (split={t_split:.6e}s vs st2={t_st2:.6e}s)");
+                assert!(t_win <= t_split.min(t_st2) + 1e-12);
             }
             if let Some(want_b) = want_bwd {
                 let b_req = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..f_req };
@@ -14075,7 +14097,12 @@ mod tests {
             ..mk_bwd_req(4096, 128, 128, AttentionMask::Causal)
         };
         let det_plan = derive_attention_plan(det_req, sm103).unwrap();
-        let det_surf = AttentionCostSurface { has_deterministic: true, ..AttentionCostSurface::default() };
+        let det_surf = AttentionCostSurface::from_surface(
+            &AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, deterministic: true, ..AttentionSurface::default() },
+            MmaDType::Bf16,
+            1,
+        );
+        assert!(det_surf.has_deterministic && det_surf.has_keys_first_disallowed);
         let (_, det_imb) = attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), det_surf, &sm103).unwrap().unwrap();
         assert_eq!(det_imb, None, "deterministic KV-stationary backward disables causal remap");
         let amp_bwd_req = AttentionPlanRequest {
@@ -14086,7 +14113,11 @@ mod tests {
             &amp_bwd_req, &amp_bwd_plan, (1, 1), out_only_cost, &sm80,
         ).unwrap().unwrap();
         assert_eq!(amp_bwd_imb, None, "Ampere mma.sync backward does not emit causal grid remap");
-        let split_surf = AttentionCostSurface { gqa_splits: 2, ..AttentionCostSurface::default() };
+        let split_surf = AttentionCostSurface::from_surface(
+            &AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() },
+            MmaDType::Bf16,
+            2,
+        );
         let (split_entries, split_imb) = attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), split_surf, &sm103).unwrap().unwrap();
         assert_eq!(split_entries.len(), 2, "gqa_splits=2 emits zero-fill + main");
         // 32 KV tiles × 16 copies = 512 programs on 148 SMs (rem=68, tail_total=360, tail_busiest=10, total=16896):
