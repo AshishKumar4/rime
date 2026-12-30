@@ -14127,18 +14127,18 @@ mod tests {
                 "{label} must execute q_2frag schedule",
             );
         };
-        for (gpu, hw, batch, seq, hd, mask, want_fwd, want_bwd) in [
-            ("A100", sm80, 1u32, 4096u32, 64u32, AttentionMask::Causal, Some((128u32, 64u32, 1u32)), Some(((128u32, 128u32, 2u32), true))),
-            ("A100", sm80, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some(((64, 128, 2), true))),
-            ("A100", sm80, 1, 4096, 256, AttentionMask::Causal, Some((128, 96, 1)), None),
+        for (gpu, hw, batch, seq, hd, mask, (split_fwd, exact_fwd), want_bwd) in [
+            ("A100", sm80, 1u32, 4096u32, 64u32, AttentionMask::Causal, ((128u32, 64u32, 1u32), true), Some(((128u32, 128u32, 2u32), true))),
+            ("A100", sm80, 1, 4096, 128, AttentionMask::Causal, ((128, 64, 1), true), Some(((64, 128, 2), true))),
+            ("A100", sm80, 1, 4096, 256, AttentionMask::Causal, ((128, 96, 1), true), None),
             // A10 (`sm_86`) has no pinned L2/atomic/clocked catalog facts yet (`l2_rate == None`): `B=9 S=1024 Full`
-            // (exact 72-SM waves) selects `q_2frag` directly, while `1x4096 Causal` compares the selector winner
-            // against both admitted `q_2frag` and `32x32 st=2` contenders.
-            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, Some((128, 128, 1)), Some(((64, 128, 2), true))),
-            ("A10", sm86, 9, 1024, 128, AttentionMask::Full, Some((128, 64, 1)), Some(((64, 64, 1), true))),
-            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, None, Some(((64, 128, 2), false))),
-            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some(((64, 64, 1), false))),
-            ("A10", sm86, 1, 4096, 256, AttentionMask::Causal, Some((64, 64, 1)), None),
+            // (exact 72-SM waves) selects split-KV fwd & `q_2frag` bwd directly, while `1x4096 Causal` compares the
+            // selector winner against both admitted split-KV/`q_2frag` and narrow-diagonal contenders.
+            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, ((128, 128, 1), true), Some(((64, 128, 2), true))),
+            ("A10", sm86, 9, 1024, 128, AttentionMask::Full, ((128, 64, 1), true), Some(((64, 64, 1), true))),
+            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, ((128, 128, 1), false), Some(((64, 128, 2), false))),
+            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, ((128, 64, 1), false), Some(((64, 64, 1), false))),
+            ("A10", sm86, 1, 4096, 256, AttentionMask::Causal, ((64, 64, 1), true), None),
         ] {
             let f_req = AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillForward,
@@ -14160,26 +14160,31 @@ mod tests {
                 f_req, (1, 1), AttentionCostSurface::default(), &hw, |_| Ok(()),
             ).unwrap();
             let got_fwd = (f_plan.block_q, f_plan.block_kv, f_plan.stages);
-            if let Some(want_f) = want_fwd {
+            if exact_fwd {
                 assert_eq!(
-                    got_fwd, want_f,
-                    "{gpu} D={hd} {mask:?} fwd must select split-KV tile {want_f:?}, got {got_fwd:?}",
+                    got_fwd, split_fwd,
+                    "{gpu} D={hd} {mask:?} fwd must select split-KV tile {split_fwd:?}, got {got_fwd:?}",
                 );
                 assert!(
                     mma_sync_fwd_split_kv_frags(&f_req, &f_plan, AttentionCostSurface::default()).is_some(),
                     "{gpu} D={hd} {mask:?} winning forward plan must execute split-KV schedule",
                 );
             } else {
-                // A10 D=64 Causal trades 1.5% causal diagonal overshoot on `128x128 st=1` split-KV against
+                // A10 D=64/128 Causal trades 1.5% causal diagonal overshoot on `128x{128,64} st=1` split-KV against
                 // 2-stage `64x64 st=2`: verify both contenders are admitted and the selector picks the faster one.
                 let surf = AttentionCostSurface::default();
                 let p_split = derive_attention_plan(
-                    AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 128, requested_stages: 1, ..f_req },
+                    AttentionPlanRequest {
+                        requested_block_q: split_fwd.0,
+                        requested_block_kv: split_fwd.1,
+                        requested_stages: split_fwd.2,
+                        ..f_req
+                    },
                     hw,
                 ).unwrap();
                 assert!(
                     mma_sync_fwd_split_kv_frags(&f_req, &p_split, surf).is_some(),
-                    "A10 D=64 128x128 st=1 contender must execute split-KV schedule",
+                    "{gpu} D={hd} {split_fwd:?} contender must execute split-KV schedule",
                 );
                 let p_st2 = derive_attention_plan(
                     AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, requested_stages: 2, ..f_req },
@@ -14188,8 +14193,8 @@ mod tests {
                 let t_split = attention_analytic_seconds_with_grid(&f_req, &p_split, (1, 1), surf, &hw).unwrap().unwrap();
                 let t_st2 = attention_analytic_seconds_with_grid(&f_req, &p_st2, (1, 1), surf, &hw).unwrap().unwrap();
                 let t_win = attention_analytic_seconds_with_grid(&f_req, &f_plan, (1, 1), surf, &hw).unwrap().unwrap();
-                let expected = if t_split <= t_st2 { (128, 128, 1) } else { (64, 64, 2) };
-                assert_eq!(got_fwd, expected, "A10 D=64 Causal must pick faster contender (split={t_split:.6e}s vs st2={t_st2:.6e}s)");
+                let expected = if t_split <= t_st2 { split_fwd } else { (64, 64, 2) };
+                assert_eq!(got_fwd, expected, "{gpu} D={hd} Causal must pick faster contender (split={t_split:.6e}s vs st2={t_st2:.6e}s)");
                 assert!(t_win <= t_split.min(t_st2) + 1e-12);
             }
             if let Some((q2f_tile, exact)) = want_bwd {
