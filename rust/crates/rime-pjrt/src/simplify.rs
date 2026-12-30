@@ -347,6 +347,7 @@ fn record_nonneg(
         }
         (Op::Binary(Binary::Remainder), &[a, _]) => nonneg.contains(&a),
         (Op::Unary(Unary::Popcnt | Unary::LeadingZeros), &[_]) => i128::from(dst_el.width()) <= max_signed,
+        (Op::Unary(Unary::Sign), &[a]) => nonneg.contains(&a),
         (Op::Convert, &[src]) => {
             let src_el = program.values[src].element;
             src_el == Element::Pred || (dst_el.holds(src_el) && (!src_el.is_signed() || nonneg.contains(&src)))
@@ -358,18 +359,26 @@ fn record_nonneg(
     }
 }
 
+/// Read-only per-body facts consulted by [`algebraic_identity`].
+struct IdentityCtx<'a> {
+    known: &'a HashMap<Value, Literal>,
+    unaries: &'a HashMap<Value, (Unary, Value)>,
+    nonneg: &'a HashSet<Value>,
+    rems: &'a HashMap<Value, Value>,
+    ne_preds: &'a HashMap<Value, (Value, i128)>,
+    hosted: &'a HashSet<Value>,
+    bit_observed: &'a HashSet<Value>,
+}
+
 /// Recognizes bit-exact integer/`Pred` algebraic identities, bit-exact unary involutions/
 /// idempotences (`Not(Not)`, `Negate(Negate)`, `Abs(Abs)`), signed non-negative comparisons,
 /// and value-exact (`!bit_observed`) floating-point identities (`* 1.0`, `/ 1.0`, `Negate(Negate)`, `Abs(Abs)`).
 fn algebraic_identity(
     program: &Program,
     node: &Node,
-    known: &HashMap<Value, Literal>,
-    unaries: &HashMap<Value, (Unary, Value)>,
-    nonneg: &HashSet<Value>,
-    hosted: &HashSet<Value>,
-    bit_observed: &HashSet<Value>,
+    ctx: &IdentityCtx<'_>,
 ) -> Option<IdentityRewrite> {
+    let IdentityCtx { known, unaries, nonneg, rems, ne_preds, hosted, bit_observed } = *ctx;
     let [dst] = node.results[..] else { return None };
     let dst_el = program.values[dst].element;
     let same_space = |orig: Value| hosted.contains(&dst) == hosted.contains(&orig);
@@ -452,13 +461,19 @@ fn algebraic_identity(
             Binary::Multiply if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
             Binary::Multiply if int_val(a) == Some(1) => Some(IdentityRewrite::Forward(b, vec![a])),
             Binary::Divide if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
+            Binary::Divide if int_val(a) == Some(0) && int_val(b).is_some_and(|d| d != 0) => {
+                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+            }
+            Binary::Remainder if int_val(b) == Some(1) || int_val(a) == Some(0) => {
+                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+            }
             Binary::Multiply | Binary::And if int_val(a) == Some(0) || int_val(b) == Some(0) => {
                 Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
             }
             Binary::And | Binary::Or | Binary::Maximum | Binary::Minimum if a == b => {
                 Some(IdentityRewrite::Forward(a, Vec::new()))
             }
-            Binary::Subtract | Binary::Xor if a == b => {
+            Binary::Subtract | Binary::Xor | Binary::Remainder if a == b => {
                 Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a]))
             }
             _ => None,
@@ -467,6 +482,24 @@ fn algebraic_identity(
             Binary::And if bool_val(b) == Some(true) => Some(IdentityRewrite::Forward(a, vec![b])),
             Binary::And if bool_val(a) == Some(true) => Some(IdentityRewrite::Forward(b, vec![a])),
             Binary::And if bool_val(a) == Some(false) || bool_val(b) == Some(false) => {
+                Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
+            }
+            // For signed `x >= 0`, `Sign(x) != +1` holds iff `x == 0`, which implies both `x == 0`
+            // and `Remainder(x, d) == 0`. Collapses JAX `floor_divide(nonneg, pos)` -> `Divide`
+            // and `mod(nonneg, pos)` -> `Remainder` across KV-cache and MoE indexing.
+            Binary::And if {
+                let is_zero_contradiction = |p: Value, q: Value| -> bool {
+                    let Some(&(lhs_p, 1)) = ne_preds.get(&p) else { return false };
+                    let Some(&(Unary::Sign, x)) = unaries.get(&lhs_p) else { return false };
+                    if !nonneg.contains(&x) {
+                        return false;
+                    }
+                    let Some(&(r, 0)) = ne_preds.get(&q) else { return false };
+                    r == x || rems.get(&r) == Some(&x)
+                };
+                is_zero_contradiction(a, b) || is_zero_contradiction(b, a)
+            } =>
+            {
                 Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
             }
             Binary::Or | Binary::Xor if bool_val(b) == Some(false) => Some(IdentityRewrite::Forward(a, vec![b])),
@@ -1146,6 +1179,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut broadcasts: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut unaries: HashMap<Value, (Unary, Value)> = HashMap::new();
+        let mut rems: HashMap<Value, Value> = HashMap::new();
+        let mut ne_preds: HashMap<Value, (Value, i128)> = HashMap::new();
         let mut converts: HashMap<Value, Value> = HashMap::new();
         let mut same_bytes: HashMap<Value, Value> = HashMap::new();
         let mut concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
@@ -1482,7 +1517,16 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
             }
             // Bit-exact integer/`Pred` identities and value-exact (`!bit_observed`) float identities.
-            if let Some(rewrite) = algebraic_identity(program, &node, &known, &unaries, &nonneg, &hosted, &bit_observed) {
+            let id_ctx = IdentityCtx {
+                known: &known,
+                unaries: &unaries,
+                nonneg: &nonneg,
+                rems: &rems,
+                ne_preds: &ne_preds,
+                hosted: &hosted,
+                bit_observed: &bit_observed,
+            };
+            if let Some(rewrite) = algebraic_identity(program, &node, &id_ctx) {
                 let dst = node.results[0];
                 match rewrite {
                     IdentityRewrite::Forward(value, discarded) => {
@@ -2165,10 +2209,26 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let (Op::Broadcast { dims }, &[src]) = (&node.op, &node.operands[..]) {
                     broadcasts.insert(node.results[0], (src, dims.clone()));
                 }
-                if let (Op::Unary(op @ (Unary::Not | Unary::Negate | Unary::Abs)), &[src], &[dst]) =
+                if let (Op::Unary(op @ (Unary::Not | Unary::Negate | Unary::Abs | Unary::Sign)), &[src], &[dst]) =
                     (&node.op, &node.operands[..], &node.results[..])
                 {
                     unaries.insert(dst, (*op, src));
+                }
+                if let (Op::Binary(Binary::Remainder), &[lhs, _], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && program.values[dst].element.is_signed()
+                {
+                    rems.insert(dst, lhs);
+                }
+                if let (Op::Compare(Compare::Ne), &[lhs, rhs], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && program.values[lhs].element.is_signed()
+                {
+                    if let Some(c) = splat_int_val(program, &known, rhs) {
+                        ne_preds.insert(dst, (lhs, c));
+                    } else if let Some(c) = splat_int_val(program, &known, lhs) {
+                        ne_preds.insert(dst, (rhs, c));
+                    }
                 }
                 if let (Op::Convert, &[src]) = (&node.op, &node.operands[..])
                     && program.values[src].element.value_round_trips_in(program.values[node.results[0]].element)
@@ -3482,6 +3542,41 @@ mod tests {
         let cmp_ne_m1 = m.op(0, Op::Compare(Compare::Ne), &[clamped, neg_one], (Element::Pred, &[4]));
         let cmp_m1_lt = m.op(0, Op::Compare(Compare::Lt), &[neg_one, clamped], (Element::Pred, &[4]));
 
+        // JAX `floor_divide(nonneg, 64)` -> `Divide(nonneg, 64)` and `mod(nonneg, 64)` ->
+        // `Remainder(nonneg, 64)`, plus `Remainder(x, 1) -> 0`, `Remainder(x, x) -> 0`, and
+        // `Divide(0, 64) -> 0`, while negative-divisor `floor_divide(nonneg, -4)` must NOT fold.
+        let sixty_four = m.splat(0, Element::S32, &[4], 64);
+        let neg_four = m.splat(0, Element::S32, &[4], -4);
+        let q64 = m.op(0, Op::Binary(Binary::Divide), &[clamped, sixty_four], (Element::S32, &[4]));
+        let s_cl = m.op(0, Op::Unary(Unary::Sign), &[clamped], (Element::S32, &[4]));
+        let s_64 = m.op(0, Op::Unary(Unary::Sign), &[sixty_four], (Element::S32, &[4]));
+        let ne_sign = m.op(0, Op::Compare(Compare::Ne), &[s_cl, s_64], (Element::Pred, &[4]));
+        let r64 = m.op(0, Op::Binary(Binary::Remainder), &[clamped, sixty_four], (Element::S32, &[4]));
+        let r64_nz = m.op(0, Op::Compare(Compare::Ne), &[r64, zero], (Element::Pred, &[4]));
+        let fdiv_adj = m.op(0, Op::Binary(Binary::And), &[ne_sign, r64_nz], (Element::Pred, &[4]));
+        let q64_m1 = m.op(0, Op::Binary(Binary::Subtract), &[q64, one], (Element::S32, &[4]));
+        let out_fdiv = m.op(0, Op::Select, &[fdiv_adj, q64_m1, q64], (Element::S32, &[4]));
+
+        let s_r64 = m.op(0, Op::Unary(Unary::Sign), &[r64], (Element::S32, &[4]));
+        let mod_ne_sign = m.op(0, Op::Compare(Compare::Ne), &[s_r64, s_64], (Element::Pred, &[4]));
+        let mod_adj = m.op(0, Op::Binary(Binary::And), &[r64_nz, mod_ne_sign], (Element::Pred, &[4]));
+        let r64_p64 = m.op(0, Op::Binary(Binary::Add), &[r64, sixty_four], (Element::S32, &[4]));
+        let out_mod = m.op(0, Op::Select, &[mod_adj, r64_p64, r64], (Element::S32, &[4]));
+
+        let out_rem1 = m.op(0, Op::Binary(Binary::Remainder), &[x, one], (Element::S32, &[4]));
+        let out_rem_self = m.op(0, Op::Binary(Binary::Remainder), &[y, y], (Element::S32, &[4]));
+        let out_div0 = m.op(0, Op::Binary(Binary::Divide), &[zero, sixty_four], (Element::S32, &[4]));
+
+        // Negative control: `floor_divide(clamped, -4)` (`sign(-4) == -1 != 1`) must NOT fold.
+        let q_neg = m.op(0, Op::Binary(Binary::Divide), &[clamped, neg_four], (Element::S32, &[4]));
+        let s_neg4 = m.op(0, Op::Unary(Unary::Sign), &[neg_four], (Element::S32, &[4]));
+        let ne_sign_neg = m.op(0, Op::Compare(Compare::Ne), &[s_cl, s_neg4], (Element::Pred, &[4]));
+        let r_neg = m.op(0, Op::Binary(Binary::Remainder), &[clamped, neg_four], (Element::S32, &[4]));
+        let r_neg_nz = m.op(0, Op::Compare(Compare::Ne), &[r_neg, zero], (Element::Pred, &[4]));
+        let fdiv_neg_adj = m.op(0, Op::Binary(Binary::And), &[ne_sign_neg, r_neg_nz], (Element::Pred, &[4]));
+        let q_neg_m1 = m.op(0, Op::Binary(Binary::Subtract), &[q_neg, one], (Element::S32, &[4]));
+        let out_fdiv_neg = m.op(0, Op::Select, &[fdiv_neg_adj, q_neg_m1, q_neg], (Element::S32, &[4]));
+
         // Soundness negative controls (MUST NOT fold):
         // - `Add(nonneg, nonneg)` can overflow negative (`i32::MAX + 1 == i32::MIN`),
         // - `Divide(nonneg, y)` can return `-1` when `y == 0` or negative when `y < 0`,
@@ -3499,6 +3594,7 @@ mod tests {
 
         let orig = m.returns(&[
             w_sel, w_rem, w_div, w_srl, w_u16, w_pred, w_pop, cmp_ge0, cmp_ne_m1, cmp_m1_lt,
+            out_fdiv, out_mod, out_rem1, out_rem_self, out_div0, out_fdiv_neg,
             cmp_ovf, cmp_div_unk, cmp_abs, cmp_s8,
         ]);
         let mut simp = orig.clone();
@@ -3511,10 +3607,20 @@ mod tests {
         assert_eq!(body.results[4], from_u16, "Convert(U16 -> S32) wraparound must fold");
         assert_eq!(body.results[5], from_pred, "Convert(Pred -> S32) wraparound must fold");
         assert_eq!(body.results[6], pop_v, "Popcnt(x) wraparound must fold");
+        assert_eq!(body.results[10], q64, "floor_divide(nonneg, 64) must collapse directly to Divide");
+        assert_eq!(body.results[11], r64, "mod(nonneg, 64) must collapse directly to Remainder");
+        assert_ne!(body.results[15], q_neg, "floor_divide(nonneg, -4) must NOT collapse to Divide");
+        for (idx, label) in [(12, "Remainder(x, 1)"), (13, "Remainder(y, y)"), (14, "Divide(0, 64)")] {
+            let r = body.results[idx];
+            assert!(
+                body.nodes.iter().any(|n| n.results == [r] && matches!(n.op, Op::Constant(_))),
+                "{label} must fold to constant 0"
+            );
+        }
         let remaining_compares = body.nodes.iter().filter(|n| matches!(n.op, Op::Compare(_))).count();
         assert_eq!(
-            remaining_compares, 4,
-            "exactly the 4 negative-control compares (Add overflow, unknown Divide, Abs(MIN), wrapping S8 Iota) must remain"
+            remaining_compares, 5,
+            "exactly 5 compares must remain (4 overflow/sign controls + r_neg != 0 in floor_divide(-4), since Sign(nonneg) != -1 folds to true)"
         );
 
         let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
