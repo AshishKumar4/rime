@@ -2247,14 +2247,12 @@ impl<'a> Body<'a> {
         match bank {
             Bank::B32 => shuffle(&mut self.out, from),
             Bank::B64 => {
-                let low = self.out.op(Bank::B32, "cvt.u32.u64", &[from]);
-                let high = self.out.op(Bank::B64, "shr.u64", &[from, "32"]);
-                let high = self.out.op(Bank::B32, "cvt.u32.u64", &[&high]);
+                let (low, high) = (self.out.reg(Bank::B32), self.out.reg(Bank::B32));
+                self.out.put(format!("mov.b64 {{{low}, {high}}}, {from};"));
                 let (low, high) = (shuffle(&mut self.out, &low), shuffle(&mut self.out, &high));
-                let low = self.out.op(Bank::B64, "cvt.u64.u32", &[&low]);
-                let high = self.out.op(Bank::B64, "cvt.u64.u32", &[&high]);
-                let high = self.out.op(Bank::B64, "shl.b64", &[&high, "32"]);
-                self.out.op(Bank::B64, "or.b64", &[&low, &high])
+                let out = self.out.reg(Bank::B64);
+                self.out.put(format!("mov.b64 {out}, {{{low}, {high}}};"));
+                out
             }
             Bank::B16 => {
                 let word = self.out.op(Bank::B32, "cvt.u32.u16", &[from]);
@@ -2336,8 +2334,10 @@ impl<'a> Body<'a> {
     }
 
     fn element_address_in(&mut self, base: &str, index: &str, bytes: u64, wide: bool) -> String {
-        let op = if wide { "mul.lo.u64" } else { "mul.wide.u32" };
-        let offset = self.out.op(Bank::B64, op, &[index, &bytes.to_string()]);
+        if !wide {
+            return self.out.op(Bank::B64, "mad.wide.u32", &[index, &bytes.to_string(), base]);
+        }
+        let offset = self.out.op(Bank::B64, "mul.lo.u64", &[index, &bytes.to_string()]);
         self.out.op(Bank::B64, "add.u64", &[base, &offset])
     }
 

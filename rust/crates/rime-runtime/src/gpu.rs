@@ -369,6 +369,21 @@ impl Gpu {
         })
     }
 
+    /// Resets peak memory statistics to current live bytes across pool tensors and workspaces.
+    pub fn clear_memory_stats(&self) -> Result<(), RuntimeError> {
+        self.tracker.clear_peaks();
+        self.context.bind_to_thread()?;
+        let mut zero = 0u64;
+        for attr in [
+            sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH,
+            sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_HIGH,
+        ] {
+            // SAFETY: the pool is live and resetting high-water attributes takes a pointer to zero `u64`.
+            unsafe { sys::cuMemPoolSetAttribute(self.pool().cu_pool(), attr, (&raw mut zero).cast()) }.result()?;
+        }
+        Ok(())
+    }
+
     fn make_pinned_tensor(&self, contract: BufferContract, bytes: usize, memory: Arc<PinnedMemory>) -> Result<Tensor, RuntimeError> {
         let host = memory.host.cast::<u8>();
         let reader = self.host_read_stream()?;

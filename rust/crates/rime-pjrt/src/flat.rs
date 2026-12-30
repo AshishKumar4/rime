@@ -359,7 +359,7 @@ pub(crate) fn steady(turn: &Body, counter: usize) -> Vec<Value> {
     let mut steady = HashSet::from([turn.args[counter]]);
     let mut found = Vec::new();
     for node in &turn.nodes {
-        if !matches!(node.op, Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. })
+        if !matches!(node.op, Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. } | Op::CustomCall(_))
             && node.operands.iter().chain(&node.captures).all(|of| !inside.contains(of) || steady.contains(of))
         {
             steady.extend(&node.results);

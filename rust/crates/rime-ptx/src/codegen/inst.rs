@@ -355,6 +355,7 @@ spelled! {
         Lg2FtzF32 = "lg2.approx.ftz.f32",
         MadLoU32 = "mad.lo.u32",
         MadLoU64 = "mad.lo.u64",
+        MadWideU32 = "mad.wide.u32",
         MaxF32 = "max.f32",
         MaxNanF32 = "max.NaN.f32",
         MaxS32 = "max.s32",
@@ -557,6 +558,7 @@ impl ScalarOp {
             | Self::FmaF64
             | Self::MadLoU32
             | Self::MadLoU64
+            | Self::MadWideU32
             | Self::PrmtB32
             | Self::SelpB32
             | Self::SelpB64
@@ -776,6 +778,7 @@ impl ScalarOp {
             | Self::FloorF64
             | Self::FmaF64
             | Self::MadLoU64
+            | Self::MadWideU32
             | Self::MaxS64
             | Self::MaxU64
             | Self::MinS64
@@ -958,10 +961,10 @@ impl MemOrder {
 pub enum PtxInst<R = Reg> {
     // --- values -------------------------------------------------------------------------------
     Scalar { op: ScalarOp, dst: R, srcs: Vec<Operand<R>> },
-    /// `mov.b32 {lo, hi}, src`
-    Unpack { dst: Vec<R>, src: R },
-    /// `mov.b32 dst, {lo, .., hi}`
-    Pack { dst: R, srcs: Vec<R> },
+    /// `mov.b32` / `mov.b64` `{lo, .., hi}, src`
+    Unpack { wide: bool, dst: Vec<R>, src: R },
+    /// `mov.b32` / `mov.b64` `dst, {lo, .., hi}`
+    Pack { wide: bool, dst: R, srcs: Vec<R> },
     // --- memory -------------------------------------------------------------------------------
     Load { space: Space, ty: PtxType, dst: Vec<R>, addr: Addr<R> },
     Store { space: Space, ty: PtxType, addr: Addr<R>, src: Vec<Operand<R>> },
@@ -1149,13 +1152,13 @@ impl<R> PtxInst<R> {
                 let srcs = map_operands(srcs, f);
                 PtxInst::Scalar { op: *op, dst: f(Def, dst), srcs }
             }
-            Self::Unpack { dst, src } => {
+            Self::Unpack { wide, dst, src } => {
                 let src = f(Use, src);
-                PtxInst::Unpack { dst: map_all(Def, dst, f), src }
+                PtxInst::Unpack { wide: *wide, dst: map_all(Def, dst, f), src }
             }
-            Self::Pack { dst, srcs } => {
+            Self::Pack { wide, dst, srcs } => {
                 let srcs = map_all(Use, srcs, f);
-                PtxInst::Pack { dst: f(Def, dst), srcs }
+                PtxInst::Pack { wide: *wide, dst: f(Def, dst), srcs }
             }
             Self::Load { space, ty, dst, addr } => {
                 let addr = addr.map(f);
@@ -1538,7 +1541,9 @@ impl<R> PtxInst<R> {
     pub fn opcode(&self) -> String {
         match self {
             Self::Scalar { op, .. } => op.text().into(),
-            Self::Unpack { .. } | Self::Pack { .. } => "mov.b32".into(),
+            Self::Unpack { wide, .. } | Self::Pack { wide, .. } => {
+                if *wide { "mov.b64" } else { "mov.b32" }.into()
+            }
             Self::Load { space, ty, dst, .. } => {
                 format!("ld.{}.{}{}", space.text(), vector_modifier(dst.len()), &ty.as_ptx()[1..])
             }
@@ -1727,8 +1732,8 @@ impl<R: Display> Display for PtxInst<R> {
                 }
                 Ok(())
             }
-            Self::Unpack { dst, src } => write!(f, " {}, {src}", Tuple(dst)),
-            Self::Pack { dst, srcs } => write!(f, " {dst}, {}", Tuple(srcs)),
+            Self::Unpack { dst, src, .. } => write!(f, " {}, {src}", Tuple(dst)),
+            Self::Pack { dst, srcs, .. } => write!(f, " {dst}, {}", Tuple(srcs)),
             Self::Load { dst, addr, .. } => write!(f, " {}, {addr}", Lanes(dst)),
             Self::Store { addr, src, .. } => write!(f, " {addr}, {}", Lanes(src)),
             Self::AtomSharedAddU32 { dst, addr, src } => write!(f, " {dst}, {addr}, {src}"),
@@ -2242,14 +2247,24 @@ fn parse_launch_control(opcode: &str, args: &mut Args) -> Option<PtxInst> {
 /// modifiers that select operands; [`parse_op`] then holds the opcode to its exact printed form.
 fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
     if let Some(op) = ScalarOp::from_text(opcode) {
-        // `mov.b32` also packs and unpacks narrow registers.
-        if matches!(op, ScalarOp::MovB32) {
+        // `mov.b32` / `mov.b64` also pack and unpack narrow registers.
+        if matches!(op, ScalarOp::MovB32 | ScalarOp::MovB64) {
+            let wide = matches!(op, ScalarOp::MovB64);
             match args.left.as_slice() {
                 [Arg::Tuple(_), _] => {
-                    return Some(PtxInst::Unpack { dst: args.regs()?, src: args.reg()? });
+                    let dst = args.regs()?;
+                    if !matches!(dst.len(), 2 | 4) {
+                        return None;
+                    }
+                    return Some(PtxInst::Unpack { wide, dst, src: args.reg()? });
                 }
                 [_, Arg::Tuple(_)] => {
-                    return Some(PtxInst::Pack { dst: args.reg()?, srcs: args.regs()? });
+                    let dst = args.reg()?;
+                    let srcs = args.regs()?;
+                    if !matches!(srcs.len(), 2 | 4) {
+                        return None;
+                    }
+                    return Some(PtxInst::Pack { wide, dst, srcs });
                 }
                 _ => {}
             }

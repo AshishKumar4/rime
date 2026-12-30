@@ -50,21 +50,43 @@ pub(crate) fn literal(literal: &Literal, shape: &Shape) -> Result<Vec<u8>, Error
     Ok(bytes)
 }
 
+/// Per-execution FFI context forwarded into [`node_with_ffi`] so nested control-flow custom calls
+/// reuse the executable's instantiated handlers and share its logical `run_id`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EvalContext<'a> {
+    pub(crate) context: Option<&'a crate::ffi::ExecutionContext>,
+    pub(crate) ffi: Option<&'a crate::ffi::CompiledFfi>,
+    pub(crate) run_id: i64,
+}
+
 /// Computes one operation of `program`, with all that is in its bodies. `ins` has its operands, then what its bodies
 /// know as its captures. `peers` are the devices that compute it together.
 pub(crate) fn node(
     program: &Program,
     node: &Node,
+    ins: Vec<Bytes>,
+    peers: &dyn Peers,
+    transfers: Option<&dyn Transfers>,
+) -> Result<Vec<Bytes>, Error> {
+    node_with_ffi(program, node, ins, peers, transfers, EvalContext::default())
+}
+
+/// Computes one operation of `program`, forwarding an [`EvalContext`] to any nested
+/// [`Op::CustomCall`].
+pub(crate) fn node_with_ffi(
+    program: &Program,
+    node: &Node,
     mut ins: Vec<Bytes>,
     peers: &dyn Peers,
     transfers: Option<&dyn Transfers>,
+    eval_ctx: EvalContext<'_>,
 ) -> Result<Vec<Bytes>, Error> {
     let captured = ins.split_off(node.operands.len());
     let around: HashMap<Value, Bytes> = node.captures.iter().copied().zip(captured).collect();
     // Each body can use the values of those around it, which are the frames below its own.
     let mut frames = Vec::new();
     // What the last frame to end was for.
-    let mut done = match enter(program, node, ins, peers, transfers)? {
+    let mut done = match enter(program, None, node, ins, peers, transfers, eval_ctx)? {
         Entered::Done(results) => return Ok(results),
         Entered::Inside(frame) => {
             frames.push(frame);
@@ -78,7 +100,8 @@ pub(crate) fn node(
             frame.at += 1;
         }
         if let Some(node) = body.nodes.get(frame.at) {
-            match enter(program, node, get(&frames, &around, &node.operands)?, peers, transfers)? {
+            let site = Some((frame.body, frame.at));
+            match enter(program, site, node, get(&frames, &around, &node.operands)?, peers, transfers, eval_ctx)? {
                 Entered::Done(results) => done = Some(results),
                 Entered::Inside(frame) => frames.push(frame),
             }
@@ -181,13 +204,43 @@ pub(crate) fn transfer(
 }
 
 fn enter(
-    program: &Program, node: &Node, ins: Vec<Bytes>, peers: &dyn Peers, transfers: Option<&dyn Transfers>,
+    program: &Program,
+    site: Option<(usize, usize)>,
+    node: &Node,
+    ins: Vec<Bytes>,
+    peers: &dyn Peers,
+    transfers: Option<&dyn Transfers>,
+    eval_ctx: EvalContext<'_>,
 ) -> Result<Entered, Error> {
     let (body, args, then) = match &node.op {
         Op::Send { channel } | Op::Recv { channel } => {
             let sizes = node.results.iter().map(|id| program.values[*id].bytes());
             let to_host = matches!(node.op, Op::Send { .. });
             return transfer(transfers, *channel, to_host, &ins, sizes).map(Entered::Done);
+        }
+        Op::CustomCall(call) => {
+            let cached = site.and_then(|(b, n)| eval_ctx.ffi.and_then(|f| f.node(b, n)));
+            let owned;
+            let instance = match cached {
+                Some(inst) => inst.as_ref(),
+                None => {
+                    let operand_shapes: Vec<Shape> =
+                        node.operands.iter().map(|&v| program.values[v].clone()).collect();
+                    let result_shapes: Vec<Shape> =
+                        node.results.iter().map(|&v| program.values[v].clone()).collect();
+                    owned = crate::ffi::instantiate(call, &operand_shapes, &result_shapes, false)?;
+                    owned.as_ref()
+                }
+            };
+            let slices: Vec<&[u8]> = ins.iter().map(|b| &b[..]).collect();
+            let out = instance.execute_host(
+                peers.own() as i32,
+                eval_ctx.run_id,
+                &slices,
+                &call.aliases,
+                eval_ctx.context,
+            )?;
+            return Ok(Entered::Done(out.into_iter().map(Rc::new).collect()));
         }
         Op::Call { function } | Op::Composite(Composite { function, .. }) => {
             (program.functions[*function].body, ins, Then::Return)
