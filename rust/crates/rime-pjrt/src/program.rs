@@ -611,8 +611,11 @@ enum RoundtripAxes {
     Native(Vec<AttrId>),
 }
 
+type RoundtripShardings = (Vec<Sharding>, Option<crate::sharding::Mesh>);
+type ShardingWithMesh = (Sharding, Option<crate::sharding::Mesh>);
+
 struct RoundtripBoundary {
-    shardings: Option<(Vec<Sharding>, Option<crate::sharding::Mesh>)>,
+    shardings: Option<RoundtripShardings>,
     manual_axes: Option<RoundtripAxes>,
 }
 
@@ -623,7 +626,7 @@ struct RoundtripManuals {
     call_axes: HashMap<(usize, usize), RoundtripAxes>,
     /// Pre-elision `@Sharding` custom calls (including scalar / single-partition wrappers that
     /// `op()` lowers to `Op::Same`), for HloShardingV3 `takeGlobalInShardings`.
-    sharding_wrappers: HashMap<(usize, usize), (Sharding, Option<crate::sharding::Mesh>)>,
+    sharding_wrappers: HashMap<(usize, usize), ShardingWithMesh>,
 }
 
 /// Bodies still to be filled, each from a block of the module.
@@ -2234,7 +2237,7 @@ impl Builder {
         op: OpId,
         frontend_key: &str,
         native_key: Option<&str>,
-    ) -> Result<Option<(Vec<Sharding>, Option<crate::sharding::Mesh>)>, Error> {
+    ) -> Result<Option<RoundtripShardings>, Error> {
         if let Some(raw) = field(self.frontend_attrs(op), frontend_key) {
             let Attr::String(text) = &self.module.attrs[raw] else {
                 return self.unfit(op, frontend_key);
@@ -2685,7 +2688,7 @@ impl Builder {
     fn attr_sharding_with_mesh(
         &self,
         attrs: &[(String, AttrId)],
-    ) -> Result<Option<(Sharding, Option<crate::sharding::Mesh>)>, Error> {
+    ) -> Result<Option<ShardingWithMesh>, Error> {
         if let Some(attr) = field(attrs, "sdy.sharding") {
             let sharding = self.single_sharding(&self.module, attr)?;
             let mesh = self.meshes.sharding_attr_mesh(&self.module, attr)?;
@@ -2718,7 +2721,7 @@ impl Builder {
         &self,
         op: OpId,
         out: &Shape,
-    ) -> Result<Option<(Sharding, Option<crate::sharding::Mesh>)>, Error> {
+    ) -> Result<Option<ShardingWithMesh>, Error> {
         if let Some(found) = self.attr_sharding_with_mesh(&self.module.ops[op].attrs)? {
             return Ok(Some(found));
         }
