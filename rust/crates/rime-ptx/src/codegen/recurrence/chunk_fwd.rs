@@ -8149,63 +8149,6 @@ mod tests {
             );
         }
 
-        // Independent float64 token-by-token differentiation of the delta rule:
-        // `S_t = (I - beta_t k_t k_t^T) exp(a_t) S_{t-1} + beta_t k_t v_t^T`, `o_t = q_t^T S_t`.
-        let delta_f64_step_dg = |
-            t: usize, dk: usize, dv: usize,
-            q: &[f64], k: &[f64], v: &[f64], beta: &[f64], dout: &[f64],
-            a_step: &[f64], h0: &[f64], dfinal: &[f64], starts: &[bool],
-        | -> Vec<f64> {
-            let mut h_pre = vec![0.0f64; t * dk * dv];
-            let mut state = h0.to_vec();
-            for step in 0..t {
-                if starts[step] { state.fill(0.0); }
-                h_pre[step * dk * dv..(step + 1) * dk * dv].copy_from_slice(&state);
-                let dec = a_step[step].exp();
-                let b = beta[step];
-                let mut dec_s = vec![0.0f64; dk * dv];
-                for idx in 0..dk * dv { dec_s[idx] = state[idx] * dec; }
-                let mut kv = vec![0.0f64; dv];
-                for e in 0..dv {
-                    kv[e] = (0..dk).map(|d| k[step * dk + d] * dec_s[d * dv + e]).sum();
-                }
-                for d in 0..dk {
-                    for e in 0..dv {
-                        state[d * dv + e] = dec_s[d * dv + e] + b * k[step * dk + d] * (v[step * dv + e] - kv[e]);
-                    }
-                }
-            }
-            let mut d_a = vec![0.0f64; t];
-            let mut dh = dfinal.to_vec();
-            for step in (0..t).rev() {
-                for d in 0..dk {
-                    for e in 0..dv {
-                        dh[d * dv + e] += q[step * dk + d] * dout[step * dv + e];
-                    }
-                }
-                let b = beta[step];
-                // Erase adjoint: `d(dec_s) = (I - beta_t k_t k_t^T) dh`.
-                let mut k_dh = vec![0.0f64; dv];
-                for e in 0..dv {
-                    k_dh[e] = (0..dk).map(|d| k[step * dk + d] * dh[d * dv + e]).sum();
-                }
-                let dec = a_step[step].exp();
-                let mut da = 0.0f64;
-                let mut prev = vec![0.0f64; dk * dv];
-                for d in 0..dk {
-                    for e in 0..dv {
-                        let d_dec_s = dh[d * dv + e] - b * k[step * dk + d] * k_dh[e];
-                        da += d_dec_s * h_pre[step * dk * dv + d * dv + e] * dec;
-                        prev[d * dv + e] = d_dec_s * dec;
-                    }
-                }
-                d_a[step] = da;
-                if starts[step] { prev.fill(0.0); }
-                dh = prev;
-            }
-            d_a
-        };
-
         // Delta-rule (`ChunkBwdWyKey(step_decay=true)` + `ChunkWuBwd(step_decay=true)`) on `PerHead`
         // (dense moderate, packed with tail `T=70`, and dense steep `-20.0` where `dg ~ 1e-9`),
         // held to independent float64 token-by-token truth with true relative scale (no `1.0` floor).
@@ -8328,9 +8271,10 @@ mod tests {
                 let b64: Vec<f64> = beta[row * t..(row + 1) * t].iter().map(|&x| f64::from(x)).collect();
                 let h0_64: Vec<f64> = h0[row * dk * dv..(row + 1) * dk * dv].iter().map(|&x| f64::from(x)).collect();
                 let df_64: Vec<f64> = dhf[row * dk * dv..(row + 1) * dk * dv].iter().map(|&x| f64::from(x)).collect();
-                let want = delta_f64_step_dg(
-                    t, dk, dv, &q64, &k64, &v64, &b64, &do64, &a_step[row * t..(row + 1) * t], &h0_64, &df_64, &starts_row,
-                );
+                let (_, want) = delta_f64_forward_and_step_dg(&DeltaF64Input {
+                    t, dk, dv, q: &q64, k: &k64, v: &v64, beta: &b64, dout: &do64,
+                    a_step: &a_step[row * t..(row + 1) * t], h0: &h0_64, dfinal: &df_64, starts: &starts_row,
+                });
                 let scale = want.iter().fold(0.0f64, |m, x| m.max(x.abs()));
                 assert!(scale > 0.0, "delta packed={packed} steep={steep} row={row} must have nonzero truth");
                 for step in 0..t {
@@ -8341,7 +8285,7 @@ mod tests {
                     } else {
                         let got = f64::from(sd_wy[idx] + sd_wu[idx]);
                         assert!(
-                            (got - want[step]).abs() <= 3e-2 * scale,
+                            got.is_finite() && (got - want[step]).abs() <= 3e-2 * scale,
                             "delta packed={packed} steep={steep} row={row} t={step} got={got:e} want={:e} scale={scale:e}",
                             want[step]
                         );
@@ -8349,6 +8293,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct DeltaF64Input<'a> {
+        t: usize,
+        dk: usize,
+        dv: usize,
+        q: &'a [f64],
+        k: &'a [f64],
+        v: &'a [f64],
+        beta: &'a [f64],
+        dout: &'a [f64],
+        a_step: &'a [f64],
+        h0: &'a [f64],
+        dfinal: &'a [f64],
+        starts: &'a [bool],
+    }
+
+    /// Independent float64 token-by-token forward output and per-step natural-log decay gradient
+    /// for the delta rule: `S_t = (I - beta_t k_t k_t^T) exp(a_t) S_{t-1} + beta_t k_t v_t^T`,
+    /// `o_t = q_t^T S_t`.
+    fn delta_f64_forward_and_step_dg(inp: &DeltaF64Input<'_>) -> (Vec<f64>, Vec<f64>) {
+        let (t, dk, dv) = (inp.t, inp.dk, inp.dv);
+        let mut h_pre = vec![0.0f64; t * dk * dv];
+        let mut out = vec![0.0f64; t * dv];
+        let mut state = inp.h0.to_vec();
+        for step in 0..t {
+            if inp.starts[step] {
+                state.fill(0.0);
+            }
+            h_pre[step * dk * dv..(step + 1) * dk * dv].copy_from_slice(&state);
+            let dec = inp.a_step[step].exp();
+            let b = inp.beta[step];
+            let dec_s: Vec<f64> = state.iter().map(|&x| x * dec).collect();
+            let mut kv = vec![0.0f64; dv];
+            for e in 0..dv {
+                kv[e] = (0..dk).map(|d| inp.k[step * dk + d] * dec_s[d * dv + e]).sum();
+            }
+            for d in 0..dk {
+                for e in 0..dv {
+                    state[d * dv + e] =
+                        dec_s[d * dv + e] + b * inp.k[step * dk + d] * (inp.v[step * dv + e] - kv[e]);
+                }
+            }
+            for e in 0..dv {
+                out[step * dv + e] = (0..dk).map(|d| inp.q[step * dk + d] * state[d * dv + e]).sum();
+            }
+        }
+        let mut d_a = vec![0.0f64; t];
+        let mut dh = inp.dfinal.to_vec();
+        for step in (0..t).rev() {
+            for d in 0..dk {
+                for e in 0..dv {
+                    dh[d * dv + e] += inp.q[step * dk + d] * inp.dout[step * dv + e];
+                }
+            }
+            let b = inp.beta[step];
+            let mut k_dh = vec![0.0f64; dv];
+            for e in 0..dv {
+                k_dh[e] = (0..dk).map(|d| inp.k[step * dk + d] * dh[d * dv + e]).sum();
+            }
+            let dec = inp.a_step[step].exp();
+            let mut da = 0.0f64;
+            let mut prev = vec![0.0f64; dk * dv];
+            for d in 0..dk {
+                for e in 0..dv {
+                    let d_dec_s = dh[d * dv + e] - b * inp.k[step * dk + d] * k_dh[e];
+                    da += d_dec_s * h_pre[step * dk * dv + d * dv + e] * dec;
+                    prev[d * dv + e] = d_dec_s * dec;
+                }
+            }
+            d_a[step] = da;
+            if inp.starts[step] {
+                prev.fill(0.0);
+            }
+            dh = prev;
+        }
+        (out, d_a)
     }
 
     /// Native mixed-IO `whole` mode (`io_dtype ∈ {Bf16, F16}`, `req.dtype == MmaDType::Tf32`)
@@ -8740,6 +8761,7 @@ mod tests {
             for step in 0..t {
                 if starts[step] {
                     state.fill(0.0);
+                    group_state.fill(0.0);
                 }
                 if let Some(r) = apart && step % r == 0 {
                     group_state.copy_from_slice(&state);
@@ -8963,12 +8985,12 @@ mod tests {
             let k64: Vec<f64> = decode(&encode(&k)).into_iter().map(f64::from).collect();
             let v64: Vec<f64> = decode(&encode(&v)).into_iter().map(f64::from).collect();
             let do64: Vec<f64> = decode(&encode(&dout)).into_iter().map(f64::from).collect();
-            let veff64: Vec<f64> = (0..t)
-                .flat_map(|i| {
-                    let b = f64::from(beta[i]);
-                    (0..dv).map(move |e| v64[i * dv + e] * b)
-                })
+            let veff64: Vec<f64> = v64
+                .chunks_exact(dv)
+                .zip(&beta)
+                .flat_map(|(row, &b)| row.iter().map(move |&x| x * f64::from(b)))
                 .collect();
+            let v_scaled: Vec<f32> = veff64.iter().map(|&x| x as f32).collect();
             let h0_64: Vec<f64> = h0.iter().map(|&x| f64::from(x)).collect();
             let df_64: Vec<f64> = dhf.iter().map(|&x| f64::from(x)).collect();
             let (want_o, want_hf, want_dg) = linear_f64_truth(
@@ -9027,7 +9049,6 @@ mod tests {
                 let h_out = run_chunk_test_kernel(&hk, [hx, hy, 1], 1, t, &n, b);
                 let (hc, hf) = (h_out[at].clone(), read_f32s(&h_out[at + 1]));
 
-                let v_scaled: Vec<f32> = (0..t).flat_map(|i| (0..dv).map(move |e| (v64[i * dv + e] * f64::from(beta[i])) as f32)).collect();
                 let ok = emit_recurrence_chunk_fwd_o_ptx(mk(RecurrenceKernelKind::ChunkOutput, false, true, false, readout)).unwrap();
                 let GridDimRule::Fixed(v_blocks_o) = ok.formal_abi.grid_rules[2] else { panic!("fixed O blocks") };
                 let score_eb = if req_dtype == MmaDType::Tf32 { 4 } else { eb };
@@ -9068,16 +9089,18 @@ mod tests {
                 (3e-2, 3e-2)
             };
             for (i, (&g, &w)) in got_o.iter().zip(&want_o).enumerate() {
-                assert!((f64::from(g) - w).abs() <= tol_o * o_scale, "{label}: O[{i}] got={g:e} want={w:e} scale={o_scale:e}");
+                assert!(g.is_finite() && (f64::from(g) - w).abs() <= tol_o * o_scale, "{label}: O[{i}] got={g:e} want={w:e} scale={o_scale:e}");
             }
             for (i, (&g, &w)) in got_hf.iter().zip(&want_hf).enumerate() {
-                assert!((f64::from(g) - w).abs() <= tol_o * hf_scale, "{label}: H_final[{i}] got={g:e} want={w:e}");
+                assert!(g.is_finite() && (f64::from(g) - w).abs() <= tol_o * hf_scale, "{label}: H_final[{i}] got={g:e} want={w:e}");
             }
-            let max_se_err = got_dg
-                .iter()
-                .zip(&want_dg)
-                .map(|(&g, &w)| (f64::from(g) - w).abs())
-                .fold(0.0f64, f64::max);
+            let mut max_se_err = 0.0f64;
+            for (i, (&g, &w)) in got_dg.iter().zip(&want_dg).enumerate() {
+                assert!(g.is_finite(), "{label}: step_exponents dg[{i}] is non-finite ({g:?})");
+                let err = (f64::from(g) - w).abs();
+                assert!(err.is_finite(), "{label}: step_exponents dg[{i}] err is non-finite");
+                if err > max_se_err { max_se_err = err; }
+            }
             assert!(
                 max_se_err <= tol_dg * dg_scale,
                 "{label}: step_exponents max dg err = {max_se_err:e} > {:e} (scale={dg_scale:e})",
@@ -9092,11 +9115,13 @@ mod tests {
                 // On steep `-20` decays (`|g_cum| ~ 1800`), cumulative `g_i - g_j` loses ~6-7 bits
                 // of exponent precision while `step_exponents=true` eliminates the subtraction loss.
                 let (_, _, cum_dg) = run_pipeline(false);
-                let max_cum_err = cum_dg
-                    .iter()
-                    .zip(&want_dg)
-                    .map(|(&g, &w)| (f64::from(g) - w).abs())
-                    .fold(0.0f64, f64::max);
+                let mut max_cum_err = 0.0f64;
+                for (i, (&g, &w)) in cum_dg.iter().zip(&want_dg).enumerate() {
+                    assert!(g.is_finite(), "{label}: cumulative dg[{i}] is non-finite ({g:?})");
+                    let err = (f64::from(g) - w).abs();
+                    assert!(err.is_finite(), "{label}: cumulative dg[{i}] err is non-finite");
+                    if err > max_cum_err { max_cum_err = err; }
+                }
                 assert!(
                     max_se_err * 10.0 < max_cum_err,
                     "{label}: expected step_exponents ({max_se_err:e}) to beat cumulative ({max_cum_err:e}) by >10x"
@@ -9106,62 +9131,6 @@ mod tests {
 
         // 2. Full 6-stage GDN delta rule (`Wu -> H -> O -> BwdDqDh -> BwdWyKey -> WuBwd`) with
         //    `step_exponents=true` on `Sm90a` TMA dense and `Sm103a` packed+tail+steep.
-        let delta_f64_truth = |
-            t: usize, dk: usize, dv: usize,
-            q: &[f64], k: &[f64], v: &[f64], beta: &[f64], dout: &[f64],
-            a_step: &[f64], h0: &[f64], dfinal: &[f64], starts: &[bool],
-        | -> (Vec<f64>, Vec<f64>) {
-            let mut h_pre = vec![0.0f64; t * dk * dv];
-            let mut out = vec![0.0f64; t * dv];
-            let mut state = h0.to_vec();
-            for step in 0..t {
-                if starts[step] { state.fill(0.0); }
-                h_pre[step * dk * dv..(step + 1) * dk * dv].copy_from_slice(&state);
-                let dec = a_step[step].exp();
-                let b = beta[step];
-                let dec_s: Vec<f64> = state.iter().map(|&x| x * dec).collect();
-                let mut kv = vec![0.0f64; dv];
-                for e in 0..dv {
-                    kv[e] = (0..dk).map(|d| k[step * dk + d] * dec_s[d * dv + e]).sum();
-                }
-                for d in 0..dk {
-                    for e in 0..dv {
-                        state[d * dv + e] = dec_s[d * dv + e] + b * k[step * dk + d] * (v[step * dv + e] - kv[e]);
-                    }
-                }
-                for e in 0..dv {
-                    out[step * dv + e] = (0..dk).map(|d| q[step * dk + d] * state[d * dv + e]).sum();
-                }
-            }
-            let mut d_a = vec![0.0f64; t];
-            let mut dh = dfinal.to_vec();
-            for step in (0..t).rev() {
-                for d in 0..dk {
-                    for e in 0..dv {
-                        dh[d * dv + e] += q[step * dk + d] * dout[step * dv + e];
-                    }
-                }
-                let b = beta[step];
-                let mut k_dh = vec![0.0f64; dv];
-                for e in 0..dv {
-                    k_dh[e] = (0..dk).map(|d| k[step * dk + d] * dh[d * dv + e]).sum();
-                }
-                let dec = a_step[step].exp();
-                let mut da = 0.0f64;
-                let mut prev = vec![0.0f64; dk * dv];
-                for d in 0..dk {
-                    for e in 0..dv {
-                        let d_dec_s = dh[d * dv + e] - b * k[step * dk + d] * k_dh[e];
-                        da += d_dec_s * h_pre[step * dk * dv + d * dv + e] * dec;
-                        prev[d * dv + e] = d_dec_s * dec;
-                    }
-                }
-                d_a[step] = da;
-                if starts[step] { prev.fill(0.0); }
-                dh = prev;
-            }
-            (out, d_a)
-        };
         for (sm, packed, steep) in [(TargetSm::Sm90a, false, false), (TargetSm::Sm103a, true, true)] {
             let (dk, dv, t) = (32usize, 32usize, 70usize);
             let nc = t.div_ceil(c);
@@ -9289,13 +9258,14 @@ mod tests {
                 let b64: Vec<f64> = beta[row * t..(row + 1) * t].iter().map(|&x| f64::from(x)).collect();
                 let h0_64: Vec<f64> = h0[row * dk * dv..(row + 1) * dk * dv].iter().map(|&x| f64::from(x)).collect();
                 let df_64: Vec<f64> = dhf[row * dk * dv..(row + 1) * dk * dv].iter().map(|&x| f64::from(x)).collect();
-                let (want_o, want_dg) = delta_f64_truth(
-                    t, dk, dv, &q64, &k64, &v64, &b64, &do64, &a_truth[row * t..(row + 1) * t], &h0_64, &df_64, &starts_row,
-                );
+                let (want_o, want_dg) = delta_f64_forward_and_step_dg(&DeltaF64Input {
+                    t, dk, dv, q: &q64, k: &k64, v: &v64, beta: &b64, dout: &do64,
+                    a_step: &a_truth[row * t..(row + 1) * t], h0: &h0_64, dfinal: &df_64, starts: &starts_row,
+                });
                 let o_scale = want_o.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-30);
                 for i in 0..t * dv {
                     let g = f64::from(got_o[row * t * dv + i]);
-                    assert!((g - want_o[i]).abs() <= 3e-2 * o_scale, "delta se sm={sm:?} packed={packed} o[{i}] got={g:e} want={:e}", want_o[i]);
+                    assert!(g.is_finite() && (g - want_o[i]).abs() <= 3e-2 * o_scale, "delta se sm={sm:?} packed={packed} o[{i}] got={g:e} want={:e}", want_o[i]);
                 }
                 let dg_scale = want_dg.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-30);
                 for step in 0..t {
@@ -9306,7 +9276,7 @@ mod tests {
                     } else {
                         let got = f64::from(sd_wy[idx] + sd_wu[idx]);
                         assert!(
-                            (got - want_dg[step]).abs() <= 3e-2 * dg_scale,
+                            got.is_finite() && (got - want_dg[step]).abs() <= 3e-2 * dg_scale,
                             "delta se sm={sm:?} packed={packed} steep={steep} row={row} t={step} got={got:e} want={:e} scale={dg_scale:e}",
                             want_dg[step]
                         );

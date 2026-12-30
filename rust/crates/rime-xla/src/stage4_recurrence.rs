@@ -1124,35 +1124,32 @@ impl Stage4RecurrencePlan {
             };
             plan.wide = cur.read_bool()?;
             plan.own = cur.read_bool()?;
+            let read_extra = |cur: &mut PlanCursor<'_>, plan: &mut Self| -> Result<(), XlaError> {
+                let extra = cur.read_flags_u8(2, "chunk extra")?;
+                if extra == 0 {
+                    return Err(XlaError::Wire("non-canonical zero chunk extra trailer in RXR4 plan".into()));
+                }
+                plan.whole = extra & 1 != 0;
+                plan.step_exponents = extra & 2 != 0;
+                Ok(())
+            };
+            let read_qscale = |cur: &mut PlanCursor<'_>, plan: &mut Self| -> Result<(), XlaError> {
+                let scale = f32::from_bits(cur.read_u32()?);
+                if scale == 1.0 {
+                    return Err(XlaError::Wire(
+                        "non-canonical query scale trailer in ChunkBwdDqDh RXR4 plan".into(),
+                    ));
+                }
+                plan.query_scale_bits = scale.to_bits();
+                Ok(())
+            };
             match cur.remaining() {
                 0 => {}
-                1 => {
-                    let extra = cur.read_flags_u8(2, "chunk extra")?;
-                    if extra == 0 {
-                        return Err(XlaError::Wire("non-canonical zero chunk extra trailer in RXR4 plan".into()));
-                    }
-                    plan.whole = extra & 1 != 0;
-                    plan.step_exponents = extra & 2 != 0;
-                }
-                4 if kind == Stage4RecurrenceKind::ChunkBwdDqDh => {
-                    let scale = f32::from_bits(cur.read_u32()?);
-                    if scale == 1.0 {
-                        return Err(XlaError::Wire("non-canonical query scale trailer in ChunkBwdDqDh RXR4 plan".into()));
-                    }
-                    plan.query_scale_bits = scale.to_bits();
-                }
+                1 => read_extra(&mut cur, &mut plan)?,
+                4 if kind == Stage4RecurrenceKind::ChunkBwdDqDh => read_qscale(&mut cur, &mut plan)?,
                 5 if kind == Stage4RecurrenceKind::ChunkBwdDqDh => {
-                    let extra = cur.read_flags_u8(2, "chunk extra")?;
-                    if extra == 0 {
-                        return Err(XlaError::Wire("non-canonical zero chunk extra trailer in RXR4 plan".into()));
-                    }
-                    plan.whole = extra & 1 != 0;
-                    plan.step_exponents = extra & 2 != 0;
-                    let scale = f32::from_bits(cur.read_u32()?);
-                    if scale == 1.0 {
-                        return Err(XlaError::Wire("non-canonical query scale trailer in ChunkBwdDqDh RXR4 plan".into()));
-                    }
-                    plan.query_scale_bits = scale.to_bits();
+                    read_extra(&mut cur, &mut plan)?;
+                    read_qscale(&mut cur, &mut plan)?;
                 }
                 rem => {
                     return Err(XlaError::Wire(format!("unexpected {rem}-byte chunked trailer in RXR4 plan")));
