@@ -947,16 +947,43 @@ pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
     }
 }
 
-/// Whether a Hopper forward's tile of `block_q` rows and `block_kv` keys holds its part of the values (`value_part`)
-/// in its consumer warpgroups' registers: one warpgroup's 64 rows any part (255 registers a thread beside the loader),
-/// two warpgroups' 128 rows either a part of at most 128 columns or `block_kv <= 64` (under `setmaxnreg 232`),
-/// and three warpgroups' 192 rows a part of at most 64 columns and `block_kv <= 128` (under `setmaxnreg 152`).
-pub const fn hopper_rows_hold_values(block_q: u32, block_kv: u32, value_dim: u32) -> bool {
-    if block_q > 128 {
-        value_part(false, value_dim) <= 64 && block_kv <= 128
-    } else {
-        block_q <= 64 || value_part(false, value_dim) <= 128 || block_kv <= 64
+/// Whether a Hopper forward tile fits its per-consumer register budget (`hopper_setmaxnreg_budgets(1 + consumer_wgs, 1)`)
+/// with `extra_regs` additional live registers (`0` for serial `QK -> softmax -> PV`, `hopper_probability_words`
+/// for overlapped `PV_{t-1} || QK_t`) beside the consumer loop's 42 live scalar registers.
+/// Single source of truth shared by `hopper_rows_hold_values` (legalization) and `hopper_fwd_overlapped` (schedule).
+pub const fn hopper_fwd_consumer_regs_fit(
+    consumer_wgs: u32,
+    block_kv: u32,
+    value_dim: u32,
+    extra_regs: u32,
+) -> bool {
+    let total_wgs = if consumer_wgs >= 7 { 8 } else { 1 + consumer_wgs };
+    let (_, raw_cap) = hopper_setmaxnreg_budgets(total_wgs, 1);
+    let cap = if raw_cap > 255 { 255 } else { raw_cap };
+    let half_part = value_part(false, value_dim) / 2;
+    let o_regs = if half_part < 4 { 4 } else { half_part };
+    let tile_groups = block_kv / 8;
+    let s_groups = if tile_groups < 2 { 2 } else { tile_groups };
+    if o_regs > cap {
+        return false;
     }
+    let free = cap - o_regs;
+    if s_groups > free / 4 {
+        return false;
+    }
+    let rem = free - s_groups * 4;
+    if extra_regs > rem {
+        return false;
+    }
+    42 <= rem - extra_regs
+}
+
+/// Whether a Hopper forward's tile of `block_q` rows and `block_kv` keys holds its part of the values (`value_part`)
+/// and scores in its consumer warpgroups' registers without spilling (`hopper_fwd_consumer_regs_fit` with `extra_regs = 0`).
+pub const fn hopper_rows_hold_values(block_q: u32, block_kv: u32, value_dim: u32) -> bool {
+    let raw_wgs = block_q / 64;
+    let cons_wgs = if raw_wgs == 0 { 1 } else { raw_wgs };
+    hopper_fwd_consumer_regs_fit(cons_wgs, block_kv, value_dim, 0)
 }
 
 /// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`:

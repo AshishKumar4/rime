@@ -8843,14 +8843,10 @@ pub(super) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool, sync: Option
     body.push("ret;".into());
 }
 
-/// Base live scalar registers across the Hopper WGMMA consumer loop (16 F32 softmax/row stats +
-/// 26 U32/U64 ring, barrier, coordinate, and matrix-descriptor state).
-const HOPPER_FWD_CONSUMER_LIVE_SCALARS: u32 = 42;
-
 /// Single source of truth for whether a Hopper WGMMA forward kernel overlaps `QK_t` with `PV_{t-1}`
 /// (shared between `build_hopper_wgmma_attn_kernel` and `cost.rs`): requires stage headroom (`stages >= 3`
-/// or `values_ring && stages >= 2`) and consumer register headroom so `S`, `P`, and `O` fit live together
-/// inside `cons_inc_regs.min(255)` alongside `HOPPER_FWD_CONSUMER_LIVE_SCALARS`.
+/// or `values_ring && stages >= 2`) and derives consumer register headroom from the same
+/// [`plan::hopper_fwd_consumer_regs_fit`] budget that governs Hopper forward admissibility.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_fwd_overlapped(
     family: NvidiaIsaFamily,
@@ -8864,12 +8860,12 @@ pub(crate) fn hopper_fwd_overlapped(
     if family != NvidiaIsaFamily::HopperWgmmaTma || !(stages >= 3 || (values_ring && stages >= 2)) {
         return false;
     }
-    let part = value_part(false, value_cols);
-    let s_regs = (block_kv / 8).max(2) * 4;
-    let o_regs = (part / 2).max(4);
-    let p_regs = hopper_probability_words(dtype, block_kv);
-    let cons_cap = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1).1.min(255);
-    s_regs + o_regs + p_regs + HOPPER_FWD_CONSUMER_LIVE_SCALARS <= cons_cap
+    plan::hopper_fwd_consumer_regs_fit(
+        consumer_wgs,
+        block_kv,
+        value_cols,
+        hopper_probability_words(dtype, block_kv),
+    )
 }
 
 /// Hopper (`sm_90a`): warp-specialized `setmaxnreg` + TMA Q/K/V ring + `wgmma.mma_async` QK

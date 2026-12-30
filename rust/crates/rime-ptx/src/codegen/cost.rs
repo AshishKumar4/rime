@@ -14639,13 +14639,26 @@ mod tests {
         let h_fa3_fwd_d128 = AttentionPlanRequest { head_dim: 128, value_dim: 128, ..h_fa3_fwd_d64 };
         let (_, p_h_fwd128) = cheapest_attention_request_with_admit(h_fa3_fwd_d128, (1, 1), &sm90, |_| Ok(())).unwrap();
         assert_eq!((p_h_fwd128.block_q, p_h_fwd128.threads_per_block), (128, 384), "H100 D=128 fwd must keep 128-row 2-WG (never spilling 192)");
-        for bq in [128u32, 192] {
+        // Shared per-consumer register budget governs both pinned admissibility and overlapped schedules:
+        // - `64x256 Dv=256` (128 S + 128 O + 42 > 255), `128x128 Dv=256` (64+128+42 > 232), and
+        //   `192x128 Dv=256` (64+128+42 > 152) are all rejected even when explicitly pinned.
+        // - `192x64 Dv=80` (32 S + 40 O + 16 P + 42 = 130 <= 152) is admitted AND overlapped.
+        // - `192x128 Dv=64` (64 S + 32 O + 42 = 138 <= 152, +32 P = 170 > 152) is admitted, non-overlapped.
+        for (bq, bkv, dq, dv) in [(64u32, 256u32, 64u32, 256u32), (128, 128, 256, 256), (192, 128, 256, 256)] {
             let pinned_spill = AttentionPlanRequest {
-                head_dim: 256, value_dim: 256, requested_block_q: bq, requested_block_kv: 128, requested_stages: 1,
+                head_dim: dq, value_dim: dv, requested_block_q: bq, requested_block_kv: bkv, requested_stages: 1,
                 ..h_fa3_fwd_d64
             };
-            assert!(derive_attention_plan(pinned_spill, sm90).is_err(), "pinned H100 {bq}x128 Dv=256 must be rejected");
+            assert!(derive_attention_plan(pinned_spill, sm90).is_err(), "pinned H100 {bq}x{bkv} D={dq}/{dv} must be rejected");
         }
+        let pin_192_d80 = AttentionPlanRequest {
+            head_dim: 80, value_dim: 80, requested_block_q: 192, requested_block_kv: 64, requested_stages: 3,
+            ..h_fa3_fwd_d64
+        };
+        let p_192_d80 = derive_attention_plan(pin_192_d80, sm90).expect("pinned H100 192x64 Dv=80 must be admitted");
+        assert_eq!((p_192_d80.block_q, p_192_d80.block_kv, p_192_d80.threads_per_block), (192, 64, 512));
+        assert!(crate::codegen::attention::hopper_fwd_overlapped(NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16, 64, 80, 3, false, 3));
+        assert!(!crate::codegen::attention::hopper_fwd_overlapped(NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16, 128, 64, 3, false, 3));
 
         let h_fa3_bwd_d64 = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..h_fa3_fwd_d64 };
         let (_, p_h_bwd64) = cheapest_attention_request_with_admit(h_fa3_bwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();

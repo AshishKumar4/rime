@@ -4563,7 +4563,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     );
                 }
             }
-            cute::emit_tcgen05_wait_ld(&mut body);
+            cute::emit_tcgen05_wait_ld(body);
             // Batch 8-wide centering, probability multiply, scale, and zero-P guard for FMA ILP on 4-warp CTAs.
             for g8 in 0..(step_cols / 8) {
                 let base8 = g8 * 8;
@@ -16339,7 +16339,7 @@ pub(super) fn build_attention_delta_kernel(
                     emit_dp_product(body, spec, dp_family, ("%r_do_addr", "%r_o_addr"), "%f_dp", (first, len));
                 });
                 if matches!(dp_family, DpFamily::Wgmma) {
-                    cute::emit_wgmma_wait(body, 0);
+                    cute::emit_wgmma_wait(&mut body, 0);
                 }
                 // A thread's columns: its lane's pair in each group of 8 of its column group's part (parts alike).
                 body.extend(["mad.lo.u32 %r_local_q, %r_wrow, 16, %r_group;".into(), "shl.b32 %r_dcol, %r_col_lane, 1;".into()]);

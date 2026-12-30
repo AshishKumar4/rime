@@ -8125,6 +8125,106 @@ def codegen.attention.plan.value_part
          let i1 ← i + 1#u32
          i1 * 16#u32
 
+/-- [rime_ptx::codegen::ir::hopper_setmaxnreg_budgets]:
+    Source: 'crates/rime-ptx/src/codegen/ir.rs'
+    Visibility: public -/
+def codegen.ir.hopper_setmaxnreg_budgets
+  (total_wgs : Std.U32) (prod_wgs : Std.U32) :
+  Result (Std.U32 × Std.U32)
+  := do
+  let n_wgs ←
+    if total_wgs < 2#u32
+    then ok 2#u32
+    else if total_wgs > 8#u32
+         then ok 8#u32
+         else ok total_wgs
+  let p_wgs ←
+    if prod_wgs = 0#u32
+    then ok 1#u32
+    else if prod_wgs >= n_wgs
+         then n_wgs - 1#u32
+         else ok prod_wgs
+  let c_wgs ← n_wgs - p_wgs
+  let i ← n_wgs * 128#u32
+  let i1 ← 65536#u32 / i
+  let i2 ← i1 / 8#u32
+  let raw_entry ← i2 * 8#u32
+  let entry_regs ← if raw_entry > 248#u32
+                     then ok 248#u32
+                     else ok raw_entry
+  let prod_dec ←
+    if entry_regs < 40#u32
+    then if entry_regs < 24#u32
+         then ok 24#u32
+         else ok entry_regs
+    else ok 40#u32
+  let i3 ← entry_regs * n_wgs
+  let i4 ← prod_dec * p_wgs
+  let rem ← lift (core.num.U32.saturating_sub i3 i4)
+  let i5 ← rem / c_wgs
+  let i6 ← i5 / 8#u32
+  let raw_cons ← i6 * 8#u32
+  if raw_cons > 256#u32
+  then ok (prod_dec, 256#u32)
+  else
+    if raw_cons < 24#u32
+    then ok (prod_dec, 24#u32)
+    else ok (prod_dec, raw_cons)
+
+/-- [rime_ptx::codegen::attention::plan::hopper_fwd_consumer_regs_fit]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
+    Visibility: public -/
+def codegen.attention.plan.hopper_fwd_consumer_regs_fit
+  (consumer_wgs : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32)
+  (extra_regs : Std.U32) :
+  Result Bool
+  := do
+  let total_wgs ←
+    if consumer_wgs >= 7#u32
+    then ok 8#u32
+    else 1#u32 + consumer_wgs
+  let (_, raw_cap) ← codegen.ir.hopper_setmaxnreg_budgets total_wgs 1#u32
+  let cap ← if raw_cap > 255#u32
+              then ok 255#u32
+              else ok raw_cap
+  let i ← codegen.attention.plan.value_part false value_dim
+  let half_part ← i / 2#u32
+  let o_regs ← if half_part < 4#u32
+                 then ok 4#u32
+                 else ok half_part
+  let tile_groups ← block_kv / 8#u32
+  let s_groups ← if tile_groups < 2#u32
+                   then ok 2#u32
+                   else ok tile_groups
+  if o_regs > cap
+  then ok false
+  else
+    let free ← cap - o_regs
+    let i1 ← free / 4#u32
+    if s_groups > i1
+    then ok false
+    else
+      let i2 ← s_groups * 4#u32
+      let rem ← free - i2
+      if extra_regs > rem
+      then ok false
+      else let i3 ← rem - extra_regs
+           ok (42#u32 <= i3)
+
+/-- [rime_ptx::codegen::attention::plan::hopper_rows_hold_values]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
+    Visibility: public -/
+def codegen.attention.plan.hopper_rows_hold_values
+  (block_q : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32) :
+  Result Bool
+  := do
+  let raw_wgs ← block_q / 64#u32
+  let cons_wgs ← if raw_wgs = 0#u32
+                   then ok 1#u32
+                   else ok raw_wgs
+  codegen.attention.plan.hopper_fwd_consumer_regs_fit cons_wgs block_kv
+    value_dim 0#u32
+
 /-- [rime_ptx::codegen::attention::plan::validate_prefill_tiles]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
@@ -10371,52 +10471,6 @@ def codegen.attention.plan.with_probability_slots
           codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
       | some bytes => ok (core.result.Result.Ok bytes)
 
-/-- [rime_ptx::codegen::ir::hopper_setmaxnreg_budgets]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs'
-    Visibility: public -/
-def codegen.ir.hopper_setmaxnreg_budgets
-  (total_wgs : Std.U32) (prod_wgs : Std.U32) :
-  Result (Std.U32 × Std.U32)
-  := do
-  let n_wgs ←
-    if total_wgs < 2#u32
-    then ok 2#u32
-    else if total_wgs > 8#u32
-         then ok 8#u32
-         else ok total_wgs
-  let p_wgs ←
-    if prod_wgs = 0#u32
-    then ok 1#u32
-    else if prod_wgs >= n_wgs
-         then n_wgs - 1#u32
-         else ok prod_wgs
-  let c_wgs ← n_wgs - p_wgs
-  let i ← n_wgs * 128#u32
-  let i1 ← 65536#u32 / i
-  let i2 ← i1 / 8#u32
-  let raw_entry ← i2 * 8#u32
-  let entry_regs ← if raw_entry > 248#u32
-                     then ok 248#u32
-                     else ok raw_entry
-  let prod_dec ←
-    if entry_regs < 40#u32
-    then if entry_regs < 24#u32
-         then ok 24#u32
-         else ok entry_regs
-    else ok 40#u32
-  let i3 ← entry_regs * n_wgs
-  let i4 ← prod_dec * p_wgs
-  let rem ← lift (core.num.U32.saturating_sub i3 i4)
-  let i5 ← rem / c_wgs
-  let i6 ← i5 / 8#u32
-  let raw_cons ← i6 * 8#u32
-  if raw_cons > 256#u32
-  then ok (prod_dec, 256#u32)
-  else
-    if raw_cons < 24#u32
-    then ok (prod_dec, 24#u32)
-    else ok (prod_dec, raw_cons)
-
 /-- [rime_ptx::codegen::attention::plan::hopper_value_warpgroups]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
@@ -12391,28 +12445,6 @@ def codegen.attention.plan.hopper_takes_parts
       req.values_in_key req.staged_key_bytes 64#u32 64#u32 req.value_dim
   let i ← codegen.attention.plan.value_parts false req.value_dim
   ok (part_ctas < i)
-
-/-- [rime_ptx::codegen::attention::plan::hopper_rows_hold_values]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
-    Visibility: public -/
-def codegen.attention.plan.hopper_rows_hold_values
-  (block_q : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32) :
-  Result Bool
-  := do
-  if block_q > 128#u32
-  then
-    let i ← codegen.attention.plan.value_part false value_dim
-    if i <= 64#u32
-    then ok (block_kv <= 128#u32)
-    else ok false
-  else
-    if block_q <= 64#u32
-    then ok true
-    else
-      let i ← codegen.attention.plan.value_part false value_dim
-      if i <= 128#u32
-      then ok true
-      else ok (block_kv <= 64#u32)
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_for_stages]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/

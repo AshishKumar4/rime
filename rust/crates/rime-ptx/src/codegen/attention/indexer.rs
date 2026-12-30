@@ -1534,6 +1534,23 @@ fn emit_indexer_zero_out(body: &mut Vec<String>, spec: IndexerScoresSpec, lay: I
     body.push("ret;".into());
 }
 
+/// Shared conditional `cp.async.wait_group` (`1` when `%p_pf` issued a prefetch group, else `0`)
+/// lowered cleanly through `codegen::cute` across K-resident and streaming `mma.sync` indexer loops.
+fn emit_indexer_prefetch_wait(body: &mut Vec<String>, vec8: bool, has_pf: bool, tag: &str) {
+    if !vec8 {
+        return;
+    }
+    if has_pf {
+        body.push(format!("@!%p_pf bra L_IDX_W0_{tag};"));
+        cute::emit_cp_async_wait(body, 1);
+        body.extend([format!("bra L_IDX_WD_{tag};"), format!("L_IDX_W0_{tag}:")]);
+        cute::emit_cp_async_wait(body, 0);
+        body.push(format!("L_IDX_WD_{tag}:"));
+    } else {
+        cute::emit_cp_async_wait(body, 0);
+    }
+}
+
 fn emit_ws_q_empty(
     body: &mut Vec<String>,
     lay: IndexerLayout,
@@ -1579,11 +1596,7 @@ fn emit_ws_producer(
     (ptid_reg, prod_threads): (&str, u32),
     exit_lbl: &str,
 ) {
-    let q_tma = uses_q_tma(spec, lay);
-    let vec8 = spec.width.is_multiple_of(8);
-    let d_chunks = if lay.k_resident { 1u32 } else { lay.d_pad / lay.k_chunk };
-    let total_steps = lay.head_iters * d_chunks;
-    let q_refills = total_steps > lay.q_stages;
+    let (q_tma, vec8, q_refills, _, _, _, total_steps) = ws_indexer_flags(spec, lay, prod_threads);
     let tid_cfg = (ptid_reg, prod_threads);
     let q_tx_bytes = lay.block_m * lay.k_chunk * 2;
 
@@ -2288,7 +2301,7 @@ fn build_hopper_wgmma_indexer_kernel(
     planned: &PlannedAttentionKernel,
 ) -> PtxKernel {
     let prod_threads = 128u32;
-    let (q_tma, vec8, q_refills, need_k_full, k_stream_bar, q_full_arrivals, _) =
+    let (q_tma, vec8, q_refills, need_k_full, k_stream_bar, q_full_arrivals, total_steps) =
         ws_indexer_flags(spec, lay, prod_threads);
     let consumers = lay.block_m / 64;
     let (prod_dec, cons_inc) = hopper_setmaxnreg_budgets(1 + consumers, 1);
@@ -2689,16 +2702,7 @@ fn emit_indexer_scores_ptx_for_layout(
             "xor.b32 %r_stage, %r_stage, 1;".into(),
             format!("mad.lo.u32 %r_qbase, %r_stage, {}, {};", lay.q_stage_bytes, lay.q_off),
         ]);
-        if vec8 {
-            if lay.head_iters > 2 {
-                body.extend([
-                    "@%p_pf cp.async.wait_group 1;".into(),
-                    "@!%p_pf cp.async.wait_group 0;".into(),
-                ]);
-            } else {
-                cute::emit_cp_async_wait(&mut body, 0);
-            }
-        }
+        emit_indexer_prefetch_wait(&mut body, vec8, lay.head_iters > 2, "H");
         body.extend(["bar.sync 0;".into(), "bra L_HEAD_LOOP;".into(), "L_HEAD_DONE:".into()]);
     } else {
         body.push("mov.u32 %r_h, 0;".into());
@@ -2754,16 +2758,7 @@ fn emit_indexer_scores_ptx_for_layout(
             format!("mad.lo.u32 %r_kbase, %r_stage, {}, {};", lay.k_stage_bytes, lay.k_off),
             format!("mad.lo.u32 %r_qbase, %r_stage, {}, {};", lay.q_stage_bytes, lay.q_off),
         ]);
-        if vec8 {
-            if lay.d_pad > 2 * lay.k_chunk {
-                body.extend([
-                    "@%p_pf cp.async.wait_group 1;".into(),
-                    "@!%p_pf cp.async.wait_group 0;".into(),
-                ]);
-            } else {
-                cute::emit_cp_async_wait(&mut body, 0);
-            }
-        }
+        emit_indexer_prefetch_wait(&mut body, vec8, lay.d_pad > 2 * lay.k_chunk, "D");
         body.extend(["bar.sync 0;".into(), "bra L_D_LOOP;".into(), "L_D_DONE:".into()]);
         emit_relu_accum(&mut body);
         if lay.head_iters > 1 {

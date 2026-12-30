@@ -2187,14 +2187,15 @@ ptxas: &Path, version: Version) -> Report {
     // Blackwell `cta_group::2` single-pass 128x128 backward (`D=256 st=1`, `D=128 st=2`), Hopper
     // `64x128 st=2` `split_grads=true`, Hopper FA3 `128x128 D=64` `q_split` backward (plain & `split_grads`),
     // and Hopper FA3 `192x128 D=64` 3-consumer-WG forward compile spill-free under ptxas.
-    for (sm, dir, bq, hd, st, cg2, split_grads) in [
-        (TargetSm::Sm100a, AttentionDirection::BackwardDkvDq, 128u32, 256u32, 1u32, true, false),
-        (TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 256, 1, true, false),
-        (TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 128, 2, true, false),
-        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 64, 128, 2, false, true),
-        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 128, 64, 3, false, false),
-        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 128, 64, 2, false, true),
-        (TargetSm::Sm90a, AttentionDirection::Forward, 192, 64, 4, false, false),
+    for (sm, dir, bq, bkv, hd, st, cg2, split_grads) in [
+        (TargetSm::Sm100a, AttentionDirection::BackwardDkvDq, 128u32, 128u32, 256u32, 1u32, true, false),
+        (TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 128, 256, 1, true, false),
+        (TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 128, 128, 2, true, false),
+        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 64, 128, 128, 2, false, true),
+        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 128, 128, 64, 3, false, false),
+        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 128, 128, 64, 2, false, true),
+        (TargetSm::Sm90a, AttentionDirection::Forward, 192, 128, 64, 4, false, false),
+        (TargetSm::Sm90a, AttentionDirection::Forward, 192, 64, 80, 3, false, false),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
@@ -2208,7 +2209,7 @@ ptxas: &Path, version: Version) -> Report {
             direction: dir,
             dtype: MmaDType::Bf16,
             block_q: bq,
-            block_kv: 128,
+            block_kv: bkv,
             head_dim: hd,
             value_dim: hd,
             stages: st,
@@ -2219,7 +2220,7 @@ ptxas: &Path, version: Version) -> Report {
             mask: AttentionMask::Causal,
             softcap: false,
             gqa_ratio: 4,
-            swizzle: SwizzleMode::B128,
+            swizzle: if hd == 80 { SwizzleMode::B32 } else { SwizzleMode::B128 },
             surface: AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 8,
