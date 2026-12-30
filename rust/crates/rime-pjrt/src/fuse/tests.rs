@@ -12879,7 +12879,9 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         .collect();
     let (cap_dev, cap_found, cap_wanted) = compare_runs(&cap_prog, B200, true, |_| cap_in.clone());
     assert_eq!(cap_found, cap_wanted);
-    // Input 1 (`%bias`, outer `{"dp"}`) stays `[2]` per rank (zero AllGather across `dp` or `tp`).
+    // Only the intended TP gather for `%ext` emits communication; `%bias` stays `[2]` per rank.
+    let is_comm = |step: &Step| matches!(step.action, Action::Exchange(_) | Action::Peer(_) | Action::Send(_));
+    assert_eq!(count(&cap_dev.steps, &is_comm), 1, "only `%ext` needs a TP boundary gather");
     assert_eq!(cap_dev.tensors[cap_dev.inputs[1]].shape.dims, vec![2]);
     assert_eq!(cap_dev.tensors[cap_dev.outputs[0]].shape.dims, vec![2, 2]);
     for (d, row) in cap_found.iter().enumerate() {
@@ -12897,4 +12899,61 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         }
         assert_eq!(read_f32(&row[0]), expected, "device {d} (dp={dp}, tp={tp})");
     }
+
+    // Bias-only capture + `rime_no_fusion = "1"` marked splat constant: zero communication across
+    // all 4 devices, and the cloned local constant retains `no_fusion` metadata.
+    let bias_only_mlir = r##""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["dp"=2, "tp"=2]>, sym_name = "m"}> : () -> ()
+      "func.func"() <{
+        sym_name = "main",
+        function_type = (tensor<4x4xf32>, tensor<4xf32>) -> tensor<4x4xf32>,
+        arg_attrs = [
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>},
+          {sdy.sharding = #sdy.sharding<@m, [{"dp"}]>}
+        ],
+        res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"dp"}, {"tp"}]>}]
+      }> ({
+      ^bb0(%x: tensor<4x4xf32>, %bias: tensor<4xf32>):
+        %c = "stablehlo.constant"() <{value = dense<1.5> : tensor<4x2xf32>}> {
+          mhlo.frontend_attributes = {rime_no_fusion = "1"}
+        } : () -> tensor<4x2xf32>
+        %out = "sdy.manual_computation"(%x) <{
+          in_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>,
+          manual_axes = #sdy<manual_axes{"tp"}>,
+          out_shardings = #sdy.sharding_per_value<[<@m, [{?}, {"tp"}]>]>
+        }> ({
+        ^bb0(%lx: tensor<4x2xf32>):
+          %b2 = "stablehlo.broadcast_in_dim"(%bias) <{broadcast_dimensions = array<i64: 0>}> : (tensor<4xf32>) -> tensor<4x2xf32>
+          %s1 = "stablehlo.add"(%lx, %b2) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+          %s2 = "stablehlo.add"(%s1, %c) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+          "sdy.return"(%s2) : (tensor<4x2xf32>) -> ()
+        }) : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        "func.return"(%out) : (tensor<4x4xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+    let bias_prog = Program::read(bias_only_mlir.as_bytes()).expect("read bias-only manual capture");
+    let manual_body = bias_prog.bodies[bias_prog.main().body]
+        .nodes
+        .iter()
+        .find_map(|n| match n.op {
+            Op::Manual { body, .. } => Some(body),
+            _ => None,
+        })
+        .expect("manual node");
+    let cloned_const = bias_prog.bodies[manual_body]
+        .nodes
+        .iter()
+        .find_map(|n| matches!(n.op, Op::Constant(_)).then_some(n.results[0]))
+        .expect("cloned splat constant inside manual body");
+    assert!(
+        bias_prog.no_fusion.contains(&cloned_const),
+        "cloned splat constant must retain rime_no_fusion opt-out",
+    );
+    let (bias_dev, bias_found, bias_wanted) = both_as(&bias_prog, &mut Random(109), B200, true);
+    assert_eq!(bias_found, bias_wanted);
+    assert_eq!(
+        count(&bias_dev.steps, &is_comm),
+        0,
+        "outer dp-sharded bias capture must incur zero communication",
+    );
 }
