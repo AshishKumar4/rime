@@ -1273,10 +1273,24 @@ impl<'a> Body<'a> {
         let scalars = self.out.label();
         let go_on = format!("bra {end};");
         let lanes = shares.lanes;
-        if let (true, Some(fold)) = (self.folds && self.warp.is_some(), &part.fold) {
-            self.shared_steps(fold, lanes);
-            self.out.put(go_on);
-            return Ok(());
+        if let (true, Some(fold)) = (self.warp.is_some(), &part.fold) {
+            if self.folds {
+                self.shared_steps(fold, lanes, None);
+                self.out.put(go_on);
+                return Ok(());
+            }
+            // A multi-dim warp fold (e.g. `[8, 32] -> [256]`) can balance to `lanes == 1` on its
+            // short inner axis in `fold_along_width`, yet still qualify for flattened multi-dim
+            // `FoldCache` at `then_lanes > 1` using raw aligned fold width.
+            if fold.dims.len() > 1
+                && let Some((cache, cache_lanes)) = self.try_plan_fold_cache(fold, 1)
+            {
+                self.axis = Some(part.dims.len() + fold.dims.len() - 1);
+                self.folds = true;
+                self.shared_steps(fold, cache_lanes, Some((cache, cache_lanes)));
+                self.out.put(go_on);
+                return Ok(());
+            }
         }
         if lanes == 1 || self.folds {
             if self.folds {
@@ -1396,18 +1410,18 @@ impl<'a> Body<'a> {
         }
         let extent = fold.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
         let then_extent = fold.then.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
-        if extent == 0 || extent != then_extent || lanes <= 1 || then_lanes <= 1 {
+        if extent == 0 || extent != then_extent || then_lanes <= 1 {
             return None;
         }
         let fold_first = part.dims.len();
         let fold_axis = fold_first + fold_len - 1;
         let then_axis = then_first + then_len - 1;
-        if self.axis != Some(fold_axis) {
+        if self.folds && self.axis != Some(fold_axis) {
             return None;
         }
         let fold_inner = *fold.dims.last()?;
         let then_inner = *fold.then.last()?;
-        let cache_lanes = if lanes == then_lanes {
+        let cache_lanes = if lanes > 1 && lanes == then_lanes {
             lanes
         } else if fold_len > 1 && then_lanes > lanes && fold_inner.is_multiple_of(then_lanes) {
             // For multi-dim folds (e.g. `[4, 64]`), `fold_along_width` balances against `fold_inner`
@@ -1551,21 +1565,28 @@ impl<'a> Body<'a> {
     /// aligned to them and an element at a time where they are not. When the fold and `then` epilogue are matching
     /// full-warp vector passes (`1..=AHEAD` turns within the target SM's occupancy register budget), caches shared
     /// fold-loaded input registers directly into the aligned `then` pass while sharing one `fold_end` (`shfl.sync`).
-    fn shared_steps(&mut self, fold: &'a Fold, lanes: u64) {
+    fn try_plan_fold_cache(&self, fold: &Fold, lanes: u64) -> Option<(FoldCache, u64)> {
+        if fold.then.is_empty() {
+            return None;
+        }
+        let part = self.part;
+        let turns: Vec<bool> = part.stores.iter().map(|store| self.turns(store)).collect();
+        if !turns.contains(&true) {
+            return None;
+        }
+        let ends = |(_, store): (usize, &Store)| [Some(store.of), store.when].into_iter().flatten();
+        let then_roots: Vec<usize> = part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]).flat_map(ends).collect();
+        let (_, then_first) = zones(part);
+        let then_lanes = self.then_lanes((&fold.then, then_first), &then_roots, &turns);
+        self.plan_fold_cache(fold, (&then_roots, then_first), (lanes, then_lanes))
+    }
+
+    fn shared_steps(&mut self, fold: &'a Fold, lanes: u64, preplanned: Option<(FoldCache, u64)>) {
         let part = self.part;
         self.known.push(HashMap::new());
         let (banks, sums) = self.fold_start(fold, 1);
         let before = self.known.clone();
-        let turns: Vec<bool> = part.stores.iter().map(|store| self.turns(store)).collect();
-        let ends = |(_, store): (usize, &Store)| [Some(store.of), store.when].into_iter().flatten();
-        let then_roots: Vec<usize> = part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]).flat_map(ends).collect();
-        let (_, then_first) = zones(part);
-        let then_lanes = if turns.contains(&true) {
-            self.then_lanes((&fold.then, then_first), &then_roots, &turns)
-        } else {
-            1
-        };
-        let (fold_lanes, planned_cache) = match self.plan_fold_cache(fold, (&then_roots, then_first), (lanes, then_lanes)) {
+        let (fold_lanes, planned_cache) = match preplanned.or_else(|| self.try_plan_fold_cache(fold, lanes)) {
             Some((cache, cache_lanes)) => (cache_lanes, Some(cache)),
             None => (lanes, None),
         };

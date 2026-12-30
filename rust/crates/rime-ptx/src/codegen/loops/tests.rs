@@ -5798,6 +5798,7 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
     };
     for (ty, rows, fold_dims, then_dims, transpose_fold) in [
         (Ty::F32, 3u64, &[4u64, 64][..], &[256u64][..], false),
+        (Ty::F32, 3, &[8, 32], &[256], false),
         (Ty::Bf16, 2, &[6, 64], &[6, 64], false),
         (Ty::F32, 3, &[256], &[8, 32], false),
         (Ty::F32, 2, &[4, 64], &[256], true),

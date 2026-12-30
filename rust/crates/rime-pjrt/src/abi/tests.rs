@@ -1391,6 +1391,16 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
     let bad_spec_opt = Target::cuda_offline("b300:2", &[("num_devices".into(), Value::Integer(4))])
         .expect_err("conflicting spec count and num_devices must fail");
     assert_eq!(bad_spec_opt.code, crate::Code::InvalidArgument);
+    let bad_slice_alias = Target::cuda_offline(
+        "b300",
+        &[
+            ("num_slices".into(), Value::Integer(2)),
+            ("devices_per_slice".into(), Value::Integer(4)),
+            ("slice_size".into(), Value::Integer(8)),
+        ],
+    )
+    .expect_err("conflicting devices_per_slice and slice_size must fail");
+    assert_eq!(bad_slice_alias.code, crate::Code::InvalidArgument);
 }
 
 unsafe fn decode_named_attrs(
@@ -1398,16 +1408,14 @@ unsafe fn decode_named_attrs(
     num_attrs: usize,
 ) -> HashMap<String, (PJRT_NamedValue_Type, i64, String)> {
     let mut out = HashMap::new();
-    // SAFETY: caller provides a valid PJRT_NamedValue slice of length `num_attrs`.
-    for prop in unsafe { list(attrs, num_attrs) } {
-        // SAFETY: each attribute's name and string value slice is valid for its reported length.
-        let key = unsafe { string(prop.name, prop.name_size) };
+    for prop in list(attrs, num_attrs) {
+        let key = string(prop.name, prop.name_size);
         let (i, s) = if prop.type_ == PJRT_NamedValue_kInt64 {
             // SAFETY: union variant matches `PJRT_NamedValue_kInt64`.
             (unsafe { prop.value.int64_value }, String::new())
         } else if prop.type_ == PJRT_NamedValue_kString {
             // SAFETY: union variant matches `PJRT_NamedValue_kString`.
-            (0, unsafe { string(prop.value.string_value, prop.value_size) })
+            (0, string(unsafe { prop.value.string_value }, prop.value_size))
         } else {
             (0, String::new())
         };

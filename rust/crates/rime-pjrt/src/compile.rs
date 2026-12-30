@@ -185,36 +185,31 @@ impl Target {
         let mut memory = entry
             .and_then(|e| e.memory)
             .and_then(|v| u64::try_from(v).ok());
+        let set_unique_pos = |slot: &mut Option<usize>, label: &str, name: &str, n: i64| -> Result<(), Error> {
+            let parsed = usize::try_from(n)
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| Error::invalid(format!("invalid {name}: {n}")))?;
+            if let Some(prev) = (*slot).filter(|&prev| prev != parsed) {
+                return Err(Error::invalid(format!(
+                    "conflicting offline CUDA topology {label}: {prev} vs {parsed}"
+                )));
+            }
+            *slot = Some(parsed);
+            Ok(())
+        };
         let mut connect_peers = true;
-        let mut slice_size: usize = 8;
+        let mut slice_size_opt: Option<usize> = None;
         let mut opt_count: Option<usize> = None;
         let mut num_slices: Option<usize> = None;
         let mut driver_ptx: Option<(u16, u16)> = None;
         for (name, value) in options {
             match (name.as_str(), value) {
                 ("num_devices" | "device_count", crate::Value::Integer(n)) => {
-                    let parsed = usize::try_from(*n)
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .ok_or_else(|| Error::invalid(format!("invalid {name}: {n}")))?;
-                    if let Some(prev) = opt_count.filter(|&prev| prev != parsed) {
-                        return Err(Error::invalid(format!(
-                            "conflicting offline CUDA topology device counts: {prev} vs {parsed}"
-                        )));
-                    }
-                    opt_count = Some(parsed);
+                    set_unique_pos(&mut opt_count, "device counts", name, *n)?;
                 }
                 ("num_slices", crate::Value::Integer(n)) => {
-                    let parsed = usize::try_from(*n)
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .ok_or_else(|| Error::invalid(format!("invalid num_slices: {n}")))?;
-                    if let Some(prev) = num_slices.filter(|&prev| prev != parsed) {
-                        return Err(Error::invalid(format!(
-                            "conflicting offline CUDA topology num_slices: {prev} vs {parsed}"
-                        )));
-                    }
-                    num_slices = Some(parsed);
+                    set_unique_pos(&mut num_slices, "num_slices", name, *n)?;
                 }
                 ("memory_bytes" | "memory", crate::Value::Integer(n)) => {
                     let bytes = u64::try_from(*n)
@@ -244,10 +239,7 @@ impl Target {
                 }
                 ("peers", crate::Value::Bool(enabled)) => connect_peers = *enabled,
                 ("devices_per_slice" | "slice_size", crate::Value::Integer(n)) => {
-                    slice_size = usize::try_from(*n)
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .ok_or_else(|| Error::invalid(format!("invalid {name}: {n}")))?;
+                    set_unique_pos(&mut slice_size_opt, "devices_per_slice", name, *n)?;
                 }
                 _ => {
                     return Err(Error::invalid(format!(
@@ -256,6 +248,7 @@ impl Target {
                 }
             }
         }
+        let slice_size = slice_size_opt.unwrap_or(8);
         let slice_total = match num_slices {
             Some(slices) => Some(
                 slices
