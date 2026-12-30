@@ -55,8 +55,20 @@ fn verify_vmm_workspace_bounds(
     let ovf_g = align_up_granularity(usize::MAX, 2_097_152);
     assert(ovf_g.is_none());
     let exact_g = align_up_granularity(2_097_152, 2_097_152);
+    proof {
+        assert(align_up_spec(2_097_152nat, 2_097_152nat, 2_097_152nat));
+        if let Some(v) = exact_g {
+            lemma_align_up_unique(2_097_152nat, 2_097_152nat, v as nat, 2_097_152nat);
+        }
+    }
     assert(exact_g == Some(2_097_152usize));
     let round_g = align_up_granularity(1, 2_097_152);
+    proof {
+        assert(align_up_spec(1nat, 2_097_152nat, 2_097_152nat));
+        if let Some(v) = round_g {
+            lemma_align_up_unique(1nat, 2_097_152nat, v as nat, 2_097_152nat);
+        }
+    }
     assert(round_g == Some(2_097_152usize));
 
     let map_res = workspace_map_address(base, reserved, mapped, bytes);

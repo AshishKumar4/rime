@@ -124,9 +124,7 @@ vstd::prelude::verus! {
         assert(bi + (gi - r) == (q + 1) * gi) by (nonlinear_arith)
             requires
                 bi == q * gi + r;
-        assert(((q + 1) * gi) % gi == 0) by (nonlinear_arith)
-            requires
-                gi > 0;
+        vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q + 1, gi);
     }
 
     proof fn lemma_no_smaller_multiple(bytes: nat, g: nat, cand: nat)
@@ -167,7 +165,7 @@ vstd::prelude::verus! {
                 q_c >= q_b + 1;
     }
 
-    proof fn lemma_align_up_unique(bytes: nat, g: nat, s1: nat, s2: nat)
+    pub proof fn lemma_align_up_unique(bytes: nat, g: nat, s1: nat, s2: nat)
         requires
             align_up_spec(bytes, g, s1),
             align_up_spec(bytes, g, s2),
@@ -222,9 +220,7 @@ vstd::prelude::verus! {
             requires
                 ai == qa * gi,
                 bi == qb * gi;
-        assert(((qa + qb) * gi) % gi == 0) by (nonlinear_arith)
-            requires
-                gi > 0;
+        vstd::arithmetic::div_mod::lemma_mod_multiples_basic(qa + qb, gi);
     }
 
     proof fn lemma_addr_in_push(old_s: Seq<(u64, u64)>, elem: (u64, u64), addr: u64)
@@ -416,39 +412,29 @@ pub fn plan_slab_bump(
         return None;
     }
     let start = if unique { 0 } else { offset };
-    let stride = match align_up_granularity(bytes, align) {
-        Some(s) if s <= capacity => s,
-        Some(s) => {
-            proof! {
-                assert forall|cand: nat| align_up_spec(bytes as nat, align as nat, cand)
-                    implies (start as nat) + cand > capacity as nat
-                by {
-                    lemma_align_up_unique(bytes as nat, align as nat, s as nat, cand);
-                };
+    match align_up_granularity(bytes, align) {
+        Some(stride) => match start.checked_add(stride) {
+            Some(next_offset) if next_offset <= capacity => {
+                proof! {
+                    assert(start % align == 0);
+                    assert(stride % align == 0);
+                    lemma_aligned_sum_multiple(start as nat, stride as nat, align as nat);
+                }
+                Some((start, next_offset))
             }
-            return None;
-        }
-        None => return None,
-    };
-    let next_offset = match start.checked_add(stride) {
-        Some(n) if n <= capacity => n,
-        _ => {
-            proof! {
-                assert forall|cand: nat| align_up_spec(bytes as nat, align as nat, cand)
-                    implies (start as nat) + cand > capacity as nat
-                by {
-                    lemma_align_up_unique(bytes as nat, align as nat, stride as nat, cand);
-                };
+            _ => {
+                proof! {
+                    assert forall|cand: nat| align_up_spec(bytes as nat, align as nat, cand)
+                        implies (start as nat) + cand > capacity as nat
+                    by {
+                        lemma_align_up_unique(bytes as nat, align as nat, stride as nat, cand);
+                    };
+                }
+                None
             }
-            return None;
-        }
-    };
-    proof! {
-        assert(start % align == 0);
-        assert(stride % align == 0);
-        lemma_aligned_sum_multiple(start as nat, stride as nat, align as nat);
+        },
+        None => None,
     }
-    Some((start, next_offset))
 }
 
 /// Validates `[at, at + len) <= total` with zero overflow, returning `Some(at + len)`.
@@ -593,21 +579,16 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
             }
         } else {
             let prev = (cur_start, cur_end);
-            out.push(prev);
-            cur_start = start;
-            cur_end = end;
             proof! {
-                let old_out = out@.drop_last();
-                assert(out@ =~= old_out.push(prev));
                 assert forall|addr: u64|
-                    (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
+                    (addr_in_ranges(out@.push(prev), addr) || (start <= addr && addr < end))
                         <==> #[trigger] addr_in_prefix(sorted@, (i as int) + 1, addr)
                 by {
-                    lemma_addr_in_push(old_out, prev, addr);
+                    lemma_addr_in_push(out@, prev, addr);
                     let prev_in = addr_in_prefix(sorted@, i as int, addr);
-                    assert(prev_in <==> (addr_in_ranges(old_out, addr) || (prev.0 <= addr && addr < prev.1)));
-                    if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end) {
-                        if cur_start <= addr && addr < cur_end {
+                    assert(prev_in <==> (addr_in_ranges(out@, addr) || (prev.0 <= addr && addr < prev.1)));
+                    if addr_in_ranges(out@.push(prev), addr) || (start <= addr && addr < end) {
+                        if start <= addr && addr < end {
                             assert(sorted@[i as int].0 <= addr && addr < sorted@[i as int].1);
                         } else {
                             let k = choose|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1;
@@ -619,26 +600,29 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
                         if k < i as int {
                             assert(addr_in_prefix(sorted@, i as int, addr));
                         } else {
-                            assert(cur_start <= addr && addr < cur_end);
+                            assert(start <= addr && addr < end);
                         }
                     }
                 };
             }
+            out.push(prev);
+            cur_start = start;
+            cur_end = end;
         }
         i += 1;
     }
     let last = (cur_start, cur_end);
-    out.push(last);
     proof! {
-        let old_out = out@.drop_last();
-        assert(out@ =~= old_out.push(last));
-        assert forall|addr: u64| addr_in_ranges(out@, addr) <==> addr_in_ranges(sorted@, addr) by {
-            lemma_addr_in_push(old_out, last, addr);
+        assert forall|addr: u64|
+            addr_in_ranges(out@.push(last), addr) <==> addr_in_ranges(sorted@, addr)
+        by {
+            lemma_addr_in_push(out@, last, addr);
             let fin_in = addr_in_prefix(sorted@, n as int, addr);
-            assert(fin_in <==> (addr_in_ranges(old_out, addr) || (last.0 <= addr && addr < last.1)));
+            assert(fin_in <==> (addr_in_ranges(out@, addr) || (last.0 <= addr && addr < last.1)));
             assert(fin_in <==> addr_in_ranges(sorted@, addr));
         };
     }
+    out.push(last);
     out
 }
 
