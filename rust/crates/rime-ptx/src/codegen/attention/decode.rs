@@ -27,8 +27,8 @@ use crate::codegen::attention::plan::{
     AttentionScheduleKind, decode_merge_smem_bytes, derive_vector_decode_plan,
 };
 use crate::codegen::attention::{
-    AttentionMask, BandBias, Carried, Gate, Sinks, attention_mask_tag, emit_softcap_prologue_f32,
-    emit_softcap_tanh_f32, surface,
+    AttentionMask, BandBias, Carried, Gate, GateAct, Sinks, attention_mask_tag,
+    emit_softcap_prologue_f32, emit_softcap_tanh_f32, surface,
 };
 use crate::codegen::gemm::plan::PARTS_MERGED_AT_ONCE;
 use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
@@ -2044,6 +2044,7 @@ pub fn plan_decode_merge_with_facts(
         || heads == 0
         || heads > u32::from(u16::MAX)
         || dv.checked_mul(4 * PARTS_MERGED_AT_ONCE).is_none()
+        || spec.gate.is_some_and(|g| g.keeps_ungated || !f32::from_bits(g.scale).is_finite())
     {
         return Err(AttentionPlanError::InvalidDimensions);
     }
@@ -2554,6 +2555,7 @@ mod plan_only_tests {
         planned: &PlannedAttentionKernel,
         emitted: &GeneratedKernel,
     ) {
+        assert_eq!(planned.kernel_name, emitted.symbol, "{label} kernel_name mismatch");
         assert_eq!(planned.isa_plan, emitted.plan, "{label} isa_plan mismatch");
         assert_eq!(
             planned.threads_per_block, emitted.threads_per_block,
@@ -3114,15 +3116,19 @@ mod plan_only_tests {
         let sm = TargetSm::Sm103a;
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let rbf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
-        let eval_act = |act: GateAct, x: f64| -> f64 {
-            let sig = 1.0 / (1.0 + (-x).exp());
+        let eval_act_f32 = |act: GateAct, x: f32| -> f32 {
+            let sig = 1.0f32 / (1.0f32 + (-x).exp());
             match act {
                 GateAct::Sigmoid => sig,
                 GateAct::Silu => x * sig,
-                GateAct::Softplus => x.max(0.0) + (-x.abs()).exp().ln_1p(),
-                GateAct::Softplus2 => x.max(0.0) + (-x.abs()).exp2().ln_1p() / std::f64::consts::LN_2,
+                GateAct::Softplus => x.max(0.0f32) + (-x.abs()).exp().ln_1p(),
+                GateAct::Softplus2 => x.max(0.0f32) + (-x.abs()).exp2().ln_1p() / std::f32::consts::LN_2,
             }
         };
+        let ordered_bf16 = |bits: u16| -> i32 {
+            if bits & 0x8000 != 0 { -(i32::from(bits & 0x7FFF)) } else { i32::from(bits) }
+        };
+        let bf16_ulp_dist = |a: u16, b: u16| -> u32 { (ordered_bf16(a) - ordered_bf16(b)).unsigned_abs() };
 
         // 1. Distinct gate configs and ungated merge at identical geometry must never collide on `kernel_name`,
         //    and emission-free planning must match emitted kernels when `gate` is set.
@@ -3157,6 +3163,17 @@ mod plan_only_tests {
                 seen_names.insert(planned.kernel_name.clone()),
                 "decode_merge kernel_name collision for gate={gate:?}: {}",
                 planned.kernel_name
+            );
+        }
+        // Unsupported `keeps_ungated` (merge returns 2 outputs only) and nonfinite scales must fail at plan time.
+        for bad_gate in [
+            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: true, scale: 1.0f32.to_bits() },
+            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: f32::NAN.to_bits() },
+            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: f32::INFINITY.to_bits() },
+        ] {
+            assert!(
+                plan_decode_merge_with_facts(DecodeMergeSpec { gate: Some(bad_gate), ..sym_base }, facts).is_err(),
+                "expected plan_decode_merge_with_facts to reject {bad_gate:?}"
             );
         }
 
@@ -3465,7 +3482,17 @@ mod plan_only_tests {
                 );
                 let got_o = read_bf16s(&gated_res.buffers[4]);
                 let got_lse = read_f32s(&gated_res.buffers[5]);
-                let gscale = f64::from(f32::from_bits(gate.scale));
+                let gscale_f32 = f32::from_bits(gate.scale);
+                let gscale = f64::from(gscale_f32);
+                let eval_act_f64 = |act: GateAct, x: f64| -> f64 {
+                    let sig = 1.0 / (1.0 + (-x).exp());
+                    match act {
+                        GateAct::Sigmoid => sig,
+                        GateAct::Silu => x * sig,
+                        GateAct::Softplus => x.max(0.0) + (-x.abs()).exp().ln_1p(),
+                        GateAct::Softplus2 => x.max(0.0) + (-x.abs()).exp2().ln_1p() / std::f64::consts::LN_2,
+                    }
+                };
                 for b in 0..batch {
                     for qi in 0..sq {
                         for h in 0..hq {
@@ -3479,16 +3506,22 @@ mod plan_only_tests {
                             );
                             for dd in 0..d {
                                 let g_idx = bshd_row * dg + if gate.per_head { 0 } else { dd };
-                                let factor = gscale * eval_act(gate.act, f64::from(gate_bshd[g_idx]));
-                                let got = f64::from(got_o[bh_row * d + dd]);
-                                let want_unfused = f64::from(rbf16((f64::from(unfused_o[bh_row * d + dd]) * factor) as f32));
-                                let want_f64 = f64_o[bshd_row * d + dd] * factor;
+                                let gx = gate_bshd[g_idx];
+                                let factor_f32 = gscale_f32 * eval_act_f32(gate.act, gx);
+                                let want_unfused_f32 = unfused_o[bh_row * d + dd] * factor_f32;
+                                let got_bits = f32_to_bf16(got_o[bh_row * d + dd]);
+                                let want_bits = f32_to_bf16(want_unfused_f32);
+                                let ulps = bf16_ulp_dist(got_bits, want_bits);
                                 assert!(
-                                    (got - want_unfused).abs() <= 1.5e-2 * want_unfused.abs().max(1.0),
-                                    "{tag} gate={gate:?} b={b} qi={qi} h={h} d={dd}: got={got} unfused={want_unfused}"
+                                    ulps <= 1 || want_unfused_f32.abs() < 1e-4,
+                                    "{tag} gate={gate:?} b={b} qi={qi} h={h} d={dd}: got={} (0x{got_bits:04x}) unfused_f32={} (0x{want_bits:04x}) ulps={ulps}",
+                                    got_o[bh_row * d + dd],
+                                    want_unfused_f32
                                 );
+                                let want_f64 = f64_o[bshd_row * d + dd] * (gscale * eval_act_f64(gate.act, f64::from(gx)));
+                                let got = f64::from(got_o[bh_row * d + dd]);
                                 assert!(
-                                    (got - want_f64).abs() <= 2.5e-2 * want_f64.abs().max(1.0),
+                                    (got - want_f64).abs() <= 1.5e-2 * want_f64.abs() + 2e-3,
                                     "{tag} gate={gate:?} b={b} qi={qi} h={h} d={dd}: got={got} f64={want_f64}"
                                 );
                             }
@@ -3496,6 +3529,83 @@ mod plan_only_tests {
                     }
                 }
             }
+        }
+
+        // 3. Directed single-rounding witness: `partial_o = 1.0 + 7/2048` (`rbf16 = 1.0`) and
+        //    `gate = 0.5` (`sigmoid(0.5) = 0.62245933`, `rbf16 = 159/256 = 0.62109375`).
+        //    Single-rounded FP32 (`rbf16(partial_o * sigmoid_f32(0.5))`) produces `160/256 = 0.625`
+        //    (`0x3f20`), while both pre-rounded `O` (`rbf16(rbf16(partial_o) * sigmoid_f32(0.5))`)
+        //    and double-rounded BF16 (`rbf16(rbf16(partial_o) * rbf16(sigmoid_f32(0.5)))`) produce
+        //    `159/256 = 0.62109375` (`0x3f1f`).
+        let o_val = 1.0f32 + 7.0f32 / 2048.0f32;
+        let g_val = 0.5f32;
+        let sig_f32 = eval_act_f32(GateAct::Sigmoid, g_val);
+        let single_round_bits = f32_to_bf16(o_val * sig_f32);
+        let pre_round_o_bits = f32_to_bf16(rbf16(o_val) * sig_f32);
+        let double_round_bits = f32_to_bf16(rbf16(o_val) * rbf16(sig_f32));
+        assert_ne!(single_round_bits, pre_round_o_bits, "witness must separate single vs pre-rounded O");
+        assert_ne!(single_round_bits, double_round_bits, "witness must separate single vs double BF16 rounding");
+        let dir_k = emit_decode_merge_ptx_with_facts(
+            DecodeMergeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                splits: 1,
+                value_dim: 4,
+                heads: 1,
+                sinks: None,
+                carried: None,
+                gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits() }),
+                accurate: false,
+                uses_pdl: false,
+            },
+            facts,
+        )
+        .unwrap();
+        let dir_launch = dir_k
+            .formal_abi
+            .eval_launch(
+                sm,
+                &[
+                    BufferContract { dtype: BufferDType::F32, rank: 4, dims: [1, 1, 1, 4, 1] },
+                    BufferContract { dtype: BufferDType::F32, rank: 3, dims: [1, 1, 1, 1, 1] },
+                    BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 1, 1, 4, 1] },
+                ],
+                &[
+                    BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [1, 1, 4, 1, 1] },
+                    BufferContract { dtype: BufferDType::F32, rank: 2, dims: [1, 1, 1, 1, 1] },
+                ],
+                &[],
+                None,
+            )
+            .unwrap();
+        let dir_res = run_ptx_grid(
+            &dir_k.ptx_text,
+            [dir_launch.grid()[0], dir_launch.grid()[1]],
+            dir_k.threads_per_block,
+            dir_k.smem_bytes,
+            &[
+                ("p_po", ParamVal::Buf(0)),
+                ("p_plse", ParamVal::Buf(1)),
+                ("p_gate", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_lse", ParamVal::Buf(4)),
+                ("p_bh", ParamVal::U32(1)),
+                ("p_seq_q", ParamVal::U32(1)),
+            ],
+            vec![
+                f32_bytes(&[o_val; 4]),
+                f32_bytes(&[0.0f32]),
+                bf16_bytes(&[g_val; 4]),
+                vec![0xAAu8; 8],
+                vec![0xAAu8; 4],
+            ],
+        );
+        for (col, got) in read_bf16s(&dir_res.buffers[3]).into_iter().enumerate() {
+            assert_eq!(
+                f32_to_bf16(got),
+                single_round_bits,
+                "col {col}: gated decode_merge must round once in FP32 (0x{single_round_bits:04x}), not pre-round O (0x{pre_round_o_bits:04x})"
+            );
         }
     }
 }
