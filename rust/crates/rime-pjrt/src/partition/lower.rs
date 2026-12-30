@@ -196,11 +196,14 @@ impl Writer<'_> {
         own
     }
 
-    /// Transfers `from`'s origin metadata (source location, remat path, checkpoint labels) onto
-    /// `to` if `to` does not already carry one.
+    /// Transfers `from`'s origin metadata (source location, remat path, checkpoint labels) and
+    /// `no_fusion` opt-out onto `to`.
     fn copy_origin(&mut self, from: Value, to: Value) {
         if let Some(origin) = self.from.origins.get(&from) {
             self.to.origins.entry(to).or_insert_with(|| origin.clone());
+        }
+        if self.from.no_fusion.contains(&from) {
+            self.to.no_fusion.insert(to);
         }
     }
 
@@ -605,16 +608,19 @@ impl Writer<'_> {
                 own = self.op(scope, Op::Binary(by[nth]), &[own, init], (element, dims));
             }
             own = self.exchanged(scope, own, &shape, &between, &to)?;
-            if own != local_res
-                && let Some(origin) = self.from.origins.get(value)
-            {
-                let work_origin = Origin {
-                    name: origin.name.clone(),
-                    source: origin.source.clone(),
-                    names: Vec::new(),
-                };
-                if work_origin != Origin::default() {
-                    self.to.origins.entry(local_res).or_insert(work_origin);
+            if own != local_res {
+                if self.from.no_fusion.contains(value) {
+                    self.to.no_fusion.insert(local_res);
+                }
+                if let Some(origin) = self.from.origins.get(value) {
+                    let work_origin = Origin {
+                        name: origin.name.clone(),
+                        source: origin.source.clone(),
+                        names: Vec::new(),
+                    };
+                    if work_origin != Origin::default() {
+                        self.to.origins.entry(local_res).or_insert(work_origin);
+                    }
                 }
             }
             self.know(*value, to, own);

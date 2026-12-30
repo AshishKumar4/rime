@@ -8,6 +8,7 @@
 //! of its state that each turn writes a row of, as a scan stacks what its turns make.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::Error;
 use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
@@ -17,8 +18,13 @@ use crate::program::{Composite, Grouped, Literal, Node, Op, Origin, Program, Rem
 /// Current memory plan report format version.
 pub const FORMAT: u32 = 1;
 
-/// Property key under which `PJRT_Executable_GetCostAnalysis` exposes the encoded memory plan.
+/// Legacy cost-analysis key for inline base64 memory plan reports (still accepted by `rime.memory_plan`).
 pub const COST_ANALYSIS_KEY: &str = "rime.memory_plan";
+
+/// Lightweight cost-analysis key carrying an executable's fingerprint so compile-only executables
+/// without `.fingerprint` resolve their live plan lazily through `rime_pjrt_memory_plan_bytes`
+/// without constructing or base64-encoding the plan inside `PJRT_Executable_GetCostAnalysis`.
+pub const PLAN_ID_COST_ANALYSIS_KEY: &str = "rime.memory_plan_id";
 
 /// Property keys under which `PJRT_Executable_GetCostAnalysis` exposes per-call FLOP counts.
 pub const FLOPS_KEY: &str = "flops";
@@ -435,6 +441,61 @@ pub fn plan(bytes: &[u8]) -> Result<String, Error> {
 pub fn of_serialized(bytes: &[u8]) -> Result<Plan, Error> {
     let compiled = crate::serial::for_plan(bytes)?;
     Ok(of(&compiled))
+}
+
+struct LivePlan {
+    compiled: Arc<Compiled>,
+    encoded: OnceLock<Vec<u8>>,
+}
+
+impl LivePlan {
+    fn bytes(&self) -> &[u8] {
+        self.encoded.get_or_init(|| encode_report_bytes(&of(&self.compiled)))
+    }
+}
+
+static LIVE_PLANS: Mutex<Option<HashMap<String, Vec<Weak<LivePlan>>>>> = Mutex::new(None);
+
+/// RAII registration exposing a live [`Compiled`] executable's memory plan on demand via
+/// [`live_plan_bytes`] without computing or encoding it during `PJRT_Executable_GetCostAnalysis`.
+pub(crate) struct RegisteredPlan(Arc<LivePlan>);
+
+impl RegisteredPlan {
+    pub(crate) fn register(compiled: Arc<Compiled>) -> Self {
+        let id = compiled.fingerprint.clone();
+        let entry = Arc::new(LivePlan { compiled, encoded: OnceLock::new() });
+        let mut guard = LIVE_PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = guard.get_or_insert_with(HashMap::new).entry(id).or_default();
+        slot.retain(|w| w.strong_count() > 0);
+        slot.push(Arc::downgrade(&entry));
+        Self(entry)
+    }
+}
+
+impl Drop for RegisteredPlan {
+    fn drop(&mut self) {
+        let mut guard = LIVE_PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(map) = guard.as_mut()
+            && let Some(slot) = map.get_mut(&self.0.compiled.fingerprint)
+        {
+            let mine = Arc::as_ptr(&self.0);
+            slot.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), mine));
+            if slot.is_empty() {
+                map.remove(&self.0.compiled.fingerprint);
+            }
+        }
+    }
+}
+
+/// Returns the compact binary `RMPL` memory plan bytes for a live compiled, cache-hit
+/// deserialized, or compile-only executable identified by `fingerprint`, computing the plan
+/// lazily on first request.
+pub fn live_plan_bytes(fingerprint: &str) -> Option<Vec<u8>> {
+    let found = {
+        let guard = LIVE_PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref()?.get(fingerprint)?.iter().find_map(Weak::upgrade)
+    };
+    found.map(|entry| entry.bytes().to_vec())
 }
 
 /// What a program holds of memory and when.
@@ -919,8 +980,8 @@ fn tensor_kind_tag(kind: &str) -> u8 {
         .expect("known memory plan tensor kind") as u8
 }
 
-/// Encodes `plan` as a compact ASCII UTF-8 report suitable for `PJRT_Executable_GetCostAnalysis`.
-pub fn encode_report(plan: &Plan) -> String {
+/// Encodes `plan` as compact binary `RMPL` bytes (no base64).
+pub fn encode_report_bytes(plan: &Plan) -> Vec<u8> {
     let mut w = ReportWriter::new();
     w.put_varint(plan.temporary_bytes);
 
@@ -982,13 +1043,23 @@ pub fn encode_report(plan: &Plan) -> String {
         }
     }
 
-    rime_xla::compile::encode_base64_standard(&w.finish(plan.format))
+    w.finish(plan.format)
+}
+
+/// Encodes `plan` as a compact ASCII UTF-8 base64 report.
+pub fn encode_report(plan: &Plan) -> String {
+    rime_xla::compile::encode_base64_standard(&encode_report_bytes(plan))
 }
 
 /// Decodes a memory plan report produced by [`encode_report`].
 pub fn decode_report(encoded: &str) -> Result<Plan, Error> {
     let raw = rime_xla::compile::decode_base64_standard(encoded.trim())
         .ok_or_else(|| Error::invalid("memory plan report is not valid base64"))?;
+    decode_report_bytes(&raw)
+}
+
+/// Decodes a compact binary `RMPL` memory plan report produced by [`encode_report_bytes`].
+pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
     if raw.len() < 8 || &raw[..4] != REPORT_MAGIC {
         return Err(Error::invalid("bytes are not a Rime memory plan report"));
     }

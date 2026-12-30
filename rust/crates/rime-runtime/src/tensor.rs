@@ -15,6 +15,28 @@ unsafe impl Send for HostPtr {}
 // synchronizes the stream and acquires a read lease on `Tensor::storage` first.
 unsafe impl Sync for HostPtr {}
 
+/// Active read lease directly over a `Space::PinnedHost` tensor's host-mapped memory
+/// (`[at..at + len)`). Keeps the cross-stream read lease alive (dropped before backing storage)
+/// so no concurrent stream can acquire a write lease while the host copies directly into caller
+/// memory outside any GPU submission lock.
+pub struct PinnedReadLease {
+    _lease: Box<dyn Send>,
+    _storage: RawDeviceBuffer,
+    ptr: HostPtr,
+    at: usize,
+    len: usize,
+}
+
+impl PinnedReadLease {
+    /// Host-mapped byte slice `[at..at + len)` held under the active cross-stream read lease.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `_storage` keeps the pinned host allocation alive, `_lease` holds an active
+        // cross-stream read lease preventing concurrent writers, and `try_lease_pinned_read`
+        // validated `at + len <= self._storage.len_bytes()`.
+        unsafe { std::slice::from_raw_parts(self.ptr.0.add(self.at), self.len) }
+    }
+}
+
 /// Device memory with the element type and shape a kernel's ABI is checked against.
 ///
 /// Clones share the memory. It is freed when the last clone is gone and every launch and graph
@@ -123,26 +145,34 @@ impl Tensor {
         })
     }
 
-    /// Snapshots `[at..at + len)` directly from host RAM when this tensor resides in
-    /// device-mapped pinned host memory, validating bounds and acquiring the read lease before
-    /// fallibly reserving host memory (`RuntimeError::OutOfMemory { host: true, .. }` on OOM).
-    pub fn read_pinned_to_host(
+    /// Acquires a non-blocking cross-stream read lease over `[at..at + len)` in host-mapped pinned
+    /// memory without synchronizing `stream` or allocating/copying into an intermediate buffer.
+    /// Returns `Ok(None)` for device-only tensors, `Err(CUDA_ERROR_NOT_READY)` if another stream
+    /// currently holds a write lease, or `Err(Outside)` if the slice exceeds the tensor bounds.
+    pub fn try_lease_pinned_read(
         &self,
-        stream: &mut Stream,
+        stream: &Stream,
         at: usize,
         len: usize,
-    ) -> Result<Option<Vec<u8>>, RuntimeError> {
-        let mut out = Vec::<u8>::new();
-        let copied = self.with_pinned_host_slice(stream, at, len, |src| {
-            out.try_reserve_exact(len).map_err(|_| RuntimeError::OutOfMemory {
-                device: self.storage.context().cu_device(),
-                bytes: len as u64,
-                host: true,
-            })?;
-            out.extend_from_slice(src);
-            Ok(())
-        })?;
-        Ok(copied.then_some(out))
+    ) -> Result<Option<PinnedReadLease>, RuntimeError> {
+        let bytes = self.storage.len_bytes();
+        if at.checked_add(len).is_none_or(|end| end > bytes) {
+            return Err(RuntimeError::Outside { at, len, bytes });
+        }
+        let Some(ptr) = self.host else {
+            return Ok(None);
+        };
+        if self.storage.context() != stream.raw().context() {
+            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into());
+        }
+        let lease = self.storage.acquire(stream.raw(), false, false)?;
+        Ok(Some(PinnedReadLease {
+            _lease: Box::new(lease),
+            _storage: self.storage.clone(),
+            ptr,
+            at,
+            len,
+        }))
     }
 
     pub fn contract(&self) -> BufferContract {

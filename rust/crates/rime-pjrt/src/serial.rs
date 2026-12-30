@@ -8,7 +8,7 @@
 //! lengths; kernels, which steps share, once each.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use rime_facts::TargetSm;
@@ -36,7 +36,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 21;
+const FORMAT: u32 = 22;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -430,6 +430,17 @@ impl<K: Serial + Ord, V: Serial> Serial for BTreeMap<K, V> {
     }
 }
 
+impl<T: Serial + Ord> Serial for BTreeSet<T> {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.len().put(out)?;
+        self.iter().try_for_each(|each| each.put(out))
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        Vec::<T>::take(from, what).map(|items| items.into_iter().collect())
+    }
+}
+
 impl<A: Serial, B: Serial> Serial for (A, B) {
     fn put(&self, out: &mut Writer) -> Result<(), Error> {
         self.0.put(out)?;
@@ -659,7 +670,7 @@ fields!(Placement { local, exchanged, borrowed });
 fields!(Plan { waits, offsets, bytes, bound });
 fields!(Bound { tensors, bytes });
 
-fields!(Program { name, values, functions, main, bodies, replicas, partitions, origins, links });
+fields!(Program { name, values, functions, main, bodies, replicas, partitions, origins, no_fusion, links });
 fields!(Shape { element, dims });
 fields!(Function { name, body, params, results, spaces });
 fields!(Param { alias, donor, sharding, space });

@@ -387,6 +387,7 @@ fn device_rewrite_targets(
         for node in &body.nodes {
             if let (Op::Convert, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
                 && uses.get(&src) == Some(&1)
+                && !program.no_fusion.contains(&dst)
                 && program.values[src].element == Element::F32
                 && matches!(program.values[dst].element, Element::Bf16 | Element::F16)
             {
@@ -447,6 +448,7 @@ fn device_rewrite_targets(
                 }
             };
             if let Some(convert_dst) = convert_dst
+                && !program.is_no_fusion(node)
                 && crate::kernel::narrowed_composite_node(program, node, convert_dst).is_some()
             {
                 pending.push((out, convert_dst, mids));
@@ -487,6 +489,9 @@ fn prewarm_kernels(
         let body = bodies[next];
         next += 1;
         for node in &program.bodies[body].nodes {
+            if program.is_no_fusion(node) {
+                continue;
+            }
             match &node.op {
                 Op::Dot(_) | Op::Grouped(_) => nodes.push(node),
                 Op::Composite(Composite { name, function, .. }) => {
@@ -766,13 +771,14 @@ impl Writer<'_> {
             }
             match node.op {
                 Op::Composite(Composite { function, .. }) => {
-                    if self.inlined.insert(function) {
+                    let no_fusion = self.program.is_no_fusion(&node);
+                    if !no_fusion && self.inlined.insert(function) {
                         let (nodes, same) = definition(&node, self.program.body_of(function));
                         self.same.extend(same);
                         left.extend(nodes.into_iter().rev());
                     } else {
                         let copier = self.copier.get_or_insert_with(|| Copier::new(self.program));
-                        let inlined = copier.inline_body(self.program, &node, function);
+                        let inlined = copier.inline_body(self.program, &node, function, no_fusion);
                         record_constants(self.program, &inlined.nodes, &mut self.fixed);
                         for (old, new) in inlined.bodies {
                             if self.shared.contains(&old) {

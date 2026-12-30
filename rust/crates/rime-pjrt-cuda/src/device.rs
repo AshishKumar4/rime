@@ -568,28 +568,25 @@ impl Memory for CudaMemory {
             return Ok(self.device.ends.delivery(after, |then| then(&[])));
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
-        let (staging, mut work) = if tensor.is_pinned_host() && after.is_ok() {
-            let mut work = lock(&self.device.work);
-            work.release_finished().map_err(failed)?;
-            let direct = {
-                let mut reads = lock(&self.device.reads);
-                tensor.read_pinned_to_host(&mut reads, at, len)
+        // For an already-ready `pinned_host` buffer (`after.is_ok()`, after `end_of` released any
+        // prior `work` write lease), lease the pinned source directly without touching the main
+        // `device.work` submission lock, syncing, or double-copying through an intermediate Vec.
+        if tensor.is_pinned_host() && after.is_ok() {
+            let leased = {
+                let reads = lock(&self.device.reads);
+                tensor.try_lease_pinned_read(&reads, at, len)
             };
-            match direct {
-                Ok(Some(bytes)) => {
-                    drop(work);
-                    return Ok(self.device.ends.delivery(after, move |then| then(&bytes)));
+            match leased {
+                Ok(Some(lease)) => {
+                    return Ok(self.device.ends.delivery(after, move |then| then(lease.as_slice())));
                 }
                 Ok(None)
-                | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {
-                    (self.device.gpu.transfer_staging(len).map_err(failed)?, work)
-                }
+                | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {}
                 Err(err) => return Err(failed(err)),
             }
-        } else {
-            let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
-            (staging, lock(&self.device.work))
-        };
+        }
+        let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
+        let mut work = lock(&self.device.work);
         staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
         let marker = work.mark().map_err(failed)?;
         drop(work);
@@ -2620,6 +2617,30 @@ mod tests {
         let (pool_now, pool_most) = held.pool.expect("pool stats");
         assert!(pool_now >= held.in_use && pool_most >= pool_now);
         drop((src, dst, graph));
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device or the stand-in driver"]
+    fn ready_pinned_host_start_read_delivers_without_work_lock_or_staging() {
+        let cuda = Cuda::open().expect("open cuda backend");
+        let dev = cuda.device(0).expect("device 0");
+        let payload: Vec<u8> = (0u8..64).collect();
+        let (mem, ready) = cuda
+            .allocate_from_host(0, Space::PinnedHost, &payload)
+            .expect("pinned host buffer");
+        assert!(ready.is_ok(), "pinned_host allocation is immediately ready");
+        // Hold the main GPU submission lock across the entire async read + delivery so any
+        // attempt by `start_read` to lock `device.work` deadlocks immediately.
+        let _hold_work = lock(&dev.work);
+        let delivery = mem.start_read(8, 24, &ready).expect("start_read ready pinned_host");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        let done = delivery(Box::new(move |bytes| {
+            lock(&sink).extend_from_slice(bytes);
+        }));
+        done.wait().expect("pinned delivery completes without work lock");
+        assert_eq!(*lock(&got), payload[8..32]);
+        drop(_hold_work);
     }
 
     #[test]

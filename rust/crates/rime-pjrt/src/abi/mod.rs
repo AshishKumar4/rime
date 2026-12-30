@@ -530,16 +530,16 @@ impl Shardings {
     }
 }
 
-/// Owned array of PJRT cost-analysis properties pointing at `ExecutableHandle::plan_report`.
+/// Owned array of PJRT cost-analysis properties pointing at `'static` keys and
+/// `ExecutableHandle::executable.compiled().fingerprint`.
 struct CostProperties(Vec<PJRT_NamedValue>);
 
-// SAFETY: `CostProperties` holds immutable pointers to a `'static` key and to the immutable buffer
-// owned by `ExecutableHandle::plan_report` (which drops after `cost_properties`).
+// SAFETY: `CostProperties` holds immutable pointers to `'static` keys and to the immutable
+// fingerprint string owned by `ExecutableHandle::executable` (which drops after `cost_properties`).
 unsafe impl Send for CostProperties {}
 unsafe impl Sync for CostProperties {}
 
 struct ExecutableHandle {
-    executable: Arc<Executable>,
     code_bytes: usize,
     types: Vec<PJRT_Buffer_Type>,
     /// The extents of all results one after the other, and how many each has.
@@ -552,9 +552,9 @@ struct ExecutableHandle {
     output_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
     input_shardings: Shardings,
     output_shardings: Shardings,
-    /// Declared before `plan_report` so it drops before the buffer it points into.
+    /// Declared before `executable` so it drops before the fingerprint buffer it borrows.
     cost_properties: OnceLock<CostProperties>,
-    plan_report: OnceLock<String>,
+    executable: Arc<Executable>,
 }
 
 impl Drop for ExecutableHandle {
@@ -887,7 +887,6 @@ impl ExecutableHandle {
             input_shardings: Shardings::new(&compiled.splits.0),
             output_shardings: Shardings::of_results(&compiled.splits.1),
             cost_properties: OnceLock::new(),
-            plan_report: OnceLock::new(),
             executable,
         }
     }
@@ -895,9 +894,6 @@ impl ExecutableHandle {
     fn cost_analysis(&self) -> &[PJRT_NamedValue] {
         let properties = self.cost_properties.get_or_init(|| {
             let compiled = self.executable.compiled();
-            let report = self.plan_report.get_or_init(|| {
-                crate::plan::encode_report(&crate::plan::of(compiled))
-            });
             let cost = crate::plan::cost_analysis(compiled);
             let float_prop = |name: &'static str, value: f64| PJRT_NamedValue {
                 struct_size: size_of::<PJRT_NamedValue>(),
@@ -912,11 +908,11 @@ impl ExecutableHandle {
             props.push(PJRT_NamedValue {
                 struct_size: size_of::<PJRT_NamedValue>(),
                 extension_start: null_mut(),
-                name: crate::plan::COST_ANALYSIS_KEY.as_ptr().cast(),
-                name_size: crate::plan::COST_ANALYSIS_KEY.len(),
+                name: crate::plan::PLAN_ID_COST_ANALYSIS_KEY.as_ptr().cast(),
+                name_size: crate::plan::PLAN_ID_COST_ANALYSIS_KEY.len(),
                 type_: PJRT_NamedValue_kString,
-                value: PJRT_NamedValue_Value { string_value: report.as_ptr().cast() },
-                value_size: report.len(),
+                value: PJRT_NamedValue_Value { string_value: compiled.fingerprint.as_ptr().cast() },
+                value_size: compiled.fingerprint.len(),
             });
             props.push(float_prop(crate::plan::FLOPS_KEY, cost.hardware_flops));
             props.push(float_prop(crate::plan::HARDWARE_FLOPS_KEY, cost.hardware_flops));
@@ -929,6 +925,62 @@ impl ExecutableHandle {
         });
         &properties.0
     }
+}
+
+/// Looks up a live compiled, cache-hit deserialized, or compile-only executable's compact binary
+/// `RMPL` memory plan by its fingerprint (`rime.memory_plan_id` or `executable.fingerprint`).
+///
+/// On hit, writes a heap-allocated byte buffer into `out_ptr`/`out_len` (released via
+/// [`free_memory_plan_bytes`]) and returns `true`.
+///
+/// # Safety
+///
+/// `id` must be valid for reads of `id_len` bytes when `id_len > 0`; `out_ptr` and `out_len` must
+/// be valid aligned writable pointers.
+pub unsafe extern "C" fn memory_plan_bytes(
+    id: *const u8,
+    id_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> bool {
+    if out_ptr.is_null() || out_len.is_null() || (id_len > 0 && id.is_null()) {
+        return false;
+    }
+    let slice = if id_len == 0 {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `id` is valid for reads of `id_len` bytes.
+        unsafe { std::slice::from_raw_parts(id, id_len) }
+    };
+    let Ok(fingerprint) = std::str::from_utf8(slice) else {
+        return false;
+    };
+    let Some(bytes) = crate::plan::live_plan_bytes(fingerprint) else {
+        return false;
+    };
+    let boxed: Box<[u8]> = bytes.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed).cast::<u8>();
+    // SAFETY: caller guarantees `out_ptr` and `out_len` are valid writable pointers.
+    unsafe {
+        *out_ptr = ptr;
+        *out_len = len;
+    }
+    true
+}
+
+/// Releases a byte buffer previously returned by [`memory_plan_bytes`].
+///
+/// # Safety
+///
+/// `(ptr, len)` must come from a successful [`memory_plan_bytes`] call and be freed at most once.
+pub unsafe extern "C" fn free_memory_plan_bytes(ptr: *mut u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+    // SAFETY: `(ptr, len)` came from `Box::into_raw(Box<[u8]>)` in `memory_plan_bytes`.
+    unsafe { drop(Box::from_raw(slice)) };
 }
 
 // ------------------------------------------------------------------------------------------------

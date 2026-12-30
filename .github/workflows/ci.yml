@@ -593,6 +593,9 @@ jobs:
           compiled = jax.jit(lambda x: x * 2.0).lower(
               jax.ShapeDtypeStruct((4,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(d))
           ).compile()
+          cost = compiled.runtime_executable().cost_analysis()
+          assert rime.MEMORY_PLAN_COST_ANALYSIS_KEY not in cost
+          assert isinstance(cost[rime.MEMORY_PLAN_ID_COST_ANALYSIS_KEY], str)
           assert rime.memory_plan(compiled).format == rime.MEMORY_PLAN_FORMAT
           print("PJRT_CPU_SMOKE_OK")
           PY
