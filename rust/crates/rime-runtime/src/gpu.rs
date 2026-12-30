@@ -984,21 +984,24 @@ impl Transfers {
             let memory = Gpu::pinned_memory(context, capacity, Arc::downgrade(self), false)?;
             return Ok(UploadSlice { memory, offset: 0, len: bytes });
         }
-        let stride = bytes.next_multiple_of(UPLOAD_SLAB_ALIGN);
+        let Some(stride) = crate::runtime_abi::align_up_granularity(bytes, UPLOAD_SLAB_ALIGN) else {
+            return Err(RuntimeError::Shape { dtype: BufferDType::U8, dims: vec![bytes as u64] });
+        };
         let mut old_slab = None;
         let slice = {
             let mut guard = self.slab.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(active) = guard.as_mut()
                 && Arc::ptr_eq(&active.memory.context, context)
             {
-                // When only `self.slab` holds the Arc, every prior submission from this slab has
-                // retired, so rewinding to 0 reuses the hot pinned slab with zero allocations.
-                if Arc::strong_count(&active.memory) == 1 {
-                    active.offset = 0;
-                }
-                if active.offset + stride <= active.memory.bytes {
-                    let offset = active.offset;
-                    active.offset += stride;
+                let unique = Arc::strong_count(&active.memory) == 1;
+                if let Some((offset, next_offset)) = crate::runtime_abi::plan_slab_bump(
+                    active.offset,
+                    active.memory.bytes,
+                    bytes,
+                    UPLOAD_SLAB_ALIGN,
+                    unique,
+                ) {
+                    active.offset = next_offset;
                     return Ok(UploadSlice { memory: Arc::clone(&active.memory), offset, len: bytes });
                 }
             }
@@ -1076,7 +1079,9 @@ fn copy_slice_to(
 ) -> Result<(), RuntimeError> {
     let storage = to.storage();
     let bytes = storage.len_bytes();
-    debug_assert!(offset.checked_add(bytes).is_some_and(|end| end <= memory.bytes));
+    if crate::runtime_abi::checked_slice_span(offset, bytes, memory.bytes).is_none() {
+        return Err(RuntimeError::Outside { at: offset, len: bytes, bytes: memory.bytes });
+    }
     // SAFETY: `offset + bytes <= memory.bytes` and `[offset, offset + bytes)` is exclusively
     // owned by this upload and disjoint from every other live slice in `memory`.
     let host = unsafe { memory.host.cast::<u8>().add(offset).cast::<c_void>() };
@@ -1134,13 +1139,20 @@ impl Staging {
     /// for it.
     pub fn copy_from(&self, stream: &mut Stream, from: &Tensor, at: usize, len: usize) -> Result<(), RuntimeError> {
         let storage = from.storage();
-        if at.checked_add(len).is_none_or(|end| end > storage.len_bytes()) {
+        if crate::runtime_abi::checked_slice_span(at, len, storage.len_bytes()).is_none() {
             return Err(RuntimeError::Outside { at, len, bytes: storage.len_bytes() });
         }
         if len > self.len() {
             return Err(RuntimeError::Outside { at: 0, len, bytes: self.len() });
         }
-        let (host, address) = (self.memory.host, storage.cu_deviceptr() + at as u64);
+        let Some(address) = crate::runtime_abi::checked_device_offset(
+            storage.cu_deviceptr(),
+            at as u64,
+            len as u64,
+        ) else {
+            return Err(RuntimeError::Outside { at, len, bytes: storage.len_bytes() });
+        };
+        let host = self.memory.host;
         let buffers = [(storage, false), (self.tensor.storage(), true)];
         stream.submit(storage.context(), buffers, (), |raw| {
             // SAFETY: both hold `len` bytes there, the host's is pinned, and the submission holds them until the
