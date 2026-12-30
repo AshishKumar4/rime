@@ -13072,14 +13072,15 @@ fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
     near(&sw_found, &sw_wanted, &sw_compiled);
 
     // When the returned consumer transpose is marked `no_fusion` (with no trailing bias/cast and
-    // equal output/weight byte size `[64, 128, 256]`), neither pre-fusion swap, `in_kernel_order`'s
-    // byte-cost swap, nor `simplify` may cancel it out of portable `loops`.
+    // output transpose bytes `f32[64, 256]` (64 KiB) strictly larger than weight transpose bytes
+    // `bf16[128, 64]` (16 KiB)), neither pre-fusion swap, `in_kernel_order`'s byte-cost swap, nor
+    // `simplify` may cancel it out of portable `loops`.
     let mut m_blocked = Maker::new(207322);
-    let bx = m_blocked.param(Element::Bf16, &[64, 128]);
-    let bw = m_blocked.param(Element::Bf16, &[128, 256]);
+    let bx = m_blocked.param(Element::Bf16, &[256, 128]);
+    let bw = m_blocked.param(Element::Bf16, &[128, 64]);
     let bdot = Dot { contract: vec![(0, 1)], ..Dot::default() };
-    let bd = m_blocked.op(0, Op::Dot(bdot), &[bw, bx], (Element::F32, &[256, 64]));
-    let bt = m_blocked.op(0, Op::Transpose { dims: vec![1, 0] }, &[bd], (Element::F32, &[64, 256]));
+    let bd = m_blocked.op(0, Op::Dot(bdot), &[bw, bx], (Element::F32, &[64, 256]));
+    let bt = m_blocked.op(0, Op::Transpose { dims: vec![1, 0] }, &[bd], (Element::F32, &[256, 64]));
     m_blocked.program.no_fusion.insert(bt);
     let blocked = m_blocked.returns(&[bt]);
     let (compiled_blocked, blocked_found, blocked_wanted) = both_on(&blocked, &mut Random(207323), B200);
