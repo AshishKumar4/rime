@@ -17,6 +17,7 @@
 use rime_facts::TargetSm;
 use rime_schedule::ir::{
     KernelSchedule, MemorySpace, ScalarDType, ScheduleOp, TpuCapabilities,
+    validate_schedule_op_contracts,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
 
@@ -27,22 +28,24 @@ pub enum TpuVerifyError {
     TargetLookup(String),
     #[error("schedule verification failed: {0:?}")]
     ScheduleVerify(VerifyFailure),
-    #[error("CUDA-only memory space {space:?} on view {view_id} is illegal on TPU")]
+    #[error("schedule op contract invalid: {0}")]
+    OpContract(String),
+    #[error("unsupported TPU memory space {space:?} on view {view_id}")]
     UnsupportedMemorySpace { view_id: u32, space: MemorySpace },
-    #[error("CUDA-only schedule operation `{op}` is illegal on TPU")]
-    UnsupportedCudaOp { op: &'static str },
+    #[error("unsupported schedule operation `{op}` on TPU Mosaic backend")]
+    UnsupportedOp { op: &'static str },
     #[error("dtype {dtype:?} on view {view_id} is not supported on TPU {target}")]
     UnsupportedDtype { view_id: u32, dtype: ScalarDType, target: TargetSm },
     #[error("schedule VMEM usage {needed} B exceeds {target} scoped VMEM limit {limit} B")]
     VmemExceedsLimit { needed: u64, limit: u64, target: TargetSm },
-    #[error("cluster launch {cluster:?} or cta_group={cta_group} is invalid on TPU")]
-    InvalidTpuGeometry { cluster: [u32; 3], cta_group: u8 },
+    #[error("launch geometry grid={grid:?} cluster={cluster:?} cta_group={cta_group} is invalid on TPU")]
+    InvalidTpuGeometry { grid: [u32; 3], cluster: [u32; 3], cta_group: u8 },
     #[error("VMEM ring {ring_id} must target MemorySpace::Vmem, got {space:?}")]
     InvalidRingSpace { ring_id: u32, space: MemorySpace },
 }
 
-/// Validates `schedule` against `target`'s pinned `rime-facts` [`TpuCapabilities`] and the shared
-/// Aeneas-verified `verify_schedule` core.
+/// Validates `schedule` against `target`'s pinned `rime-facts` [`TpuCapabilities`], the shared
+/// Aeneas-verified `verify_schedule` core, and [`validate_schedule_op_contracts`].
 pub fn verify_tpu_schedule(
     schedule: &KernelSchedule,
     target: TargetSm,
@@ -52,15 +55,18 @@ pub fn verify_tpu_schedule(
     let caps = TpuCapabilities::from_target_spec(target, &spec)
         .map_err(|e| TpuVerifyError::TargetLookup(e.into()))?;
 
-    if schedule.cluster != [1, 1, 1] || schedule.cta_group != 1 {
+    // Unindexed HBM views cannot safely run across multiple grid programs without explicit
+    // per-program block-spec window indexing.
+    if schedule.grid != [1, 1, 1] || schedule.cluster != [1, 1, 1] || schedule.cta_group != 1 {
         return Err(TpuVerifyError::InvalidTpuGeometry {
+            grid: schedule.grid,
             cluster: schedule.cluster,
             cta_group: schedule.cta_group,
         });
     }
 
     for view in &schedule.views {
-        if matches!(view.space, MemorySpace::Smem | MemorySpace::Tmem) {
+        if matches!(view.space, MemorySpace::Smem | MemorySpace::Tmem | MemorySpace::Reg) {
             return Err(TpuVerifyError::UnsupportedMemorySpace {
                 view_id: view.id,
                 space: view.space,
@@ -97,14 +103,23 @@ pub fn verify_tpu_schedule(
     for op in &schedule.ops {
         match op {
             ScheduleOp::TmemAlloc { .. } => {
-                return Err(TpuVerifyError::UnsupportedCudaOp { op: "TmemAlloc" });
+                return Err(TpuVerifyError::UnsupportedOp { op: "TmemAlloc" });
             }
             ScheduleOp::TmemDealloc { .. } => {
-                return Err(TpuVerifyError::UnsupportedCudaOp { op: "TmemDealloc" });
+                return Err(TpuVerifyError::UnsupportedOp { op: "TmemDealloc" });
             }
             ScheduleOp::ClusterPeerRelease { .. } => {
-                return Err(TpuVerifyError::UnsupportedCudaOp {
-                    op: "ClusterPeerRelease",
+                return Err(TpuVerifyError::UnsupportedOp { op: "ClusterPeerRelease" });
+            }
+            ScheduleOp::ProxyFence { .. } => {
+                return Err(TpuVerifyError::UnsupportedOp { op: "ProxyFence" });
+            }
+            ScheduleOp::MaskedStart { .. } | ScheduleOp::MaskedEnd { .. } => {
+                return Err(TpuVerifyError::UnsupportedOp { op: "MaskedRegion" });
+            }
+            ScheduleOp::LoopStart { trip_count_hint, .. } if *trip_count_hint > 1 => {
+                return Err(TpuVerifyError::UnsupportedOp {
+                    op: "LoopStart(trip_count_hint > 1) without explicit loop-indexed tile map",
                 });
             }
             _ => {}
@@ -128,5 +143,6 @@ pub fn verify_tpu_schedule(
 
     let report = verify_schedule(schedule, caps.to_schedule_capabilities())
         .map_err(TpuVerifyError::ScheduleVerify)?;
+    validate_schedule_op_contracts(schedule).map_err(TpuVerifyError::OpContract)?;
     Ok((caps, report))
 }

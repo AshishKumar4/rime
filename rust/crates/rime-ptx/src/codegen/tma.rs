@@ -1145,6 +1145,7 @@ pub enum TmaCopy<'a> {
 /// on `paired`, CTA 0 arrives with `expect_tx` on its local mbarrier while CTA 1 remaps `bar_reg` to
 /// CTA 0 via `mapa.shared::cluster.u32` so both CTAs' `.cta_group::2.shared::cluster` TMA loads
 /// complete CTA 0's mbarrier directly.
+#[cfg(not(rime_auditor))]
 pub fn emit_tma_expect_tx_expr(
     body: &mut Vec<String>,
     bar_reg: &str,
@@ -1174,6 +1175,7 @@ pub fn emit_tma_expect_tx_expr(
 }
 
 /// Convenience wrapper over [`emit_tma_expect_tx_expr`] for compile-time per-CTA byte counts.
+#[cfg(not(rime_auditor))]
 pub fn emit_tma_expect_tx(
     body: &mut Vec<String>,
     bar_reg: &str,
@@ -1188,6 +1190,7 @@ pub fn emit_tma_expect_tx(
 /// in one converged `elect.sync` block so `ptxas` never if-converts a uniform `UTMALDG`/`UTMAREDG` across divergent
 /// groups of a warp. When `single_warp` is false, warps other than warp 0 skip via a uniform `%r_tid < 32` branch;
 /// when true, the caller already branched uniformly to a single warp whose 32 lanes arrive converged.
+#[cfg(not(rime_auditor))]
 pub fn emit_elected_tma_issue(
     body: &mut Vec<String>,
     pred: &str,

@@ -531,6 +531,177 @@ impl KernelSchedule {
     }
 }
 
+/// Validates operand/output shapes, byte bounds, aliasing, and on-chip buffer initialization
+/// across every [`ScheduleOp`] in `schedule`. Shared by both NVIDIA (`rime-ptx`) and TPU
+/// (`rime-mosaic-tpu`) lowerers so neither backend relies on liveness-only checks.
+pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), String> {
+    let find_view = |id: BufferId| -> Result<&TensorView, String> {
+        schedule
+            .views
+            .iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| format!("unknown buffer view {id}"))
+    };
+    let find_ring = |id: RingId| -> Result<&RingSpec, String> {
+        schedule
+            .rings
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| format!("unknown ring {id}"))
+    };
+
+    // GMEM input views are initialized by the caller; on-chip views (SMEM/VMEM/TMEM/Reg) must be
+    // written before being read.
+    let mut initialized: std::collections::BTreeSet<BufferId> = schedule
+        .views
+        .iter()
+        .filter(|v| v.space == MemorySpace::Gmem && !v.is_output)
+        .map(|v| v.id)
+        .collect();
+    let check_init = |init: &std::collections::BTreeSet<BufferId>,
+                      view: &TensorView,
+                      op_name: &str|
+     -> Result<(), String> {
+        if view.space != MemorySpace::Gmem && !init.contains(&view.id) {
+            return Err(format!(
+                "{op_name} reads uninitialized {:?} view {}",
+                view.space, view.id
+            ));
+        }
+        Ok(())
+    };
+
+    for op in &schedule.ops {
+        match op {
+            ScheduleOp::AsyncCopy {
+                src,
+                dst,
+                ring,
+                bytes,
+                ..
+            } => {
+                let sv = find_view(*src)?;
+                let dv = find_view(*dst)?;
+                check_init(&initialized, sv, "AsyncCopy")?;
+                if *bytes == 0 || *bytes > sv.bytes() || *bytes > dv.bytes() {
+                    return Err(format!(
+                        "AsyncCopy bytes={bytes} out of bounds for src({})={} B / dst({})={} B",
+                        sv.id,
+                        sv.bytes(),
+                        dv.id,
+                        dv.bytes()
+                    ));
+                }
+                if let Some(rid) = ring {
+                    let r = find_ring(*rid)?;
+                    if *bytes > r.bytes_per_stage {
+                        return Err(format!(
+                            "AsyncCopy bytes={bytes} exceeds ring {rid} bytes_per_stage={}",
+                            r.bytes_per_stage
+                        ));
+                    }
+                }
+                initialized.insert(*dst);
+            }
+            ScheduleOp::GenericStore { dst, .. } => {
+                let _ = find_view(*dst)?;
+                initialized.insert(*dst);
+            }
+            ScheduleOp::Product {
+                lhs,
+                rhs,
+                acc,
+                m,
+                n,
+                k,
+                ..
+            } => {
+                let lv = find_view(*lhs)?;
+                let rv = find_view(*rhs)?;
+                let av = find_view(*acc)?;
+                if *acc == *lhs || *acc == *rhs {
+                    return Err(format!("Product accumulator view {acc} aliases an operand"));
+                }
+                check_init(&initialized, lv, "Product lhs")?;
+                check_init(&initialized, rv, "Product rhs")?;
+                let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
+                if lv.shape != [m64, k64] || rv.shape != [k64, n64] || av.shape != [m64, n64] {
+                    return Err(format!(
+                        "Product MNK=({m},{n},{k}) disagrees with views lhs={:?} rhs={:?} acc={:?}",
+                        lv.shape, rv.shape, av.shape
+                    ));
+                }
+                initialized.insert(*acc);
+            }
+            ScheduleOp::Reduce {
+                src, dst, axis, ..
+            } => {
+                let sv = find_view(*src)?;
+                let dv = find_view(*dst)?;
+                if *dst == *src {
+                    return Err(format!("Reduce output view {dst} aliases input {src}"));
+                }
+                check_init(&initialized, sv, "Reduce src")?;
+                let ax = *axis as usize;
+                if ax >= sv.shape.len() {
+                    return Err(format!("Reduce axis {axis} out of range for rank {}", sv.shape.len()));
+                }
+                let expected = sv.elements() / sv.shape[ax].max(1);
+                if dv.elements() != expected {
+                    return Err(format!(
+                        "Reduce dst({}) elements {} != expected {expected}",
+                        dv.id,
+                        dv.elements()
+                    ));
+                }
+                initialized.insert(*dst);
+            }
+            ScheduleOp::ScanStep {
+                state,
+                input,
+                output,
+                ..
+            } => {
+                let stv = find_view(*state)?;
+                let inv = find_view(*input)?;
+                let outv = find_view(*output)?;
+                check_init(&initialized, stv, "ScanStep state")?;
+                check_init(&initialized, inv, "ScanStep input")?;
+                if stv.elements() != inv.elements() || stv.elements() != outv.elements() {
+                    return Err(format!(
+                        "ScanStep element mismatch: state={} input={} output={}",
+                        stv.elements(),
+                        inv.elements(),
+                        outv.elements()
+                    ));
+                }
+                initialized.insert(*state);
+                initialized.insert(*output);
+            }
+            ScheduleOp::Elementwise { inputs, output, .. } => {
+                if inputs.is_empty() {
+                    return Err("Elementwise op requires at least one input".into());
+                }
+                let ov = find_view(*output)?;
+                for &inp in inputs {
+                    let iv = find_view(inp)?;
+                    check_init(&initialized, iv, "Elementwise input")?;
+                    if iv.elements() != ov.elements() {
+                        return Err(format!(
+                            "Elementwise input({inp}) elements {} != output({output}) elements {}",
+                            iv.elements(),
+                            ov.elements()
+                        ));
+                    }
+                }
+                initialized.insert(*output);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Unified device-agnostic backend lowering contract implemented by both `rime-ptx` (NVIDIA PTX)
 /// and `rime-mosaic-tpu` (Mosaic TPU MLIR) over the shared [`KernelSchedule`] IR.
 pub trait ScheduleLowerer {
