@@ -5391,11 +5391,8 @@ mod tests {
                 BlockQuantizeOptions {
                     prologue: Some(&bq_pro),
                     input_parts: 2,
-                    decoded_dtype: None,
                     kept_dtype: Some(ReductionIoDType::F32),
-                    scale_group_blocks: 1,
-                    slices: &[],
-                    slice_planes: false,
+                    ..Default::default()
                 },
                 f,
             )
@@ -9754,11 +9751,8 @@ mod tests {
                 BlockQuantizeOptions {
                     prologue: Some(&bq_pro),
                     input_parts: 2,
-                    decoded_dtype: None,
                     kept_dtype: Some(ReductionIoDType::F32),
-                    scale_group_blocks: 1,
-                    slices: &[],
-                    slice_planes: false,
+                    ..Default::default()
                 },
                 facts,
             )

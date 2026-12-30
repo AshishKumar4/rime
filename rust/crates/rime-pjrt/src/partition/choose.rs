@@ -472,7 +472,7 @@ impl Layout {
             let node = &program.bodies[site.place.0].nodes[site.place.1];
             let (reads, writes) = site.tensors.split_at(node.operands.len());
             let partition = match &node.op {
-                Op::PartitionId | Op::Recv { .. } => distinct.clone(),
+                Op::PartitionId | Op::Recv { .. } | Op::CustomCall(_) => distinct.clone(),
                 Op::Exchange(what) => crate::alike::received(what, grid.devices),
                 _ => {
                     for &class in reads { next[class].extend_from_slice(writes); }

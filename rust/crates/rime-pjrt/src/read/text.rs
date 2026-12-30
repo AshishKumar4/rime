@@ -529,9 +529,12 @@ impl<'t, 'm> Parser<'t, 'm> {
             return Ok(Some(">"));
         }
         match self.token {
-            // The one struct that is written in a way of its own is that of convolutions.
+            // Convolutions and output_operand_alias use custom parsers in `dialect_attr`.
             Token::Alias(name)
-                if name.starts_with("#stablehlo.") && name != "#stablehlo.conv" && !self.aliases.contains_key(name) =>
+                if name.starts_with("#stablehlo.")
+                    && name != "#stablehlo.conv"
+                    && name != "#stablehlo.output_operand_alias"
+                    && !self.aliases.contains_key(name) =>
             {
                 self.advance()?;
                 self.expect("<").map(|()| Some(">"))
@@ -654,23 +657,36 @@ impl<'t, 'm> Parser<'t, 'm> {
         }
     }
 
-    /// `array<i64: 1, 2>`.
+    /// `array<T: ...>` (integers, booleans, or floats).
     fn array(&mut self) -> Result<Attr, Malformed> {
         self.expect("<")?;
         let element = self.word("an element type")?;
+        let ty = self.element_type_id(element);
         if !self.take(":")? {
             self.expect(">")?;
-            return Ok(Attr::Integers(Vec::new()));
+            return Ok(Attr::DenseArray { ty, bytes: Vec::new() });
         }
-        if element_bits(element).is_none() || element.contains('f') {
+        let Some(bits) = element_bits(element).filter(|bits| *bits <= 64) else {
             self.skip_brackets()?;
             return Ok(Attr::Other(format!("array<{element}>")));
-        }
-        let items = self.list(">", |parser| match parser.token {
-            Token::Word(word @ ("true" | "false")) => parser.advance().map(|_| i64::from(word == "true")),
-            _ => parser.integer(),
+        };
+        let width = bits.div_ceil(8) as usize;
+        let items = self.list(">", |parser| {
+            let text = match parser.token {
+                Token::Number(n) | Token::Word(n @ ("true" | "false")) => {
+                    parser.advance()?;
+                    n
+                }
+                _ => return parser.error("an array element"),
+            };
+            bits_of(text, element)
+                .ok_or_else(|| Malformed::new(format!("{text} is no {element}")))
         })?;
-        Ok(Attr::Integers(items))
+        let mut bytes = Vec::with_capacity(items.len() * width);
+        for item in items {
+            bytes.extend_from_slice(&item.to_le_bytes()[..width]);
+        }
+        Ok(Attr::DenseArray { ty, bytes })
     }
 
     /// `dense<[[1, 2], [3, 4]]> : tensor<2x2xi32>`, `dense<0.0> : ...`, `dense<"0x...">: ...`.
@@ -792,6 +808,32 @@ impl<'t, 'm> Parser<'t, 'm> {
                 Ok((field, parser.attr_id(Attr::Integer { ty, value })))
             })?;
             return Ok(Attr::Dict(fields));
+        }
+        // `#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>`
+        if name == "stablehlo.output_operand_alias" {
+            let mut output_tuple_indices = Vec::new();
+            let mut operand_index = 0i64;
+            let mut operand_tuple_indices = Vec::new();
+            self.list(">", |parser| {
+                let key = parser.word("a field of output_operand_alias")?;
+                parser.expect("=")?;
+                match key {
+                    "output_tuple_indices" => {
+                        parser.expect("[")?;
+                        output_tuple_indices = parser.list("]", Self::integer)?;
+                    }
+                    "operand_index" => {
+                        operand_index = parser.integer()?;
+                    }
+                    "operand_tuple_indices" => {
+                        parser.expect("[")?;
+                        operand_tuple_indices = parser.list("]", Self::integer)?;
+                    }
+                    other => return Err(Malformed::new(format!("unknown output_operand_alias field {other}"))),
+                }
+                Ok(())
+            })?;
+            return Ok(Attr::OutputOperandAlias { output_tuple_indices, operand_index, operand_tuple_indices });
         }
         // `#stablehlo<precision DEFAULT>`.
         if name == "stablehlo" {

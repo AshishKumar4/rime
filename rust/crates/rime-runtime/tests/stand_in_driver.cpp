@@ -717,7 +717,17 @@ CUresult CUDAAPI cuMemPoolGetAttribute(CUmemoryPool handle, CUmemPool_attribute 
     *reinterpret_cast<uint64_t*>(value) = out;
     return CUDA_SUCCESS;
 }
-CUresult CUDAAPI cuMemPoolSetAttribute(CUmemoryPool, CUmemPool_attribute, void*) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuMemPoolSetAttribute(CUmemoryPool handle, CUmemPool_attribute attr, void* value) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    Guard guard(lock);
+    Pool* pool = reinterpret_cast<Pool*>(handle);
+    if (pool && value &&
+        (attr == CU_MEMPOOL_ATTR_USED_MEM_HIGH || attr == CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH) &&
+        *reinterpret_cast<uint64_t*>(value) == 0) {
+        pool->used_high = pool->used;
+    }
+    return CUDA_SUCCESS;
+}
 CUresult CUDAAPI cuMemPoolSetAccess(CUmemoryPool, const CUmemAccessDesc*, size_t) { return CUDA_SUCCESS; }
 // What a pool keeps of what was let go of goes back to the host's allocator at once here.
 CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool, size_t) { return CUDA_SUCCESS; }
@@ -763,6 +773,7 @@ CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUs
     return submit(stream, [=] {
         touch("download", from);
         std::memcpy(to, reinterpret_cast<const void*>(from), bytes);
+        note("download ", from, " ", bytes, " ", id(stream));
     });
 }
 CUresult CUDAAPI cuMemcpyPeerAsync(CUdeviceptr to, CUcontext target, CUdeviceptr from, CUcontext source,
@@ -932,7 +943,7 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             loop.phGraph_out = &node->turn;
             break;
         }
-        case CU_GRAPH_NODE_TYPE_EMPTY: break;
+        case CU_GRAPH_NODE_TYPE_EMPTY: note("empty-node"); break;
         case CU_GRAPH_NODE_TYPE_GRAPH: {
             auto* child = of(params->graph.graph);
             auto ownership = params->graph.ownership;

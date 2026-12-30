@@ -66,3 +66,5 @@ static API: Api = rime_pjrt::api::<HostPlugin>();
 pub extern "C" fn GetPjrtApi() -> *const Api {
     &raw const API
 }
+
+rime_pjrt::export_memory_plan_abi!();

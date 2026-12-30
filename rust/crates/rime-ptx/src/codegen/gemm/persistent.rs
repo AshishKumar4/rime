@@ -960,11 +960,9 @@ fn build_stage4_gemm_abi_and_params(
         dense_a_box_rows(&req, &plan) / plan.blackwell_a_mcast_peers()
     };
 
-    let mut params = Vec::with_capacity(16);
-    let mut param_roles = Vec::with_capacity(16);
-    let mut scalar_rules = Vec::with_capacity(16);
-    let mut tma_expectations = Vec::new();
-    let mut allowed_aliases = Vec::new();
+    let (mut params, mut param_roles, mut scalar_rules) =
+        (Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16));
+    let (mut tma_expectations, mut allowed_aliases) = (Vec::new(), Vec::new());
 
     // A finish reads none of A and B, whose extents alone it takes from its first two arguments.
     if launch.multiplies() {
@@ -2656,7 +2654,7 @@ fn build_stage4_hopper_wgmma(
                 "%r_piter",
                 "%r_citer", "%r_owner", "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
                 "%r_bcol_u", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_sbase", "%r_bbase",
-                "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln", "%r_grp", "%r_lquad",
+                "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_twg", "%r_w4", "%r_ln", "%r_grp", "%r_lquad",
                 "%r_pr", "%r_gr0", "%r_gr1", "%r_gc_tile", "%r_gc0", "%r_gcol", "%r_bcol_ep",
                 "%r_cvt", "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
                 "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk",
@@ -2670,7 +2668,7 @@ fn build_stage4_hopper_wgmma(
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_tmap_out", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
                 "%rd_res", "%rd_acc_in", "%rd_out", "%rd_plane_out", "%rd_os", "%rd_smem",
-                "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base",
+                "%rd_da", "%rd_db",
                 "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr", "%rd_st_tmp",
             ],
         ),

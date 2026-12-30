@@ -1,6 +1,9 @@
+use std::any::Any;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cuda_core::sys;
 use rime_graph::placement::{Placement, read, update, write};
 use rime_graph::{Access, AccessKind, Kind};
 use rime_ptx::codegen::abi::CertifiedLaunch;
@@ -120,11 +123,32 @@ pub(crate) struct Frame {
     assembly: rime_graph::placement::Assembly,
 }
 
+/// Runtime context delivered to an external stream-ordered callback ([`Step::external_call`]).
+pub struct ExternalContext<'a> {
+    pub device: i32,
+    pub stream: sys::CUstream,
+    pub pool: sys::CUmemoryPool,
+    pub inputs: &'a [Option<u64>],
+    pub outputs: &'a [Option<u64>],
+    pub user_context: Option<&'a (dyn Any + Send + Sync)>,
+}
+
+/// Host callback invoked between CUDA graph segments on the active execution stream.
+pub type ExternalCall = Arc<dyn Fn(&ExternalContext<'_>) -> Result<(), RuntimeError> + Send + Sync>;
+
 impl Frame {
     pub(crate) fn transfers(&self) -> bool {
         self.nodes.iter().any(|node| match &node.action {
             Action::Transfer { .. } => true,
             Action::Loop { body, .. } => body.transfers(),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn has_host_work(&self) -> bool {
+        self.nodes.iter().any(|node| match &node.action {
+            Action::Transfer { .. } | Action::External { .. } => true,
+            Action::Loop { body, .. } => body.has_host_work(),
             _ => false,
         })
     }
@@ -190,6 +214,13 @@ pub(crate) enum Action {
         channel: i64,
         slot: Option<usize>,
         to_host: bool,
+    },
+    /// Invokes a host-dispatched external call (e.g. XLA FFI handler) on the active stream
+    /// between CUDA graph segments.
+    External {
+        reads: Vec<Option<usize>>,
+        writes: Vec<Option<usize>>,
+        call: ExternalCall,
     },
     /// Adds one to `counter`, and sets `condition` to whether it is still below `limit`.
     Count {
@@ -313,6 +344,11 @@ impl Step {
     /// Whether a replay calls its host, including transfers nested in loops.
     pub fn has_transfers(&self) -> bool {
         self.frames.iter().any(Frame::transfers)
+    }
+
+    /// Whether a replay returns to the host for transfers or external stream callbacks.
+    pub fn has_host_work(&self) -> bool {
+        self.frames.iter().any(Frame::has_host_work)
     }
 
     pub fn new() -> Self {
@@ -567,6 +603,64 @@ impl Step {
         };
         let accesses = slot.map(|slot| if to_host { read(slot) } else { write(slot) }).into_iter().collect();
         self.push(accesses, Action::Transfer { channel, slot, to_host });
+        Ok(())
+    }
+
+    /// Runs an external stream-ordered callback (such as an XLA FFI handler) between CUDA graph
+    /// segments. `aliases` names `(result_index, operand_index)` pairs that share storage in place.
+    pub fn external_call(
+        &mut self,
+        reads: &[Option<Value>],
+        writes: &[Option<Value>],
+        aliases: &[(usize, usize)],
+        call: ExternalCall,
+    ) -> Result<(), RuntimeError> {
+        let resolve = |values: &[Option<Value>]| -> Result<Vec<Option<usize>>, RuntimeError> {
+            values
+                .iter()
+                .map(|val| match val {
+                    Some(v) => Ok(Some(self.operands(&[*v])?.1[0])),
+                    None => Ok(None),
+                })
+                .collect()
+        };
+        let read_slots = resolve(reads)?;
+        let write_slots = resolve(writes)?;
+        let mut seen_res = vec![false; write_slots.len()];
+        let mut seen_op = vec![false; read_slots.len()];
+        for &(res, op) in aliases {
+            let (Some(&w), Some(&r)) = (write_slots.get(res), read_slots.get(op)) else {
+                return Err(RuntimeError::Buffers(format!(
+                    "external call alias ({res}, {op}) out of range ({} outputs, {} inputs)",
+                    write_slots.len(),
+                    read_slots.len(),
+                )));
+            };
+            if seen_res[res] || seen_op[op] {
+                return Err(RuntimeError::Buffers(format!(
+                    "external call alias ({res}, {op}) duplicates an aliased operand or result"
+                )));
+            }
+            seen_res[res] = true;
+            seen_op[op] = true;
+            match (w, r) {
+                (Some(w_slot), Some(r_slot)) => {
+                    if Slot::range(&self.slots, w_slot) != Slot::range(&self.slots, r_slot) {
+                        return Err(RuntimeError::Buffers(format!(
+                            "external call alias ({res}, {op}) points to distinct buffer ranges"
+                        )));
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(RuntimeError::Buffers(format!(
+                        "external call alias ({res}, {op}) pairs an empty slot with a non-empty buffer"
+                    )));
+                }
+            }
+        }
+        let accesses = rime_graph::placement::external_call(&read_slots, &write_slots, aliases);
+        self.push(accesses, Action::External { reads: read_slots, writes: write_slots, call });
         Ok(())
     }
 

@@ -114,8 +114,14 @@ pub(crate) enum Attr {
     Type(TypeId),
     Array(Vec<AttrId>),
     Dict(Vec<(String, AttrId)>),
-    /// `array<i64: ...>`, or a list of integers inside another attribute.
-    Integers(Vec<i64>),
+    /// `array<T: ...>` dense typed array with element type `ty` and little-endian element bytes.
+    DenseArray { ty: TypeId, bytes: Vec<u8> },
+    /// `#stablehlo.output_operand_alias<output_tuple_indices = [...], operand_index = N, operand_tuple_indices = [...]>`
+    OutputOperandAlias {
+        output_tuple_indices: Vec<i64>,
+        operand_index: i64,
+        operand_tuple_indices: Vec<i64>,
+    },
     Dense(Dense),
     Mesh { axes: Vec<AttrId>, device_ids: Vec<i64> },
     MeshAxis { name: String, size: i64 },

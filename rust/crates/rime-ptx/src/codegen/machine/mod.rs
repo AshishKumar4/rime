@@ -616,11 +616,11 @@ impl OpBufferMask {
 /// Instructions that propagate a base address without inspecting its value: sums, differences,
 /// copies, selects between addresses, and a product added to an address.
 fn ptr_goes_on(op: &Op) -> bool {
-    use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MovB64, MovU64, SelpB64, SubU64};
+    use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MadWideU32, MovB64, MovU64, SelpB64, SubU64};
     matches!(
         op.inst,
         PtxInst::Scalar {
-            op: AddU64 | SubU64 | MovU64 | MovB64 | CvtaGlobalU64 | MadLoU64 | SelpB64,
+            op: AddU64 | SubU64 | MovU64 | MovB64 | CvtaGlobalU64 | MadLoU64 | MadWideU32 | SelpB64,
             ..
         }
     )
@@ -1109,8 +1109,8 @@ impl<'a> Program<'a> {
                     (if b_off { a & PTR_PROVENANCE_MASK } else { 0 })
                         | (if (a_off && b_off) || ptr_diff { MAY_OFFSET_BIT } else { 0 })
                 }
-                // `mad.lo.u64 d, a, b, c`: `a * b` is always an offset, so provenance follows `c`.
-                PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of_one(held, op.srcs[2]),
+                // `mad.{lo.u64,wide.u32} d, a, b, c`: `a * b` is always an offset, so provenance follows `c`.
+                PtxInst::Scalar { op: ScalarOp::MadLoU64 | ScalarOp::MadWideU32, .. } => of_one(held, op.srcs[2]),
                 // `ptr + ptr` is never a valid address, so an operand's pointer provenance flows
                 // through `add.u64` only when the other operand may be an offset.
                 PtxInst::Scalar { op: ScalarOp::AddU64, .. } => {
@@ -1349,7 +1349,7 @@ impl<'a> Program<'a> {
                     .fold(0, |bits, reg| bits | held[place[*reg as usize]])
             };
             looks |= match &op.inst {
-                PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(&op.srcs[..2]),
+                PtxInst::Scalar { op: ScalarOp::MadLoU64 | ScalarOp::MadWideU32, .. } => of(&op.srcs[..2]),
                 PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(&op.srcs[2..]),
                 _ if ptr_goes_on(op) => 0,
                 _ => of(&op.srcs) | of(&op.decides),
@@ -3505,7 +3505,7 @@ impl<'a> Machine<'a> {
             }
             PtxInst::Store { space: Space::SharedCluster, ty, addr, src } => {
                 self.decide(op, warp, mask)?;
-                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
+                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src), false)?;
             }
             PtxInst::AtomSharedAddU32 { dst, addr, .. } => {
                 self.decide(op, warp, mask)?;
@@ -4296,21 +4296,42 @@ impl<'a> Machine<'a> {
     }
 
     /// The lanes of `mask` store `src`, `bytes` each, into cluster peer shared memory at `mapa`-mapped `addr`.
-    fn shared_cluster_store(&mut self, place_cw: (usize, usize), pc: usize, mask: u32, bytes: u32, args: (&Addr<u32>, &[Operand<u32>])) -> Step<()> {
+    fn shared_cluster_store(
+        &mut self,
+        place_cw: (usize, usize),
+        pc: usize,
+        mask: u32,
+        bytes: u32,
+        args: (&Addr<u32>, &[Operand<u32>]),
+        known_vals: bool,
+    ) -> Step<()> {
         let ((c, w), (addr, src)) = (place_cw, args);
         let total = bytes * src.len() as u32;
         if let Some(tally) = self.tally.as_deref_mut() {
             tally.shared(u64::from(total) * u64::from(mask.count_ones()));
         }
         let access = self.access(c, w, mask);
+        let mut vals = Vec::with_capacity(src.len());
         for lane in lanes(mask) {
-            let (peer, at) = self.cluster_addr((c, w, lane), addr)?;
+            let place = (c, w, lane);
+            let (peer, at) = self.cluster_addr(place, addr)?;
             if peer != c {
                 self.ctas[c].warps[w].touch_cluster(1 << lane);
             }
             self.check_aligned(at, total)?;
             let by = self.agent(c, w, lane, Proxy::Generic);
-            self.shared_write(peer, by, (at, total), access.by_lane(lane), None, Val::unknown(pc))?;
+            if known_vals {
+                vals.clear();
+                vals.extend(src.iter().map(|s| self.operand(place, s)));
+                let span = self.shared_span(at, total)?;
+                self.check_write(peer, by, (at, total), None)?;
+                let val = |word: usize| store_word(&vals, bytes, at, word - at as usize / 4);
+                for part in parts(span, bytes_in(at, total), lane as u8) {
+                    self.put(peer, &part, access.class, None, val);
+                }
+            } else {
+                self.shared_write(peer, by, (at, total), access.by_lane(lane), None, Val::unknown(pc))?;
+            }
         }
         Ok(())
     }
@@ -5189,9 +5210,9 @@ impl<'a> Machine<'a> {
                     regs.note_uniform(*dst);
                 }
             }
-            PtxInst::Unpack { dst, src } => {
+            PtxInst::Unpack { wide, dst, src } => {
                 let regs = &mut self.ctas[c].warps[w].regs;
-                let bits = 32 / dst.len() as u32;
+                let bits = (if *wide { 64 } else { 32 }) / dst.len() as u32;
                 let low = (1u64 << bits) - 1;
                 let same = regs.same(*src, mask);
                 let vals: [Val; LANES] = std::array::from_fn(|lane| regs.get(*src, lane));
@@ -5214,9 +5235,9 @@ impl<'a> Machine<'a> {
                     self.followers.same(warp, reg, mask);
                 }
             }
-            PtxInst::Pack { dst, srcs } => {
+            PtxInst::Pack { wide, dst, srcs } => {
                 let regs = &mut self.ctas[c].warps[w].regs;
-                let bits = 32 / srcs.len() as u32;
+                let bits = (if *wide { 64 } else { 32 }) / srcs.len() as u32;
                 let same: Option<Vec<Val>> = srcs.iter().map(|reg| regs.same(*reg, mask)).collect();
                 if let Some(parts) = same {
                     regs.fill(*dst, mask, packed(parts.into_iter(), bits));
@@ -5348,7 +5369,7 @@ impl<'a> Machine<'a> {
                 self.shared_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
             }
             PtxInst::Store { space: Space::SharedCluster, ty, addr, src } => {
-                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
+                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src), true)?;
             }
             PtxInst::Store { space: Space::Param, .. } => return Err("parameters are read-only".into()),
             PtxInst::AtomSharedAddU32 { dst, addr, src } => {

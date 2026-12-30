@@ -691,7 +691,7 @@ impl WsRing<'_> {
     }
 
     fn side(&self, role: WsRole) -> Ring {
-        Ring::WarpSpecialized(WsSide {
+        Ring::WarpSpecialized(Box::new(WsSide {
             stages: self.stages,
             stride: self.stride,
             full: self.full.into(),
@@ -707,7 +707,7 @@ impl WsRing<'_> {
                     full: turns.full.map(Into::into),
                 })),
             role,
-        })
+        }))
     }
 
     /// A producer's walk of the K steps (loop `k_loop`, leaving to `done`): each step waits for its slot's empty
@@ -2952,7 +2952,9 @@ fn emit_ring_rejoin_dealloc(body: &mut Vec<String>, cluster_sync: bool, cta_mod:
 }
 
 /// The K96 instructions issue eight times per complete group of three
-/// K stages. The emitter and the cost model share the admission rule.
+/// K stages. Because each triple holds two stages simultaneously across
+/// the K-boundary, pipelined TMA overlap (`LoadsInFlight`) requires at
+/// least three ring stages. The emitter and cost model share this rule.
 pub(crate) fn k96_triples(target: TargetSm, req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool) -> bool {
     use super::plan::GemmKernelKind;
     matches!(target, TargetSm::Sm103a)
@@ -2963,7 +2965,7 @@ pub(crate) fn k96_triples(target: TargetSm, req: GemmPlanRequest, plan: GemmLaun
         && !b_kn
         && plan.swizzle == SwizzleMode::B128
         && plan.tile_k == 256
-        && plan.stages >= 2
+        && plan.stages >= 3
 }
 
 /// Family-specific configuration driving the ONE unified Blackwell 256-thread 3-role `RingPipeline`.
@@ -4690,7 +4692,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_par", "%r_epar", "%r_turn", "%r_tpar", "%r_tcnt", "%r_di", "%r_mt", "%r_nt",
                 "%r_arow", "%r_dcol", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_koff", "%r_off",
                 "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row", "%r_sbase", "%r_bbase",
-                "%r_boff", "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_lrow", "%r_grow",
+                "%r_boff", "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow", "%r_grow",
                 "%r_wbase", "%r_tcol", "%r_gcol", "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks",
                 "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit",
                 "%r_sf_r16", "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot",
@@ -4703,7 +4705,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
@@ -4743,11 +4745,12 @@ fn build_ws_tcgen05_kernel(
     }
     if residual2 {
         reg_decls.push(PtxRegDecl::named(
+            PtxType::B32,
+            &["%r_tmem_sfa1", "%r_tmem_sfb1"],
+        ));
+        reg_decls.push(PtxRegDecl::named(
             PtxType::U32,
-            &[
-                "%r_sbase1", "%r_arow1", "%r_bcol1", "%r_dcol1",
-                "%r_m2", "%r_n2", "%r_tmem_sfa1", "%r_tmem_sfb1",
-            ],
+            &["%r_sbase1", "%r_arow1", "%r_bcol1", "%r_dcol1", "%r_m2", "%r_n2"],
         ));
         reg_decls.push(PtxRegDecl::named(PtxType::B64, &["%rd_da1", "%rd_db1"]));
     }
@@ -6373,7 +6376,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_sp_sz", "%r_sstart", "%r_send", "%r_t", "%r_sbase", "%r_bbase", "%r_boff",
                 "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_koff", "%r_off", "%r_el", "%r_lr", "%r_lc", "%r_lt",
                 "%r_gc", "%r_gt", "%r_val", "%r_soff", "%r_dst", "%r_remk", "%r_src_row",
-                "%r_da", "%r_db", "%r_lrow", "%r_grow", "%r_wbase", "%r_tcol", "%r_gcol",
+                "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow", "%r_grow", "%r_wbase", "%r_tcol", "%r_gcol",
                 "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks", "%r_kblk", "%r_kb_lo", "%r_kb_hi",
                 "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit", "%r_sf_r16",
                 "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot", "%r_sf_ch",
@@ -6382,7 +6385,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
