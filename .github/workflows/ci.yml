@@ -763,9 +763,9 @@ jobs:
           import rime
 
           topo = topologies.get_topology_desc("b300:2", platform="rime_cuda")
-          assert len(topo.devices) == 2 and topo.platform == "rime_cuda", (topo.platform, topo.devices)
+          assert len(topo.devices) == 2 and all(d.platform == "rime_cuda" for d in topo.devices), topo.devices
           topo_rt = topologies.TopologyDescription.deserialize(topo.serialize())
-          assert len(topo_rt.devices) == 2 and topo_rt.platform == "rime_cuda"
+          assert len(topo_rt.devices) == 2 and all(d.platform == "rime_cuda" for d in topo_rt.devices), topo_rt.devices
           mesh = Mesh(np.array(topo.devices), ("tp",))
           sh_row = NamedSharding(mesh, P("tp", None))
           sh_col = NamedSharding(mesh, P(None, "tp"))
@@ -787,7 +787,7 @@ jobs:
           assert cost["flops"] > 0 and cost["model_flops"] > 0, cost
           mp = rime.memory_plan(compiled)
           assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
-          assert any(s.collective == "AllReduce" for s in mp.steps), [s.collective for s in mp.steps]
+          assert any(s.collective == "all_reduce" for s in mp.steps), [s.collective for s in mp.steps]
           print("PJRT_CUDA_OFFLINE_AOT_OK", len(mp.steps), cost["flops"])
           PY
           # A C++ program of the headers alone loads the wheel's librime_xla.so, as XLA:GPU does.

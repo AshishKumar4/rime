@@ -673,6 +673,25 @@ struct FoldCache {
     regs: HashMap<(u64, usize, Index, u64), String>,
 }
 
+/// Maps each counter of `dims` onto a chained reverse div/rem expression over `flat_dim` so
+/// `Index::joined` rejoins arbitrary N-D linear combinations (`2-D`, `3-D` `[2, 2, 64]`, etc.)
+/// back to `Index::dim(flat_dim)`.
+fn chained_unravel(flat_dim: usize, dims: &[u64], flat_extents: &[u64]) -> Vec<Index> {
+    let mut map = vec![Index::default(); dims.len()];
+    let mut cur = Index::dim(flat_dim);
+    for (i, &d) in dims.iter().enumerate().rev() {
+        if d <= 1 {
+            map[i] = Index::constant(0);
+        } else if i == 0 || dims[..i].iter().all(|&prev| prev <= 1) {
+            map[i] = cur.clone().over(flat_extents);
+        } else {
+            map[i] = cur.clone().rem(d, flat_extents);
+            cur = cur.div(d, flat_extents);
+        }
+    }
+    map
+}
+
 fn canonicalize_flat_index(
     at: &Index,
     start: usize,
@@ -690,6 +709,7 @@ fn canonicalize_flat_index(
         },
         flat_extents,
     )
+    .over(flat_extents)
 }
 
 impl FoldCache {
@@ -1428,8 +1448,8 @@ impl<'a> Body<'a> {
         let mut flat_extents = Vec::with_capacity(fold_first + 1);
         flat_extents.extend_from_slice(&part.dims);
         flat_extents.push(extent);
-        let fold_map = Index::dim(fold_first).unravel(&fold.dims, &flat_extents);
-        let then_map = Index::dim(fold_first).unravel(&fold.then, &flat_extents);
+        let fold_map = chained_unravel(fold_first, &fold.dims, &flat_extents);
+        let then_map = chained_unravel(fold_first, &fold.then, &flat_extents);
         let fold_loads = fold_preissue_loads(part, fold, &fold_needs, &held_dep);
         let then_loads = then_preissue_loads(part, then_roots, &then_needs);
         let mut fold_preissue_half_regs = 0u64;

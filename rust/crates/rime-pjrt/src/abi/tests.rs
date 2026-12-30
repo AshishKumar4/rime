@@ -1251,19 +1251,7 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
             attr_args.struct_size = size_of::<PJRT_DeviceDescription_Attributes_Args>();
             attr_args.device_description = desc;
             assert_eq!(outcome(CUDA_API.0.DeviceDescription_Attributes.unwrap()(&raw mut attr_args)), Ok(()));
-            let mut out = HashMap::new();
-            for prop in list(attr_args.attributes, attr_args.num_attributes) {
-                let key = string(prop.name, prop.name_size);
-                let (i, s) = if prop.type_ == PJRT_NamedValue_kInt64 {
-                    (prop.value.int64_value, String::new())
-                } else if prop.type_ == PJRT_NamedValue_kString {
-                    (0, string(prop.value.string_value, prop.value_size))
-                } else {
-                    (0, String::new())
-                };
-                out.insert(key, (prop.type_, i, s));
-            }
-            out
+            decode_named_attrs(attr_args.attributes, attr_args.num_attributes)
         }
     };
 
@@ -1362,25 +1350,7 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
             a.struct_size = size_of::<PJRT_TopologyDescription_Attributes_Args>();
             a.topology = topo;
             assert_eq!(outcome(CUDA_API.0.TopologyDescription_Attributes.unwrap()(&raw mut a)), Ok(()));
-            list(a.attributes, a.num_attributes)
-                .iter()
-                .map(|attr| {
-                    let key = std::str::from_utf8(list(attr.name.cast::<u8>(), attr.name_size))
-                        .unwrap()
-                        .to_owned();
-                    let (i, s) = match attr.type_ {
-                        PJRT_NamedValue_kInt64 => (attr.value.int64_value, String::new()),
-                        PJRT_NamedValue_kString => (
-                            0,
-                            std::str::from_utf8(list(attr.value.string_value.cast::<u8>(), attr.value_size))
-                                .unwrap()
-                                .to_owned(),
-                        ),
-                        _ => (0, String::new()),
-                    };
-                    (key, (attr.type_, i, s))
-                })
-                .collect()
+            decode_named_attrs(a.attributes, a.num_attributes)
         }
     };
     let slice_opts = [int_opt("num_slices", 2), int_opt("devices_per_slice", 4)];
@@ -1408,6 +1378,42 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
     )
     .expect_err("conflicting device count and num_slices * devices_per_slice must fail");
     assert_eq!(bad_slices.code, crate::Code::InvalidArgument);
+    let bad_override = Target::cuda_offline(
+        "b300:2",
+        &[
+            ("num_devices".into(), Value::Integer(8)),
+            ("num_slices".into(), Value::Integer(2)),
+            ("devices_per_slice".into(), Value::Integer(4)),
+        ],
+    )
+    .expect_err("num_devices must not silently overwrite explicit spec count");
+    assert_eq!(bad_override.code, crate::Code::InvalidArgument);
+    let bad_spec_opt = Target::cuda_offline("b300:2", &[("num_devices".into(), Value::Integer(4))])
+        .expect_err("conflicting spec count and num_devices must fail");
+    assert_eq!(bad_spec_opt.code, crate::Code::InvalidArgument);
+}
+
+unsafe fn decode_named_attrs(
+    attrs: *const PJRT_NamedValue,
+    num_attrs: usize,
+) -> HashMap<String, (PJRT_NamedValue_Type, i64, String)> {
+    let mut out = HashMap::new();
+    // SAFETY: caller provides a valid PJRT_NamedValue slice of length `num_attrs`.
+    for prop in unsafe { list(attrs, num_attrs) } {
+        // SAFETY: each attribute's name and string value slice is valid for its reported length.
+        let key = unsafe { string(prop.name, prop.name_size) };
+        let (i, s) = if prop.type_ == PJRT_NamedValue_kInt64 {
+            // SAFETY: union variant matches `PJRT_NamedValue_kInt64`.
+            (unsafe { prop.value.int64_value }, String::new())
+        } else if prop.type_ == PJRT_NamedValue_kString {
+            // SAFETY: union variant matches `PJRT_NamedValue_kString`.
+            (0, unsafe { string(prop.value.string_value, prop.value_size) })
+        } else {
+            (0, String::new())
+        };
+        out.insert(key, (prop.type_, i, s));
+    }
+    out
 }
 
 fn int_opt(name: &'static str, value: i64) -> PJRT_NamedValue {
