@@ -39,7 +39,11 @@ fn repeatable(action: &Action) -> bool {
             !matches!(what.kind, Kind::AllReduce(_) | Kind::ReduceScatter { .. })
                 || shapes.iter().all(|shape| shape.element.is_integer())
         }
-        Action::Define(_) | Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier => false,
+        Action::Define(_)
+        | Action::Loop { .. }
+        | Action::Transfer { .. }
+        | Action::CustomCall(_)
+        | Action::Barrier => false,
     }
 }
 
@@ -497,7 +501,10 @@ fn order_for_memory(
         let is_exchange = !accesses.links[nth].is_empty();
         let expanding = alloc[nth] > freed_static[nth]
             && !is_exchange
-            && !matches!(steps[nth].action, Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier)
+            && !matches!(
+                steps[nth].action,
+                Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) | Action::Barrier
+            )
             && steps[nth].writes.iter().all(|&t| is_own(&root(t)));
         if expanding
             && let Some(earliest) = succs[nth].iter().map(|&s| demand[s]).min()
@@ -574,7 +581,7 @@ fn order_for_memory(
 
 fn has_transfer(step: &Step) -> bool {
     match &step.action {
-        Action::Transfer { .. } => true,
+        Action::Transfer { .. } | Action::CustomCall(_) => true,
         Action::Loop { steps, .. } => steps.iter().any(has_transfer),
         _ => false,
     }
@@ -625,7 +632,10 @@ fn order_exchanges(
     let mut prefetch_only = vec![false; n];
     for nth in (0..n).rev() {
         if is_exchange[nth]
-            || matches!(steps[nth].action, Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier)
+            || matches!(
+                steps[nth].action,
+                Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) | Action::Barrier
+            )
             || succs[nth].is_empty()
         {
             continue;
@@ -847,7 +857,10 @@ impl Times {
             let made = |tensor: &usize| is_own(tensor) && wrote(tensor).len() == 1 && !accesses.read(*tensor).contains(&nth);
             // A receive consumes the next message even if its value is used
             // twice. Its send and every step that depends on it stay ordered.
-            early[nth] = !matches!(step.action, Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier)
+            early[nth] = !matches!(
+                step.action,
+                Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) | Action::Barrier
+            )
                 && latest[nth] - soonest[nth] > 2.0 * takes[nth]
                 && step.writes.iter().all(made)
                 && step.reads.iter().all(|tensor| wrote(tensor).iter().filter(|by| **by < nth).all(|by| early[*by]));

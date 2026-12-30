@@ -69,6 +69,13 @@ impl MemoryTracker {
         s.workspace_live = s.workspace_live.saturating_sub(bytes);
     }
 
+    pub(crate) fn clear_peaks(&self) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.pool_peak = s.pool_live;
+        s.workspace_peak = s.workspace_live;
+        s.total_peak = s.pool_live.saturating_add(s.workspace_live);
+    }
+
     pub(crate) fn snapshot(&self) -> WorkspaceMemory {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         WorkspaceMemory {

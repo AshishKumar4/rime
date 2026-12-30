@@ -15,6 +15,7 @@
 //!
 //! Nothing unwinds into C: a panic becomes an error.
 
+pub mod ffi;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -707,13 +708,21 @@ impl ClientHandle {
     }
 }
 
+struct ExecuteContextHandle {
+    ctx: Arc<ffi::ExecutionContext>,
+}
+
 impl BufferHandle {
-    /// Its handle on `device`, in whichever of `memories` it is in.
-    fn give(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
-        let memory = memories[buffer.space() as usize];
+    fn give_in_memory(buffer: Buffer, device: *mut PJRT_Device, memory: *mut PJRT_Memory) -> *mut PJRT_Buffer {
         let dims: Vec<i64> = buffer.shape().dims.iter().map(|size| *size as i64).collect();
         let minor_to_major = (0..dims.len() as i64).rev().collect();
         Box::into_raw(Box::new(Self { buffer, device, memory, dims, minor_to_major })).cast()
+    }
+
+    /// Its handle on `device`, in whichever of `memories` it is in.
+    fn give(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
+        let memory = memories[buffer.space() as usize];
+        Self::give_in_memory(buffer, device, memory)
     }
 }
 
@@ -1181,6 +1190,89 @@ unsafe extern "C" fn topology_create<P: Plugin>(
     }
 }
 
+/// Resolves `(device_id, space)` for a buffer creation API accepting either `memory`, `device`, or
+/// both, verifying client ownership and device/memory consistency.
+unsafe fn resolve_buffer_target(
+    client: &ClientHandle,
+    device: *mut PJRT_Device,
+    memory: *mut PJRT_Memory,
+    what: &str,
+) -> Result<(i64, Space), Error> {
+    // SAFETY: caller provides valid handles or null per PJRT contract.
+    unsafe {
+        let (of, dev_id, space) = if memory.is_null() {
+            let dev: &DeviceHandle = behind(device)?;
+            (dev.client()?, dev.id, Space::Device)
+        } else {
+            let mem: &MemoryHandle = behind(memory)?;
+            if !device.is_null() {
+                let dev: &DeviceHandle = behind(device)?;
+                if !Arc::ptr_eq(dev.client()?, &mem.client) || dev.id != mem.device {
+                    return Err(Error::invalid(format!("{what} memory does not belong to the given device")));
+                }
+            }
+            (&mem.client, mem.device, mem.space)
+        };
+        if !Arc::ptr_eq(of, &client.client) {
+            return Err(Error::invalid(format!("{what} is to be made on a device of another client")));
+        }
+        Ok((dev_id, space))
+    }
+}
+
+/// Validates a device buffer's `(element_type, dims, optional device_layout)` and returns its
+/// `(Shape, byte_size)`, requiring canonical row-major layout whenever a layout is supplied.
+unsafe fn validate_device_shape(
+    element_type: PJRT_Buffer_Type,
+    dims_ptr: *const i64,
+    num_dims: usize,
+    layout: *const PJRT_Buffer_MemoryLayout,
+) -> Result<(Shape, usize), Error> {
+    // SAFETY: caller provides `dims_ptr` of `num_dims` elements and null or valid `layout`.
+    unsafe {
+        let element = Element::from_code(element_type)
+            .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {element_type}")))?;
+        let dims = elements(dims_ptr, num_dims)?.iter().map(|size| u64::try_from(*size));
+        let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
+        if !layout.is_null()
+            && let LayoutStrides::Custom(strides) = layout_strides(layout, element, &dims)?
+            && !is_dense_row_major_strides(element, &dims, strides.as_ref())
+        {
+            return Err(Error::unimplemented("buffers on a device that are not stored by rows"));
+        }
+        let bytes = dims.iter().try_fold(element.bytes(), |n, size| n.checked_mul(usize::try_from(*size).ok()?));
+        let bytes = bytes.filter(|bytes| isize::try_from(*bytes).is_ok());
+        let bytes = bytes.ok_or_else(|| Error::invalid(format!("a buffer of {dims:?} is larger than memory can be")))?;
+        Ok((Shape { element, dims }, bytes))
+    }
+}
+
+fn named_value_to_ffi_attr(value: Value) -> crate::program::FfiAttr {
+    use crate::program::FfiAttr;
+    match value {
+        Value::Text(s) => FfiAttr::String(s),
+        Value::Integer(v) => FfiAttr::Scalar { element: Element::S64, bytes: v.to_le_bytes().to_vec() },
+        Value::Integers(vs) => {
+            let count = vs.len();
+            let mut bytes = Vec::with_capacity(count * 8);
+            for v in vs {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            FfiAttr::Array { element: Element::S64, count, bytes }
+        }
+        Value::Float(v) => FfiAttr::Scalar { element: Element::F32, bytes: v.to_le_bytes().to_vec() },
+        Value::Bool(v) => FfiAttr::Scalar { element: Element::Pred, bytes: vec![u8::from(v)] },
+    }
+}
+
+fn as_ffi_handler(ptr: *mut c_void) -> Option<XLA_FFI_Handler> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller passed a C function pointer matching `XLA_FFI_Handler`.
+    Some(unsafe { std::mem::transmute::<*mut c_void, XLA_FFI_Handler>(ptr) })
+}
+
 /// Finds a device by its number.
 fn lookup(client: &ClientHandle, id: c_int) -> Result<*mut PJRT_Device, Error> {
     client.place(id.into()).map(|(device, _)| device)
@@ -1312,78 +1404,50 @@ functions! {
 
     fn client_buffer_from_host(args: PJRT_Client_BufferFromHostBuffer_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        let (of, device, space) = if (*args).memory.is_null() {
-            let device: &DeviceHandle = behind((*args).device)?;
-            (device.client()?, device.id, Space::Device)
-        } else {
-            let memory: &MemoryHandle = behind((*args).memory)?;
-            (&memory.client, memory.device, memory.space)
-        };
-        if !Arc::ptr_eq(of, &client.client) {
-            return Err(Error::invalid("a buffer is to be made on a device of another client"));
-        }
-        let element = Element::from_code((*args).type_)
-            .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {}", (*args).type_)))?;
-        let dims = elements((*args).dims, (*args).num_dims)?.iter().map(|size| u64::try_from(*size));
-        let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
-        if !(*args).device_layout.is_null()
-            && let LayoutStrides::Custom(strides) = layout_strides((*args).device_layout, element, &dims)?
-            && !is_dense_row_major_strides(element, &dims, strides.as_ref())
-        {
-            return Err(Error::unimplemented("buffers on a device that are not stored by rows"));
-        }
-        let bytes = dims.iter().try_fold(element.bytes(), |n, size| n.checked_mul(usize::try_from(*size).ok()?));
-        let bytes = bytes.filter(|bytes| isize::try_from(*bytes).is_ok());
-        let bytes = bytes.ok_or_else(|| Error::invalid(format!("a buffer of {dims:?} is larger than memory can be")))?;
+        let (device, space) = resolve_buffer_target(client, (*args).device, (*args).memory, "a buffer")?;
+        let (shape, bytes) = validate_device_shape((*args).type_, (*args).dims, (*args).num_dims, (*args).device_layout)?;
         let strides = elements((*args).byte_strides, (*args).num_byte_strides)?;
         let mut held = Vec::new();
         let data = (*args).data.cast::<u8>();
-        let content = if strides.is_empty() || is_row_major_contiguous(element, &dims, strides) {
+        let content = if strides.is_empty() || is_row_major_contiguous(shape.element, &shape.dims, strides) {
             elements(data, bytes)?
         } else {
             held = crate::eval::zeroed(bytes)?;
             if bytes > 0 {
                 present(data)?;
             }
-            strided((element, &dims), strides, |at, there, count| {
+            strided((shape.element, &shape.dims), strides, |at, there, count| {
                 // The caller's strides lead from `data` to each of its elements.
                 held[at..at + count].copy_from_slice(slice::from_raw_parts(data.offset(there), count));
             })?;
             &held
         };
-        let buffer = client.client.buffer(device, space, Shape { element, dims }, content)?;
+        let buffer = client.client.buffer(device, space, shape, content)?;
         drop(held);
         (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
         // The content was copied, so the caller's is no longer needed.
         (*args).done_with_host_buffer = give_event(Event::over(Ok(())));
     }
 
+    fn client_create_uninitialized_buffer(args: PJRT_Client_CreateUninitializedBuffer_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        let (device, space) = resolve_buffer_target(client, (*args).device, (*args).memory, "a buffer")?;
+        let (shape, _) = validate_device_shape(
+            (*args).shape_element_type,
+            (*args).shape_dims,
+            (*args).shape_num_dims,
+            (*args).shape_layout,
+        )?;
+        let buffer = client.client.uninitialized(device, space, shape)?;
+        (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
+    }
+
     fn client_view(args: PJRT_Client_CreateViewOfDeviceBuffer_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        let memory = field(args, offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, memory), |args| &args.memory);
-        let (of, device, space) = match memory.filter(|memory| !memory.is_null()) {
-            Some(memory) => {
-                let memory: &MemoryHandle = behind(memory)?;
-                (&memory.client, memory.device, memory.space)
-            }
-            None => {
-                let device: &DeviceHandle = behind((*args).device)?;
-                (device.client()?, device.id, Space::Device)
-            }
-        };
-        if !Arc::ptr_eq(of, &client.client) {
-            return Err(Error::invalid("a view is to be made on a device of another client"));
-        }
-        let element = Element::from_code((*args).element_type)
-            .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {}", (*args).element_type)))?;
-        let dims = elements((*args).dims, (*args).num_dims)?.iter().map(|size| u64::try_from(*size));
-        let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
-        if !(*args).layout.is_null()
-            && let LayoutStrides::Custom(strides) = layout_strides((*args).layout, element, &dims)?
-            && !is_dense_row_major_strides(element, &dims, strides.as_ref())
-        {
-            return Err(Error::unimplemented("views of memory on a device that is not stored by rows"));
-        }
+        let memory = field(args, offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, memory), |args| &args.memory)
+            .unwrap_or(null_mut());
+        let (device, space) = resolve_buffer_target(client, (*args).device, memory, "a view")?;
+        let (shape, _) = validate_device_shape((*args).element_type, (*args).dims, (*args).num_dims, (*args).layout)?;
         present((*args).device_buffer_ptr)?;
         let at = (*args).device_buffer_ptr.expose_provenance();
         // The caller's callback, with what it gave, once nothing here holds its memory.
@@ -1396,7 +1460,7 @@ functions! {
         });
         let address = at as u64;
         let stream = u64::try_from((*args).stream).ok().filter(|stream| *stream != 0);
-        let buffer = client.client.view((device, space), Shape { element, dims }, address, (release, stream))?;
+        let buffer = client.client.view((device, space), shape, address, (release, stream))?;
         (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
     }
 
@@ -1470,6 +1534,12 @@ functions! {
 
     fn topology_attributes(args: PJRT_TopologyDescription_Attributes_Args) {
         ((*args).attributes, (*args).num_attributes) = (null(), 0);
+    }
+
+    fn topology_memory_space_kind_ids(args: PJRT_TopologyDescription_GetMemorySpaceKindIds_Args) {
+        static KIND_IDS: [c_int; 2] = [Space::ALL[0] as c_int, Space::ALL[1] as c_int];
+        let _: &TopologyHandle = behind((*args).topology)?;
+        ((*args).memory_space_kind_ids, (*args).num_memory_space_kind_ids) = (KIND_IDS.as_ptr(), KIND_IDS.len());
     }
 
     fn offline_compile(args: PJRT_Compile_Args) {
@@ -1555,6 +1625,11 @@ functions! {
         ((*args).peak_bytes_reserved, (*args).peak_bytes_reserved_is_set) = known(reserved.map(|(_, most)| most))?;
         ((*args).bytes_reservable_limit_is_set, (*args).largest_free_block_bytes_is_set) = (false, false);
         ((*args).peak_allocated_bytes, (*args).peak_allocated_bytes_is_set) = known(peak_allocated)?;
+    }
+
+    fn device_clear_memory_stats(args: PJRT_Device_ClearMemoryStats_Args) {
+        let device: &DeviceHandle = behind((*args).device)?;
+        device.client()?.backend().clear_memory_stats(device.id)?;
     }
 
     fn device_memories(args: PJRT_Device_AddressableMemories_Args) {
@@ -1751,13 +1826,32 @@ functions! {
         }
         let keep = option!(non_donatable_input_indices).zip(option!(num_non_donatable_input_indices));
         let keep = keep.map_or(Ok(&[][..]), |(first, count)| elements(first, count))?;
+        let base_ctx = match option!(context).filter(|ptr| !ptr.is_null()) {
+            Some(ptr) => Some(Arc::clone(&behind::<_, ExecuteContextHandle>(ptr)?.ctx)),
+            None => None,
+        };
+        let custom_opts = match option!(custom_options).zip(option!(num_custom_options)) {
+            Some((ptr, n)) if n > 0 => Some(
+                self::options(ptr, n)?
+                    .into_iter()
+                    .map(|(k, v)| (k, named_value_to_ffi_attr(v)))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        };
+        let exec_ctx = match (base_ctx, custom_opts) {
+            (Some(ctx), Some(opts)) => Some(ctx.with_custom_options(opts)?),
+            (Some(ctx), None) => Some(ctx),
+            (None, Some(opts)) => Some(ffi::ExecutionContext::from_custom_options(opts)?),
+            (None, None) => None,
+        };
         // Before the program takes any argument over.
         let lists = elements((*args).output_lists, count)?;
         if !loaded.executable.outputs().is_empty() {
             lists.iter().try_for_each(|list| present(*list))?;
         }
         let places = loaded.devices.iter().copied().zip(loaded.memories.iter().copied());
-        let outputs = loaded.executable.execute_with(invocation, &buffers, keep, &transfers)?;
+        let outputs = loaded.executable.execute_with(invocation, &buffers, keep, &transfers, exec_ctx)?;
         for (nth, ((results, done), place)) in outputs.into_iter().zip(places).enumerate() {
             for (result, buffer) in results.into_iter().enumerate() {
                 lists[nth].add(result).write(BufferHandle::give(buffer, place));
@@ -1913,11 +2007,12 @@ functions! {
     }
 
     fn context_create(args: PJRT_ExecuteContext_Create_Args) {
-        (*args).context = Box::into_raw(Box::new(0u8)).cast();
+        let handle = ExecuteContextHandle { ctx: Arc::new(ffi::ExecutionContext::new()) };
+        (*args).context = Box::into_raw(Box::new(handle)).cast();
     }
 
     fn context_destroy(args: PJRT_ExecuteContext_Destroy_Args) {
-        drop_handle::<_, u8>((*args).context);
+        drop_handle::<_, ExecuteContextHandle>((*args).context);
     }
 
     // --- buffers --------------------------------------------------------------------------------
@@ -2092,6 +2187,70 @@ functions! {
 
     fn buffer_let_go(args: PJRT_Buffer_DecreaseExternalReferenceCount_Args) {
         behind::<_, BufferHandle>((*args).buffer)?.buffer.let_go()?;
+    }
+
+    fn buffer_bitcast(args: PJRT_Buffer_Bitcast_Args) {
+        let src: &BufferHandle = behind((*args).buffer)?;
+        let (shape, _) = validate_device_shape((*args).element_type, (*args).dims, (*args).num_dims, (*args).device_layout)?;
+        let out = src.buffer.bitcast(shape)?;
+        (*args).out_buffer = BufferHandle::give_in_memory(out, src.device, src.memory);
+    }
+
+    // --- FFI & GPU custom call extensions -------------------------------------------------------
+
+    fn ffi_type_register(args: PJRT_FFI_Type_Register_Args) {
+        let name = text((*args).type_name, (*args).type_name_size)?;
+        let deleter = if (*args).type_info.is_null() { None } else { (*(*args).type_info).deleter };
+        (*args).type_id = ffi::register_type(&name, (*args).type_id, deleter)?;
+    }
+
+    fn ffi_user_data_add(args: PJRT_FFI_UserData_Add_Args) {
+        let ctx: &ExecuteContextHandle = behind((*args).context)?;
+        ctx.ctx.insert_user_data((*args).user_data.type_id, (*args).user_data.data)?;
+    }
+
+    fn ffi_register_handler(args: PJRT_FFI_Register_Handler_Args) {
+        let name = text((*args).target_name, (*args).target_name_size)?;
+        let platform = ffi::FfiPlatform::parse(&text((*args).platform_name, (*args).platform_name_size)?)?;
+        let execute = as_ffi_handler((*args).handler)
+            .ok_or_else(|| Error::invalid("FFI handler cannot be null"))?;
+        let bundle = XLA_FFI_Handler_Bundle {
+            instantiate: None,
+            prepare: None,
+            initialize: None,
+            execute: Some(execute),
+            record: None,
+        };
+        ffi::register_typed_handler(platform, &name, bundle, (*args).traits as u32)?;
+    }
+
+    fn gpu_register_custom_call(args: PJRT_Gpu_Register_Custom_Call_Args) {
+        let name = text((*args).function_name, (*args).function_name_size)?;
+        let traits = field(args, offset_of!(PJRT_Gpu_Register_Custom_Call_Args, traits), |a| &a.traits).unwrap_or(0);
+        let record_ptr = field(
+            args,
+            offset_of!(PJRT_Gpu_Register_Custom_Call_Args, handler_record),
+            |a| &a.handler_record,
+        )
+        .unwrap_or(null_mut());
+        match (*args).api_version {
+            0 => ffi::register_legacy_handler(ffi::FfiPlatform::Gpu, &name, (*args).handler_execute)?,
+            1 => {
+                let bundle = XLA_FFI_Handler_Bundle {
+                    instantiate: as_ffi_handler((*args).handler_instantiate),
+                    prepare: as_ffi_handler((*args).handler_prepare),
+                    initialize: as_ffi_handler((*args).handler_initialize),
+                    execute: as_ffi_handler((*args).handler_execute),
+                    record: as_ffi_handler(record_ptr),
+                };
+                ffi::register_typed_handler(ffi::FfiPlatform::Gpu, &name, bundle, traits)?;
+            }
+            other => {
+                return Err(Error::unimplemented(format!(
+                    "custom call registration API version {other} (supported: 0 and 1)"
+                )));
+            }
+        }
     }
 
     // --- layouts --------------------------------------------------------------------------------
@@ -2311,11 +2470,22 @@ fn extent(element: Element, dims: &[u64], strides: &[i64]) -> Result<usize, Erro
 // The table
 // ------------------------------------------------------------------------------------------------
 
+static FFI: Constant<PJRT_FFI_Extension> = Constant(PJRT_FFI_Extension {
+    base: PJRT_Extension_Base {
+        struct_size: PJRT_FFI_Extension_STRUCT_SIZE,
+        type_: PJRT_Extension_Type_FFI,
+        next: null_mut(),
+    },
+    type_register: Some(ffi_type_register),
+    user_data_add: Some(ffi_user_data_add),
+    register_handler: Some(ffi_register_handler),
+});
+
 static SHARDINGS: Constant<PJRT_Shardings_Extension> = Constant(PJRT_Shardings_Extension {
     base: PJRT_Extension_Base {
         struct_size: size_of::<PJRT_Shardings_Extension>(),
         type_: PJRT_Extension_Type_Shardings,
-        next: null_mut(),
+        next: (&raw const FFI).cast_mut().cast(),
     },
     PJRT_Shardings_PJRT_Executable_ParameterShardings: Some(shardings_of_parameters),
     PJRT_Shardings_PJRT_Executable_OutputShardings: Some(shardings_of_outputs),
@@ -2336,11 +2506,22 @@ static LAYOUTS: Constant<PJRT_Layouts_Extension> = Constant(PJRT_Layouts_Extensi
     PJRT_Layouts_PJRT_Executable_GetParameterLayouts: Some(layouts_of_parameters),
 });
 
+static GPU_CUSTOM_CALL: Constant<PJRT_Gpu_Custom_Call> = Constant(PJRT_Gpu_Custom_Call {
+    base: PJRT_Extension_Base {
+        struct_size: PJRT_Gpu_Custom_Call_STRUCT_SIZE,
+        type_: PJRT_Extension_Type_Gpu_Custom_Call,
+        next: (&raw const LAYOUTS).cast_mut().cast(),
+    },
+    custom_call: Some(gpu_register_custom_call),
+    custom_call_handles_traits: true,
+    custom_call_handles_record: true,
+});
+
 static STREAMS: Constant<PJRT_Stream_Extension> = Constant(PJRT_Stream_Extension {
     base: PJRT_Extension_Base {
         struct_size: size_of::<PJRT_Stream_Extension>(),
         type_: PJRT_Extension_Type_Stream,
-        next: (&raw const LAYOUTS).cast_mut().cast(),
+        next: (&raw const GPU_CUSTOM_CALL).cast_mut().cast(),
     },
     get_stream: Some(get_stream),
     wait_stream: Some(wait_stream),
@@ -2469,7 +2650,7 @@ pub const fn api<P: Plugin>() -> Api {
         AsyncHostToDeviceTransferManager_AddMetadata: Some(unsupported),
         Client_DmaMap: Some(unsupported),
         Client_DmaUnmap: Some(unsupported),
-        Client_CreateUninitializedBuffer: Some(unsupported),
+        Client_CreateUninitializedBuffer: Some(client_create_uninitialized_buffer),
         Client_UpdateGlobalProcessInfo: Some(client_processes),
         TopologyDescription_Deserialize: Some(topology_deserialize),
         Client_CreateAliasBuffer: Some(unsupported),
@@ -2488,13 +2669,13 @@ pub const fn api<P: Plugin>() -> Api {
         Device_GetAttributes: Some(device_attributes),
         Client_Load: Some(unsupported),
         LoadedExecutable_AddressableDeviceLogicalIds: Some(loaded_logical_ids),
-        Buffer_Bitcast: Some(unsupported),
+        Buffer_Bitcast: Some(buffer_bitcast),
         Error_ForEachPayload: Some(api_error_payloads),
         TopologyDescription_Fingerprint: Some(topology_fingerprint),
         Executable_ParameterMemoryKinds: Some(executable_parameter_memories),
-        Device_ClearMemoryStats: Some(unsupported),
+        Device_ClearMemoryStats: Some(device_clear_memory_stats),
         TopologyDescription_MakeCanonicalShapeForMemorySpace: Some(unsupported),
-        TopologyDescription_GetMemorySpaceKindIds: Some(unsupported),
+        TopologyDescription_GetMemorySpaceKindIds: Some(topology_memory_space_kind_ids),
     })
 }
 

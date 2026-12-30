@@ -2878,3 +2878,105 @@ fn graph_workspace_remap_failure_preserves_bindings_and_pinned_read_lease_exclud
     drop((pinned, other, graph, dst_b, src_b, dst_a, src_a, stream, gpu));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn clear_memory_stats_resets_peaks_and_external_call_runs_between_rebound_graphs() {
+    use std::sync::{Arc, Mutex};
+
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // 1. `Gpu::clear_memory_stats` resets peak pool/total counters to current live occupancy.
+    let base = gpu.zeros(&mut stream, BufferDType::U8, &[1024]).unwrap();
+    let spike = gpu.zeros(&mut stream, BufferDType::U8, &[8192]).unwrap();
+    stream.synchronize().unwrap();
+    drop(spike);
+    let before = gpu.workspace_memory();
+    assert!(before.peak_pool >= 9216 && before.pool_live == 1024);
+    gpu.clear_memory_stats().unwrap();
+    let after = gpu.workspace_memory();
+    assert_eq!((after.pool_live, after.peak_pool, after.peak_total), (1024, 1024, 1024));
+    let held = gpu.pool_held().unwrap();
+    assert_eq!(held.reserved_most, held.reserved);
+    drop(base);
+
+    // 2. `Step::external_call` sandwiched between two CUDA graph segments receives live stream,
+    //    pool, device ordinal, user_context, and relocated buffers across `Graph::rebind`.
+    struct CtxHost(i32);
+    impl rime_runtime::Host for CtxHost {
+        fn send(&self, _: i64, _: &[u8]) -> Result<(), String> { Ok(()) }
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), String> { Ok(()) }
+        fn user_context(&self) -> Option<&(dyn std::any::Any + Send + Sync)> { Some(&self.0) }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::<(i32, bool, bool, i32)>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let mut step = Step::new();
+    let arg_in = step.argument(BufferDType::U8, &[64]).unwrap();
+    let mid_in = step.workspace(BufferDType::U8, &[64]).unwrap();
+    let mid_out = step.workspace(BufferDType::U8, &[64]).unwrap();
+    let arg_out = step.argument(BufferDType::U8, &[64]).unwrap();
+    step.copy(arg_in, mid_in).unwrap();
+    step.external_call(
+        &[Some(mid_in)],
+        &[Some(mid_out)],
+        &[],
+        Arc::new(move |ctx| {
+            let tag = ctx.user_context.and_then(|u| u.downcast_ref::<i32>()).copied().unwrap_or(-1);
+            seen_cb.lock().unwrap().push((ctx.device, !ctx.stream.is_null(), !ctx.pool.is_null(), tag));
+            let status =
+                // SAFETY: stand-in driver copies device memory on `ctx.stream` between valid buffers.
+                unsafe {
+                    sys::cuMemcpyDtoDAsync_v2(
+                        ctx.outputs[0].unwrap(),
+                        ctx.inputs[0].unwrap(),
+                        64,
+                        ctx.stream,
+                    )
+                };
+            assert_eq!(status, sys::cudaError_enum_CUDA_SUCCESS);
+            Ok(())
+        }),
+    )
+    .unwrap();
+    step.copy(mid_out, arg_out).unwrap();
+    assert!(step.has_host_work());
+
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let in_a = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[3u8; 64]).unwrap();
+    let out_a = gpu.zeros(&mut stream, BufferDType::U8, &[64]).unwrap();
+    let in_b = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[9u8; 64]).unwrap();
+    let out_b = gpu.zeros(&mut stream, BufferDType::U8, &[64]).unwrap();
+
+    let host_a = CtxHost(11);
+    let host_b = CtxHost(22);
+    stream.replay_with(&mut graph, &[&in_a, &out_a], Some(&host_a)).unwrap();
+    stream.replay_with(&mut graph, &[&in_b, &out_b], Some(&host_b)).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_a.to_host::<u8>(&mut stream).unwrap(), [3u8; 64]);
+    assert_eq!(out_b.to_host::<u8>(&mut stream).unwrap(), [9u8; 64]);
+    assert_eq!(*seen.lock().unwrap(), vec![(1, true, true, 11), (1, true, true, 22)]);
+
+    // 3. `external_call` alias validation rejects distinct slices of one root and half-missing pairs,
+    //    and zero-buffer multi-rank external calls stay unbuilt for `Graph::coordinate`.
+    let mut bad = Step::new();
+    let root = bad.workspace(BufferDType::U8, &[512]).unwrap();
+    let lo = bad.within(root, 0, BufferDType::U8, &[256]).unwrap();
+    let hi = bad.within(root, 256, BufferDType::U8, &[256]).unwrap();
+    let noop: rime_runtime::ExternalCall = Arc::new(|_| Ok(()));
+    assert!(bad.external_call(&[Some(lo)], &[Some(hi)], &[(0, 0)], Arc::clone(&noop)).is_err());
+    assert!(bad.external_call(&[Some(lo)], &[None], &[(0, 0)], Arc::clone(&noop)).is_err());
+    bad.external_call(&[Some(lo), Some(hi)], &[Some(lo)], &[(0, 0)], Arc::clone(&noop)).unwrap();
+
+    let mut zb0 = Step::new();
+    zb0.external_call(&[], &[], &[], Arc::clone(&noop)).unwrap();
+    let mut zb1 = Step::new();
+    zb1.external_call(&[], &[], &[], Arc::clone(&noop)).unwrap();
+    let mut g0 = gpu.compile(&mut stream, zb0).unwrap();
+    let mut g1 = gpu.compile(&mut stream, zb1).unwrap();
+    rime_runtime::Graph::coordinate(&mut [&mut g0, &mut g1]).unwrap();
+
+    drop((g1, g0, graph, out_b, in_b, out_a, in_a, stream, gpu));
+    driver.assert_no_misuse();
+}

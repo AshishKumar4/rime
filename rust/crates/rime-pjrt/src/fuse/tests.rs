@@ -219,6 +219,14 @@ fn steps(
                 let results = eval::transfer(transfers, channel, to_host, &ins, sizes)?;
                 writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
             }
+            Action::CustomCall(call) => {
+                let operands: Vec<_> = reads.iter().map(|&id| compiled.tensors[id].shape.clone()).collect();
+                let results_shapes: Vec<_> = writes.iter().map(|&id| compiled.tensors[id].shape.clone()).collect();
+                let instance = crate::ffi::instantiate(call, &operands, &results_shapes, false)?;
+                let slices: Vec<&[u8]> = ins.iter().map(Vec::as_slice).collect();
+                let results = instance.execute_host(peer.own() as i32, 0, &slices, &call.aliases, None)?;
+                writes.iter().zip(results).for_each(|(to, bytes)| memory[*to] = bytes);
+            }
             Action::Exchange(what, shapes) | Action::Peer(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!writes.iter().any(given), "a captured receive buffer must be fixed");

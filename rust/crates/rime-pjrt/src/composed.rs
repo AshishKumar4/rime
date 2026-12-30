@@ -2121,6 +2121,7 @@ const fn same_scatter_region_op(op: &Op) -> bool {
             | Op::Exchange(_)
             | Op::Send { .. }
             | Op::Recv { .. }
+            | Op::CustomCall(_)
             | Op::While { .. }
             | Op::Case { .. }
             | Op::Call { .. }
