@@ -3179,6 +3179,11 @@ fn tma_ring_service_slices(
     );
     let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
 
+    let k_steps = gemm_cta_k_steps(req, plan);
+    if k_steps == 0 {
+        return None;
+    }
+    let wraps = k_steps > plan.stages;
     let step_timing = |macs: u64, inst_num: u64, inst_den: u64| -> (f64, bool) {
         let mac_cyc =
             crate::codegen::legalize::div_ceil_u64(macs.saturating_mul(bits), per_cycle_slots);
@@ -3189,13 +3194,10 @@ fn tma_ring_service_slices(
         let mma_busy_s = (mac_cyc.max(min_cyc) as f64) / loaded_clock_hz;
         let busy_s = load_busy_s.max(mma_busy_s);
         let ring_fill_s = (load_done_s + mma_busy_s + drain_s) / f64::from(plan.stages.max(1));
-        (busy_s.max(ring_fill_s), ring_fill_s > busy_s)
+        let step_s = if wraps { busy_s.max(ring_fill_s) } else { busy_s };
+        (step_s, wraps && ring_fill_s > busy_s)
     };
 
-    let k_steps = gemm_cta_k_steps(req, plan);
-    if k_steps == 0 {
-        return None;
-    }
     let is_k96 = matches!(req.dtype, MmaDType::NvFp4 | MmaDType::MxFp4)
         && !crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan)
         && crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
@@ -3212,8 +3214,7 @@ fn tma_ring_service_slices(
     let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
     let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
     let drain_share = if plan.tmem_turns > 1 { 1.0 / tiles_per_cta } else { 1.0 };
-    let ring_starved = k_steps > plan.stages
-        && ((triple_steps > 0 && k96_starved) || (rem_steps > 0 && k64_starved));
+    let ring_starved = (triple_steps > 0 && k96_starved) || (rem_steps > 0 && k64_starved);
     Some(TmaRingService {
         seconds: loop_s + drain_share * drain_s,
         #[cfg(test)]
