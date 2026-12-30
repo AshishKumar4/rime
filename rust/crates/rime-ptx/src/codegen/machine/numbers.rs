@@ -76,6 +76,10 @@ pub struct Outcome {
     pub waiters: BTreeMap<u32, BTreeSet<usize>>,
     /// Distinct byte widths of executed `st.global` instructions per destination buffer index.
     pub buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
+    /// Executed `st.global` `(min_start, max_end)` byte range per `(cluster_origin, destination buffer)`.
+    pub block_store_ranges: BTreeMap<([u32; 3], usize), (usize, usize)>,
+    /// Total bytes read by executed `ld.global` instructions per source buffer index.
+    pub buffer_read_bytes: BTreeMap<usize, u64>,
 }
 
 /// Launches the kernel with statements `body`, whose shared memory is called `shared`, and runs its clusters one after
@@ -161,6 +165,9 @@ pub fn run(
         visits: vec![0; program.len()],
         waiters: BTreeMap::new(),
         buffer_store_bytes: BTreeMap::new(),
+        block_store_ranges: BTreeMap::new(),
+        current_origin: [0; 3],
+        buffer_read_bytes: BTreeMap::new(),
     };
     let mut coverage = Coverage::new(&program, shape.shared_bytes);
     coverage.begin([(&launch, Vec::new())]);
@@ -169,6 +176,7 @@ pub fn run(
     let starts = |axis: usize| (0..shape.grid[axis]).step_by(shape.cluster[axis] as usize);
     for origin in starts(2).flat_map(|z| starts(1).flat_map(move |y| starts(0).map(move |x| [x, y, z]))) {
         numbers.tensor_memory.clear();
+        numbers.current_origin = origin;
         let watch = Watch { left: &|_| (), needless: &needless };
         let lead = Run { launch: &launch, index: 0, origin };
         Machine::run(&program, lead, (&[], watch), &mut coverage, (Some(&mut numbers), None))?;
@@ -187,6 +195,8 @@ pub fn run(
         label_hits,
         waiters: numbers.waiters,
         buffer_store_bytes: numbers.buffer_store_bytes,
+        block_store_ranges: numbers.block_store_ranges,
+        buffer_read_bytes: numbers.buffer_read_bytes,
     })
 }
 
@@ -229,6 +239,9 @@ pub(crate) struct Numbers {
     visits: Vec<usize>,
     waiters: BTreeMap<u32, BTreeSet<usize>>,
     buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
+    block_store_ranges: BTreeMap<([u32; 3], usize), (usize, usize)>,
+    current_origin: [u32; 3],
+    buffer_read_bytes: BTreeMap<usize, u64>,
 }
 
 type Row = [u64; LANES];
@@ -358,6 +371,13 @@ impl Numbers {
                 if bytes > 8 {
                     return Err("loads more into a register than this keeps".into());
                 }
+                let width = ty.bytes() * dst.len() as u32;
+                for lane in lanes(mask) {
+                    let at = machine.known(machine.global_addr((c, w, lane), addr), "an address")?;
+                    if let Some((buf_idx, _)) = machine.launch.place(at, width) {
+                        *self.buffer_read_bytes.entry(buf_idx).or_default() += u64::from(width);
+                    }
+                }
                 for (nth, reg) in dst.iter().enumerate() {
                     let vals = row(&mut |lane| {
                         let Some(from) = self.global(machine, (c, w, lane), addr, bytes * dst.len())? else { return Ok(0) };
@@ -381,6 +401,14 @@ impl Numbers {
                         to.copy_from_slice(&val.to_le_bytes()[..bytes]);
                     }
                     self.buffer_store_bytes.entry(buf_idx).or_default().insert(width);
+                    let end = offset + width as usize;
+                    self.block_store_ranges
+                        .entry((self.current_origin, buf_idx))
+                        .and_modify(|(lo, hi)| {
+                            *lo = (*lo).min(offset);
+                            *hi = (*hi).max(end);
+                        })
+                        .or_insert((offset, end));
                 }
             }
             PtxInst::RedGlobal { op, addr, src } => {
@@ -444,7 +472,7 @@ impl Numbers {
                 })?;
                 results.registers.push((w, *dst, mask, vals));
             }
-            PtxInst::CpAsync { dst, src, bytes: cp_bytes, src_bytes } => {
+            PtxInst::CpAsync { dst, src, bytes: cp_bytes, src_bytes, .. } => {
                 let cp = *cp_bytes as usize;
                 for lane in lanes(mask) {
                     let bytes = src_bytes.as_ref().map_or(Ok(cp as u64), |bytes| known(lane, bytes))? as usize;
@@ -585,18 +613,18 @@ impl Numbers {
                     }
                 }
             }
-            PtxInst::Tcgen05Ld { dst, addr } => {
+            PtxInst::Tcgen05Ld { shape, dst, addr } => {
                 let at = machine.warp_uniform(c, w, addr)?;
                 for (nth, reg) in (0..).zip(dst) {
-                    let vals = row(&mut |lane| Ok((*self.cell(c, moved(at, w, lane, nth))?).into()))?;
+                    let vals = row(&mut |lane| Ok((*self.cell(c, moved(*shape, at, w, lane, nth))?).into()))?;
                     results.registers.push((w, *reg, mask, vals));
                 }
             }
-            PtxInst::Tcgen05St { addr, src } => {
+            PtxInst::Tcgen05St { shape, addr, src } => {
                 let at = machine.warp_uniform(c, w, addr)?;
                 for (nth, reg) in (0..).zip(src) {
                     for lane in lanes(mask) {
-                        *self.cell(c, moved(at, w, lane, nth))? = held(lane, *reg)? as u32;
+                        *self.cell(c, moved(*shape, at, w, lane, nth))? = held(lane, *reg)? as u32;
                     }
                 }
             }
@@ -628,7 +656,7 @@ impl Numbers {
 
     fn tensor_product(&mut self, machine: &Machine<'_>, place: Lane, inst: &PtxInst<u32>) -> Step<()> {
         let (c, w, lane) = place;
-        let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate } = inst else {
+        let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate, .. } = inst else {
             return Err("is not a tensor product".into());
         };
         let held = |reg: u32| machine.known(machine.ctas[c].warps[w].regs.get(reg, lane), "a descriptor");
@@ -947,12 +975,28 @@ impl TensorMap {
     }
 }
 
-/// The lane and the column that `lane` of warp `w` moves its register `nth` to or from. An address in the first 32 lanes
-/// stands for those of the warp.
-const fn moved(at: u32, w: usize, lane: usize, nth: u32) -> (u32, u32) {
+/// The lane and the column that `lane` of warp `w` moves its register `nth` to or from, matching
+/// `NV/Async/Tcgen05.lean` `Shape.pos`. An address in the first 32 lanes stands for those of the warp.
+const fn moved(
+    shape: crate::codegen::inst::Tcgen05LdShape,
+    at: u32,
+    w: usize,
+    lane: usize,
+    nth: u32,
+) -> (u32, u32) {
     let first = semantics::tmem_lane(at);
     let first = if first < 32 { (w % GROUP_WARPS * LANES) as u32 + first } else { first };
-    (first + lane as u32, semantics::tmem_column(at) + nth)
+    let col0 = semantics::tmem_column(at);
+    match shape {
+        crate::codegen::inst::Tcgen05LdShape::S32x32b => (first + lane as u32, col0 + nth),
+        crate::codegen::inst::Tcgen05LdShape::S16x256b => {
+            let t = lane as u32;
+            (
+                first + t / 4 + 8 * ((nth % 4) / 2),
+                col0 + 8 * (nth / 4) + 2 * (t % 4) + (nth % 2),
+            )
+        }
+    }
 }
 
 /// The products of two rows, one after the other added to `sum`.

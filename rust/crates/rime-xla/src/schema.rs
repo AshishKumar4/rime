@@ -407,6 +407,7 @@ const BLOCK_QUANTIZE_ATTRS: &[AttrSpec] = &[
     opt_str_none("kept_dtype", IO_DTYPE_NAMES),
     opt_u32("scale_group_blocks", 1),
     opt_i64_list("slices"),
+    opt_bool("per_row_46_mae", false),
     opt_bool("slice_planes", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -740,6 +741,7 @@ const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
+    opt_bool("deterministic", false),
 ];
 
 const RECURRENCE_STEP_ATTRS: &[AttrSpec] = &[
@@ -907,6 +909,7 @@ const RECURRENCE_CHUNK_WY_ATTRS: &[AttrSpec] = &[
     opt_u32("requested_value_block", 0),
     opt_bool("has_chunks", false),
     opt_bool("has_reads", false),
+    opt_bool("step_decay", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -919,6 +922,7 @@ const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
+    opt_bool("step_decay", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1162,6 +1166,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("decoded", "decoded_dtype != none"),
             opt_slot("codes_col", "dual_orientation"),
             opt_slot("scales_col", "dual_orientation"),
+            opt_slot("row_scales", "per_row_46_mae"),
             opt_slot("activation", "keep_activation || kept_dtype != none"),
         ],
     },

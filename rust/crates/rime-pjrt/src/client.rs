@@ -1,13 +1,14 @@
 //! A PJRT client: devices, buffers on them, and programs compiled to run there.
 
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::compile::{Compiled, Target, compile, fit};
 use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
 use crate::options::Options;
 use crate::program::{Program, Shape, Space};
-use crate::{Element, Error, serial};
+use crate::{Code, Element, Error, serial};
 
 /// What runs compiled programs.
 pub trait Backend: Send + Sync {
@@ -255,6 +256,31 @@ impl Event {
         producer.wait_on(stream)
     }
 
+    /// Forwards `source`'s stream producer (if pending) and completion outcome to `self`.
+    fn forward_from(&self, source: &Self) {
+        if let Some(producer) = lock(&source.0.state).producer.clone() {
+            let mut dst = lock(&self.0.state);
+            if dst.outcome.is_none() && dst.producer.is_none() {
+                dst.producer = Some(producer);
+            }
+        }
+        let dst = self.clone();
+        source.on_over(move |res| {
+            dst.set(res);
+        });
+    }
+
+    /// Creates a cancellable wrapper event preserving any stream producer so `Device_PoisonExecution`
+    /// can fail an in-flight launch's outputs while `wait_on(stream)` keeps direct stream ordering.
+    fn wrap_for_poison(&self) -> Self {
+        if self.outcome().is_some() {
+            return self.clone();
+        }
+        let wrapped = Self::default();
+        wrapped.forward_from(self);
+        wrapped
+    }
+
     /// One that is over already.
     pub fn over(outcome: Result<(), Error>) -> Self {
         let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
@@ -331,10 +357,21 @@ impl Event {
     }
 }
 
+static NEXT_LAUNCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct InFlightLaunch {
+    seq: u64,
+    launch_id: i32,
+    done: Event,
+}
+
+type DeviceLaunches = Arc<Mutex<HashMap<i64, VecDeque<InFlightLaunch>>>>;
+
 /// A backend and what frontends do with it.
 pub struct Client {
     backend: Arc<dyn Backend>,
     cluster: Option<Cluster>,
+    launches: DeviceLaunches,
 }
 
 /// Whether both are one backend, and so what each made can be used with the other.
@@ -344,7 +381,7 @@ fn same(one: &Arc<dyn Backend>, other: &Arc<dyn Backend>) -> bool {
 
 impl Client {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend: backend.into(), cluster: None }
+        Self { backend: backend.into(), cluster: None, launches: Arc::default() }
     }
 
     /// Join several backends, borrowing the store only during startup.
@@ -353,7 +390,32 @@ impl Client {
         nodes.check()?;
         if count == 1 { return Ok(Self::standalone(backend, partition)); }
         let cluster = Cluster::connect(backend.target_mut(), nodes, store)?;
-        Ok(Self { backend: backend.into(), cluster: Some(cluster) })
+        Ok(Self { backend: backend.into(), cluster: Some(cluster), launches: Arc::default() })
+    }
+
+    /// Poisons the earliest unfinished execution on `device` with `launch_id`, failing its output
+    /// buffers and completion event with `error`. Claims entries under the queue lock and notifies
+    /// callbacks strictly outside the lock so re-entrant `Event::on_over` callbacks never deadlock.
+    pub fn poison_execution(&self, device: i64, launch_id: i32, error: Error) -> bool {
+        loop {
+            let candidate = {
+                let mut by_dev = lock(&self.launches);
+                let Some(queue) = by_dev.get_mut(&device) else {
+                    return false;
+                };
+                queue.retain(|entry| entry.done.outcome().is_none());
+                let Some(pos) = queue.iter().position(|entry| entry.launch_id == launch_id) else {
+                    return false;
+                };
+                queue.remove(pos)
+            };
+            let Some(entry) = candidate else {
+                return false;
+            };
+            if entry.done.set(Err(error.clone())) {
+                return true;
+            }
+        }
     }
 
     pub fn backend(&self) -> &dyn Backend {
@@ -377,7 +439,7 @@ impl Client {
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
         let (compiled, devices) = compile_assigned(self.backend.target(), code, options)?;
-        self.load(compiled, (code.to_vec(), options.to_vec()), devices)
+        self.load(Arc::new(compiled), (code.to_vec(), options.to_vec()), devices)
     }
 
     /// The executable that `bytes`, which [`Executable::serialize`] made, are, with nothing compiled: on the devices it
@@ -385,11 +447,37 @@ impl Client {
     /// this plugin made, or that are for another kind of device, are refused.
     pub fn deserialize(&self, bytes: &[u8], options: Option<&[u8]>) -> Result<Executable, Error> {
         let (compiled, made) = serial::read(bytes, self.backend.target().device.as_ref())?;
-        let given = options.map_or_else(|| made.options.clone(), <[u8]>::to_vec);
-        let (asked, own) = (Options::read(&given)?, Options::read(&made.options)?);
+        self.load_compiled(Arc::new(compiled), made.code, made.options, made.devices, options)
+    }
+
+    /// Loads an already-compiled [`Executable`] (e.g. from offline [`Executable::compile_offline`])
+    /// onto this client, reusing its compiled plan when target, memory budget, and options match.
+    pub fn load_executable(&self, executable: &Executable, options: Option<&[u8]>) -> Result<Executable, Error> {
+        if executable.target_device != self.backend.target().device {
+            return Err(Error::invalid("executable was compiled for a different device target"));
+        }
+        self.load_compiled(
+            Arc::clone(&executable.compiled),
+            executable.code.clone(),
+            executable.options.clone(),
+            executable.devices.clone(),
+            options,
+        )
+    }
+
+    fn load_compiled(
+        &self,
+        mut compiled: Arc<Compiled>,
+        made_code: Vec<u8>,
+        made_options: Vec<u8>,
+        made_devices: Vec<i64>,
+        options: Option<&[u8]>,
+    ) -> Result<Executable, Error> {
+        let given = options.map_or_else(|| made_options.clone(), <[u8]>::to_vec);
+        let (asked, own) = (Options::read(&given)?, Options::read(&made_options)?);
         // On the devices asked for, else those it was compiled for, however it comes to be compiled.
-        let devices = if asked.devices.is_empty() { made.devices } else { asked.devices.clone() };
-        let devices = self.devices_for(asked.partitions, &devices)?;
+        let devices = if asked.devices.is_empty() { made_devices } else { asked.devices.clone() };
+        let devices = self.devices_for(asked.devices_count()?, &devices)?;
         // Compiled under other options, or where its devices had more memory than the assigned devices have: compiled
         // again as it would be here.
         let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs, asked.deterministic)
@@ -399,19 +487,26 @@ impl Client {
         let fits = limit.is_none_or(|most| compiled.bytes() <= most);
         if !fits || !alike || compiled.sku != target.sku() || !target.same_routes(&compiled.steps, &devices) {
             let options = Options { devices: devices.clone(), ..asked };
-            let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
-            return self.load(compiled, (made.code, given), devices);
+            let recompiled = compile(Program::read(&made_code)?, &options, self.backend.target())?;
+            return self.load(Arc::new(recompiled), (made_code, given), devices);
         }
         fit(&compiled.program, &asked)?;
-        let mut compiled = compiled;
         if self.cluster.is_some() {
             // The binary may have come from another device order, or
             // even a topology with other links that it never used.
             let options = Options { devices: devices.clone(), ..asked };
-            let digest = crate::fingerprint::fingerprint(&Program::read(&made.code)?, &options, target);
-            compiled.fingerprint = rime_canon::framing::to_hex(&digest);
+            let digest = crate::fingerprint::fingerprint(&Program::read(&made_code)?, &options, target);
+            let fp = rime_canon::framing::to_hex(&digest);
+            if compiled.fingerprint != fp {
+                if let Some(owned) = Arc::get_mut(&mut compiled) {
+                    owned.fingerprint = fp;
+                } else {
+                    let recompiled = compile(Program::read(&made_code)?, &options, self.backend.target())?;
+                    compiled = Arc::new(recompiled);
+                }
+            }
         }
-        self.load(compiled, (made.code, given), devices)
+        self.load(compiled, (made_code, given), devices)
     }
 
     /// The devices that a program for `count` runs on: those `asked` for, or the first `count`.
@@ -420,8 +515,7 @@ impl Client {
     }
 
     /// `compiled`, made of `code` under `options`, ready to run on `devices`.
-    fn load(&self, compiled: Compiled, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
-        let compiled = Arc::new(compiled);
+    fn load(&self, compiled: Arc<Compiled>, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
         let participating = self.cluster.as_ref().filter(|_| compiled.communicates());
         let team = Team::new(&devices, &self.backend.target().topology, participating, &compiled.fingerprint)?;
         let local = team.local_devices().collect();
@@ -431,6 +525,7 @@ impl Client {
         let live_plan = crate::plan::RegisteredPlan::register(Arc::clone(&compiled));
         Ok(Executable {
             backend: Some(backend),
+            launches: Some(Arc::clone(&self.launches)),
             target_device,
             compiled,
             devices,
@@ -454,6 +549,28 @@ impl Client {
         Ok(Buffer::new(&self.backend, shape, (device, space), memory, Event::over(Ok(()))))
     }
 
+    /// A tensor in `device`'s memory `space` carrying a failed readiness future without allocating memory.
+    pub fn error_buffer(&self, device: i64, space: Space, shape: Shape, error: Error) -> Buffer {
+        Buffer::error(&self.backend, shape, (device, space), error)
+    }
+
+    /// Creates a placeholder alias buffer fulfilled asynchronously via the returned [`AliasFulfill`].
+    pub fn create_alias_buffer(&self, device: i64, space: Space, shape: Shape) -> (Buffer, AliasFulfill) {
+        Buffer::alias(&self.backend, shape, (device, space))
+    }
+
+    /// Creates a streaming async host-to-device transfer manager for `shapes` on `(device, space)`.
+    pub fn create_async_h2d_manager(&self, device: i64, space: Space, shapes: Vec<Shape>) -> AsyncH2DManager {
+        let slots = shapes
+            .into_iter()
+            .map(|shape| {
+                let (buffer, fulfill) = self.create_alias_buffer(device, space, shape.clone());
+                Mutex::new(TransferSlot { shape, staging: None, buffer: Some(buffer), fulfill: Some(fulfill) })
+            })
+            .collect();
+        AsyncH2DManager { backend: Arc::clone(&self.backend), device, space, slots, metadata: Mutex::default() }
+    }
+
     /// A tensor of `shape` in `device`'s memory `space` from `address` on, by rows, which another owns: see
     /// [`Backend::view`].
     pub fn view(
@@ -468,6 +585,684 @@ impl Client {
     }
 }
 
+/// Shared ownership state attached directly to a live [`Memory`] allocation so source buffers,
+/// fulfilled aliases, sister aliases, bitcasts, and pending reads/copies all observe the exact
+/// same live-owner and external-reference counts symmetrically.
+struct SharedMemory {
+    memory: Arc<dyn Memory>,
+    holds: Mutex<StorageHolds>,
+}
+
+struct StorageHolds {
+    /// Active [`SharedHandle`]s referencing this storage (live buffers, aliases, pending reads/copies).
+    /// Donation runs in-place only when `owners == 1 && external == 0`.
+    owners: usize,
+    /// Active external references held via [`Buffer::hold`]; precludes in-place donation and bitcast.
+    external: usize,
+}
+
+/// RAII handle to a [`SharedMemory`] allocation; cloning increments `owners`, dropping decrements it.
+struct SharedHandle(Arc<SharedMemory>);
+
+impl SharedHandle {
+    fn new(memory: Arc<dyn Memory>) -> Self {
+        Self(Arc::new(SharedMemory { memory, holds: Mutex::new(StorageHolds { owners: 1, external: 0 }) }))
+    }
+
+    fn memory(&self) -> &Arc<dyn Memory> {
+        &self.0.memory
+    }
+
+    /// Returns `Ok(true)` if this handle is the sole owner with zero external references (eligible
+    /// for zero-copy in-place donation), `Ok(false)` if shared (requiring copy-on-write), or `Err`
+    /// if an outside reference is held via [`Buffer::hold`].
+    fn can_donate_in_place(&self, what: &str) -> Result<bool, Error> {
+        let holds = lock(&self.0.holds);
+        if holds.external != 0 {
+            return Err(Error::invalid(format!("{what} while something outside holds its memory")));
+        }
+        Ok(holds.owners == 1)
+    }
+
+    fn require_no_external(&self, what: &str) -> Result<(), Error> {
+        if lock(&self.0.holds).external != 0 {
+            return Err(Error::invalid(format!("{what} while something outside holds its memory")));
+        }
+        Ok(())
+    }
+
+    fn pin_external(&self) -> ExternalHold {
+        let shared = self.clone();
+        lock(&shared.0.holds).external += 1;
+        ExternalHold(shared)
+    }
+}
+
+impl Clone for SharedHandle {
+    fn clone(&self) -> Self {
+        lock(&self.0.holds).owners += 1;
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for SharedHandle {
+    fn drop(&mut self) {
+        lock(&self.0.holds).owners -= 1;
+    }
+}
+
+/// RAII guard for one [`Buffer::hold`] reference; survives `Buffer::delete()` until `Buffer::let_go()`.
+struct ExternalHold(SharedHandle);
+
+impl Drop for ExternalHold {
+    fn drop(&mut self) {
+        lock(&self.0.0.holds).external -= 1;
+    }
+}
+
+/// Serializes alias-to-alias parent linking so transitive cycles (`A <- B <- A`) are rejected
+/// atomically even under concurrent fulfillment.
+static ALIAS_LINKS: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct AliasState {
+    resolved: Option<Result<SharedHandle, Error>>,
+    parent: Option<Arc<AliasSlot>>,
+    /// True when this alias inherits an external host-side control dependency from its source.
+    host_gated: bool,
+    /// Number of live [`AliasRef`]s (buffer handles, pending reads/copies, deferred runs) pointing
+    /// to this slot. Donation of an alias runs in-place only when `handles == 1` and its resolved
+    /// storage also has `owners == 1`.
+    handles: usize,
+}
+
+struct AliasSlot {
+    state: Mutex<AliasState>,
+    ready: Event,
+}
+
+impl AliasSlot {
+    fn with_ready(ready: Event) -> Self {
+        Self { state: Mutex::default(), ready }
+    }
+
+    /// Records `err` without notifying `self.ready` (used when one shared completion event
+    /// notifies all outputs and the device event together).
+    fn record_error(&self, err: Error) {
+        let mut state = lock(&self.state);
+        state.parent = None;
+        if state.resolved.is_none() {
+            state.resolved = Some(Err(err));
+        }
+    }
+
+    fn set_error(&self, err: Error) {
+        self.record_error(err.clone());
+        self.ready.set(Err(err));
+    }
+
+    fn set_live(&self, shared: SharedHandle, source_ready: Event, host_gated: bool) {
+        let mut state = lock(&self.state);
+        state.parent = None;
+        state.host_gated |= host_gated;
+        if state.resolved.is_none() {
+            state.resolved = Some(Ok(shared));
+            drop(state);
+            self.ready.forward_from(&source_ready);
+        }
+    }
+
+    /// Records `shared` for an alias whose `self.ready` event is completed externally by its
+    /// enclosing execution. Drops `shared` immediately if `self.ready` already failed.
+    fn bind_shared_live(&self, shared: SharedHandle) {
+        let failed = self.ready.outcome().and_then(Result::err);
+        let mut state = lock(&self.state);
+        state.parent = None;
+        if state.resolved.is_none() {
+            state.resolved = Some(match failed {
+                Some(err) => Err(err),
+                None => Ok(shared),
+            });
+        }
+    }
+
+    /// Atomically snapshots `(is_resolved, host_gated)` under one guard so concurrent `set_live`
+    /// cannot expose a host-gated alias as fast-path ready.
+    fn gate_snapshot(&self) -> (bool, bool) {
+        let state = lock(&self.state);
+        (state.resolved.is_some(), state.host_gated)
+    }
+
+    fn resolved(&self) -> Result<SharedHandle, Error> {
+        if let Some(Err(err)) = self.ready.outcome() {
+            return Err(err);
+        }
+        match lock(&self.state).resolved.as_ref() {
+            Some(Ok(shared)) => Ok(shared.clone()),
+            Some(Err(err)) => Err(err.clone()),
+            None => Err(Error::precondition("alias buffer has not been fulfilled yet")),
+        }
+    }
+
+    /// Checks whether a sole [`AliasRef`] holding this slot can donate its resolved storage
+    /// in-place (`handles == 1` and `owners == 1 && external == 0`).
+    fn can_donate_in_place(&self, what: &str) -> Result<bool, Error> {
+        if let Some(Err(err)) = self.ready.outcome() {
+            return Err(err);
+        }
+        let state = lock(&self.state);
+        let handles = state.handles;
+        let shared = match state.resolved.as_ref() {
+            Some(Ok(shared)) => shared,
+            Some(Err(err)) => return Err(err.clone()),
+            None => return Err(Error::precondition("alias buffer has not been fulfilled yet")),
+        };
+        let holds = lock(&shared.0.holds);
+        if holds.external != 0 {
+            return Err(Error::invalid(format!("{what} while something outside holds its memory")));
+        }
+        Ok(handles == 1 && holds.owners == 1)
+    }
+
+    fn require_no_external(&self, what: &str) -> Result<(), Error> {
+        let state = lock(&self.state);
+        if let Some(Ok(shared)) = state.resolved.as_ref() {
+            shared.require_no_external(what)?;
+        }
+        Ok(())
+    }
+}
+
+/// RAII handle to an [`AliasSlot`]; tracks live references (`handles`) so donating an alias while
+/// a pending read or `CopyRawFuture` references the same slot triggers copy-on-write.
+struct AliasRef(Arc<AliasSlot>);
+
+impl AliasRef {
+    fn new(slot: Arc<AliasSlot>) -> Self {
+        lock(&slot.state).handles += 1;
+        Self(slot)
+    }
+
+    fn slot(&self) -> &Arc<AliasSlot> {
+        &self.0
+    }
+}
+
+impl Clone for AliasRef {
+    fn clone(&self) -> Self {
+        lock(&self.0.state).handles += 1;
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for AliasRef {
+    fn drop(&mut self) {
+        lock(&self.0.state).handles -= 1;
+    }
+}
+
+#[derive(Clone)]
+enum Backing {
+    Live(SharedHandle),
+    Error(Error),
+    Alias(AliasRef),
+}
+
+enum Gate {
+    Ready,
+    Pending(Event),
+    Error(Error),
+}
+
+impl Backing {
+    /// Atomically classifies whether operations on `(self, ready, host_gated)` can take the
+    /// synchronous fast path or must wait on a host-side readiness gate.
+    fn gate(&self, ready: &Event, host_gated: bool) -> Gate {
+        match self {
+            Self::Error(err) => Gate::Error(err.clone()),
+            Self::Alias(alias) => {
+                let slot = alias.slot();
+                let (resolved, slot_gated) = slot.gate_snapshot();
+                let gated = host_gated || slot_gated;
+                let gate_event = if host_gated { ready } else { &slot.ready };
+                if !resolved || (gated && !gate_event.is_ok()) {
+                    match gate_event.outcome() {
+                        Some(Err(err)) => Gate::Error(err),
+                        Some(Ok(())) => match slot.resolved() {
+                            Ok(_) => Gate::Ready,
+                            Err(err) => Gate::Error(err),
+                        },
+                        None => Gate::Pending(gate_event.clone()),
+                    }
+                } else {
+                    match slot.resolved() {
+                        Ok(_) => Gate::Ready,
+                        Err(err) => Gate::Error(err),
+                    }
+                }
+            }
+            Self::Live(_) if host_gated && !ready.is_ok() => match ready.outcome() {
+                Some(Err(err)) => Gate::Error(err),
+                Some(Ok(())) => Gate::Ready,
+                None => Gate::Pending(ready.clone()),
+            },
+            Self::Live(_) => Gate::Ready,
+        }
+    }
+
+    fn require_no_external(&self, what: &str) -> Result<(), Error> {
+        match self {
+            Self::Live(shared) => shared.require_no_external(what),
+            Self::Alias(alias) => alias.slot().require_no_external(what),
+            Self::Error(_) => Ok(()),
+        }
+    }
+
+    fn can_donate_in_place(&self, what: &str) -> Result<bool, Error> {
+        match self {
+            Self::Live(shared) => shared.can_donate_in_place(what),
+            Self::Alias(alias) => alias.slot().can_donate_in_place(what),
+            Self::Error(err) => Err(err.clone()),
+        }
+    }
+
+    fn resolved_handle(&self) -> Result<SharedHandle, Error> {
+        match self {
+            Self::Live(shared) => Ok(shared.clone()),
+            Self::Error(err) => Err(err.clone()),
+            Self::Alias(alias) => alias.slot().resolved(),
+        }
+    }
+}
+
+/// One-shot callback handle fulfilling an alias [`Buffer`] with a live buffer or error.
+pub struct AliasFulfill {
+    slot: Arc<AliasSlot>,
+    backend: Arc<dyn Backend>,
+    shape: Shape,
+    device: i64,
+    space: Space,
+    done: bool,
+}
+
+impl AliasFulfill {
+    pub fn fulfill_buffer(mut self, source: &Buffer) -> Result<(), Error> {
+        self.done = true;
+        if !same(&source.backend, &self.backend) {
+            let err = Error::invalid("alias fulfillment buffer belongs to another client");
+            self.slot.set_error(err.clone());
+            return Err(err);
+        }
+        if source.device != self.device || source.space != self.space || source.shape != self.shape {
+            let err = Error::invalid(format!(
+                "alias fulfillment buffer ({:?} on device {} {}) does not match alias ({:?} on device {} {})",
+                source.shape, source.device, source.space.name(), self.shape, self.device, self.space.name(),
+            ));
+            self.slot.set_error(err.clone());
+            return Err(err);
+        }
+        let guard = source.memory.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(backing) = guard.as_ref().cloned() else {
+            let err = deleted();
+            self.slot.set_error(err.clone());
+            return Err(err);
+        };
+        let source_ready = source.ready.clone();
+        let source_gated = source.host_gated;
+        drop(guard);
+        match backing {
+            Backing::Live(shared) => self.slot.set_live(shared, source_ready, source_gated),
+            Backing::Error(err) => self.slot.set_error(err),
+            Backing::Alias(other_ref) => {
+                // Detect direct and transitive cycles (`A <- B <- A`) atomically under `ALIAS_LINKS`.
+                let (cyclic, other_gated) = {
+                    let _link_guard = lock(&ALIAS_LINKS);
+                    let mut cur = Some(Arc::clone(other_ref.slot()));
+                    let mut found_cycle = false;
+                    while let Some(node) = cur {
+                        if Arc::ptr_eq(&node, &self.slot) {
+                            found_cycle = true;
+                            break;
+                        }
+                        cur = lock(&node.state).parent.clone();
+                    }
+                    let (other_resolved, other_slot_gated) = other_ref.slot().gate_snapshot();
+                    let other_gated = source_gated || other_slot_gated;
+                    if !found_cycle {
+                        let mut st = lock(&self.slot.state);
+                        st.host_gated |= other_gated;
+                        if !other_resolved {
+                            st.parent = Some(Arc::clone(other_ref.slot()));
+                        }
+                    }
+                    (found_cycle, other_gated)
+                };
+                if cyclic {
+                    let err = Error::invalid("cyclic alias buffer fulfillment");
+                    self.slot.set_error(err.clone());
+                    return Err(err);
+                }
+                // Move the counted `AliasRef` into the callback so `other`'s handle count stays
+                // >= 2 until this chained fulfillment completes, preventing racy in-place donation.
+                let target = Arc::clone(&self.slot);
+                source_ready.on_over(move |res| {
+                    match res {
+                        Ok(()) => match other_ref.slot().resolved() {
+                            Ok(shared) => target.set_live(shared, Event::over(Ok(())), other_gated),
+                            Err(err) => target.set_error(err),
+                        },
+                        Err(err) => target.set_error(err),
+                    }
+                    drop(other_ref);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fulfill_error(mut self, error: Error) {
+        self.done = true;
+        self.slot.set_error(error);
+    }
+
+    fn record_shared_error(mut self, error: Error) {
+        self.done = true;
+        self.slot.record_error(error);
+    }
+
+    fn fulfill_raw(mut self, memory: Arc<dyn Memory>, ready: Event) {
+        self.done = true;
+        self.slot.set_live(SharedHandle::new(memory), ready, false);
+    }
+
+    fn bind_shared_live(mut self, memory: Arc<dyn Memory>) {
+        self.done = true;
+        self.slot.bind_shared_live(SharedHandle::new(memory));
+    }
+}
+
+impl Drop for AliasFulfill {
+    fn drop(&mut self) {
+        if !self.done {
+            self.slot.set_error(Error::with_code(
+                Code::Cancelled,
+                "alias buffer callback dropped before fulfillment",
+            ));
+        }
+    }
+}
+
+/// One-shot callback handle completing a [`Buffer::donate_with_control_dependency`] transfer.
+pub struct ControlDependency {
+    source_ready: Event,
+    out_ready: Event,
+    done: bool,
+}
+
+impl ControlDependency {
+    pub fn complete(mut self, outcome: Result<(), Error>) {
+        self.done = true;
+        match outcome {
+            Ok(()) => self.out_ready.forward_from(&self.source_ready),
+            Err(err) => {
+                self.out_ready.set(Err(err));
+            }
+        }
+    }
+}
+
+impl Drop for ControlDependency {
+    fn drop(&mut self) {
+        if !self.done {
+            self.out_ready.set(Err(Error::with_code(
+                Code::Cancelled,
+                "control dependency callback dropped before completion",
+            )));
+        }
+    }
+}
+
+/// One-shot callback handle completing a [`Buffer::copy_raw_future`] host copy once `dst` is ready.
+pub struct CopyRawFuture {
+    backing: Backing,
+    ready: Event,
+    host_gated: bool,
+    at: usize,
+    len: usize,
+    done: Event,
+    finished: bool,
+}
+
+impl CopyRawFuture {
+    pub fn transfer_size(&self) -> usize {
+        self.len
+    }
+
+    pub fn complete(mut self, result: Result<Then, Error>) {
+        self.finished = true;
+        match result {
+            Err(err) => {
+                self.done.set(Err(err));
+            }
+            Ok(then) => {
+                let backing = self.backing.clone();
+                let ev = match start_backing_read(backing, self.ready.clone(), self.host_gated, self.at, self.len, then) {
+                    Ok(ev) => ev,
+                    Err(err) => Event::over(Err(err)),
+                };
+                let done = self.done.clone();
+                ev.on_over(move |res| {
+                    done.set(res);
+                });
+            }
+        }
+    }
+}
+
+impl Drop for CopyRawFuture {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.done.set(Err(Error::with_code(
+                Code::Cancelled,
+                "raw host copy future dropped before completion",
+            )));
+        }
+    }
+}
+
+/// Typed value retained from `PJRT_AsyncHostToDeviceTransferManager_AddMetadata`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MetadataValue {
+    Bytes(Vec<u8>),
+    Integer(i64),
+    Integers(Vec<i64>),
+    Float(f32),
+    Bool(bool),
+}
+
+struct TransferSlot {
+    shape: Shape,
+    staging: Option<Vec<u8>>,
+    buffer: Option<Buffer>,
+    fulfill: Option<AliasFulfill>,
+}
+
+/// Streaming host-to-device transfer manager backing `PJRT_AsyncHostToDeviceTransferManager`.
+pub struct AsyncH2DManager {
+    backend: Arc<dyn Backend>,
+    device: i64,
+    space: Space,
+    slots: Vec<Mutex<TransferSlot>>,
+    metadata: Mutex<Vec<(String, MetadataValue)>>,
+}
+
+impl AsyncH2DManager {
+    pub fn buffer_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn add_metadata(&self, entries: Vec<(String, MetadataValue)>) {
+        lock(&self.metadata).extend(entries);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn metadata(&self) -> Vec<(String, MetadataValue)> {
+        lock(&self.metadata).clone()
+    }
+
+    fn slot(&self, index: usize) -> Result<&Mutex<TransferSlot>, Error> {
+        self.slots.get(index).ok_or_else(|| {
+            Error::invalid(format!("buffer index {index} out of range for {} buffers", self.slots.len()))
+        })
+    }
+
+    pub fn buffer_size(&self, index: usize) -> Result<usize, Error> {
+        Ok(lock(self.slot(index)?).shape.bytes())
+    }
+
+    pub fn retrieve_buffer(&self, index: usize) -> Result<Buffer, Error> {
+        lock(self.slot(index)?)
+            .buffer
+            .take()
+            .ok_or_else(|| Error::precondition(format!("buffer {index} was already retrieved")))
+    }
+
+    pub fn transfer_data(&self, index: usize, offset: usize, bytes: &[u8], is_last: bool) -> Result<Event, Error> {
+        let mut slot = lock(self.slot(index)?);
+        if slot.fulfill.is_none() {
+            return Err(Error::precondition(format!("transfer for buffer {index} already finished")));
+        }
+        let total = slot.shape.bytes();
+        let end = offset.checked_add(bytes.len()).filter(|&end| end <= total).ok_or_else(|| {
+            Error::invalid(format!("{} bytes at offset {offset} exceed buffer size {total}", bytes.len()))
+        })?;
+        // Single-shot full transfer fast path: skip intermediate host staging buffer.
+        if is_last && slot.staging.is_none() && offset == 0 && end == total {
+            let fulfill = slot.fulfill.take().expect("checked above");
+            drop(slot);
+            return self.upload_and_fulfill(fulfill, bytes);
+        }
+        let staging = match slot.staging.as_mut() {
+            Some(buf) => buf,
+            None => slot.staging.insert(crate::eval::zeroed(total)?),
+        };
+        staging[offset..end].copy_from_slice(bytes);
+        if !is_last {
+            return Ok(Event::over(Ok(())));
+        }
+        let full = slot.staging.take().expect("staging allocated");
+        let fulfill = slot.fulfill.take().expect("checked above");
+        drop(slot);
+        self.upload_and_fulfill(fulfill, &full)
+    }
+
+    pub fn transfer_literal(&self, index: usize, shape: &Shape, bytes: &[u8]) -> Result<Event, Error> {
+        let mut slot = lock(self.slot(index)?);
+        if slot.fulfill.is_none() {
+            return Err(Error::precondition(format!("transfer for buffer {index} already finished")));
+        }
+        if slot.shape != *shape {
+            return Err(Error::invalid(format!(
+                "literal shape {:?} does not match expected buffer shape {:?}",
+                shape, slot.shape
+            )));
+        }
+        if bytes.len() != shape.bytes() {
+            return Err(Error::invalid(format!(
+                "{} literal bytes do not match buffer size {}",
+                bytes.len(),
+                shape.bytes()
+            )));
+        }
+        slot.staging = None;
+        let fulfill = slot.fulfill.take().expect("checked above");
+        drop(slot);
+        self.upload_and_fulfill(fulfill, bytes)
+    }
+
+    pub fn set_buffer_error(&self, index: usize, error: Error) -> Result<(), Error> {
+        let mut slot = lock(self.slot(index)?);
+        slot.staging = None;
+        let fulfill = slot
+            .fulfill
+            .take()
+            .ok_or_else(|| Error::precondition(format!("transfer for buffer {index} already finished")))?;
+        drop(slot);
+        fulfill.fulfill_error(error);
+        Ok(())
+    }
+
+    fn upload_and_fulfill(&self, fulfill: AliasFulfill, bytes: &[u8]) -> Result<Event, Error> {
+        match self.backend.allocate_from_host(self.device, self.space, bytes) {
+            Ok((memory, ready)) => {
+                fulfill.fulfill_raw(memory, ready);
+                // `bytes` was synchronously copied into the backend's upload buffer/device.
+                Ok(Event::over(Ok(())))
+            }
+            Err(err) => {
+                fulfill.fulfill_error(err.clone());
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Schedules a read against `backing` without holding any buffer lock and while retaining a live
+/// ownership lease on the underlying storage until the read finishes. When `host_gated` is set or
+/// `backing` is an alias, waits asynchronously via `ready.on_over` instead of blocking inline.
+fn start_backing_read(
+    backing: Backing,
+    ready: Event,
+    host_gated: bool,
+    at: usize,
+    len: usize,
+    then: Then,
+) -> Result<Event, Error> {
+    match backing.gate(&ready, host_gated) {
+        Gate::Error(err) => Ok(Event::over(Err(err))),
+        Gate::Ready => {
+            let shared = backing.resolved_handle()?;
+            let pending = shared.memory().start_read(at, len, &ready)?;
+            let ev = pending(then);
+            if !ev.is_ok() {
+                ev.on_over(move |_| {
+                    drop(shared);
+                    drop(backing);
+                });
+            }
+            Ok(ev)
+        }
+        Gate::Pending(gate) => {
+            let out = Event::default();
+            let out_done = out.clone();
+            gate.on_over(move |res| match res {
+                Err(err) => {
+                    out_done.set(Err(err));
+                }
+                Ok(()) => match backing.resolved_handle() {
+                    Err(err) => {
+                        out_done.set(Err(err));
+                    }
+                    Ok(shared) => match shared.memory().start_read(at, len, &Event::over(Ok(()))) {
+                        Ok(pending) => {
+                            let ev = pending(then);
+                            ev.on_over(move |r| {
+                                drop(shared);
+                                drop(backing);
+                                out_done.set(r);
+                            });
+                        }
+                        Err(err) => {
+                            out_done.set(Err(err));
+                        }
+                    },
+                },
+            });
+            Ok(out)
+        }
+    }
+}
+
 /// A tensor on a device.
 pub struct Buffer {
     backend: Arc<dyn Backend>,
@@ -476,28 +1271,13 @@ pub struct Buffer {
     /// Which of the device's memories it is in.
     space: Space,
     /// `None` once it was deleted, or a program took it over, neither of which happens while someone reads this.
-    memory: RwLock<Option<Arc<dyn Memory>>>,
+    memory: RwLock<Option<Backing>>,
     ready: Event,
-    /// Shared across zero-copy [`Buffer::bitcast`] handoffs so active callback reader leases
-    /// survive handle donation and trigger private copies instead of mutating live reads.
-    holds: Arc<Mutex<Holds>>,
-}
-
-#[derive(Default)]
-struct Holds {
-    /// Outside references survive deletion and preclude donation.
-    external: Vec<Arc<dyn Memory>>,
-    /// Callback-capable submissions retain their own memory references.
-    /// Donating the handle meanwhile must preserve those readers' bytes.
-    readers: usize,
-}
-
-struct Reading(Arc<Mutex<Holds>>);
-
-impl Drop for Reading {
-    fn drop(&mut self) {
-        lock(&self.0).readers -= 1;
-    }
+    /// True when `ready` depends on an external host-side control dependency (e.g.
+    /// [`Buffer::donate_with_control_dependency`]) that is NOT ordered by device stream FIFO.
+    host_gated: bool,
+    /// External references held via [`Buffer::hold`] survive deletion until [`Buffer::let_go`].
+    external: Mutex<Vec<ExternalHold>>,
 }
 
 fn deleted() -> Error {
@@ -512,19 +1292,82 @@ impl Buffer {
         memory: Arc<dyn Memory>,
         ready: Event,
     ) -> Self {
-        Self::with_holds(backend, shape, (device, space), memory, ready, Arc::default())
+        Self::with_backing(backend, shape, (device, space), Backing::Live(SharedHandle::new(memory)), ready, false)
     }
 
-    fn with_holds(
+    fn error(
         backend: &Arc<dyn Backend>,
         shape: Shape,
         (device, space): (i64, Space),
-        memory: Arc<dyn Memory>,
-        ready: Event,
-        holds: Arc<Mutex<Holds>>,
+        error: Error,
     ) -> Self {
-        let memory = RwLock::new(Some(memory));
-        Self { backend: Arc::clone(backend), shape, device, space, memory, ready, holds }
+        let ready = Event::over(Err(error.clone()));
+        Self::with_backing(backend, shape, (device, space), Backing::Error(error), ready, false)
+    }
+
+    fn alias(backend: &Arc<dyn Backend>, shape: Shape, place: (i64, Space)) -> (Self, AliasFulfill) {
+        Self::alias_with_ready(backend, shape, place, Event::default())
+    }
+
+    fn alias_with_ready(
+        backend: &Arc<dyn Backend>,
+        shape: Shape,
+        (device, space): (i64, Space),
+        ready: Event,
+    ) -> (Self, AliasFulfill) {
+        let slot = Arc::new(AliasSlot::with_ready(ready.clone()));
+        let buf = Self::with_backing(
+            backend,
+            shape.clone(),
+            (device, space),
+            Backing::Alias(AliasRef::new(Arc::clone(&slot))),
+            ready,
+            false,
+        );
+        let fulfill = AliasFulfill { slot, backend: Arc::clone(backend), shape, device, space, done: false };
+        (buf, fulfill)
+    }
+
+    fn with_backing(
+        backend: &Arc<dyn Backend>,
+        shape: Shape,
+        (device, space): (i64, Space),
+        backing: Backing,
+        ready: Event,
+        host_gated: bool,
+    ) -> Self {
+        let memory = RwLock::new(Some(backing));
+        Self { backend: Arc::clone(backend), shape, device, space, memory, ready, host_gated, external: Mutex::default() }
+    }
+
+    /// Returns a pending host-side readiness event that must complete before device execution
+    /// can access this buffer (an unfulfilled alias or an unsatisfied external control dependency,
+    /// including one inherited through alias fulfillment), or `None` for the synchronous fast path.
+    fn pending_gate(&self) -> Result<Option<Event>, Error> {
+        let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        let backing = guard.as_ref().ok_or_else(deleted)?;
+        match backing.gate(&self.ready, self.host_gated) {
+            Gate::Ready => Ok(None),
+            Gate::Pending(ev) => Ok(Some(ev)),
+            Gate::Error(err) => Err(err),
+        }
+    }
+
+    /// Clones a live [`SharedHandle`] to this buffer's storage (waiting if an alias is pending),
+    /// keeping `owners >= 2` until dropped so concurrent donation copies-on-write instead of mutating.
+    fn resolve_live(&self) -> Result<SharedHandle, Error> {
+        let backing = {
+            let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+            guard.as_ref().ok_or_else(deleted)?.clone()
+        };
+        match backing {
+            Backing::Live(shared) => Ok(shared),
+            Backing::Error(err) => Err(err),
+            Backing::Alias(alias) => {
+                alias.slot().ready.wait()?;
+                alias.slot().resolved()
+            }
+        }
     }
 
     fn holding(backend: &Arc<dyn Backend>, (device, space): (i64, Space), shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
@@ -560,22 +1403,24 @@ impl Buffer {
 
     /// Where its elements start in its device's memory, for a caller that reaches them there itself.
     pub fn address(&self) -> Result<u64, Error> {
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(memory.as_ref().ok_or_else(deleted)?.address())
+        Ok(self.resolve_live()?.memory().address())
     }
 
     /// Something outside holds a reference to its memory, which lives until it lets go of it
     /// ([`Self::let_go`]).
     pub fn hold(&self) -> Result<(), Error> {
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        let memory = Arc::clone(memory.as_ref().ok_or_else(deleted)?);
-        lock(&self.holds).external.push(memory);
+        let shared = self.resolve_live()?;
+        let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            return Err(deleted());
+        }
+        lock(&self.external).push(shared.pin_external());
         Ok(())
     }
 
     /// Something outside lets go of a reference it held ([`Self::hold`]).
     pub fn let_go(&self) -> Result<(), Error> {
-        let held = lock(&self.holds).external.pop();
+        let held = lock(&self.external).pop();
         held.map(drop).ok_or_else(|| Error::precondition("nothing outside holds a reference to the buffer"))
     }
 
@@ -588,15 +1433,20 @@ impl Buffer {
         self.memory.read().unwrap_or_else(PoisonError::into_inner).is_none()
     }
 
-    /// Reads its bytes from `at` on, in row-major order.
+    /// Reads its bytes from `at` on, in row-major order, retaining a storage lease across the read
+    /// so concurrent donation copies-on-write instead of mutating live bytes.
     pub fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error> {
         let all = self.shape.bytes();
         if at.checked_add(into.len()).is_none_or(|end| end > all) {
             return Err(Error::invalid(format!("{} bytes from byte {at} of a buffer of {all}", into.len())));
         }
-        self.ready().wait()?;
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        memory.as_ref().ok_or_else(deleted)?.read(at, into)
+        let (backing, ready) = {
+            let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+            (guard.as_ref().ok_or_else(deleted)?.clone(), self.ready.clone())
+        };
+        ready.wait()?;
+        let shared = backing.resolved_handle()?;
+        shared.memory().read(at, into)
     }
 
     /// Gives `then` its `len` bytes from `at` on, in row-major order, once they are there, without waiting for that here:
@@ -606,19 +1456,79 @@ impl Buffer {
         if at.checked_add(len).is_none_or(|end| end > all) {
             return Err(Error::invalid(format!("{len} bytes from byte {at} of a buffer of {all}")));
         }
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        let pending = memory.as_ref().ok_or_else(deleted)?.start_read(at, len, &self.ready)?;
-        drop(memory);
-        Ok(pending(then))
+        let (backing, ready) = {
+            let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+            (guard.as_ref().ok_or_else(deleted)?.clone(), self.ready.clone())
+        };
+        start_backing_read(backing, ready, self.host_gated, at, len, then)
+    }
+
+    /// Prepares a deferred raw host copy of `[at..at + len)` whose destination arrives later via
+    /// [`CopyRawFuture::complete`], holding a symmetric storage lease across donation/deletion until done.
+    pub fn copy_raw_future(&self, at: usize, len: usize) -> Result<(Event, CopyRawFuture), Error> {
+        let all = self.shape.bytes();
+        if at.checked_add(len).is_none_or(|end| end > all) {
+            return Err(Error::invalid(format!("{len} bytes from byte {at} of a buffer of {all}")));
+        }
+        let (backing, ready) = {
+            let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+            (guard.as_ref().ok_or_else(deleted)?.clone(), self.ready.clone())
+        };
+        let done = Event::default();
+        let future = CopyRawFuture {
+            backing,
+            ready,
+            host_gated: self.host_gated,
+            at,
+            len,
+            done: done.clone(),
+            finished: false,
+        };
+        Ok((done, future))
     }
 
     /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
     /// or its own, as a copy apart from it (JAX's `device_put(..., may_alias=False)`).
     pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        let memory = memory.as_ref().ok_or_else(deleted)?;
-        let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready)?;
-        Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
+        let (backing, ready) = {
+            let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+            (guard.as_ref().ok_or_else(deleted)?.clone(), self.ready.clone())
+        };
+        match backing.gate(&ready, self.host_gated) {
+            Gate::Error(err) => Ok(Self::error(&self.backend, self.shape.clone(), (device, space), err)),
+            Gate::Pending(gate) => {
+                let backend = Arc::clone(&self.backend);
+                let (out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
+                gate.on_over(move |res| match res {
+                    Err(err) => fulfill.fulfill_error(err),
+                    Ok(()) => match backing.resolved_handle().and_then(|shared| {
+                        Ok((backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))?, shared))
+                    }) {
+                        Ok(((copy, ev), shared)) => {
+                            let ev_drop = ev.clone();
+                            fulfill.fulfill_raw(copy, ev);
+                            ev_drop.on_over(move |_| {
+                                drop(shared);
+                                drop(backing);
+                            });
+                        }
+                        Err(err) => fulfill.fulfill_error(err),
+                    },
+                });
+                Ok(out_buf)
+            }
+            Gate::Ready => {
+                let shared = backing.resolved_handle()?;
+                let (copy, ev) = self.backend.duplicate(shared.memory(), (device, space), &ready)?;
+                if !ev.is_ok() {
+                    ev.on_over(move |_| {
+                        drop(shared);
+                        drop(backing);
+                    });
+                }
+                Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ev))
+            }
+        }
     }
 
     /// Metadata-only zero-copy bitcast to `shape` (exact same on-device byte size), donating this
@@ -633,15 +1543,32 @@ impl Buffer {
             )));
         }
         let mut memory = self.memory.write().unwrap_or_else(PoisonError::into_inner);
-        let holds = lock(&self.holds);
-        if !holds.external.is_empty() {
-            return Err(Error::invalid("cannot bitcast a buffer while something outside holds its memory"));
-        }
-        let handed = memory.take().ok_or_else(deleted)?;
-        let shared_holds = Arc::clone(&self.holds);
-        drop(holds);
+        let backing = memory.as_ref().ok_or_else(deleted)?;
+        backing.require_no_external("cannot bitcast a buffer")?;
+        let handed = memory.take().expect("checked above");
         drop(memory);
-        Ok(Self::with_holds(&self.backend, shape, (self.device, self.space), handed, self.ready.clone(), shared_holds))
+        Ok(Self::with_backing(&self.backend, shape, (self.device, self.space), handed, self.ready.clone(), self.host_gated))
+    }
+
+    /// Donates this buffer into a new handle whose readiness waits on both this buffer's producer
+    /// event and an external [`ControlDependency`].
+    pub fn donate_with_control_dependency(&self) -> Result<(Self, ControlDependency), Error> {
+        let mut memory = self.memory.write().unwrap_or_else(PoisonError::into_inner);
+        let backing = memory.as_ref().ok_or_else(deleted)?;
+        backing.require_no_external("cannot donate a buffer")?;
+        let handed = memory.take().expect("checked above");
+        drop(memory);
+        let out_ready = Event::default();
+        let out_buf = Self::with_backing(
+            &self.backend,
+            self.shape.clone(),
+            (self.device, self.space),
+            handed,
+            out_ready.clone(),
+            true,
+        );
+        let dep = ControlDependency { source_ready: self.ready.clone(), out_ready, done: false };
+        Ok((out_buf, dep))
     }
 }
 
@@ -665,7 +1592,7 @@ fn devices_for_list(available: &[i64], count: u32, asked: &[i64]) -> Result<Vec<
 /// and compilation plans against the assigned devices' memory budget.
 fn compile_assigned(target: &Target, code: &[u8], options: &[u8]) -> Result<(Compiled, Vec<i64>), Error> {
     let read = Options::read(options)?;
-    let devices = devices_for_list(&target.devices, read.partitions, &read.devices)?;
+    let devices = devices_for_list(&target.devices, read.devices_count()?, &read.devices)?;
     let compile_options = Options { devices: devices.clone(), ..read };
     let compiled = compile(Program::read(code)?, &compile_options, target)?;
     Ok((compiled, devices))
@@ -674,6 +1601,7 @@ fn compile_assigned(target: &Target, code: &[u8], options: &[u8]) -> Result<(Com
 /// A program compiled for some devices (loaded on a client, or compiled offline for AOT serialization).
 pub struct Executable {
     backend: Option<Arc<dyn Backend>>,
+    launches: Option<DeviceLaunches>,
     target_device: Option<rime_xla::wire::DeviceTarget>,
     team: Team,
     compiled: Arc<Compiled>,
@@ -700,6 +1628,7 @@ impl Executable {
         let live_plan = crate::plan::RegisteredPlan::register(Arc::clone(&compiled));
         Ok(Self {
             backend: None,
+            launches: None,
             target_device: target.device,
             team,
             compiled,
@@ -731,6 +1660,10 @@ impl Executable {
 
     pub fn code(&self) -> &[u8] {
         &self.code
+    }
+
+    pub fn options(&self) -> &[u8] {
+        &self.options
     }
 
     /// Bytes that [`Client::deserialize`] makes it of again, in another process of this build of the plugin.
@@ -845,6 +1778,17 @@ impl Executable {
                 aliases[own].is_some() && is_kept(own)
             })
             .collect();
+        // Check whether any input has an unsatisfied host-side gate (unfulfilled alias buffer or
+        // external control dependency). When none is pending, run the zero-overhead synchronous path;
+        // otherwise defer submission asynchronously via `Event::on_over` so single-threaded callers
+        // can execute before calling `TransferData` / `FulfillAliasBuffer` / `dependency_ready_callback`
+        // without deadlocking and GPU backends never enqueue ahead of a host control dependency.
+        let mut pending_gates = Vec::new();
+        for arg in args {
+            if let Some(gate) = arg.pending_gate()? {
+                pending_gates.push(gate);
+            }
+        }
         // Take the handles in address order. A callback can delete or
         // donate the same handle, so keep the bytes without holding a
         // handle lock across user code.
@@ -853,94 +1797,413 @@ impl Executable {
         order.sort_by_key(|nth| place(*nth));
         let has_external = loaded.has_external_calls();
         let run_id = next_run_id();
+        if !pending_gates.is_empty() {
+            return self.execute_deferred(
+                backend,
+                loaded,
+                invocation,
+                args,
+                &order,
+                is_taken,
+                kept,
+                transfers,
+                context,
+                run_id,
+                pending_gates,
+            );
+        }
         let (mut reading, mut taking) = (Vec::new(), Vec::new());
-        let mut leases = Vec::new();
+        let mut leases: Vec<Backing> = Vec::new();
         let mut slots: Vec<Option<Arc<dyn Memory>>> = vec![None; args.len()];
+        let track_non_donated = !transfers.is_empty() || has_external || invocation.distributed();
         for same in order.chunk_by(|a, b| place(*a) == place(*b)) {
             let nth = same[0];
-            let memory = if let Some(&nth) = same.iter().find(|&&nth| is_taken(nth)) {
+            let mem = if let Some(&nth) = same.iter().find(|&&nth| is_taken(nth)) {
                 if same.len() > 1 {
                     let own = of(nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
                 }
                 let memory = args[nth].memory.write().unwrap_or_else(PoisonError::into_inner);
-                let holds = lock(&args[nth].holds);
-                if !holds.external.is_empty() {
-                    let own = of(nth).0;
-                    return Err(Error::invalid(format!("argument {own} is taken over by a result while something outside holds its memory")));
+                let backing = memory.as_ref().ok_or_else(deleted)?;
+                let own = of(nth).0;
+                if !backing.can_donate_in_place(&format!("argument {own} is taken over by a result"))?
+                    && !kept.contains(&nth)
+                {
+                    kept.push(nth);
                 }
-                if holds.readers != 0 { kept.push(nth); }
-                let of = memory.clone();
+                let shared = backing.resolved_handle()?;
+                let mem = Arc::clone(shared.memory());
                 taking.push(memory);
-                of
+                mem
             } else {
                 let memory = args[nth].memory.read().unwrap_or_else(PoisonError::into_inner);
-                let of = memory.clone();
-                if transfers.is_empty() && !has_external && !invocation.distributed() {
+                let backing = memory.as_ref().ok_or_else(deleted)?;
+                let shared = backing.resolved_handle()?;
+                let mem = Arc::clone(shared.memory());
+                let is_alias = matches!(backing, Backing::Alias(_));
+                if !track_non_donated && !is_alias {
                     reading.push(memory);
                 } else {
-                    lock(&args[nth].holds).readers += 1;
-                    leases.push(Reading(Arc::clone(&args[nth].holds)));
+                    leases.push(backing.clone());
                 }
-                of
+                mem
             };
-            let mem = memory.ok_or_else(deleted)?;
             for &idx in &same[1..] {
                 slots[idx] = Some(Arc::clone(&mem));
             }
             slots[same[0]] = Some(mem);
         }
-        let mut memory: Vec<Arc<dyn Memory>> = slots.into_iter().map(|m| m.expect("every argument resolved")).collect();
-        // The backend orders a kept argument's private copy after its producer.
-        let mut dup_ready: Vec<Option<Event>> = if kept.is_empty() { Vec::new() } else { vec![None; args.len()] };
-        for nth in kept {
-            let (dup, ev) = backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &args[nth].ready)?;
-            memory[nth] = dup;
-            dup_ready[nth] = Some(ev);
-        }
-        let mut all_inputs = Some(memory);
-        let mut iter = Vec::new().into_iter();
-        if self.local.len() > 1 {
-            iter = all_inputs.take().expect("inputs present").into_iter();
-        }
-        let mut runs = Vec::with_capacity(self.local.len());
-        for (nth, device) in self.local.iter().enumerate() {
-            let own = nth * inputs.len()..(nth + 1) * inputs.len();
-            let dev_inputs = all_inputs
-                .take()
-                .unwrap_or_else(|| iter.by_ref().take(inputs.len()).collect());
-            let mut over: Vec<Option<Arc<dyn Memory>>> = vec![None; shapes.len()];
-            for (alias, mem) in aliases.iter().zip(&dev_inputs) {
-                alias.iter().for_each(|result| over[*result] = Some(Arc::clone(mem)));
-            }
-            let mut outputs = Vec::with_capacity(over.len());
-            for ((over, shape), space) in over.into_iter().zip(shapes).zip(spaces) {
-                outputs.push(over.map_or_else(|| backend.allocate(*device, *space, shape.bytes()), Ok)?);
-            }
-            let after: Vec<Event> = own
-                .filter_map(|idx| {
-                    let ev = dup_ready.get(idx).and_then(Option::as_ref).unwrap_or(&args[idx].ready);
-                    (!ev.is_ok()).then(|| ev.clone())
-                })
-                .collect();
-            let transfers = transfers.get(nth).cloned();
-            runs.push(Run { inputs: dev_inputs, outputs, after, transfers, context: context.clone(), run_id });
-        }
-        let outputs: Vec<Vec<Arc<dyn Memory>>> = runs.iter().map(|run| run.outputs.clone()).collect();
+        let memory: Vec<Arc<dyn Memory>> = slots.into_iter().map(|m| m.expect("every argument resolved")).collect();
+        let arg_meta: Vec<(Space, Event)> = args.iter().map(|a| (a.space, a.ready.clone())).collect();
+        let (outputs, runs) = prepare_runs(
+            backend,
+            &self.compiled,
+            &self.local,
+            memory,
+            &arg_meta,
+            &kept,
+            transfers,
+            context,
+            run_id,
+        )?;
+        let launch_id = invocation.launch_id();
         // Whatever comes of the run, there is no telling what they hold after it.
         taking.iter_mut().for_each(|memory| drop(memory.take()));
         drop(taking);
         let ends = loaded.run(runs, invocation)?;
         drop((reading, leases));
-        let results = outputs.into_iter().zip(ends).zip(&self.local).map(|((outputs, end), device)| {
-            let results = outputs.into_iter().zip(shapes).zip(spaces);
-            let results = results.map(|((memory, shape), space)| {
-                Buffer::new(backend, shape.clone(), (*device, *space), memory, end.clone())
-            });
-            (results.collect(), end.clone())
-        });
-        Ok(results.collect())
+        let mut results = Vec::with_capacity(self.local.len());
+        for ((outputs, end), &device) in outputs.into_iter().zip(ends).zip(&self.local) {
+            let public_end = if end.is_ok() {
+                end
+            } else {
+                let wrapped = end.wrap_for_poison();
+                if let Some(launches) = &self.launches {
+                    register_in_flight(launches, device, launch_id, wrapped.clone());
+                }
+                wrapped
+            };
+            let bufs = outputs
+                .into_iter()
+                .zip(shapes)
+                .zip(spaces)
+                .map(|((memory, shape), space)| {
+                    Buffer::new(backend, shape.clone(), (device, *space), memory, public_end.clone())
+                })
+                .collect();
+            results.push((bufs, public_end));
+        }
+        Ok(results)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_deferred(
+        &self,
+        backend: &Arc<dyn Backend>,
+        loaded: Arc<dyn Loaded>,
+        invocation: Invocation,
+        args: &[&Buffer],
+        order: &[usize],
+        is_taken: impl Fn(usize) -> bool,
+        kept: Vec<usize>,
+        transfers: &[Arc<dyn Transfers>],
+        context: Option<Arc<crate::ffi::ExecutionContext>>,
+        run_id: i64,
+        pending_gates: Vec<Event>,
+    ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
+        let Compiled { inputs, results: shapes, .. } = &*self.compiled;
+        let spaces = &self.compiled.program.main().spaces;
+        let of = |nth: usize| (nth % inputs.len(), self.local[nth / inputs.len()]);
+        let place = |nth: usize| std::ptr::from_ref(args[nth]).addr();
+
+        // Validate every argument up front before taking any donated handle out of `args`.
+        let mut taking = Vec::new();
+        let mut reading = Vec::new();
+        for same in order.chunk_by(|a, b| place(*a) == place(*b)) {
+            let nth = same[0];
+            if let Some(&nth) = same.iter().find(|&&nth| is_taken(nth)) {
+                if same.len() > 1 {
+                    let own = of(nth).0;
+                    return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
+                }
+                let memory = args[nth].memory.write().unwrap_or_else(PoisonError::into_inner);
+                let backing = memory.as_ref().ok_or_else(deleted)?;
+                if let Backing::Error(err) = backing {
+                    return Err(err.clone());
+                }
+                backing.require_no_external(&format!("argument {} is taken over by a result", of(nth).0))?;
+                taking.push((nth, memory));
+            } else {
+                let memory = args[nth].memory.read().unwrap_or_else(PoisonError::into_inner);
+                let backing = memory.as_ref().ok_or_else(deleted)?;
+                if let Backing::Error(err) = backing {
+                    return Err(err.clone());
+                }
+                reading.push((same, backing.clone()));
+            }
+        }
+        // All checks passed: move donated handles (preserving exact owner count) and retain cloned
+        // non-donated handles as live storage leases.
+        let mut slots: Vec<Option<(Backing, bool)>> = vec![None; args.len()];
+        for (nth, mut guard) in taking {
+            let moved = guard.take().expect("checked above");
+            slots[nth] = Some((moved, true));
+        }
+        for (same, backing) in reading {
+            for &idx in &same[1..] {
+                slots[idx] = Some((backing.clone(), false));
+            }
+            slots[same[0]] = Some((backing, false));
+        }
+
+        let captured: Vec<DeferredArg> = slots
+            .into_iter()
+            .zip(args.iter())
+            .map(|(slot, arg)| {
+                let (backing, taken) = slot.expect("every argument captured");
+                DeferredArg { backing, taken, space: arg.space, ready: arg.ready.clone() }
+            })
+            .collect();
+
+        let launch_id = invocation.launch_id();
+        let mut results_out = Vec::with_capacity(self.local.len());
+        let mut out_fulfills = Vec::with_capacity(self.local.len());
+        let mut done_events = Vec::with_capacity(self.local.len());
+        for &device in &self.local {
+            let done = Event::default();
+            let mut dev_bufs = Vec::with_capacity(shapes.len());
+            let mut dev_fulfills = Vec::with_capacity(shapes.len());
+            for (shape, &space) in shapes.iter().zip(spaces) {
+                let (buf, fulfill) = Buffer::alias_with_ready(backend, shape.clone(), (device, space), done.clone());
+                dev_bufs.push(buf);
+                dev_fulfills.push(fulfill);
+            }
+            if let Some(launches) = &self.launches {
+                register_in_flight(launches, device, launch_id, done.clone());
+            }
+            results_out.push((dev_bufs, done.clone()));
+            out_fulfills.push(dev_fulfills);
+            done_events.push(done);
+        }
+
+        let job = Arc::new(Mutex::new(Some(DeferredJob {
+            backend: Arc::clone(backend),
+            loaded,
+            compiled: Arc::clone(&self.compiled),
+            local: self.local.clone(),
+            captured,
+            kept,
+            transfers: transfers.to_vec(),
+            context,
+            invocation,
+            run_id,
+            out_fulfills,
+            done_events,
+        })));
+        let remaining = Arc::new(AtomicUsize::new(pending_gates.len()));
+        let first_err: Arc<Mutex<Option<Error>>> = Arc::default();
+        for gate in pending_gates {
+            let job = Arc::clone(&job);
+            let remaining = Arc::clone(&remaining);
+            let first_err = Arc::clone(&first_err);
+            gate.on_over(move |res| {
+                if let Err(err) = res {
+                    lock(&first_err).get_or_insert(err);
+                }
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                    && let Some(job) = lock(&job).take()
+                {
+                    let err = lock(&first_err).clone();
+                    job.finish(err);
+                }
+            });
+        }
+        Ok(results_out)
+    }
+}
+
+struct DeferredArg {
+    backing: Backing,
+    taken: bool,
+    space: Space,
+    ready: Event,
+}
+
+struct DeferredJob {
+    backend: Arc<dyn Backend>,
+    loaded: Arc<dyn Loaded>,
+    compiled: Arc<Compiled>,
+    local: Vec<i64>,
+    captured: Vec<DeferredArg>,
+    kept: Vec<usize>,
+    transfers: Vec<Arc<dyn Transfers>>,
+    context: Option<Arc<crate::ffi::ExecutionContext>>,
+    invocation: Invocation,
+    run_id: i64,
+    out_fulfills: Vec<Vec<AliasFulfill>>,
+    done_events: Vec<Event>,
+}
+
+impl DeferredJob {
+    fn fail_outputs(out_fulfills: Vec<Vec<AliasFulfill>>, done_events: Vec<Event>, err: Error) {
+        for (dev_fulfills, done) in out_fulfills.into_iter().zip(done_events) {
+            for fulfill in dev_fulfills {
+                fulfill.record_shared_error(err.clone());
+            }
+            done.set(Err(err.clone()));
+        }
+    }
+
+    fn finish(self, gate_err: Option<Error>) {
+        let Self {
+            backend,
+            loaded,
+            compiled,
+            local,
+            captured,
+            mut kept,
+            transfers,
+            context,
+            invocation,
+            run_id,
+            out_fulfills,
+            done_events,
+        } = self;
+        if let Some(err) = gate_err {
+            return Self::fail_outputs(out_fulfills, done_events, err);
+        }
+        if let Some(Err(poison)) = done_events.iter().find_map(Event::outcome) {
+            return Self::fail_outputs(out_fulfills, done_events, poison);
+        }
+        let inputs_len = compiled.inputs.len();
+        let mut memory = Vec::with_capacity(captured.len());
+        let mut arg_meta = Vec::with_capacity(captured.len());
+        for (nth, arg) in captured.iter().enumerate() {
+            if arg.taken {
+                let what = format!("argument {} is taken over by a result", nth % inputs_len);
+                match arg.backing.can_donate_in_place(&what) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if !kept.contains(&nth) {
+                            kept.push(nth);
+                        }
+                    }
+                    Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
+                }
+            }
+            let shared = match arg.backing.resolved_handle() {
+                Ok(shared) => shared,
+                Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
+            };
+            memory.push(Arc::clone(shared.memory()));
+            arg_meta.push((arg.space, arg.ready.clone()));
+        }
+        let (outputs, runs) = match prepare_runs(
+            &backend,
+            &compiled,
+            &local,
+            memory,
+            &arg_meta,
+            &kept,
+            &transfers,
+            context,
+            run_id,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
+        };
+        let ends = match loaded.run(runs, invocation) {
+            Ok(ends) => ends,
+            Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
+        };
+        drop(captured);
+        for ((dev_outs, dev_fulfills), (end, done)) in outputs
+            .into_iter()
+            .zip(out_fulfills)
+            .zip(ends.into_iter().zip(done_events))
+        {
+            for (mem, fulfill) in dev_outs.into_iter().zip(dev_fulfills) {
+                fulfill.bind_shared_live(mem);
+            }
+            done.forward_from(&end);
+        }
+    }
+}
+
+fn register_in_flight(launches: &DeviceLaunches, device: i64, launch_id: i32, done: Event) {
+    let seq = NEXT_LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut by_dev = lock(launches);
+        let queue = by_dev.entry(device).or_default();
+        queue.retain(|entry| entry.done.outcome().is_none());
+        queue.push_back(InFlightLaunch { seq, launch_id, done: done.clone() });
+    }
+    let launches_cb = Arc::clone(launches);
+    done.on_over(move |_| {
+        let mut by_dev = lock(&launches_cb);
+        if let Some(queue) = by_dev.get_mut(&device) {
+            queue.retain(|entry| entry.seq != seq);
+            if queue.is_empty() {
+                by_dev.remove(&device);
+            }
+        }
+    });
+}
+
+type PreparedRuns = (Vec<Vec<Arc<dyn Memory>>>, Vec<Run>);
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_runs(
+    backend: &Arc<dyn Backend>,
+    compiled: &Compiled,
+    local: &[i64],
+    mut memory: Vec<Arc<dyn Memory>>,
+    arg_meta: &[(Space, Event)],
+    kept: &[usize],
+    transfers: &[Arc<dyn Transfers>],
+    context: Option<Arc<crate::ffi::ExecutionContext>>,
+    run_id: i64,
+) -> Result<PreparedRuns, Error> {
+    let Compiled { inputs, aliases, results: shapes, .. } = compiled;
+    let spaces = &compiled.program.main().spaces;
+    let mut dup_ready: Vec<Option<Event>> = if kept.is_empty() { Vec::new() } else { vec![None; memory.len()] };
+    for &nth in kept {
+        let dev = local[nth / inputs.len()];
+        let (space, ref ready) = arg_meta[nth];
+        let (dup, ev) = backend.duplicate(&memory[nth], (dev, space), ready)?;
+        memory[nth] = dup;
+        dup_ready[nth] = Some(ev);
+    }
+    let mut all_inputs = Some(memory);
+    let mut iter = Vec::new().into_iter();
+    if local.len() > 1 {
+        iter = all_inputs.take().expect("inputs present").into_iter();
+    }
+    let mut runs = Vec::with_capacity(local.len());
+    for (nth, device) in local.iter().enumerate() {
+        let own = nth * inputs.len()..(nth + 1) * inputs.len();
+        let dev_inputs = all_inputs
+            .take()
+            .unwrap_or_else(|| iter.by_ref().take(inputs.len()).collect());
+        let mut over: Vec<Option<Arc<dyn Memory>>> = vec![None; shapes.len()];
+        for (alias, mem) in aliases.iter().zip(&dev_inputs) {
+            alias.iter().for_each(|result| over[*result] = Some(Arc::clone(mem)));
+        }
+        let mut outputs = Vec::with_capacity(over.len());
+        for ((over, shape), space) in over.into_iter().zip(shapes).zip(spaces) {
+            outputs.push(over.map_or_else(|| backend.allocate(*device, *space, shape.bytes()), Ok)?);
+        }
+        let after: Vec<Event> = own
+            .filter_map(|idx| {
+                let ev = dup_ready.get(idx).and_then(Option::as_ref).unwrap_or(&arg_meta[idx].1);
+                (!ev.is_ok()).then(|| ev.clone())
+            })
+            .collect();
+        let transfers = transfers.get(nth).cloned();
+        runs.push(Run { inputs: dev_inputs, outputs, after, transfers, context: context.clone(), run_id });
+    }
+    let outputs = runs.iter().map(|run| run.outputs.clone()).collect();
+    Ok((outputs, runs))
 }
 
 static NEXT_RUN_ID: AtomicI64 = AtomicI64::new(1);

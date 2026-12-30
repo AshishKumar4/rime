@@ -3921,7 +3921,8 @@ pub const fn block_scaled_was_a_eligible(
         && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && facts.supports_tma
         && !b_kn
-        && b_parts == 1
+        && b_parts != 0
+        && b_parts <= 2
         && !req.uses_clc
         && !req.epilogue.is_gated_packed()
         && !req.output_dtype.is_block_quant()
@@ -5278,6 +5279,7 @@ pub(super) fn derive_batched_gemm_plan(
     facts: NvidiaTargetFacts,
     batch: u32,
     (a_m_minor, b_n_minor): (bool, bool),
+    allow_split_k: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>, Option<SwizzleMode>), GemmPlanError> {
     if batch == 0 {
         return Err(GemmPlanError::InvalidDimensions);
@@ -5385,15 +5387,53 @@ pub(super) fn derive_batched_gemm_plan(
     let tile = (tile_m, tile_n, tile_k, cta_group, cluster_ctas);
     let tiles_m = req.m.div_ceil(tile_m);
     let tiles_n = req.n.div_ceil(tile_n);
-    if !can_launch(tiles_n as u64, tiles_m, batch) {
+    let k_tiles = req.k.div_ceil(tile_k);
+    let out_tiles = u64::from(batch)
+        .saturating_mul(u64::from(tiles_m))
+        .saturating_mul(u64::from(tiles_n));
+    let out_plane_bytes = u64::from(batch)
+        .saturating_mul(u64::from(req.m))
+        .saturating_mul(u64::from(req.n))
+        .saturating_mul(4);
+    let in_elem_bytes = u64::from(req.dtype.checked_tile_bytes(1).unwrap_or(2));
+    let operand_bytes = u64::from(batch)
+        .saturating_mul(u64::from(req.m).saturating_add(u64::from(req.n)))
+        .saturating_mul(u64::from(req.k))
+        .saturating_mul(in_elem_bytes);
+    // Derive atomic Split-K directly from `rime-facts`'s `split_parts_at_most` (comparing split
+    // span + output reduction cost against unsplit `k_tiles`, zero hardcoded K-tile cutoff),
+    // capped by CUDA grid.z, >= 2 K-tiles per split, and atomic traffic <= 1x operand read traffic.
+    let max_by_bw = operand_bytes / out_plane_bytes.max(1);
+    let splits = if allow_split_k
+        && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
+        && loaded.a_tma
+        && loaded.b_tma
+        && matches!(req.output_dtype, GemmOutputDType::F32)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !req.accumulate
+        && !req.accurate
+        && out_tiles < u64::from(facts.multiprocessors) / 2
+        && k_tiles >= 2
+        && max_by_bw >= 2
+    {
+        let max_by_grid = u64::from(crate::codegen::abi::CUDA_MAX_GRID_Y / batch.max(1)).max(1);
+        let max_by_k = u64::from(k_tiles / 2).max(1);
+        let cap = (max_by_grid.min(max_by_k).min(max_by_bw) as u32).max(1);
+        let out_steps = output_steps(req.dtype, tile_m, tile_n, tile_k);
+        let wave = blackwell_max_active_clusters(facts.multiprocessors, cluster_ctas).max(1);
+        split_parts_at_most(out_tiles, k_tiles, out_steps, 0, wave, cap)
+    } else {
+        1
+    };
+    if !can_launch(tiles_n as u64, tiles_m, batch.saturating_mul(splits)) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let splits = 1;
     let active_ctas = derive_gemm_active_ctas(
         false,
         facts.multiprocessors,
         cluster_ctas,
-        tiles_m.saturating_mul(batch),
+        tiles_m.saturating_mul(batch).saturating_mul(splits),
         tiles_n,
     );
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;

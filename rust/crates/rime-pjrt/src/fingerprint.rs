@@ -29,7 +29,7 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_u32(options.replicas);
     out.write_u32(options.partitions);
     let ranks = if options.devices.is_empty() { &target.devices } else { &options.devices };
-    let selected = ranks.iter().take(options.partitions as usize);
+    let selected = ranks.iter().take(options.replicas.saturating_mul(options.partitions) as usize);
     out.write_u64(selected.len() as u64);
     selected.clone().for_each(|device| out.write_i64(*device));
     out.write_str(&format!("{:?} {:?}", options.inputs, options.outputs));
@@ -184,6 +184,7 @@ impl Writer<'_> {
             Op::Grouped(kind) => self.out.write_str(&format!("grouped {kind:?}")),
             Op::Place(space) => self.out.write_str(&format!("place in {}", space.name())),
             Op::PartitionId => self.out.write_str("partition id"),
+            Op::ReplicaId => self.out.write_str("replica id"),
             Op::After => self.out.write_str("after"),
             Op::Send { channel } | Op::Recv { channel } => {
                 self.out.write_str(if matches!(op, Op::Send { .. }) { "send" } else { "recv" });
@@ -191,6 +192,9 @@ impl Writer<'_> {
             }
             // What these hold has no names of values or functions in it. Those of meshes are part of what they say.
             Op::Constrain(sharding) => self.out.write_str(&format!("constrain {sharding:?}")),
+            Op::PropagationBarrier { forward, backward } => {
+                self.out.write_str(&format!("prop_barrier {forward} {backward}"))
+            }
             Op::Exchange(exchange) => self.out.write_str(&format!("{exchange:?}")),
             Op::Manual { body, inputs, outputs, manual } => {
                 self.out.write_str(&format!("manual {inputs:?} {outputs:?} {manual:?}"));

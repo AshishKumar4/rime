@@ -25,8 +25,9 @@ use crate::cubin::{CubinInfo, inspect_cubin};
 /// - `C7514` / `C7515`: non-WGMMA read or write of accumulator registers during an active stage
 /// - `C7516`: ill-formed warpgroup MMA pipeline stage
 /// - `C7517`: compiler-inserted wait to satisfy a warpgroup MMA register hazard
+/// - `C7519`: serialized warpgroup MMA pipeline
 pub const DISALLOWED_ADVISORY_NOTES: &[&str] = &[
-    "C7507", "C7508", "C7511", "C7513", "C7514", "C7515", "C7516", "C7517",
+    "C7507", "C7508", "C7511", "C7513", "C7514", "C7515", "C7516", "C7517", "C7519",
 ];
 
 /// Structured performance note reported by `ptxas` (for example `C7512`, `C7507`).
@@ -401,7 +402,8 @@ ptxas info    : (C7511) Potential Performance Loss: wgmma.mma_async instructions
 ptxas info    : (C7512) Potential Performance Loss: insufficient register resources\n\
 ptxas info    : (C7513) Potential Performance Loss: non-WGMMA write to input registers\n\
 ptxas info    : (C7514) Potential Performance Loss: non-WGMMA read of accumulator registers\n\
-ptxas info    : (C7517) wgmma.wait_group is injected by compiler\n";
+ptxas info    : (C7517) wgmma.wait_group is injected by compiler\n\
+ptxas info    : (C7519) Potential Performance Loss: wgmma.mma_async instructions are serialized\n";
         let notes = parse_assembler_notes(stderr);
         let disallowed: Vec<&str> = notes
             .iter()
@@ -410,7 +412,7 @@ ptxas info    : (C7517) wgmma.wait_group is injected by compiler\n";
             .collect();
         assert_eq!(
             disallowed,
-            vec!["C7507", "C7508", "C7511", "C7513", "C7514", "C7517"]
+            vec!["C7507", "C7508", "C7511", "C7513", "C7514", "C7517", "C7519"]
         );
         assert!(notes.iter().any(|n| n.code == "C7512" && !n.is_disallowed()));
     }

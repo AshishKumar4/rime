@@ -33,7 +33,7 @@ struct BodyInterner {
 
 /// Structured CSE key replacing `format!("{op:?}")` string allocations.
 #[derive(PartialEq, Eq, Hash)]
-enum SettingKey {
+pub(crate) enum SettingKey {
     Bool(bool),
     Integer(i64),
     Float(u64),
@@ -77,7 +77,7 @@ struct BodyKey {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum UnitOp {
     Select, Clamp, Fma, Convert, Bitcast, BitcastBytes, Reshape,
-    DynamicSlice, DynamicUpdateSlice, PartitionId, Same, Barrier, After,
+    DynamicSlice, DynamicUpdateSlice, PartitionId, ReplicaId, Same, Barrier, After,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -121,6 +121,7 @@ enum OpKey {
     CustomCall(Box<crate::program::CustomCall>),
     Place(Space),
     Constrain(Sharding),
+    PropagationBarrier(bool, bool),
     Call(usize),
     Send(i64),
     Recv(i64),
@@ -2854,6 +2855,7 @@ const fn is_pure_value_op(op: &Op) -> bool {
                 | Op::Grouped(_)
                 | Op::Same
                 | Op::PartitionId
+                | Op::ReplicaId
         )
 }
 
@@ -2998,6 +3000,7 @@ fn op_key(program: &Program, op: &Op, bodies: &mut BodyInterner) -> OpKey {
         Op::Barrier => OpKey::Unit(UnitOp::Barrier),
         Op::Place(space) => OpKey::Place(*space),
         Op::Constrain(sharding) => OpKey::Constrain(sharding.clone()),
+        Op::PropagationBarrier { forward, backward } => OpKey::PropagationBarrier(*forward, *backward),
         Op::Manual { body, inputs, outputs, manual } => OpKey::Manual {
             body_id: *body,
             body: body_key(program, *body, bodies),
@@ -3007,6 +3010,7 @@ fn op_key(program: &Program, op: &Op, bodies: &mut BodyInterner) -> OpKey {
         },
         Op::Exchange(ex) => OpKey::Exchange(ex.clone()),
         Op::PartitionId => OpKey::Unit(UnitOp::PartitionId),
+        Op::ReplicaId => OpKey::Unit(UnitOp::ReplicaId),
         Op::After => OpKey::Unit(UnitOp::After),
         Op::Send { channel } => OpKey::Send(*channel),
         Op::Recv { channel } => OpKey::Recv(*channel),
@@ -3097,7 +3101,9 @@ fn can_fold_op(program: &Program, node: &Node) -> bool {
             | Op::Composite(_)
             | Op::Manual { .. }
             | Op::PartitionId
+            | Op::ReplicaId
             | Op::Constrain(_)
+            | Op::PropagationBarrier { .. }
             | Op::Place(_)
             | Op::Barrier
             | Op::Unknown(_)

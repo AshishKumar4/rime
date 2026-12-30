@@ -22,7 +22,7 @@ from tools.ci.plan import (
     seeds,
 )
 from tools.ci import kani_share, source_times
-from tools.ci.setup_env import build_env_and_path, stage_cuda_headers
+from tools.ci.setup_env import CUDA_HEADER_MTIME_NS, build_env_and_path, stage_cuda_headers
 from tools.ci.test_bundle import (
     pack_bundle,
     parse_cargo_messages,
@@ -148,7 +148,7 @@ class MergeCreditTests(TestCase):
     def test_a_push_that_moves_no_kept_key_runs_nothing_a_branch_passed(self):
         self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "rust/lean/Rime.lean", "docs/a.md"}), set())
         self.assertEqual(seeds({"rust/lean/lake-manifest.json"}), {"proofs"})
-        self.assertEqual(seeds(None), self.CELLS - {"packages-x86_64", "packages-aarch64"})
+        self.assertEqual(seeds(None), self.CELLS - {"packages-aarch64"})
 
 
 class CiMatrixDerivationTests(TestCase):
@@ -357,6 +357,7 @@ class CiMatrixDerivationTests(TestCase):
             self.assertTrue((cuda_dir / "include" / "cuda.h").is_file())
             self.assertTrue((cuda_dir / "include" / "curand.h").is_file())
             self.assertTrue((cuda_dir / "include" / "crt" / "host_defines.h").is_file())
+            self.assertEqual((cuda_dir / "include" / "cuda.h").stat().st_mtime_ns, CUDA_HEADER_MTIME_NS)
             clang_dir = site / "clang" / "native"
             env_lines, path_entries = build_env_and_path(
                 mode="packages",
@@ -387,6 +388,31 @@ class CiMatrixDerivationTests(TestCase):
             self.assertIn(f"DEW_NVDISASM={nvdisasm}", run_env)
             self.assertIn("DEW_REQUIRE_NVDISASM=1", run_env)
             self.assertEqual(run_path, [str(venv_bin)])
+
+    def test_source_times_restores_matching_root_files_and_bumps_changed_files(self):
+        from tools.ci.source_times import keep, restore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            synced = root / "synced"
+            rel = Path("rust-toolchain.toml")
+            src = Path(__file__).resolve().parents[1] / rel
+            dst = synced / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+            old_ns = 1_700_000_000_000_000_000
+            os.utime(dst, ns=(old_ns, old_ns))
+            rec = root / "source-times.json"
+            keep(rec, root=synced)
+            # Re-creating synced file with fresh mtime restores old_ns only when content matches.
+            dst.write_bytes(src.read_bytes())
+            restore(rec, root=synced)
+            self.assertEqual(dst.stat().st_mtime_ns, old_ns)
+            # Changing bytes stamps a fresh mtime even if source carried an older mtime.
+            dst.write_text("changed\n", encoding="utf-8")
+            os.utime(dst, ns=(old_ns - 1_000_000_000, old_ns - 1_000_000_000))
+            restore(rec, root=synced)
+            self.assertGreater(dst.stat().st_mtime_ns, old_ns)
 
 
 class TestBundleTests(TestCase):

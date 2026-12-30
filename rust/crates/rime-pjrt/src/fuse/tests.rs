@@ -304,7 +304,7 @@ pub(crate) fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dy
     Room::run(inputs.iter().collect(), |peer, inputs| {
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
-            memory.push(tensor.content(peer.own())?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
+            memory.push(tensor.content(peer.own(), compiled.program.partitions)?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
         }
         compiled.inputs.iter().zip(inputs).for_each(|(tensor, bytes)| memory[*tensor].clone_from(bytes));
         steps(compiled, &compiled.steps, &mut memory, &peer, transfers)?;
@@ -384,7 +384,7 @@ fn both_on(program: &Program, random: &mut Random, device: DeviceTarget) -> (Com
 fn both_as(program: &Program, random: &mut Random, device: DeviceTarget, deterministic: bool) -> (Compiled, Held, Held) {
     compare_runs(program, device, deterministic, |device| {
         let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
-        (0..program.partitions).map(given).collect()
+        (0..program.devices()).map(given).collect()
     })
 }
 
@@ -394,8 +394,14 @@ fn compare_runs(
     deterministic: bool,
     given: impl FnOnce(&Compiled) -> Held,
 ) -> (Compiled, Held, Held) {
-    let options = Options { partitions: program.partitions, deterministic, ..Options::default() };
-    let on = Target { device: Some(device), devices: vec![0], ..Target::default() };
+    let options = Options {
+        replicas: program.replicas,
+        partitions: program.partitions,
+        deterministic,
+        ..Options::default()
+    };
+    let devices: Vec<i64> = (0..i64::from(program.devices())).collect();
+    let on = Target { device: Some(device), devices, ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
     let inputs = given(&device);
@@ -6942,10 +6948,11 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_eq!(cost.model_flops, Some(0.0));
     }
 
-    // 1d. End-to-end witness for `rime.row_norm_fwd` split directly into one fused
-    //     `b_parts=2, epilogue="swiglu", prologue_a=...` `rime.grouped_gmm` launch:
-    //     - cost-gated compile at HBM-bound `[16384, 1024]` (`n_half=64`, logical `N=128`) on H100
-    //       admits `[rime.row_norm_fwd, rime.grouped_gmm]` with `inv`-only workspace;
+    // 1d. End-to-end witness for `rime.row_norm_fwd` split directly into fused SwiGLU:
+    //     - cost-gated compile at `[16384, 1024]` (`n_half=64`, logical `N=128`) on H100 admits
+    //       `[rime.row_norm_fwd, rime.grouped_gmm]` with `inv`-only workspace;
+    //     - matched full-wave single-N-tile `[18944, 1024]` (`n_half=128`, logical `N=256`) on B300
+    //       admits `[rime.row_norm_fwd, rime.gemm]` under default cost gating with `inv`-only workspace;
     //     - tiny `[128, 128]` B200 execution witness (`use_cost_gate=false` since 32 KiB sits in L2)
     //       verifies `[rime.row_norm_fwd, rime.grouped_gmm]`, `<= 1024 B` workspace, and 1-ULP
     //       BF16 match against Host.
@@ -6976,6 +6983,36 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             dev_c.workspace <= rows_c * 8,
             "cost-gated RMSNorm+MoE SwiGLU must avoid [16384,1024] intermediates, got {}",
             dev_c.workspace
+        );
+
+        let full_b300 = Target {
+            device: Some(DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 }),
+            devices: vec![0],
+            ..Target::default()
+        };
+        let mut mb = Maker::new(207402);
+        let (rows_b, cols_b, nh_b) = (18944u64, 1024u64, 128u64);
+        let xb = mb.param(Element::Bf16, &[rows_b, cols_b]);
+        let nwb = mb.param(Element::F32, &[cols_b]);
+        let wgb = mb.param(Element::Bf16, &[nh_b, cols_b]);
+        let wub = mb.param(Element::Bf16, &[nh_b, cols_b]);
+        let (ynb, msqb) = build_rms_composite(&mut mb, xb, nwb, rows_b, cols_b);
+        let dot_nk = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
+        let gb = mb.op(0, Op::Dot(dot_nk.clone()), &[ynb, wgb], (Element::F32, &[rows_b, nh_b]));
+        let ub = mb.op(0, Op::Dot(dot_nk), &[ynb, wub], (Element::F32, &[rows_b, nh_b]));
+        let ob = raw_f32_swiglu_in(&mut mb, 0, gb, ub, &[rows_b, nh_b]);
+        let dev_b = compile(mb.returns(&[ob, msqb]), &Options::default(), &full_b300)
+            .expect("dev B300 cost-gated rms+dense swiglu");
+        assert_eq!(
+            launch_names(&dev_b),
+            vec!["rime.row_norm_fwd", "rime.gemm"],
+            "B300 default-cost RMSNorm -> SwiGLU must fuse into [stats_only, rime.gemm], got {:?}",
+            launch_names(&dev_b)
+        );
+        assert!(
+            dev_b.workspace <= rows_b * 8,
+            "B300 default-cost RMSNorm -> SwiGLU must avoid [18944,1024] materialized norm, got {}",
+            dev_b.workspace
         );
 
         let mut m = Maker::new(207401);
@@ -12510,4 +12547,262 @@ fn rime_no_fusion_keeps_forced_portable_contractions_out_of_native_gemm() {
         "forced-portable K-major dot must emit only portable loops (zero rime.* kernels); got {km_names:?}"
     );
     near(&found_km, &wanted_km, &compiled_km);
+}
+
+#[test]
+fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
+    let read_u32 = |bytes: &[u8]| -> Vec<u32> {
+        bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
+    };
+    let read_f32 = |bytes: &[u8]| -> Vec<f32> {
+        bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+    };
+
+    // 1. Pure `jax.pmap` (`R = 2, P = 1`): `replica_id`, `partition_id`, cross-replica
+    //    `all_reduce`, `all_gather`, `all_to_all`, and `collective_permute`, plus serialization round-trip.
+    let pmap_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> (tensor<ui32>, tensor<ui32>, tensor<2xf32>, tensor<4xf32>, tensor<2xf32>, tensor<2xf32>)}> ({
+      ^bb0(%x: tensor<2xf32>):
+        %rid = "stablehlo.replica_id"() : () -> tensor<ui32>
+        %pid = "stablehlo.partition_id"() : () -> tensor<ui32>
+        %ar = "stablehlo.all_reduce"(%x) <{replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<2xf32>) -> tensor<2xf32>
+        %ag = "stablehlo.all_gather"(%x) <{all_gather_dim = 0 : i64, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> : (tensor<2xf32>) -> tensor<4xf32>
+        %a2a = "stablehlo.all_to_all"(%x) <{split_dimension = 0 : i64, concat_dimension = 0 : i64, split_count = 2 : i64, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> : (tensor<2xf32>) -> tensor<2xf32>
+        %perm = "stablehlo.collective_permute"(%x) <{source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>}> : (tensor<2xf32>) -> tensor<2xf32>
+        "func.return"(%rid, %pid, %ar, %ag, %a2a, %perm) : (tensor<ui32>, tensor<ui32>, tensor<2xf32>, tensor<4xf32>, tensor<2xf32>, tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
+    let pmap_prog = Program::read(pmap_mlir.as_bytes()).expect("read pmap MLIR");
+    assert_eq!((pmap_prog.replicas, pmap_prog.partitions, pmap_prog.devices()), (2, 1, 2));
+    let pmap_in: Held = vec![
+        vec![[1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect()],
+        vec![[10.0f32, 20.0].iter().flat_map(|v| v.to_le_bytes()).collect()],
+    ];
+    let (pmap_dev, found, wanted) = compare_runs(&pmap_prog, B200, true, |_| pmap_in.clone());
+    assert_eq!(found, wanted);
+    for (r, row) in found.iter().enumerate() {
+        assert_eq!(read_u32(&row[0]), vec![r as u32]);
+        assert_eq!(read_u32(&row[1]), vec![0u32]);
+        assert_eq!(read_f32(&row[2]), vec![11.0, 22.0]);
+        assert_eq!(read_f32(&row[3]), vec![1.0, 2.0, 10.0, 20.0]);
+        assert_eq!(read_f32(&row[4]), if r == 0 { vec![1.0, 10.0] } else { vec![2.0, 20.0] });
+        assert_eq!(read_f32(&row[5]), if r == 0 { vec![10.0, 20.0] } else { vec![1.0, 2.0] });
+    }
+    let blob = crate::serial::write(&pmap_dev, (pmap_mlir.as_bytes(), &[]), &[0, 1], Some(&B200)).expect("serialize pmap");
+    let (back, _) = crate::serial::read(&blob, Some(&B200)).expect("deserialize pmap");
+    assert_eq!(run(&back, &pmap_in), found);
+
+    // 2. Deadlock soundness (`alike::check`) under `R = 2, P = 1`: per-replica input branch around
+    //    cross-replica `all_reduce` is refused, whereas `all_reduce(x) > 0` branch is accepted.
+    let cond_mlir = |use_reduced: bool| -> String {
+        let cond_src = if use_reduced { "%s" } else { "%x" };
+        format!(
+            r#""builtin.module"() ({{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<f32>) -> tensor<f32>}}> ({{
+              ^bb0(%x: tensor<f32>):
+                %z = "stablehlo.constant"() <{{value = dense<0.0> : tensor<f32>}}> : () -> tensor<f32>
+                %s = "stablehlo.all_reduce"(%x) <{{replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}}> ({{
+                ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                  %ab = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                  "stablehlo.return"(%ab) : (tensor<f32>) -> ()
+                }}) : (tensor<f32>) -> tensor<f32>
+                %p = "stablehlo.compare"({cond_src}, %z) <{{comparison_direction = #stablehlo<comparison_direction GT>}}> : (tensor<f32>, tensor<f32>) -> tensor<i1>
+                %out = "stablehlo.if"(%p) ({{
+                  %ar = "stablehlo.all_reduce"(%x) <{{replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}}> ({{
+                  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                    %ab = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                    "stablehlo.return"(%ab) : (tensor<f32>) -> ()
+                  }}) : (tensor<f32>) -> tensor<f32>
+                  "stablehlo.return"(%ar) : (tensor<f32>) -> ()
+                }}, {{
+                  "stablehlo.return"(%x) : (tensor<f32>) -> ()
+                }}) : (tensor<i1>) -> tensor<f32>
+                "func.return"(%out) : (tensor<f32>) -> ()
+              }}) : () -> ()
+            }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 2 : i32}} : () -> ()"#
+        )
+    };
+    let opts_r2 = Options { replicas: 2, partitions: 1, ..Options::default() };
+    let target2 = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+    assert!(
+        compile(Program::read(cond_mlir(false).as_bytes()).unwrap(), &opts_r2, &target2).is_err(),
+        "per-replica unreduced branch around cross-replica all_reduce must be refused"
+    );
+    assert!(
+        compile(Program::read(cond_mlir(true).as_bytes()).unwrap(), &opts_r2, &target2).is_ok(),
+        "all_reduce-agreed branch around cross-replica all_reduce must compile"
+    );
+
+    // 3. Hybrid `R = 2, P = 2` (4 devices): Shardy TP sharding + partition-invariant `replica_id`
+    //    + pure cross-replica `all_reduce` preserving TP sharding + `cross_replica_and_partition`
+    //    `all_gather` verifying StableHLO partition-major order `[r=0,p=0; r=1,p=0; r=0,p=1; r=1,p=1]`.
+    let hybrid_mlir = r#""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["tp"=2]>, sym_name = "m"}> : () -> ()
+      "func.func"() <{
+        sym_name = "main",
+        function_type = (tensor<4x2xf32>) -> (tensor<4x2xf32>, tensor<4xui32>),
+        arg_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"tp"}, {}]>}],
+        res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"tp"}, {}]>}, {}]
+      }> ({
+      ^bb0(%x: tensor<4x2xf32>):
+        %rid = "stablehlo.replica_id"() : () -> tensor<ui32>
+        %pid = "stablehlo.partition_id"() : () -> tensor<ui32>
+        %rid_f = "stablehlo.convert"(%rid) : (tensor<ui32>) -> tensor<f32>
+        %rid_b = "stablehlo.broadcast_in_dim"(%rid_f) <{broadcast_dimensions = array<i64>}> : (tensor<f32>) -> tensor<4x2xf32>
+        %shifted = "stablehlo.add"(%x, %rid_b) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+        %dp_ar = "stablehlo.all_reduce"(%shifted) <{replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+        %ten = "stablehlo.constant"() <{value = dense<10> : tensor<ui32>}> : () -> tensor<ui32>
+        %r10 = "stablehlo.multiply"(%rid, %ten) : (tensor<ui32>, tensor<ui32>) -> tensor<ui32>
+        %tag = "stablehlo.add"(%r10, %pid) : (tensor<ui32>, tensor<ui32>) -> tensor<ui32>
+        %tag1 = "stablehlo.reshape"(%tag) : (tensor<ui32>) -> tensor<1xui32>
+        %all_tags = "stablehlo.all_gather"(%tag1) <{
+          all_gather_dim = 0 : i64,
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+          use_global_device_ids = false
+        }> : (tensor<1xui32>) -> tensor<4xui32>
+        "func.return"(%dp_ar, %all_tags) : (tensor<4x2xf32>, tensor<4xui32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
+    let hybrid_prog = Program::read(hybrid_mlir.as_bytes()).expect("read hybrid 2x2 MLIR");
+    // Device layout: d=0 (r=0,p=0), d=1 (r=0,p=1), d=2 (r=1,p=0), d=3 (r=1,p=1). Each holds [2,2].
+    let hybrid_in: Held = (0..4u32)
+        .map(|d| {
+            let base = (d as f32) * 10.0;
+            vec![[base + 1.0, base + 2.0, base + 3.0, base + 4.0].iter().flat_map(|v| v.to_le_bytes()).collect()]
+        })
+        .collect();
+    let (hybrid_dev, h_found, h_wanted) = compare_runs(&hybrid_prog, B200, true, |_| hybrid_in.clone());
+    assert_eq!(h_found, h_wanted);
+    // Input 0 & output 0 keep TP split across `P = 2` partitions.
+    assert!(hybrid_dev.splits.0[0].is_some() && hybrid_dev.splits.1[0].is_some());
+    for (d, row) in h_found.iter().enumerate() {
+        // StableHLO `cross_replica_and_partition`: p=0 -> (r=0,p=0)=0, (r=1,p=0)=10; p=1 -> (r=0,p=1)=1, (r=1,p=1)=11.
+        assert_eq!(read_u32(&row[1]), vec![0, 10, 1, 11]);
+        // Pure cross-replica sum of `(x + replica_id)`:
+        // p=0: (d=0: [1..4] + 0) + (d=2: [21..24] + 1) = [23, 25, 27, 29]
+        // p=1: (d=1: [11..14] + 0) + (d=3: [31..34] + 1) = [43, 45, 47, 49]
+        let want_dp = if d % 2 == 0 { vec![23.0, 25.0, 27.0, 29.0] } else { vec![43.0, 45.0, 47.0, 49.0] };
+        assert_eq!(read_f32(&row[0]), want_dp);
+    }
+
+    // 4. Shardy dialect ops (`sdy.constant`, `sdy.reshard`) and `custom_call @xla.sdy.FuncResultSharding`
+    //    / `@Sharding` under `partitions = 2`.
+    let sdy_mlir = r##""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
+      "func.func"() <{
+        sym_name = "main",
+        function_type = (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>),
+        arg_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"d"}, {}]>}],
+        res_attrs = [{}, {}]
+      }> ({
+      ^bb0(%x: tensor<4x4xf32>):
+        %c = "sdy.constant"() <{value = dense<2.0> : tensor<4x4xf32>}> : () -> tensor<4x4xf32>
+        %sum = "stablehlo.add"(%x, %c) : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+        %r = "sdy.reshard"(%sum) <{sharding = #sdy.sharding<@m, [{}, {"d"}]>}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        %out0 = "stablehlo.custom_call"(%r) <{call_target_name = "xla.sdy.FuncResultSharding", has_side_effect = true}> {
+          mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding_per_value<[<@m, [{\"d\"}, {}]>]>"}
+        } : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        %mid = "stablehlo.custom_call"(%sum) <{call_target_name = "Sharding"}> {
+          sdy.sharding = #sdy.sharding<@m, [{}, {"d"}]>
+        } : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        %out1 = "stablehlo.custom_call"(%mid) <{call_target_name = "Sharding"}> {
+          mhlo.sharding = "{replicated}"
+        } : (tensor<4x4xf32>) -> tensor<4x4xf32>
+        "func.return"(%out0, %out1) : (tensor<4x4xf32>, tensor<4x4xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+    let sdy_prog = Program::read(sdy_mlir.as_bytes()).expect("read sdy dialect & custom_call sharding MLIR");
+    assert!(sdy_prog.unknown().is_empty(), "unexpected unknown ops: {:?}", sdy_prog.unknown());
+    let (sdy_dev, s_found, s_wanted) = both_as(&sdy_prog, &mut Random(105), B200, true);
+    assert_eq!(s_found, s_wanted);
+    // `out0` keeps `{"d"}, {}` (2x4 per rank), while `out1` is replicated (`4x4` per rank).
+    assert_eq!(sdy_dev.tensors[sdy_dev.outputs[0]].shape.dims, vec![2, 4]);
+    assert_eq!(sdy_dev.tensors[sdy_dev.outputs[1]].shape.dims, vec![4, 4]);
+    assert_eq!(s_found[0][1], s_found[1][1]);
+
+    // Unsupported legacy GSPMD `mhlo.sharding` without `sdy.sharding` remains explicitly
+    // `Op::Unknown`, while malformed `xla.sdy.sharding` or `BOTH` propagation barrier fails
+    // parsing as `InvalidArgument`.
+    let legacy_gspmd = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+      ^bb0(%x: tensor<4xf32>):
+        %y = "stablehlo.custom_call"(%x) <{call_target_name = "Sharding"}> {mhlo.sharding = "{devices=[2]0,1}"} : (tensor<4xf32>) -> tensor<4xf32>
+        "func.return"(%y) : (tensor<4xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    assert_eq!(
+        Program::read(legacy_gspmd.as_bytes()).unwrap().unknown(),
+        vec!["stablehlo.custom_call that asks for a sharding"]
+    );
+    let bad_fa = sdy_mlir.replace(
+        r##"xla.sdy.sharding = "#sdy.sharding_per_value<[<@m, [{\"d\"}, {}]>]>""##,
+        r#"xla.sdy.sharding = "not_a_sharding""#,
+    );
+    assert!(Program::read(bad_fa.as_bytes()).is_err());
+
+    // 5. Directional `sdy.propagation_barrier` (`NONE`, `FORWARD`, `BACKWARD` via real MLIR
+    //    `I32EnumAttr` integer storage `0/1/2 : i32` and `#sdy<propagation_direction ...>`),
+    //    `sdy.data_flow_edge` (with and without explicit `sharding`), and plain-VHLO
+    //    `manual.1.9.0.plain.mlirbc` parity.
+    let barrier_case = |dir_attr: &str| {
+        format!(
+            r##""builtin.module"() ({{
+              "sdy.mesh"() <{{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}}> : () -> ()
+              "func.func"() <{{
+                sym_name = "main",
+                function_type = (tensor<4x4xf32>, tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>),
+                arg_attrs = [{{sdy.sharding = #sdy.sharding<@m, [{{"d"}}, {{}}]>}}, {{}}],
+                res_attrs = [{{}}, {{}}]
+              }}> ({{
+              ^bb0(%x: tensor<4x4xf32>, %u: tensor<4x4xf32>):
+                %bx = "sdy.propagation_barrier"(%x) <{{allowed_direction = {dir_attr}}}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
+                %out0 = "stablehlo.add"(%bx, %bx) : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+                %bu = "sdy.propagation_barrier"(%u) <{{allowed_direction = {dir_attr}}}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
+                %out1 = "sdy.data_flow_edge"(%bu) <{{sharding = #sdy.sharding<@m, [{{}}, {{"d"}}]>}}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
+                %out0_edge = "sdy.data_flow_edge"(%out0) : (tensor<4x4xf32>) -> tensor<4x4xf32>
+                "func.return"(%out0_edge, %out1) : (tensor<4x4xf32>, tensor<4x4xf32>) -> ()
+              }}) : () -> ()
+            }}) {{mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"##
+        )
+    };
+    assert!(Program::read(barrier_case("3 : i32").as_bytes()).is_err(), "BOTH (3 : i32) is forbidden");
+    assert!(Program::read(barrier_case("1 : i64").as_bytes()).is_err(), "non-i32 integer direction rejected");
+    assert!(Program::read(barrier_case("#sdy<propagation_direction BOTH>").as_bytes()).is_err(), "BOTH case is forbidden");
+    let open_all = Options {
+        partitions: 2,
+        inputs: crate::options::Which(vec![true]),
+        outputs: crate::options::Which(vec![true]),
+        ..Options::default()
+    };
+    let target2 = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+    for (dir_attr, out0_dims, in1_dims) in [
+        ("0 : i32", vec![4, 4], vec![4, 4]),
+        ("1 : i32", vec![2, 4], vec![4, 4]),
+        ("2 : i32", vec![4, 4], vec![4, 2]),
+        ("#sdy<propagation_direction FORWARD>", vec![2, 4], vec![4, 4]),
+    ] {
+        let prog = Program::read(barrier_case(dir_attr).as_bytes()).expect(dir_attr);
+        assert!(prog.unknown().is_empty(), "{dir_attr}: {:?}", prog.unknown());
+        let compiled = compile(prog.clone(), &open_all, &target2).expect(dir_attr);
+        assert_eq!(compiled.tensors[compiled.outputs[0]].shape.dims, out0_dims, "dir={dir_attr} out0");
+        assert_eq!(compiled.tensors[compiled.inputs[1]].shape.dims, in1_dims, "dir={dir_attr} in1");
+        let (_, found, wanted) = both_as(&prog, &mut Random(106), B200, true);
+        assert_eq!(found, wanted, "dir={dir_attr} execution parity");
+    }
+
+    let manual_generic = Program::read(&crate::fixtures::read("manual.generic.mlir")).expect("manual.generic");
+    let manual_plain = Program::read(&crate::fixtures::read("manual.1.9.0.plain.mlirbc")).expect("manual.plain");
+    let (_, plain_found, plain_wanted) = both_as(&manual_plain, &mut Random(107), B200, true);
+    let (_, gen_found, _) = both_as(&manual_generic, &mut Random(107), B200, true);
+    assert_eq!(plain_found, plain_wanted);
+    assert_eq!(plain_found, gen_found);
 }

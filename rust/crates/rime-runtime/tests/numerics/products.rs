@@ -156,6 +156,7 @@ fn a_batch_of_products_is_exact() {
         accumulate: false,
         uses_pdl: false,
         accurate: false,
+        deterministic: false,
     });
     let operands = [(m, &a), (n, &b)].map(|(rows, values)| upload(&gpu, &mut stream, &[batch, rows, K as u64], values));
     let [y] = run(&gpu, &mut stream, &kernel.unwrap(), &operands.each_ref(), [&[batch, m, n]]);

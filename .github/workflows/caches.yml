@@ -31,5 +31,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          bash tools/ci/kept_newest.sh rime-clippy-target- rime-x86_64-tests-target- runtime-tests-target-
-          runtime-plugin-target- runtime-nvgpu-launches-1/2- runtime-nvgpu-launches-2/2- rime-lean-extracted- rime-lean-built-
+          bash tools/ci/kept_newest.sh rime-clippy-target- rime-x86_64-tests-target- rime-packages-target-linux-x86_64-
+          runtime-tests-target- runtime-plugin-target- runtime-nvgpu-launches-1/2- runtime-nvgpu-launches-2/2-
+          rime-lean-extracted- rime-lean-built-

@@ -27,6 +27,9 @@ CUDA_HEADER_PKGS = (
     "nvidia-curand-cu12==10.3.9.90",
     "libclang==18.1.1",
 )
+# Deterministic timestamp for pinned immutable CUDA headers so restored rolling Cargo targets
+# do not rerun bindgen on every fresh runner checkout.
+CUDA_HEADER_MTIME_NS = 1_735_689_600_000_000_000
 PTXAS_PKGS = ("nvidia-cuda-nvcc==13.4.92", "nvidia-cuda-nvdisasm==13.4.92")
 
 
@@ -45,6 +48,9 @@ def stage_cuda_headers(site: Path, dest: Path) -> Path:
     for hdr in ("cuda.h", "curand.h"):
         if not (inc / hdr).is_file():
             raise FileNotFoundError(f"CUDA 12 header missing after staging: {inc / hdr}")
+    for path in inc.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            os.utime(path, ns=(CUDA_HEADER_MTIME_NS, CUDA_HEADER_MTIME_NS))
     return dest
 
 

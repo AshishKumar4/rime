@@ -128,6 +128,9 @@ struct Flow {
     /// Whether the resharding exchange may execute in `from`'s defining scope (`true`) or must
     /// run in `to`'s own scope after a barrier (`false`).
     hoistable: bool,
+    /// Allowed sharding-propagation directions across this edge (`sdy.propagation_barrier`).
+    forward: bool,
+    backward: bool,
 }
 
 impl Class {
@@ -330,7 +333,13 @@ impl Speeds {
     /// mesh. A new basis can cross several original coordinates at once.
     pub(crate) fn link_rate(&self, groups: &[Vec<u32>]) -> f64 {
         self.links.iter().filter_map(|(axis, speed)| {
-            let crosses = groups.iter().any(|g| g.windows(2).any(|pair| axis[pair[0] as usize] != axis[pair[1] as usize]));
+            let n = axis.len();
+            if n == 0 {
+                return None;
+            }
+            let crosses = groups.iter().any(|g| {
+                g.windows(2).any(|pair| axis[pair[0] as usize % n] != axis[pair[1] as usize % n])
+            });
             crosses.then_some(*speed)
         }).reduce(f64::min).unwrap_or(self.link)
     }
@@ -433,12 +442,29 @@ impl Layout {
 
     fn flow(&mut self, from: usize, to: usize) {
         let none = Held::whole(self.classes[from].shape.dims.len());
-        self.flows.push(Flow { from: (from, none.clone()), to: (to, none), hoistable: true });
+        self.flows.push(Flow {
+            from: (from, none.clone()),
+            to: (to, none),
+            hoistable: true,
+            forward: true,
+            backward: true,
+        });
     }
 
     fn fenced_flow(&mut self, from: usize, to: usize) {
         let none = Held::whole(self.classes[from].shape.dims.len());
-        self.flows.push(Flow { from: (from, none.clone()), to: (to, none), hoistable: false });
+        self.flows.push(Flow {
+            from: (from, none.clone()),
+            to: (to, none),
+            hoistable: false,
+            forward: true,
+            backward: true,
+        });
+    }
+
+    fn directed_flow(&mut self, from: usize, to: usize, forward: bool, backward: bool) {
+        let none = Held::whole(self.classes[from].shape.dims.len());
+        self.flows.push(Flow { from: (from, none.clone()), to: (to, none), hoistable: true, forward, backward });
     }
 
     /// A native SPMD tensor is a different logical value on ranks
@@ -473,7 +499,17 @@ impl Layout {
             let (reads, writes) = site.tensors.split_at(node.operands.len());
             let partition = match &node.op {
                 Op::PartitionId | Op::Recv { .. } | Op::CustomCall(_) => distinct.clone(),
-                Op::Exchange(what) => crate::alike::received(what, grid.devices),
+                Op::Exchange(what) if !what.is_uniform_cross_replica(grid.devices) => {
+                    let recv = crate::alike::received(what, program.devices());
+                    if program.replicas == 1 {
+                        recv
+                    } else {
+                        let p = grid.devices;
+                        crate::alike::by((0..p).map(|part| {
+                            (0..program.replicas).map(|r| recv[(r * p + part) as usize]).collect::<Vec<_>>()
+                        }))
+                    }
+                }
                 _ => {
                     for &class in reads { next[class].extend_from_slice(writes); }
                     continue;
@@ -551,8 +587,11 @@ impl Layout {
             }
         }
         // What a device has of its own on one side is a part of the tensor on the other.
-        for Flow { from: (from, before), to: (to, after), .. } in &self.flows {
-            for (class, own) in [(*to, before), (*from, after)] {
+        for Flow { from: (from, before), to: (to, after), forward, backward, .. } in &self.flows {
+            for (allowed, class, own) in [(*forward, *to, before), (*backward, *from, after)] {
+                if !allowed {
+                    continue;
+                }
                 let dims = own.dims.iter().enumerate();
                 open.extend(dims.flat_map(|(dim, axes)| axes.iter().map(move |axis| (class, At::Dim(dim), *axis))));
                 open.extend(own.shares.keys().map(|&axis| (class, At::Shares, axis)));
@@ -569,8 +608,12 @@ impl Layout {
             }
             for nth in &near[class].1 {
                 let flow = &self.flows[*nth];
-                let other = if flow.from.0 == class { flow.to.0 } else { flow.from.0 };
-                open.push((other, at, axis));
+                if flow.from.0 == class && flow.forward {
+                    open.push((flow.to.0, at, axis));
+                }
+                if flow.to.0 == class && flow.backward {
+                    open.push((flow.from.0, at, axis));
+                }
             }
             let size = grid.layout.modes[axis].shape;
             for nth in &near[class].0 {
@@ -843,7 +886,7 @@ impl Layout {
             }
             overs.push(all);
         }
-        for Flow { from: (from, before), to: (to, after), hoistable } in &self.flows {
+        for Flow { from: (from, before), to: (to, after), hoistable, .. } in &self.flows {
             if from == to {
                 continue;
             }
@@ -1082,6 +1125,11 @@ impl Reader<'_> {
                     layout.give(to, sharding, self.grid, &own)?;
                     layout.flow(from, to);
                 }
+                Op::PropagationBarrier { forward, backward } => {
+                    let from = layout.class(program, node.operands[0], barred, times);
+                    let to = layout.class(program, node.results[0], barred, times);
+                    layout.directed_flow(from, to, *forward, *backward);
+                }
                 Op::Barrier => {
                     // A scheduling fence carries each operand independently with its own sharding
                     // and unreduced shares, avoiding the single-factor-per-axis site constraint.
@@ -1102,7 +1150,13 @@ impl Reader<'_> {
                         let to = layout.class(program, *arg, &inner, times);
                         layout.give(to, sharding, self.grid, manual)?;
                         let none = Held::whole(sharding.dims.len());
-                        layout.flows.push(Flow { from: (from, none), to: (to, given(sharding)), hoistable: true });
+                        layout.flows.push(Flow {
+                            from: (from, none),
+                            to: (to, given(sharding)),
+                            hoistable: true,
+                            forward: true,
+                            backward: true,
+                        });
                     }
                     self.body(layout, *body, &inner, times)?;
                     for ((value, result), sharding) in results.iter().zip(&node.results).zip(outputs) {
@@ -1114,7 +1168,13 @@ impl Reader<'_> {
                         layout.flow(from, said);
                         layout.said.entry(*result).or_insert(said);
                         let none = Held::whole(sharding.dims.len());
-                        layout.flows.push(Flow { from: (said, given(sharding)), to: (to, none), hoistable: true });
+                        layout.flows.push(Flow {
+                            from: (said, given(sharding)),
+                            to: (to, none),
+                            hoistable: true,
+                            forward: true,
+                            backward: true,
+                        });
                     }
                 }
                 _ => self.site(layout, (of, nth), node, barred, times),
@@ -1170,10 +1230,15 @@ impl Reader<'_> {
         if let Op::Exchange(what) = &node.op {
             // A collective combines complete local shards. Only axes
             // constant throughout each group may shard it further.
+            let parts = self.grid.devices;
             for axis in 0..self.grid.layout.modes.len() {
                 if barred.contains(&axis) { continue; }
                 let places = self.grid.places(&[axis]);
-                if what.groups.iter().any(|group| group.windows(2).any(|pair| places[pair[0] as usize] != places[pair[1] as usize])) {
+                if what.groups.iter().any(|group| {
+                    group
+                        .windows(2)
+                        .any(|pair| places[(pair[0] % parts) as usize] != places[(pair[1] % parts) as usize])
+                }) {
                     barred.insert(axis);
                 }
             }

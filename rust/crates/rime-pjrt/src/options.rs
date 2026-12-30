@@ -32,6 +32,15 @@ impl Which {
     }
 }
 
+impl Options {
+    /// Total logical device count (`replicas * partitions`), failing on overflow.
+    pub(crate) fn devices_count(&self) -> Result<u32, Error> {
+        self.replicas
+            .checked_mul(self.partitions)
+            .ok_or_else(|| Error::invalid(format!("{} replicas of {} partitions overflow device count", self.replicas, self.partitions)))
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -103,7 +112,7 @@ const TOPOLOGY_TYPE_URL: &str = "type.googleapis.com/rime.pjrt.TopologyDescripti
 /// Payload key for `stream_executor.MemoryAllocationFailure` (`xla/stream_executor/error_payloads.proto`).
 pub const MEMORY_ALLOCATION_FAILURE_KEY: &str = "tf-allocator-allocation-error";
 
-fn write_varint_field(out: &mut Vec<u8>, field_number: u8, value: u64) {
+pub(crate) fn write_varint_field(out: &mut Vec<u8>, field_number: u8, value: u64) {
     if value == 0 {
         return;
     }
@@ -111,13 +120,81 @@ fn write_varint_field(out: &mut Vec<u8>, field_number: u8, value: u64) {
     write_varint(out, value);
 }
 
-fn write_bytes_field(out: &mut Vec<u8>, field_number: u8, bytes: &[u8]) {
+pub(crate) fn write_bytes_field(out: &mut Vec<u8>, field_number: u8, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
     write_varint(out, u64::from(field_number) << 3 | 2);
     write_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
+}
+
+/// XLA `Layout::kHostMemorySpace` (`xla/layout.h`).
+pub(crate) const XLA_HOST_MEMORY_SPACE: i64 = 5;
+
+/// Writes a packed repeated varint protobuf field (`field_number`, wire type 2) when non-empty.
+pub(crate) fn write_packed_varint_field(out: &mut Vec<u8>, field_number: u8, values: impl IntoIterator<Item = u64>) {
+    let mut packed = Vec::new();
+    for v in values {
+        write_varint(&mut packed, v);
+    }
+    write_bytes_field(out, field_number, &packed);
+}
+
+/// Serializes an `xla::ShapeProto` (`xla/xla_data.proto`):
+/// `2: PrimitiveType element_type`, `3: repeated int64 dimensions`,
+/// `5: LayoutProto layout { 1: repeated int64 minor_to_major, 8: int64 memory_space }`.
+///
+/// Pass `memory_space = None` for layout-less token shapes; pass `Some(ms)` (`0` for device,
+/// `5` for pinned host) for canonical row-major array shapes (always emitting field `5`, even
+/// when empty for a scalar in memory space 0, so `Shape::FromProto` preserves `has_layout()`).
+pub(crate) fn write_shape_proto(element_type: i32, dims: &[u64], memory_space: Option<i64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dims.len() * 4 + 24);
+    write_varint_field(&mut out, 2, element_type as u64);
+    write_packed_varint_field(&mut out, 3, dims.iter().copied());
+    if let Some(ms) = memory_space {
+        let mut layout = Vec::with_capacity(dims.len() * 2 + 12);
+        write_packed_varint_field(&mut layout, 1, (0..dims.len() as u64).rev());
+        write_varint_field(&mut layout, 8, ms as u64);
+        write_varint(&mut out, (5u64 << 3) | 2);
+        write_varint(&mut out, layout.len() as u64);
+        out.extend_from_slice(&layout);
+    }
+    out
+}
+
+/// Decoded `xla::ShapeProto`: `(element_type, dimensions, optional (minor_to_major, memory_space))`.
+#[cfg(test)]
+pub(crate) type ShapeProtoFields = (i32, Vec<i64>, Option<(Vec<i64>, i64)>);
+
+/// Decodes an `xla::ShapeProto` produced by [`write_shape_proto`].
+#[cfg(test)]
+pub(crate) fn read_shape_proto(message: &[u8]) -> Result<ShapeProtoFields, Error> {
+    let mut element_type = 0i32;
+    let mut dims = Vec::new();
+    let mut layout = None;
+    fields(message, |number, field| {
+        match (number, field) {
+            (2, Field::Number(v)) => element_type = v as i32,
+            (3, field) => numbers(&field, &mut dims)?,
+            (5, Field::Bytes(bytes)) => {
+                let mut minor_to_major = Vec::new();
+                let mut memory_space = 0i64;
+                fields(bytes, |lnum, lfield| {
+                    match (lnum, lfield) {
+                        (1, lf) => numbers(&lf, &mut minor_to_major)?,
+                        (8, Field::Number(v)) => memory_space = v as i64,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                layout = Some((minor_to_major, memory_space));
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok((element_type, dims, layout))
 }
 
 /// Serializes `stream_executor.MemoryAllocationFailure` (`xla/stream_executor/error_payloads.proto`):
@@ -277,15 +354,77 @@ fn truths(field: &Field<'_>, into: &mut Which) -> Result<(), Error> {
     Ok(())
 }
 
+/// Returns whether a serialized `xla::ShapeProto` (array or recursive tuple) carries only
+/// canonical row-major layouts (empty `tiles`, empty `dim_level_types`, and `minor_to_major`
+/// equal to `[rank - 1, ..., 0]` when present).
+fn is_canonical_row_major_shape_proto(message: &[u8]) -> Result<bool, Error> {
+    let mut dims = Vec::new();
+    let mut tuple_shapes: Vec<&[u8]> = Vec::new();
+    let mut layout_bytes: Option<&[u8]> = None;
+    fields(message, |number, field| {
+        match (number, field) {
+            (3, f) => numbers(&f, &mut dims)?,
+            (4, Field::Bytes(sub)) => tuple_shapes.push(sub),
+            (5, Field::Bytes(l)) => layout_bytes = Some(l),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if !tuple_shapes.is_empty() {
+        for sub in tuple_shapes {
+            if !is_canonical_row_major_shape_proto(sub)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let Some(layout) = layout_bytes else {
+        return Ok(true);
+    };
+    let mut minor_to_major = Vec::new();
+    let mut non_canonical = false;
+    fields(layout, |number, field| {
+        match (number, field) {
+            (1, f) => numbers(&f, &mut minor_to_major)?,
+            // Memory space (8) and default unpadded tail alignment (16 = 0 | 1) are canonical.
+            (8, Field::Number(_)) => {}
+            (16, Field::Number(0 | 1)) => {}
+            (9, Field::Number(0)) => {}
+            (9, Field::Bytes(packed)) => {
+                let mut levels = Vec::new();
+                numbers(&Field::Bytes(packed), &mut levels)?;
+                if levels.iter().any(|&v| v != 0) {
+                    non_canonical = true;
+                }
+            }
+            (6, Field::Bytes([])) => {}
+            // Reject packed `element_size_in_bits` (7), padded `tail_padding_alignment_in_elements`
+            // (16 > 1), non-empty `tiles` (6), sparse/non-dense dims, or any other non-default field.
+            _ => non_canonical = true,
+        }
+        Ok(())
+    })?;
+    if non_canonical {
+        return Ok(false);
+    }
+    if minor_to_major.is_empty() {
+        return Ok(dims.is_empty());
+    }
+    Ok(minor_to_major.len() == dims.len()
+        && minor_to_major.iter().copied().eq((0..dims.len() as i64).rev()))
+}
+
 impl Options {
     /// Reads a serialized `CompileOptionsProto`. What it asks of XLA alone is left aside; what would change what
-    /// the program takes or returns is refused.
+    /// the program takes or returns is refused, while canonical row-major caller layouts are accepted.
     pub fn read(message: &[u8]) -> Result<Self, Error> {
         let mut options = Self::default();
         fields(message, |number, field| {
             match (number, field) {
                 (1, Field::Bytes(layout)) if !layout.is_empty() => {
-                    return Err(Error::unimplemented("layouts chosen by the caller"));
+                    if !is_canonical_row_major_shape_proto(layout)? {
+                        return Err(Error::unimplemented("layouts chosen by the caller"));
+                    }
                 }
                 (2, Field::Number(tupled)) if tupled != 0 => {
                     return Err(Error::unimplemented("arguments given as one tuple"));
@@ -304,7 +443,9 @@ impl Options {
         fields(message, |number, field| {
             match (number, field) {
                 (2, Field::Bytes(layout)) if !layout.is_empty() => {
-                    return Err(Error::unimplemented("layouts chosen by the caller"));
+                    if !is_canonical_row_major_shape_proto(layout)? {
+                        return Err(Error::unimplemented("layouts chosen by the caller"));
+                    }
                 }
                 (3, Field::Bytes(debug)) => self.read_debug(debug)?,
                 (4, Field::Number(replicas)) => self.replicas = count(replicas)?,
@@ -438,6 +579,50 @@ mod tests {
                 read_memory_allocation_failure(&bytes).expect("valid MemoryAllocationFailure proto"),
                 (ord, req, host, alloc.to_owned()),
             );
+        }
+    }
+
+    #[test]
+    fn shape_proto_round_trips_arrays_scalars_and_tokens() {
+        let arr = write_shape_proto(11, &[2, 3, 4], Some(XLA_HOST_MEMORY_SPACE));
+        assert_eq!(read_shape_proto(&arr).expect("array shape"), (11, vec![2, 3, 4], Some((vec![2, 1, 0], 5))));
+        let scalar = write_shape_proto(11, &[], Some(0));
+        assert_eq!(read_shape_proto(&scalar).expect("scalar shape"), (11, vec![], Some((vec![], 0))));
+        let token = write_shape_proto(17, &[], None);
+        assert_eq!(read_shape_proto(&token).expect("token shape"), (17, vec![], None));
+
+        // Canonical row-major argument/result layouts are accepted in CompileOptionsProto;
+        // non-row-major minor_to_major layouts remain refused.
+        let mut opts_ok = Vec::new();
+        write_bytes_field(&mut opts_ok, 1, &arr);
+        let mut build_ok = Vec::new();
+        write_bytes_field(&mut build_ok, 2, &scalar);
+        write_bytes_field(&mut opts_ok, 3, &build_ok);
+        assert_eq!(Options::read(&opts_ok), Ok(Options::default()));
+
+        let mut col_major = Vec::new();
+        write_varint_field(&mut col_major, 2, 11);
+        write_packed_varint_field(&mut col_major, 3, [2, 3]);
+        let mut col_layout = Vec::new();
+        write_packed_varint_field(&mut col_layout, 1, [0, 1]);
+        write_bytes_field(&mut col_major, 5, &col_layout);
+        let mut opts_bad = Vec::new();
+        write_bytes_field(&mut opts_bad, 1, &col_major);
+        assert_eq!(Options::read(&opts_bad).unwrap_err().code, crate::Code::Unimplemented);
+
+        // Packed `element_size_in_bits` (field 7) and padded `tail_padding_alignment_in_elements` (field 16 > 1)
+        // must be refused as non-canonical caller layouts.
+        for (field_num, val) in [(7u8, 4u64), (16u8, 128u64)] {
+            let mut l = Vec::new();
+            write_packed_varint_field(&mut l, 1, [1, 0]);
+            write_varint_field(&mut l, field_num, val);
+            let mut shape = Vec::new();
+            write_varint_field(&mut shape, 2, 11);
+            write_packed_varint_field(&mut shape, 3, [2, 3]);
+            write_bytes_field(&mut shape, 5, &l);
+            let mut opts = Vec::new();
+            write_bytes_field(&mut opts, 1, &shape);
+            assert_eq!(Options::read(&opts).unwrap_err().code, crate::Code::Unimplemented);
         }
     }
 }

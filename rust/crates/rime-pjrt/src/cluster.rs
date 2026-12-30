@@ -323,7 +323,9 @@ impl Team {
     }
 
     pub(crate) fn begin(&self, launch: i32) -> Invocation {
-        let Some(across) = &self.across else { return Invocation::default() };
+        let Some(across) = &self.across else {
+            return Invocation { turn: 0, launch, entry: None };
+        };
         let turn = across.next.fetch_add(1, Ordering::Relaxed) + 1;
         let id = (format!("{}/entry", across.name), turn);
         let entry = Session::new(across.link.clone(), id, across.participants.clone());
@@ -373,6 +375,8 @@ impl Drop for Invocation {
 
 impl Invocation {
     pub fn distributed(&self) -> bool { self.entry.is_some() }
+
+    pub(crate) fn launch_id(&self) -> i32 { self.launch }
 
     fn agree(&mut self, mine: Vec<u8>, ordered: bool) -> Submission {
         let Some((across, entry)) = self.entry.take() else { return Ok((Vec::new(), None)) };

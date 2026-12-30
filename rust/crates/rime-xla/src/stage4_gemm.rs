@@ -201,6 +201,9 @@ pub struct Stage4GemmPlan {
     /// Whether a grouped GEMM's matrices are a bank's from its operand `first` on (`GroupedCall::first`), its
     /// composite's `first` attribute.
     pub first: bool,
+    /// Whether a grouped GEMM shares a single `[1, N, K]` / `[1, K, N]` matrix across `G > 1`
+    /// logical groups (`GroupedCall::shared_matrix`), derived when `!first && W.dims[0] == 1 && G > 1`.
+    pub shared_matrix: bool,
     /// Whether a grouped GEMM's rows lie where its last operand `scatter` says (`GroupedCall::scatter`), its
     /// composite's `scatter` attribute.
     pub scatter: bool,
@@ -234,6 +237,7 @@ impl Stage4GemmPlan {
             input_tiled_scales: false,
             hooks: PlanHooks::default(),
             first: false,
+            shared_matrix: false,
             scatter: false,
             deterministic: false,
         }
@@ -342,11 +346,34 @@ impl Stage4GemmPlan {
     /// the reference):
     /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
     /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
-    fn is_plain_bf16_dense_deferred_to_reference(&self) -> bool {
-        matches!(
-            self.target_sm,
-            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a
-        ) && matches!(self.req.kind, GemmKernelKind::Dense)
+    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose planned launch splits K
+    ///   (`lp.splits > 1`), shrinks below full 2-warpgroup wide-N WGMMA (`lp.warpgroups < 2` or
+    ///   `lp.tile_n < 192`), or leaves `> 15%` of SMs idle on the final wave on the selected tile.
+    fn is_plain_bf16_dense_deferred_to_reference(
+        &self,
+        launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+    ) -> bool {
+        let arch_deferred = match self.target_sm {
+            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a => true,
+            TargetSm::Sm90a => launch.is_some_and(|lp| {
+                let sms = u64::from(self.sm_count.max(1));
+                let m_tiles = u64::from(self.req.m.div_ceil(lp.tile_m));
+                let n_tiles = u64::from(self.req.n.div_ceil(lp.tile_n));
+                let out_tiles = m_tiles
+                    .saturating_mul(n_tiles)
+                    .saturating_mul(u64::from(lp.cluster_ctas.max(1)));
+                let waves = out_tiles.div_ceil(sms).max(1);
+                self.req.m > 128
+                    && (lp.splits > 1
+                        || lp.warpgroups < 2
+                        || lp.tile_n < 192
+                        || (m_tiles == 1 && lp.tile_n < 256)
+                        || out_tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85))
+            }),
+            _ => false,
+        };
+        arch_deferred
+            && matches!(self.req.kind, GemmKernelKind::Dense)
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
             && !self.computes_more_than_its_product()
@@ -378,6 +405,13 @@ impl Stage4GemmPlan {
     fn validate_kind_fields(&self) -> Result<(), String> {
         if self.first && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("a bank's first matrix is read by rime.grouped_gmm alone".into());
+        }
+        if self.shared_matrix
+            && (!matches!(self.req.kind, GemmKernelKind::GroupedGmm)
+                || self.first
+                || self.req.groups <= 1)
+        {
+            return Err("shared_matrix is only valid for rime.grouped_gmm with G > 1 and without first".into());
         }
         if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("rows are scattered by rime.grouped_gmm alone".into());
@@ -678,7 +712,12 @@ impl Stage4GemmPlan {
                     input_tiled_scales: self.input_tiled_scales,
                     round_pre_act: self.round_pre_act,
                 },
-                GroupedCall { hooks: self.hooks.hooks(), first: self.first, scatter: self.scatter },
+                GroupedCall {
+                    hooks: self.hooks.hooks(),
+                    first: self.first,
+                    scatter: self.scatter,
+                    shared_matrix: self.shared_matrix,
+                },
             ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
                 GroupedGemmSpec {
@@ -863,6 +902,7 @@ impl Stage4GemmPlan {
             || gemm_splits
             || !self.hooks.is_empty()
             || self.first
+            || self.shared_matrix
             || self.scatter
             || self.b_parts != 1
             || self.deterministic;
@@ -892,9 +932,11 @@ impl Stage4GemmPlan {
                     write_wire(&mut out, stored)?;
                     write_wire(&mut out, program)?;
                 }
-                // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`),
-                // omitted when both are default (`0`).
-                let tail_flags = u8::from(self.deterministic) | if self.b_parts == 2 { 0x02 } else { 0 };
+                // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`,
+                // bit 2: `shared_matrix`), omitted when all are default (`0`).
+                let tail_flags = u8::from(self.deterministic)
+                    | if self.b_parts == 2 { 0x02 } else { 0 }
+                    | if self.shared_matrix { 0x04 } else { 0 };
                 if tail_flags != 0 {
                     out.push(tail_flags);
                 }
@@ -951,6 +993,7 @@ impl Stage4GemmPlan {
         let (emit_best, store_logits) = (outputs & 1 != 0, outputs & 2 != 0);
         let mut hooks = PlanHooks::default();
         let mut first = false;
+        let mut shared_matrix = false;
         let mut scatter = false;
         let mut b_parts = 1;
         let mut deterministic = false;
@@ -1015,7 +1058,7 @@ impl Stage4GemmPlan {
                 }
                 if cur.remaining() > 0 {
                     let tail_flags = cur.read_u8()?;
-                    if tail_flags == 0 || (tail_flags & !0x03) != 0 {
+                    if tail_flags == 0 || (tail_flags & !0x07) != 0 {
                         return Err(XlaError::Wire(format!(
                             "non-canonical Stage4GemmPlan tail flags {tail_flags:#x}"
                         )));
@@ -1024,6 +1067,7 @@ impl Stage4GemmPlan {
                     if (tail_flags & 0x02) != 0 {
                         b_parts = 2;
                     }
+                    shared_matrix = (tail_flags & 0x04) != 0;
                 }
                 (flags & 0x01) != 0
             } else {
@@ -1080,6 +1124,7 @@ impl Stage4GemmPlan {
             input_tiled_scales,
             hooks,
             first,
+            shared_matrix,
             scatter,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
@@ -1434,9 +1479,12 @@ fn build_gemm_plan(
                     );
                     let is_w_only = scale_mode.is_weight_only();
                     // The gather table after the offsets and the scales the mode reads: blockwise FP8's rows' and
-                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two; parted
-                    // weight-only (`b_parts == 2`) carries `sfb1` immediately after `sfb`.
-                    let gather_op_idx = past + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
+                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`), block-scaled inputs' `(sfA, sfw0, [sfw1])`,
+                    // or weight-only `(sfb0, [sfb1])` (`b_parts == 2` carries the second half's scales immediately
+                    // after the first's).
+                    let gather_op_idx = past + if is_bs_in {
+                        5usize + past
+                    } else if matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                         5usize
                     } else if is_w_only {
                         4usize + past
@@ -1481,11 +1529,14 @@ fn build_gemm_plan(
                     } else {
                         req.operands[1].dims[1]
                     } * u64::from(b_parts);
+                    let offsets_g = req.operands[2 + past].dims[0].saturating_sub(1);
+                    let shared_gmm = !first && req.operands[1].dims[0] == 1 && offsets_g > 1;
                     let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
                         positive_u32_dim(m_raw, "M"),
-                        // A bank's matrices from `first` on: the call's groups are its offsets' (`GroupedCall`).
+                        // A bank's matrices from `first` on, or a single matrix shared across `G > 1`
+                        // logical groups (`shared_matrix`): the call's groups are its offsets' (`GroupedCall`).
                         positive_u32_dim(
-                            if first { req.operands[2 + past].dims[0].saturating_sub(1) } else { req.operands[1].dims[0] },
+                            if first || shared_gmm { offsets_g } else { req.operands[1].dims[0] },
                             "G",
                         ),
                         positive_u32_dim(w_n_raw, "N"),
@@ -1639,6 +1690,10 @@ fn build_gemm_plan(
             } else {
                 None
             };
+            let shared_matrix = matches!(kind, GemmKernelKind::GroupedGmm)
+                && !first
+                && req.operands[1].dims[0] == 1
+                && groups > 1;
             Stage4GemmPlan {
                 target_sm,
                 req: GemmPlanRequest {
@@ -1679,6 +1734,7 @@ fn build_gemm_plan(
                 input_tiled_scales,
                 hooks,
                 first,
+                shared_matrix,
                 scatter,
                 deterministic,
             }
@@ -1899,6 +1955,7 @@ fn build_gemm_plan(
                 input_tiled_scales: false,
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
                 first: false,
+                shared_matrix: false,
                 scatter: false,
                 deterministic: false,
             }
@@ -2220,8 +2277,13 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let deferred = defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference();
     let planned = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
+    let deferred = defer_to_xla_reference
+        && !explicit
+        && planned
+            .gemm_price
+            .as_deref()
+            .is_some_and(|(p, _)| p.is_plain_bf16_dense_deferred_to_reference(planned.gemm_launch));
     // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
     if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
         return Ok(PlanResult::reference(format!(
@@ -3125,16 +3187,22 @@ mod tests {
         assert!(!b300_full.tma_descriptors[0].is_result && !b300_full.tma_descriptors[1].is_result);
         assert!(b300_full.tma_descriptors[2].is_result);
         // Plain unhooked ungrouped BF16 dense products on sm_80/sm_86/sm_100a/sm_103a defer to XLA's
-        // native reference under `plan_region` (for both BF16 and F32 outputs, nk and kn, splits 0/1),
-        // while Hopper (`sm_90a`), hooked/fused/grouped/packed/accumulated, and standalone plans stay on Rime.
+        // native reference under `plan_region` (for both BF16 and F32 outputs, nk and kn, splits 0/1);
+        // on Hopper (`sm_90a`), `M <= 128` and wave-filled (`>= 85%`) grids stay on Rime while sub-wave
+        // `M > 128` grids defer until natively closed. Hooked/fused/grouped/packed/accumulated and
+        // standalone PJRT plans always stay on Rime.
         let a10 = target(8, 6, false, 101_376, 72, 1);
         let b200 = target(10, 0, true, 232_448, 148, 8);
-        for (label, dev, want_accept) in [
-            ("sm_80", a100, false),
-            ("sm_86", a10, false),
-            ("sm_100a", b200, false),
-            ("sm_103a", b300, false),
-            ("sm_90a", h100, true),
+        for (label, dev, m, n, k, want_accept) in [
+            ("sm_80", a100, 256u64, 256u64, 512u64, false),
+            ("sm_86", a10, 256, 256, 512, false),
+            ("sm_100a", b200, 256, 256, 512, false),
+            ("sm_103a", b300, 256, 256, 512, false),
+            ("sm_90a_skinny", h100, 128, 4096, 512, true),
+            ("sm_90a_filled", h100, 4096, 4096, 4096, true),
+            ("sm_90a_subwave_256", h100, 256, 4096, 12288, false),
+            ("sm_90a_subwave_512", h100, 512, 4096, 4096, false),
+            ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false),
         ] {
             for (out_dt, out_tag, b_kn, splits) in [
                 (Dtype::Bf16, "bf16", false, 0i64),
@@ -3148,15 +3216,16 @@ mod tests {
                 if splits > 0 {
                     attrs.push(("requested_splits".into(), AttrValue::I64(splits)));
                 }
+                let b_dims = if b_kn { [k, n] } else { [n, k] };
                 let plain_req = RegionPlanRequest {
                     composite_name: COMPOSITE_STAGE4_GEMM.into(),
                     composite_version: 1,
                     target: dev,
                     operands: vec![
-                        tensor(Dtype::Bf16, &[256, 512], false),
-                        tensor(Dtype::Bf16, if b_kn { &[512, 256] } else { &[256, 512] }, false),
+                        tensor(Dtype::Bf16, &[m, k], false),
+                        tensor(Dtype::Bf16, &b_dims, false),
                     ],
-                    results: vec![tensor(out_dt, &[256, 256], false)],
+                    results: vec![tensor(out_dt, &[m, n], false)],
                     attrs,
                     has_inplace_accumulator: false,
                 };
@@ -3425,6 +3494,114 @@ mod tests {
         );
         for operand in 3..5 {
             assert!(tgmm.arg_bindings.contains(&KernelArgBinding::Operand(operand)), "tgmm operand {operand} unbound");
+        }
+
+        // Shared-matrix `rime.grouped_gmm`: single `W [1, N, K]` / `[1, K, N]` shared across
+        // `G = offsets.len() - 1 = 4` logical groups with compact `[G, N]` epilogue hook side.
+        let a10 = target(8, 6, false, 101_376, 72, 1);
+        let group_scale_hook = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let mut b = Builder::new(1);
+            let acc = b.lane(0).unwrap();
+            let gs = b.side(HookDtype::F32, Index { group: true, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
+            let y = b.binary(Binary::Mul, acc, gs).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        for tgt in [a10, h100, b300] {
+            for b_kn in [false, true] {
+                let w_dims = if b_kn { vec![1, 128, 64] } else { vec![1, 64, 128] };
+                let (plan_resp, compiled) = plan_and_compile(
+                    COMPOSITE_GROUPED_GMM,
+                    tgt,
+                    vec![
+                        tensor(Dtype::Bf16, &[96, 128], false),
+                        tensor(Dtype::Bf16, &w_dims, false),
+                        tensor(Dtype::S32, &[5], false),
+                        tensor(Dtype::F32, &[4, 64], false),
+                    ],
+                    vec![tensor(Dtype::Bf16, &[96, 64], false)],
+                    vec![
+                        ("b_layout".into(), AttrValue::Str(if b_kn { "kn" } else { "nk" }.into())),
+                        ("output_dtype".into(), AttrValue::Str("bfloat16".into())),
+                        ("hook".into(), AttrValue::Str(group_scale_hook.clone())),
+                    ],
+                    false,
+                );
+                let decoded = Stage4GemmPlan::decode(&plan_resp.backend_config).unwrap();
+                assert!(decoded.shared_matrix && !decoded.first && decoded.req.groups == 4);
+                assert_eq!(Stage4GemmPlan::decode(&decoded.encode().unwrap()).unwrap(), decoded);
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(3)));
+                // Mutually exclusive `first && shared_matrix` is rejected on decode/encode.
+                let mut bad = decoded.clone();
+                bad.first = true;
+                assert!(bad.encode().is_err());
+            }
+        }
+
+        // Plain `b_parts = 2` block-scaled NVFP4/MXFP8 `rime.grouped_gmm` (`w0, w1` + `sfw0, sfw1`
+        // -> `[M, 2I]`) with `gathered_rows`, `first`, and `[M]`/`[G]`/`[G]`/`[2I]` epilogue hook.
+        let split_hook = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let grp = Index { group: true, row: Axis::Broadcast, col: Axis::Broadcast };
+            let mut b = Builder::new(1);
+            let (acc, rs, ts0, ts1, sel) = (
+                b.lane(0).unwrap(),
+                b.side(HookDtype::F32, Index::ROW).unwrap(),
+                b.side(HookDtype::F32, grp).unwrap(),
+                b.side(HookDtype::F32, grp).unwrap(),
+                b.side(HookDtype::F32, Index::COL).unwrap(),
+            );
+            let gts = b.binary(Binary::Add, ts0, ts1).unwrap();
+            let row_gts = b.binary(Binary::Mul, rs, gts).unwrap();
+            let sc = b.binary(Binary::Mul, row_gts, sel).unwrap();
+            let y = b.binary(Binary::Mul, acc, sc).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        for (scale_mode, code_dt, sf_dt, k_codes, k_blks) in [
+            ("nvfp4", Dtype::U8, Dtype::F8E4M3Fn, 256u64, 32u64),
+            ("mxfp8", Dtype::F8E4M3Fn, Dtype::F8E8M0Fnu, 512u64, 16u64),
+        ] {
+            for m_out in [32u64, 1024u64] {
+                let (plan_resp, compiled) = plan_and_compile(
+                    COMPOSITE_GROUPED_GMM,
+                    b300,
+                    vec![
+                        tensor(code_dt, &[m_out, k_codes], false),       // 0: A
+                        tensor(code_dt, &[16, 128, k_codes], false),     // 1: w0 [E=16, I=128, K/div]
+                        tensor(code_dt, &[16, 128, k_codes], false),     // 2: w1
+                        tensor(Dtype::S32, &[9], false),                 // 3: offsets [G+1=9]
+                        tensor(sf_dt, &[m_out, k_blks], false),          // 4: sfA
+                        tensor(sf_dt, &[16, 128, k_blks], false),        // 5: sfw0
+                        tensor(sf_dt, &[16, 128, k_blks], false),        // 6: sfw1
+                        tensor(Dtype::S32, &[m_out], false),             // 7: gather
+                        tensor(Dtype::F32, &[m_out], false),             // 8: row_scale[M]
+                        tensor(Dtype::F32, &[8], false),                 // 9: ts_w0[G]
+                        tensor(Dtype::F32, &[8], false),                 // 10: ts_w1[G]
+                        tensor(Dtype::F32, &[256], false),               // 11: col_sel[2I]
+                        tensor(Dtype::S32, &[1], false),                 // 12: first
+                    ],
+                    vec![tensor(Dtype::Bf16, &[m_out, 256], false)],
+                    vec![
+                        ("b_layout".into(), AttrValue::Str("nk".into())),
+                        ("b_parts".into(), AttrValue::I64(2)),
+                        ("scale_mode".into(), AttrValue::Str(scale_mode.into())),
+                        ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                        ("output_dtype".into(), AttrValue::Str("bfloat16".into())),
+                        ("hook".into(), AttrValue::Str(split_hook.clone())),
+                        ("first".into(), AttrValue::Bool(true)),
+                    ],
+                    false,
+                );
+                let decoded = Stage4GemmPlan::decode(&plan_resp.backend_config).unwrap();
+                assert_eq!((decoded.b_parts, decoded.req.n, decoded.req.groups, decoded.first), (2, 256, 8, true));
+                assert_eq!(Stage4GemmPlan::decode(&decoded.encode().unwrap()).unwrap(), decoded);
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(6)));
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(11)));
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(12)));
+            }
         }
     }
 

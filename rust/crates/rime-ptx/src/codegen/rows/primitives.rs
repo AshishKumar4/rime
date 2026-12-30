@@ -711,37 +711,50 @@ pub(crate) fn emit_warp_prefix_reduce_f32(
     }
 }
 
-/// Emits warp-butterfly + shared-memory cross-warp reduction of `val_reg` into `out_reg`
-/// (broadcast to every thread in the CTA via `smem_base + slot_offset`), with WAR-safe barrier.
-fn emit_block_reduce_f32_inner(
+/// Emits a single-barrier batched CTA-wide `op` reduction over `pairs = &[(val_reg, out_reg), ...]`
+/// using contiguous SMEM slots `slot_offset + idx * warps * 4`. Preserves exact per-scalar
+/// warp-butterfly + warp-0 prefix reduction order (bit-exact with sequential calls). When
+/// `trailing_barrier` is false, callers must not overwrite those SMEM slots until another barrier.
+pub fn emit_block_reduce_f32_batch(
     body: &mut Vec<String>,
-    regs: (&str, &str),
+    pairs: &[(&str, &str)],
     op: ReduceOp,
     warps: u32,
     slot_offset: u32,
     tag: &str,
     trailing_barrier: bool,
 ) {
-    let (val_reg, out_reg) = regs;
+    if pairs.is_empty() {
+        return;
+    }
     let identity_hex = op.identity_hex();
-    emit_warp_reduce_f32(body, val_reg, out_reg, op);
+    for &(val_reg, out_reg) in pairs {
+        emit_warp_reduce_f32(body, val_reg, out_reg, op);
+    }
     if warps > 1 {
         body.push("setp.eq.u32 %p_lane0, %r_lane, 0;".into());
         body.push(format!("@!%p_lane0 bra L_{tag}_skip_sstore;"));
-        body.push(format!("mad.lo.u32 %r_soff, %r_warp, 4, {slot_offset};"));
-        body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-        body.push(format!("st.shared.f32 [%r_saddr], {out_reg};"));
+        body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        for (idx, &(_, out_reg)) in pairs.iter().enumerate() {
+            let off = slot_offset + (idx as u32) * warps * 4;
+            let addr = if off == 0 { "[%r_saddr]".to_owned() } else { format!("[%r_saddr + {off}]") };
+            body.push(format!("st.shared.f32 {addr}, {out_reg};"));
+        }
         body.push(format!("L_{tag}_skip_sstore:"));
         body.push("bar.sync 0;".into());
 
         body.push(format!("setp.lt.u32 %p_inw, %r_lane, {warps};"));
-        body.push(format!("mov.f32 %f_wacc, {identity_hex};"));
-        body.push(format!("@!%p_inw bra L_{tag}_skip_wload;"));
-        body.push(format!("mad.lo.u32 %r_soff, %r_lane, 4, {slot_offset};"));
-        body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_wacc, [%r_saddr];".into());
-        body.push(format!("L_{tag}_skip_wload:"));
-        emit_warp_prefix_reduce_f32(body, "%f_wacc", out_reg, op, warps);
+        body.push(
+            "selp.u32 %r_soff, %r_lane, 0, %p_inw; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;"
+                .into(),
+        );
+        for (idx, &(_, out_reg)) in pairs.iter().enumerate() {
+            let off = slot_offset + (idx as u32) * warps * 4;
+            let addr = if off == 0 { "[%r_saddr]".to_owned() } else { format!("[%r_saddr + {off}]") };
+            body.push(format!("mov.f32 %f_wacc, {identity_hex};"));
+            body.push(format!("@%p_inw ld.shared.f32 %f_wacc, {addr};"));
+            emit_warp_prefix_reduce_f32(body, "%f_wacc", out_reg, op, warps);
+        }
         if trailing_barrier {
             body.push("bar.sync 0;".into());
         }
@@ -763,7 +776,7 @@ pub fn emit_block_reduce_f32(
     slot_offset: u32,
     tag: &str,
 ) {
-    emit_block_reduce_f32_inner(body, (val_reg, out_reg), op, warps, slot_offset, tag, true);
+    emit_block_reduce_f32_batch(body, &[(val_reg, out_reg)], op, warps, slot_offset, tag, true);
 }
 
 /// One-barrier variant of `emit_block_reduce_f32` when the caller's next shared-memory write
@@ -777,7 +790,7 @@ pub fn emit_block_reduce_f32_disjoint(
     slot_offset: u32,
     tag: &str,
 ) {
-    emit_block_reduce_f32_inner(body, (val_reg, out_reg), op, warps, slot_offset, tag, false);
+    emit_block_reduce_f32_batch(body, &[(val_reg, out_reg)], op, warps, slot_offset, tag, false);
 }
 
 
@@ -1255,6 +1268,16 @@ pub fn plan_row_kernel(
         params,
         formal_abi,
     })
+}
+
+/// Shared row-kernel exit epilogue (`L_exit:`, optional PDL launch-dependents, `ret;`).
+pub(crate) fn emit_row_exit(body: &mut Vec<String>, uses_pdl: bool) {
+    body.push("L_exit:".into());
+    if uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
 }
 
 /// Certifies an assembled `rows` kernel body using the [`PlannedRowKernel`] built by its

@@ -525,7 +525,7 @@ pub fn describe_custom_call_attributes(attrs: &str) -> Option<PlanDescription> {
 
 #[cfg(not(miri))]
 static COMPILE_CACHE: LazyLock<Cache<[u8; 32], Arc<CompiledKernel>, ()>> =
-    LazyLock::new(|| Cache::with_capacity(256));
+    LazyLock::new(|| Cache::with_capacity(1024));
 
 fn compile_kernel_cached(req: &CompileKernelRequest) -> Result<Arc<CompiledKernel>, XlaError> {
     #[cfg(not(miri))]
@@ -903,6 +903,7 @@ mod tests {
                     b_kn: false,
                     accumulate,
                     accurate: false,
+                    deterministic: false,
                 },
             };
             assert_eq!(fused(&batched.encode().unwrap()), Some(accumulate));
