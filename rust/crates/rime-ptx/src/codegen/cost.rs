@@ -5319,7 +5319,7 @@ fn tf32_split_mult(dtype: MmaDType, surface: AttentionCostSurface) -> f64 {
 /// most tiles is the longest chain.
 #[cfg(test)]
 fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
-    let default_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+    let default_facts = NvidiaTargetFacts::for_sm(crate::codegen::ir::TargetSm::Sm100a).unwrap();
     attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), 0, default_facts).map(|(w, _)| w)
 }
 

@@ -802,9 +802,9 @@ impl AttentionCodegenSpec {
                     self.stages,
                     facts.max_smem_bytes,
                 )
-                .ok_or(IsaLegalityError::SharedMemoryExceedsLimit {
-                    requested: self.head_cols() * 1024,
-                    limit: facts.max_smem_bytes,
+                .ok_or(IsaLegalityError::SmemExceedsBudget {
+                    need: self.head_cols() * 1024,
+                    max: facts.max_smem_bytes,
                 })?;
                 res.smem_bytes = kf_smem;
                 res.tmem_columns = 512;
@@ -14390,33 +14390,21 @@ pub(crate) mod tests {
                 }
             }
             let surf7 = AttentionSurface { layout: AttentionLayout::Bshd, heads: 1, ..AttentionSurface::default() };
+            let mk_c7 = |symbol: String, direction, (bq, bkv, hd, st): (u32, u32, u32, u32), pair, mask, softcap, surface| {
+                AttentionCodegenSpec {
+                    symbol, target_sm: TargetSm::Sm103a, direction, dtype: MmaDType::Bf16,
+                    block_q: bq, block_kv: bkv, head_dim: hd, value_dim: hd, stages: st,
+                    cluster_ctas: if pair { 2 } else { 1 }, allow_nonportable_cluster: false, uses_cta_group_2: pair,
+                    uses_pdl: false, mask, softcap, gqa_ratio: 1, swizzle: SwizzleMode::B128,
+                    surface, kv_splits: 1, packed_heads: 1,
+                }
+            };
             for (tag, (bq, bkv, st), pair, (q_br, k_br, v_br, v_bc, gx), want_t) in [
                 ("corr_1wg_128x128", (128u32, 128u32, 2u32), false, (128u32, 128u32, 128u32, 64u32, 2u32), 384u32),
                 ("corr_2wg_256x128_3k2v", (256, 128, 2), false, (256, 128, 128, 64, 1), 512),
                 ("corr_pair_256x128", (256, 128, 2), true, (128, 64, 128, 64, 2), 384),
             ] {
-                let sp = AttentionCodegenSpec {
-                    symbol: format!("rime_c7_{tag}"),
-                    target_sm: TargetSm::Sm103a,
-                    direction: AttentionDirection::Forward,
-                    dtype: MmaDType::Bf16,
-                    block_q: bq,
-                    block_kv: bkv,
-                    head_dim: hd7 as u32,
-                    value_dim: hd7 as u32,
-                    stages: st,
-                    cluster_ctas: if pair { 2 } else { 1 },
-                    allow_nonportable_cluster: false,
-                    uses_cta_group_2: pair,
-                    uses_pdl: false,
-                    mask: AttentionMask::Full,
-                    softcap: false,
-                    gqa_ratio: 1,
-                    swizzle: SwizzleMode::B128,
-                    surface: surf7,
-                    kv_splits: 1,
-                    packed_heads: 1,
-                };
+                let sp = mk_c7(format!("rime_c7_{tag}"), AttentionDirection::Forward, (bq, bkv, hd7 as u32, st), pair, AttentionMask::Full, false, surf7);
                 let k = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("{tag} emit: {e}"));
                 assert_eq!(k.threads_per_block, want_t, "{tag}: expected {want_t} threads");
                 let res = run_ptx_grid_3d(
@@ -14514,28 +14502,15 @@ pub(crate) mod tests {
                     }
                 }
             }
-            let kf_sc_spec = AttentionCodegenSpec {
-                symbol: "rime_c7_kf_d64_softcap_empty".into(),
-                target_sm: TargetSm::Sm103a,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: 64,
-                block_kv: 128,
-                head_dim: hd_e as u32,
-                value_dim: hd_e as u32,
-                stages: 4,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Causal,
-                softcap: true,
-                gqa_ratio: 1,
-                swizzle: SwizzleMode::B128,
-                surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 1, output_only: true, ..AttentionSurface::default() },
-                kv_splits: 1,
-                packed_heads: 1,
-            };
+            let kf_sc_spec = mk_c7(
+                "rime_c7_kf_d64_softcap_empty".into(),
+                AttentionDirection::BackwardDkvDq,
+                (64, 128, hd_e as u32, 4),
+                false,
+                AttentionMask::Causal,
+                true,
+                AttentionSurface { output_only: true, ..surf7 },
+            );
             let k_e_gen = emit_attention_ptx(&kf_sc_spec).unwrap();
             assert_eq!(k_e_gen.threads_per_block, 512);
             let res_e = run_ptx_grid_3d(
