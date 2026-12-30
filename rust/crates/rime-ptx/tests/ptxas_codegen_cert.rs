@@ -4177,6 +4177,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         }
 
         if blackwell {
+            let bw_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             for (label, dtype, scale_mode, gather_mode, m, n, k, tile_m, tile_n, tile_k, b_tiled) in [
                 ("wasa_nvfp4_cg2_k512_bts_w13", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 512u32, 2304u32, 2304u32, 32u32, 256u32, 512u32, true),
                 ("wasa_nvfp4_cg2_k512_gath_w13", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 2304u32, 64u32, 256u32, 512u32, false),
@@ -4211,7 +4212,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 };
                 match emit_grouped_gmm_ptx_called(
                     spec,
-                    facts,
+                    bw_facts,
                     GroupedCall { b_tiled_scales: b_tiled, ..GroupedCall::default() },
                 ) {
                     Ok(kernel) => {
