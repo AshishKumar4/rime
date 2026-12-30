@@ -12936,7 +12936,7 @@ mod tests {
                 ],
                 vec![bf16_bytes(&la), bf16_bytes(&lb), vec![0u8; lm * ln * 4]],
             );
-            let lgot = read_f32s(&lres.buffers[2]);
+            let lgot = crate::codegen::machine::launch::read_f32s(&lres.buffers[2]);
             for r in [0usize, 63, 127, 128, 191, 255] {
                 for c in [0usize, 15, 32, 63] {
                     let want: f32 = (0..lk).map(|p| bf16_to_f32(f32_to_bf16(la[r * lk + p])) * bf16_to_f32(f32_to_bf16(lb[p * ln + c]))).sum();
