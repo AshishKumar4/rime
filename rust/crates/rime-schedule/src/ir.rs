@@ -531,9 +531,10 @@ impl KernelSchedule {
     }
 }
 
-/// Validates operand/output shapes, byte bounds, aliasing, and on-chip buffer initialization
-/// across every [`ScheduleOp`] in `schedule`. Shared by both NVIDIA (`rime-ptx`) and TPU
-/// (`rime-mosaic-tpu`) lowerers so neither backend relies on liveness-only checks.
+/// Validates operand/output shapes, exact copy extents, GMEM directionality, `aliased_input`
+/// aliasing, TMEM allocation liveness, and full on-chip buffer initialization across every
+/// [`ScheduleOp`] in `schedule`. Shared by both NVIDIA (`rime-ptx`) and TPU (`rime-mosaic-tpu`)
+/// lowerers so neither backend relies on liveness-only checks.
 pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), String> {
     let find_view = |id: BufferId| -> Result<&TensorView, String> {
         schedule
@@ -549,20 +550,43 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
             .find(|r| r.id == id)
             .ok_or_else(|| format!("unknown ring {id}"))
     };
+    // Canonical physical storage root resolving `aliased_input` chains so an output buffer
+    // aliasing an operand via `aliased_input` is caught as a conflict.
+    let canonical_root = |mut id: BufferId| -> BufferId {
+        for _ in 0..schedule.views.len() {
+            if let Some(v) = schedule.views.iter().find(|v| v.id == id)
+                && let Some(parent) = v.aliased_input
+            {
+                id = parent;
+                continue;
+            }
+            break;
+        }
+        id
+    };
 
-    // GMEM input views are initialized by the caller; on-chip views (SMEM/VMEM/TMEM/Reg) must be
-    // written before being read.
+    // Only read-only GMEM inputs start initialized; GMEM outputs and all on-chip views
+    // (SMEM/VMEM/TMEM/Reg) must be fully written before being read.
     let mut initialized: std::collections::BTreeSet<BufferId> = schedule
         .views
         .iter()
         .filter(|v| v.space == MemorySpace::Gmem && !v.is_output)
         .map(|v| v.id)
         .collect();
-    let check_init = |init: &std::collections::BTreeSet<BufferId>,
-                      view: &TensorView,
-                      op_name: &str|
+    // Track per-(ring, slot) cumulative bytes written to each staged view so prefix copies never
+    // falsely mark a larger view initialized.
+    let mut ring_slot_written: std::collections::BTreeMap<(RingId, u32, BufferId), u64> =
+        std::collections::BTreeMap::new();
+    let mut ring_slot_total: std::collections::BTreeMap<(RingId, u32), u64> =
+        std::collections::BTreeMap::new();
+    let mut live_tmem_views: std::collections::BTreeSet<BufferId> =
+        std::collections::BTreeSet::new();
+
+    let check_readable = |init: &std::collections::BTreeSet<BufferId>,
+                          view: &TensorView,
+                          op_name: &str|
      -> Result<(), String> {
-        if view.space != MemorySpace::Gmem && !init.contains(&view.id) {
+        if !init.contains(&view.id) {
             return Err(format!(
                 "{op_name} reads uninitialized {:?} view {}",
                 view.space, view.id
@@ -570,19 +594,48 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
         }
         Ok(())
     };
+    let check_writable = |view: &TensorView, op_name: &str| -> Result<(), String> {
+        if view.space == MemorySpace::Gmem && !view.is_output {
+            return Err(format!(
+                "{op_name} writes to read-only GMEM input view {}",
+                view.id
+            ));
+        }
+        Ok(())
+    };
 
     for op in &schedule.ops {
         match op {
+            ScheduleOp::RingAcquire {
+                ring,
+                slot,
+                for_producer,
+                ..
+            } => {
+                if *for_producer {
+                    ring_slot_total.insert((*ring, *slot), 0);
+                    ring_slot_written.retain(|&(r, s, _), _| !(r == *ring && s == *slot));
+                }
+            }
+            ScheduleOp::TmemDealloc { .. } => {
+                // Any TMEM view written under the deallocated region is no longer initialized.
+                for v in &live_tmem_views {
+                    initialized.remove(v);
+                }
+                live_tmem_views.clear();
+            }
             ScheduleOp::AsyncCopy {
                 src,
                 dst,
                 ring,
+                slot,
                 bytes,
                 ..
             } => {
                 let sv = find_view(*src)?;
                 let dv = find_view(*dst)?;
-                check_init(&initialized, sv, "AsyncCopy")?;
+                check_readable(&initialized, sv, "AsyncCopy src")?;
+                check_writable(dv, "AsyncCopy dst")?;
                 if *bytes == 0 || *bytes > sv.bytes() || *bytes > dv.bytes() {
                     return Err(format!(
                         "AsyncCopy bytes={bytes} out of bounds for src({})={} B / dst({})={} B",
@@ -594,17 +647,41 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                 }
                 if let Some(rid) = ring {
                     let r = find_ring(*rid)?;
-                    if *bytes > r.bytes_per_stage {
+                    let slot_sum = ring_slot_total.entry((*rid, *slot)).or_insert(0);
+                    let next_sum = slot_sum.checked_add(*bytes).ok_or_else(|| {
+                        format!("AsyncCopy ring {rid} slot {slot} byte total overflows u64")
+                    })?;
+                    if next_sum > r.bytes_per_stage {
                         return Err(format!(
-                            "AsyncCopy bytes={bytes} exceeds ring {rid} bytes_per_stage={}",
+                            "AsyncCopy ring {rid} slot {slot} total {next_sum} B exceeds bytes_per_stage={}",
                             r.bytes_per_stage
                         ));
                     }
+                    *slot_sum = next_sum;
+                    let view_sum = ring_slot_written.entry((*rid, *slot, *dst)).or_insert(0);
+                    *view_sum = view_sum.saturating_add(*bytes);
+                    if *view_sum >= dv.bytes() {
+                        initialized.insert(*dst);
+                    }
+                } else {
+                    // Non-ring full-tensor transfer must match the destination extent (and source
+                    // extent for TMEM drains) so a partial prefix never silently leaves tail bytes
+                    // uninitialized or drains past destination storage.
+                    if *bytes != dv.bytes() || (sv.space == MemorySpace::Tmem && *bytes != sv.bytes()) {
+                        return Err(format!(
+                            "non-ring AsyncCopy bytes={bytes} must match full dst({})={} B (src({})={} B)",
+                            dv.id,
+                            dv.bytes(),
+                            sv.id,
+                            sv.bytes()
+                        ));
+                    }
+                    initialized.insert(*dst);
                 }
-                initialized.insert(*dst);
             }
             ScheduleOp::GenericStore { dst, .. } => {
-                let _ = find_view(*dst)?;
+                let dv = find_view(*dst)?;
+                check_writable(dv, "GenericStore")?;
                 initialized.insert(*dst);
             }
             ScheduleOp::Product {
@@ -619,17 +696,24 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                 let lv = find_view(*lhs)?;
                 let rv = find_view(*rhs)?;
                 let av = find_view(*acc)?;
-                if *acc == *lhs || *acc == *rhs {
-                    return Err(format!("Product accumulator view {acc} aliases an operand"));
+                check_writable(av, "Product acc")?;
+                let acc_root = canonical_root(*acc);
+                if acc_root == canonical_root(*lhs) || acc_root == canonical_root(*rhs) {
+                    return Err(format!(
+                        "Product accumulator view {acc} aliases an operand (direct or via aliased_input)"
+                    ));
                 }
-                check_init(&initialized, lv, "Product lhs")?;
-                check_init(&initialized, rv, "Product rhs")?;
+                check_readable(&initialized, lv, "Product lhs")?;
+                check_readable(&initialized, rv, "Product rhs")?;
                 let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
                 if lv.shape != [m64, k64] || rv.shape != [k64, n64] || av.shape != [m64, n64] {
                     return Err(format!(
                         "Product MNK=({m},{n},{k}) disagrees with views lhs={:?} rhs={:?} acc={:?}",
                         lv.shape, rv.shape, av.shape
                     ));
+                }
+                if av.space == MemorySpace::Tmem {
+                    live_tmem_views.insert(*acc);
                 }
                 initialized.insert(*acc);
             }
@@ -638,10 +722,13 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
             } => {
                 let sv = find_view(*src)?;
                 let dv = find_view(*dst)?;
-                if *dst == *src {
-                    return Err(format!("Reduce output view {dst} aliases input {src}"));
+                check_writable(dv, "Reduce dst")?;
+                if canonical_root(*dst) == canonical_root(*src) {
+                    return Err(format!(
+                        "Reduce output view {dst} aliases input {src} (direct or via aliased_input)"
+                    ));
                 }
-                check_init(&initialized, sv, "Reduce src")?;
+                check_readable(&initialized, sv, "Reduce src")?;
                 let ax = *axis as usize;
                 if ax >= sv.shape.len() {
                     return Err(format!("Reduce axis {axis} out of range for rank {}", sv.shape.len()));
@@ -665,8 +752,10 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                 let stv = find_view(*state)?;
                 let inv = find_view(*input)?;
                 let outv = find_view(*output)?;
-                check_init(&initialized, stv, "ScanStep state")?;
-                check_init(&initialized, inv, "ScanStep input")?;
+                check_writable(stv, "ScanStep state")?;
+                check_writable(outv, "ScanStep output")?;
+                check_readable(&initialized, stv, "ScanStep state")?;
+                check_readable(&initialized, inv, "ScanStep input")?;
                 if stv.elements() != inv.elements() || stv.elements() != outv.elements() {
                     return Err(format!(
                         "ScanStep element mismatch: state={} input={} output={}",
@@ -683,9 +772,10 @@ pub fn validate_schedule_op_contracts(schedule: &KernelSchedule) -> Result<(), S
                     return Err("Elementwise op requires at least one input".into());
                 }
                 let ov = find_view(*output)?;
+                check_writable(ov, "Elementwise output")?;
                 for &inp in inputs {
                     let iv = find_view(inp)?;
-                    check_init(&initialized, iv, "Elementwise input")?;
+                    check_readable(&initialized, iv, "Elementwise input")?;
                     if iv.elements() != ov.elements() {
                         return Err(format!(
                             "Elementwise input({inp}) elements {} != output({output}) elements {}",

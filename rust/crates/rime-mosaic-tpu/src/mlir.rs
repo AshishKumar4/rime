@@ -1,6 +1,8 @@
-//! Mosaic TPU MLIR emitter (`tpu` + `memref` + `vector` + `arith` + `scf` + `func` dialects) and
-//! structured SSA/type/DMA/matmul verifier lowering verified [`KernelSchedule`]s to
-//! `v5e`/`v5p`/`v6e`/`tpu7x`.
+//! Mosaic TPU MLIR emitter (`tpu` + `memref` + `vector` + `arith` + `scf` + `func` dialects)
+//! matching JAX `jax/_src/pallas/mosaic/lowering.py` (`#tpu.dimension_semantics<...>`,
+//! `DenseI64ArrayAttr` `iteration_bounds`, `scalar_prefetch`, `scratch_operands`, per-slot
+//! `memref<S x !tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>`, and matched
+//! `tpu.enqueue_dma` / `tpu.wait_dma` source+target+semaphore pairs).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -72,7 +74,7 @@ pub fn compute_mlir_blake3(mlir_text: &str) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Extracts all `%ident` SSA tokens appearing in `text` (excluding attribute strings).
+/// Extracts all `%ident` SSA tokens appearing in `text` (ignoring quoted string literals).
 fn extract_ssa_uses(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
@@ -102,19 +104,18 @@ fn extract_ssa_uses(text: &str) -> Vec<String> {
     out
 }
 
-/// Strict lexical-scope SSA, def-before-use, type-envelope, and DMA-completion verifier for
-/// emitted Mosaic TPU MLIR modules.
-///
-/// Note: full XLA:TPU Mosaic MLIR dialect compilation verification runs on TPU / JAX-Mosaic
-/// tooling; this verifier mechanically checks def-before-use across nested `scf.for` scopes,
-/// unique SSA definitions, matched `tpu.enqueue_dma` -> `tpu.wait_dma` completion pairs,
-/// balanced blocks, and zero leaked CUDA/PTX tokens.
+/// Pure-Rust lexical-scope SSA, def-before-use, and DMA `(src, dst, sem)` completion structural
+/// check for emitted Mosaic TPU MLIR text (full C++ MLIR dialect parse+verify runs in TPU/JAX
+/// Mosaic integration).
 pub fn audit_mosaic_mlir(mlir_text: &str) -> Result<(), String> {
     if !mlir_text.contains("builtin.module") || !mlir_text.contains("func.func @") {
         return Err("missing builtin.module / func.func envelope".into());
     }
     if !mlir_text.contains("func.return") {
         return Err("missing func.return terminator".into());
+    }
+    if !mlir_text.contains("#tpu.dimension_semantics<") || !mlir_text.contains("array<i64:") {
+        return Err("missing typed Mosaic #tpu.dimension_semantics / DenseI64 iteration_bounds".into());
     }
     for forbidden in ["tcgen05.", "wgmma.", "cp.async.bulk", "shared::cta", "mbarrier."] {
         if mlir_text.contains(forbidden) {
@@ -124,7 +125,7 @@ pub fn audit_mosaic_mlir(mlir_text: &str) -> Result<(), String> {
 
     let mut scopes: Vec<BTreeSet<String>> = vec![BTreeSet::new()];
     let mut all_defs: BTreeSet<String> = BTreeSet::new();
-    let mut pending_dmas: Vec<(String, String)> = Vec::new();
+    let mut pending_dmas: Vec<(String, String, String)> = Vec::new();
 
     for (line_no, raw) in mlir_text.lines().enumerate() {
         let line = raw.trim();
@@ -185,13 +186,13 @@ pub fn audit_mosaic_mlir(mlir_text: &str) -> Result<(), String> {
             continue;
         }
 
-        // Ordinary op: optional `%def = <rhs>`, check all RHS `%uses` are in scope first.
-        let (def_sym, rhs) = if let Some((lhs, rhs)) = line.split_once(" = ") {
-            let lhs = lhs.trim();
-            if !lhs.starts_with('%') {
-                return Err(format!("invalid SSA lhs `{lhs}` at line {}", line_no + 1));
-            }
-            (Some(lhs.to_string()), rhs)
+        // Only lines starting with `%` define an SSA result; attribute dicts (`{priority = 0}`)
+        // on side-effecting ops (`tpu.enqueue_dma`, `tpu.wait_dma`) are never SSA lhs bindings.
+        let (def_sym, rhs) = if line.starts_with('%') {
+            let Some((lhs, rhs)) = line.split_once(" = ") else {
+                return Err(format!("expected `%ssa = <op>` at line {}", line_no + 1));
+            };
+            (Some(lhs.trim().to_string()), rhs)
         } else {
             (None, line)
         };
@@ -205,26 +206,27 @@ pub fn audit_mosaic_mlir(mlir_text: &str) -> Result<(), String> {
             }
         }
 
-        // Track DMA enqueue / wait matching pairs `(sem, dst)`.
+        // Track matched `(src, dst, sem)` pairs across `tpu.enqueue_dma` and `tpu.wait_dma`.
         if let Some(after) = rhs.strip_prefix("tpu.enqueue_dma ") {
             let syms = extract_ssa_uses(after);
             if syms.len() < 3 {
                 return Err(format!("malformed tpu.enqueue_dma at line {}", line_no + 1));
             }
-            pending_dmas.push((syms[2].clone(), syms[1].clone()));
+            pending_dmas.push((syms[0].clone(), syms[1].clone(), syms[2].clone()));
         } else if let Some(after) = rhs.strip_prefix("tpu.wait_dma ") {
             let syms = extract_ssa_uses(after);
             if syms.len() < 3 {
                 return Err(format!("malformed tpu.wait_dma at line {}", line_no + 1));
             }
-            let key = (syms[0].clone(), syms[2].clone());
+            let key = (syms[0].clone(), syms[1].clone(), syms[2].clone());
             if let Some(pos) = pending_dmas.iter().position(|p| *p == key) {
                 pending_dmas.remove(pos);
             } else {
                 return Err(format!(
-                    "tpu.wait_dma for ({}, {}) has no matching pending tpu.enqueue_dma at line {}",
+                    "tpu.wait_dma for ({}, {}, {}) has no matching pending tpu.enqueue_dma at line {}",
                     key.0,
                     key.1,
+                    key.2,
                     line_no + 1
                 ));
             }
@@ -253,9 +255,20 @@ fn zero_indices(rank: usize) -> String {
     vec!["%c0"; rank].join(", ")
 }
 
+fn require_row_major_layout(view: &TensorView, op_name: &str) -> Result<(), TpuLowerError> {
+    let want: Vec<u32> = (0..view.shape.len() as u32).collect();
+    if view.major_to_minor != want {
+        return Err(TpuLowerError::Lower(format!(
+            "{op_name} view {} non-canonical layout {:?} requires explicit transpose",
+            view.id, view.major_to_minor
+        )));
+    }
+    Ok(())
+}
+
 /// Verifies `schedule` against `target`'s pinned TPU specs and op contracts, derives VMEM tile
-/// layouts & Mosaic `BlockSpec`, emits structured Mosaic TPU MLIR with indexed ring slots and
-/// explicit per-DMA waits, audits SSA/DMA invariants, and binds `mlir_blake3`.
+/// layouts & Mosaic `BlockSpec`, emits Mosaic TPU MLIR with per-slot semaphores and consumer-bound
+/// ring slices, audits SSA/DMA pairs, and binds `mlir_blake3`.
 pub fn lower_verified_tpu_schedule(
     schedule: &KernelSchedule,
     target: TargetSm,
@@ -285,7 +298,6 @@ pub fn lower_verified_tpu_schedule(
         .into());
     }
 
-    // Partition views into HBM function parameters vs VMEM scratch allocations.
     let mut hbm_args: Vec<(BufferId, String, String)> = Vec::new();
     let mut vmem_views: Vec<(BufferId, String, String)> = Vec::new();
     let mut view_ssa: BTreeMap<BufferId, (String, String)> = BTreeMap::new();
@@ -308,7 +320,8 @@ pub fn lower_verified_tpu_schedule(
         }
     }
 
-    // Derive typed ring memref shapes directly from the VMEM view staged into each ring.
+    // Bind each VMEM ring to one view shape and derive per-barrier semaphore slot counts so
+    // distinct ring slots NEVER alias on the same semaphore.
     let mut ring_view_id: BTreeMap<u32, BufferId> = BTreeMap::new();
     for op in &schedule.ops {
         if let ScheduleOp::AsyncCopy {
@@ -328,6 +341,10 @@ pub fn lower_verified_tpu_schedule(
         }
     }
 
+    let mut barrier_slots: BTreeMap<u32, u32> = BTreeMap::new();
+    for bar in &schedule.barriers {
+        barrier_slots.insert(bar.id, 1);
+    }
     let mut ring_info: BTreeMap<u32, (String, String, u32, u32)> = BTreeMap::new();
     for ring in &schedule.rings {
         let ssa = format!("%ring_{}", ring.id);
@@ -341,6 +358,10 @@ pub fn lower_verified_tpu_schedule(
             )
         };
         ring_info.insert(ring.id, (ssa, ty, ring.full_barrier, ring.empty_barrier));
+        for bid in [ring.full_barrier, ring.empty_barrier] {
+            let e = barrier_slots.entry(bid).or_insert(1);
+            *e = (*e).max(ring.stages);
+        }
     }
 
     let mut out = String::with_capacity(4096);
@@ -359,37 +380,36 @@ pub fn lower_verified_tpu_schedule(
         fn_params.push(format!("{ssa}: {ty}"));
         scratch_operands += 1;
     }
-    let sem_count = schedule.barriers.len();
-    let mut sem_ssa: BTreeMap<u32, String> = BTreeMap::new();
+
+    // Allocate one distinct 0-D DMA semaphore per `(barrier, slot)` so slots never alias.
+    let mut sem_count = 0usize;
+    let mut sem_slot_ssa: BTreeMap<(u32, u32), String> = BTreeMap::new();
+    let sem_0d_ty = "memref<!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>";
     for bar in &schedule.barriers {
-        let ssa = format!("%sem_{}", bar.id);
-        fn_params.push(format!(
-            "{ssa}: memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>"
-        ));
-        sem_ssa.insert(bar.id, ssa);
-        scratch_operands += 1;
+        let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
+        for s in 0..slots {
+            let ssa = format!("%sem_{}_s{s}", bar.id);
+            fn_params.push(format!("{ssa}: {sem_0d_ty}"));
+            sem_slot_ssa.insert((bar.id, s), ssa);
+            scratch_operands += 1;
+            sem_count += 1;
+        }
     }
 
     let sem_attrs: Vec<String> = block_spec
         .dimension_semantics
         .iter()
-        .map(|s| format!("\"{s}\""))
+        .map(|s| format!("#tpu.dimension_semantics<{s}>"))
         .collect();
-    let bounds_attrs: Vec<String> = block_spec
-        .grid
-        .iter()
-        .map(|g| format!("{g} : i64"))
-        .collect();
+    let bounds_attrs: Vec<String> = block_spec.grid.iter().map(u32::to_string).collect();
 
     let _ = writeln!(
         out,
-        "  func.func @{}({}) attributes {{dimension_semantics = [{}], iteration_bounds = [{}], scratch_operands = {scratch_operands} : i64, mxu_tile = [{} : i64, {} : i64]}} {{",
+        "  func.func @{}({}) attributes {{dimension_semantics = [{}], iteration_bounds = array<i64: {}>, scalar_prefetch = 0 : i64, scratch_operands = {scratch_operands} : i64}} {{",
         schedule.name,
         fn_params.join(", "),
         sem_attrs.join(", "),
         bounds_attrs.join(", "),
-        caps.mxu_rows,
-        caps.mxu_cols,
     );
     let _ = writeln!(out, "    %c0 = arith.constant 0 : index");
     let _ = writeln!(out, "    %c1 = arith.constant 1 : index");
@@ -402,10 +422,13 @@ pub fn lower_verified_tpu_schedule(
     };
 
     let mut loop_depth = 0usize;
-    // Queue of ALL pending DMAs per `(barrier_id, slot)` so multiple copies never overwrite each other.
-    let mut pending_dmas: BTreeMap<(u32, u32), Vec<(String, String)>> = BTreeMap::new();
-    // Active ring-sliced SSA memref for a VMEM view staged via `AsyncCopy(ring=Some)`.
-    let mut active_ring_slice: BTreeMap<BufferId, (String, String)> = BTreeMap::new();
+    // Queue of ALL pending DMAs per `(barrier_id, slot)`: `(src_ssa, src_ty, dst_ssa, dst_ty)`.
+    let mut pending_dmas: BTreeMap<(u32, u32), Vec<(String, String, String, String)>> = BTreeMap::new();
+    // Producer fills record `(ring, slot) -> { dst_view -> (slice_ssa, dst_ty) }`; consumer
+    // `RingAcquire` activates those exact bindings into `consumer_ring_slice`.
+    let mut ring_slot_slices: BTreeMap<(u32, u32), BTreeMap<BufferId, (String, String)>> =
+        BTreeMap::new();
+    let mut consumer_ring_slice: BTreeMap<BufferId, (String, String)> = BTreeMap::new();
     let mut tracked_ring_bars: BTreeSet<u32> = BTreeSet::new();
     for bar in &schedule.barriers {
         if bar.track_tx_bytes {
@@ -419,30 +442,28 @@ pub fn lower_verified_tpu_schedule(
             ScheduleOp::BarrierInit { barrier, .. } => {
                 let _ = writeln!(
                     out,
-                    "{indent}// dma semaphore %sem_{barrier} provided by Mosaic scratch_operands"
+                    "{indent}// dma semaphore(s) for barrier {barrier} provided via scratch_operands"
                 );
             }
             ScheduleOp::BarrierArrive { barrier, slot, .. } => {
-                // For DMA-tracked ring barriers, `tpu.enqueue_dma` itself signals the DMA semaphore
-                // on completion; only non-DMA barriers emit explicit `tpu.semaphore_signal`.
                 if tracked_ring_bars.contains(barrier) {
                     continue;
                 }
-                let sem = &sem_ssa[barrier];
+                let sem = &sem_slot_ssa[&(*barrier, *slot)];
                 let val = next_ssa("sig");
                 let _ = writeln!(out, "{indent}{val} = arith.constant 1 : i32");
                 let _ = writeln!(
                     out,
-                    "{indent}tpu.semaphore_signal {sem}[%c0], {val} {{slot = {slot} : i64}} : memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>, i32"
+                    "{indent}tpu.semaphore_signal {sem}, {val} : {sem_0d_ty}, i32"
                 );
             }
             ScheduleOp::BarrierWait { barrier, slot, .. } => {
-                let sem = &sem_ssa[barrier];
+                let sem = &sem_slot_ssa[&(*barrier, *slot)];
                 if let Some(dmas) = pending_dmas.remove(&(*barrier, *slot)) {
-                    for (dst_ssa, dst_ty) in dmas {
+                    for (src_ssa, src_ty, dst_ssa, dst_ty) in dmas {
                         let _ = writeln!(
                             out,
-                            "{indent}tpu.wait_dma {sem}[%c0], {dst_ssa} : memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>, {dst_ty}"
+                            "{indent}tpu.wait_dma {src_ssa}, {dst_ssa}, {sem} {{wait_target = true}} : {src_ty}, {dst_ty}, {sem_0d_ty}"
                         );
                     }
                 } else {
@@ -450,8 +471,36 @@ pub fn lower_verified_tpu_schedule(
                     let _ = writeln!(out, "{indent}{val} = arith.constant 1 : i32");
                     let _ = writeln!(
                         out,
-                        "{indent}tpu.semaphore_wait {sem}[%c0], {val} {{slot = {slot} : i64}} : memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>, i32"
+                        "{indent}tpu.semaphore_wait {sem}, {val} : {sem_0d_ty}, i32"
                     );
+                }
+            }
+            ScheduleOp::RingAcquire {
+                ring,
+                slot,
+                for_producer,
+                ..
+            } => {
+                if *for_producer {
+                    ring_slot_slices.insert((*ring, *slot), BTreeMap::new());
+                } else if let Some(bound) = ring_slot_slices.get(&(*ring, *slot)) {
+                    for (&vid, val) in bound {
+                        consumer_ring_slice.insert(vid, val.clone());
+                    }
+                }
+            }
+            ScheduleOp::RingRelease {
+                ring,
+                slot,
+                for_producer,
+                ..
+            } => {
+                if !*for_producer
+                    && let Some(bound) = ring_slot_slices.get(&(*ring, *slot))
+                {
+                    for &vid in bound.keys() {
+                        consumer_ring_slice.remove(&vid);
+                    }
                 }
             }
             ScheduleOp::AsyncCopy {
@@ -459,10 +508,9 @@ pub fn lower_verified_tpu_schedule(
                 dst,
                 ring,
                 slot,
-                bytes,
                 ..
             } => {
-                let (src_ssa, src_ty) = active_ring_slice
+                let (src_ssa, src_ty) = consumer_ring_slice
                     .get(src)
                     .cloned()
                     .unwrap_or_else(|| view_ssa[src].clone());
@@ -478,40 +526,41 @@ pub fn lower_verified_tpu_schedule(
                         out,
                         "{indent}{slice} = tpu.memref_slice {ring_ssa}[{c_slot}, {tail_zeros}] : {ring_ty} to {dst_ty}"
                     );
-                    let sem = &sem_ssa[fb];
+                    let sem = &sem_slot_ssa[&(*fb, *slot)];
                     let _ = writeln!(
                         out,
-                        "{indent}tpu.enqueue_dma {src_ssa}, {slice}, {sem}[%c0] {{bytes = {bytes} : i64, slot = {slot} : i64}} : {src_ty}, {dst_ty}, memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>"
+                        "{indent}tpu.enqueue_dma {src_ssa}, {slice}, {sem} {{priority = 0 : i32}} : {src_ty}, {dst_ty}, {sem_0d_ty}"
                     );
-                    pending_dmas
-                        .entry((*fb, *slot))
+                    pending_dmas.entry((*fb, *slot)).or_default().push((
+                        src_ssa,
+                        src_ty,
+                        slice.clone(),
+                        dst_ty.clone(),
+                    ));
+                    ring_slot_slices
+                        .entry((*rid, *slot))
                         .or_default()
-                        .push((slice.clone(), dst_ty.clone()));
-                    active_ring_slice.insert(*dst, (slice, dst_ty));
+                        .insert(*dst, (slice, dst_ty));
                 } else {
-                    // Non-ring standalone DMA allocates its own dedicated semaphore and waits
-                    // explicitly so no copy is ever left unawaited or hijacks another barrier.
                     let (dst_ssa, dst_ty) = view_ssa[dst].clone();
-                    active_ring_slice.remove(dst);
+                    consumer_ring_slice.remove(dst);
                     let local_sem = next_ssa("dma_sem");
+                    let _ = writeln!(out, "{indent}{local_sem} = tpu.sem_alloc : {sem_0d_ty}");
                     let _ = writeln!(
                         out,
-                        "{indent}{local_sem} = tpu.sem_alloc : memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>"
+                        "{indent}tpu.enqueue_dma {src_ssa}, {dst_ssa}, {local_sem} {{priority = 0 : i32}} : {src_ty}, {dst_ty}, {sem_0d_ty}"
                     );
                     let _ = writeln!(
                         out,
-                        "{indent}tpu.enqueue_dma {src_ssa}, {dst_ssa}, {local_sem}[%c0] {{bytes = {bytes} : i64}} : {src_ty}, {dst_ty}, memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{indent}tpu.wait_dma {local_sem}[%c0], {dst_ssa} : memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>, {dst_ty}"
+                        "{indent}tpu.wait_dma {src_ssa}, {dst_ssa}, {local_sem} {{wait_target = true}} : {src_ty}, {dst_ty}, {sem_0d_ty}"
                     );
                 }
             }
             ScheduleOp::GenericStore { dst, .. } => {
                 let dst_v = view_by_id[dst];
+                require_row_major_layout(dst_v, "GenericStore")?;
                 let (dst_ssa, dst_ty) = &view_ssa[dst];
-                active_ring_slice.remove(dst);
+                consumer_ring_slice.remove(dst);
                 let vty = format_mlir_vector(&dst_v.shape, dst_v.dtype);
                 let z = next_ssa("zero");
                 let zero_lit = match dst_v.dtype {
@@ -528,7 +577,6 @@ pub fn lower_verified_tpu_schedule(
             ScheduleOp::RematBarrier { .. } => {
                 let _ = writeln!(out, "{indent}tpu.trace \"remat_barrier\" {{}}");
             }
-            ScheduleOp::RingAcquire { .. } | ScheduleOp::RingRelease { .. } => {}
             ScheduleOp::Product {
                 lhs,
                 rhs,
@@ -541,16 +589,19 @@ pub fn lower_verified_tpu_schedule(
                 let lhs_v = view_by_id[lhs];
                 let rhs_v = view_by_id[rhs];
                 let acc_v = view_by_id[acc];
-                let (lhs_ssa, lhs_ty) = active_ring_slice
+                require_row_major_layout(lhs_v, "Product lhs")?;
+                require_row_major_layout(rhs_v, "Product rhs")?;
+                require_row_major_layout(acc_v, "Product acc")?;
+                let (lhs_ssa, lhs_ty) = consumer_ring_slice
                     .get(lhs)
                     .cloned()
                     .unwrap_or_else(|| view_ssa[lhs].clone());
-                let (rhs_ssa, rhs_ty) = active_ring_slice
+                let (rhs_ssa, rhs_ty) = consumer_ring_slice
                     .get(rhs)
                     .cloned()
                     .unwrap_or_else(|| view_ssa[rhs].clone());
                 let (acc_ssa, acc_ty) = &view_ssa[acc];
-                active_ring_slice.remove(acc);
+                consumer_ring_slice.remove(acc);
                 let lhs_vty = format_mlir_vector(&[u64::from(*m), u64::from(*k)], lhs_v.dtype);
                 let rhs_vty = format_mlir_vector(&[u64::from(*k), u64::from(*n)], rhs_v.dtype);
                 let acc_vty = format_mlir_vector(&[u64::from(*m), u64::from(*n)], acc_v.dtype);
@@ -584,12 +635,14 @@ pub fn lower_verified_tpu_schedule(
             } => {
                 let src_v = view_by_id[src];
                 let dst_v = view_by_id[dst];
-                let (src_ssa, src_ty) = active_ring_slice
+                require_row_major_layout(src_v, "Reduce src")?;
+                require_row_major_layout(dst_v, "Reduce dst")?;
+                let (src_ssa, src_ty) = consumer_ring_slice
                     .get(src)
                     .cloned()
                     .unwrap_or_else(|| view_ssa[src].clone());
                 let (dst_ssa, dst_ty) = &view_ssa[dst];
-                active_ring_slice.remove(dst);
+                consumer_ring_slice.remove(dst);
                 let src_vty = format_mlir_vector(&src_v.shape, src_v.dtype);
                 let dst_vty = format_mlir_vector(&dst_v.shape, dst_v.dtype);
                 let vs = next_ssa("r_in");
@@ -618,12 +671,21 @@ pub fn lower_verified_tpu_schedule(
                 ..
             } => {
                 let st_v = view_by_id[state];
-                let (st_ssa, st_ty) = &view_ssa[state];
-                let (in_ssa, in_ty) = active_ring_slice
+                let in_v = view_by_id[input];
+                let out_v = view_by_id[output];
+                require_row_major_layout(st_v, "ScanStep state")?;
+                require_row_major_layout(in_v, "ScanStep input")?;
+                require_row_major_layout(out_v, "ScanStep output")?;
+                let (st_ssa, st_ty) = consumer_ring_slice
+                    .get(state)
+                    .cloned()
+                    .unwrap_or_else(|| view_ssa[state].clone());
+                let (in_ssa, in_ty) = consumer_ring_slice
                     .get(input)
                     .cloned()
                     .unwrap_or_else(|| view_ssa[input].clone());
                 let (out_ssa, out_ty) = &view_ssa[output];
+                consumer_ring_slice.remove(output);
                 let vty = format_mlir_vector(&st_v.shape, st_v.dtype);
                 let vs = next_ssa("st");
                 let vi = next_ssa("inp");
@@ -649,17 +711,19 @@ pub fn lower_verified_tpu_schedule(
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
                 let out_v = view_by_id[output];
+                require_row_major_layout(out_v, "Elementwise output")?;
                 let (out_ssa, out_ty) = &view_ssa[output];
                 let vty = format_mlir_vector(&out_v.shape, out_v.dtype);
                 let idxs = zero_indices(out_v.rank());
                 let mut acc_ssa = next_ssa("ew_z");
                 let _ = writeln!(out, "{indent}{acc_ssa} = arith.constant dense<0.0> : {vty}");
                 for inp in inputs {
-                    let (in_ssa, in_ty) = active_ring_slice
+                    let iv = view_by_id[inp];
+                    require_row_major_layout(iv, "Elementwise input")?;
+                    let (in_ssa, in_ty) = consumer_ring_slice
                         .get(inp)
                         .cloned()
                         .unwrap_or_else(|| view_ssa[inp].clone());
-                    let iv = view_by_id[inp];
                     let ivty = format_mlir_vector(&iv.shape, iv.dtype);
                     let loaded = next_ssa("ew_ld");
                     let _ = writeln!(
@@ -682,6 +746,7 @@ pub fn lower_verified_tpu_schedule(
                     let _ = writeln!(out, "{indent}{sum} = arith.addf {acc_ssa}, {casted} : {vty}");
                     acc_ssa = sum;
                 }
+                consumer_ring_slice.remove(output);
                 let _ = writeln!(
                     out,
                     "{indent}vector.store {acc_ssa}, {out_ssa}[{idxs}] : {out_ty}, {vty}"
@@ -747,9 +812,12 @@ mod tests {
         Scope,
     };
 
-    fn tpu_gemm_schedule(dtype: ScalarDType) -> KernelSchedule {
+    fn tpu_2slot_gemm_schedule(dtype: ScalarDType) -> KernelSchedule {
+        // Multi-slot VMEM ring: stages RHS via standalone DMA, fills ring slot 0 with A0 AND ring
+        // slot 1 with A1 BEFORE consuming slot 0 -> C0 and slot 1 -> C1, with distinct per-slot
+        // DMA semaphores (`%sem_0_s0`, `%sem_0_s1`).
         KernelSchedule {
-            name: "tpu_vmem_gemm".into(),
+            name: "tpu_vmem_2slot_gemm".into(),
             family: KernelFamily::Gemm,
             variant: LaunchVariant::Main,
             precision: PrecisionMode::FastDefault,
@@ -765,25 +833,17 @@ mod tests {
             }],
             views: vec![
                 TensorView::row_major(0, dtype, vec![128, 128], &["m", "k"], MemorySpace::Gmem, false),
-                TensorView::row_major(1, dtype, vec![128, 128], &["k", "n"], MemorySpace::Gmem, false),
-                TensorView::row_major(2, ScalarDType::F32, vec![128, 128], &["m", "n"], MemorySpace::Gmem, true),
-                TensorView::row_major(3, dtype, vec![128, 128], &["m", "k"], MemorySpace::Vmem, false),
-                TensorView::row_major(4, dtype, vec![128, 128], &["k", "n"], MemorySpace::Vmem, false),
-                TensorView::row_major(5, ScalarDType::F32, vec![128, 128], &["m", "n"], MemorySpace::Vmem, false),
+                TensorView::row_major(1, dtype, vec![128, 128], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, dtype, vec![128, 128], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(3, ScalarDType::F32, vec![128, 128], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(4, ScalarDType::F32, vec![128, 128], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(5, dtype, vec![128, 128], &["m", "k"], MemorySpace::Vmem, false),
+                TensorView::row_major(6, dtype, vec![128, 128], &["k", "n"], MemorySpace::Vmem, false),
+                TensorView::row_major(7, ScalarDType::F32, vec![128, 128], &["m", "n"], MemorySpace::Vmem, false),
             ],
             barriers: vec![
-                BarrierSpec {
-                    id: 0,
-                    scope: Scope::Cta,
-                    expected_arrivals: 1,
-                    track_tx_bytes: true,
-                },
-                BarrierSpec {
-                    id: 1,
-                    scope: Scope::Cta,
-                    expected_arrivals: 1,
-                    track_tx_bytes: false,
-                },
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
             ],
             rings: vec![RingSpec {
                 id: 0,
@@ -798,19 +858,28 @@ mod tests {
             ops: vec![
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-                // Stage RHS into VMEM via standalone DMA (own semaphore + explicit wait).
-                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 32_768, role: 0, multicast_mask: 0 },
-                // Stage LHS through VMEM ring slot 1 (indexed `tpu.memref_slice` + explicit wait).
+                ScheduleOp::AsyncCopy { src: 2, dst: 6, ring: None, slot: 0, bytes: 32_768, role: 0, multicast_mask: 0 },
+                // Fill ring slot 0 (A0) and slot 1 (A1) before consuming slot 0 then slot 1.
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 32_768, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 32_768, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 32_768, masked_drain: false },
-                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 1, bytes: 32_768, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: Some(0), slot: 1, bytes: 32_768, role: 0, multicast_mask: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },
+                // Consume slot 0 -> C0
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                ScheduleOp::Product { lhs: 5, rhs: 6, acc: 7, m: 128, n: 128, k: 128, cta_group: 1, role: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                ScheduleOp::AsyncCopy { src: 7, dst: 3, ring: None, slot: 0, bytes: 65_536, role: 0, multicast_mask: 0 },
+                // Consume slot 1 -> C1
                 ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, phase: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 0 },
-                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 128, k: 128, cta_group: 1, role: 0 },
+                ScheduleOp::Product { lhs: 5, rhs: 6, acc: 7, m: 128, n: 128, k: 128, cta_group: 1, role: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 0 },
-                // Drain output to HBM via standalone DMA (own semaphore + explicit wait).
-                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 65_536, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 7, dst: 4, ring: None, slot: 0, bytes: 65_536, role: 0, multicast_mask: 0 },
             ],
             requires_gradient_barrier: false,
         }
@@ -818,19 +887,31 @@ mod tests {
 
     #[test]
     fn lowers_verified_tpu_schedules_across_v5e_v6e_tpu7x_and_enforces_hw_legality() {
-        let bf16_sched = tpu_gemm_schedule(ScalarDType::Bf16);
+        let bf16_sched = tpu_2slot_gemm_schedule(ScalarDType::Bf16);
         for target in [TargetSm::TpuV5e, TargetSm::TpuV5p, TargetSm::TpuV6e, TargetSm::Tpu7x] {
             let art = MosaicTpuLowerer
                 .lower(&bf16_sched, &target)
                 .unwrap_or_else(|e| panic!("lower {target} failed: {e}"));
-            // Verify ring slot slicing (`tpu.memref_slice`), matched DMA pairs (3 enqueues == 3 waits),
-            // and product reading the ring slice (`%rslice_...`) + staged RHS (`%vmem_4`).
-            assert_eq!(art.mlir_text.matches("tpu.enqueue_dma").count(), 3);
-            assert_eq!(art.mlir_text.matches("tpu.wait_dma").count(), 3);
-            assert!(art.mlir_text.contains("tpu.memref_slice %ring_0"));
-            assert!(art.mlir_text.contains("vector.load %rslice_"));
-            assert!(art.mlir_text.contains("tpu.matmul"));
-            assert_eq!(art.dma_semaphores, 2);
+            // 5 DMAs (RHS + slot0 + slot1 + C0 + C1) all matched by 5 waits, distinct per-slot
+            // semaphores (`%sem_0_s0` vs `%sem_0_s1`), and consumer-bound ring slices (`%rslice_2`
+            // read for C0 before `%rslice_4` read for C1).
+            assert_eq!(art.mlir_text.matches("tpu.enqueue_dma").count(), 5);
+            assert_eq!(art.mlir_text.matches("tpu.wait_dma").count(), 5);
+            assert!(art.mlir_text.contains("#tpu.dimension_semantics<arbitrary>"));
+            assert!(art.mlir_text.contains("iteration_bounds = array<i64: 1, 1, 1>"));
+            assert!(art.mlir_text.contains("%sem_0_s0") && art.mlir_text.contains("%sem_0_s1"));
+            let load_lines: Vec<&str> = art
+                .mlir_text
+                .lines()
+                .filter(|l| l.contains("vector.load %rslice_"))
+                .collect();
+            assert_eq!(load_lines.len(), 2, "must load both ring slices distinctly");
+            assert_ne!(
+                load_lines[0].split("vector.load ").nth(1),
+                load_lines[1].split("vector.load ").nth(1),
+                "slot 0 and slot 1 consumer products must read distinct ring slices"
+            );
+            assert_eq!(art.dma_semaphores, 4);
             assert_eq!(art.mlir_blake3, compute_mlir_blake3(&art.mlir_text));
             if matches!(target, TargetSm::TpuV6e | TargetSm::Tpu7x) {
                 assert_eq!(art.block_spec.mxu_tile, (256, 256));
@@ -847,16 +928,22 @@ mod tests {
             Err(TpuLowerError::Verify(TpuVerifyError::OpContract(_)))
         ));
 
-        // Multi-program unindexed grid is refused (prevents silent output overwrite).
+        // Multi-program unindexed grid and non-canonical layouts are refused loudly.
         let mut bad_grid = bf16_sched.clone();
         bad_grid.grid = [8, 4, 1];
         assert!(matches!(
             MosaicTpuLowerer.lower(&bad_grid, &TargetSm::TpuV6e),
             Err(TpuLowerError::Verify(TpuVerifyError::InvalidTpuGeometry { .. }))
         ));
+        let mut bad_layout = bf16_sched.clone();
+        bad_layout.views[6].major_to_minor = vec![1, 0];
+        assert!(matches!(
+            MosaicTpuLowerer.lower(&bad_layout, &TargetSm::TpuV6e),
+            Err(TpuLowerError::Lower(_))
+        ));
 
         // F16 is legal on v6e (Trillium) and refused on v5e/v5p/tpu7x.
-        let f16_sched = tpu_gemm_schedule(ScalarDType::F16);
+        let f16_sched = tpu_2slot_gemm_schedule(ScalarDType::F16);
         MosaicTpuLowerer.lower(&f16_sched, &TargetSm::TpuV6e).expect("v6e supports f16");
         assert!(matches!(
             MosaicTpuLowerer.lower(&f16_sched, &TargetSm::TpuV5e),
@@ -865,26 +952,26 @@ mod tests {
 
         // CUDA-only SMEM or Reg views are rejected loudly on TPU.
         let mut bad_smem = bf16_sched.clone();
-        bad_smem.views[3].space = MemorySpace::Smem;
+        bad_smem.views[5].space = MemorySpace::Smem;
         assert!(matches!(
             MosaicTpuLowerer.lower(&bad_smem, &TargetSm::TpuV6e),
             Err(TpuLowerError::Verify(TpuVerifyError::UnsupportedMemorySpace { space: MemorySpace::Smem, .. }))
         ));
         let mut bad_reg = bf16_sched.clone();
-        bad_reg.views[4].space = MemorySpace::Reg;
+        bad_reg.views[6].space = MemorySpace::Reg;
         assert!(matches!(
             MosaicTpuLowerer.lower(&bad_reg, &TargetSm::TpuV6e),
             Err(TpuLowerError::Verify(TpuVerifyError::UnsupportedMemorySpace { space: MemorySpace::Reg, .. }))
         ));
 
         // Auditor rejects undefined SSA operands and unawaited DMAs.
-        assert!(audit_mosaic_mlir("builtin.module {\n  func.func @bad() {\n    %x = arith.addf %undef, %undef : f32\n    func.return\n  }\n}\n").is_err());
-        assert!(audit_mosaic_mlir("builtin.module {\n  func.func @bad(%a: memref<4xf32, #tpu.memory_space<hbm>>, %b: memref<4xf32, #tpu.memory_space<vmem>>, %s: memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>) {\n    %c0 = arith.constant 0 : index\n    tpu.enqueue_dma %a, %b, %s[%c0] : memref<4xf32, #tpu.memory_space<hbm>>, memref<4xf32, #tpu.memory_space<vmem>>, memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>\n    func.return\n  }\n}\n").is_err());
+        assert!(audit_mosaic_mlir("builtin.module {\n  func.func @bad() attributes {dimension_semantics = [#tpu.dimension_semantics<arbitrary>], iteration_bounds = array<i64: 1>} {\n    %x = arith.addf %undef, %undef : f32\n    func.return\n  }\n}\n").is_err());
+        assert!(audit_mosaic_mlir("builtin.module {\n  func.func @bad(%a: memref<4xf32, #tpu.memory_space<hbm>>, %b: memref<4xf32, #tpu.memory_space<vmem>>, %s: memref<!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>) attributes {dimension_semantics = [#tpu.dimension_semantics<arbitrary>], iteration_bounds = array<i64: 1>} {\n    tpu.enqueue_dma %a, %b, %s {priority = 0 : i32} : memref<4xf32, #tpu.memory_space<hbm>>, memref<4xf32, #tpu.memory_space<vmem>>, memref<!tpu.dma_semaphore, #tpu.memory_space<semaphore_dma>>\n    func.return\n  }\n}\n").is_err());
 
         // Non-TPU target and VMEM capacity overflow are rejected loudly.
         assert!(MosaicTpuLowerer.lower(&bf16_sched, &TargetSm::Sm103a).is_err());
         let mut huge = bf16_sched.clone();
-        huge.views[5].shape = vec![2048, 2048];
+        huge.views[7].shape = vec![2048, 2048];
         assert!(matches!(
             MosaicTpuLowerer.lower(&huge, &TargetSm::TpuV5e),
             Err(TpuLowerError::Verify(TpuVerifyError::VmemExceedsLimit { .. }))
