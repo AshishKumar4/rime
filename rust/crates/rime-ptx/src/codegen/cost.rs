@@ -12523,7 +12523,9 @@ mod tests {
                 plan_b.uses_cta_group_2
                     && plan_b.tile_m == 256
                     && plan_b.tile_n >= 192
-                    && plan_b.tile_k >= 128,
+                    && plan_b.tile_k >= 64
+                    && plan_b.stages.saturating_mul(plan_b.tile_k) >= 384
+                    && (m != 16448 || plan_b.cluster_ctas == 2),
                 "B300 {m}x{k}x{n} (b_kn={b_kn}) must retain wide 2-CTA tile, got {plan_b:?}",
             );
         }
