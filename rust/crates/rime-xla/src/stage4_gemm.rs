@@ -3461,7 +3461,15 @@ mod tests {
         // Shared-matrix `rime.grouped_gmm`: single `W [1, N, K]` / `[1, K, N]` shared across
         // `G = offsets.len() - 1 = 4` logical groups with compact `[G, N]` epilogue hook side.
         let a10 = target(8, 6, false, 101_376, 72, 1);
-        let group_scale_hook = "h1 l1;s f32 g - *;lane 0;side 0;mul 0 1;o 2 bf16";
+        let group_scale_hook = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let mut b = Builder::new(1);
+            let acc = b.lane(0).unwrap();
+            let gs = b.side(HookDtype::F32, Index { group: true, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
+            let y = b.binary(Binary::Mul, acc, gs).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
         for tgt in [a10, h100, b300] {
             for b_kn in [false, true] {
                 let w_dims = if b_kn { vec![1, 128, 64] } else { vec![1, 64, 128] };
@@ -3478,7 +3486,7 @@ mod tests {
                     vec![
                         ("b_layout".into(), AttrValue::Str(if b_kn { "kn" } else { "nk" }.into())),
                         ("output_dtype".into(), AttrValue::Str("bfloat16".into())),
-                        ("hook".into(), AttrValue::Str(group_scale_hook.into())),
+                        ("hook".into(), AttrValue::Str(group_scale_hook.clone())),
                     ],
                     false,
                 );
