@@ -16,7 +16,7 @@ use crate::exchange::{Exchange, Kind, together};
 use crate::flat::rename;
 use crate::number::{Class, Element, Number};
 use crate::read::{Attr, AttrId, BlockId, Malformed, Module, OpId, Type, TypeId, ValueId, field, module};
-use crate::sharding::{Axis, Meshes, Sharding};
+use crate::sharding::{Axis, Dim, Meshes, Sharding};
 
 /// The extents of a tensor, and what it holds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -794,6 +794,7 @@ impl Builder {
         };
         recover_roundtrip_manuals(&mut program, &self.meshes, &self.module, &self.roundtrip_manuals)?;
         own_constants(&mut program);
+        lift_manual_captures(&mut program)?;
         program.checked()
     }
 
@@ -3840,6 +3841,20 @@ fn check_calls(program: &Program) -> Result<Vec<usize>, Error> {
     if order.len() == within.len() { Ok(order) } else { invalid("a function calls itself") }
 }
 
+/// Allocates a new `Value` copying `value`'s shape, `origins`, and `no_fusion` metadata.
+fn clone_value_with_metadata(program: &mut Program, value: Value) -> Value {
+    let shape = program.values[value].clone();
+    let new = program.values.len();
+    program.values.push(shape);
+    if let Some(origin) = program.origins.get(&value).cloned() {
+        program.origins.insert(new, origin);
+    }
+    if program.no_fusion.contains(&value) {
+        program.no_fusion.insert(new);
+    }
+    new
+}
+
 /// Gives what reductions and sorts compute constants of its own, where it uses those around it: it is computed for many
 /// elements at once, apart from anything else.
 fn own_constants(program: &mut Program) {
@@ -3862,8 +3877,7 @@ fn own_constants(program: &mut Program) {
         let mut nodes = Vec::new();
         for value in used.into_iter().filter(|value| !inside.contains(value)) {
             if let Some(literal) = constants.get(&value) {
-                program.values.push(program.values[value].clone());
-                let new = program.values.len() - 1;
+                let new = clone_value_with_metadata(program, value);
                 same.insert(value, new);
                 nodes.push(Node { op: Op::Constant(literal.clone()), results: vec![new], ..Node::default() });
             }
@@ -3871,6 +3885,118 @@ fn own_constants(program: &mut Program) {
         rename(program, &[body], &same);
         program.bodies[body].nodes.splice(0..0, nodes);
     }
+}
+
+/// Lifts free captures out of `Op::Manual` regions bottom-up so Shardy `sdy.manual_computation`
+/// bodies closing over outer constants or tensors (including inside nested `While`/`Case`/`Manual`
+/// regions) become explicit local splat constants or open-on-non-manual operands.
+fn lift_manual_captures(program: &mut Program) -> Result<(), Error> {
+    let has_manual = program
+        .bodies
+        .iter()
+        .any(|b| b.nodes.iter().any(|n| matches!(n.op, Op::Manual { .. })));
+    if !has_manual {
+        return Ok(());
+    }
+    let order = check_calls(program)?;
+    let splats: HashMap<Value, Literal> = program
+        .bodies
+        .iter()
+        .flat_map(|body| &body.nodes)
+        .filter_map(|node| match (&node.op, &node.results[..]) {
+            (Op::Constant(literal), &[value]) if literal.splat => Some((value, literal.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut free: Vec<HashSet<Value>> = vec![HashSet::new(); program.bodies.len()];
+    for &body in order.iter().rev() {
+        for nth in 0..program.bodies[body].nodes.len() {
+            let inner = match program.bodies[body].nodes[nth].op {
+                Op::Manual { body: inner, .. } => inner,
+                _ => continue,
+            };
+            if free[inner].is_empty() {
+                continue;
+            }
+            let captured: BTreeSet<Value> = std::mem::take(&mut free[inner]).into_iter().collect();
+            let devices = match &program.bodies[body].nodes[nth].op {
+                Op::Manual { inputs, outputs, .. } => inputs
+                    .iter()
+                    .chain(outputs.iter())
+                    .find(|s| !s.devices.is_empty())
+                    .map(|s| s.devices.clone())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let mut same = HashMap::with_capacity(captured.len());
+            let mut const_nodes = Vec::new();
+            let mut extra_operands = Vec::new();
+            let mut extra_args = Vec::new();
+            let mut extra_inputs = Vec::new();
+            for value in captured {
+                let new = clone_value_with_metadata(program, value);
+                same.insert(value, new);
+                if let Some(literal) = splats.get(&value) {
+                    const_nodes.push(Node {
+                        op: Op::Constant(literal.clone()),
+                        results: vec![new],
+                        ..Node::default()
+                    });
+                } else {
+                    let shape = &program.values[new];
+                    let is_token = *shape == Shape::token();
+                    let dims = shape
+                        .dims
+                        .iter()
+                        .map(|&sz| Dim { axes: Vec::new(), open: !is_token && sz > 0, priority: 0 })
+                        .collect();
+                    extra_operands.push(value);
+                    extra_args.push(new);
+                    extra_inputs.push(Sharding {
+                        devices: devices.clone(),
+                        dims,
+                        replicated: Vec::new(),
+                        unreduced: Vec::new(),
+                    });
+                }
+            }
+            rename(program, &[inner], &same);
+            if !const_nodes.is_empty() {
+                program.bodies[inner].nodes.splice(0..0, const_nodes);
+            }
+            if !extra_args.is_empty() {
+                program.bodies[inner].args.extend(extra_args);
+                let node = &mut program.bodies[body].nodes[nth];
+                node.operands.extend(extra_operands);
+                if let Op::Manual { inputs, .. } = &mut node.op {
+                    inputs.extend(extra_inputs);
+                }
+            }
+        }
+        let mut around = HashSet::new();
+        for node in &program.bodies[body].nodes {
+            around.extend(node.operands.iter().copied());
+            match &node.op {
+                Op::While { condition, body } => {
+                    around.extend(free[*condition].iter().copied());
+                    around.extend(free[*body].iter().copied());
+                }
+                Op::Case { bodies } => {
+                    for &nested in bodies {
+                        around.extend(free[nested].iter().copied());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let of = &program.bodies[body];
+        around.extend(&of.results);
+        of.args.iter().chain(of.nodes.iter().flat_map(|node| &node.results)).for_each(|own| {
+            around.remove(own);
+        });
+        free[body] = around;
+    }
+    Ok(())
 }
 
 /// Computes `node.captures` for `nodes` given each nested body's free values, returning all values

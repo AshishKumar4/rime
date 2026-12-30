@@ -784,7 +784,7 @@ fn emit_unary(body: &mut Vec<String>, op: Unary, a: &str, dst: &str, accurate: b
         Unary::Tanh => body.push(format!("tanh.approx.f32 {dst}, {a};")),
         Unary::Sigmoid => emit_sigmoid(body, a, dst, accurate),
         Unary::Silu => {
-            // Zero where the sigmoid is (at or below -88), as Rime's gated activations: no NaN at -inf.
+            // Zero at -inf (matching `rows/primitives.rs::emit_gate_act_f32`): no NaN at -inf.
             emit_sigmoid(body, a, &t1, accurate);
             body.push(format!("mul.f32 {dst}, {a}, {t1};"));
             body.push(format!(
@@ -814,7 +814,8 @@ fn emit_unary(body: &mut Vec<String>, op: Unary, a: &str, dst: &str, accurate: b
     }
 }
 
-/// `dst`, `1 / (1 + exp(-a))`, zero at or below -88 (no NaN at -inf): the reciprocal approximate by default.
+/// `dst`, `1 / (1 + exp(-a))`, zero at `-inf` (matching `rows/primitives.rs::emit_gate_act_f32`):
+/// avoids `0 * -inf = NaN` in `Unary::Silu` without truncating finite accurate values at `<= -88`.
 fn emit_sigmoid(body: &mut Vec<String>, a: &str, dst: &str, accurate: bool) {
     let (t0, q0) = (format!("{SCRATCH}0"), format!("{SCRATCH_PREDICATE}0"));
     let exp2 = if accurate {
@@ -822,8 +823,9 @@ fn emit_sigmoid(body: &mut Vec<String>, a: &str, dst: &str, accurate: bool) {
     } else {
         "ex2.approx.ftz.f32"
     };
-    body.push(format!("setp.le.f32 {q0}, {a}, 0fC2B00000;"));
-    body.push(format!("mul.f32 {t0}, {a}, {};", f32_bits(-LOG2_E)));
+    body.push(format!("setp.eq.f32 {q0}, {a}, 0fFF800000;"));
+    body.push(format!("neg.f32 {t0}, {a};"));
+    body.push(format!("mul.f32 {t0}, {t0}, {};", f32_bits(LOG2_E)));
     body.push(format!("{exp2} {t0}, {t0};"));
     body.push(format!("add.f32 {t0}, {t0}, 0f3F800000;"));
     if accurate {
@@ -1216,5 +1218,17 @@ mod tests {
         assert_eq!(got[2], -8.0);
         assert_eq!(got[3].to_bits(), 0x7F00_0000);
         assert!(got[4].is_nan());
+
+        // Accurate `Unary::Silu` preserves finite tail at -88.0 (matching `emit_gate_act_f32`)
+        // while still mapping -inf to 0.0 without NaN.
+        let mut b = Builder::new(1);
+        let x = b.lane(0).unwrap();
+        let s = b.unary(Unary::Silu, x).unwrap();
+        b.output(s, Dtype::F32).unwrap();
+        let silu_prog = b.finish().unwrap();
+        let got = run(&silu_prog, 1, 2, &[-88.0, f32::NEG_INFINITY], Vec::new(), true);
+        let want_88 = (-88.0_f64 / (1.0 + 88.0_f64.exp())) as f32;
+        assert!(got[0] < 0.0 && (got[0] - want_88).abs() <= 1e-2 * want_88.abs(), "silu(-88)={:e} want={:e}", got[0], want_88);
+        assert_eq!(got[1], 0.0);
     }
 }

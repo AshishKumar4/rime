@@ -6153,6 +6153,11 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             s.requested_chunks = 0;
             s
         };
+        let whole_linear = |kind, io: ReductionIoDType, gated, dk, dv, accurate: bool| {
+            let mut s = f32_linear(kind, gated, dk, dv, accurate);
+            s.io_dtype = io;
+            s
+        };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_dq_dh_wide_lin", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
@@ -6245,6 +6250,40 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 128, 32, false) })),
             ("rec_s4_chunk_bwd_wy_key_step_decay_f32_acc_dk256",
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 256, 64, true) })),
+            ("rec_s4_chunk_fwd_h_whole_bf16",
+             emit_recurrence_chunk_fwd_h_ptx(whole_linear(ChunkState, ReductionIoDType::Bf16, true, 64, 64, false))),
+            ("rec_s4_chunk_fwd_o_whole_bf16_scores",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { score_tape: true, ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_bwd_dq_dh_whole_bf16_scores",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { score_tape: true, ..whole_linear(ChunkBwdDqDh, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_bwd_wy_key_whole_bf16_sd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_fwd_h_whole_f16_acc",
+             emit_recurrence_chunk_fwd_h_ptx(whole_linear(ChunkState, ReductionIoDType::F16, true, 64, 64, true))),
+            ("rec_s4_chunk_fwd_o_whole_f16_acc",
+             emit_recurrence_chunk_fwd_o_ptx(whole_linear(ChunkOutput, ReductionIoDType::F16, false, 64, 64, true))),
+            ("rec_s4_chunk_bwd_dq_dh_whole_f16_acc",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(whole_linear(ChunkBwdDqDh, ReductionIoDType::F16, false, 64, 64, true))),
+            ("rec_s4_chunk_bwd_wy_key_whole_f16_acc_sd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::F16, false, 64, 64, true) })),
+            ("rec_s4_chunk_fwd_wu_step_exps",
+             emit_recurrence_chunk_fwd_wu_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkIntra, false) })),
+            ("rec_s4_chunk_fwd_h_step_exps",
+             emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkState, true) })),
+            ("rec_s4_chunk_fwd_o_step_exps",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..reading_out(before, ChunkOutput) })),
+            ("rec_s4_chunk_bwd_dq_dh_step_exps",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkBwdDqDh, false) })),
+            ("rec_s4_chunk_bwd_wy_key_step_exps",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..tabled(ChunkBwdWyKey, false) })),
+            ("rec_s4_chunk_fwd_h_whole_se_acc",
+             emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..whole_linear(ChunkState, ReductionIoDType::Bf16, true, 64, 64, true) })),
+            ("rec_s4_chunk_fwd_o_whole_se_acc",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, score_tape: true, ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 64, 64, true) })),
+            ("rec_s4_chunk_bwd_dq_dh_whole_se_acc",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, score_tape: true, ..whole_linear(ChunkBwdDqDh, ReductionIoDType::Bf16, false, 64, 64, true) })),
+            ("rec_s4_chunk_bwd_wy_key_whole_se_acc",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::Bf16, false, 64, 64, true) })),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
@@ -6272,6 +6311,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_wu_bwd_reads_pkd", reading(by_key(tabled(ChunkIntra, false)))),
             ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_wu_bwd_step_decay", ChunkRecurrenceBwdSpec { step_decay: true, ..tabled(ChunkIntra, false) }),
+            ("rec_s4_chunk_wu_bwd_step_exps", ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..tabled(ChunkIntra, false) }),
             ("rec_s4_chunk_wu_bwd_dv32", narrow_v(tabled(ChunkIntra, false))),
         ]
         .into_iter()
