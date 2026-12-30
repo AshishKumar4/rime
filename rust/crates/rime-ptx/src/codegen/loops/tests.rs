@@ -5962,14 +5962,10 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
 
 #[test]
 fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance() {
-    // 1. 1-launch F32 Softmax (`max -> sum_exp -> div`) across both full-warp (`256`, 2 full turns)
-    //    and partial-warp tail (`320` = 80 vectors of 4 = 2 full turns + `tail_lanes = 16`): proves
-    //    `FoldCache` executes exactly 1 pass of global HBM reads across all 3 passes (Stage 0 max +
-    //    Stage 1 sum_exp + then div) with 16B stores and aligned/misaligned float64 parity.
-    for (rows, cols) in [(4u64, 256u64), (3, 320)] {
+    let make_max_sumexp_loops = |rows: u64, cols: u64, with_then: bool| -> Loops {
         let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
         let then_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
-        let nodes = vec![
+        let mut nodes = vec![
             Node::Const(Ty::F32, u64::from(f32::NEG_INFINITY.to_bits())), // 0: max init
             Node::Const(Ty::F32, 0),                                       // 1: sum init
             Node::Held(0),                                                 // 2: max acc / result
@@ -5983,14 +5979,25 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
             Node::Binary(Binary::Maximum, 2, 9),                           // 10: max join
             Node::Beside(1),                                               // 11
             Node::Binary(Binary::Add, 3, 11),                              // 12: sum join
-            Node::Load { input: 0, at: then_idx.clone() },                 // 13: x_then
-            Node::Binary(Binary::Subtract, 13, 2),                         // 14: x - max
-            Node::Unary(Unary::Exp, 14),                                   // 15: exp(x - max)
-            Node::Binary(Binary::Divide, 15, 3),                           // 16: prob
         ];
-        let sm = Loops {
+        let (out_elems, then, store) = if with_then {
+            nodes.extend([
+                Node::Load { input: 0, at: then_idx.clone() }, // 13: x_then
+                Node::Binary(Binary::Subtract, 13, 2),         // 14: x - max
+                Node::Unary(Unary::Exp, 14),                   // 15: exp(x - max)
+                Node::Binary(Binary::Divide, 15, 3),           // 16: prob
+            ]);
+            (rows * cols, vec![cols], Store::new(0, then_idx, 16))
+        } else {
+            nodes.extend([
+                Node::Unary(Unary::Log, 3),       // 13: log(sum_exp)
+                Node::Binary(Binary::Add, 13, 2), // 14: log(sum_exp) + max
+            ]);
+            (rows, Vec::new(), Store::new(0, Index::dim(0), 14))
+        };
+        Loops {
             inputs: vec![buffer(Ty::F32, rows * cols)],
-            outputs: vec![buffer(Ty::F32, rows * cols)],
+            outputs: vec![buffer(Ty::F32, out_elems)],
             parts: vec![Part {
                 dims: vec![rows],
                 nodes,
@@ -5999,14 +6006,22 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
                     inits: vec![0, 1],
                     next: vec![5, 8],
                     joined: vec![10, 12],
-                    then: vec![cols],
+                    then,
                     stages: vec![1, 2],
                 }),
-                stores: vec![Store::new(0, then_idx, 16)],
+                stores: vec![store],
             }],
             in_place: Vec::new(),
             scalars: Vec::new(),
-        };
+        }
+    };
+
+    // 1. 1-launch F32 Softmax (`max -> sum_exp -> div`) across both full-warp (`256`, 2 full turns)
+    //    and partial-warp tail (`320` = 80 vectors of 4 = 2 full turns + `tail_lanes = 16`): proves
+    //    `FoldCache` executes exactly 1 pass of global HBM reads across all 3 passes (Stage 0 max +
+    //    Stage 1 sum_exp + then div) with 16B stores and aligned/misaligned float64 parity.
+    for (rows, cols) in [(4u64, 256u64), (3, 320)] {
+        let sm = make_max_sumexp_loops(rows, cols, true);
         let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 19) as f32 - 9.0) * 0.25).collect();
         let bytes = floats(&x);
         let out = run_emulated_outcome(&sm, std::slice::from_ref(&bytes));
@@ -6572,43 +6587,8 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
     {
         let (rows, cols) = (4u64, 256u64);
         let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
-        let var_loops = make_variance_loops(vec![rows], cols, fold_idx.clone(), Index::dim(0), true);
-        let lse_nodes = vec![
-            Node::Const(Ty::F32, u64::from(f32::NEG_INFINITY.to_bits())), // 0
-            Node::Const(Ty::F32, 0),                                       // 1
-            Node::Held(0),                                                 // 2: max
-            Node::Held(1),                                                 // 3: sum_exp
-            Node::Load { input: 0, at: fold_idx },                         // 4: x
-            Node::Binary(Binary::Maximum, 2, 4),                           // 5
-            Node::Binary(Binary::Subtract, 4, 2),                          // 6
-            Node::Unary(Unary::Exp, 6),                                    // 7
-            Node::Binary(Binary::Add, 3, 7),                               // 8
-            Node::Beside(0),                                               // 9
-            Node::Binary(Binary::Maximum, 2, 9),                           // 10
-            Node::Beside(1),                                               // 11
-            Node::Binary(Binary::Add, 3, 11),                              // 12
-            Node::Unary(Unary::Log, 3),                                    // 13
-            Node::Binary(Binary::Add, 13, 2),                              // 14: log(sum_exp) + max
-        ];
-        let lse_loops = Loops {
-            inputs: vec![buffer(Ty::F32, rows * cols)],
-            outputs: vec![buffer(Ty::F32, rows)],
-            parts: vec![Part {
-                dims: vec![rows],
-                nodes: lse_nodes,
-                fold: Some(Fold {
-                    dims: vec![cols],
-                    inits: vec![0, 1],
-                    next: vec![5, 8],
-                    joined: vec![10, 12],
-                    then: Vec::new(),
-                    stages: vec![1, 2],
-                }),
-                stores: vec![Store::new(0, Index::dim(0), 14)],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
-        };
+        let var_loops = make_variance_loops(vec![rows], cols, fold_idx, Index::dim(0), true);
+        let lse_loops = make_max_sumexp_loops(rows, cols, false);
         let merged = var_loops.clone().beside(lse_loops.clone(), &[0]);
         assert_eq!(merged.parts.len(), 1, "two 2-stage folds sharing x must merge into 1 Part");
         assert_eq!(
