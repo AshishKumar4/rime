@@ -29,7 +29,8 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TmaLoadCluster, TileRowSource,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
-    emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word,
+    emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
+    emit_hopper_smem_coalesced_subtile_stores, emit_load_block_scale_word,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
     NMinorB, StageLayout, emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem,
     emit_step_scale_column, emit_step_scale_row, mma_sync_row_swizzle,
@@ -41,8 +42,8 @@ use crate::codegen::gemm::hooked::{
     Declared, Element, Extents, Hooked, Hooks, Role, Stored, element_type, epilogue_element,
 };
 use crate::codegen::gemm::persistent::{
-    HopperTmaEpilogue, SplitPair, b_rows, emit_gated_rows, emit_hopper_smem_store_subtile, emit_load_b_part,
-    emit_wg_bar_sync, finish_threads, hopper_smem_epilogue, parts_taken, tma_up,
+    SplitPair, b_rows, emit_gated_rows, emit_load_b_part,
+    finish_threads, hopper_smem_epilogue, parts_taken, tma_up,
 };
 use crate::codegen::legalize::IsaRequest;
 use crate::codegen::gemm::plan::GemmReads;
@@ -931,150 +932,6 @@ fn emit_hopper_pure_single_subtile(
     }
 }
 
-/// Shared Hopper SMEM coalesced 16-byte epilogue drain for both `build_gmm_hopper` and
-/// `build_tgmm_hopper`: stores one `ep.cols`-column subtile from WGMMA Table 139 registers into
-/// XOR-swizzled SMEM (`stmatrix.m8n8.x{2,4}` for BF16/F16, `st.shared.v2.f32` for F32), syncs
-/// the consumer warpgroup, then drains 16B coalesced global stores (`st.global.v4.b32`), coalesced
-/// F32 accumulate (`ld.global.v4.f32 + add + st.global.v4.f32` when `acc_ptr` is `Some`), or atomic
-/// reductions (`red.global.add.v4.f32` via `%rd_red_ptr`/`%r_red_al` when `reduce_f32`) with a
-/// scalar fallback for unaligned or partial tail columns.
-#[allow(clippy::too_many_arguments)]
-fn emit_hopper_smem_coalesced_subtile_stores(
-    body: &mut Vec<String>,
-    ep: HopperTmaEpilogue,
-    subtile: u32,
-    consumer_wgs: u32,
-    out_dtype: GemmOutputDType,
-    scatter: bool,
-    reduce_f32: bool,
-    acc_ptr: Option<&str>,
-    out_ptr: &str,
-    bcol_reg: &str,
-    row_lim_reg: &str,
-    ldo_reg: &str,
-    tag: &str,
-) {
-    debug_assert!(acc_ptr.is_none() || (matches!(out_dtype, GemmOutputDType::F32) && !reduce_f32));
-    let chunks_per_row = ep.atom_bytes / 16;
-    let chunk_shift = chunks_per_row.trailing_zeros();
-    let rows_per_iter = 128 / chunks_per_row;
-    let iters = 64 / rows_per_iter;
-    let out_elem = out_dtype.element_bytes();
-    let elems_per_chunk = 16 / out_elem;
-    let elem_shift = out_elem.trailing_zeros();
-    let ptr_reg = if reduce_f32 { "%rd_red_ptr" } else { "%rd_ep_ptr" };
-    let al_reg = if reduce_f32 { "%r_red_al" } else { "%r_st0" };
-
-    emit_hopper_smem_store_subtile(
-        body,
-        out_dtype,
-        ep,
-        subtile,
-        "%r_ep_wg_base",
-        ("%r_ep_r0", "%r_ep_r1"),
-    );
-    emit_wg_bar_sync(body, consumer_wgs, &format!("{tag}POST_{subtile}"));
-    body.push(format!("and.b32 %r_st1, %r_twg, {};", chunks_per_row - 1));
-    body.push(format!("shr.u32 %r_st2, %r_twg, {chunk_shift};"));
-    body.push(format!("mul.lo.u32 %r_ep_col, %r_st1, {elems_per_chunk};"));
-    body.push(format!("add.u32 %r_ep_col, {bcol_reg}, %r_ep_col;"));
-    if subtile > 0 {
-        body.push(format!("add.u32 %r_ep_col, %r_ep_col, {};", subtile * ep.cols));
-    }
-    body.push(format!("setp.lt.u32 %p_col_ok, %r_ep_col, {ldo_reg};"));
-    for iter in 0..iters {
-        if iter == 0 {
-            body.push("mov.u32 %r_ev_lrow, %r_st2;".into());
-        } else {
-            body.push(format!("add.u32 %r_ev_lrow, %r_st2, {};", iter * rows_per_iter));
-        }
-        body.push("add.u32 %r_ev_row, %r_ep_row, %r_ev_lrow;".into());
-        body.push(format!("setp.lt.u32 %p_m_ok, %r_ev_row, {row_lim_reg};"));
-        body.push("and.pred %p_store, %p_m_ok, %p_col_ok;".into());
-        body.push(format!("@!%p_store bra L_{tag}V_{subtile}_{iter};"));
-        body.push(format!("mul.lo.u32 %r_stm_a, %r_ev_lrow, {};", ep.atom_bytes));
-        body.push("shl.b32 %r_st0, %r_st1, 4;".into());
-        body.push("add.u32 %r_stm_a, %r_stm_a, %r_st0;".into());
-        emit_tma_swizzle(body, "%r_stm_a", "%r_st0", ep.swizzle);
-        body.push("add.u32 %r_stm_a, %r_ep_wg_base, %r_stm_a;".into());
-        let dst_row = emit_scattered_row(body, scatter, "%r_ev_row", None, "%r_ev_srow");
-        if scatter {
-            body.push(format!("@!%p_sct bra L_{tag}V_{subtile}_{iter};"));
-        }
-        body.push(format!("mul.wide.u32 %rd_ep_off, {dst_row}, {ldo_reg};"));
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_ep_col;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {elem_shift};"));
-        body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
-        body.push(format!("cvt.u32.u64 {al_reg}, {ptr_reg};"));
-        if let Some(acc_base) = acc_ptr {
-            body.push(format!("add.u64 %rd_acc_ptr, {acc_base}, %rd_ep_off;"));
-            body.push("cvt.u32.u64 %r_cvt, %rd_acc_ptr;".into());
-            body.push(format!("or.b32 {al_reg}, {al_reg}, %r_cvt;"));
-        }
-        body.push(format!("and.b32 {al_reg}, {al_reg}, 15;"));
-        body.push(format!("setp.eq.u32 %p_ev_vec, {al_reg}, 0;"));
-        body.push(format!("sub.u32 %r_gcol, {ldo_reg}, %r_ep_col;"));
-        body.push(format!("setp.ge.u32 %p_v, %r_gcol, {elems_per_chunk};"));
-        body.push(format!("@!%p_v bra L_{tag}SC_{subtile}_{iter};"));
-        body.push(format!("@!%p_ev_vec bra L_{tag}SC_{subtile}_{iter};"));
-        if reduce_f32 {
-            body.push("ld.shared.v4.f32 {%f_ep0, %f_ep1, %f_ep2, %f_ep3}, [%r_stm_a];".into());
-            body.push(format!(
-                "red.global.add.v4.f32 [{ptr_reg}], {{%f_ep0, %f_ep1, %f_ep2, %f_ep3}};"
-            ));
-        } else if acc_ptr.is_some() {
-            body.push("ld.shared.v4.f32 {%f_ep0, %f_ep1, %f_ep2, %f_ep3}, [%r_stm_a];".into());
-            body.push("ld.global.v4.f32 {%f_acc0, %f_acc1, %f_acc2, %f_acc3}, [%rd_acc_ptr];".into());
-            for j in 0..4 {
-                body.push(format!("add.f32 %f_ep{j}, %f_ep{j}, %f_acc{j};"));
-            }
-            body.push(format!(
-                "st.global.v4.f32 [{ptr_reg}], {{%f_ep0, %f_ep1, %f_ep2, %f_ep3}};"
-            ));
-        } else {
-            body.push("ld.shared.v4.b32 {%b_stm0, %b_stm1, %b_stm2, %b_stm3}, [%r_stm_a];".into());
-            body.push(format!("st.global.v4.b32 [{ptr_reg}], {{%b_stm0, %b_stm1, %b_stm2, %b_stm3}};"));
-        }
-        body.push(format!("bra L_{tag}V_{subtile}_{iter};"));
-        body.push(format!("L_{tag}SC_{subtile}_{iter}:"));
-        body.push("mov.u32 %r_st0, 0;".into());
-        body.push(format!("L_{tag}SCL_{subtile}_{iter}:"));
-        body.push(format!("setp.ge.u32 %p_v, %r_st0, {elems_per_chunk};"));
-        body.push(format!("@%p_v bra L_{tag}V_{subtile}_{iter};"));
-        body.push("add.u32 %r_gcol, %r_ep_col, %r_st0;".into());
-        body.push(format!("setp.ge.u32 %p_v, %r_gcol, {ldo_reg};"));
-        body.push(format!("@%p_v bra L_{tag}V_{subtile}_{iter};"));
-        body.push(format!("mul.wide.u32 %rd_ep_off, {dst_row}, {ldo_reg};"));
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {elem_shift};"));
-        body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
-        body.push(format!("shl.b32 %r_cvt, %r_st0, {elem_shift};"));
-        body.push("add.u32 %r_cvt, %r_stm_a, %r_cvt;".into());
-        if reduce_f32 {
-            body.push("ld.shared.f32 %f_ep0, [%r_cvt];".into());
-            body.push(format!("red.global.add.f32 [{ptr_reg}], %f_ep0;"));
-        } else if let Some(acc_base) = acc_ptr {
-            body.push(format!("add.u64 %rd_acc_ptr, {acc_base}, %rd_ep_off;"));
-            body.push("ld.shared.f32 %f_ep0, [%r_cvt];".into());
-            body.push("ld.global.f32 %f_acc0, [%rd_acc_ptr];".into());
-            body.push("add.f32 %f_ep0, %f_ep0, %f_acc0;".into());
-            body.push(format!("st.global.f32 [{ptr_reg}], %f_ep0;"));
-        } else if out_elem == 2 {
-            body.push("ld.shared.b16 %h0, [%r_cvt];".into());
-            body.push(format!("st.global.b16 [{ptr_reg}], %h0;"));
-        } else {
-            body.push("ld.shared.b32 %b_stm0, [%r_cvt];".into());
-            body.push(format!("st.global.b32 [{ptr_reg}], %b_stm0;"));
-        }
-        body.push("add.u32 %r_st0, %r_st0, 1;".into());
-        body.push(format!("bra L_{tag}SCL_{subtile}_{iter};"));
-        body.push(format!("L_{tag}V_{subtile}_{iter}:"));
-    }
-    emit_wg_bar_sync(body, consumer_wgs, &format!("{tag}NEXT_{subtile}"));
-}
-
 /// Hopper (`sm_90a`) warp-specialized `setmaxnreg` + 3D TMA `W[G, N, K]` + 2D TMA / gathered
 /// producer `A` + `wgmma.mma_async` MoE grouped GEMM (`gmm`).
 fn build_gmm_hopper(
@@ -1689,6 +1546,7 @@ fn build_gmm_hopper(
                     g_start,
                     ep_groups,
                     req.output_dtype,
+                    spec.epilogue_scales.has_tensor_scale(),
                     phase_a_acc.expect("accumulate requires acc_in_ptr"),
                     (s0, s1),
                     "HGPA",
@@ -1871,7 +1729,7 @@ fn build_gmm_hopper(
                 "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt",
                 "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
-                "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
+                "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol", "%r_cvt",
                 "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
                 "%r_ep_wg_base", "%r_ep_row", "%r_ep_col", "%r_ep_r0", "%r_ep_r1", "%r_stm_row",
@@ -1884,7 +1742,7 @@ fn build_gmm_hopper(
             &[
                 "%rd_tmap_a", "%rd_tmap_w", "%rd_tmap_w1", "%rd_a", "%rd_off", "%rd_gath", "%rd_bias_all",
                 "%rd_bias", "%rd_b_col_all", "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out",
-                "%rd_smem", "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base", "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_smem", "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -4274,6 +4132,7 @@ pub fn plan_grouped_gmm_called(
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
         ep_info,
+        crate::codegen::cost::PairMode::Whole,
         None,
         admit_plan,
     )?;
@@ -4284,7 +4143,7 @@ pub fn plan_grouped_gmm_called(
     };
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
-    let bs_tag = if is_block_scaled_in || is_weight_only {
+    let bs_tag = if !matches!(req.scale_mode, GemmScaleMode::None) {
         format!("_{}", req.scale_mode.tag())
     } else {
         String::new()
@@ -4340,7 +4199,7 @@ pub fn plan_grouped_gmm_called(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4367,6 +4226,7 @@ pub fn plan_grouped_gmm_called(
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol_for(
@@ -6042,7 +5902,7 @@ fn build_tgmm_hopper(
                 "%r_full_bars", "%r_empty_bars", "%r_tmad_bars", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
                 "%r_kbase", "%r_gstart", "%r_gend", "%r_glen", "%r_sp_sz", "%r_sstart", "%r_send",
                 "%r_t", "%r_sbase", "%r_el", "%r_lr", "%r_lt", "%r_gc", "%r_gt", "%r_val",
-                "%r_soff", "%r_dst", "%r_tmp", "%r_da", "%r_db", "%r_slot", "%r_twg", "%r_w4", "%r_ln",
+                "%r_soff", "%r_dst", "%r_tmp", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_slot", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_cwg", "%r_cwg_a",
                 "%r_bbase", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza", "%r_mzero", "%r_tld",
                 "%r_ep_wg_base", "%r_stm_row", "%r_stm_base", "%r_stm_a", "%r_st0", "%r_st1", "%r_st2",
@@ -6054,7 +5914,7 @@ fn build_tgmm_hopper(
             &[
                 "%rd_dy", "%rd_x", "%rd_tmap_a", "%rd_tmap_b", "%rd_off", "%rd_gath", "%rd_b_col_all", "%rd_b_col_s",
                 "%rd_acc_in", "%rd_acc_g", "%rd_acc_ptr", "%rd_dw", "%rd_dw_g", "%rd_dw_stride", "%rd_smem",
-                "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base", "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr",
+                "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -6668,6 +6528,7 @@ fn plan_grouped_tgmm_internal(
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
         ep_info,
+        crate::codegen::cost::PairMode::Whole,
         None,
         admit_plan,
     )?;
@@ -6707,7 +6568,7 @@ fn plan_grouped_tgmm_internal(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6731,6 +6592,7 @@ fn plan_grouped_tgmm_internal(
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol_for(
@@ -6995,6 +6857,7 @@ fn plan_grouped_tgmm_internal(
             ],
             needs_initialized: true,
             writes_output: true,
+            unique_writes: false,
         });
         Vec::new()
     } else {
@@ -7405,6 +7268,7 @@ fn plan_tgmm_pair<'a>(
         ],
         needs_initialized: true,
         writes_output: false,
+        unique_writes: false,
     }];
     let formal_abi = FormalKernelAbi {
         param_roles,
@@ -7477,7 +7341,7 @@ fn plan_tgmm_pair<'a>(
         sums_operands,
         finish_operands,
         scratch_bytes: tgmm_sums_bytes(req)?,
-        partial_splits: 1,
+        zero_scratch: true,
     };
     Ok(Some((pair, sums_spec, sums_hooks)))
 }
@@ -7501,12 +7365,12 @@ pub fn emit_grouped_tgmm_pair(
     let Some((pair, sums_spec, sums_hooks)) = plan_tgmm_pair(spec, facts, hooks)? else {
         return Ok(None);
     };
-    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, partial_splits } = pair;
+    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, zero_scratch } = pair;
     let sums = emit_tgmm_from_planned(sums_spec, facts, sums_hooks, sums)?;
     let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
     let kernel = build_tgmm_finish(spec, hooks, threads_per_block, kernel_name, params);
     let finish = certify_kernel(Emitter::GroupedTgmm, facts, isa_plan, 0, kernel, formal_abi)?;
-    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, partial_splits }))
+    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, zero_scratch }))
 }
 
 fn build_tgmm_finish(

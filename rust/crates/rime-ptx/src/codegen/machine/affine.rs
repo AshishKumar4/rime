@@ -953,12 +953,14 @@ struct AccessBatch {
     may_reads: ScratchSpans,
     max_aligns: HashMap<usize, u32>,
     must_writes: LoopScratchSpans,
+    loop_write_bufs: HashSet<usize>,
 }
 
 impl AccessBatch {
     fn record_may(&mut self, buf: usize, span: AffineSpan, align: u32, write: bool, reads_prior: bool) {
         if write {
             self.may_writes.entry(buf).or_default().push(span);
+            self.loop_write_bufs.insert(buf);
         }
         if reads_prior {
             self.may_reads.entry(buf).or_default().push(span);
@@ -971,6 +973,7 @@ impl AccessBatch {
         for (b, spans) in self.may_writes.drain() {
             dst_ctx.may_writes.entry(b).or_default().extend(spans);
         }
+        dst_ctx.loop_write_bufs.extend(self.loop_write_bufs.drain());
         for (b, spans) in self.may_reads.drain() {
             dst_ctx.may_reads.entry(b).or_default().extend(spans);
         }
@@ -997,6 +1000,7 @@ struct CheckCtx<'a> {
     may_writes: ScratchSpans,
     may_reads: ScratchSpans,
     max_aligns: HashMap<usize, u32>,
+    loop_write_bufs: HashSet<usize>,
 }
 
 impl CheckCtx<'_> {
@@ -1227,6 +1231,15 @@ impl CheckCtx<'_> {
                             "scratch access at `{stmt_text}` may read uninitialized buffer {b}"
                         )));
                     }
+                }
+                if access.write
+                    && self.launch.buffers[b].unique_writes
+                    && loop_span.trip > 1
+                    && loop_span.k_stride.abs() < loop_span.width
+                {
+                    return Err(AffineError::Defect(format!(
+                        "unique-write scratch buffer {b} loop write overlaps across iterations at `{stmt_text}`"
+                    )));
                 }
                 Ok(Some((b, hull_span, loop_span)))
             }
@@ -2460,6 +2473,7 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
         may_writes: HashMap::new(),
         may_reads: HashMap::new(),
         max_aligns: HashMap::new(),
+        loop_write_bufs: HashSet::new(),
     };
     let mut must_writes: LoopScratchSpans = HashMap::new();
     let max_idx4 = [max_idx[0], max_idx[1], max_idx[2], 0];
@@ -2778,7 +2792,37 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
                     launch.grid
                 )));
             };
-            if multi_cluster && let Some(all_w) = ctx.may_writes.get(&buf) {
+            if launch.buffers[buf].unique_writes {
+                let Some(all_w) = ctx.may_writes.get(&buf) else {
+                    return Err(AffineError::Defect(format!(
+                        "unique-write scratch {s} has no recorded writes"
+                    )));
+                };
+                let mut intervals: Vec<(i128, i128)> = Vec::with_capacity(all_w.len());
+                for w in all_w {
+                    if w.coeff != win_coeff || w.base < a0 || w.base + w.width > end0 {
+                        return Err(AffineError::Defect(format!(
+                            "scratch {s} write [{}, +{}) with stride {:?} conflicts with cluster tile [{a0}, {end0}) stride {:?}",
+                            w.base, w.width, w.coeff, win_coeff
+                        )));
+                    }
+                    intervals.push((w.base, w.base + w.width));
+                }
+                intervals.sort_unstable_by_key(|&(start, _)| start);
+                for pair in intervals.windows(2) {
+                    if pair[1].0 < pair[0].1 {
+                        let msg = format!(
+                            "unique-write scratch {s} has overlapping intra-cluster writes at byte {}",
+                            pair[1].0
+                        );
+                        return Err(if ctx.loop_write_bufs.contains(&buf) {
+                            AffineError::Unproven(msg)
+                        } else {
+                            AffineError::Defect(msg)
+                        });
+                    }
+                }
+            } else if multi_cluster && let Some(all_w) = ctx.may_writes.get(&buf) {
                 for w in all_w {
                     let inside = w.coeff == win_coeff
                         && win_intervals
@@ -5715,6 +5759,7 @@ mod tests {
                     writable: false,
                     initialized: true,
                     is_scratch: false,
+                    unique_writes: false,
                     async_rows: true,
                 },
                 Buffer {
@@ -5725,6 +5770,7 @@ mod tests {
                     writable: true,
                     initialized,
                     is_scratch: true,
+                    unique_writes: false,
                     async_rows: true,
                 },
             ],

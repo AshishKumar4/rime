@@ -69,4 +69,4 @@ pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
 pub use step::{Index, Ragged, Step, Value};
 pub use stream::{Marker, Stream};
-pub use tensor::Tensor;
+pub use tensor::{PinnedReadLease, Tensor};

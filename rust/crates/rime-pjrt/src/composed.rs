@@ -1846,14 +1846,15 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
 
     for body in 0..program.bodies.len() {
         let has_candidate = program.bodies[body].nodes.iter().any(|node| {
-            matches!(
-                (&node.op, &node.operands[..], &node.results[..]),
-                (Op::Dot(dot), &[a, b], &[out])
-                    if program.values[a].element == Element::F32
-                        && program.values[b].element == Element::F32
-                        && matches!(dot.accumulator, None | Some(Element::F32))
-                        && matches!(program.values[out].element, Element::F32 | Element::Bf16 | Element::F16)
-            )
+            !program.is_no_fusion(node)
+                && matches!(
+                    (&node.op, &node.operands[..], &node.results[..]),
+                    (Op::Dot(dot), &[a, b], &[out])
+                        if program.values[a].element == Element::F32
+                            && program.values[b].element == Element::F32
+                            && matches!(dot.accumulator, None | Some(Element::F32))
+                            && matches!(program.values[out].element, Element::F32 | Element::Bf16 | Element::F16)
+                )
         });
         if !has_candidate {
             continue;
@@ -1868,7 +1869,8 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
             .collect();
         let mut rewritten = Vec::with_capacity(old.len());
         for node in &old {
-            if let (Op::Dot(dot), &[a, b], &[out]) = (&node.op, &node.operands[..], &node.results[..])
+            if !program.is_no_fusion(node)
+                && let (Op::Dot(dot), &[a, b], &[out]) = (&node.op, &node.operands[..], &node.results[..])
                 && program.values[a].element == Element::F32
                 && program.values[b].element == Element::F32
                 && matches!(dot.accumulator, None | Some(Element::F32))
@@ -1941,6 +1943,7 @@ pub(crate) fn promote_tgmm_dots(
 ) -> Result<(), Error> {
     try_rewrite_if(
         program,
+        true,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
         |_, _| (),
         |maker, (), origins, node| {
@@ -1968,7 +1971,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
                 )
             })
         };
-        try_rewrite_if(program, has_complex_reduce, |_, _| (), |maker, (), _, node| {
+        try_rewrite_if(program, false, has_complex_reduce, |_, _| (), |maker, (), _, node| {
             if !maker.complex_sums(&node) {
                 maker.nodes.push(node);
             }
@@ -1982,7 +1985,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
                     .any(|&v| values[v].element.class() == Class::Complex)
             })
         };
-        try_rewrite_if(program, has_complex, |_, _| (), |maker, (), origins, node| {
+        try_rewrite_if(program, false, has_complex, |_, _| (), |maker, (), origins, node| {
             if !maker.complex(&node, origins) {
                 maker.nodes.push(node);
             }
@@ -2003,7 +2006,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
             _ => false,
         })
     };
-    try_rewrite_if(program, has_small_float, |_, _| (), |maker, (), _, node| {
+    try_rewrite_if(program, false, has_small_float, |_, _| (), |maker, (), _, node| {
         if !maker.small_floats(&node) {
             maker.nodes.push(node);
         }
@@ -2012,6 +2015,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
     // A product that tensor cores compute reads its operands in the order their kernels do.
     try_rewrite_if(
         program,
+        true,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
         |body, _| sole_transpose_consumers(body),
         |maker, sole_transpose, origins, node| {
@@ -2028,6 +2032,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
     if deterministic {
         try_rewrite_if(
             program,
+            false,
             |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Scatter(_))),
             |_, _| (),
             |maker, (), _, node| {
@@ -2045,6 +2050,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
     // What a sort compares by becomes a part of it, and so comes first.
     try_rewrite_if(
         program,
+        false,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Order(_))),
         |_, _| (),
         |maker, (), _, node| {
@@ -2061,6 +2067,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
     )?;
     try_rewrite_if(
         program,
+        false,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Sort { .. } | Op::Scatter(_))),
         |body, values| {
             if body.nodes.iter().any(|node| matches!(node.op, Op::Sort { .. })) {
@@ -2478,6 +2485,7 @@ type Origins = BTreeMap<Value, Origin>;
 /// taking/reallocating `body.nodes`.
 fn try_rewrite_if<C>(
     program: &mut Program,
+    skip_no_fusion: bool,
     matches: impl Fn(&Body, &[Shape]) -> bool,
     mut prepare: impl FnMut(&Body, &[Shape]) -> C,
     mut each: impl FnMut(&mut Maker<'_>, &C, &mut Origins, Node) -> Result<(), Error>,
@@ -2494,7 +2502,17 @@ fn try_rewrite_if<C>(
             nodes: Vec::with_capacity(nodes.len()),
         };
         for node in nodes {
+            let is_no_fusion =
+                !program.no_fusion.is_empty() && node.results.iter().any(|v| program.no_fusion.contains(v));
+            if skip_no_fusion && is_no_fusion {
+                maker.nodes.push(node);
+                continue;
+            }
+            let start_values = maker.values.len();
             each(&mut maker, &ctx, &mut program.origins, node)?;
+            if is_no_fusion && maker.values.len() > start_values {
+                program.no_fusion.extend(start_values..maker.values.len());
+            }
         }
         program.bodies[body].nodes = maker.nodes;
     }

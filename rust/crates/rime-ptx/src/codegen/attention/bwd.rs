@@ -73,14 +73,54 @@ fn emit_bwd_tma_params(body: &mut Vec<String>) {
 }
 
 /// Loads sequence lengths, scale, 4 TMA tensor maps, gradient/LSE/D bases, head indices, surface setup, and softcap.
-fn emit_bwd_common_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+fn emit_bwd_common_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec, heads_yz: Option<(&str, &str)>) {
     emit_bwd_tma_params(body);
     emit_dq_base(body, spec);
     emit_d_rows_base(body, spec);
     emit_gradient_bases(body, spec);
-    surface::emit_backward_heads(body, spec);
+    if let Some((y, z)) = heads_yz {
+        surface::emit_backward_heads_on(body, spec, y, z);
+    } else {
+        surface::emit_backward_heads(body, spec);
+    }
     surface::emit_surface_setup(body, spec);
     emit_softcap_constants(body, spec);
+}
+
+/// Issues Blackwell `tcgen05` `dQ = dS_smem @ K_smem` into `%r_tmem_dq` (shared by 1-CTA backward and `BackwardDq`).
+fn emit_tcgen05_dq_smem_issue(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (p_swizzle, d_swizzle): (SwizzleMode, SwizzleMode),
+    dst_tmem: &str,
+    acc_pred: &str,
+    bar_off: u32,
+) {
+    emit_tcgen05_gemm_issue(
+        body,
+        spec.dtype,
+        spec.block_q,
+        spec.head_cols(),
+        spec.block_kv,
+        false,
+        true,
+        p_swizzle,
+        d_swizzle,
+        &[("%r_ds_addr", "%r_k_addr")],
+        dst_tmem,
+        acc_pred,
+        bar_off,
+    );
+}
+
+/// Whether a KV-stationary causal backward kernel remaps its 3D CTA/cluster grid so `kv_blk` is
+/// outermost ascending (`0..n_kv-1`, longest causal blocks first) and `(batch, head)` innermost.
+fn can_causal_bwd_grid_remap(spec: &AttentionCodegenSpec) -> bool {
+    !takes_turns(spec)
+        && !spec.surface.deterministic
+        && spec.walk_mask() == AttentionMask::Causal
+        && spec.surface.spans.is_none()
+        && spec.packed_heads == 1
 }
 
 /// Shared scalar U64 register declarations for TMA backward kernels (common bases + caller-specific pointers).
@@ -1509,7 +1549,7 @@ impl TileWalkOrder {
             Self::Forward
         } else if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
             Self::CyclicFull
-        } else if spec.walk_mask() == AttentionMask::Causal {
+        } else if spec.walk_mask() == AttentionMask::Causal && !walk_adds_dq(spec) {
             Self::ReverseCausal
         } else {
             Self::Forward
@@ -3193,6 +3233,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     spec: &AttentionCodegenSpec,
     tmem_columns: u32,
     threads_per_block: u32,
+    max_smem_bytes: u32,
 ) -> PtxKernel {
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let raw_k_tile = spec.dtype.checked_tile_bytes(spec.block_kv * head_cols).unwrap_or(0);
@@ -3204,6 +3245,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let v_swizzle = effective_local_swizzle(spec.dtype, value_cols, spec.swizzle);
     let split = spec.splits_key_gradients();
     let keys_too = !spec.surface.dq_only;
+    let adds_dq = walk_adds_dq(spec);
     // The bias's gradient reads each visible key's probability, before the scale, the cap's derivative and the dropout,
     // from `P`'s tile: unless `P` holds what `dV` takes in this CTA and that differs (a fill's hidden keys, a dropout);
     // then from a tile of their own (`own_p`).
@@ -3212,6 +3254,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let dropout = spec.surface.dropout.is_some();
 
     // SMEM layout: [barriers + tmem_slot + the spans' reach (1024B) | K | V | stages x (Q | dO) | P | dS | own P]
+    // Asymmetric `2×Q + 1×dO` ring (`asym_q_ring`, e.g. `128×128 D=128 st=1` in `230,400 B`): `[K | V | 2×Q | 1×dO | P | dS]`.
     let kv_bar_off = 0u32;
     let s_bar_off = 8u32;
     let dp_bar_off = 16u32;
@@ -3224,20 +3267,61 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let unified_dkv_128 = spec.is_unified_dkv_128();
     let split_bf16_128 = !unified_dkv_128 && is_split_bf16_128_bwd(spec);
     let q_bars_off = 64u32;
-    let do_bars_off = 72u32;
-    let slots_off = bwd_blackwell_slots_off(spec);
-    let skip_smem = BwdSkipSmem::of(spec, slots_off, threads_per_block);
+    let std_slots_off = bwd_blackwell_slots_off(spec);
+    let std_skip_smem = BwdSkipSmem::of(spec, std_slots_off, threads_per_block);
+    let std_k_off = std_skip_smem.k_off;
+    let std_v_off = std_k_off + align_up(raw_k_tile, 1024);
+    let std_q_off = std_v_off + align_up(raw_v_tile, 1024);
+    let std_p_off = std_q_off + (q_slot + do_slot) * spec.stages;
+    let std_base_smem = std_p_off + if spec.surface.delta { 0 } else { 2 * p_bytes } + if own_p { p_bytes } else { 0 };
+    let multi_tile = super::mask_may_walk_multiple_tiles(
+        spec.walks_keys(),
+        spec.walk_mask(),
+        spec.tile_tokens(),
+        spec.block_kv,
+        spec.bwd_gqa_group(),
+    );
+    let asym_q_ring = super::blackwell_bwd_asym_q_ring(
+        NvidiaIsaFamily::BlackwellTcgen05Tmem,
+        spec.walks_keys(),
+        spec.uses_cta_group_2,
+        spec.dtype,
+        spec.block_q,
+        spec.block_kv,
+        head_cols,
+        value_cols,
+        spec.stages,
+        keys_too,
+        adds_dq,
+        spec.surface.delta,
+        spec.surface.split_grads,
+        bias_grads,
+        spec.surface.spans.is_some(),
+        multi_tile,
+        tmem_columns,
+        std_base_smem,
+        max_smem_bytes,
+    )
+    .is_some();
+    let do_bars_off = if asym_q_ring { 80u32 } else { 72u32 };
+    let slots_off = if asym_q_ring { 88u32 } else { std_slots_off };
+    let skip_smem = if asym_q_ring {
+        BwdSkipSmem::of(spec, slots_off, threads_per_block)
+    } else {
+        std_skip_smem
+    };
     let k_off = skip_smem.k_off;
     let v_off = k_off + align_up(raw_k_tile, 1024);
     let q_off = v_off + align_up(raw_v_tile, 1024);
+    let do_off = q_off + 2 * q_slot;
     let ring = StepRing {
-        stages: spec.stages,
-        stage_stride: q_slot + do_slot,
+        stages: if asym_q_ring { 2 } else { spec.stages },
+        stage_stride: if asym_q_ring { q_slot } else { q_slot + do_slot },
         steps: "%r_tiles",
         smem: "%r_q_slots",
-        refills: spec.most_tiles() > spec.stages,
+        refills: spec.most_tiles() > if asym_q_ring { 2 } else { spec.stages },
     };
-    let p_off = q_off + ring.stage_stride * ring.stages;
+    let p_off = if asym_q_ring { do_off + do_slot } else { q_off + ring.stage_stride * ring.stages };
     let ds_off = p_off + p_bytes;
     let own_off = ds_off + p_bytes;
     // An fp32 output gradient (`split_grads`) converts in-place into its two 16-bit halves (`dhi`, `dlo`) inside
@@ -3250,10 +3334,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     let s_col_chunks = (spec.block_kv / 8).max(1);
-    // Tensor memory: `dK` (`head_cols` columns), `dV` (`value_cols`), then the scores, `dP` and `dQ` in turn; where each
-    // tile of keys takes two CTAs, either's gradient at the start and the scratch past the wider; for the queries'
-    // gradient alone, the scratch only; for a delta call, the scores that its probabilities overwrite, exact, then `dP`
-    // past them (`dp_tmem_off`, `plan::backward_columns`). The gradients' columns past their heads go to no store.
+    // Tensor memory: `dK` (`head_cols` columns), `dV` (`value_cols`), then `S` and optional separate `dP`
+    // (`dp_tmem_off = block_kv` when `scratch + 2*block_kv <= scratch_end`, overlapping `dP` with Step 2 softmax),
+    // with `dQ` reusing `%r_tmem_scr` after Step 4.
     let single = !unified_dkv_128 && spec.single_visit().is_some();
     let (dv_tmem_off, scratch_tmem_off) = if spec.surface.dq_only {
         (0, 0)
@@ -3271,6 +3354,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let scratch_end = if single && !split { dv_tmem_off } else { tmem_columns };
     let separate_dp = spec.surface.delta || (!halves && scratch_tmem_off + 2 * spec.block_kv <= scratch_end);
     let dp_tmem_off = if separate_dp { spec.block_kv } else { 0 };
+    let causal_remap = can_causal_bwd_grid_remap(spec);
 
     let mut body: Vec<String> = Vec::with_capacity(256);
     if spec.uses_pdl {
@@ -3302,6 +3386,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         for bar in [q_bars_off, do_bars_off] {
             body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {bar}], 1;"));
         }
+    } else if asym_q_ring {
+        for bar in [q_bars_off, q_bars_off + 8, do_bars_off] {
+            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {bar}], 1;"));
+        }
     } else {
         for stage in 0..spec.stages {
             let bar = q_bars_off + stage * 8;
@@ -3329,18 +3417,30 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     // A deterministic call draws its tile once its tensor memory is its own, so that a CTA it waits on holds its own: the
     // ticket passes through a word of the header no barrier holds.
     emit_ticket(&mut body, spec, ticket_off);
-    body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
-    if split {
-        // Of the two CTAs of a tile of keys, the second accumulates `dV`, the first `dK` and `dQ`.
-        body.extend([
-            "and.b32 %r_kv_base, %r_bid_kv_blk, 1;".into(),
-            "setp.ne.u32 %p_values, %r_kv_base, 0;".into(),
-            "not.pred %p_keys, %p_values;".into(),
-            "shr.u32 %r_bid_kv_blk, %r_bid_kv_blk, 1;".into(),
-        ]);
+    if causal_remap {
+        if split {
+            body.extend([
+                "mov.u32 %r_kv_base, %ctaid.x;".into(),
+                "and.b32 %r_kv_base, %r_kv_base, 1;".into(),
+                "setp.ne.u32 %p_values, %r_kv_base, 0;".into(),
+                "not.pred %p_keys, %p_values;".into(),
+            ]);
+        }
+        surface::emit_causal_tile_outer_remap(&mut body, if split { 2 } else { 1 }, false, "%r_bid_kv_blk");
+    } else {
+        body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
+        if split {
+            // Of the two CTAs of a tile of keys, the second accumulates `dV`, the first `dK` and `dQ`.
+            body.extend([
+                "and.b32 %r_kv_base, %r_bid_kv_blk, 1;".into(),
+                "setp.ne.u32 %p_values, %r_kv_base, 0;".into(),
+                "not.pred %p_keys, %p_values;".into(),
+                "shr.u32 %r_bid_kv_blk, %r_bid_kv_blk, 1;".into(),
+            ]);
+        }
     }
     body.push(format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv));
-    emit_bwd_common_setup(&mut body, spec);
+    emit_bwd_common_setup(&mut body, spec, causal_remap.then_some(("%r_cg_y", "%r_cg_z")));
     emit_f16_ds_init(&mut body, spec);
     emit_tcgen05_local_row_map(
         &mut body,
@@ -3441,6 +3541,38 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             format!("{done}:"),
         ]);
     };
+    let load_q_asym = |body: &mut Vec<String>, done: &str| {
+        body.extend([
+            "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
+            format!("@!%p_loads bra {done};"),
+            "elect.sync _|%p_loads, 0xffffffff;".into(),
+            format!("@!%p_loads bra {done};"),
+            "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+            format!("@!%p_loads bra {done};"),
+            format!("mad.lo.u32 %r_load_slot, %r_load_stage, {q_slot}, %r_q_slots;"),
+            "mad.lo.u32 %r_load_bar, %r_load_stage, 8, %r_smem32;".into(),
+            format!("add.u32 %r_load_bar, %r_load_bar, {q_bars_off};"),
+        ]);
+        emit_single_tile_tma(body, spec, "%r_load_tile", "%r_load_slot", "%r_load_bar", active_q_off, SingleTile::Q);
+        body.extend([
+            "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
+            "xor.b32 %r_load_stage, %r_load_stage, 1;".into(),
+            format!("{done}:"),
+        ]);
+    };
+    let load_do_asym = |body: &mut Vec<String>, tile_reg: &str, done: &str| {
+        body.extend([
+            "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
+            format!("@!%p_loads bra {done};"),
+            "elect.sync _|%p_loads, 0xffffffff;".into(),
+            format!("@!%p_loads bra {done};"),
+            format!("setp.lt.u32 %p_loads, {tile_reg}, %r_tiles;"),
+            format!("@!%p_loads bra {done};"),
+            format!("add.u32 %r_load_bar, %r_smem32, {do_bars_off};"),
+        ]);
+        emit_single_tile_tma(body, spec, tile_reg, "%r_do_addr", "%r_load_bar", active_q_off, SingleTile::Do);
+        body.push(format!("{done}:"));
+    };
     let emit_spin = |body: &mut Vec<String>, bar: &str, parity: &str, label: &str| {
         body.extend([
             format!("{label}:"),
@@ -3477,8 +3609,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         convert_halves(body, tag, (false, true));
         body.push(format!("L_HALVES_SKIP_{tag}:"));
     };
-    // Step 1: `S = Q @ K^T` of tile `%r_kidx`, if there is one -> TMEM scratch `[0..block_kv)`.
-    let multiply_scores = |body: &mut Vec<String>, tag: &str| {
+    // Step 1: `S = Q @ K^T` of tile `%r_kidx`, if there is one -> TMEM scratch `[0..block_kv)`, optionally
+    // followed immediately by `dP = dO @ V^T` into `%r_tmem_dp` when `with_dp` (`separate_dp`).
+    let emit_scores_step = |body: &mut Vec<String>, tag: &str, with_dp: bool| {
         body.extend([
             "setp.lt.u32 %p_multiplies, %r_kidx, %r_tiles;".into(),
             "and.pred %p_multiplies, %p_multiplies, %p_mma;".into(),
@@ -3503,9 +3636,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "%p_acc_zero",
             s_bar_off,
         );
-        // When `dP` holds its own TMEM columns past `S` (`separate_dp`), issue `dP = dO @ V^T` right behind `S`
-        // so Tensor Cores execute `dP` in parallel with Step 2's softmax (`S -> P`).
-        if separate_dp {
+        if with_dp {
             if split {
                 body.push(format!("@%p_values bra L_SCORES_{tag};"));
             }
@@ -3513,6 +3644,43 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, (grad_addr, "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
         }
         body.push(format!("L_SCORES_{tag}:"));
+    };
+    let issue_s_only = |body: &mut Vec<String>, tag: &str| emit_scores_step(body, tag, false);
+    let multiply_scores = |body: &mut Vec<String>, tag: &str| emit_scores_step(body, tag, separate_dp);
+    let issue_dp_asym = |body: &mut Vec<String>, tag: &str, do_par: &str| {
+        body.extend([
+            "setp.lt.u32 %p_multiplies, %r_kidx, %r_tiles;".into(),
+            "and.pred %p_multiplies, %p_multiplies, %p_mma;".into(),
+            format!("@!%p_multiplies bra L_DP_ISS_{tag};"),
+        ]);
+        emit_spin(body, &format!("%r_smem32 + {do_bars_off}"), do_par, &format!("L_WAIT_DO_{tag}"));
+        emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, (grad_addr, "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
+        body.push(format!("L_DP_ISS_{tag}:"));
+    };
+    // Shared 8-wide batched `fma -> lse_tail -> ex2 -> optional mask` probability helper for 4-warp Blackwell
+    // backward loops (`split_bf16_128` dV and `fast_p` Step 2), saturating MUFU on 1 warp/sub-partition.
+    let emit_fast_probs_8 = |body: &mut Vec<String>, col_base: u32, s_off: u32, p_off: u32, masked: bool, ex2: &str| {
+        for i in 0..8u32 {
+            body.push(format!("fma.rn.f32 %f_p{}, %f_s{}, %f_scale, %f_neg_lse;", p_off + i, s_off + i));
+        }
+        for i in 0..8u32 {
+            surface::emit_lse_tail(body, spec, "0", &format!("%f_p{}", p_off + i));
+        }
+        for i in 0..8u32 {
+            let p = p_off + i;
+            body.push(format!("{ex2} %f_p{p}, %f_p{p};"));
+        }
+        if masked {
+            for i in 0..8u32 {
+                let col = col_base + i;
+                let p = p_off + i;
+                if needs_kv_tok {
+                    body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
+                }
+                let stands = emit_bwd_col_vis(body, spec, col, &format!("%f_s{}", s_off + i));
+                body.push(format!("selp.f32 %f_p{p}, %f_p{p}, 0f00000000, {stands};"));
+            }
+        }
     };
     let fast_p = !spec.softcap
         && spec.surface.bias.is_none()
@@ -4171,16 +4339,23 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_bwd_warp_all_vis(&mut body);
         }
         let emit_s128_dv_chunk_alu = |body: &mut Vec<String>, col_base: u32, cur_off: u32, masked: bool| {
-            for c in 0..16u32 {
-                let col = col_base + c;
-                let sv = format!("%f_s{}", cur_off + c);
-                if needs_kv_tok {
-                    body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
+            if fast_logit && !dropout {
+                for g8 in 0..2u32 {
+                    let base8 = g8 * 8;
+                    emit_fast_probs_8(body, col_base + base8, cur_off + base8, base8, masked, ex2);
                 }
-                emit_blackwell_bwd_score_to_prob(body, spec, col, &sv, &format!("%f_p{c}"), fast_logit, masked, ex2);
-                if dropout {
-                    surface::emit_drop(body, spec, "0", "%r_kv_tok");
-                    body.push(format!("mul.f32 %f_p{c}, %f_p{c}, %f_drop;"));
+            } else {
+                for c in 0..16u32 {
+                    let col = col_base + c;
+                    let sv = format!("%f_s{}", cur_off + c);
+                    if needs_kv_tok {
+                        body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
+                    }
+                    emit_blackwell_bwd_score_to_prob(body, spec, col, &sv, &format!("%f_p{c}"), fast_logit, masked, ex2);
+                    if dropout {
+                        surface::emit_drop(body, spec, "0", "%r_kv_tok");
+                        body.push(format!("mul.f32 %f_p{c}, %f_p{c}, %f_drop;"));
+                    }
                 }
             }
         };
@@ -4311,6 +4486,27 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         }
         delta_halves(&mut body, "FIRST");
         multiply_scores(&mut body, "FIRST");
+    } else if asym_q_ring {
+        body.extend([
+            format!("add.u32 %r_do_addr, %r_smem32, {do_off};"),
+            "mov.u32 %r_kidx, 0;".into(),
+            "mov.u32 %r_load_tile, 0;".into(),
+            "mov.u32 %r_load_stage, 0;".into(),
+        ]);
+        load_q_asym(&mut body, "L_PRE_Q0");
+        load_do_asym(&mut body, "%r_kidx", "L_PRE_DO0");
+        load_q_asym(&mut body, "L_PRE_Q1");
+        body.extend([
+            "mov.u32 %r_stage, 0;".into(),
+            "mov.u32 %r_par, 0;".into(),
+            "mov.u32 %r_iter_phase, 0;".into(),
+            "mov.u32 %r_do_par, 1;".into(),
+            "@!%p_mma bra L_KEYS_HERE;".into(),
+        ]);
+        emit_spin(&mut body, &format!("%r_smem32 + {kv_bar_off}"), "0", "L_WAIT_KV");
+        body.push("L_KEYS_HERE:".into());
+        issue_s_only(&mut body, "FIRST");
+        issue_dp_asym(&mut body, "FIRST", "0");
     } else {
         body.extend([
             "mov.u32 %r_load_tile, 0;".into(),
@@ -4337,16 +4533,23 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         format!("@%p_q_end bra {loop_exit};"),
     ]);
     ring.emit_stage_address(&mut body);
-    body.extend([
-        "mov.u32 %r_q_addr, %r_sbase;".into(),
-        format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"),
-    ]);
+    body.push("mov.u32 %r_q_addr, %r_sbase;".into());
+    if !asym_q_ring {
+        body.push(format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"));
+    }
     let repeats = spec.most_tiles() > 1;
     if repeats {
         // `dV` and `dK` of the tile before have read its stage, `P` and `dS`, which this one rewrites; a backward of the
         // queries alone has only `dQ`, which the tile before waited for, and refills the stage once `dP` has read it.
         body.push(format!("@!{in_flight_pred} bra L_FIRST_TILE;"));
-        if keys_too {
+        if asym_q_ring {
+            // `dV` of the tile before was already waited on before launching this tile's `dO`; wait `dK` now to
+            // free the opposite `Q` slot and immediately prefetch `Q_{t+1}` behind Step 2 + `dV` + Step 4.
+            emit_mbarrier_wait_phase(&mut body, dk_bar_off, "%r_iter_phase", true, "DK");
+            if ring.refills {
+                load_q_asym(&mut body, "L_REFILLED");
+            }
+        } else if keys_too {
             wait_key_grads(&mut body, true, "");
             if ring.refills {
                 load_tile(&mut body, "L_REFILLED");
@@ -4387,12 +4590,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_bwd_warp_all_vis(&mut body);
         }
         let emit_fast_p_alu = |body: &mut Vec<String>, col_base: u32, masked: bool| {
-            for c in 0..step_cols {
-                let col = col_base + c;
-                if needs_kv_tok {
-                    body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
-                }
-                emit_blackwell_bwd_score_to_prob(body, spec, col, &format!("%f_s{c}"), &format!("%f_p{c}"), true, masked, ex2);
+            for g8 in 0..(step_cols / 8) {
+                let base8 = g8 * 8;
+                emit_fast_probs_8(body, col_base + base8, base8, base8, masked, ex2);
             }
         };
         emit_tmem_ld_issue_at(&mut body, "%r_tmem_scr_row", 0, step_cols, ("%f_s", 0));
@@ -4612,20 +4812,34 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 }
             }
             body.push("tcgen05.wait::ld.sync.aligned;".into());
-            for c in 0..step_cols {
-                let dp = format!("%f_s{c}");
-                emit_centered(body, spec, "0", col_base + c, (&dp, &dp, "%f_drow"));
-                body.extend([
-                    format!("setp.eq.f32 %p_m2, %f_p{c}, 0f00000000;"),
-                    format!("mul.f32 %f_s{c}, %f_s{c}, %f_p{c};"),
-                    format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale_ln;"),
-                    format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
-                ]);
-                if measure {
+            // Batch 8-wide centering, probability multiply, scale, and zero-P guard for FMA ILP on 4-warp CTAs.
+            for g8 in 0..(step_cols / 8) {
+                let base8 = g8 * 8;
+                for i in 0..8u32 {
+                    let c = base8 + i;
+                    let dp = format!("%f_s{c}");
+                    emit_centered(body, spec, "0", col_base + c, (&dp, &dp, "%f_drow"));
+                }
+                for i in 0..8u32 {
+                    let c = base8 + i;
+                    body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_p{c};"));
+                }
+                for i in 0..8u32 {
+                    let c = base8 + i;
+                    body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale_ln;"));
+                }
+                for i in 0..8u32 {
+                    let c = base8 + i;
                     body.extend([
-                        format!("abs.f32 %f_ds_tmp, %f_s{c};"),
-                        "max.f32 %f_ds_max, %f_ds_max, %f_ds_tmp;".into(),
+                        format!("setp.eq.f32 %p_m2, %f_p{c}, 0f00000000;"),
+                        format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
                     ]);
+                    if measure {
+                        body.extend([
+                            format!("abs.f32 %f_ds_tmp, %f_s{c};"),
+                            "max.f32 %f_ds_max, %f_ds_max, %f_ds_tmp;".into(),
+                        ]);
+                    }
                 }
             }
         };
@@ -4823,21 +5037,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         // so that `dQ`, issued first, is added to memory while `tcgen05` still runs `dV` and `dK`; a walk of two passes
         // leaves `dQ` to the other.
         if adds_dq {
-            emit_tcgen05_gemm_issue(
-                &mut body,
-                spec.dtype,
-                spec.block_q,
-                head_cols,
-                spec.block_kv,
-                false,
-                true,
-                p_swizzle,
-                d_swizzle,
-                &[("%r_ds_addr", "%r_k_addr")],
-                "%r_tmem_scr",
-                "%p_acc_zero",
-                dq_bar_off,
-            );
+            emit_tcgen05_dq_smem_issue(&mut body, spec, (p_swizzle, d_swizzle), "%r_tmem_scr", "%p_acc_zero", dq_bar_off);
         }
         if keys_too {
             if !split && !values_overlapped {
@@ -4863,6 +5063,19 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         body.push("setp.eq.u32 %p_in_flight, %r_tid, %r_tid;".into());
         if bias_grads {
             add_bias_grads(&mut body, (s_col_chunks - 1) * 8);
+        }
+        if asym_q_ring {
+            // Wait `dV_t` (issued before Step 4, so already done) and launch `dO_{t+1}` TMA BEFORE draining `dQ_t`,
+            // overlapping `dO_{t+1}` TMA with `dQ_t`'s TMEM drain and HBM atomics without stalling `Q` prefetch.
+            body.extend([
+                "add.u32 %r_next_kidx, %r_kidx, 1;".into(),
+                "setp.lt.u32 %p_has_next, %r_next_kidx, %r_tiles;".into(),
+                "@!%p_has_next bra L_SKIP_DO_NEXT;".into(),
+            ]);
+            emit_mbarrier_wait_phase(&mut body, dv_bar_off, "%r_iter_phase", false, "DV_ASYM");
+            body.push("fence.proxy.async.shared::cta;".into());
+            load_do_asym(&mut body, "%r_next_kidx", "L_DO_NEXT_ISSUED");
+            body.push("L_SKIP_DO_NEXT:".into());
         }
         if adds_dq {
             // A separable bias's query term, as `dQ` adds.
@@ -4908,8 +5121,14 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
     ring.emit_next_step(&mut body);
     if repeats {
-        delta_halves(&mut body, "NEXT");
-        multiply_scores(&mut body, "NEXT");
+        if asym_q_ring {
+            issue_s_only(&mut body, "NEXT");
+            issue_dp_asym(&mut body, "NEXT", "%r_do_par");
+            body.push("@%p_has_next xor.b32 %r_do_par, %r_do_par, 1;".into());
+        } else {
+            delta_halves(&mut body, "NEXT");
+            multiply_scores(&mut body, "NEXT");
+        }
     }
     body.push("bra L_Q_LOOP;".into());
     if skip_bits {
@@ -5222,7 +5441,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                         "%p_vm",
                     ][..],
                     if split { &["%p_values", "%p_keys", "%p_p_rows", "%p_ds_rows"][..] } else { &[] },
-                    if unified_dkv_128 { &["%p_has_next", "%p_tr_ok"][..] } else if split_bf16_128 { &["%p_has_next"][..] } else { &[] },
+                    if unified_dkv_128 { &["%p_has_next", "%p_tr_ok"][..] } else if split_bf16_128 || asym_q_ring { &["%p_has_next"][..] } else { &[] },
                 ]
                 .concat(),
             ),
@@ -5311,6 +5530,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                             "%r_s_par_nxt",
                             "%r_s_row",
                         ][..]
+                    } else if asym_q_ring {
+                        &["%r_do_par", "%r_next_kidx"][..]
                     } else {
                         &[]
                     },
@@ -5323,7 +5544,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             PtxRegDecl::bank(PtxType::F32, "%f_s", s_bank_len),
             PtxRegDecl::bank(PtxType::F32, "%f_p", p_bank_len),
             bwd_blackwell_f32_regs(),
-        ], if dp_bank_len > 0 || unified_dkv_128 { vec![PtxRegDecl::bank(PtxType::F32, "%f_dp", dp_bank_len.max(16))] } else { Vec::new() }, if spec.surface.bias_grads { vec![PtxRegDecl::bank(PtxType::F32, "%f_pu", 8)] } else { Vec::new() }]
+        ], surface::causal_grid_remap_registers(causal_remap), if dp_bank_len > 0 || unified_dkv_128 { vec![PtxRegDecl::bank(PtxType::F32, "%f_dp", dp_bank_len.max(16))] } else { Vec::new() }, if spec.surface.bias_grads { vec![PtxRegDecl::bank(PtxType::F32, "%f_pu", 8)] } else { Vec::new() }]
         .concat()),
         body: body.into(),
     }
@@ -5487,6 +5708,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     let tmem_slot_off = 128u32;
     let slots_off = 136u32;
     let walk_order = TileWalkOrder::of(spec);
+    let causal_remap = can_causal_bwd_grid_remap(spec);
 
     // Derive exact SMEM offsets via `rime_cute::SmemStorage` (matching `plan::bwd_pair_smem_bytes`).
     let mut smem = SmemStorage::new(1024).expect("1024-byte alignment");
@@ -5602,8 +5824,16 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         "add.u32 %r_tmem_s_row, %r_tmem_row, %r_tmem_s;".into(),
         "add.u32 %r_tmem_dp_row, %r_tmem_row, %r_tmem_dp;".into(),
         "add.u32 %r_tmem_dq_row, %r_tmem_row, %r_tmem_dq;".into(),
-        format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
-        "shr.u32 %r_bid_kv_blk, %r_bid_kv_blk, 1;".into(),
+    ]);
+    if causal_remap {
+        surface::emit_causal_tile_outer_remap(&mut body, 2, false, "%r_bid_kv_blk");
+    } else {
+        body.extend([
+            format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
+            "shr.u32 %r_bid_kv_blk, %r_bid_kv_blk, 1;".into(),
+        ]);
+    }
+    body.extend([
         "mul.lo.u32 %r_kv_base, %r_bid_kv_blk, 128;".into(),
         "mad.lo.u32 %r_kv_local_base, %r_rank, 64, %r_kv_base;".into(),
         "add.u32 %r_kv_hi_base, %r_kv_base, 64;".into(),
@@ -5630,7 +5860,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         SwizzleMode::B128,
         "%r_swz",
     );
-    emit_bwd_common_setup(&mut body, spec);
+    emit_bwd_common_setup(&mut body, spec, causal_remap.then_some(("%r_cg_y", "%r_cg_z")));
 
     // Load stationary K_s (64 x D), K_dq (128 x D/2 as two 64-row blocks), and V (64 x Dv) on each CTA via
     // paired `.cta_group::2.shared::cluster` TMA completing directly on CTA 0's `kv_bar_off`.
@@ -5989,6 +6219,45 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", col_base, 16, ("%f_dp", bank_off));
     };
     let emit_pair_half_alu = |body: &mut Vec<String>, reg_off: u32, col8: u32, masked: bool| {
+        if !spec.softcap {
+            // Pipeline 8-wide `fma -> ex2` on MUFU while overlapping 8-wide `dP - D` on the FMA pipe,
+            // hiding MUFU latency on 1-warp/sub-partition 128-thread pair CTAs.
+            for i in 0..8u32 {
+                body.push(format!("fma.rn.f32 %f_p{i}, %f_s{}, %f_scale, %f_neg_lse;", reg_off + i));
+            }
+            for i in 0..8u32 {
+                surface::emit_lse_tail(body, spec, "0", &format!("%f_p{i}"));
+            }
+            for i in 0..8u32 {
+                body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
+            }
+            for i in 0..8u32 {
+                let dp = format!("%f_dp{}", reg_off + i);
+                emit_centered(body, spec, "0", col8 + i, (&dp, &dp, "%f_drow"));
+            }
+            if masked {
+                for i in 0..8u32 {
+                    let col = col8 + i;
+                    let word = if col < 32 { "%r_vm0" } else { "%r_vm1" };
+                    let bit = 1u32 << (col & 31);
+                    body.extend([
+                        format!("and.b32 %r_vm_t, {word}, {bit};"),
+                        "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
+                        format!("selp.f32 %f_p{i}, %f_p{i}, 0f00000000, %p_mask;"),
+                    ]);
+                }
+            }
+            for i in 0..8u32 {
+                let c = reg_off + i;
+                body.extend([
+                    format!("mul.f32 %f_tmp, %f_p{i}, %f_scale_ln;"),
+                    "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
+                    format!("mul.f32 %f_s{c}, %f_tmp, %f_dp{c};"),
+                    format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
+                ]);
+            }
+            return;
+        }
         for i in 0..8u32 {
             let c = reg_off + i;
             let col = col8 + i;
@@ -6000,16 +6269,12 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                     "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
                 ]);
             }
-            if spec.softcap {
-                body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_scale;"));
-                super::emit_softcap_z(body, spec, &format!("%f_s{c}"), "%f_sc_z");
-                super::emit_softcap_from_z_f32(
-                    body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some("%f_dcap"), super::exact_softcap(spec),
-                );
-                body.push(format!("sub.f32 %f_p{i}, %f_s{c}, %f_lse;"));
-            } else {
-                body.push(format!("fma.rn.f32 %f_p{i}, %f_s{c}, %f_scale, %f_neg_lse;"));
-            }
+            body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_scale;"));
+            super::emit_softcap_z(body, spec, &format!("%f_s{c}"), "%f_sc_z");
+            super::emit_softcap_from_z_f32(
+                body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some("%f_dcap"), super::exact_softcap(spec),
+            );
+            body.push(format!("sub.f32 %f_p{i}, %f_s{c}, %f_lse;"));
             surface::emit_lse_tail(body, spec, "0", &format!("%f_p{i}"));
             body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
             if masked {
@@ -6017,13 +6282,9 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             }
             let dp = format!("%f_dp{c}");
             emit_centered(body, spec, "0", col, (&dp, &dp, "%f_drow"));
-            if spec.softcap {
-                body.push(format!("mul.f32 %f_tmp, %f_p{i}, %f_dcap;"));
-                body.push("mul.f32 %f_tmp, %f_tmp, %f_scale_ln;".into());
-            } else {
-                body.push(format!("mul.f32 %f_tmp, %f_p{i}, %f_scale_ln;"));
-            }
             body.extend([
+                format!("mul.f32 %f_tmp, %f_p{i}, %f_dcap;"),
+                "mul.f32 %f_tmp, %f_tmp, %f_scale_ln;".into(),
                 "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
                 format!("mul.f32 %f_s{c}, %f_tmp, %f_dp{c};"),
                 format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
@@ -6374,6 +6635,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                 PtxRegDecl::named(PtxType::F32, &["%f_lse_next", "%f_drow_next"]),
                 bwd_blackwell_f32_regs(),
             ],
+            surface::causal_grid_remap_registers(causal_remap),
         ]
         .concat(),
         body: body.into(),
@@ -6474,11 +6736,22 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         "add.u32 %r_tmem_dp_row, %r_tmem_row, %r_tmem_dp;".into(),
         "add.u32 %r_tmem_ds_row, %r_tmem_row, %r_tmem_ds;".into(),
     ]);
-    emit_bwd_dq_q_origin(&mut body, spec);
+    let dq_causal_remap =
+        spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none() && spec.packed_heads == 1;
+    if dq_causal_remap {
+        surface::emit_causal_tile_outer_remap(&mut body, 1, true, "%r_q");
+        body.push(format!("mul.lo.u32 %r_q, %r_q, {};", spec.tile_tokens()));
+    } else {
+        emit_bwd_dq_q_origin(&mut body, spec);
+    }
     emit_bwd_tma_params(&mut body);
     emit_dq_base(&mut body, spec);
     emit_d_rows_base(&mut body, spec);
-    surface::emit_query_heads(&mut body, spec);
+    if dq_causal_remap {
+        surface::emit_query_heads_on(&mut body, spec, "%r_cg_y", "%r_cg_z");
+    } else {
+        surface::emit_query_heads(&mut body, spec);
+    }
     surface::emit_surface_setup(&mut body, spec);
     emit_softcap_constants(&mut body, spec);
     emit_f16_ds_init(&mut body, spec);
@@ -6621,6 +6894,48 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         && spec.surface.dropout.is_none()
         && !spec.surface.spans.is_some_and(|s| s.bits);
     let emit_dq_ds_alu_16_body = |body: &mut Vec<String>, col_base: u32, reg_off: u32, accumulate_rows: bool, masked: bool| {
+        if fast_logit && !rows && spec.surface.dropout.is_none() {
+            for g8 in 0..2u32 {
+                let base8 = g8 * 8;
+                for i in 0..8u32 {
+                    let s = format!("%f_s{}", reg_off + base8 + i);
+                    body.push(format!("fma.rn.f32 {s}, {s}, %f_scale, %f_neg_lse;"));
+                }
+                for i in 0..8u32 {
+                    surface::emit_lse_tail(body, spec, "0", &format!("%f_s{}", reg_off + base8 + i));
+                }
+                for i in 0..8u32 {
+                    let s = format!("%f_s{}", reg_off + base8 + i);
+                    body.push(format!("{ex2} {s}, {s};"));
+                }
+                for i in 0..8u32 {
+                    let dp = format!("%f_dp{}", reg_off + base8 + i);
+                    emit_centered(body, spec, "0", col_base + base8 + i, (&dp, &dp, "%f_drow"));
+                }
+                if masked {
+                    for i in 0..8u32 {
+                        let c = base8 + i;
+                        let col = col_base + c;
+                        let s = format!("%f_s{}", reg_off + c);
+                        if needs_kv_tok {
+                            body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
+                        }
+                        let stands = emit_bwd_col_vis(body, spec, col, &s);
+                        body.push(format!("selp.f32 {s}, {s}, 0f00000000, {stands};"));
+                    }
+                }
+                for i in 0..8u32 {
+                    let idx = reg_off + base8 + i;
+                    body.extend([
+                        format!("setp.eq.f32 %p_m2, %f_s{idx}, 0f00000000;"),
+                        format!("mul.f32 %f_s{idx}, %f_s{idx}, %f_dp{idx};"),
+                        format!("mul.f32 %f_s{idx}, %f_s{idx}, %f_scale_ln;"),
+                        format!("selp.f32 %f_s{idx}, 0f00000000, %f_s{idx}, %p_m2;"),
+                    ]);
+                }
+            }
+            return;
+        }
         for c in 0..16u32 {
             let col = col_base + c;
             let (sv, dp) = (format!("%f_s{}", reg_off + c), format!("%f_dp{}", reg_off + c));
@@ -6983,21 +7298,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             dq_bar,
         );
     } else {
-        emit_tcgen05_gemm_issue(
-            &mut body,
-            spec.dtype,
-            spec.block_q,
-            head_cols,
-            spec.block_kv,
-            false,
-            true,
-            p_swizzle,
-            d_swizzle,
-            &[("%r_ds_addr", "%r_k_addr")],
-            "%r_tmem_dq",
-            "%p_acc_dq",
-            dq_bar,
-        );
+        emit_tcgen05_dq_smem_issue(&mut body, spec, (p_swizzle, d_swizzle), "%r_tmem_dq", "%p_acc_dq", dq_bar);
     }
     body.extend([
         "setp.eq.u32 %p_acc_dq, %r_tid, %r_tid;".into(),
@@ -7119,7 +7420,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             PtxRegDecl::bank(PtxType::F32, "%f_dp", 32),
             PtxRegDecl::bank(PtxType::F32, "%f_p", if f16_ds { 8 } else { 1 }),
             bwd_blackwell_f32_regs(),
-        ]]
+        ], surface::causal_grid_remap_registers(dq_causal_remap)]
         .concat()),
         body: body.into(),
     }
@@ -7497,7 +7798,6 @@ fn emit_two_row_bwd_p_stage_phase1(
         && spec.surface.bias.is_none()
         && spec.surface.spans.is_none()
         && !spec.surface.fill
-        && !spec.surface.output_only
         && spec.surface.dropout.is_none()
         && spec.dtype == MmaDType::Bf16
         && matches!(spec.mask, AttentionMask::Full | AttentionMask::Causal);
@@ -8039,7 +8339,7 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
     let cached_doc_red = cached_key_ids
         .and_then(|c| c.red_off)
         .filter(|_| spec.surface.spans.is_some_and(|s| s.ids && !s.bits) && !spec.surface.fill && part.is_multiple_of(32));
-    if (spec.tiles_may_be_whole() || cached_doc_red.is_some()) && !spec.surface.output_only && !spec.surface.bias_grads {
+    if (spec.tiles_may_be_whole() || cached_doc_red.is_some()) && !spec.surface.bias_grads {
         let lbl_id = body.len();
         let (masked_lbl, done_lbl) = (format!("L_BWD_SM_MASKED_{lbl_id}"), format!("L_BWD_SM_DONE_{lbl_id}"));
         emit_bwd_tile_cut_check(body, spec, part, &masked_lbl, cached_doc_red);
@@ -9858,8 +10158,21 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         "cvt.u32.u64 %r_smem32, %rd_smem;".into(),
     ]);
     emit_ticket(&mut body, spec, ticket_off);
+    let hopper_causal_remap = if keys_walk {
+        spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none() && spec.packed_heads == 1
+    } else {
+        can_causal_bwd_grid_remap(spec)
+    };
     if keys_walk {
-        emit_bwd_dq_q_origin(&mut body, spec);
+        if hopper_causal_remap {
+            surface::emit_causal_tile_outer_remap(&mut body, 1, true, "%r_q");
+            body.push(format!("mul.lo.u32 %r_q, %r_q, {};", spec.tile_tokens()));
+        } else {
+            emit_bwd_dq_q_origin(&mut body, spec);
+        }
+    } else if hopper_causal_remap {
+        surface::emit_causal_tile_outer_remap(&mut body, 1, false, "%r_bid_kv_blk");
+        body.push(format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv));
     } else {
         body.extend([
             format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
@@ -9871,7 +10184,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
     ]);
     if keys_walk {
-        surface::emit_query_heads(&mut body, spec);
+        if hopper_causal_remap {
+            surface::emit_query_heads_on(&mut body, spec, "%r_cg_y", "%r_cg_z");
+        } else {
+            surface::emit_query_heads(&mut body, spec);
+        }
+    } else if hopper_causal_remap {
+        surface::emit_backward_heads_on(&mut body, spec, "%r_cg_y", "%r_cg_z");
     } else {
         surface::emit_backward_heads(&mut body, spec);
     }
@@ -11318,6 +11637,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 ),
             ],
             grid_registers().to_vec(),
+            surface::causal_grid_remap_registers(hopper_causal_remap),
             if staged_dk_rope { staged_grad_registers() } else { key_walk_registers(spec) },
         ]
         .concat()),

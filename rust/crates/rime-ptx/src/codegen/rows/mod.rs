@@ -5507,12 +5507,12 @@ mod tests {
                 BlockQuantizeOptions {
                     prologue: Some(&bq_pro),
                     input_parts: 2,
-                    decoded_dtype: None,
                     kept_dtype: Some(ReductionIoDType::F32),
                     scale_group_blocks: 1,
                     slices: &[],
                     per_row_46_mae: false,
                     row_width_hint: 0,
+                    ..Default::default()
                 },
                 f,
             )
@@ -5548,25 +5548,24 @@ mod tests {
                 let x_vals: Vec<f32> = (0..sl_rows * sl_cols)
                     .map(|i| bf16_to_f32(f32_to_bf16((((i * 29 + 5) % 61) as f32 - 30.0) * 0.13)))
                     .collect();
-                let res = run_ptx_grid(
-                    &k_sl.ptx_text,
-                    [sl_rows as u32, 1],
-                    k_sl.threads_per_block,
-                    k_sl.smem_bytes,
-                    &[
-                        ("p_x", ParamVal::Buf(0)),
-                        ("p_codes", ParamVal::Buf(1)),
-                        ("p_scales", ParamVal::Buf(2)),
-                        ("p_rows", ParamVal::U32(sl_rows as u32)),
-                        ("p_cols", ParamVal::U32(sl_cols as u32)),
-                        ("p_tensor_scale", ParamVal::F32(tscale)),
-                    ],
-                    vec![
-                        bf16_bytes(&x_vals),
-                        vec![0u8; sl_rows * (sl_cols / 2) * 3],
-                        vec![0u8; sl_rows * (sl_cols / 16) * 3],
-                    ],
-                );
+                let run_sl = |kern: &crate::codegen::ir::GeneratedKernel, code_bytes: usize, scale_bytes: usize| {
+                    run_ptx_grid(
+                        &kern.ptx_text,
+                        [sl_rows as u32, 1],
+                        kern.threads_per_block,
+                        kern.smem_bytes,
+                        &[
+                            ("p_x", ParamVal::Buf(0)),
+                            ("p_codes", ParamVal::Buf(1)),
+                            ("p_scales", ParamVal::Buf(2)),
+                            ("p_rows", ParamVal::U32(sl_rows as u32)),
+                            ("p_cols", ParamVal::U32(sl_cols as u32)),
+                            ("p_tensor_scale", ParamVal::F32(tscale)),
+                        ],
+                        vec![bf16_bytes(&x_vals), vec![0u8; code_bytes], vec![0u8; scale_bytes]],
+                    )
+                };
+                let res = run_sl(&k_sl, sl_rows * (sl_cols / 2) * 3, sl_rows * (sl_cols / 16) * 3);
                 let got_codes = &res.buffers[1];
                 let got_scales = &res.buffers[2];
                 // Reference matching `emit_nvfp4_scale_from_peak` + Dekker split `bits.nvfp4_slices`:
@@ -5626,6 +5625,54 @@ mod tests {
                         }
                     }
                 }
+                // Plane-stacked 2-slice NVFP4 (`slice_planes = true`, untiled `[2*R, K/2]` +
+                // `[2*R, K/16]` and tiled `[2*(R/128), K/64, 32, 16]`): verify bit-exact match
+                // against K-interleaved `[0, 1]` terms.
+                let k_pl = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, accurate: false, ..base_bq },
+                    BlockQuantizeOptions { slices: &[0, 1], slice_planes: true, ..Default::default() },
+                    f,
+                )
+                .unwrap();
+                audit_kernel_ir(&k_pl.module.kernels[0]).unwrap();
+                let res_pl = run_sl(&k_pl, 2 * sl_rows * (sl_cols / 2), 2 * sl_rows * (sl_cols / 16));
+                for plane in 0..2usize {
+                    for r in 0..sl_rows {
+                        for b in 0..(sl_cols / 16) {
+                            let pl_sc = res_pl.buffers[2][(plane * sl_rows + r) * (sl_cols / 16) + b];
+                            let il_sc = got_scales[r * ((sl_cols / 16) * 3) + b * 3 + plane];
+                            assert_eq!(pl_sc, il_sc, "plane scale mismatch p={plane} r={r} b={b}");
+                            let pl_c = (plane * sl_rows + r) * (sl_cols / 2) + b * 8;
+                            let il_c = r * ((sl_cols / 2) * 3) + (b * 3 + plane) * 8;
+                            assert_eq!(
+                                &res_pl.buffers[1][pl_c..pl_c + 8],
+                                &got_codes[il_c..il_c + 8],
+                                "plane code mismatch p={plane} r={r} b={b}",
+                            );
+                        }
+                    }
+                }
+                let k_pl_tiled = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        format: BlockQuantFormat::NvFp4,
+                        tiled_scales: true,
+                        accurate: false,
+                        ..base_bq
+                    },
+                    BlockQuantizeOptions { slices: &[0, 1], slice_planes: true, ..Default::default() },
+                    f,
+                )
+                .unwrap();
+                audit_kernel_ir(&k_pl_tiled.module.kernels[0]).unwrap();
+                assert!(
+                    emit_block_quantize_ptx_with_options(
+                        BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, ..base_bq },
+                        BlockQuantizeOptions { slice_planes: true, ..Default::default() },
+                        f,
+                    )
+                    .is_err(),
+                    "slice_planes without slices must be rejected",
+                );
                 // Bit-exact accurate NVFP4 (`bits.nvfp4_blocks` + Dekker `bits.nvfp4_slices`):
                 // exercises least-E4M3 ceiling on `nextafter(6 * e4m3, inf)`, subnormal words 1..4,
                 // signed zeros, and multi-term residual `[0, 1, 0]` with `accurate = true`.
@@ -11410,7 +11457,6 @@ mod tests {
                 BlockQuantizeOptions {
                     prologue: Some(&bq_pro),
                     input_parts: 2,
-                    decoded_dtype: None,
                     kept_dtype: Some(ReductionIoDType::F32),
                     scale_group_blocks: 1,
                     slices: &[],

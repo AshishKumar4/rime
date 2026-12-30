@@ -59,7 +59,7 @@ pub(crate) struct WsSide {
     pub empty: String,
     pub wait: String,
     pub arrive: String,
-    pub cluster_peer: Option<String>,
+    pub cluster_peer: Option<(String, bool)>,
     pub turns: Option<Box<OwnedTurns>>,
     pub role: WsRole,
 }
@@ -115,16 +115,17 @@ pub(crate) enum OwnedArrival {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ring {
     Pipelined(RingSkeleton),
-    WarpSpecialized(WsSide),
+    WarpSpecialized(Box<WsSide>),
 }
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
 /// turn's owner, and the predicates of its branches. Nothing a caller's stage does may write one.
-const RING_REGISTERS: [&str; 31] = [
+const RING_REGISTERS: [&str; 32] = [
     "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_fpar_mask", "%r_bit", "%r_tkt", "%r_kidx", "%r_pk", "%r_boff",
     "%r_hoff", "%r_fbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%r_twg", "%r_rank", "%r_peer",
     "%rh_mcast", "%rd_pbar",
     "%p_kdone", "%p_kempty", "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0", "%p_rel", "%p_leader",
+    "%p_peer",
 ];
 
 /// A ring's counters: the slot each side is at and its phase, or each slot's (a consumer taking turns).
@@ -357,8 +358,9 @@ struct Template {
     elected: bool,
     /// Whether the template guards per-warpgroup empty-barrier releases on `%p_rel` (`%r_twg < 1`).
     rel_wg: bool,
-    /// Whether this side runs in a 2-CTA Hopper cluster (uses `%r_rank`, `%p_leader`, `%r_peer`, `%rh_mcast`).
-    cluster_peer: Option<String>,
+    /// Whether this side runs in a 2-CTA Hopper cluster (uses `%r_rank`, `%p_leader`, `%r_peer`, `%rh_mcast`,
+    /// and `%p_peer` when `leader_only` empty arrival is enabled).
+    cluster_peer: Option<(String, bool)>,
     /// Whether its template guards on `%r_tid` for inline warp-0 `elect.sync`, so `%r_tid` must read `%tid.x`.
     reads_tid: bool,
 }
@@ -370,7 +372,7 @@ fn template(
     mbarriers: bool,
     started_before: &'static [&'static str],
     rel_wg: bool,
-    cluster_peer: Option<String>,
+    cluster_peer: Option<(String, bool)>,
     lines: &[String],
 ) -> Template {
     let cluster_mcast = cluster_peer.is_some();
@@ -503,11 +505,17 @@ fn ws_side(side: &WsSide) -> Template {
     // Per-warpgroup arrival freeing a WGMMA slot at `at` under `pred` (and cluster peer's when in a 2-CTA cluster).
     let free_wgmma = |at: &str, pred: &str| -> Vec<String> {
         let mut out = vec![format!("@{pred} add.u32 %r_fbar, {empty}, {at};"), format!("@{pred} {arrive} [%r_fbar];")];
-        if let Some(peer) = cluster_peer.as_deref() {
-            out.push(format!("@{pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
-            out.push(format!("@{pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+        if let Some((peer, leader_only)) = cluster_peer.as_ref() {
+            let remote_pred = if *leader_only {
+                out.push(format!("and.pred %p_wrap, {pred}, %p_peer;"));
+                "%p_wrap"
+            } else {
+                pred
+            };
+            out.push(format!("@{remote_pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
+            out.push(format!("@{remote_pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
             out.push(format!(
-                "@{pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
+                "@{remote_pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
             ));
         }
         out
@@ -743,10 +751,15 @@ fn ws_side(side: &WsSide) -> Template {
 /// that is not.
 pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), String> {
     for ring in rings {
-        if let Ring::WarpSpecialized(WsSide { stages, turns: Some(_), role: WsRole::Consumer(_), .. }) = ring
-            && *stages > TURN_SLOTS
+        if let Ring::WarpSpecialized(side) = ring
+            && side.turns.is_some()
+            && matches!(side.role, WsRole::Consumer(_))
+            && side.stages > TURN_SLOTS
         {
-            return Err(format!("a consumer taking turns keeps {stages} slots' phases in a mask of {TURN_SLOTS} bits"));
+            return Err(format!(
+                "a consumer taking turns keeps {} slots' phases in a mask of {TURN_SLOTS} bits",
+                side.stages
+            ));
         }
     }
     let templates: Vec<Template> = rings
@@ -857,12 +870,13 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
     // and never bypassed or overwritten.
     let rank_def = stmt_of("mov.u32 %r_rank, %cluster_ctarank;");
     let leader_def = stmt_of("setp.eq.u32 %p_leader, %r_rank, 0;");
+    let peer_pred_def = stmt_of("setp.ne.u32 %p_peer, %r_rank, 0;");
     let peer_def = stmt_of("xor.b32 %r_peer, %r_rank, 1;");
     let mcast_def = stmt_of("mov.u16 %rh_mcast, 3;");
     for (template, &(start, _)) in templates.iter().zip(&spans) {
-        if template.cluster_peer.is_none() {
+        let Some((_, leader_only)) = template.cluster_peer.as_ref() else {
             continue;
-        }
+        };
         let check_once = |reg: &str, expected: &PtxStmt| -> Option<usize> {
             match writes(reg).as_slice() {
                 [only] if stmts[*only] == *expected && *only < start && !bypassed(*only, start) => Some(*only),
@@ -871,6 +885,7 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
         };
         let valid = check_once("%r_rank", &rank_def).is_some_and(|rk| {
             check_once("%p_leader", &leader_def).is_some_and(|ld| rk < ld)
+                && (!*leader_only || check_once("%p_peer", &peer_pred_def).is_some_and(|pp| rk < pp))
                 && check_once("%r_peer", &peer_def).is_some_and(|pr| rk < pr)
                 && check_once("%rh_mcast", &mcast_def).is_some()
         });
@@ -1721,15 +1736,16 @@ mod tests {
 
     #[test]
     fn hopper_cluster_multicast_ring_accepts_valid_and_rejects_broken() {
-        let ring = WsRing::acquiring_cluster(3, 8192, "%r_bars", "%r_ebars", "%r_peer");
         let product = hopper_product();
-        let make = |emit_mcast: bool, bad_mask: bool| {
+        let make = |emit_mcast: bool, bad_mask: bool, leader_only: bool| {
+            let ring = WsRing::acquiring_cluster(3, 8192, "%r_bars", "%r_ebars", "%r_peer", leader_only);
             let mut body = vec![
                 "mov.u32 %r_tid, %tid.x;".to_owned(),
                 "and.b32 %r_twg, %r_tid, 127;".to_owned(),
                 "setp.lt.u32 %p_rel, %r_twg, 1;".to_owned(),
                 "mov.u32 %r_rank, %cluster_ctarank;".to_owned(),
                 "setp.eq.u32 %p_leader, %r_rank, 0;".to_owned(),
+                "setp.ne.u32 %p_peer, %r_rank, 0;".to_owned(),
                 "xor.b32 %r_peer, %r_rank, 1;".to_owned(),
                 "mov.u16 %rh_mcast, 3;".to_owned(),
                 "@%p_prod bra L_PROD;".to_owned(),
@@ -1758,11 +1774,15 @@ mod tests {
             body.extend(["L_P_NEXT:".to_owned(), "@%p_tile bra L_P_TILE;".to_owned(), "L_EXIT:".to_owned(), "ret;".to_owned()]);
             (parsed(&body), vec![consumer, producer])
         };
-        let (good, rings) = make(true, false);
+        let (good, rings) = make(true, false, false);
         check_rings(&good, &rings).expect("valid Hopper 2-CTA multicast ring passes");
-        let (no_mcast, r1) = make(false, false);
+        let (good_lo, rings_lo) = make(true, false, true);
+        check_rings(&good_lo, &rings_lo).expect("valid leader-only Hopper 2-CTA multicast ring passes");
+        let no_peer_pred = without_nth(&good_lo, "setp.ne.u32 %p_peer, %r_rank, 0;", 0);
+        refused(&no_peer_pred, &rings_lo, "leader-only cluster ring missing %p_peer setup");
+        let (no_mcast, r1) = make(false, false, false);
         refused(&no_mcast, &r1, "cluster ring without leader multicast B block");
-        let (wrong_mask, r2) = make(true, true);
+        let (wrong_mask, r2) = make(true, true, false);
         refused(&wrong_mask, &r2, "cluster ring with wrong multicast mask register");
         let no_peer_arrive = without_nth(&good, "@%p_held mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_peer;", 0);
         refused(&no_peer_arrive, &rings, "cluster consumer missing peer mapa arrive");

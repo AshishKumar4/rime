@@ -180,7 +180,13 @@ def _parse_elf64_shared_info(data: bytes) -> tuple[int, set[str]]:
 
 
 _FORBIDDEN_CUDA_NEEDED_PREFIXES = ("libcuda", "libcudart", "libnccl", "libnvidia")
-_PJRT_CUDA_REQUIRED_SYMBOLS = frozenset({"GetPjrtApi"})
+_PJRT_CUDA_REQUIRED_SYMBOLS = frozenset(
+    {
+        "GetPjrtApi",
+        "rime_pjrt_memory_plan_bytes",
+        "rime_pjrt_free_memory_plan_bytes",
+    }
+)
 _JAX_PLUGINS_ENTRY_POINTS = "[jax_plugins]\nrime_cuda = rime._pjrt_cuda\n"
 
 
@@ -251,7 +257,7 @@ def verify_xla_cdylib(lib_path: Path, arch: str, *, required_symbols: frozenset[
 
 def verify_pjrt_cuda_cdylib(lib_path: Path, arch: str) -> bytes:
     """Validates a Linux `librime_pjrt_cuda.so` cdylib: ELF64 arch, `DT_SONAME=librime_pjrt_cuda.so`,
-    exact dynamic export set `{'GetPjrtApi'}`, and zero hard `DT_NEEDED` dependencies on CUDA/NCCL
+    exact dynamic export set `_PJRT_CUDA_REQUIRED_SYMBOLS`, and zero hard `DT_NEEDED` dependencies on CUDA/NCCL
     driver libraries so CPU-only hosts can `dlopen` it for deviceless offline compilation."""
     data = lib_path.read_bytes()
     e_machine, exports = _parse_elf64_shared_info(data)
