@@ -41,11 +41,26 @@ pub(crate) enum RecognizeStage {
     All,
 }
 
+/// One recognized composite paired with any real `Graph` `ValueId`s produced inside
+/// `rep.replaced_nodes` for auxiliary (`value: None`) result slots (such as an unescaped
+/// `mean(x^2) + eps` statistic or residual stream on recognized `RMSNorm`), allowing a subsequent
+/// rewrite round (e.g. `rms_split_fusion`) to wire them directly without synthetic values.
+pub(crate) struct RecognizedRep {
+    pub(crate) rep: Replacement,
+    pub(crate) aux_real_vals: Vec<Option<ValueId>>,
+}
+
+impl RecognizedRep {
+    fn plain(rep: Replacement) -> Self {
+        Self { aux_real_vals: Vec::new(), rep }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recognize_stage(
     stage: RecognizeStage, graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
     options: &RewriteOptions, admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
-) -> Vec<Replacement> {
+) -> Vec<RecognizedRep> {
     let mut out = Vec::new();
     let run_attn_norms = matches!(stage, RecognizeStage::AttentionAndNorms | RecognizeStage::All);
     let run_swiglu = matches!(stage, RecognizeStage::Swiglu | RecognizeStage::All);
@@ -60,7 +75,7 @@ pub(crate) fn recognize_stage(
                 && admit(&rep)
             {
                 claimed.extend(rep.replaced_nodes.iter().copied());
-                out.push(rep);
+                out.push(RecognizedRep::plain(rep));
             }
         }
         // 1. RMSNorm / LayerNorm anchored on `Rsqrt`.
@@ -71,13 +86,14 @@ pub(crate) fn recognize_stage(
             if matches!(node.op, Op::Unary(UnaryOp::Rsqrt)) {
                 let matched = try_recognize_layernorm(graph, index, target, options, claimed, node.id)
                     .filter(|rep| admit(rep))
+                    .map(RecognizedRep::plain)
                     .or_else(|| {
                         try_recognize_rmsnorm(graph, index, target, options, claimed, node.id)
-                            .filter(|rep| admit(rep))
+                            .filter(|r| admit(&r.rep))
                     });
-                if let Some(rep) = matched {
-                    claimed.extend(rep.replaced_nodes.iter().copied());
-                    out.push(rep);
+                if let Some(rec) = matched {
+                    claimed.extend(rec.rep.replaced_nodes.iter().copied());
+                    out.push(rec);
                 }
             }
         }
@@ -93,7 +109,7 @@ pub(crate) fn recognize_stage(
                 && admit(&rep)
             {
                 claimed.extend(rep.replaced_nodes.iter().copied());
-                out.push(rep);
+                out.push(RecognizedRep::plain(rep));
             }
         }
     }
@@ -110,6 +126,9 @@ pub fn recognize_all(
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     recognize_stage(RecognizeStage::All, graph, index, target, options, admit, claimed)
+        .into_iter()
+        .map(|r| r.rep)
+        .collect()
 }
 
 /// Structural match of raw `silu(gate) * up` (`UnaryOp::Silu`, `g * sigmoid(g)`, or
@@ -358,7 +377,7 @@ fn try_recognize_rmsnorm(
     options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     rsqrt_id: NodeId,
-) -> Option<Replacement> {
+) -> Option<RecognizedRep> {
     let rsqrt = graph.node(rsqrt_id);
     if rsqrt.operands.len() != 1 || rsqrt.results.len() != 1 {
         return None;
@@ -557,12 +576,14 @@ fn try_recognize_rmsnorm(
         operands.push(SlotShape::bound(br, x_shape.dtype, vec![grid.rows, grid.cols]));
     }
     let mut results = vec![SlotShape::bound(out_val, x_shape.dtype, vec![grid.rows, grid.cols])];
+    let mut aux_real_vals: Vec<Option<ValueId>> = vec![None];
     if residual_mode == ResidualMode::Add {
         results.push(if keep_stream {
             SlotShape::bound(x_io, x_shape.dtype, vec![grid.rows, grid.cols])
         } else {
             SlotShape::auxiliary(x_shape.dtype, vec![grid.rows, grid.cols])
         });
+        aux_real_vals.push((!keep_stream).then_some(x_io));
     }
     let stat0_slot = if keep_stat0 {
         SlotShape::bound(add_eps_val, Dtype::F32, vec![grid.rows])
@@ -570,6 +591,7 @@ fn try_recognize_rmsnorm(
         SlotShape::auxiliary(Dtype::F32, vec![grid.rows])
     };
     results.push(stat0_slot);
+    aux_real_vals.push((!keep_stat0).then_some(add_eps_val));
 
     let mut replaced_nodes: Vec<NodeId> = region.into_iter().collect();
     replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
@@ -578,33 +600,36 @@ fn try_recognize_rmsnorm(
     let saved_bytes = x_shape.byte_size().unwrap_or(0) * 3;
     let estimated_saved_seconds = (saved_bytes as f64) / bw;
 
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes,
-        composite_name: "rime.row_norm_fwd".to_owned(),
-        attrs: vec![
-            ("kind".to_owned(), AttrVal::Str("rmsnorm".to_owned())),
-            (
-                "residual".to_owned(),
-                AttrVal::Str(match residual_mode {
-                    ResidualMode::Add => "add",
-                    _ => "none",
-                }
-                .to_owned()),
-            ),
-            ("gate_form".to_owned(), AttrVal::Str("none".to_owned())),
-            ("epilogue".to_owned(), AttrVal::Str("plain".to_owned())),
-            ("has_weight".to_owned(), AttrVal::Bool(weight_val.is_some())),
-            ("weight_offset".to_owned(), AttrVal::Bool(weight_offset)),
-            ("after_cast".to_owned(), AttrVal::Bool(after_cast)),
-            ("eps".to_owned(), AttrVal::F64(eps_f64)),
-            ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
-        ],
-        operands,
-        results,
-        estimated_saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
+    Some(RecognizedRep {
+        rep: Replacement {
+            anchor: anchor_id,
+            replaced_nodes,
+            composite_name: "rime.row_norm_fwd".to_owned(),
+            attrs: vec![
+                ("kind".to_owned(), AttrVal::Str("rmsnorm".to_owned())),
+                (
+                    "residual".to_owned(),
+                    AttrVal::Str(match residual_mode {
+                        ResidualMode::Add => "add",
+                        _ => "none",
+                    }
+                    .to_owned()),
+                ),
+                ("gate_form".to_owned(), AttrVal::Str("none".to_owned())),
+                ("epilogue".to_owned(), AttrVal::Str("plain".to_owned())),
+                ("has_weight".to_owned(), AttrVal::Bool(weight_val.is_some())),
+                ("weight_offset".to_owned(), AttrVal::Bool(weight_offset)),
+                ("after_cast".to_owned(), AttrVal::Bool(after_cast)),
+                ("eps".to_owned(), AttrVal::F64(eps_f64)),
+                ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
+            ],
+            operands,
+            results,
+            estimated_saved_seconds,
+            model_flops: 0.0,
+            hardware_flops: 0.0,
+        },
+        aux_real_vals,
     })
 }
 

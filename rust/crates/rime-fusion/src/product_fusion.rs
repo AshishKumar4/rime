@@ -19,7 +19,9 @@ use rime_ptx::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called, plan_grouped_tgmm_called,
     plan_grouped_tgmm_pair,
 };
-use rime_ptx::codegen::gemm::hooked::{Hooks, Packing, Read, Stored, multiplied_as};
+use rime_ptx::codegen::gemm::hooked::{
+    Hooks, Packing, Read, Stored, infer_output_dtype as infer_gemm_output_dtype, multiplied_as,
+};
 use rime_ptx::codegen::gemm::persistent::{
     SplitPair, Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair_for,
 };
@@ -3330,6 +3332,13 @@ fn parse_epilogue_scale_operands(
         }
         idx += 1;
     }
+    if scales.has_out_tensor_scale_buf {
+        let sc_sh = graph.value_shape(*operands.get(idx)?);
+        if sc_sh.dtype != Dtype::F32 || sc_sh.dims.as_slice() != [1] {
+            return None;
+        }
+        idx += 1;
+    }
     Some(idx)
 }
 
@@ -3357,6 +3366,7 @@ fn prepare_existing_hook_candidate<'a>(
     node_id: NodeId,
     out_val: ValueId,
     out_dims: &[u64],
+    bare_out_dtype: GemmOutputDType,
     elem_idx: HookIndex,
     mma_dtype: MmaDType,
     insert_at: [usize; 3],
@@ -3383,7 +3393,10 @@ fn prepare_existing_hook_candidate<'a>(
     });
 
     let primary_out_val = ce.and_then(|e| e.hook.outputs[0].value).unwrap_or(out_val);
-    let primary_out_dtype = wire_to_gemm_out_dtype(graph.value_shape(primary_out_val).dtype)?;
+    let primary_out_dtype = match ce {
+        Some(_) => wire_to_gemm_out_dtype(graph.value_shape(primary_out_val).dtype)?,
+        None => bare_out_dtype,
+    };
 
     let mut region_set: HashSet<NodeId> = HashSet::new();
     region_set.insert(node_id);
@@ -3649,7 +3662,7 @@ fn try_fuse_existing_product(
 ) -> Option<Replacement> {
     let grouped = matches!(kind, GemmKernelKind::GroupedGmm);
     let node = graph.node(node_id);
-    if node.results.len() != 1 || has_duplicate_attrs(orig_attrs) {
+    if !(1..=2).contains(&node.results.len()) || has_duplicate_attrs(orig_attrs) {
         return None;
     }
 
@@ -3658,6 +3671,7 @@ fn try_fuse_existing_product(
     let mut gather_mode = GemmGatherMode::None;
     let mut launch_opts = GemmLaunchOptions::plain(DEFAULT_B_LAYOUT_KN);
     let mut controls = GemmControls::default();
+    let mut has_static_out_tensor_scale = false;
 
     for (k, v) in orig_attrs {
         if controls.parse_attr(k.as_str(), v, !grouped, !grouped)?
@@ -3667,7 +3681,21 @@ fn try_fuse_existing_product(
             continue;
         }
         match k.as_str() {
-            "hook" | "prologue_a_packing" | "inplace_side" | "out_tensor_scale" => return None,
+            "hook" | "prologue_a_packing" | "inplace_side" => return None,
+            "out_tensor_scale" => {
+                let AttrVal::F64(f) = v else { return None };
+                if grouped || !f.is_finite() || *f <= 0.0 {
+                    return None;
+                }
+                has_static_out_tensor_scale = true;
+            }
+            "has_out_tensor_scale_buf" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if *b && grouped {
+                    return None;
+                }
+                launch_opts.epilogue_scales.has_out_tensor_scale_buf = *b;
+            }
             "epilogue" => {
                 let AttrVal::Str(s) = v else { return None };
                 epilogue = GemmEpilogue::from_str_name(s).ok()?;
@@ -3686,7 +3714,7 @@ fn try_fuse_existing_product(
                     _ => return None,
                 };
             }
-            "accumulate" | "inplace" | "has_out_tensor_scale_buf" => {
+            "accumulate" | "inplace" => {
                 if *v != AttrVal::Bool(false) {
                     return None;
                 }
@@ -3751,7 +3779,7 @@ fn try_fuse_existing_product(
     let b_sh = graph.value_shape(node.operands[1]);
     let out_val = node.results[0];
     let out_sh = graph.value_shape(out_val);
-    let bare_out_dtype = validate_explicit_output_dtype(common.explicit_output_dtype, out_sh.dtype)?;
+    let explicit_output_dtype = common.explicit_output_dtype;
     let (read_a_owned, read_b_owned, mma_dtype) =
         resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
     let raw_k = if mma_dtype.is_block_scaled_fp4() && a_sh.dtype == Dtype::U8 {
@@ -3819,9 +3847,6 @@ fn try_fuse_existing_product(
         launch_opts.input_tiled_scales = tiled;
         idx = next_idx;
     }
-    if tiled_scales_attr && !(launch_opts.input_tiled_scales && is_bs_in) {
-        return None;
-    }
     let (_, m_raw, next_idx) =
         parse_grouped_gather(graph, &node.operands, idx, gather_mode, a_sh.dims[0])?;
     idx = next_idx;
@@ -3855,8 +3880,48 @@ fn try_fuse_existing_product(
     if epilogue.is_gated_packed() && !n_raw.is_multiple_of(2) {
         return None;
     }
+    let bare_out_dtype = match explicit_output_dtype {
+        Some(dt) => dt,
+        None => infer_gemm_output_dtype(
+            out_sh.dtype.to_buffer_dtype()?,
+            &out_sh.dims,
+            node.results.len(),
+            n,
+            epilogue,
+        )?,
+    };
+    let expected_results = if bare_out_dtype.is_block_quant() { 2 } else { 1 };
+    if node.results.len() != expected_results {
+        return None;
+    }
+    let is_nvfp4_out = matches!(bare_out_dtype, GemmOutputDType::NvFp4);
+    if has_static_out_tensor_scale && (!is_nvfp4_out || launch_opts.epilogue_scales.has_out_tensor_scale_buf) {
+        return None;
+    }
+    if launch_opts.epilogue_scales.has_out_tensor_scale_buf && !is_nvfp4_out {
+        return None;
+    }
+    if is_nvfp4_out && !grouped && !has_static_out_tensor_scale && !launch_opts.epilogue_scales.has_out_tensor_scale_buf {
+        return None;
+    }
+    let out_tiled_scales = if bare_out_dtype.is_block_quant() {
+        tiled_scales_attr
+    } else {
+        if tiled_scales_attr && !(launch_opts.input_tiled_scales && is_bs_in) {
+            return None;
+        }
+        false
+    };
     let out_n = if epilogue.is_gated_packed() { n_raw / 2 } else { n_raw };
-    if out_sh.num_elements() != m_raw.checked_mul(out_n) {
+    let expected_out_elems = if is_nvfp4_out {
+        if !out_n.is_multiple_of(2) {
+            return None;
+        }
+        m_raw.checked_mul(out_n / 2)
+    } else {
+        m_raw.checked_mul(out_n)
+    };
+    if out_sh.num_elements() != expected_out_elems {
         return None;
     }
 
@@ -3875,7 +3940,10 @@ fn try_fuse_existing_product(
     } else {
         None
     };
-    let epi = if matches!(epilogue, GemmEpilogue::Plain) && !launch_opts.scatter {
+    let epi = if !bare_out_dtype.is_block_quant()
+        && matches!(epilogue, GemmEpilogue::Plain)
+        && !launch_opts.scatter
+    {
         let out_grid = TileGrid::from_2d(m_raw, n_raw);
         capture_epilogue(graph, index, claimed, node_id, out_val, &out_grid)
             .filter(|e| e.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op)))
@@ -3895,7 +3963,7 @@ fn try_fuse_existing_product(
         gather_mode,
         [m, n, k, groups],
         false,
-        false,
+        out_tiled_scales,
         options.accurate || controls.accurate,
         if grouped { 0 } else { controls.requested_splits },
     );
@@ -3910,6 +3978,7 @@ fn try_fuse_existing_product(
             node_id,
             out_val,
             &[m_raw, n_raw],
+            bare_out_dtype,
             HookIndex::ELEMENT,
             mma_dtype,
             [epilogue_insert_at, pro_a_insert_at, pro_b_insert_at],
@@ -4249,6 +4318,7 @@ fn try_fuse_grouped_tgmm(
             node_id,
             out_val,
             &[groups_u64, n_raw, k_raw],
+            bare_out_dtype,
             elem_idx,
             mma_dtype,
             [epilogue_insert_at, pro_a_insert_at, pro_b_insert_at],

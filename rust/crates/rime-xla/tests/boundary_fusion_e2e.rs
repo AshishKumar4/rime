@@ -5,11 +5,11 @@
 
 use rime_fusion::RewriteOptions;
 use rime_fusion::ir::{
-    AttrVal, BinaryOp, CompareOp, DotDims, Dtype as FusionDtype, Graph, Op, ScalarConst, Shape,
-    UnaryOp, ValueId,
+    AttrVal, BinaryOp, CompareOp, DotDims, Dtype as FusionDtype, Graph, Op, ReduceKind,
+    ScalarConst, Shape, UnaryOp, ValueId,
 };
 use rime_xla::compile::compile_kernel;
-use rime_xla::fusion_wire::{plan_replacement, rewrite_graph_admitted};
+use rime_xla::fusion_wire::{plan_replacement, rewrite_graph_admitted, rewrite_graph_admitted_with};
 use rime_xla::wire::{ArchSuffix, CompileKernelRequest, DeviceTarget, Dtype as WireDtype, TensorDesc};
 
 fn to_bhsd_3d(g: &mut Graph, x: ValueId, dt: FusionDtype, b: u64, s: u64, h: u64, d: u64) -> ValueId {
@@ -3239,5 +3239,254 @@ fn boundary_fusion_e2e_compiles_dq_dh_cast_decode_merge_and_routed_block_quantiz
         let plan = rewrite_graph_admitted(&g, target, &opts).expect("batched side-free prologue");
         let [rep] = &plan.replacements[..] else { panic!("batched prologue: {plan:?}") };
         compile_admitted_replacement(target, rep);
+    }
+}
+
+/// Compositional multi-round arbitrary cross-template fusion E2E witnesses on Blackwell B300:
+/// 1. Raw HLO `RMSNorm -> Gate+Up Op::Dot -> raw SwiGLU -> rime.block_quantize(mxfp8)` collapses
+///    across rounds into `stats_only` + ONE `rime.gemm(b_parts=2, epilogue="swiglu",
+///    output_dtype="mxfp8", prologue_a=norm)` (plus negative control when Round 1 split is declined).
+/// 2. Pre-prologued `(x * scale) @ Convert(W_f32 -> bf16) -> rime.block_quantize(mxfp8 | nvfp4)`
+///    fuses `prologue_a` + `prologue_b` onto 2-result block-quantized `rime.gemm`.
+/// 3. Raw HLO `SwiGLU -> rime.block_quantize(mxfp8 | nvfp4)` composes recognition + post-boundary
+///    fusion into ONE `rime.block_quantize` kernel.
+/// 4. Raw HLO `residual="add" RMSNorm -> post-norm elementwise epilogue` composes recognition +
+///    row-hook fusion into ONE `rime.row_norm_fwd` kernel.
+/// 5. `rime.row_norm_fwd(f32) -> Convert(bf16) -> Q/K/V Op::Dot(bf16)` splits across non-identity
+///    float casts while preserving declared rounding sites.
+#[test]
+fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
+    let target = b300_target();
+    let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+
+    let build_raw_rmsnorm = |g: &mut Graph, x: ValueId, w: ValueId, rows: u64, cols: u64| -> ValueId {
+        let x_f32 = add_node(g, Op::Convert, vec![x], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
+        let sq = add_node(g, Op::Binary(BinaryOp::Mul), vec![x_f32, x_f32], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
+        let sum = add_node(g, Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![sq], vec![Shape::new(FusionDtype::F32, [rows])])[0];
+        let c_cols = add_node(g, Op::Constant(ScalarConst::from_f32(cols as f32)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+        let c_cols_b = add_node(g, Op::Broadcast { dims: vec![] }, vec![c_cols], vec![Shape::new(FusionDtype::F32, [rows])])[0];
+        let mean = add_node(g, Op::Binary(BinaryOp::Div), vec![sum, c_cols_b], vec![Shape::new(FusionDtype::F32, [rows])])[0];
+        let eps = add_node(g, Op::Constant(ScalarConst::from_f32(1e-6)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+        let eps_b = add_node(g, Op::Broadcast { dims: vec![] }, vec![eps], vec![Shape::new(FusionDtype::F32, [rows])])[0];
+        let msq = add_node(g, Op::Binary(BinaryOp::Add), vec![mean, eps_b], vec![Shape::new(FusionDtype::F32, [rows])])[0];
+        let rsqrt = add_node(g, Op::Unary(UnaryOp::Rsqrt), vec![msq], vec![Shape::new(FusionDtype::F32, [rows])])[0];
+        let rsqrt_b = add_node(g, Op::Broadcast { dims: vec![0] }, vec![rsqrt], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
+        let xn = add_node(g, Op::Binary(BinaryOp::Mul), vec![x_f32, rsqrt_b], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
+        let w_f32 = add_node(g, Op::Convert, vec![w], vec![Shape::new(FusionDtype::F32, [cols])])[0];
+        let w_b = add_node(g, Op::Broadcast { dims: vec![1] }, vec![w_f32], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
+        let y_f32 = add_node(g, Op::Binary(BinaryOp::Mul), vec![xn, w_b], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
+        add_node(g, Op::Convert, vec![y_f32], vec![Shape::new(FusionDtype::Bf16, [rows, cols])])[0]
+    };
+
+    // 1. Raw RMSNorm -> Gate+Up Dot -> raw SwiGLU -> MXFP8 block_quantize -> 2 kernels total.
+    {
+        let (m, k, n_half) = (256u64, 256u64, 128u64);
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [m, k]));
+        let w_norm = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [k]));
+        let w_gate = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [n_half, k]));
+        let w_up = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [n_half, k]));
+        let y = build_raw_rmsnorm(&mut g, x, w_norm, m, k);
+        let ddims = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] };
+        let g_out = add_node(&mut g, Op::Dot(ddims.clone()), vec![y, w_gate], vec![Shape::new(FusionDtype::F32, [m, n_half])])[0];
+        let u_out = add_node(&mut g, Op::Dot(ddims), vec![y, w_up], vec![Shape::new(FusionDtype::F32, [m, n_half])])[0];
+        let g_act = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![g_out], vec![Shape::new(FusionDtype::F32, [m, n_half])])[0];
+        let sw = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![g_act, u_out], vec![Shape::new(FusionDtype::F32, [m, n_half])])[0];
+        let bq = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.block_quantize".into(),
+                version: 1,
+                attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
+            },
+            vec![sw],
+            vec![
+                Shape::new(FusionDtype::F8E4M3Fn, [m, n_half]),
+                Shape::new(FusionDtype::F8E8M0Fnu, [m, n_half / 32]),
+            ],
+        );
+        g.outputs = bq;
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("raw rmsnorm -> swiglu -> mxfp8");
+        assert_eq!(plan.replacements.len(), 2, "expected stats_only + fused gemm: {plan:?}");
+        let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("stats_only");
+        let gemm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused gemm");
+        assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
+        assert!(norm_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
+        let msq_val = norm_rep.results.last().and_then(|s| s.value).expect("stats_only binds real add_eps_val");
+        assert!(gemm_rep.operands.iter().any(|s| s.value == Some(msq_val)), "gemm reads stats_only msq");
+        assert!(gemm_rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+        assert!(gemm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+        assert!(gemm_rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("mxfp8".into())));
+        assert!(gemm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+        for rep in &plan.replacements {
+            compile_admitted_replacement(target, rep);
+        }
+
+        // Negative control: rejecting Round 1 `stats_only` preserves Round 0's recognized plain
+        // `rime.row_norm_fwd` + fused `rime.gemm(b_parts=2, swiglu, mxfp8)` intact.
+        let fallback = rewrite_graph_admitted_with(&g, target, &opts, |rep, _| {
+            !(rep.composite_name == "rime.row_norm_fwd"
+                && rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())))
+        })
+        .expect("declining Round 1 keeps Round 0");
+        assert_eq!(fallback.replacements.len(), 2);
+        let fb_norm = fallback.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").unwrap();
+        let fb_gemm = fallback.replacements.iter().find(|r| r.composite_name == "rime.gemm").unwrap();
+        assert!(fb_norm.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("plain".into())));
+        assert!(!fb_gemm.attrs.iter().any(|(k, _)| k == "prologue_a"));
+    }
+
+    // 2. Pre-prologued `(x * scale) @ Convert(W_f32 -> bf16) -> block_quantize(mxfp8 | nvfp4)`
+    //    composes `prologue_a` + `prologue_b` onto 2-result block-quantized `rime.gemm`.
+    for (fmt, out_dt, sc_dt, sc_cols, extra_attrs) in [
+        (
+            "mxfp8",
+            FusionDtype::F8E4M3Fn,
+            FusionDtype::F8E8M0Fnu,
+            256u64 / 32,
+            vec![("format".into(), AttrVal::Str("mxfp8".into()))],
+        ),
+        (
+            "nvfp4",
+            FusionDtype::U8,
+            FusionDtype::F8E4M3Fn,
+            256u64 / 16,
+            vec![
+                ("format".into(), AttrVal::Str("nvfp4".into())),
+                ("tensor_scale".into(), AttrVal::F64(1.0)),
+            ],
+        ),
+    ] {
+        let (m, k, n) = (256u64, 256u64, 256u64);
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [m, k]));
+        let scale = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [m]));
+        let w_f32 = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [n, k]));
+        let x_f32 = add_node(&mut g, Op::Convert, vec![x], vec![Shape::new(FusionDtype::F32, [m, k])])[0];
+        let s_b = add_node(&mut g, Op::Broadcast { dims: vec![0] }, vec![scale], vec![Shape::new(FusionDtype::F32, [m, k])])[0];
+        let xs = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![x_f32, s_b], vec![Shape::new(FusionDtype::F32, [m, k])])[0];
+        let a_bf16 = add_node(&mut g, Op::Convert, vec![xs], vec![Shape::new(FusionDtype::Bf16, [m, k])])[0];
+        let b_bf16 = add_node(&mut g, Op::Convert, vec![w_f32], vec![Shape::new(FusionDtype::Bf16, [n, k])])[0];
+        let ddims = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] };
+        let dot = add_node(&mut g, Op::Dot(ddims), vec![a_bf16, b_bf16], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
+        let out_cols = if fmt == "nvfp4" { n / 2 } else { n };
+        let bq = add_node(
+            &mut g,
+            Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs: extra_attrs },
+            vec![dot],
+            vec![Shape::new(out_dt, [m, out_cols]), Shape::new(sc_dt, [m, sc_cols])],
+        );
+        g.outputs = bq;
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("prologued block-quant gemm");
+        let [rep] = &plan.replacements[..] else { panic!("{fmt} expected 1 fused gemm: {plan:?}") };
+        assert_eq!(rep.composite_name, "rime.gemm");
+        assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str(fmt.into())));
+        assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{fmt} missing prologue_a");
+        assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_b"), "{fmt} missing prologue_b");
+        assert_eq!(rep.results.len(), 2);
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 3. Raw SwiGLU -> rime.block_quantize(mxfp8) collapses across rounds into ONE block_quantize.
+    {
+        let (rows, half) = (64u64, 128u64);
+        let mut g = Graph::default();
+        let packed = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [rows, half * 2]));
+        let gate = add_node(
+            &mut g,
+            Op::Slice { starts: vec![0, 0], limits: vec![rows, half], strides: vec![1, 1] },
+            vec![packed],
+            vec![Shape::new(FusionDtype::Bf16, [rows, half])],
+        )[0];
+        let up = add_node(
+            &mut g,
+            Op::Slice { starts: vec![0, half], limits: vec![rows, half * 2], strides: vec![1, 1] },
+            vec![packed],
+            vec![Shape::new(FusionDtype::Bf16, [rows, half])],
+        )[0];
+        let gf = add_node(&mut g, Op::Convert, vec![gate], vec![Shape::new(FusionDtype::F32, [rows, half])])[0];
+        let gs = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![gf], vec![Shape::new(FusionDtype::F32, [rows, half])])[0];
+        let gb = add_node(&mut g, Op::Convert, vec![gs], vec![Shape::new(FusionDtype::Bf16, [rows, half])])[0];
+        let sw = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![gb, up], vec![Shape::new(FusionDtype::Bf16, [rows, half])])[0];
+        let bq = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.block_quantize".into(),
+                version: 1,
+                attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
+            },
+            vec![sw],
+            vec![
+                Shape::new(FusionDtype::F8E4M3Fn, [rows, half]),
+                Shape::new(FusionDtype::F8E8M0Fnu, [rows, half / 32]),
+            ],
+        );
+        g.outputs = bq;
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("raw swiglu -> block_quantize");
+        let [rep] = &plan.replacements[..] else { panic!("raw swiglu -> bq: {plan:?}") };
+        assert_eq!(rep.composite_name, "rime.block_quantize");
+        assert!(rep.attrs.iter().any(|(k, v)| k == "fused_gated_swiglu" && *v == AttrVal::Bool(true)));
+        assert_eq!(rep.operands[0].value, Some(packed));
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 4. Raw residual-add RMSNorm -> post-norm elementwise epilogue collapses into ONE row_norm_fwd.
+    {
+        let (rows, cols) = (64u64, 256u64);
+        let mut g = Graph::default();
+        let x0 = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [rows, cols]));
+        let br = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [rows, cols]));
+        let w = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [cols]));
+        let bias = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [cols]));
+        let stream = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![x0, br], vec![Shape::new(FusionDtype::Bf16, [rows, cols])])[0];
+        let y = build_raw_rmsnorm(&mut g, stream, w, rows, cols);
+        let b_bcast = add_node(&mut g, Op::Broadcast { dims: vec![1] }, vec![bias], vec![Shape::new(FusionDtype::Bf16, [rows, cols])])[0];
+        let out = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![y, b_bcast], vec![Shape::new(FusionDtype::Bf16, [rows, cols])])[0];
+        g.outputs = vec![out, stream];
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("raw residual rmsnorm + epilogue");
+        let [rep] = &plan.replacements[..] else { panic!("raw rmsnorm + epilogue: {plan:?}") };
+        assert_eq!(rep.composite_name, "rime.row_norm_fwd");
+        assert!(rep.attrs.iter().any(|(k, v)| k == "residual" && *v == AttrVal::Str("add".into())));
+        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 5. `rime.row_norm_fwd(f32) -> Convert(f32 -> bf16) -> Q/K Op::Dot(bf16)` splits across
+    //    non-identity float casts and compiles every replacement cleanly.
+    {
+        let (m, k, n) = (256u64, 256u64, 128u64);
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [m, k]));
+        let w_norm = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [k]));
+        let w_q = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [n, k]));
+        let w_k = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [n, k]));
+        let norm_out = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![x, w_norm],
+            vec![
+                Shape::new(FusionDtype::F32, [m, k]),
+                Shape::new(FusionDtype::F32, [m]),
+            ],
+        );
+        let y_q = add_node(&mut g, Op::Convert, vec![norm_out[0]], vec![Shape::new(FusionDtype::Bf16, [m, k])])[0];
+        let y_k = add_node(&mut g, Op::Convert, vec![norm_out[0]], vec![Shape::new(FusionDtype::Bf16, [m, k])])[0];
+        let ddims = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] };
+        let q = add_node(&mut g, Op::Dot(ddims.clone()), vec![y_q, w_q], vec![Shape::new(FusionDtype::Bf16, [m, n])])[0];
+        let kv = add_node(&mut g, Op::Dot(ddims), vec![y_k, w_k], vec![Shape::new(FusionDtype::Bf16, [m, n])])[0];
+        g.outputs = vec![q, kv, norm_out[1]];
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("f32 row_norm -> bf16 cast -> q/k dots");
+        assert_eq!(plan.replacements.len(), 3, "expected stats_only + 2 fused gemms: {plan:?}");
+        for rep in &plan.replacements {
+            compile_admitted_replacement(target, rep);
+        }
     }
 }
