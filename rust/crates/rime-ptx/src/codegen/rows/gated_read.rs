@@ -236,23 +236,30 @@ pub(crate) fn gated_read_launch_plan(
     let threads = warps * 32;
     let vlen = gated_read_vec_elems(spec, opts, threads, facts);
     let has_hooks = opts.has_hooks;
-    let reg_budget = if spec.backward {
-        if spec.has_other || has_hooks || spec.ways > 4 || spec.accurate {
-            96
+    let target_min_cta = if opts.cotangent_out_bytes_per_elem.is_some() {
+        // Vectorized cotangent hooks size their packed output registers against
+        // `target_thread_reg_budget(threads, facts)` (2 CTAs/SM), so keep `plan.min_cta_per_sm`
+        // to avoid forcing register spills at tighter caps.
+        plan.min_cta_per_sm
+    } else {
+        let reg_budget = if spec.backward {
+            if spec.has_other || has_hooks || spec.ways > 4 || spec.accurate {
+                96
+            } else {
+                64
+            }
+        } else if !has_hooks && spec.ways <= 4 && !spec.accurate {
+            48
         } else {
             64
-        }
-    } else if !has_hooks && spec.ways <= 4 && !spec.accurate {
-        48
-    } else {
-        64
+        };
+        let max_by_regs = facts.block_registers / (reg_budget * threads);
+        let max_by_thr = facts.resident_threads / threads;
+        max_by_regs
+            .min(max_by_thr)
+            .min(facts.resident_blocks)
+            .max(plan.min_cta_per_sm)
     };
-    let max_by_regs = facts.block_registers / (reg_budget * threads);
-    let max_by_thr = facts.resident_threads / threads;
-    let target_min_cta = max_by_regs
-        .min(max_by_thr)
-        .min(facts.resident_blocks)
-        .max(plan.min_cta_per_sm);
     Ok(RowLaunchPlan {
         threads_per_block: threads,
         warps_per_block: warps,

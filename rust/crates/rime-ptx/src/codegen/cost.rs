@@ -9206,13 +9206,17 @@ fn row_candidate_warps(
         RowPriceSpec::MhcStreamMix(sm, _) => {
             pow2(cols.div_ceil(mhc_stream_mix_vec_elems(sm) * 32))
         }
-        RowPriceSpec::GatedRead(gr, opts) => [1u32, 2, 4, 8, 16, 32]
-            .into_iter()
-            .filter(|&w| {
-                let width = gated_read_runtime_vec_elems(gr, opts, w * 32, cols, *facts);
-                w <= max_warps && w <= cols.div_ceil(width * 32).max(1)
-            })
-            .collect(),
+        RowPriceSpec::GatedRead(gr, opts) => {
+            let base_width = gated_read_runtime_vec_elems(gr, opts, 32, cols, *facts);
+            let min_w = if cols.div_ceil(base_width * 32) >= 4 { 4 } else { 1 };
+            [1u32, 2, 4, 8, 16, 32]
+                .into_iter()
+                .filter(|&w| {
+                    let width = gated_read_runtime_vec_elems(gr, opts, w * 32, cols, *facts);
+                    w >= min_w && w <= max_warps && w <= cols.div_ceil(width * 32).max(1)
+                })
+                .collect()
+        }
         RowPriceSpec::BlockQuantize { spec: bq, .. } => {
             pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
         }
