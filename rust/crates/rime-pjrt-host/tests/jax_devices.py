@@ -458,17 +458,25 @@ with jax.default_device(RIME[0]):
     assert remat_cost["model_flops"] == 6.0 * dot_flops, remat_cost
     assert remat_cost["bounded_flops"] == 0.0 and remat_cost["unsized_launches"] == 0.0
 
+    def _scalar_cost(cost: dict) -> dict:
+        return {k: v for k, v in cost.items() if k != "rime.memory_plan_id"}
+
+    remat_plan = _fetch_plan_bytes(remat_cost["rime.memory_plan_id"])
     r_payload, r_in, r_out = serialize_executable.serialize(live_remat)
     cached_remat = serialize_executable.deserialize_and_load(
         r_payload, r_in, r_out, backend="rime_host", execution_devices=[RIME[0]]
     )
-    assert cached_remat.runtime_executable().cost_analysis() == remat_cost
+    cached_remat_cost = cached_remat.runtime_executable().cost_analysis()
+    assert _scalar_cost(cached_remat_cost) == _scalar_cost(remat_cost)
+    assert _fetch_plan_bytes(cached_remat_cost["rime.memory_plan_id"]) == remat_plan
 
     sd = lambda arr: jax.ShapeDtypeStruct(
         arr.shape, arr.dtype, sharding=jax.sharding.SingleDeviceSharding(direct_topo.devices[0])
     )
     offline_remat = remat_fn.lower(sd(a_small), sd(w1_small), sd(w2_small)).compile()
-    assert offline_remat.runtime_executable().cost_analysis() == remat_cost
+    offline_remat_cost = offline_remat.runtime_executable().cost_analysis()
+    assert _scalar_cost(offline_remat_cost) == _scalar_cost(remat_cost)
+    assert _fetch_plan_bytes(offline_remat_cost["rime.memory_plan_id"]) == remat_plan
 
     # Verify Host `Op::While` (`lax.scan` over 3 layers) reports exact 3x FLOPs.
     ws_scan = normal((3, 16, 16)).astype(np.float32)
