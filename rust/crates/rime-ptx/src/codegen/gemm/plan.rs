@@ -3168,13 +3168,13 @@ fn ring_stage_bytes(
     }
 }
 
-/// Maximum stage cap for single-CTA unscaled dense Blackwell `tcgen05` tiles that fit
+/// Maximum stage cap for single-CTA unscaled dense/grouped Blackwell `tcgen05` tiles that fit
 /// 2 resident CTAs/SM in both TMEM (`2 * tmem_columns <= max_tmem_columns`) and SMEM
 /// (`smem_bytes + reserved <= smem_per_sm / 2`):
-/// - Single-step (`K <= tile_k`) `128×<=128` tiles cap at 2 stages;
+/// - Single-step (`K <= tile_k`) `128×<=128` (and grouped `64×<=128`) tiles cap at 2 stages;
 /// - Shallow-K (`2..=8` K-tiles) multi-wave (`total_tiles >= 2 * sms`) `{64,128}×<=128` tiles
-///   cap at `min(k_tiles, 4)` stages so high-wave skinny-K products (e.g. readout projections)
-///   double occupancy to 2 CTAs/SM (`2 * sms` active CTAs) and hide cold-DRAM tile switches.
+///   cap at `min(k_tiles, 4)` stages so high-wave skinny-K products (e.g. readout or low-rank
+///   projections) double occupancy to 2 CTAs/SM (`2 * sms` active CTAs) and hide cold-DRAM tile switches.
 pub(crate) const fn blackwell_shallow_2cta_target_stages(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -3182,7 +3182,7 @@ pub(crate) const fn blackwell_shallow_2cta_target_stages(
     tile: (u32, u32, u32, u32),
 ) -> u32 {
     let (tile_m, tile_n, tile_k, cluster_ctas) = tile;
-    if !req.kind.is_dense()
+    if !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
         || !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         || !matches!(req.scale_mode, GemmScaleMode::None)
         || req.dtype.is_block_scaled_fp4()
@@ -3194,7 +3194,9 @@ pub(crate) const fn blackwell_shallow_2cta_target_stages(
         return 0;
     }
     let k_tiles = (req.k - 1) / tile_k + 1;
-    if k_tiles == 1 && tile_m == 128 {
+    if k_tiles == 1
+        && (tile_m == 128 || (matches!(req.kind, GemmKernelKind::GroupedGmm) && tile_m == 64))
+    {
         return 2;
     }
     if (tile_m == 64 || tile_m == 128) && k_tiles >= 2 && k_tiles <= 8 {
@@ -3283,7 +3285,11 @@ fn gemm_stages(
             && let Some(stride) = checked_align_up(raw, 1024)
         {
             let min_s = if k_tiles >= 3 { 3u32 } else { 2u32 };
-            let ep_reserve = if k_tiles == 1 { 0u32 } else { tile_m.saturating_mul(64) };
+            let ep_reserve = if k_tiles == 1 && !req.kind.is_grouped() {
+                0u32
+            } else {
+                tile_m.saturating_mul(64)
+            };
             let mut s = target_2cta;
             while s >= min_s {
                 let total = stride

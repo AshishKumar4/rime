@@ -1677,13 +1677,15 @@ pub(crate) const fn blackwell_smem_coalesced_stage_dtype(
 }
 
 /// Global vector width in bytes emitted by Phase B of `emit_blackwell_smem_coalesced_stores`:
-/// narrow `Bf16`/`F16` accumulate stages four FP32 values (16 B in SMEM) per 8 B global
-/// `ld/st.global.v2.b32`; all other paths emit 16 B `v4` vectors.
+/// narrow `Bf16`/`F16` accumulate uses 16 B `v4.b32` whenever SMEM sub-chunk width `>= 64 B`
+/// (matching the 4-pass batched `mixed_or_narrow_res` path) and falls back to 8 B `v2.b32` at 32 B;
+/// all other paths emit 16 B `v4` vectors.
 pub(crate) const fn blackwell_smem_coalesced_vec_bytes(
     out_dtype: GemmOutputDType,
     has_acc_in: bool,
+    sub_bytes: u32,
 ) -> u32 {
-    if has_acc_in && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
+    if has_acc_in && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) && sub_bytes < 64 {
         8
     } else {
         16
@@ -1983,6 +1985,15 @@ fn emit_blackwell_smem_coalesced_stores_opt(
         {
             Some((ptr, side_dtype))
         }
+        Some(CoalescedAdd::Accumulate(ptr))
+            if !dense_split_k
+                && !is_scattered
+                && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
+                && smem_ep.is_some_and(|ep| ep.row_bytes >= 64)
+                && n.saturating_mul(4).is_multiple_of(64) =>
+        {
+            Some((ptr, out_dtype))
+        }
         _ => None,
     };
     let is_mixed_res = mixed_or_narrow_res.is_some();
@@ -2047,7 +2058,7 @@ fn emit_blackwell_smem_coalesced_stores_opt(
     let vec_bytes = if is_mixed_res {
         16
     } else {
-        blackwell_smem_coalesced_vec_bytes(out_dtype, is_acc)
+        blackwell_smem_coalesced_vec_bytes(out_dtype, is_acc, sub_bytes)
     };
     let vecs = if is_mixed_res {
         sub_elems / 8 // 2 or 4 lanes per row (each lane processes 8 contiguous elements)

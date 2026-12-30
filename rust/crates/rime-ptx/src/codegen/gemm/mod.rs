@@ -17209,6 +17209,137 @@ mod tests {
             "shallow-K _add_base must emit 4-pass batched F32 residual loads"
         );
 
+        // Behavioral float64 witness for shallow-K (`K=16`) BF16 `accumulate=true` `GroupedGmm`:
+        // verifies 4-pass batched 16B `v4.b32` accumulate loads (`%rd_acc_ptr3`) and exact FP32
+        // accumulation across aligned (`N=128`) and unaligned tail (`N=40`) columns.
+        for &(acc_n, want_batched_v4) in &[(128usize, true), (40usize, false)] {
+            let (acc_groups, acc_m, acc_k) = (2usize, 130usize, 16usize);
+            let offsets: [u32; 3] = [0, 67, 130];
+            let a_vals: Vec<f32> = (0..acc_m * acc_k)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.125)))
+                .collect();
+            let w_vals: Vec<f32> = (0..acc_groups * acc_n * acc_k)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.125)))
+                .collect();
+            let prior_vals: Vec<f32> = (0..acc_m * acc_n)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 2) % 17) as f32 - 8.0) * 0.25)))
+                .collect();
+            let mut sm103_2 = b300_full;
+            sm103_2.multiprocessors = 2;
+            let acc_spec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: acc_m as u32,
+                    n: acc_n as u32,
+                    k: acc_k as u32,
+                    groups: acc_groups as u32,
+                    persistent: true,
+                    uses_clc: false,
+                    uses_pdl: false,
+                    accumulate: true,
+                    accurate: false,
+                    tiled_scales: false,
+                    requested_tile_m: 128,
+                    requested_tile_n: if acc_n >= 128 { 128 } else { 64 },
+                    requested_tile_k: 16,
+                    requested_stages: 2,
+                    requested_splits: 1,
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let kern = emit_grouped_gmm_ptx_with_facts(acc_spec, sm103_2).unwrap();
+            if want_batched_v4 {
+                assert!(
+                    kern.ptx_text.contains("ld.global.v4.b32 {%r_pk12,%r_pk13,%r_pk14,%r_pk15}, [%rd_acc_ptr3];"),
+                    "BF16 accumulate GroupedGmm N={acc_n} must emit 4-pass batched 16B v4.b32 loads"
+                );
+            }
+            let grid_x = match kern.formal_abi.grid_rules[0] {
+                crate::codegen::abi::GridDimRule::Fixed(c) => c,
+                _ => 2,
+            };
+            let a_exp = kern.formal_abi.tma_expectations.iter().find(|e| e.param_index == 0).unwrap();
+            let w_exp = kern.formal_abi.tma_expectations.iter().find(|e| e.param_index == 1).unwrap();
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [grid_x, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    (
+                        "tmap_a",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma2d {
+                                buf: 0,
+                                rows: acc_m as u32,
+                                cols: acc_k as u32,
+                                box_rows: a_exp.box_dim[1],
+                                box_cols: a_exp.box_dim[0],
+                                elem_bytes: 2,
+                            }),
+                            a_exp.swizzle,
+                        ),
+                    ),
+                    (
+                        "tmap_w",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma3d {
+                                buf: 1,
+                                batches: acc_groups as u32,
+                                rows: acc_n as u32,
+                                cols: acc_k as u32,
+                                box_rows: w_exp.box_dim[1],
+                                box_cols: w_exp.box_dim[0],
+                                elem_bytes: 2,
+                            }),
+                            w_exp.swizzle,
+                        ),
+                    ),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_acc_in", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_groups", ParamVal::U32(acc_groups as u32)),
+                    ("p_n", ParamVal::U32(acc_n as u32)),
+                    ("p_k", ParamVal::U32(acc_k as u32)),
+                    ("p_m_src", ParamVal::U32(acc_m as u32)),
+                    ("p_m_out", ParamVal::U32(acc_m as u32)),
+                ],
+                vec![
+                    bf16_bytes(&a_vals),
+                    bf16_bytes(&w_vals),
+                    offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    bf16_bytes(&prior_vals),
+                    vec![0u8; acc_m * acc_n * 2],
+                ],
+            );
+            let got = read_bf16s(&res.buffers[4]);
+            for r in 0..acc_m {
+                let g = usize::from(r >= offsets[1] as usize);
+                for c in (0..acc_n).step_by(7) {
+                    let mut acc = f64::from(prior_vals[r * acc_n + c]);
+                    for kk in 0..acc_k {
+                        acc += f64::from(a_vals[r * acc_k + kk]) * f64::from(w_vals[(g * acc_n + c) * acc_k + kk]);
+                    }
+                    let want = f64::from(bf16_to_f32(f32_to_bf16(acc as f32)));
+                    let gv = f64::from(got[r * acc_n + c]);
+                    assert!(
+                        (gv - want).abs() <= 2e-2 * want.abs().max(1.0),
+                        "shallow-K BF16 accumulate N={acc_n} ({r},{c}): got {gv} want {want}"
+                    );
+                }
+            }
+        }
+
         // Verify Inkling decode NVFP4 (`M=4096, G=128`) stays on `tile_m=32, tile_k=128` (`_cutlass`).
         let ink_spec = GroupedGemmSpec {
             target_sm: TargetSm::Sm103a,

@@ -309,7 +309,7 @@ fn grouped_m_tiles(req: &GemmPlanRequest, tile_m: u32) -> u64 {
         return 0;
     }
     if req.kind == GemmKernelKind::GroupedGmm
-        && (req.scale_mode.is_block_scaled() || req.scale_mode.is_weight_only())
+        && req.scale_mode.is_block_scaled()
         && active_g >= 8
         && req.m >= active_g.saturating_mul(4)
     {
@@ -578,6 +578,7 @@ fn blackwell_drain_kind(
         let vec_bytes = crate::codegen::gemm::ring::blackwell_smem_coalesced_vec_bytes(
             req.output_dtype,
             coalesced_acc,
+            sub_bytes,
         );
         return Some(BlackwellDrainKind::SmemCoalesced { sub_bytes, stage_elem_bytes, vec_bytes });
     }
@@ -5064,11 +5065,13 @@ fn rank_dense_gemm_tiles_pass(
                 }
                 _ => false,
             };
-            // Relayed 2-CTA MN-major TGMM (`blackwell_relays_2cta_peer == true`) serializes every
-            // K-step through peer `pfull_bars` cluster relays and loses to direct 1-CTA `128x256`;
-            // defer unpinned relayed pairs to pass 2 (lifting automatically when direct 2-CTA holds).
-            let relayed_2cta =
-                req.requested_tile_m == 0 && blackwell_relays_2cta_peer(&req, plan, reads);
+            // Single-group relayed 2-CTA MN-major TGMM (`blackwell_relays_2cta_peer == true`)
+            // loses to direct 1-CTA `128x256`; defer unpinned `groups == 1` relayed pairs to pass 2
+            // while allowing saturated multi-group MoE TGMM (`groups > 1`) to rank 2-CTA `256x256`
+            // honestly in pass 1 (halving B reads/epilogues and deepening the SMEM ring to 6 stages).
+            let relayed_2cta = req.requested_tile_m == 0
+                && req.groups <= 1
+                && blackwell_relays_2cta_peer(&req, plan, reads);
             bad_k || bad_swz || relayed_2cta
         } else {
             (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
@@ -15360,5 +15363,68 @@ mod tests {
                 "B300 MoE {dtype:?} M={m} G=128 should select ({want_tm},{want_tn}), got {lp:?}",
             );
         }
+
+        // 10. Multi-group B300 MoE `GroupedTgmm` (`262144x1024x2048 G=256` BF16) ranks 2-CTA
+        //     `256x256` in pass 1 and selects it over 1-CTA `128x256`, while shallow-K
+        //     `accumulate=true` `GroupedGmm` (`262144x512x16 G=8` BF16) selects 2-CTA/SM (`296` CTAs).
+        let moe_tgmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            groups: 256,
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: true,
+            uses_pdl: false,
+            ..request(262_144, 1024, 2048)
+        };
+        let moe_tgmm_lp = plan_grouped_tgmm_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: moe_tgmm_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300,
+            Hooks::default(),
+        )
+        .unwrap()
+        .launch_plan
+        .unwrap();
+        assert!(
+            moe_tgmm_lp.uses_cta_group_2 && moe_tgmm_lp.tile_m == 256 && moe_tgmm_lp.tile_n == 256,
+            "B300 G=256 MoE TGMM should select 2-CTA 256x256, got {moe_tgmm_lp:?}",
+        );
+
+        let shallow_acc_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            groups: 8,
+            output_dtype: GemmOutputDType::Bf16,
+            accumulate: true,
+            persistent: true,
+            uses_pdl: false,
+            ..request(262_144, 512, 16)
+        };
+        let shallow_acc_lp = crate::codegen::gemm::plan_grouped_gmm_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: shallow_acc_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300,
+            crate::codegen::gemm::GroupedCall::default(),
+        )
+        .unwrap()
+        .launch_plan
+        .unwrap();
+        assert_eq!(
+            shallow_acc_lp.active_ctas,
+            b300.multiprocessors * 2,
+            "shallow-K K=16 BF16 accumulate GroupedGmm must select 2-CTA/SM occupancy: {shallow_acc_lp:?}",
+        );
     }
 }

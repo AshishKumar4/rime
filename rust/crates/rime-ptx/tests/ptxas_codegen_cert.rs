@@ -3878,6 +3878,38 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let gmm_shallow_bf16_acc = emit_grouped_gmm_ptx(GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    accumulate: true,
+                    m: 262_144,
+                    n: 512,
+                    k: 16,
+                    groups: 8,
+                    ..base_req
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_moe_gmm_shallow_bf16_acc",
+                &gmm_shallow_bf16_acc,
+                sm,
+                &gmm_shallow_bf16_acc.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         for (label, scale_mode, epilogue, out_dt, gather_mode) in [
             (
