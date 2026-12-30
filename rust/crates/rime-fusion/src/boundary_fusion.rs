@@ -1012,6 +1012,7 @@ impl SwigluQuantFusion {
             input_tiled_scales: false,
             round_pre_act: self.round_pre_act,
             first: self.mm.grouped_extras.first_val.is_some(),
+            shared_matrix: self.mm.grouped_extras.shared_matrix,
             scatter: false,
             deterministic: self.deterministic,
         };
@@ -1034,9 +1035,11 @@ impl SwigluQuantFusion {
         let bare_acc = options.accurate || self.mm.controls.accurate;
         let bare_req = self.mm.plan_request(bare_out_dtype, GemmEpilogue::Plain, 1, false, bare_acc)?;
         let first = self.mm.grouped_extras.first_val.is_some();
+        let shared_matrix = self.mm.grouped_extras.shared_matrix;
         let quote_one = |b_kn: bool| -> Option<f64> {
             let opts = GemmLaunchOptions {
                 first,
+                shared_matrix,
                 deterministic: self.deterministic,
                 ..GemmLaunchOptions::plain(b_kn)
             };

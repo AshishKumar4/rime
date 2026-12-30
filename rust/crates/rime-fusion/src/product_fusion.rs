@@ -215,6 +215,7 @@ pub(crate) struct GroupedMatmulExtras {
     pub(crate) gather_mode: GemmGatherMode,
     pub(crate) gather_val: Option<ValueId>,
     pub(crate) first_val: Option<ValueId>,
+    pub(crate) shared_matrix: bool,
 }
 
 impl Default for GroupedMatmulExtras {
@@ -225,6 +226,7 @@ impl Default for GroupedMatmulExtras {
             gather_mode: GemmGatherMode::None,
             gather_val: None,
             first_val: None,
+            shared_matrix: false,
         }
     }
 }
@@ -1629,7 +1631,7 @@ fn validated_group_count(
     }
     let groups = off_sh.dims[0] - 1;
     if let Some((bank, first)) = bank_opt
-        && (if first { bank < groups } else { bank != groups })
+        && (if first { bank < groups } else { bank != groups && !(bank == 1 && groups > 1) })
     {
         return None;
     }
@@ -1919,6 +1921,7 @@ fn match_gemm_composite_inner(
                 gather_mode,
                 gather_val,
                 first_val,
+                shared_matrix: !first && b_shape.dims[0] == 1 && groups > 1,
             },
             m,
             n,
@@ -2229,9 +2232,11 @@ fn try_fuse_matmul_inner(
         };
 
         let first = mm.grouped_extras.first_val.is_some();
+        let shared_matrix = mm.grouped_extras.shared_matrix;
         let effective_det = mm.grouped.is_none() && (options.deterministic || mm.controls.deterministic);
         let launch_opts = |plan_b_kn: bool| GemmLaunchOptions {
             first,
+            shared_matrix,
             deterministic: effective_det,
             ..GemmLaunchOptions::plain(plan_b_kn)
         };
@@ -3761,6 +3766,7 @@ fn try_fuse_existing_product(
             *node.operands.get(idx)?,
             Some((b_sh.dims[0], launch_opts.first)),
         )?;
+        launch_opts.shared_matrix = !launch_opts.first && b_sh.dims[0] == 1 && g_val > 1;
         idx += 1;
         g_val
     } else {
@@ -4389,6 +4395,7 @@ pub(crate) struct GemmLaunchOptions {
     pub(crate) input_tiled_scales: bool,
     pub(crate) round_pre_act: bool,
     pub(crate) first: bool,
+    pub(crate) shared_matrix: bool,
     pub(crate) scatter: bool,
     pub(crate) deterministic: bool,
 }
@@ -4402,6 +4409,7 @@ impl GemmLaunchOptions {
             input_tiled_scales: false,
             round_pre_act: false,
             first: false,
+            shared_matrix: false,
             scatter: false,
             deterministic: false,
         }
@@ -4428,7 +4436,14 @@ fn plan_gemm_launch_full(
                 round_pre_act: opts.round_pre_act,
             };
             plan_grouped_gmm_called(
-                gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
+                gspec,
+                target,
+                GroupedCall {
+                    hooks,
+                    first: opts.first,
+                    scatter: opts.scatter,
+                    shared_matrix: opts.shared_matrix,
+                },
             )
             .ok()
             .map(PlannedGemm::single)

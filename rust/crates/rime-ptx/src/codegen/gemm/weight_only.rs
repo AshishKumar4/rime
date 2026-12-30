@@ -31,8 +31,9 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::gemv::emit_ue8m0_byte_to_f32;
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, bank_group, emit_aligned_vec_in_bounds, emit_bank_group,
-    emit_load_first, emit_load_scatter, emit_pos_ceil_div_u32, emit_scattered_row, first_registers,
+    BankGroup, GroupedCall, GroupedGemmSpec, bank_group, emit_aligned_vec_in_bounds,
+    emit_bank_group, emit_load_first, emit_load_scatter, emit_pos_ceil_div_u32, emit_scattered_row,
+    extend_bank_group_registers,
     scatter_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Kept, epilogue_element};
@@ -380,12 +381,12 @@ fn emit_role_tile_enter(
     need_coords: bool,
     need_w_ptrs: bool,
     need_ep_ptrs: bool,
-    first: bool,
+    bg: BankGroup,
     parted: bool,
     has_bias: bool,
     has_b_col_scales: bool,
 ) {
-    let gw = bank_group(first);
+    let gw = bank_group(bg);
 
     body.push("mov.u32 %r_my_tile, %r_cx;".into());
     body.push(format!("L_{role}_PTILE:"));
@@ -393,7 +394,7 @@ fn emit_role_tile_enter(
     body.push(format!("@%p_tdone bra {done_lbl};"));
     if need_coords {
         emit_expert_bsearch_smem(body, groups);
-        emit_bank_group(body, first);
+        emit_bank_group(body, bg);
         if need_w_ptrs {
             body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
             body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
@@ -467,7 +468,7 @@ pub(crate) fn build_tcgen05_weight_only(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let first = call.first;
+    let bg = call.bank_group();
     let req = spec.req;
     let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let scale_kind = if is_nvfp4 { BlockScaleKind::NvFp4 } else { BlockScaleKind::MxFp8 };
@@ -517,7 +518,7 @@ pub(crate) fn build_tcgen05_weight_only(
     // `ptxas` does not hold epilogue/X/W pointers live across unrelated warp-specialized loops).
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    emit_load_first(&mut body, first);
+    emit_load_first(&mut body, bg);
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -597,7 +598,7 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "X", "L_REJOIN", req.groups, tile_m, out_tile_n, true, false, false, first, parted, false, false,
+        &mut body, "X", "L_REJOIN", req.groups, tile_m, out_tile_n, true, false, false, bg, parted, false, false,
     );
     if has_gather {
         // Cache `tile_m` resolved gather row indices in Warp 4's private SMEM slot; sync warp
@@ -792,7 +793,7 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "W", "L_REJOIN", req.groups, tile_m, out_tile_n, true, true, false, first, parted, false, false,
+        &mut body, "W", "L_REJOIN", req.groups, tile_m, out_tile_n, true, true, false, bg, parted, false, false,
     );
 
     let elems_per_sub = atom_elems / 4; // 16 for B128, 8 for B64
@@ -1372,7 +1373,7 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("mov.u32 %r_tcnt, 0;".into());
     body.push(format!("mov.u32 %r_idesc, {idesc};"));
     emit_role_tile_enter(
-        &mut body, "MMA", "L_MMA_DRAIN", req.groups, tile_m, out_tile_n, false, false, false, first, parted, false, false,
+        &mut body, "MMA", "L_MMA_DRAIN", req.groups, tile_m, out_tile_n, false, false, false, bg, parted, false, false,
     );
 
     // Wait for epilogue to finish draining this TMEM turn before overwriting it.
@@ -1549,9 +1550,7 @@ pub(crate) fn build_tcgen05_weight_only(
             ],
         ),
     ];
-    if first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, bg);
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
@@ -1616,7 +1615,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     call: GroupedCall<'_>,
     cfg: WasAEpilogueCfg,
 ) {
-    let (hooks, first) = (call.hooks, call.first);
+    let (hooks, bg) = (call.hooks, call.bank_group());
     let hooked = hooks.epilogue();
     let req = spec.req;
     let is_gated = req.epilogue.is_gated_packed();
@@ -1670,7 +1669,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
         true,
         false,
         true,
-        first,
+        bg,
         parted,
         req.epilogue.has_bias(),
         spec.epilogue_scales.has_b_column_scales,
@@ -1996,7 +1995,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let first = call.first;
+    let bg = call.bank_group();
     let req = spec.req;
     let is_fp4 = req.dtype.is_block_scaled_fp4();
     let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
@@ -2050,7 +2049,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     let ctas_per_sm =
         super::plan::block_scaled_was_a_occupancy(facts, plan.smem_bytes, plan.tmem_columns);
     let w_tma_bytes = tile_n * k_row_bytes;
-    let gw = bank_group(first);
+    let gw = bank_group(bg);
     // Warp 4 (32 threads: X + sfb + sfa) + Warp 5 lane 0 (1 arrival + `w_tma_bytes` 3D TMA W) = 33 arrivals.
     const FULL_ARRIVALS: u32 = 33;
 
@@ -2169,7 +2168,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     }
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    emit_load_first(&mut body, first);
+    emit_load_first(&mut body, bg);
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -2257,7 +2256,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "X", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, first, false, false, false,
+        &mut body, "X", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, bg, false, false, false,
     );
     body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
     body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_sf_stride;".into());
@@ -2498,7 +2497,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "W", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, first, false, false, false,
+        &mut body, "W", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, bg, false, false, false,
     );
 
     body.push("mov.u32 %r_kidx, 0;".into());
@@ -2549,7 +2548,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         body.push(format!("mov.u32 %r_idesc, {base_idesc};"));
     }
     emit_role_tile_enter(
-        &mut body, "MMA", "L_MMA_DRAIN", req.groups, tile_m, tile_n, false, false, false, first, false, false, false,
+        &mut body, "MMA", "L_MMA_DRAIN", req.groups, tile_m, tile_n, false, false, false, bg, false, false, false,
     );
 
     body.push("shl.b32 %r_boff, %r_turn, 3;".into());
@@ -2732,9 +2731,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             ],
         ),
     ];
-    if first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, bg);
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
