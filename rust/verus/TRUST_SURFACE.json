@@ -108,6 +108,28 @@
         "verify_peak_is_independent_of_the_budget"
       ]
     },
+    "rust/verus/rime_pjrt_abi.rs": {
+      "sources": [
+        "rust/crates/rime-ffi/src/abi_primitives.rs",
+        "rust/crates/rime-pjrt/src/abi/pjrt_abi.rs",
+        "rust/verus/rime_pjrt_abi.rs"
+      ],
+      "required_verified": [
+        "pjrt_abi::abi_primitives::read_raw_byte_slice",
+        "pjrt_abi::field_within_struct",
+        "pjrt_abi::validate_ffi_array_bytes",
+        "pjrt_abi::validate_raw_copy_range",
+        "pjrt_abi::validate_raw_shape_dims",
+        "pjrt_abi::validate_slice_bytes",
+        "pjrt_abi::validate_strided_span",
+        "pjrt_abi::validate_struct_array_stride",
+        "pjrt_abi::validate_struct_size",
+        "verify_raw_byte_span_for_plan_lookup",
+        "verify_raw_copy_shape_and_ffi_array_bounds",
+        "verify_strided_span_bounds_all_indices",
+        "verify_struct_header_field_and_array_stride"
+      ]
+    },
     "rust/verus/rime_runtime_abi.rs": {
       "sources": [
         "rust/crates/rime-runtime/src/runtime_abi.rs",
