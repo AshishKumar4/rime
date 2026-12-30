@@ -34,8 +34,8 @@ use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, StageLayout, TileRowSource, emit_mma_sync_quad, emit_stage_rowmajor_tile_to_smem,
-    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr, tcgen05_kind_for,
-    tcgen05_tiled_mma,
+    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr, spec_ring_bar_offsets,
+    tcgen05_tile_spec,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
 use crate::codegen::gemm::plan::{
@@ -483,15 +483,10 @@ fn build_linear_ce_blackwell(
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let tx_bytes = a_bytes + b_bytes;
-    let stage_stride = plan.stage_stride_bytes;
-    let stages = plan.stages;
-    let tma_bars = stage_stride * stages;
-    let mma_bars = tma_bars + stages * 8;
-    let tmem_addr_off = mma_bars + stages * 8;
-    let tk_step = req.dtype.tcgen05_k();
-    let tc_kind = tcgen05_kind_for(req.dtype, false);
-    let tc_tiled = tcgen05_tiled_mma(req.dtype, 1, plan.tile_m, plan.tile_n, tk_step, false);
-    let idesc = cute::tcgen05_idesc(tc_tiled.atom, req.dtype, false, false, None);
+    let (stage_stride, stages) = (plan.stage_stride_bytes, plan.stages);
+    let (tma_bars, mma_bars, tmem_addr_off) = spec_ring_bar_offsets(plan);
+    let (tk_step, tc_kind, tc_tiled, idesc) =
+        tcgen05_tile_spec(req.dtype, 1, plan.tile_m, plan.tile_n, false, false, false);
     let desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)

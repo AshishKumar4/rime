@@ -548,6 +548,20 @@ impl WsRing<'_> {
     /// consumer thread arriving on its empty barrier, and the walk's last slot is freed once all have landed, past its
     /// loop. A ring of two slots frees each as [`Self::consume_wgmma_read`] does: the slot it held would leave its
     /// producer no slot to load ahead; and so does a walk of one step where its ABI pins its steps (`steps`).
+    fn consume_wgmma_step<M>(&self, body: &mut Vec<String>, copied: bool, wait_pending: u32, multiply: M)
+    where
+        M: FnOnce(&mut Vec<String>, &str, &str),
+    {
+        self.consume_head(body);
+        if copied {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        cute::emit_wgmma_fence(body);
+        multiply(body, "%r_kidx", "%r_sbase");
+        cute::emit_wgmma_commit(body);
+        cute::emit_wgmma_wait(body, wait_pending);
+    }
+
     pub(crate) fn consume_wgmma<M>(
         &self,
         body: &mut Vec<String>,
@@ -561,14 +575,7 @@ impl WsRing<'_> {
         if self.stages < 3 || steps.is_some_and(|kt| kt < 2) {
             return self.consume_wgmma_read(body, copied, multiply, |_, _| {});
         }
-        self.consume_head(body);
-        if copied {
-            body.push("fence.proxy.async.shared::cta;".into());
-        }
-        cute::emit_wgmma_fence(body);
-        multiply(body, "%r_kidx", "%r_sbase");
-        cute::emit_wgmma_commit(body);
-        cute::emit_wgmma_wait(body, 1);
+        self.consume_wgmma_step(body, copied, 1, multiply);
         self.free_held(body, "%r_kidx");
         body.push("mov.u32 %r_hoff, %r_boff;".into());
         self.consume_tail(body);
@@ -596,14 +603,7 @@ impl WsRing<'_> {
         M: FnOnce(&mut Vec<String>, &str, &str),
         A: FnOnce(&mut Vec<String>, &str),
     {
-        self.consume_head(body);
-        if copied {
-            body.push("fence.proxy.async.shared::cta;".into());
-        }
-        cute::emit_wgmma_fence(body);
-        multiply(body, "%r_kidx", "%r_sbase");
-        cute::emit_wgmma_commit(body);
-        cute::emit_wgmma_wait(body, 0);
+        self.consume_wgmma_step(body, copied, 0, multiply);
         self.free_wgmma_slot(body, "%r_boff", "%p_rel");
         after(body, "%r_kidx");
         self.consume_tail(body);
