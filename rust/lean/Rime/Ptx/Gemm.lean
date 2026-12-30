@@ -10386,21 +10386,24 @@ private theorem block_scaled_was_a_eligible_spec
     · simp only [↓reduceIte]
       cases b_kn
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        by_cases hbp : b_parts = 1#u8
-        · simp only [hbp, ↓reduceIte]
-          cases hclc : req.uses_clc
-          · simp only [Bool.false_eq_true, ↓reduceIte]
-            step as ⟨bg, _⟩
-            cases bg
+        cases hbp0 : (b_parts != 0#u8)
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
+        · simp only [↓reduceIte]
+          by_cases hbp2 : b_parts ≤ 2#u8
+          · simp only [hbp2, ↓reduceIte]
+            cases hclc : req.uses_clc
             · simp only [Bool.false_eq_true, ↓reduceIte]
-              apply WP.spec_bind (gemm_output_is_bq_spec req.output_dtype)
-              intro bq _
-              simp only [WP.spec_ok]
-              intro _
-              first | exact Or.inl trivial | exact Or.inr trivial
+              step as ⟨bg, _⟩
+              cases bg
+              · simp only [Bool.false_eq_true, ↓reduceIte]
+                apply WP.spec_bind (gemm_output_is_bq_spec req.output_dtype)
+                intro bq _
+                simp only [WP.spec_ok]
+                intro _
+                first | exact Or.inl trivial | exact Or.inr trivial
+              · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
             · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
-          · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
-        · simp only [hbp, ↓reduceIte, WP.spec_ok]; intro h; cases h
+          · simp only [hbp2, ↓reduceIte, WP.spec_ok]; intro h; cases h
       · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
 
 @[step]

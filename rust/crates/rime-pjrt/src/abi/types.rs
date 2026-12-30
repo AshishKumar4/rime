@@ -1969,42 +1969,54 @@ pub(crate) struct PJRT_Api {
     pub(crate) ExecuteContext_Create: Option<unsafe extern "C" fn(*mut PJRT_ExecuteContext_Create_Args) -> *mut PJRT_Error>,
     pub(crate) ExecuteContext_Destroy: Option<unsafe extern "C" fn(*mut PJRT_ExecuteContext_Destroy_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_CopyRawToHost: Option<unsafe extern "C" fn(*mut PJRT_Buffer_CopyRawToHost_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_Destroy: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_TransferData: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Client_CreateBuffersForAsyncHostToDevice: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_RetrieveBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_Device: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_BufferCount: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_BufferSize: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_SetBufferError: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_AddMetadata: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_Destroy:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_Destroy_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_TransferData:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_TransferData_Args) -> *mut PJRT_Error>,
+    pub(crate) Client_CreateBuffersForAsyncHostToDevice:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_CreateBuffersForAsyncHostToDevice_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_RetrieveBuffer:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_Device:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_Device_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_BufferCount:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_BufferSize:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_SetBufferError:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_AddMetadata:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args) -> *mut PJRT_Error>,
     pub(crate) Client_DmaMap: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_DmaUnmap: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_CreateUninitializedBuffer: Option<unsafe extern "C" fn(*mut PJRT_Client_CreateUninitializedBuffer_Args) -> *mut PJRT_Error>,
     pub(crate) Client_UpdateGlobalProcessInfo: Option<unsafe extern "C" fn(*mut PJRT_Client_UpdateGlobalProcessInfo_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Deserialize: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Deserialize_Args) -> *mut PJRT_Error>,
-    pub(crate) Client_CreateAliasBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Client_FulfillAliasBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Client_CreateAliasBuffer: Option<unsafe extern "C" fn(*mut PJRT_Client_CreateAliasBuffer_Args) -> *mut PJRT_Error>,
+    pub(crate) Client_FulfillAliasBuffer: Option<unsafe extern "C" fn(*mut PJRT_Client_FulfillAliasBuffer_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_GetDeviceAssignment: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_GetDeviceAssignment_Args) -> *mut PJRT_Error>,
-    pub(crate) Client_CreateErrorBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncHostToDeviceTransferManager_TransferLiteral: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Buffer_CopyRawToHostFuture: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Device_PoisonExecution: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Device_CreateAsyncTrackingEvent: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) AsyncTrackingEvent_Destroy: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Executable_GetCompileOptions: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Buffer_DonateWithControlDependency: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Client_CreateErrorBuffer: Option<unsafe extern "C" fn(*mut PJRT_Client_CreateErrorBuffer_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncHostToDeviceTransferManager_TransferLiteral:
+        Option<unsafe extern "C" fn(*mut PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args) -> *mut PJRT_Error>,
+    pub(crate) Buffer_CopyRawToHostFuture: Option<unsafe extern "C" fn(*mut PJRT_Buffer_CopyRawToHostFuture_Args) -> *mut PJRT_Error>,
+    pub(crate) Device_PoisonExecution: Option<unsafe extern "C" fn(*mut PJRT_Device_PoisonExecution_Args) -> *mut PJRT_Error>,
+    pub(crate) Device_CreateAsyncTrackingEvent: Option<unsafe extern "C" fn(*mut PJRT_Device_CreateAsyncTrackingEvent_Args) -> *mut PJRT_Error>,
+    pub(crate) AsyncTrackingEvent_Destroy: Option<unsafe extern "C" fn(*mut PJRT_AsyncTrackingEvent_Destroy_Args) -> *mut PJRT_Error>,
+    pub(crate) Executable_GetCompileOptions: Option<unsafe extern "C" fn(*mut PJRT_Executable_GetCompileOptions_Args) -> *mut PJRT_Error>,
+    pub(crate) Buffer_DonateWithControlDependency:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_DonateWithControlDependency_Args) -> *mut PJRT_Error>,
     pub(crate) Event_Create: Option<unsafe extern "C" fn(*mut PJRT_Event_Create_Args) -> *mut PJRT_Error>,
     pub(crate) Event_Set: Option<unsafe extern "C" fn(*mut PJRT_Event_Set_Args) -> *mut PJRT_Error>,
     pub(crate) Device_GetAttributes: Option<unsafe extern "C" fn(*mut PJRT_Device_GetAttributes_Args) -> *mut PJRT_Error>,
-    pub(crate) Client_Load: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Client_Load: Option<unsafe extern "C" fn(*mut PJRT_Client_Load_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_AddressableDeviceLogicalIds: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_Bitcast: Option<unsafe extern "C" fn(*mut PJRT_Buffer_Bitcast_Args) -> *mut PJRT_Error>,
     pub(crate) Error_ForEachPayload: Option<unsafe extern "C" fn(*mut PJRT_Error_ForEachPayload_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Fingerprint: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Fingerprint_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_ParameterMemoryKinds: Option<unsafe extern "C" fn(*mut PJRT_Executable_ParameterMemoryKinds_Args) -> *mut PJRT_Error>,
     pub(crate) Device_ClearMemoryStats: Option<unsafe extern "C" fn(*mut PJRT_Device_ClearMemoryStats_Args) -> *mut PJRT_Error>,
-    pub(crate) TopologyDescription_MakeCanonicalShapeForMemorySpace: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) TopologyDescription_MakeCanonicalShapeForMemorySpace:
+        Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_GetMemorySpaceKindIds: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_GetMemorySpaceKindIds_Args) -> *mut PJRT_Error>,
 }
 
@@ -2860,6 +2872,449 @@ pub(crate) struct PJRT_TopologyDescription {
     _opaque: [u8; 0],
 }
 
+/// Only ever behind a pointer.
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager {
+    _opaque: [u8; 0],
+}
+
+/// Only ever behind a pointer.
+#[repr(C)]
+pub(crate) struct PJRT_FulfillAliasBufferCallback {
+    _opaque: [u8; 0],
+}
+
+/// Only ever behind a pointer.
+#[repr(C)]
+pub(crate) struct PJRT_AsyncTrackingEvent {
+    _opaque: [u8; 0],
+}
+
+/// Only ever behind a pointer.
+#[repr(C)]
+pub(crate) struct PJRT_SerializedCompileOptions {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Client_Load_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) executable: *mut PJRT_Executable,
+    pub(crate) compile_options: *const c_char,
+    pub(crate) compile_options_size: usize,
+    pub(crate) loaded_executable: *mut PJRT_LoadedExecutable,
+}
+
+impl Args for PJRT_Client_Load_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, loaded_executable) + size_of::<*mut PJRT_LoadedExecutable>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Executable_GetCompileOptions_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) executable: *mut PJRT_Executable,
+    pub(crate) serialized_bytes: *const c_char,
+    pub(crate) serialized_bytes_size: usize,
+    pub(crate) serialized_compile_options: *mut PJRT_SerializedCompileOptions,
+    pub(crate) serialized_compile_options_deleter: Option<unsafe extern "C" fn(*mut PJRT_SerializedCompileOptions)>,
+}
+
+impl Args for PJRT_Executable_GetCompileOptions_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, serialized_compile_options_deleter)
+        + size_of::<Option<unsafe extern "C" fn(*mut PJRT_SerializedCompileOptions)>>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Client_CreateErrorBuffer_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) error_code: PJRT_Error_Code,
+    pub(crate) error_message: *const c_char,
+    pub(crate) error_message_size: usize,
+    pub(crate) shape_dims: *const i64,
+    pub(crate) shape_num_dims: usize,
+    pub(crate) shape_element_type: PJRT_Buffer_Type,
+    pub(crate) shape_layout: *mut PJRT_Buffer_MemoryLayout,
+    pub(crate) memory: *mut PJRT_Memory,
+    pub(crate) buffer: *mut PJRT_Buffer,
+    pub(crate) payload: *const PJRT_NamedValue,
+    pub(crate) num_payload: usize,
+    pub(crate) device_layout: *mut PJRT_Buffer_MemoryLayout,
+}
+
+impl Args for PJRT_Client_CreateErrorBuffer_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Client_CreateAliasBuffer_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) memory: *mut PJRT_Memory,
+    pub(crate) shape_dims: *const i64,
+    pub(crate) shape_num_dims: usize,
+    pub(crate) shape_element_type: PJRT_Buffer_Type,
+    pub(crate) shape_layout: *mut PJRT_Buffer_MemoryLayout,
+    pub(crate) alias_buffer: *mut PJRT_Buffer,
+    pub(crate) fulfill_alias_buffer_cb: *mut PJRT_FulfillAliasBufferCallback,
+}
+
+impl Args for PJRT_Client_CreateAliasBuffer_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, fulfill_alias_buffer_cb)
+        + size_of::<*mut PJRT_FulfillAliasBufferCallback>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Client_FulfillAliasBuffer_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) buffer: *mut PJRT_Buffer,
+    pub(crate) status_code: PJRT_Error_Code,
+    pub(crate) error_message: *const c_char,
+    pub(crate) error_message_size: usize,
+    pub(crate) fulfill_alias_buffer_cb: *mut PJRT_FulfillAliasBufferCallback,
+}
+
+impl Args for PJRT_Client_FulfillAliasBuffer_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, fulfill_alias_buffer_cb)
+        + size_of::<*mut PJRT_FulfillAliasBufferCallback>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Buffer_CopyRawToHostFuture_Callback_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) callback_data: *mut c_void,
+    pub(crate) error_code: PJRT_Error_Code,
+    pub(crate) error_message: *const c_char,
+    pub(crate) error_message_size: usize,
+    pub(crate) dst: *mut c_void,
+}
+
+impl Args for PJRT_Buffer_CopyRawToHostFuture_Callback_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, dst) + size_of::<*mut c_void>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Buffer_CopyRawToHostFuture_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) buffer: *mut PJRT_Buffer,
+    pub(crate) offset: i64,
+    pub(crate) transfer_size: i64,
+    pub(crate) event: *mut PJRT_Event,
+    pub(crate) callback_data: *mut c_void,
+    pub(crate) future_ready_callback:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_CopyRawToHostFuture_Callback_Args)>,
+}
+
+impl Args for PJRT_Buffer_CopyRawToHostFuture_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, future_ready_callback)
+        + size_of::<Option<unsafe extern "C" fn(*mut PJRT_Buffer_CopyRawToHostFuture_Callback_Args)>>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Buffer_DonateWithControlDependency_Callback_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) callback_data: *mut c_void,
+    pub(crate) error_code: PJRT_Error_Code,
+    pub(crate) error_message: *const c_char,
+    pub(crate) error_message_size: usize,
+}
+
+impl Args for PJRT_Buffer_DonateWithControlDependency_Callback_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, error_message_size) + size_of::<usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Buffer_DonateWithControlDependency_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) buffer: *mut PJRT_Buffer,
+    pub(crate) callback_data: *mut c_void,
+    pub(crate) dependency_ready_callback:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_DonateWithControlDependency_Callback_Args)>,
+    pub(crate) out_buffer: *mut PJRT_Buffer,
+}
+
+impl Args for PJRT_Buffer_DonateWithControlDependency_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, out_buffer) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Device_PoisonExecution_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) device: *mut PJRT_Device,
+    pub(crate) launch_id: i32,
+    pub(crate) error_code: PJRT_Error_Code,
+    pub(crate) error_message: *const c_char,
+    pub(crate) error_message_size: usize,
+    pub(crate) poisoned: bool,
+    pub(crate) payload: *const PJRT_NamedValue,
+    pub(crate) num_payload: usize,
+}
+
+impl Args for PJRT_Device_PoisonExecution_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, poisoned) + size_of::<bool>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Device_CreateAsyncTrackingEvent_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) device: *mut PJRT_Device,
+    pub(crate) description: *const c_char,
+    pub(crate) description_size: usize,
+    pub(crate) event: *mut PJRT_AsyncTrackingEvent,
+}
+
+impl Args for PJRT_Device_CreateAsyncTrackingEvent_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, event) + size_of::<*mut PJRT_AsyncTrackingEvent>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncTrackingEvent_Destroy_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) event: *mut PJRT_AsyncTrackingEvent,
+}
+
+impl Args for PJRT_AsyncTrackingEvent_Destroy_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, event) + size_of::<*mut PJRT_AsyncTrackingEvent>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) topology: *const PJRT_TopologyDescription,
+    pub(crate) memory_space_kind_id: c_int,
+    pub(crate) dims: *const i64,
+    pub(crate) num_dims: usize,
+    pub(crate) element_type: PJRT_Buffer_Type,
+    pub(crate) layout: *const PJRT_Buffer_MemoryLayout,
+    pub(crate) serialized_shape: *const c_char,
+    pub(crate) serialized_shape_size: usize,
+    pub(crate) serialized_shape_deleter: Option<unsafe extern "C" fn(*const c_char)>,
+}
+
+impl Args for PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, serialized_shape_deleter)
+        + size_of::<Option<unsafe extern "C" fn(*const c_char)>>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_ShapeSpec {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) dims: *const i64,
+    pub(crate) num_dims: usize,
+    pub(crate) element_type: PJRT_Buffer_Type,
+}
+
+impl Args for PJRT_ShapeSpec {
+    const SIZE: usize = std::mem::offset_of!(Self, element_type) + size_of::<PJRT_Buffer_Type>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) shape_specs: *mut PJRT_ShapeSpec,
+    pub(crate) num_shape_specs: usize,
+    pub(crate) device_layouts: *mut *mut PJRT_Buffer_MemoryLayout,
+    pub(crate) num_device_layouts: usize,
+    pub(crate) memory: *mut PJRT_Memory,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+}
+
+impl Args for PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, transfer_manager)
+        + size_of::<*mut PJRT_AsyncHostToDeviceTransferManager>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_Destroy_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_Destroy_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, transfer_manager)
+        + size_of::<*mut PJRT_AsyncHostToDeviceTransferManager>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_TransferData_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+    pub(crate) buffer_index: c_int,
+    pub(crate) data: *const c_void,
+    pub(crate) offset: i64,
+    pub(crate) transfer_size: i64,
+    pub(crate) is_last_transfer: bool,
+    pub(crate) done_with_h2d_transfer: *mut PJRT_Event,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_TransferData_Args {
+    const SIZE: usize =
+        std::mem::offset_of!(Self, done_with_h2d_transfer) + size_of::<*mut PJRT_Event>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+    pub(crate) buffer_index: c_int,
+    pub(crate) data: *const c_void,
+    pub(crate) shape_dims: *const i64,
+    pub(crate) shape_num_dims: usize,
+    pub(crate) shape_element_type: PJRT_Buffer_Type,
+    pub(crate) shape_layout: *mut PJRT_Buffer_MemoryLayout,
+    pub(crate) done_with_h2d_transfer: *mut PJRT_Event,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args {
+    const SIZE: usize =
+        std::mem::offset_of!(Self, done_with_h2d_transfer) + size_of::<*mut PJRT_Event>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+    pub(crate) buffer_index: c_int,
+    pub(crate) buffer_out: *mut PJRT_Buffer,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer_out) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_Device_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+    pub(crate) device_out: *mut PJRT_Device,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_Device_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, device_out) + size_of::<*mut PJRT_Device>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+    pub(crate) buffer_count: usize,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer_count) + size_of::<usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+    pub(crate) buffer_index: c_int,
+    pub(crate) buffer_size: usize,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer_size) + size_of::<usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+    pub(crate) buffer_index: c_int,
+    pub(crate) error_code: PJRT_Error_Code,
+    pub(crate) error_message: *const c_char,
+    pub(crate) error_message_size: usize,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, error_message_size) + size_of::<usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) transfer_manager: *mut PJRT_AsyncHostToDeviceTransferManager,
+    pub(crate) transfer_metadata: *const PJRT_NamedValue,
+    pub(crate) num_metadata: usize,
+}
+
+impl Args for PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, num_metadata) + size_of::<usize>();
+}
+
+pub(crate) const PJRT_Client_Load_Args_STRUCT_SIZE: usize = PJRT_Client_Load_Args::SIZE;
+pub(crate) const PJRT_Executable_GetCompileOptions_Args_STRUCT_SIZE: usize =
+    PJRT_Executable_GetCompileOptions_Args::SIZE;
+pub(crate) const PJRT_Client_CreateErrorBuffer_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Client_CreateErrorBuffer_Args, device_layout)
+        + size_of::<*mut PJRT_Buffer_MemoryLayout>();
+pub(crate) const PJRT_Client_CreateAliasBuffer_Args_STRUCT_SIZE: usize =
+    PJRT_Client_CreateAliasBuffer_Args::SIZE;
+pub(crate) const PJRT_Client_FulfillAliasBuffer_Args_STRUCT_SIZE: usize =
+    PJRT_Client_FulfillAliasBuffer_Args::SIZE;
+pub(crate) const PJRT_Buffer_CopyRawToHostFuture_Callback_Args_STRUCT_SIZE: usize =
+    PJRT_Buffer_CopyRawToHostFuture_Callback_Args::SIZE;
+pub(crate) const PJRT_Buffer_CopyRawToHostFuture_Args_STRUCT_SIZE: usize =
+    PJRT_Buffer_CopyRawToHostFuture_Args::SIZE;
+pub(crate) const PJRT_Buffer_DonateWithControlDependency_Callback_Args_STRUCT_SIZE: usize =
+    PJRT_Buffer_DonateWithControlDependency_Callback_Args::SIZE;
+pub(crate) const PJRT_Buffer_DonateWithControlDependency_Args_STRUCT_SIZE: usize =
+    PJRT_Buffer_DonateWithControlDependency_Args::SIZE;
+pub(crate) const PJRT_Device_PoisonExecution_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, num_payload) + size_of::<usize>();
+pub(crate) const PJRT_Device_CreateAsyncTrackingEvent_Args_STRUCT_SIZE: usize =
+    PJRT_Device_CreateAsyncTrackingEvent_Args::SIZE;
+pub(crate) const PJRT_AsyncTrackingEvent_Destroy_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncTrackingEvent_Destroy_Args::SIZE;
+pub(crate) const PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args_STRUCT_SIZE: usize =
+    PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args::SIZE;
+pub(crate) const PJRT_ShapeSpec_STRUCT_SIZE: usize = PJRT_ShapeSpec::SIZE;
+pub(crate) const PJRT_Client_CreateBuffersForAsyncHostToDevice_Args_STRUCT_SIZE: usize =
+    PJRT_Client_CreateBuffersForAsyncHostToDevice_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_Destroy_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_Destroy_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_TransferData_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_TransferData_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_Device_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_Device_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args::SIZE;
+pub(crate) const PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args_STRUCT_SIZE: usize =
+    PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args::SIZE;
+
 // Published `*_STRUCT_SIZE` constants from `pjrt_c_api_{gpu,ffi}_extension.h` and `xla/ffi/api/c_api.h`.
 // Each entry below is verified against the C compiler in `rime-pjrt-client/build.rs`.
 pub(crate) const PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE: usize =
@@ -3325,8 +3780,152 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
             XLA_FFI_Future_Create XLA_FFI_Future_SetAvailable XLA_FFI_Future_SetError XLA_FFI_RunId_Get
             XLA_FFI_DeviceOrdinal_Get XLA_FFI_InvokeContext_FindExtension XLA_FFI_CustomOptions_Get
         }
+        PJRT_Client_Load_Args {
+            struct_size extension_start client executable compile_options compile_options_size loaded_executable
+        }
+        PJRT_Executable_GetCompileOptions_Args {
+            struct_size extension_start executable serialized_bytes serialized_bytes_size serialized_compile_options
+            serialized_compile_options_deleter
+        }
+        PJRT_Client_CreateErrorBuffer_Args {
+            struct_size extension_start client error_code error_message error_message_size shape_dims shape_num_dims
+            shape_element_type shape_layout memory buffer payload num_payload device_layout
+        }
+        PJRT_Client_CreateAliasBuffer_Args {
+            struct_size extension_start client memory shape_dims shape_num_dims shape_element_type shape_layout
+            alias_buffer fulfill_alias_buffer_cb
+        }
+        PJRT_Client_FulfillAliasBuffer_Args {
+            struct_size extension_start client buffer status_code error_message error_message_size
+            fulfill_alias_buffer_cb
+        }
+        PJRT_Buffer_CopyRawToHostFuture_Callback_Args {
+            struct_size callback_data error_code error_message error_message_size dst
+        }
+        PJRT_Buffer_CopyRawToHostFuture_Args {
+            struct_size extension_start buffer offset transfer_size event callback_data future_ready_callback
+        }
+        PJRT_Buffer_DonateWithControlDependency_Callback_Args {
+            struct_size callback_data error_code error_message error_message_size
+        }
+        PJRT_Buffer_DonateWithControlDependency_Args {
+            struct_size extension_start buffer callback_data dependency_ready_callback out_buffer
+        }
+        PJRT_Device_PoisonExecution_Args {
+            struct_size extension_start device launch_id error_code error_message error_message_size poisoned payload
+            num_payload
+        }
+        PJRT_Device_CreateAsyncTrackingEvent_Args {
+            struct_size extension_start device description description_size event
+        }
+        PJRT_AsyncTrackingEvent_Destroy_Args { struct_size extension_start event }
+        PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args {
+            struct_size extension_start topology memory_space_kind_id dims num_dims element_type layout
+            serialized_shape serialized_shape_size serialized_shape_deleter
+        }
+        PJRT_ShapeSpec { struct_size extension_start dims num_dims element_type }
+        PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+            struct_size extension_start client shape_specs num_shape_specs device_layouts num_device_layouts memory
+            transfer_manager
+        }
+        PJRT_AsyncHostToDeviceTransferManager_Destroy_Args { struct_size extension_start transfer_manager }
+        PJRT_AsyncHostToDeviceTransferManager_TransferData_Args {
+            struct_size extension_start transfer_manager buffer_index data offset transfer_size is_last_transfer
+            done_with_h2d_transfer
+        }
+        PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args {
+            struct_size extension_start transfer_manager buffer_index data shape_dims shape_num_dims shape_element_type
+            shape_layout done_with_h2d_transfer
+        }
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            struct_size extension_start transfer_manager buffer_index buffer_out
+        }
+        PJRT_AsyncHostToDeviceTransferManager_Device_Args {
+            struct_size extension_start transfer_manager device_out
+        }
+        PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args {
+            struct_size extension_start transfer_manager buffer_count
+        }
+        PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args {
+            struct_size extension_start transfer_manager buffer_index buffer_size
+        }
+        PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+            struct_size extension_start transfer_manager buffer_index error_code error_message error_message_size
+        }
+        PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args {
+            struct_size extension_start transfer_manager transfer_metadata num_metadata
+        }
     };
     entries.extend([
+        ("PJRT_Client_Load_Args_STRUCT_SIZE", PJRT_Client_Load_Args_STRUCT_SIZE),
+        ("PJRT_Executable_GetCompileOptions_Args_STRUCT_SIZE", PJRT_Executable_GetCompileOptions_Args_STRUCT_SIZE),
+        ("PJRT_Client_CreateErrorBuffer_Args_STRUCT_SIZE", PJRT_Client_CreateErrorBuffer_Args_STRUCT_SIZE),
+        ("PJRT_Client_CreateAliasBuffer_Args_STRUCT_SIZE", PJRT_Client_CreateAliasBuffer_Args_STRUCT_SIZE),
+        ("PJRT_Client_FulfillAliasBuffer_Args_STRUCT_SIZE", PJRT_Client_FulfillAliasBuffer_Args_STRUCT_SIZE),
+        (
+            "PJRT_Buffer_CopyRawToHostFuture_Callback_Args_STRUCT_SIZE",
+            PJRT_Buffer_CopyRawToHostFuture_Callback_Args_STRUCT_SIZE,
+        ),
+        ("PJRT_Buffer_CopyRawToHostFuture_Args_STRUCT_SIZE", PJRT_Buffer_CopyRawToHostFuture_Args_STRUCT_SIZE),
+        (
+            "PJRT_Buffer_DonateWithControlDependency_Callback_Args_STRUCT_SIZE",
+            PJRT_Buffer_DonateWithControlDependency_Callback_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_Buffer_DonateWithControlDependency_Args_STRUCT_SIZE",
+            PJRT_Buffer_DonateWithControlDependency_Args_STRUCT_SIZE,
+        ),
+        ("PJRT_Device_PoisonExecution_Args_STRUCT_SIZE", PJRT_Device_PoisonExecution_Args_STRUCT_SIZE),
+        (
+            "PJRT_Device_CreateAsyncTrackingEvent_Args_STRUCT_SIZE",
+            PJRT_Device_CreateAsyncTrackingEvent_Args_STRUCT_SIZE,
+        ),
+        ("PJRT_AsyncTrackingEvent_Destroy_Args_STRUCT_SIZE", PJRT_AsyncTrackingEvent_Destroy_Args_STRUCT_SIZE),
+        (
+            "PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args_STRUCT_SIZE",
+            PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args_STRUCT_SIZE,
+        ),
+        ("PJRT_ShapeSpec_STRUCT_SIZE", PJRT_ShapeSpec_STRUCT_SIZE),
+        (
+            "PJRT_Client_CreateBuffersForAsyncHostToDevice_Args_STRUCT_SIZE",
+            PJRT_Client_CreateBuffersForAsyncHostToDevice_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_Destroy_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_Destroy_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_TransferData_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_TransferData_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_Device_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_Device_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args_STRUCT_SIZE,
+        ),
+        (
+            "PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args_STRUCT_SIZE",
+            PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args_STRUCT_SIZE,
+        ),
         ("PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE", PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE),
         ("PJRT_Gpu_Custom_Call_STRUCT_SIZE", PJRT_Gpu_Custom_Call_STRUCT_SIZE),
         ("PJRT_FFI_Type_Register_Args_STRUCT_SIZE", PJRT_FFI_Type_Register_Args_STRUCT_SIZE),

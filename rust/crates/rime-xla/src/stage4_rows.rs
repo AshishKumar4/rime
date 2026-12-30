@@ -330,6 +330,8 @@ pub struct BlockQuantizePlanOpts {
     pub scale_group_blocks: u32,
     pub slices: Vec<u8>,
     pub slice_planes: bool,
+    pub per_row_46_mae: bool,
+    pub row_width_hint: u32,
 }
 
 impl Default for BlockQuantizePlanOpts {
@@ -342,6 +344,8 @@ impl Default for BlockQuantizePlanOpts {
             scale_group_blocks: 1,
             slices: Vec::new(),
             slice_planes: false,
+            per_row_46_mae: false,
+            row_width_hint: 0,
         }
     }
 }
@@ -679,7 +683,8 @@ impl Stage4RowsPlan {
                         kept_dtype: opts.kept_dtype,
                         scale_group_blocks: opts.scale_group_blocks,
                         prologue: block_quantize_price_opts(opts.prologue.as_ref(), rows, cols)
-                            .with_batch_and_slices(batch, &opts.slices),
+                            .with_batch_and_slices(batch, &opts.slices)
+                            .with_per_row_46(opts.per_row_46_mae, opts.row_width_hint),
                     },
                     rows,
                     cols,
@@ -905,6 +910,8 @@ impl Stage4RowsPlan {
                     scale_group_blocks: opts.scale_group_blocks,
                     slices: opts.slices.as_slice(),
                     slice_planes: opts.slice_planes,
+                    per_row_46_mae: opts.per_row_46_mae,
+                    row_width_hint: opts.row_width_hint,
                 },
             ),
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
@@ -977,8 +984,9 @@ impl Stage4RowsPlan {
                 }
             }
             Self::BlockQuantize { spec, tensor_scale_bits, opts } => {
-                let needs_scalar =
-                    matches!(spec.format, BlockQuantFormat::NvFp4) && !spec.dynamic_tensor_scale;
+                let needs_scalar = matches!(spec.format, BlockQuantFormat::NvFp4)
+                    && !spec.dynamic_tensor_scale
+                    && !opts.per_row_46_mae;
                 if tensor_scale_bits.is_some() != needs_scalar {
                     return Err(
                         "BlockQuantize tensor_scale presence disagrees with format/dynamic_tensor_scale".into(),
@@ -1341,7 +1349,7 @@ impl Stage4RowsPlan {
             Self::BlockQuantize { spec, tensor_scale_bits, opts } => {
                 let BlockQuantizePlanOpts {
                     prologue, input_parts, decoded_dtype, kept_dtype,
-                    scale_group_blocks, slices, slice_planes,
+                    scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
                 } = opts;
                 out.push(TAG_BLOCK_QUANTIZE);
                 write_wire(&mut out, &spec.io_dtype)?;
@@ -1355,6 +1363,11 @@ impl Stage4RowsPlan {
                 if *slice_planes && !has_slices {
                     return Err(XlaError::Wire(
                         "BlockQuantize slice_planes requires non-empty slices".into(),
+                    ));
+                }
+                if *per_row_46_mae && (*slice_planes || has_slices) {
+                    return Err(XlaError::Wire(
+                        "BlockQuantize per_row_46_mae is incompatible with slices".into(),
                     ));
                 }
                 let ext_flags = pack_flags_u8(&[
@@ -1376,6 +1389,7 @@ impl Stage4RowsPlan {
                     spec.accurate,
                     spec.uses_pdl,
                     has_ext,
+                    *per_row_46_mae,
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
                 write_wire(&mut out, &tensor_scale_bits.is_some())?;
@@ -1408,6 +1422,9 @@ impl Stage4RowsPlan {
                         write_wire(&mut out, &n)?;
                         out.extend_from_slice(slices);
                     }
+                }
+                if *per_row_46_mae {
+                    write_wire(&mut out, row_width_hint)?;
                 }
             }
             Self::TopKMask { spec } => {
@@ -1914,7 +1931,7 @@ impl Stage4RowsPlan {
             TAG_BLOCK_QUANTIZE => {
                 let io_dtype: ReductionIoDType = cur.read_wire()?;
                 let format: BlockQuantFormat = cur.read_wire()?;
-                let flags = cur.read_flags_u8(7, "BlockQuantize")?;
+                let flags = cur.read_flags_u8(8, "BlockQuantize")?;
                 let threads_per_block = cur.read_u32()?;
                 let has_tscale = cur.read_bool()?;
                 let tensor_scale_bits = if has_tscale {
@@ -1980,7 +1997,16 @@ impl Stage4RowsPlan {
                         (0u8, None, None, 1u32, None, None, 1u32, Vec::new(), false)
                     };
                 let dynamic_tensor_scale = (ext_flags & (1 << 4)) != 0;
-                let needs_scalar = matches!(format, BlockQuantFormat::NvFp4) && !dynamic_tensor_scale;
+                let per_row_46_mae = (flags & (1 << 7)) != 0;
+                let row_width_hint = if per_row_46_mae { cur.read_u32()? } else { 0u32 };
+                if per_row_46_mae && (slice_planes || !slices.is_empty()) {
+                    return Err(XlaError::Wire(
+                        "non-canonical BlockQuantize per_row_46_mae with slices".into(),
+                    ));
+                }
+                let needs_scalar = matches!(format, BlockQuantFormat::NvFp4)
+                    && !dynamic_tensor_scale
+                    && !per_row_46_mae;
                 if has_tscale != needs_scalar {
                     return Err(XlaError::Wire(
                         "BlockQuantize tensor_scale presence disagrees with format/dynamic_tensor_scale".into(),
@@ -2008,7 +2034,7 @@ impl Stage4RowsPlan {
                     tensor_scale_bits,
                     opts: BlockQuantizePlanOpts {
                         prologue, input_parts, decoded_dtype, kept_dtype,
-                        scale_group_blocks, slices, slice_planes,
+                        scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
                     },
                 }
             }
@@ -3053,8 +3079,9 @@ fn build_rows_plan(
                 None => None,
             };
             let dynamic_tensor_scale = attrs.take_bool("dynamic_tensor_scale", false)?;
-            let tensor_scale_bits = match (format, dynamic_tensor_scale) {
-                (BlockQuantFormat::NvFp4, false) => {
+            let per_row_46_mae = attrs.take_bool("per_row_46_mae", false)?;
+            let tensor_scale_bits = match (format, dynamic_tensor_scale, per_row_46_mae) {
+                (BlockQuantFormat::NvFp4, false, false) => {
                     Some(attrs.take_req_f32("tensor_scale")?.to_bits())
                 }
                 _ => None,
@@ -3111,6 +3138,17 @@ fn build_rows_plan(
                 }
             };
             let slice_planes = attrs.take_bool("slice_planes", false)?;
+            let row_width_hint = if per_row_46_mae {
+                let parts_u64 = u64::from(input_parts.max(1));
+                req.operands
+                    .first()
+                    .and_then(|t| t.dims.get(1).copied())
+                    .filter(|&w| w > 0 && w.is_multiple_of(parts_u64))
+                    .and_then(|w| u32::try_from(w / parts_u64).ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
                     target_sm,
@@ -3133,7 +3171,7 @@ fn build_rows_plan(
                 tensor_scale_bits,
                 opts: BlockQuantizePlanOpts {
                     prologue, input_parts, decoded_dtype, kept_dtype,
-                    scale_group_blocks, slices, slice_planes,
+                    scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
                 },
             }
         }
@@ -5201,6 +5239,21 @@ mod tests {
             ],
         );
         assert_ne!(bq_planes.entry_symbol, bq_slices.entry_symbol);
+        // Per-row 4/6 MAE NVFP4 plan & compile (3 results: codes, scales, row_scales; no tensor_scale).
+        let bq_pr46 = plan_and_compile(
+            COMPOSITE_BLOCK_QUANTIZE,
+            vec![tensor(Dtype::Bf16, &[16, 64], false)],
+            vec![
+                tensor(Dtype::U8, &[16, 32], false),
+                tensor(Dtype::F8E4M3Fn, &[16, 4], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            vec![
+                ("format", AttrValue::Str("nvfp4".into())),
+                ("per_row_46_mae", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(bq_pr46.entry_symbol.starts_with("rime_rows_bquant_nvfp4_pr46_"));
         // Non-canonical empty BlockQuantize extension trailer (bit 6 set with ext_flags=0, rounded=0) rejected.
         let mut bad_bq_ext = bq_v4_bytes;
         bad_bq_ext[21] |= 1 << 6;
@@ -5451,6 +5504,19 @@ mod tests {
                 spec: bq_mxfp8_spec(),
                 tensor_scale_bits: None,
                 opts: BlockQuantizePlanOpts::default(),
+            },
+            Stage4RowsPlan::BlockQuantize {
+                spec: BlockQuantizeSpec {
+                    format: BlockQuantFormat::NvFp4,
+                    tiled_scales: false,
+                    ..bq_mxfp8_spec()
+                },
+                tensor_scale_bits: None,
+                opts: BlockQuantizePlanOpts {
+                    per_row_46_mae: true,
+                    row_width_hint: 2304,
+                    ..Default::default()
+                },
             },
             Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {

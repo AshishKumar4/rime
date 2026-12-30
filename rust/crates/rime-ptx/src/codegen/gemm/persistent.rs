@@ -566,24 +566,37 @@ pub(crate) fn emit_load_b_part(body: &mut Vec<String>, b_parts: u8, tma: bool, n
     }
 }
 
-/// Whether a request takes B in `b_parts` parts (`Stage4GemmSpec::b_parts`): one, or a gated pair's two halves,
-/// its gates' and its values', each read as stored (`b_read`, a program reading B, none) at no input scale.
+/// Whether a request takes B in `b_parts` parts (`Stage4GemmSpec::b_parts`): one, a gated pair's two
+/// halves (unscaled or weight-only grouped), or two side-by-side block-scaled grouped banks written
+/// to `[M, 2I]` (`epilogue == Plain`, Blackwell `tcgen05`).
 pub(crate) fn parts_taken(b_parts: u8, req: GemmPlanRequest, b_read: bool) -> bool {
     b_parts == 1
         || (b_parts == 2
-            && req.epilogue.is_gated_packed()
-            && (matches!(req.scale_mode, GemmScaleMode::None)
-                || (matches!(req.kind, GemmKernelKind::GroupedGmm) && req.scale_mode.is_weight_only()))
-            && !b_read)
+            && !b_read
+            && ((req.epilogue.is_gated_packed()
+                && (matches!(req.scale_mode, GemmScaleMode::None)
+                    || (matches!(req.kind, GemmKernelKind::GroupedGmm)
+                        && req.scale_mode.is_weight_only())))
+                || (matches!(req.kind, GemmKernelKind::GroupedGmm)
+                    && matches!(req.epilogue, GemmEpilogue::Plain)
+                    && matches!(
+                        req.scale_mode,
+                        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+                    ))))
 }
 
 /// Sets `%r_ldo`, the output's columns, from `%r_N`, the product's: half of them for a gated pair (`gated`), all
-/// else. Where B lies in two parts (`b_parts == 2`, a gated pair's halves apart) `p_n` is a part's rows, the output's
-/// columns: `%r_N` becomes the product's, twice them.
+/// else. Where B lies in two parts (`b_parts == 2`), `p_n` is one part's rows (`I`), so `%r_N` becomes `2 * I`,
+/// while `%r_ldo` is `I` for a gated pair and `2 * I` for a plain two-part product.
 pub(crate) fn emit_gated_rows(body: &mut Vec<String>, gated: bool, b_parts: u8) {
     if b_parts == 2 {
-        body.push("mov.u32 %r_ldo, %r_N;".into());
-        body.push("shl.b32 %r_N, %r_N, 1;".into());
+        if gated {
+            body.push("mov.u32 %r_ldo, %r_N;".into());
+            body.push("shl.b32 %r_N, %r_N, 1;".into());
+        } else {
+            body.push("shl.b32 %r_N, %r_N, 1;".into());
+            body.push("mov.u32 %r_ldo, %r_N;".into());
+        }
     } else if gated {
         body.push("shr.u32 %r_ldo, %r_N, 1;".into());
     } else {
@@ -1385,8 +1398,8 @@ fn build_stage4_gemm_abi_and_params(
     let groups = DimConstraint::Fixed(1);
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M, N_out]`.
-        let rows = Extent { arg: 0, dim: 0, div: slice_div };
-        let cols = Extent { arg: 1, dim: b_n_dim, div: halved * slice_div };
+        let rows = Extent::divided(0, 0, slice_div);
+        let cols = Extent::divided(1, b_n_dim, halved * slice_div);
         hooked.declare_epilogue(
             &mut declared,
             Extents { rows, cols, groups },

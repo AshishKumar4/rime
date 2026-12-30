@@ -5114,7 +5114,7 @@ mod tests {
 
     #[test]
     fn extended_rows_mhc_row_map_block_quant_and_table_mixed_sources_emulator_witnesses() {
-        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Program, Unary};
 
         let sm = TargetSm::Sm100a;
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
@@ -5731,6 +5731,326 @@ mod tests {
                 assert!(kept_out[16..].iter().all(|&v| v == 1.0), "row 1 kept={:?}", &kept_out[16..]);
                 assert_ne!(live_res.buffers[3][1], 0, "row 1 scale must be nonzero for x+1=1.0");
                 assert!(live_res.buffers[2][8..16].iter().all(|&b| b != 0), "row 1 codes must encode 1.0");
+
+                // Per-row 4/6 MAE NVFP4 witness (plain cached + uncached + NaN propagation + 2-part
+                // prologue with row-indexed gamma side) against exact scalar reference.
+                let pr46_ref = |x: &[f32], rows: usize, cols: usize| -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+                    let e2m1_rt = |v: f32| -> (u8, f32) {
+                        let a = v.abs();
+                        let code: u8 = if a <= 0.25 { 0 } else if a < 0.75 { 1 }
+                            else if a <= 1.25 { 2 } else if a < 1.75 { 3 }
+                            else if a <= 2.5 { 4 } else if a < 3.5 { 5 }
+                            else if a <= 5.0 { 6 } else { 7 };
+                        let val = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][code as usize];
+                        let sign = (v.to_bits() >> 31) as u8;
+                        (code | (sign << 3), if sign != 0 { -val } else { val })
+                    };
+                    let mut codes = vec![0u8; rows * (cols / 2)];
+                    let mut scales = vec![0u8; rows * (cols / 16)];
+                    let mut rscales = vec![0f32; rows];
+                    for r in 0..rows {
+                        let row = &x[r * cols..(r + 1) * cols];
+                        let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                        let outer = amax * (1.0f32 / 1536.0f32);
+                        rscales[r] = outer;
+                        let enc = if amax > 0.0 { (1536.0f32 / amax).min(f32::MAX) } else { 0.0 };
+                        let dec = if amax > 0.0 { 1.0f32 / enc } else { 1.0 };
+                        for b in 0..(cols / 16) {
+                            let blk = &row[b * 16..(b + 1) * 16];
+                            let bmax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                            let eval = |fac: f32| -> ([u8; 8], u8, f32) {
+                                let sb = f32_to_e4m3fn_satfinite((bmax * (enc * fac)).min(448.0));
+                                let sf = e4m3fn_to_f32(sb);
+                                let den = sf * dec;
+                                let inv = if den > 0.0 { (1.0f32 / den).min(f32::MAX) } else { 0.0 };
+                                let mut pk = [0u8; 8];
+                                let mut errs = [0f32; 16];
+                                for i in 0..16 {
+                                    let sc = if den > 0.0 { blk[i] * inv } else { 0.0 };
+                                    let (nib, q) = e2m1_rt(sc);
+                                    if i & 1 == 0 { pk[i / 2] = nib; } else { pk[i / 2] |= nib << 4; }
+                                    errs[i] = ((q * sf) * outer - blk[i]).abs();
+                                }
+                                let mut sum = errs.to_vec();
+                                while sum.len() > 1 {
+                                    sum = sum.chunks(2).map(|c| c[0] + c[1]).collect();
+                                }
+                                (pk, sb, sum[0])
+                            };
+                            let (p6, s6, e6) = eval(1.0f32 / 6.0f32);
+                            let (p4, s4, e4) = eval(0.25f32);
+                            let (pk, sb) = if e4 < e6 { (p4, s4) } else { (p6, s6) };
+                            codes[r * (cols / 2) + b * 8..r * (cols / 2) + (b + 1) * 8].copy_from_slice(&pk);
+                            scales[r * (cols / 16) + b] = sb;
+                        }
+                    }
+                    (codes, scales, rscales)
+                };
+                let pr_rows = 3usize;
+                let pr_spec = BlockQuantizeSpec {
+                    format: BlockQuantFormat::NvFp4,
+                    io_dtype: ReductionIoDType::Bf16,
+                    accurate: false,
+                    threads_per_block: 64,
+                    ..base_bq
+                };
+                // Cover all 3 runtime paths at 64t: register-resident `L_FAST` (`D=64 <= 1024`),
+                // SMEM-cached slow path (`D=1056 > 1024`, `hint=1056`), and uncached two-pass
+                // slow path (`D=1056 > 1024`, `hint=0`), including NaN propagation on each.
+                for (c_width, hint, expect_smem) in [
+                    (64usize, 64u32, 16u32),
+                    (1056usize, 1056u32, 16 + 1056 * 4),
+                    (1056usize, 0u32, 16u32),
+                ] {
+                    let mut pr_x = vec![0f32; pr_rows * c_width];
+                    for c in 0..c_width {
+                        pr_x[c] = bf16_to_f32(f32_to_bf16(if c < 16 {
+                            ((c as f32) - 7.5) * 0.45
+                        } else if c < 32 {
+                            if c == 16 { 4.0 } else { ((c % 5) as f32 - 2.0) * 0.35 }
+                        } else {
+                            (((c * 13 + 7) % 29) as f32 - 14.0) * 0.19
+                        }));
+                        pr_x[2 * c_width + c] = bf16_to_f32(f32_to_bf16((((c * 17 + 3) % 23) as f32 - 11.0) * 0.25));
+                    }
+                    let (want_c, want_s, want_r) = pr46_ref(&pr_x, pr_rows, c_width);
+                    let k_pr = emit_block_quantize_ptx_with_options(
+                        pr_spec,
+                        BlockQuantizeOptions { per_row_46_mae: true, row_width_hint: hint, ..Default::default() },
+                        f,
+                    )
+                    .unwrap();
+                    audit_kernel_ir(&k_pr.module.kernels[0]).unwrap();
+                    assert_eq!(k_pr.smem_bytes, expect_smem, "per_row_46_mae D={c_width} hint={hint} smem mismatch");
+                    let run_pr = |data: &[f32]| {
+                        run_ptx_grid(
+                            &k_pr.ptx_text,
+                            [pr_rows as u32, 1],
+                            k_pr.threads_per_block,
+                            k_pr.smem_bytes,
+                            &[
+                                ("p_x", ParamVal::Buf(0)),
+                                ("p_codes", ParamVal::Buf(1)),
+                                ("p_scales", ParamVal::Buf(2)),
+                                ("p_row_scales", ParamVal::Buf(3)),
+                                ("p_rows", ParamVal::U32(pr_rows as u32)),
+                                ("p_cols", ParamVal::U32(c_width as u32)),
+                            ],
+                            vec![
+                                bf16_bytes(data),
+                                vec![0u8; pr_rows * (c_width / 2)],
+                                vec![0u8; pr_rows * (c_width / 16)],
+                                vec![0u8; pr_rows * 4],
+                            ],
+                        )
+                    };
+                    let pr_res = run_pr(&pr_x);
+                    assert_eq!(read_f32s(&pr_res.buffers[3]), want_r, "per_row_46_mae D={c_width} hint={hint} row_scales mismatch");
+                    assert_eq!(pr_res.buffers[2], want_s, "per_row_46_mae D={c_width} hint={hint} scales mismatch");
+                    assert_eq!(pr_res.buffers[1], want_c, "per_row_46_mae D={c_width} hint={hint} codes mismatch");
+                    let mut nan_x = pr_x.clone();
+                    nan_x[c_width + 5] = f32::NAN;
+                    let nan_res = run_pr(&nan_x);
+                    assert!(read_f32s(&nan_res.buffers[3])[1].is_nan(), "per_row_46_mae D={c_width} hint={hint} must propagate NaN");
+                    assert_eq!(nan_res.buffers[2][c_width / 16], 0x7f, "per_row_46_mae D={c_width} hint={hint} NaN block scale must be E4M3 NaN");
+                }
+                let pr_cols = 64usize;
+                // 2-part prologue (`(gate * up) * gamma[row] -> bf16`) fused with per_row_46_mae.
+                let mul_gamma_pro = {
+                    let mut b = Builder::new(2);
+                    let g = b.lane(0).unwrap();
+                    let u = b.lane(1).unwrap();
+                    let gs = b.declare(HookDtype::F32, Index::ROW).unwrap();
+                    let gv = b.read(gs).unwrap();
+                    let gu = b.binary(Binary::Mul, g, u).unwrap();
+                    let y = b.binary(Binary::Mul, gu, gv).unwrap();
+                    b.output(y, HookDtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let gammas = vec![0.75f32, 0.0, 1.25];
+                let mut pr2_in = vec![0f32; pr_rows * 2 * pr_cols];
+                let mut pr2_exp = vec![0f32; pr_rows * pr_cols];
+                for r in 0..pr_rows {
+                    for c in 0..pr_cols {
+                        let g = bf16_to_f32(f32_to_bf16((((r * 19 + c * 7 + 1) % 17) as f32 - 8.0) * 0.25));
+                        let u = bf16_to_f32(f32_to_bf16((((r * 11 + c * 5 + 3) % 13) as f32 - 6.0) * 0.25));
+                        pr2_in[r * 2 * pr_cols + c] = g;
+                        pr2_in[r * 2 * pr_cols + pr_cols + c] = u;
+                        pr2_exp[r * pr_cols + c] = bf16_to_f32(f32_to_bf16((g * u) * gammas[r]));
+                    }
+                }
+                let (want2_c, want2_s, want2_r) = pr46_ref(&pr2_exp, pr_rows, pr_cols);
+                let pr2_opts = BlockQuantizeOptions {
+                    prologue: Some(&mul_gamma_pro),
+                    input_parts: 2,
+                    per_row_46_mae: true,
+                    row_width_hint: pr_cols as u32,
+                    ..Default::default()
+                };
+                let k_pr2 = emit_block_quantize_ptx_with_options(pr_spec, pr2_opts, f).unwrap();
+                let k_pr2_acc = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec { accurate: true, ..pr_spec },
+                    pr2_opts,
+                    f,
+                )
+                .unwrap();
+                assert_ne!(
+                    k_pr2.module.kernels[0].name, k_pr2_acc.module.kernels[0].name,
+                    "per_row_46_mae accurate flag must disambiguate prologue symbol keys"
+                );
+                audit_kernel_ir(&k_pr2.module.kernels[0]).unwrap();
+                let pr2_res = run_ptx_grid(
+                    &k_pr2.ptx_text,
+                    [pr_rows as u32, 1],
+                    k_pr2.threads_per_block,
+                    k_pr2.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_hook_a0", ParamVal::Buf(1)),
+                        ("p_codes", ParamVal::Buf(2)),
+                        ("p_scales", ParamVal::Buf(3)),
+                        ("p_row_scales", ParamVal::Buf(4)),
+                        ("p_rows", ParamVal::U32(pr_rows as u32)),
+                        ("p_cols", ParamVal::U32(pr_cols as u32)),
+                    ],
+                    vec![
+                        bf16_bytes(&pr2_in),
+                        f32_bytes(&gammas),
+                        vec![0u8; pr_rows * (pr_cols / 2)],
+                        vec![0u8; pr_rows * (pr_cols / 16)],
+                        vec![0u8; pr_rows * 4],
+                    ],
+                );
+                assert_eq!(read_f32s(&pr2_res.buffers[4]), want2_r, "per_row_46_mae prologue row_scales mismatch");
+                assert_eq!(pr2_res.buffers[3], want2_s, "per_row_46_mae prologue scales mismatch");
+                assert_eq!(pr2_res.buffers[2], want2_c, "per_row_46_mae prologue codes mismatch");
+
+                // Register-resident 1-thread-per-block fast path (`L_FAST`) vs unaligned slow
+                // fallback (`BufFrom(0, pad)`) bit-exact parity for BF16 (`D=1152`, 2-part + row
+                // side + `keep_activation`) and F32 (`D=32`, 2-part + `keep_activation`).
+                let check_pr_kept = |io_dt: ReductionIoDType,
+                                     tpb: u32,
+                                     pro: &Program,
+                                     rows: usize,
+                                     cols: usize,
+                                     in_bytes: Vec<u8>,
+                                     side_bytes: Option<Vec<u8>>,
+                                     exp: &[f32],
+                                     exp_bytes: Vec<u8>,
+                                     unalign_pad: usize| {
+                    let (want_c, want_s, want_r) = pr46_ref(exp, rows, cols);
+                    let k = emit_block_quantize_ptx_with_options(
+                        BlockQuantizeSpec {
+                            format: BlockQuantFormat::NvFp4,
+                            io_dtype: io_dt,
+                            keep_activation: true,
+                            accurate: false,
+                            threads_per_block: tpb,
+                            ..base_bq
+                        },
+                        BlockQuantizeOptions {
+                            prologue: Some(pro),
+                            input_parts: 2,
+                            per_row_46_mae: true,
+                            row_width_hint: cols as u32,
+                            ..Default::default()
+                        },
+                        f,
+                    )
+                    .unwrap();
+                    audit_kernel_ir(&k.module.kernels[0]).unwrap();
+                    assert_eq!(k.smem_bytes, 16, "register-resident per_row_46_mae must use 0 cache SMEM");
+                    let run = |pad: usize| {
+                        let mut x_buf = vec![0u8; pad];
+                        x_buf.extend_from_slice(&in_bytes);
+                        let mut params = vec![(
+                            "p_x",
+                            if pad > 0 { ParamVal::BufFrom(0, pad) } else { ParamVal::Buf(0) },
+                        )];
+                        let mut bufs = vec![x_buf];
+                        if let Some(sb) = side_bytes.as_ref() {
+                            params.push(("p_hook_a0", ParamVal::Buf(bufs.len())));
+                            bufs.push(sb.clone());
+                        }
+                        let base_out = bufs.len();
+                        for (name, len) in [
+                            ("p_codes", rows * (cols / 2)),
+                            ("p_scales", rows * (cols / 16)),
+                            ("p_row_scales", rows * 4),
+                            ("p_kept", rows * cols * (io_dt.element_bytes() as usize)),
+                        ] {
+                            params.push((name, ParamVal::Buf(bufs.len())));
+                            bufs.push(vec![0u8; len]);
+                        }
+                        params.extend([
+                            ("p_rows", ParamVal::U32(rows as u32)),
+                            ("p_cols", ParamVal::U32(cols as u32)),
+                        ]);
+                        let res = run_ptx_grid(&k.ptx_text, [rows as u32, 1], k.threads_per_block, k.smem_bytes, &params, bufs);
+                        (base_out, res.buffers)
+                    };
+                    let (o, fast) = run(0);
+                    let (_, slow) = run(unalign_pad);
+                    assert_eq!(read_f32s(&fast[o + 2]), want_r, "fast per_row_46_mae row_scales mismatch");
+                    assert_eq!(fast[o + 1], want_s, "fast per_row_46_mae scales mismatch");
+                    assert_eq!(fast[o], want_c, "fast per_row_46_mae codes mismatch");
+                    assert_eq!(fast[o + 3], exp_bytes, "fast per_row_46_mae kept mismatch");
+                    for idx in o..o + 4 {
+                        assert_eq!(fast[idx], slow[idx], "fast vs slow per_row_46_mae buf[{idx}] parity mismatch");
+                    }
+                };
+                let (w_rows, w_cols) = (2usize, 1152usize);
+                let w_gammas = vec![0.875f32, 1.125f32];
+                let mut w_in = vec![0f32; w_rows * 2 * w_cols];
+                let mut w_exp = vec![0f32; w_rows * w_cols];
+                for r in 0..w_rows {
+                    for c in 0..w_cols {
+                        let g = bf16_to_f32(f32_to_bf16((((r * 31 + c * 13 + 5) % 29) as f32 - 14.0) * 0.2));
+                        let u = bf16_to_f32(f32_to_bf16((((r * 17 + c * 7 + 3) % 23) as f32 - 11.0) * 0.2));
+                        w_in[r * 2 * w_cols + c] = g;
+                        w_in[r * 2 * w_cols + w_cols + c] = u;
+                        w_exp[r * w_cols + c] = bf16_to_f32(f32_to_bf16((g * u) * w_gammas[r]));
+                    }
+                }
+                check_pr_kept(
+                    ReductionIoDType::Bf16,
+                    128,
+                    &mul_gamma_pro,
+                    w_rows,
+                    w_cols,
+                    bf16_bytes(&w_in),
+                    Some(f32_bytes(&w_gammas)),
+                    &w_exp,
+                    bf16_bytes(&w_exp),
+                    2,
+                );
+                let f32_pro = {
+                    let mut b = Builder::new(2);
+                    let (g, u) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+                    let y = b.binary(Binary::Mul, g, u).unwrap();
+                    b.output(y, HookDtype::F32).unwrap();
+                    b.finish().unwrap()
+                };
+                let (f32_rows, f32_cols) = (2usize, 32usize);
+                let f32_in: Vec<f32> = (0..f32_rows * 2 * f32_cols).map(|i| ((i % 19) as f32 - 9.0) * 0.25).collect();
+                let mut f32_exp = vec![0f32; f32_rows * f32_cols];
+                for r in 0..f32_rows {
+                    for c in 0..f32_cols {
+                        f32_exp[r * f32_cols + c] = f32_in[r * 2 * f32_cols + c] * f32_in[r * 2 * f32_cols + f32_cols + c];
+                    }
+                }
+                check_pr_kept(
+                    ReductionIoDType::F32,
+                    32,
+                    &f32_pro,
+                    f32_rows,
+                    f32_cols,
+                    f32_bytes(&f32_in),
+                    None,
+                    &f32_exp,
+                    f32_bytes(&f32_exp),
+                    4,
+                );
             }
         }
 
