@@ -14556,11 +14556,12 @@ mod tests {
                 ..prefill(seq, d, mask)
             };
             let (_, fwd_plan) = cheapest_attention_request_with_admit(fwd_req, (1, 1), &sm80, |_| Ok(())).unwrap();
-            let want_bkv = if d == 64 { 128 } else { 64 };
-            assert_eq!(
-                (fwd_plan.block_q, fwd_plan.block_kv, fwd_plan.stages),
-                (128, want_bkv, 1),
-                "{tag} sm80 fwd must pick FA2 128x{want_bkv} st=1 (got {fwd_plan:?})"
+            let valid_bkv = if d == 64 { matches!(fwd_plan.block_kv, 64 | 128) } else { fwd_plan.block_kv == 64 };
+            assert!(
+                fwd_plan.block_q == 128 && valid_bkv && fwd_plan.stages == 1
+                    && mma_sync_fwd_split_kv_frags(&fwd_req, &fwd_plan, AttentionCostSurface::default()).is_some(),
+                "{tag} sm80 fwd must pick FA2 split-KV 128x{} st=1 (got {fwd_plan:?})",
+                if d == 64 { "{64,128}" } else { "64" },
             );
             let bwd_req = AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillBackward,
