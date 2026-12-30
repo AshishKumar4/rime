@@ -21359,6 +21359,7 @@ mod tests {
                 );
             }
         }
+    }
 
     #[test]
     fn fused_2slice_residual_nvfp4_sm100_k64_and_sm103_k96_end_to_end() {
