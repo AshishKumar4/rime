@@ -4670,7 +4670,7 @@ mod tests {
                         .find(|r| r.composite_name == "rime.gemm")
                         .unwrap_or_else(|| panic!("{tag}: omitted output_dtype U8 block-quant gemm must split norm: {plan:?}"));
                     assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{tag}");
-                    compile_b300_split_norm(&g, tag);
+                    compile_b300_split_norm_legality(&g, tag);
                 }
                 {
                     let mut g = Graph::default();
