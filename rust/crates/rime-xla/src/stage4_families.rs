@@ -5555,7 +5555,7 @@ mod tests {
             else {
                 panic!("expected Attention plan");
             };
-            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (64, 128, 4, 1, false) };
+            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (64, 128, 3, 1, false) };
             assert_eq!(
                 (abq, abkv, ast, actas, acg2),
                 want_auto,

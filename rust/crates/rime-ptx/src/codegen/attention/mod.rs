@@ -797,7 +797,7 @@ impl AttentionCodegenSpec {
             }
         } else if is_bwd && is_blackwell_dc && !self.uses_cta_group_2 {
             if bwd::blackwell_bwd_keys_first(self) {
-                let (_, kf_smem) = bwd::blackwell_bwd_keys_first_smem(
+                let kf_smem = bwd::blackwell_bwd_keys_first_smem(
                     self.head_cols(),
                     self.stages,
                     facts.max_smem_bytes,
@@ -14313,8 +14313,8 @@ pub(crate) mod tests {
             } else {
                 let k_asym = run_bwd6("Sm103a d128 asym_q_ring bwd", &mk6("rime_c6_bw_d128_asym", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, false);
                 assert_eq!(k_asym.smem_bytes, 230_400, "D=128 128x128 st=1 must use 230,400 B 2xQ+1xdO asymmetric ring");
-                let k_kf128 = run_bwd6("Sm103a d128 keys_first bwd", &mk6("rime_c6_bw_d128_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 4), false, bshd_out_only), 64, 128, 2, true);
-                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 231_424), "D=128 64x128 must use 512t 231,424 B Tcgen05KeysFirst");
+                let k_kf128 = run_bwd6("Sm103a d128 keys_first bwd", &mk6("rime_c6_bw_d128_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 128, 2, true);
+                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 231_424), "D=128 64x128 st=3 must use 512t 231,424 B Tcgen05KeysFirst");
                 run_fwd6("Sm103a d128 256x128 3k2v corr fwd", &mk6("rime_c6_bw_d128_2wg", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 2), false, bshd_surf), 256, 128, 128, 64, 1);
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 64, 64, 4, false);

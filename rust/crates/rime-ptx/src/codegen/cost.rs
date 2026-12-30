@@ -5319,7 +5319,7 @@ fn tf32_split_mult(dtype: MmaDType, surface: AttentionCostSurface) -> f64 {
 /// most tiles is the longest chain.
 #[cfg(test)]
 fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
-    let default_facts = NvidiaTargetFacts::for_sm(crate::codegen::ir::TargetSm::Sm100a).unwrap();
+    let default_facts = NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm100a).unwrap();
     attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), 0, default_facts).map(|(w, _)| w)
 }
 
@@ -5498,11 +5498,11 @@ fn attention_work_with_grid_waves(
     let not_in_regs_ops = if blackwell_not_in_regs { scores } else { 0.0 };
     let not_in_regs_tmem_bytes = if blackwell_not_in_regs { 8.0 * scores } else { 0.0 };
     work.exponentials = scores + part_ctas * walked * block_q * heads;
-    // Per-tile softmax + causal masking + `O` accumulator rescale (overlapped off Softmax ALU when `bw_corr_wg`).
-    let o_rescale_ops = if bw_corr_wg { 0.0 } else { parts * walked * block_q * part * heads };
+    // Per-tile softmax + causal masking + `O` accumulator rescale (overlapped onto Correction WG when `bw_corr_wg`,
+    // which still executes the hardware multiplies and adds an 8 B/row/tile `factors` SMEM write+read handoff).
     work.operations = 4.0 * scores
         + 3.0 * eff_cut * block_q * block_kv * heads
-        + o_rescale_ops
+        + parts * walked * block_q * part * heads
         + split_ops
         + sparse_ops
         + not_in_regs_ops;
@@ -5536,12 +5536,14 @@ fn attention_work_with_grid_waves(
     work.l2_bytes = staged + outputs + sparse_l2;
     // Each warpgroup's products read its queries, the keys and the values of a tile, and the probabilities each tile
     // hands over are written once and read by each other part.
+    let corr_factors_bytes = if bw_corr_wg { 8.0 * part_ctas * walked * block_q * heads } else { 0.0 };
     work.shared_bytes = staged
         + walked * (part_ctas * (block_q * head_cols + consumers * block_kv * head_cols) + parts * consumers * pv_k * part)
             * element
             * heads
         + if handed > 0.0 { (1.0 + handed) * walked * block_q * block_kv * element * heads } else { 0.0 }
-        + not_in_regs_tmem_bytes;
+        + not_in_regs_tmem_bytes
+        + corr_factors_bytes;
     work.kernels = 1.0;
     // Consumer warpgroups run in parallel (ping-ponging on the same SM), so each consumer's critical-path chain
     // executes `longest` iterations. On Hopper's overlapped pipeline (`stages >= 3` or `values_ring` at `stages >= 2`),
@@ -6486,7 +6488,7 @@ fn attention_launch_entries_with_grid(
                         req.makes.adds_query_grads,
                         req.makes.delta_of_output,
                     );
-                let (final_tmem, final_smem, eff_threads, asym_flag) = if let Some((_, kf_smem)) = bw_kf_smem {
+                let (final_tmem, final_smem, eff_threads, asym_flag) = if let Some(kf_smem) = bw_kf_smem {
                     (512, kf_smem, 512, false)
                 } else if bw_pair_3wg {
                     (base_tmem, plan.smem_bytes, 384, false)
@@ -6580,7 +6582,7 @@ fn attention_launch_entries_with_grid(
                     copies_per_tile,
                     wave_slots,
                     asym_flag,
-                    bw_kf_smem.map(|(st, _)| st),
+                    bw_kf_smem.map(|_| plan.stages),
                     bw_pair_3wg,
                 ) else {
                     return Ok(None);
@@ -6847,6 +6849,24 @@ fn rank_prefill_attention_tiles(
                 && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&tile, &plan, grid_z, surface, facts)?
             {
                 scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
+            }
+            // Also compete 3-stage `Tcgen05KeysFirst` (`64x128 D=128`, `231,424 B` exact) when stages are automatic
+            // so auto selection picks exact `stages = 3` without clipping an explicit `stages = 4` pin.
+            if is_bwd
+                && req.requested_stages == 0
+                && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && block_q == 64
+                && block_kv == 128
+                && req.head_dim == 128
+                && req.value_dim == 128
+                && req.dtype == MmaDType::Bf16
+            {
+                let st3_tile = AttentionPlanRequest { requested_stages: 3, ..tile };
+                if let Ok(plan) = effective_attention_plan(st3_tile, grid_z, surface, *facts)
+                    && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&st3_tile, &plan, grid_z, surface, facts)?
+                {
+                    scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
+                }
             }
             // Also compete the Ampere/Ada 4-warp 2-fragment split K-then-V single-stage candidate
             // (`128x128` at 49 KiB / `128x64` at 65 KiB) when stages are automatic.

@@ -1734,8 +1734,8 @@ ptxas: &Path, version: Version) -> Report {
                     ("fwd_corr_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 512),
                     ("fwd_corr_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 384),
                     ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
-                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 4), false, false, 0, 512),
-                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 4), false, true, 4, 512),
+                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, 0, 512),
+                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
                     ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, 0, 384),
                     ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, 0, 384),
                 ] {

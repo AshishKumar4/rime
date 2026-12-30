@@ -621,6 +621,7 @@ pub(crate) fn blackwell_bwd_keys_first_cfg(
         && head_cols == value_cols
         && matches!(head_cols, 64 | 128)
         && stages >= 2
+        && stages <= if head_cols == 128 { 3 } else { 4 }
         && packed_heads == 1
         && key_grads
         && query_grads
@@ -682,32 +683,31 @@ pub(super) fn blackwell_bwd_keys_first(spec: &AttentionCodegenSpec) -> bool {
     )
 }
 
-/// Derives `(kf_stages, total_smem_bytes)` for `Tcgen05KeysFirst` via `rime_cute::SmemStorage`
-/// (single source of truth across `to_isa_request_with_facts`, codegen, and `cost.rs`).
+/// Derives exact `total_smem_bytes` for `Tcgen05KeysFirst` at `stages` (never silently clipping an explicit
+/// stage pin) via `rime_cute::SmemStorage` (single source of truth across `to_isa_request_with_facts`,
+/// codegen, and `cost.rs`).
 pub(crate) fn blackwell_bwd_keys_first_smem(
     head_cols: u32,
-    requested_stages: u32,
+    stages: u32,
     max_smem_bytes: u32,
-) -> Option<(u32, u32)> {
+) -> Option<u32> {
+    let max_stages = if head_cols == 128 { 3 } else { 4 };
+    if stages < 2 || stages > max_stages {
+        return None;
+    }
     let k_bytes = align_up(128 * head_cols * 2, 1024);
     let q_bytes = align_up(64 * head_cols * 2, 1024);
     let dq_bytes = align_up(64 * head_cols * 4, 1024);
     let stage_bytes = q_bytes.checked_mul(2)?;
-    let cap = requested_stages.min(4);
-    for st in (2..=cap).rev() {
-        let hdr_bytes = align_up(512 + st * 512, 1024);
-        let mut sm = SmemStorage::new(1024).ok()?;
-        let _ = sm.tile(1, hdr_bytes, 1).ok()?;
-        let _ = sm.tile(1, k_bytes, 1).ok()?;
-        let _ = sm.tile(1, k_bytes, 1).ok()?;
-        let _ = sm.tile(st, stage_bytes, 1).ok()?;
-        let _ = sm.tile(2, 16_384, 1).ok()?;
-        let _ = sm.tile(1, dq_bytes, 1).ok()?;
-        if sm.bytes() <= max_smem_bytes {
-            return Some((st, sm.bytes()));
-        }
-    }
-    None
+    let hdr_bytes = align_up(512 + stages * 512, 1024);
+    let mut sm = SmemStorage::new(1024).ok()?;
+    let _ = sm.tile(1, hdr_bytes, 1).ok()?;
+    let _ = sm.tile(1, k_bytes, 1).ok()?;
+    let _ = sm.tile(1, k_bytes, 1).ok()?;
+    let _ = sm.tile(stages, stage_bytes, 1).ok()?;
+    let _ = sm.tile(2, 16_384, 1).ok()?;
+    let _ = sm.tile(1, dq_bytes, 1).ok()?;
+    (sm.bytes() <= max_smem_bytes).then_some(sm.bytes())
 }
 
 /// Single source of truth for whether Blackwell `cta_group::2` pair backward runs 3-WG (`384`-thread/CTA)
@@ -5212,8 +5212,8 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     max_smem_bytes: u32,
 ) -> PtxKernel {
     let head_cols = spec.head_cols();
-    let (kf_stages, _) = blackwell_bwd_keys_first_smem(head_cols, spec.stages, max_smem_bytes)
-        .expect("legalized Tcgen05KeysFirst SMEM fits");
+    let kf_stages = spec.stages;
+    debug_assert!(blackwell_bwd_keys_first_smem(head_cols, kf_stages, max_smem_bytes).is_some());
     let k_bytes = align_up(128 * head_cols * 2, 1024);
     let q_bytes = align_up(64 * head_cols * 2, 1024);
     let stage_bytes = q_bytes * 2;
