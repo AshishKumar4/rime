@@ -1651,9 +1651,67 @@ ptxas: &Path, version: Version) -> Report {
                 };
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+                // Hopper `128x128 st=3` `D=128` forward with FA3 issue-only ping-pong handoff + causal grid remap.
+                let label_h128 = "attn_fwd_d128_128x128_st3_pp_sm90a";
+                let spec_h128 = AttentionCodegenSpec {
+                    symbol: format!("rime_{label_h128}"),
+                    target_sm: sm,
+                    direction: AttentionDirection::Forward,
+                    dtype: MmaDType::Bf16,
+                    block_q: 128,
+                    block_kv: 128,
+                    head_dim: 128,
+                    value_dim: 128,
+                    stages: 3,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: true,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, narrow_output: true, ..AttentionSurface::default() },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let gen_h128 = emit_attention_ptx(&spec_h128).unwrap_or_else(|e| panic!("emit {label_h128}: {e}"));
+                check_clean_cubin(label_h128, &gen_h128, sm, &spec_h128.symbol, ptxas, &scratch, &mut report);
             }
-            // Blackwell `128x64` `split_bf16_128` ping-pong (including `gqa_splits = 4`) + `dq_asym` at `D=256`.
+            // Blackwell `128x64` `split_bf16_128` ping-pong (including `gqa_splits = 4`) + `dq_asym` at `D=256`,
+            // plus `128x128` `D=64` 512-TMEM `disjoint_dq` & `D=128` 230 KiB `asym_q_ring` 1-CTA backward.
             if sm == TargetSm::Sm100a {
+                for (tag, hd, st, want_smem, want_tmem) in [
+                    ("d64_wide512", 64u32, 2u32, 164_864u32, 512u32),
+                    ("d128_asym230k", 128, 1, 230_400, 512),
+                ] {
+                    let lbl = format!("attn_bwd_{tag}_sm100a");
+                    let sp = AttentionCodegenSpec {
+                        symbol: format!("rime_{lbl}"),
+                        target_sm: sm,
+                        direction: AttentionDirection::BackwardDkvDq,
+                        dtype: MmaDType::Bf16,
+                        block_q: 128,
+                        block_kv: 128,
+                        head_dim: hd,
+                        value_dim: hd,
+                        stages: st,
+                        cluster_ctas: 1,
+                        allow_nonportable_cluster: false,
+                        uses_cta_group_2: false,
+                        uses_pdl: true,
+                        mask: AttentionMask::Causal,
+                        softcap: false,
+                        gqa_ratio: 4,
+                        swizzle: SwizzleMode::B128,
+                        surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() },
+                        kv_splits: 1,
+                        packed_heads: 1,
+                    };
+                    let gen = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+                    assert_eq!((gen.smem_bytes, gen.tmem_columns), (want_smem, want_tmem), "{lbl}");
+                    check_clean_cubin(&lbl, &gen, sm, &sp.symbol, ptxas, &scratch, &mut report);
+                }
                 let label = "attn_bwd_d256_split128_gqa_split4_sm100a";
                 let spec = AttentionCodegenSpec {
                     symbol: format!("rime_{label}"),
