@@ -6127,15 +6127,10 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         }
     }
 
-    // 3. Standalone 2-pass variance (`mean -> var`, EMPTY `then = []`): proves `FoldCache` fires
-    //    from Stage 0 -> Stage 1 even without a `then` epilogue (1 pass of global reads on x).
-    {
-        let (rows, cols) = (4u64, 256u64);
-        let inv_c = 1.0f32 / cols as f32;
-        let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
-        let nodes = vec![
+    let make_variance_nodes = |inv_n: f32, fold_idx: Index, warp: bool| -> (Vec<Node>, Vec<usize>, usize) {
+        let mut nodes = vec![
             Node::Const(Ty::F32, 0),
-            Node::Const(Ty::F32, u64::from(inv_c.to_bits())),
+            Node::Const(Ty::F32, u64::from(inv_n.to_bits())),
             Node::Held(0),
             Node::Held(1),
             Node::Load { input: 0, at: fold_idx },
@@ -6144,12 +6139,29 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
             Node::Binary(Binary::Subtract, 4, 6),
             Node::Binary(Binary::Multiply, 7, 7),
             Node::Binary(Binary::Add, 3, 8),
-            Node::Beside(0),
-            Node::Binary(Binary::Add, 2, 10),
-            Node::Beside(1),
-            Node::Binary(Binary::Add, 3, 12),
-            Node::Binary(Binary::Multiply, 3, 1),
         ];
+        let joined = if warp {
+            nodes.extend([
+                Node::Beside(0),
+                Node::Binary(Binary::Add, 2, 10),
+                Node::Beside(1),
+                Node::Binary(Binary::Add, 3, 12),
+            ]);
+            vec![11, 13]
+        } else {
+            Vec::new()
+        };
+        let var_node = nodes.len();
+        nodes.push(Node::Binary(Binary::Multiply, 3, 1));
+        (nodes, joined, var_node)
+    };
+
+    // 3. Standalone 2-pass variance (`mean -> var`, EMPTY `then = []`): proves `FoldCache` fires
+    //    from Stage 0 -> Stage 1 even without a `then` epilogue (1 pass of global reads on x).
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let (nodes, joined, var_node) = make_variance_nodes(1.0f32 / cols as f32, fold_idx, true);
         let var_only = Loops {
             inputs: vec![buffer(Ty::F32, rows * cols)],
             outputs: vec![buffer(Ty::F32, rows)],
@@ -6160,11 +6172,11 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
                     dims: vec![cols],
                     inits: vec![0, 0],
                     next: vec![5, 9],
-                    joined: vec![11, 13],
+                    joined,
                     then: Vec::new(),
                     stages: vec![1, 2],
                 }),
-                stores: vec![Store::new(0, Index::dim(0), 14)],
+                stores: vec![Store::new(0, Index::dim(0), var_node)],
             }],
             in_place: Vec::new(),
             scalars: Vec::new(),
@@ -6300,25 +6312,12 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
     //    lanes `0..4`, and `write_phases` accounts for multi-stage fold turns identically to `write`.
     {
         let (rows, k_len, cols) = (4u64, 8u64, 16u64);
-        let inv_k = 1.0f32 / k_len as f32;
         let fold_idx = Index::dim(0)
             .times((k_len * cols) as i64)
             .plus(&Index::dim(2).times(cols as i64))
             .plus(&Index::dim(1));
         let out_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
-        let nodes = vec![
-            Node::Const(Ty::F32, 0),                             // 0: init
-            Node::Const(Ty::F32, u64::from(inv_k.to_bits())),    // 1: 1/K
-            Node::Held(0),                                       // 2: sum_x
-            Node::Held(1),                                       // 3: sum_sq
-            Node::Load { input: 0, at: fold_idx },               // 4: x[r, k, c]
-            Node::Binary(Binary::Add, 2, 4),                     // 5: Stage 0 next
-            Node::Binary(Binary::Multiply, 2, 1),                // 6: mean[r, c]
-            Node::Binary(Binary::Subtract, 4, 6),                // 7: x - mean
-            Node::Binary(Binary::Multiply, 7, 7),                // 8: (x - mean)^2
-            Node::Binary(Binary::Add, 3, 8),                     // 9: Stage 1 next
-            Node::Binary(Binary::Multiply, 3, 1),                // 10: var[r, c]
-        ];
+        let (nodes, joined, var_node) = make_variance_nodes(1.0f32 / k_len as f32, fold_idx, false);
         let col_var = Loops {
             inputs: vec![buffer(Ty::F32, rows * k_len * cols)],
             outputs: vec![buffer(Ty::F32, rows * cols)],
@@ -6329,11 +6328,11 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
                     dims: vec![k_len],
                     inits: vec![0, 0],
                     next: vec![5, 9],
-                    joined: Vec::new(),
+                    joined,
                     then: Vec::new(),
                     stages: vec![1, 2],
                 }),
-                stores: vec![Store::new(0, out_idx, 10)],
+                stores: vec![Store::new(0, out_idx, var_node)],
             }],
             in_place: Vec::new(),
             scalars: Vec::new(),
