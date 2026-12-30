@@ -12271,7 +12271,8 @@ fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
         let out_a = m.op(0, scatter_unique.clone(), &[minus_one, idx_a, upd_a], (Element::S32, &[64]));
         let out_b = m.op(0, scatter_unique, &[minus_one, idx_b, upd_b], (Element::S32, &[64]));
         let prog = m.returns(&[minus_one, out_a, out_b]);
-        let frame = fuse_main_frame(&prog, &one_sm, &[]);
+        let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+        let frame = fuse_main_frame(&prog, &target, &[]);
         assert_eq!(frame.work.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases work item");
         let Doing::Phases(phases) = &frame.work[0].doing else {
             panic!("expected Doing::Phases for shared -1 partial Scatters");
@@ -12297,11 +12298,11 @@ fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
         assert_eq!(found, wanted, "shared -1 partial Scatters must match Host (including 32 untouched -1 slots)");
         let minus_one_bytes = (-1i32).to_le_bytes();
         assert!(
-            found[1].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            found[0][1].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
             "out_a must retain at least 32 untouched -1 slots"
         );
         assert!(
-            found[2].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            found[0][2].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
             "out_b must retain at least 32 untouched -1 slots"
         );
     }
