@@ -16508,6 +16508,25 @@ mod tests {
                 128 * 96 + 128 * 24,
                 "packed B (g24 w3) on K=48 tk=64 must bill exact two-group row_bytes(48)=24 B/row, not proportional 36 B",
             );
+            // Shallow-K Dense 2-CTA/SM doubling (`160` tiles <= `296` doubled CTAs on 148-SM B300)
+            // must collapse TMEM to 1 turn (`tmem_turns == 1`, `tmem_columns == 128`) so Turn 1 is
+            // never dead unreachable storage.
+            let shallow_1wave_req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                ..request(2560, 1024, 64)
+            };
+            let shallow_1wave_lp =
+                crate::codegen::gemm::plan::derive_gemm_plan(shallow_1wave_req, b300).unwrap();
+            assert_eq!(
+                (shallow_1wave_lp.active_ctas, shallow_1wave_lp.tmem_turns, shallow_1wave_lp.tmem_columns),
+                (296, 1, 128),
+                "shallow-K Dense 160-tile doubled to 296 CTAs must collapse TMEM to single turn: {shallow_1wave_lp:?}",
+            );
             let (w_hook_ep, _) = gemm_launch_geometry_with_hooks(
                 &wasa_2cta_req, &wasa_2cta_plan, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false,
                 DrainMode { elem_ops: true, ..DrainMode::default() },

@@ -3889,6 +3889,74 @@ pub(crate) fn ampere_2cta_per_sm(
             <= (facts.smem_per_sm / 2) as u64
 }
 
+#[allow(clippy::too_many_arguments)]
+fn gemm_try_double_ctas(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32, u32),
+    warpgroups: u32,
+    persistent: bool,
+    a_tma: bool,
+    stage_smem: u32,
+    smem_bytes: u32,
+    splits: u32,
+    cur: (u32, u32, u32),
+) -> Result<(u32, u32, u32), GemmPlanError> {
+    let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
+    let (active_ctas, tmem_turns, tmem_columns) = cur;
+    if !persistent || req.uses_clc {
+        return Ok(cur);
+    }
+    let amp = ampere_2cta_per_sm(
+        req,
+        exec_family,
+        facts,
+        tile_m,
+        tile_n,
+        warpgroups,
+        a_tma,
+        stage_smem,
+    );
+    let bw = !amp
+        && blackwell_shallow_2cta_fits(
+            req,
+            exec_family,
+            facts,
+            (tile_m, tile_n, tile_k, cluster_ctas),
+            tmem_columns,
+            smem_bytes,
+        );
+    if !amp && !bw {
+        return Ok(cur);
+    }
+    let double_ctas = derive_gemm_active_ctas(
+        true,
+        facts.multiprocessors.saturating_mul(2),
+        cluster_ctas,
+        1,
+        1,
+    );
+    if !can_launch(double_ctas as u64, 1, 1) {
+        return Ok(cur);
+    }
+    // Doubling persistent CTAs on shallow-K Dense can drop tiles/CTA to <= 1; collapse TMEM to a
+    // single turn so Turn 1 never becomes unreachable dead storage.
+    if bw && tmem_turns > 1 && !req.kind.is_grouped() && !req.scale_mode.is_per_step() {
+        let tiles_m = (req.m - 1) / tile_m + 1;
+        let tiles_n = (req.n - 1) / tile_n + 1;
+        let total = (tiles_m as u64)
+            .saturating_mul(tiles_n as u64)
+            .saturating_mul(splits as u64);
+        if total <= (double_ctas / cluster_ctas) as u64 {
+            let (turns1, cols1) =
+                gemm_tmem(req, exec_family, facts, tile_m, tile_n, tile_k, cta_group, false)?;
+            return Ok((double_ctas, turns1, cols1));
+        }
+    }
+    Ok((double_ctas, tmem_turns, tmem_columns))
+}
+
 fn plan_gemm_rows_cluster(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -3996,41 +4064,19 @@ fn plan_gemm_rows_cluster_once(
     );
     let ep_smem = if hop_ep > 0 { hop_ep } else { bw_total };
     let smem_bytes = base_smem + ep_smem;
-    let active_ctas = if persistent
-        && !req.uses_clc
-        && (ampere_2cta_per_sm(
-            req,
-            exec_family,
-            facts,
-            tile_m,
-            tile_n,
-            warpgroups,
-            loaded.a_tma,
-            stages.saturating_mul(stage_stride_bytes),
-        ) || blackwell_shallow_2cta_fits(
-            req,
-            exec_family,
-            facts,
-            (tile_m, tile_n, tile_k, cluster_ctas),
-            tmem_columns,
-            smem_bytes,
-        ))
-    {
-        let double_ctas = derive_gemm_active_ctas(
-            true,
-            facts.multiprocessors.saturating_mul(2),
-            cluster_ctas,
-            1,
-            1,
-        );
-        if can_launch(double_ctas as u64, 1, 1) {
-            double_ctas
-        } else {
-            active_ctas
-        }
-    } else {
-        active_ctas
-    };
+    let (active_ctas, tmem_turns, tmem_columns) = gemm_try_double_ctas(
+        req,
+        exec_family,
+        facts,
+        tile,
+        warpgroups,
+        persistent,
+        loaded.a_tma,
+        stages.saturating_mul(stage_stride_bytes),
+        smem_bytes,
+        splits,
+        (active_ctas, tmem_turns, tmem_columns),
+    )?;
 
     Ok(GemmLaunchPlan {
         family: facts.family,
