@@ -3427,25 +3427,37 @@ fn build_stage4_mma_sync(
             req.output_dtype,
             GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
         );
-    let smem_v4_cfg = crate::codegen::gemm::epilogue::MmaSyncSmemV4Epilogue {
-        out_dtype: req.output_dtype,
-        warp_m,
-        warp_out_n,
-        n_atoms,
-        eff_atoms,
-        smem_base_off: 0,
-        row_lim_reg: "%r_M",
-        ldo_reg: "%r_ldo",
-        pair_b32: "%b_qpair",
-        scratch_u32: ("%r_st0", "%r_st1"),
-        vec_b32: ["%r_fb0", "%r_fb1", "%r_fb2", "%r_fb3"],
-    };
+    let ep_elem_bytes = req.output_dtype.element_bytes();
+    let ep_row_bytes = warp_out_n * ep_elem_bytes;
+    let ep_row_stride = ep_row_bytes + 16;
+    let ep_warp_slice = 16 * ep_row_stride;
     let smem_v4_ep = !uses_tma
         && !req.accumulate
         && plain_pair
-        && smem_v4_cfg.fits(warps_m * warps_n, plan.smem_bytes);
+        && ep_row_bytes >= 16
+        && ep_row_bytes.is_multiple_of(16)
+        && (ep_row_bytes / 16).is_power_of_two()
+        && (ep_row_bytes / 16) <= 32
+        && (warps_m * warps_n).saturating_mul(ep_warp_slice) <= plan.smem_bytes;
     if smem_v4_ep {
-        smem_v4_cfg.emit_guard(&mut body);
+        // Warp-uniform alignment & full-column bounds guard for 16 B `st.global.v4.b32` SMEM staging.
+        let eb_shift = ep_elem_bytes.trailing_zeros();
+        body.push("setp.le.u32 %p_k_in, %r_cbase_tile, %r_ldo;".into());
+        body.push("sub.u32 %r_tmp, %r_ldo, %r_cbase_tile;".into());
+        body.push(format!("setp.ge.u32 %p_v, %r_tmp, {warp_out_n};"));
+        body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
+        body.push(format!("shl.b32 %r_tmp, %r_ldo, {eb_shift};"));
+        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+        body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
+        body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
+        body.push(format!("shl.b32 %r_tmp, %r_cbase_tile, {eb_shift};"));
+        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+        body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
+        body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
+        body.push("cvt.u32.u64 %r_tmp, %rd_out;".into());
+        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+        body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
+        body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
     }
     for mi in 0..m_atoms {
         body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
@@ -3587,7 +3599,72 @@ fn build_stage4_mma_sync(
                 packed_b32: "%b_qpair",
             };
             if smem_v4_ep {
-                smem_v4_cfg.emit_mi(&mut body, mi, "D");
+                let eb_shift = ep_elem_bytes.trailing_zeros();
+                let vecs = ep_row_bytes / 16;
+                let v_shift = vecs.trailing_zeros();
+                let rows_per_pass = 32 / vecs;
+                let passes = 16u32.div_ceil(rows_per_pass);
+                body.push(format!("@!%p_k_in bra L_EPV4_FALL_{mi};"));
+                body.push(format!("mad.lo.u32 %r_dst, %r_w, {ep_warp_slice}, %r_smem;"));
+                body.push(format!("mad.lo.u32 %r_off, %r_grp, {ep_row_stride}, %r_dst;"));
+                body.push(format!("shl.b32 %r_tmp, %r_pr, {eb_shift};"));
+                body.push("add.u32 %r_off, %r_off, %r_tmp;".into());
+                for ni in 0..eff_atoms {
+                    let fb = (mi * n_atoms + ni) * 4;
+                    let col_off = ni * 8 * ep_elem_bytes;
+                    let hi_off = 8 * ep_row_stride + col_off;
+                    if matches!(req.output_dtype, GemmOutputDType::F32) {
+                        body.push(format!("st.shared.v2.f32 [%r_off + {col_off}], {{%f{fb}, %f{}}};", fb + 1));
+                        body.push(format!("st.shared.v2.f32 [%r_off + {hi_off}], {{%f{}, %f{}}};", fb + 2, fb + 3));
+                    } else {
+                        let cvt = if matches!(req.output_dtype, GemmOutputDType::Bf16) {
+                            "cvt.rn.bf16x2.f32"
+                        } else {
+                            "cvt.rn.f16x2.f32"
+                        };
+                        body.push(format!("{cvt} %b_qpair, %f{}, %f{fb};", fb + 1));
+                        body.push(format!("st.shared.b32 [%r_off + {col_off}], %b_qpair;"));
+                        body.push(format!("{cvt} %b_qpair, %f{}, %f{};", fb + 3, fb + 2));
+                        body.push(format!("st.shared.b32 [%r_off + {hi_off}], %b_qpair;"));
+                    }
+                }
+                body.push("bar.warp.sync 0xffffffff;".into());
+                body.push(format!("shr.u32 %r_lr, %r_ln, {v_shift};"));
+                body.push(format!("and.b32 %r_lc, %r_ln, {};", vecs - 1));
+                body.push("shl.b32 %r_st0, %r_lc, 4;".into());
+                body.push(format!("mad.lo.u32 %r_st1, %r_wmi, {warp_m}, %r_arow;"));
+                if mi > 0 {
+                    body.push(format!("add.u32 %r_st1, %r_st1, {};", mi * 16));
+                }
+                for p in 0..passes {
+                    if p == 0 {
+                        body.push("mov.u32 %r_tmp, %r_lr;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_tmp, %r_lr, {};", p * rows_per_pass));
+                    }
+                    body.push("add.u32 %r_gcol, %r_st1, %r_tmp;".into());
+                    body.push("setp.lt.u32 %p_store, %r_gcol, %r_M;".into());
+                    if rows_per_pass > 16 {
+                        body.push("setp.lt.u32 %p_v, %r_tmp, 16;".into());
+                        body.push("and.pred %p_store, %p_store, %p_v;".into());
+                    }
+                    body.push(format!("@!%p_store bra L_EPV4_SK_{mi}_{p};"));
+                    body.push(format!("mad.lo.u32 %r_off, %r_tmp, {ep_row_stride}, %r_dst;"));
+                    body.push("add.u32 %r_off, %r_off, %r_st0;".into());
+                    body.push("mul.wide.u32 %rd_ep_off, %r_gcol, %r_ldo;".into());
+                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_cbase_tile;".into());
+                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                    body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {eb_shift};"));
+                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_st0;".into());
+                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                    body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
+                    body.push("ld.shared.v4.b32 {%r_fb0, %r_fb1, %r_fb2, %r_fb3}, [%r_off];".into());
+                    body.push("st.global.v4.b32 [%rd_ep_ptr], {%r_fb0, %r_fb1, %r_fb2, %r_fb3};".into());
+                    body.push(format!("L_EPV4_SK_{mi}_{p}:"));
+                }
+                body.push("bar.warp.sync 0xffffffff;".into());
+                body.push(format!("bra L_EPV4_DONE_{mi};"));
+                body.push(format!("L_EPV4_FALL_{mi}:"));
             }
             for ni in 0..eff_atoms {
                 body.push(format!("add.u32 %r_gcol, %r_cbase, {};", ni * 8));
@@ -3597,7 +3674,7 @@ fn build_stage4_mma_sync(
                 );
             }
             if smem_v4_ep {
-                body.push(format!("L_EPV4_DONE_D_{mi}:"));
+                body.push(format!("L_EPV4_DONE_{mi}:"));
             }
             continue;
         }

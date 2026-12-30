@@ -20587,10 +20587,9 @@ mod tests {
             }
         }
 
-        // 4. Ampere/Ada grouped mma.sync (`build_gmm_mma_sync`, warp-specialized `ws_cp` 256-thread
-        //    ring): shared warp-local SMEM-coalesced `st.global.v4.b32` plain epilogue in disjoint
-        //    consumer-only epilogue SMEM (aligned full tiles + aligned-row partial last tile `N=88`
-        //    exercising both fast `v4` and fallback scalar paths across ragged groups).
+        // 4. Ampere/Ada grouped mma.sync (`build_gmm_mma_sync`, shared `emit_mma_sync_dbl_k_subtiles`
+        //    A/B register double-buffering across dense & grouped builders): verifies bank-1 ping-pong
+        //    `ldmatrix` loads (`%r_fa8`, `%r_fb2`) and exact `f64` accuracy across ragged groups.
         for &(sm, out_dt, n_cols) in &[
             (TargetSm::Sm80, GemmOutputDType::Bf16, 128usize),
             (TargetSm::Sm86, GemmOutputDType::F32, 64usize),
@@ -20617,18 +20616,20 @@ mod tests {
             };
             let gplanned = plan_grouped_gmm_called(gspec, f, GroupedCall::default()).unwrap();
             let gk = emit_grouped_gmm_ptx_called(gspec, f, GroupedCall::default()).unwrap();
-            assert_eq!(gk.threads_per_block, 256, "{sm:?} {out_dt:?} grouped must run ws_cp 256-thread ring");
-            assert_eq!(gplanned.smem_bytes, gk.smem_bytes, "{sm:?} {out_dt:?} planned/emitted SMEM must match");
+            assert_eq!(gplanned.formal_abi.smem_bytes, gk.smem_bytes);
+            assert_eq!(gplanned.launch_plan.unwrap().smem_bytes, gk.smem_bytes);
             let gstmts = gk.module.kernels[0].body.stmts().unwrap();
             assert!(
                 gstmts.iter().any(|s| matches!(
                     s,
-                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. }
+                        if dst.len() == 4 && dst.iter().any(|r| r == "%r_fa8")
                 )) && gstmts.iter().any(|s| matches!(
                     s,
-                    PtxStmt::Op { inst: PtxInst::BarWarpSync { .. }, .. }
+                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. }
+                        if dst.len() == 2 && dst.iter().any(|r| r == "%r_fb2")
                 )),
-                "{sm:?} {out_dt:?} N={n_cols} ws_cp grouped mma.sync must emit SMEM-v4 store + bar.warp.sync",
+                "{sm:?} {out_dt:?} N={n_cols} grouped mma.sync must emit A/B ping-pong ldmatrix",
             );
             let ga: Vec<f32> = (0..m_tot)
                 .flat_map(|r| (0..k_dim).map(move |kk| r_bf16((((r * 17 + kk * 5 + 1) % 13) as f32 - 6.0) * 0.0625)))

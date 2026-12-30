@@ -1944,83 +1944,6 @@ fn emit_promote_step(
     }
 }
 
-/// Shared SMEM-v4 coalesced plain epilogue layout for `build_gmm_mma_sync` (owned jointly by
-/// `plan_grouped_gmm_called` and `build_gmm_mma_sync`).
-///
-/// For warp-specialized `ws_cp` launches (`copies_beside`: warps 0..3 compute, warps 4..7 stream
-/// `cp.async` across tiles), places the four consumer warps' private buffers past the live ring
-/// and mbarriers (`ep_off = align16(stages * stage_stride + stages * 16)`) within the 2-CTA/SM
-/// occupancy budget so consumers run `bar.warp.sync` with zero CTA-wide barrier or ring aliasing.
-fn gmm_mma_sync_smem_v4_layout(
-    spec: GroupedGemmSpec,
-    plan: GemmLaunchPlan,
-    exec_family: NvidiaIsaFamily,
-    call: GroupedCall<'_>,
-    facts: Option<NvidiaTargetFacts>,
-) -> Option<(crate::codegen::gemm::epilogue::MmaSyncSmemV4Epilogue<'static>, u32)> {
-    let req = spec.req;
-    if !matches!(
-        exec_family,
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
-    ) || plan.b_uses_tma
-        || req.scale_mode.is_weight_only()
-        || req.epilogue.is_gated_packed()
-        || call.scatter
-        || req.accumulate
-        || call.hooks.epilogue.is_some()
-        || !matches!(req.epilogue, GemmEpilogue::Plain)
-        || spec.epilogue_scales.has_input_scales()
-        || !matches!(
-            req.output_dtype,
-            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
-        )
-    {
-        return None;
-    }
-    let warp_m = (plan.tile_m / 2).max(16);
-    let warp_out_n = (plan.tile_n / 2).max(8);
-    let n_atoms = ((plan.tile_n / 2) / 8).max(1);
-    let eb = req.output_dtype.element_bytes();
-    if req.n < warp_out_n || !(req.n.saturating_mul(eb)).is_multiple_of(16) {
-        return None;
-    }
-    let ws_cp = !plan.b_uses_tma && plan.threads_per_block == 256;
-    let smem_base_off = if ws_cp {
-        plan.stages
-            .checked_mul(plan.stage_stride_bytes)?
-            .checked_add(plan.stages.checked_mul(16)?)?
-            .next_multiple_of(16)
-    } else {
-        0
-    };
-    let cfg = crate::codegen::gemm::epilogue::MmaSyncSmemV4Epilogue {
-        out_dtype: req.output_dtype,
-        warp_m,
-        warp_out_n,
-        n_atoms,
-        eff_atoms: n_atoms,
-        smem_base_off,
-        row_lim_reg: "%r_gend",
-        ldo_reg: "%r_N",
-        pair_b32: "%b_qf16x2",
-        scratch_u32: ("%r_ps0", "%r_ps1"),
-        vec_b32: ["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"],
-    };
-    let ep_bytes = cfg.bytes(4)?;
-    if !ws_cp {
-        return (ep_bytes <= plan.smem_bytes).then_some((cfg, plan.smem_bytes));
-    }
-    let end = smem_base_off.checked_add(ep_bytes)?;
-    if let Some(facts) = facts {
-        let half = facts.max_smem_bytes / 2;
-        let limit = if plan.smem_bytes <= half { half } else { facts.max_smem_bytes };
-        let total = end.max(plan.smem_bytes);
-        (total <= limit).then_some((cfg, total))
-    } else {
-        (end <= plan.smem_bytes).then_some((cfg, plan.smem_bytes))
-    }
-}
-
 fn build_gmm_mma_sync(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
@@ -2725,18 +2648,13 @@ fn build_gmm_mma_sync(
     body.push(format!("mad.lo.u32 %r_rbase, %r_wmi, {warp_m}, %r_grp;"));
     body.push("add.u32 %r_rbase, %r_arow, %r_rbase;".into());
     let warp_out_n = if is_gated { warp_n / 2 } else { warp_n };
-    body.push(format!("mad.lo.u32 %r_cbase_tile, %r_wni, {warp_out_n}, %r_bcol;"));
-    body.push("add.u32 %r_cbase, %r_cbase_tile, %r_pr;".into());
+    body.push(format!("mad.lo.u32 %r_cbase, %r_wni, {warp_out_n}, %r_pr;"));
+    body.push("add.u32 %r_cbase, %r_bcol, %r_cbase;".into());
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
     let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let eff_atoms = if is_gated { n_atoms / 2 } else { n_atoms };
-    let smem_v4_cfg = gmm_mma_sync_smem_v4_layout(spec, plan, plan.exec_family(), call, None)
-        .map(|(cfg, _)| cfg);
-    if let Some(cfg) = smem_v4_cfg {
-        cfg.emit_guard(&mut body);
-    }
     for mi in 0..m_atoms {
         body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
         body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
@@ -2744,9 +2662,6 @@ fn build_gmm_mma_sync(
         body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_gend;".into());
         let s0 = emit_scattered_row(&mut body, call.scatter, "%r_gr0", Some("%p_r0_ok"), "%r_sr0");
         let s1 = emit_scattered_row(&mut body, call.scatter, "%r_gr1", Some("%p_r1_ok"), "%r_sr1");
-        if let Some(cfg) = smem_v4_cfg {
-            cfg.emit_mi(&mut body, mi, "G");
-        }
         for ni in 0..eff_atoms {
             let fb = (mi * n_atoms + ni) * 4;
             if is_gated {
@@ -2808,12 +2723,6 @@ fn build_gmm_mma_sync(
                 }
             }
         }
-        if smem_v4_cfg.is_some() {
-            body.push(format!("L_EPV4_DONE_G_{mi}:"));
-        }
-    }
-    if smem_v4_cfg.is_some() && !ws_cp {
-        body.push("bar.sync 0;".into());
     }
     body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
     body.push("bra L_TILE_IN_GRP;".into());
@@ -4338,15 +4247,6 @@ pub fn plan_grouped_gmm_called(
     } else {
         plan.exec_family()
     };
-    let mut plan = plan;
-    let has_epv4 = if let Some((_, total_smem)) =
-        gmm_mma_sync_smem_v4_layout(spec, plan, exec_family, call, Some(facts))
-    {
-        plan.smem_bytes = total_smem;
-        true
-    } else {
-        false
-    };
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let bs_tag = if !matches!(req.scale_mode, GemmScaleMode::None) {
@@ -4404,9 +4304,8 @@ pub fn plan_grouped_gmm_called(
         String::new()
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
-    let epv4_tag = if has_epv4 { "_epv4" } else { "" };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4424,7 +4323,6 @@ pub fn plan_grouped_gmm_called(
         if req.uses_pdl { "_pdl" } else { "" },
         hook_tag,
         grp_tag,
-        epv4_tag,
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
