@@ -3525,8 +3525,11 @@ fn run_compiled_launch(
 ///    float casts while preserving declared rounding sites.
 #[test]
 fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
-    let target = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm103a)
-        .expect("sm103a facts");
+    let target = DeviceTarget {
+        sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
+    };
     let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
 
     let add_rmsnorm = |g: &mut Graph, x: ValueId, w: ValueId, rows: u64, cols: u64, y_dt: FusionDtype, eps: f64| -> Vec<ValueId> {
