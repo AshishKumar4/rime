@@ -14956,7 +14956,7 @@ mod tests {
             &h100,
             (false, 1),
             (GemmReads::NONE, OperandReadHooks::default()),
-            DrainMode::default(),
+            EpiloguePriceInfo::default(),
             None,
             false,
         )

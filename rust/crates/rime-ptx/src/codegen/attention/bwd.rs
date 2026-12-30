@@ -4996,7 +4996,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                         let kv_off = blk * 16;
                         body.extend((0..16).map(|i| format!("mov.f32 %f_s{i}, 0f00000000;")));
                         body.push(format!("@!%p_acc_kv bra L_U128_ST_{tag}_{half}_{blk};"));
-                        emit_tmem_ld_batch(body, tmem_base_row, col_tmem_base + kv_off, 16, "%f_s");
+                        emit_tmem_ld_issue_at(body, tmem_base_row, col_tmem_base + kv_off, 16, ("%f_s", 0));
+                        body.push("tcgen05.wait::ld.sync.aligned;".into());
                         body.push(format!("L_U128_ST_{tag}_{half}_{blk}:"));
                         let base_bytes = slab_off + kv_off * TR_PITCH_BYTES + d_off * 4;
                         body.extend([
