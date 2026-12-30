@@ -115,6 +115,19 @@ pub fn emit_composed_addr(
                 body.push(format!("rem.u32 {tmp_b}, {col_bytes}, {atom_bytes};"));
             }
             body.push(format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {tmp_b};"));
+            let swz = composed.swizzle;
+            let swz_hi = u32::from(swz.base()) + u32::from(swz.shift()) + u32::from(swz.bits());
+            let stride_preserves_swz = swz.bits() == 0
+                || 1u64.checked_shl(swz_hi).is_some_and(|p| u64::from(atom_stride).is_multiple_of(p));
+            if composed.offset == 0 && stride_preserves_swz {
+                // `P | atom_stride` => `swizzle(a * atom_stride + x) == a * atom_stride + swizzle(x)`
+                // identically; swizzling before adding `atom_stride` keeps `tmp_a` out of the swizzle
+                // chain and avoids register spills under tight `setmaxnreg` budgets (e.g. `sm_90a` `B32`).
+                emit_swizzle(body, dst, tmp_b, swz);
+                body.push(format!("mad.lo.u32 {dst}, {tmp_a}, {atom_stride}, {dst};"));
+                body.push(format!("add.u32 {dst}, {dst}, {base};"));
+                return;
+            }
             body.push(format!("mad.lo.u32 {dst}, {tmp_a}, {atom_stride}, {dst};"));
         }
     } else {

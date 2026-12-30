@@ -100,8 +100,61 @@ pub struct Pages {
     pub head_major: bool,
 }
 
-/// An additive term of each logit after the cap (Dew's `Biased`), `f32`, for the call's query heads `H`. Each form's
-/// operand has its own batch rows and heads where `rows` and `heads` say, and one shared by all (extent 1) otherwise.
+/// Compact per-query banded additive bias `[B|1, H|1, Sq|1, width]` (`bf16` or `f32`) with per-query
+/// key origins `i32 [B|1, Sq]` (`origin_rows`): key `k` takes column `k - origin` where that lies in
+/// `[0, width)`, and nothing outside it. Shared across prefill/cache (`Bias::Band`) and vector
+/// FlashDecoding (`FlashDecodeOptions::band_bias`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BandBias {
+    pub width: u32,
+    pub rows: bool,
+    pub heads: bool,
+    pub queries: bool,
+    pub origin_rows: bool,
+    pub bf16: bool,
+}
+
+impl BandBias {
+    /// Encodes the 5 ownership/dtype flags into a single wire byte (bits 0..4).
+    pub const fn encode_axes(self) -> u8 {
+        (self.rows as u8)
+            | ((self.heads as u8) << 1)
+            | ((self.queries as u8) << 2)
+            | ((self.origin_rows as u8) << 3)
+            | ((self.bf16 as u8) << 4)
+    }
+
+    /// Decodes a wire axes byte + `width` into a [`BandBias`], rejecting unknown high bits.
+    pub const fn decode_axes(axes: u8, width: u32) -> Result<Self, u8> {
+        if axes >> 5 != 0 {
+            return Err(axes);
+        }
+        Ok(Self {
+            width,
+            rows: axes & 1 != 0,
+            heads: axes & 2 != 0,
+            queries: axes & 4 != 0,
+            origin_rows: axes & 8 != 0,
+            bf16: axes & 16 != 0,
+        })
+    }
+
+    /// Converts into [`Bias::Band`].
+    pub const fn into_bias(self) -> Bias {
+        Bias::Band {
+            width: self.width,
+            rows: self.rows,
+            heads: self.heads,
+            queries: self.queries,
+            origin_rows: self.origin_rows,
+            bf16: self.bf16,
+        }
+    }
+}
+
+/// An additive term of each logit after the cap (Dew's `Biased`), `f32` (or `bf16` for `Band`), for the call's query
+/// heads `H`. Each form's operand has its own batch rows and heads where `rows` and `heads` say, and one shared by all
+/// (extent 1) otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Bias {
     /// A term a key, `[B|1, H|1, Skv]` (ALiBi's).
@@ -110,9 +163,10 @@ pub enum Bias {
     Dense { rows: bool, heads: bool },
     /// A term a query and one a key, `[B, H, Sq]` and `[B, H, Skv]`, which a logit takes as their sum (FoX's).
     Separable,
-    /// The terms of `width` keys from each query's origin, `[B|1, H|1, Sq|1, width]`, and the origins, `i32 [B|1, Sq]`
-    /// (`origin_rows`): key `k` takes column `k - origin` where that lies in the band, and nothing outside it.
-    Band { width: u32, rows: bool, heads: bool, queries: bool, origin_rows: bool },
+    /// The terms of `width` keys from each query's origin, `[B|1, H|1, Sq|1, width]` (`bf16` or `f32`), and the
+    /// origins, `i32 [B|1, Sq]` (`origin_rows`): key `k` takes column `k - origin` where that lies in the band, and
+    /// nothing outside it.
+    Band { width: u32, rows: bool, heads: bool, queries: bool, origin_rows: bool, bf16: bool },
 }
 
 impl Bias {
@@ -672,6 +726,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         u32s.extend(["%r_bid_dkv", "%r_dkv_head"].map(String::from));
     }
     // The spans' registers hold signed bounds: `.b32` goes with signed and unsigned instructions alike.
+    let mut u16s: Vec<String> = Vec::new();
     let mut b32s: Vec<String> = Vec::new();
     let mut u64s: Vec<String> = vec!["%rd_sf".into(), "%rd_sf_ptr".into(), "%rd_o_at".into()];
     let mut b64s: Vec<String> = Vec::new();
@@ -787,6 +842,10 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             f32s.extend(["%f_bv0", "%f_bv1", "%f_bv2", "%f_bv3"].map(String::from));
             b32s.push("%r_b_al".into());
             preds.extend(["%p_b_v4", "%p_b_skip"].map(String::from));
+        }
+        if matches!(bias, Bias::Band { bf16: true, .. }) {
+            b32s.extend(["%r_bw0", "%r_bw1", "%r_bw2", "%r_bw3", "%r_bu0", "%r_bu1", "%r_bu2"].map(String::from));
+            u16s.push("%uh_bias".into());
         }
         for slot in slots {
             match bias {
@@ -929,6 +988,9 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         PtxRegDecl::named(ty, &names)
     };
     let mut decls = vec![named(PtxType::U32, &u32s), named(PtxType::U64, &u64s)];
+    if !u16s.is_empty() {
+        decls.push(named(PtxType::U16, &u16s));
+    }
     if !b64s.is_empty() {
         decls.push(named(PtxType::B64, &b64s));
     }
@@ -2057,14 +2119,21 @@ pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     let Some(bias) = spec.surface.bias else {
         return;
     };
-    // `dst = base + (index * extent + at) * elems * 4`, all in 64 bits.
-    let address =
-        |body: &mut Vec<String>, dst: &str, base: &str, (index, extent): (&str, &str), at: Option<&str>, elems: u32| {
+    // `dst = base + (index * extent + at) * elems * elem_bytes`, all in 64 bits.
+    let address_bytes =
+        |body: &mut Vec<String>, dst: &str, base: &str, (index, extent): (&str, &str), at: Option<&str>, elems: u32, elem_bytes: u32| {
             body.push(format!("mul.wide.u32 %rd_sf, {index}, {extent};"));
             if let Some(at) = at {
                 body.extend([format!("cvt.u64.u32 %rd_sf_ptr, {at};"), "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into()]);
             }
-            body.extend([format!("mul.lo.u64 %rd_sf, %rd_sf, {};", 4 * elems), format!("add.u64 {dst}, {base}, %rd_sf;")]);
+            body.extend([
+                format!("mul.lo.u64 %rd_sf, %rd_sf, {};", u64::from(elem_bytes) * u64::from(elems)),
+                format!("add.u64 {dst}, {base}, %rd_sf;"),
+            ]);
+        };
+    let address =
+        |body: &mut Vec<String>, dst: &str, base: &str, (index, extent): (&str, &str), at: Option<&str>, elems: u32| {
+            address_bytes(body, dst, base, (index, extent), at, elems, 4);
         };
     // `dst = base + ((index * Sq + %r_bias_q) * keys) * 4`: a dense bias's row of row `index` of the operand.
     let dense_row = |body: &mut Vec<String>, dst: &str, base: &str, keys: &str| {
@@ -2110,19 +2179,20 @@ pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             ]);
             dense_row(body, &format!("%rd_bias_row{slot}"), "%rd_bias", keys);
         }
-        Bias::Band { width, rows, heads, queries, origin_rows } => {
+        Bias::Band { width, rows, heads, queries, origin_rows, bf16 } => {
             body.push(format!("setp.lt.u32 %p_bias_q{slot}, {q_tok}, %r_seq_q;"));
             body.push(format!("selp.u32 %r_bias_q, {q_tok}, 0, %p_bias_q{slot};"));
             // The origin of the row's band.
             emit_bias_head(body, spec, "%r_bias_c", (origin_rows, false), head);
             address(body, "%rd_sf_ptr", "%rd_bias_aux", ("%r_bias_c", "%r_seq_q"), Some("%r_bias_q"), 1);
             body.push(format!("ld.global.u32 %r_bias_o{slot}, [%rd_sf_ptr];"));
-            // Its terms: of its own query, or of the one query all share.
+            // Its terms: of its own query, or of the one query all share (`2 * width` bytes when `bf16`).
+            let elem_bytes = if bf16 { 2 } else { 4 };
             emit_bias_head(body, spec, "%r_bias_c", (rows, heads), head);
             if queries {
-                address(body, &format!("%rd_bias_row{slot}"), "%rd_bias", ("%r_bias_c", "%r_seq_q"), Some("%r_bias_q"), width);
+                address_bytes(body, &format!("%rd_bias_row{slot}"), "%rd_bias", ("%r_bias_c", "%r_seq_q"), Some("%r_bias_q"), width, elem_bytes);
             } else {
-                address(body, &format!("%rd_bias_row{slot}"), "%rd_bias", ("%r_bias_c", "1"), None, width);
+                address_bytes(body, &format!("%rd_bias_row{slot}"), "%rd_bias", ("%r_bias_c", "1"), None, width, elem_bytes);
             }
         }
     }
@@ -2587,13 +2657,75 @@ pub(super) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodege
     body.push(format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"));
 }
 
+/// Shared partial-tile / band-boundary fallback for both BF16 (`v2.b32`, 8B-aligned) and F32 (`v4.f32`,
+/// 16B-aligned) `Bias::Band`: skips fully out-of-band 4-column quads in one branch and vectorizes aligned
+/// in-band quads, keeping scalar `emit_bias` loads only for the at-most-two quads straddling `[orig, orig + width)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_band_quad_fallback(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    slot: &str,
+    kv0: &str,
+    row: &str,
+    orig: &str,
+    width: u32,
+    block_kv: u32,
+    elem_bytes: u32,
+    mut emit_quad: impl FnMut(&mut Vec<String>, u32),
+) {
+    let hi4_skip = u32::MAX.checked_sub(3).filter(|&hi| width <= hi);
+    let max4_in = width.checked_sub(4);
+    let align_mask = elem_bytes * 4 - 1;
+    let mut c = 0u32;
+    while c + 4 <= block_kv {
+        body.push(format!("add.u32 %r_kv_tok, {kv0}, {c};"));
+        body.push(format!("sub.u32 %r_bias_c, %r_kv_tok, {orig};"));
+        if let Some(hi4) = hi4_skip {
+            body.extend([
+                format!("setp.ge.u32 %p_b_skip, %r_bias_c, {width};"),
+                format!("setp.le.u32 %p_bias, %r_bias_c, {hi4};"),
+                "and.pred %p_b_skip, %p_b_skip, %p_bias;".into(),
+                format!("@%p_b_skip bra L_BAND_Q4_NEXT_{slot}_{c};"),
+            ]);
+        }
+        if let Some(max4) = max4_in {
+            body.extend([
+                format!("setp.le.u32 %p_bias, %r_bias_c, {max4};"),
+                format!("@!%p_bias bra L_BAND_Q4_SC_{slot}_{c};"),
+                format!("mul.wide.u32 %rd_sf, %r_bias_c, {elem_bytes};"),
+                format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
+                "cvt.u32.u64 %r_b_al, %rd_sf_ptr;".into(),
+                format!("and.b32 %r_b_al, %r_b_al, {align_mask};"),
+                "setp.eq.u32 %p_b_v4, %r_b_al, 0;".into(),
+                format!("@!%p_b_v4 bra L_BAND_Q4_SC_{slot}_{c};"),
+            ]);
+            emit_quad(body, c);
+            body.extend([
+                format!("bra L_BAND_Q4_NEXT_{slot}_{c};"),
+                format!("L_BAND_Q4_SC_{slot}_{c}:"),
+            ]);
+        }
+        for k in 0..4u32 {
+            body.push(format!("add.u32 %r_kv_tok, {kv0}, {};", c + k));
+            emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{}", c + k));
+        }
+        body.push(format!("L_BAND_Q4_NEXT_{slot}_{c}:"));
+        c += 4;
+    }
+    while c < block_kv {
+        body.push(format!("add.u32 %r_kv_tok, {kv0}, {c};"));
+        emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{c}"));
+        c += 1;
+    }
+}
+
 /// Adds a whole KV tile of `Bias::Band` (`block_kv` columns from `kv0` on, `block_kv` a multiple of 4)
 /// times `log2(e)` into `%f_s0..%f_s{block_kv-1}` for row slot `slot`:
 /// - skips the entire tile when out of band or out of `seq_q` (exact mod-2^32 interval test);
-/// - vectorizes ALL four 4-byte pointer alignments (`%rd_sf_ptr & 15 ∈ {0, 4, 8, 12}`) on interior
-///   tiles (`%r_bias_c <= width - block_kv`) using aligned `ld.global.v4.f32` / `v2.f32` loads
-///   with zero out-of-bounds reads;
-/// - falls back to exact column-wise `emit_bias` only on band-boundary partial tiles.
+/// - vectorizes ALL 8 two-byte alignments for BF16 (`%rd_sf_ptr & 15 ∈ {0,2,4,6,8,10,12,14}`) and all
+///   4 four-byte alignments for F32 on interior tiles (`%r_bias_c <= width - block_kv`) using aligned
+///   128-bit `v4` / 64-bit `v2` loads with zero out-of-bounds reads;
+/// - skips out-of-band quads and vectorizes aligned in-band quads on band-boundary partial tiles.
 pub(super) fn emit_band_bias_tile(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -2601,25 +2733,98 @@ pub(super) fn emit_band_bias_tile(
     kv0: &str,
     block_kv: u32,
 ) {
-    let Some(Bias::Band { width, .. }) = spec.surface.bias else {
+    let Some(Bias::Band { width, bf16, .. }) = spec.surface.bias else {
         return;
     };
     let row = format!("%rd_bias_row{slot}");
     let orig = format!("%r_bias_o{slot}");
     let q_pred = format!("%p_bias_q{slot}");
+    body.push(format!("@!{q_pred} bra L_BAND_DONE_{slot};"));
     body.push(format!("sub.u32 %r_bias_c, {kv0}, {orig};"));
-    if let Some(hi_no_wrap) = u32::MAX.checked_sub(block_kv - 1) {
-        if width <= hi_no_wrap {
+    if let Some(hi_no_wrap) = u32::MAX.checked_sub(block_kv - 1)
+        && width <= hi_no_wrap
+    {
+        body.extend([
+            format!("setp.ge.u32 %p_b_skip, %r_bias_c, {width};"),
+            format!("setp.le.u32 %p_bias, %r_bias_c, {hi_no_wrap};"),
+            "and.pred %p_b_skip, %p_b_skip, %p_bias;".into(),
+            format!("@%p_b_skip bra L_BAND_DONE_{slot};"),
+        ]);
+    }
+    if bf16 {
+        let emit_pair = |body: &mut Vec<String>, word: &str, col0: u32| {
             body.extend([
-                format!("setp.ge.u32 %p_b_skip, %r_bias_c, {width};"),
-                format!("setp.le.u32 %p_bias, %r_bias_c, {hi_no_wrap};"),
-                "and.pred %p_b_skip, %p_b_skip, %p_bias;".into(),
-                format!("@!{q_pred} bra L_BAND_DONE_{slot};"),
-                format!("@%p_b_skip bra L_BAND_DONE_{slot};"),
+                format!("shl.b32 %r_bu0, {word}, 16;"),
+                format!("and.b32 %r_bu1, {word}, 0xFFFF0000;"),
+                "mov.b32 %f_bv0, %r_bu0;".into(),
+                "mov.b32 %f_bv1, %r_bu1;".into(),
+                format!("fma.rn.f32 %f_s{col0}, %f_bv0, {LOG2E}, %f_s{col0};"),
+                format!("fma.rn.f32 %f_s{}, %f_bv1, {LOG2E}, %f_s{};", col0 + 1, col0 + 1),
             ]);
-        } else {
-            body.push(format!("@!{q_pred} bra L_BAND_DONE_{slot};"));
+        };
+        let emit_v2_at = |body: &mut Vec<String>, col: u32, ptr_base_col: u32| {
+            let off = (col - ptr_base_col) * 2;
+            if off == 0 {
+                body.push("ld.global.v2.b32 {%r_bw0, %r_bw1}, [%rd_sf_ptr];".into());
+            } else {
+                body.push(format!("ld.global.v2.b32 {{%r_bw0, %r_bw1}}, [%rd_sf_ptr + {off}];"));
+            }
+            emit_pair(body, "%r_bw0", col);
+            emit_pair(body, "%r_bw1", col + 2);
+        };
+        if let Some(max_c0) = width.checked_sub(block_kv + 4)
+            && block_kv >= 8
+            && block_kv.is_multiple_of(4)
+        {
+            // Zero-divergence convergent BF16 BandBias across all 8 two-byte alignments:
+            // requires `(row & 7) == 0` and `bias_c <= width - block_kv - 4` so
+            // `base8 = row + (bias_c & ~3) * 2` is 8-byte aligned and every
+            // `[base8 + k*8 .. +8)` for `k <= block_kv / 4` stays strictly within `[row, row + width*2)`.
+            body.extend([
+                format!("setp.le.u32 %p_bias, %r_bias_c, {max_c0};"),
+                format!("@!%p_bias bra L_BAND_SCALAR_{slot};"),
+                format!("cvt.u32.u64 %r_b_al, {row};"),
+                "and.b32 %r_b_al, %r_b_al, 7;".into(),
+                "setp.eq.u32 %p_b_v4, %r_b_al, 0;".into(),
+                format!("@!%p_b_v4 bra L_BAND_SCALAR_{slot};"),
+                "and.b32 %r_b_al, %r_bias_c, 3;".into(),
+                "sub.u32 %r_kv_tok, %r_bias_c, %r_b_al;".into(),
+                "mul.wide.u32 %rd_sf, %r_kv_tok, 2;".into(),
+                format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
+                "setp.ge.u32 %p_b_v4, %r_b_al, 2;".into(),
+                "and.b32 %r_b_al, %r_b_al, 1;".into(),
+                "shl.b32 %r_b_al, %r_b_al, 4;".into(),
+                "ld.global.v2.b32 {%r_bw0, %r_bw1}, [%rd_sf_ptr];".into(),
+            ]);
+            let n_chunks = block_kv / 4;
+            for ch in 0..n_chunks {
+                let next_off = (ch + 1) * 8;
+                let (a0, a1, b0, b1) = if ch % 2 == 0 {
+                    ("%r_bw0", "%r_bw1", "%r_bw2", "%r_bw3")
+                } else {
+                    ("%r_bw2", "%r_bw3", "%r_bw0", "%r_bw1")
+                };
+                body.extend([
+                    format!("ld.global.v2.b32 {{{b0}, {b1}}}, [%rd_sf_ptr + {next_off}];"),
+                    format!("selp.b32 %r_bu0, {a1}, {a0}, %p_b_v4;"),
+                    format!("selp.b32 %r_bu1, {b0}, {a1}, %p_b_v4;"),
+                    format!("selp.b32 %r_bu2, {b1}, {b0}, %p_b_v4;"),
+                    format!("shf.r.clamp.b32 {a0}, %r_bu0, %r_bu1, %r_b_al;"),
+                    format!("shf.r.clamp.b32 {a1}, %r_bu1, %r_bu2, %r_b_al;"),
+                ]);
+                emit_pair(body, a0, ch * 4);
+                emit_pair(body, a1, ch * 4 + 2);
+            }
+            body.extend([
+                format!("bra L_BAND_DONE_{slot};"),
+                format!("L_BAND_SCALAR_{slot}:"),
+            ]);
         }
+        emit_band_quad_fallback(body, spec, slot, kv0, &row, &orig, width, block_kv, 2, |b, c| {
+            emit_v2_at(b, c, c);
+        });
+        body.push(format!("L_BAND_DONE_{slot}:"));
+        return;
     }
     if let Some(max_c0) = width.checked_sub(block_kv) {
         let emit_v4_run = |body: &mut Vec<String>, start_col: u32, end_col: u32| {
@@ -2712,10 +2917,12 @@ pub(super) fn emit_band_bias_tile(
             format!("L_BAND_SCALAR_{slot}:"),
         ]);
     }
-    for col in 0..block_kv {
-        body.push(format!("add.u32 %r_kv_tok, {kv0}, {col};"));
-        emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{col}"));
-    }
+    emit_band_quad_fallback(body, spec, slot, kv0, &row, &orig, width, block_kv, 4, |b, c| {
+        b.push("ld.global.v4.f32 {%f_bv0, %f_bv1, %f_bv2, %f_bv3}, [%rd_sf_ptr];".into());
+        for k in 0..4u32 {
+            b.push(format!("fma.rn.f32 %f_s{}, %f_bv{k}, {LOG2E}, %f_s{};", c + k, c + k));
+        }
+    });
     body.push(format!("L_BAND_DONE_{slot}:"));
 }
 
@@ -2737,12 +2944,25 @@ pub(super) fn emit_bias(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
             ]);
             (format!("%rd_bias_row{slot}"), kv_tok.to_string())
         }
-        Bias::Band { width, .. } => {
+        Bias::Band { width, bf16, .. } => {
             body.extend([
                 format!("sub.u32 %r_bias_c, {kv_tok}, %r_bias_o{slot};"),
                 format!("setp.lt.u32 %p_bias, %r_bias_c, {width};"),
                 format!("and.pred %p_bias, %p_bias, %p_bias_q{slot};"),
             ]);
+            if bf16 {
+                body.extend([
+                    "mov.u16 %uh_bias, 0;".into(),
+                    "mul.wide.u32 %rd_sf, %r_bias_c, 2;".into(),
+                    format!("add.u64 %rd_sf_ptr, %rd_bias_row{slot}, %rd_sf;"),
+                    "@%p_bias ld.global.u16 %uh_bias, [%rd_sf_ptr];".into(),
+                    "cvt.u32.u16 %r_bu0, %uh_bias;".into(),
+                    "shl.b32 %r_bu0, %r_bu0, 16;".into(),
+                    "mov.b32 %f_bias, %r_bu0;".into(),
+                    format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"),
+                ]);
+                return;
+            }
             (format!("%rd_bias_row{slot}"), "%r_bias_c".to_string())
         }
     };
