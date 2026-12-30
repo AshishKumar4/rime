@@ -4,7 +4,7 @@
 //! of its fold where a fold's elements lie side by side. A number that does not depend on the axis is worked out once
 //! for the vector, and one that a fold's counters do not change once for the fold.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
@@ -1575,7 +1575,7 @@ impl<'a> Body<'a> {
             .into_iter()
             .map(|(key, (first_s, per_turn))| (key, first_s, total_turns.saturating_mul(per_turn)))
             .collect();
-        ordered.sort_by_key(|(key, first_s, cost)| (*first_s, key.0, *cost));
+        ordered.sort_by(|a, b| (a.1, a.0.0, a.2, &a.0.1).cmp(&(b.1, b.0.0, b.2, &b.0.1)));
         let mut first_stage: HashMap<(usize, Index), usize> = HashMap::new();
         let mut stage_cached_half_regs = vec![0u64; stages.len()];
         let mut cached_half_regs = 0u64;

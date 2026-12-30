@@ -6477,9 +6477,11 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
 
     // 7. Masked Softmax (`max(x)` -> `sum(exp(x - max) * mask)` -> `exp(x - max) * mask / sum`):
     //    Stage-1 `FoldCache` load promotion caches BOTH `x` (recorded in Stage 0) and `mask`
-    //    (recorded in Stage 1, replayed in `then`) across both full-warp (`256`) and partial-warp
-    //    tail (`320`, `tail_lanes = 16`), achieving exactly 1 pass of global HBM reads on BOTH.
-    for (rows, cols) in [(4u64, 256u64), (3, 320)] {
+    //    (recorded in Stage 1, replayed in `then`) within the 16-reg `Sm90a` cache budget for both
+    //    full-warp (`256`, 8+8=16 regs) and partial-warp tail (`192`, `tail_lanes = 16`, 8+8=16
+    //    regs), and gracefully keeps Stage-0 `x` cached (12 regs) while spilling `mask` (24 > 16)
+    //    at `320` (2 full turns + `tail_lanes = 16`).
+    for (rows, cols, mask_fits) in [(4u64, 256u64, true), (3, 192, true), (3, 320, false)] {
         let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
         let then_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
         let nodes = vec![
@@ -6536,8 +6538,8 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         );
         assert_eq!(
             out.buffer_read_bytes.get(&1).copied().unwrap_or(0),
-            rows * cols * 4,
-            "masked softmax ({rows}x{cols}) must promote Stage-1 mask into FoldCache and read mask once"
+            rows * cols * 4 * if mask_fits { 1 } else { 2 },
+            "masked softmax ({rows}x{cols}, mask_fits={mask_fits}) mask global read pass count mismatch"
         );
         for shift in [0u64, 4] {
             let got = run_shifted(&msm, &[xb.clone(), mb.clone()], &[shift, shift, shift]);
