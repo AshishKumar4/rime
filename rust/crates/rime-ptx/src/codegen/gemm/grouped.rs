@@ -549,7 +549,12 @@ fn build_gmm_abi_and_params(
             (false, Some(read)) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::InvalidDimensions)?,
             (false, None) => eq_k,
         };
-        [bank, d_any, w_k, d_any, d_any]
+        let w_n_rule = if is_block_scaled_in && parted && !is_gated {
+            DimConstraint::MultipleOf(plan.tile_n)
+        } else {
+            d_any
+        };
+        [bank, w_n_rule, w_k, d_any, d_any]
     };
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
     let a_mask = hooks.a.map_or(in_mask, |read| read.stored.buffer_mask());
@@ -578,7 +583,7 @@ fn build_gmm_abi_and_params(
         same_dtype_as_arg: None,
     });
 
-    let flat_sfb_spec = |dtype_mask: u32, n_dim: DimConstraint, k_blocks: DimConstraint| FormalBufferSpec {
+    let flat_sfb_spec = |dtype_mask: u16, n_dim: DimConstraint, k_blocks: DimConstraint| FormalBufferSpec {
         dtype_mask,
         rank: Some(3),
         dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, n_dim, k_blocks, d_any, d_any],

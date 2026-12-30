@@ -19944,6 +19944,43 @@ mod tests {
                 first: true, scatter: false, shared_matrix: false,
             };
             let kern = emit_grouped_gmm_ptx_called(spec, sm103_1, call).unwrap();
+            let eval_for_half = |cand_half: u64| {
+                use crate::codegen::tma::{BufferContract, BufferDType};
+                let (code_dt, sf_dt) = if is_mxfp8 {
+                    (BufferDType::F8E4M3Fn, BufferDType::F8E8M0Fnu)
+                } else {
+                    (BufferDType::U8, BufferDType::F8E4M3Fn)
+                };
+                let c1 = |dt, d0| BufferContract { dtype: dt, rank: 1, dims: [d0, 1, 1, 1, 1] };
+                let c2 = |dt, d0, d1| BufferContract { dtype: dt, rank: 2, dims: [d0, d1, 1, 1, 1] };
+                let c3 = |dt, d0, d1, d2| BufferContract { dtype: dt, rank: 3, dims: [d0, d1, d2, 1, 1] };
+                let (sfa_c, sfw_c) = if tiled_sf {
+                    let kt = (k_blks as u64).div_ceil(4);
+                    (
+                        BufferContract { dtype: sf_dt, rank: 4, dims: [(m_src as u64).div_ceil(128), kt, 32, 16, 1] },
+                        BufferContract { dtype: sf_dt, rank: 5, dims: [bank_groups as u64, cand_half.div_ceil(128), kt, 32, 16] },
+                    )
+                } else {
+                    (c2(sf_dt, m_src as u64, k_blks as u64), c3(sf_dt, bank_groups as u64, cand_half, k_blks as u64))
+                };
+                let ops = [
+                    c2(code_dt, m_src as u64, k_bytes as u64),
+                    c3(code_dt, bank_groups as u64, cand_half, k_bytes as u64),
+                    c3(code_dt, bank_groups as u64, cand_half, k_bytes as u64),
+                    c1(BufferDType::S32, (groups + 1) as u64),
+                    sfa_c, sfw_c, sfw_c,
+                    c1(BufferDType::S32, m_out as u64),
+                    c1(BufferDType::F32, m_out as u64),
+                    c1(BufferDType::F32, groups as u64),
+                    c1(BufferDType::F32, groups as u64),
+                    c1(BufferDType::F32, cand_half * 2),
+                    c1(BufferDType::S32, 1),
+                ];
+                kern.formal_abi.eval_launch(TargetSm::Sm103a, &ops, &[c2(BufferDType::Bf16, m_out as u64, cand_half * 2)], &[], None)
+            };
+            assert!(eval_for_half(half_n as u64).is_ok(), "aligned I={half_n} must pass ABI");
+            assert!(eval_for_half(256).is_ok(), "aligned I=256 must pass ABI");
+            assert!(eval_for_half(192).is_err(), "straddling I=192 must fail ABI for tile_n=128");
             let tma_for = |pname: &str, buf: usize| {
                 let idx = kern.module.kernels[0].params.iter().position(|p| p.name == pname).unwrap();
                 let exp = kern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == idx).unwrap();
