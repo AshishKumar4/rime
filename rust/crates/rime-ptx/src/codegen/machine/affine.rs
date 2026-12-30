@@ -270,7 +270,7 @@ type LoopScratchSpans = HashMap<usize, Vec<LoopSpan>>;
 struct GlobalAccess {
     base_reg: u32,
     offset: i64,
-    bytes: u32,
+    bytes: Option<u32>,
     align: u32,
     write: bool,
     reads_prior: bool,
@@ -775,7 +775,7 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
             Some(GlobalAccess {
                 base_reg: reg_of(&addr.base),
                 offset: addr.offset,
-                bytes,
+                bytes: Some(bytes),
                 align: bytes,
                 write: false,
                 reads_prior: true,
@@ -786,7 +786,7 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
             Some(GlobalAccess {
                 base_reg: reg_of(&addr.base),
                 offset: addr.offset,
-                bytes,
+                bytes: Some(bytes),
                 align: bytes,
                 write: true,
                 reads_prior: false,
@@ -797,7 +797,7 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
             Some(GlobalAccess {
                 base_reg: reg_of(&addr.base),
                 offset: addr.offset,
-                bytes,
+                bytes: Some(bytes),
                 align: bytes,
                 write: true,
                 reads_prior: true,
@@ -808,7 +808,7 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
             Some(GlobalAccess {
                 base_reg: reg_of(&addr.base),
                 offset: addr.offset,
-                bytes,
+                bytes: Some(bytes),
                 align: bytes,
                 write: true,
                 reads_prior: true,
@@ -819,7 +819,7 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
             Some(GlobalAccess {
                 base_reg: reg_of(&addr.base),
                 offset: addr.offset,
-                bytes: 4,
+                bytes: Some(4),
                 align: 4,
                 write,
                 reads_prior: !matches!(inst, PtxInst::StoreReleaseU32 { .. }),
@@ -837,14 +837,17 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
             Some(GlobalAccess {
                 base_reg: reg_of(&src.base),
                 offset: src.offset,
-                bytes,
+                bytes: Some(bytes),
                 align: *cp_bytes,
                 write: false,
                 reads_prior: true,
             })
         }
         PtxInst::BulkLoad { src, bytes, .. } => {
-            let nbytes = regs[reg_of(bytes) as usize].is_const_int().map_or(16, |n| n as u32);
+            let nbytes = regs[reg_of(bytes) as usize]
+                .is_const_int()
+                .filter(|&n| n > 0 && n.is_multiple_of(16))
+                .and_then(|n| u32::try_from(n).ok());
             Some(GlobalAccess {
                 base_reg: reg_of(&src.base),
                 offset: src.offset,
@@ -943,7 +946,12 @@ impl CheckCtx<'_> {
         match addr_sym {
             Sym::Affine { buf: Some(b), base, coeff } if self.targets.contains_key(&b) => {
                 let target = self.targets[&b];
-                let total = i128::from(access.bytes);
+                let Some(access_bytes) = access.bytes else {
+                    return Err(AffineError::Unproven(format!(
+                        "scratch access at `{stmt_text}` has non-constant byte extent"
+                    )));
+                };
+                let total = i128::from(access_bytes);
                 let align = i128::from(access.align);
                 let buf = &self.launch.buffers[b];
                 let coeff3 = [coeff[0], coeff[1], coeff[2]];

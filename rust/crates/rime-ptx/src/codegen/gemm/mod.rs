@@ -19602,9 +19602,7 @@ mod tests {
         let sf_pool: [u8; 5] = [0.25f32, 0.5, 1.0, 1.5, 2.0].map(f32_to_e4m3fn_satfinite);
         let ue8m0 = |b: u8| 2.0f64.powi(b as i32 - 127);
 
-        let make_tma_a = |kern: &crate::codegen::gemm::EmittedGemmKernel,
-                          rows: usize,
-                          k_bytes: usize| {
+        let make_tma_a = |kern: &GeneratedKernel, rows: usize, k_bytes: usize| {
             let a_exp = kern
                 .formal_abi
                 .tma_expectations
