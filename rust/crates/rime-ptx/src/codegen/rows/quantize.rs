@@ -1941,10 +1941,9 @@ pub fn emit_block_quantize_ptx_with_options(
             for idx in 0..count {
                 let r = regs[idx / 4];
                 let sh = (idx % 4) * 8;
-                if sh == 0 {
-                    body.push(format!("mov.b32 %r_tmp, {r};"));
-                } else {
-                    body.push(format!("shr.b32 %r_tmp, {r}, {sh};"));
+                body.push(format!("mov.b32 %r_tmp, {r};"));
+                if sh != 0 {
+                    body.push(format!("shr.u32 %r_tmp, %r_tmp, {sh};"));
                 }
                 if idx == 0 {
                     body.push("st.global.u8 [%rd_ptr], %r_tmp;".into());
