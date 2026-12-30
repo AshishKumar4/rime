@@ -5549,7 +5549,7 @@ fn attention_launch_entries_with_grid(
                         .min(reg_cap)
                         .max(1),
                 );
-                let wave_slots = if packed == 1 {
+                let wave_slots = if packed == 1 && !is_decode && p_ctas == 0 {
                     u64::from(facts.multiprocessors).saturating_mul(resident as u64)
                 } else {
                     0
@@ -5698,7 +5698,7 @@ fn attention_launch_entries_with_grid(
                         .min(mma_cap)
                         .max(1),
                 );
-                let wave_slots = if packed == 1 {
+                let wave_slots = if packed == 1 && !surface.has_spans && !req.makes.ordered_band {
                     u64::from(facts.multiprocessors).saturating_mul(resident as u64)
                 } else {
                     0

@@ -792,14 +792,6 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
     out.extend_from_slice(&surface.rounds.map_or(0, |rounds| rounds.bound).to_le_bytes());
 }
 
-fn can_sparse_pack_heads(surface: AttentionSurface, gqa_ratio: u32, family: NvidiaIsaFamily) -> bool {
-    surface.spans.is_some_and(|s| s.bits)
-        && !surface.key_id_heads.is_some_and(|n| n > 1)
-        && surface.layout == AttentionLayout::Bshd
-        && gqa_ratio > 1
-        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-}
-
 /// Whether an attention plan carries extensions past a v4 plan's last field: a cache, splits or packed heads, a gate, a
 /// query prologue, a pullback of rotations, ordered adds, products at the highest precision or an fp32 output gradient.
 fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) -> bool {
@@ -1986,6 +1978,61 @@ fn build_family_plan(
                     mask, softcap, gqa_ratio, swizzle: sw, surface: surf, kv_splits: 1, packed_heads: pk,
                 }
             };
+            // Single source of truth for bitmask-sparse Blackwell BSHD GQA head packing (`packed_heads = gqa_ratio`),
+            // shared between two-pass backward pricing and final selection so admitted packing never diverges.
+            let admit_sparse_pack = |surf: AttentionSurface,
+                                     (bq, bkv, st): (u32, u32, u32),
+                                     dq_t: Option<(u32, u32, u32)>,
+                                     sw: SwizzleMode,
+                                     base_facts: NvidiaTargetFacts|
+             -> Result<bool, XlaError> {
+                if !surf.spans.is_some_and(|s| s.bits)
+                    || surf.key_id_heads.is_some_and(|n| n > 1)
+                    || surf.layout != AttentionLayout::Bshd
+                    || gqa_ratio <= 1
+                    || bq < gqa_ratio
+                    || !bq.is_multiple_of(gqa_ratio)
+                    || dq_t.is_some_and(|(dq_bq, _, _)| dq_bq < gqa_ratio || !dq_bq.is_multiple_of(gqa_ratio))
+                    || !(direction == AttentionDirection::Forward || two_passes(&surf))
+                    || !matches!(products_facts(base_facts, dtype).family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                {
+                    return Ok(false);
+                }
+                let packed_surface = if direction == AttentionDirection::BackwardDkvDq {
+                    AttentionSurface { gqa_splits: 0, ..surf }
+                } else {
+                    surf
+                };
+                let cand = make_admit_spec(
+                    "rime_attn_sparse_packed_admit",
+                    (bq, bkv, st),
+                    (1, false),
+                    sw,
+                    packed_surface,
+                    gqa_ratio,
+                );
+                let admit_spec = |spec: &AttentionCodegenSpec| match plan_attention_with_facts(spec, base_facts) {
+                    Ok(_) => Ok(true),
+                    Err(EmitError::Plan(_)) => Ok(false),
+                    Err(internal) => Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal))),
+                };
+                let dq_ok = if direction == AttentionDirection::BackwardDkvDq && two_passes(&surf) {
+                    let (dq_bq, dq_bkv, dq_st) = dq_t.unwrap_or((bq, bkv, st));
+                    let dq_cand = AttentionCodegenSpec {
+                        symbol: "rime_attn_sparse_packed_dq_admit".into(),
+                        direction: AttentionDirection::BackwardDq,
+                        block_q: dq_bq,
+                        block_kv: dq_bkv,
+                        stages: dq_st,
+                        surface: AttentionSurface { dq_only: false, gqa_splits: 0, ..surf },
+                        ..cand.clone()
+                    };
+                    admit_spec(&dq_cand)?
+                } else {
+                    true
+                };
+                Ok(dq_ok && admit_spec(&cand)?)
+            };
             let mut surface = surface;
             let mut dq_tile: Option<(u32, u32, u32)> = None;
             let (block_q, block_kv, stages, swizzle) = if cluster_ctas == 1 && !uses_cta_group_2 {
@@ -2343,14 +2390,16 @@ fn build_family_plan(
                             },
                             Err(err) => decline_reason = Some(format!("Stage 4 prefill attention planner declined: {err:?}")),
                         }
-                        let sparse_pack_two_pass = can_sparse_pack_heads(surface, gqa_ratio, products_facts(facts, dtype).family);
                         if let Ok(((_, req_dq, plan_dq), dkv_opt)) = two_res {
-                            let can_pack = sparse_pack_two_pass
-                                && plan_dq.block_q >= gqa_ratio
-                                && plan_dq.block_q.is_multiple_of(gqa_ratio)
-                                && dkv_opt
-                                    .as_ref()
-                                    .is_none_or(|(_, _, p)| p.block_q >= gqa_ratio && p.block_q.is_multiple_of(gqa_ratio));
+                            let (main_tile, dq_t, main_sw) = match &dkv_opt {
+                                Some((_, _, p_dkv)) => (
+                                    (p_dkv.block_q, p_dkv.block_kv, p_dkv.stages),
+                                    Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages)),
+                                    p_dkv.swizzle,
+                                ),
+                                None => ((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages), None, plan_dq.swizzle),
+                            };
+                            let can_pack = admit_sparse_pack(surface_two, main_tile, dq_t, main_sw, facts)?;
                             let pack_plan = |p: &AttentionLaunchPlan| {
                                 if can_pack {
                                     AttentionLaunchPlan { gqa_group_tile: gqa_ratio, gqa_packed_q: true, ..*p }
@@ -2729,50 +2778,13 @@ fn build_family_plan(
             let mut packed_heads = 1u32;
             if cluster_ctas == 1
                 && !uses_cta_group_2
-                && block_q >= gqa_ratio
-                && block_q.is_multiple_of(gqa_ratio)
-                && dq_tile.is_none_or(|(dq_bq, _, _)| dq_bq >= gqa_ratio && dq_bq.is_multiple_of(gqa_ratio))
-                && (direction == AttentionDirection::Forward || two_passes(&surface))
                 && let Ok(base_facts) =
                     device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
-                && can_sparse_pack_heads(surface, gqa_ratio, products_facts(base_facts, dtype).family)
+                && admit_sparse_pack(surface, (block_q, block_kv, stages), dq_tile, swizzle, base_facts)?
             {
-                let packed_surface = if direction == AttentionDirection::BackwardDkvDq {
-                    AttentionSurface { gqa_splits: 0, ..surface }
-                } else {
-                    surface
-                };
-                let cand = make_admit_spec(
-                    "rime_attn_sparse_packed_admit",
-                    (block_q, block_kv, stages),
-                    (cluster_ctas, uses_cta_group_2),
-                    swizzle,
-                    packed_surface,
-                    gqa_ratio,
-                );
-                let admit_spec = |spec: &AttentionCodegenSpec| match plan_attention_with_facts(spec, base_facts) {
-                    Ok(_) => Ok(true),
-                    Err(EmitError::Plan(_)) => Ok(false),
-                    Err(internal) => Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal))),
-                };
-                let dq_ok = if direction == AttentionDirection::BackwardDkvDq && two_passes(&surface) {
-                    let (dq_bq, dq_bkv, dq_st) = dq_tile.unwrap_or((block_q, block_kv, stages));
-                    let dq_cand = AttentionCodegenSpec {
-                        symbol: "rime_attn_sparse_packed_dq_admit".into(),
-                        direction: AttentionDirection::BackwardDq,
-                        block_q: dq_bq,
-                        block_kv: dq_bkv,
-                        stages: dq_st,
-                        surface: AttentionSurface { dq_only: false, gqa_splits: 0, ..surface },
-                        ..cand.clone()
-                    };
-                    admit_spec(&dq_cand)?
-                } else {
-                    true
-                };
-                if dq_ok && admit_spec(&cand)? {
-                    packed_heads = gqa_ratio;
-                    surface = packed_surface;
+                packed_heads = gqa_ratio;
+                if direction == AttentionDirection::BackwardDkvDq {
+                    surface = AttentionSurface { gqa_splits: 0, ..surface };
                 }
             }
             return Ok(Ok((
