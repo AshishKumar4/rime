@@ -8,7 +8,7 @@ use cuda_core::{
     Context, DeviceAllocation, DriverError, Event, ForeignOwner, IntoResult, MemPool,
     RawDeviceBuffer, malloc_from_pool_async, sys,
 };
-use rime_ptx::codegen::tma::BufferDType;
+use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::communicator::Network;
 use crate::error::{INVALID_CONTEXT, oom};
@@ -369,7 +369,7 @@ impl Gpu {
         })
     }
 
-    fn make_pinned_tensor(&self, contract: BufferContract, bytes: usize, memory: PinnedMemory) -> Result<Tensor, RuntimeError> {
+    fn make_pinned_tensor(&self, contract: BufferContract, bytes: usize, memory: Arc<PinnedMemory>) -> Result<Tensor, RuntimeError> {
         let host = memory.host.cast::<u8>();
         let reader = self.host_read_stream()?;
         let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
