@@ -681,19 +681,6 @@ impl Builder {
             return invalid("mhlo.num_replicas * mhlo.num_partitions overflows device count");
         }
         self.meshes.devices = self.partitions;
-        if let Some(raw) = field(self.frontend_attrs(root), "xla.sdy.meshes") {
-            let Attr::String(text) = &self.module.attrs[raw] else {
-                return self.unfit(root, "mhlo.frontend_attributes");
-            };
-            let (parsed, attr_id) =
-                crate::read::parse_attr(text).map_err(|why| Error::invalid(format!("xla.sdy.meshes: {why}")))?;
-            let Attr::Dict(entries) = &parsed.attrs[attr_id] else {
-                return invalid("xla.sdy.meshes is not a dictionary of meshes");
-            };
-            for (name, mesh) in entries {
-                self.meshes.add(name.clone(), &parsed, *mesh)?;
-            }
-        }
         let mut functions = Vec::new();
         for op in ops {
             match self.module.ops[op].name.as_str() {
@@ -711,6 +698,19 @@ impl Builder {
                     self.meshes.add(name, &self.module, mesh)?;
                 }
                 name => return invalid(format!("the module has a {name} outside its functions")),
+            }
+        }
+        if let Some(raw) = field(self.frontend_attrs(root), "xla.sdy.meshes") {
+            let Attr::String(text) = &self.module.attrs[raw] else {
+                return self.unfit(root, "mhlo.frontend_attributes");
+            };
+            let (parsed, attr_id) =
+                crate::read::parse_attr(text).map_err(|why| Error::invalid(format!("xla.sdy.meshes: {why}")))?;
+            let Attr::Dict(entries) = &parsed.attrs[attr_id] else {
+                return invalid("xla.sdy.meshes is not a dictionary of meshes");
+            };
+            for (name, mesh) in entries {
+                self.meshes.add_roundtrip(name.clone(), &parsed, *mesh)?;
             }
         }
         let mut functions: Vec<Function> = functions
