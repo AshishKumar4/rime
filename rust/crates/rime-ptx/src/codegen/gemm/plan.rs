@@ -4121,10 +4121,9 @@ fn block_scaled_was_a_pick_stages(
     single_wave: bool,
     facts: NvidiaTargetFacts,
 ) -> Option<(u32, u32)> {
-    let mut chosen = None;
     if !single_wave {
         let mut occ = max_occ;
-        while occ >= 2 && chosen.is_none() {
+        while occ >= 2 {
             let cap = weight_only_cta_smem_cap(facts, occ);
             let min_s = if occ >= 3 && max_auto >= 3 { 3u32 } else { 2u32 };
             if cap > 0 {
@@ -4139,8 +4138,7 @@ fn block_scaled_was_a_pick_stages(
                         cap,
                         facts,
                     ) {
-                        chosen = Some((s, smem));
-                        break;
+                        return Some((s, smem));
                     }
                     s -= 1;
                 }
@@ -4148,25 +4146,22 @@ fn block_scaled_was_a_pick_stages(
             occ -= 1;
         }
     }
-    if chosen.is_none() {
-        let mut s = max_auto;
-        while s >= 1 {
-            if let Some(smem) = block_scaled_was_a_try_stages(
-                tile_m,
-                s,
-                stage_stride_bytes,
-                groups,
-                tmem_columns,
-                facts.max_smem_bytes,
-                facts,
-            ) {
-                chosen = Some((s, smem));
-                break;
-            }
-            s -= 1;
+    let mut s = max_auto;
+    while s >= 1 {
+        if let Some(smem) = block_scaled_was_a_try_stages(
+            tile_m,
+            s,
+            stage_stride_bytes,
+            groups,
+            tmem_columns,
+            facts.max_smem_bytes,
+            facts,
+        ) {
+            return Some((s, smem));
         }
+        s -= 1;
     }
-    chosen
+    None
 }
 
 fn plan_block_scaled_was_a_gmm(
@@ -4175,7 +4170,7 @@ fn plan_block_scaled_was_a_gmm(
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let tile_m = req.requested_tile_m;
     let legal_m = matches!(tile_m, 16 | 32 | 64);
-    let legal_n = req.requested_tile_n == 0 || req.requested_tile_n == 128;
+    let legal_n = matches!(req.requested_tile_n, 0 | 128);
     if !legal_m || !legal_n || req.requested_splits > 1 || 224 > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -4192,9 +4187,9 @@ fn plan_block_scaled_was_a_gmm(
         128
     };
     let legal_k = if is_fp4 {
-        tile_k == 128 || tile_k == 256
+        matches!(tile_k, 128 | 256)
     } else {
-        tile_k == 128
+        matches!(tile_k, 128)
     };
     if !legal_k {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
