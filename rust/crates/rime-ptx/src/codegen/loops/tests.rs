@@ -4863,8 +4863,8 @@ fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
             of: 16,
             at: at_then,
             when: None,
-            atomic: None,
-            exclusive: None,
+            by: None,
+            unique: false,
         }],
     };
     let loops = Loops {
@@ -4908,7 +4908,7 @@ fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
     let s_vals: Vec<u16> = [0.5f32, -0.25, 1.0, 0.75].into_iter().map(to_bf16).collect();
     let to_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|b| b.to_le_bytes()).collect() };
     let inputs = vec![to_bytes(&x_vals), to_bytes(&w_vals), to_bytes(&s_vals)];
-    for shift in [0usize, 2] {
+    for shift in [0u64, 2] {
         let got_bytes = run_shifted(&loops, &inputs, &[shift, shift, 0, shift])[0].clone();
         let got: Vec<u16> = got_bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         for r in 0..rows as usize {
@@ -4955,8 +4955,8 @@ fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
             of: 1,
             at: Index::dim(0),
             when: None,
-            atomic: None,
-            exclusive: None,
+            by: None,
+            unique: false,
         }],
     };
     let gather_loops = Loops {
