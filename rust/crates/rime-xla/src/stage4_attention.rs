@@ -1327,7 +1327,14 @@ mod tests {
             kv_head_major_pages: false,
             has_spans: false,
         };
-        assert!(emit_flash_decode_split_kv_ptx_with_facts(bad_spec, b300_facts).is_err());
+        assert!(
+            emit_flash_decode_split_kv_ptx_with_options(
+                bad_spec,
+                FlashDecodeOptions::default(),
+                b300_facts,
+            )
+            .is_err()
+        );
     }
 
     /// A decode the vector kernels take, of fp32 heads 640 wide whose packed queries leave no tile of keys room in 99 KiB
@@ -2030,9 +2037,9 @@ mod tests {
         assert_eq!(compiled_direct.launches.len(), 1);
         assert!(compiled_direct.launches[0].tma_descriptors.is_empty());
         assert!(
-            compiled_direct.launches[0].kernel_name.ends_with("_cutlass"),
+            compiled_direct.launches[0].entry_symbol.ends_with("_cutlass"),
             "expected Blackwell striped vector decode symbol to end in _cutlass, got {}",
-            compiled_direct.launches[0].kernel_name
+            compiled_direct.launches[0].entry_symbol
         );
 
         let split_req = RegionPlanRequest {
@@ -2087,6 +2094,6 @@ mod tests {
         .unwrap();
         assert_eq!(compiled_split.launches.len(), 1);
         assert!(compiled_split.launches[0].tma_descriptors.is_empty());
-        assert!(compiled_split.launches[0].kernel_name.ends_with("_cutlass"));
+        assert!(compiled_split.launches[0].entry_symbol.ends_with("_cutlass"));
     }
 }

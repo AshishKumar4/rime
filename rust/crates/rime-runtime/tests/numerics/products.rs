@@ -373,7 +373,7 @@ fn a_product_of_few_rows_is_exact_whole_and_in_parts() {
         let args = [step.tensor(&pops[0]), step.tensor(&pops[1])];
         let out_v = step.tensor(&out);
         let scratch = if !pair.zero_scratch {
-            let planes = pair.sums.launch_plan.unwrap().splits;
+            let planes = (pair.scratch_bytes / (pm * pn * 4)) as u32;
             step.workspace(BufferDType::F32, &[u64::from(planes), pm, pn]).unwrap()
         } else {
             let s = step.workspace(BufferDType::F32, &[pm, pn]).unwrap();
