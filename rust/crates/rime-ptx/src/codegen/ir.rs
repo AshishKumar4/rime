@@ -1221,7 +1221,7 @@ fn check_smem_desc_hygiene(stmts: &[PtxStmt]) -> Result<(), String> {
 /// `wgmma.wait_group N` preserves exact soundness across diamonds and loops. Rejects any
 /// non-WGMMA read or write of an in-flight accumulator or register-A operand, and any cross-role
 /// WGMMA overlap between in-flight accumulators and register-A operands, before a matching wait.
-fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
+fn check_wgmma_async_hazards<'a>(stmts: &'a [PtxStmt]) -> Result<(), String> {
     use std::collections::{BTreeSet, HashMap, VecDeque};
 
     const MAX_COMMITTED_GROUPS: usize = 16;
@@ -1323,7 +1323,7 @@ fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
         }
     }
 
-    let mut in_states: Vec<Option<WgmmaState<'_>>> = vec![None; stmts.len()];
+    let mut in_states: Vec<Option<WgmmaState<'a>>> = vec![None; stmts.len()];
     let mut in_queue = vec![false; stmts.len()];
     let mut worklist = VecDeque::new();
     in_states[0] = Some(WgmmaState::default());
@@ -1392,14 +1392,14 @@ fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
             }
         }
 
-        let mut push_succ = |succ: usize, out: &WgmmaState<'_>| {
+        let mut push_succ = |succ: usize| {
             if succ >= stmts.len() {
                 return;
             }
             let updated = match &mut in_states[succ] {
-                Some(existing) => existing.join_from(out),
+                Some(existing) => existing.join_from(&state),
                 slot @ None => {
-                    *slot = Some(out.clone());
+                    *slot = Some(state.clone());
                     true
                 }
             };
@@ -1413,16 +1413,16 @@ fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
             PtxStmt::Op { guard: None, inst: PtxInst::Ret } => {}
             PtxStmt::Op { guard: None, inst: PtxInst::Bra { target } } => {
                 if let Some(&dst) = labels.get(target.as_str()) {
-                    push_succ(dst, &state);
+                    push_succ(dst);
                 }
             }
             PtxStmt::Op { guard: Some(_), inst: PtxInst::Bra { target } } => {
-                push_succ(pc + 1, &state);
+                push_succ(pc + 1);
                 if let Some(&dst) = labels.get(target.as_str()) {
-                    push_succ(dst, &state);
+                    push_succ(dst);
                 }
             }
-            _ => push_succ(pc + 1, &state),
+            _ => push_succ(pc + 1),
         }
     }
     Ok(())

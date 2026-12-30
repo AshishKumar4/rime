@@ -25,9 +25,9 @@ mod live_plugin_plan {
     #[repr(C)]
     struct DlInfo {
         dli_fname: *const c_char,
-        dli_fbase: *mut c_void,
-        dli_sname: *const c_char,
-        dli_saddr: *mut c_void,
+        _dli_fbase: *mut c_void,
+        _dli_sname: *const c_char,
+        _dli_saddr: *mut c_void,
     }
 
     type IterateCb = unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int;
@@ -53,9 +53,9 @@ mod live_plugin_plan {
         }
         let mut info = DlInfo {
             dli_fname: std::ptr::null(),
-            dli_fbase: std::ptr::null_mut(),
-            dli_sname: std::ptr::null(),
-            dli_saddr: std::ptr::null_mut(),
+            _dli_fbase: std::ptr::null_mut(),
+            _dli_sname: std::ptr::null(),
+            _dli_saddr: std::ptr::null_mut(),
         };
         // SAFETY: `dladdr` writes into `info` synchronously and never dereferences `symbol_addr`.
         let ok = unsafe { dladdr(symbol_addr, &raw mut info) };
@@ -194,8 +194,8 @@ fn owning_platforms(source: &Bound<'_, PyAny>, target: &Bound<'_, PyAny>) -> Vec
         }
     }
     if let Ok(devs) = target.call_method0("devices")
-        && let Ok(mut iter) = devs.try_iter()
-        && let Some(dev) = iter.by_ref().flatten().next()
+        && let Ok(iter) = devs.try_iter()
+        && let Some(dev) = iter.flatten().next()
     {
         push_device_platforms(&mut plats, &dev);
     }
@@ -205,8 +205,8 @@ fn owning_platforms(source: &Bound<'_, PyAny>, target: &Bound<'_, PyAny>) -> Vec
         {
             for sh in iter.flatten().take(2) {
                 if let Ok(devs) = sh.getattr("device_set")
-                    && let Ok(mut diter) = devs.try_iter()
-                    && let Some(dev) = diter.by_ref().flatten().next()
+                    && let Ok(diter) = devs.try_iter()
+                    && let Some(dev) = diter.flatten().next()
                 {
                     push_device_platforms(&mut plats, &dev);
                 }
@@ -290,7 +290,7 @@ fn capsule_raw_ptr(obj: &Bound<'_, PyAny>) -> Option<*const std::ffi::c_void> {
             pyo3::ffi::PyErr_Clear();
             return None;
         }
-        (!ptr.is_null()).then_some(ptr)
+        (!ptr.is_null()).then_some(ptr.cast_const())
     }
 }
 
