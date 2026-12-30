@@ -8711,6 +8711,40 @@ private theorem hopper_epilogue_slack_smem_spec
   · simp only [hgt, ↓reduceIte, WP.spec_ok]
     intro h; scalar_tac
 
+/-- Resident CTA occupancy tier derived from target SMEM/TMEM budgets (`>= 1` CTAs/SM). -/
+@[step]
+private theorem blackwell_tcgen05_cta_occupancy_tier_spec
+    (facts : codegen.legalize.NvidiaTargetFacts)
+    (tmem_columns smem_bytes max_res : Std.U32) :
+    codegen.gemm.plan.blackwell_tcgen05_cta_occupancy_tier facts tmem_columns smem_bytes max_res ⦃ tier =>
+      1 ≤ tier.val ⦄ := by
+  unfold codegen.gemm.plan.blackwell_tcgen05_cta_occupancy_tier
+  by_cases hm1 : max_res <= 1#u32
+  · simp only [hm1, ↓reduceIte, WP.spec_ok]; decide
+  simp only [hm1, ↓reduceIte]
+  by_cases ht0 : tmem_columns = 0#u32
+  · simp only [ht0, ↓reduceIte, WP.spec_ok]; decide
+  simp only [ht0, ↓reduceIte]
+  by_cases hs0 : smem_bytes = 0#u32
+  · simp only [hs0, ↓reduceIte, WP.spec_ok]; decide
+  simp only [hs0, ↓reduceIte, lift, bind_ok]
+  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+  · cases U32.checked_div facts.max_tmem_columns tmem_columns <;> simp only [WP.spec_ok]
+  intro by_tmem _
+  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+  · cases U32.checked_div facts.smem_per_sm (core.num.U32.saturating_add smem_bytes facts.reserved_smem_per_cta) <;>
+      simp only [WP.spec_ok]
+  intro by_smem _
+  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+  · by_cases hlt : by_tmem < by_smem <;> simp only [hlt, ↓reduceIte, WP.spec_ok]
+  intro by_hw _
+  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+  · by_cases hlt : by_hw < max_res <;> simp only [hlt, ↓reduceIte, WP.spec_ok]
+  intro tier _
+  by_cases hz : tier = 0#u32
+  · simp only [hz, ↓reduceIte, WP.spec_ok]; decide
+  · simp only [hz, ↓reduceIte, WP.spec_ok]; scalar_tac
+
 /-- Reservation-aware Blackwell epilogue SMEM slack fits inside `facts.max_smem_bytes`. -/
 @[step]
 private theorem blackwell_epilogue_slack_smem_spec
@@ -8746,16 +8780,7 @@ private theorem blackwell_epilogue_slack_smem_spec
         · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
   intro max_res _
-  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-  · by_cases hm1 : max_res <= 1#u32
-    · simp only [hm1, ↓reduceIte, WP.spec_ok]
-    · simp only [hm1, ↓reduceIte]
-      apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-      · cases U32.checked_div facts.smem_per_sm (core.num.U32.saturating_add base_smem facts.reserved_smem_per_cta) <;>
-          simp only [WP.spec_ok]
-      intro by_smem _
-      by_cases hlt : by_smem < max_res <;> simp only [hlt, ↓reduceIte, WP.spec_ok]
-  intro res_tier _
+  step as ⟨res_tier, _⟩
   apply WP.spec_bind (Pₘ := fun (cap : Std.U32) => cap.val ≤ facts.max_smem_bytes.val)
   · by_cases hr1 : res_tier <= 1#u32
     · simp only [hr1, ↓reduceIte, WP.spec_ok]; exact le_refl _
