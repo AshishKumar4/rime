@@ -2101,6 +2101,7 @@ pub fn emit_block_quantize_ptx_with_options(
         if group_blocks > 1 {
             body.push("bar.sync 0;".into());
         }
+        body.push("sub.u32 %r_tmp, %r_batch, %r_b; setp.le.u32 %p_bdone, %r_tmp, %r_gz; @%p_bdone bra L_exit;".into());
         body.push("add.u32 %r_b, %r_b, %r_gz; bra L_B_LOOP;".into());
     }
 
@@ -3441,9 +3442,9 @@ pub fn emit_router_ptx_with_options(
     body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_E, [p_experts];".into());
     if multi_row {
         body.push(format!(
-            "mov.u32 %r_row_base, %ctaid.x; mul.lo.u32 %r_row_base, %r_row_base, {warps};"
+            "mov.u32 %r_row_base, %ctaid.x; mul.wide.u32 %rd_off, %r_row_base, {warps}; cvt.u64.u32 %rd_ptr, %r_rows;"
         ));
-        body.push("setp.ge.u32 %p_oob, %r_row_base, %r_rows; @%p_oob bra L_exit;".into());
+        body.push("setp.ge.u64 %p_oob, %rd_off, %rd_ptr; @%p_oob bra L_exit; cvt.u32.u64 %r_row_base, %rd_off;".into());
     } else {
         body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
     }
@@ -3480,17 +3481,14 @@ pub fn emit_router_ptx_with_options(
         body.push(format!("mul.wide.u32 %rd_k_off, %r_row, {};", top_k * 4));
         body.push("add.u64 %rd_w_row, %rd_w, %rd_k_off; add.u64 %rd_idx_row, %rd_idx, %rd_k_off;".into());
     };
-    let emit_warp_pass5 = |body: &mut Vec<String>, lane_reg: &str, hist_max_e: Option<u32>| {
+    let emit_warp_pass5 = |body: &mut Vec<String>, lane_reg: &str, use_hist: bool| {
         body.push(format!("setp.lt.u32 %p_inw, {lane_reg}, {top_k};"));
         body.push(format!("mul.wide.u32 %rd_off, {lane_reg}, 4; add.u64 %rd_ptr, %rd_idx_row, %rd_off;"));
         body.push("@%p_inw st.global.u32 [%rd_ptr], %r_my_idx;".into());
         if spec.emit_counts {
             body.push("setp.lt.u32 %p_lti, %r_my_idx, %r_E; and.pred %p_eq, %p_inw, %p_lti;".into());
-            if let Some(max_e) = hist_max_e {
-                body.push(format!(
-                    "min.u32 %r_soff, %r_my_idx, {}; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;",
-                    max_e - 1
-                ));
+            if use_hist {
+                body.push("sub.u32 %r_soff, %r_he, 1; min.u32 %r_soff, %r_my_idx, %r_soff; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
                 body.push("@%p_eq atom.shared.add.u32 %r_oi, [%r_saddr], 1;".into());
             } else {
                 body.push("mul.wide.u32 %rd_ptr, %r_my_idx, 4; add.u64 %rd_ptr, %rd_cnt, %rd_ptr;".into());
@@ -3584,12 +3582,12 @@ pub fn emit_router_ptx_with_options(
             body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_hz; L_hze: bar.sync 0;"));
         }
         if multi_row {
-            body.push("add.u32 %r_row, %r_row_base, %r_warp;".into());
-            body.push("setp.lt.u32 %p_row_in, %r_row, %r_rows;".into());
+            body.push("sub.u32 %r_oi, %r_rows, %r_row_base; setp.lt.u32 %p_row_in, %r_warp, %r_oi;".into());
             body.push(format!(
                 "@!%p_row_in bra {};",
                 if use_cta_hist { "L_wg_hist_sync" } else { "L_exit" }
             ));
+            body.push("add.u32 %r_row, %r_row_base, %r_warp;".into());
             emit_row_ptrs(&mut body);
         }
         body.push("setp.lt.u32 %p_inw, %r_lane, %r_P;".into());
@@ -3755,7 +3753,7 @@ pub fn emit_router_ptx_with_options(
         }
         body.push("add.u32 %r_k, %r_k, 1; bra L_wg_tk;".into());
         body.push("L_wg_pass5:".into());
-        emit_warp_pass5(&mut body, "%r_lane", use_cta_hist.then_some(max_fast_e));
+        emit_warp_pass5(&mut body, "%r_lane", use_cta_hist);
         if use_cta_hist {
             body.push("L_wg_hist_sync: bar.sync 0;".into());
             body.push("mov.u32 %r_e, %r_tid;".into());
@@ -3771,8 +3769,8 @@ pub fn emit_router_ptx_with_options(
         if multi_row {
             body.push("mov.u32 %r_rslot, 0;".into());
             body.push("L_row_loop:".into());
+            body.push("sub.u32 %r_oi, %r_rows, %r_row_base; setp.ge.u32 %p_oob, %r_rslot, %r_oi; @%p_oob bra L_exit;".into());
             body.push("add.u32 %r_row, %r_row_base, %r_rslot;".into());
-            body.push("setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
             emit_row_ptrs(&mut body);
         }
     }
@@ -4113,7 +4111,7 @@ pub fn emit_router_ptx_with_options(
     body.push("L_pass5:".into());
     if use_warp0_regs {
         body.push(format!("setp.ge.u32 %p_oob, %r_tid, 32; @%p_oob bra {pass5_exit};"));
-        emit_warp_pass5(&mut body, "%r_tid", None);
+        emit_warp_pass5(&mut body, "%r_tid", false);
     } else {
         body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra {pass5_exit};"));
         if renormalize_from_logits {

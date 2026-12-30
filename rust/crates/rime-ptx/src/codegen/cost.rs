@@ -8596,7 +8596,7 @@ fn row_launch_work(
             Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec, opts) => {
-            let (plan, base_total_smem) = validate_router_plan_with_options(spec, opts, *facts)?;
+            let (plan, _) = validate_router_plan_with_options(spec, opts, *facts)?;
             let k = f64::from(spec.top_k);
             let has_groups = opts.expert_groups > 1;
             let warp_grp = router_warp_grouped(spec, opts, plan.warps_per_block, cols);
@@ -8609,18 +8609,25 @@ fn row_launch_work(
             } else {
                 i64::from(rows)
             };
-            let group_smem = plan.total_smem_bytes.saturating_sub(base_total_smem);
+            // `L_general` only touches `gs` + `gk` (`8 * G` bytes), excluding any unused CTA-histogram
+            // reservation slack in `plan.total_smem_bytes`.
+            let group_smem = if has_groups { opts.expert_groups * 8 } else { 0 };
             // Reads `p_logits` (`elems * 4`) + optional bias (`c * 4`), writes `p_scores` (`elems * 4`),
             // `p_weights` & `p_indices` (`r * k * 8`), and optionally updates `p_counts` (atomic multi-row
             // updates read+write `r * k * 8` after a separate `zeroed_ret_indices[3]` clear launch,
-            // coalesced to expected unique non-zero bins per CTA under `cta_hist`; non-atomic single-row
-            // writes `c * 4` in place plus `r * k * 4`).
+            // coalesced to expected unique non-zero bins per full/tail CTA under `cta_hist` where each
+            // row selects `K` distinct experts without replacement; non-atomic single-row writes `c * 4`
+            // in place plus `r * k * 4`).
             let counts_bytes = if !spec.emit_counts {
                 0.0
             } else if cta_hist && cols > 0 {
-                let draws = (plan.warps_per_block.saturating_mul(spec.top_k)).min(i32::MAX as u32) as i32;
-                let expected_unique = c * (1.0 - (1.0 - 1.0 / c).powi(draws));
-                (programs as f64) * expected_unique * 8.0
+                let w = plan.warps_per_block;
+                let full_ctas = rows / w;
+                let tail_rows = rows % w;
+                let miss = (1.0 - (k / c).min(1.0)).max(0.0);
+                let expected_unique = (full_ctas as f64) * c * (1.0 - miss.powi(w as i32))
+                    + if tail_rows > 0 { c * (1.0 - miss.powi(tail_rows as i32)) } else { 0.0 };
+                expected_unique * 8.0
             } else if opts.atomic_counts {
                 r * k * 8.0
             } else {
@@ -8641,14 +8648,14 @@ fn row_launch_work(
             let group_passes = if has_groups && !warp_grp { f64::from(opts.expert_groups) } else { 0.0 };
             let passes = k + score_passes + group_passes;
             let shuffles = if warp_grp {
-                // Top2 performs two 3-word (key, idx, val) warp reductions per group vs Max's one scalar reduction.
-                // Each row is reduced by 1 independent warp (`32` threads) regardless of CTA warp packing.
+                // Top2 performs two 3-word (key, idx, val) warp reductions per group vs Max's one scalar reduction,
+                // and each top-K pass (`emit_warp_argmax_key_idx_val`) shuffles 3 words (key, idx, val) per butterfly.
                 let g_shfl_words = match opts.group_score {
                     RouterGroupScore::Top2 => 6.0,
                     RouterGroupScore::Max => 1.0,
                 };
                 let g_shfl = f64::from(opts.expert_groups) * g_shfl_words * 5.0 * 32.0 * r;
-                warp_reduce_shuffles(r, 32, k + score_passes) + g_shfl
+                warp_reduce_shuffles(r, 32, 3.0 * k + score_passes) + g_shfl
             } else {
                 warp_reduce_shuffles(r, plan.threads_per_block, passes)
             };
