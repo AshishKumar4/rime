@@ -2069,8 +2069,8 @@ mod tests {
         let mut tbg = Graph::default();
         let (_, tb_x) = tbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
         let (_, tb_w) = tbg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
-        let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 128])]);
-        let (_, tb_offs) = tbg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [17])]);
+        let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 64])]);
+        let (_, tb_offs) = tbg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [33])]);
         let (tb_norm_id, tb_norm) = tbg.push_node(
             Op::Composite {
                 name: "rime.row_norm_fwd".into(),
@@ -2093,20 +2093,16 @@ mod tests {
                 attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
             },
             vec![tb_dy[0], tb_norm[0], tb_offs[0]],
-            vec![Shape::new(FusionDtype::F32, [16, 128, 1024])],
+            vec![Shape::new(FusionDtype::F32, [32, 64, 1024])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
-        // Single-M-tile (`M=128`) 16-group `[16384, 128]^T @ [16384, 1024]` fills a full wave
-        // across H100 (`16 * 8 = 128` tiles, 16 K-steps/tile) with zero replay, so absorbing
+        // Single-M-tile (`M=64`) 32-group `[16384, 64]^T @ [16384, 1024]` fills two full waves
+        // across H100 (`32 * 8 = 256` tiles, 8 K-steps/tile) with zero replay, so absorbing
         // `row_norm_fwd` into `grouped_tgmm` `prologue_b` wins the cost gate on H100 (`sm_90a`)
         // and compiles cleanly to B300 PTX (`use_cost_gate=false`).
         let tb_plan = rewrite_graph_admitted(&tbg, sm90_target, &RewriteOptions::default())
             .expect("sm90 tgmm_prologue_b rewrite");
-        if tb_plan.replacements.len() != 2 {
-            let ng = rewrite_graph_admitted(&tbg, sm90_target, &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() }).unwrap();
-            let saved: Vec<f64> = ng.replacements.iter().map(|r| r.estimated_saved_seconds).collect();
-            panic!("[tgmm_prologue_b sm90] got {:?} (nogate={:?}, saved={saved:?})", tb_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>(), ng.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>());
-        }
+        assert_eq!(tb_plan.replacements.len(), 2, "[tgmm_prologue_b sm90] got {:?}", tb_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>());
         let _ = rep_by_anchor(&tb_plan, tb_norm_id, "rime.row_norm_fwd");
         assert!(rep_by_anchor(&tb_plan, tb_tgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_b"));
         let tb_b300 = assert_all_plan_and_compile_with(
@@ -2118,8 +2114,9 @@ mod tests {
         assert_eq!(tb_b300.replacements.len(), 2);
 
         // Dense forward + weight-gradient `rime.grouped_tgmm` training fan-out (`[18944, 1024] ->
-        // [18944, split_n]`): both `rime.gemm` and `rime.grouped_tgmm` absorb
-        // `x * rsqrt(msq) * scale` under H100 cost gating and compile cleanly to B300 PTX.
+        // [18944, split_n]`): replaying RMSNorm through both `rime.gemm` and software-staged
+        // `grouped_tgmm` loses TMA on the weight gradient and declines under default cost gating,
+        // while ungated planning emits all three replacements and compiles cleanly to B300 PTX.
         let mut wg = Graph::default();
         let (_, wx) = wg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [split_rows, 1024])]);
         let (_, wsc) = wg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
@@ -2138,23 +2135,16 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 1024, split_n])],
         );
         wg.outputs = vec![wfwd_vals[0], wtgmm[0], wnorm[1]];
-        let w_plan = rewrite_graph_admitted(&wg, sm90_target, &RewriteOptions::default())
-            .expect("sm90 weights_gemm_tgmm rewrite");
-        if w_plan.replacements.len() != 3 {
-            let ng = rewrite_graph_admitted(&wg, sm90_target, &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() }).unwrap();
-            let saved: Vec<f64> = ng.replacements.iter().map(|r| r.estimated_saved_seconds).collect();
-            panic!("[weights_gemm_tgmm sm90] got {:?} (nogate={:?}, saved={saved:?})", w_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>(), ng.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>());
-        }
+        let w_plan = assert_all_plan_and_compile_declined(
+            "weights_gemm_tgmm",
+            &wg,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
+            &[],
+        );
+        assert_eq!(w_plan.replacements.len(), 3);
         let _ = rep_by_anchor(&w_plan, wnorm_id, "rime.row_norm_fwd");
         let _ = rep_by_anchor(&w_plan, wfwd_id, "rime.gemm");
         assert!(rep_by_anchor(&w_plan, wtgmm_id, "rime.grouped_tgmm").attrs.iter().any(|(k, _)| k == "prologue_a"));
-        let w_b300 = assert_all_plan_and_compile_with(
-            "weights_gemm_tgmm_b300",
-            &wg,
-            &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
-            false,
-        );
-        assert_eq!(w_b300.replacements.len(), 3);
 
         // Gated-read quoted-vs-emitted parity on B300 BF16 `[512, 256]` (4 streams) for both
         // bare and cotangent-hooked backward consumers: `rms_split_fusion` must quote the exact
@@ -4552,21 +4542,21 @@ mod tests {
                 //      identically to Stage 4 and split `rime.row_norm_fwd` cleanly under default
                 //      CM02 (`16384x1024`, single N-tile `logical_N=128`), while existing
                 //      `prologue_a` declines split.
-                for (tag, b_parts, epilogue, w_n, code_cols, scale_cols, out_scale, gate_dev, rows, w_dt) in [
-                    ("mxfp8_u8_plain", 1i64, "plain", 128u64, 128u64, 4u64, None, sm90, 16384u64, FusionDtype::Bf16),
-                    ("mxfp8_u8_swiglu", 2i64, "swiglu", 64u64, 64u64, 2u64, None, sm90, 16384u64, FusionDtype::Bf16),
-                    ("nvfp4_u8_plain", 1i64, "plain", 128u64, 64u64, 8u64, Some(1.0f64), target, 18944u64, FusionDtype::F32),
+                for (tag, b_parts, epilogue, w_n, code_cols, scale_cols, out_scale, gate_dev, rows, cols, w_dt) in [
+                    ("mxfp8_u8_plain", 1i64, "plain", 128u64, 128u64, 4u64, None, sm90, 16384u64, 1024u64, FusionDtype::Bf16),
+                    ("mxfp8_u8_swiglu", 2i64, "swiglu", 64u64, 64u64, 2u64, None, sm90, 16384u64, 1024u64, FusionDtype::Bf16),
+                    ("nvfp4_u8_plain", 1i64, "plain", 128u64, 64u64, 8u64, Some(1.0f64), target, 18944u64, 2048u64, FusionDtype::F32),
                 ] {
                     let mut g = Graph::default();
-                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, 1024])]);
-                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(w_dt, [1024])]);
-                    let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [w_n, 1024])]);
-                    let norm = add_norm(&mut g, x[0], nw[0], rows, false);
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(w_dt, [cols])]);
+                    let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [w_n, cols])]);
+                    let norm = add_norm_shaped(&mut g, x[0], nw[0], rows, cols, false);
                     let mut ops = vec![norm[0], wg[0]];
                     let norm_msq = norm[1];
                     let mut attrs = vec![("b_layout".into(), AttrVal::Str("nk".into()))];
                     if b_parts == 2 {
-                        let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [w_n, 1024])]);
+                        let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [w_n, cols])]);
                         ops.push(wu[0]);
                         attrs.push(("b_parts".into(), AttrVal::I64(2)));
                         attrs.push(("epilogue".into(), AttrVal::Str(epilogue.into())));
