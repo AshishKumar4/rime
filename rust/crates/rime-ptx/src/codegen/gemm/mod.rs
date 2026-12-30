@@ -19821,6 +19821,10 @@ mod tests {
             (true, 8usize, 3usize, 128usize, 256usize, 16u32, 128u32, 128u32, false),
             (false, 10usize, 4usize, 128usize, 384usize, 32u32, 128u32, 128u32, false),
             (false, 12usize, 5usize, 256usize, 384usize, 32u32, 256u32, 256u32, true),
+            // Partial final quartets (`K_blks % 4 != 0`: MXFP8 K=160 -> 5, MXFP4 K=192 -> 6) with
+            // `0xFF` NaN in unused final quartet bytes must synthesize the partial panel cleanly.
+            (false, 10usize, 4usize, 128usize, 160usize, 16u32, 128u32, 256u32, true),
+            (true, 8usize, 3usize, 128usize, 192usize, 16u32, 128u32, 256u32, true),
         ] {
             let groups = 2usize;
             let offsets: [u32; 3] = [0, split_r as u32, m_out as u32];
@@ -19862,7 +19866,9 @@ mod tests {
             }
             let w_sf_in = if b_tiled {
                 let (rt, kt) = (n_val.div_ceil(128), k_blks.div_ceil(4));
-                let mut out = vec![127u8; groups * rt * kt * 512];
+                // Poison unused quartet/row padding bytes with `0xFF` (NaN in E8M0/E4M3) to prove
+                // partial final quartets never copy raw padding bytes into TMEM.
+                let mut out = vec![0xFFu8; groups * rt * kt * 512];
                 for g in 0..groups {
                     for r in 0..n_val {
                         for kb in 0..k_blks {
@@ -19954,6 +19960,39 @@ mod tests {
         }
         let mut sm103_1 = b300_full;
         sm103_1.multiprocessors = 1;
+        // 2-CTA W-as-A (`tile_n=256`, per-CTA width `128`) must reject `output_summed(span=256)`
+        // (which would leave CTA 1 summing into uninitialized state) while accepting `span=128`.
+        let make_sum_hook = |span: u16| {
+            let mut b = Builder::new(1);
+            let acc = b.lane(0).unwrap();
+            b.output(acc, HookDtype::Bf16).unwrap();
+            b.output_summed(acc, HookDtype::F32, span).unwrap();
+            b.finish().unwrap()
+        };
+        let sum256 = make_sum_hook(256);
+        let sum128 = make_sum_hook(128);
+        let sum_spec = GroupedGemmSpec {
+            req: GemmPlanRequest {
+                gather_mode: GemmGatherMode::None,
+                m: 32, n: 256, k: 256, groups: 2,
+                requested_tile_m: 32, requested_tile_n: 256, requested_tile_k: 256,
+                requested_stages: 2, ..bs_bare.req
+            },
+            ..bs_bare
+        };
+        assert!(matches!(
+            plan_grouped_gmm_called(
+                sum_spec,
+                sm103_2,
+                GroupedCall { hooks: Hooks { epilogue: Some(&sum256), ..Hooks::default() }, ..GroupedCall::default() },
+            ),
+            Err(EmitError::Plan(GemmPlanError::ProgramUnfit)),
+        ));
+        assert!(plan_grouped_gmm_called(
+            sum_spec,
+            sm103_2,
+            GroupedCall { hooks: Hooks { epilogue: Some(&sum128), ..Hooks::default() }, ..GroupedCall::default() },
+        ).is_ok());
 
         // 4. Plain `b_parts = 2` (`w0, w1` + `sfw0, sfw1` -> `[M, 2I]`) on BOTH Blackwell W-as-A
         //    and standard 128-row `tcgen05` (`NVFP4` & `MXFP8`, flat & rank-4/5 tiled scales,

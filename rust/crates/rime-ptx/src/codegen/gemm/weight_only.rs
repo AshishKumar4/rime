@@ -2522,7 +2522,8 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     }
     body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
     body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
-    if !b_tiled_scales {
+    let need_x_sfb = !b_tiled_scales || !is_nvfp4;
+    if need_x_sfb {
         body.push("ld.param.u64 %rd_sfb_all, [p_sfb];".into());
         body.push("cvta.to.global.u64 %rd_sfb_all, %rd_sfb_all;".into());
         if parted {
@@ -2546,7 +2547,13 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push(format!("shr.u32 %r_kblks, %r_K, {block_shift};"));
     let sfb_n_reg = if parted { "%r_part_n" } else { "%r_N" };
     if b_tiled_scales {
+        body.push("shr.u32 %r_full_pan, %r_kblks, 2;".into());
         body.push("add.u32 %r_sf_k_st, %r_kblks, 3; shr.u32 %r_sf_k_st, %r_sf_k_st, 2;".into());
+        if !is_nvfp4 {
+            body.push(format!("add.u32 %r_tmp, {sfb_n_reg}, 127; shr.u32 %r_tmp, %r_tmp, 7;"));
+            body.push("mul.wide.u32 %rd_sf_stride, %r_tmp, %r_sf_k_st;".into());
+            body.push("shl.b64 %rd_sf_stride, %rd_sf_stride, 9;".into());
+        }
     } else {
         body.push(format!("mul.wide.u32 %rd_sf_stride, {sfb_n_reg}, %r_kblks;"));
     }
@@ -2585,7 +2592,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     emit_role_tile_enter(
         &mut body, "X", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, bg, false, false, false, cta_group,
     );
-    if !b_tiled_scales {
+    if need_x_sfb {
         body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
         body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_sf_stride;".into());
         if parted {
@@ -2708,10 +2715,62 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("L_X_SFA_TAIL:".into());
     if b_tiled_scales {
         body.push(format!("mul.lo.u32 %r_kpan, %r_kidx, {sf_slots};"));
-        body.push("sub.u32 %r_vpan, %r_sf_k_st, %r_kpan;".into());
+        body.push("setp.lt.u32 %p_v, %r_kpan, %r_full_pan;".into());
+        body.push("sub.u32 %r_vpan, %r_full_pan, %r_kpan;".into());
+        body.push("selp.u32 %r_vpan, %r_vpan, 0, %p_v;".into());
         body.push(format!("min.u32 %r_vpan, %r_vpan, {sf_slots};"));
         body.push(format!("setp.lt.u32 %p_v, %r_vpan, {sf_slots};"));
         body.push("@!%p_v bra L_X_ARRIVE;".into());
+        if !is_nvfp4 {
+            // Synthesize any partial final quartet (`K_blks % 4 != 0`) byte-by-byte with
+            // `unit_byte` padding so unused bytes in the final tiled panel never inject NaN.
+            body.push("add.u32 %r_tmp, %r_kpan, %r_vpan;".into());
+            body.push("setp.eq.u32 %p_v, %r_tmp, %r_full_pan;".into());
+            body.push("setp.lt.u32 %p_k_in, %r_full_pan, %r_sf_k_st;".into());
+            body.push("and.pred %p_v, %p_v, %p_k_in;".into());
+            body.push("@!%p_v bra L_X_PARTIAL_DONE;".into());
+            body.push("shl.b32 %r_kblk_cur, %r_full_pan, 2;".into());
+            body.push("shl.b32 %r_pan_off, %r_vpan, 9;".into());
+            body.push(format!("add.u32 %r_pan_off, %r_pan_off, {sfa_off};"));
+            let emit_partial_q = |body: &mut Vec<String>, qs: [u32; 2]| {
+                for q in qs {
+                    if q == 0 {
+                        body.push("mov.u32 %r_lr, %r_lane;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_lr, %r_lane, {};", q * 32));
+                    }
+                    body.push(format!("add.u32 %r_wrow, {bcol_sf}, %r_lr;"));
+                    body.push(format!("setp.lt.u32 %p_r_in, %r_wrow, {sfb_n_reg};"));
+                    emit_load_block_scale_word(
+                        body,
+                        "%rd_sfb",
+                        "%r_wrow",
+                        "%p_r_in",
+                        "%r_kblk_cur",
+                        "%r_kblks",
+                        None,
+                        4,
+                        false,
+                        true,
+                        unit_byte,
+                        "%r_wb0",
+                        &format!("bwp_q{q}"),
+                    );
+                    body.push(format!("add.u32 %r_dst, %r_pan_off, {};", q * 4));
+                    body.push("add.u32 %r_dst, %r_dst, %r_sf_r16;".into());
+                    body.push("add.u32 %r_dst, %r_sbase, %r_dst;".into());
+                    body.push("st.shared.b32 [%r_dst], %r_wb0;".into());
+                }
+            };
+            body.push("@!%p_pw0 bra L_X_PARTIAL_W5;".into());
+            emit_partial_q(&mut body, [0, 1]);
+            body.push("bra L_X_PARTIAL_NEXT;".into());
+            body.push("L_X_PARTIAL_W5:".into());
+            emit_partial_q(&mut body, [2, 3]);
+            body.push("L_X_PARTIAL_NEXT:".into());
+            body.push("add.u32 %r_vpan, %r_vpan, 1;".into());
+            body.push("L_X_PARTIAL_DONE:".into());
+        }
         body.push(format!("mov.b32 %r_wb0, 0x{unit_word:08X};"));
         body.push("add.u32 %r_pan, %r_vpan, %r_pwarp;".into());
         body.push("L_X_TAIL_PAN:".into());
@@ -2755,6 +2814,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             body.push("cvta.to.global.u64 %rd_sfb1_all, %rd_sfb1_all;".into());
         }
         body.push(format!("shr.u32 %r_kblks, %r_K, {block_shift};"));
+        body.push("shr.u32 %r_full_pan, %r_kblks, 2;".into());
         body.push("add.u32 %r_sf_k_st, %r_kblks, 3; shr.u32 %r_sf_k_st, %r_sf_k_st, 2;".into());
         body.push(format!("add.u32 %r_n_tiles_128, {sfb_n_reg}, 127; shr.u32 %r_n_tiles_128, %r_n_tiles_128, 7;"));
         body.push("mul.wide.u32 %rd_sf_stride, %r_n_tiles_128, %r_sf_k_st;".into());
@@ -2812,11 +2872,15 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
     if b_tiled_scales {
         body.push(format!("mul.lo.u32 %r_kpan, %r_kidx, {sf_slots};"));
-        body.push("sub.u32 %r_vpan, %r_sf_k_st, %r_kpan;".into());
+        body.push("setp.lt.u32 %p_v, %r_kpan, %r_full_pan;".into());
+        body.push("sub.u32 %r_vpan, %r_full_pan, %r_kpan;".into());
+        body.push("selp.u32 %r_vpan, %r_vpan, 0, %p_v;".into());
         body.push(format!("min.u32 %r_vpan, %r_vpan, {sf_slots};"));
         body.push("shl.b32 %r_wsf_bytes, %r_vpan, 9;".into());
         body.push(format!("add.u32 %r_tx, %r_wsf_bytes, {base_tma_bytes};"));
         body.push("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], %r_tx;".into());
+        body.push("setp.eq.u32 %p_v, %r_wsf_bytes, 0;".into());
+        body.push("@%p_v bra L_W_SKIP_BULK;".into());
         body.push("cvt.u64.u32 %rd_ep_off, %r_kpan; shl.b64 %rd_ep_off, %rd_ep_off, 9;".into());
         body.push("add.u64 %rd_ep_ptr, %rd_sfb_tile, %rd_ep_off;".into());
         body.push(format!("add.u32 %r_dst, %r_sbase, {sfa_off};"));
@@ -2824,6 +2888,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%r_dst], [%rd_ep_ptr], %r_wsf_bytes, [%r_bar];"
                 .into(),
         );
+        body.push("L_W_SKIP_BULK:".into());
     } else {
         body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {base_tma_bytes};"));
     }
@@ -2971,7 +3036,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             &[
                 "%r_G", "%r_N", "%r_K", "%r_M_src", "%r_M_out", "%r_ldo", "%r_kbytes",
                 "%r_kblks", "%r_kblk_chk", "%r_kblk_cur", "%r_sf_k_st", "%r_n_tiles_128",
-                "%r_nt128", "%r_kpan", "%r_vpan", "%r_pan", "%r_wsf_bytes", "%r_tx",
+                "%r_nt128", "%r_full_pan", "%r_pan_off", "%r_kpan", "%r_vpan", "%r_pan", "%r_wsf_bytes", "%r_tx",
                 "%r_tn", "%r_kt", "%r_tid", "%r_warp", "%r_lane", "%r_cx", "%r_pid", "%r_pwarp",
                 "%r_rank", "%r_peer", "%r_lrank", "%r_mask",
                 "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_pfull_bars", "%r_tfull_bars",
