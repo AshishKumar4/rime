@@ -3565,7 +3565,7 @@ fn plain_bf16_dense_reference_seconds(
             if splits > 1 {
                 // Split-K fills idle SMs at the cost of FP32 partial write+read and a finish launch.
                 let reduce_bytes = 2.0 * (splits as f64) * m * n * 4.0;
-                let mut split_work = work;
+                let mut split_work = work.clone();
                 split_work.device_bytes = base_bytes + reduce_bytes;
                 split_work.l2_bytes = base_bytes + reduce_bytes;
                 split_work.kernels = 2.0;
