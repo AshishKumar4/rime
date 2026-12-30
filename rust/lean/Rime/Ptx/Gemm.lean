@@ -10393,7 +10393,8 @@ private theorem block_scaled_was_a_eligible_spec
             step as ⟨bg, _⟩
             cases bg
             · simp only [Bool.false_eq_true, ↓reduceIte]
-              step as ⟨bq, _⟩
+              apply WP.spec_bind (gemm_output_is_bq_spec req.output_dtype)
+              intro bq _
               simp only [WP.spec_ok]
               intro _
               exact ⟨rfl, by first | exact Or.inl rfl | exact Or.inr rfl, rfl, rfl, rfl⟩
@@ -10500,7 +10501,6 @@ private theorem block_scaled_was_a_tmem_cols_spec
       have := u32_checked_mul_some_gemm hm; rw [hwtt] at this; exact this
     dsimp only
     step as ⟨i, _⟩
-    try simp only [lift, bind_ok]
     cases ha : U32.checked_add acc i with
     | none => simp only [WP.spec_ok]
     | some raw =>
@@ -10609,13 +10609,13 @@ private theorem block_scaled_was_a_stage_layout_spec
       cases hne64 : (k_row_bytes != 64#u32)
       · simp only [Bool.false_eq_true, ↓reduceIte]
         have hk64 : k_row_bytes.val = 64 := by
-          simp [bne_iff_ne] at hne64; rw [hne64]; rfl
+          simp at hne64; rw [hne64]; rfl
         exact hbuild (by omega)
       · simp only [↓reduceIte]
         cases hne128 : (k_row_bytes != 128#u32)
         · simp only [Bool.false_eq_true, ↓reduceIte]
           have hk128 : k_row_bytes.val = 128 := by
-            simp [bne_iff_ne] at hne128; rw [hne128]; rfl
+            simp at hne128; rw [hne128]; rfl
           exact hbuild (by omega)
         · simp only [↓reduceIte, WP.spec_ok]
 
@@ -10735,7 +10735,30 @@ private theorem block_scaled_was_a_resolved_layout_spec
   | Err _ => simp only [WP.spec_ok]
   | Ok t =>
     rcases t with ⟨ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0⟩
-    dsimp only at hr ⊢
+    dsimp only at hr
+    change (do
+      let o ← lift (U32.checked_mul stage_stride stages)
+      match o with
+      | none => ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+      | some ring =>
+        let o1 ← lift (U32.checked_add ring tr0)
+        match o1 with
+        | none => ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+        | some base0 =>
+          if base0 > facts.max_smem_bytes then
+            ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+          else
+            let target_occ ← codegen.gemm.plan.block_scaled_was_a_occupancy facts base0 tmem_columns
+            let (i, i1, i2, i3, i4, i5) ← codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop
+              tile_m stages groups tmem_columns facts.target_sm facts.family facts.max_smem_bytes
+              facts.smem_per_sm facts.reserved_smem_per_cta facts.max_tmem_columns
+              facts.max_threads_per_block facts.resident_threads facts.resident_blocks
+              facts.thread_registers facts.block_registers facts.multiprocessors
+              facts.portable_cluster_ctas facts.hw_cluster_ctas facts.supports_tma facts.supports_pdl
+              facts.supports_clc facts.supports_cta_group_2 facts.supports_fp8 facts.supports_fp4
+              facts.supports_pingpong facts.ring min_ep ring target_occ min_ep ep_rel0 mbar_rel0
+              prefix_rel0 gath_rel0 tr0 tile_m
+            ok (core.result.Result.Ok (i, i1, i2, i3, i4, i5))) ⦃ _ ⦄
     simp only [lift, bind_ok]
     cases hm : U32.checked_mul stage_stride stages with
     | none => simp only [WP.spec_ok]
@@ -10777,8 +10800,20 @@ private theorem block_scaled_was_a_try_stages_spec
   | Err _ => simp only [WP.spec_ok]
   | Ok t =>
     rcases t with ⟨_, _, _, _, _, tr⟩
-    dsimp only at hr ⊢
+    dsimp only at hr
     obtain ⟨htr, _⟩ := hr
+    change (do
+      let o ← lift (U32.checked_mul stage_stride stages)
+      match o with
+      | none => ok none
+      | some ring =>
+        let o1 ← lift (U32.checked_add ring tr)
+        match o1 with
+        | none => ok none
+        | some tot =>
+          if tot <= cap then
+            if tot <= facts.max_smem_bytes then ok o1 else ok none
+          else ok none) ⦃ _ ⦄
     simp only [lift, bind_ok]
     cases hm : U32.checked_mul stage_stride stages with
     | none => simp only [WP.spec_ok]
@@ -11014,14 +11049,11 @@ private theorem plan_block_scaled_was_a_gmm_spec
       simp only [htmem_over, ↓reduceIte]
       have htmem_hw : val1.val ≤ facts.max_tmem_columns.val := by scalar_tac
       step as ⟨n_tiles, _⟩
-      try simp only [lift, bind_ok]
+      simp only [lift, bind_ok]
       step as ⟨i1, _⟩
-      try simp only [lift, bind_ok]
       step as ⟨total_tiles, _⟩
       step as ⟨i5, _⟩
-      try simp only [lift, bind_ok]
       step as ⟨i6, _⟩
-      try simp only [lift, bind_ok]
       set max_auto := core.cmp.impls.OrdU32.max
         (core.cmp.impls.OrdU32.min (core.cmp.impls.OrdU32.min (core.cmp.impls.OrdU32.max i5 1#u32) (core.cmp.impls.OrdU32.max i6 1#u32)) codegen.gemm.plan.GEMM_MAX_STAGES) 2#u32
       have hma_le : max_auto.val ≤ 32 := by
@@ -11045,16 +11077,31 @@ private theorem plan_block_scaled_was_a_gmm_spec
             let i14 ← lift (UScalar.cast .U64 core.num.U32.MAX)
             let i15 ← lift (core.cmp.impls.OrdU64.min i13 i14)
             let active_ctas ← lift (UScalar.cast .U32 i15)
-            let mk (swz : rime_ptx.rime_cute.swizzle.SwizzleMode) :
-                Result (core.result.Result codegen.gemm.plan.GemmLaunchPlan codegen.gemm.plan.GemmPlanError) :=
+            if is_fp4 then
+              if tile_k = 128#u32 then
+                ok (core.result.Result.Ok {
+                  family := facts.family, tile_m := req.requested_tile_m, tile_n := 128#u32, tile_k,
+                  stages, cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                  threads_per_block := 224#u32, stage_stride_bytes, smem_bytes, tmem_columns := val1,
+                  tmem_turns := codegen.gemm.plan.WEIGHT_ONLY_TMEM_TURNS, grid_block_n := 1#u32,
+                  pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                  b_uses_tma := true, splits := 1#u32, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.B64, active_ctas })
+              else
+                ok (core.result.Result.Ok {
+                  family := facts.family, tile_m := req.requested_tile_m, tile_n := 128#u32, tile_k,
+                  stages, cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+                  threads_per_block := 224#u32, stage_stride_bytes, smem_bytes, tmem_columns := val1,
+                  tmem_turns := codegen.gemm.plan.WEIGHT_ONLY_TMEM_TURNS, grid_block_n := 1#u32,
+                  pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
+                  b_uses_tma := true, splits := 1#u32, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.B128, active_ctas })
+            else
               ok (core.result.Result.Ok {
                 family := facts.family, tile_m := req.requested_tile_m, tile_n := 128#u32, tile_k,
                 stages, cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
                 threads_per_block := 224#u32, stage_stride_bytes, smem_bytes, tmem_columns := val1,
                 tmem_turns := codegen.gemm.plan.WEIGHT_ONLY_TMEM_TURNS, grid_block_n := 1#u32,
                 pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                b_uses_tma := true, splits := 1#u32, swizzle := swz, active_ctas })
-            if is_fp4 then if tile_k = 128#u32 then mk .B64 else mk .B128 else mk .B128) ⦃ r =>
+                b_uses_tma := true, splits := 1#u32, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.B128, active_ctas })) ⦃ r =>
             match r with
             | .Err _ => True
             | .Ok p => GemmPlanOk p req facts ∧ BlockScaledWasA req p ∧ p.persistent = true ⦄ := by
@@ -11062,7 +11109,6 @@ private theorem plan_block_scaled_was_a_gmm_spec
         step as ⟨occ, _⟩
         simp only [lift, bind_ok]
         step as ⟨i11, _⟩
-        simp only [lift, bind_ok]
         set i13 := core.cmp.impls.OrdU64.max (core.cmp.impls.OrdU64.min total_tiles (core.cmp.impls.OrdU64.max i11 1#u64)) 1#u64
         set i15 := core.cmp.impls.OrdU64.min i13 (UScalar.cast .U64 core.num.U32.MAX)
         have hi13 : 1 ≤ i13.val := by dsimp only [i13]; simp only [core.cmp.impls.OrdU64.max]; split_ifs <;> scalar_tac
