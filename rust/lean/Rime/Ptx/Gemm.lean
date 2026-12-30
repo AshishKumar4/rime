@@ -11118,12 +11118,9 @@ private theorem plan_block_scaled_was_a_gmm_spec
           scalar_tac
         have hi15_lo : 1 ≤ i15.val := by
           dsimp only [i15]; simp only [core.cmp.impls.OrdU64.min]; split_ifs <;> scalar_tac
-        have hi15_hi : i15.val ≤ U32.max := by
-          dsimp only [i15]; simp only [core.cmp.impls.OrdU64.min]
-          split_ifs with h
-          · have : i13.val ≤ (UScalar.cast .U64 core.num.U32.MAX).val := by scalar_tac
-            omega
-          · omega
+        have hi15_le_cast : i15.val ≤ (UScalar.cast .U64 core.num.U32.MAX).val := by
+          dsimp only [i15]; simp only [core.cmp.impls.OrdU64.min]; split_ifs <;> scalar_tac
+        have hi15_hi : i15.val ≤ U32.max := by rw [← hu32m]; exact hi15_le_cast
         have hact1 : 1 ≤ (UScalar.cast .U32 i15).val := by
           have : (UScalar.cast .U32 i15).val = i15.val := by scalar_tac
           omega
@@ -11186,7 +11183,9 @@ private theorem plan_block_scaled_was_a_gmm_spec
         · simp only [↓reduceIte]
           by_cases hk128 : tile_k = 128#u32
           · simp only [hk128, ↓reduceIte, WP.spec_ok]
-            have ⟨h1, h2, _⟩ := hbuild_ok .B64; exact ⟨h1, h2, trivial⟩
+            have ⟨h1, h2, _⟩ := hbuild_ok .B64
+            rw [hk128] at h1 h2
+            exact ⟨h1, h2, trivial⟩
           · simp only [hk128, ↓reduceIte, WP.spec_ok]
             have ⟨h1, h2, _⟩ := hbuild_ok .B128; exact ⟨h1, h2, trivial⟩
       by_cases hreq_stg : req.requested_stages > 0#u32

@@ -19523,8 +19523,8 @@ mod tests {
         assert!(
             plan::is_block_scaled_tcgen05_was_a(k1152_spec.req, k1152_plan)
                 && k1152_plan.b_uses_tma
-                && k1152_plan.tile_k == 256,
-            "128-group M=4096 K=1152 native NVFP4 must select 3D-TMA W-as-A tile_k=256, got {k1152_plan:?}",
+                && k1152_plan.tile_k == 128,
+            "128-group M=4096 K=1152 native NVFP4 must select zero-padding 3D-TMA W-as-A tile_k=128, got {k1152_plan:?}",
         );
 
         // 2. NVFP4 gathered W-as-A PTX witness: empty middle group, unrouted tail rows,
