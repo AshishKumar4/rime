@@ -128,11 +128,6 @@ pub fn rewrite_graph(
     rewrite_graph_with_admission(graph, target, options, |_| true)
 }
 
-/// Maximum number of compositional rewrite rounds run to a fixed point by
-/// [`rewrite_graph_with_admission`]. Graphs that emit zero replacements in Round 0 skip
-/// materialization entirely, and iteration stops on the first empty round.
-const MAX_REWRITE_ROUNDS: usize = 4;
-
 #[derive(Clone)]
 struct CommittedRep {
     rep: Replacement,
@@ -142,6 +137,71 @@ struct CommittedRep {
     /// Intermediate view/cast nodes retired alongside a producer in `rms_split_fusion` (excluded
     /// from `rep.replaced_nodes` so XLA frontend-attribute matching stays intact).
     dead_views: Vec<NodeId>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum AttrKey {
+    Bool(bool),
+    I64(i64),
+    F64(u64),
+    Str(String),
+    I64List(Vec<i64>),
+}
+
+type RepStateKey = (
+    NodeId,
+    Vec<NodeId>,
+    String,
+    Vec<(String, AttrKey)>,
+    Vec<(Option<ValueId>, crate::ir::Dtype, Vec<u64>)>,
+    Vec<(Option<ValueId>, crate::ir::Dtype, Vec<u64>)>,
+);
+
+/// Canonical structural fingerprint of a committed replacement set, used to guarantee finite
+/// fixed-point convergence without an arbitrary round cap.
+fn plan_state_key(committed: &[CommittedRep]) -> Vec<RepStateKey> {
+    let mut keys: Vec<RepStateKey> = committed
+        .iter()
+        .map(|c| {
+            let r = &c.rep;
+            let attrs = r
+                .attrs
+                .iter()
+                .map(|(k, v)| {
+                    let av = match v {
+                        crate::ir::AttrVal::Bool(b) => AttrKey::Bool(*b),
+                        crate::ir::AttrVal::I64(i) => AttrKey::I64(*i),
+                        crate::ir::AttrVal::F64(f) => AttrKey::F64(f.to_bits()),
+                        crate::ir::AttrVal::Str(s) => AttrKey::Str(s.clone()),
+                        crate::ir::AttrVal::I64List(xs) => AttrKey::I64List(xs.clone()),
+                    };
+                    (k.clone(), av)
+                })
+                .collect();
+            let ops = r
+                .operands
+                .iter()
+                .map(|s| (s.value, s.dtype, s.composite_dims.clone()))
+                .collect();
+            let res = r
+                .results
+                .iter()
+                .map(|s| (s.value, s.dtype, s.composite_dims.clone()))
+                .collect();
+            (r.anchor, r.replaced_nodes.clone(), r.composite_name.clone(), attrs, ops, res)
+        })
+        .collect();
+    keys.sort_by_key(|k| k.0);
+    keys
+}
+
+#[inline]
+fn set_val_origin(origins: &mut Vec<VirtValOrigin>, vid: ValueId, origin: VirtValOrigin) {
+    let idx = vid.0 as usize;
+    if origins.len() <= idx {
+        origins.resize(idx + 1, VirtValOrigin::Synthetic);
+    }
+    origins[idx] = origin;
 }
 
 #[derive(Clone, Copy)]
@@ -195,7 +255,7 @@ fn materialize_graph(
                 let (_, vres) = graph.push_node(node.op.clone(), operands, shapes);
                 node_origins.push(VirtNodeOrigin::Original(orig_nid));
                 for (&orig_r, virt_r) in node.results.iter().zip(vres) {
-                    val_origins.push(VirtValOrigin::Base(orig_r));
+                    set_val_origin(&mut val_origins, virt_r, VirtValOrigin::Base(orig_r));
                     base_to_virt[orig_r.0 as usize] = Some(virt_r);
                 }
             }
@@ -214,7 +274,11 @@ fn materialize_graph(
                             vec![crate::ir::Shape::new(slot.dtype, slot.composite_dims.clone())],
                         );
                         node_origins.push(VirtNodeOrigin::VirtualAdapter);
-                        val_origins.push(VirtValOrigin::VirtualAdapter(orig_v));
+                        set_val_origin(
+                            &mut val_origins,
+                            adapted[0],
+                            VirtValOrigin::VirtualAdapter(orig_v),
+                        );
                         operands.push(adapted[0]);
                     }
                 }
@@ -234,30 +298,38 @@ fn materialize_graph(
                     res_shapes,
                 );
                 node_origins.push(VirtNodeOrigin::Replacement(rep_idx));
+                // Assign every composite result's origin by its exact allocated `ValueId` BEFORE
+                // pushing any rank-adapting `Op::Reshape` nodes so multi-result composites never
+                // interleave result and adapter value slots.
+                let mut deferred_adapters: Vec<(ValueId, ValueId)> = Vec::new();
                 for (slot_idx, (slot, virt_r)) in cre.rep.results.iter().zip(vres).enumerate() {
-                    if let Some(orig_v) = slot.value {
+                    let origin = if let Some(orig_v) = slot.value {
                         let orig_sh = base_graph.value_shape(orig_v);
                         if orig_sh.dims == slot.composite_dims {
-                            val_origins.push(VirtValOrigin::Base(orig_v));
                             base_to_virt[orig_v.0 as usize] = Some(virt_r);
+                            VirtValOrigin::Base(orig_v)
                         } else {
-                            val_origins.push(VirtValOrigin::VirtualAdapter(orig_v));
-                            let (_, adapted) = graph.push_node(
-                                crate::ir::Op::Reshape,
-                                vec![virt_r],
-                                vec![orig_sh.clone()],
-                            );
-                            node_origins.push(VirtNodeOrigin::VirtualAdapter);
-                            val_origins.push(VirtValOrigin::Base(orig_v));
-                            base_to_virt[orig_v.0 as usize] = Some(adapted[0]);
+                            deferred_adapters.push((virt_r, orig_v));
+                            VirtValOrigin::VirtualAdapter(orig_v)
                         }
                     } else if let Some(real_v) =
                         cre.aux_real_vals.get(slot_idx).copied().flatten()
                     {
-                        val_origins.push(VirtValOrigin::InternalReal { base_val: real_v, rep_idx });
+                        VirtValOrigin::InternalReal { base_val: real_v, rep_idx }
                     } else {
-                        val_origins.push(VirtValOrigin::Synthetic);
-                    }
+                        VirtValOrigin::Synthetic
+                    };
+                    set_val_origin(&mut val_origins, virt_r, origin);
+                }
+                for (virt_r, orig_v) in deferred_adapters {
+                    let (_, adapted) = graph.push_node(
+                        crate::ir::Op::Reshape,
+                        vec![virt_r],
+                        vec![base_graph.value_shape(orig_v).clone()],
+                    );
+                    node_origins.push(VirtNodeOrigin::VirtualAdapter);
+                    set_val_origin(&mut val_origins, adapted[0], VirtValOrigin::Base(orig_v));
+                    base_to_virt[orig_v.0 as usize] = Some(adapted[0]);
                 }
             }
         }
@@ -269,6 +341,9 @@ fn materialize_graph(
     }
     graph.outputs = outputs;
     graph.validate().ok()?;
+    if node_origins.len() != graph.nodes.len() || val_origins.len() != graph.values.len() {
+        return None;
+    }
     Some(MaterializedGraph { graph, node_origins, val_origins })
 }
 
@@ -699,11 +774,11 @@ fn run_single_round(
 }
 
 /// Runs recognition, product-region fusion, and row-hook fusion over `graph` for `target`,
-/// iterating to a compositional fixed point (`<= MAX_REWRITE_ROUNDS` rounds) so recognized and
-/// fused composites compose cleanly across template boundaries (e.g. raw `RMSNorm -> SwiGLU ->
-/// MXFP8`, raw `Attention -> gate + narrow cast`, raw `SwiGLU -> block_quantize`, or pre-prologued
-/// `GEMM -> SwiGLU / MXFP8 / NVFP4`), calling `admit(&candidate)` on the composed `graph`
-/// replacement BEFORE claiming a candidate's nodes.
+/// iterating to a strict fixed point so recognized and fused composites compose cleanly across
+/// template boundaries (e.g. raw `RMSNorm -> SwiGLU -> MXFP8`, raw `Attention -> gate + narrow
+/// cast`, raw `SwiGLU -> block_quantize`, or pre-prologued `GEMM -> SwiGLU / MXFP8 / NVFP4`),
+/// calling `admit(&candidate)` on the composed `graph` replacement BEFORE claiming a candidate's
+/// nodes.
 pub fn rewrite_graph_with_admission<F>(
     graph: &Graph,
     target: NvidiaTargetFacts,
@@ -737,7 +812,9 @@ where
         // producer before dependents).
         if let Some(aligned_dag) = verify_composed_plan(graph, &base_index, &current_committed) {
             current_base_dag = aligned_dag;
-            for _round in 1..MAX_REWRITE_ROUNDS {
+            let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
+            seen_states.insert(plan_state_key(&current_committed));
+            loop {
                 let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag)
                 else {
                     break;
@@ -924,6 +1001,9 @@ where
                 }
                 candidate_next.extend(lifted_round);
 
+                if !seen_states.insert(plan_state_key(&candidate_next)) {
+                    break;
+                }
                 let Some(next_dag) = verify_composed_plan(graph, &base_index, &candidate_next)
                 else {
                     break;
