@@ -3453,7 +3453,7 @@ private theorem chunk_bwd_smem_bytes_spec
   by_cases h : stages <= 1#u32
   · have h' : stages.val ≤ 1 := by scalar_tac
     simp only [h, h', ↓reduceIte, WP.spec_ok, Nat.add_zero]
-    exact ⟨rfl, fun hn _ => absurd h' hn⟩
+    exact ⟨trivial, fun hn _ => absurd trivial hn⟩
   · have h' : ¬ stages.val ≤ 1 := by scalar_tac
     simp only [h, h', ↓reduceIte]
     cases is_wy_key
@@ -3609,41 +3609,37 @@ private theorem try_chunk_bwd_vb_spec
                       · obtain ⟨hq, hk, hdo, hw0, hs, hs_mod, _⟩ := hsf rfl
                         refine ⟨?_, hs_mod⟩
                         unfold residentStageBytes chunkBwdStageBytes
-                        simp only [reuseInputs, wyOverlay, wySingle, Bool.false_and, Bool.or_false,
+                        simp only [hw, reuseInputs, wyOverlay, wySingle, Bool.false_and, Bool.or_false,
                           Bool.false_eq_true, ↓reduceIte] at *
                         omega
                       · obtain ⟨hdo, hw0, hs, hs_mod, _⟩ := hst_ok rfl
                         refine ⟨?_, hs_mod⟩
                         unfold residentStageBytes chunkBwdStageBytes
-                        simp only [reuseInputs, wyOverlay, wySingle, Bool.false_and, Bool.or_false, ↓reduceIte] at *
+                        simp only [hw, reuseInputs, wyOverlay, wySingle, Bool.false_and, Bool.or_false, Bool.false_eq_true, ↓reduceIte] at *
                         omega
                     have hs_mod := hstage.2
                     have hrb1 := hrb.1
                     simp only [h1, hw, Bool.false_eq_true, ↓reduceIte] at hrb1 ⊢
                     unfold chunkBwdExtraStageBytes
                     simp only [Bool.false_eq_true, ↓reduceIte]
-                    exact ⟨by rw [hrb1, hstage.1, htot], by rw [hrb1]; omega, fun _ => by rw [hrb1]; omega⟩
+                    exact ⟨by rw [hrb1, hstage.1, htot, hw], by rw [hrb1]; omega, fun _ => by rw [hrb1]; omega⟩
                   · have hlt := hrb.2 h1 hw
                     have hrb1 := hrb.1
                     simp only [h1, hw, ↓reduceIte] at hrb1 ⊢
                     obtain ⟨_, _, _, _, _, _, hov, hnov⟩ := hr.2.2 hw
                     have hstage : lay.do_off.val - lay.q_off.val =
                         2 * alignUp1024 (chunk_size.val * req.key_dim.val * chunkElemBytes req.dtype) := by
-                      cases ho : wyOverlay true vb.val req.value_dim.val striped
+                      cases ho : wyOverlay is_wy_key vb.val req.value_dim.val striped
                       · obtain ⟨_, _, _, _, _, _, _, hk, hdo, _⟩ := hnov ho
-                        cases hru : reuseInputs facts true req.dtype req.decay req.delta_rule
-                            chunk_size.val req.key_dim.val vb.val req.value_dim.val striped
-                        · simp only [hru, prefetchedBytes, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hk hdo
-                          omega
-                        · simp only [hru, prefetchedBytes, Nat.le_refl, decide_true, Bool.and_self, ↓reduceIte] at hk hdo
-                          omega
+                        simp only [prefetchedBytes, le_refl, and_true] at hk hdo
+                        split_ifs at hk hdo <;> omega
                       · obtain ⟨hq0, _, hdo0, _⟩ := hov ho
                         omega
                     have hal : alignUp1024 (chunk_size.val * req.key_dim.val * chunkElemBytes req.dtype) % 1024 = 0 := by
-                      unfold alignUp1024 alignUp; omega
+                      unfold alignUp1024; omega
                     unfold chunkBwdExtraStageBytes
                     simp only [↓reduceIte]
-                    exact ⟨by rw [hrb1, hstage, htot], by rw [hrb1, hstage]; omega, fun hc => by cases hc⟩
+                    exact ⟨by rw [hrb1, hstage, htot, hw], by rw [hrb1, hstage]; omega, fun hc => by cases hc⟩
               obtain ⟨hsm_eq, hsm128, hsm_mod⟩ := hsm
               by_cases hgt : sm > facts.max_smem_bytes
               · simp only [hgt, ↓reduceIte, WP.spec_ok]
@@ -3768,9 +3764,17 @@ private theorem pick_chunk_bwd_stages_spec
         exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [eq_self_iff_true] using hr⟩
     · change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
       exact ⟨by dsimp only; decide, by dsimp only; decide, hr⟩
-    · by_cases hvb : vb = req.value_dim
-      · simp only [hvb, decide_true, ↓reduceIte, bind_ok]
-        apply WP.spec_bind (try_chunk_bwd_vb_spec req facts true chunk_size req.value_dim 2#u32 true)
+    · by_cases hvb : decide (vb = req.value_dim) = true
+      · change (if decide (vb = req.value_dim) = true then do
+          let r1 ← codegen.recurrence.plan.try_chunk_bwd_vb req facts true chunk_size vb 2#u32 true
+          match r1 with
+          | core.result.Result.Ok t =>
+            let (vb1, smem1, tmem1) := t
+            ok (core.result.Result.Ok (2#u32, vb1, smem1, tmem1))
+          | core.result.Result.Err _ => ok (core.result.Result.Ok (1#u32, vb, sm, tm))
+        else ok (core.result.Result.Ok (1#u32, vb, sm, tm))) ⦃ _ ⦄
+        simp only [hvb, ↓reduceIte]
+        apply WP.spec_bind (try_chunk_bwd_vb_spec req facts true chunk_size vb 2#u32 true)
         intro r1 hr1
         cases r1 with
         | Ok t1 =>
@@ -3778,9 +3782,17 @@ private theorem pick_chunk_bwd_stages_spec
           change ok (core.result.Result.Ok (2#u32, vb1, sm1, tm1)) ⦃ _ ⦄; rw [WP.spec_ok]
           exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [eq_self_iff_true] using hr1⟩
         | Err _ =>
-          change ok (core.result.Result.Ok (1#u32, req.value_dim, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
-          exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [hvb, eq_self_iff_true] using hr⟩
-      · simp only [hvb, decide_false, Bool.false_eq_true, ↓reduceIte, bind_ok]
+          change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
+          exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa only [eq_self_iff_true] using hr⟩
+      · change (if decide (vb = req.value_dim) = true then do
+          let r1 ← codegen.recurrence.plan.try_chunk_bwd_vb req facts true chunk_size vb 2#u32 true
+          match r1 with
+          | core.result.Result.Ok t =>
+            let (vb1, smem1, tmem1) := t
+            ok (core.result.Result.Ok (2#u32, vb1, smem1, tmem1))
+          | core.result.Result.Err _ => ok (core.result.Result.Ok (1#u32, vb, sm, tm))
+        else ok (core.result.Result.Ok (1#u32, vb, sm, tm))) ⦃ _ ⦄
+        simp only [hvb]
         change ok (core.result.Result.Ok (1#u32, vb, sm, tm)) ⦃ _ ⦄; rw [WP.spec_ok]
         exact ⟨by dsimp only; decide, by dsimp only; decide, hr⟩
 
