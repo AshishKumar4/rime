@@ -2042,6 +2042,15 @@ fn build_family_plan(
                         }
                         split_cands
                     };
+                    let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, cost_surface: AttentionCostSurface| {
+                        if matches!(products_facts(facts, dtype).family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                            && !cost_surface.has_spans
+                        {
+                            attention_analytic_seconds_with_grid(r, p, grid_z, cost_surface, &facts)
+                        } else {
+                            attention_plan_seconds_with_surface(r, p, grid_z, cost_surface, &facts)
+                        }
+                    };
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
                         let pass_req = make_plan_req(pass_dir, pass_surface, pass_makes, pinned);
                         let split_cands = bwd_split_cands(pass_dir, pass_surface, pass_makes, pinned, &pass_req);
@@ -2102,13 +2111,7 @@ fn build_family_plan(
                                 admit_for(cand_surface),
                             ) {
                                 Ok((req_ok, plan_ok)) => {
-                                    let secs = match attention_plan_seconds_with_surface(
-                                        &req_ok,
-                                        &plan_ok,
-                                        grid_z,
-                                        cost_surface,
-                                        &facts,
-                                    ) {
+                                    let secs = match score_bwd_candidate(&req_ok, &plan_ok, cost_surface) {
                                         Ok(Some(secs)) => secs,
                                         Ok(None) => {
                                             if first_err.is_none() {
@@ -2292,24 +2295,7 @@ fn build_family_plan(
                                         ..base_pair_req
                                     };
                                     let cost_surface = AttentionCostSurface::from_surface(&cand_surface, dtype, s);
-                                    let pair_secs = if !cost_surface.has_spans {
-                                        attention_analytic_seconds_with_grid(
-                                            &pair_req,
-                                            &pair_plan,
-                                            grid_z,
-                                            cost_surface,
-                                            &facts,
-                                        )
-                                    } else {
-                                        attention_plan_seconds_with_surface(
-                                            &pair_req,
-                                            &pair_plan,
-                                            grid_z,
-                                            cost_surface,
-                                            &facts,
-                                        )
-                                    };
-                                    if let Ok(Some(secs)) = pair_secs
+                                    if let Ok(Some(secs)) = score_bwd_candidate(&pair_req, &pair_plan, cost_surface)
                                         && best_pair.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
                                     {
                                         best_pair = Some((secs, if s > 1 { s } else { 0 }, pair_plan));
@@ -2330,18 +2316,9 @@ fn build_family_plan(
                             BlackwellPair { splits: u32, plan: AttentionLaunchPlan },
                         }
                         let base_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
-                        let dense_bw_physics = matches!(
-                            products_facts(facts, dtype).family,
-                            NvidiaIsaFamily::BlackwellTcgen05Tmem
-                        ) && !base_surface.has_spans;
                         let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
                             let surf = AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface };
-                            let quoted = if dense_bw_physics {
-                                attention_analytic_seconds_with_grid(r, p, grid_z, surf, &facts)
-                            } else {
-                                attention_plan_seconds_with_surface(r, p, grid_z, surf, &facts)
-                            };
-                            match quoted {
+                            match score_bwd_candidate(r, p, surf) {
                                 Ok(Some(secs)) => Ok(secs),
                                 Ok(None) => Err(format!("Stage 4 prefill attention planner declined: unpriced {label}")),
                                 Err(err) => Err(format!("Stage 4 prefill attention planner declined: {err:?}")),

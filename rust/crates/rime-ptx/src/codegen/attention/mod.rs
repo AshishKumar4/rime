@@ -14667,7 +14667,6 @@ pub(crate) mod tests {
                     )
                 };
                 let k_pk_em = emit_attention_ptx(&spec_pk).unwrap();
-                assert!(k_pk_em.ptx_text.contains("%r_cg_y"), "{tag} must emit causal grid remap");
                 let gx = (sp as u32).div_ceil(tile_toks) * groups;
                 let tmap_q_pk = ParamVal::BoxHeads(
                     Box::new(ParamVal::Tma4d {
@@ -14706,6 +14705,32 @@ pub(crate) mod tests {
                     params.push(("key_words", ParamVal::U32(words_pk as u32)));
                 }
                 let res_pk = run_ptx_grid_3d(&k_pk_em.ptx_text, [gx, bp as u32, hkvp as u32], k_pk_em.threads_per_block, k_pk_em.smem_bytes, &params, bufs);
+                // Behavioral scheduling witness: verify physical CTA launch order writes the longest (last)
+                // causal query tile first across all `(batch, kv_head, packed_group)` before earlier query tiles,
+                // keeping sibling head groups adjacent for L2 KV sharing when `groups > 1`.
+                let want_out_range = |b: usize, q0: usize, h0: usize| -> (usize, usize) {
+                    let lo = ((b * sp + q0) * hqp + h0) * hdp * 4;
+                    let hi = (((b * sp + q0 + tile_toks as usize - 1) * hqp + h0 + pk as usize - 1) * hdp + hdp) * 4;
+                    (lo, hi)
+                };
+                let expected_blocks: &[([u32; 3], (usize, usize, usize))] = if pk == 8 {
+                    &[([0, 0, 0], (0, 80, 0)), ([1, 0, 0], (0, 80, 8)), ([2, 0, 0], (1, 80, 0)), ([4, 0, 0], (0, 64, 0))]
+                } else {
+                    &[
+                        ([0, 0, 0], (0, 64, 0)),
+                        ([1, 0, 0], (0, 64, 4)),
+                        ([2, 0, 0], (0, 64, 8)),
+                        ([4, 0, 0], (1, 64, 0)),
+                        ([2, 1, 0], (0, 32, 0)),
+                    ]
+                };
+                for &(origin, (b, q0, h0)) in expected_blocks {
+                    assert_eq!(
+                        res_pk.block_store_ranges.get(&(origin, 3)).copied(),
+                        Some(want_out_range(b, q0, h0)),
+                        "{tag} physical CTA {origin:?} must write remapped tile (b={b}, q0={q0}, h0={h0})",
+                    );
+                }
                 let got_o = read_f32s(&res_pk.buffers[3]);
                 let mut max_err = 0.0f64;
                 for b in 0..bp {

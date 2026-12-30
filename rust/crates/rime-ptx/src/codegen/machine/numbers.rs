@@ -76,6 +76,8 @@ pub struct Outcome {
     pub waiters: BTreeMap<u32, BTreeSet<usize>>,
     /// Distinct byte widths of executed `st.global` instructions per destination buffer index.
     pub buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
+    /// Executed `st.global` `(min_start, max_end)` byte range per `(cluster_origin, destination buffer)`.
+    pub block_store_ranges: BTreeMap<([u32; 3], usize), (usize, usize)>,
 }
 
 /// Launches the kernel with statements `body`, whose shared memory is called `shared`, and runs its clusters one after
@@ -161,6 +163,8 @@ pub fn run(
         visits: vec![0; program.len()],
         waiters: BTreeMap::new(),
         buffer_store_bytes: BTreeMap::new(),
+        block_store_ranges: BTreeMap::new(),
+        current_origin: [0; 3],
     };
     let mut coverage = Coverage::new(&program, shape.shared_bytes);
     coverage.begin([(&launch, Vec::new())]);
@@ -169,6 +173,7 @@ pub fn run(
     let starts = |axis: usize| (0..shape.grid[axis]).step_by(shape.cluster[axis] as usize);
     for origin in starts(2).flat_map(|z| starts(1).flat_map(move |y| starts(0).map(move |x| [x, y, z]))) {
         numbers.tensor_memory.clear();
+        numbers.current_origin = origin;
         let watch = Watch { left: &|_| (), needless: &needless };
         let lead = Run { launch: &launch, index: 0, origin };
         Machine::run(&program, lead, (&[], watch), &mut coverage, (Some(&mut numbers), None))?;
@@ -187,6 +192,7 @@ pub fn run(
         label_hits,
         waiters: numbers.waiters,
         buffer_store_bytes: numbers.buffer_store_bytes,
+        block_store_ranges: numbers.block_store_ranges,
     })
 }
 
@@ -229,6 +235,8 @@ pub(crate) struct Numbers {
     visits: Vec<usize>,
     waiters: BTreeMap<u32, BTreeSet<usize>>,
     buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
+    block_store_ranges: BTreeMap<([u32; 3], usize), (usize, usize)>,
+    current_origin: [u32; 3],
 }
 
 type Row = [u64; LANES];
@@ -381,6 +389,14 @@ impl Numbers {
                         to.copy_from_slice(&val.to_le_bytes()[..bytes]);
                     }
                     self.buffer_store_bytes.entry(buf_idx).or_default().insert(width);
+                    let end = offset + width as usize;
+                    self.block_store_ranges
+                        .entry((self.current_origin, buf_idx))
+                        .and_modify(|(lo, hi)| {
+                            *lo = (*lo).min(offset);
+                            *hi = (*hi).max(end);
+                        })
+                        .or_insert((offset, end));
                 }
             }
             PtxInst::RedGlobal { op, addr, src } => {

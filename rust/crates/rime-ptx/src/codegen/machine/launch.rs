@@ -140,6 +140,8 @@ pub struct EvalResult {
     pub mbar_wait_tids: BTreeMap<u32, Vec<usize>>,
     /// Distinct byte widths of executed `st.global` instructions per destination buffer index.
     pub buffer_store_bytes: BTreeMap<usize, std::collections::BTreeSet<u32>>,
+    /// Executed `st.global` `(min_start, max_end)` byte range per `(cluster_origin, destination buffer)`.
+    pub block_store_ranges: BTreeMap<([u32; 3], usize), (usize, usize)>,
 }
 
 fn argument(val: &ParamVal) -> Argument {
@@ -217,7 +219,7 @@ fn argument(val: &ParamVal) -> Argument {
         },
         ParamVal::BoxHeads(ref of, box_heads) => match argument(of) {
             Argument::Map(mut map) => {
-                map.box_dims[1] = *box_heads;
+                map.box_dims[1] = box_heads;
                 Argument::Map(map)
             }
             other => panic!("{other:?} has no head box"),
@@ -353,6 +355,7 @@ pub fn try_run_ptx_stmts(
         buffers: run.buffers,
         mbar_wait_tids: run.waiters.into_iter().map(|(at, threads)| (at, threads.into_iter().collect())).collect(),
         buffer_store_bytes: run.buffer_store_bytes,
+        block_store_ranges: run.block_store_ranges,
     })
 }
 

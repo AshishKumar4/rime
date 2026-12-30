@@ -5415,18 +5415,26 @@ fn blackwell_fwd_reg_resident_cap(
 
 /// Mean per-wave critical-path tile count under global longest-first causal scheduling:
 /// repeats each tile count by `copies_per_tile` (heads × cluster/split multiplier), sorts descending,
-/// and averages the longest tile present in each hardware wave (`wave_slots = multiprocessors * resident`).
-/// Reduces identically to `max(tiles) * scale` on uniform (`Full`) masks or single-wave launches.
-fn causal_wave_chain_tiles(tiles: &[u64], copies_per_tile: u64, wave_slots: u64, scale: u64) -> f64 {
+/// and averages `(max_tile_in_wave * scale).div_ceil(turns_div)` across hardware waves
+/// (`wave_slots = multiprocessors * resident`). Reduces identically to `(max(tiles) * scale).div_ceil(turns_div)`
+/// on uniform (`Full`) masks or single-wave launches.
+fn causal_wave_chain_tiles(
+    tiles: &[u64],
+    copies_per_tile: u64,
+    wave_slots: u64,
+    scale: u64,
+    turns_div: u64,
+) -> f64 {
     if tiles.is_empty() {
         return 0.0;
     }
+    let div = turns_div.max(1);
     let max_t = tiles.iter().copied().max().unwrap_or(0);
     let min_t = tiles.iter().copied().min().unwrap_or(0);
     let copies = copies_per_tile.max(1);
     let total_progs = (tiles.len() as u64).saturating_mul(copies);
     if max_t == min_t || wave_slots == 0 || total_progs <= wave_slots {
-        return (max_t.saturating_mul(scale)) as f64;
+        return max_t.saturating_mul(scale).div_ceil(div) as f64;
     }
     let mut desc: Vec<u64> = tiles.to_vec();
     desc.sort_unstable_by(|a, b| b.cmp(a));
@@ -5435,7 +5443,7 @@ fn causal_wave_chain_tiles(tiles: &[u64], copies_per_tile: u64, wave_slots: u64,
     for w in 0..waves {
         let prog_idx = w.saturating_mul(wave_slots);
         let tile_idx = (prog_idx / copies) as usize;
-        sum += u128::from(desc[tile_idx.min(desc.len() - 1)].saturating_mul(scale));
+        sum += u128::from(desc[tile_idx.min(desc.len() - 1)].saturating_mul(scale).div_ceil(div));
     }
     (sum as f64) / (waves as f64)
 }
@@ -5655,7 +5663,7 @@ fn attention_work_with_grid_waves(
     let longest = if is_decode || persistent_batch_ctas > 0 {
         max_tiles_u64 as f64
     } else {
-        causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, 1)
+        causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, 1, 1)
     };
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
@@ -6092,7 +6100,7 @@ fn backward_attention_work_with_grid_waves(
     let gqa_raw = u64::from(gqa_raw_u32);
     let gqa = (gqa_raw / gqa_splits).max(1);
     let walked = (tiles.iter().sum::<u64>() * gqa_raw) as f64;
-    let longest = causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, gqa);
+    let longest = causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, gqa, 1);
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let active_heads = if walks_keys {
@@ -6433,10 +6441,10 @@ fn backward_attention_work_with_grid_waves(
         1.0
     };
     // `Tcgen05KeysFirst` runs 2 ping-pong compute WGs (`TURNS=2`) plus dedicated `dQ` and MMA/Load
-    // roles: each compute WG walks half the Q tiles (`kf_turns`), exposing `S^T`/`dP^T`/`dQ^T`
-    // (`3 * block_q` TMEM cols) per turn while `dV`/`dK` accumulate in TMEM asynchronously across turns.
+    // roles: each compute WG walks `ceil(tiles_in_wave * gqa / 2)` turns per integral wave maximum,
+    // exposing `S^T`/`dP^T`/`dQ^T` (`3 * block_q` TMEM cols) per turn while `dV`/`dK` accumulate in TMEM.
     let (chain_products, chain_columns, chain_barriers) = if bw_keys_first {
-        let kf_turns = (0.5 * longest).max(1.0_f64.min(longest));
+        let kf_turns = causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, gqa, 2);
         (
             (2.0 * kf_turns + 3.0) * split_mult,
             kf_turns * (3.0 * block_q) + chain_key_widths,
@@ -13634,8 +13642,8 @@ mod tests {
         .unwrap();
         let fwd_ctas = grid_ctas(&pk_fwd_planned.formal_abi, &[1, 16, 32, 128]);
         assert_eq!((pk_fwd_entries[0].1.0, fwd_ctas), (4, 4), "packed Fwd B=1 Hq=32 Hkv=4 S=16 bq=128 pk=8 must price 4 CTAs");
-        // Packed causal forward (`packed_heads=8` and `packed_heads=4` `groups=2`) receives global longest-first
-        // wave-tail remapping (`chains[0].barriers < max_tiles`) matching `can_causal_fwd_grid_remap`.
+        // Packed causal forward (`packed_heads=8` and `packed_heads=4` `groups=2`) receives exact derived
+        // global longest-first wave-tail barriers matching `can_causal_fwd_grid_remap`.
         for pk in [8u32, 4u32] {
             let pk_long_plan = AttentionLaunchPlan { gqa_packed_q: true, gqa_group_tile: pk, ..pk_fwd_plan };
             let pk_long_req = AttentionPlanRequest {
@@ -13654,13 +13662,52 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+            let (programs, resident, ..) = pk_long_entries[0].1;
+            let tile_toks = pk_long_plan.block_q / pk;
+            let tiles = prefill_key_tiles(&pk_long_req, tile_toks, pk_long_plan.block_kv);
+            let copies = (programs as u64) / (tiles.len() as u64);
+            let slots = u64::from(sm103.multiprocessors) * (resident as u64);
+            let expected_barriers = causal_wave_chain_tiles(&tiles, copies, slots, 1, 1);
             let max_tiles = f64::from(4096u32 / pk_long_plan.block_kv);
             assert!(
-                pk_long_entries[0].0.chains[0].barriers < 0.7 * max_tiles,
-                "packed causal fwd pk={pk} must price remapped wave chains ({} vs max {max_tiles})",
+                expected_barriers < max_tiles && (pk_long_entries[0].0.chains[0].barriers - expected_barriers).abs() < 1e-9,
+                "packed causal fwd pk={pk} barriers {} must equal derived wave average {expected_barriers} (< {max_tiles})",
                 pk_long_entries[0].0.chains[0].barriers,
             );
         }
+        // `Tcgen05KeysFirst` `TURNS=2` applies `div_ceil(2)` to each integral wave maximum before averaging:
+        // an odd 3-tile walk (GQA=1) gives 2.0 turns for WG0 (tiles 0 and 2), and mixed waves [5, 3] give (3+2)/2 = 2.5.
+        assert_eq!(causal_wave_chain_tiles(&[3], 1, 1, 1, 2), 2.0);
+        assert_eq!(causal_wave_chain_tiles(&[5, 3], 1, 1, 1, 2), 2.5);
+        let odd_kf_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            batch: 1,
+            seq_q: 192,
+            seq_kv: 128,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 128,
+            value_dim: 128,
+            mask: AttentionMask::Full,
+            requested_block_q: 64,
+            requested_block_kv: 128,
+            requested_stages: 3,
+            ..pk_fwd_req
+        };
+        let odd_kf_plan = derive_attention_plan(odd_kf_req, sm103).unwrap();
+        let (odd_kf_w, _) = backward_attention_work_with_grid_waves(
+            &odd_kf_req,
+            &odd_kf_plan,
+            (1, 1),
+            AttentionCostSurface::default(),
+            1,
+            148,
+            false,
+            Some(3),
+            false,
+        )
+        .unwrap();
+        assert_eq!(odd_kf_w.chains[0].barriers, 2.0, "3-tile GQA=1 KeysFirst walk must charge ceil(3/2)=2 WG0 turns");
 
         let pk_dq_spec = AttentionCodegenSpec {
             symbol: "packed_prefill_dq_cost".into(),
