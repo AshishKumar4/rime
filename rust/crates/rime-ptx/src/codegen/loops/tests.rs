@@ -3671,3 +3671,218 @@ fn vectorized_half_stores_pack_with_x2_narrow_and_eliminate_triple_round() {
         assert_eq!(run(&copy, std::slice::from_ref(&raw_in), 0)[0], raw_in, "{ty:?} raw copy preserves sNaN");
     }
 }
+
+#[test]
+fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp, Space};
+
+    let sm103a = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm103a facts");
+    let n = 512u64;
+
+    // 1. Multi-store `[out0 = logistic(a), out1 = b * a]` (`F32` 4-wide): both `ld.global.v4`
+    //    instructions must issue before the first `ex2.approx.f32` and before the first `st.global.v4`.
+    let two_out = Loops {
+        inputs: vec![buffer(Ty::F32, n), buffer(Ty::F32, n)],
+        outputs: vec![buffer(Ty::F32, n), buffer(Ty::F32, n)],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![
+                load(0, Index::dim(0)),
+                Node::Unary(Unary::Logistic, 0),
+                load(1, Index::dim(0)),
+                Node::Binary(Binary::Multiply, 2, 0),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 1), Store::new(1, Index::dim(0), 3)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let k = emit_with_facts(&two_out, sm103a).expect("emit two-store preissue");
+    let stmts = k.module.kernels[0].body.stmts().expect("parse PTX");
+    let v4_loads: Vec<usize> = stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() == 4)
+                .then_some(i)
+        })
+        .collect();
+    let first_ex2 = stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::Ex2F32, .. }, .. }))
+        .expect("ex2");
+    let first_v4_store = stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4))
+        .expect("v4 store");
+    assert_eq!(v4_loads.len(), 2);
+    assert!(
+        v4_loads[1] < first_ex2 && v4_loads[1] < first_v4_store,
+        "both v4 loads ({v4_loads:?}) must pre-issue before ex2 ({first_ex2}) and first v4 store ({first_v4_store})"
+    );
+    let a: Vec<f32> = (0..n as usize).map(|i| ((i % 29) as f32) * 0.25 - 3.5).collect();
+    let b: Vec<f32> = (0..n as usize).map(|i| ((i % 19) as f32) * 0.5 - 4.0).collect();
+    let got = run(&two_out, &[floats(&a), floats(&b)], 0);
+    let got1 = read(&got[1]);
+    let want1: Vec<f32> = a.iter().zip(&b).map(|(&x, &y)| y * x).collect();
+    assert_eq!(got1, want1, "pre-issued multi-store output 1 parity");
+
+    // 2. Tight register budget (`fold_reg_budget = 4` regs -> only 1 `v4` F32 load fits):
+    //    second `v4` load stays after the first `v4` store, preserving occupancy and exact output.
+    let tight = NvidiaTargetFacts { block_registers: sm103a.resident_threads * 8, ..sm103a };
+    let kt = emit_with_facts(&two_out, tight).expect("emit tight-budget two-store");
+    let t_stmts = kt.module.kernels[0].body.stmts().expect("parse tight PTX");
+    let t_v4_loads: Vec<usize> = t_stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() == 4)
+                .then_some(i)
+        })
+        .collect();
+    let t_first_v4_store = t_stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4))
+        .expect("tight v4 store");
+    assert_eq!(t_v4_loads.len(), 2);
+    assert!(
+        t_v4_loads[1] > t_first_v4_store,
+        "tight budget must not pre-issue second v4 load ({t_v4_loads:?}) past first store ({t_first_v4_store})"
+    );
+
+    // 3. Multi-use BF16 `Binary::Add` (`out0 = a + b`, `out1 = (a + b) * c`): O(1) `node_uses`
+    //    detects `uses == 2` so `add.f32` is computed once per lane (8 vec + 1 scalar = 9), not
+    //    recomputed separately for both stores, while still packing both stores with `cvt.rn.bf16x2.f32`.
+    let shared_bf16 = Loops {
+        inputs: vec![buffer(Ty::Bf16, n), buffer(Ty::Bf16, n), buffer(Ty::Bf16, n)],
+        outputs: vec![buffer(Ty::Bf16, n), buffer(Ty::Bf16, n)],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![
+                load(0, Index::dim(0)),
+                load(1, Index::dim(0)),
+                Node::Binary(Binary::Add, 0, 1),
+                load(2, Index::dim(0)),
+                Node::Binary(Binary::Multiply, 2, 3),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 2), Store::new(1, Index::dim(0), 4)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let ks = emit_with_facts(&shared_bf16, sm103a).expect("emit multi-use bf16");
+    let s_stmts = ks.module.kernels[0].body.stmts().expect("parse multi-use PTX");
+    let add_f32s = s_stmts
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::AddF32, .. }, .. }))
+        .count();
+    let bf16x2s = s_stmts
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::CvtBf16x2F32, .. }, .. }))
+        .count();
+    assert_eq!(add_f32s, 9, "shared BF16 Add must compute once per lane (8 vec + 1 scalar), not twice");
+    assert_eq!(bf16x2s, 8, "both 8-wide BF16 outputs must still pack with 4+4 cvt.rn.bf16x2.f32");
+    let pack = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect() };
+    let mut a_tie = a.clone();
+    let mut b_tie = b.clone();
+    let mut c: Vec<f32> = (0..n as usize).map(|i| ((i % 11) as f32) * 0.5 - 2.0).collect();
+    // Exact BF16 tie cases distinguishing BF16-rounded reuse (`1.0 + 2^-8 -> 1.0`, `* 1.5 -> 1.5`)
+    // from unrounded F32 reuse (`1.00390625 * 1.5 -> 1.5078125`).
+    a_tie[0] = 1.0;
+    b_tie[0] = 2f32.powi(-8);
+    c[0] = 1.5;
+    a_tie[1] = f32::from_bits(0x3f81_0000); // 1.0 + 2^-7 (odd LSB -> rounds up on tie)
+    b_tie[1] = 2f32.powi(-8);
+    c[1] = 1.5;
+    let out_s = run(&shared_bf16, &[pack(&a_tie), pack(&b_tie), pack(&c)], 0);
+    let want_s0: Vec<u16> = a_tie
+        .iter()
+        .zip(&b_tie)
+        .map(|(&x, &y)| {
+            let x = f32::from_bits(u32::from(f32_to_bf16(x)) << 16);
+            let y = f32::from_bits(u32::from(f32_to_bf16(y)) << 16);
+            f32_to_bf16(x + y)
+        })
+        .collect();
+    let want_s1: Vec<u16> = want_s0
+        .iter()
+        .zip(&c)
+        .map(|(&ab, &z)| {
+            let ab = f32::from_bits(u32::from(ab) << 16);
+            let z = f32::from_bits(u32::from(f32_to_bf16(z)) << 16);
+            f32_to_bf16(ab * z)
+        })
+        .collect();
+    assert_eq!(halves(&out_s[0]), want_s0, "shared BF16 output 0 parity");
+    assert_eq!(halves(&out_s[1]), want_s1, "shared BF16 output 1 parity (including tie rounding)");
+
+    // 4. `D = 1024` BF16 warp fold + matching `then` fills the entire 16-reg SM103 `FoldCache`
+    //    budget (`4 turns * 8 halves = 32` half-regs). A once-only row store combining `Held` with
+    //    two per-row F32 inputs must NOT opportunistically pre-issue both F32 loads before `ex2`.
+    let (rows, cols) = (8u64, 1024u64);
+    let fold_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let then_at = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+    let fold_part = Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(Ty::F32, 0),
+            Node::Held(0),
+            load(0, fold_at),
+            Node::Convert(Ty::F32, 2),
+            Node::Binary(Binary::Add, 1, 3),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 5),
+            load(1, Index::dim(0)),
+            Node::Unary(Unary::Logistic, 7),
+            load(2, Index::dim(0)),
+            Node::Binary(Binary::Add, 8, 9),
+            Node::Binary(Binary::Add, 1, 10),
+            load(0, then_at.clone()),
+            Node::Convert(Ty::F32, 12),
+            Node::Binary(Binary::Add, 13, 1),
+            Node::Convert(Ty::Bf16, 14),
+        ],
+        fold: Some(Fold { dims: vec![cols], inits: vec![0], next: vec![4], joined: vec![6], then: vec![cols] }),
+        stores: vec![Store::new(0, Index::dim(0), 11), Store::new(1, then_at, 15)],
+    };
+    let fold_loops = Loops {
+        inputs: vec![buffer(Ty::Bf16, rows * cols), buffer(Ty::F32, rows), buffer(Ty::F32, rows)],
+        outputs: vec![buffer(Ty::F32, rows), buffer(Ty::Bf16, rows * cols)],
+        parts: vec![fold_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let kf = emit_with_facts(&fold_loops, sm103a).expect("emit D=1024 FoldCache + once-only store");
+    let f_stmts = kf.module.kernels[0].body.stmts().expect("parse FoldCache PTX");
+    let once_ex2 = f_stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::Ex2F32, .. }, .. }))
+        .expect("once-only logistic ex2");
+    let once_store = f_stmts[once_ex2..]
+        .iter()
+        .position(|s| {
+            matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, ty: PtxType::B32, src, .. }, .. }
+                    if src.len() == 1
+            )
+        })
+        .map(|rel| once_ex2 + rel)
+        .expect("once-only scalar F32 store");
+    let once_f32_loads_after_ex2 = f_stmts[once_ex2..once_store]
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. }, .. }
+                    if dst.len() == 1
+            )
+        })
+        .count();
+    assert_eq!(
+        once_f32_loads_after_ex2, 1,
+        "full 16-reg FoldCache must leave once-only second F32 load deferred between ex2 and out0 store"
+    );
+}
