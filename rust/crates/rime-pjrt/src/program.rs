@@ -2496,7 +2496,7 @@ impl Builder {
     }
 
     /// Decodes a dense constant attribute (`value`) for `stablehlo.constant` or `sdy.constant`.
-    fn dense_constant(&self, op: OpId, name: &str, out: &Shape) -> Result<Option<Op>, Error> {
+    fn dense_constant(&mut self, op: OpId, name: &str, out: &Shape) -> Result<Option<Op>, Error> {
         let Attr::Dense(dense) = self.value(op, "value")? else {
             return Ok(Some(Op::Unknown(name.into())));
         };

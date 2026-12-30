@@ -3643,7 +3643,7 @@ fn multi_replica_pjrt_abi_assignment_and_counts() {
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
     let (da21, opts21) = encode_opts(2, 1, &[0, 1]);
-    assert_eq!(Options::read(&opts21).expect("read 2x1 opts").devices, vec![0, 1]);
+    assert_eq!(crate::options::Options::read(&opts21).expect("read 2x1 opts").devices, vec![0, 1]);
     let prog21 = mlir_program_bytes(pmap_mlir);
     let loaded = get!(Client_Compile(PJRT_Client_Compile_Args {
         client,
@@ -3710,7 +3710,7 @@ fn multi_replica_pjrt_abi_assignment_and_counts() {
       }) : () -> ()
     }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
     let (_, opts22) = encode_opts(2, 2, &[0, 1, 2, 3]);
-    let parsed22 = Options::read(&opts22).expect("read 2x2 opts");
+    let parsed22 = crate::options::Options::read(&opts22).expect("read 2x2 opts");
     assert_eq!((parsed22.replicas, parsed22.partitions, parsed22.devices), (2, 2, vec![0, 1, 2, 3]));
     let prog22 = mlir_program_bytes(hybrid_mlir);
     let exe22 = get!(Compile(PJRT_Compile_Args {
