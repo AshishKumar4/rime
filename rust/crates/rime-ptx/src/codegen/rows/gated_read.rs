@@ -16,6 +16,7 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::hooks::emit::col_vector_sides;
 use crate::codegen::hooks::{Extent, Program};
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -24,9 +25,9 @@ use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
     CollapsedHookOut, CollapsedHooks, OUTPUT_REG, RowAbiTables, RowHookRole, check_param_budget,
     declare_collapsed_cotangent_outputs, declare_sides, emit_load_output_ptrs, emit_load_side_ptrs,
-    emit_pack_hook_out_elem, emit_program_at, emit_store_parted_output, emit_store_row_output,
-    emit_vec_store_b32, hook_out_io_dtype, hooks_symbol_tag, target_thread_reg_budget,
-    validate_collapsed_hooks, validate_row_program,
+    emit_pack_hook_out_elem, emit_program_at, emit_program_preloaded_at, emit_store_parted_output,
+    emit_store_row_output, emit_vec_store_b32, hook_out_io_dtype, hooks_symbol_tag,
+    target_thread_reg_budget, validate_collapsed_hooks, validate_row_program,
 };
 use crate::codegen::rows::plan::{
     GateActivation, MAX_ABI_STREAM_DIVISOR, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
@@ -696,8 +697,15 @@ pub fn emit_gated_read_ptx_with_facts(
                 }
             }
         };
+        let sp_vec_sides = hooks
+            .streams_prologue
+            .map_or_else(Vec::new, |p| col_vector_sides(p, vec_elems));
         let emit_vec_streams_prologue = |body: &mut Vec<String>, s_imm: Option<u32>| {
             if let Some(prog) = hooks.streams_prologue {
+                let tag = match s_imm {
+                    Some(s) => format!("GRSP{s}"),
+                    None => "GRSPL".into(),
+                };
                 match s_imm {
                     Some(0) => body.push("mov.u32 %r_cflat, %r_col;".into()),
                     Some(s) => body.push(format!("mad.lo.u32 %r_cflat, %r_cols, {s}, %r_col;")),
@@ -708,7 +716,28 @@ pub fn emit_gated_read_ptx_with_facts(
                         body.push("add.u32 %r_cflat, %r_cflat, 1;".into());
                     }
                     let reg = format!("%f_vs{e}");
-                    emit_streams_prologue_reg(body, prog, &reg);
+                    let outs = emit_program_preloaded_at(
+                        body,
+                        prog,
+                        RowHookRole::Formed,
+                        &[reg.as_str()],
+                        "%r_row",
+                        "%r_cflat",
+                        "%r_rows",
+                        "%r_wcols",
+                        spec.accurate,
+                        &sp_vec_sides,
+                        e,
+                        &tag,
+                    );
+                    if let Some(res_reg) = outs.first() {
+                        crate::codegen::hooks::emit::emit_round(
+                            body,
+                            prog.outputs()[0].dtype,
+                            res_reg,
+                            &reg,
+                        );
+                    }
                 }
             }
         };
@@ -840,6 +869,7 @@ pub fn emit_gated_read_ptx_with_facts(
             }
             let lane_names: Vec<String> = (0..ways).map(|s| format!("%f_ds{s}")).collect();
             let lane_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
+            let cot_vec_sides = col_vector_sides(prog, vec_elems);
             for e in 0..vec_elems {
                 for s in 0..ways {
                     match spec.io_dtype {
@@ -863,7 +893,7 @@ pub fn emit_gated_read_ptx_with_facts(
                 } else {
                     body.push(format!("add.u32 %r_ce, %r_col, {e};"));
                 }
-                let hook_regs = emit_program_at(
+                let hook_regs = emit_program_preloaded_at(
                     &mut body,
                     prog,
                     RowHookRole::Cotangent,
@@ -873,6 +903,9 @@ pub fn emit_gated_read_ptx_with_facts(
                     "%r_rows",
                     "%r_cols",
                     spec.accurate,
+                    &cot_vec_sides,
+                    e,
+                    "GRC",
                 );
                 for (slot_idx, (&dt, hreg)) in cot_slot_dts.iter().zip(&hook_regs).enumerate() {
                     emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);

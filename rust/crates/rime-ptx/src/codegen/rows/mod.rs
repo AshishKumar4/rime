@@ -7861,6 +7861,166 @@ mod tests {
                 }
             }
         }
+
+        // 4. Streaming (`cols = 2064 > 2048`) BF16 hooked `row_norm_fwd` + `row_norm_bwd` with
+        //    mixed BF16 + multiple F32 column-contiguous hook sides (`epilogue_hook` + `cotangent_hook`):
+        //    proves 128-bit `v4` loads for `%hkvp` (8x BF16) and 4-elem-reloaded `%hkv` (2x4 F32
+        //    without cross-side aliasing), both 16B-aligned and unaligned side pointers.
+        {
+            let mut ep_b = Builder::new();
+            let ypre = ep_b.lane(Kind::F32).unwrap();
+            let es_bf16 = ep_b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let es_f32 = ep_b.side(Dtype::F32, Index::ELEMENT).unwrap();
+            let e_sum = ep_b.binary(Binary::Add, ypre, es_bf16).unwrap();
+            let e_out = ep_b.binary(Binary::Mul, e_sum, es_f32).unwrap();
+            ep_b.output(e_out, Dtype::F32).unwrap();
+            let ep_prog = ep_b.finish().unwrap();
+
+            let mut cot_b = Builder::new();
+            let dx_l = cot_b.lane(Kind::F32).unwrap();
+            let cs_bf16 = cot_b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let cs_f32_a = cot_b.side(Dtype::F32, Index::ELEMENT).unwrap();
+            let cs_f32_b = cot_b.side(Dtype::F32, Index::ELEMENT).unwrap();
+            let c0 = cot_b.binary(Binary::Add, dx_l, cs_bf16).unwrap();
+            let c1 = cot_b.binary(Binary::Mul, cs_f32_a, cs_f32_b).unwrap();
+            let c_out = cot_b.binary(Binary::Add, c0, c1).unwrap();
+            cot_b.output(c_out, Dtype::F32).unwrap();
+            let cot_prog = cot_b.finish().unwrap();
+
+            let has_v4_side = |k: &GeneratedKernel, prefix: &str| {
+                k.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
+                    matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Load {
+                                space: crate::codegen::inst::Space::Global,
+                                dst,
+                                ..
+                            },
+                            ..
+                        } if dst.len() == 4 && dst[0].as_str().starts_with(prefix)
+                    )
+                })
+            };
+            let stream_spec = RowNormSpec {
+                threads_per_block: 256,
+                row_width_hint: 0,
+                ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
+            };
+            let fwd_ops = RowNormOperands { epilogue_hook: Some(&ep_prog), ..Default::default() };
+            let bwd_ops = RowNormOperands {
+                epilogue_hook: Some(&ep_prog),
+                cotangent_hook: Some(&cot_prog),
+                omit_dx: true,
+                ..Default::default()
+            };
+            let k_fwd = emit_row_norm_fwd_ptx_with_operands(stream_spec, fwd_ops, facts).unwrap();
+            let k_bwd = emit_row_norm_bwd_ptx_with_operands(stream_spec, bwd_ops, facts).unwrap();
+            assert!(has_v4_side(&k_fwd, "%hkvp") && has_v4_side(&k_fwd, "%hkv"), "fwd must emit v4 hook side loads");
+            assert!(has_v4_side(&k_bwd, "%hkvp") && has_v4_side(&k_bwd, "%hkv"), "bwd must emit v4 hook side loads");
+
+            let (rows, cols) = (1usize, 2064usize);
+            let x_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.11).sin()).collect::<Vec<_>>());
+            let x = read_bf16s(&x_b);
+            let dy_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.17).cos()).collect::<Vec<_>>());
+            let dy = read_bf16s(&dy_b);
+            let w_b = bf16_bytes(&(0..cols).map(|i| 0.75 + 0.25 * ((i as f32) * 0.05).sin()).collect::<Vec<_>>());
+            let w = read_bf16s(&w_b);
+            let eb_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.09).cos() * 0.4).collect::<Vec<_>>());
+            let eb = read_bf16s(&eb_b);
+            let ef: Vec<f32> = (0..cols).map(|i| 0.6 + 0.3 * ((i as f32) * 0.07).sin()).collect();
+            let cb_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.03).sin() * 0.5).collect::<Vec<_>>());
+            let cb = read_bf16s(&cb_b);
+            let cfa: Vec<f32> = (0..cols).map(|i| 0.2 + 0.4 * ((i as f32) * 0.13).cos()).collect();
+            let cfb: Vec<f32> = (0..cols).map(|i| -0.3 + 0.5 * ((i as f32) * 0.19).sin()).collect();
+
+            for side_pad in [0usize, 4usize] {
+                let mut ef_buf = vec![0x5Au8; side_pad];
+                ef_buf.extend_from_slice(&f32_bytes(&ef));
+                let mut cfa_buf = vec![0x5Au8; side_pad];
+                cfa_buf.extend_from_slice(&f32_bytes(&cfa));
+                let mut cfb_buf = vec![0x5Au8; side_pad];
+                cfb_buf.extend_from_slice(&f32_bytes(&cfb));
+                let fwd_res = run_ptx_grid(
+                    &k_fwd.ptx_text,
+                    [1, 1],
+                    k_fwd.threads_per_block,
+                    k_fwd.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_y", ParamVal::Buf(1)),
+                        ("p_stat0", ParamVal::Buf(2)),
+                        ("p_w", ParamVal::Buf(3)),
+                        ("p_hook_a0", ParamVal::Buf(4)),
+                        ("p_hook_a1", if side_pad > 0 { ParamVal::BufFrom(5, side_pad) } else { ParamVal::Buf(5) }),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                        ("p_eps", ParamVal::F32(eps as f32)),
+                    ],
+                    vec![
+                        x_b.clone(),
+                        vec![0xFFu8; cols * 2],
+                        vec![0xFFu8; 4],
+                        w_b.clone(),
+                        eb_b.clone(),
+                        ef_buf.clone(),
+                    ],
+                );
+                let got_y = read_bf16s(&fwd_res.buffers[1]);
+                let msq = read_f32s(&fwd_res.buffers[2])[0] as f64;
+                let inv = 1.0 / msq.sqrt();
+                for j in 0..cols {
+                    let ypre = (x[j] as f64) * inv * (w[j] as f64);
+                    let exp_y = (ypre + (eb[j] as f64)) * (ef[j] as f64);
+                    assert!(((got_y[j] as f64) - exp_y).abs() < 2e-2 * exp_y.abs().max(1.0), "stream fwd pad={side_pad} [{j}]");
+                }
+                let bwd_res = run_ptx_grid(
+                    &k_bwd.ptx_text,
+                    [1, 1],
+                    k_bwd.threads_per_block,
+                    k_bwd.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_dy", ParamVal::Buf(1)),
+                        ("p_stat0", ParamVal::Buf(2)),
+                        ("p_w", ParamVal::Buf(3)),
+                        ("p_hook_a0", ParamVal::Buf(4)),
+                        ("p_hook_a1", if side_pad > 0 { ParamVal::BufFrom(5, side_pad) } else { ParamVal::Buf(5) }),
+                        ("p_hook_s0", ParamVal::Buf(6)),
+                        ("p_hook_s1", if side_pad > 0 { ParamVal::BufFrom(7, side_pad) } else { ParamVal::Buf(7) }),
+                        ("p_hook_s2", if side_pad > 0 { ParamVal::BufFrom(8, side_pad) } else { ParamVal::Buf(8) }),
+                        ("p_dw", ParamVal::Buf(9)),
+                        ("p_hook_o0", ParamVal::Buf(10)),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                    ],
+                    vec![
+                        x_b.clone(),
+                        dy_b.clone(),
+                        fwd_res.buffers[2].clone(),
+                        w_b.clone(),
+                        eb_b.clone(),
+                        ef_buf,
+                        cb_b.clone(),
+                        cfa_buf,
+                        cfb_buf,
+                        vec![0xFFu8; cols * 4],
+                        vec![0xFFu8; cols * 4],
+                    ],
+                );
+                let got_o0 = read_f32s(&bwd_res.buffers[10]);
+                let dy_eff: Vec<f64> = (0..cols)
+                    .map(|j| (dy[j] as f64) * (((x[j] as f64) * inv * (w[j] as f64) + (eb[j] as f64)) * (ef[j] as f64)))
+                    .collect();
+                let sum0: f64 = (0..cols).map(|j| dy_eff[j] * (w[j] as f64) * (x[j] as f64) * inv).sum();
+                let corr = -sum0 / (msq * (cols as f64));
+                for j in 0..cols {
+                    let dx = dy_eff[j] * (w[j] as f64) * inv + (x[j] as f64) * corr;
+                    let exp = dx + (cb[j] as f64) + (cfa[j] as f64) * (cfb[j] as f64);
+                    assert!(((got_o0[j] as f64) - exp).abs() < 2.5e-2 * exp.abs().max(1.0), "stream bwd pad={side_pad} [{j}]: got {} exp {exp}", got_o0[j]);
+                }
+            }
+        }
     }
 
     #[test]

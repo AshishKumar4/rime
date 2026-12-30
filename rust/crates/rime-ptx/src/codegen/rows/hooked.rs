@@ -532,7 +532,8 @@ pub(crate) fn emit_program_where_preloaded(
 }
 
 /// Emits 128-bit vector loads for all `preloaded` column-contiguous sides of `program` at
-/// `(row, col)` over `[rows, cols]`.
+/// `(row, col)` over `[rows, cols]` whose hardware vector (`16 / side.dtype.bytes()`) starts at
+/// `elem_idx`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_load_row_col_vector_sides(
     body: &mut Vec<String>,
@@ -544,9 +545,12 @@ pub(crate) fn emit_load_row_col_vector_sides(
     cols: &str,
     accurate: bool,
     preloaded: &[(u8, u32)],
-    length: u32,
+    elem_idx: u32,
     tag: &str,
 ) {
+    if preloaded.is_empty() {
+        return;
+    }
     let (_, reg_prefix) = role.prefixes();
     let side_regs: Vec<String> = (0..program.sides().len())
         .map(|i| format!("{reg_prefix}{i}"))
@@ -563,8 +567,37 @@ pub(crate) fn emit_load_row_col_vector_sides(
         accurate,
     };
     for &(side, base_slot) in preloaded {
-        emit_load_col_side_vec(body, program, &site, side, length, base_slot, tag);
+        let length = 16 / program.sides()[usize::from(side)].dtype.bytes();
+        if elem_idx.is_multiple_of(length) {
+            let step_tag = format!("{tag}_{elem_idx}");
+            emit_load_col_side_vec(body, program, &site, side, length, base_slot, &step_tag);
+        }
     }
+}
+
+/// Loads any vector-aligned side chunks starting at `elem_idx` and evaluates `program` at
+/// `(row, col)` using those preloaded registers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_program_preloaded_at(
+    body: &mut Vec<String>,
+    program: &Program,
+    role: RowHookRole,
+    lanes: &[&str],
+    row: &str,
+    col: &str,
+    rows: &str,
+    cols: &str,
+    accurate: bool,
+    preloaded: &[(u8, u32)],
+    elem_idx: u32,
+    tag: &str,
+) -> Vec<String> {
+    emit_load_row_col_vector_sides(
+        body, program, role, row, col, rows, cols, accurate, preloaded, elem_idx, tag,
+    );
+    emit_program_where_preloaded(
+        body, program, role, lanes, row, col, rows, cols, accurate, |_| true, preloaded, elem_idx,
+    )
 }
 
 /// Stores `value` as `dtype` to extra output `out_idx` at `(row, col)` in a `[_, cols]` buffer.

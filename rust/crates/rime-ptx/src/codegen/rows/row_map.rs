@@ -712,7 +712,7 @@ pub fn emit_row_map_ptx_with_facts(
                 "%r_cols",
                 spec.accurate,
                 &vec_sides,
-                vlen,
+                0,
                 "RM",
             );
         }
