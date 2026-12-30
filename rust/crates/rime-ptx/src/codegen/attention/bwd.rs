@@ -15012,14 +15012,13 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 }
             }
         }
-        // Wait for Group 1 (`V + dO_t + D_t`) before `dP_t`; on 2-stage rings, immediately prefetch `Q_{t+1} + LSE_{t+1}` into `stage ^ 1`.
-        body.extend([
-            "L_Q2F_P1_DONE:".into(),
-            "cp.async.wait_group 0;".into(),
-            "bar.sync 0;".into(),
-        ]);
         if !q2f_st1 {
+            // `LSE_t` is dead after Step 2 and `Q_{t-1}` (`stage ^ 1`) finished before `L_K_LOOP`'s barrier:
+            // issue `Q_{t+1} + LSE_{t+1}` before waiting for `V + dO_t + D_t` so `Q_{t+1}` never depends on
+            // `dO_t` (`NeededWaits`) and overlaps its fetch with `dO_t`'s tail, then drain only `V + dO_t + D_t`.
             body.extend([
+                "L_Q2F_P1_DONE:".into(),
+                "bar.sync 0;".into(),
                 "add.u32 %r_load_tile, %r_kidx, 1;".into(),
                 "xor.b32 %r_load_stage, %r_stage, 1;".into(),
                 "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
@@ -15029,7 +15028,18 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_tile_origin_order(&mut body, spec, "%r_load_tile", ("%r_load_q", "%r_load_bh", "%r_load_head"), None, walk_order);
             emit_cp_q_slot(&mut body, "%r_load_slot", "Q_NEXT");
             emit_cp_lse(&mut body, "NEXT");
-            body.extend(["L_Q2F_SKIP_Q:".into(), "cp.async.commit_group;".into()]);
+            body.extend([
+                "L_Q2F_SKIP_Q:".into(),
+                "cp.async.commit_group;".into(),
+                "cp.async.wait_group 1;".into(),
+                "bar.sync 0;".into(),
+            ]);
+        } else {
+            body.extend([
+                "L_Q2F_P1_DONE:".into(),
+                "cp.async.wait_group 0;".into(),
+                "bar.sync 0;".into(),
+            ]);
         }
 
         // On `128x128` (`!q2f_prefetch_d`), issue all 4 branchless global `D` loads (frag 0 into `%f_drow0/1`,
@@ -15171,6 +15181,17 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 }
             }
         };
+        let emit_q2f_dq_gemm = |b: &mut Vec<String>| {
+            emit_mma_sync_gemm_2frag_q(
+                b,
+                ("%r_wrow", "%r_wcol"),
+                spec.dtype,
+                (spec.block_q, n_cols_dq, head_cols, spec.block_kv),
+                true,
+                ("%r_ds_addr", "%r_k_addr"),
+                "%f_s",
+            );
+        };
         if q2f_st1 {
             // Single-stage tight-SMEM (`64x64 D=128` on `99 KiB`): finish `dK` and `dQ` while `Q`/`dS` stay resident,
             // then prefetch `Q_{t+1} + LSE_{t+1}` into `%r_q_addr` overlapped with contiguous `32 KiB` `dQ` staging
@@ -15187,15 +15208,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     |_, _, _| {},
                 );
             });
-            emit_mma_sync_gemm_2frag_q(
-                &mut body,
-                ("%r_wrow", "%r_wcol"),
-                spec.dtype,
-                (spec.block_q, n_cols_dq, head_cols, spec.block_kv),
-                true,
-                ("%r_ds_addr", "%r_k_addr"),
-                "%f_s",
-            );
+            emit_q2f_dq_gemm(&mut body);
             body.extend([
                 "bar.sync 0;".into(),
                 "add.u32 %r_load_tile, %r_kidx, 1;".into(),
@@ -15249,15 +15262,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             ]);
         } else {
             // 6. dQ = dS @ K (2-frag Q) -> wait for all warps to finish `dV` reads of `P`/`dO` -> stage `dQ` into SMEM.
-            emit_mma_sync_gemm_2frag_q(
-                &mut body,
-                ("%r_wrow", "%r_wcol"),
-                spec.dtype,
-                (spec.block_q, n_cols_dq, head_cols, spec.block_kv),
-                true,
-                ("%r_ds_addr", "%r_k_addr"),
-                "%f_s",
-            );
+            emit_q2f_dq_gemm(&mut body);
             body.push("bar.sync 0;".into());
             if q2f_dq_split {
                 body.extend([

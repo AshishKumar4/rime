@@ -7215,13 +7215,13 @@ fn rank_prefill_attention_tiles(
                 }
             }
             // Also compete the Ampere/Ada single-stage split K-then-V forward candidates
-            // (`128x128 D64` 49 KiB, `128x64 D128` 65 KiB, `128x64 D256` 129 KiB, `64x64 D256` 97 KiB).
+            // (`128x128 D64` 49 KiB, `128x64 D128` 65 KiB, `128x96`/`128x64 D256` 161/129 KiB, `64x64 D256` 97 KiB).
             if !is_bwd
                 && req.requested_stages == 0
                 && !surface.has_mma_sync_surface_extras
                 && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
                 && ((block_q == 128 && matches!(block_kv, 64 | 128) && block_kv.saturating_add(req.value_dim) <= 192)
-                    || (matches!(block_q, 64 | 128) && block_kv == 64 && req.head_dim == 256 && req.value_dim == 256))
+                    || (matches!(block_q, 64 | 128) && matches!(block_kv, 64 | 96) && req.head_dim == 256 && req.value_dim == 256))
             {
                 let st1_tile = AttentionPlanRequest { requested_stages: 1, ..tile };
                 if let Ok(plan) = effective_attention_plan(st1_tile, grid_z, surface, *facts)
@@ -13778,7 +13778,7 @@ mod tests {
         for (gpu, hw, hd, want_fwd, want_bwd) in [
             ("A100", sm80, 64u32, (128u32, 128u32, 1u32), Some((128u32, 128u32, 2u32))),
             ("A100", sm80, 128, (128, 64, 1), Some((64, 128, 2))),
-            ("A100", sm80, 256, (128, 64, 1), None),
+            ("A100", sm80, 256, (128, 96, 1), None),
             ("A10", sm86, 64, (128, 128, 1), Some((64, 128, 2))),
             ("A10", sm86, 128, (128, 64, 1), Some((64, 64, 1))),
             ("A10", sm86, 256, (64, 64, 1), None),

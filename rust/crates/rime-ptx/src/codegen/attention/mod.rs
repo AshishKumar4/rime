@@ -5131,7 +5131,7 @@ pub(crate) const fn mma_sync_fwd_split_kv_frags(
     }
     if block_q == 128 && matches!(block_kv, 64 | 128) && block_kv.saturating_add(value_dim) <= 192 {
         Some(2)
-    } else if matches!(block_q, 64 | 128) && block_kv == 64 && head_dim == 256 && value_dim == 256 {
+    } else if matches!(block_q, 64 | 128) && matches!(block_kv, 64 | 96) && head_dim == 256 && value_dim == 256 {
         Some(1)
     } else {
         None
@@ -5779,7 +5779,7 @@ pub(crate) const fn blackwell_fwd_two_cta_resident(
 /// Shared `setmaxnreg` `(producer, correction, softmax)` register budgets for Blackwell forward with a
 /// dedicated Correction warpgroup (`384` threads for 1 softmax WG, `512` threads for 2 softmax WGs).
 pub(crate) const fn blackwell_fwd_corr_setmaxnreg(consumers: u32) -> (u32, u32, u32) {
-    if consumers == 2 { (40, 88, 192) } else { (40, 80, 232) }
+    if consumers == 2 { (40, 88, 192) } else { (112, 144, 248) }
 }
 
 /// Shared `setmaxnreg` `(producer, consumer)` register budgets for 1-CTA Blackwell forward
@@ -14858,9 +14858,9 @@ pub(crate) mod tests {
                     }
                 }
             }
-            for (tag, sm, bq, want_t) in [
-                ("sm80_d256_128x64", TargetSm::Sm80, 128u32, 256u32),
-                ("sm86_d256_64x64", TargetSm::Sm86, 64, 128),
+            for (tag, sm, bq, bkv, want_t) in [
+                ("sm80_d256_128x96", TargetSm::Sm80, 128u32, 96u32, 256u32),
+                ("sm86_d256_64x64", TargetSm::Sm86, 64, 64, 128),
             ] {
                 let sp_f = AttentionCodegenSpec {
                     target_sm: sm,
@@ -14868,7 +14868,7 @@ pub(crate) mod tests {
                     ..mk_c7(
                         format!("rime_c7_{tag}"),
                         AttentionDirection::Forward,
-                        (bq, 64, 256, 1),
+                        (bq, bkv, 256, 1),
                         false,
                         AttentionMask::Causal,
                         false,
