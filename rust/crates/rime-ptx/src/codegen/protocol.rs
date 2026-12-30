@@ -6056,6 +6056,40 @@ mod tests {
         let relaxed_race = kernel("relaxed", "@!%p3 bra L_POLL;")
             .expect_err("relaxed arrive must not release generic st.shared");
         assert!(relaxed_race.contains("a write"), "{relaxed_race}");
+        // Transitive barrier chain (`bar A` release -> `bar B` relaxed -> reader): a relaxed
+        // arrive on `bar B` must NOT export `barrier_comp(A)` visibility to `bar B`'s waiter.
+        let transitive = |sem: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 setp.eq.u32 %p2, %r0, 64;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+8], 1;
+                 bar.sync 0;
+                 @%p0 st.shared.u32 [%r1+16], %r1;
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @!%p1 bra L_AFTER_MID;
+                 L_WAIT_A: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 @!%p3 bra L_WAIT_A;
+                 mbarrier.arrive.{sem}.cta.shared::cta.b64 _, [%r1+8];
+                 L_AFTER_MID: @!%p2 bra L_DONE;
+                 L_WAIT_B: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1+8], 0;
+                 @!%p3 bra L_WAIT_B;
+                 ld.shared.u32 %r2, [%r1+16];
+                 L_DONE: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(transitive("release"), Ok(()));
+        let trans_race = transitive("relaxed")
+            .expect_err("relaxed arrive must not transitively export barrier_comp(A) visibility");
+        assert!(trans_race.contains("a write"), "{trans_race}");
     }
 
     /// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
