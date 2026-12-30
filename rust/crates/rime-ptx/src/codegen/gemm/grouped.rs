@@ -6725,13 +6725,7 @@ fn plan_grouped_tgmm_internal(
         loads.tag(),
         align_tag,
         bs_tag,
-        if spec.input_tiled_scales {
-            "_its"
-        } else if call.b_tiled_scales {
-            "_bts"
-        } else {
-            ""
-        },
+        if spec.input_tiled_scales { "_its" } else { "" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
         cl_tag,
         sc_tag,

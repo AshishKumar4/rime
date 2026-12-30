@@ -323,6 +323,11 @@ pub struct Hooks<'a> {
 }
 
 impl<'a> Hooks<'a> {
+    /// Whether no epilogue or operand hook program is attached.
+    pub const fn is_empty(&self) -> bool {
+        self.epilogue.is_none() && self.a.is_none() && self.b.is_none()
+    }
+
     /// How the operands it reads through programs lie, which the plan stages them from.
     pub fn reads(&self) -> GemmReads {
         GemmReads {
