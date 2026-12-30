@@ -5412,6 +5412,197 @@ mod tests {
             )
             .unwrap();
             audit_kernel_ir(&k_g4.module.kernels[0]).unwrap();
+            // MXFP8 `ceil_pow2_scale = true` (vLLM `ceil_pow2(amax * fp32(1/448))`, no 1e-4 floor):
+            // exact power-of-two preservation, subnormal `(2^-127, 2^-126) -> e=1`, zero block -> 0,
+            // infinite amax -> `e=254` & `+/-448`, NaN block -> `e=255` & NaN kept / finite zeroed,
+            // plus 2-part gated prologue with `[rows]` fp32 routing-weight side & protocol audit.
+            let k_cp2_f32 = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, ..base_bq },
+                BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
+                f,
+            )
+            .unwrap();
+            let k_ocp_f32 = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, ..base_bq },
+                BlockQuantizeOptions::default(),
+                f,
+            )
+            .unwrap();
+            assert_ne!(
+                k_cp2_f32.module.kernels[0].name, k_ocp_f32.module.kernels[0].name,
+                "ceil_pow2_scale must disambiguate kernel symbol from OCP default"
+            );
+            audit_kernel_ir(&k_cp2_f32.module.kernels[0]).unwrap();
+            assert!(emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, ..base_bq },
+                BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
+                f,
+            )
+            .is_err());
+            assert!(emit_block_quantize_ptx_with_options(
+                base_bq,
+                BlockQuantizeOptions { scale_group_blocks: 4, ceil_pow2_scale: true, ..Default::default() },
+                f,
+            )
+            .is_err());
+            assert!(emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { dual_orientation: true, ..base_bq },
+                BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
+                f,
+            )
+            .is_err());
+            if bq_sm == TargetSm::Sm100a {
+                let audited = crate::codegen::protocol::audit_protocol(
+                    &k_cp2_f32.module.kernels[0], &k_cp2_f32.formal_abi, f, k_cp2_f32.turns,
+                )
+                .expect("ceil_pow2_scale protocol audit");
+                assert!(audited.defects.is_empty(), "ceil_pow2_scale defects: {:?}", audited.defects);
+                let cp2_ref = |vals: &[f32]| -> (Vec<u8>, Vec<u8>) {
+                    let mut codes = vec![0u8; vals.len()];
+                    let mut scales = vec![0u8; vals.len() / 32];
+                    for (b, chunk) in vals.chunks_exact(32).enumerate() {
+                        let mut amax = 0.0f32;
+                        let mut has_nan = false;
+                        for &v in chunk {
+                            if v.is_nan() {
+                                has_nan = true;
+                            } else {
+                                amax = amax.max(v.abs());
+                            }
+                        }
+                        let (e, inv) = if has_nan {
+                            (255u8, 0.0f32)
+                        } else {
+                            let raw = amax * (1.0f32 / 448.0f32);
+                            let rbits = raw.to_bits();
+                            let e = if rbits <= 0x0040_0000 {
+                                0u32
+                            } else {
+                                (((rbits.wrapping_add(0x007f_ffff)) & 0x7f80_0000) >> 23).min(254)
+                            };
+                            let inv = match e {
+                                0 => f32::from_bits(0x7f00_0000),
+                                254 => f32::from_bits(0x0040_0000),
+                                _ => f32::from_bits((254 - e) << 23),
+                            };
+                            (e as u8, inv)
+                        };
+                        scales[b] = e;
+                        for (i, &v) in chunk.iter().enumerate() {
+                            codes[b * 32 + i] = f32_to_e4m3fn_satfinite(v * inv);
+                        }
+                    }
+                    (codes, scales)
+                };
+                // 8 blocks of 32 = 256 cols covering every boundary case.
+                let mut edge_x = vec![0.0f32; 256];
+                // blk 0: all zeros -> e=0, codes=0
+                // blk 1: raw == 2^-127 exactly (1.75 * 2^-119) -> e=0, inv=2^127, code=+448 (0x7e)
+                edge_x[32] = f32::from_bits(0x0460_0000);
+                edge_x[33] = -f32::from_bits(0x0460_0000);
+                // blk 2: raw in (2^-127, 2^-126) (2^-118) -> e=1, inv=2^126, code=256 (0x70)
+                edge_x[64] = f32::from_bits(0x0480_0000);
+                // blk 3: raw == 2^-126 exactly (1.75 * 2^-118) -> e=1, inv=2^126, code=+448 (0x7e)
+                edge_x[96] = f32::from_bits(0x04e0_0000);
+                // blk 4: exact power of two raw == 1.0 (448.0) -> e=127, code=+448 (0x7e)
+                edge_x[128] = 448.0;
+                edge_x[129] = -224.0;
+                // blk 5: non-power-of-two 450.0 -> ceil_pow2 e=128 (vs OCP e=127!)
+                edge_x[160] = 450.0;
+                edge_x[161] = -100.0;
+                // blk 6: infinite amax -> e=254, +inf->+448, -inf->-448, f32::MAX->2.0, 0->0
+                edge_x[192] = f32::INFINITY;
+                edge_x[193] = f32::NEG_INFINITY;
+                edge_x[194] = f32::MAX;
+                edge_x[195] = 0.0;
+                // blk 7: NaN block -> e=255, NaN->0x7f, finite->0
+                edge_x[224] = f32::NAN;
+                edge_x[225] = 3.5;
+                edge_x[226] = -7.25;
+                let (want_cp2_c, want_cp2_s) = cp2_ref(&edge_x);
+                assert_eq!(want_cp2_s, vec![0, 0, 1, 1, 127, 128, 254, 255]);
+                assert_eq!(want_cp2_c[192], 0x7e); // +inf -> +448
+                assert_eq!(want_cp2_c[193], 0xfe); // -inf -> -448
+                assert_eq!(want_cp2_c[224], 0x7f); // NaN kept
+                assert_eq!(want_cp2_c[225] & 0x7f, 0); // finite zeroed
+                assert_eq!(want_cp2_c[226] & 0x7f, 0); // finite zeroed
+
+                let run_mx = |kern: &crate::codegen::ir::GeneratedKernel| {
+                    run_ptx_grid(
+                        &kern.ptx_text,
+                        [1, (256 / kern.threads_per_block).max(1)],
+                        kern.threads_per_block,
+                        kern.smem_bytes,
+                        &[
+                            ("p_x", ParamVal::Buf(0)),
+                            ("p_codes", ParamVal::Buf(1)),
+                            ("p_scales", ParamVal::Buf(2)),
+                            ("p_rows", ParamVal::U32(1)),
+                            ("p_cols", ParamVal::U32(256)),
+                        ],
+                        vec![f32_bytes(&edge_x), vec![0u8; 256], vec![0u8; 8]],
+                    )
+                };
+                let res_cp2 = run_mx(&k_cp2_f32);
+                assert_eq!(res_cp2.buffers[2], want_cp2_s, "ceil_pow2_scale scales mismatch");
+                assert_eq!(res_cp2.buffers[1], want_cp2_c, "ceil_pow2_scale codes mismatch");
+                // Confirm OCP default is untouched (block 5 amax=450 floors to e=127, not 128).
+                let res_ocp = run_mx(&k_ocp_f32);
+                assert_eq!(res_ocp.buffers[2][5], 127, "OCP default must stay floor exponent 127 for 450.0");
+
+                // 2-part gated prologue + `[rows]` fp32 routing-weight side under `ceil_pow2_scale=true`.
+                let mut rb = Builder::new(2);
+                let rl0 = rb.lane(0).unwrap();
+                let rl1 = rb.lane(1).unwrap();
+                let rprod = rb.binary(Binary::Mul, rl0, rl1).unwrap();
+                let rw = rb.side(HookDtype::F32, Index::ROW).unwrap();
+                let rout = rb.binary(Binary::Mul, rprod, rw).unwrap();
+                rb.output(rout, HookDtype::F32).unwrap();
+                let rpro = rb.finish().unwrap();
+                let k_cp2_pro = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec { threads_per_block: 64, ..base_bq },
+                    BlockQuantizeOptions {
+                        prologue: Some(&rpro),
+                        input_parts: 2,
+                        ceil_pow2_scale: true,
+                        ..Default::default()
+                    },
+                    f,
+                )
+                .unwrap();
+                audit_kernel_ir(&k_cp2_pro.module.kernels[0]).unwrap();
+                let (pr_r, pr_c) = (2usize, 64usize);
+                let rw_vals = vec![0.75f32, 1.5f32];
+                let mut pr_x = vec![0.0f32; pr_r * 2 * pr_c];
+                let mut pr_eff = vec![0.0f32; pr_r * pr_c];
+                for r in 0..pr_r {
+                    for c in 0..pr_c {
+                        let a = bf16_to_f32(f32_to_bf16((((r * 19 + c * 7 + 3) % 23) as f32 - 11.0) * 0.5));
+                        let b = bf16_to_f32(f32_to_bf16((((r * 13 + c * 11 + 5) % 19) as f32 - 9.0) * 0.4));
+                        pr_x[r * 2 * pr_c + c] = a;
+                        pr_x[r * 2 * pr_c + pr_c + c] = b;
+                        pr_eff[r * pr_c + c] = (a * b) * rw_vals[r];
+                    }
+                }
+                let (want_pc, want_ps) = cp2_ref(&pr_eff);
+                let res_pro = run_ptx_grid(
+                    &k_cp2_pro.ptx_text,
+                    [pr_r as u32, 1],
+                    k_cp2_pro.threads_per_block,
+                    k_cp2_pro.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_hook_a0", ParamVal::Buf(1)),
+                        ("p_codes", ParamVal::Buf(2)),
+                        ("p_scales", ParamVal::Buf(3)),
+                        ("p_rows", ParamVal::U32(pr_r as u32)),
+                        ("p_cols", ParamVal::U32(pr_c as u32)),
+                    ],
+                    vec![bf16_bytes(&pr_x), f32_bytes(&rw_vals), vec![0u8; pr_r * pr_c], vec![0u8; pr_r * (pr_c / 32)]],
+                );
+                assert_eq!(res_pro.buffers[3], want_ps, "ceil_pow2_scale prologue scales mismatch");
+                assert_eq!(res_pro.buffers[2], want_pc, "ceil_pow2_scale prologue codes mismatch");
+            }
             // Bit-exact simulator check for NVFP4 multi-term residual slices (`[0, 1, 0]`)
             // against `bits.nvfp4_slices` Dekker-split reference on Blackwell (`sm_100a`).
             if bq_sm == TargetSm::Sm100a {

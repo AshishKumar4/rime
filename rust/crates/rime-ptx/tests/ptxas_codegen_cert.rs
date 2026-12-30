@@ -3252,6 +3252,24 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 .unwrap();
                 check_clean_cubin(label, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
+            let k_cp2 = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec {
+                    format: BlockQuantFormat::MxFp8,
+                    io_dtype: ReductionIoDType::Bf16,
+                    transpose: false,
+                    tiled_scales: true,
+                    ..bq_base
+                },
+                BlockQuantizeOptions {
+                    prologue: Some(&pr46_pro),
+                    input_parts: 2,
+                    ceil_pow2_scale: true,
+                    ..Default::default()
+                },
+                pr46_facts,
+            )
+            .unwrap();
+            check_clean_cubin("rows_mxfp8_ceil_pow2_pro2", &k_cp2, sm, &k_cp2.module.kernels[0].name, ptxas, &scratch, &mut report);
         }
     }
     report

@@ -75,6 +75,10 @@ pub struct BlockQuantizeOptions<'a> {
     /// Optional statically known output column width for `per_row_46_mae` single-pass SMEM caching
     /// (`0` = two-pass global fallback without SMEM cache).
     pub row_width_hint: u32,
+    /// MXFP8 (`scale_group_blocks == 1`) power-of-two ceiling block scale
+    /// `ceil_pow2(amax * fp32(1/448))` with min exponent `0` (`raw <= 2^-127`, no `1e-4` floor),
+    /// saturation at `254` (`+inf` codes as `448`), and `255` on NaN (`inverse = 0`, NaN kept).
+    pub ceil_pow2_scale: bool,
 }
 
 impl<'a> BlockQuantizeOptions<'a> {
@@ -196,6 +200,7 @@ impl<'a> BlockQuantizeOptions<'a> {
             && !self.has_slices()
             && !self.slice_planes
             && !self.per_row_46_mae
+            && !self.ceil_pow2_scale
     }
 }
 
@@ -280,20 +285,44 @@ fn finalize_bq_kernel(
     )
 }
 
-/// Emits OCP MXFP8 scale computation from `%r_peak` and scales `val_reg` into `%f_sc`.
-fn emit_mxfp8_scale_and_mul(body: &mut Vec<String>, val_reg: &str) {
-    emit_mxfp8_scale_from_peak(
-        body,
-        "%r_peak",
-        "%r_biased",
-        "%r_tmp",
-        "%r_inv_b",
-        "%r_stored",
-        "%f_inv",
-        "%p_fin",
-        "%p_gt8",
-    );
-    body.push(format!("mul.f32 %f_sc, {val_reg}, %f_inv;"));
+/// Emits MXFP8 block scale computation from `%r_peak` and scales `val_reg` into `%f_sc`.
+///
+/// When `ceil_pow2_scale == false`, uses the OCP floor exponent (`biased - 8`).
+/// When `ceil_pow2_scale == true`, computes `ceil_pow2(amax * fp32(1/448))` without an `amax`
+/// floor: `e = 0` for `raw <= 2^-127` (`inverse = 2^127`), `e = 1..=254` (`inverse = 2^(127 - e)`,
+/// using subnormal `2^-127` at `e = 254` so `+/-inf` saturates to `+/-448`), and `e = 255` on NaN
+/// (`inverse = 0`, keeping NaN and zeroing finite lanes).
+fn emit_mxfp8_scale_and_mul(body: &mut Vec<String>, val_reg: &str, ceil_pow2_scale: bool) {
+    if ceil_pow2_scale {
+        body.push("setp.le.u32 %p_fin, %r_peak, 0x7f800000;".into());
+        body.push("mov.b32 %f_peak, %r_peak;".into());
+        // `0f3b124925` = (1.0_f32 / 448.0_f32); `.rn` preserves subnormals in `(2^-127, 2^-126)`.
+        body.push("mul.rn.f32 %f_ratio, %f_peak, 0f3b124925;".into());
+        body.push("mov.b32 %r_biased, %f_ratio;".into());
+        body.push("setp.gt.u32 %p_gt8, %r_biased, 0x00400000;".into());
+        body.push("add.u32 %r_tmp, %r_biased, 0x007fffff; and.b32 %r_tmp, %r_tmp, 0x7f800000;".into());
+        body.push("shr.u32 %r_stored, %r_tmp, 23; selp.u32 %r_stored, %r_stored, 0, %p_gt8;".into());
+        body.push("min.u32 %r_stored, %r_stored, 254;".into());
+        body.push("sub.u32 %r_inv_b, 254, %r_stored; shl.b32 %r_inv_b, %r_inv_b, 23;".into());
+        body.push("setp.eq.u32 %p_gt8, %r_stored, 254; selp.u32 %r_inv_b, 0x00400000, %r_inv_b, %p_gt8;".into());
+        body.push("mov.b32 %f_inv, %r_inv_b;".into());
+        body.push("selp.u32 %r_stored, %r_stored, 255, %p_fin;".into());
+        body.push("selp.f32 %f_inv, %f_inv, 0f00000000, %p_fin;".into());
+        body.push(format!("mul.rn.f32 %f_sc, {val_reg}, %f_inv;"));
+    } else {
+        emit_mxfp8_scale_from_peak(
+            body,
+            "%r_peak",
+            "%r_biased",
+            "%r_tmp",
+            "%r_inv_b",
+            "%r_stored",
+            "%f_inv",
+            "%p_fin",
+            "%p_gt8",
+        );
+        body.push(format!("mul.f32 %f_sc, {val_reg}, %f_inv;"));
+    }
 }
 
 /// Shared layout decision: whether `BlockQuantize` executes the coalesced `[32×32]` padded-SMEM
@@ -340,6 +369,9 @@ fn validate_block_quant_with_options(
             opts.has_slices(),
         )
     {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if opts.ceil_pow2_scale && (!is_mx || group_blocks != 1 || opts.per_row_46_mae || spec.dual_orientation) {
         return Err(RowSpecError::InvalidBlockQuantConfig);
     }
     if opts.has_slices()
@@ -953,6 +985,9 @@ pub fn emit_block_quantize_ptx_with_options(
     if group_blocks > 1 {
         opt_tag.push_str(&format!("_sg{group_blocks}"));
     }
+    if opts.ceil_pow2_scale {
+        opt_tag.push_str("_cp2");
+    }
     if parts > 1 && !spec.fused_gated_swiglu {
         opt_tag.push_str(&format!("_p{parts}"));
     }
@@ -1377,7 +1412,7 @@ pub fn emit_block_quantize_ptx_with_options(
             body.push(format!("mul.wide.u32 %rd_co, {across}, {along_len}; cvt.u64.u32 %rd_tmp, {along}; add.u64 %rd_co, %rd_co, %rd_tmp;"));
             body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
         } else if !is_fp4 {
-            emit_mxfp8_scale_and_mul(body, val_reg);
+            emit_mxfp8_scale_and_mul(body, val_reg, opts.ceil_pow2_scale);
             body.push(format!("@!%p_in bra {skip_lbl};"));
             body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc;".into());
             if let Some(dec_dt) = opts.decoded_dtype {
@@ -2339,7 +2374,7 @@ fn emit_block_quantize_dual_ptx(
         |body: &mut Vec<String>, val_reg: &str, dst: &DualMxfp8Store<'_>, skip_lbl: &str, advance: bool| {
             body.push(format!("mov.b32 %r_abs, {val_reg}; and.b32 %r_abs, %r_abs, 0x7fffffff;"));
             emit_subwarp_max_u32(body, "%r_abs", "%r_peak", false);
-            emit_mxfp8_scale_and_mul(body, val_reg);
+            emit_mxfp8_scale_and_mul(body, val_reg, false);
             body.push(
                 "cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc; mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;"
                     .into(),

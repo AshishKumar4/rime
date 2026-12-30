@@ -332,6 +332,7 @@ pub struct BlockQuantizePlanOpts {
     pub slice_planes: bool,
     pub per_row_46_mae: bool,
     pub row_width_hint: u32,
+    pub ceil_pow2_scale: bool,
 }
 
 impl Default for BlockQuantizePlanOpts {
@@ -346,6 +347,7 @@ impl Default for BlockQuantizePlanOpts {
             slice_planes: false,
             per_row_46_mae: false,
             row_width_hint: 0,
+            ceil_pow2_scale: false,
         }
     }
 }
@@ -912,6 +914,7 @@ impl Stage4RowsPlan {
                     slice_planes: opts.slice_planes,
                     per_row_46_mae: opts.per_row_46_mae,
                     row_width_hint: opts.row_width_hint,
+                    ceil_pow2_scale: opts.ceil_pow2_scale,
                 },
             ),
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
@@ -1009,6 +1012,17 @@ impl Stage4RowsPlan {
                 let gb = if opts.scale_group_blocks == 0 { 1 } else { opts.scale_group_blocks };
                 if gb != 1 && gb != 4 {
                     return Err("BlockQuantize scale_group_blocks must be 1 or 4".into());
+                }
+                if opts.ceil_pow2_scale
+                    && (!matches!(spec.format, BlockQuantFormat::MxFp8)
+                        || gb != 1
+                        || spec.dual_orientation
+                        || opts.per_row_46_mae)
+                {
+                    return Err(
+                        "BlockQuantize ceil_pow2_scale requires mxfp8 with scale_group_blocks == 1"
+                            .into(),
+                    );
                 }
                 if opts.slice_planes && (opts.slices.is_empty() || opts.slices.as_slice() == [0]) {
                     return Err("BlockQuantize slice_planes requires non-empty slices".into());
@@ -1350,6 +1364,7 @@ impl Stage4RowsPlan {
                 let BlockQuantizePlanOpts {
                     prologue, input_parts, decoded_dtype, kept_dtype,
                     scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
+                    ceil_pow2_scale,
                 } = opts;
                 out.push(TAG_BLOCK_QUANTIZE);
                 write_wire(&mut out, &spec.io_dtype)?;
@@ -1368,6 +1383,24 @@ impl Stage4RowsPlan {
                 if *per_row_46_mae && (*slice_planes || has_slices) {
                     return Err(XlaError::Wire(
                         "BlockQuantize per_row_46_mae is incompatible with slices".into(),
+                    ));
+                }
+                if *per_row_46_mae && !matches!(spec.format, BlockQuantFormat::NvFp4) {
+                    return Err(XlaError::Wire(
+                        "BlockQuantize per_row_46_mae requires nvfp4 format".into(),
+                    ));
+                }
+                if *ceil_pow2_scale
+                    && (!matches!(spec.format, BlockQuantFormat::MxFp8)
+                        || *scale_group_blocks > 1
+                        || spec.dual_orientation
+                        || *per_row_46_mae
+                        || *slice_planes
+                        || has_slices)
+                {
+                    return Err(XlaError::Wire(
+                        "BlockQuantize ceil_pow2_scale requires mxfp8 with scale_group_blocks == 1"
+                            .into(),
                     ));
                 }
                 let ext_flags = pack_flags_u8(&[
@@ -1389,7 +1422,7 @@ impl Stage4RowsPlan {
                     spec.accurate,
                     spec.uses_pdl,
                     has_ext,
-                    *per_row_46_mae,
+                    *per_row_46_mae || *ceil_pow2_scale,
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
                 write_wire(&mut out, &tensor_scale_bits.is_some())?;
@@ -1997,11 +2030,23 @@ impl Stage4RowsPlan {
                         (0u8, None, None, 1u32, None, None, 1u32, Vec::new(), false)
                     };
                 let dynamic_tensor_scale = (ext_flags & (1 << 4)) != 0;
-                let per_row_46_mae = (flags & (1 << 7)) != 0;
+                let fmt_flag = (flags & (1 << 7)) != 0;
+                let per_row_46_mae = fmt_flag && matches!(format, BlockQuantFormat::NvFp4);
+                let ceil_pow2_scale = fmt_flag && matches!(format, BlockQuantFormat::MxFp8);
                 let row_width_hint = if per_row_46_mae { cur.read_u32()? } else { 0u32 };
                 if per_row_46_mae && (slice_planes || !slices.is_empty()) {
                     return Err(XlaError::Wire(
                         "non-canonical BlockQuantize per_row_46_mae with slices".into(),
+                    ));
+                }
+                if ceil_pow2_scale
+                    && (scale_group_blocks > 1
+                        || (ext_flags & 1) != 0
+                        || slice_planes
+                        || !slices.is_empty())
+                {
+                    return Err(XlaError::Wire(
+                        "non-canonical BlockQuantize ceil_pow2_scale config".into(),
                     ));
                 }
                 let needs_scalar = matches!(format, BlockQuantFormat::NvFp4)
@@ -2035,6 +2080,7 @@ impl Stage4RowsPlan {
                     opts: BlockQuantizePlanOpts {
                         prologue, input_parts, decoded_dtype, kept_dtype,
                         scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
+                        ceil_pow2_scale,
                     },
                 }
             }
@@ -3123,6 +3169,7 @@ fn build_rows_plan(
                 },
             };
             let scale_group_blocks = attrs.take_u32("scale_group_blocks", 1)?;
+            let ceil_pow2_scale = attrs.take_bool("ceil_pow2_scale", false)?;
             let slices = match attrs.take_u32_list("slices")? {
                 None => Vec::new(),
                 Some(raw) if raw.is_empty() || raw.as_slice() == [0] => Vec::new(),
@@ -3172,6 +3219,7 @@ fn build_rows_plan(
                 opts: BlockQuantizePlanOpts {
                     prologue, input_parts, decoded_dtype, kept_dtype,
                     scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
+                    ceil_pow2_scale,
                 },
             }
         }
@@ -5506,6 +5554,14 @@ mod tests {
                 opts: BlockQuantizePlanOpts::default(),
             },
             Stage4RowsPlan::BlockQuantize {
+                spec: bq_mxfp8_spec(),
+                tensor_scale_bits: None,
+                opts: BlockQuantizePlanOpts {
+                    ceil_pow2_scale: true,
+                    ..Default::default()
+                },
+            },
+            Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
                     format: BlockQuantFormat::NvFp4,
                     tiled_scales: false,
@@ -6543,6 +6599,35 @@ mod tests {
             ],
         );
         assert!(bq_g4.block_dims[0] >= 128 && bq_g4.block_dims[0].is_multiple_of(128));
+        let bq_cp2_pro = {
+            let mut b = Builder::new(2);
+            let g = b.lane(0).unwrap();
+            let u = b.lane(1).unwrap();
+            let sg = b.unary(Unary::Silu, g).unwrap();
+            let prod = b.binary(Binary::Mul, sg, u).unwrap();
+            let rw = b.side(HookDtype::F32, Index::ROW).unwrap();
+            let out = b.binary(Binary::Mul, prod, rw).unwrap();
+            b.output(out, HookDtype::F32).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        let bq_cp2 = plan_and_compile(
+            COMPOSITE_BLOCK_QUANTIZE,
+            vec![
+                tensor(Dtype::Bf16, &[32, 512], false),
+                tensor(Dtype::F32, &[32], false),
+            ],
+            vec![
+                tensor(Dtype::F8E4M3Fn, &[32, 256], false),
+                tensor(Dtype::F8E8M0Fnu, &[32, 8], false),
+            ],
+            vec![
+                ("format", AttrValue::Str("mxfp8".into())),
+                ("ceil_pow2_scale", AttrValue::Bool(true)),
+                ("input_parts", AttrValue::I64(2)),
+                ("prologue", AttrValue::Str(bq_cp2_pro)),
+            ],
+        );
+        assert!(bq_cp2.entry_symbol.contains("mxfp8"));
 
         // 4. mixed_sources table-folded forward + persistent backward with want_dweights
         //    (plus single-partial sources=1 table_rows=4).
