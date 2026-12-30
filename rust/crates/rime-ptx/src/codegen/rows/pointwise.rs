@@ -3572,9 +3572,9 @@ pub(crate) const fn mixed_sources_fast_reg_est(
             52 + 8 * opts.stream_norm_bwd as u32 - 4 * saved_skip
         }
     } else if vlen == 8 {
-        56 + 8 * u32::from(opts.emit_stats || opts.last_partial)
+        56 + 8 * (opts.emit_stats || opts.last_partial) as u32
     } else {
-        40 + 4 * u32::from(opts.emit_stats || opts.last_partial)
+        40 + 4 * (opts.emit_stats || opts.last_partial) as u32
     };
     base + sources.saturating_mul(vlen / 2)
 }
