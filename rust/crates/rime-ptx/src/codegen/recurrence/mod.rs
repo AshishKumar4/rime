@@ -168,7 +168,26 @@ pub fn select_recurrence_tile(
         let widths = |vb| {
             match try_tile(req.key_dim, vb) {
                 Err(RecurrencePlanError::SmemBudgetExceeded) => {}
-                full => return full,
+                Ok(full) => {
+                    // On Hopper BF16 keywise decay (`wy_copies_ahead = false`), striping `Dk > 64`
+                    // to `width = 64` doubles CTA/SM occupancy (`145 KiB -> 96 KiB <= half_smem`)
+                    // and frees 8 KiB each in `sa_off` and `sb_off` for zero-extra-SMEM pipelined
+                    // `wgmma.m64n16k16` off-diagonal `gram::pull`.
+                    let half_smem = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
+                    if facts.family == NvidiaIsaFamily::HopperWgmmaTma
+                        && req.decay == DecayKind::PerKeyDim
+                        && req.dtype == MmaDType::Bf16
+                        && req.key_dim > RECURRENCE_CHUNK
+                        && req.key_dim.is_multiple_of(RECURRENCE_CHUNK)
+                        && full.smem_bytes > half_smem
+                        && let Ok(striped) = try_tile(RECURRENCE_CHUNK, vb)
+                        && striped.smem_bytes <= half_smem
+                    {
+                        return Ok(striped);
+                    }
+                    return Ok(full);
+                }
+                err => return err,
             }
             for n in (1..req.key_dim / 16).rev() {
                 let width = n * 16;
