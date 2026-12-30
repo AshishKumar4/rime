@@ -3364,7 +3364,7 @@ fn build_ws_tcgen05_kernel(
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars_off};"));
     staging.emit_bars(&mut body, "%r_smem", raw_bars_off);
-    if uses_pfull_bars {
+    if cta_group == 2 && !direct_2cta_tma {
         body.push(format!("add.u32 %r_pfull_bars, %r_smem, {peer_full_bars_off};"));
     }
     body.push(format!("add.u32 %r_tfull_bars, %r_smem, {tmem_full_bars_off};"));
@@ -3431,7 +3431,7 @@ fn build_ws_tcgen05_kernel(
         ));
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {bw_a_peers};"));
         staging.emit_bar_init(&mut body, s);
-        if uses_pfull_bars {
+        if cta_group == 2 && !direct_2cta_tma {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_pfull_bars + {off}], 1;"));
         }
     }
