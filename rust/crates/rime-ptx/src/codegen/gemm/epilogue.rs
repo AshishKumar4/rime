@@ -2647,6 +2647,35 @@ pub(crate) fn emit_mma_sync_load_a_x4(
     }
 }
 
+/// Ping-pong B-fragment register bank for `mma.sync` double-buffering (`%r_fb0..1` / `%r_fb2..3`).
+pub(crate) const fn mma_sync_fb_pair(bank: u32) -> [&'static str; 2] {
+    if bank & 1 == 0 { ["%r_fb0", "%r_fb1"] } else { ["%r_fb2", "%r_fb3"] }
+}
+
+/// Loads one `n8k16` (`ldmatrix.sync.aligned.m8n8.x2`) B fragment into `fb` with optional TMA/XOR
+/// row swizzle (shared by `build_gmm_mma_sync` double-buffered and fallback paths).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_mma_sync_load_b_x2(
+    body: &mut Vec<String>,
+    sbase: &str,
+    swz_reg: &str,
+    (uses_tma, swizzle, row_swz): (bool, SwizzleMode, (StageLayout, u32)),
+    (b_in_atom, b_blk_off): (u32, u32),
+    fb: [&str; 2],
+) {
+    body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+    if b_in_atom > 0 {
+        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+    }
+    emit_mma_sync_row_swizzle(body, "%r_baddr", swz_reg, uses_tma, swizzle, row_swz);
+    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_blk_off};"));
+    body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+    body.push(format!(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{},{}}}, [%r_baddr];",
+        fb[0], fb[1]
+    ));
+}
+
 /// Shared register double-buffered `mma.sync` K-subtile loop (`A` ping-pong across `%r_fa0..7` /
 /// `%r_fa8..15` and `B` ping-pong across `%r_fb0..1` / `%r_fb2..3`) hiding `ldmatrix` SMEM latency
 /// behind tensor-core issue across dense (`persistent.rs`) and grouped (`grouped.rs`) emitters.
@@ -2660,19 +2689,16 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
     FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
     FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 2]),
 {
-    let fb_pair = |bank: u32| -> [&'static str; 2] {
-        if bank & 1 == 0 { ["%r_fb0", "%r_fb1"] } else { ["%r_fb2", "%r_fb3"] }
-    };
     for mi in 0..m_atoms {
         load_a(body, 0, mi, mi);
     }
     for ks in 0..k_subtiles {
         let a_base = (ks & 1) * 2;
-        load_b(body, ks, 0, fb_pair(0));
+        load_b(body, ks, 0, mma_sync_fb_pair(0));
         for ni in 0..n_atoms {
-            let cur_fb = fb_pair(ni);
+            let cur_fb = mma_sync_fb_pair(ni);
             if ni + 1 < n_atoms {
-                load_b(body, ks, ni + 1, fb_pair(ni + 1));
+                load_b(body, ks, ni + 1, mma_sync_fb_pair(ni + 1));
             } else if ks + 1 < k_subtiles {
                 let next_a_base = ((ks + 1) & 1) * 2;
                 for mi in 0..m_atoms {

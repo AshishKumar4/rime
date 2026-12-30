@@ -2318,17 +2318,9 @@ fn build_gmm_mma_sync(
                         n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), fb);
                     } else {
                         let b_in = ni * 8 * atom_bytes_w + b_sub;
-                        body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                        if b_in > 0 {
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in};"));
-                        }
-                        emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz_r", w_uses_tma, swizzle_w, w_row_swz);
-                        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
-                        body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                        body.push(format!(
-                            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{},{}}}, [%r_baddr];",
-                            fb[0], fb[1]
-                        ));
+                        crate::codegen::gemm::epilogue::emit_mma_sync_load_b_x2(
+                            body, sbase, "%r_swz_r", (w_uses_tma, swizzle_w, w_row_swz), (b_in, b_atom_off), fb,
+                        );
                     }
                     if req.dtype == MmaDType::Tf32 {
                         crate::codegen::attention::emit_tf32_nearest(body, &fb);
@@ -2484,14 +2476,9 @@ fn build_gmm_mma_sync(
                             );
                         } else {
                             let b_in = ni * 8 * atom_bytes_w + b_sub;
-                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                            if b_in > 0 {
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in};"));
-                            }
-                            emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz_r", w_uses_tma, swizzle_w, w_row_swz);
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                            crate::codegen::gemm::epilogue::emit_mma_sync_load_b_x2(
+                                body, sbase, "%r_swz_r", (w_uses_tma, swizzle_w, w_row_swz), (b_in, b_atom_off), ["%r_fb0", "%r_fb1"],
+                            );
                         }
                         if req.dtype == MmaDType::Tf32 {
                             crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);

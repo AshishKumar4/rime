@@ -3226,13 +3226,22 @@ fn build_stage4_mma_sync(
                             }
                         }
                         if dbl_b {
-                            emit_load_b_plain(body, ks, 0, fb_pair(0));
+                            emit_load_b_plain(body, ks, 0, crate::codegen::gemm::epilogue::mma_sync_fb_pair(0));
                         }
                         for ni in 0..n_atoms {
-                            let cur_fb = if dbl_b { fb_pair(ni) } else { ["%r_fb0", "%r_fb1"] };
+                            let cur_fb = if dbl_b {
+                                crate::codegen::gemm::epilogue::mma_sync_fb_pair(ni)
+                            } else {
+                                ["%r_fb0", "%r_fb1"]
+                            };
                             if dbl_b {
                                 if ni + 1 < n_atoms {
-                                    emit_load_b_plain(body, ks, ni + 1, fb_pair(ni + 1));
+                                    emit_load_b_plain(
+                                        body,
+                                        ks,
+                                        ni + 1,
+                                        crate::codegen::gemm::epilogue::mma_sync_fb_pair(ni + 1),
+                                    );
                                 }
                             } else {
                                 if is_block_scaled_in {
