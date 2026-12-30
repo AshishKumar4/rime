@@ -1406,16 +1406,7 @@ pub fn schedule_to_ranker_graph(
                 live_tmem = live_tmem.saturating_sub(tmem_alloc_ncols(*columns));
                 (10, 0.0, 0.0, (*cta_group as f64) * 0.5)
             }
-            ScheduleOp::Product {
-                lhs,
-                rhs,
-                acc,
-                m,
-                n,
-                k,
-                cta_group,
-                ..
-            } => {
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, cta_group, .. } => {
                 for buf in [lhs, rhs] {
                     if let Some(&prev) = last_writer.get(buf) {
                         edge_set.insert((prev, idx));
@@ -1899,74 +1890,20 @@ mod tests {
         let caps = TargetCapabilities::from_target_spec(&spec);
 
         let mk_sched = |name: &str, tmem_cols: u32, extra_product: bool| {
+            let prod_op = ScheduleOp::Product { lhs: 1, rhs: 1, acc: 2, m: 128, n: 128, k: 64, cta_group: 1, role: 1 };
             let mut ops = vec![
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
-                ScheduleOp::TmemAlloc {
-                    alloc_id: 0,
-                    columns: tmem_cols,
-                    cta_group: 1,
-                    role: 1,
-                },
-                ScheduleOp::LoopStart {
-                    trip_count_hint: 8,
-                    role: 0,
-                },
-                ScheduleOp::AsyncCopy {
-                    src: 0,
-                    dst: 1,
-                    ring: None,
-                    slot: 0,
-                    bytes: 16_384,
-                    role: 0,
-                    multicast_mask: 0,
-                },
-                ScheduleOp::BarrierArrive {
-                    barrier: 0,
-                    role: 0,
-                    scope: Scope::Cta,
-                    slot: 0,
-                    tx_bytes: 16_384,
-                    masked_drain: false,
-                },
-                ScheduleOp::BarrierWait {
-                    barrier: 0,
-                    role: 1,
-                    scope: Scope::Cta,
-                    slot: 0,
-                    phase: 0,
-                },
-                ScheduleOp::Product {
-                    lhs: 1,
-                    rhs: 1,
-                    acc: 2,
-                    m: 128,
-                    n: 128,
-                    k: 64,
-                    cta_group: 1,
-                    role: 1,
-                },
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 },
+                ScheduleOp::LoopStart { trip_count_hint: 8, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: None, slot: 0, bytes: 16_384, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16_384, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                prod_op.clone(),
                 ScheduleOp::LoopEnd { role: 0 },
-                ScheduleOp::TmemDealloc {
-                    alloc_id: 0,
-                    columns: tmem_cols,
-                    cta_group: 1,
-                    role: 1,
-                },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 },
             ];
             if extra_product {
-                ops.insert(
-                    7,
-                    ScheduleOp::Product {
-                        lhs: 1,
-                        rhs: 1,
-                        acc: 2,
-                        m: 128,
-                        n: 128,
-                        k: 64,
-                        cta_group: 1,
-                        role: 1,
-                    },
-                );
+                ops.insert(7, prod_op);
             }
             KernelSchedule {
                 name: name.into(),
@@ -2021,6 +1958,17 @@ mod tests {
                         dim_names: vec!["m".into(), "n".into()],
                         major_to_minor: vec![0, 1],
                         space: MemorySpace::Tmem,
+                        swizzle: SwizzleMode::None,
+                        is_output: false,
+                        aliased_input: None,
+                    },
+                    TensorView {
+                        id: 3,
+                        dtype: ScalarDType::F32,
+                        shape: vec![128, 128],
+                        dim_names: vec!["m".into(), "n".into()],
+                        major_to_minor: vec![0, 1],
+                        space: MemorySpace::Gmem,
                         swizzle: SwizzleMode::None,
                         is_output: true,
                         aliased_input: None,
@@ -2087,25 +2035,80 @@ mod tests {
         let ranked = rk.rank_candidates(&[(g_slow, -9.02), (g_fast, -9.0)]).unwrap();
         assert_eq!(ranked[0].0, 1, "IR ranker must rank g_fast ahead of g_slow");
 
-        // Multi-slot barrier isolation + multi-role arrivals + 2-CTA ClusterPeerRelease -> TmemDealloc.
-        let mut sync_sched = mk_sched("sync_2cta", 128, false);
-        sync_sched.cta_group = 2;
-        sync_sched.ops = vec![
-            ScheduleOp::BarrierInit { barrier: 0, role: 0 },                                                // 0
-            ScheduleOp::TmemAlloc { alloc_id: 7, columns: 128, cta_group: 2, role: 1 },                     // 1
-            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16, masked_drain: false }, // 2
-            ScheduleOp::BarrierArrive { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },  // 3
-            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 16, masked_drain: false }, // 4
-            ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },          // 5
-            ScheduleOp::ClusterPeerRelease { alloc_id: 7, scope: Scope::Cluster, role: 1 },                 // 6
-            ScheduleOp::TmemDealloc { alloc_id: 7, columns: 128, cta_group: 2, role: 1 },                   // 7
+        // Legal verified 2-CTA witness with 3 distinct roles so cross-role barrier arrivals
+        // (roles 0 & 1 -> role 2 wait) and cross-role ClusterPeerRelease (role 1) -> TmemDealloc
+        // (role 0) cannot be satisfied by `last_role_op`.
+        let mut multi_role_2cta = mk_sched("sync_2cta_3role", 128, false);
+        multi_role_2cta.block = [384, 1, 1];
+        multi_role_2cta.cluster = [2, 1, 1];
+        multi_role_2cta.cta_group = 2;
+        multi_role_2cta.roles = vec![
+            RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+            RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(128) },
+            RoleSpec { id: 2, kind: RoleKind::Epilogue, threads: 128, reg_target: Some(80) },
         ];
-        let g_sync = schedule_to_ranker_graph(&sync_sched, caps).unwrap();
-        assert!(g_sync.edges.contains(&(2, 5)), "slot-0 role-0 arrive must link to slot-0 wait");
-        assert!(g_sync.edges.contains(&(3, 5)), "slot-0 role-1 arrive must link to slot-0 wait");
-        assert!(!g_sync.edges.contains(&(4, 5)), "slot-1 arrive must not link to slot-0 wait");
-        assert!(g_sync.edges.contains(&(1, 6)), "TmemAlloc must link to ClusterPeerRelease");
-        assert!(g_sync.edges.contains(&(6, 7)), "ClusterPeerRelease must link to TmemDealloc");
+        multi_role_2cta.barriers = vec![BarrierSpec {
+            id: 0,
+            scope: Scope::Cta,
+            expected_arrivals: 2,
+            track_tx_bytes: false,
+        }];
+        multi_role_2cta.ops = vec![
+            ScheduleOp::BarrierInit { barrier: 0, role: 0 },                                                // 0
+            ScheduleOp::TmemAlloc { alloc_id: 7, columns: 128, cta_group: 2, role: 0 },                     // 1
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false }, // 2
+            ScheduleOp::BarrierArrive { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false }, // 3
+            ScheduleOp::BarrierWait { barrier: 0, role: 2, scope: Scope::Cta, slot: 0, phase: 0 },          // 4
+            ScheduleOp::ClusterPeerRelease { alloc_id: 7, scope: Scope::Cluster, role: 1 },                 // 5
+            ScheduleOp::TmemDealloc { alloc_id: 7, columns: 128, cta_group: 2, role: 0 },                   // 6
+        ];
+        crate::verify::verify_schedule(&multi_role_2cta, caps).expect("valid 2-CTA 3-role witness");
+        let g_2cta = schedule_to_ranker_graph(&multi_role_2cta, caps).unwrap();
+        assert!(g_2cta.edges.contains(&(2, 4)), "role-0 arrive must link to role-2 wait");
+        assert!(g_2cta.edges.contains(&(3, 4)), "role-1 arrive must link to role-2 wait");
+        assert!(g_2cta.edges.contains(&(1, 5)), "TmemAlloc(role 0) must link to ClusterPeerRelease(role 1)");
+        assert!(g_2cta.edges.contains(&(5, 6)), "ClusterPeerRelease(role 1) must link to TmemDealloc(role 0)");
+
+        // Legal verified 2-stage ring witness proving per-slot barrier isolation: Arrive(slot 0),
+        // Arrive(slot 1), Wait(slot 0) links ONLY to slot 0 (not slot 1).
+        let mut ring_sched = mk_sched("ring_2slot_iso", 128, false);
+        ring_sched.barriers = vec![
+            BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+            BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+        ];
+        ring_sched.rings = vec![crate::ir::RingSpec {
+            id: 0,
+            space: MemorySpace::Smem,
+            stages: 2,
+            bytes_per_stage: 16_384,
+            full_barrier: 0,
+            empty_barrier: 1,
+            producer_role: 0,
+            consumer_role: 1,
+        }];
+        ring_sched.ops = vec![
+            ScheduleOp::BarrierInit { barrier: 0, role: 0 },                                                // 0
+            ScheduleOp::BarrierInit { barrier: 1, role: 0 },                                                // 1
+            ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },            // 2
+            ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 0, bytes: 16_384, role: 0, multicast_mask: 0 }, // 3
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16_384, masked_drain: false }, // 4
+            ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },                      // 5
+            ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: true, role: 0 },            // 6
+            ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 1, bytes: 16_384, role: 0, multicast_mask: 0 }, // 7
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 16_384, masked_drain: false }, // 8
+            ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },                      // 9
+            ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },          // 10
+            ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },           // 11
+            ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },                     // 12
+            ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 1, phase: 0 },          // 13
+            ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 1 },           // 14
+            ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 1 },                     // 15
+        ];
+        crate::verify::verify_schedule(&ring_sched, caps).expect("valid 2-slot ring witness");
+        let g_ring = schedule_to_ranker_graph(&ring_sched, caps).unwrap();
+        assert!(g_ring.edges.contains(&(4, 10)), "slot-0 arrive must link to slot-0 wait");
+        assert!(!g_ring.edges.contains(&(8, 10)), "slot-1 arrive must NOT link to slot-0 wait");
+        assert!(g_ring.edges.contains(&(8, 13)), "slot-1 arrive must link to slot-1 wait");
     }
 }
 
