@@ -3406,6 +3406,10 @@ fn tma_ring_service_slices(
         _ => None,
     });
 
+    let k_steps = gemm_cta_k_steps(req, plan);
+    if k_steps == 0 {
+        return None;
+    }
     let cta_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
     let local_a_rows = if residual_slices == 2 {
         (plan.tile_m / cta_div) / plan.blackwell_a_mcast_peers()
@@ -3413,47 +3417,47 @@ fn tma_ring_service_slices(
         crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) / plan.blackwell_a_mcast_peers()
     };
     let local_b_rows = plan.tile_n / cta_div;
-    let total_k_tiles = if req.kind.is_tgmm() {
-        1u64
+    let k_steps_u64 = u64::from(k_steps);
+    // Average valid code/scale bytes per step across the longest per-CTA walk (`k_steps`), so
+    // split-K's longest split bills its actual full steps rather than diluting against a shorter
+    // final split, while preserving full `placed_row` for TMA SMEM writes and exact whole-group
+    // `RawOperand::row_bytes` rounding on any partial final step.
+    let (walk_full_steps, walk_tail_k) = if req.kind.is_tgmm() {
+        (k_steps_u64, 0u32)
     } else {
-        u64::from(req.k.div_ceil(plan.tile_k).max(1))
+        let walk_k = u64::from(req.k).min(k_steps_u64.saturating_mul(u64::from(plan.tile_k)));
+        (walk_k / u64::from(plan.tile_k), (walk_k % u64::from(plan.tile_k)) as u32)
     };
     let placed_row = u64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
-    // Average valid code bytes per row per K-step across the tile's K-loop (keeping full `placed_row`
-    // for hardware TMA destination SMEM bytes while avoiding overbilling partial final K-steps in L2).
-    let valid_placed_row = if req.kind.is_tgmm() {
-        placed_row
+    let placed_tail = if walk_tail_k > 0 {
+        u64::from(req.dtype.checked_tile_bytes(walk_tail_k)?)
     } else {
-        (u64::from(req.k) * u64::from(req.dtype.element_bits()))
-            .div_ceil(8)
-            .div_ceil(total_k_tiles)
+        0
     };
+    let valid_placed_row = walk_full_steps
+        .saturating_mul(placed_row)
+        .saturating_add(placed_tail)
+        .div_ceil(k_steps_u64);
     let raw_row_per_step = |raw: Option<RawOperand>, fallback: u64| -> Option<u64> {
         match raw {
             Some(r) => {
-                if req.kind.is_tgmm() {
-                    Some(u64::from(r.row_bytes(plan.tile_k)?))
+                let full_b = u64::from(r.row_bytes(plan.tile_k)?);
+                let tail_b = if walk_tail_k > 0 {
+                    u64::from(r.row_bytes(walk_tail_k)?)
                 } else {
-                    let tile_b = u128::from(r.row_bytes(plan.tile_k)?);
-                    let denom = u128::from(plan.tile_k) * u128::from(total_k_tiles);
-                    let avg = tile_b
-                        .saturating_mul(u128::from(req.k))
-                        .div_ceil(denom.max(1));
-                    u64::try_from(avg).ok()
-                }
+                    0
+                };
+                Some(
+                    walk_full_steps
+                        .saturating_mul(full_b)
+                        .saturating_add(tail_b)
+                        .div_ceil(k_steps_u64),
+                )
             }
             None => Some(fallback),
         }
     };
-    let b_raw_row = if req.scale_mode.is_weight_only() {
-        if req.kind.is_tgmm() {
-            weight_bytes(req.scale_mode, plan.tile_k).ceil() as u64
-        } else {
-            (weight_bytes(req.scale_mode, req.k) / (total_k_tiles as f64)).ceil() as u64
-        }
-    } else {
-        raw_row_per_step(reads.b, valid_placed_row)?
-    };
+    let b_raw_row = raw_row_per_step(reads.b, valid_placed_row)?;
     let is_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
     let wasa_acct = is_wasa.then(|| was_a_scale_accounting(req, plan, 1, 1, b_tiled_scales));
     let valid_a_rows = if is_wasa {
@@ -3491,15 +3495,13 @@ fn tma_ring_service_slices(
         acct.ring_scale_l2_bytes_per_step
     } else if req.scale_mode.is_block_scaled() {
         let sf_blk = block_scale_block_size(req.dtype);
-        let k_blks = if req.kind.is_tgmm() {
-            u64::from(plan.tile_k.div_ceil(sf_blk))
-        } else {
-            u64::from(req.k.div_ceil(sf_blk))
-        };
+        let walk_k_blks = walk_full_steps
+            .saturating_mul(u64::from(plan.tile_k.div_ceil(sf_blk)))
+            .saturating_add(if walk_tail_k > 0 { u64::from(walk_tail_k.div_ceil(sf_blk)) } else { 0 });
         valid_a_rows
             .saturating_add(valid_b_rows)
-            .saturating_mul(k_blks)
-            .div_ceil(total_k_tiles)
+            .saturating_mul(walk_k_blks)
+            .div_ceil(k_steps_u64)
     } else {
         0
     };
@@ -3578,10 +3580,6 @@ fn tma_ring_service_slices(
     );
     let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
 
-    let k_steps = gemm_cta_k_steps(req, plan);
-    if k_steps == 0 {
-        return None;
-    }
     let wraps = cta_ring_steps(req, plan, k_steps) > u64::from(plan.stages);
     let step_timing = |macs: u64, inst_num: u64, inst_den: u64| -> (f64, bool) {
         let mac_cyc =
@@ -16464,6 +16462,50 @@ mod tests {
                 svc_k160_tiled.tma_bytes - svc_k160_flat.tma_bytes,
                 256,
                 "tiled MXFP8 K=160 tk=128 (2 steps, 1 full 512B panel) must bill 256 B/step Warp 6 bulk TMA",
+            );
+            // Longest-walk averaging on Dense split-K (`K=160, tk=64, splits=2` -> [64+64] vs [32])
+            // bills full 128 B/row/step on the longest split, and packed B (`g16 w2`) preserves
+            // whole-group `row_bytes(8) == 8` rounding on a partial tail (`K=72, tk=64`, 16B-aligned A).
+            let split_k160_req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::F32,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_splits: 2,
+                ..request(128, 128, 160)
+            };
+            let split_k160_plan = crate::codegen::gemm::plan::derive_gemm_plan(split_k160_req, b300).unwrap();
+            let svc_split_k160 = tma_ring_service(
+                &split_k160_req, &split_k160_plan, &b300, GemmReads::NONE, false, 2, 1,
+            ).unwrap();
+            assert_eq!(
+                svc_split_k160.raw_l2_bytes,
+                (128 + 128) * 128,
+                "Dense K=160 tk=64 splits=2 longest walk [64+64] must bill full 128 B/row/step",
+            );
+            let packed_b = RawOperand::Packed { group: 16, words: 2 };
+            let packed_reads = GemmReads { a: None, b: Some(packed_b) };
+            let pack_k72_req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_splits: 1,
+                ..request(128, 128, 72)
+            };
+            let (pack_k72_plan, _) =
+                derive_gemm_plan_for_layout(pack_k72_req, b300, (false, 1), packed_reads).unwrap();
+            let svc_pack_k72 = tma_ring_service(
+                &pack_k72_req, &pack_k72_plan, &b300, packed_reads, false, 1, 1,
+            ).unwrap();
+            assert_eq!(
+                svc_pack_k72.raw_l2_bytes,
+                128 * 72 + 128 * 20,
+                "packed B (g16 w2) on K=72 tk=64 must keep whole-group tail row_bytes(8)=8 -> 20 B/row/step",
             );
             let (w_hook_ep, _) = gemm_launch_geometry_with_hooks(
                 &wasa_2cta_req, &wasa_2cta_plan, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false,
