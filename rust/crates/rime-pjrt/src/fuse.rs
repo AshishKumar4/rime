@@ -959,9 +959,18 @@ impl Fuser<'_> {
             Some(loops) => Work { doing: Doing::Loops(Box::new(loops)), ..work },
             None => work,
         };
+        let is_assembled = |item: &Work| -> bool {
+            let Doing::Loops(loops) = &item.doing else {
+                return false;
+            };
+            (0..item.writes.len()).any(|out| {
+                let prior = loops.in_place.iter().find_map(|&(o, i)| (o == out).then_some(i));
+                assembled(loops, out, prior).is_some()
+            })
+        };
         for (nth, mut next) in work.into_iter().enumerate() {
             let over = |value: Value| last.get(&is(value)).is_none_or(|last| *last <= nth);
-            let can_join = |before: &Work, next: &Work| -> Option<(Option<Loops>, Option<Loops>)> {
+            let can_join = |program: &Program, before: &Work, next: &Work| -> Option<(Option<Loops>, Option<Loops>)> {
                 let waits = next.reads.iter().any(|value| before.writes.contains(value));
                 // Each of its inputs that no phase before it stores is given to the kernel, and each that it updates
                 // is given or no more after it.
@@ -972,14 +981,14 @@ impl Fuser<'_> {
                 let updates = next.updates().into_iter().all(|(_, input)| {
                     let value = next.reads[input];
                     if given.contains(&input) {
-                        !before.reads.iter().any(|read| views.overlaps(self.program, *read, value))
+                        !before.reads.iter().any(|read| views.overlaps(program, *read, value))
                     } else {
                         over(value) && next.reads.iter().filter(|read| **read == value).count() == 1
                     }
                 });
                 let keeps_before = !before.updates().iter().any(|(_, input)| {
                     let value = before.reads[*input];
-                    given.iter().any(|&at| views.overlaps(self.program, next.reads[at], value))
+                    given.iter().any(|&at| views.overlaps(program, next.reads[at], value))
                 });
                 let own = !renamed(before, next) && keeps_before;
                 if !(waits
@@ -1027,15 +1036,6 @@ impl Fuser<'_> {
             // `beside`, e.g. MoE inverse-perm `Scatter(zeros, ...)`), eliminating standalone
             // `cuMemset` launches while preserving `Assembly::elide` and `Placer::direct_parts`
             // on fresh/assembled DUS banks.
-            let is_assembled = |item: &Work| -> bool {
-                let Doing::Loops(loops) = &item.doing else {
-                    return false;
-                };
-                (0..item.writes.len()).any(|out| {
-                    let prior = loops.in_place.iter().find_map(|&(o, i)| (o == out).then_some(i));
-                    assembled(loops, out, prior).is_some()
-                })
-            };
             if small(&next)
                 && matches!(next.doing, Doing::Loops(_))
                 && !elidable_assembly(&next)
@@ -1092,7 +1092,7 @@ impl Fuser<'_> {
                             let mut dummy_fresh = HashMap::new();
                             let combined =
                                 phase_after(as_phase(prev.clone(), prev_alone), fill.clone(), &mut dummy_fresh);
-                            can_join(&combined, &next).map(|(_, next_alone)| (combined, next_alone))
+                            can_join(self.program, &combined, &next).map(|(_, next_alone)| (combined, next_alone))
                         } else {
                             None
                         }
@@ -1104,14 +1104,16 @@ impl Fuser<'_> {
                         chained.push(phase_after(combined, as_phase(next, next_alone), self.fresh));
                         continue;
                     }
-                    if let Some((_, next_alone)) = can_join(&fill, &next) {
+                    if let Some((_, next_alone)) = can_join(self.program, &fill, &next) {
                         chained.truncate(chained.len() - count);
                         chained.push(phase_after(fill, as_phase(next, next_alone), self.fresh));
                         continue;
                     }
                 }
             }
-            let Some((before_alone, next_alone)) = chained.last().and_then(|before| can_join(before, &next)) else {
+            let Some((before_alone, next_alone)) =
+                chained.last().and_then(|before| can_join(self.program, before, &next))
+            else {
                 chained.push(next);
                 continue;
             };
