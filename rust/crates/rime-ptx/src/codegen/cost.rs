@@ -5735,8 +5735,12 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             0
         };
-        let in_flight_cap = req.dtype.tcgen05_k().saturating_mul(16).max(plan.tile_k);
-        let in_flight_k = eff_stages.saturating_mul(plan.tile_k).min(red_k).min(in_flight_cap);
+        let in_flight_k = if plan.uses_cta_group_2 {
+            let in_flight_cap = req.dtype.tcgen05_k().saturating_mul(16).max(plan.tile_k);
+            eff_stages.saturating_mul(plan.tile_k).min(red_k).min(in_flight_cap)
+        } else {
+            eff_stages.saturating_mul(plan.tile_k).min(red_k)
+        };
         let padded_k = k_steps.saturating_mul(plan.tile_k);
         (ring_starved, sw_tile_key, padded_k, std::cmp::Reverse(in_flight_k), k_steps)
     };
@@ -14516,8 +14520,8 @@ mod tests {
             |p, _| if p.cluster_ctas == 2 && matches!(p.tile_k, 64 | 128) { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
         ).unwrap();
         assert_eq!(
-            (sel_4k_k.tile_k, sel_4k_k.stages), (64, 6),
-            "buffered-stage tie-break must prefer 256x256x64 s6 (320 buffered K) over K128 s3 (256), got {sel_4k_k:?}"
+            (sel_4k_k.tile_k, sel_4k_k.stages), (128, 3),
+            "2-CTA saturated-ring tie-break must prefer 256x256x128 s3 (fewer K steps once >=256 K buffered) over K64 s6, got {sel_4k_k:?}"
         );
     }
 
