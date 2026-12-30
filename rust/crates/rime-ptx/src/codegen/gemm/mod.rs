@@ -21762,6 +21762,90 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn blackwell_shallow_2cta_occupancy_and_persistent_epilogue_slack() {
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        // 1. Shallow-K single-CTA dense (`K=16`) and grouped accumulate (`G=8, K=16`) unlock
+        //    2 CTAs/SM (`active_ctas == 2 * sms`) while fitting half-SMEM + half-TMEM.
+        for (kind, groups, m, n, k, tm, tn, accumulate) in [
+            (GemmKernelKind::Dense, 1u32, 262_144u32, 128u32, 16u32, 128u32, 128u32, false),
+            (GemmKernelKind::GroupedGmm, 8, 262_144, 512, 16, 64, 128, true),
+        ] {
+            let req = GemmPlanRequest {
+                kind,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m,
+                n,
+                k,
+                groups,
+                accumulate,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: 64,
+                requested_stages: 0,
+                requested_splits: 1,
+            };
+            let plan = epilogue::derive_gemm_plan_for_layout_cluster(req, b300, (false, 1), GemmReads::NONE, 1)
+                .unwrap()
+                .0;
+            assert_eq!(
+                plan.active_ctas,
+                b300.multiprocessors * 2,
+                "{kind:?} shallow-K {m}x{n}x{k} ({tm}x{tn}) must select 2 CTAs/SM: {plan:?}"
+            );
+            assert!(
+                plan.smem_bytes + b300.reserved_smem_per_cta <= b300.smem_per_sm / 2,
+                "{kind:?} 2-CTA/SM plan must fit half-SMEM: {plan:?}"
+            );
+            assert!(plan.tmem_columns * 2 <= b300.max_tmem_columns);
+        }
+
+        // 2. Deep-K persistent 1-CTA/SM Blackwell `128x128x64` (`stages=3`, `base_smem=97 KiB`
+        //    < half-SMEM) claims full remaining epilogue SMEM slack (`>= 32 KiB` double-buffered
+        //    2D TMA store) instead of halving at `smem_per_sm / 2` (~17 KiB single buffer).
+        let deep_req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 4096,
+            n: 4096,
+            k: 4096,
+            groups: 1,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_stages: 3,
+            requested_splits: 1,
+        };
+        let deep_plan = epilogue::derive_gemm_plan_for_layout_cluster(deep_req, b300, (false, 1), GemmReads::NONE, 1)
+            .unwrap()
+            .0;
+        let base_smem = deep_plan.stage_stride_bytes * deep_plan.stages
+            + plan::gemm_stage_trailer_bytes(deep_plan.stages);
+        assert!(
+            deep_plan.smem_bytes - base_smem >= 32_768,
+            "persistent 1-CTA/SM 128x128x64 st3 must get >=32 KiB double-buffered TMA epilogue slack: {deep_plan:?}"
+        );
+    }
 }
 
 #[cfg(kani)]
