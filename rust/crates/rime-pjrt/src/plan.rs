@@ -475,8 +475,11 @@ pub(crate) struct RegisteredPlan(Arc<LivePlan>);
 
 impl RegisteredPlan {
     pub(crate) fn register(compiled: Arc<Compiled>) -> Self {
+        // Include the registry's process-unique static address so distinct loaded PJRT DSOs never
+        // collide on `p{seq}:{fingerprint}` even when both compile identical-fingerprint modules.
+        let registry = (&raw const LIVE_PLANS).addr();
         let seq = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
-        let id = format!("p{seq}:{}", compiled.fingerprint);
+        let id = format!("p{registry:x}:{seq}:{}", compiled.fingerprint);
         let fp = compiled.fingerprint.clone();
         let entry = Arc::new(LivePlan { id: id.clone(), compiled, encoded: OnceLock::new() });
         let weak = Arc::downgrade(&entry);

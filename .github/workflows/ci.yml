@@ -599,30 +599,86 @@ jobs:
           assert rime.memory_plan(compiled).format == rime.MEMORY_PLAN_FORMAT
           print("PJRT_CPU_SMOKE_OK")
           PY
-          # 2b. Non-`rime_pjrt` plugin filename registered via PJRT_NAMES_AND_LIBRARY_PATHS:
-          #     rime.memory_plan(compiled) must resolve the plugin without filename substring matching.
+          # 2b. Non-`rime_pjrt` plugin filenames registered via PJRT_NAMES_AND_LIBRARY_PATHS:
+          #     verify two renamed copies compiling the same fingerprint with distinct origins
+          #     never collide on plan IDs or cross-DSO fingerprint fallback.
           custom_dir="$RUNNER_TEMP/custom-pjrt"
           mkdir -p "$custom_dir"
-          custom_so="$custom_dir/libpjrt_custom.so"
-          cp "$("$smoke_py" -c 'import pathlib, rime; print(pathlib.Path(rime.__file__).parent / "librime_pjrt_cuda.so")')" "$custom_so"
-          JAX_PLATFORMS=cpu PJRT_NAMES_AND_LIBRARY_PATHS="custom_gpu:$custom_so" "$smoke_py" -I - <<'PY'
+          alpha_so="$custom_dir/libpjrt_alpha.so"
+          beta_so="$custom_dir/libpjrt_beta.so"
+          wheel_so="$("$smoke_py" -c 'import pathlib, rime; print(pathlib.Path(rime.__file__).parent / "librime_pjrt_cuda.so")')"
+          cp "$wheel_so" "$alpha_so"
+          cp "$wheel_so" "$beta_so"
+          JAX_PLATFORMS=cpu PJRT_NAMES_AND_LIBRARY_PATHS="alpha_gpu:$alpha_so,beta_gpu:$beta_so" "$smoke_py" -I - <<'PY'
           from pathlib import Path
           import jax
           import jax.numpy as jnp
           from jax.experimental import topologies
           import rime
 
-          topo = topologies.get_topology_desc("h100:1", platform="custom_gpu")
-          d = topo.devices[0]
-          compiled = jax.jit(lambda x: x + 3.0).lower(
-              jax.ShapeDtypeStruct((8,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(d))
+          @jax.jit
+          def fn_alpha(x):
+              with jax.named_scope("alpha_only"):
+                  return x + 3.0
+
+          @jax.jit
+          def fn_beta(x):
+              with jax.named_scope("beta_only"):
+                  return x + 3.0
+
+          def plan_names(mp):
+              out = [t.name for t in mp.tensors if t.name]
+              out.extend(s.name for s in mp.steps if s.name)
+              return out
+
+          topo_a = topologies.get_topology_desc("h100:1", platform="alpha_gpu")
+          c_a = fn_alpha.lower(
+              jax.ShapeDtypeStruct((8,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(topo_a.devices[0]))
           ).compile()
+          id_a = c_a.runtime_executable().cost_analysis()[rime.MEMORY_PLAN_ID_COST_ANALYSIS_KEY]
+          shared_fp = id_a.rsplit(":", 1)[1]
+
+          # Before beta loads, bare fingerprint-only lookup uniquely resolves alpha's plan.
+          class _FpOnly:
+              def __init__(self, fp):
+                  self.fingerprint = fp
+              def cost_analysis(self):
+                  return {}
+
+          mp_fp_single = rime.memory_plan(_FpOnly(shared_fp))
+          assert any("alpha_only" in n for n in plan_names(mp_fp_single)), plan_names(mp_fp_single)
+
+          topo_b = topologies.get_topology_desc("h100:1", platform="beta_gpu")
+          c_b = fn_beta.lower(
+              jax.ShapeDtypeStruct((8,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(topo_b.devices[0]))
+          ).compile()
+          id_b = c_b.runtime_executable().cost_analysis()[rime.MEMORY_PLAN_ID_COST_ANALYSIS_KEY]
+          assert id_b.rsplit(":", 1)[1] == shared_fp, (id_a, id_b)
+          assert id_a != id_b, f"distinct DSO copies collided on plan id: {id_a}"
+
           maps = Path("/proc/self/maps").read_text(encoding="utf-8")
-          assert "librime_pjrt_cuda.so" not in maps and "libpjrt_custom.so" in maps
-          mp = rime.memory_plan(compiled)
-          mp_rt = rime.memory_plan(compiled.runtime_executable())
-          assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
-          assert mp_rt.temporary_bytes == mp.temporary_bytes and len(mp_rt.tensors) == len(mp.tensors)
+          assert "librime_pjrt_cuda.so" not in maps
+          assert "libpjrt_alpha.so" in maps and "libpjrt_beta.so" in maps
+
+          for exe, want, forbid in [
+              (c_a, "alpha_only", "beta_only"),
+              (c_a.runtime_executable(), "alpha_only", "beta_only"),
+              (c_b, "beta_only", "alpha_only"),
+              (c_b.runtime_executable(), "beta_only", "alpha_only"),
+          ]:
+              mp = rime.memory_plan(exe)
+              names = plan_names(mp)
+              assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
+              assert any(want in n for n in names) and not any(forbid in n for n in names), names
+
+          # With both DSOs holding the same fingerprint, bare fingerprint-only lookup must refuse
+          # instead of returning a sibling DSO's plan.
+          try:
+              rime.memory_plan(_FpOnly(shared_fp))
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("ambiguous cross-DSO fingerprint lookup must not return a sibling plan")
           print("PJRT_RENAMED_PLUGIN_PLAN_OK")
           PY
           rm -rf "$custom_dir"

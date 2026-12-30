@@ -1224,11 +1224,21 @@ fn check_smem_desc_hygiene(stmts: &[PtxStmt]) -> Result<(), String> {
 fn check_wgmma_async_hazards<'a>(stmts: &'a [PtxStmt]) -> Result<(), String> {
     use std::collections::{BTreeSet, HashMap, VecDeque};
 
-    const MAX_COMMITTED_GROUPS: usize = 16;
-
     if !stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::WgmmaMma { .. }, .. })) {
         return Ok(());
     }
+
+    // Track exact slots for the `max_wait` newest committed groups plus 1 summary bucket for all
+    // older groups: exact for every `wgmma.wait_group N` present in `stmts` with a finite lattice.
+    let max_wait = stmts
+        .iter()
+        .filter_map(|s| match s {
+            PtxStmt::Op { inst: PtxInst::WgmmaWait { pending }, .. } => Some(*pending as usize),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let queue_cap = max_wait.saturating_add(1);
 
     #[derive(Clone, Default, PartialEq, Eq)]
     struct WgmmaState<'a> {
@@ -1286,10 +1296,10 @@ fn check_wgmma_async_hazards<'a>(stmts: &'a [PtxStmt]) -> Result<(), String> {
             changed
         }
 
-        fn commit(&mut self) {
+        fn commit(&mut self, queue_cap: usize) {
             let group = (std::mem::take(&mut self.open_acc), std::mem::take(&mut self.open_a));
             self.committed.push(group);
-            if self.committed.len() > MAX_COMMITTED_GROUPS {
+            if self.committed.len() > queue_cap {
                 let (old_acc, old_a) = self.committed.remove(0);
                 self.committed[0].0.extend(old_acc);
                 self.committed[0].1.extend(old_a);
@@ -1340,11 +1350,11 @@ fn check_wgmma_async_hazards<'a>(stmts: &'a [PtxStmt]) -> Result<(), String> {
         match stmt {
             PtxStmt::Label(_) | PtxStmt::Op { inst: PtxInst::WgmmaFence, .. } => {}
             PtxStmt::Op { guard: None, inst: PtxInst::WgmmaCommit } => {
-                state.commit();
+                state.commit(queue_cap);
             }
             PtxStmt::Op { guard: Some(_), inst: PtxInst::WgmmaCommit } => {
                 let mut taken = state.clone();
-                taken.commit();
+                taken.commit(queue_cap);
                 state.join_from(&taken);
             }
             PtxStmt::Op { guard: None, inst: PtxInst::WgmmaWait { pending } } => {
@@ -1660,8 +1670,26 @@ mod tests {
             ("later WGMMA register-A reads in-flight accumulator", wgmma_case(&[
                 mma_g0, commit, mma_read_acc, commit, wait0,
             ])),
-            ("guarded wait_group leaves accumulator in flight on false path", wgmma_case(&[
-                mma_g0, commit, "@%p0 wgmma.wait_group.sync.aligned 0;", "add.f32 %f0, %f0, %f1;", wait0,
+        ] {
+            assert!(audit(&body).is_err(), "{defect}");
+        }
+        for (defect, body) in [
+            ("branch skipping wait_group leaves accumulator in flight at join", wgmma_case(&[
+                mma_g0,
+                commit,
+                "@%p0 bra L_SKIP_WAIT;",
+                wait0,
+                "L_SKIP_WAIT:",
+                "add.f32 %f0, %f0, %f1;",
+                wait0,
+            ])),
+            ("loop back-edge reaches accumulator read while WGMMA is still in flight", wgmma_case(&[
+                "L_LOOP:",
+                "add.f32 %f0, %f0, %f1;",
+                mma_g0,
+                commit,
+                "@%p0 bra L_LOOP;",
+                wait0,
             ])),
             ("missing wait_group across CFG join leaves PV accumulator in flight", overlapped_join(false)),
             ("missing wait_group 1 before CFG join leaves QK accumulator in flight", wgmma_case(&[
@@ -1678,7 +1706,11 @@ mod tests {
                 wait0,
             ])),
         ] {
-            assert!(audit(&body).is_err(), "{defect}");
+            let err = audit(&body).expect_err(defect);
+            assert!(
+                err.contains("before wgmma.wait_group"),
+                "{defect}: expected WGMMA dataflow hazard, got: {err}"
+            );
         }
         assert!(audit_with(ws_dirs, &[split, consumer, producer, "ret;"]).is_err(), "register budgets rejoin");
     }
