@@ -430,7 +430,7 @@ impl Writer {
             }
             Unary::LogPlusOne => self.log_plus_one_f32(a),
             Unary::ExpMinusOne => self.exp_less_one_f32(a),
-            Unary::Sine | Unary::Cosine | Unary::Tan => self.waves_f32(op, a),
+            Unary::Sine | Unary::Cosine | Unary::Tan => self.waves_f32(op, ty, a),
             Unary::Cbrt => {
                 let wide = self.w("cvt.f64.f32", &[a]);
                 let size = self.w("abs.f64", &[&wide]);
@@ -961,6 +961,23 @@ impl Writer {
         [self.w("selp.b64", &[&minus, &size, &past]), number]
     }
 
+    /// Simultaneous `(sin(a), cos(a))` sharing range reduction and quarter polynomials,
+    /// bit-identical to separate `Unary::Sine` and `Unary::Cosine`.
+    pub(super) fn sincos(&mut self, ty: Ty, a: &str) -> [String; 2] {
+        match ty {
+            Ty::E2m1 => {
+                let x = self.decode_fp4(a);
+                let [s, c] = self.waves_f32_sincos(Ty::F32, &x);
+                [self.encode_fp4(&s), self.encode_fp4(&c)]
+            }
+            Ty::F64 => self.waves_f64_sincos(a),
+            _ => {
+                let [s, c] = self.waves_f32_sincos(ty, a);
+                [self.rounded(ty, s), self.rounded(ty, c)]
+            }
+        }
+    }
+
     /// The sine, the cosine or the tangent of a 64-bit float.
     fn waves(&mut self, op: Unary, a: &str) -> String {
         let quarters = self.quarters(a);
@@ -972,13 +989,15 @@ impl Writer {
         self.unless_tiny(a, &val)
     }
 
-    /// The sine, cosine or tangent of the 32-bit float `a`. Up to 105615, a whole number of quarters of a turn and three
-    /// parts of pi over 2 leave what it has beyond them as near as 32 bits hold it (Cody and Waite): the first part has
-    /// so few digits that the first product's difference is exact. Past that, the digits of 2 / pi find the quarters,
-    /// in 64 bits, for the threads with such arguments only.
-    fn waves_f32(&mut self, op: Unary, a: &str) -> String {
+    fn waves_f64_sincos(&mut self, a: &str) -> [String; 2] {
+        let quarters = self.quarters(a);
+        let [sin, cos] = self.of_quarters_sincos(&quarters, true);
+        [self.unless_tiny(a, &sin), cos]
+    }
+
+    /// Cody-Waite 3-part range reduction of 32-bit float `a`, returning `(|a|, [rest, which])`.
+    fn waves_f32_reduce(&mut self, a: &str) -> (String, [String; 2]) {
         use std::f64::consts::FRAC_PI_2;
-        const NEAR: f32 = 105_615.0;
         let size = self.v("abs.f32", &[a]);
         let count = self.v("mul.f32", &[a, &f32_bits(std::f32::consts::FRAC_2_PI)]);
         let count = self.v("cvt.rni.f32.f32", &[&count]);
@@ -989,19 +1008,47 @@ impl Writer {
             self.v("fma.rn.f32", &[&count, &f32_bits(-part), &rest])
         });
         let which = self.v("cvt.rzi.s32.f32", &[&count]);
-        let val = self.of_quarters(op, &[rest, which], false);
+        (size, [rest, which])
+    }
+
+    /// Emits the rare `|a| > 105615` Payne-Hanek FP64 fallback for finite 32-bit floats
+    /// (unreachable for `Ty::F16`, whose max is `65504 < 105615`), invoking `on_far` with the
+    /// wide reduced `[rest, which]` quarters.
+    fn waves_f32_far(
+        &mut self,
+        ty: Ty,
+        a: &str,
+        size: &str,
+        on_far: impl FnOnce(&mut Self, &[String; 2]),
+    ) {
+        const NEAR: f32 = 105_615.0;
+        if ty == Ty::F16 {
+            return;
+        }
         // What is infinite is no number of quarters, as above.
-        let far = self.p("setp.gt.f32", &[&size, &f32_bits(NEAR)]);
-        let bounded = self.p("setp.lt.f32", &[&size, &f32_bits(f32::INFINITY)]);
+        let far = self.p("setp.gt.f32", &[size, &f32_bits(NEAR)]);
+        let bounded = self.p("setp.lt.f32", &[size, &f32_bits(f32::INFINITY)]);
         let far = self.p("and.pred", &[&far, &bounded]);
         let done = self.label();
         self.put(format!("@!{far} bra {done};"));
         let wide = self.w("cvt.f64.f32", &[a]);
         let wide_size = self.w("abs.f64", &[&wide]);
         let quarters = self.signed_far_quarters(&wide, &wide_size);
-        let wide = self.of_quarters(op, &quarters, true);
-        self.put(format!("cvt.rn.f32.f64 {val}, {wide};"));
+        on_far(self, &quarters);
         self.put(format!("{done}:"));
+    }
+
+    /// The sine, cosine or tangent of the 32-bit float `a`. Up to 105615, a whole number of quarters of a turn and three
+    /// parts of pi over 2 leave what it has beyond them as near as 32 bits hold it (Cody and Waite): the first part has
+    /// so few digits that the first product's difference is exact. Past that, the digits of 2 / pi find the quarters,
+    /// in 64 bits, for the threads with such arguments only (unreachable for `Ty::F16`, whose max is `65504 < 105615`).
+    fn waves_f32(&mut self, op: Unary, ty: Ty, a: &str) -> String {
+        let (size, quarters) = self.waves_f32_reduce(a);
+        let val = self.of_quarters(op, &quarters, false);
+        self.waves_f32_far(ty, a, &size, |this, wide_quarters| {
+            let wide = this.of_quarters(op, wide_quarters, true);
+            this.put(format!("cvt.rn.f32.f64 {val}, {wide};"));
+        });
         if op == Unary::Cosine {
             return val;
         }
@@ -1010,10 +1057,28 @@ impl Writer {
         self.v("selp.b32", &[a, &val, &tiny])
     }
 
-    /// The sine, cosine or tangent of `rest` and `which` quarters of a turn, of 64 bits where `wide` and of 32 bits
-    /// otherwise: by their series, alternating, over factorials, which on a quarter's width are past the digits either
-    /// holds after so many terms.
-    fn of_quarters(&mut self, op: Unary, [rest, which]: &[String; 2], wide: bool) -> String {
+    fn waves_f32_sincos(&mut self, ty: Ty, a: &str) -> [String; 2] {
+        let (size, quarters) = self.waves_f32_reduce(a);
+        let [sin_val, cos_val] = self.of_quarters_sincos(&quarters, false);
+        self.waves_f32_far(ty, a, &size, |this, wide_quarters| {
+            let [wide_sin, wide_cos] = this.of_quarters_sincos(wide_quarters, true);
+            this.put(format!("cvt.rn.f32.f64 {sin_val}, {wide_sin};"));
+            this.put(format!("cvt.rn.f32.f64 {cos_val}, {wide_cos};"));
+        });
+        let tiny = self.p("setp.lt.f32", &[&size, &f32_bits(2f32.powi(-12))]);
+        let sin_val = self.v("selp.b32", &[a, &sin_val, &tiny]);
+        [sin_val, cos_val]
+    }
+
+    /// Evaluates requested sine and/or cosine of `rest` and `which` quarters of a turn, of 64 bits where `wide`
+    /// and of 32 bits otherwise: by their series, alternating, over factorials.
+    fn of_quarters_pair(
+        &mut self,
+        [rest, which]: &[String; 2],
+        wide: bool,
+        need_sin: bool,
+        need_cos: bool,
+    ) -> (Option<String>, Option<String>) {
         let (bank, kind) = if wide { (Bank::B64, "f64") } else { (Bank::B32, "f32") };
         let bits = |val: f64| if wide { f64_bits(val) } else { f32_bits(val as f32) };
         let terms = if wide { 9 } else { 6 };
@@ -1043,12 +1108,24 @@ impl Writer {
             let minus = self.op(bank, &format!("neg.{kind}"), &[&val]);
             self.op(bank, selp, &[&minus, &val, &back])
         };
+        let sin = need_sin.then(|| turned(0));
+        let cos = need_cos.then(|| turned(1));
+        (sin, cos)
+    }
+
+    fn of_quarters_sincos(&mut self, quarters: &[String; 2], wide: bool) -> [String; 2] {
+        let (sin, cos) = self.of_quarters_pair(quarters, wide, true, true);
+        [sin.expect("sin requested"), cos.expect("cos requested")]
+    }
+
+    fn of_quarters(&mut self, op: Unary, quarters: &[String; 2], wide: bool) -> String {
+        let (sin, cos) = self.of_quarters_pair(quarters, wide, op != Unary::Cosine, op != Unary::Sine);
         match op {
-            Unary::Cosine => turned(1),
-            Unary::Sine => turned(0),
+            Unary::Cosine => cos.expect("cos requested"),
+            Unary::Sine => sin.expect("sin requested"),
             _ => {
-                let (sine, cosine) = (turned(0), turned(1));
-                self.op(bank, &format!("div.rn.{kind}"), &[&sine, &cosine])
+                let (bank, kind) = if wide { (Bank::B64, "f64") } else { (Bank::B32, "f32") };
+                self.op(bank, &format!("div.rn.{kind}"), &[&sin.expect("sin"), &cos.expect("cos")])
             }
         }
     }

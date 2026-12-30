@@ -873,7 +873,13 @@ impl Fuser<'_> {
     /// phase updates in place of what a phase before it stored, and nothing after it reads, nor the frame's `results`,
     /// it updates in that memory; and what one updates that is to stay as it was, a constant or what is read after it,
     /// it copies in a phase first. What the frame is given (`args`), the caller may hand over to be updated.
-    fn after(&mut self, work: Vec<Work>, (args, results): (&[Value], &[Value]), device: Parallelism) -> Vec<Work> {
+    fn after(
+        &mut self,
+        work: Vec<Work>,
+        (args, results): (&[Value], &[Value]),
+        device: Parallelism,
+        splat_consts: &HashMap<Value, u64>,
+    ) -> Vec<Work> {
         let small = |work: &Work| match &work.doing {
             Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
             Doing::Phases(_) => true,
@@ -952,8 +958,54 @@ impl Fuser<'_> {
             let other = |value: &Value| !before.writes.contains(value);
             next.reads.iter().filter(|value| other(value)).any(|value| before.writes.contains(&views.viewed(*value).0))
         };
+        let as_phase = |work: Work, alone: Option<Loops>| match alone {
+            Some(loops) => Work { doing: Doing::Loops(Box::new(loops)), ..work },
+            None => work,
+        };
+        let is_assembled = |item: &Work| -> bool {
+            let Doing::Loops(loops) = &item.doing else {
+                return false;
+            };
+            (0..item.writes.len()).any(|out| {
+                let prior = loops.in_place.iter().find_map(|&(o, i)| (o == out).then_some(i));
+                assembled(loops, out, prior).is_some()
+            })
+        };
         for (nth, mut next) in work.into_iter().enumerate() {
             let over = |value: Value| last.get(&is(value)).is_none_or(|last| *last <= nth);
+            let can_join = |program: &Program, before: &Work, next: &Work| -> Option<(Option<Loops>, Option<Loops>)> {
+                let waits = next.reads.iter().any(|value| before.writes.contains(value));
+                // Each of its inputs that no phase before it stores is given to the kernel, and each that it updates
+                // is given or no more after it.
+                let given: Vec<usize> = (0..next.reads.len())
+                    .filter(|at| !before.writes.contains(&next.reads[*at]))
+                    .collect();
+                let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
+                let updates = next.updates().into_iter().all(|(_, input)| {
+                    let value = next.reads[input];
+                    if given.contains(&input) {
+                        !before.reads.iter().any(|read| views.overlaps(program, *read, value))
+                    } else {
+                        over(value) && next.reads.iter().filter(|read| **read == value).count() == 1
+                    }
+                });
+                let keeps_before = !before.updates().iter().any(|(_, input)| {
+                    let value = before.reads[*input];
+                    given.iter().any(|&at| views.overlaps(program, next.reads[at], value))
+                });
+                let own = !renamed(before, next) && keeps_before;
+                if !(waits
+                    && fits
+                    && updates
+                    && own
+                    && matches!(next.doing, Doing::Loops(_))
+                    && !elidable_assembly(before)
+                    && !elidable_assembly(next))
+                {
+                    return None;
+                }
+                Some((phase(before)?, phase(next)?))
+            };
             if small(&next) {
                 for (_, input) in next.updates() {
                     let kept = next.reads[input];
@@ -961,7 +1013,12 @@ impl Fuser<'_> {
                     if !stays {
                         continue;
                     }
-                    let copy = self.copy_of(kept);
+                    let copy = splat_consts
+                        .get(&kept)
+                        .copied()
+                        .filter(|_| !self.hosted.contains(&kept))
+                        .and_then(|bits| self.splat_of(kept, bits))
+                        .unwrap_or_else(|| self.copy_of(kept));
                     next.reads[input] = copy.writes[0];
                     // A phase after any small ones that fit it, which store what it copies or not.
                     let fits = chained.last().is_some_and(|before| {
@@ -977,51 +1034,129 @@ impl Fuser<'_> {
                     }
                 }
             }
-            let joins = chained.last().and_then(|before| {
-                let waits = next.reads.iter().any(|value| before.writes.contains(value));
-                // Each of its inputs that no phase before it stores is given to the kernel, and each that it updates
-                // is given or no more after it.
-                let given = (0..next.reads.len()).filter(|at| !before.writes.contains(&next.reads[*at]));
-                let given: Vec<usize> = given.collect();
-                let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
-                let updates = next.updates().into_iter().all(|(_, input)| {
-                    let value = next.reads[input];
-                    if given.contains(&input) {
-                        !before.reads.iter().any(|read| views.overlaps(self.program, *read, value))
-                    } else {
-                        over(value) && next.reads.iter().filter(|read| **read == value).count() == 1
+            // Inline trailing small `Doing::Zero` fills directly into a single-block `Phases`
+            // launch when `next` updates them in place (including multi-zero batches hoisted by
+            // `beside`, e.g. MoE inverse-perm `Scatter(zeros, ...)`), eliminating standalone
+            // `cuMemset` launches while preserving `Assembly::elide` and `Placer::direct_parts`
+            // on fresh/assembled DUS banks.
+            if small(&next)
+                && matches!(next.doing, Doing::Loops(_))
+                && !elidable_assembly(&next)
+                && !is_assembled(&next)
+                && !next.writes.iter().any(|w| self.fresh.contains_key(w))
+            {
+                let mut zero_count = 0usize;
+                let mut zero_writes: Vec<Value> = Vec::new();
+                let mut fill_outputs: Vec<Buffer> = Vec::new();
+                let mut fill_parts: Vec<Part> = Vec::new();
+                let mut best_fill: Option<(usize, Work)> = None;
+                for item in chained.iter().rev() {
+                    let Doing::Zero = item.doing else { break };
+                    let &[z] = &item.writes[..] else { break };
+                    if self.hosted.contains(&z)
+                        || self.fresh.contains_key(&z)
+                        || within_bases.contains(&is(z))
+                        || !over(z)
+                        || next.reads.iter().filter(|read| **read == z).count() != 1
+                        || !next.updates().iter().any(|&(_, input)| next.reads[input] == z)
+                    {
+                        break;
                     }
-                });
-                let keeps_before = !before.updates().iter().any(|(_, input)| {
-                    let value = before.reads[*input];
-                    given.iter().any(|&at| views.overlaps(self.program, next.reads[at], value))
-                });
-                let own = !renamed(before, &next) && keeps_before;
-                if !(waits
-                    && fits
-                    && updates
-                    && own
-                    && matches!(next.doing, Doing::Loops(_))
-                    && !elidable_assembly(before)
-                    && !elidable_assembly(&next))
-                {
-                    return None;
+                    let Some(one) = self.splat_loops(z, 0) else { break };
+                    let out_idx = fill_outputs.len();
+                    let mut part = one.parts.into_iter().next().expect("splat part");
+                    part.stores[0].output = out_idx;
+                    fill_outputs.push(one.outputs[0]);
+                    fill_parts.push(part);
+                    zero_writes.push(z);
+                    zero_count += 1;
+                    let candidate_loops = Loops {
+                        inputs: Vec::new(),
+                        outputs: fill_outputs.clone(),
+                        parts: fill_parts.clone(),
+                        in_place: Vec::new(),
+                        scalars: Vec::new(),
+                    };
+                    if !candidate_loops.steps(device).is_ok_and(|steps| steps <= BLOCK) {
+                        break;
+                    }
+                    best_fill = Some((
+                        zero_count,
+                        Work::new(Vec::new(), zero_writes.clone(), Doing::Loops(Box::new(candidate_loops))),
+                    ));
                 }
-                Some((phase(before)?, phase(&next)?))
-            });
-            let Some((before_alone, next_alone)) = joins else {
+                if let Some((count, fill)) = best_fill {
+                    let prev_merged = if chained.len() > count {
+                        let prev = &chained[chained.len() - count - 1];
+                        if next.reads.iter().any(|v| prev.writes.contains(v))
+                            && !elidable_assembly(prev)
+                            && let Some(prev_alone) = phase(prev)
+                        {
+                            let mut dummy_fresh = HashMap::new();
+                            let combined =
+                                phase_after(as_phase(prev.clone(), prev_alone), fill.clone(), &mut dummy_fresh);
+                            can_join(self.program, &combined, &next).map(|(_, next_alone)| (combined, next_alone))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((combined, next_alone)) = prev_merged {
+                        chained.truncate(chained.len() - count - 1);
+                        chained.push(phase_after(combined, as_phase(next, next_alone), self.fresh));
+                        continue;
+                    }
+                    if let Some((_, next_alone)) = can_join(self.program, &fill, &next) {
+                        chained.truncate(chained.len() - count);
+                        chained.push(phase_after(fill, as_phase(next, next_alone), self.fresh));
+                        continue;
+                    }
+                }
+            }
+            let Some((before_alone, next_alone)) =
+                chained.last().and_then(|before| can_join(self.program, before, &next))
+            else {
                 chained.push(next);
                 continue;
-            };
-            let as_phase = |work: Work, alone: Option<Loops>| match alone {
-                Some(loops) => Work { doing: Doing::Loops(Box::new(loops)), ..work },
-                None => work,
             };
             let before = chained.pop().expect("the work that the next joins");
             chained.push(phase_after(as_phase(before, before_alone), as_phase(next, next_alone), self.fresh));
         }
         self.views = views;
         chained
+    }
+
+    /// Zero-read loop that fills a buffer of `value`'s shape with a single constant `bits`.
+    fn splat_loops(&self, value: Value, bits: u64) -> Option<Loops> {
+        let shape = self.shape(value);
+        let ty = stored(shape.element)?;
+        let count = shape.count() as u64;
+        if count == 0 {
+            return None;
+        }
+        let buffer = Buffer { ty, count };
+        let part = Part {
+            dims: vec![count],
+            nodes: vec![loops::Node::Const(ty, bits)],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 0)],
+        };
+        Some(Loops {
+            inputs: Vec::new(),
+            outputs: vec![buffer],
+            parts: vec![part],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        })
+    }
+
+    /// Zero-read loops that fill a fresh buffer of `value`'s shape with constant `bits`.
+    fn splat_of(&mut self, value: Value, bits: u64) -> Option<Work> {
+        let loops = self.splat_loops(value, bits)?;
+        let shape = self.shape(value).clone();
+        let copy = self.value(shape.element, shape.dims);
+        Some(Work::new(Vec::new(), vec![copy], Doing::Loops(Box::new(loops))))
     }
 
     /// Loops that copy `value` to a value of its own, which may then be updated in place.
@@ -1119,7 +1254,8 @@ impl Fuser<'_> {
     /// and alias writers stay ordered after independent readers of their donated inputs.
     pub(crate) fn frame(&mut self, frame: Frame, aliases: &[(Value, Value)]) -> Frame {
         let mut splats = scalar_splats(self.program);
-        self.frame_in(frame, aliases, &mut splats)
+        let mut splat_consts = HashMap::new();
+        self.frame_in(frame, aliases, &mut splats, &mut splat_consts)
     }
 
     fn frame_in(
@@ -1127,14 +1263,31 @@ impl Fuser<'_> {
         mut frame: Frame,
         aliases: &[(Value, Value)],
         splats: &mut HashMap<Value, Vec<u8>>,
+        splat_consts: &mut HashMap<Value, u64>,
     ) -> Frame {
         self.initial_zeros(&mut frame);
         let Frame { args, work, results } = frame;
+        // Record loop-storable splat constants before `Pass` lowers them to fill loops (and before
+        // recursing into child frames that may capture them), so `after()` can emit zero-read splat
+        // fills when an in-place update cannot overwrite a shared or escaped splat seed.
+        for item in &work {
+            if let Doing::Node(Node { op: Op::Constant(literal), results, .. }) = &item.doing
+                && let [value] = &results[..]
+                && literal.splat
+            {
+                if self.shape(*value).dims.is_empty() {
+                    splats.insert(*value, literal.bytes.clone());
+                }
+                if let Some((_, bits)) = literal_bits(self.shape(*value).element, literal) {
+                    splat_consts.insert(*value, bits);
+                }
+            }
+        }
         let work = work.into_iter().map(|mut work| {
             work.doing = match work.doing {
                 Doing::Loop { turns, body } => {
                     let turns = match turns {
-                        Turns::While(condition) => Turns::While(self.frame_in(condition, &[], splats)),
+                        Turns::While(condition) => Turns::While(self.frame_in(condition, &[], splats, splat_consts)),
                         count @ Turns::Count(_) => count,
                     };
                     let loop_aliases: Vec<(Value, Value)> = body
@@ -1144,12 +1297,15 @@ impl Fuser<'_> {
                         .filter(|&(&arg, &res)| self.shape(arg).bytes() == self.shape(res).bytes())
                         .map(|(&arg, &res)| (res, arg))
                         .collect();
-                    Doing::Loop { turns, body: self.frame_in(body, &loop_aliases, splats) }
+                    Doing::Loop { turns, body: self.frame_in(body, &loop_aliases, splats, splat_consts) }
                 }
                 Doing::Choose { flags, frames } => {
                     Doing::Choose {
                         flags,
-                        frames: frames.into_iter().map(|frame| self.frame_in(frame, &[], splats)).collect(),
+                        frames: frames
+                            .into_iter()
+                            .map(|frame| self.frame_in(frame, &[], splats, splat_consts))
+                            .collect(),
                     }
                 }
                 Doing::Node(node) if matches!(node.op, Op::Merge { .. }) && self.fits(&node) => {
@@ -1164,15 +1320,6 @@ impl Fuser<'_> {
             work
         });
         let work: Vec<Work> = work.collect();
-        for item in &work {
-            if let Doing::Node(Node { op: Op::Constant(literal), results, .. }) = &item.doing
-                && let [value] = &results[..]
-                && literal.splat
-                && self.shape(*value).dims.is_empty()
-            {
-                splats.insert(*value, literal.bytes.clone());
-            }
-        }
         let updated_in_frame: HashSet<Value> = aliases.iter().map(|&(_, old)| self.views.is(old)).collect();
         let mut pass = Pass {
             needed: results.iter().copied().collect(),
@@ -1375,7 +1522,7 @@ impl Fuser<'_> {
         let work = copack_alias_siblings(work, &alias_of, &self.views, self.program);
         let work = defer_alias_writers(work, &alias_of, &self.views, self.program);
         let work = beside(work, &results, &alias_of, &self.views, self.program);
-        Frame { work: self.after(work, (&args, &results), device), args, results }
+        Frame { work: self.after(work, (&args, &results), device, splat_consts), args, results }
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
@@ -2859,6 +3006,20 @@ fn copied_from(loops: &Loops) -> Option<u64> {
     let offset = view_offset(from, at, &part.dims, bytes)?;
     let fits = offset / bytes <= input.count.checked_sub(output.count)?;
     (loops.in_place.is_empty() && fits && part.dims.iter().product::<u64>() == output.count).then_some(offset)
+}
+
+/// Decodes little-endian bytes of a splat `Literal` into the bit pattern expected by `loops::Node::Const`.
+fn literal_word(bytes: &[u8]) -> u64 {
+    bytes.iter().rev().fold(0u64, |bits, &byte| (bits << 8) | u64::from(byte))
+}
+
+/// Extracts `(Ty, bits)` for a splat `Literal` when its element type is loop-storable.
+fn literal_bits(element: Element, literal: &Literal) -> Option<(Ty, u64)> {
+    let ty = stored(element)?;
+    if !literal.splat || literal.bytes.len() != element.bytes() {
+        return None;
+    }
+    Some((ty, literal_word(&literal.bytes)))
 }
 
 /// A result assembled from entire inputs. A fresh one needs a partition of the whole result.
@@ -4724,10 +4885,7 @@ impl Writer<'_> {
                 let of = |nth: usize| nodes.of[&from[nth]];
                 let own = |nth: usize| self.values[from[nth].0].element;
                 let node = match op {
-                    Op::Constant(literal) => {
-                        let bytes = literal.bytes.iter().rev();
-                        loops::Node::Const(ty, bytes.fold(0, |bits, byte| bits << 8 | u64::from(*byte)))
-                    }
+                    Op::Constant(literal) => loops::Node::Const(ty, literal_word(&literal.bytes)),
                     Op::Unary(op) => match unary(*op) {
                         Some(op) => loops::Node::Unary(op, of(0)),
                         None => return of(0),

@@ -2636,3 +2636,94 @@ fn small_inflight_uploads_pack_into_one_pinned_slab_and_recycle() {
     drop((t_pair, s_pair, fresh_pair, t_d2h, s_d2h, fresh_d2h, big, med_bufs, small_bufs, stream, gpu));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn graph_builder_elides_unnecessary_empty_nodes_and_keeps_mxn_join() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let empty_count = |driver: &mut Driver, since: usize| -> usize {
+        driver.journal()[since..]
+            .iter()
+            .filter(|line| line.as_str() == "empty-node")
+            .count()
+    };
+
+    // 1. Linear barrier chain, 1-to-N fan-out barrier, N-to-1 fan-in barrier, and pure-barrier
+    //    step emit ZERO `CU_GRAPH_NODE_TYPE_EMPTY` nodes while preserving exact execution order.
+    let src_a = gpu.uninitialized(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let src_b = gpu.uninitialized(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let dst_a = gpu.uninitialized(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let dst_b = gpu.uninitialized(&mut stream, BufferDType::U8, &[16]).unwrap();
+    src_a.write(&mut stream, &[11u8; 16]).unwrap();
+    src_b.write(&mut stream, &[22u8; 16]).unwrap();
+    stream.synchronize().unwrap();
+
+    let make_step = || {
+        let mut step = Step::new();
+        let sa = step.tensor(&src_a);
+        let sb = step.tensor(&src_b);
+        let da = step.tensor(&dst_a);
+        let db = step.tensor(&dst_b);
+        let w1 = step.workspace(BufferDType::U8, &[16]).unwrap();
+        let w2 = step.workspace(BufferDType::U8, &[16]).unwrap();
+        (step, sa, sb, da, db, w1, w2)
+    };
+
+    let (mut linear, sa, sb, da, db, mid_a, mid_b) = make_step();
+    let mid_c = linear.workspace(BufferDType::U8, &[16]).unwrap();
+    // 1-to-2 fan-out through a barrier (`mid_a` -> `da` and `mid_c`): zero empty nodes.
+    linear.copy(sa, mid_a).unwrap();
+    linear.barrier(&[mid_a]).unwrap();
+    linear.copy(mid_a, da).unwrap();
+    linear.copy(mid_a, mid_c).unwrap();
+    linear.copy(sb, mid_b).unwrap();
+    // 2-to-1 fan-in through a barrier (`da`, `mid_b` -> `db`): zero empty nodes.
+    linear.barrier(&[da, mid_b]).unwrap();
+    linear.copy(mid_b, db).unwrap();
+    let before_linear = driver.journal().len();
+    let mut g_linear = gpu.compile(&mut stream, linear).unwrap();
+    stream.replay(&mut g_linear).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(empty_count(&mut driver, before_linear), 0, "1-to-N and N-to-1 barriers must emit 0 empty nodes");
+    assert_eq!(dst_a.to_host::<u8>(&mut stream).unwrap(), [11u8; 16]);
+    assert_eq!(dst_b.to_host::<u8>(&mut stream).unwrap(), [22u8; 16]);
+
+    // Pure barrier-only step (0 real nodes) builds and replays cleanly with 0 empty nodes.
+    let mut bare = Step::new();
+    let bare_a = bare.tensor(&src_a);
+    bare.barrier(&[bare_a]).unwrap();
+    let before_bare = driver.journal().len();
+    let mut g_bare = gpu.compile(&mut stream, bare).unwrap();
+    stream.replay(&mut g_bare).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(empty_count(&mut driver, before_bare), 0, "barrier-only step must emit 0 empty nodes");
+
+    // 2. True M x N (`M = 2, N = 2`) barrier inserts exactly ONE join empty node (both directly
+    //    and across consecutive `Barrier1(2->1) -> Barrier2(1->2)`), avoiding `M * N` edges.
+    //    Overwrite sources with distinct bytes so dst_a/dst_b prove this replay actually ran.
+    src_a.write(&mut stream, &[33u8; 16]).unwrap();
+    src_b.write(&mut stream, &[44u8; 16]).unwrap();
+    stream.synchronize().unwrap();
+    let (mut mxn, sa, sb, da, db, w1, w2) = make_step();
+    mxn.copy(sa, w1).unwrap();
+    mxn.copy(sb, w2).unwrap();
+    mxn.barrier(&[w1, w2]).unwrap();
+    mxn.barrier(&[w1, w2]).unwrap();
+    mxn.copy(w1, da).unwrap();
+    mxn.copy(w2, db).unwrap();
+    let before_mxn = driver.journal().len();
+    let mut g_mxn = gpu.compile(&mut stream, mxn).unwrap();
+    stream.replay(&mut g_mxn).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        empty_count(&mut driver, before_mxn),
+        1,
+        "chained 2-to-2 barriers must collapse to exactly 1 empty join node"
+    );
+    assert_eq!(dst_a.to_host::<u8>(&mut stream).unwrap(), [33u8; 16]);
+    assert_eq!(dst_b.to_host::<u8>(&mut stream).unwrap(), [44u8; 16]);
+
+    drop((g_mxn, g_bare, g_linear, dst_b, dst_a, src_b, src_a, stream, gpu));
+    driver.assert_no_misuse();
+}
