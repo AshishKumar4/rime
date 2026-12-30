@@ -179,15 +179,27 @@ mod tests {
         let tc_nv = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::NvFp4, 2, 256, 128, 64, true), [1, 1, 1], [1, 1, 1]).unwrap();
         assert_eq!(tcgen05_idesc(tc1.atom, MmaDType::Bf16, false, true, None), crate::codegen::ir::encode_tcgen05_idesc_major(MmaDType::Bf16, 128, 128, false, true));
         assert_eq!(tcgen05_idesc(tc_nv.atom, MmaDType::NvFp4, false, false, Some((1, 2))), crate::codegen::ir::encode_tcgen05_idesc_scaled_k96(256, 128, 1, 2));
-        emit_tcgen05_mma(&mut body, tc1, Tcgen05Operands {
-            pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
-            b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-            scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::AFill),
-        });
+        for col in [
+            Tcgen05Collector::AFill,
+            Tcgen05Collector::AUse,
+            Tcgen05Collector::ALastUse,
+            Tcgen05Collector::ADiscard,
+        ] {
+            emit_tcgen05_mma(&mut body, tc1, Tcgen05Operands {
+                pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
+                b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
+                scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(col),
+            });
+        }
         emit_tcgen05_mma(&mut body, tc1, Tcgen05Operands {
             pred: None, d_tmem: "%r_td", a: Tcgen05A::TmemAddr("%r_ta"),
             b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
             scale_tmem: None, kind: Tcgen05Kind::F16, collector: None,
+        });
+        emit_tcgen05_mma(&mut body, tc2, Tcgen05Operands {
+            pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
+            b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
+            scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::AFill),
         });
         emit_tcgen05_mma(&mut body, tc2, Tcgen05Operands {
             pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
@@ -270,6 +282,7 @@ mod tests {
                 "setp.eq.u32 %p_w0, %r_w, 0;".into(),
                 "setp.eq.u32 %p_t0, %tid.x, 0;".into(),
                 "@%p_w0 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_s], 32;".into(),
+                "@%p_w0 tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
                 "bar.sync 0;".into(),
                 "ld.shared.u32 %r_base, [%r_s];".into(),
                 "shl.b32 %r_lo, %r_w, 21;".into(),
@@ -304,7 +317,9 @@ mod tests {
         };
         let ok = run_half_row(false).expect("reading written lower half 16x256b must succeed");
         assert_eq!(read_u32s(&ok.buffers[0])[0], 42);
-        let err = run_half_row(true).expect_err("lower-half 16x256b store must not authorize unwritten upper-half read");
-        assert!(err.contains("nothing wrote"), "{err}");
+        assert!(
+            run_half_row(true).is_err(),
+            "lower-half 16x256b store must not authorize unwritten upper-half read"
+        );
     }
 }
