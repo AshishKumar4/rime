@@ -6950,5 +6950,55 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         );
     }
 
+    // 5. Verified `rime-schedule` -> `NvidiaPtxLowerer` PTX certification across Sm80..Sm120a.
+    {
+        use rime_ptx::codegen::cute::NvidiaPtxLowerer;
+        use rime_schedule::ir::{
+            BarrierSpec, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, PrecisionMode,
+            RoleKind, RoleSpec, ScalarDType, ScheduleLowerer, ScheduleOp, Scope, TensorView,
+        };
+        let sched = KernelSchedule {
+            name: "cert_sched_bf16_gemm".into(),
+            family: KernelFamily::Gemm,
+            variant: LaunchVariant::Main,
+            precision: PrecisionMode::FastDefault,
+            grid: [1, 1, 1], block: [32, 1, 1], cluster: [1, 1, 1], cta_group: 1,
+            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+            views: vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![4, 8], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![8, 4], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![4, 8], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![8, 4], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(5, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Smem, false),
+            ],
+            barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
+            rings: vec![],
+            ops: vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 4, n: 4, k: 8, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+            ],
+            requires_gradient_barrier: false,
+        };
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            let lowered = NvidiaPtxLowerer
+                .lower(&sched, &sm)
+                .unwrap_or_else(|e| panic!("lower schedule on {sm}: {e}"));
+            match assemble_ptx(&lowered.ptx_text, sm, ptxas, &scratch, &[]) {
+                Ok(a) if a.info.kernels.iter().any(|k| k.name == sched.name && k.is_kernel_entry) => {}
+                Ok(a) => report.failures.push(format!("sched ({sm}): missing entry in {:?}", a.info.kernels)),
+                Err(e) => report.failures.push(format!("sched ({sm}): {e}")),
+            }
+        }
+    }
+
     report
 }

@@ -6,8 +6,10 @@
 //! - Mechanically derives `operand_dims` and `output_dims` directly from typed `TensorView`s on
 //!   every schedule so no kernel variant can omit buffer dimension provenance.
 //! - Every `LaunchVariant` (`Main`, `Rewalk`, `ScaledRescue`, `Backward`, `Hooked`) is represented
-//!   in this IR, and `verify::verify_schedule` decides whether a schedule is sound. `rime-ptx` does
-//!   not lower from this IR yet: its emitted kernels are audited on their own instructions.
+//!   in this IR, and `verify::verify_schedule` decides whether a schedule is sound. Both the
+//!   NVIDIA PTX backend (`rime_ptx::codegen::cute::schedule::NvidiaPtxLowerer`) and the Google
+//!   Cloud TPU Mosaic MLIR backend (`rime_mosaic_tpu::MosaicTpuLowerer`) lower directly from this
+//!   IR via [`ScheduleLowerer`].
 
 pub type BufferId = u32;
 pub type RoleId = u32;
@@ -140,6 +142,29 @@ pub struct TensorView {
 }
 
 impl TensorView {
+    /// Builds a row-major, unswizzled, non-aliased [`TensorView`] with canonical `0..rank` axes.
+    pub fn row_major(
+        id: BufferId,
+        dtype: ScalarDType,
+        shape: Vec<u64>,
+        dim_names: &[&str],
+        space: MemorySpace,
+        is_output: bool,
+    ) -> Self {
+        let major_to_minor = (0..shape.len() as u32).collect();
+        Self {
+            id,
+            dtype,
+            shape,
+            dim_names: dim_names.iter().map(|s| (*s).into()).collect(),
+            major_to_minor,
+            space,
+            swizzle: SwizzleMode::None,
+            is_output,
+            aliased_input: None,
+        }
+    }
+
     pub fn rank(&self) -> usize {
         self.shape.len()
     }
@@ -468,6 +493,125 @@ impl KernelSchedule {
     /// Total static + ring SMEM bytes requested by this schedule.
     pub fn total_smem_bytes(&self) -> u64 {
         self.checked_total_smem_bytes().unwrap_or(u64::MAX)
+    }
+
+    /// Checked total static + ring VMEM bytes requested by this schedule (`None` on overflow).
+    pub fn checked_total_vmem_bytes(&self) -> Option<u64> {
+        let mut total: Option<u64> = Some(0u64);
+        let mut ri = 0usize;
+        while total.is_some() && ri < self.rings.len() {
+            if self.rings[ri].space == MemorySpace::Vmem {
+                let ring_bytes = self.rings[ri]
+                    .bytes_per_stage
+                    .checked_mul(self.rings[ri].stages as u64);
+                total = match (total, ring_bytes) {
+                    (Some(t), Some(rb)) => t.checked_add(rb),
+                    _ => None,
+                };
+            }
+            ri += 1;
+        }
+        let mut vi = 0usize;
+        while total.is_some() && vi < self.views.len() {
+            if self.views[vi].space == MemorySpace::Vmem {
+                let v_bytes = self.views[vi].checked_bytes();
+                total = match (total, v_bytes) {
+                    (Some(t), Some(vb)) => t.checked_add(vb),
+                    _ => None,
+                };
+            }
+            vi += 1;
+        }
+        total
+    }
+
+    /// Total static + ring VMEM bytes requested by this schedule.
+    pub fn total_vmem_bytes(&self) -> u64 {
+        self.checked_total_vmem_bytes().unwrap_or(u64::MAX)
+    }
+}
+
+/// Unified device-agnostic backend lowering contract implemented by both `rime-ptx` (NVIDIA PTX)
+/// and `rime-mosaic-tpu` (Mosaic TPU MLIR) over the shared [`KernelSchedule`] IR.
+pub trait ScheduleLowerer {
+    type Target;
+    type Artifact;
+    type Error;
+
+    fn lower(
+        &self,
+        schedule: &KernelSchedule,
+        target: &Self::Target,
+    ) -> Result<Self::Artifact, Self::Error>;
+}
+
+/// TPU hardware legality capabilities derived directly from `rime-facts` `TargetSpec` (`v5e`,
+/// `v5p`, `v6e`, `tpu7x`) for `rime-mosaic-tpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TpuCapabilities {
+    pub target: rime_facts::TargetSm,
+    pub vmem_bytes: u64,
+    pub scoped_vmem_bytes: u64,
+    pub mxu_rows: u32,
+    pub mxu_cols: u32,
+    pub vreg_sublanes: u32,
+    pub vreg_lanes: u32,
+    pub supports_f16: bool,
+    pub supports_fp8: bool,
+}
+
+impl TpuCapabilities {
+    /// Derives TPU hardware legality capabilities from `rime-facts` `TargetSpec` (single source of
+    /// truth; rejects non-TPU targets).
+    pub fn from_target_spec(
+        target: rime_facts::TargetSm,
+        spec: &rime_facts::catalog::TargetSpec,
+    ) -> Result<Self, &'static str> {
+        let arch = spec.architecture();
+        let (mxu_dim, supports_fp8) = match target {
+            rime_facts::TargetSm::TpuV5e | rime_facts::TargetSm::TpuV5p => (128u32, false),
+            rime_facts::TargetSm::TpuV6e | rime_facts::TargetSm::Tpu7x => (256u32, true),
+            _ => return Err("target is not a supported Mosaic TPU generation (v5e/v5p/v6e/tpu7x)"),
+        };
+        let vmem_bytes = arch
+            .legality
+            .vmem_bytes
+            .filter(|&b| b > 0)
+            .ok_or("TPU target spec missing positive vmem_bytes")? as u64;
+        let scoped_vmem_bytes = arch
+            .legality
+            .scoped_vmem
+            .or_else(|| spec.kernel_vmem())
+            .filter(|&b| b > 0)
+            .ok_or("TPU target spec missing positive scoped_vmem")? as u64;
+        Ok(Self {
+            target,
+            vmem_bytes,
+            scoped_vmem_bytes,
+            mxu_rows: mxu_dim,
+            mxu_cols: mxu_dim,
+            vreg_sublanes: 8,
+            vreg_lanes: 128,
+            supports_f16: arch.legality.float16,
+            supports_fp8,
+        })
+    }
+
+    /// Projects TPU limits into [`TargetCapabilities`] so the Aeneas-verified
+    /// [`crate::verify::verify_schedule`] certifies TPU schedules without duplicating protocol
+    /// logic.
+    pub const fn to_schedule_capabilities(self) -> TargetCapabilities {
+        TargetCapabilities {
+            max_smem_bytes: self.scoped_vmem_bytes,
+            max_tmem_columns: 0,
+            max_cluster_ctas: 1,
+            max_threads_per_block: 1024,
+            max_regs_per_thread: 255,
+            max_sm_registers: 65_536,
+            register_step: 1,
+            supports_tma: false,
+            supports_cta_group_2: false,
+        }
     }
 }
 

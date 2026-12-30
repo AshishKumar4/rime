@@ -1152,14 +1152,24 @@ pub fn emit_tma_expect_tx_expr(
     paired: bool,
 ) {
     if paired {
-        body.push(format!(
-            "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_expr};"
-        ));
+        crate::codegen::cute::sync::emit_mbar_arrive(
+            body,
+            bar_reg,
+            crate::codegen::cute::sync::Scope::Cta,
+            Some(tx_expr),
+            Some("%p_leader"),
+        )
+        .expect("CTA expect_tx arrive");
         body.push(format!("@!%p_leader mapa.shared::cluster.u32 {bar_reg}, {bar_reg}, 0;"));
     } else {
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_expr};"
-        ));
+        crate::codegen::cute::sync::emit_mbar_arrive(
+            body,
+            bar_reg,
+            crate::codegen::cute::sync::Scope::Cta,
+            Some(tx_expr),
+            None,
+        )
+        .expect("CTA expect_tx arrive");
     }
 }
 
@@ -1185,14 +1195,14 @@ pub fn emit_elected_tma_issue(
     single_warp: bool,
     issue: impl FnOnce(&mut Vec<String>),
 ) {
-    if !single_warp {
-        body.push(format!("setp.lt.u32 {pred}, %r_tid, 32;"));
-        body.push(format!("@!{pred} bra {done_label};"));
-    }
-    body.push(format!("elect.sync _|{pred}, 0xffffffff;"));
-    body.push(format!("@!{pred} bra {done_label};"));
-    issue(body);
-    body.push(format!("{done_label}:"));
+    crate::codegen::cute::sync::emit_elected_region(
+        body,
+        pred,
+        done_label,
+        single_warp,
+        "%r_tid",
+        issue,
+    );
 }
 
 /// Registers reserved by [`emit_tma_tile_atoms_rolled`] when rolling multi-atom (`num_atoms >= 5`) TMA copies.

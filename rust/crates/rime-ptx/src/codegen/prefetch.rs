@@ -11,7 +11,12 @@
 //! All loops keep the step in `%r_kidx`, its stage in `%r_stage` and the stage's address in `%r_sbase`;
 //! the kernel declares its registers through [`with_ring_registers`].
 
-use crate::codegen::gemm::epilogue::{emit_slot_release, emit_tmem_barrier};
+use crate::codegen::cute::sync::{
+    MemorySpace, Scope, emit_bar_sync, emit_cluster_peer_mbar_arrive, emit_elect_sync,
+    emit_mbar_arrive, emit_mbar_try_wait_spin, emit_proxy_fence, emit_ring_advance,
+    emit_tmem_dealloc, emit_tmem_sync_barrier, emit_warp_sync,
+};
+use crate::codegen::gemm::epilogue::emit_slot_release;
 use crate::codegen::gemm::plan::GemmLaunchPlan;
 use crate::codegen::gemm::ring::{Arrival, Fetched, WsRing};
 use crate::codegen::gemm::staging::{FETCH_LANES, Staging};
@@ -94,11 +99,8 @@ pub(crate) fn with_ring_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDec
 }
 
 fn emit_spin(body: &mut Vec<String>, label: &str, bar: &str, parity: &str) {
-    body.push(format!("{label}:"));
-    body.push(format!(
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [{bar}], {parity};"
-    ));
-    body.push(format!("@!%p_wait bra {label};"));
+    emit_mbar_try_wait_spin(body, label, "%p_wait", bar, parity, Scope::Cta)
+        .expect("CTA mbarrier scope is valid");
 }
 
 impl StepRing<'_> {
@@ -124,9 +126,9 @@ impl StepRing<'_> {
                 "mov.u32 %r_ring_next, %tid.x;".into(),
                 "setp.lt.u32 %p_ring_skip, %r_ring_next, 32;".into(),
                 format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
-                "elect.sync _|%p_ring_skip, 0xffffffff;".into(),
-                format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
             ]);
+            emit_elect_sync(body, "%p_ring_skip");
+            body.push(format!("@!%p_ring_skip bra L_LOADED_{suffix};"));
         }
         body.push(format!("setp.lt.u32 %p_ring_skip, %r_ring_step, {};", self.steps));
         body.push(format!("@!%p_ring_skip bra L_LOADED_{suffix};"));
@@ -167,10 +169,7 @@ impl StepRing<'_> {
 
     /// Moves to the next step; the parity in `%r_par` flips as the ring wraps.
     pub(crate) fn emit_next_step(&self, body: &mut Vec<String>) {
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", self.stages));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+        emit_ring_advance(body, "%r_stage", "%r_par", "%p_wrap", self.stages);
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
     }
 }
@@ -196,11 +195,8 @@ fn emit_settler(
     staging.emit_await(body, "%r_sg_par", freed, "cta");
     staging.emit_settle(body, "%r_sbase", "%r_sg_tid", None);
     body.push(format!("add.u32 %r_sg_bar, {loaded}, %r_boff;"));
-    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", ring.stages));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push("@%p_wrap xor.b32 %r_sg_par, %r_sg_par, 1;".into());
+    emit_mbar_arrive(body, "%r_sg_bar", Scope::Cta, None, None).expect("CTA arrive");
+    emit_ring_advance(body, "%r_stage", "%r_sg_par", "%p_wrap", ring.stages);
     body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
     body.push("bra L_SETTLER_STEP;".into());
 }
@@ -257,7 +253,7 @@ pub(crate) fn emit_split_ring(
 
     body.push("L_LOADER:".into());
     if staging.is_empty() {
-        body.push("elect.sync _|%p_ring_skip, 0xffffffff;".into());
+        emit_elect_sync(body, "%p_ring_skip");
         body.push("@!%p_ring_skip bra L_RING_JOIN;".into());
     }
     // The first lap waits for no product, and the second for the products of phase 0.
@@ -288,9 +284,7 @@ pub(crate) fn emit_split_ring(
     emit_spin(body, "L_SPIN_LOADED", "%r_tma_bar", "%r_par");
     if let Some(pair) = bars.pair {
         body.push(format!("@{} bra L_MULTIPLY;", pair.leads));
-        body.push("cvt.u64.u32 %rd_ring_peer, %r_tma_bar;".into());
-        body.push("mapa.shared::cluster.u64 %rd_ring_peer, %rd_ring_peer, 0;".into());
-        body.push("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_ring_peer];".into());
+        emit_cluster_peer_mbar_arrive(body, "%r_tma_bar", 0, "%rd_ring_peer");
         body.push("bra L_MULTIPLIED;".into());
         body.push("L_MULTIPLY:".into());
     }
@@ -314,7 +308,7 @@ pub(crate) fn emit_split_ring(
     body.push("bra L_K_LOOP;".into());
 
     body.push("L_RING_JOIN:".into());
-    body.push("bar.warp.sync 0xffffffff;".into());
+    emit_warp_sync(body, 0xffff_ffff);
     emit_spin(body, "L_SPIN_DONE", bars.done, "0");
 }
 
@@ -334,9 +328,9 @@ pub(crate) fn emit_producer(
         body.extend([
             "setp.lt.u32 %p_wrap, %r_tid, 32;".into(),
             "@!%p_wrap bra L_PROD_EXIT;".into(),
-            "elect.sync _|%p_wrap, 0xffffffff;".into(),
-            "@!%p_wrap bra L_PROD_EXIT;".into(),
         ]);
+        emit_elect_sync(body, "%p_wrap");
+        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
         WsRing::start(body);
         return vec![ws.produce(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), Arrival::Transactions(bytes), load)];
     }
@@ -403,17 +397,17 @@ fn emit_ring_walk(
         Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par"),
         Copies::TmaWithScalar { bar, .. } => {
             emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par");
-            body.push("bar.sync 0;".into());
+            emit_bar_sync(body, 0);
         }
         Copies::CpAsync { tensor_cores } => {
             body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
             if tensor_cores {
-                body.push("fence.proxy.async.shared::cta;".into());
+                emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("CTA SMEM proxy fence");
             }
-            body.push("bar.sync 0;".into());
+            emit_bar_sync(body, 0);
         }
         Copies::Sync => {
-            body.push("bar.sync 0;".into());
+            emit_bar_sync(body, 0);
         }
     }
     step(body);
@@ -458,9 +452,9 @@ pub(crate) fn insert_tmem_free(
     w0: &str,
 ) {
     let mut free = Vec::new();
-    emit_tmem_barrier(&mut free, cta_group);
+    emit_tmem_sync_barrier(&mut free, cta_group as u8);
     free.push(format!("@!{w0} bra L_TMEM_FREED;"));
-    free.push(format!("tcgen05.dealloc.cta_group::{cta_group}.sync.aligned.b32 {tmem}, {columns};"));
+    emit_tmem_dealloc(&mut free, cta_group as u8, tmem, columns, None);
     free.push("L_TMEM_FREED:".into());
     body.splice(at..at, free);
 }

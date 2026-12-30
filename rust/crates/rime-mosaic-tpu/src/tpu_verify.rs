@@ -1,0 +1,132 @@
+//! TPU hardware & Mosaic MLIR legality verifier for [`KernelSchedule`].
+//!
+//! Runs BOTH:
+//! 1. The Aeneas-verified backend-agnostic [`rime_schedule::verify::verify_schedule`] projected
+//!    onto `caps.to_schedule_capabilities()`, ensuring balanced loops/masks, barrier/ring phase
+//!    discipline, and complete `operand_dims`/`output_dims` provenance;
+//! 2. TPU-specific hardware checks derived strictly from [`TpuCapabilities`] (`rime-facts`
+//!    `v5e`/`v5p`/`v6e`/`tpu7x`):
+//!    - rejects CUDA-only spaces (`Smem`, `Tmem`) and CUDA-only ops (`TmemAlloc`, `TmemDealloc`,
+//!      `ClusterPeerRelease`) on TPU;
+//!    - verifies `total_vmem_bytes <= caps.scoped_vmem_bytes` with 4 KiB VMEM tile alignment;
+//!    - enforces generation dtype support (`F16` only on `v6e`, `F8E4M3`/`F8E5M2` only on
+//!      `v6e`/`tpu7x`, rejects `F64` and `F4E2M1` on current TPU MXU/VPU);
+//!    - verifies `Product` operand shapes and MXU alignment against `(caps.mxu_rows, caps.mxu_cols)`
+//!      and `vreg` lane geometry `(8, 128)`.
+
+use rime_facts::TargetSm;
+use rime_schedule::ir::{
+    KernelSchedule, MemorySpace, ScalarDType, ScheduleOp, TpuCapabilities,
+};
+use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
+
+/// Structured TPU hardware verification error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TpuVerifyError {
+    #[error("target lookup failed: {0}")]
+    TargetLookup(String),
+    #[error("schedule verification failed: {0:?}")]
+    ScheduleVerify(VerifyFailure),
+    #[error("CUDA-only memory space {space:?} on view {view_id} is illegal on TPU")]
+    UnsupportedMemorySpace { view_id: u32, space: MemorySpace },
+    #[error("CUDA-only schedule operation `{op}` is illegal on TPU")]
+    UnsupportedCudaOp { op: &'static str },
+    #[error("dtype {dtype:?} on view {view_id} is not supported on TPU {target}")]
+    UnsupportedDtype { view_id: u32, dtype: ScalarDType, target: TargetSm },
+    #[error("schedule VMEM usage {needed} B exceeds {target} scoped VMEM limit {limit} B")]
+    VmemExceedsLimit { needed: u64, limit: u64, target: TargetSm },
+    #[error("cluster launch {cluster:?} or cta_group={cta_group} is invalid on TPU")]
+    InvalidTpuGeometry { cluster: [u32; 3], cta_group: u8 },
+    #[error("VMEM ring {ring_id} must target MemorySpace::Vmem, got {space:?}")]
+    InvalidRingSpace { ring_id: u32, space: MemorySpace },
+}
+
+/// Validates `schedule` against `target`'s pinned `rime-facts` [`TpuCapabilities`] and the shared
+/// Aeneas-verified `verify_schedule` core.
+pub fn verify_tpu_schedule(
+    schedule: &KernelSchedule,
+    target: TargetSm,
+) -> Result<(TpuCapabilities, VerifiedReport), TpuVerifyError> {
+    let spec = rime_facts::catalog::target_for_sm(target)
+        .map_err(|e| TpuVerifyError::TargetLookup(e.to_string()))?;
+    let caps = TpuCapabilities::from_target_spec(target, &spec)
+        .map_err(|e| TpuVerifyError::TargetLookup(e.into()))?;
+
+    if schedule.cluster != [1, 1, 1] || schedule.cta_group != 1 {
+        return Err(TpuVerifyError::InvalidTpuGeometry {
+            cluster: schedule.cluster,
+            cta_group: schedule.cta_group,
+        });
+    }
+
+    for view in &schedule.views {
+        if matches!(view.space, MemorySpace::Smem | MemorySpace::Tmem) {
+            return Err(TpuVerifyError::UnsupportedMemorySpace {
+                view_id: view.id,
+                space: view.space,
+            });
+        }
+        let dtype_ok = match view.dtype {
+            ScalarDType::Bf16
+            | ScalarDType::F32
+            | ScalarDType::I32
+            | ScalarDType::U32
+            | ScalarDType::Bool => true,
+            ScalarDType::F16 => caps.supports_f16,
+            ScalarDType::F8E4M3 | ScalarDType::F8E5M2 => caps.supports_fp8,
+            ScalarDType::F64 | ScalarDType::F4E2M1 => false,
+        };
+        if !dtype_ok {
+            return Err(TpuVerifyError::UnsupportedDtype {
+                view_id: view.id,
+                dtype: view.dtype,
+                target,
+            });
+        }
+    }
+
+    for ring in &schedule.rings {
+        if ring.space != MemorySpace::Vmem {
+            return Err(TpuVerifyError::InvalidRingSpace {
+                ring_id: ring.id,
+                space: ring.space,
+            });
+        }
+    }
+
+    for op in &schedule.ops {
+        match op {
+            ScheduleOp::TmemAlloc { .. } => {
+                return Err(TpuVerifyError::UnsupportedCudaOp { op: "TmemAlloc" });
+            }
+            ScheduleOp::TmemDealloc { .. } => {
+                return Err(TpuVerifyError::UnsupportedCudaOp { op: "TmemDealloc" });
+            }
+            ScheduleOp::ClusterPeerRelease { .. } => {
+                return Err(TpuVerifyError::UnsupportedCudaOp {
+                    op: "ClusterPeerRelease",
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let vmem_needed = schedule
+        .checked_total_vmem_bytes()
+        .ok_or(TpuVerifyError::VmemExceedsLimit {
+            needed: u64::MAX,
+            limit: caps.scoped_vmem_bytes,
+            target,
+        })?;
+    if vmem_needed > caps.scoped_vmem_bytes {
+        return Err(TpuVerifyError::VmemExceedsLimit {
+            needed: vmem_needed,
+            limit: caps.scoped_vmem_bytes,
+            target,
+        });
+    }
+
+    let report = verify_schedule(schedule, caps.to_schedule_capabilities())
+        .map_err(TpuVerifyError::ScheduleVerify)?;
+    Ok((caps, report))
+}
