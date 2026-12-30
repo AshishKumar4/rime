@@ -59,6 +59,8 @@ crate_key() {
     echo "glibc=${DEW_RUST_GLIBC:-}"
     [ "$1" = rime-py ] || echo "crate=$1"
     [ -z "${CARGO_PROFILE_RELEASE_LTO:-}" ] || printf 'LTO=%s\n' "$CARGO_PROFILE_RELEASE_LTO"
+    [ -z "${CARGO_INCREMENTAL:-}" ] || printf 'INC=%s\n' "$CARGO_INCREMENTAL"
+    [ -z "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}" ] || printf 'CGU=%s\n' "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS"
   } | sha256sum | cut -c1-32
 }
 
@@ -310,20 +312,42 @@ if [ -n "${DEW_RUST_CRATES:-}" ]; then
   exec 8>"$home/.build.lock"
   flock 8
   sync_sources
-  # shellcheck disable=SC2086
-  run_cargo_build $missing
   if [ -n "${DEW_RUST_GLIBC:-}" ]; then
     built_dir=$target/$(uname -m)-unknown-linux-gnu/release
   else
     built_dir=$target/release
   fi
+  # Separate `rime-xla` (`default = ["c-api"]`) from `rime-py`/`rime-pjrt-cuda` (`rime-xla` with
+  # `default-features = false`) so Cargo feature unification never leaks `#[unsafe(no_mangle)]`
+  # `rime-xla` C symbols into `_rime.abi3.so` or `librime_pjrt_cuda.so`.
+  non_xla=""
+  need_xla=0
   for c in $missing; do
-    crate_meta "$c"
-    c_key=$(crate_key "$c")
+    if [ "$c" = rime-xla ]; then
+      need_xla=1
+    else
+      non_xla="$non_xla $c"
+    fi
+  done
+  if [ -n "$non_xla" ]; then
+    # shellcheck disable=SC2086
+    run_cargo_build $non_xla
+    for c in $non_xla; do
+      crate_meta "$c"
+      c_key=$(crate_key "$c")
+      c_dest=$dest_dir/$extension
+      c_prebuilt=${DEW_RUST_PREBUILT:+$(realpath -ms -- "$DEW_RUST_PREBUILT")/$c_key}
+      copied_open "$built_dir/lib$library.so" "$c_dest" "${c_prebuilt:+$c_prebuilt/$extension}"
+    done
+  fi
+  if [ "$need_xla" -eq 1 ]; then
+    run_cargo_build rime-xla
+    crate_meta rime-xla
+    c_key=$(crate_key rime-xla)
     c_dest=$dest_dir/$extension
     c_prebuilt=${DEW_RUST_PREBUILT:+$(realpath -ms -- "$DEW_RUST_PREBUILT")/$c_key}
     copied_open "$built_dir/lib$library.so" "$c_dest" "${c_prebuilt:+$c_prebuilt/$extension}"
-  done
+  fi
   exec 8>&-
   for c in $missing; do
     crate_meta "$c"
