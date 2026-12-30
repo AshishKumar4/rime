@@ -354,10 +354,10 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
             lemma_product_prefix_le(dims@, (j + 1) as int);
             lemma_mul_le_monotone(p_next, dims_product_spec(dims@), elem_bytes as nat);
         }
-        acc = match acc.checked_mul(d) {
-            Some(v) => v,
-            None => return None,
+        let Some(v) = acc.checked_mul(d) else {
+            return None;
         };
+        acc = v;
         j += 1;
     }
     proof! {
