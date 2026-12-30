@@ -2787,6 +2787,22 @@ pub fn plan_batched_gemm_pair_with_facts(
     {
         return Ok(None);
     }
+    // Cap ring stages to the maximum K-steps any split executes on this fixed-K pair so no
+    // trailing SMEM stages sit unused (also raising CTA/SM occupancy on shallow split-K).
+    let max_steps = spec
+        .k
+        .div_ceil(raw_plan.tile_k)
+        .div_ceil(raw_plan.splits)
+        .max(1);
+    let (raw_plan, a_km_swz, b_kn_swz) = if raw_plan.stages > max_steps {
+        let capped_req = GemmPlanRequest { requested_stages: max_steps, ..req };
+        match derive_batched_gemm_plan(capped_req, facts, spec.batch, (spec.a_km, spec.b_kn)) {
+            Ok(p) => p,
+            Err(_) => (raw_plan, a_km_swz, b_kn_swz),
+        }
+    } else {
+        (raw_plan, a_km_swz, b_kn_swz)
+    };
     let tma_align = tma_k_align_for(spec.dtype);
     let a_inner = if spec.a_km { spec.m } else { spec.k };
     let b_inner = if spec.b_kn { spec.n } else { spec.k };
@@ -2846,12 +2862,13 @@ pub fn plan_batched_gemm_pair_with_facts(
 
     // Launch 1 (`sums`): writes FP32 partial planes `[B, splits, M, N]` with coalesced stores.
     let sums_key = format!(
-        "rime_bgemm_{}_f32_plain{}{}{}_sp{}_ord_sums_{}x{}x{}_{}",
+        "rime_bgemm_{}_f32_plain{}{}{}_sp{}_s{}_ord_sums_{}x{}x{}_{}",
         spec.dtype.ptx_elem(),
         if spec.a_km { "_akm" } else { "" },
         if spec.b_kn { "_bkn" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         plan.splits,
+        plan.stages,
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
