@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use rime_facts::TargetSm;
 
-use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, Tcgen05A, WgmmaA};
+use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, Tcgen05A, WgmmaA};
 use crate::codegen::pipeline::Defect;
 use crate::codegen::ratchet::Emitter;
 
@@ -1216,8 +1216,9 @@ fn check_smem_desc_hygiene(stmts: &[PtxStmt]) -> Result<(), String> {
 }
 
 /// Intra-basic-block FIFO pending-group check for `wgmma.mma_async` / `wgmma.commit_group` /
-/// `wgmma.wait_group`: rejects non-WGMMA reads or writes of an in-flight accumulator register and
-/// non-WGMMA writes of an in-flight register-A operand before a matching `wgmma.wait_group`.
+/// `wgmma.wait_group`: rejects any non-WGMMA read or write of an in-flight accumulator or
+/// register-A operand, and cross-role WGMMA overlaps between in-flight accumulators and
+/// register-A operands, before a matching `wgmma.wait_group`.
 fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
     use std::collections::{HashSet, VecDeque};
 
@@ -1239,9 +1240,7 @@ fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
             }
             PtxStmt::Op { inst: PtxInst::WgmmaFence, .. } => {}
             PtxStmt::Op { inst: PtxInst::WgmmaCommit, .. } => {
-                if !open_acc.is_empty() || !open_a.is_empty() {
-                    committed.push_back((std::mem::take(&mut open_acc), std::mem::take(&mut open_a)));
-                }
+                committed.push_back((std::mem::take(&mut open_acc), std::mem::take(&mut open_a)));
             }
             PtxStmt::Op { inst: PtxInst::WgmmaWait { pending }, .. } => {
                 while committed.len() > *pending as usize {
@@ -1249,6 +1248,15 @@ fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
                 }
             }
             PtxStmt::Op { inst: PtxInst::WgmmaMma { acc, a, .. }, .. } => {
+                for reg in acc {
+                    let in_flight_a = open_a.contains(reg.as_str())
+                        || committed.iter().any(|(_, c_a)| c_a.contains(reg.as_str()));
+                    if in_flight_a {
+                        return Err(format!(
+                            "`{stmt}` writes accumulator `{reg}` overlapping in-flight WGMMA register-A operand before wgmma.wait_group"
+                        ));
+                    }
+                }
                 if let WgmmaA::Regs(a_regs) = a {
                     for reg in a_regs {
                         let in_flight_acc = open_acc.contains(reg.as_str())
@@ -1264,11 +1272,14 @@ fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
                 open_acc.extend(acc.iter().map(Reg::as_str));
             }
             PtxStmt::Op { guard, inst } => {
-                if open_acc.is_empty() && open_a.is_empty() && committed.is_empty() {
+                if open_acc.is_empty()
+                    && open_a.is_empty()
+                    && committed.iter().all(|(c_acc, c_a)| c_acc.is_empty() && c_a.is_empty())
+                {
                     continue;
                 }
                 let mut err: Option<String> = None;
-                let mut check = |access: Access, reg: &str| {
+                let mut check = |reg: &str| {
                     if err.is_some() {
                         return;
                     }
@@ -1280,21 +1291,19 @@ fn check_wgmma_async_hazards(stmts: &[PtxStmt]) -> Result<(), String> {
                         ));
                         return;
                     }
-                    if access != Access::Use {
-                        let is_a = open_a.contains(reg)
-                            || committed.iter().any(|(_, c_a)| c_a.contains(reg));
-                        if is_a {
-                            err = Some(format!(
-                                "`{stmt}` overwrites in-flight WGMMA register operand `{reg}` before wgmma.wait_group"
-                            ));
-                        }
+                    let is_a = open_a.contains(reg)
+                        || committed.iter().any(|(_, c_a)| c_a.contains(reg));
+                    if is_a {
+                        err = Some(format!(
+                            "`{stmt}` accesses in-flight WGMMA register-A operand `{reg}` before wgmma.wait_group"
+                        ));
                     }
                 };
                 if let Some(g) = guard {
-                    check(Access::Use, g.pred.as_str());
+                    check(g.pred.as_str());
                 }
-                inst.map_regs(&mut |access, reg| {
-                    check(access, reg.as_str());
+                inst.map_regs(&mut |_access, reg| {
+                    check(reg.as_str());
                 });
                 if let Some(why) = err {
                     return Err(why);
@@ -1428,21 +1437,37 @@ mod tests {
         let mma_g1 = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, %rd1, %rd2, 1, 1, 1, 0, 0;";
         let mma_wide = "wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7}, %rd1, %rd2, 1, 1, 1, 0, 0;";
         let mma_rs = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, %rd2, 1, 1, 1, 0;";
+        let mma_read_acc = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, {%f0, %f1, %f2, %f3}, %rd2, 1, 1, 1, 0;";
+        let mma_overwrite_a = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%r0, %r1, %r2, %r3}, %rd1, %rd2, 1, 1, 1, 0, 0;";
+        let commit = "wgmma.commit_group.sync.aligned;";
+        let wait0 = "wgmma.wait_group.sync.aligned 0;";
+        let wait1 = "wgmma.wait_group.sync.aligned 1;";
+        let wgmma_case = |ops: &[&str]| -> Vec<&str> {
+            let mut v = Vec::with_capacity(ops.len() + 3);
+            v.push("wgmma.fence.sync.aligned;");
+            v.extend_from_slice(ops);
+            v.push(store);
+            v.push("ret;");
+            v
+        };
         assert_eq!(
-            audit(&[
-                "wgmma.fence.sync.aligned;",
+            audit(&wgmma_case(&[
                 mma_g0,
-                "wgmma.commit_group.sync.aligned;",
+                commit,
                 "add.u64 %rd1, %rd1, 2;",
                 mma_g1,
-                "wgmma.commit_group.sync.aligned;",
-                "wgmma.wait_group.sync.aligned 1;",
+                commit,
+                wait1,
                 "add.f32 %f0, %f0, %f1;",
-                "wgmma.wait_group.sync.aligned 0;",
+                wait0,
                 "add.f32 %f4, %f4, %f5;",
-                store,
-                "ret;",
-            ]),
+            ])),
+            Ok(()),
+        );
+        // Empty `wgmma.commit_group` still enters the pending-group FIFO, so `wait_group 1`
+        // drains `mma_g0` while the empty trailing group remains pending.
+        assert_eq!(
+            audit(&wgmma_case(&[mma_g0, commit, commit, wait1, "add.f32 %f0, %f0, %f1;", wait0])),
             Ok(()),
         );
         // Missing `.minnctapersm` on `setmaxnreg` must be rejected.
@@ -1468,55 +1493,30 @@ mod tests {
             ]),
             ("no global store", vec!["mov.u32 %r0, 0;", "ret;"]),
             ("untyped statement", vec!["membar.cta;", store, "ret;"]),
-            ("overlapping WGMMA accumulator tuple widths", vec![
-                "wgmma.fence.sync.aligned;",
-                mma_g0,
-                "wgmma.commit_group.sync.aligned;",
-                "wgmma.wait_group.sync.aligned 0;",
-                mma_wide,
-                "wgmma.commit_group.sync.aligned;",
-                "wgmma.wait_group.sync.aligned 0;",
-                store,
-                "ret;",
-            ]),
+            ("overlapping WGMMA accumulator tuple widths", wgmma_case(&[
+                mma_g0, commit, wait0, mma_wide, commit, wait0,
+            ])),
             ("SMEM descriptor unpacked via cvt.u32.u64", vec![
-                "cvt.u32.u64 %r0, %rd1;",
-                mma_g0,
-                "wgmma.commit_group.sync.aligned;",
-                "wgmma.wait_group.sync.aligned 0;",
-                store,
-                "ret;",
+                "cvt.u32.u64 %r0, %rd1;", mma_g0, commit, wait0, store, "ret;",
             ]),
-            ("in-flight WGMMA accumulator read before wait_group", vec![
-                "wgmma.fence.sync.aligned;",
-                mma_g0,
-                "wgmma.commit_group.sync.aligned;",
-                "add.f32 %f0, %f0, %f1;",
-                "wgmma.wait_group.sync.aligned 0;",
-                store,
-                "ret;",
-            ]),
-            ("in-flight WGMMA group 1 accumulator read after wait_group 1", vec![
-                "wgmma.fence.sync.aligned;",
-                mma_g0,
-                "wgmma.commit_group.sync.aligned;",
-                mma_g1,
-                "wgmma.commit_group.sync.aligned;",
-                "wgmma.wait_group.sync.aligned 1;",
-                "add.f32 %f4, %f4, %f5;",
-                "wgmma.wait_group.sync.aligned 0;",
-                store,
-                "ret;",
-            ]),
-            ("in-flight WGMMA register-A operand overwritten before wait_group", vec![
-                "wgmma.fence.sync.aligned;",
-                mma_rs,
-                "mov.u32 %r0, 0;",
-                "wgmma.commit_group.sync.aligned;",
-                "wgmma.wait_group.sync.aligned 0;",
-                store,
-                "ret;",
-            ]),
+            ("in-flight WGMMA accumulator read before wait_group", wgmma_case(&[
+                mma_g0, commit, "add.f32 %f0, %f0, %f1;", wait0,
+            ])),
+            ("in-flight WGMMA group 1 accumulator read after wait_group 1", wgmma_case(&[
+                mma_g0, commit, mma_g1, commit, wait1, "add.f32 %f4, %f4, %f5;", wait0,
+            ])),
+            ("in-flight WGMMA register-A operand overwritten before wait_group", wgmma_case(&[
+                mma_rs, "mov.u32 %r0, 0;", commit, wait0,
+            ])),
+            ("in-flight WGMMA register-A operand read before wait_group", wgmma_case(&[
+                mma_rs, commit, "mov.u32 %r4, %r0;", wait0,
+            ])),
+            ("later WGMMA accumulator overwrites in-flight register-A operand", wgmma_case(&[
+                mma_rs, commit, mma_overwrite_a, commit, wait0,
+            ])),
+            ("later WGMMA register-A reads in-flight accumulator", wgmma_case(&[
+                mma_g0, commit, mma_read_acc, commit, wait0,
+            ])),
         ] {
             assert!(audit(&body).is_err(), "{defect}");
         }
