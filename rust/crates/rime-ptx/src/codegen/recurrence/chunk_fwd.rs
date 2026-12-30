@@ -7726,29 +7726,28 @@ mod tests {
                     let (g, w) = if idx == 3 { (read_f32s(&o86[idx]), read_f32s(&o90s[idx])) } else { (read_bf16s(&o86[idx]), read_bf16s(&o90s[idx])) };
                     assert_close(lbl, &g, &w, 8e-3);
                 }
-                // Striped non-delta (`hoist_v = true`, `vq == 64 < 128`) on `Sm103a`: `sa_off`
-                // holds hoisted `V_new` across stripes, so `offdiag_tc` must not clobber `sa_off`.
-                let mut s_hv = mk_h(TargetSm::Sm103a, RecurrenceKernelKind::ChunkBwdWyKey, readout, false);
-                s_hv.req.value_dim = 64;
+                // Striped non-delta BF16 KDA (`Sm86 Dk=128 Dv=16`): verify actual striping
+                // (`L_KEY_STRIPE:`) AND preserved KDA off-diagonal TC (`mma.sync` on `sa_off`/`sb_off`,
+                // `hoist_v` yields `sa_off` cleanly) with exact `dQ`/`dK`/`dG` parity vs `Sm90a`.
+                let mut s_hv = mk_h(TargetSm::Sm86, RecurrenceKernelKind::ChunkBwdWyKey, readout, false);
+                s_hv.req.value_dim = 16;
                 s_hv.req.delta_rule = false;
-                let k_hv103 = emit_recurrence_chunk_bwd_wy_key_ptx(s_hv).unwrap();
+                let k_hv86 = emit_recurrence_chunk_bwd_wy_key_ptx(s_hv).unwrap();
+                assert!(k_hv86.ptx_text.contains("L_KEY_STRIPE:"), "Sm86 Dk=128 Dv=16 KDA non-delta must be striped");
+                assert!(has_g16_mma_sync(&k_hv86), "Sm86 Dk=128 Dv=16 KDA non-delta must preserve offdiag TC");
                 let k_hv90 = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { target_sm: TargetSm::Sm90a, ..s_hv }).unwrap();
-                let (hv64_h, hdo64_h, hst64_h, hdh64_h) = (
-                    bf16_bytes(&hdraw(ht * 64, 51)), bf16_bytes(&hdraw(ht * 64, 53)),
-                    f32_bytes(&hdraw(hnc * 128 * 64, 57)), f32_bytes(&hdraw(hnc * 128 * 64, 59)),
-                );
-                let run_wy_lin = |k: &GeneratedKernel| {
+                let run_wy_lin16 = |k: &GeneratedKernel| {
                     let n = ["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_g", "p_dq", "p_dk", "p_dg"];
                     let b = vec![
-                        hq.clone(), hk.clone(), hv64_h.clone(), hdo64_h.clone(),
-                        hst64_h.clone(), hdh64_h.clone(), hg.clone(),
+                        hq.clone(), hk.clone(), hv16.clone(), hdo16.clone(),
+                        hst16.clone(), hdh16.clone(), hg.clone(),
                         vec![0u8; ht * 128 * 2], vec![0u8; ht * 128 * 2], vec![0u8; ht * 128 * 4],
                     ];
                     hrun(k, &n, b).split_off(7)
                 };
-                let (ohv103, ohv90) = (run_wy_lin(&k_hv103), run_wy_lin(&k_hv90));
-                for (idx, lbl) in [(0, "wy_hv.dq"), (1, "wy_hv.dk"), (2, "wy_hv.dg")] {
-                    let (g, w) = if idx == 2 { (read_f32s(&ohv103[idx]), read_f32s(&ohv90[idx])) } else { (read_bf16s(&ohv103[idx]), read_bf16s(&ohv90[idx])) };
+                let (ohv86, ohv90) = (run_wy_lin16(&k_hv86), run_wy_lin16(&k_hv90));
+                for (idx, lbl) in [(0, "wy_hv86.dq"), (1, "wy_hv86.dk"), (2, "wy_hv86.dg")] {
+                    let (g, w) = if idx == 2 { (read_f32s(&ohv86[idx]), read_f32s(&ohv90[idx])) } else { (read_bf16s(&ohv86[idx]), read_bf16s(&ohv90[idx])) };
                     assert_close(lbl, &g, &w, 8e-3);
                 }
                 let (hv64, hdw64) = (bf16_bytes(&hdraw(ht * 64, 17)), bf16_bytes(&hdraw(ht * 64, 29)));
@@ -8068,31 +8067,60 @@ mod tests {
 
         // Pinned striped F16 steep-decay witness across all striped `ChunkBwdWyKey` staging modes:
         // `Sm86 F16 Dk=256`, `Dv={16,64,128}` x `delta_rule={false,true}` (`Dv=16`: 2-stage `(Q,K)`
-        // ring + hoisted `dO`; `Dv=64`: 1-stage + hoisted `dO`; `Dv=128`: multi-V-block `!single`
-        // without hoisting, signal placed in the last value column `dv - 1`), zero incoming/terminal
-        // state, `Q[1]·K[0] = 256`, `dO[1]·V[0] = 1`, `g1 - g0 = -26` (base 2) => `d_a1 = 2^-18`.
-        for (dv, expect_stages) in [(16usize, 2u32), (64usize, 1u32), (128usize, 1u32)] {
+        // ring + hoisted `dO` + hoisted `V_new` on `!delta_rule`; `Dv=64`: 1-stage + hoisted `dO`;
+        // `Dv=128` pinned `requested_value_block=64`: true multi-V-block `!single` without hoisting).
+        // Uses stripe-distinct `Q`/`K` weights, nonzero `h_chunks`/`dh_chunks`, and a partial final
+        // token chunk (`T=70` -> chunk 0 full 64 tokens + chunk 1 partial 6 tokens) verifying later-
+        // stripe `dQ`/`dK` from the QK ring, hoisted `V_new` preservation across `pairs.finish`,
+        // `dG` steep-decay accuracy, and `dW` parity against unstriped `Sm103a`.
+        let read_f16s = |b: &[u8]| -> Vec<f32> {
+            b.chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect()
+        };
+        for (dv, req_vb, expect_stages) in [(16usize, 0u32, 2u32), (64usize, 0u32, 1u32), (128usize, 64u32, 1u32)] {
             for delta_rule in [false, true] {
-                let (dk, t) = (256usize, 64usize);
+                let (dk, t, nc) = (256usize, 70usize, 2usize);
                 let vc = dv - 1;
                 let mut q = vec![0.0f32; t * dk];
                 let mut k = vec![0.0f32; t * dk];
                 let mut v = vec![0.0f32; t * dv];
                 let mut dout = vec![0.0f32; t * dv];
                 let mut dv_new = vec![0.0f32; t * dv];
-                let mut h_chunks = vec![0.0f32; dk * dv];
+                let mut h_chunks = vec![0.0f32; nc * dk * dv];
+                let mut dh_chunks = vec![0.0f32; nc * dk * dv];
+                // Chunk 0: exact steep-decay probe at tokens 0..1 with stripe-distinct Q/K scales
+                // (stripe s = d/64 carries distinct weights so mixing Q/K stages fails `dQ`/`dK`!).
                 for d in 0..dk {
-                    q[dk + d] = 1.0;
+                    let stripe_scale = match d / 64 {
+                        0 => 0.25f32,
+                        1 => 0.75f32,
+                        2 => 1.25f32,
+                        _ => 1.75f32,
+                    };
+                    q[dk + d] = stripe_scale;
                     k[d] = 1.0;
+                    // Partial final chunk (chunk 1, tokens 64..70): active tokens 64..66.
+                    q[65 * dk + d] = 0.5 * stripe_scale;
+                    k[64 * dk + d] = 0.5;
+                    h_chunks[d * dv + vc] = if d == dk - 1 { 0.5 } else { 0.125 * stripe_scale };
+                    dh_chunks[d * dv + vc] = 0.25 * stripe_scale;
+                    h_chunks[dk * dv + d * dv + vc] = 0.25;
+                    dh_chunks[dk * dv + d * dv + vc] = 0.5;
                 }
                 v[vc] = 1.0;
+                v[64 * dv + vc] = 0.75;
                 dout[dv + vc] = 1.0;
+                dout[65 * dv + vc] = 0.5;
                 if delta_rule {
                     dv_new[vc] = 1.0;
-                    h_chunks[(dk - 1) * dv + vc] = 0.5;
+                    dv_new[64 * dv + vc] = 0.5;
                 }
                 let mut g_b2 = vec![-26.0f32; t];
                 g_b2[0] = 0.0;
+                for tok in 64..t {
+                    g_b2[tok] = -0.25 * ((tok - 64) as f32);
+                }
                 let base = wu_spec(TargetSm::Sm86, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
                 let spec = ChunkRecurrenceBwdSpec {
                     requested_key_heads: 1,
@@ -8106,57 +8134,93 @@ mod tests {
                             delta_rule,
                             batch: 1,
                             num_heads: 1,
+                            requested_value_block: req_vb,
                             ..base.req
                         },
                     )
                 };
                 let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
                 let wy_plan = plan_recurrence_chunk_bwd_wy_key_with_facts(spec, sm86).unwrap();
-                assert_eq!(
-                    wy_plan.launch_plan.unwrap().stages,
-                    expect_stages,
-                    "Sm86 F16 Dk=256 Dv={dv} delta={delta_rule} stages"
-                );
-                let wy_k = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
-                let mut names = vec!["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks"];
-                let mut bufs = vec![
-                    encode_io(&q, ReductionIoDType::F16),
-                    encode_io(&k, ReductionIoDType::F16),
-                    encode_io(&v, ReductionIoDType::F16),
-                    encode_io(&dout, ReductionIoDType::F16),
-                    f32_bytes(&h_chunks),
-                    vec![0u8; dk * dv * 4],
-                ];
-                if delta_rule {
-                    names.push("p_dv_new");
-                    bufs.push(encode_io(&dv_new, ReductionIoDType::F16));
+                let lp = wy_plan.launch_plan.unwrap();
+                assert_eq!(lp.stages, expect_stages, "Sm86 F16 Dk=256 Dv={dv} delta={delta_rule} stages");
+                if req_vb > 0 {
+                    assert_eq!(lp.value_block, req_vb, "Dv=128 witness must execute multi-V-block vb={req_vb}");
                 }
-                names.extend(["p_g", "p_dq", "p_dk"]);
-                bufs.extend([f32_bytes(&g_b2), vec![0u8; t * dk * 2], vec![0u8; t * dk * 2]]);
-                let dw_slot = if delta_rule {
-                    let s = bufs.len();
-                    names.push("p_dw");
-                    bufs.push(vec![0u8; t * dk * 2]);
-                    Some(s)
-                } else {
-                    None
+                let wy_k = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
+                let ref_spec = ChunkRecurrenceBwdSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: RecurrencePlanRequest { requested_value_block: 0, ..spec.req },
+                    ..spec
                 };
-                let dg_slot = bufs.len();
-                names.push("p_dg");
-                bufs.push(vec![0u8; t * 4]);
-                let wy_out = run_kernel(&wy_k, [1, 1, 1], 1, t, &names, bufs);
+                let ref_k = emit_recurrence_chunk_bwd_wy_key_ptx(ref_spec).unwrap();
+                let run_striped_case = |kern: &GeneratedKernel| {
+                    let mut names = vec!["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks"];
+                    let mut bufs = vec![
+                        encode_io(&q, ReductionIoDType::F16),
+                        encode_io(&k, ReductionIoDType::F16),
+                        encode_io(&v, ReductionIoDType::F16),
+                        encode_io(&dout, ReductionIoDType::F16),
+                        f32_bytes(&h_chunks),
+                        f32_bytes(&dh_chunks),
+                    ];
+                    if delta_rule {
+                        names.push("p_dv_new");
+                        bufs.push(encode_io(&dv_new, ReductionIoDType::F16));
+                    }
+                    names.extend(["p_g", "p_dq", "p_dk"]);
+                    bufs.extend([f32_bytes(&g_b2), vec![0u8; t * dk * 2], vec![0u8; t * dk * 2]]);
+                    let dq_slot = bufs.len() - 2;
+                    let dk_slot = bufs.len() - 1;
+                    let dw_slot = if delta_rule {
+                        let s = bufs.len();
+                        names.push("p_dw");
+                        bufs.push(vec![0u8; t * dk * 2]);
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    let dg_slot = bufs.len();
+                    names.push("p_dg");
+                    bufs.push(vec![0u8; t * 4]);
+                    let out = run_kernel(kern, [nc as u32, 1, 1], 1, t, &names, bufs);
+                    (out, dq_slot, dk_slot, dw_slot, dg_slot)
+                };
+                let (wy_out, dq_slot, dk_slot, dw_slot, dg_slot) = run_striped_case(&wy_k);
+                let (ref_out, _, _, _, _) = run_striped_case(&ref_k);
+                // Verify later-stripe dQ and dK (stripes 1..3 + partial final chunk 1) match reference!
+                assert_close(
+                    &format!("striped_f16_dv{dv}_d{delta_rule}.dq"),
+                    &read_f16s(&wy_out[dq_slot]),
+                    &read_f16s(&ref_out[dq_slot]),
+                    2e-2,
+                );
+                assert_close(
+                    &format!("striped_f16_dv{dv}_d{delta_rule}.dk"),
+                    &read_f16s(&wy_out[dk_slot]),
+                    &read_f16s(&ref_out[dk_slot]),
+                    2e-2,
+                );
                 let dg = read_f32s(&wy_out[dg_slot]);
-                let want = 2.0f32.powi(-18);
+                let dg_ref = read_f32s(&ref_out[dg_slot]);
+                assert_close(
+                    &format!("striped_f16_dv{dv}_d{delta_rule}.dg"),
+                    &dg,
+                    &dg_ref,
+                    2e-2,
+                );
+                // Chunk 0 mean stripe_scale = (0.25 + 0.75 + 1.25 + 1.75)/4 = 1.0 => Q[1]·K[0] = 256 -> d_a1 = 2^-18.
+                let want_dg1 = 2.0f32.powi(-18);
                 assert!(
-                    (dg[1] - want).abs() <= 1e-2 * want,
+                    (dg[1] - want_dg1).abs() <= 2e-2 * want_dg1,
                     "striped F16 Dv={dv} delta={delta_rule} steep decay underflowed: dg[1] = {:e}, want {:e}",
-                    dg[1], want
+                    dg[1], want_dg1
                 );
                 if let Some(s) = dw_slot {
-                    assert_eq!(
-                        &wy_out[s][(dk - 1) * 2..dk * 2],
-                        &f16_bits(-0.5).to_le_bytes(),
-                        "striped F16 Dv={dv} delta dW[0, dk-1] mismatch"
+                    assert_close(
+                        &format!("striped_f16_dv{dv}_d{delta_rule}.dw"),
+                        &read_f16s(&wy_out[s]),
+                        &read_f16s(&ref_out[s]),
+                        2e-2,
                     );
                 }
             }

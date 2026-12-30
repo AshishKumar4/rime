@@ -4175,7 +4175,7 @@ fn plan_chunk_bwd_wy_key_internal(
         spec,
         plan,
         facts,
-        (product_columns(plan.family, req.dtype, c.max(stripe)), 1, smem_bytes, plan.tmem_columns, threads, false),
+        (product_columns(plan.family, req.dtype, c.max(stripe)), plan.stages, smem_bytes, plan.tmem_columns, threads, false),
         (kernel_name, params, formal_abi),
     )?;
     Ok((planned, layout))
@@ -4431,19 +4431,21 @@ impl StatePairs {
     }
 
     /// The warp responsible for the chunk's first row takes the state
-    /// contribution once. All later rows accumulate into the same quads.
-    fn finish(&self, body: &mut Vec<String>) {
+    /// contribution once. All later rows accumulate into the same quads,
+    /// using `scratch_reg` (`dk * 4` bytes of retired SMEM, e.g. `%r_sb_addr`)
+    /// so hoisted `V_new` at `%r_sa_addr` is never overwritten.
+    fn finish(&self, body: &mut Vec<String>, scratch_reg: &str) {
         self.start(body);
         body.push("setp.eq.u32 %p_in, %r_vi, 0;".into());
         for g in 0..self.groups() {
             let sum = format!("%f_state{g}");
             super::lanes::emit_lane_sum(body, &sum, "%f_tmp", self.lanes);
             body.push(format!("add.u32 %r_lr, %r_d, {};", g * self.rows));
-            body.push("mad.lo.u32 %r_saddr, %r_lr, 4, %r_sa_addr;".into());
+            body.push(format!("mad.lo.u32 %r_saddr, %r_lr, 4, {scratch_reg};"));
             body.push(format!("@%p_in st.shared.f32 [%r_saddr], {sum};"));
         }
         body.push("bar.sync 0;".into());
-        body.push("mad.lo.u32 %r_saddr, %r_tid, 16, %r_sa_addr;".into());
+        body.push(format!("mad.lo.u32 %r_saddr, %r_tid, 16, {scratch_reg};"));
         for base in (0..self.keys).step_by(KEYS_PER_WARP as usize) {
             let end = end_gradients(base);
             let quads = (self.keys - base).min(KEYS_PER_WARP) / 4;
@@ -5158,11 +5160,17 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             body.push(format!("add.u64 {ptr}, {ptr}, %rd_col_off;"));
         }
     };
-    // Single-value-block striped prefetching launches hold `dO` (and `V_new` without `dW` scratch
-    // reuse) invariant across stripes in `do_off`/`sa_off`, and double-buffer `(Q, K)` across
-    // stripes when `plan.stages == 2`.
+    // Single-value-block striped prefetching launches hold `dO` (and `V_new` when neither `dW`
+    // scratch reuse nor KDA BF16 `vq < 128` off-diagonal TC needs `sa_off`) invariant across
+    // stripes in `do_off`/`sa_off`, and double-buffer `(Q, K)` across stripes when `plan.stages == 2`.
+    let kda_offdiag_eligible = req.dtype == MmaDType::Bf16
+        && req.decay == DecayKind::PerKeyDim
+        && dk == CHUNK
+        && plan.threads_per_block == 128
+        && !matches!(spec.readout, ChunkReadout::Apart { .. })
+        && (family != NvidiaIsaFamily::HopperWgmmaTma || core_matrix);
     let hoist_do = striped && prefetch && single;
-    let hoist_v = hoist_do && !req.delta_rule;
+    let hoist_v = hoist_do && !req.delta_rule && !(kda_offdiag_eligible && vq < 128);
     let qk_ring = hoist_do && plan.stages == 2;
     let async_v = prefetch && !hoist_v && !qk_ring;
     let qk_stride = layout.total_bytes.saturating_sub(layout.q_off);
@@ -5425,7 +5433,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     body.push("bra L_VLOOP;".into());
     body.push("L_VLOOP_END:".into());
     if decays {
-        pairs.finish(&mut body);
+        // `%r_sb_addr` (`sb_off`) is retired after `L_VLOOP` and spans `>= dk * 4` bytes, keeping
+        // any hoisted `V_new` at `%r_sa_addr` intact across stripes.
+        pairs.finish(&mut body, "%r_sb_addr");
         // Only now can the exponents replace the last packed adjoint.
         let per_head = req.decay == DecayKind::PerHead;
         head(&mut body, hv, "%r_h", if per_head { 1 } else { width }, 4, &["g", "dg"]);
@@ -5517,16 +5527,11 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     //    - `PerKeyDim` (KDA): exact FP32 relative-exponent accumulation with zero `exp2(-g)` overflow,
     //      using tensor-core off-diagonal contractions (`wgmma.m64n16k16` on Hopper, `ldmatrix.x4` +
     //      `mma.sync.m16n8k16` on Blackwell/Ampere/Ada) whenever 16 KiB of dead stage SMEM is free.
-    let offdiag_tc = if req.dtype == MmaDType::Bf16
-        && req.decay == DecayKind::PerKeyDim
-        && dk == CHUNK
-        && plan.threads_per_block == 128
-        && !matches!(spec.readout, ChunkReadout::Apart { .. })
-        && (family != NvidiaIsaFamily::HopperWgmmaTma || core_matrix)
-    {
+    let offdiag_tc = if kda_offdiag_eligible {
         if prefetch && vq >= 128 {
             Some(gram::OffDiagTc { family, ds16_off: sb_off, scratch_off: sb_off + 8192, scratch_pitch: CHUNK, col_off: 0 })
-        } else if prefetch && !hoist_v {
+        } else if prefetch {
+            debug_assert!(!hoist_v, "hoist_v must yield sa_off for KDA vq < 128 offdiag_tc");
             Some(gram::OffDiagTc { family, ds16_off: sa_off, scratch_off: sb_off, scratch_pitch: CHUNK, col_off: 0 })
         } else if vq >= 128 {
             Some(gram::OffDiagTc { family, ds16_off: sa_off + 8192, scratch_off: sb_off + 8192, scratch_pitch: CHUNK, col_off: 0 })
