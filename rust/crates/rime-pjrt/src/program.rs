@@ -618,6 +618,8 @@ struct Builder {
     origins: BTreeMap<Value, Origin>,
     /// Values marked `rime_no_fusion = "1"` on their defining op.
     no_fusion: BTreeSet<Value>,
+    /// Explicit result shardings carried by `stablehlo.custom_call @xla.sdy.FuncResultSharding`.
+    func_result_shardings: HashMap<Value, Sharding>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -639,8 +641,25 @@ impl Builder {
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
         let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
         let no_fusion = BTreeSet::new();
+        let func_result_shardings = HashMap::new();
         let (replicas, partitions) = (1, 1);
-        Self { module, shapes, known, symbols, defined, origins, no_fusion, values, bodies, open, splats, meshes, replicas, partitions }
+        Self {
+            module,
+            shapes,
+            known,
+            symbols,
+            defined,
+            origins,
+            no_fusion,
+            func_result_shardings,
+            values,
+            bodies,
+            open,
+            splats,
+            meshes,
+            replicas,
+            partitions,
+        }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -681,12 +700,40 @@ impl Builder {
                 name => return invalid(format!("the module has a {name} outside its functions")),
             }
         }
-        let functions: Vec<Function> = functions
+        let mut functions: Vec<Function> = functions
             .into_iter()
             .map(|(op, name)| self.function(op, name))
             .collect::<Result<_, Error>>()?;
         while let Some((body, block)) = self.open.pop_front() {
             self.fill(body, block)?;
+        }
+        if !self.func_result_shardings.is_empty() {
+            for function in &mut functions {
+                let body = &self.bodies[function.body];
+                let same_of: HashMap<Value, Value> = body
+                    .nodes
+                    .iter()
+                    .filter_map(|n| match (&n.op, &n.operands[..], &n.results[..]) {
+                        (Op::Same, &[src], &[dst]) => Some((dst, src)),
+                        _ => None,
+                    })
+                    .collect();
+                for (slot, &res) in function.results.iter_mut().zip(&body.results) {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    let mut cur = res;
+                    let mut hops = 0usize;
+                    while !self.func_result_shardings.contains_key(&cur) && hops < same_of.len() {
+                        let Some(&prev) = same_of.get(&cur) else { break };
+                        cur = prev;
+                        hops += 1;
+                    }
+                    if let Some(sharding) = self.func_result_shardings.get(&cur) {
+                        *slot = Some(sharding.clone());
+                    }
+                }
+            }
         }
         let main = self.symbols.get("main").copied();
         let main = main.ok_or_else(|| Error::invalid("the program has no function named main"))?;
@@ -1015,6 +1062,13 @@ impl Builder {
         }
         if self.is_no_fusion(op) {
             self.no_fusion.extend(results.iter().copied());
+        }
+        if name == "stablehlo.custom_call"
+            && let &[res] = &results[..]
+            && let Op::Constrain(sharding) = &found
+            && self.text(op, "call_target_name").ok().as_deref() == Some("xla.sdy.FuncResultSharding")
+        {
+            self.func_result_shardings.insert(res, sharding.clone());
         }
         Ok(Node { op: found, operands, results, captures: Vec::new() })
     }
@@ -2472,10 +2526,7 @@ impl Builder {
         if let Some(attr) = self.attr(op, "sdy.sharding") {
             return Ok(Some(self.single_sharding(&self.module, attr)?));
         }
-        if let Some(fa) = self.attr(op, "mhlo.frontend_attributes")
-            && let Attr::Dict(fields) = &self.module.attrs[fa]
-            && let Some(raw_id) = field(fields, "xla.sdy.sharding")
-        {
+        if let Some(raw_id) = field(self.frontend_attrs(op), "xla.sdy.sharding") {
             let Attr::String(text) = &self.module.attrs[raw_id] else {
                 return self.unfit(op, "mhlo.frontend_attributes");
             };
