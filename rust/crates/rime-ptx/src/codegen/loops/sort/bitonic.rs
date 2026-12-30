@@ -969,19 +969,27 @@ impl Sorter<'_> {
         let mut regs: Vec<String> = Vec::with_capacity(steps as usize);
         if stage_payloads {
             // Coalesced global -> SMEM load of all tensors in `run` into `first_half[0..to]`.
+            // Stage in bounded 4-element bursts when all tensors fit one `bring` group (<= 16 B)
+            // so wide 64-bit `somewhere` + `element_address` pointers stay bounded under 64 regs.
             let load_steps = to.div_ceil(self.threads);
-            let mut load_elements = Vec::with_capacity(load_steps as usize);
-            for nth in 0..load_steps {
-                let after = nth * self.threads;
-                let at = self.v("add.u32", &[&thread, &after.to_string()]);
-                let buf = self.somewhere(&run.first, &at);
-                load_elements.push(Moved {
-                    inside: (at, run.count.clone()),
-                    buffer: (buf, 0),
-                    shared: (thread.clone(), after),
-                });
+            let burst = if self.sort.bytes() <= 16 { 4 } else { load_steps.max(1) };
+            let mut start = 0;
+            while start < load_steps {
+                let end = (start + burst).min(load_steps);
+                let mut load_elements = Vec::with_capacity((end - start) as usize);
+                for nth in start..end {
+                    let after = nth * self.threads;
+                    let at = self.v("add.u32", &[&thread, &after.to_string()]);
+                    let buf = self.somewhere(&run.first, &at);
+                    load_elements.push(Moved {
+                        inside: (at, run.count.clone()),
+                        buffer: (buf, 0),
+                        shared: (thread.clone(), after),
+                    });
+                }
+                self.bring(&first_half, &load_elements);
+                start = end;
             }
-            self.bring(&first_half, &load_elements);
             self.barrier();
             for i in 0..steps {
                 let pos = if i == 0 { own_base.clone() } else { self.v("add.u32", &[&own_base, &i.to_string()]) };
@@ -1078,6 +1086,16 @@ impl Sorter<'_> {
         let store_steps = keep.div_ceil(self.threads);
         let own_t = self.index(&thread);
         let out_first = self.body.index_op("add", &[&run.to, &own_t]);
+        let out_bases: Vec<String> = if stage_payloads && self.sort.of.len() <= 4 {
+            (0..self.sort.of.len())
+                .map(|tensor| {
+                    let (ty, base) = (self.sort.of[tensor], self.body.outputs[tensor].clone());
+                    self.body.element_address(&base, &out_first, ty.bytes())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let read_idx_base = self.v("mad.lo.u32", &[&thread, "4", &second_half]);
         for nth in 0..store_steps {
             let after = nth * self.threads;
@@ -1090,11 +1108,16 @@ impl Sorter<'_> {
             let orig_safe = self.v("min.u32", &[&orig, &last]);
             if stage_payloads {
                 for tensor in 0..self.sort.of.len() {
-                    let (ty, base) = (self.sort.of[tensor], self.body.outputs[tensor].clone());
+                    let ty = self.sort.of[tensor];
                     let from = self.shared(&first_half, &orig_safe, tensor, 0);
                     let element = self.load(&from, tensor);
-                    let to = self.body.element_address(&base, &out_first, ty.bytes());
-                    let to = place(&to, (after * ty.bytes()) as i64);
+                    let to = if let Some(out_base) = out_bases.get(tensor) {
+                        place(out_base, (after * ty.bytes()) as i64)
+                    } else {
+                        let base = self.body.outputs[tensor].clone();
+                        let addr = self.body.element_address(&base, &out_first, ty.bytes());
+                        place(&addr, (after * ty.bytes()) as i64)
+                    };
                     self.put(format!("st.global.{} {to}, {element};", moved_as(ty)));
                 }
             } else {

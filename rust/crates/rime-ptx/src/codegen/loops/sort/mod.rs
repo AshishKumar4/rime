@@ -419,8 +419,16 @@ impl Sorter<'_> {
             let mut late = Vec::new();
             for tensor in group {
                 let (ty, base) = (self.sort.of[tensor], self.body.inputs[tensor].clone());
+                let mut cached: Option<(&str, String)> = None;
                 for Moved { buffer, shared, .. } in elements {
-                    let from = self.body.element_address(&base, &buffer.0, ty.bytes());
+                    let from = match &cached {
+                        Some((prev, addr)) if *prev == buffer.0.as_str() => addr.clone(),
+                        _ => {
+                            let addr = self.body.element_address(&base, &buffer.0, ty.bytes());
+                            cached = Some((buffer.0.as_str(), addr.clone()));
+                            addr
+                        }
+                    };
                     let from = place(&from, (buffer.1 * ty.bytes()) as i64);
                     let element = self.body.out.op(moved_in(ty), &format!("ld.global.{}", moved_as(ty)), &[&from]);
                     late.push((tensor, shared, element));
