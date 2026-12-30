@@ -3439,8 +3439,10 @@ fn eval_1lane_hook_ptx(
     };
     let res = run(&stmts, shared.as_deref(), shape, &arguments, buffers).expect("eval hook PTX");
     let f32s: Vec<f32> = res.buffers[1]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect();
     (f32s, res.buffers[2].clone())
 }
@@ -3974,8 +3976,10 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
                 &[(cols as usize) * 4, 4],
             );
             let got: Vec<f32> = outs[0]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect();
             if clamped {
                 assert_eq!(got[0], 448.0, "clamped +512 must saturate to +448.0");
@@ -4125,8 +4129,10 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
                 &[(cols as usize) * 4, 4],
             );
             let got: Vec<f32> = outs[0]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect();
             assert!(got[0].is_infinite() && got[0].is_sign_positive(), "norm+65536 -> +Inf, got {}", got[0]);
             assert!(got[1].is_infinite() && got[1].is_sign_negative(), "norm-65536 -> -Inf, got {}", got[1]);

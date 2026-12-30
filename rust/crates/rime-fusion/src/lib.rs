@@ -157,40 +157,41 @@ type RepStateKey = (
     Vec<(Option<ValueId>, crate::ir::Dtype, Vec<u64>)>,
 );
 
+fn rep_state_key(r: &Replacement) -> RepStateKey {
+    let mut replaced = r.replaced_nodes.clone();
+    replaced.sort_by_key(|n| n.0);
+    let mut attrs: Vec<(String, AttrKey)> = r
+        .attrs
+        .iter()
+        .map(|(k, v)| {
+            let av = match v {
+                crate::ir::AttrVal::Bool(b) => AttrKey::Bool(*b),
+                crate::ir::AttrVal::I64(i) => AttrKey::I64(*i),
+                crate::ir::AttrVal::F64(f) => AttrKey::F64(f.to_bits()),
+                crate::ir::AttrVal::Str(s) => AttrKey::Str(s.clone()),
+                crate::ir::AttrVal::I64List(xs) => AttrKey::I64List(xs.clone()),
+            };
+            (k.clone(), av)
+        })
+        .collect();
+    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+    let ops = r
+        .operands
+        .iter()
+        .map(|s| (s.value, s.dtype, s.composite_dims.clone()))
+        .collect();
+    let res = r
+        .results
+        .iter()
+        .map(|s| (s.value, s.dtype, s.composite_dims.clone()))
+        .collect();
+    (r.anchor, replaced, r.composite_name.clone(), attrs, ops, res)
+}
+
 /// Canonical structural fingerprint of a committed replacement set, used to guarantee finite
 /// fixed-point convergence without an arbitrary round cap.
 fn plan_state_key(committed: &[CommittedRep]) -> Vec<RepStateKey> {
-    let mut keys: Vec<RepStateKey> = committed
-        .iter()
-        .map(|c| {
-            let r = &c.rep;
-            let attrs = r
-                .attrs
-                .iter()
-                .map(|(k, v)| {
-                    let av = match v {
-                        crate::ir::AttrVal::Bool(b) => AttrKey::Bool(*b),
-                        crate::ir::AttrVal::I64(i) => AttrKey::I64(*i),
-                        crate::ir::AttrVal::F64(f) => AttrKey::F64(f.to_bits()),
-                        crate::ir::AttrVal::Str(s) => AttrKey::Str(s.clone()),
-                        crate::ir::AttrVal::I64List(xs) => AttrKey::I64List(xs.clone()),
-                    };
-                    (k.clone(), av)
-                })
-                .collect();
-            let ops = r
-                .operands
-                .iter()
-                .map(|s| (s.value, s.dtype, s.composite_dims.clone()))
-                .collect();
-            let res = r
-                .results
-                .iter()
-                .map(|s| (s.value, s.dtype, s.composite_dims.clone()))
-                .collect();
-            (r.anchor, r.replaced_nodes.clone(), r.composite_name.clone(), attrs, ops, res)
-        })
-        .collect();
+    let mut keys: Vec<RepStateKey> = committed.iter().map(|c| rep_state_key(&c.rep)).collect();
     keys.sort_by_key(|k| k.0);
     keys
 }
@@ -793,9 +794,19 @@ where
     F: Fn(&Replacement) -> bool,
 {
     let base_index = GraphIndex::build(graph);
+    let admit_cache: RefCell<HashMap<RepStateKey, bool>> = RefCell::new(HashMap::new());
+    let memo_admit = |rep: &Replacement| -> bool {
+        let key = rep_state_key(rep);
+        if let Some(&cached) = admit_cache.borrow().get(&key) {
+            return cached;
+        }
+        let ok = admit(rep);
+        admit_cache.borrow_mut().insert(key, ok);
+        ok
+    };
     let admit_group_r0 =
         |deps: &[Replacement], prod: &Replacement, _dead: &[NodeId]| -> bool {
-            admit(prod) && deps.iter().all(&admit)
+            memo_admit(prod) && deps.iter().all(&memo_admit)
         };
     let (mut current_committed, _) = run_single_round(
         graph,
@@ -803,11 +814,11 @@ where
         target,
         options,
         true,
-        &admit,
-        &admit,
+        &memo_admit,
+        &memo_admit,
         &admit_group_r0,
         &|_, _| {},
-        &admit,
+        &memo_admit,
     );
 
     if !current_committed.is_empty() && (options.fuse_products || options.fuse_row_hooks) {
@@ -837,7 +848,7 @@ where
                         policy,
                         &empty_binds,
                     )
-                    .is_some_and(|(cre, _, _)| admit(&cre.rep))
+                    .is_some_and(|(cre, _, _)| memo_admit(&cre.rep))
                 };
                 let admit_single_virt =
                     |virt_rep: &Replacement| lift_ok(virt_rep, InternalOperandPolicy::Forbid);
@@ -904,7 +915,7 @@ where
                         }) {
                             return false;
                         }
-                        if !admit(&lifted_prod.rep) || !lifted_deps.iter().all(&admit) {
+                        if !memo_admit(&lifted_prod.rep) || !lifted_deps.iter().all(&memo_admit) {
                             return false;
                         }
                         *pending_group_meta.borrow_mut() = Some((prod_rep_idx, used_internals));
