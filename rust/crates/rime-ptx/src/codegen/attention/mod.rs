@@ -842,10 +842,12 @@ impl AttentionCodegenSpec {
         if is_blackwell_dc && let Some(single) = self.single_visit() {
             res.tmem_columns = single.columns;
         }
+        let mut is_pk64 = false;
         if is_bwd && is_blackwell_dc && self.uses_cta_group_2 {
             if let Some(pk64_smem) = bwd::blackwell_bwd_paired_keys64_for(self, facts.max_smem_bytes) {
                 res.smem_bytes = pk64_smem;
                 res.threads_per_block = 384;
+                is_pk64 = true;
             } else if bwd::blackwell_pair_bwd_ws_3wg(self) {
                 res.threads_per_block = 384;
             }
@@ -985,17 +987,20 @@ impl AttentionCodegenSpec {
         }
         // A delta call's walk stages neither `P` nor `dS` (`plan::compute_prefill_smem_for_cfg`, of `query_grads`).
         let smem_bytes = res.smem_bytes;
-        // A Blackwell forward issues a product of 128 rows a softmax warpgroup (both CTAs' rows in a pair).
-        let tile_m = if is_blackwell_dc && !is_bwd {
-            self.block_q / blackwell_prefill_consumers(local_q)
+        // A Blackwell forward issues a product of 128 rows a softmax warpgroup (both CTAs' rows in a pair);
+        // `Tcgen05PairedKeys64` contracts `M = block_kv` (`128`) × `N = block_q` (`64`) under `cta_group::2`.
+        let (tile_m, tile_n) = if is_blackwell_dc && !is_bwd {
+            (self.block_q / blackwell_prefill_consumers(local_q), self.block_kv)
+        } else if is_pk64 {
+            (self.block_kv, self.block_q)
         } else {
-            self.block_q
+            (self.block_q, self.block_kv)
         };
         let req = IsaRequest {
             target_sm: self.target_sm,
             mma_dtype: self.dtype,
             tile_m,
-            tile_n: self.block_kv,
+            tile_n,
             tile_k: self.head_cols(),
             stages: self.stages,
             smem_bytes,
@@ -1564,7 +1569,7 @@ pub fn emit_attention_ptx_with_facts(
         }
         // Either pass of a backward: a walk of the queries, or of the keys (`AttentionCodegenSpec::walks_keys`).
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            if spec.supports_blackwell_paired_keys64() {
+            if bwd::blackwell_bwd_paired_keys64_for(spec, planned.isa_plan.max_smem_bytes).is_some() {
                 bwd::build_blackwell_paired_keys64_attn_bwd_kernel(
                     spec,
                     tmem_columns,
@@ -5321,19 +5326,16 @@ pub(crate) fn fwd_causal_l2_band_params(
     Some((max_kv_rows, copies_per_kv))
 }
 
-/// Exact balanced head-band size emitted by [`surface::emit_causal_tile_outer_remap_banded`] for
-/// forward causal grids with L2-bounded KV-head banding.
-pub(crate) fn fwd_causal_l2_band_copies(params: Option<(u32, u32)>, seq_kv: u32, total_copies: u64) -> u64 {
-    let total = total_copies.max(1);
-    let Some((max_kv_rows, copies_per_kv)) = params else {
-        return total;
-    };
-    let cpk = u64::from(copies_per_kv.max(1));
-    let kv_groups = total.div_ceil(cpk).max(1);
-    let band_kv = u64::from((max_kv_rows / seq_kv.max(1)).max(1)).min(kv_groups);
-    let num_bands = kv_groups.div_ceil(band_kv).max(1);
-    let bal_kv = kv_groups.div_ceil(num_bands).max(1);
-    bal_kv.saturating_mul(cpk).min(total)
+pub(crate) use surface::CausalBandPartition;
+
+/// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
+/// for forward causal grids with L2-bounded KV-head banding.
+pub(crate) fn fwd_causal_l2_bands(
+    params: Option<(u32, u32)>,
+    seq_kv: u32,
+    total_copies: u64,
+) -> CausalBandPartition {
+    surface::balanced_l2_band_partition(params.map(|(m, c)| (m, c, 0)), seq_kv, 1, total_copies)
 }
 
 fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
@@ -14521,7 +14523,7 @@ pub(crate) mod tests {
                 let k_asym = run_bwd6("Sm103a d128 asym_q_ring bwd", &mk6("rime_c6_bw_d128_asym", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, false);
                 assert_eq!(k_asym.smem_bytes, 230_400, "D=128 128x128 st=1 must use 230,400 B 2xQ+1xdO asymmetric ring");
                 let k_kf128 = run_bwd6("Sm103a d128 keys_first bwd", &mk6("rime_c6_bw_d128_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 128, 2, true);
-                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 231_424), "D=128 64x128 st=3 must use 512t 231,424 B Tcgen05KeysFirst");
+                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 232_448), "D=128 64x128 st=3 must use 512t 232,448 B Tcgen05KeysFirst");
                 run_fwd6("Sm103a d128 256x128 3k2v corr fwd", &mk6("rime_c6_bw_d128_2wg", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 2), false, bshd_surf), 256, 128, 128, 64, 1);
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 64, 64, 4, false);
@@ -15139,19 +15141,21 @@ pub(crate) mod tests {
             }
             // Verify L2-bounded balanced KV-head banding in `emit_causal_tile_outer_remap_banded` is an
             // exact bijection across 1-band, balanced 2-band, uneven 3-band (`[4, 4, 2]`), paired clusters
-            // (`group_x = 2`), and packed groups (`inner_x = 2`), ordering bands outermost & Q reversed inside.
-            for (tag, grid, gx, ix, seq_kv, band, want_band_copies) in [
-                ("1band_unpacked", [3u32, 2u32, 4u32], 1u32, 1u32, 4096u32, (64_512u32, 2u32), 8u32),
-                ("2band_pair", [6, 2, 4], 2, 1, 8192, (24_576, 2), 4),
-                ("3band_uneven", [4, 2, 5], 1, 1, 8192, (16_384, 2), 4),
-                ("2band_packed", [6, 2, 3], 1, 2, 8192, (24_576, 2), 6),
+            // (`group_x = 2`), packed groups (`inner_x = 2`), and wave-floored backward (`16` copies, `32`
+            // tiles, floor `148` -> `[6, 5, 5]`, every band `>= 148` CTAs).
+            for (tag, grid, gx, ix, seq_kv, band, want_part) in [
+                ("1band_unpacked", [3u32, 2u32, 4u32], 1u32, 1u32, 4096u32, (64_512u32, 2u32, 0u32), CausalBandPartition::uniform(8)),
+                ("2band_pair", [6, 2, 4], 2, 1, 8192, (24_576, 2, 0), CausalBandPartition::uniform(4)),
+                ("3band_uneven", [4, 2, 5], 1, 1, 8192, (16_384, 2, 0), CausalBandPartition { hi_bands: 2, hi_copies: 4, lo_copies: 2 }),
+                ("2band_packed", [6, 2, 3], 1, 2, 8192, (24_576, 2, 0), CausalBandPartition::uniform(6)),
+                ("wave_floor_16x32", [32, 16, 1], 1, 1, 4096, (20_480, 1, 148), CausalBandPartition { hi_bands: 1, hi_copies: 6, lo_copies: 5 }),
             ] {
                 let mut rbody = vec![
                     "ld.param.u64 %rd_out, [ptr_out];".into(),
                     "cvta.to.global.u64 %rd_out, %rd_out;".into(),
                     "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
                 ];
-                surface::emit_causal_tile_outer_remap_banded(&mut rbody, gx, ix, true, "%r_bid_q", Some(("%r_seq_kv", band.0, band.1, 0)));
+                surface::emit_causal_tile_outer_remap_banded(&mut rbody, gx, ix, true, "%r_bid_q", Some(("%r_seq_kv", band.0, band.1, band.2)));
                 rbody.extend([
                     "mov.u32 %r_t0, %ctaid.z;".into(),
                     "mov.u32 %r_t1, %nctaid.y;".into(),
@@ -15201,16 +15205,35 @@ pub(crate) mod tests {
                 let raw = &res.buffers[0];
                 let mut seen = std::collections::BTreeSet::new();
                 let total_copies = u64::from(grid[1] * grid[2] * ix);
-                assert_eq!(fwd_causal_l2_band_copies(Some(band), seq_kv, total_copies), u64::from(want_band_copies), "{tag}");
                 let total_q = (grid[0] / gx) / ix;
+                assert_eq!(surface::balanced_l2_band_partition(Some(band), seq_kv, u64::from(total_q), total_copies), want_part, "{tag}");
+                let hi_w = want_part.hi_copies as u32;
+                let lo_w = want_part.lo_copies as u32;
+                let hi_cnt = want_part.hi_bands as u32;
+                let split_copies = hi_cnt * hi_w;
+                let split_lin = split_copies * total_q;
                 for cta in 0..n_ctas {
                     let qx = u32::from_le_bytes(raw[cta * 12..cta * 12 + 4].try_into().unwrap());
                     let ry = u32::from_le_bytes(raw[cta * 12 + 4..cta * 12 + 8].try_into().unwrap());
                     let rz = u32::from_le_bytes(raw[cta * 12 + 8..cta * 12 + 12].try_into().unwrap());
                     assert!(qx < grid[0] / gx && ry < grid[1] && rz < grid[2], "{tag} cta={cta} OOB ({qx},{ry},{rz})");
-                    let band_id = (cta as u32 / gx) / (want_band_copies * total_q);
+                    let lin = cta as u32 / gx;
+                    let (want_band, copy_lo, copy_hi) = if lin < split_lin {
+                        let b = lin / (hi_w * total_q);
+                        (b, b * hi_w, (b + 1) * hi_w)
+                    } else {
+                        let b2 = (lin - split_lin) / (lo_w * total_q);
+                        let lo = split_copies + b2 * lo_w;
+                        (hi_cnt + b2, lo, (lo + lo_w).min(total_copies as u32))
+                    };
                     let copy_id = (ry * grid[2] + rz) * ix + (qx % ix);
-                    assert_eq!(copy_id / want_band_copies, band_id, "{tag} cta={cta} copy={copy_id} must stay in band {band_id}");
+                    assert!(
+                        copy_id >= copy_lo && copy_id < copy_hi,
+                        "{tag} cta={cta} copy={copy_id} must stay in band {want_band} [{copy_lo}..{copy_hi})"
+                    );
+                    if band.2 > 0 {
+                        assert!((copy_hi - copy_lo) * total_q >= band.2, "{tag} band {want_band} violates wave floor {}", band.2);
+                    }
                     if gx == 2 {
                         let peer = cta ^ 1;
                         let pqx = u32::from_le_bytes(raw[peer * 12..peer * 12 + 4].try_into().unwrap());
@@ -15280,7 +15303,18 @@ pub(crate) mod tests {
                 (sc, lse, d_row, dq, dk, dv)
             };
 
-            // `Tcgen05KeysFirst` `D=64` `softcap=true` + empty causal KV tile (`sq=64, skv=256` -> KV block 1 has `tiles == 0`).
+            let split_lse_tail = |lse: &[f32]| -> (Vec<f32>, Vec<f32>) {
+                let mut hi = Vec::with_capacity(lse.len());
+                let mut tail = Vec::with_capacity(lse.len());
+                for (qi, &v) in lse.iter().enumerate() {
+                    let t = 0.25f32 + 0.02 * (qi % 5) as f32;
+                    hi.push(v - t);
+                    tail.push(t);
+                }
+                (hi, tail)
+            };
+
+            // `Tcgen05KeysFirst` `D=64` `softcap=true` + empty causal KV tile + nonzero `lse_tail`.
             let (sq_e, skv_e, hd_e, cap_e) = (64usize, 256usize, 64usize, 20.0f64);
             let q_e = hash_bf16(401, sq_e * hd_e, 1.4);
             let k_e = hash_bf16(409, skv_e * hd_e, 1.4);
@@ -15288,6 +15322,7 @@ pub(crate) mod tests {
             let do_e = hash_bf16(421, sq_e * hd_e, 1.1);
             let (sc_e, ref_lse_e, ref_d_e, ref_dq_e, ref_dk_e, ref_dv_e) =
                 causal_bwd_ref(sq_e, skv_e, hd_e, Some(cap_e), &q_e, &k_e, &v_e, &do_e);
+            let (lse_hi_e, lse_tail_e) = split_lse_tail(&ref_lse_e);
             let kf_sc_spec = mk_c7(
                 "rime_c7_kf_d64_softcap_empty".into(),
                 AttentionDirection::BackwardDkvDq,
@@ -15317,7 +15352,7 @@ pub(crate) mod tests {
                 ],
                 vec![
                     bf16_bytes(&q_e), bf16_bytes(&k_e), bf16_bytes(&v_e), bf16_bytes(&do_e),
-                    f32_bytes(&ref_lse_e), vec![0u8; sq_e * 4], f32_bytes(&ref_d_e),
+                    f32_bytes(&lse_hi_e), f32_bytes(&lse_tail_e), f32_bytes(&ref_d_e),
                     vec![0u8; sq_e * hd_e * 4], nan_bytes(skv_e * hd_e), nan_bytes(skv_e * hd_e),
                 ],
             );
@@ -15393,6 +15428,7 @@ pub(crate) mod tests {
             assert_eq!((k_pk64.threads_per_block, k_pk64.tmem_columns), (384, 512));
             let tma_pk_q = |buf: usize, rows: usize| ParamVal::Tma4d { buf, batches: 1, rows: rows as u32, heads: 1, cols: hd_p as u32, box_rows: 32, box_cols: 64, elem_bytes: 2 };
             let tma_pk_kv = |buf: usize, rows: usize| ParamVal::Tma4d { buf, batches: 1, rows: rows as u32, heads: 1, cols: hd_p as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 };
+            let (lse_hi_p, lse_tail_p) = split_lse_tail(&ref_lse_p);
             let res_pk64 = run_ptx_grid_3d(
                 &k_pk64.ptx_text,
                 [4, 1, 1],
@@ -15408,7 +15444,7 @@ pub(crate) mod tests {
                 ],
                 vec![
                     bf16_bytes(&q_p), bf16_bytes(&k_p), bf16_bytes(&v_p), bf16_bytes(&do_p),
-                    f32_bytes(&ref_lse_p), vec![0u8; s_p * 4], f32_bytes(&ref_d_p),
+                    f32_bytes(&lse_hi_p), f32_bytes(&lse_tail_p), f32_bytes(&ref_d_p),
                     nan_bytes(s_p * hd_p), nan_bytes(s_p * hd_p),
                 ],
             );
@@ -15431,6 +15467,7 @@ pub(crate) mod tests {
             let (sq_pe, skv_pe, cap_pe) = (128usize, 256usize, 8.0f64);
             let (sc_pe, ref_lse_pe, ref_d_pe, _, ref_dk_pe, ref_dv_pe) =
                 causal_bwd_ref(sq_pe, skv_pe, hd_p, Some(cap_pe), &q_p[..sq_pe * hd_p], &k_p, &v_p, &do_p[..sq_pe * hd_p]);
+            let (lse_hi_pe, lse_tail_pe) = split_lse_tail(&ref_lse_pe);
             let pk64_sc_spec = mk_c7(
                 "rime_c7_pk64_d256_softcap_empty".into(),
                 AttentionDirection::BackwardDkvDq,
@@ -15456,7 +15493,7 @@ pub(crate) mod tests {
                 ],
                 vec![
                     bf16_bytes(&q_p[..sq_pe * hd_p]), bf16_bytes(&k_p), bf16_bytes(&v_p), bf16_bytes(&do_p[..sq_pe * hd_p]),
-                    f32_bytes(&ref_lse_pe), vec![0u8; sq_pe * 4], f32_bytes(&ref_d_pe),
+                    f32_bytes(&lse_hi_pe), f32_bytes(&lse_tail_pe), f32_bytes(&ref_d_pe),
                     nan_bytes(skv_pe * hd_p), nan_bytes(skv_pe * hd_p),
                 ],
             );

@@ -2303,16 +2303,12 @@ fn build_family_plan(
                             ))?
                             .map(Some)
                         };
-                        let two_res = match (dq_res, dkv_res) {
-                            (Ok(dq), Ok(dkv)) => Ok((dq, dkv)),
-                            (Err(e), _) | (_, Err(e)) => Err(e),
-                        };
                         let rank_bw_pair = |tag: &str,
                                             surf: AttentionSurface,
                                             pass_makes: BackwardMakes,
                                             bq: u32,
                                             stages_list: &[u32]|
-                         -> Result<Option<(f64, u32, AttentionLaunchPlan)>, String> {
+                         -> Result<Option<(f64, u32, AttentionLaunchPlan)>, XlaError> {
                             if cluster_pinned
                                 || !matches!(products_facts(facts, dtype).family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
                             {
@@ -2323,7 +2319,6 @@ fn build_family_plan(
                             let swz = req_swizzle.unwrap_or(SwizzleMode::B128);
                             let mut best_p: Option<(f64, u32, AttentionLaunchPlan)> = None;
                             for &st in stages_list {
-                                let mut legalized_st = false;
                                 for &s in &splits {
                                     let cand_surface = AttentionSurface {
                                         gqa_splits: if s > 1 { s } else { 0 },
@@ -2337,7 +2332,6 @@ fn build_family_plan(
                                             return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
                                         }
                                     };
-                                    legalized_st = true;
                                     let pair_plan = planned.to_launch_plan();
                                     let pair_req = AttentionPlanRequest {
                                         requested_block_q: pair_plan.block_q,
@@ -2352,14 +2346,11 @@ fn build_family_plan(
                                         best_p = Some((secs, if s > 1 { s } else { 0 }, pair_plan));
                                     }
                                 }
-                                if legalized_st {
-                                    break;
-                                }
                             }
                             Ok(best_p)
                         };
                         let pair_res = rank_bw_pair("rime_attn_pair_bwd_admit", surface, makes, 128, &[2, 1])?;
-                        let pk64_res = if !surface_two.dq_only {
+                        let pk64_res = if needs_key_walk {
                             rank_bw_pair(
                                 "rime_attn_pk64_bwd_admit",
                                 surface_two,
@@ -2393,21 +2384,27 @@ fn build_family_plan(
                             },
                             Err(err) => decline_reason = Some(format!("Stage 4 prefill attention planner declined: {err:?}")),
                         }
-                        if let Ok(((_, req_dq, plan_dq), dkv_opt)) = two_res {
+                        if let Ok((_, req_dq, plan_dq)) = dq_res {
                             match quote_secs("dQ pass", &req_dq, &plan_dq, 1).and_then(|t_dq| {
-                                let dkv_best = match (&dkv_opt, &pk64_res) {
-                                    (Some((dkv_splits, req_dkv, plan_dkv)), Some((t_pk64, pk_splits, pk_plan))) => {
-                                        let t_1cta = quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits)?;
-                                        if *t_pk64 < t_1cta {
-                                            (*t_pk64, Some((*pk_splits, *pk_plan, true)))
-                                        } else {
-                                            (t_1cta, Some((*dkv_splits, *plan_dkv, false)))
+                                let dkv_best = if !needs_key_walk {
+                                    (0.0, None)
+                                } else {
+                                    let c1 = match &dkv_res {
+                                        Ok(Some((dkv_splits, req_dkv, plan_dkv))) => {
+                                            quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits)
+                                                .map(|t| (t, (*dkv_splits, *plan_dkv, false)))
                                         }
+                                        Ok(None) => Err("Stage 4 prefill attention planner declined: missing dKV pass".into()),
+                                        Err(e) => Err(format!("Stage 4 prefill attention planner declined: {e:?}")),
+                                    };
+                                    match (c1, pk64_res) {
+                                        (Ok((t1, w1)), Some((t2, s2, p2))) => {
+                                            if t2 < t1 { (t2, Some((s2, p2, true))) } else { (t1, Some(w1)) }
+                                        }
+                                        (Ok((t1, w1)), None) => (t1, Some(w1)),
+                                        (Err(_), Some((t2, s2, p2))) => (t2, Some((s2, p2, true))),
+                                        (Err(e), None) => return Err(e),
                                     }
-                                    (Some((dkv_splits, req_dkv, plan_dkv)), None) => {
-                                        (quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits)?, Some((*dkv_splits, *plan_dkv, false)))
-                                    }
-                                    (None, _) => (0.0, None),
                                 };
                                 Ok((t_dq + dkv_best.0, dkv_best.1))
                             }) {
@@ -6960,7 +6957,7 @@ mod tests {
                     if gpu == "B300" && d == 128 {
                         let bl = comp.launches.last().unwrap();
                         assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t Tcgen05KeysFirst");
-                        assert_eq!(bl.shared_memory_bytes, 231_424, "B300 {b}x{s} d128 bwd must emit 231,424 B Tcgen05KeysFirst st=3 ring");
+                        assert_eq!(bl.shared_memory_bytes, 232_448, "B300 {b}x{s} d128 bwd must emit 232,448 B Tcgen05KeysFirst st=3 ring");
                     }
                     if gpu == "B300" && d == 256 {
                         let bl = comp.launches.last().unwrap();

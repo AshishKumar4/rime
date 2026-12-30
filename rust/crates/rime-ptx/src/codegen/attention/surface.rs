@@ -1020,10 +1020,75 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
 /// heads (`AttentionCodegenSpec::packed_heads`) is one group of a key head's query heads, over `(query tiles * groups, B,
 /// Hkv * splits * parts)`, `%r_q_head` its first and `%r_q_row_base` (which the caller set from `%ctaid.x`) its first
 /// query.
-/// Registers used by [`emit_causal_tile_outer_remap`] / [`emit_causal_tile_outer_remap_banded`].
+/// Exact balanced partition of `total_copies` head copies into `num_bands` bands
+/// (`hi_bands` bands of `hi_copies` copies followed by `num_bands - hi_bands` bands of `lo_copies`
+/// copies, matching [`emit_causal_tile_outer_remap_banded`] bit-for-bit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CausalBandPartition {
+    pub hi_bands: u64,
+    pub hi_copies: u64,
+    pub lo_copies: u64,
+}
+
+impl CausalBandPartition {
+    pub(crate) const fn uniform(band_copies: u64) -> Self {
+        Self { hi_bands: 0, hi_copies: band_copies, lo_copies: band_copies }
+    }
+
+    pub(crate) fn scaled(self, mult: u64, total_phys: u64) -> Self {
+        let cap = total_phys.max(1);
+        Self {
+            hi_bands: self.hi_bands,
+            hi_copies: self.hi_copies.saturating_mul(mult).min(cap),
+            lo_copies: self.lo_copies.saturating_mul(mult).min(cap),
+        }
+    }
+}
+
+/// Exact balanced head-band partition matching [`emit_causal_tile_outer_remap_banded`]:
+/// caps `num_bands <= floor(kv_groups / min_k)` when `min_band_ctas > 0` and divides `kv_groups`
+/// across `num_bands` into `rem = kv_groups % num_bands` bands of `(q + 1) * cpk` copies and
+/// `num_bands - rem` bands of `q * cpk` copies (`q = kv_groups / num_bands >= min_k`), so every
+/// band satisfies the wave floor without an undersized trailing band.
+pub(crate) fn balanced_l2_band_partition(
+    params: Option<(u32, u32, u32)>,
+    seq: u32,
+    total_tiles: u64,
+    total_copies: u64,
+) -> CausalBandPartition {
+    let total = total_copies.max(1);
+    let Some((max_rows, copies_per_kv, min_band_ctas)) = params else {
+        return CausalBandPartition::uniform(total);
+    };
+    let cpk = u64::from(copies_per_kv.max(1));
+    let kv_groups = total.div_ceil(cpk).max(1);
+    let l2_k = u64::from((max_rows / seq.max(1)).max(1));
+    let min_k = if min_band_ctas > 0 {
+        u64::from(min_band_ctas).div_ceil(total_tiles.max(1)).clamp(1, kv_groups)
+    } else {
+        1
+    };
+    let band_k = l2_k.max(min_k).min(kv_groups);
+    let l2_bands = kv_groups.div_ceil(band_k).max(1);
+    let max_bands = (kv_groups / min_k).max(1);
+    let num_bands = l2_bands.min(max_bands);
+    let q = kv_groups / num_bands;
+    let rem = kv_groups % num_bands;
+    let lo_copies = q.saturating_mul(cpk).min(total);
+    let hi_copies = if rem > 0 { (q + 1).saturating_mul(cpk).min(total) } else { lo_copies };
+    CausalBandPartition { hi_bands: rem, hi_copies, lo_copies }
+}
+
+/// Registers used by [`emit_causal_tile_outer_remap_banded`].
 pub(super) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
     if active {
-        vec![PtxRegDecl::named(PtxType::U32, &["%r_cg_y", "%r_cg_z", "%r_cg_t0", "%r_cg_t1", "%r_cg_t2", "%r_cg_t3"])]
+        vec![
+            PtxRegDecl::named(
+                PtxType::U32,
+                &["%r_cg_y", "%r_cg_z", "%r_cg_t0", "%r_cg_t1", "%r_cg_t2", "%r_cg_t3", "%r_cg_t4"],
+            ),
+            PtxRegDecl::named(PtxType::Pred, &["%p_cg"]),
+        ]
     } else {
         Vec::new()
     }
@@ -1033,25 +1098,16 @@ pub(super) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
 /// causal tile axis `x` (grouped by `group_x ∈ {1, 2}` to keep cluster/split pairs identical, with
 /// `inner_x >= 1` head-group tiles folded innermost alongside `(y, z)` when `packed_heads > 1`) becomes
 /// outermost (reversed when `reverse_x` for forward/`BackwardDq`, ascending otherwise for KV-stationary
-/// backward), while `(y, z, inner_x)` become innermost (maximizing L2 KV-head sharing across GQA heads
-/// and eliminating causal wave-tail starvation with zero ABI change).
+/// backward), while `(y, z, inner_x)` become innermost (maximizing L2 sharing and eliminating causal
+/// wave-tail starvation with zero ABI change).
+///
+/// Optionally partitions `(y, z, inner_x)` copies into balanced L2-bounded head bands
+/// (`l2_band = Some((seq_reg, max_rows, copies_per_kv, min_band_ctas))`) using runtime `seq_reg`
+/// (`%r_seq_kv` for forward/`BackwardDq`, `%r_seq_q` for KV-stationary backward) so concurrent tiles
+/// within each band keep their shared working set L2-resident while keeping every band at or above
+/// `min_band_ctas` logical tiles when `min_band_ctas > 0` (`[q+1, ..., q]` balanced division).
 ///
 /// Outputs logical tile index (`tile * inner_x + group`) into `dst_x` and logical `(y, z)` into `(%r_cg_y, %r_cg_z)`.
-pub(super) fn emit_causal_tile_outer_remap(
-    body: &mut Vec<String>,
-    group_x: u32,
-    inner_x: u32,
-    reverse_x: bool,
-    dst_x: &str,
-) {
-    emit_causal_tile_outer_remap_banded(body, group_x, inner_x, reverse_x, dst_x, None);
-}
-
-/// Like [`emit_causal_tile_outer_remap`], optionally partitioning `(y, z, inner_x)` copies into
-/// balanced L2-bounded head bands (`l2_band = Some((seq_reg, max_rows, copies_per_kv, min_band_ctas))`)
-/// using runtime `seq_reg` (`%r_seq_kv` for forward/`BackwardDq`, `%r_seq_q` for KV-stationary backward)
-/// so concurrent tiles within each band keep their shared working set L2-resident while keeping at least
-/// `min_band_ctas` logical tiles per band when `min_band_ctas > 0` so waves stay full longest-first.
 pub(super) fn emit_causal_tile_outer_remap_banded(
     body: &mut Vec<String>,
     group_x: u32,
@@ -1088,6 +1144,12 @@ pub(super) fn emit_causal_tile_outer_remap_banded(
     }
     if let Some((seq_reg, max_rows, copies_per_kv, min_band_ctas)) = l2_band {
         let cpk = copies_per_kv.max(1);
+        if cpk == 1 {
+            body.push(format!("mov.u32 %r_cg_y, {dst_x};"));
+        } else {
+            body.push(format!("add.u32 %r_cg_y, {dst_x}, {};", cpk - 1));
+            emit_divide(body, "%r_cg_y", "%r_cg_y", cpk);
+        }
         body.extend([
             format!("max.u32 %r_cg_t3, {seq_reg}, 1;"),
             format!("mov.u32 %r_cg_t2, {};", max_rows.max(1)),
@@ -1097,36 +1159,49 @@ pub(super) fn emit_causal_tile_outer_remap_banded(
         if min_band_ctas > 0 {
             debug_assert_eq!(cpk, 1, "min_band_ctas expects per-copy banding (cpk == 1)");
             body.extend([
-                format!("add.u32 %r_cg_t3, %r_cg_t0, {};", min_band_ctas - 1),
-                "div.u32 %r_cg_t3, %r_cg_t3, %r_cg_t0;".into(),
-                "max.u32 %r_cg_t2, %r_cg_t2, %r_cg_t3;".into(),
+                format!("add.u32 %r_cg_t4, %r_cg_t0, {};", min_band_ctas - 1),
+                "div.u32 %r_cg_t4, %r_cg_t4, %r_cg_t0;".into(),
+                "min.u32 %r_cg_t4, %r_cg_t4, %r_cg_y;".into(),
+                "max.u32 %r_cg_t2, %r_cg_t2, %r_cg_t4;".into(),
             ]);
-        }
-        if cpk == 1 {
-            body.push(format!("mov.u32 %r_cg_y, {dst_x};"));
-        } else {
-            body.push(format!("add.u32 %r_cg_y, {dst_x}, {};", cpk - 1));
-            emit_divide(body, "%r_cg_y", "%r_cg_y", cpk);
         }
         body.extend([
             "min.u32 %r_cg_t2, %r_cg_t2, %r_cg_y;".into(),
             "add.u32 %r_cg_t3, %r_cg_y, %r_cg_t2;".into(),
             "sub.u32 %r_cg_t3, %r_cg_t3, 1;".into(),
             "div.u32 %r_cg_t3, %r_cg_t3, %r_cg_t2;".into(),
-            "add.u32 %r_cg_t2, %r_cg_y, %r_cg_t3;".into(),
-            "sub.u32 %r_cg_t2, %r_cg_t2, 1;".into(),
-            "div.u32 %r_cg_t2, %r_cg_t2, %r_cg_t3;".into(),
         ]);
-        if cpk > 1 {
-            body.push(format!("mul.lo.u32 %r_cg_t2, %r_cg_t2, {cpk};"));
+        if min_band_ctas > 0 {
+            body.extend([
+                "div.u32 %r_cg_t4, %r_cg_y, %r_cg_t4;".into(),
+                "min.u32 %r_cg_t3, %r_cg_t3, %r_cg_t4;".into(),
+            ]);
         }
         body.extend([
-            format!("min.u32 %r_cg_t2, %r_cg_t2, {dst_x};"),
+            "div.u32 %r_cg_t2, %r_cg_y, %r_cg_t3;".into(),
+            "mul.lo.u32 %r_cg_t4, %r_cg_t2, %r_cg_t3;".into(),
+            "sub.u32 %r_cg_t4, %r_cg_y, %r_cg_t4;".into(),
+            "add.u32 %r_cg_t3, %r_cg_t2, 1;".into(),
+        ]);
+        if cpk > 1 {
+            body.extend([
+                format!("mul.lo.u32 %r_cg_t2, %r_cg_t2, {cpk};"),
+                format!("mul.lo.u32 %r_cg_t3, %r_cg_t3, {cpk};"),
+            ]);
+        }
+        body.extend([
+            "mul.lo.u32 %r_cg_y, %r_cg_t3, %r_cg_t0;".into(),
+            "mul.lo.u32 %r_cg_y, %r_cg_y, %r_cg_t4;".into(),
+            "setp.lt.u32 %p_cg, %r_cg_t1, %r_cg_y;".into(),
+            "@!%p_cg sub.u32 %r_cg_t1, %r_cg_t1, %r_cg_y;".into(),
+            "mul.lo.u32 %r_cg_t4, %r_cg_t4, %r_cg_t3;".into(),
+            "selp.u32 %r_cg_t4, 0, %r_cg_t4, %p_cg;".into(),
+            "selp.u32 %r_cg_t2, %r_cg_t3, %r_cg_t2, %p_cg;".into(),
             "mul.lo.u32 %r_cg_t3, %r_cg_t2, %r_cg_t0;".into(),
             "div.u32 %r_cg_y, %r_cg_t1, %r_cg_t3;".into(),
             "mul.lo.u32 %r_cg_t3, %r_cg_y, %r_cg_t3;".into(),
             "sub.u32 %r_cg_t1, %r_cg_t1, %r_cg_t3;".into(),
-            "mul.lo.u32 %r_cg_t3, %r_cg_y, %r_cg_t2;".into(),
+            "mad.lo.u32 %r_cg_t3, %r_cg_y, %r_cg_t2, %r_cg_t4;".into(),
             format!("sub.u32 {dst_x}, {dst_x}, %r_cg_t3;"),
             format!("min.u32 {dst_x}, {dst_x}, %r_cg_t2;"),
             format!("div.u32 %r_cg_y, %r_cg_t1, {dst_x};"),

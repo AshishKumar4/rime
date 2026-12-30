@@ -19,7 +19,8 @@ use rime_facts::work::{
 };
 
 use crate::codegen::attention::{
-    AttentionMask, derive_attention_plan, max_walked_tiles_for_mask, normalize_prefill_swizzle,
+    AttentionMask, CausalBandPartition, derive_attention_plan, max_walked_tiles_for_mask,
+    normalize_prefill_swizzle,
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
@@ -5523,8 +5524,8 @@ fn ampere_bwd_causal_band_heads(n_kv: u64, copies: u64) -> u64 {
 }
 
 /// Derived longest-first causal multi-wave metrics from the actual tile-length distribution `tiles`
-/// emitted in head bands of size `band_heads` (`== copies_per_tile` for global remap, or
-/// [`ampere_bwd_causal_band_heads`] for Ampere KV-stationary backward) across `wave_slots = sms * resident`:
+/// emitted in head bands `bands` (`CausalBandPartition` matching `emit_causal_tile_outer_remap_banded`
+/// or `CausalBandPartition::uniform(ampere_bwd_causal_band_heads(...))`) across `wave_slots = sms * resident`:
 /// - `chain_tiles`: mean per-wave maximum `(tile * scale).div_ceil(turns_div)` across hardware waves;
 /// - `tail_imbalance`: `Some(peak_sm / mean_sm)` (`>= 1.0`) on remapped non-uniform (`max_t > min_t`)
 ///   multi-wave launches under exact greedy min-load SM dispatch in emitted band order (no cutoff).
@@ -5532,7 +5533,7 @@ fn ampere_bwd_causal_band_heads(n_kv: u64, copies: u64) -> u64 {
 fn causal_wave_schedule(
     tiles: &[u64],
     copies_per_tile: u64,
-    band_heads: u64,
+    bands: CausalBandPartition,
     wave_slots: u64,
     sms: u64,
     scale: u64,
@@ -5552,18 +5553,34 @@ fn causal_wave_schedule(
     }
     let mut desc: Vec<u64> = tiles.to_vec();
     desc.sort_unstable_by(|a, b| b.cmp(a));
-    let band_h = band_heads.clamp(1, copies);
-    let band_size = band_h.saturating_mul(n_tiles);
+    let hi_w = bands.hi_copies.clamp(1, copies);
+    let lo_w = bands.lo_copies.clamp(1, copies);
+    let hi_cnt = bands.hi_bands.min(copies / hi_w);
+    let split_copies = hi_cnt.saturating_mul(hi_w);
+    let hi_band_progs = hi_w.saturating_mul(n_tiles);
+    let split_progs = hi_cnt.saturating_mul(hi_band_progs);
+    let lo_band_progs = lo_w.saturating_mul(n_tiles);
+    let locate = |idx: u64| -> (u64, u64, u64) {
+        if idx < split_progs {
+            let b = idx / hi_band_progs;
+            (b, idx % hi_band_progs, hi_w)
+        } else {
+            let adj = idx - split_progs;
+            let b2 = adj / lo_band_progs;
+            let base_c = split_copies.saturating_add(b2.saturating_mul(lo_w));
+            let cur_h = lo_w.min(copies.saturating_sub(base_c)).max(1);
+            (hi_cnt + b2, adj % lo_band_progs, cur_h)
+        }
+    };
     let waves = total_progs.div_ceil(wave_slots);
     let mut sum = 0u128;
     for w in 0..waves {
         let start = w.saturating_mul(wave_slots);
         let end = start.saturating_add(wave_slots).min(total_progs);
-        let start_band = start / band_size;
-        let end_band = (end - 1) / band_size;
+        let (start_band, in_band, cur_h) = locate(start);
+        let (end_band, _, _) = locate(end - 1);
         let wave_max = if start_band == end_band {
-            let cur_h = band_h.min(copies.saturating_sub(start_band.saturating_mul(band_h))).max(1);
-            let tile_idx = ((start % band_size) / cur_h) as usize;
+            let tile_idx = (in_band / cur_h) as usize;
             desc[tile_idx.min(desc.len() - 1)]
         } else {
             // Crossing a band boundary includes the start of the next band (`desc[0] == max_t`).
@@ -5578,13 +5595,15 @@ fn causal_wave_schedule(
             None
         } else {
             let mean_sm = total_work as f64 / sms as f64;
-            let peak = if band_h < copies && band_h <= 4 {
+            let max_band_w = if hi_cnt > 0 { hi_w.max(lo_w) } else { lo_w };
+            let peak = if max_band_w < copies && max_band_w <= 4 {
                 use std::cmp::Reverse;
                 use std::collections::BinaryHeap;
                 let mut heap: BinaryHeap<Reverse<u128>> = (0..sms).map(|_| Reverse(0u128)).collect();
                 let mut rem_heads = copies;
+                let mut band_idx = 0u64;
                 while rem_heads > 0 {
-                    let cur_h = rem_heads.min(band_h);
+                    let cur_h = (if band_idx < hi_cnt { hi_w } else { lo_w }).min(rem_heads);
                     for &t in &desc {
                         let wt = u128::from(t);
                         for _ in 0..cur_h {
@@ -5594,17 +5613,20 @@ fn causal_wave_schedule(
                         }
                     }
                     rem_heads -= cur_h;
+                    band_idx += 1;
                 }
                 heap.into_iter().map(|Reverse(v)| v).max().unwrap_or(0)
             } else {
                 let mut loads = vec![0u128; sms as usize];
                 let mut rem_heads = copies;
+                let mut band_idx = 0u64;
                 while rem_heads > 0 {
-                    let cur_h = rem_heads.min(band_h);
+                    let cur_h = (if band_idx < hi_cnt { hi_w } else { lo_w }).min(rem_heads);
                     for &t in &desc {
                         dispatch_identical_lpt(&mut loads, u128::from(t), cur_h);
                     }
                     rem_heads -= cur_h;
+                    band_idx += 1;
                 }
                 loads.into_iter().max().unwrap_or(0)
             };
@@ -5624,7 +5646,16 @@ fn causal_wave_chain_tiles(
     scale: u64,
     turns_div: u64,
 ) -> f64 {
-    causal_wave_schedule(tiles, copies_per_tile, copies_per_tile, wave_slots, 0, scale, turns_div).0
+    causal_wave_schedule(
+        tiles,
+        copies_per_tile,
+        CausalBandPartition::uniform(copies_per_tile),
+        wave_slots,
+        0,
+        scale,
+        turns_div,
+    )
+    .0
 }
 
 fn normalized_decode_plan(
@@ -5854,7 +5885,7 @@ fn attention_work_with_grid_waves(
     let part_ctas_u32 = forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, value_cols);
     let cta_div_u64 = u64::from(cta_div);
     let logical_copies = (copies_per_tile / cta_div_u64).max(1);
-    let fwd_band_heads = crate::codegen::attention::fwd_causal_l2_band_copies(
+    let fwd_bands = crate::codegen::attention::fwd_causal_l2_bands(
         crate::codegen::attention::fwd_causal_l2_band_params(
             facts.target_sm,
             req.dtype,
@@ -5869,15 +5900,14 @@ fn attention_work_with_grid_waves(
         req.seq_kv,
         logical_copies,
     )
-    .saturating_mul(cta_div_u64)
-    .min(copies_per_tile.max(1));
+    .scaled(cta_div_u64, copies_per_tile);
     let (longest, tail_imbalance) = if is_decode || persistent_batch_ctas > 0 {
         (max_tiles_u64 as f64, None)
     } else {
         causal_wave_schedule(
             &tiles,
             copies_per_tile,
-            fwd_band_heads,
+            fwd_bands,
             wave_slots,
             u64::from(facts.multiprocessors),
             1,
@@ -6279,7 +6309,7 @@ fn backward_attention_work_with_grid(
     surface: AttentionCostSurface,
 ) -> Option<(Work, f64)> {
     let (w, z, _) = backward_attention_work_with_grid_waves(
-        req, plan, grid_z, surface, 0, (0, 0, TargetSm::Sm90a), false, None, false, false, None,
+        req, plan, grid_z, surface, 0, (0, 0, rime_facts::TargetSm::Sm90a), false, None, false, false, None,
     )?;
     Some((w, z))
 }
@@ -6291,7 +6321,7 @@ fn backward_attention_work_with_grid_waves(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
     copies_per_tile: u64,
-    (wave_slots, sms, target_sm): (u64, u64, TargetSm),
+    (wave_slots, sms, target_sm): (u64, u64, rime_facts::TargetSm),
     asym_q_ring: bool,
     keys_first_stages: Option<u32>,
     pair_ws_3wg: bool,
@@ -6326,15 +6356,15 @@ fn backward_attention_work_with_grid_waves(
             plan.value_dim,
             makes.key_grads,
         );
-    let bwd_band_heads = if matches!(
+    let bwd_bands = if matches!(
         plan.family,
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
     ) && !walks_keys
     {
-        ampere_bwd_causal_band_heads(tiles.len() as u64, copies_per_tile)
+        CausalBandPartition::uniform(ampere_bwd_causal_band_heads(tiles.len() as u64, copies_per_tile))
     } else if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma) {
         if walks_keys {
-            crate::codegen::attention::fwd_causal_l2_band_copies(
+            crate::codegen::attention::fwd_causal_l2_bands(
                 crate::codegen::attention::fwd_causal_l2_band_params(
                     target_sm,
                     req.dtype,
@@ -6352,7 +6382,7 @@ fn backward_attention_work_with_grid_waves(
         } else {
             let gx = if plan.uses_cta_group_2 || blackwell_split { 2u32 } else { 1u32 };
             let logical_copies = (copies_per_tile / u64::from(gx)).max(1);
-            crate::codegen::attention::bwd::bwd_causal_l2_band_copies(
+            crate::codegen::attention::bwd::bwd_causal_l2_bands(
                 crate::codegen::attention::bwd::bwd_causal_l2_band_params(
                     target_sm,
                     req.dtype,
@@ -6367,14 +6397,13 @@ fn backward_attention_work_with_grid_waves(
                 tiles.len() as u64,
                 logical_copies,
             )
-            .saturating_mul(u64::from(gx))
-            .min(copies_per_tile.max(1))
+            .scaled(u64::from(gx), copies_per_tile)
         }
     } else {
-        copies_per_tile
+        CausalBandPartition::uniform(copies_per_tile)
     };
     let (longest, tail_imbalance) =
-        causal_wave_schedule(&tiles, copies_per_tile, bwd_band_heads, wave_slots, sms, gqa, 1);
+        causal_wave_schedule(&tiles, copies_per_tile, bwd_bands, wave_slots, sms, gqa, 1);
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let active_heads = if walks_keys {
@@ -6811,14 +6840,14 @@ fn backward_attention_work_with_grid_waves(
     // dedicated Load/MMA roles: each compute WG walks `ceil(tiles_in_wave * gqa / 2)` turns per
     // integral wave maximum while `dV`/`dK` accumulate in TMEM.
     let (chain_products, chain_columns, chain_barriers) = if bw_keys_first {
-        let kf_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_band_heads, wave_slots, 0, gqa, 2).0;
+        let kf_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_bands, wave_slots, 0, gqa, 2).0;
         (
             (2.0 * kf_turns + 3.0) * split_mult,
             kf_turns * (3.0 * block_q) + chain_key_widths,
             kf_turns * chain_walks,
         )
     } else if bw_pair_keys64 {
-        let pk_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_band_heads, wave_slots, 0, gqa, 2).0;
+        let pk_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_bands, wave_slots, 0, gqa, 2).0;
         (
             (2.0 * pk_turns + 2.0) * split_mult,
             pk_turns * (2.0 * block_q) + chain_key_widths,
@@ -14589,10 +14618,12 @@ mod tests {
             attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), split_surf, &sm103)
                 .unwrap().unwrap();
         assert_eq!(split_entries.len(), 2, "gqa_splits=2 emits zero-fill + main");
-        // 32 KV tiles × 16 copies = 512 programs on 148 SMs, L2-banded into [6, 6, 4] copies (<= 48 MiB/band,
-        // >= 148 CTAs/band): exact greedy SM dispatch matches `bwd_causal_l2_band_copies == 6`.
+        // 32 KV tiles × 16 copies = 512 programs on 148 SMs, L2-banded into [6, 5, 5] copies (<= 48 MiB/band,
+        // >= 148 CTAs/band): exact greedy SM dispatch matches `bwd_causal_l2_bands`.
         let split_tiles = prefill_query_tiles(&det_req, 64, 128);
-        let want_split_imb = causal_wave_schedule(&split_tiles, 16, 6, 148, 148, 2, 1).1.unwrap();
+        let want_split_imb = causal_wave_schedule(
+            &split_tiles, 16, CausalBandPartition { hi_bands: 1, hi_copies: 6, lo_copies: 5 }, 148, 148, 2, 1,
+        ).1.unwrap();
         assert!(
             split_imb.is_some_and(|v| (v - want_split_imb).abs() < 1e-6),
             "L2-banded split bwd LPT tail imbalance must match derived {want_split_imb:.6}, got {split_imb:?}",
@@ -14627,8 +14658,8 @@ mod tests {
         let band64: Vec<u64> = (1..=64).collect();
         let bh = ampere_bwd_causal_band_heads(64, 8);
         assert_eq!(bh, 2, "64 KV tiles × 8 heads emits 2-head bands");
-        let (banded_chain, banded_imb) = causal_wave_schedule(&band64, 8, bh, 72, 72, 1, 1);
-        let (global_chain, _) = causal_wave_schedule(&band64, 8, 8, 72, 72, 1, 1);
+        let (banded_chain, banded_imb) = causal_wave_schedule(&band64, 8, CausalBandPartition::uniform(bh), 72, 72, 1, 1);
+        let (global_chain, _) = causal_wave_schedule(&band64, 8, CausalBandPartition::uniform(8), 72, 72, 1, 1);
         assert!((banded_chain - 50.5).abs() < 1e-9, "banded chain={banded_chain}, global={global_chain}");
         assert!((global_chain - 32.5).abs() < 1e-9);
         let mut ref_loads = vec![0u64; 72];
@@ -15132,15 +15163,19 @@ mod tests {
         }
         // Verify B300 forward L2-bounded KV-head banding through real launch pricing (`grid_z=(32, 8)` as
         // `stage4_families` passes): paired `2x8192x256` (`128` physical copies = `64` logical) bands as
-        // `[48, 48, 32]` (NOT `28`), and 1-CTA `2x8192x256` (`64` logical copies) bands as `[24, 24, 16]` (NOT `22`).
-        for (seq, hd, total, want_band) in [(4096u32, 256u32, 32u64, 32u64), (8192, 256, 64, 24), (8192, 128, 64, 32)] {
+        // `[48, 40, 40]` (NOT `28`), and 1-CTA `2x8192x256` (`64` logical copies) bands as `[24, 20, 20]` (NOT `22`).
+        for (seq, hd, total, want_band) in [
+            (4096u32, 256u32, 32u64, CausalBandPartition::uniform(32)),
+            (8192, 256, 64, CausalBandPartition { hi_bands: 1, hi_copies: 24, lo_copies: 20 }),
+            (8192, 128, 64, CausalBandPartition::uniform(32)),
+        ] {
             let bp = crate::codegen::attention::fwd_causal_l2_band_params(
                 TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1,
             );
             assert_eq!(
-                crate::codegen::attention::fwd_causal_l2_band_copies(bp, seq, total),
+                crate::codegen::attention::fwd_causal_l2_bands(bp, seq, total),
                 want_band,
-                "B300 causal fwd S={seq} D={hd} total={total} must band to {want_band}"
+                "B300 causal fwd S={seq} D={hd} total={total} must band to {want_band:?}"
             );
         }
         {
@@ -15185,18 +15220,22 @@ mod tests {
                 &b300_gz_req, &p_pair, (32, 8), AttentionCostSurface::default(), &sm103,
             ).unwrap().unwrap();
             let pair_tiles = prefill_key_tiles(&b300_gz_req, 256, 128);
-            let (want_pair_chain, want_pair_imb) = causal_wave_schedule(&pair_tiles, 128, 48, 148, 148, 1, 1);
-            assert_eq!(pair_launch.entries[0].0.chains[0].barriers, want_pair_chain, "paired 2x8192x256 chain must match [48,48,32]");
-            assert_eq!(pair_launch.tail_imbalance, want_pair_imb, "paired 2x8192x256 must price [48,48,32] physical bands");
+            let (want_pair_chain, want_pair_imb) = causal_wave_schedule(
+                &pair_tiles, 128, CausalBandPartition { hi_bands: 1, hi_copies: 48, lo_copies: 40 }, 148, 148, 1, 1,
+            );
+            assert_eq!(pair_launch.entries[0].0.chains[0].barriers, want_pair_chain, "paired 2x8192x256 chain must match [48,40,40]");
+            assert_eq!(pair_launch.tail_imbalance, want_pair_imb, "paired 2x8192x256 must price [48,40,40] physical bands");
             let single_req = AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 64, ..b300_gz_req };
             let p_single = derive_attention_plan(single_req, sm103).unwrap();
             let single_launch = attention_launch_entries_with_grid_and_balance(
                 &single_req, &p_single, (32, 8), AttentionCostSurface::default(), &sm103,
             ).unwrap().unwrap();
             let single_tiles = prefill_key_tiles(&single_req, 128, 64);
-            let (want_single_chain, want_single_imb) = causal_wave_schedule(&single_tiles, 64, 24, 148, 148, 1, 1);
-            assert_eq!(single_launch.entries[0].0.chains[0].barriers, want_single_chain, "1-CTA grid_z=(32,8) chain must match [24,24,16]");
-            assert_eq!(single_launch.tail_imbalance, want_single_imb, "1-CTA BSHD grid_z=(32,8) 2x8192x256 must price [24,24,16] bands");
+            let (want_single_chain, want_single_imb) = causal_wave_schedule(
+                &single_tiles, 64, CausalBandPartition { hi_bands: 1, hi_copies: 24, lo_copies: 20 }, 148, 148, 1, 1,
+            );
+            assert_eq!(single_launch.entries[0].0.chains[0].barriers, want_single_chain, "1-CTA grid_z=(32,8) chain must match [24,20,20]");
+            assert_eq!(single_launch.tail_imbalance, want_single_imb, "1-CTA BSHD grid_z=(32,8) 2x8192x256 must price [24,20,20] bands");
             for hd in [64u32, 128u32] {
                 let pair512_spec = AttentionCodegenSpec {
                     symbol: format!("bw_pair_512x128_d{hd}"),
@@ -15298,7 +15337,16 @@ mod tests {
             let b_band = crate::codegen::attention::bwd::bwd_causal_l2_band_params(
                 TargetSm::Sm103a, MmaDType::Bf16, 256, 256, false, true, 4, 2,
             );
-            assert_eq!(crate::codegen::attention::bwd::bwd_causal_l2_band_copies(b_band, 8192, 64, 16), 2);
+            assert_eq!(
+                crate::codegen::attention::bwd::bwd_causal_l2_bands(b_band, 8192, 64, 16),
+                CausalBandPartition::uniform(2),
+            );
+            // Wave-floor witness: `16` copies, `32` tiles, floor `148` -> `min_k = 5`, `num_bands = min(4, 3) = 3`
+            // -> balanced `[6, 5, 5]` (every band `>= 5` copies = `160 >= 148` CTAs, never `4`).
+            assert_eq!(
+                crate::codegen::attention::bwd::bwd_causal_l2_bands(Some((20_480, 148)), 4096, 32, 16),
+                CausalBandPartition { hi_bands: 1, hi_copies: 6, lo_copies: 5 },
+            );
         }
     }
 
