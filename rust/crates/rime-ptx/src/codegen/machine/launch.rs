@@ -77,6 +77,8 @@ pub enum ParamVal {
     },
     /// A tensor map with another swizzle than one as wide as its rows, which the others have.
     Swizzled(Box<ParamVal>, TmaSwizzle),
+    /// A rank-4 BSHD tensor map with a packed head box extent (`box_dims[1] = box_heads`).
+    BoxHeads(Box<ParamVal>, u32),
     /// A writable output tensor map (e.g. FP32 `tmap_dq` for `cp.reduce.async.bulk.tensor.add`).
     Writable(Box<ParamVal>),
 }
@@ -212,6 +214,13 @@ fn argument(val: &ParamVal) -> Argument {
                 Argument::Map(TensorMap { swizzle, ..map })
             }
             other => panic!("{other:?} has no swizzle"),
+        },
+        ParamVal::BoxHeads(ref of, box_heads) => match argument(of) {
+            Argument::Map(mut map) => {
+                map.box_dims[1] = *box_heads;
+                Argument::Map(map)
+            }
+            other => panic!("{other:?} has no head box"),
         },
         ParamVal::Writable(ref of) => match argument(of) {
             Argument::Map(map) => Argument::Map(TensorMap { writable: true, ..map }),

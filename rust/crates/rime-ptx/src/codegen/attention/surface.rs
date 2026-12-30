@@ -968,19 +968,23 @@ pub(super) fn causal_grid_remap_registers(active: bool) -> Vec<PtxRegDecl> {
 }
 
 /// Bijectively remaps CUDA's 3D CTA/cluster launch order (`x` innermost, then `y`, then `z`) so the
-/// causal tile axis `x` (grouped by `group_x ∈ {1, 2}` to keep cluster/split pairs identical) becomes
+/// causal tile axis `x` (grouped by `group_x ∈ {1, 2}` to keep cluster/split pairs identical, with
+/// `inner_x >= 1` head-group tiles folded innermost alongside `(y, z)` when `packed_heads > 1`) becomes
 /// outermost (reversed when `reverse_x` for forward/`BackwardDq`, ascending otherwise for KV-stationary
-/// backward), while `(y, z)` become innermost with `z` fastest (maximizing L2 KV-head sharing across GQA
-/// heads and eliminating causal wave-tail starvation with zero ABI change).
+/// backward), while `(y, z, inner_x)` become innermost (maximizing L2 KV-head sharing across GQA heads
+/// and eliminating causal wave-tail starvation with zero ABI change).
 ///
-/// Outputs logical tile index into `dst_x` and logical `(y, z)` coordinates into `(%r_cg_y, %r_cg_z)`.
+/// Outputs logical tile index (`tile * inner_x + group`) into `dst_x` and logical `(y, z)` into `(%r_cg_y, %r_cg_z)`.
 pub(super) fn emit_causal_tile_outer_remap(
     body: &mut Vec<String>,
     group_x: u32,
+    inner_x: u32,
     reverse_x: bool,
     dst_x: &str,
 ) {
     debug_assert!(group_x == 1 || group_x == 2);
+    debug_assert!(inner_x >= 1);
+    debug_assert!(group_x == 1 || inner_x == 1);
     body.push("mov.u32 %r_cg_t0, %nctaid.x;".into());
     if group_x == 2 {
         body.push("shr.u32 %r_cg_t0, %r_cg_t0, 1;".into());
@@ -996,9 +1000,15 @@ pub(super) fn emit_causal_tile_outer_remap(
     if group_x == 2 {
         body.push(format!("shr.u32 {dst_x}, {dst_x}, 1;"));
     }
+    body.push(format!("mad.lo.u32 %r_cg_t1, %r_cg_t1, %r_cg_t0, {dst_x};"));
+    if inner_x > 1 {
+        emit_divide(body, "%r_cg_t0", "%r_cg_t0", inner_x);
+    }
+    body.push(format!("mul.lo.u32 {dst_x}, %r_cg_y, %r_cg_z;"));
+    if inner_x > 1 {
+        body.push(format!("mul.lo.u32 {dst_x}, {dst_x}, {inner_x};"));
+    }
     body.extend([
-        format!("mad.lo.u32 %r_cg_t1, %r_cg_t1, %r_cg_t0, {dst_x};"),
-        format!("mul.lo.u32 {dst_x}, %r_cg_y, %r_cg_z;"),
         format!("div.u32 %r_cg_y, %r_cg_t1, {dst_x};"),
         format!("mul.lo.u32 {dst_x}, %r_cg_y, {dst_x};"),
         format!("sub.u32 %r_cg_t1, %r_cg_t1, {dst_x};"),
@@ -1011,6 +1021,10 @@ pub(super) fn emit_causal_tile_outer_remap(
     } else {
         body.push(format!("mov.u32 {dst_x}, %r_cg_y;"));
     }
+    if inner_x > 1 {
+        emit_div_rem_const(body, ("%r_cg_t1", "%r_cg_t0"), "%r_cg_t1", inner_x);
+        body.push(format!("mad.lo.u32 {dst_x}, {dst_x}, {inner_x}, %r_cg_t0;"));
+    }
     body.extend([
         "div.u32 %r_cg_y, %r_cg_t1, %r_cg_z;".into(),
         "mul.lo.u32 %r_cg_t0, %r_cg_y, %r_cg_z;".into(),
@@ -1019,13 +1033,18 @@ pub(super) fn emit_causal_tile_outer_remap(
 }
 
 pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
-    let b_axis = if spec.swaps_decode_grid() { "%ctaid.x" } else { "%ctaid.y" };
-    emit_forward_heads_on(body, spec, b_axis, "%ctaid.z");
+    let (q_axis, b_axis) = if spec.swaps_decode_grid() {
+        ("%ctaid.y", "%ctaid.x")
+    } else {
+        ("%ctaid.x", "%ctaid.y")
+    };
+    emit_forward_heads_on(body, spec, q_axis, b_axis, "%ctaid.z");
 }
 
 pub(super) fn emit_forward_heads_on(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
+    q_axis: &str,
     b_axis: &str,
     z_axis: &str,
 ) {
@@ -1063,7 +1082,6 @@ pub(super) fn emit_forward_heads_on(
             body.push(format!("div.u32 %r_split, %r_zrest, {parts};"));
         }
     };
-    let q_axis = if spec.swaps_decode_grid() { "%ctaid.y" } else { "%ctaid.x" };
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
             body.push(format!("mov.u32 %r_bid_bh, {b_axis};"));
@@ -1092,16 +1110,27 @@ pub(super) fn emit_forward_heads_on(
                 }
             }
             if packed {
-                // `q_axis` is the tile of queries times the groups of a key head's query heads, plus the group.
+                // `q_axis` is the logical tile of queries times the groups of a key head's query heads, plus the group.
                 let groups = spec.gqa_ratio / spec.packed_heads;
-                body.extend([
-                    format!("mov.u32 %r_q_row_base, {q_axis};"),
-                    format!("rem.u32 %r_q_head, %r_q_row_base, {groups};"),
-                    format!("div.u32 %r_q_row_base, %r_q_row_base, {groups};"),
-                    format!("mul.lo.u32 %r_q_row_base, %r_q_row_base, {};", spec.tile_tokens()),
-                    format!("mul.lo.u32 %r_q_head, %r_q_head, {};", spec.packed_heads),
-                    format!("mad.lo.u32 %r_q_head, %r_kv_head, {}, %r_q_head;", spec.gqa_ratio),
-                ]);
+                let q_reg = if q_axis.starts_with("%ctaid.") {
+                    body.push(format!("mov.u32 %r_q_row_base, {q_axis};"));
+                    "%r_q_row_base"
+                } else {
+                    q_axis
+                };
+                if groups == 1 {
+                    body.extend([
+                        format!("mul.lo.u32 %r_q_row_base, {q_reg}, {};", spec.tile_tokens()),
+                        format!("mul.lo.u32 %r_q_head, %r_kv_head, {};", spec.gqa_ratio),
+                    ]);
+                } else {
+                    emit_div_rem_const(body, ("%r_q_row_base", "%r_q_head"), q_reg, groups);
+                    body.extend([
+                        format!("mul.lo.u32 %r_q_row_base, %r_q_row_base, {};", spec.tile_tokens()),
+                        format!("mul.lo.u32 %r_q_head, %r_q_head, {};", spec.packed_heads),
+                        format!("mad.lo.u32 %r_q_head, %r_kv_head, {}, %r_q_head;", spec.gqa_ratio),
+                    ]);
+                }
             }
             body.push(format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"));
         }

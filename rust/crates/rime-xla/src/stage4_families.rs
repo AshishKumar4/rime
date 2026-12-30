@@ -2292,13 +2292,25 @@ fn build_family_plan(
                                         ..base_pair_req
                                     };
                                     let cost_surface = AttentionCostSurface::from_surface(&cand_surface, dtype, s);
-                                    if let Ok(Some(secs)) = attention_plan_seconds_with_surface(
-                                        &pair_req,
-                                        &pair_plan,
-                                        grid_z,
-                                        cost_surface,
-                                        &facts,
-                                    ) && best_pair.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
+                                    let pair_secs = if !cost_surface.has_spans {
+                                        attention_analytic_seconds_with_grid(
+                                            &pair_req,
+                                            &pair_plan,
+                                            grid_z,
+                                            cost_surface,
+                                            &facts,
+                                        )
+                                    } else {
+                                        attention_plan_seconds_with_surface(
+                                            &pair_req,
+                                            &pair_plan,
+                                            grid_z,
+                                            cost_surface,
+                                            &facts,
+                                        )
+                                    };
+                                    if let Ok(Some(secs)) = pair_secs
+                                        && best_pair.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
                                     {
                                         best_pair = Some((secs, if s > 1 { s } else { 0 }, pair_plan));
                                     }
@@ -2318,14 +2330,18 @@ fn build_family_plan(
                             BlackwellPair { splits: u32, plan: AttentionLaunchPlan },
                         }
                         let base_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
+                        let dense_bw_physics = matches!(
+                            products_facts(facts, dtype).family,
+                            NvidiaIsaFamily::BlackwellTcgen05Tmem
+                        ) && !base_surface.has_spans;
                         let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
-                            match attention_plan_seconds_with_surface(
-                                r,
-                                p,
-                                grid_z,
-                                AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface },
-                                &facts,
-                            ) {
+                            let surf = AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface };
+                            let quoted = if dense_bw_physics {
+                                attention_analytic_seconds_with_grid(r, p, grid_z, surf, &facts)
+                            } else {
+                                attention_plan_seconds_with_surface(r, p, grid_z, surf, &facts)
+                            };
+                            match quoted {
                                 Ok(Some(secs)) => Ok(secs),
                                 Ok(None) => Err(format!("Stage 4 prefill attention planner declined: unpriced {label}")),
                                 Err(err) => Err(format!("Stage 4 prefill attention planner declined: {err:?}")),

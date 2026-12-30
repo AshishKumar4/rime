@@ -6173,10 +6173,27 @@ fn backward_attention_work_with_grid_waves(
     } else {
         1.0
     };
+    // `Tcgen05KeysFirst` runs 2 ping-pong compute WGs (`TURNS=2`) plus dedicated `dQ` and MMA/Load
+    // roles: each compute WG walks half the Q tiles (`kf_turns`), exposing `S^T`/`dP^T`/`dQ^T`
+    // (`3 * block_q` TMEM cols) per turn while `dV`/`dK` accumulate in TMEM asynchronously across turns.
+    let (chain_products, chain_columns, chain_barriers) = if bw_keys_first {
+        let kf_turns = (0.5 * longest).max(1.0_f64.min(longest));
+        (
+            (2.0 * kf_turns + 3.0) * split_mult,
+            kf_turns * (3.0 * block_q) + chain_key_widths,
+            kf_turns * chain_walks,
+        )
+    } else {
+        (
+            longest * mmas_per_step * split_mult,
+            longest * ((if hopper_two_walk { 3.0 } else { 2.0 }) * block_kv + chain_key_widths + dq_widths),
+            longest * chain_walks * bwd_bar_mult,
+        )
+    };
     let waited = Chain {
-        products: longest * mmas_per_step * split_mult,
-        columns: longest * ((if hopper_two_walk { 3.0 } else { 2.0 }) * block_kv + chain_key_widths + dq_widths),
-        barriers: longest * chain_walks * bwd_bar_mult,
+        products: chain_products,
+        columns: chain_columns,
+        barriers: chain_barriers,
         whole_copies: 1.0,
         whole_copy_bytes: held_cta_bytes,
         stores,
@@ -6370,7 +6387,7 @@ fn attention_launch_entries_with_grid(
                         .min(reg_cap)
                         .max(1),
                 );
-                let wave_slots = if packed == 1
+                let wave_slots = if (eff_plan.cluster_ctas == 1 || eff_plan.uses_cta_group_2)
                     && !is_decode
                     && p_ctas == 0
                     && !(matches!(eff_plan.family, NvidiaIsaFamily::AmpereAdaMmaSync) && surface.has_rounds)
@@ -6570,7 +6587,7 @@ fn attention_launch_entries_with_grid(
                         .min(mma_cap)
                         .max(1),
                 );
-                let wave_slots = if packed == 1 && !surface.has_spans && !req.makes.ordered_band {
+                let wave_slots = if !surface.has_spans && !req.makes.ordered_band {
                     u64::from(facts.multiprocessors).saturating_mul(resident as u64)
                 } else {
                     0
@@ -13106,11 +13123,11 @@ mod tests {
                     t_pair * 1e6, t_one * 1e6, t_two * 1e6,
                 );
             } else {
-                // At D=128, unsplit 1-CTA 128x128 (`230,400 B` asymmetric ring, 1x Q/dO L2) beats both
-                // 2-CTA pair (`2x` Q/dO L2) and 2-pass (`dQ` + `dKV`).
+                // At D=128, 1-CTA `Tcgen05KeysFirst` (`64x128 st=3`, `1x` Q/dO L2, zero `P` SMEM, TMA bulk `dQ`)
+                // beats both 2-CTA pair (`2x` Q/dO L2) and 2-pass (`dQ` + `dKV`).
                 assert!(
                     t_one < t_pair && t_one < t_two,
-                    "sm103a D=128 expected 1-CTA unsplit ({:.1} us) < pair ({:.1} us) and 2-pass ({:.1} us)",
+                    "sm103a D=128 expected 1-CTA KeysFirst ({:.1} us) < pair ({:.1} us) and 2-pass ({:.1} us)",
                     t_one * 1e6, t_pair * 1e6, t_two * 1e6,
                 );
             }
@@ -13358,6 +13375,33 @@ mod tests {
         .unwrap();
         let fwd_ctas = grid_ctas(&pk_fwd_planned.formal_abi, &[1, 16, 32, 128]);
         assert_eq!((pk_fwd_entries[0].1.0, fwd_ctas), (4, 4), "packed Fwd B=1 Hq=32 Hkv=4 S=16 bq=128 pk=8 must price 4 CTAs");
+        // Packed causal forward (`packed_heads=8` and `packed_heads=4` `groups=2`) receives global longest-first
+        // wave-tail remapping (`chains[0].barriers < max_tiles`) matching `can_causal_fwd_grid_remap`.
+        for pk in [8u32, 4u32] {
+            let pk_long_plan = AttentionLaunchPlan { gqa_packed_q: true, gqa_group_tile: pk, ..pk_fwd_plan };
+            let pk_long_req = AttentionPlanRequest {
+                batch: 2,
+                seq_q: 4096,
+                seq_kv: 4096,
+                mask: AttentionMask::Causal,
+                ..pk_fwd_req
+            };
+            let pk_long_entries = attention_launch_entries_with_grid(
+                &pk_long_req,
+                &pk_long_plan,
+                (1, 1),
+                AttentionCostSurface::from_surface(&pk_fwd_spec.surface, MmaDType::Bf16, 1),
+                &sm103,
+            )
+            .unwrap()
+            .unwrap();
+            let max_tiles = f64::from(4096u32 / pk_long_plan.block_kv);
+            assert!(
+                pk_long_entries[0].0.chains[0].barriers < 0.7 * max_tiles,
+                "packed causal fwd pk={pk} must price remapped wave chains ({} vs max {max_tiles})",
+                pk_long_entries[0].0.chains[0].barriers,
+            );
+        }
 
         let pk_dq_spec = AttentionCodegenSpec {
             symbol: "packed_prefill_dq_cost".into(),
