@@ -671,14 +671,39 @@ jobs:
               assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
               assert any(want in n for n in names) and not any(forbid in n for n in names), names
 
-          # With both DSOs holding the same fingerprint, bare fingerprint-only lookup must refuse
-          # instead of returning a sibling DSO's plan.
+          # With both DSOs holding the same fingerprint (1 alpha + 1 beta), bare fingerprint-only
+          # lookup must refuse instead of returning a sibling DSO's plan.
           try:
               rime.memory_plan(_FpOnly(shared_fp))
           except ValueError:
               pass
           else:
               raise AssertionError("ambiguous cross-DSO fingerprint lookup must not return a sibling plan")
+
+          # Add a second live executable on alpha with the same fingerprint (2 alpha + 1 beta):
+          # alpha is now locally ambiguous (`Ambiguous`) while beta has a single match (`Unique`);
+          # bare fingerprint-only lookup must STILL refuse instead of returning beta, while each
+          # executable's exact plan ID resolves its own origin.
+          @jax.jit
+          def fn_alpha_two(x):
+              with jax.named_scope("alpha_second"):
+                  return x + 3.0
+
+          c_a2 = fn_alpha_two.lower(
+              jax.ShapeDtypeStruct((8,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(topo_a.devices[0]))
+          ).compile()
+          id_a2 = c_a2.runtime_executable().cost_analysis()[rime.MEMORY_PLAN_ID_COST_ANALYSIS_KEY]
+          assert id_a2.rsplit(":", 1)[1] == shared_fp and id_a2 not in (id_a, id_b), (id_a, id_a2, id_b)
+          try:
+              rime.memory_plan(_FpOnly(shared_fp))
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("2-alpha + 1-beta ambiguous fingerprint must not return beta")
+          names_a2 = plan_names(rime.memory_plan(c_a2))
+          assert any("alpha_second" in n for n in names_a2) and not any("beta_only" in n for n in names_a2), names_a2
+          names_b_again = plan_names(rime.memory_plan(c_b))
+          assert any("beta_only" in n for n in names_b_again) and not any("alpha_" in n for n in names_b_again), names_b_again
           print("PJRT_RENAMED_PLUGIN_PLAN_OK")
           PY
           rm -rf "$custom_dir"

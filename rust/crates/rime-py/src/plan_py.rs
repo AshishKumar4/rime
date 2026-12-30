@@ -11,6 +11,7 @@ use crate::errors::val_err;
 
 #[cfg(target_os = "linux")]
 mod live_plugin_plan {
+    use rime_pjrt::plan::LivePlanLookup;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
     const RTLD_LAZY: c_int = 1;
@@ -23,6 +24,7 @@ mod live_plugin_plan {
     }
 
     type IterateCb = unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int;
+    type LookupPlanFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> u8;
     type GetPlanFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> bool;
     type FreePlanFn = unsafe extern "C" fn(*mut u8, usize);
 
@@ -66,33 +68,53 @@ mod live_plugin_plan {
         paths
     }
 
-    fn lookup_in_handle(handle: *mut c_void, key: &str) -> Option<Vec<u8>> {
-        // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
-        let get_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_bytes".as_ptr()) };
+    fn lookup_in_handle(handle: *mut c_void, key: &str) -> LivePlanLookup {
         // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
         let free_sym = unsafe { dlsym(handle, c"rime_pjrt_free_memory_plan_bytes".as_ptr()) };
-        if get_sym.is_null() || free_sym.is_null() {
-            return None;
+        if free_sym.is_null() {
+            return LivePlanLookup::Missing;
         }
-        // SAFETY: symbols are exported by `rime_pjrt::export_memory_plan_abi!` with these exact signatures.
-        let get: GetPlanFn = unsafe { std::mem::transmute(get_sym) };
-        // SAFETY: symbols are exported by `rime_pjrt::export_memory_plan_abi!` with these exact signatures.
+        // SAFETY: symbol is exported by `rime_pjrt::export_memory_plan_abi!` with this exact signature.
         let free: FreePlanFn = unsafe { std::mem::transmute(free_sym) };
         let mut ptr = std::ptr::null_mut();
         let mut len = 0usize;
-        // SAFETY: `key` is a valid UTF-8 byte slice and `ptr`/`len` are valid out-pointers.
-        if !unsafe { get(key.as_ptr(), key.len(), &raw mut ptr, &raw mut len) } {
-            return None;
-        }
-        let bytes = if len == 0 {
-            Vec::new()
+        // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
+        let lookup_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_lookup".as_ptr()) };
+        let status = if !lookup_sym.is_null() {
+            // SAFETY: symbol is exported by `rime_pjrt::export_memory_plan_abi!` with this exact signature.
+            let lookup: LookupPlanFn = unsafe { std::mem::transmute(lookup_sym) };
+            // SAFETY: `key` is a valid UTF-8 byte slice and `ptr`/`len` are valid out-pointers.
+            unsafe { lookup(key.as_ptr(), key.len(), &raw mut ptr, &raw mut len) }
         } else {
-            // SAFETY: `get` wrote a valid allocation of `len` bytes into `ptr`.
-            unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+            // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
+            let get_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_bytes".as_ptr()) };
+            if get_sym.is_null() {
+                return LivePlanLookup::Missing;
+            }
+            // SAFETY: symbol is exported by `rime_pjrt::export_memory_plan_abi!` with this exact signature.
+            let get: GetPlanFn = unsafe { std::mem::transmute(get_sym) };
+            // SAFETY: `key` is a valid UTF-8 byte slice and `ptr`/`len` are valid out-pointers.
+            if unsafe { get(key.as_ptr(), key.len(), &raw mut ptr, &raw mut len) } {
+                rime_pjrt::MEMORY_PLAN_LOOKUP_UNIQUE
+            } else {
+                rime_pjrt::MEMORY_PLAN_LOOKUP_MISSING
+            }
         };
-        // SAFETY: `ptr` and `len` came directly from the matching `get` call in this DSO.
-        unsafe { free(ptr, len) };
-        Some(bytes)
+        match status {
+            rime_pjrt::MEMORY_PLAN_LOOKUP_UNIQUE => {
+                let bytes = if len == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: `lookup`/`get` wrote a valid allocation of `len` bytes into `ptr`.
+                    unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+                };
+                // SAFETY: `ptr` and `len` came directly from the matching call in this DSO.
+                unsafe { free(ptr, len) };
+                LivePlanLookup::Unique(bytes)
+            }
+            rime_pjrt::MEMORY_PLAN_LOOKUP_AMBIGUOUS => LivePlanLookup::Ambiguous,
+            _ => LivePlanLookup::Missing,
+        }
     }
 
     /// Visits every distinct already-loaded DSO handle across `paths` (deduplicated by `dlopen`
@@ -129,37 +151,47 @@ mod live_plugin_plan {
     /// `preferred_paths` first and falling back to all loaded DSOs by exported symbol.
     pub(super) fn lookup_by_id(id: &str, preferred_paths: &[CString]) -> Option<Vec<u8>> {
         let mut seen = Vec::new();
-        let mut found = None;
-        visit_loaded_handles(preferred_paths.iter().cloned(), &mut seen, |handle| {
-            found = lookup_in_handle(handle, id);
-            found.is_none()
-        });
-        if found.is_some() {
-            return found;
-        }
-        visit_loaded_handles(loaded_dso_paths(), &mut seen, |handle| {
-            found = lookup_in_handle(handle, id);
-            found.is_none()
-        });
-        found
+        let search = |paths: Vec<CString>, seen: &mut Vec<usize>| {
+            let mut found = None;
+            visit_loaded_handles(paths, seen, |handle| {
+                if let LivePlanLookup::Unique(bytes) = lookup_in_handle(handle, id) {
+                    found = Some(bytes);
+                    return false;
+                }
+                true
+            });
+            found
+        };
+        search(preferred_paths.to_vec(), &mut seen).or_else(|| search(loaded_dso_paths(), &mut seen))
     }
 
     /// Looks up a plan by `compiled.fingerprint` across all distinct loaded DSOs, returning
-    /// `Some` only when at most one registry in the entire process (including `local_match`)
-    /// matches `fp`. Ambiguous cross-DSO matches return `None`.
-    pub(super) fn lookup_unique_fingerprint(fp: &str, local_match: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    /// `Some` only when exactly one live executable in the entire process (including `local_lookup`)
+    /// matches `fp`. Local or cross-DSO ambiguity immediately returns `None`.
+    pub(super) fn lookup_unique_fingerprint(fp: &str, local_lookup: LivePlanLookup) -> Option<Vec<u8>> {
+        let mut found = match local_lookup {
+            LivePlanLookup::Missing => None,
+            LivePlanLookup::Unique(bytes) => Some(bytes),
+            LivePlanLookup::Ambiguous => return None,
+        };
         let mut seen = Vec::new();
-        let mut found = local_match;
         let mut ambiguous = false;
         visit_loaded_handles(loaded_dso_paths(), &mut seen, |handle| {
-            if let Some(bytes) = lookup_in_handle(handle, fp) {
-                if found.is_some() {
+            match lookup_in_handle(handle, fp) {
+                LivePlanLookup::Missing => true,
+                LivePlanLookup::Ambiguous => {
                     ambiguous = true;
-                    return false;
+                    false
                 }
-                found = Some(bytes);
+                LivePlanLookup::Unique(bytes) => {
+                    if found.is_some() {
+                        ambiguous = true;
+                        return false;
+                    }
+                    found = Some(bytes);
+                    true
+                }
             }
-            true
         });
         (!ambiguous).then_some(found).flatten()
     }
@@ -167,14 +199,18 @@ mod live_plugin_plan {
 
 #[cfg(not(target_os = "linux"))]
 mod live_plugin_plan {
+    use rime_pjrt::plan::LivePlanLookup;
     use std::ffi::CString;
 
     pub(super) fn lookup_by_id(_id: &str, _preferred_paths: &[CString]) -> Option<Vec<u8>> {
         None
     }
 
-    pub(super) fn lookup_unique_fingerprint(_fp: &str, local_match: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        local_match
+    pub(super) fn lookup_unique_fingerprint(_fp: &str, local_lookup: LivePlanLookup) -> Option<Vec<u8>> {
+        match local_lookup {
+            LivePlanLookup::Unique(bytes) => Some(bytes),
+            LivePlanLookup::Missing | LivePlanLookup::Ambiguous => None,
+        }
     }
 }
 
@@ -286,7 +322,7 @@ fn lookup_live_memory_plan_by_id(
 }
 
 fn lookup_live_memory_plan_by_fingerprint(fp: &str) -> Option<Result<rime_pjrt::plan::Plan, String>> {
-    let local = rime_pjrt::plan::live_plan_bytes(fp);
+    let local = rime_pjrt::plan::lookup_live_plan_bytes(fp);
     let raw = live_plugin_plan::lookup_unique_fingerprint(fp, local)?;
     Some(rime_pjrt::plan::decode_report_bytes(&raw).map_err(|why| why.message))
 }

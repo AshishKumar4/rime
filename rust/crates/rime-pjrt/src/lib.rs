@@ -49,14 +49,30 @@ mod simplify;
 mod spaces;
 pub mod sharding;
 
-pub use abi::{Api, Plugin, TopologyInfo, Value, api, free_memory_plan_bytes, layout, memory_plan_bytes};
+pub use abi::{
+    Api, MEMORY_PLAN_LOOKUP_AMBIGUOUS, MEMORY_PLAN_LOOKUP_MISSING, MEMORY_PLAN_LOOKUP_UNIQUE, Plugin, TopologyInfo,
+    Value, api, free_memory_plan_bytes, layout, memory_plan_bytes, memory_plan_lookup,
+};
 
-/// Exports the native `rime_pjrt_memory_plan_bytes` / `rime_pjrt_free_memory_plan_bytes` C-ABI
-/// hooks from a PJRT plugin cdylib so `rime.memory_plan` fetches compact binary plans on demand
-/// without forcing `PJRT_Executable_GetCostAnalysis` to construct or base64-encode plans.
+/// Exports the native `rime_pjrt_memory_plan_lookup` / `rime_pjrt_memory_plan_bytes` /
+/// `rime_pjrt_free_memory_plan_bytes` C-ABI hooks from a PJRT plugin cdylib so `rime.memory_plan`
+/// fetches compact binary plans on demand without forcing `PJRT_Executable_GetCostAnalysis` to
+/// construct or base64-encode plans.
 #[macro_export]
 macro_rules! export_memory_plan_abi {
     () => {
+        #[allow(unsafe_code)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn rime_pjrt_memory_plan_lookup(
+            id: *const u8,
+            id_len: usize,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> u8 {
+            // SAFETY: delegates pointer contract unchanged to `rime_pjrt::memory_plan_lookup`.
+            unsafe { $crate::memory_plan_lookup(id, id_len, out_ptr, out_len) }
+        }
+
         #[allow(unsafe_code)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn rime_pjrt_memory_plan_bytes(

@@ -1670,9 +1670,14 @@ mod tests {
             ("later WGMMA register-A reads in-flight accumulator", wgmma_case(&[
                 mma_g0, commit, mma_read_acc, commit, wait0,
             ])),
+            ("missing wait_group across CFG join leaves PV accumulator in flight", overlapped_join(false)),
         ] {
             assert!(audit(&body).is_err(), "{defect}");
         }
+        // Directly exercise `check_wgmma_async_hazards` on CFG branch-around-wait, loop back-edge,
+        // and Hopper overlapped-join fixtures so an earlier pass cannot mask dataflow behavior.
+        let parse_stmts = |ops: &[&str]| crate::codegen::inst::parse_ptx_body(ops).expect("valid PTX body");
+        assert_eq!(check_wgmma_async_hazards(&parse_stmts(&overlapped_join(true))), Ok(()));
         for (defect, body) in [
             ("branch skipping wait_group leaves accumulator in flight at join", wgmma_case(&[
                 mma_g0,
@@ -1706,11 +1711,7 @@ mod tests {
                 wait0,
             ])),
         ] {
-            let err = audit(&body).expect_err(defect);
-            assert!(
-                err.contains("before wgmma.wait_group"),
-                "{defect}: expected WGMMA dataflow hazard, got: {err}"
-            );
+            assert!(check_wgmma_async_hazards(&parse_stmts(&body)).is_err(), "{defect}");
         }
         assert!(audit_with(ws_dirs, &[split, consumer, producer, "ret;"]).is_err(), "register budgets rejoin");
     }
