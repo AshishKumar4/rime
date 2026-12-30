@@ -16,8 +16,8 @@
 
 use rime_facts::TargetSm;
 use rime_schedule::ir::{
-    KernelSchedule, MemorySpace, ScalarDType, ScheduleAccessPlan, ScheduleOp, TpuCapabilities,
-    validate_schedule_op_contracts,
+    KernelSchedule, MemorySpace, ScalarDType, ScheduleAccessPlan, ScheduleContractError,
+    ScheduleOp, TpuCapabilities, validate_schedule_op_contracts,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
 
@@ -29,7 +29,7 @@ pub enum TpuVerifyError {
     #[error("schedule verification failed: {0:?}")]
     ScheduleVerify(VerifyFailure),
     #[error("schedule op contract invalid: {0}")]
-    OpContract(String),
+    OpContract(ScheduleContractError),
     #[error("unsupported TPU memory space {space:?} on view {view_id}")]
     UnsupportedMemorySpace { view_id: u32, space: MemorySpace },
     #[error("unsupported schedule operation `{op}` on TPU Mosaic backend")]

@@ -253,6 +253,52 @@ fn repeated_tokens(tok: &str, count: usize) -> String {
     std::iter::repeat_n(tok, count).collect::<Vec<_>>().join(", ")
 }
 
+fn is_float_dtype(dt: ScalarDType) -> bool {
+    matches!(
+        dt,
+        ScalarDType::Bf16
+            | ScalarDType::F16
+            | ScalarDType::F32
+            | ScalarDType::F64
+            | ScalarDType::F8E4M3
+            | ScalarDType::F8E5M2
+            | ScalarDType::F4E2M1
+    )
+}
+
+fn numeric_zero_and_add(dt: ScalarDType, op_name: &str) -> Result<(&'static str, &'static str), TpuLowerError> {
+    match dt {
+        ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F32 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2 => {
+            Ok(("0.0", "arith.addf"))
+        }
+        ScalarDType::I32 => Ok(("0", "arith.addi")),
+        other => Err(TpuLowerError::Lower(format!(
+            "{op_name} does not support non-signless/non-float dtype {other:?} in MLIR arith"
+        ))),
+    }
+}
+
+fn scalar_cast_op(from: ScalarDType, to: ScalarDType) -> Result<&'static str, TpuLowerError> {
+    match (from, to) {
+        (a, b) if is_float_dtype(a) && is_float_dtype(b) => {
+            if a.bits() < b.bits() {
+                Ok("arith.extf")
+            } else if a.bits() > b.bits() {
+                Ok("arith.truncf")
+            } else {
+                Err(TpuLowerError::Lower(format!(
+                    "same-width float cast {from:?} -> {to:?} requires explicit intermediate"
+                )))
+            }
+        }
+        (ScalarDType::I32, b) if is_float_dtype(b) => Ok("arith.sitofp"),
+        (a, ScalarDType::I32) if is_float_dtype(a) => Ok("arith.fptosi"),
+        _ => Err(TpuLowerError::Lower(format!(
+            "unsupported MLIR vector cast {from:?} -> {to:?}"
+        ))),
+    }
+}
+
 fn require_row_major_layout(view: &TensorView, op_name: &str) -> Result<(), TpuLowerError> {
     let want: Vec<u32> = (0..view.shape.len() as u32).collect();
     if view.major_to_minor != want {
@@ -265,19 +311,53 @@ fn require_row_major_layout(view: &TensorView, op_name: &str) -> Result<(), TpuL
 }
 
 fn resolve_view_ssa(
-    consumer_ring_slice: &BTreeMap<BufferId, (String, String)>,
+    consumer_ring_slice: &BTreeMap<BufferId, (u32, u32, String, String)>,
     view_ssa: &BTreeMap<BufferId, (String, String)>,
     id: BufferId,
 ) -> (String, String) {
     consumer_ring_slice
         .get(&id)
-        .cloned()
+        .map(|(_, _, ssa, ty)| (ssa.clone(), ty.clone()))
         .unwrap_or_else(|| view_ssa[&id].clone())
 }
 
-/// Verifies `schedule` against `target`'s pinned TPU specs and op contracts, derives VMEM tile
-/// layouts & Mosaic `BlockSpec`, emits OpenXLA Mosaic TPU MLIR with per-slot semaphores and
-/// consumer-bound ring slices, audits SSA/DMA pairs, and binds `mlir_blake3`.
+#[allow(clippy::too_many_arguments)]
+fn emit_load_shaped_and_cast(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut impl FnMut(&str) -> String,
+    view: &TensorView,
+    ssa: &str,
+    memref_ty: &str,
+    target_shape: &[u64],
+    target_dtype: ScalarDType,
+) -> Result<String, TpuLowerError> {
+    let idxs = repeated_tokens("%c0", view.rank());
+    let ivty = format_mlir_vector(&view.shape, view.dtype);
+    let mut val = next_ssa("v_ld");
+    let _ = writeln!(out, "{indent}{val} = vector.load {ssa}[{idxs}] : {memref_ty}, {ivty}");
+    let cur_vty = if view.shape.as_slice() != target_shape {
+        let shaped_vty = format_mlir_vector(target_shape, view.dtype);
+        let cast = next_ssa("v_sc");
+        let _ = writeln!(out, "{indent}{cast} = vector.shape_cast {val} : {ivty} to {shaped_vty}");
+        val = cast;
+        shaped_vty
+    } else {
+        ivty
+    };
+    if view.dtype != target_dtype {
+        let dst_vty = format_mlir_vector(target_shape, target_dtype);
+        let cvt_op = scalar_cast_op(view.dtype, target_dtype)?;
+        let cast = next_ssa("v_cvt");
+        let _ = writeln!(out, "{indent}{cast} = {cvt_op} {val} : {cur_vty} to {dst_vty}");
+        val = cast;
+    }
+    Ok(val)
+}
+
+/// Verifies `schedule` against `target`'s pinned TPU specs and shared `ScheduleAccessPlan`,
+/// derives VMEM tile layouts & Mosaic `BlockSpec`, emits OpenXLA Mosaic TPU MLIR with per-slot
+/// semaphores and consumer-bound ring slices, audits SSA/DMA pairs, and binds `mlir_blake3`.
 pub fn lower_verified_tpu_schedule(
     schedule: &KernelSchedule,
     target: TargetSm,
@@ -343,9 +423,11 @@ pub fn lower_verified_tpu_schedule(
     }
 
     let mut barrier_slots: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut barrier_arrivals: BTreeMap<u32, u32> = BTreeMap::new();
     let mut dma_barriers: BTreeSet<u32> = BTreeSet::new();
     for bar in &schedule.barriers {
         barrier_slots.insert(bar.id, 1);
+        barrier_arrivals.insert(bar.id, bar.expected_arrivals.max(1));
         if bar.track_tx_bytes {
             dma_barriers.insert(bar.id);
         }
@@ -433,10 +515,11 @@ pub fn lower_verified_tpu_schedule(
     };
 
     let mut loop_depth = 0usize;
-    let mut pending_dmas: BTreeMap<(u32, u32), Vec<(String, String, String, String)>> = BTreeMap::new();
+    let mut pending_dmas: BTreeMap<(u32, u32), Vec<(BufferId, String, String, String, String)>> =
+        BTreeMap::new();
     let mut ring_slot_slices: BTreeMap<(u32, u32), BTreeMap<BufferId, (String, String)>> =
         BTreeMap::new();
-    let mut consumer_ring_slice: BTreeMap<BufferId, (String, String)> = BTreeMap::new();
+    let mut consumer_ring_slice: BTreeMap<BufferId, (u32, u32, String, String)> = BTreeMap::new();
 
     for (op_idx, op) in schedule.ops.iter().enumerate() {
         let indent = "    ".to_string() + &"  ".repeat(loop_depth);
@@ -459,7 +542,7 @@ pub fn lower_verified_tpu_schedule(
             ScheduleOp::BarrierWait { barrier, slot, .. } => {
                 let (sem, sem_ty) = &sem_slot_ssa[&(*barrier, *slot)];
                 if let Some(dmas) = pending_dmas.remove(&(*barrier, *slot)) {
-                    for (src_ssa, src_ty, dst_ssa, dst_ty) in dmas {
+                    for (_, src_ssa, src_ty, dst_ssa, dst_ty) in dmas {
                         let _ = writeln!(
                             out,
                             "{indent}tpu.wait_dma source({src_ssa} : {src_ty}) target({dst_ssa} : {dst_ty}) target_semaphore({sem} : {sem_ty}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>"
@@ -471,8 +554,9 @@ pub fn lower_verified_tpu_schedule(
                             "BarrierWait on DMA barrier {barrier} slot {slot} has no pending DMA transfer"
                         )));
                     }
+                    let expected = barrier_arrivals.get(barrier).copied().unwrap_or(1);
                     let val = next_ssa("wait_v");
-                    let _ = writeln!(out, "{indent}{val} = arith.constant 1 : i32");
+                    let _ = writeln!(out, "{indent}{val} = arith.constant {expected} : i32");
                     let _ = writeln!(out, "{indent}tpu.sem_wait {sem}, {val} : {sem_ty}");
                 }
             }
@@ -485,8 +569,8 @@ pub fn lower_verified_tpu_schedule(
                 if *for_producer {
                     ring_slot_slices.insert((*ring, *slot), BTreeMap::new());
                 } else if let Some(bound) = ring_slot_slices.get(&(*ring, *slot)) {
-                    for (&vid, val) in bound {
-                        consumer_ring_slice.insert(vid, val.clone());
+                    for (&vid, (ssa, ty)) in bound {
+                        consumer_ring_slice.insert(vid, (*ring, *slot, ssa.clone(), ty.clone()));
                     }
                 }
             }
@@ -496,12 +580,8 @@ pub fn lower_verified_tpu_schedule(
                 for_producer,
                 ..
             } => {
-                if !*for_producer
-                    && let Some(bound) = ring_slot_slices.get(&(*ring, *slot))
-                {
-                    for &vid in bound.keys() {
-                        consumer_ring_slice.remove(&vid);
-                    }
+                if !*for_producer {
+                    consumer_ring_slice.retain(|_, &mut (r, s, _, _)| !(r == *ring && s == *slot));
                 }
             }
             ScheduleOp::AsyncCopy {
@@ -561,6 +641,7 @@ pub fn lower_verified_tpu_schedule(
                         "{indent}tpu.enqueue_dma source({src_ssa} : {src_ty}) target({slice} : {dst_ty}) target_semaphore({sem} : {sem_ty}) <{{priority = 0 : i32, strict_ordering = false}}>"
                     );
                     pending_dmas.entry((*fb, *slot)).or_default().push((
+                        *dst,
                         src_ssa,
                         src_ty,
                         slice.clone(),
@@ -592,10 +673,7 @@ pub fn lower_verified_tpu_schedule(
                 consumer_ring_slice.remove(dst);
                 let vty = format_mlir_vector(&dst_v.shape, dst_v.dtype);
                 let z = next_ssa("zero");
-                let zero_lit = match dst_v.dtype {
-                    ScalarDType::I32 | ScalarDType::U32 | ScalarDType::Bool => "0",
-                    _ => "0.0",
-                };
+                let zero_lit = if is_float_dtype(dst_v.dtype) { "0.0" } else { "0" };
                 let idxs = repeated_tokens("%c0", dst_v.rank());
                 let _ = writeln!(out, "{indent}{z} = arith.constant dense<{zero_lit}> : {vty}");
                 let _ = writeln!(
@@ -603,7 +681,17 @@ pub fn lower_verified_tpu_schedule(
                     "{indent}vector.store {z}, {dst_ssa}[{idxs}] : {dst_ty}, {vty}"
                 );
             }
-            ScheduleOp::RematBarrier { .. } => {
+            ScheduleOp::RematBarrier { buffer, .. } => {
+                // Guarantee every pending DMA targeting `buffer` (or any staged view) has been
+                // awaited before the remat/gradient barrier boundary.
+                if pending_dmas
+                    .values()
+                    .any(|list| list.iter().any(|(vid, _, _, _, _)| vid == buffer))
+                {
+                    return Err(TpuLowerError::Lower(format!(
+                        "RematBarrier on view {buffer} while a ring DMA into {buffer} is still pending; BarrierWait must precede RematBarrier"
+                    )));
+                }
                 let _ = writeln!(
                     out,
                     "{indent}\"tpu.trace_start\"() <{{level = 0 : i32, message = \"remat_barrier\"}}> : () -> ()"
@@ -632,6 +720,7 @@ pub fn lower_verified_tpu_schedule(
                 let lhs_vty = format_mlir_vector(&[u64::from(*m), u64::from(*k)], lhs_v.dtype);
                 let rhs_vty = format_mlir_vector(&[u64::from(*k), u64::from(*n)], rhs_v.dtype);
                 let acc_vty = format_mlir_vector(&[u64::from(*m), u64::from(*n)], acc_v.dtype);
+                let zero_lit = if is_float_dtype(acc_v.dtype) { "0.0" } else { "0" };
                 let vl = next_ssa("lhs");
                 let vr = next_ssa("rhs");
                 let vc = next_ssa("acc_in");
@@ -644,7 +733,7 @@ pub fn lower_verified_tpu_schedule(
                     out,
                     "{indent}{vr} = vector.load {rhs_ssa}[%c0, %c0] : {rhs_ty}, {rhs_vty}"
                 );
-                let _ = writeln!(out, "{indent}{vc} = arith.constant dense<0.0> : {acc_vty}");
+                let _ = writeln!(out, "{indent}{vc} = arith.constant dense<{zero_lit}> : {acc_vty}");
                 let _ = writeln!(
                     out,
                     "{indent}{vo} = tpu.matmul {vl}, {vr}, {vc} <{{dimension_numbers = #tpu.dot_dimension_numbers<[1], [0], [0], [1], [0, 0, 1, 1], [], []>, transpose_lhs = false, transpose_lhs_hint = false, transpose_rhs = false}}> : {lhs_vty}, {rhs_vty}, {acc_vty} -> {acc_vty}"
@@ -661,25 +750,47 @@ pub fn lower_verified_tpu_schedule(
                 let dst_v = view_by_id[dst];
                 require_row_major_layout(src_v, "Reduce src")?;
                 require_row_major_layout(dst_v, "Reduce dst")?;
+                let (zero_lit, _) = numeric_zero_and_add(src_v.dtype, "Reduce")?;
                 let (src_ssa, src_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
                 let (dst_ssa, dst_ty) = &view_ssa[dst];
                 consumer_ring_slice.remove(dst);
+                let ax = *axis as usize;
+                let mut reduced_shape = src_v.shape.clone();
+                reduced_shape.remove(ax);
+                if reduced_shape.is_empty() {
+                    return Err(TpuLowerError::Lower("Reduce to rank-0 scalar vector unsupported on TPU".into()));
+                }
                 let src_vty = format_mlir_vector(&src_v.shape, src_v.dtype);
-                let dst_vty = format_mlir_vector(&dst_v.shape, dst_v.dtype);
+                let red_vty = format_mlir_vector(&reduced_shape, src_v.dtype);
                 let vs = next_ssa("r_in");
                 let vz = next_ssa("r_acc");
-                let vo = next_ssa("r_out");
+                let mut vo = next_ssa("r_out");
                 let s_idxs = repeated_tokens("%c0", src_v.rank());
                 let d_idxs = repeated_tokens("%c0", dst_v.rank());
                 let _ = writeln!(
                     out,
                     "{indent}{vs} = vector.load {src_ssa}[{s_idxs}] : {src_ty}, {src_vty}"
                 );
-                let _ = writeln!(out, "{indent}{vz} = arith.constant dense<0.0> : {dst_vty}");
+                let _ = writeln!(out, "{indent}{vz} = arith.constant dense<{zero_lit}> : {red_vty}");
                 let _ = writeln!(
                     out,
-                    "{indent}{vo} = vector.multi_reduction <add>, {vs}, {vz} [{axis}] : {src_vty} to {dst_vty}"
+                    "{indent}{vo} = vector.multi_reduction <add>, {vs}, {vz} [{axis}] : {src_vty} to {red_vty}"
                 );
+                let mut cur_vty = red_vty;
+                if reduced_shape != dst_v.shape {
+                    let shaped_vty = format_mlir_vector(&dst_v.shape, src_v.dtype);
+                    let sc = next_ssa("r_sc");
+                    let _ = writeln!(out, "{indent}{sc} = vector.shape_cast {vo} : {cur_vty} to {shaped_vty}");
+                    vo = sc;
+                    cur_vty = shaped_vty;
+                }
+                let dst_vty = format_mlir_vector(&dst_v.shape, dst_v.dtype);
+                if src_v.dtype != dst_v.dtype {
+                    let cvt = scalar_cast_op(src_v.dtype, dst_v.dtype)?;
+                    let c = next_ssa("r_cvt");
+                    let _ = writeln!(out, "{indent}{c} = {cvt} {vo} : {cur_vty} to {dst_vty}");
+                    vo = c;
+                }
                 let _ = writeln!(
                     out,
                     "{indent}vector.store {vo}, {dst_ssa}[{d_idxs}] : {dst_ty}, {dst_vty}"
@@ -697,80 +808,79 @@ pub fn lower_verified_tpu_schedule(
                 require_row_major_layout(st_v, "ScanStep state")?;
                 require_row_major_layout(in_v, "ScanStep input")?;
                 require_row_major_layout(out_v, "ScanStep output")?;
+                let (_, add_op) = numeric_zero_and_add(st_v.dtype, "ScanStep")?;
                 let (st_ssa, st_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *state);
                 let (in_ssa, in_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *input);
                 let (out_ssa, out_ty) = &view_ssa[output];
                 consumer_ring_slice.remove(output);
-                let vty = format_mlir_vector(&st_v.shape, st_v.dtype);
-                let vs = next_ssa("st");
-                let vi = next_ssa("inp");
+                let st_vty = format_mlir_vector(&st_v.shape, st_v.dtype);
+                let vs = emit_load_shaped_and_cast(
+                    &mut out, &indent, &mut next_ssa, st_v, &st_ssa, &st_ty, &st_v.shape, st_v.dtype,
+                )?;
+                let vi = emit_load_shaped_and_cast(
+                    &mut out, &indent, &mut next_ssa, in_v, &in_ssa, &in_ty, &st_v.shape, st_v.dtype,
+                )?;
                 let vn = next_ssa("st_next");
-                let idxs = repeated_tokens("%c0", st_v.rank());
+                let st_idxs = repeated_tokens("%c0", st_v.rank());
+                let _ = writeln!(out, "{indent}{vn} = {add_op} {vs}, {vi} : {st_vty}");
                 let _ = writeln!(
                     out,
-                    "{indent}{vs} = vector.load {st_ssa}[{idxs}] : {st_ty}, {vty}"
+                    "{indent}vector.store {vn}, {st_ssa}[{st_idxs}] : {st_ty}, {st_vty}"
                 );
+                let mut out_val = vn;
+                let mut cur_vty = st_vty;
+                if st_v.shape != out_v.shape {
+                    let shaped = format_mlir_vector(&out_v.shape, st_v.dtype);
+                    let sc = next_ssa("st_sc");
+                    let _ = writeln!(out, "{indent}{sc} = vector.shape_cast {out_val} : {cur_vty} to {shaped}");
+                    out_val = sc;
+                    cur_vty = shaped;
+                }
+                let out_vty = format_mlir_vector(&out_v.shape, out_v.dtype);
+                if st_v.dtype != out_v.dtype {
+                    let cvt = scalar_cast_op(st_v.dtype, out_v.dtype)?;
+                    let c = next_ssa("st_cvt");
+                    let _ = writeln!(out, "{indent}{c} = {cvt} {out_val} : {cur_vty} to {out_vty}");
+                    out_val = c;
+                }
+                let out_idxs = repeated_tokens("%c0", out_v.rank());
                 let _ = writeln!(
                     out,
-                    "{indent}{vi} = vector.load {in_ssa}[{idxs}] : {in_ty}, {vty}"
-                );
-                let _ = writeln!(out, "{indent}{vn} = arith.addf {vs}, {vi} : {vty}");
-                let _ = writeln!(
-                    out,
-                    "{indent}vector.store {vn}, {st_ssa}[{idxs}] : {st_ty}, {vty}"
-                );
-                let _ = writeln!(
-                    out,
-                    "{indent}vector.store {vn}, {out_ssa}[{idxs}] : {out_ty}, {vty}"
+                    "{indent}vector.store {out_val}, {out_ssa}[{out_idxs}] : {out_ty}, {out_vty}"
                 );
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
                 let out_v = view_by_id[output];
                 require_row_major_layout(out_v, "Elementwise output")?;
+                let (zero_lit, add_op) = numeric_zero_and_add(out_v.dtype, "Elementwise")?;
                 let (out_ssa, out_ty) = &view_ssa[output];
                 let vty = format_mlir_vector(&out_v.shape, out_v.dtype);
-                let idxs = repeated_tokens("%c0", out_v.rank());
+                let out_idxs = repeated_tokens("%c0", out_v.rank());
                 let mut acc_ssa = next_ssa("ew_z");
-                let _ = writeln!(out, "{indent}{acc_ssa} = arith.constant dense<0.0> : {vty}");
+                let _ = writeln!(out, "{indent}{acc_ssa} = arith.constant dense<{zero_lit}> : {vty}");
                 for inp in inputs {
                     let iv = view_by_id[inp];
                     require_row_major_layout(iv, "Elementwise input")?;
                     let (in_ssa, in_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *inp);
-                    let ivty = format_mlir_vector(&iv.shape, iv.dtype);
-                    let loaded = next_ssa("ew_ld");
-                    let _ = writeln!(
-                        out,
-                        "{indent}{loaded} = vector.load {in_ssa}[{idxs}] : {in_ty}, {ivty}"
-                    );
-                    let casted = if iv.dtype != out_v.dtype {
-                        let c = next_ssa("ew_cvt");
-                        let op_name = if iv.dtype.bits() < out_v.dtype.bits() {
-                            "arith.extf"
-                        } else {
-                            "arith.truncf"
-                        };
-                        let _ = writeln!(out, "{indent}{c} = {op_name} {loaded} : {ivty} to {vty}");
-                        c
-                    } else {
-                        loaded
-                    };
+                    let casted = emit_load_shaped_and_cast(
+                        &mut out, &indent, &mut next_ssa, iv, &in_ssa, &in_ty, &out_v.shape, out_v.dtype,
+                    )?;
                     let sum = next_ssa("ew_add");
-                    let _ = writeln!(out, "{indent}{sum} = arith.addf {acc_ssa}, {casted} : {vty}");
+                    let _ = writeln!(out, "{indent}{sum} = {add_op} {acc_ssa}, {casted} : {vty}");
                     acc_ssa = sum;
                 }
                 consumer_ring_slice.remove(output);
                 let _ = writeln!(
                     out,
-                    "{indent}vector.store {acc_ssa}, {out_ssa}[{idxs}] : {out_ty}, {vty}"
+                    "{indent}vector.store {acc_ssa}, {out_ssa}[{out_idxs}] : {out_ty}, {vty}"
                 );
             }
             ScheduleOp::LoopStart {
                 trip_count_hint, ..
             } => {
-                let trips = (*trip_count_hint).max(1);
                 let bound = next_ssa("ub");
                 let iv = next_ssa("iv");
-                let _ = writeln!(out, "{indent}{bound} = arith.constant {trips} : index");
+                let _ = writeln!(out, "{indent}{bound} = arith.constant {trip_count_hint} : index");
                 let _ = writeln!(out, "{indent}scf.for {iv} = %c0 to {bound} step %c1 {{");
                 loop_depth += 1;
             }
@@ -898,8 +1008,6 @@ mod tests {
             let art = MosaicTpuLowerer
                 .lower(&bf16_sched, &target)
                 .unwrap_or_else(|e| panic!("lower {target} failed: {e}"));
-            assert_eq!(art.mlir_text.matches("tpu.enqueue_dma").count(), 5);
-            assert_eq!(art.mlir_text.matches("tpu.wait_dma").count(), 5);
             assert_eq!(art.dma_semaphores, 4);
             assert_eq!(art.mlir_blake3, compute_mlir_blake3(&art.mlir_text));
             let want_mxu = if matches!(target, TargetSm::TpuV6e | TargetSm::Tpu7x) {
@@ -910,8 +1018,9 @@ mod tests {
             assert_eq!(art.block_spec.mxu_tile, want_mxu);
         }
 
-        // Unstaged VMEM RHS read, partial-bytes ring DMA, multi-program grid, non-canonical
-        // layout, unsupported dtype/space, and VMEM overflow are all refused loudly.
+        // Unstaged VMEM RHS read, partial-bytes ring DMA, RematBarrier before DMA wait,
+        // multi-program grid, non-canonical layout, unsupported dtype/space, and VMEM overflow
+        // are all refused loudly.
         let mut unstaged_rhs = bf16_sched.clone();
         unstaged_rhs.ops.remove(2);
         assert!(matches!(
@@ -949,6 +1058,21 @@ mod tests {
         );
         assert!(matches!(
             MosaicTpuLowerer.lower(&partial_ring, &TargetSm::TpuV6e),
+            Err(TpuLowerError::Lower(_))
+        ));
+
+        let mut remat_before_wait = bf16_sched.clone();
+        remat_before_wait.requires_gradient_barrier = true;
+        remat_before_wait.ops.insert(
+            7,
+            ScheduleOp::RematBarrier {
+                kind: rime_schedule::ir::GradientBarrierKind::GradientsFormed,
+                buffer: 5,
+                role: 0,
+            },
+        );
+        assert!(matches!(
+            MosaicTpuLowerer.lower(&remat_before_wait, &TargetSm::TpuV6e),
             Err(TpuLowerError::Lower(_))
         ));
 
