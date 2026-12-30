@@ -238,6 +238,14 @@ struct FoldPlan {
     split: Option<SplitFold>,
 }
 
+struct FoldWithinPart {
+    rows: usize,
+    own: Vec<u64>,
+    then: Vec<u64>,
+    steps: u64,
+    shared: bool,
+}
+
 /// Neutralized partial fold state for parallel (warp-shared or multi-stage split) reductions with
 /// non-neutral `Add`/`Multiply`/`Xor` initializers.
 struct NeutralizedFold {
@@ -1846,7 +1854,7 @@ impl Fuser<'_> {
                 fold_grp.asks.iter().map(|&v| self.views.viewed(v).0).collect();
 
             let mut intervening = false;
-            let mut target: Option<(usize, usize, usize, Vec<Index>, Vec<At>)> = None;
+            let mut target = None;
             for (rel_pos, item) in items[(fold_pos + 1)..].iter().enumerate() {
                 let pos = fold_pos + 1 + rel_pos;
                 match item {
@@ -1898,11 +1906,11 @@ impl Fuser<'_> {
                             // so `FoldCache` fires cleanly.
                             let mut prefix_prod = 1u64;
                             let mut candidates: Vec<usize> = Vec::new();
-                            for use_rows in 0..use_part.dims.len() {
+                            for (use_rows, &d) in use_part.dims.iter().enumerate() {
                                 if prefix_prod == fold_steps {
                                     candidates.push(use_rows);
                                 }
-                                prefix_prod = prefix_prod.saturating_mul(use_part.dims[use_rows]);
+                                prefix_prod = prefix_prod.saturating_mul(d);
                             }
                             candidates.sort_by_key(|&ur| {
                                 let exact_rows = use_part.dims[..ur] == fold_part.dims[..];
@@ -4421,12 +4429,12 @@ impl Pass<'_, '_> {
                 .filter(|v| !src.path.contains(v) && !asks.contains(v))
                 .collect::<HashSet<_>>()
                 .len();
-            let Some((_, _, _, steps, _)) =
+            let Some(plan) =
                 self.fold_within_part_plan((*group, *part, at), (&inputs, &inits), &src.over, &place, count, extra)
             else {
                 return false;
             };
-            let Some(next_total) = total_rows.checked_add(steps) else {
+            let Some(next_total) = total_rows.checked_add(plan.steps) else {
                 return false;
             };
             total_rows = next_total;
@@ -5113,7 +5121,7 @@ impl Pass<'_, '_> {
         place: &Place<'_>,
         count: u64,
         extra_buffers: usize,
-    ) -> Option<(usize, Vec<u64>, Vec<u64>, u64, bool)> {
+    ) -> Option<FoldWithinPart> {
         let open = &self.groups[group].parts[part];
         if open.fold.is_some() || count == 0 {
             return None;
@@ -5131,7 +5139,7 @@ impl Pass<'_, '_> {
         // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
         // are not.
         let later = then.is_empty() || (shared && updates.is_none() && after <= limit);
-        (split.is_none() && few && later).then_some((rows, own, then, steps, shared))
+        (split.is_none() && few && later).then_some(FoldWithinPart { rows, own, then, steps, shared })
     }
 
     /// Has `folds`, which make `result`, folded in the steps of the parts that ask for it, as [`Self::within`] has a
@@ -5149,7 +5157,7 @@ impl Pass<'_, '_> {
         let count = over.iter().product::<u64>();
         let mut within = Vec::with_capacity(asked.len());
         for (group, part, at) in asked {
-            let Some((rows, own, then, steps, shared)) =
+            let Some(FoldWithinPart { rows, own, then, steps, shared }) =
                 self.fold_within_part_plan((group, part, &at), (&inputs, &inits), &over, &*place, count, 0)
             else {
                 return false;

@@ -14130,14 +14130,14 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     };
     let (c_rev, f_rev, w_rev) = both_on(&build_donated(true, 207347), &mut Random(207348), B200);
     near(&f_rev, &w_rev, &c_rev);
-    let rev_copies = c_rev.steps.iter().filter(|s| matches!(s.action, Action::Copy { .. })).count();
+    let rev_copies = c_rev.steps.iter().filter(|s| matches!(s.action, Action::Copy)).count();
     assert_eq!(rev_copies, 0, "donated z = x + reverse(x) must preserve zero-copy donation");
     let rev_loops = launch_names(&c_rev).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(rev_loops, 2, "donated z = x + reverse(x) must keep reverse(x) separate; got {:?}", launch_names(&c_rev));
 
     let (c_same, f_same, w_same) = both_on(&build_donated(false, 207349), &mut Random(207350), B200);
     near(&f_same, &w_same, &c_same);
-    let same_copies = c_same.steps.iter().filter(|s| matches!(s.action, Action::Copy { .. })).count();
+    let same_copies = c_same.steps.iter().filter(|s| matches!(s.action, Action::Copy)).count();
     assert_eq!(same_copies, 0, "donated z = x + (x*x) must keep zero-copy donation");
     let same_loops = launch_names(&c_same).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(same_loops, 1, "same-index donated z = x + (x*x) must fuse into 1 multi-output launch; got {:?}", launch_names(&c_same));
