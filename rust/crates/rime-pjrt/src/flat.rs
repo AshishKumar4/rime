@@ -22,6 +22,7 @@ pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
         bodies: Vec::new(),
         from_ordered: Some(&from_ordered),
         order_dependent: &mut order_dependent,
+        force_no_fusion: false,
     };
     // The function comes first, and its body once it is written.
     writer.to.functions.push(Function { body: 0, ..main.clone() });
@@ -63,6 +64,16 @@ impl Copier {
         nodes: &[Node],
         names: HashMap<Value, Value>,
     ) -> Copied {
+        self.copy_with(program, nodes, names, false)
+    }
+
+    fn copy_with(
+        &mut self,
+        program: &mut Program,
+        nodes: &[Node],
+        names: HashMap<Value, Value>,
+        force_no_fusion: bool,
+    ) -> Copied {
         let mapped_ordered: Vec<Value> = names
             .iter()
             .filter_map(|(&old, &mapped)| self.order_dependent.contains(&old).then_some(mapped))
@@ -75,6 +86,7 @@ impl Copier {
             bodies: Vec::new(),
             from_ordered: None,
             order_dependent: &mut self.order_dependent,
+            force_no_fusion,
         };
         let mut copied = Vec::with_capacity(nodes.len());
         writer.write(nodes, &mut copied);
@@ -84,13 +96,19 @@ impl Copier {
     /// Freshens a composite's definition body in-place for a single call site whose `node.operands`
     /// already refer to outer values, returning the freshly numbered nodes, `(outer_result, inner_result)`
     /// bindings, and any `(old_body, new_body)` nested bodies created.
-    pub(crate) fn inline_body(&mut self, program: &mut Program, node: &Node, function: usize) -> Inlined {
+    pub(crate) fn inline_body(
+        &mut self,
+        program: &mut Program,
+        node: &Node,
+        function: usize,
+        force_no_fusion: bool,
+    ) -> Inlined {
         let (src_args, src_nodes, src_results) = {
             let body = program.body_of(function);
             (body.args.clone(), body.nodes.clone(), body.results.clone())
         };
         let names: HashMap<Value, Value> = src_args.into_iter().zip(node.operands.iter().copied()).collect();
-        let mut copied = self.copy(program, &src_nodes, names);
+        let mut copied = self.copy_with(program, &src_nodes, names, force_no_fusion);
         if !copied.bodies.is_empty() {
             crate::program::populate_captures(program, &mut copied.nodes, &copied.bodies);
         }
@@ -118,6 +136,8 @@ struct Writer<'p> {
     /// Output values in `to` that carry a non-pure ordering dependency (e.g. `Barrier`), so
     /// whole-slice `Gather` projection never drops an order-dependent `starts` edge.
     order_dependent: &'p mut HashSet<Value>,
+    /// Marks every newly defined value as `no_fusion` when inlining a `rime_no_fusion = "1"` call/composite.
+    force_no_fusion: bool,
 }
 
 impl Writer<'_> {
@@ -128,6 +148,7 @@ impl Writer<'_> {
     fn define(&mut self, value: Value) -> Value {
         let shape = self.source().values[value].clone();
         let origin = self.source().origins.get(&value).cloned();
+        let is_no_fusion = self.force_no_fusion || self.source().no_fusion.contains(&value);
         let was_ordered = match self.from_ordered {
             Some(ordered) => ordered.contains(&value),
             None => self.order_dependent.contains(&value),
@@ -140,6 +161,9 @@ impl Writer<'_> {
         }
         if let Some(origin) = origin {
             self.to.origins.insert(new, origin);
+        }
+        if is_no_fusion {
+            self.to.no_fusion.insert(new);
         }
         new
     }
@@ -194,8 +218,11 @@ impl Writer<'_> {
                         let body = &self.source().bodies[self.source().functions[*function].body];
                         (body.args.clone(), body.nodes.clone(), body.results.clone())
                     };
+                    let prev_no_fusion = self.force_no_fusion;
+                    self.force_no_fusion |= self.source().is_no_fusion(node);
                     self.names.extend(src_args.into_iter().zip(operands));
                     self.write(&src_nodes, nodes);
+                    self.force_no_fusion = prev_no_fusion;
                     let results = self.named(&src_results);
                     self.names.extend(node.results.iter().copied().zip(results));
                     continue;
@@ -217,7 +244,10 @@ impl Writer<'_> {
                 }
                 Op::Composite(composite) => {
                     let function = self.source().functions[composite.function].clone();
+                    let prev_no_fusion = self.force_no_fusion;
+                    self.force_no_fusion |= self.source().is_no_fusion(node);
                     let body = self.body(function.body);
+                    self.force_no_fusion = prev_no_fusion;
                     self.to.functions.push(Function { body, ..function });
                     Op::Composite(Composite { function: self.to.functions.len() - 1, ..composite.clone() })
                 }

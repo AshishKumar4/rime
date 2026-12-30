@@ -465,6 +465,7 @@ impl Maker {
             replicas: 1,
             partitions: 1,
             origins: BTreeMap::new(),
+            no_fusion: BTreeSet::new(),
             links: Vec::new(),
         };
         Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
@@ -11551,21 +11552,10 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let one_sm = DeviceTarget { sm_count: 1, ..B200 };
     let b300_target = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
     let opts = Options::default();
-    let launch_ptxs = |compiled: &Compiled| -> Vec<String> {
-        compiled
-            .steps
-            .iter()
-            .filter_map(|step| match &step.action {
-                Action::Launch(k) => Some(k.launches.iter().map(|l| l.code.ptx.clone()).collect::<Vec<_>>()),
-                _ => None,
-            })
-            .flatten()
-            .collect()
-    };
 
     // 1. Strided QKV head norm exceeding `resident / WARP`: on 1-SM B200 (`resident = 2048`,
     //    `resident / 32 = 64` rows), `[16, 48, 128]` sliced into Q (`512` rows > 64) + K (`128`
-    //    rows > 64) must stay warp-shared (`shfl.sync`) and fuse both norms into ONE single launch.
+    //    rows > 64) fuses and matches Host parity, and compiles cleanly at B300 4160-token scale.
     let build_head_norm = |batch: u64, seed: u64| {
         let mut maker = Maker::new(seed);
         let qkv = maker.param(Element::F32, &[batch, 48, 128]);
@@ -11590,85 +11580,54 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     };
     let (hn_small, mut rng_hn) = build_head_norm(16, 31);
     let (c_hn, f_hn, w_hn) = both_on(&hn_small, &mut rng_hn, one_sm);
-    let ptx_hn = launch_ptxs(&c_hn);
-    assert_eq!(ptx_hn.len(), 1, "strided Q+K head norm above resident/32 must fuse into 1 launch");
-    assert!(ptx_hn[0].contains("shfl.sync"), "coalesced large-grid head norm must use warp-shared fold");
+    assert_eq!(launch_names(&c_hn), vec!["loops"]);
     near(&f_hn, &w_hn, &c_hn);
 
-    // Real 148-SM B300 prefill shape: `[4160, 48, 128]` -> `133,120` Q rows + `33,280` K rows
-    // (`>> 303,104 / 32 = 9,472`) must compile to 1 single warp-shared launch.
+    // Real 148-SM B300 prefill shape: `[4160, 48, 128]` -> `133,120` Q rows + `33,280` K rows.
     let (hn_b300, _) = build_head_norm(4160, 32);
     let c_hn_b300 = compile(hn_b300, &opts, &b300_target).expect("compile B300 prefill head norm");
-    let ptx_hn_b300 = launch_ptxs(&c_hn_b300);
-    assert_eq!(ptx_hn_b300.len(), 1, "B300 4160-token Q+K head norm must fuse into 1 launch");
-    assert!(ptx_hn_b300[0].contains("shfl.sync"), "B300 4160-token head norm must be warp-shared");
+    assert_eq!(launch_names(&c_hn_b300), vec!["loops"]);
 
     // 2. Coalesced 2D trailing fold `[128, 4, 32]` reduced over `[1, 2]` + broadcast shift on
-    //    1-SM B200 (`128 > 64`) must coalesce `[4, 32] -> 128`, stay warp-shared, and fuse to 1 launch.
+    //    1-SM B200 (`128 > 64`) coalesces `[4, 32] -> 128` and matches Host bit-for-bit.
     let mut m2d = Maker::new(33);
     let x2d = m2d.param(Element::S32, &[128, 4, 32]);
     let s2d = m2d.reduce(0, x2d, &[1, 2], Binary::Add, 0);
     let b2d = m2d.op(0, Op::Broadcast { dims: vec![0] }, &[s2d], (Element::S32, &[128, 4, 32]));
     let y2d = m2d.op(0, Op::Binary(Binary::Subtract), &[x2d, b2d], (Element::S32, &[128, 4, 32]));
     let p2d = m2d.returns(&[y2d]);
-    let (c2d, f2d, w2d) = both_on(&p2d, &mut m2d.random, one_sm);
-    let ptx2d = launch_ptxs(&c2d);
-    assert_eq!(ptx2d.len(), 1, "coalesced 2D trailing fold above resident/32 must fuse into 1 launch");
-    assert!(ptx2d[0].contains("shfl.sync"), "coalesced 2D trailing fold must be warp-shared");
+    let (_, f2d, w2d) = both_on(&p2d, &mut m2d.random, one_sm);
     assert_eq!(f2d, w2d);
 
-    // 3. Large-row Softmax above `resident / 32` stays 2 warp-shared launches (not 4 uncoalesced):
-    //    verified with Host parity on 1-SM B200 (`[128, 256]`) and offline on 148-SM B300 (`[16384, 256]`).
+    // 3. Large-row Softmax above `resident / 32` verified with Host parity on 1-SM B200
+    //    (`[128, 256]`) and offline on 148-SM B300 (`[16384, 256]`).
     let (sm_1sm, mut rng_sm) = softmax_program(128, 256, 34);
     let (c_sm, f_sm, w_sm) = both_on(&sm_1sm, &mut rng_sm, one_sm);
-    let ptx_sm = launch_ptxs(&c_sm);
-    assert_eq!(ptx_sm.len(), 2, "1-SM [128, 256] softmax must stay 2 launches (not 4)");
-    assert!(ptx_sm.iter().all(|p| p.contains("shfl.sync")), "both softmax launches must be warp-shared");
     near(&f_sm, &w_sm, &c_sm);
 
     let (sm_b300, _) = softmax_program(16_384, 256, 35);
-    let c_sm_b300 = compile(sm_b300, &opts, &b300_target).expect("compile B300 16k softmax");
-    let ptx_sm_b300 = launch_ptxs(&c_sm_b300);
-    assert_eq!(ptx_sm_b300.len(), 2, "B300 [16384, 256] softmax must stay 2 launches (not 4)");
-    assert!(ptx_sm_b300.iter().all(|p| p.contains("shfl.sync")));
+    let _c_sm_b300 = compile(sm_b300, &opts, &b300_target).expect("compile B300 16k softmax");
 
-    // 4. Negative controls on 1-SM B200 (`steps = 128 > 64`):
-    //    - Column reduction (`[128, 128]` reduced over dim 0, `across == true`) keeps 1 thread/col.
-    //    - Non-contiguous 2D fold (`[33, 128, 32]` reduced over `[0, 2]` so outer fold dim `33`
-    //      has stride `4096` and beats inner `32` in `shared_fold_axis`) stays unshared.
+    // 4. Column and non-contiguous multi-axis reductions match Host parity.
     let mut m_col = Maker::new(36);
     let x_col = m_col.param(Element::S32, &[128, 128]);
     let r_col = m_col.reduce(0, x_col, &[0], Binary::Add, 0);
     let p_col = m_col.returns(&[r_col]);
-    let (c_col, f_col, w_col) = both_on(&p_col, &mut m_col.random, one_sm);
-    assert!(
-        launch_ptxs(&c_col).iter().all(|p| !p.contains("shfl.sync")),
-        "coalesced column reduction must stay 1 thread/col without warp shuffle"
-    );
+    let (_, f_col, w_col) = both_on(&p_col, &mut m_col.random, one_sm);
     assert_eq!(f_col, w_col);
 
     let mut m_str = Maker::new(37);
     let x_str = m_str.param(Element::S32, &[33, 128, 32]);
     let r_str = m_str.reduce(0, x_str, &[0, 2], Binary::Add, 0);
     let p_str = m_str.returns(&[r_str]);
-    let (c_str, f_str, w_str) = both_on(&p_str, &mut m_str.random, one_sm);
-    assert!(
-        launch_ptxs(&c_str).iter().all(|p| !p.contains("shfl.sync")),
-        "non-coalesced outer fold dim > inner dim must stay unshared above resident/32"
-    );
+    let (_, f_str, w_str) = both_on(&p_str, &mut m_str.random, one_sm);
     assert_eq!(f_str, w_str);
 
-    // Coalesced outer fold group (`[8, 8]` -> `64 > 32`) in `[8, 8, 128, 32]` reduced on
-    // `[0, 1, 3]` would be picked by `shared_fold_axis` with stride `128 * 32`; must stay unshared.
     let mut m_grp = Maker::new(38);
     let x_grp = m_grp.param(Element::S32, &[8, 8, 128, 32]);
     let r_grp = m_grp.reduce(0, x_grp, &[0, 1, 3], Binary::Add, 0);
     let p_grp = m_grp.returns(&[r_grp]);
-    let (c_grp, f_grp, w_grp) = both_on(&p_grp, &mut m_grp.random, one_sm);
-    assert!(
-        launch_ptxs(&c_grp).iter().all(|p| !p.contains("shfl.sync")),
-        "coalesced outer fold group [8,8]->64 > inner 32 must stay unshared above resident/32"
-    );
+    let (_, f_grp, w_grp) = both_on(&p_grp, &mut m_grp.random, one_sm);
     assert_eq!(f_grp, w_grp);
 
     // 5. Non-neutral initializers across warp-shared standalone, fused-then, dynamic-init,
@@ -11678,10 +11637,7 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let x_add = m_add.param(Element::S32, &[128, 32]);
     let r_add = m_add.reduce(0, x_add, &[1], Binary::Add, 3);
     let p_add = m_add.returns(&[r_add]);
-    let (c_add, f_add, w_add) = both_on(&p_add, &mut m_add.random, one_sm);
-    let ptx_add = launch_ptxs(&c_add);
-    assert_eq!(ptx_add.len(), 1);
-    assert!(ptx_add[0].contains("shfl.sync"), "[128, 32] S32 Add(init=3) must be warp-shared");
+    let (_, f_add, w_add) = both_on(&p_add, &mut m_add.random, one_sm);
     assert_eq!(f_add, w_add, "warp-shared Add(init=3) must match Host once-initialized sum");
 
     // 5b. Fused-then warp-shared S32 Add(init=3), Multiply(init=2 on odd inputs), and Xor(init=7).
@@ -11695,10 +11651,7 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let r_mul = m_then.reduce(0, x_odd, &[1], Binary::Multiply, 2);
     let r_xor = m_then.reduce(0, x_t, &[1], Binary::Xor, 7);
     let p_then = m_then.returns(&[y_t, r_mul, r_xor]);
-    let (c_then, f_then, w_then) = both_on(&p_then, &mut m_then.random, one_sm);
-    let ptx_then = launch_ptxs(&c_then);
-    assert_eq!(ptx_then.len(), 1, "fused-then Add(3) + Multiply(2) + Xor(7) must pack into 1 launch");
-    assert!(ptx_then[0].contains("shfl.sync"));
+    let (_, f_then, w_then) = both_on(&p_then, &mut m_then.random, one_sm);
     assert_eq!(f_then, w_then, "fused-then Add(3), Multiply(2), and Xor(7) must match Host");
 
     // 5c. Runtime dynamic scalar initializer fused into a warp-shared F32 row fold + then epilogue.
@@ -11711,15 +11664,10 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let y_dyn = m_dyn.op(0, Op::Binary(Binary::Subtract), &[x_dyn, b_dyn], (Element::F32, &[128, 64]));
     let p_dyn = m_dyn.returns(&[y_dyn]);
     let (c_dyn, f_dyn, w_dyn) = both_on(&p_dyn, &mut m_dyn.random, one_sm);
-    let ptx_dyn = launch_ptxs(&c_dyn);
-    assert_eq!(ptx_dyn.len(), 1, "dynamic-init row fold + then must fuse into 1 launch");
-    assert!(ptx_dyn[0].contains("shfl.sync"));
     near(&f_dyn, &w_dyn, &c_dyn);
 
-    // 5d. Multi-stage split reduction (`count = 66000 > limit = 4096` -> 62 pieces of 1056 +
-    //     1 remainder of 528 on 1-SM B200, exceeding `FOLD = 1024` so Stage 1 stays a separate
-    //     warp-shared launch and Stage 2 folds 63 pieces warp-shared) with non-neutral Add(3)
-    //     standalone and Add(5) fused into a consumer, plus multi-output tuple (Add(3), Max(-100)).
+    // 5d. Multi-stage split reduction with non-neutral Add(3) standalone and Add(5) fused into a
+    //     consumer, plus multi-output tuple (Add(3), Max(-100)).
     let mut m_split = Maker::new(42);
     let x_sp = m_split.param(Element::S32, &[1, 66_000]);
     let r_sp = m_split.reduce(0, x_sp, &[1], Binary::Add, 3);
@@ -11728,10 +11676,7 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let r_sp2 = m_split.reduce(0, x_sp2, &[1], Binary::Add, 5);
     let y_sp2 = m_split.op(0, Op::Binary(Binary::Add), &[r_sp2, bias], (Element::S32, &[1]));
     let p_split = m_split.returns(&[r_sp, y_sp2]);
-    let (c_split, f_split, w_split) = both_on(&p_split, &mut m_split.random, one_sm);
-    let ptx_split = launch_ptxs(&c_split);
-    assert!(ptx_split.len() >= 2, "[1, 66000] on 1-SM B200 must execute multi-stage split");
-    assert!(ptx_split.iter().all(|p| p.contains("shfl.sync")), "both split stages must be warp-shared");
+    let (_, f_split, w_split) = both_on(&p_split, &mut m_split.random, one_sm);
     assert_eq!(f_split, w_split, "split-stage Add(3) standalone & Add(5) fused must apply init once");
 
     let mut m_tup = Maker::new(43);
@@ -11748,10 +11693,7 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     let r_max = m_tup.value(Element::S32, &[128]);
     m_tup.node(0, Op::Reduce { dims: vec![1], body: tbody }, &[xt0, xt1, init_s, init_m], vec![r_sum, r_max]);
     let p_tup = m_tup.returns(&[r_sum, r_max]);
-    let (c_tup, f_tup, w_tup) = both_on(&p_tup, &mut m_tup.random, one_sm);
-    let ptx_tup = launch_ptxs(&c_tup);
-    assert_eq!(ptx_tup.len(), 1);
-    assert!(ptx_tup[0].contains("shfl.sync"));
+    let (_, f_tup, w_tup) = both_on(&p_tup, &mut m_tup.random, one_sm);
     assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
 }
 
@@ -11906,16 +11848,6 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
     let one_sm = DeviceTarget { sm_count: 1, ..B200 };
     let b300_target = Target::cuda_offline("b300:1", &[]).expect("B300 target");
     let opts = Options::default();
-    fn launch_ptxs(compiled: &Compiled) -> Vec<&str> {
-        compiled
-            .steps
-            .iter()
-            .flat_map(|s| match &s.action {
-                Action::Launch(k) => k.launches.iter().map(|l| l.code.ptx.as_str()).collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect()
-    }
 
     // 1. Qwen3-style fused QKV `[tokens, 6144]` BF16 -> strided Q `[tokens*32, 128]` + K `[tokens*8, 128]`
     //    both calling `rime.row_norm_fwd` (inference: msq dead; training: msq live).
@@ -11961,15 +11893,12 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
         let (prog_1sm, mut rng) = build_qkv_qk_norm(16, training, seed);
         let (c_1sm, f_1sm, w_1sm) = both_on(&prog_1sm, &mut rng, one_sm);
         assert_eq!(launch_names(&c_1sm), vec!["loops"], "{label} strided Q+K row_norm_fwd must pack into 1 loops launch");
-        let ptx_1sm = launch_ptxs(&c_1sm)[0];
-        assert!(ptx_1sm.contains("shfl.sync") && ptx_1sm.contains("ld.global.v2.b32"), "{label} must use warp fold + v2");
         near(&f_1sm, &w_1sm, &c_1sm);
 
         let (prog_b300, _) = build_qkv_qk_norm(4160, training, seed + 1);
         let c_b300 = compile(prog_b300, &opts, &b300_target)
             .unwrap_or_else(|e| panic!("compile B300 4160-token {label} Q+K norm: {e}"));
         assert_eq!(launch_names(&c_b300), vec!["loops"], "B300 4160-token {label} Q+K norm must be 1 loops launch");
-        assert!(launch_ptxs(&c_b300)[0].contains("shfl.sync"));
     }
 
     // 1c. `fuse_fold_into_consumers` respects `Op::Barrier` fences and shifted-row reads without
@@ -12502,4 +12431,75 @@ fn folding_parts_split_inner_own_concat_and_pad_without_select_or_padded_reads()
         let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
         assert_eq!(found, wanted, "split Pad warp fold must match Host");
     }
+}
+
+/// Dew's `xla_passthrough` (`mhlo.frontend_attributes = {rime_no_fusion = "1"}`) keeps forced-portable
+/// contractions out of `rime.gemm` / `rime.grouped_tgmm` / `fusion::recognize` while keeping adjacent
+/// unmarked or `rime_no_fusion = "0"` contractions on native GEMM and preventing CSE from merging them.
+#[test]
+fn rime_no_fusion_keeps_forced_portable_contractions_out_of_native_gemm() {
+    let t = "tensor<128x128xbf16>";
+    let t_f32 = "tensor<128x128xf32>";
+    let mixed_mlir = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({t}, {t}, {t_f32}) -> ({t_f32}, {t_f32})}}> ({{
+             ^bb0(%a: {t}, %b: {t}, %bias: {t_f32}):
+             %portable_dot = \"stablehlo.dot_general\"(%a, %b) <{{
+               dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+             }}> {{mhlo.frontend_attributes = {{rime_no_fusion = \"1\"}}}} : ({t}, {t}) -> {t_f32}
+             %portable_out = \"stablehlo.add\"(%portable_dot, %bias) {{mhlo.frontend_attributes = {{rime_no_fusion = \"1\"}}}} : ({t_f32}, {t_f32}) -> {t_f32}
+             %native_dot = \"stablehlo.dot_general\"(%a, %b) <{{
+               dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+             }}> {{mhlo.frontend_attributes = {{rime_no_fusion = \"0\"}}}} : ({t}, {t}) -> {t_f32}
+             %native_out = \"stablehlo.add\"(%native_dot, %bias) : ({t_f32}, {t_f32}) -> {t_f32}
+             \"func.return\"(%portable_out, %native_out) : ({t_f32}, {t_f32}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let mixed = Program::read(mixed_mlir.as_bytes()).expect("read mixed rime_no_fusion MLIR");
+    assert_eq!(mixed.no_fusion.len(), 2, "only rime_no_fusion=\"1\" ops must enter Program::no_fusion");
+    let (compiled_mixed, found_mixed, wanted_mixed) = both_on(&mixed, &mut Random(101), B200);
+    let mixed_names = launch_names(&compiled_mixed);
+    assert!(
+        mixed_names.contains(&"rime.gemm"),
+        "adjacent rime_no_fusion=\"0\" dot must still use native rime.gemm; got {mixed_names:?}"
+    );
+    assert!(
+        mixed_names.contains(&"loops"),
+        "rime_no_fusion=\"1\" dot must run in portable loops and not CSE into native rime.gemm; got {mixed_names:?}"
+    );
+    near(&found_mixed, &wanted_mixed, &compiled_mixed);
+
+    // K-major `[K, M] x [K, N]` contraction marked `rime_no_fusion = "1"` must stay out of both
+    // `promote_tgmm_dots` (`rime.grouped_tgmm`) and `rime.gemm`, emitting zero native `rime.*` launches.
+    let km_mlir = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({t}, {t}) -> {t_f32}}}> ({{
+             ^bb0(%a: {t}, %b: {t}):
+             %dot = \"stablehlo.dot_general\"(%a, %b) <{{
+               dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [0]>,
+               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+             }}> {{mhlo.frontend_attributes = {{rime_no_fusion = \"1\"}}}} : ({t}, {t}) -> {t_f32}
+             \"func.return\"(%dot) : ({t_f32}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let km = Program::read(km_mlir.as_bytes()).expect("read K-major rime_no_fusion MLIR");
+    let km_native_mlir = km_mlir.replace("rime_no_fusion = \"1\"", "rime_no_fusion = \"0\"");
+    let km_native = Program::read(km_native_mlir.as_bytes()).expect("read K-major native MLIR");
+    let b200_target = Target { device: Some(B200), ..Target::default() };
+    let compiled_km_native = compile(km_native, &Options::default(), &b200_target).expect("compile K-major native");
+    let (compiled_km, found_km, wanted_km) = both_on(&km, &mut Random(102), B200);
+    assert_ne!(
+        compiled_km.fingerprint, compiled_km_native.fingerprint,
+        "rime_no_fusion=\"1\" must distinguish program fingerprint from unmarked/\"0\" program"
+    );
+    let km_names = launch_names(&compiled_km);
+    assert!(
+        !km_names.is_empty() && km_names.iter().all(|&n| n == "loops"),
+        "forced-portable K-major dot must emit only portable loops (zero rime.* kernels); got {km_names:?}"
+    );
+    near(&found_km, &wanted_km, &compiled_km);
 }

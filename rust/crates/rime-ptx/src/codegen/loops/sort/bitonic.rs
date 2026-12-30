@@ -635,12 +635,26 @@ impl Sorter<'_> {
         blocks
     }
 
+    /// Maps logical bitonic slot `idx` when incoming runs of length `from > 1` are already sorted
+    /// ascending: reverses odd `from`-runs via `idx ^ (from - 1)` so every adjacent pair forms a
+    /// length-`2 * from` bitonic sequence (including ties and partial-tail sentinels) and the
+    /// bitonic network can start directly at `k = 2 * from` with zero wasted intra-run layers.
+    fn bitonic_from_slot(&mut self, idx: &str, from: u64) -> String {
+        if from <= 1 {
+            return idx.to_owned();
+        }
+        let odd = self.v("and.b32", &[idx, &from.to_string()]);
+        let is_odd = self.p("setp.ne.u32", &[&odd, "0"]);
+        let flipped = self.v("xor.b32", &[idx, &(from - 1).to_string()]);
+        self.select(&flipped, idx, &is_odd)
+    }
+
     /// Zero-SMEM, zero-barrier multi-run subgroup/warp register bitonic sort for `2 <= to <= 256`:
     /// uses striped layout `pos = i * group_lanes + lane` so initial key loads, intra-warp
     /// `shfl.sync.bfly` stages, register compare-exchanges (compile-time constant direction with
     /// zero `selp` for `k >= group_lanes`), and `keep`-winner gather/stores are all coalesced.
     pub(super) fn bitonic_warp_sorted(&mut self, runs: u64, rk: RadixKey) -> u64 {
-        let Pass { to, keep, .. } = self.sort.pass;
+        let Pass { from, to, keep } = self.sort.pass;
         let layout = rk.packed_layout();
         let group_lanes = to.min(32);
         let steps = to / group_lanes;
@@ -664,22 +678,22 @@ impl Sorter<'_> {
         let run = self.run(&run_num);
         let key_base = self.body.inputs[rk.tensor].clone();
 
-        // Coalesced striped key load (`idx = i * group_lanes + lane`); `orig_idx` is embedded in
-        // the low 16 bits, so the bitonic network preserves input order on ties strictly.
+        // Coalesced striped key load (`pos = i * group_lanes + lane`), reversing odd pre-sorted
+        // `from`-runs when `from > 1`; `orig_idx` is the true input index so ties stay stable.
         let mut regs: Vec<String> = Vec::with_capacity(steps as usize);
         for i in 0..steps {
-            let idx = if i == 0 {
+            let pos = if i == 0 {
                 lane.clone()
             } else {
                 self.v("add.u32", &[&lane, &(i * group_lanes).to_string()])
             };
+            let idx = self.bitonic_from_slot(&pos, from);
             regs.push(self.load_packed_key(rk, layout.wide, layout.sentinel, &key_base, &run, &idx));
         }
 
         // Subgroup/warp bitonic sorting network (`0` SMEM, `0` barriers) in striped layout
-        // `pos(lane, i) = i * group_lanes + lane`: bits `< group_lanes` live in `lane`, bits
-        // `>= group_lanes` live in `i`.
-        let mut k = 2u64;
+        // `pos(lane, i) = i * group_lanes + lane`, starting at `k = max(2, 2 * from)`.
+        let mut k = (2 * from).max(2);
         while k <= to {
             let thread_asc = if k < group_lanes {
                 let bit = self.v("and.b32", &[&lane, &k.to_string()]);
@@ -928,7 +942,7 @@ impl Sorter<'_> {
     /// When `stage_payloads` is false, skips `first_half` payload staging completely, loading only
     /// `rk.tensor` coalesced into `second_half` and gathering only the `keep` winners at writeout.
     pub(super) fn bitonic_sorted(&mut self, runs: u64, rk: RadixKey, stage_payloads: bool) -> u64 {
-        let Pass { to, keep, .. } = self.sort.pass;
+        let Pass { from, to, keep } = self.sort.pass;
         let layout = rk.packed_layout();
         let PackedLayout { wide, bytes: packed_bytes, as_ty: packed_as, bank: packed_bank, sentinel } = layout;
         let n = to.max(self.threads);
@@ -950,7 +964,8 @@ impl Sorter<'_> {
         let own_smem_addr = self.v("mad.lo.u32", &[&own_base, &packed_bytes.to_string(), &second_half]);
 
         // Pack `(radix_key << 16) | orig_idx` into `steps` private registers; OOB slots get `!0`
-        // (strictly greater than every valid entry since `orig_idx < count <= n < 0xffff`).
+        // (strictly greater than every valid entry since `orig_idx < count <= n < 0xffff`). When
+        // `from > 1`, reverse odd `from`-runs into place so stage `k = 2 * from` starts directly.
         let mut regs: Vec<String> = Vec::with_capacity(steps as usize);
         if stage_payloads {
             // Coalesced global -> SMEM load of all tensors in `run` into `first_half[0..to]`.
@@ -969,36 +984,43 @@ impl Sorter<'_> {
             self.bring(&first_half, &load_elements);
             self.barrier();
             for i in 0..steps {
-                let idx = if i == 0 { own_base.clone() } else { self.v("add.u32", &[&own_base, &i.to_string()]) };
+                let pos = if i == 0 { own_base.clone() } else { self.v("add.u32", &[&own_base, &i.to_string()]) };
+                let idx = self.bitonic_from_slot(&pos, from);
                 let valid = self.p("setp.lt.u32", &[&idx, &run.count]);
                 let safe = self.v("min.u32", &[&idx, &last]);
-                let from = self.shared(&first_half, &safe, rk.tensor, 0);
-                let raw = self.load(&from, rk.tensor);
+                let from_smem = self.shared(&first_half, &safe, rk.tensor, 0);
+                let raw = self.load(&from_smem, rk.tensor);
                 let key = self.radix_key(rk, &raw);
                 let packed = self.pack_key_idx(wide, &key, &idx, &valid, sentinel);
                 regs.push(packed);
             }
         } else {
-            // Key-only coalesced global load directly into `second_half`, then transpose into each
-            // thread's contiguous `[own_base .. own_base + steps)` register slice.
+            // Key-only coalesced global load directly into `second_half` (placing odd `from`-runs
+            // in reversed SMEM order when `from > 1`), then transpose into each thread's registers.
             let key_base = self.body.inputs[rk.tensor].clone();
-            let init_smem = self.v("mad.lo.u32", &[&thread, &packed_bytes.to_string(), &second_half]);
+            let init_smem = (from <= 1).then(|| self.v("mad.lo.u32", &[&thread, &packed_bytes.to_string(), &second_half]));
             for nth in 0..steps {
                 let after = nth * self.threads;
                 let idx = if after == 0 { thread.clone() } else { self.v("add.u32", &[&thread, &after.to_string()]) };
                 let packed = self.load_packed_key(rk, wide, sentinel, &key_base, &run, &idx);
-                let to_smem = place(&init_smem, (after * packed_bytes) as i64);
+                let to_smem = if let Some(base) = init_smem.as_deref() {
+                    place(base, (after * packed_bytes) as i64)
+                } else {
+                    let dst_slot = self.bitonic_from_slot(&idx, from);
+                    let addr = self.v("mad.lo.u32", &[&dst_slot, &packed_bytes.to_string(), &second_half]);
+                    place(&addr, 0)
+                };
                 self.put(format!("st.shared.{packed_as} {to_smem}, {packed};"));
             }
             self.barrier();
             for i in 0..steps {
-                let from = place(&own_smem_addr, (i * packed_bytes) as i64);
-                regs.push(self.body.out.op(packed_bank, &format!("ld.shared.{packed_as}"), &[&from]));
+                let from_smem = place(&own_smem_addr, (i * packed_bytes) as i64);
+                regs.push(self.body.out.op(packed_bank, &format!("ld.shared.{packed_as}"), &[&from_smem]));
             }
         }
 
-        // Bitonic sorting network over `n` elements (`k = 2, 4, ..., n`; `j = k/2, ..., 1`).
-        let mut k = 2u64;
+        // Bitonic sorting network over `n` elements (`k = max(2, 2 * from), ..., n`; `j = k/2, ..., 1`).
+        let mut k = (2 * from).max(2);
         while k <= n {
             let thread_asc = if k >= steps && k < n {
                 let bit = self.v("and.b32", &[&thread, &(k / steps).to_string()]);
