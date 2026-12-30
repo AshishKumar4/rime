@@ -5400,8 +5400,9 @@ pub(super) fn derive_batched_gemm_plan(
         .saturating_mul(u64::from(req.m).saturating_add(u64::from(req.n)))
         .saturating_mul(u64::from(req.k))
         .saturating_mul(in_elem_bytes);
-    // Bound atomic Split-K via `rime-facts`'s `split_parts` (amortizing memset + atomic drain over
-    // >= 8 K-tiles), capped by CUDA grid.z and atomic reduction traffic <= 1x operand read traffic.
+    // Derive atomic Split-K directly from `rime-facts`'s `split_parts_at_most` (comparing split
+    // span + output reduction cost against unsplit `k_tiles`, zero hardcoded K-tile cutoff),
+    // capped by CUDA grid.z, >= 2 K-tiles per split, and atomic traffic <= 1x operand read traffic.
     let max_by_bw = operand_bytes / out_plane_bytes.max(1);
     let splits = if allow_split_k
         && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
@@ -5413,7 +5414,7 @@ pub(super) fn derive_batched_gemm_plan(
         && !req.accumulate
         && !req.accurate
         && out_tiles < u64::from(facts.multiprocessors) / 2
-        && k_tiles >= 8
+        && k_tiles >= 2
         && max_by_bw >= 2
     {
         let max_by_grid = u64::from(crate::codegen::abi::CUDA_MAX_GRID_Y / batch.max(1)).max(1);

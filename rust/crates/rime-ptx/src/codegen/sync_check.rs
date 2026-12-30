@@ -1651,8 +1651,9 @@ mod tests {
     #[test]
     fn a_pipelined_ring_off_its_template_is_refused() {
         let (ring4, rings4) = pipelined_kernel(4, None);
+        let (ring2, rings2) = pipelined_kernel(2, None);
         let (ring1, rings1) = pipelined_kernel(1, None);
-        let cases: [(&str, Vec<PtxStmt>, &[Ring]); 17] = [
+        let cases: [(&str, Vec<PtxStmt>, &[Ring]); 19] = [
             ("a deleted commit", edited(&ring4, "cp.async.commit_group;", &[], false), &rings4),
             ("an extra commit", edited(&ring4, "cp.async.commit_group;", &["cp.async.commit_group;"], true), &rings4),
             ("a guarded commit", edited(&ring4, "cp.async.commit_group;", &["@%p_row cp.async.commit_group;"], false), &rings4),
@@ -1668,7 +1669,9 @@ mod tests {
             ("a stage that synchronizes", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["bar.sync 1, 128;"], true), &rings4),
             ("a stage that writes a counter", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["mov.u32 %r_stage, 2;"], true), &rings4),
             ("a stage leaving the ring", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["@%p_row bra L_TILE;"], true), &rings4),
-            ("a branch into a stage", edited(&ring4, "L_TILE:", &["@%p_row bra L_COPY_T_P;"], true), &rings4),
+            ("a branch into a single-loop stage", edited(&ring4, "L_TILE:", &["@%p_row bra L_COPY_T_M;"], true), &rings4),
+            ("a branch into a 2-stage prologue stage", edited(&ring2, "L_TILE:", &["@%p_row bra L_COPY_T_P;"], true), &rings2),
+            ("a 2-stage deleted release barrier", without_nth(&ring2, "bar.sync 0;", 1), &rings2),
             ("a stage that ends the steps", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["mov.u32 %r_kt, 0;"], true), &rings4),
         ];
         for (what, stmts, rings) in &cases {
