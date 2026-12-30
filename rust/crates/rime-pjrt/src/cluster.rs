@@ -323,7 +323,9 @@ impl Team {
     }
 
     pub(crate) fn begin(&self, launch: i32) -> Invocation {
-        let Some(across) = &self.across else { return Invocation { launch, ..Invocation::default() } };
+        let Some(across) = &self.across else {
+            return Invocation { turn: 0, launch, entry: None };
+        };
         let turn = across.next.fetch_add(1, Ordering::Relaxed) + 1;
         let id = (format!("{}/entry", across.name), turn);
         let entry = Session::new(across.link.clone(), id, across.participants.clone());

@@ -256,23 +256,28 @@ impl Event {
         producer.wait_on(stream)
     }
 
+    /// Forwards `source`'s stream producer (if pending) and completion outcome to `self`.
+    fn forward_from(&self, source: &Self) {
+        if let Some(producer) = lock(&source.0.state).producer.clone() {
+            let mut dst = lock(&self.0.state);
+            if dst.outcome.is_none() && dst.producer.is_none() {
+                dst.producer = Some(producer);
+            }
+        }
+        let dst = self.clone();
+        source.on_over(move |res| {
+            dst.set(res);
+        });
+    }
+
     /// Creates a cancellable wrapper event preserving any stream producer so `Device_PoisonExecution`
     /// can fail an in-flight launch's outputs while `wait_on(stream)` keeps direct stream ordering.
     fn wrap_for_poison(&self) -> Self {
         if self.outcome().is_some() {
             return self.clone();
         }
-        let producer = lock(&self.0.state).producer.clone();
-        let state = State { producer, ..State::default() };
-        let wrapped = Self(Arc::new(Pending {
-            done: AtomicU8::new(EVENT_PENDING),
-            state: Mutex::new(state),
-            over: Condvar::new(),
-        }));
-        let out = wrapped.clone();
-        self.on_over(move |res| {
-            out.set(res);
-        });
+        let wrapped = Self::default();
+        wrapped.forward_from(self);
         wrapped
     }
 
@@ -358,7 +363,6 @@ struct InFlightLaunch {
     seq: u64,
     launch_id: i32,
     done: Event,
-    out_slots: Vec<Arc<AliasSlot>>,
 }
 
 type DeviceLaunches = Arc<Mutex<HashMap<i64, VecDeque<InFlightLaunch>>>>;
@@ -409,9 +413,6 @@ impl Client {
                 return false;
             };
             if entry.done.set(Err(error.clone())) {
-                for slot in entry.out_slots {
-                    slot.set_error(error.clone());
-                }
                 return true;
             }
         }
@@ -675,20 +676,28 @@ struct AliasState {
     handles: usize,
 }
 
-#[derive(Default)]
 struct AliasSlot {
     state: Mutex<AliasState>,
     ready: Event,
 }
 
 impl AliasSlot {
-    fn set_error(&self, err: Error) {
+    fn with_ready(ready: Event) -> Self {
+        Self { state: Mutex::default(), ready }
+    }
+
+    /// Records `err` without notifying `self.ready` (used when one shared completion event
+    /// notifies all outputs and the device event together).
+    fn record_error(&self, err: Error) {
         let mut state = lock(&self.state);
         state.parent = None;
         if state.resolved.is_none() {
-            state.resolved = Some(Err(err.clone()));
+            state.resolved = Some(Err(err));
         }
-        drop(state);
+    }
+
+    fn set_error(&self, err: Error) {
+        self.record_error(err.clone());
         self.ready.set(Err(err));
     }
 
@@ -698,23 +707,36 @@ impl AliasSlot {
         state.host_gated |= host_gated;
         if state.resolved.is_none() {
             state.resolved = Some(Ok(shared));
-            let ready = self.ready.clone();
             drop(state);
-            source_ready.on_over(move |res| {
-                ready.set(res);
+            self.ready.forward_from(&source_ready);
+        }
+    }
+
+    /// Records `shared` for an alias whose `self.ready` event is completed externally by its
+    /// enclosing execution. Drops `shared` immediately if `self.ready` already failed.
+    fn bind_shared_live(&self, shared: SharedHandle) {
+        let failed = self.ready.outcome().and_then(Result::err);
+        let mut state = lock(&self.state);
+        state.parent = None;
+        if state.resolved.is_none() {
+            state.resolved = Some(match failed {
+                Some(err) => Err(err),
+                None => Ok(shared),
             });
         }
     }
 
-    fn is_resolved(&self) -> bool {
-        lock(&self.state).resolved.is_some()
-    }
-
-    fn is_host_gated(&self) -> bool {
-        lock(&self.state).host_gated
+    /// Atomically snapshots `(is_resolved, host_gated)` under one guard so concurrent `set_live`
+    /// cannot expose a host-gated alias as fast-path ready.
+    fn gate_snapshot(&self) -> (bool, bool) {
+        let state = lock(&self.state);
+        (state.resolved.is_some(), state.host_gated)
     }
 
     fn resolved(&self) -> Result<SharedHandle, Error> {
+        if let Some(Err(err)) = self.ready.outcome() {
+            return Err(err);
+        }
         match lock(&self.state).resolved.as_ref() {
             Some(Ok(shared)) => Ok(shared.clone()),
             Some(Err(err)) => Err(err.clone()),
@@ -725,6 +747,9 @@ impl AliasSlot {
     /// Checks whether a sole [`AliasRef`] holding this slot can donate its resolved storage
     /// in-place (`handles == 1` and `owners == 1 && external == 0`).
     fn can_donate_in_place(&self, what: &str) -> Result<bool, Error> {
+        if let Some(Err(err)) = self.ready.outcome() {
+            return Err(err);
+        }
         let state = lock(&self.state);
         let handles = state.handles;
         let shared = match state.resolved.as_ref() {
@@ -783,7 +808,48 @@ enum Backing {
     Alias(AliasRef),
 }
 
+enum Gate {
+    Ready,
+    Pending(Event),
+    Error(Error),
+}
+
 impl Backing {
+    /// Atomically classifies whether operations on `(self, ready, host_gated)` can take the
+    /// synchronous fast path or must wait on a host-side readiness gate.
+    fn gate(&self, ready: &Event, host_gated: bool) -> Gate {
+        match self {
+            Self::Error(err) => Gate::Error(err.clone()),
+            Self::Alias(alias) => {
+                let slot = alias.slot();
+                let (resolved, slot_gated) = slot.gate_snapshot();
+                let gated = host_gated || slot_gated;
+                let gate_event = if host_gated { ready } else { &slot.ready };
+                if !resolved || (gated && !gate_event.is_ok()) {
+                    match gate_event.outcome() {
+                        Some(Err(err)) => Gate::Error(err),
+                        Some(Ok(())) => match slot.resolved() {
+                            Ok(_) => Gate::Ready,
+                            Err(err) => Gate::Error(err),
+                        },
+                        None => Gate::Pending(gate_event.clone()),
+                    }
+                } else {
+                    match slot.resolved() {
+                        Ok(_) => Gate::Ready,
+                        Err(err) => Gate::Error(err),
+                    }
+                }
+            }
+            Self::Live(_) if host_gated && !ready.is_ok() => match ready.outcome() {
+                Some(Err(err)) => Gate::Error(err),
+                Some(Ok(())) => Gate::Ready,
+                None => Gate::Pending(ready.clone()),
+            },
+            Self::Live(_) => Gate::Ready,
+        }
+    }
+
     fn require_no_external(&self, what: &str) -> Result<(), Error> {
         match self {
             Self::Live(shared) => shared.require_no_external(what),
@@ -848,9 +914,8 @@ impl AliasFulfill {
             Backing::Live(shared) => self.slot.set_live(shared, source_ready, source_gated),
             Backing::Error(err) => self.slot.set_error(err),
             Backing::Alias(other_ref) => {
-                let other_gated = source_gated || other_ref.slot().is_host_gated();
                 // Detect direct and transitive cycles (`A <- B <- A`) atomically under `ALIAS_LINKS`.
-                let cyclic = {
+                let (cyclic, other_gated) = {
                     let _link_guard = lock(&ALIAS_LINKS);
                     let mut cur = Some(Arc::clone(other_ref.slot()));
                     let mut found_cycle = false;
@@ -861,14 +926,16 @@ impl AliasFulfill {
                         }
                         cur = lock(&node.state).parent.clone();
                     }
+                    let (other_resolved, other_slot_gated) = other_ref.slot().gate_snapshot();
+                    let other_gated = source_gated || other_slot_gated;
                     if !found_cycle {
                         let mut st = lock(&self.slot.state);
                         st.host_gated |= other_gated;
-                        if !other_ref.slot().is_resolved() {
+                        if !other_resolved {
                             st.parent = Some(Arc::clone(other_ref.slot()));
                         }
                     }
-                    found_cycle
+                    (found_cycle, other_gated)
                 };
                 if cyclic {
                     let err = Error::invalid("cyclic alias buffer fulfillment");
@@ -898,9 +965,19 @@ impl AliasFulfill {
         self.slot.set_error(error);
     }
 
+    fn record_shared_error(mut self, error: Error) {
+        self.done = true;
+        self.slot.record_error(error);
+    }
+
     fn fulfill_raw(mut self, memory: Arc<dyn Memory>, ready: Event) {
         self.done = true;
         self.slot.set_live(SharedHandle::new(memory), ready, false);
+    }
+
+    fn bind_shared_live(mut self, memory: Arc<dyn Memory>) {
+        self.done = true;
+        self.slot.bind_shared_live(SharedHandle::new(memory));
     }
 }
 
@@ -926,12 +1003,7 @@ impl ControlDependency {
     pub fn complete(mut self, outcome: Result<(), Error>) {
         self.done = true;
         match outcome {
-            Ok(()) => {
-                let out_ready = self.out_ready.clone();
-                self.source_ready.on_over(move |res| {
-                    out_ready.set(res);
-                });
-            }
+            Ok(()) => self.out_ready.forward_from(&self.source_ready),
             Err(err) => {
                 self.out_ready.set(Err(err));
             }
@@ -1146,20 +1218,24 @@ fn start_backing_read(
     len: usize,
     then: Then,
 ) -> Result<Event, Error> {
-    match backing {
-        Backing::Error(err) => Ok(Event::over(Err(err))),
-        Backing::Live(shared) if !host_gated || ready.is_ok() => {
+    match backing.gate(&ready, host_gated) {
+        Gate::Error(err) => Ok(Event::over(Err(err))),
+        Gate::Ready => {
+            let shared = backing.resolved_handle()?;
             let pending = shared.memory().start_read(at, len, &ready)?;
             let ev = pending(then);
             if !ev.is_ok() {
-                ev.on_over(move |_| drop(shared));
+                ev.on_over(move |_| {
+                    drop(shared);
+                    drop(backing);
+                });
             }
             Ok(ev)
         }
-        backing => {
+        Gate::Pending(gate) => {
             let out = Event::default();
             let out_done = out.clone();
-            ready.on_over(move |res| match res {
+            gate.on_over(move |res| match res {
                 Err(err) => {
                     out_done.set(Err(err));
                 }
@@ -1229,14 +1305,23 @@ impl Buffer {
         Self::with_backing(backend, shape, (device, space), Backing::Error(error), ready, false)
     }
 
-    fn alias(backend: &Arc<dyn Backend>, shape: Shape, (device, space): (i64, Space)) -> (Self, AliasFulfill) {
-        let slot = Arc::new(AliasSlot::default());
+    fn alias(backend: &Arc<dyn Backend>, shape: Shape, place: (i64, Space)) -> (Self, AliasFulfill) {
+        Self::alias_with_ready(backend, shape, place, Event::default())
+    }
+
+    fn alias_with_ready(
+        backend: &Arc<dyn Backend>,
+        shape: Shape,
+        (device, space): (i64, Space),
+        ready: Event,
+    ) -> (Self, AliasFulfill) {
+        let slot = Arc::new(AliasSlot::with_ready(ready.clone()));
         let buf = Self::with_backing(
             backend,
             shape.clone(),
             (device, space),
             Backing::Alias(AliasRef::new(Arc::clone(&slot))),
-            slot.ready.clone(),
+            ready,
             false,
         );
         let fulfill = AliasFulfill { slot, backend: Arc::clone(backend), shape, device, space, done: false };
@@ -1260,31 +1345,11 @@ impl Buffer {
     /// including one inherited through alias fulfillment), or `None` for the synchronous fast path.
     fn pending_gate(&self) -> Result<Option<Event>, Error> {
         let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        match guard.as_ref().ok_or_else(deleted)? {
-            Backing::Error(err) => Err(err.clone()),
-            Backing::Alias(alias) => {
-                let slot = alias.slot();
-                let gated = self.host_gated || slot.is_host_gated();
-                let gate_event = if self.host_gated { &self.ready } else { &slot.ready };
-                if !slot.is_resolved() || (gated && !gate_event.is_ok()) {
-                    return match gate_event.outcome() {
-                        Some(Err(err)) => Err(err),
-                        Some(Ok(())) => {
-                            slot.resolved()?;
-                            Ok(None)
-                        }
-                        None => Ok(Some(gate_event.clone())),
-                    };
-                }
-                slot.resolved()?;
-                Ok(None)
-            }
-            Backing::Live(_) if self.host_gated && !self.ready.is_ok() => match self.ready.outcome() {
-                Some(Err(err)) => Err(err),
-                Some(Ok(())) => Ok(None),
-                None => Ok(Some(self.ready.clone())),
-            },
-            Backing::Live(_) => Ok(None),
+        let backing = guard.as_ref().ok_or_else(deleted)?;
+        match backing.gate(&self.ready, self.host_gated) {
+            Gate::Ready => Ok(None),
+            Gate::Pending(ev) => Ok(Some(ev)),
+            Gate::Error(err) => Err(err),
         }
     }
 
@@ -1429,37 +1494,30 @@ impl Buffer {
             let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
             (guard.as_ref().ok_or_else(deleted)?.clone(), self.ready.clone())
         };
-        let defer = (self.host_gated && !ready.is_ok())
-            || matches!(
-                &backing,
-                Backing::Alias(alias)
-                    if !alias.slot().is_resolved() || (alias.slot().is_host_gated() && !ready.is_ok())
-            );
-        if defer {
-            let backend = Arc::clone(&self.backend);
-            let (out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
-            ready.on_over(move |res| match res {
-                Err(err) => fulfill.fulfill_error(err),
-                Ok(()) => match backing
-                    .resolved_handle()
-                    .and_then(|shared| Ok((backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))?, shared)))
-                {
-                    Ok(((copy, ev), shared)) => {
-                        let ev_drop = ev.clone();
-                        fulfill.fulfill_raw(copy, ev);
-                        ev_drop.on_over(move |_| {
-                            drop(shared);
-                            drop(backing);
-                        });
-                    }
+        match backing.gate(&ready, self.host_gated) {
+            Gate::Error(err) => Ok(Self::error(&self.backend, self.shape.clone(), (device, space), err)),
+            Gate::Pending(gate) => {
+                let backend = Arc::clone(&self.backend);
+                let (out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
+                gate.on_over(move |res| match res {
                     Err(err) => fulfill.fulfill_error(err),
-                },
-            });
-            return Ok(out_buf);
-        }
-        match backing {
-            Backing::Error(err) => Ok(Self::error(&self.backend, self.shape.clone(), (device, space), err)),
-            backing => {
+                    Ok(()) => match backing.resolved_handle().and_then(|shared| {
+                        Ok((backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))?, shared))
+                    }) {
+                        Ok(((copy, ev), shared)) => {
+                            let ev_drop = ev.clone();
+                            fulfill.fulfill_raw(copy, ev);
+                            ev_drop.on_over(move |_| {
+                                drop(shared);
+                                drop(backing);
+                            });
+                        }
+                        Err(err) => fulfill.fulfill_error(err),
+                    },
+                });
+                Ok(out_buf)
+            }
+            Gate::Ready => {
                 let shared = backing.resolved_handle()?;
                 let (copy, ev) = self.backend.duplicate(shared.memory(), (device, space), &ready)?;
                 if !ev.is_ok() {
@@ -1821,7 +1879,7 @@ impl Executable {
             } else {
                 let wrapped = end.wrap_for_poison();
                 if let Some(launches) = &self.launches {
-                    register_in_flight(launches, device, launch_id, wrapped.clone(), Vec::new());
+                    register_in_flight(launches, device, launch_id, wrapped.clone());
                 }
                 wrapped
             };
@@ -1912,18 +1970,16 @@ impl Executable {
         let mut out_fulfills = Vec::with_capacity(self.local.len());
         let mut done_events = Vec::with_capacity(self.local.len());
         for &device in &self.local {
+            let done = Event::default();
             let mut dev_bufs = Vec::with_capacity(shapes.len());
             let mut dev_fulfills = Vec::with_capacity(shapes.len());
-            let mut dev_slots = Vec::with_capacity(shapes.len());
             for (shape, &space) in shapes.iter().zip(spaces) {
-                let (buf, fulfill) = Buffer::alias(backend, shape.clone(), (device, space));
-                dev_slots.push(Arc::clone(&fulfill.slot));
+                let (buf, fulfill) = Buffer::alias_with_ready(backend, shape.clone(), (device, space), done.clone());
                 dev_bufs.push(buf);
                 dev_fulfills.push(fulfill);
             }
-            let done = Event::default();
             if let Some(launches) = &self.launches {
-                register_in_flight(launches, device, launch_id, done.clone(), dev_slots);
+                register_in_flight(launches, device, launch_id, done.clone());
             }
             results_out.push((dev_bufs, done.clone()));
             out_fulfills.push(dev_fulfills);
@@ -1990,13 +2046,11 @@ struct DeferredJob {
 
 impl DeferredJob {
     fn fail_outputs(out_fulfills: Vec<Vec<AliasFulfill>>, done_events: Vec<Event>, err: Error) {
-        for dev in out_fulfills {
-            for f in dev {
-                f.fulfill_error(err.clone());
+        for (dev_fulfills, done) in out_fulfills.into_iter().zip(done_events) {
+            for fulfill in dev_fulfills {
+                fulfill.record_shared_error(err.clone());
             }
-        }
-        for ev in done_events {
-            ev.set(Err(err.clone()));
+            done.set(Err(err.clone()));
         }
     }
 
@@ -2069,28 +2123,20 @@ impl DeferredJob {
             .zip(ends.into_iter().zip(done_events))
         {
             for (mem, fulfill) in dev_outs.into_iter().zip(dev_fulfills) {
-                fulfill.fulfill_raw(mem, done.clone());
+                fulfill.bind_shared_live(mem);
             }
-            end.on_over(move |r| {
-                done.set(r);
-            });
+            done.forward_from(&end);
         }
     }
 }
 
-fn register_in_flight(
-    launches: &DeviceLaunches,
-    device: i64,
-    launch_id: i32,
-    done: Event,
-    out_slots: Vec<Arc<AliasSlot>>,
-) {
+fn register_in_flight(launches: &DeviceLaunches, device: i64, launch_id: i32, done: Event) {
     let seq = NEXT_LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
     {
         let mut by_dev = lock(launches);
         let queue = by_dev.entry(device).or_default();
         queue.retain(|entry| entry.done.outcome().is_none());
-        queue.push_back(InFlightLaunch { seq, launch_id, done: done.clone(), out_slots });
+        queue.push_back(InFlightLaunch { seq, launch_id, done: done.clone() });
     }
     let launches_cb = Arc::clone(launches);
     done.on_over(move |_| {

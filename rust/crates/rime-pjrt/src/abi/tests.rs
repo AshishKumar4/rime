@@ -3341,7 +3341,8 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: gated_alias.alias_buffer }));
 
     // Device_PoisonExecution poisons the earliest unfinished launch matching `launch_id=42` with payload,
-    // without holding the launches lock across re-entrant `Event_OnReady` callbacks.
+    // without holding the launches lock across re-entrant `Event_OnReady` callbacks and with output
+    // buffer readiness already visible to the callback (no deadlock awaiting output inside OnReady).
     let poison_src = buffer(client, &[1.0, 2.0, 3.0], &[3], &[]);
     let poison_dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
         buffer: poison_src,
@@ -3351,25 +3352,36 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     let mut reentrant_called = false;
     struct ReentrantCtx {
         dev: *mut PJRT_Device,
+        out: *mut PJRT_Buffer,
         called: *mut bool,
     }
-    let mut rctx = ReentrantCtx { dev: dev0, called: &raw mut reentrant_called };
+    let mut rctx = ReentrantCtx { dev: dev0, out: poison_out, called: &raw mut reentrant_called };
     unsafe extern "C" fn on_poison_reenter(err: *mut PJRT_Error, user: *mut c_void) {
         let _ = outcome(err);
         // SAFETY: `user` points to `rctx` on stack until `poison_call` returns.
-        unsafe {
+        let (dev, out, called) = unsafe {
             let ctx = &*user.cast::<ReentrantCtx>();
-            let msg = "reentrant";
-            let mut args: PJRT_Device_PoisonExecution_Args = std::mem::zeroed();
-            args.struct_size = size_of::<PJRT_Device_PoisonExecution_Args>();
-            args.device = ctx.dev;
-            args.launch_id = 42;
-            args.error_code = PJRT_Error_Code_ABORTED;
-            args.error_message = msg.as_ptr().cast();
-            args.error_message_size = msg.len();
-            assert_eq!(outcome(API.0.Device_PoisonExecution.unwrap()(&raw mut args)), Ok(()));
-            assert!(!args.poisoned);
-            *ctx.called = true;
+            (ctx.dev, ctx.out, ctx.called)
+        };
+        let out_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: out })).event;
+        assert_eq!(
+            ask!(Event_Await(PJRT_Event_Await_Args { event: out_ev })).1.unwrap_err().0,
+            PJRT_Error_Code_ABORTED
+        );
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: out_ev }));
+        let msg = "reentrant";
+        let poisoned = get!(Device_PoisonExecution(PJRT_Device_PoisonExecution_Args {
+            device: dev,
+            launch_id: 42,
+            error_code: PJRT_Error_Code_ABORTED,
+            error_message: msg.as_ptr().cast(),
+            error_message_size: msg.len(),
+        }))
+        .poisoned;
+        assert!(!poisoned);
+        // SAFETY: `called` points to `reentrant_called` on stack until `poison_call` returns.
+        unsafe {
+            *called = true;
         }
     }
     get!(Event_OnReady(PJRT_Event_OnReady_Args {

@@ -750,7 +750,8 @@ impl BufferHandle {
     }
 
     fn give_token(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
-        Self::give_token_in_memory(buffer, device, memories[buffer.space() as usize])
+        let memory = memories[buffer.space() as usize];
+        Self::give_token_in_memory(buffer, device, memory)
     }
 
     /// Its handle on `device`, in whichever of `memories` it is in.
