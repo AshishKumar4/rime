@@ -2980,3 +2980,66 @@ fn clear_memory_stats_resets_peaks_and_external_call_runs_between_rebound_graphs
     drop((g1, g0, graph, out_b, in_b, out_a, in_a, stream, gpu));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn replay_bindings_reject_write_conflicts_and_allow_aliased_reads() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // Two read arguments, two write arguments, plus one fixed read buffer and one fixed write
+    // buffer: exercise merged fixed-buffer binary search and simultaneous swap sweep end to end.
+    let fixed_src = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[1u8; 64]).unwrap();
+    let fixed_dst = gpu.zeros(&mut stream, BufferDType::U8, &[64]).unwrap();
+    let mut step = Step::new();
+    let f_src = step.tensor(&fixed_src);
+    let f_dst = step.tensor(&fixed_dst);
+    let r0 = step.argument(BufferDType::U8, &[64]).unwrap();
+    let r1 = step.argument(BufferDType::U8, &[64]).unwrap();
+    let w0 = step.argument(BufferDType::U8, &[64]).unwrap();
+    let w1 = step.argument(BufferDType::U8, &[64]).unwrap();
+    step.copy(f_src, f_dst).unwrap();
+    step.copy(r0, w0).unwrap();
+    step.copy(r1, w1).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+
+    let a = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[7u8; 64]).unwrap();
+    let b = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[9u8; 64]).unwrap();
+    let c = gpu.zeros(&mut stream, BufferDType::U8, &[64]).unwrap();
+    let d = gpu.zeros(&mut stream, BufferDType::U8, &[64]).unwrap();
+
+    // Aliased reads (`r0 == r1 == a`) with disjoint writes succeed.
+    stream.replay_with(&mut graph, &[&a, &a, &c, &d], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(c.to_host::<u8>(&mut stream).unwrap(), [7u8; 64]);
+    assert_eq!(d.to_host::<u8>(&mut stream).unwrap(), [7u8; 64]);
+
+    // Write-write conflict (`w0 == w1 == c`) and read-write conflict (`r0 == w0 == a`) fail.
+    assert!(matches!(
+        stream.replay_with(&mut graph, &[&a, &b, &c, &c], None),
+        Err(RuntimeError::Buffers(_))
+    ));
+    assert!(matches!(
+        stream.replay_with(&mut graph, &[&a, &b, &a, &d], None),
+        Err(RuntimeError::Buffers(_))
+    ));
+
+    // Fixed-buffer conflicts: read argument aliasing fixed writer (`f_dst`) or write argument
+    // aliasing fixed reader (`f_src`) both fail; read argument aliasing fixed reader (`f_src`)
+    // succeeds cleanly.
+    assert!(matches!(
+        stream.replay_with(&mut graph, &[&fixed_dst, &b, &c, &d], None),
+        Err(RuntimeError::Buffers(_))
+    ));
+    assert!(matches!(
+        stream.replay_with(&mut graph, &[&a, &b, &fixed_src, &d], None),
+        Err(RuntimeError::Buffers(_))
+    ));
+    stream.replay_with(&mut graph, &[&fixed_src, &b, &c, &d], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(c.to_host::<u8>(&mut stream).unwrap(), [1u8; 64]);
+    assert_eq!(d.to_host::<u8>(&mut stream).unwrap(), [9u8; 64]);
+
+    drop((graph, d, c, b, a, fixed_dst, fixed_src, stream, gpu));
+    driver.assert_no_misuse();
+}

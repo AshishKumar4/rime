@@ -3924,6 +3924,18 @@ mod tests {
             assert_eq!(rep.operands.len(), 3);
             compile_rep(rep);
 
+            // 5a-neg. `ceil_pow2_scale=true` must NOT be absorbed into OCP GEMM `output_dtype="mxfp8"`.
+            let mut g_cp2 = g.clone();
+            if let Some(Op::Composite { attrs, .. }) = g_cp2.nodes.last_mut().map(|n| &mut n.op) {
+                attrs.push(("ceil_pow2_scale".into(), AttrVal::Bool(true)));
+            }
+            let plan_cp2 = rewrite_graph_admitted(&g_cp2, target, &opts).unwrap();
+            assert!(
+                !plan_cp2.replacements.iter().any(|r| r.composite_name == "rime.gemm"
+                    && r.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("mxfp8".into()))),
+                "GEMM MXFP8 epilogue must not absorb ceil_pow2_scale=true"
+            );
+
             // 5b. Grouped split gate/up `rime.grouped_gmm` + `rime.swiglu(layout="apart")` ->
             //     ONE `rime.grouped_gmm(b_parts=2, epilogue="swiglu")` compiled to B300 PTX.
             let mut gg = Graph::default();

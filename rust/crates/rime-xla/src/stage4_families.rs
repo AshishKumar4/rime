@@ -2703,6 +2703,9 @@ fn build_family_plan(
                                         stages: st,
                                         cta_div,
                                         one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
+                                        one_walk_tile: rime_ptx::codegen::attention::plan::walks_one_key_tile(
+                                            is_bwd, walk_mask, bq, bkv,
+                                        ),
                                         walks_keys: matches!(direction, AttentionDirection::BackwardDq),
                                         key_grads: !surface.dq_only,
                                         query_grads: !surface.delta,

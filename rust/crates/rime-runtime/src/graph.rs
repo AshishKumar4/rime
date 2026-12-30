@@ -154,7 +154,9 @@ impl Layout {
         Some(match *action {
             Action::Fill { slot, byte, span } => {
                 let (offset, bytes) = span.unwrap_or((0, self.slots[slot].bytes));
-                fill_node(context, self.addresses[slot] + offset, byte, bytes)
+                let addr = crate::runtime_abi::checked_device_offset(self.addresses[slot], offset, bytes)
+                    .expect("validated fill span does not wrap u64");
+                fill_node(context, addr, byte, bytes)
             }
             Action::Copy { from, to } => {
                 copy_node(context, self.addresses[from], self.addresses[to], self.slots[from].bytes)
@@ -181,53 +183,47 @@ pub(crate) fn apart_writes<T: Eq>(
     Ok(())
 }
 
+fn overlap_error((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> RuntimeError {
+    RuntimeError::Buffers(format!(
+        "of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, which overlap, one is written"
+    ))
+}
+
 /// Checks that two ranges of memory, one of which is written, share none of it.
 pub(crate) fn apart((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> Result<(), RuntimeError> {
     if rime_graph::overlap(a, a_bytes, b, b_bytes) {
-        return Err(RuntimeError::Buffers(format!(
-            "of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, which overlap, one is written"
-        )));
+        return Err(overlap_error((a, a_bytes), (b, b_bytes)));
     }
     Ok(())
-}
-
-/// A nonempty range a replay uses.
-#[derive(Clone, Copy)]
-struct Span {
-    at: u64,
-    bytes: u64,
-    written: bool,
 }
 
 /// The union of fixed spans, once for all buffers and once for writers. The disjoint ranges in each
 /// index end in the order they start, so only the first extending past a new argument can overlap it.
 struct Bindings {
-    fixed: [Vec<Range<u64>>; 2],
+    fixed: [Vec<(u64, u64)>; 2],
     moved: Vec<(usize, u64)>,
-    spans: Vec<Span>,
+    spans: Vec<(u64, u64, bool)>,
 }
 
 impl Bindings {
     fn new(buffers: &[(RawDeviceBuffer, bool)], shared_workspace: Option<Range<u64>>, count: usize) -> Self {
         let fixed = std::array::from_fn(|writers| {
-            let mut ranges: Vec<_> = buffers.iter()
+            let mut ranges: Vec<(u64, u64)> = buffers
+                .iter()
                 .filter(|(_, written)| writers == 0 || *written)
-                .map(|(storage, _)| {
+                .filter_map(|(storage, _)| {
+                    let len = storage.len_bytes() as u64;
+                    if len == 0 {
+                        return None;
+                    }
                     let at = storage.cu_deviceptr();
-                    at..at + storage.len_bytes() as u64
+                    let end = at.checked_add(len).expect("device buffer range fits in u64");
+                    Some((at, end))
                 })
-                .chain(shared_workspace.clone())
-                .filter(|range| !range.is_empty())
+                .chain(shared_workspace.clone().filter(|range| range.start < range.end).map(|r| (r.start, r.end)))
                 .collect();
-            ranges.sort_unstable_by_key(|range| range.start);
-            ranges.dedup_by(|next, prev| {
-                let joins = next.start <= prev.end;
-                if joins {
-                    prev.end = prev.end.max(next.end);
-                }
-                joins
-            });
-            ranges
+            ranges.sort_unstable_by_key(|&(start, _)| start);
+            crate::runtime_abi::merge_sorted_nonempty_ranges(&ranges)
         });
         Self { fixed, moved: Vec::with_capacity(count), spans: Vec::with_capacity(count) }
     }
@@ -243,6 +239,7 @@ impl Bindings {
         context: &Arc<Context>,
     ) -> Result<(), RuntimeError> {
         self.moved.clear();
+        self.spans.clear();
         for (index, (arg, tensor)) in args.iter().zip(given).enumerate() {
             let (expected, got) = (arg.contract, tensor.contract());
             if expected != got {
@@ -253,35 +250,30 @@ impl Bindings {
                 return Err(INVALID_CONTEXT.into());
             }
             let at = storage.cu_deviceptr();
+            let bytes = layout.slots[arg.slot].bytes;
+            if crate::runtime_abi::checked_device_offset(at, 0, bytes).is_none() {
+                return Err(RuntimeError::Buffers(format!(
+                    "buffer of {bytes} bytes at {at:#x} wraps 64-bit address space"
+                )));
+            }
             if at != layout.addresses[arg.slot] {
                 crate::tensor::aligned(at, arg.alignment)?;
                 let ranges = &self.fixed[usize::from(!arg.written)];
-                if let Some(range) = ranges.get(ranges.partition_point(|range| range.end <= at)) {
-                    apart((at, layout.slots[arg.slot].bytes), (range.start, range.end - range.start))?;
+                if let Some((start, end)) = crate::runtime_abi::find_sorted_range_overlap(ranges, at, bytes) {
+                    return Err(overlap_error((at, bytes), (start, end - start)));
                 }
                 self.moved.push((index, at));
             }
+            self.spans.push((at, bytes, arg.written));
         }
         if self.moved.is_empty() {
             return Ok(());
         }
         // Validate simultaneous swaps against the new set. In start order, only the previous span
         // reaching furthest matters, among writers for a read and among all for a write.
-        self.spans.clear();
-        self.spans.extend(args.iter().zip(given).map(|(arg, tensor)| Span {
-            at: tensor.storage().cu_deviceptr(), bytes: layout.slots[arg.slot].bytes, written: arg.written,
-        }));
-        self.spans.sort_unstable_by_key(|span| span.at);
-        let mut furthest: [Option<Span>; 2] = [None; 2];
-        for span in &self.spans {
-            if let Some(other) = furthest[usize::from(!span.written)] {
-                apart((other.at, other.bytes), (span.at, span.bytes))?;
-            }
-            for kept in &mut furthest[..1 + usize::from(span.written)] {
-                if kept.is_none_or(|prev| prev.at + prev.bytes < span.at + span.bytes) {
-                    *kept = Some(*span);
-                }
-            }
+        self.spans.sort_unstable_by_key(|&(at, _, _)| at);
+        if let Some(ov) = crate::runtime_abi::find_sorted_spans_write_overlap(&self.spans) {
+            return Err(overlap_error((ov.a, ov.a_bytes), (ov.b, ov.b_bytes)));
         }
         Ok(())
     }
@@ -985,7 +977,7 @@ impl Graph {
             let bytes = size(&plan.plan)?;
             match shared.as_ref().filter(|_| !private) {
                 Some(shared) => {
-                    bases.0 = shared.base();
+                    bases.0 = shared.validate_reservation(bytes)?;
                     deferred_shared = Some((Arc::clone(shared), bytes));
                 }
                 None => {

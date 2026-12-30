@@ -712,6 +712,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   stages : Std.U32
   cta_div : Std.U32
   one_tile : Bool
+  one_walk_tile : Bool
   walks_keys : Bool
   key_grads : Bool
   query_grads : Bool

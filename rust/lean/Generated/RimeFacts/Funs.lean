@@ -2547,6 +2547,17 @@ def F64.Insts.Rime_factsWorkSettled.larger
        then ok other
        else ok self
 
+/-- [rime_facts::work::{impl rime_facts::work::Settled for f64}::smaller]:
+    Source: 'crates/rime-facts/src/work.rs' -/
+def F64.Insts.Rime_factsWorkSettled.smaller
+  (self : F64) (other : F64) : Result F64 := do
+  if other < self
+  then ok other
+  else let b ← lift (core.f64.is_nan self)
+       if b
+       then ok other
+       else ok self
+
 /-- [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Chain}::clone]:
     Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
@@ -3290,29 +3301,30 @@ def work.Work.Insts.CoreCloneClone.clone
   let fl3 ← lift (core.clone.impls.CloneF64.clone self.conversions)
   let fl4 ← lift (core.clone.impls.CloneF64.clone self.device_bytes)
   let fl5 ← lift (core.clone.impls.CloneF64.clone self.l2_bytes)
+  let fl6 ← lift (core.clone.impls.CloneF64.clone self.compulsory_l2_bytes)
   let v ← alloc.vec.CloneVec.clone core.clone.CloneF64 self.device_reads
-  let fl6 ← lift (core.clone.impls.CloneF64.clone self.shared_bytes)
-  let fl7 ← lift (core.clone.impls.CloneF64.clone self.tf32_flops)
-  let fl8 ← lift (core.clone.impls.CloneF64.clone self.span)
-  let fl9 ← lift (core.clone.impls.CloneF64.clone self.fp8_flops)
-  let fl10 ← lift (core.clone.impls.CloneF64.clone self.nvfp4_flops)
-  let fl11 ← lift (core.clone.impls.CloneF64.clone self.nvfp4_k96_flops)
-  let fl12 ← lift (core.clone.impls.CloneF64.clone self.kernels)
-  let fl13 ← lift (core.clone.impls.CloneF64.clone self.kept_bytes)
-  let fl14 ← lift (core.clone.impls.CloneF64.clone self.integer_operations)
-  let fl15 ←
+  let fl7 ← lift (core.clone.impls.CloneF64.clone self.shared_bytes)
+  let fl8 ← lift (core.clone.impls.CloneF64.clone self.tf32_flops)
+  let fl9 ← lift (core.clone.impls.CloneF64.clone self.span)
+  let fl10 ← lift (core.clone.impls.CloneF64.clone self.fp8_flops)
+  let fl11 ← lift (core.clone.impls.CloneF64.clone self.nvfp4_flops)
+  let fl12 ← lift (core.clone.impls.CloneF64.clone self.nvfp4_k96_flops)
+  let fl13 ← lift (core.clone.impls.CloneF64.clone self.kernels)
+  let fl14 ← lift (core.clone.impls.CloneF64.clone self.kept_bytes)
+  let fl15 ← lift (core.clone.impls.CloneF64.clone self.integer_operations)
+  let fl16 ←
     lift (core.clone.impls.CloneF64.clone self.integer_multiply_adds)
-  let fl16 ← lift (core.clone.impls.CloneF64.clone self.unpriced_operations)
-  let fl17 ← lift (core.clone.impls.CloneF64.clone self.fused_multiply_adds)
-  let fl18 ← lift (core.clone.impls.CloneF64.clone self.issue_excess)
-  let fl19 ← lift (core.clone.impls.CloneF64.clone self.shuffles)
-  let fl20 ← lift (core.clone.impls.CloneF64.clone self.global_reductions)
-  let fl21 ← lift (core.clone.impls.CloneF64.clone self.partial_reductions)
-  let fl22 ← lift (core.clone.impls.CloneF64.clone self.whole_reductions)
-  let fl23 ← lift (core.clone.impls.CloneF64.clone self.pair_reductions)
-  let fl24 ← lift (core.clone.impls.CloneF64.clone self.quad_reductions)
-  let fl25 ← lift (core.clone.impls.CloneF64.clone self.bulk_reductions)
-  let fl26 ← lift (core.clone.impls.CloneF64.clone self.control)
+  let fl17 ← lift (core.clone.impls.CloneF64.clone self.unpriced_operations)
+  let fl18 ← lift (core.clone.impls.CloneF64.clone self.fused_multiply_adds)
+  let fl19 ← lift (core.clone.impls.CloneF64.clone self.issue_excess)
+  let fl20 ← lift (core.clone.impls.CloneF64.clone self.shuffles)
+  let fl21 ← lift (core.clone.impls.CloneF64.clone self.global_reductions)
+  let fl22 ← lift (core.clone.impls.CloneF64.clone self.partial_reductions)
+  let fl23 ← lift (core.clone.impls.CloneF64.clone self.whole_reductions)
+  let fl24 ← lift (core.clone.impls.CloneF64.clone self.pair_reductions)
+  let fl25 ← lift (core.clone.impls.CloneF64.clone self.quad_reductions)
+  let fl26 ← lift (core.clone.impls.CloneF64.clone self.bulk_reductions)
+  let fl27 ← lift (core.clone.impls.CloneF64.clone self.control)
   let v1 ←
     alloc.vec.CloneVec.clone work.Chain.Insts.CoreCloneClone self.chains
   ok
@@ -3323,28 +3335,29 @@ def work.Work.Insts.CoreCloneClone.clone
       conversions := fl3,
       device_bytes := fl4,
       l2_bytes := fl5,
+      compulsory_l2_bytes := fl6,
       device_reads := v,
-      shared_bytes := fl6,
-      tf32_flops := fl7,
-      span := fl8,
-      fp8_flops := fl9,
-      nvfp4_flops := fl10,
-      nvfp4_k96_flops := fl11,
-      kernels := fl12,
-      kept_bytes := fl13,
-      integer_operations := fl14,
-      integer_multiply_adds := fl15,
-      unpriced_operations := fl16,
-      fused_multiply_adds := fl17,
-      issue_excess := fl18,
-      shuffles := fl19,
-      global_reductions := fl20,
-      partial_reductions := fl21,
-      whole_reductions := fl22,
-      pair_reductions := fl23,
-      quad_reductions := fl24,
-      bulk_reductions := fl25,
-      control := fl26,
+      shared_bytes := fl7,
+      tf32_flops := fl8,
+      span := fl9,
+      fp8_flops := fl10,
+      nvfp4_flops := fl11,
+      nvfp4_k96_flops := fl12,
+      kernels := fl13,
+      kept_bytes := fl14,
+      integer_operations := fl15,
+      integer_multiply_adds := fl16,
+      unpriced_operations := fl17,
+      fused_multiply_adds := fl18,
+      issue_excess := fl19,
+      shuffles := fl20,
+      global_reductions := fl21,
+      partial_reductions := fl22,
+      whole_reductions := fl23,
+      pair_reductions := fl24,
+      quad_reductions := fl25,
+      bulk_reductions := fl26,
+      control := fl27,
       chains := v1
     }
 
@@ -3363,6 +3376,7 @@ def work.Work.Insts.CoreDefaultDefault.default : Result work.Work := do
       conversions := fl,
       device_bytes := fl,
       l2_bytes := fl,
+      compulsory_l2_bytes := fl,
       device_reads := v,
       shared_bytes := fl,
       tf32_flops := fl,
@@ -3388,57 +3402,86 @@ def work.Work.Insts.CoreDefaultDefault.default : Result work.Work := do
       chains := v1
     }
 
+/-- [rime_facts::work::{rime_facts::work::Work}::compulsory_l2]:
+    Source: 'crates/rime-facts/src/work.rs'
+    Visibility: public -/
+def work.Work.compulsory_l2 (self : work.Work) : Result F64 := do
+  if self.compulsory_l2_bytes > (F64.ofBits 0#64)
+  then
+    F64.Insts.Rime_factsWorkSettled.smaller self.compulsory_l2_bytes
+      self.l2_bytes
+  else ok self.l2_bytes
+
 /-- [rime_facts::work::{rime_facts::work::Work}::joined]:
     Source: 'crates/rime-facts/src/work.rs' -/
 def work.Work.joined
   (self : work.Work) (other : work.Work) (chains : alloc.vec.Vec work.Chain) :
   Result work.Work
   := do
+  let (other1, compulsory_l2_bytes) ←
+    if self.compulsory_l2_bytes == (F64.ofBits 0#64)
+    then
+      do
+      let fl ←
+        if other.compulsory_l2_bytes == (F64.ofBits 0#64)
+        then ok (F64.ofBits 0#64)
+        else
+          do
+          let fl1 ← work.Work.compulsory_l2 self
+          let fl2 ← work.Work.compulsory_l2 other
+          ok (IEEEFloat.add fl1 fl2)
+      ok (other, fl)
+    else
+      do
+      let fl ← work.Work.compulsory_l2 self
+      let fl1 ← work.Work.compulsory_l2 other
+      ok (other, IEEEFloat.add fl fl1)
   let s := alloc.vec.Vec.deref self.device_reads
-  let s1 := alloc.vec.Vec.deref other.device_reads
+  let s1 := alloc.vec.Vec.deref other1.device_reads
   let v ← work.by_buffer_add s s1
-  let fl ← F64.Insts.Rime_factsWorkSettled.larger self.span other.span
+  let fl ← F64.Insts.Rime_factsWorkSettled.larger self.span other1.span
   ok
     {
-      flops := (IEEEFloat.add self.flops other.flops),
-      operations := (IEEEFloat.add self.operations other.operations),
-      exponentials := (IEEEFloat.add self.exponentials other.exponentials),
-      conversions := (IEEEFloat.add self.conversions other.conversions),
-      device_bytes := (IEEEFloat.add self.device_bytes other.device_bytes),
-      l2_bytes := (IEEEFloat.add self.l2_bytes other.l2_bytes),
+      flops := (IEEEFloat.add self.flops other1.flops),
+      operations := (IEEEFloat.add self.operations other1.operations),
+      exponentials := (IEEEFloat.add self.exponentials other1.exponentials),
+      conversions := (IEEEFloat.add self.conversions other1.conversions),
+      device_bytes := (IEEEFloat.add self.device_bytes other1.device_bytes),
+      l2_bytes := (IEEEFloat.add self.l2_bytes other1.l2_bytes),
+      compulsory_l2_bytes,
       device_reads := v,
-      shared_bytes := (IEEEFloat.add self.shared_bytes other.shared_bytes),
-      tf32_flops := (IEEEFloat.add self.tf32_flops other.tf32_flops),
+      shared_bytes := (IEEEFloat.add self.shared_bytes other1.shared_bytes),
+      tf32_flops := (IEEEFloat.add self.tf32_flops other1.tf32_flops),
       span := fl,
-      fp8_flops := (IEEEFloat.add self.fp8_flops other.fp8_flops),
-      nvfp4_flops := (IEEEFloat.add self.nvfp4_flops other.nvfp4_flops),
+      fp8_flops := (IEEEFloat.add self.fp8_flops other1.fp8_flops),
+      nvfp4_flops := (IEEEFloat.add self.nvfp4_flops other1.nvfp4_flops),
       nvfp4_k96_flops :=
-        (IEEEFloat.add self.nvfp4_k96_flops other.nvfp4_k96_flops),
-      kernels := (IEEEFloat.add self.kernels other.kernels),
-      kept_bytes := (IEEEFloat.add self.kept_bytes other.kept_bytes),
+        (IEEEFloat.add self.nvfp4_k96_flops other1.nvfp4_k96_flops),
+      kernels := (IEEEFloat.add self.kernels other1.kernels),
+      kept_bytes := (IEEEFloat.add self.kept_bytes other1.kept_bytes),
       integer_operations :=
-        (IEEEFloat.add self.integer_operations other.integer_operations),
+        (IEEEFloat.add self.integer_operations other1.integer_operations),
       integer_multiply_adds :=
-        (IEEEFloat.add self.integer_multiply_adds other.integer_multiply_adds),
+        (IEEEFloat.add self.integer_multiply_adds other1.integer_multiply_adds),
       unpriced_operations :=
-        (IEEEFloat.add self.unpriced_operations other.unpriced_operations),
+        (IEEEFloat.add self.unpriced_operations other1.unpriced_operations),
       fused_multiply_adds :=
-        (IEEEFloat.add self.fused_multiply_adds other.fused_multiply_adds),
-      issue_excess := (IEEEFloat.add self.issue_excess other.issue_excess),
-      shuffles := (IEEEFloat.add self.shuffles other.shuffles),
+        (IEEEFloat.add self.fused_multiply_adds other1.fused_multiply_adds),
+      issue_excess := (IEEEFloat.add self.issue_excess other1.issue_excess),
+      shuffles := (IEEEFloat.add self.shuffles other1.shuffles),
       global_reductions :=
-        (IEEEFloat.add self.global_reductions other.global_reductions),
+        (IEEEFloat.add self.global_reductions other1.global_reductions),
       partial_reductions :=
-        (IEEEFloat.add self.partial_reductions other.partial_reductions),
+        (IEEEFloat.add self.partial_reductions other1.partial_reductions),
       whole_reductions :=
-        (IEEEFloat.add self.whole_reductions other.whole_reductions),
+        (IEEEFloat.add self.whole_reductions other1.whole_reductions),
       pair_reductions :=
-        (IEEEFloat.add self.pair_reductions other.pair_reductions),
+        (IEEEFloat.add self.pair_reductions other1.pair_reductions),
       quad_reductions :=
-        (IEEEFloat.add self.quad_reductions other.quad_reductions),
+        (IEEEFloat.add self.quad_reductions other1.quad_reductions),
       bulk_reductions :=
-        (IEEEFloat.add self.bulk_reductions other.bulk_reductions),
-      control := (IEEEFloat.add self.control other.control),
+        (IEEEFloat.add self.bulk_reductions other1.bulk_reductions),
+      control := (IEEEFloat.add self.control other1.control),
       chains
     }
 
@@ -3499,6 +3542,7 @@ def work.Work.repeated
         conversions := (IEEEFloat.mul self.conversions count),
         device_bytes := (IEEEFloat.mul self.device_bytes count),
         l2_bytes := (IEEEFloat.mul self.l2_bytes count),
+        compulsory_l2_bytes := (IEEEFloat.mul self.compulsory_l2_bytes count),
         device_reads := v,
         shared_bytes := (IEEEFloat.mul self.shared_bytes count),
         tf32_flops := (IEEEFloat.mul self.tf32_flops count),
@@ -3536,6 +3580,7 @@ def work.Work.scalars (self : work.Work) : Result work.ScalarWork := do
       conversions := self.conversions,
       device_bytes := self.device_bytes,
       l2_bytes := self.l2_bytes,
+      compulsory_l2_bytes := self.compulsory_l2_bytes,
       shared_bytes := self.shared_bytes,
       tf32_flops := self.tf32_flops,
       fp8_flops := self.fp8_flops,
@@ -3579,56 +3624,91 @@ def work.Work.widened
   let fl4 ←
     F64.Insts.Rime_factsWorkSettled.larger self.device_bytes other.device_bytes
   let fl5 ←
-    F64.Insts.Rime_factsWorkSettled.larger self.l2_bytes other.l2_bytes
+    if self.compulsory_l2_bytes > (F64.ofBits 0#64)
+    then
+      do
+      let fl6 ←
+        work.Work.compulsory_l2
+          {
+            self
+              with
+              flops := fl,
+              operations := fl1,
+              exponentials := fl2,
+              conversions := fl3,
+              device_bytes := fl4
+          }
+      let fl7 ← work.Work.compulsory_l2 other
+      F64.Insts.Rime_factsWorkSettled.larger fl6 fl7
+    else
+      if other.compulsory_l2_bytes > (F64.ofBits 0#64)
+      then
+        do
+        let fl6 ←
+          work.Work.compulsory_l2
+            {
+              self
+                with
+                flops := fl,
+                operations := fl1,
+                exponentials := fl2,
+                conversions := fl3,
+                device_bytes := fl4
+            }
+        let fl7 ← work.Work.compulsory_l2 other
+        F64.Insts.Rime_factsWorkSettled.larger fl6 fl7
+      else ok self.compulsory_l2_bytes
   let fl6 ←
-    F64.Insts.Rime_factsWorkSettled.larger self.shared_bytes other.shared_bytes
+    F64.Insts.Rime_factsWorkSettled.larger self.l2_bytes other.l2_bytes
   let fl7 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.shared_bytes other.shared_bytes
+  let fl8 ←
     F64.Insts.Rime_factsWorkSettled.larger self.tf32_flops other.tf32_flops
-  let fl8 ← F64.Insts.Rime_factsWorkSettled.larger self.span other.span
-  let fl9 ←
-    F64.Insts.Rime_factsWorkSettled.larger self.fp8_flops other.fp8_flops
+  let fl9 ← F64.Insts.Rime_factsWorkSettled.larger self.span other.span
   let fl10 ←
-    F64.Insts.Rime_factsWorkSettled.larger self.nvfp4_flops other.nvfp4_flops
+    F64.Insts.Rime_factsWorkSettled.larger self.fp8_flops other.fp8_flops
   let fl11 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.nvfp4_flops other.nvfp4_flops
+  let fl12 ←
     F64.Insts.Rime_factsWorkSettled.larger self.nvfp4_k96_flops
       other.nvfp4_k96_flops
-  let fl12 ←
-    F64.Insts.Rime_factsWorkSettled.larger self.kernels other.kernels
   let fl13 ←
-    F64.Insts.Rime_factsWorkSettled.larger self.kept_bytes other.kept_bytes
+    F64.Insts.Rime_factsWorkSettled.larger self.kernels other.kernels
   let fl14 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.kept_bytes other.kept_bytes
+  let fl15 ←
     F64.Insts.Rime_factsWorkSettled.larger self.integer_operations
       other.integer_operations
-  let fl15 ←
+  let fl16 ←
     F64.Insts.Rime_factsWorkSettled.larger self.integer_multiply_adds
       other.integer_multiply_adds
-  let fl16 ←
+  let fl17 ←
     F64.Insts.Rime_factsWorkSettled.larger self.unpriced_operations
       other.unpriced_operations
-  let fl17 ←
+  let fl18 ←
     F64.Insts.Rime_factsWorkSettled.larger self.fused_multiply_adds
       other.fused_multiply_adds
-  let fl18 ←
-    F64.Insts.Rime_factsWorkSettled.larger self.shuffles other.shuffles
   let fl19 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.shuffles other.shuffles
+  let fl20 ←
     F64.Insts.Rime_factsWorkSettled.larger self.global_reductions
       other.global_reductions
-  let fl20 ←
+  let fl21 ←
     F64.Insts.Rime_factsWorkSettled.larger self.partial_reductions
       other.partial_reductions
-  let fl21 ←
+  let fl22 ←
     F64.Insts.Rime_factsWorkSettled.larger self.whole_reductions
       other.whole_reductions
-  let fl22 ←
+  let fl23 ←
     F64.Insts.Rime_factsWorkSettled.larger self.pair_reductions
       other.pair_reductions
-  let fl23 ←
+  let fl24 ←
     F64.Insts.Rime_factsWorkSettled.larger self.quad_reductions
       other.quad_reductions
-  let fl24 ←
+  let fl25 ←
     F64.Insts.Rime_factsWorkSettled.larger self.bulk_reductions
       other.bulk_reductions
-  let fl25 ←
+  let fl26 ←
     F64.Insts.Rime_factsWorkSettled.larger self.control other.control
   let s := alloc.vec.Vec.deref self.chains
   let s1 := alloc.vec.Vec.deref other.chains
@@ -3645,27 +3725,28 @@ def work.Work.widened
           exponentials := fl2,
           conversions := fl3,
           device_bytes := fl4,
-          l2_bytes := fl5,
-          shared_bytes := fl6,
-          tf32_flops := fl7,
-          span := fl8,
-          fp8_flops := fl9,
-          nvfp4_flops := fl10,
-          nvfp4_k96_flops := fl11,
-          kernels := fl12,
-          kept_bytes := fl13,
-          integer_operations := fl14,
-          integer_multiply_adds := fl15,
-          unpriced_operations := fl16,
-          fused_multiply_adds := fl17,
-          shuffles := fl18,
-          global_reductions := fl19,
-          partial_reductions := fl20,
-          whole_reductions := fl21,
-          pair_reductions := fl22,
-          quad_reductions := fl23,
-          bulk_reductions := fl24,
-          control := fl25,
+          l2_bytes := fl6,
+          compulsory_l2_bytes := fl5,
+          shared_bytes := fl7,
+          tf32_flops := fl8,
+          span := fl9,
+          fp8_flops := fl10,
+          nvfp4_flops := fl11,
+          nvfp4_k96_flops := fl12,
+          kernels := fl13,
+          kept_bytes := fl14,
+          integer_operations := fl15,
+          integer_multiply_adds := fl16,
+          unpriced_operations := fl17,
+          fused_multiply_adds := fl18,
+          shuffles := fl19,
+          global_reductions := fl20,
+          partial_reductions := fl21,
+          whole_reductions := fl22,
+          pair_reductions := fl23,
+          quad_reductions := fl24,
+          bulk_reductions := fl25,
+          control := fl26,
           chains := val
       })
   | core.ops.control_flow.ControlFlow.Break residual =>

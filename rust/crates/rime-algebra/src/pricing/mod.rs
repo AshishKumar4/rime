@@ -823,10 +823,11 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
     })
 }
 
-/// Number of scalar `Work` counters + `extra` summed through Lean-proved `validate::choice::check_choice`.
-const WORK_CHOICE_SUM_WIDTH: usize = 27;
+/// Number of scalar `Work` counters + effective compulsory L2 + presence marker + `extra` summed through Lean-proved `validate::choice::check_choice`.
+const WORK_CHOICE_SUM_WIDTH: usize = 29;
 
 fn work_choice_sums(w: &Work, extra: f64) -> [f64; WORK_CHOICE_SUM_WIDTH] {
+    let has_compulsory = if w.compulsory_l2_bytes > 0.0 { 1.0 } else { 0.0 };
     [
         w.flops,
         w.operations,
@@ -854,12 +855,15 @@ fn work_choice_sums(w: &Work, extra: f64) -> [f64; WORK_CHOICE_SUM_WIDTH] {
         w.quad_reductions,
         w.bulk_reductions,
         w.control,
+        w.compulsory_l2(),
+        has_compulsory,
         extra,
     ]
 }
 
 fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
     debug_assert_eq!(sums.len(), WORK_CHOICE_SUM_WIDTH);
+    let compulsory_l2_bytes = if sums[27] > 0.0 { sums[26] } else { 0.0 };
     let work = Work {
         flops: sums[0],
         operations: sums[1],
@@ -867,6 +871,7 @@ fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
         conversions: sums[3],
         device_bytes: sums[4],
         l2_bytes: sums[5],
+        compulsory_l2_bytes,
         device_reads: Vec::new(),
         shared_bytes: sums[6],
         tf32_flops: sums[7],
@@ -891,7 +896,7 @@ fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
         control: sums[25],
         chains: Vec::new(),
     };
-    (work, sums[26])
+    (work, sums[28])
 }
 
 fn merge_nonscalar_work(dst: &mut Work, src: &Work) -> Result<(), FactsError> {
@@ -933,6 +938,7 @@ pub fn build_region_choice_problem(
                     conversions: 0.0,
                     device_bytes: 0.0,
                     l2_bytes: 0.0,
+                    compulsory_l2_bytes: 0.0,
                     device_reads: Vec::new(),
                     shared_bytes: 0.0,
                     tf32_flops: 0.0,
@@ -2907,5 +2913,28 @@ mod tests {
         assert_eq!(contraction_fact(1), (0, true));
         assert_eq!(contraction_fact(256), (8, true));
         assert_eq!(contraction_fact(257), (9, false));
+
+        // 6. Choice-sum encoding matches ScalarWorkSum bit-for-bit on compulsory_l2_bytes
+        //    (no double-subtraction rounding error on `(1.0, 0.1)` and preserves explicit `(64, 64)`).
+        let check_equiv = |items: &[(f64, f64)]| {
+            let mut exact = bounds::ScalarWorkSum::default();
+            let mut acc = [0.0f64; WORK_CHOICE_SUM_WIDTH];
+            for &(l2, comp) in items {
+                let w = Work { l2_bytes: l2, compulsory_l2_bytes: comp, ..Work::default() };
+                exact.add(&w, 0.0);
+                let row = work_choice_sums(&w, 0.0);
+                for (a, r) in acc.iter_mut().zip(row) {
+                    *a += r;
+                }
+            }
+            let (got, _) = work_from_choice_sums(&acc, 0.0);
+            let (want, _) = exact.finish();
+            assert_eq!(got.l2_bytes.to_bits(), want.l2_bytes.to_bits());
+            assert_eq!(got.compulsory_l2_bytes.to_bits(), want.compulsory_l2_bytes.to_bits());
+        };
+        check_equiv(&[(64.0, 64.0)]);
+        check_equiv(&[(64.0, 0.0)]);
+        check_equiv(&[(1.0, 0.1)]);
+        check_equiv(&[(64.0, 0.0), (100.0, 40.0)]);
     }
 }

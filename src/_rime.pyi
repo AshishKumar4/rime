@@ -350,6 +350,9 @@ class Work:
     conversions: float
     device_bytes: float
     l2_bytes: float
+    compulsory_l2_bytes: float
+    @property
+    def compulsory_l2(self) -> float: ...
     device_reads: tuple[float, ...]
     shared_bytes: float
     tf32_flops: float
@@ -406,6 +409,7 @@ class Work:
         bulk_reductions: float = 0.0,
         control: float = 0.0,
         chains: Sequence[Chain] = (),
+        compulsory_l2_bytes: float = 0.0,
     ) -> None: ...
     def __add__(self, other: Work) -> Work: ...
     def __radd__(self, other: Work | int) -> Work: ...
@@ -2907,6 +2911,7 @@ def codegen_emit_block_quantize_ptx(
     slice_planes: bool = False,
     per_row_46_mae: bool = False,
     row_width_hint: int = 0,
+    ceil_pow2_scale: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_map_ptx(
     target_sm: str,
@@ -3445,6 +3450,8 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     query_tape: bool = False,
     wide: bool = False,
     step_decay: bool = False,
+    whole: bool = False,
+    step_exponents: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,
@@ -3476,6 +3483,8 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     key_tape: bool = False,
     query_tape: bool = False,
     step_decay: bool = False,
+    whole: bool = False,
+    step_exponents: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,
