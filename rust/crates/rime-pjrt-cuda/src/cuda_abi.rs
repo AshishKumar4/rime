@@ -22,9 +22,9 @@ macro_rules! proof {
     ($($tt:tt)*) => {};
 }
 
-/// Minimum CUDA driver version supported by `rime_cuda` (CUDA 12.8 / NVIDIA driver 570+).
 #[cfg(verus_keep_ghost)]
 vstd::prelude::verus! {
+    /// Minimum CUDA driver version supported by `rime_cuda` (CUDA 12.8 / NVIDIA driver 570+).
     pub spec const SPEC_MIN_CUDA_DRIVER_VERSION: i32 = 12_080;
 
     /// Mathematical specification of `driver_ptx_for_cuda_version`.
@@ -313,6 +313,10 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
         if dims[i] == 0 {
             proof! {
                 lemma_product_zero_if_contains_zero(dims@, i as int);
+                assert(dims_product_spec(dims@) * (elem_bytes as nat) == 0nat) by (nonlinear_arith)
+                    requires
+                        dims_product_spec(dims@) == 0nat,
+                ;
             }
             return Some(0);
         }
@@ -321,7 +325,9 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
     let mut acc: u64 = elem_bytes;
     let mut j: usize = 0;
     proof! {
-        assert(dims@.take(0) =~= Seq::empty());
+        assert(dims@.take(0).len() == 0);
+        assert(dims_product_spec(dims@.take(0)) == 1nat);
+        assert(1nat * (elem_bytes as nat) == elem_bytes as nat) by (nonlinear_arith);
     }
     #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
         invariant
