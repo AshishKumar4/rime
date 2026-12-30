@@ -19995,8 +19995,12 @@ mod tests {
 
     #[test]
     fn grouped_gmm_shared_matrix_executes_with_compact_group_epilogue_and_tail() {
+        use crate::codegen::abi::GridDimRule;
         use crate::codegen::gemm::hooked::Hooks;
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid,
+        };
 
         let mut b = Builder::new(1);
         let acc = b.lane(0).unwrap();
