@@ -15883,8 +15883,9 @@ mod tests {
                 assert_eq!(b300_pinned64.tile_n, 64, "explicit requested_tile_n=64 must be preserved");
             }
             // Paired `gemm_product_delta_seconds`: same-schedule/same-drain F32->Bf16 narrowing
-            // stays strictly negative on B300 nvfp4_w 32x2048x768, while a drain-route downgrade
-            // (WasATranspose vec16 -> scalar via sums_rows hook) falls back to independent quotes.
+            // stays non-positive on B300 nvfp4_w 32x2048x768 (avoiding raw GBDT tree-jump
+            // inversion), while a drain-route downgrade (WasATranspose vec16 -> scalar via
+            // `output_summed` hook) falls back to independent quotes.
             let wo_bare_req = GemmPlanRequest {
                 scale_mode: GemmScaleMode::WeightOnlyNvFp4, output_dtype: GemmOutputDType::F32,
                 groups: 32, uses_pdl: false, ..gmm_base
@@ -15896,7 +15897,13 @@ mod tests {
                 GemmQuotedLaunch { req: &wo_fused_req, plan: &wo_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
                 &b300, false,
             ).unwrap().unwrap();
-            assert!(narrow_delta < 0.0, "same-schedule F32->Bf16 narrowing must be strictly cheaper: {narrow_delta}");
+            let bare_ind = gemm_product_seconds_mode(&wo_bare_req, &wo_lp, &b300, false, Hooks::default(), false, PairMode::Whole).unwrap().unwrap();
+            let narrow_ind = gemm_product_seconds_mode(&wo_fused_req, &wo_lp, &b300, false, Hooks::default(), false, PairMode::Whole).unwrap().unwrap();
+            assert!(
+                narrow_delta <= 0.0 && narrow_delta < narrow_ind - bare_ind,
+                "same-schedule F32->Bf16 narrowing must stay non-positive and beat raw GBDT inversion: delta={narrow_delta} raw={}",
+                narrow_ind - bare_ind,
+            );
             let mut hb = crate::codegen::hooks::Builder::new(1);
             let x = hb.lane(0).unwrap();
             hb.output(x, HookDtype::Bf16).unwrap();
@@ -15908,7 +15915,6 @@ mod tests {
                 GemmQuotedLaunch { req: &wo_fused_req, plan: &wo_lp, b_kn: false, hooks: sum_hooks, mode: PairMode::Whole },
                 &b300, false,
             ).unwrap().unwrap();
-            let bare_ind = gemm_product_seconds_mode(&wo_bare_req, &wo_lp, &b300, false, Hooks::default(), false, PairMode::Whole).unwrap().unwrap();
             let fused_ind = gemm_product_seconds_mode(&wo_fused_req, &wo_lp, &b300, false, sum_hooks, false, PairMode::Whole).unwrap().unwrap();
             assert!((degraded_delta - (fused_ind - bare_ind)).abs() <= 1e-12, "degraded drain must use independent quotes");
             let h100_mx = plan_grouped_gmm_called(
