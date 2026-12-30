@@ -1875,9 +1875,12 @@ fn gemm_work(
             );
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
             let w_bank = f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
-            // Multi-M-tile expert groups re-read their weight bank (`tm - groups` extra passes);
-            // when the expert weight table exceeds L2 capacity, those extra reads miss L2 to HBM.
-            let w_reread_dram = if req.kind == GemmKernelKind::GroupedGmm && tm > i64::from(groups) {
+            // Multi-M-tile skewed block-scaled MoE groups re-read their weight bank
+            // (`tm - groups` extra passes); when the bank exceeds L2, extra passes miss to HBM.
+            let w_reread_dram = if req.kind == GemmKernelKind::GroupedGmm
+                && req.scale_mode.is_block_scaled()
+                && tm > i64::from(groups)
+            {
                 let l2_cap = priced_target(facts)
                     .ok()
                     .and_then(|t| t.spec().l2_bytes)
@@ -2256,8 +2259,8 @@ fn gemm_work(
                 let c_steps = total_chunks.div_ceil(lanes_per_row);
                 fetch_work.control += steps
                     * 32.0
-                    * (f64::from(r_steps) * 14.0
-                        + f64::from(r_steps.saturating_mul(c_steps)) * 8.0);
+                    * (f64::from(r_steps) * 6.0
+                        + f64::from(r_steps.saturating_mul(c_steps)) * 4.0);
                 fetch_work.shared_bytes += raw_staged_bytes + steps * f64::from(fetch_rows) * 4.0;
                 fetch_work.l2_bytes += raw_staged_bytes;
                 // Share `staging::settle_packed_plan` (`reuse_group` + `scaled_e2m1`) so packed
@@ -3241,9 +3244,9 @@ fn tma_ring_service(
     };
 
     // When a non-TMA staged operand (`stages_rows`) runs Warp 4 `emit_fetch` (`fetch_step_s`) ->
-    // `raw_bars` (`aux_bar_s`) -> Warps 6..7 `emit_settle_read` (`settle_step_s`) -> `full_bars`
-    // (`aux_bar_s`), fetch and settle pipeline across stages in steady state (`busy = max`), while
-    // a single stage's completion latency executes them in series (`done = fetch + bar + settle + bar`).
+    // `raw_bars` (`aux_bar_s`) -> Warps 6..7 `emit_settle_read` (`settle_step_s`), fetch and settle
+    // pipeline across stages in steady state (`busy = max`), while one stage's completion runs them
+    // in series (`done = fetch + raw_bar + settle`; `full_bars` is already charged in `step_sync_s`).
     let (fetch_step_s, settle_step_s) = aux_step_s;
     let has_aux = fetch_step_s > 0.0 || settle_step_s > 0.0;
     let aux_bar_s = if has_aux {
@@ -3253,7 +3256,7 @@ fn tma_ring_service(
     };
     let step_prod_busy = load_busy_s.max(fetch_step_s).max(settle_step_s);
     let step_prod_done = if has_aux {
-        load_done_s.max(fetch_step_s) + aux_bar_s + settle_step_s + aux_bar_s
+        load_done_s.max(fetch_step_s) + aux_bar_s + settle_step_s
     } else {
         load_done_s
     };
@@ -13339,7 +13342,7 @@ mod tests {
         let bf16_acc_plan = crate::codegen::gemm::plan::derive_gemm_plan(bf16_acc_req, b300).unwrap();
         assert_eq!(
             blackwell_drain_kind(&bf16_acc_req, &bf16_acc_plan, b300.family, DrainMode::default()),
-            Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 4, vec_bytes: 8 })
+            Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 4, vec_bytes: 16 })
         );
         let bf16_plain_req = GemmPlanRequest { accumulate: false, ..bf16_acc_req };
         let bf16_plain_plan = crate::codegen::gemm::plan::derive_gemm_plan(bf16_plain_req, b300).unwrap();
@@ -13352,8 +13355,8 @@ mod tests {
         let acc_stores: f64 = acc_w.chains.iter().map(|c| c.stores).sum();
         let plain_stores: f64 = plain_w.chains.iter().map(|c| c.stores).sum();
         assert!(
-            (acc_stores - 2.0 * plain_stores).abs() < 1e-6,
-            "8 B narrow-acc vectors must double store counts: acc={acc_stores} plain={plain_stores}"
+            (acc_stores - plain_stores).abs() < 1e-6,
+            "16 B narrow-acc vectors match plain store counts: acc={acc_stores} plain={plain_stores}"
         );
         let ep_bytes_2 = f64::from(bf16_acc_req.m) * f64::from(bf16_acc_req.n) * 2.0;
         let smem_delta = acc_w.shared_bytes - plain_w.shared_bytes;

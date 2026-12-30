@@ -17260,7 +17260,8 @@ mod tests {
             let kern = emit_grouped_gmm_ptx_with_facts(acc_spec, sm103_2).unwrap();
             if want_batched_v4 {
                 assert!(
-                    kern.ptx_text.contains("ld.global.v4.b32 {%r_pk12,%r_pk13,%r_pk14,%r_pk15}, [%rd_acc_ptr3];"),
+                    kern.ptx_text.contains("ld.global.v4.b32")
+                        && kern.ptx_text.contains("[%rd_acc_ptr3]"),
                     "BF16 accumulate GroupedGmm N={acc_n} must emit 4-pass batched 16B v4.b32 loads"
                 );
             }

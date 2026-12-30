@@ -7043,7 +7043,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot", "%r_sf_ch",
                 "%r_ch", "%r_ch_off", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza", "%r_mzero",
                 "%r_red_al", "%r_ep_gv", "%r_ep_rb", "%r_ep_s", "%r_ep_r", "%r_ep_al",
-                "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
+                "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3", "%r_st0", "%r_st1", "%r_st2",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
