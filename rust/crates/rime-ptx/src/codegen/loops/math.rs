@@ -1375,6 +1375,7 @@ impl Writer {
         &mut self,
         op: Binary,
         ty: Ty,
+        round: bool,
         a: &str,
         (rhs_ty, bits): (Ty, u64),
     ) -> Option<String> {
@@ -1405,11 +1406,11 @@ impl Writer {
                             && (c32.to_bits() & 0x007f_ffff) == 0;
                         exact_pow2.then(|| {
                             let val = self.v("mul.f32", &[a, &f32_bits(inv32)]);
-                            self.rounded(ty, val)
+                            if round { self.rounded(ty, val) } else { val }
                         })
                     }
                 }
-                Binary::Power => self.float_power_const(ty, a, c),
+                Binary::Power => self.float_power_const(ty, round, a, c),
                 _ => None,
             };
         }
@@ -1430,7 +1431,7 @@ impl Writer {
         Some(self.int_div_rem_const(op, ty, a, c))
     }
 
-    fn float_power_const(&mut self, ty: Ty, a: &str, c: f64) -> Option<String> {
+    fn float_power_const(&mut self, ty: Ty, round: bool, a: &str, c: f64) -> Option<String> {
         let is_f64 = ty == Ty::F64;
         if c == 0.0 {
             return Some(if is_f64 {
@@ -1447,13 +1448,13 @@ impl Writer {
                 self.w("mul.f64", &[a, a])
             } else {
                 let sq = self.v("mul.f32", &[a, a]);
-                self.rounded(ty, sq)
+                if round { self.rounded(ty, sq) } else { sq }
             });
         }
         if c == 3.0 && matches!(ty, Ty::Bf16 | Ty::F16) {
             let sq = self.v("mul.f32", &[a, a]);
             let cube = self.v("mul.f32", &[&sq, a]);
-            return Some(self.rounded(ty, cube));
+            return Some(if round { self.rounded(ty, cube) } else { cube });
         }
         if c == -1.0 {
             return Some(if is_f64 {
@@ -1463,7 +1464,7 @@ impl Writer {
                 // which breaks BF16's exponent range (`<= 2^127`), so only F16 (`<= 65504`) uses it.
                 let div_op = if ty == Ty::F16 { "div.approx.f32" } else { "div.full.f32" };
                 let inv = self.v(div_op, &[&f32_bits(1.0), a]);
-                self.rounded(ty, inv)
+                if round { self.rounded(ty, inv) } else { inv }
             });
         }
         if c == 0.5 || c == -0.5 {
@@ -1495,7 +1496,7 @@ impl Writer {
             let neg_inf = self.p("setp.eq.f32", &[a, &f32_bits(f32::NEG_INFINITY)]);
             let at_ninf = f32_bits(if neg_half { 0.0 } else { f32::INFINITY });
             let val = self.v("selp.b32", &[&at_ninf, &val, &neg_inf]);
-            return Some(self.rounded(ty, val));
+            return Some(if round { self.rounded(ty, val) } else { val });
         }
         None
     }
@@ -1544,6 +1545,10 @@ impl Writer {
     }
 
     pub(super) fn binary(&mut self, op: Binary, ty: Ty, a: &str, b: &str) -> String {
+        self.binary_in(op, ty, true, a, b)
+    }
+
+    pub(super) fn binary_in(&mut self, op: Binary, ty: Ty, round: bool, a: &str, b: &str) -> String {
         match ty {
             Ty::E2m1 => {
                 let [a, b] = [a, b].map(|x| self.decode_fp4(x));
@@ -1593,7 +1598,7 @@ impl Writer {
                     Binary::Power => self.power(false, a, b),
                     _ => self.atan2(false, a, b),
                 };
-                self.rounded(ty, val)
+                if round { self.rounded(ty, val) } else { val }
             }
             _ => self.integers(op, ty, a, b),
         }

@@ -4669,7 +4669,7 @@ fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
 fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_subnormals() {
     use crate::codegen::inst::ScalarOp;
 
-    let is_f64_op = |op: ScalarOp| op.text().contains("f64");
+    let is_f64_op = ScalarOp::is_f64;
     let is_div_or_rem = |op: ScalarOp| {
         matches!(
             op,

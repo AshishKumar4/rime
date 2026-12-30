@@ -809,6 +809,7 @@ impl ScalarOp {
     }
 
     /// Whether this scalar operation executes on 64-bit floating-point operands or results.
+    #[cfg(test)]
     pub(crate) const fn is_f64(self) -> bool {
         matches!(
             self,
