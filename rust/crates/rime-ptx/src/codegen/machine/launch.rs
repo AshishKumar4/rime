@@ -136,6 +136,8 @@ pub struct EvalResult {
     pub buffers: Vec<Vec<u8>>,
     /// For each barrier, by its byte of shared memory, the threads that ever polled it, in order.
     pub mbar_wait_tids: BTreeMap<u32, Vec<usize>>,
+    /// Distinct byte widths of executed `st.global` instructions per destination buffer index.
+    pub buffer_store_bytes: BTreeMap<usize, std::collections::BTreeSet<u32>>,
 }
 
 fn argument(val: &ParamVal) -> Argument {
@@ -341,6 +343,7 @@ pub fn try_run_ptx_stmts(
     Ok(EvalResult {
         buffers: run.buffers,
         mbar_wait_tids: run.waiters.into_iter().map(|(at, threads)| (at, threads.into_iter().collect())).collect(),
+        buffer_store_bytes: run.buffer_store_bytes,
     })
 }
 

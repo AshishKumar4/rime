@@ -5102,3 +5102,169 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
         "merge that breaks fold coalescing and vectorization must stay separate"
     );
 }
+
+#[test]
+fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+
+    // 1. 2D `[4, 2048]` BF16 warp-shared fold + `then` epilogue (`AHEAD = 4` turns = 1024 elems/iter):
+    //    `y[r, d] = x[r, d] * (sum_k x[r, k]) + w[d]` with fold-invariant BF16 scale `s[r]`.
+    let (rows, cols) = (4u64, 2048u64);
+    let at_fold = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
+    let at_then = Index::ravel(&[Index::dim(0), Index::dim(2)], &[rows, cols]);
+    let part = Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(Ty::F32, 0),
+            Node::Held(0),
+            load(0, at_fold),
+            Node::Convert(Ty::F32, 2),
+            load(2, Index::dim(0)), // fold-invariant BF16 scale `s[r]`
+            Node::Convert(Ty::F32, 4),
+            Node::Binary(Binary::Multiply, 3, 5),
+            Node::Binary(Binary::Add, 1, 6),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 8),
+            // `then` epilogue (dim 2)
+            load(0, at_then.clone()),
+            Node::Convert(Ty::F32, 10),
+            Node::Binary(Binary::Multiply, 11, 1),
+            load(1, Index::dim(2)),
+            Node::Convert(Ty::F32, 13),
+            Node::Binary(Binary::Add, 12, 14),
+            Node::Convert(Ty::Bf16, 15),
+        ],
+        fold: Some(Fold {
+            dims: vec![cols],
+            inits: vec![0],
+            next: vec![7],
+            joined: vec![9],
+            then: vec![cols],
+        }),
+        stores: vec![Store {
+            output: 0,
+            of: 16,
+            at: at_then,
+            when: None,
+            by: None,
+            unique: false,
+        }],
+    };
+    let loops = Loops {
+        inputs: vec![
+            buffer(Ty::Bf16, rows * cols),
+            buffer(Ty::Bf16, cols),
+            buffer(Ty::Bf16, rows),
+        ],
+        outputs: vec![buffer(Ty::Bf16, rows * cols)],
+        parts: vec![part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let kernel = emit(&loops, TargetSm::Sm103a).expect("emit 2D BF16 fold+then");
+    let stmts = kernel.module.kernels[0].body.stmts().expect("parse PTX");
+    let immediate_loads = stmts
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, addr, .. }, .. } if addr.offset >= 512))
+        .count();
+    let immediate_stores = stmts
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, addr, .. }, .. } if addr.offset >= 512))
+        .count();
+    assert!(
+        immediate_loads >= 3,
+        "AHEAD-unrolled fold/then loads must reuse turn-0 base via immediate offsets (>=512 B), got {immediate_loads}"
+    );
+    assert!(
+        immediate_stores >= 3,
+        "AHEAD-unrolled then stores must reuse turn-0 base via immediate offsets (>=512 B), got {immediate_stores}"
+    );
+
+    let to_bf16 = |v: f32| {
+        let bits = v.to_bits();
+        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    };
+    let from_bf16 = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    // Exact dyadic BF16 inputs whose row sums (~256, -128, 512, 384) and `x * sum + w`
+    // stay exact in F32 (order-independent) while `x * sum` dominates `w`.
+    let x_vals: Vec<u16> = (0..(rows * cols) as usize)
+        .map(|i| to_bf16((((i * 13) % 19) as f32 - 5.0) * 0.0625))
+        .collect();
+    let w_vals: Vec<u16> = (0..cols as usize)
+        .map(|i| to_bf16((((i * 7) % 11) as f32 - 5.0) * 0.25))
+        .collect();
+    let s_vals: Vec<u16> = [0.5f32, -0.25, 1.0, 0.75].into_iter().map(to_bf16).collect();
+    let to_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|b| b.to_le_bytes()).collect() };
+    let inputs = vec![to_bytes(&x_vals), to_bytes(&w_vals), to_bytes(&s_vals)];
+    for shift in [0u64, 2] {
+        let got_bytes = run_shifted(&loops, &inputs, &[shift, shift, 0, shift])[0].clone();
+        let got: Vec<u16> = got_bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        for r in 0..rows as usize {
+            let sr = from_bf16(s_vals[r]);
+            let mut sum = 0.0f32;
+            for c in 0..cols as usize {
+                sum += from_bf16(x_vals[r * cols as usize + c]) * sr;
+            }
+            assert!(sum.abs() > 64.0, "row {r} sum={sum} must dominate w[c]");
+            for c in 0..cols as usize {
+                let want = from_bf16(x_vals[r * cols as usize + c]) * sum + from_bf16(w_vals[c]);
+                let actual = from_bf16(got[r * cols as usize + c]);
+                let expected = from_bf16(to_bf16(want));
+                assert_eq!(
+                    actual, expected,
+                    "shift={shift} r={r} c={c}: got {actual} want {expected}"
+                );
+            }
+        }
+    }
+
+    // 2. Dynamic `Atom::Start` index varying along the fold axis inside an AHEAD-unrolled fold
+    //    must NOT mis-share turn-0 addresses across turns (bit-exact S32 parity).
+    let g_cols = 512u64;
+    let gather_part = Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(Ty::S32, 0),
+            Node::Held(0),
+            load(1, Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, g_cols])),
+            Node::Start { of: 2, most: g_cols - 1 },
+            load(0, Index::dim(0).times(g_cols as i64).plus(&Index::start(3, g_cols - 1))),
+            Node::Binary(Binary::Add, 1, 4),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 6),
+        ],
+        fold: Some(Fold {
+            dims: vec![g_cols],
+            inits: vec![0],
+            next: vec![5],
+            joined: vec![7],
+            then: Vec::new(),
+        }),
+        stores: vec![Store {
+            output: 0,
+            of: 1,
+            at: Index::dim(0),
+            when: None,
+            by: None,
+            unique: false,
+        }],
+    };
+    let gather_loops = Loops {
+        inputs: vec![buffer(Ty::S32, rows * g_cols), buffer(Ty::S32, rows * g_cols)],
+        outputs: vec![buffer(Ty::S32, rows)],
+        parts: vec![gather_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let data: Vec<i32> = (0..(rows * g_cols) as i32).map(|i| (i * 17) % 113 - 50).collect();
+    let idxs: Vec<i32> = (0..(rows * g_cols) as i32).map(|i| (i * 37 + 13) % (g_cols as i32)).collect();
+    let i32_bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let out_bytes = run(&gather_loops, &[i32_bytes(&data), i32_bytes(&idxs)], 0)[0].clone();
+    let got_sums: Vec<i32> = out_bytes.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
+    for r in 0..rows as usize {
+        let want: i32 = (0..g_cols as usize)
+            .map(|c| data[r * g_cols as usize + idxs[r * g_cols as usize + c] as usize])
+            .sum();
+        assert_eq!(got_sums[r], want, "dynamic Start inside AHEAD-unrolled fold row {r}");
+    }
+}
