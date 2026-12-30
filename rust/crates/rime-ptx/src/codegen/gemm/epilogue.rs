@@ -2885,7 +2885,7 @@ pub(crate) fn emit_mma_sync_load_a_x4(
     dtype: MmaDType,
     sbase: &str,
     swz_reg: &str,
-    (uses_tma, swizzle, row_swz): (bool, SwizzleMode, Option<StageLayout>),
+    (uses_tma, swizzle, row_swz): (bool, SwizzleMode, (StageLayout, u32)),
     (a_in_atom, a_blk_off): (u32, u32),
     slot: u32,
 ) {
