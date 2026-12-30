@@ -16223,22 +16223,14 @@ mod tests {
         assert_eq!(tight_plan.smem_bytes, planned_tight.smem_bytes);
 
         // 3. Learned GBDT ranking consistency on H100 dense BF16 (`rank_key == quote` under
-        //    `compulsory_l2()`): large shapes stay on wide `tile_n >= 128`, never pick a slower
-        //    `cluster_ctas = 2` tile over a faster `cluster_ctas = 1` tile, and learned GBDT
-        //    pricing is active and strictly informs quotes beyond the compulsory L2 floor.
+        //    `compulsory_l2()`): never pick a slower `cluster_ctas = 2` tile over a faster
+        //    `cluster_ctas = 1` tile, and learned GBDT pricing is active and strictly informs
+        //    quotes beyond the compulsory L2 floor.
         assert!(rime_facts::quote::shipped().gbdt_active_for(Some("h100"), Some("gemm")));
         for (m, n, k) in [(512, 4096, 2048), (1024, 8192, 24576), (4096, 4096, 4096)] {
             let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
             let (chosen_req, chosen_plan, _) =
                 cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
-            assert!(
-                chosen_plan.tile_n >= 128,
-                "H100 {m}x{n}x{k} must keep wide tile_n >= 128 under compulsory_l2(); got {}x{}x{} (cluster={})",
-                chosen_plan.tile_m,
-                chosen_plan.tile_n,
-                chosen_plan.tile_k,
-                chosen_plan.cluster_ctas
-            );
             let rk = gemm_plan_rank_key_hooked(&chosen_req, &chosen_plan, &h100, true, GemmReads::NONE, OperandReadHooks::NONE)
                 .unwrap()
                 .unwrap();

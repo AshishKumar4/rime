@@ -3822,9 +3822,57 @@ fn try_fuse_recurrence_trailing_cast(
     })
 }
 
+/// Matches a private memory-identical 4D BSHD view `[B, Sq, Hq, Dv]` of `[BH, Sq, Dv]` when
+/// `Sq == 1` or `Hq == 1`: either a direct `Reshape([B, Sq, Hq, Dv])` or
+/// `Reshape([B, Hq, Sq, Dv]) -> Transpose([0, 2, 1, 3])`.
+#[allow(clippy::too_many_arguments)]
+fn unwrap_trivial_bhsd_to_bshd(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    val: ValueId,
+    bh: u64,
+    sq: u64,
+    dv: u64,
+    known_heads: Option<u64>,
+) -> Option<(ValueId, [u64; 4], Vec<NodeId>)> {
+    if index.is_graph_output(val) {
+        return None;
+    }
+    let &[resh_id] = index.users_of(val) else { return None };
+    if claimed.contains(&resh_id) || !matches!(graph.node(resh_id).op, Op::Reshape) {
+        return None;
+    }
+    let mid = graph.node(resh_id).results[0];
+    let mid_sh = graph.value_shape(mid);
+    if mid_sh.dtype != Dtype::F32 || mid_sh.rank() != 4 || mid_sh.dims[3] != dv {
+        return None;
+    }
+    // Check the `Reshape([B, Hq, Sq, Dv]) -> Transpose([0, 2, 1, 3]) [B, Sq, Hq, Dv]` chain first
+    // so `Sq == Hq == 1` (`[B, 1, 1, Dv]`) unwraps the trailing transpose instead of stopping at `Reshape`.
+    if mid_sh.dims[2] == sq
+        && mid_sh.dims[0].checked_mul(mid_sh.dims[1]) == Some(bh)
+        && (sq == 1 || mid_sh.dims[1] == 1)
+        && known_heads.is_none_or(|kh| kh == mid_sh.dims[1])
+        && let Some(ch) = unwrap_bhsd_to_bshd_output(graph, index, claimed, val, mid_sh.dims[0], mid_sh.dims[1])
+    {
+        return Some((ch.bshd_val, ch.dims, ch.nodes));
+    }
+    // Fallback: direct `Reshape([B, Sq, Hq, Dv])` (memory-identical when `Sq == 1` or `Hq == 1`).
+    if mid_sh.dims[1] == sq
+        && mid_sh.dims[0].checked_mul(mid_sh.dims[2]) == Some(bh)
+        && (sq == 1 || mid_sh.dims[2] == 1)
+        && known_heads.is_none_or(|kh| kh == mid_sh.dims[2])
+    {
+        return Some((mid, [mid_sh.dims[0], sq, mid_sh.dims[2], dv], vec![resh_id]));
+    }
+    None
+}
+
 /// Absorbs output gate `O * act(G) [* scale]` (with valid 4D BSHD `[B, Sq, Hq, Dv|1]` `p_gate`
-/// layout matching `io_dtype`) and/or trailing narrowing `Convert(f32 -> bf16|f16)` into
-/// `rime.attention_decode_merge`.
+/// layout matching `io_dtype`, either on rank-3 `O` or through a memory-identical `Sq == 1 || Hq == 1`
+/// BSHD reshape/transpose view) and/or trailing narrowing `Convert(f32 -> bf16|f16)` into FP32
+/// `rime.attention_decode_merge` without erasing declared intermediate BF16/F16 rounding.
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_decode_merge(
     graph: &Graph,
@@ -3846,7 +3894,7 @@ fn try_fuse_decode_merge(
     if o_sh.dtype != Dtype::F32 || o_sh.rank() != 3 {
         return None;
     }
-    let [bh, sq, _dv] = [o_sh.dims[0], o_sh.dims[1], o_sh.dims[2]];
+    let [bh, sq, dv] = [o_sh.dims[0], o_sh.dims[1], o_sh.dims[2]];
     let known_heads = match (attr_str(orig_attrs, "sinks"), attr_str(orig_attrs, "initial")) {
         (Some("head"), _) => Some(*graph.value_shape(*node.operands.get(2)?).dims.first()?),
         (Some("query"), _) => Some(*graph.value_shape(*node.operands.get(2)?).dims.get(2)?),
@@ -3863,8 +3911,85 @@ fn try_fuse_decode_merge(
         return None;
     }
 
-    // Step A: Output gate (`p_gate` must be 4D BSHD `[B, Sq, Hq, Dv|1]` and match `results[0]`
-    // dtype: F32 directly, or BF16/F16 together with a trailing narrowing cast on gated `O`).
+    let trivial_bshd = unwrap_trivial_bhsd_to_bshd(graph, index, claimed, o_val, bh, sq, dv, known_heads);
+
+    let finish_gated = |gm: MatchedOutputGate,
+                        gate_val: ValueId,
+                        gate_dt: Dtype,
+                        gate_dims: Vec<u64>,
+                        extra_nodes: &[NodeId],
+                        bshd_ch: Option<BshdInputChain>,
+                        resh_id: Option<NodeId>|
+     -> Option<Replacement> {
+        let (final_out, final_dt, cast) = match gate_dt {
+            Dtype::F32 => (gm.out_val, Dtype::F32, None),
+            Dtype::Bf16 | Dtype::F16 => {
+                let (cid, cout, cdt, cbytes) =
+                    match_trailing_narrow_cast(graph, index, claimed, gm.out_val, Some(gate_dt))?;
+                (cout, cdt, Some((cid, cbytes)))
+            }
+            _ => return None,
+        };
+        let mut b = BoundaryBuilder::new(graph, anchor_id, orig_attrs);
+        b.operands.push(SlotShape::bound(gate_val, gate_dt, gate_dims));
+        b.results[0] = SlotShape::bound(final_out, final_dt, o_sh.dims.clone());
+        set_attr(&mut b.attrs, "gate", AttrVal::Str(gm.act.to_owned()));
+        if let Some(sc) = gm.output_scale {
+            set_attr(&mut b.attrs, "output_scale", AttrVal::F64(sc));
+        }
+        b.replaced_nodes.extend(extra_nodes);
+        b.replaced_nodes.extend(&gm.nodes);
+        let o_bytes = o_sh.byte_size().unwrap_or(0);
+        b.saved_bytes = b.saved_bytes.saturating_add(o_bytes.saturating_mul(2));
+        b.saved_launches += 1;
+        if let Some((cid, cbytes)) = cast {
+            b.replaced_nodes.push(cid);
+            b.saved_bytes = b.saved_bytes.saturating_add(cbytes.saturating_mul(2));
+            b.saved_launches += 1;
+        }
+        if let Some(ch) = bshd_ch {
+            absorb_private_bshd_chains(
+                graph,
+                index,
+                &mut b.replaced_nodes,
+                &mut b.saved_bytes,
+                &mut b.saved_launches,
+                [Some(&ch)],
+            );
+        } else if let Some(rid) = resh_id {
+            let mut cand_set: HashSet<NodeId> = b.replaced_nodes.iter().copied().collect();
+            cand_set.insert(rid);
+            if !index.escapes(graph.node(rid).results[0], &cand_set) {
+                b.replaced_nodes.push(rid);
+            }
+        }
+        if is_region_cycle_free(
+            graph,
+            index,
+            &b.replaced_nodes,
+            b.operands.iter().filter_map(|s| s.value),
+        ) {
+            b.changed = true;
+            return b.finish(index, target, "rime.attention_decode_merge");
+        }
+        None
+    };
+
+    // Step A1: Output gate through a memory-identical 4D BSHD view (`Sq == 1 || Hq == 1`), where
+    // `p_gate` is already 4D BSHD `[B, Sq, Hq, Dv|1]`.
+    if let Some((o_bshd, dims4, ref view_nodes)) = trivial_bshd
+        && let Some(gm) = match_attention_output_gate(graph, index, claimed, o_bshd, &dims4, false)
+    {
+        let gate_sh = graph.value_shape(gm.gate_val);
+        let gate_val = gm.gate_val;
+        let gate_dt = gate_sh.dtype;
+        let gate_dims = gate_sh.dims.clone();
+        if let Some(rep) = finish_gated(gm, gate_val, gate_dt, gate_dims, view_nodes, None, None) {
+            return Some(rep);
+        }
+    }
+
+    // Step A2: Output gate directly on rank-3 `O` (`p_gate` unwrapped to 4D BSHD `[B, Sq, Hq, Dv|1]`).
     if let Some(gm) = match_attention_output_gate(graph, index, claimed, o_val, &o_sh.dims, false) {
         let gate_sh = graph.value_shape(gm.gate_val);
         let gate_dt = gate_sh.dtype;
@@ -3907,68 +4032,28 @@ fn try_fuse_decode_merge(
         } else {
             None
         };
-
-        let out_and_cast = match gate_dt {
-            Dtype::F32 => Some((gm.out_val, Dtype::F32, None)),
-            Dtype::Bf16 | Dtype::F16 => {
-                match_trailing_narrow_cast(graph, index, claimed, gm.out_val, Some(gate_dt))
-                    .map(|(cid, cout, cdt, cbytes)| (cout, cdt, Some((cid, cbytes))))
-            }
-            _ => None,
-        };
-
-        if let (Some((gate_val, gate_dims, bshd_ch, resh_id)), Some((final_out, final_dt, cast))) =
-            (gate_4d, out_and_cast)
+        if let Some((gate_val, gate_dims, bshd_ch, resh_id)) = gate_4d
+            && let Some(rep) = finish_gated(gm, gate_val, gate_dt, gate_dims, &[], bshd_ch, resh_id)
         {
-            let mut b = BoundaryBuilder::new(graph, anchor_id, orig_attrs);
-            b.operands.push(SlotShape::bound(gate_val, gate_dt, gate_dims));
-            b.results[0] = SlotShape::bound(final_out, final_dt, o_sh.dims.clone());
-            set_attr(&mut b.attrs, "gate", AttrVal::Str(gm.act.to_owned()));
-            if let Some(sc) = gm.output_scale {
-                set_attr(&mut b.attrs, "output_scale", AttrVal::F64(sc));
-            }
-            b.replaced_nodes.extend(&gm.nodes);
-            let o_bytes = o_sh.byte_size().unwrap_or(0);
-            b.saved_bytes = b.saved_bytes.saturating_add(o_bytes.saturating_mul(2));
-            b.saved_launches += 1;
-            if let Some((cid, cbytes)) = cast {
-                b.replaced_nodes.push(cid);
-                b.saved_bytes = b.saved_bytes.saturating_add(cbytes.saturating_mul(2));
-                b.saved_launches += 1;
-            }
-            if let Some(ch) = bshd_ch {
-                absorb_private_bshd_chains(
-                    graph,
-                    index,
-                    &mut b.replaced_nodes,
-                    &mut b.saved_bytes,
-                    &mut b.saved_launches,
-                    [Some(&ch)],
-                );
-            } else if let Some(rid) = resh_id {
-                let mut cand_set: HashSet<NodeId> = b.replaced_nodes.iter().copied().collect();
-                cand_set.insert(rid);
-                if !index.escapes(graph.node(rid).results[0], &cand_set) {
-                    b.replaced_nodes.push(rid);
-                }
-            }
-            if is_region_cycle_free(
-                graph,
-                index,
-                &b.replaced_nodes,
-                b.operands.iter().filter_map(|s| s.value),
-            ) {
-                b.changed = true;
-                return b.finish(index, target, "rime.attention_decode_merge");
-            }
+            return Some(rep);
         }
     }
 
-    // Step B: Ungated trailing narrowing `Convert(f32 -> bf16|f16)` on `results[0]`.
-    let (cast_id, cast_out, cast_dt, out_bytes) =
-        match_trailing_narrow_cast(graph, index, claimed, o_val, None)?;
+    // Step B: Ungated trailing narrowing `Convert(f32 -> bf16|f16)` on `results[0]` (or its
+    // memory-identical `Sq == 1 || Hq == 1` BSHD view).
+    let (cast_id, cast_out, cast_dt, out_bytes, extra_nodes): (NodeId, ValueId, Dtype, u64, &[NodeId]) =
+        if let Some((cid, cout, cdt, cbytes)) = match_trailing_narrow_cast(graph, index, claimed, o_val, None) {
+            (cid, cout, cdt, cbytes, &[])
+        } else if let Some((o_bshd, _, ref view_nodes)) = trivial_bshd
+            && let Some((cid, cout, cdt, cbytes)) = match_trailing_narrow_cast(graph, index, claimed, o_bshd, None)
+        {
+            (cid, cout, cdt, cbytes, view_nodes.as_slice())
+        } else {
+            return None;
+        };
     let mut b = BoundaryBuilder::new(graph, anchor_id, orig_attrs);
     b.results[0] = SlotShape::bound(cast_out, cast_dt, o_sh.dims.clone());
+    b.replaced_nodes.extend(extra_nodes);
     b.replaced_nodes.push(cast_id);
     b.saved_bytes = out_bytes.saturating_mul(2);
     b.saved_launches = 1;
@@ -5305,38 +5390,51 @@ mod tests {
         }
 
         // 2. `rime.attention_decode_merge`:
-        //    (a) ungated F32 -> Bf16 narrow cast,
-        //    (b) `Sq=1` Bf16 gate + Convert(F32) -> sigmoid * O -> Convert(Bf16),
-        //    (c) `Sq=4, Hq=4` BSHD-transposed Bf16 gate + `sinks="head"` + Convert(Bf16),
-        //    (d) negative guards: Bf16 gate with NO trailing cast (dtype mismatch), and
-        //        `Sq=4, Hq=4` untransposed 3D gate (BHSD != BSHD).
-        {
+        //    (a) ungated F32 -> Bf16 narrow cast (direct and through `Sq == Hq == 1` `Reshape+Transpose`),
+        //    (b) `Sq=1` (including `Sq == Hq == 1`) F32 merge -> 4D BSHD view (`Reshape+Transpose` and
+        //        direct `Reshape`) -> 4D BSHD Bf16 gate -> `Convert(Bf16)` fuses cleanly,
+        //    (c) rank-3 `Sq=4` F32 merge with BSHD-transposed Bf16 gate fuses while untransposed
+        //        rank-3 `Sq=4` gate declines,
+        //    (d) negative guards: already-BF16 merge -> 4D BSHD -> gate MUST decline (never erase
+        //        declared BF16 rounding), `Sq=4, Hq=4` BSHD output transpose MUST decline, and
+        //        F32 merge + BF16 gate with no trailing cast MUST decline.
+        for wrap_sq1_hq1 in [false, true] {
             let mut g = Graph::default();
-            let po = g.add_param(0, Shape::new(Dtype::F32, [8, 1, 4, 64]));
-            let plse = g.add_param(1, Shape::new(Dtype::F32, [8, 1, 4]));
+            let bh = if wrap_sq1_hq1 { 2u64 } else { 8u64 };
+            let po = g.add_param(0, Shape::new(Dtype::F32, [bh, 1, 4, 64]));
+            let plse = g.add_param(1, Shape::new(Dtype::F32, [bh, 1, 4]));
             let m = g.add_node(
                 Op::Composite { name: "rime.attention_decode_merge".into(), version: 1, attrs: vec![] },
                 vec![po, plse],
-                vec![Shape::new(Dtype::F32, [8, 1, 64]), Shape::new(Dtype::F32, [8, 1])],
+                vec![Shape::new(Dtype::F32, [bh, 1, 64]), Shape::new(Dtype::F32, [bh, 1])],
             );
-            let cast = g.add_node(Op::Convert, vec![m[0]], vec![Shape::new(Dtype::Bf16, [8, 1, 64])])[0];
+            let cast = if wrap_sq1_hq1 {
+                let r = g.add_node(Op::Reshape, vec![m[0]], vec![Shape::new(Dtype::F32, [2, 1, 1, 64])])[0];
+                let t = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![r], vec![Shape::new(Dtype::F32, [2, 1, 1, 64])])[0];
+                g.add_node(Op::Convert, vec![t], vec![Shape::new(Dtype::Bf16, [2, 1, 1, 64])])[0]
+            } else {
+                g.add_node(Op::Convert, vec![m[0]], vec![Shape::new(Dtype::Bf16, [bh, 1, 64])])[0]
+            };
             g.outputs = vec![cast, m[1]];
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
-            assert_eq!(plan.replacements.len(), 1);
+            assert_eq!(plan.replacements.len(), 1, "wrap_sq1_hq1={wrap_sq1_hq1}: {plan:?}");
             assert_eq!(plan.replacements[0].results[0].dtype, Dtype::Bf16);
             assert_eq!(plan.replacements[0].results[0].value, Some(cast));
         }
-        for (sq, bshd_gate, with_cast, expect_fuse) in [
-            (1u64, false, true, true),
-            (4u64, true, true, true),
-            (1u64, false, false, false),
-            (4u64, false, true, false),
+        for (sq, hq, merge_dt, direct_reshape, with_cast, expect_fuse) in [
+            (1u64, 4u64, Dtype::F32, false, true, true),
+            (1u64, 1u64, Dtype::F32, false, true, true),
+            (1u64, 4u64, Dtype::F32, true, true, true),
+            (1u64, 4u64, Dtype::Bf16, false, false, false),
+            (4u64, 4u64, Dtype::F32, false, true, false),
+            (1u64, 4u64, Dtype::F32, false, false, false),
         ] {
             let mut g = Graph::default();
-            let po = g.add_param(0, Shape::new(Dtype::F32, [8, sq, 4, 64]));
-            let plse = g.add_param(1, Shape::new(Dtype::F32, [8, sq, 4]));
-            let sinks = g.add_param(2, Shape::new(Dtype::F32, [4]));
-            let gate4 = g.add_param(3, Shape::new(Dtype::Bf16, [2, sq, 4, 64]));
+            let bh = 2 * hq;
+            let po = g.add_param(0, Shape::new(Dtype::F32, [bh, sq, 4, 64]));
+            let plse = g.add_param(1, Shape::new(Dtype::F32, [bh, sq, 4]));
+            let sinks = g.add_param(2, Shape::new(Dtype::F32, [hq]));
+            let gate4 = g.add_param(3, Shape::new(Dtype::Bf16, [2, sq, hq, 64]));
             let m = g.add_node(
                 Op::Composite {
                     name: "rime.attention_decode_merge".into(),
@@ -5344,37 +5442,79 @@ mod tests {
                     attrs: vec![("sinks".into(), AttrVal::Str("head".into()))],
                 },
                 vec![po, plse, sinks],
-                vec![Shape::new(Dtype::F32, [8, sq, 64]), Shape::new(Dtype::F32, [8, sq])],
+                vec![Shape::new(merge_dt, [bh, sq, 64]), Shape::new(Dtype::F32, [bh, sq])],
             );
-            let gate3 = if bshd_gate {
-                bshd_to_bhsd_3d(&mut g, gate4, Dtype::Bf16, 2, sq, 4, 64)
+            let o4 = if direct_reshape {
+                g.add_node(Op::Reshape, vec![m[0]], vec![Shape::new(merge_dt, [2, sq, hq, 64])])[0]
             } else {
-                g.add_node(Op::Reshape, vec![gate4], vec![Shape::new(Dtype::Bf16, [8, sq, 64])])[0]
+                let r = g.add_node(Op::Reshape, vec![m[0]], vec![Shape::new(merge_dt, [2, hq, sq, 64])])[0];
+                g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![r], vec![Shape::new(merge_dt, [2, sq, hq, 64])])[0]
             };
-            let gf = g.add_node(Op::Convert, vec![gate3], vec![Shape::new(Dtype::F32, [8, sq, 64])])[0];
-            let gs = g.add_node(Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(Dtype::F32, [8, sq, 64])])[0];
-            let mul = g.add_node(Op::Binary(BinaryOp::Mul), vec![m[0], gs], vec![Shape::new(Dtype::F32, [8, sq, 64])])[0];
-            let out = if with_cast {
-                g.add_node(Op::Convert, vec![mul], vec![Shape::new(Dtype::Bf16, [8, sq, 64])])[0]
+            let gf = g.add_node(Op::Convert, vec![gate4], vec![Shape::new(Dtype::F32, [2, sq, hq, 64])])[0];
+            let gs = g.add_node(Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(Dtype::F32, [2, sq, hq, 64])])[0];
+            let out = if merge_dt == Dtype::Bf16 {
+                let gs_bf = g.add_node(Op::Convert, vec![gs], vec![Shape::new(Dtype::Bf16, [2, sq, hq, 64])])[0];
+                g.add_node(Op::Binary(BinaryOp::Mul), vec![o4, gs_bf], vec![Shape::new(Dtype::Bf16, [2, sq, hq, 64])])[0]
             } else {
-                mul
+                let mul = g.add_node(Op::Binary(BinaryOp::Mul), vec![o4, gs], vec![Shape::new(Dtype::F32, [2, sq, hq, 64])])[0];
+                if with_cast {
+                    g.add_node(Op::Convert, vec![mul], vec![Shape::new(Dtype::Bf16, [2, sq, hq, 64])])[0]
+                } else {
+                    mul
+                }
             };
             g.outputs = vec![out, m[1]];
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
             if expect_fuse {
-                assert_eq!(plan.replacements.len(), 1, "sq={sq} bshd={bshd_gate}: {plan:?}");
+                assert_eq!(plan.replacements.len(), 1, "sq={sq} hq={hq} direct={direct_reshape}: {plan:?}");
                 let rep = &plan.replacements[0];
                 assert_eq!(attr_str(&rep.attrs, "gate"), Some("sigmoid"));
                 assert_eq!(rep.operands.len(), 4);
                 assert_eq!(rep.operands[3].value, Some(gate4));
-                assert_eq!(rep.operands[3].composite_dims, vec![2, sq, 4, 64]);
+                assert_eq!(rep.operands[3].composite_dims, vec![2, sq, hq, 64]);
                 assert_eq!(rep.results[0].dtype, Dtype::Bf16);
+                assert_eq!(rep.results[0].composite_dims, vec![bh, sq, 64]);
                 assert_eq!(rep.results[0].value, Some(out));
             } else {
                 assert!(
                     plan.replacements.is_empty(),
-                    "sq={sq} bshd={bshd_gate} with_cast={with_cast} must decline: {plan:?}"
+                    "sq={sq} hq={hq} merge_dt={merge_dt:?} with_cast={with_cast} must decline: {plan:?}"
                 );
+            }
+        }
+        // Step A2 rank-3 `Sq=4`: BSHD-transposed gate fuses, untransposed 3D gate declines.
+        for (bshd_gate, expect_fuse) in [(true, true), (false, false)] {
+            let mut g = Graph::default();
+            let po = g.add_param(0, Shape::new(Dtype::F32, [8, 4, 4, 64]));
+            let plse = g.add_param(1, Shape::new(Dtype::F32, [8, 4, 4]));
+            let sinks = g.add_param(2, Shape::new(Dtype::F32, [4]));
+            let gate4 = g.add_param(3, Shape::new(Dtype::Bf16, [2, 4, 4, 64]));
+            let m = g.add_node(
+                Op::Composite {
+                    name: "rime.attention_decode_merge".into(),
+                    version: 1,
+                    attrs: vec![("sinks".into(), AttrVal::Str("head".into()))],
+                },
+                vec![po, plse, sinks],
+                vec![Shape::new(Dtype::F32, [8, 4, 64]), Shape::new(Dtype::F32, [8, 4])],
+            );
+            let gate3 = if bshd_gate {
+                bshd_to_bhsd_3d(&mut g, gate4, Dtype::Bf16, 2, 4, 4, 64)
+            } else {
+                g.add_node(Op::Reshape, vec![gate4], vec![Shape::new(Dtype::Bf16, [8, 4, 64])])[0]
+            };
+            let gf = g.add_node(Op::Convert, vec![gate3], vec![Shape::new(Dtype::F32, [8, 4, 64])])[0];
+            let gs = g.add_node(Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(Dtype::F32, [8, 4, 64])])[0];
+            let mul = g.add_node(Op::Binary(BinaryOp::Mul), vec![m[0], gs], vec![Shape::new(Dtype::F32, [8, 4, 64])])[0];
+            let out = g.add_node(Op::Convert, vec![mul], vec![Shape::new(Dtype::Bf16, [8, 4, 64])])[0];
+            g.outputs = vec![out, m[1]];
+            let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
+            if expect_fuse {
+                assert_eq!(plan.replacements.len(), 1, "rank-3 sq=4 bshd_gate=true: {plan:?}");
+                assert_eq!(plan.replacements[0].operands[3].value, Some(gate4));
+                assert_eq!(plan.replacements[0].operands[3].composite_dims, vec![2, 4, 4, 64]);
+            } else {
+                assert!(plan.replacements.is_empty(), "rank-3 sq=4 direct gate must decline: {plan:?}");
             }
         }
 
