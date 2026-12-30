@@ -237,19 +237,18 @@ impl Fold {
     }
 
     pub(super) fn stage_ranges(&self) -> Result<Vec<std::ops::Range<usize>>, LoopsError> {
-        if self.stages.is_empty() {
-            return Ok(Vec::from([0..self.inits.len()]));
-        }
-        let mut ranges = Vec::with_capacity(self.stages.len());
+        let total = self.inits.len();
+        let ends = if self.stages.is_empty() { std::slice::from_ref(&total) } else { &self.stages };
+        let mut ranges = Vec::with_capacity(ends.len());
         let mut start = 0usize;
-        for &end in &self.stages {
-            if end <= start || end > self.inits.len() {
+        for &end in ends {
+            if end <= start || end > total {
                 return malformed("a fold has malformed stage boundaries");
             }
             ranges.push(start..end);
             start = end;
         }
-        if start != self.inits.len() {
+        if start != total {
             return malformed("a fold's stages do not cover all of its accumulators");
         }
         Ok(ranges)
