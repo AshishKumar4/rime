@@ -21770,11 +21770,13 @@ mod tests {
     #[test]
     fn blackwell_shallow_2cta_occupancy_and_persistent_epilogue_slack() {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        // 1. Shallow-K single-CTA dense (`K=16`) and grouped accumulate (`G=8, K=16`) unlock
-        //    2 CTAs/SM (`active_ctas == 2 * sms`) while fitting half-SMEM + half-TMEM.
+        // 1. Shallow-K single-CTA dense (`K=16`), grouped accumulate (`G=8, K=16`), and many-group
+        //    balanced MoE (`M=384, G=384, K=128`, 384 expert tiles >= 2*148) unlock 2 CTAs/SM
+        //    (`active_ctas == 2 * sms`) while fitting half-SMEM + half-TMEM.
         for (kind, groups, m, n, k, tm, tn, accumulate) in [
             (GemmKernelKind::Dense, 1u32, 262_144u32, 128u32, 16u32, 128u32, 128u32, false),
             (GemmKernelKind::GroupedGmm, 8, 262_144, 512, 16, 64, 128, true),
+            (GemmKernelKind::GroupedGmm, 384, 384, 128, 128, 64, 128, false),
         ] {
             let req = GemmPlanRequest {
                 kind,

@@ -15178,16 +15178,23 @@ mod tests {
                 w.unwrap()
             };
             let plain_sc = GemmEpilogueScales::default();
-            let tensor_sc = GemmEpilogueScales { has_ab_tensor_scale: true, ..plain_sc };
+            let a_tensor_sc = GemmEpilogueScales { has_a_tensor_scale: true, ..plain_sc };
+            let b_tensor_sc = GemmEpilogueScales { has_b_tensor_scale: true, ..plain_sc };
             let col_sc = GemmEpilogueScales { has_b_column_scales: true, ..plain_sc };
             // Verify W-as-A `has_b_col_scales` stays false when only tensor scale is set.
-            let tensor_drain = DrainMode::from_epilogue(tensor_sc, Hooks::default(), PairMode::Whole);
-            assert!(!tensor_drain.has_b_col_scales && tensor_drain.has_input_scales);
+            for sc in [a_tensor_sc, b_tensor_sc] {
+                let d = DrainMode::from_epilogue(sc, Hooks::default(), PairMode::Whole);
+                assert!(!d.has_b_col_scales && d.has_input_scales);
+            }
 
             let cw = price_work(plain_sc);
             let updates = f64::from(64 * 64 * 4 * 4);
             assert_eq!(cw.partial_reductions, 0.0, "coalesced SMEM atomic split has zero partial sectors");
-            for (label, sc) in [("tensor_scale", tensor_sc), ("col_scale", col_sc)] {
+            for (label, sc) in [
+                ("a_tensor_scale", a_tensor_sc),
+                ("b_tensor_scale", b_tensor_sc),
+                ("col_scale", col_sc),
+            ] {
                 let sw = price_work(sc);
                 assert!(sw.partial_reductions > 0.0, "{label}: scattered fallback must charge partial sectors");
                 assert!(

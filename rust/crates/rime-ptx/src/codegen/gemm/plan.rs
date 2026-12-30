@@ -3208,7 +3208,11 @@ pub(crate) const fn blackwell_shallow_2cta_target_stages(
         return 2;
     }
     if (tile_m == 64 || tile_m == 128) && k_tiles >= 2 && k_tiles <= 8 {
-        let tiles_m = ((req.m - 1) / tile_m + 1) as u64;
+        let tiles_m = if matches!(req.kind, GemmKernelKind::GroupedGmm) {
+            balanced_grouped_m_tiles(req.m, req.groups, tile_m)
+        } else {
+            ((req.m - 1) / tile_m + 1) as u64
+        };
         let tiles_n = ((req.n - 1) / tile_n + 1) as u64;
         let total_tiles = tiles_m.saturating_mul(tiles_n);
         if total_tiles >= (facts.multiprocessors as u64).saturating_mul(2) {
@@ -3382,11 +3386,10 @@ fn gemm_stages(
         crate::codegen::prefetch::CP_ASYNC_PENDING + 1
     };
     let k_cap = pinned_ring_k_cap(req, streams_across_tiles, loaded, tile_k, splits);
-    // Shallow-K non-TGMM products cap Blackwell 2-CTA/SM candidates to half-SMEM stages and
-    // non-Blackwell `k_tiles <= 2` tiles to at most 4 stages.
+    // Shallow-K single-CTA Blackwell dense/grouped products cap stages to fit 2 CTAs/SM in half-SMEM.
     let shallow_k_cap = if req.requested_stages == 0 && !req.kind.is_tgmm() && req.k > 0 {
         let k_tiles = (req.k - 1) / tile_k + 1;
-        let cap_2cta = blackwell_shallow_2cta_stage_cap(
+        blackwell_shallow_2cta_stage_cap(
             req,
             exec_family,
             facts,
@@ -3395,14 +3398,7 @@ fn gemm_stages(
             extra_bytes,
             tmem_columns,
             k_tiles,
-        );
-        if cap_2cta > 0 {
-            cap_2cta
-        } else if k_tiles <= 2 && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-            4u32
-        } else {
-            0u32
-        }
+        )
     } else {
         0u32
     };
@@ -4014,7 +4010,16 @@ fn plan_gemm_rows_cluster_once(
             smem_bytes,
         ))
     {
-        let tiles_m = (req.m - 1) / tile_m + 1;
+        let tiles_m_u64 = if matches!(req.kind, GemmKernelKind::GroupedGmm) {
+            balanced_grouped_m_tiles(req.m, req.groups, tile_m)
+        } else {
+            ((req.m - 1) / tile_m + 1) as u64
+        };
+        let tiles_m = if tiles_m_u64 > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            tiles_m_u64 as u32
+        };
         let tiles_n = (req.n - 1) / tile_n + 1;
         let double_ctas = derive_gemm_active_ctas(
             true,
@@ -4496,24 +4501,25 @@ pub fn block_scaled_was_a_tmem_cols(
 
 /// Balanced expected M-row tile count across `groups` ragged groups (`rem` groups of `base + 1`
 /// rows and `active_g - rem` groups of `base` rows). Shared by the planner and CM02 cost model.
-pub fn balanced_grouped_m_tiles(m: u32, groups: u32, tile_m: u32) -> u64 {
-    if tile_m == 0 {
+pub const fn balanced_grouped_m_tiles(m: u32, groups: u32, tile_m: u32) -> u64 {
+    if tile_m == 0 || m == 0 {
         return 0;
     }
     if groups <= 1 {
-        return u64::from(m.div_ceil(tile_m));
+        return ((m - 1) / tile_m + 1) as u64;
     }
-    let active_g = m.min(groups);
-    if active_g == 0 {
-        return 0;
-    }
+    let active_g = if m < groups { m } else { groups };
     let base = m / active_g;
     let rem = m % active_g;
-    let t_base = u64::from(base).div_ceil(u64::from(tile_m));
-    let t_plus = (u64::from(base) + 1).div_ceil(u64::from(tile_m));
-    u64::from(active_g - rem)
+    let t_base = if base == 0 {
+        0u64
+    } else {
+        ((base - 1) / tile_m + 1) as u64
+    };
+    let t_plus = (base / tile_m + 1) as u64;
+    ((active_g - rem) as u64)
         .saturating_mul(t_base)
-        .saturating_add(u64::from(rem).saturating_mul(t_plus))
+        .saturating_add((rem as u64).saturating_mul(t_plus))
 }
 
 /// Reservation-, TMEM-, register-, and thread-aware resident CTA occupancy for Blackwell
