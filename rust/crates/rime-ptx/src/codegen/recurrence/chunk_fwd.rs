@@ -2867,12 +2867,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             );
             body.push("bar.sync 0;".into());
         }
-        MatrixResult::Output.emit(&mut body, (family, core_matrix), spec);
+        MatrixResult::Output.emit(&mut body, core_matrix, spec);
     } else if by_key {
         gram::emit(&mut body, spec, dk_pad, core_matrix, uses_tma, THREADS, gram::Product::Readout);
     } else {
         emit_rec_bwd_tc_mma_ss(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, c, dk_pad, "%r_q_addr", 0, c, dk_pad * eb, false, "%r_k_addr", 0, c, dk_pad * eb, false, false, false);
-        MatrixResult::Output.emit(&mut body, (family, core_matrix), spec);
+        MatrixResult::Output.emit(&mut body, core_matrix, spec);
     }
     let export_tile_v4 = |body: &mut Vec<String>, dst_ptr: &str, smem_addr: &str, width: u32, pitch: u32, tag: &str| {
         if bv != dv {
@@ -3853,7 +3853,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // 4. X = dT T^T. Drain directly into the retired value tile,
     // disjoint from the dT rows that ldmatrix reads across lanes.
     emit_rec_bwd_tc_mma_ss(&mut body, (family, core_matrix), SLICE, dtype, false, c, c, "%r_d16_addr", 0, c, c * 2, false, "%r_t_addr", 0, c, c * 2, false, false, false);
-    MatrixResult::Inverse.emit(&mut body, (family, core_matrix), spec);
+    MatrixResult::Inverse.emit(&mut body, core_matrix, spec);
     publish_tiles(&mut body, core_matrix);
 
     // 5. `F1 = T^T X` (`dM` its negated strict lower part) and `F2 = K K^T`, the keys' Gram matrix: a key
@@ -7401,8 +7401,10 @@ mod tests {
                     ko103.formal_abi.tma_expectations, ko90.formal_abi.tma_expectations,
                     "Sm103a dense cfwd_o TMA expectations must match Sm90a"
                 );
-                // Consumer Blackwell (`Sm120a`, 99 KiB) streams `Dk=256` and must stay non-TMA.
-                let o256_sm120 = emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                // Constrained-SMEM Blackwell BF16 `ChunkFwdO` genuinely streams `dk_tile = 64 < 256`
+                // and must stay non-TMA, as must real `Sm120a` (99 KiB) TF32 `Dk = 256` `ChunkFwdO`
+                // and `ChunkBwdDqDh`.
+                let o256_bf16_spec = ChunkRecurrenceBwdSpec {
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkOutput,
                         key_dim: 256,
@@ -7410,20 +7412,51 @@ mod tests {
                         ..wu_spec(TargetSm::Sm120a, DecayKind::PerHead, c as u32, 256, 128).req
                     },
                     ..wu_spec(TargetSm::Sm120a, DecayKind::PerHead, c as u32, 256, 128)
-                })
-                .unwrap();
-                assert!(o256_sm120.formal_abi.tma_expectations.is_empty(), "Sm120a streamed-dk cfwd_o must stay non-TMA");
-                let dqdh256_sm120 = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                };
+                let tight_sm120 = NvidiaTargetFacts {
+                    max_smem_bytes: 64 * 1024,
+                    ..NvidiaTargetFacts::for_sm(TargetSm::Sm120a).unwrap()
+                };
+                let (_, _, o256_dk_tile) = plan_chunk_fwd_o_internal(o256_bf16_spec, tight_sm120).unwrap();
+                assert_eq!(o256_dk_tile, CHUNK, "tight Sm120a BF16 Dk=256 cfwd_o must stream dk_tile=64");
+                let o256_tight = emit_recurrence_chunk_fwd_o_ptx_with_facts(o256_bf16_spec, tight_sm120).unwrap();
+                assert!(o256_tight.formal_abi.tma_expectations.is_empty(), "streamed-dk BF16 cfwd_o must stay non-TMA");
+                let tf32_256_base = ChunkRecurrenceBwdSpec {
+                    io_dtype: ReductionIoDType::F32,
                     req: RecurrencePlanRequest {
-                        kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                        dtype: MmaDType::Tf32,
                         key_dim: 256,
                         value_dim: 128,
                         ..wu_spec(TargetSm::Sm120a, DecayKind::PerHead, c as u32, 256, 128).req
                     },
                     ..wu_spec(TargetSm::Sm120a, DecayKind::PerHead, c as u32, 256, 128)
+                };
+                let dqdh_tf32 = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                    req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdDqDh, ..tf32_256_base.req },
+                    ..tf32_256_base
                 })
                 .unwrap();
-                assert!(dqdh256_sm120.formal_abi.tma_expectations.is_empty(), "Sm120a striped-dk cbwd_dqdh must stay non-TMA");
+                assert!(dqdh_tf32.formal_abi.tma_expectations.is_empty(), "Sm120a TF32 striped cbwd_dqdh must stay non-TMA");
+                // Shared-carry delayed-TMA overwrite certification (`audit_protocol` via `certify_kernel`):
+                // (1) `Sm103a BF16 PerKeyDim delta Dk=192, bv=Dv=96` (repeat delayed `W` stripes),
+                // (2) `Sm103a BF16 PerHead delta Dk=256, bv=Dv=96, score_tape=true` (delayed `SCORES` over `Q`).
+                for (tag, decay, dk_c, score_tape) in [
+                    ("sm103_pkd_192x96_delayed_w", DecayKind::PerKeyDim, 192u32, false),
+                    ("sm103_phd_256x96_delayed_scores", DecayKind::PerHead, 256u32, true),
+                ] {
+                    let base = wu_spec(TargetSm::Sm103a, decay, c as u32, dk_c, 96);
+                    let k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                        score_tape,
+                        req: RecurrencePlanRequest {
+                            kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                            requested_value_block: 96,
+                            ..base.req
+                        },
+                        ..base
+                    })
+                    .unwrap_or_else(|e| panic!("{tag}: {e}"));
+                    assert!(!k.formal_abi.tma_expectations.is_empty(), "{tag}: must bind 4D TMA");
+                }
                 let d128_draw = |n: usize, off: usize| -> Vec<f32> {
                     (0..n).map(|i| ((((i * 19 + off * 7) % 29) as f32) - 14.0) * 0.04).collect()
                 };

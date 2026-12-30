@@ -2460,7 +2460,7 @@ pub(super) enum MatrixResult {
 }
 
 impl MatrixResult {
-    pub(super) fn emit(self, body: &mut Vec<String>, (family, matrix): (NvidiaIsaFamily, bool), spec: ChunkRecurrenceBwdSpec) {
+    pub(super) fn emit(self, body: &mut Vec<String>, matrix: bool, spec: ChunkRecurrenceBwdSpec) {
         let (dest, scale) = match self {
             Self::Output => ("%r_s_addr", 1.0),
             Self::Carry(scale) => ("%r_q_addr", scale),
@@ -3417,6 +3417,10 @@ pub fn emit_scaled_query_adjoint(
         let delayed = |body: &mut Vec<String>, staged: Staged, source: &str, tmap: &str, dest: &str, heads_cnt: u32,
                        width: u32, columns: (u32, u32), start: u32, col_reg: Option<&str>, tag: &str| {
             if uses_tma {
+                // Order any prior generic-proxy SMEM reads/writes (`ldmatrix`, `ld.shared`, `st.shared`)
+                // across all warps before async-proxy TMA overwrites `dest`, regardless of carry placement.
+                body.push("fence.proxy.async.shared::cta;".into());
+                body.push("bar.sync 0;".into());
                 let smem_cols = columns.1;
                 emit_elected_tma_issue(body, "%p_tma", &format!("L_DTMA_{tag}"), false, |body| {
                     body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
@@ -3570,7 +3574,7 @@ pub fn emit_scaled_query_adjoint(
             if spec.score_tape {
                 delayed(body, score_staged, "%rd_scores", "p_scores", "%r_q_addr", hv, c, (c, c), 0, None, "SCORES");
             } else {
-                scores.emit(body, (family, core_matrix), spec);
+                scores.emit(body, core_matrix, spec);
                 store_gram_tile(body);
             }
             if scaled {
@@ -3609,7 +3613,7 @@ pub fn emit_scaled_query_adjoint(
             }
             if !spec.score_tape && !by_threads {
                 // Keep the pairs in registers while dH still reads Q.
-                scores.emit(body, (family, core_matrix), spec);
+                scores.emit(body, core_matrix, spec);
             }
             // When dedicated `do_hi`/`do_lo` split tiles sit outside the ring and `dO` is already
             // resident (`!late_do`), prepare both halves before `carry.publish`'s barrier so one
@@ -3717,12 +3721,9 @@ pub fn emit_scaled_query_adjoint(
                     .map(|d0| (d0, ("%r_q_addr", slice_byte_offset(d0, CHUNK, dk_pad * eb, true, core_matrix, eb), dk_pad * eb), "%r_do_addr"))
                     .collect();
                 carry.update(body, spec, &stripes, Contribution::Query);
-                if carry.direct() && !staged_s {
-                    // The scores replace the queries every warp's products read (and order generic
-                    // `ldmatrix` reads before async-proxy TMA when `uses_tma && spec.score_tape`).
-                    if uses_tma && spec.score_tape {
-                        body.push("fence.proxy.async.shared::cta;".into());
-                    }
+                if carry.direct() && !staged_s && !(uses_tma && spec.score_tape) {
+                    // The scores replace the queries every warp's products read (`delayed` already
+                    // fences + syncs when `uses_tma && spec.score_tape`).
                     body.push("bar.sync 0;".into());
                 }
             }
@@ -3809,11 +3810,9 @@ pub fn emit_scaled_query_adjoint(
                 if by_threads && !terminal_g && !staged_w {
                     for d_stripe in 0..(dk_pad / 64) {
                         let d0 = d_stripe * 64;
-                        if d_stripe > 0 && carry.direct() {
-                            // Every warp's products have read the stripe of W this one replaces.
-                            if uses_tma {
-                                body.push("fence.proxy.async.shared::cta;".into());
-                            }
+                        if d_stripe > 0 && carry.direct() && !uses_tma {
+                            // Every warp's products have read the stripe of W this one replaces
+                            // (`delayed` already fences + syncs when `uses_tma`).
                             body.push("bar.sync 0;".into());
                         }
                         // The final dV slice retired the keywise Gram matrix. Its single tile holds one
@@ -4467,7 +4466,8 @@ pub(super) fn wy_key_fits_registers(
     vq: u32,
     striped: bool,
 ) -> bool {
-    let (eb, _, core_matrix) = chunk_layout_elem(facts.family, spec);
+    let eb = chunk_elem_bytes(req.dtype);
+    let core_matrix = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2;
     let adjoint_tile = StatePairs::wy_adjoint_tile(facts.family, req, dk, vq, striped)
         .map(WyAdjointTile::smem_reg_and_keys);
     let pairs = StatePairs::new(dk, vq, eb, 128, core_matrix, adjoint_tile, facts);
