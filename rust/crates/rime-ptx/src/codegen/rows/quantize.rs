@@ -2146,14 +2146,19 @@ fn emit_block_quantize_per_row_46_ptx(
     body.push("mul.wide.u32 %rd_off, %r_row, 4; add.u64 %rd_ptr, %rd_rscales, %rd_off;".into());
     body.push("st.global.f32 [%rd_ptr], %f_outer;".into());
     body.push("L_FRS_DONE:".into());
-    body.push("@!%p_in bra L_exit;".into());
-
+    // Compute the row-scalar reciprocal scales once per warp on lane 0 and broadcast via
+    // convergent warp shuffle (32x fewer SFU `div.rn.f32` ops, bit-identical).
+    body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_FPR_DIV_BCAST;".into());
     body.push("setp.gt.f32 %p_rpos, %f_rmax, 0f00000000;".into());
     body.push("selp.f32 %f_den, %f_rmax, 0f3f800000, %p_rpos;".into());
     body.push("div.rn.f32 %f_enc, 0f44c00000, %f_den; min.f32 %f_enc, %f_enc, 0f7f7fffff;".into());
     body.push("selp.f32 %f_enc, %f_enc, 0f00000000, %p_rpos;".into());
     body.push("selp.f32 %f_den, %f_enc, 0f3f800000, %p_rpos;".into());
     body.push("div.rn.f32 %f_dec, 0f3f800000, %f_den; selp.f32 %f_dec, %f_dec, 0f3f800000, %p_rpos;".into());
+    body.push("L_FPR_DIV_BCAST:".into());
+    body.push("mov.b32 %b_shfl_in, %f_enc; shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff; mov.b32 %f_enc, %b_shfl_out;".into());
+    body.push("mov.b32 %b_shfl_in, %f_dec; shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff; mov.b32 %f_dec, %b_shfl_out;".into());
+    body.push("@!%p_in bra L_exit;".into());
     body.push(format!("mul.rn.f32 %f_enc6, %f_enc, 0f{inv_6_bits:08x};"));
     body.push("mul.rn.f32 %f_enc4, %f_enc, 0f3e800000;".into());
     body.push("mov.b32 %f_bmax, %r_bmax;".into());

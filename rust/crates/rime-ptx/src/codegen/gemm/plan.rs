@@ -5706,10 +5706,11 @@ pub(super) fn derive_batched_gemm_plan(
         .saturating_mul(u64::from(req.n))
         .saturating_mul(4);
     let splits = if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && req.requested_splits != 1
         && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
         && loaded.a_tma
         && loaded.b_tma
-        && matches!(req.output_dtype, GemmOutputDType::F32)
+        && matches!(req.output_dtype, GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16)
         && matches!(req.epilogue, GemmEpilogue::Plain)
         && !req.accumulate
         && !req.accurate
@@ -5719,8 +5720,10 @@ pub(super) fn derive_batched_gemm_plan(
     {
         let max_by_grid = (CUDA_MAX_GRID_Y / batch.max(1)).max(1);
         let max_by_k = (k_tiles / 2).max(1);
+        let max_by_scratch = ((32 * 1024 * 1024) / out_plane_bytes.max(1))
+            .min(u64::from(u32::MAX)) as u32;
         let target = (u64::from(facts.multiprocessors) / out_tiles.max(1)).max(1);
-        let cap = max_by_grid.min(max_by_k).min(32);
+        let cap = max_by_grid.min(max_by_k).min(max_by_scratch.max(1)).min(32);
         (target.min(u64::from(cap)) as u32).max(1)
     } else {
         1

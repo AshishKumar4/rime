@@ -10,8 +10,9 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
-    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmOutputDType, PlannedGemmKernel, SyrkSpec,
-    emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx_with_facts, emit_syrk_ptx_with_facts,
+    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmOutputDType, PlannedGemmKernel, SplitPair,
+    SyrkSpec, emit_batched_gemm_pair_with_facts, emit_batched_gemm_ptx_with_facts,
+    emit_chained_gemm_ptx_with_facts, emit_syrk_ptx_with_facts, plan_batched_gemm_pair_with_facts,
     plan_batched_gemm_with_facts, plan_chained_gemm_with_facts, plan_syrk_with_facts,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
@@ -20,11 +21,14 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
-    finalize_stage4_compile, finalize_stage4_plan_abi, positive_u32_dim, read_plan_header,
-    wire_dtype_to_mma_dtype, write_plan_header, write_wire,
+    AttrMap, Stage4LaunchInput, Stage4LaunchPlan, check_compile_target, check_plan_target,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile,
+    finalize_stage4_compile_launches, finalize_stage4_plan_abi, finalize_stage4_plan_launches,
+    positive_u32_dim, read_plan_header, wire_dtype_to_mma_dtype, write_plan_header, write_wire,
 };
-use crate::wire::{CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest};
+use crate::wire::{
+    CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest, ScratchBufferSpec,
+};
 use crate::XlaError;
 
 const TAG_SYRK: u8 = 2;
@@ -169,6 +173,26 @@ impl Stage4GemmExtPlan {
             }),
         };
         Ok((spec, facts))
+    }
+
+    fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        match &spec {
+            Stage4GemmExtSpec::BatchedGemm(s) => {
+                plan_batched_gemm_pair_with_facts(*s, facts).map_err(emit_reason)
+            }
+            Stage4GemmExtSpec::Syrk(_) | Stage4GemmExtSpec::ChainedGemm(_) => Ok(None),
+        }
+    }
+
+    fn emit_pair(&self) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        match &spec {
+            Stage4GemmExtSpec::BatchedGemm(s) => {
+                emit_batched_gemm_pair_with_facts(*s, facts).map_err(emit_reason)
+            }
+            Stage4GemmExtSpec::Syrk(_) | Stage4GemmExtSpec::ChainedGemm(_) => Ok(None),
+        }
     }
 
     fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
@@ -747,6 +771,56 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
+    if let Some(pair) = match plan.plan_pair() {
+        Ok(p) => p,
+        Err(EmitError::Plan(reason)) => {
+            return Ok(PlanResult::declined(format!(
+                "Stage 4 {} kernel rejected: {reason}",
+                plan.composite_name()
+            )));
+        }
+        Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
+    } {
+        if want_inplace {
+            return Ok(PlanResult::declined(format!(
+                "in-place accumulator aliasing unsupported for split-K {}",
+                plan.composite_name()
+            )));
+        }
+        let scratch = vec![ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 }];
+        let plans = [
+            Stage4LaunchPlan {
+                formal_abi: &pair.sums.formal_abi,
+                ptx_version: pair.sums.isa_plan.ptx_version,
+                operand_indices: &pair.sums_operands,
+                result_indices: &[],
+                scratch_bindings: &[(0, 0)],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+            Stage4LaunchPlan {
+                formal_abi: &pair.finish.formal_abi,
+                ptx_version: pair.finish.isa_plan.ptx_version,
+                operand_indices: &pair.finish_operands,
+                result_indices: &[0],
+                scratch_bindings: &[(0, 0)],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+        ];
+        return Ok(finalize_stage4_plan_launches(
+            req,
+            target_sm,
+            Vec::new(),
+            scratch,
+            &plans,
+            plan.encode()?,
+            b"rime.xla.plan.stage4_gemm_ext.v1",
+            plan.composite_name(),
+            results_optional,
+        )?
+        .with_launch(pair.sums.launch_plan));
+    }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
@@ -797,6 +871,39 @@ pub fn compile_stage4_gemm_ext_kernel(
 ) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4GemmExtPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
+    if let Some(pair) = plan
+        .emit_pair()
+        .map_err(|err| emission_failure(plan.composite_name(), err))?
+    {
+        let scratch = vec![ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 }];
+        let inputs = vec![
+            Stage4LaunchInput {
+                emitted: pair.sums,
+                operand_indices: pair.sums_operands,
+                result_indices: Vec::new(),
+                scratch_bindings: vec![(0, 0)],
+                free_scalars: Vec::new(),
+                zeroed_scratch_regions: Vec::new(),
+                use_pdl: plan.uses_pdl,
+            },
+            Stage4LaunchInput {
+                emitted: pair.finish,
+                operand_indices: pair.finish_operands,
+                result_indices: vec![0],
+                scratch_bindings: vec![(0, 0)],
+                free_scalars: Vec::new(),
+                zeroed_scratch_regions: Vec::new(),
+                use_pdl: false,
+            },
+        ];
+        return finalize_stage4_compile_launches(
+            req,
+            target_sm,
+            scratch,
+            inputs,
+            plan.composite_name(),
+        );
+    }
     let emitted = plan
         .emit_kernel()
         .map_err(|err| emission_failure(plan.composite_name(), err))?;
@@ -1360,5 +1467,42 @@ mod tests {
             has_inplace_accumulator: true,
         };
         assert!(matches!(plan_region(&chained_inplace).unwrap(), PlanOutcome::Declined(_)));
+
+        // Deterministic 2-launch ordered partial-plane Split-K `rime.batched_gemm` for BF16
+        // output (`B=12, M=64, N=64, K=1024`, zero atomics, zero memset, preserves output dims).
+        let split_req = RegionPlanRequest {
+            composite_name: COMPOSITE_BATCHED_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[12, 64, 1024], false),
+                tensor(Dtype::Bf16, &[12, 64, 1024], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[12, 64, 64], false)],
+            attrs: vec![("output_dtype".into(), crate::wire::AttrValue::Str("bf16".into()))],
+            has_inplace_accumulator: false,
+        };
+        let split_detailed = plan_region_with_output_dims(&split_req).unwrap();
+        assert!(split_detailed.splits.is_some_and(|s| s > 1));
+        let PlanOutcome::Accepted(split_plan) = split_detailed.outcome else {
+            panic!("expected Accepted for BF16 split-K rime.batched_gemm");
+        };
+        assert_eq!(split_plan.scratch_buffers.len(), 1);
+        let split_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: split_plan.backend_config,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[12, 64, 1024], true),
+                tensor(Dtype::Bf16, &[12, 64, 1024], true),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[12, 64, 64], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(split_compiled.launches.len(), 2);
+        assert!(split_compiled.launches[0].zeroed_scratch_regions.is_empty());
+        assert!(split_compiled.launches[1].zeroed_scratch_regions.is_empty());
     }
 }

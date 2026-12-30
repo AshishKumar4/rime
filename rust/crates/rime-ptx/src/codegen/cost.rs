@@ -4710,11 +4710,21 @@ pub fn batched_gemm_tc_seconds(
     let in_eb = f64::from(spec.dtype.element_bits()) / 8.0;
     let stage_bytes =
         (f64::from(plan.tile_m) + f64::from(plan.tile_n)) * f64::from(plan.tile_k) * in_eb;
+    let splits = f64::from(plan.splits.max(1));
+    let partials_bytes = if plan.splits > 1 {
+        b * f64::from(spec.m) * f64::from(spec.n) * 4.0 * splits
+    } else {
+        0.0
+    };
     work.device_bytes = a_bytes + b_bytes + out_bytes + extra;
-    work.l2_bytes = (tiles_n as f64) * a_bytes + (tiles_m as f64) * b_bytes + out_bytes + extra;
-    work.shared_bytes = (programs as f64) * (k_tiles as f64) * stage_bytes * 2.0;
-    work.kernels = 1.0;
-    let steps = k_tiles as f64;
+    work.l2_bytes = (tiles_n as f64) * a_bytes
+        + (tiles_m as f64) * b_bytes
+        + out_bytes
+        + extra
+        + 2.0 * partials_bytes;
+    let steps = (k_tiles as f64 / splits).max(1.0);
+    work.shared_bytes = (programs as f64) * steps * stage_bytes * 2.0;
+    work.kernels = if plan.splits > 1 { 2.0 } else { 1.0 };
     let is_bw = matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let mma_cols = steps
         * f64::from(plan.tile_n.max(32))
@@ -4872,6 +4882,12 @@ pub fn batched_gemm_seconds(
     spec: BatchedGemmSpec,
     facts: &NvidiaTargetFacts,
 ) -> Result<f64, GemmPlanError> {
+    if let Ok(Some(pair)) =
+        crate::codegen::gemm::plan_batched_gemm_pair_with_facts(spec, *facts)
+        && let Some(plan) = pair.sums.launch_plan
+    {
+        return batched_gemm_tc_seconds(spec, &plan, facts);
+    }
     let planned = plan_batched_gemm_with_facts(spec, *facts).map_err(|e| match e {
         EmitError::Plan(p) => p,
         EmitError::Internal(_) => GemmPlanError::TileUnsupportedOnFamily,
@@ -5859,7 +5875,20 @@ fn rank_dense_gemm_tiles_pass(
             } else {
                 has_part_rows = true;
             }
-            (ms, 8, 256, 256 * 256, 16)
+            // On clean unhooked dense Blackwell products with wide 64-aligned N, search 64-col
+            // tiles rather than 8-col odd widths (`240`/`224`) that pad waves on power-of-two N.
+            let n_step = if matches!(req.kind, GemmKernelKind::Dense)
+                && req.requested_tile_n == 0
+                && reads.a.is_none()
+                && reads.b.is_none()
+                && out_n >= 128
+                && out_n.is_multiple_of(64)
+            {
+                64
+            } else {
+                8
+            };
+            (ms, n_step, 256, 256 * 256, 16)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             let can_cluster =
@@ -5975,8 +6004,17 @@ fn rank_dense_gemm_tiles_pass(
         let wasa_tile = crate::codegen::gemm::plan::block_scaled_was_a_eligible(
             req, *facts, b_layout.0, b_layout.1,
         ) && matches!(tile_m, 8 | 16 | 32 | 64);
-        let clusters: &[u32] = if wasa_tile {
+        let wasa_fp4 = wasa_tile && req.dtype.is_block_scaled_fp4();
+        let bw_c4_loses_sms = crate::codegen::gemm::plan::blackwell_max_active_clusters(
+            facts.multiprocessors,
+            4,
+        )
+        .saturating_mul(4)
+            < facts.multiprocessors;
+        let clusters: &[u32] = if wasa_fp4 {
             if req.requested_tile_n == 256 { &[2] } else { &[1] }
+        } else if wasa_tile {
+            if tile_m == 8 { &[1] } else { &[1, 2] }
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && tile_m == 128
             && matches!(req.kind, GemmKernelKind::Dense)
@@ -5986,7 +6024,7 @@ fn rank_dense_gemm_tiles_pass(
             && tile_m == 256
             && matches!(req.kind, GemmKernelKind::Dense)
         {
-            &[0, 4]
+            if bw_c4_loses_sms && req.m >= 2048 { &[0] } else { &[0, 4] }
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && tile_m == 128
             && allow_gmm_layout_b
@@ -5999,14 +6037,33 @@ fn rank_dense_gemm_tiles_pass(
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
-        let n_iter: Vec<u32> = if wasa_tile {
+        let n_iter: Vec<u32> = if wasa_fp4 {
             if req.requested_tile_n > 0 {
                 vec![req.requested_tile_n]
             } else {
                 vec![128]
             }
+        } else if wasa_tile {
+            if req.requested_tile_n > 0 {
+                vec![req.requested_tile_n]
+            } else if tile_m == 8 {
+                vec![128]
+            } else {
+                vec![128, 256]
+            }
         } else {
-            sides(req.requested_tile_n, n_step, max_n).collect()
+            let mut ns: Vec<u32> = sides(req.requested_tile_n, n_step, max_n).collect();
+            if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && matches!(req.kind, GemmKernelKind::Dense)
+                && req.requested_tile_n == 0
+                && eff_m == 256
+                && req.m >= 2048
+                && out_n >= 256
+                && out_n.is_multiple_of(256)
+            {
+                ns.retain(|&tn| tn != 192);
+            }
+            ns
         };
         for tile_n in n_iter {
             for &cl in clusters {
@@ -10197,8 +10254,17 @@ fn row_candidate_warps(
                 })
                 .collect()
         }
-        RowPriceSpec::BlockQuantize { spec: bq, .. } => {
-            pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
+        RowPriceSpec::BlockQuantize { spec: bq, per_row_46_mae, .. } => {
+            let extent = if bq.transpose { rows } else { cols };
+            let nblks = extent.div_ceil(16);
+            let mut ws = pow2(nblks);
+            if per_row_46_mae {
+                let exact_w = nblks.div_ceil(32).max(1);
+                if exact_w <= max_warps && !ws.contains(&exact_w) {
+                    ws.push(exact_w);
+                }
+            }
+            ws
         }
         RowPriceSpec::GatherRow(gr) => {
             let vlen = if matches!(gr.kind, GatherRowKind::GatherSum) && gr.routes <= 8 {
@@ -16557,11 +16623,11 @@ mod tests {
 
         // 9. Skewed multi-group quantized MoE (`M=4096, G=128`, mean=32 rows/group): 4-quantile
         //    tile skew + L2-overflow DRAM weight re-reads select `tile_m=64, cl=1, tile_n=128,
-        //    tile_k=256` (2 CTAs/SM, zero cluster lockstep stalls) over `tile_m=32` on both NVFP4
-        //    and MXFP8, while `M=512` and `M=8` stay on skinny `(8|16, 128)` weight-first tiles.
+        //    tile_k=256` on NVFP4 (2 CTAs/SM, zero cluster lockstep stalls) and `tile_m=64, cl=2,
+        //    tile_n=256` on MXFP8, while `M=512` and `M=8` stay on skinny `(8|16, 128)` NVFP4 tiles.
         for (m, n, dtype, scale_mode, exact_pair) in [
             (4096u32, 2304u32, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, Some((64u32, 128u32))),
-            (4096, 2304, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, Some((64, 128))),
+            (4096, 2304, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, Some((64, 256))),
             (512, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, None),
             (8, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, None),
         ] {

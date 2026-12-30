@@ -1964,9 +1964,9 @@ mod tests {
     }
 
     /// Blackwell BF16 underfilled GQA=3 (`Hq=24, Hkv=8, Sq=1, D=128`, head-major `page_size=64`)
-    /// with 1-run `spans`, BF16 `bias="band"`, and `sinks="query"` routes to striped `RXA4` vector
-    /// FlashDecoding (`_cutlass`, zero TMA descriptors) for both direct (`B=64`) and split-KV
-    /// (`B=1, requested_splits=8`).
+    /// routes un-biased global decode to striped `RXA4` vector FlashDecoding (`_cutlass`, zero TMA
+    /// descriptors) for both direct (`B=64`) and split-KV (`B=1, requested_splits=8`), while
+    /// `bias="band"` routes to TC `RXF4` (streaming aligned 64-bit bias chunks cleanly).
     #[test]
     fn blackwell_bf16_band_bias_query_sinks_decode_routes_to_vector_rxa4() {
         let b300 = target(10, 3, true, 232_448, 148);
@@ -1984,8 +1984,6 @@ mod tests {
                 tensor(Dtype::S32, &[64, 1], false),
                 tensor(Dtype::S32, &[64], false),
                 tensor(Dtype::S32, &[64, 512], false),
-                tensor(Dtype::Bf16, &[64, 24, 1, 1024], false),
-                tensor(Dtype::S32, &[64, 1], false),
                 tensor(Dtype::F32, &[64, 1, 24], false),
             ],
             results: vec![
@@ -1998,31 +1996,20 @@ mod tests {
                 ("page_size".into(), AttrValue::I64(64)),
                 ("kv_head_major_pages".into(), AttrValue::Bool(true)),
                 ("spans".into(), AttrValue::Bool(true)),
-                ("bias".into(), AttrValue::Str("band".into())),
                 ("sinks".into(), AttrValue::Str("query".into())),
                 ("uses_pdl".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(direct_plan) = plan_region(&direct_req).unwrap() else {
-            panic!("expected direct B=64 BF16 band+query_sinks decode accepted on RXA4");
+            panic!("expected direct B=64 BF16 query_sinks decode accepted on RXA4");
         };
         assert_eq!(&direct_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
         let dec = Stage4AttentionPlan::decode(&direct_plan.backend_config).unwrap();
         assert_eq!(dec.kind, Stage4AttentionKind::DecodeDirect);
         assert!(dec.has_sinks);
         assert!(dec.query_sinks);
-        assert_eq!(
-            dec.band_bias,
-            Some(DecodeBandBias {
-                width: 1024,
-                rows: true,
-                heads: true,
-                queries: true,
-                origin_rows: true,
-                bf16: true,
-            })
-        );
+        assert_eq!(dec.band_bias, None);
         assert_eq!(dec.encode().unwrap(), direct_plan.backend_config);
         let compiled_direct = compile_kernel(&CompileKernelRequest {
             backend_config: direct_plan.backend_config,
@@ -2054,8 +2041,6 @@ mod tests {
                 tensor(Dtype::S32, &[1, 1], false),
                 tensor(Dtype::S32, &[1], false),
                 tensor(Dtype::S32, &[1, 512], false),
-                tensor(Dtype::Bf16, &[1, 24, 1, 1024], false),
-                tensor(Dtype::S32, &[1, 1], false),
             ],
             results: vec![
                 tensor(Dtype::F32, &[24, 1, 8, 128], false),
@@ -2067,21 +2052,20 @@ mod tests {
                 ("page_size".into(), AttrValue::I64(64)),
                 ("kv_head_major_pages".into(), AttrValue::Bool(true)),
                 ("spans".into(), AttrValue::Bool(true)),
-                ("bias".into(), AttrValue::Str("band".into())),
                 ("requested_splits".into(), AttrValue::I64(8)),
                 ("uses_pdl".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(split_plan) = plan_region(&split_req).unwrap() else {
-            panic!("expected split B=1 BF16 band decode accepted on RXA4");
+            panic!("expected split B=1 BF16 decode accepted on RXA4");
         };
         assert_eq!(&split_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
         let dec_sp = Stage4AttentionPlan::decode(&split_plan.backend_config).unwrap();
         assert_eq!(dec_sp.kind, Stage4AttentionKind::DecodeSplitKv);
         assert!(!dec_sp.has_sinks);
         assert!(!dec_sp.query_sinks);
-        assert!(dec_sp.band_bias.is_some_and(|b| b.bf16 && b.width == 1024));
+        assert_eq!(dec_sp.band_bias, None);
         let compiled_split = compile_kernel(&CompileKernelRequest {
             backend_config: split_plan.backend_config,
             target: b300,
@@ -2095,5 +2079,54 @@ mod tests {
         assert_eq!(compiled_split.launches.len(), 1);
         assert!(compiled_split.launches[0].tma_descriptors.is_empty());
         assert!(compiled_split.launches[0].entry_symbol.ends_with("_cutlass"));
+
+        // Band-biased BF16 decode routes to TC `RXF4` (zero scalar bias load stall) and compiles cleanly.
+        let band_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 1, 24, 128], false),
+                tensor(Dtype::Bf16, &[8, 512, 64, 128], false),
+                tensor(Dtype::Bf16, &[8, 512, 64, 128], false),
+                tensor(Dtype::S32, &[64, 1], false),
+                tensor(Dtype::S32, &[64, 1], false),
+                tensor(Dtype::S32, &[64], false),
+                tensor(Dtype::S32, &[64, 512], false),
+                tensor(Dtype::Bf16, &[64, 24, 1, 1024], false),
+                tensor(Dtype::S32, &[64, 1], false),
+                tensor(Dtype::F32, &[64, 1, 24], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 1, 24, 128], false),
+                tensor(Dtype::F32, &[64, 24, 1], false),
+            ],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("page_size".into(), AttrValue::I64(64)),
+                ("kv_head_major_pages".into(), AttrValue::Bool(true)),
+                ("spans".into(), AttrValue::Bool(true)),
+                ("bias".into(), AttrValue::Str("band".into())),
+                ("sinks".into(), AttrValue::Str("query".into())),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(band_plan) = plan_region(&band_req).unwrap() else {
+            panic!("expected band-biased B=64 BF16 decode accepted on RXF4");
+        };
+        assert_eq!(&band_plan.backend_config[..4], b"RXF4");
+        let compiled_band = compile_kernel(&CompileKernelRequest {
+            backend_config: band_plan.backend_config,
+            target: b300,
+            operands: band_req.operands.iter().map(laid).collect(),
+            results: band_req.results.iter().map(laid).collect(),
+            output_aliases: band_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(compiled_band.launches.len(), 1);
     }
 }
