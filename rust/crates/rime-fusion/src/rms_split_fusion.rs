@@ -1074,6 +1074,7 @@ fn try_split_row_norm(
                     slice_planes: false,
                     per_row_46_mae: parsed.per_row_46_mae,
                     row_width_hint,
+                    ceil_pow2_scale: parsed.ceil_pow2_scale,
                 };
                 plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
                 let (rep, _side_bytes) = build_norm_row_consumer_replacement(
