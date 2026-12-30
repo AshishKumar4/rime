@@ -23,13 +23,13 @@ macro_rules! proof {
 }
 
 /// Minimum CUDA driver version supported by `rime_cuda` (CUDA 12.8 / NVIDIA driver 570+).
-pub const MIN_CUDA_DRIVER_VERSION: i32 = 12_080;
-
 #[cfg(verus_keep_ghost)]
 vstd::prelude::verus! {
+    pub spec const SPEC_MIN_CUDA_DRIVER_VERSION: i32 = 12_080;
+
     /// Mathematical specification of `driver_ptx_for_cuda_version`.
     pub open spec fn ptx_version_spec(version: int) -> (int, int) {
-        if version < MIN_CUDA_DRIVER_VERSION as int {
+        if version < SPEC_MIN_CUDA_DRIVER_VERSION as int {
             (8, 7)
         } else {
             let major = version / 1000;
@@ -126,7 +126,7 @@ vstd::prelude::verus! {
     /// Monotonicity of PTX ISA mapping for all supported CUDA 12.8+ driver versions.
     pub proof fn lemma_ptx_version_monotone(v1: int, v2: int)
         requires
-            MIN_CUDA_DRIVER_VERSION as int <= v1 <= v2,
+            SPEC_MIN_CUDA_DRIVER_VERSION as int <= v1 <= v2,
         ensures
             ptx_le((8, 7), ptx_version_spec(v1)),
             ptx_le(ptx_version_spec(v1), ptx_version_spec(v2)),
@@ -137,31 +137,38 @@ vstd::prelude::verus! {
         if m1 == m2 {
             let r1 = v1 % 1000;
             let r2 = v2 % 1000;
+            assert(v1 == m1 * 1000 + r1 && v2 == m2 * 1000 + r2);
             assert(r1 <= r2);
             assert(r1 / 10 <= r2 / 10);
         }
     }
 }
 
+/// Returns the minimum CUDA driver version supported by `rime_cuda` (`12_080`, CUDA 12.8 /
+/// NVIDIA driver 570+).
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(returns SPEC_MIN_CUDA_DRIVER_VERSION))]
+#[inline]
+pub const fn min_cuda_driver_version() -> i32 {
+    12_080
+}
+
 /// Returns whether `version` satisfies the minimum CUDA 12.8 (`12_080`) driver floor.
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
-    ret => ensures ret <==> version >= MIN_CUDA_DRIVER_VERSION
+    ret => ensures ret <==> version >= SPEC_MIN_CUDA_DRIVER_VERSION
 ))]
 pub const fn check_driver_floor_ok(version: i32) -> bool {
-    version >= MIN_CUDA_DRIVER_VERSION
+    version >= min_cuda_driver_version()
 }
 
 /// Maps a live CUDA 12.8+ driver version (`cuDriverGetVersion`: `major * 1000 + minor * 10`) to
 /// its maximum supported PTX ISA (`12.8 -> 8.7`, `12.9 -> 8.8`, `13.x -> 9.x`, `14+ -> 10.0`).
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
     ret => ensures
         (ret.0 as int, ret.1 as int) == ptx_version_spec(version as int),
-        version >= MIN_CUDA_DRIVER_VERSION ==> ptx_le((8, 7), (ret.0 as int, ret.1 as int)),
+        version >= SPEC_MIN_CUDA_DRIVER_VERSION ==> ptx_le((8, 7), (ret.0 as int, ret.1 as int)),
 ))]
 pub const fn driver_ptx_for_cuda_version(version: i32) -> (u16, u16) {
-    if version < MIN_CUDA_DRIVER_VERSION {
+    if version < min_cuda_driver_version() {
         return (8, 7);
     }
     let major = version / 1000;
@@ -175,11 +182,11 @@ pub const fn driver_ptx_for_cuda_version(version: i32) -> (u16, u16) {
     }
 }
 
-/// Validates a caller-supplied foreign GPU device allocation span `(address, bytes)` before
-/// wrapping it in `RawDeviceBuffer::foreign` / `Tensor::from_storage`: empty spans are always
-/// accepted (no allocation is wrapped), while non-empty spans require a non-null device pointer
-/// whose end does not wrap past `u64::MAX`.
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
+/// Validates caller-supplied foreign GPU device span arithmetic `(address, bytes)` before wrapping
+/// it in `RawDeviceBuffer::foreign` / `Tensor::from_storage`: empty spans wrap no allocation, while
+/// non-empty spans require a non-null device pointer whose end does not wrap past `u64::MAX`.
+/// Allocation validity, initialization, aliasing, and cross-stream ownership remain caller
+/// obligations per `Tensor::from_storage`.
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
     ret => ensures
         bytes == 0 ==> ret,
@@ -193,15 +200,11 @@ pub const fn validate_foreign_device_span(address: u64, bytes: usize) -> bool {
         return false;
     }
     let bytes_u64 = bytes as u64;
-    if bytes_u64 as usize != bytes {
-        return false;
-    }
     address.checked_add(bytes_u64).is_some()
 }
 
 /// Computes the checked half-open byte slice `[start, end)` of communicator `nth` of `count`
 /// inside a gathered `total_bytes`-byte peer ID buffer where each ID occupies `id_bytes` bytes.
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
     ret => ensures
         match ret {
@@ -252,7 +255,8 @@ pub const fn comm_id_byte_range(
 
 /// Computes the exact element count for a collective buffer of `tensor_bytes` bytes and element
 /// width `elem_bytes`, refusing zero widths and non-multiple byte lengths instead of truncating.
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
+// Verus models `%` directly and its bundled rustc predates stabilized `u64::is_multiple_of`.
+#[allow(clippy::manual_is_multiple_of)]
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
     ret => ensures
         match ret {
@@ -281,7 +285,6 @@ pub const fn collective_element_count(tensor_bytes: u64, elem_bytes: u64) -> Opt
 }
 
 /// Computes `product(dims) * elem_bytes` without overflow for ragged all-to-all row strides.
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
     ret => ensures
         match ret {
@@ -300,11 +303,12 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
         return None;
     }
     let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus::invariant(
-        0 <= i <= dims.len(),
-        forall|k: int| 0 <= k < i ==> dims@[k] > 0,
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            0 <= i <= dims.len(),
+            forall|k: int| 0 <= k < i ==> dims@[k] > 0,
+        decreases dims.len() - i,
     ))]
-    #[cfg_attr(verus_keep_ghost, verus::decreases(dims.len() - i))]
     while i < dims.len() {
         if dims[i] == 0 {
             proof! {
@@ -316,12 +320,16 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
     }
     let mut acc: u64 = elem_bytes;
     let mut j: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus::invariant(
-        0 <= j <= dims.len(),
-        forall|k: int| 0 <= k < dims.len() ==> dims@[k] > 0,
-        acc as nat == dims_product_spec(dims@.take(j as int)) * (elem_bytes as nat),
+    proof! {
+        assert(dims@.take(0) =~= Seq::empty());
+    }
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            0 <= j <= dims.len(),
+            forall|k: int| 0 <= k < dims.len() ==> dims@[k] > 0,
+            acc as nat == dims_product_spec(dims@.take(j as int)) * (elem_bytes as nat),
+        decreases dims.len() - j,
     ))]
-    #[cfg_attr(verus_keep_ghost, verus::decreases(dims.len() - j))]
     while j < dims.len() {
         let d = dims[j];
         proof! {

@@ -163,6 +163,7 @@
         "cuda_abi::collective_element_count",
         "cuda_abi::comm_id_byte_range",
         "cuda_abi::driver_ptx_for_cuda_version",
+        "cuda_abi::min_cuda_driver_version",
         "cuda_abi::validate_foreign_device_span",
         "verify_comm_ranges_collective_counts_and_row_bytes",
         "verify_driver_floor_and_ptx_monotonicity",

@@ -25,8 +25,8 @@ use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use crate::cuda_abi::{
-    MIN_CUDA_DRIVER_VERSION, check_driver_floor_ok, checked_row_bytes, collective_element_count,
-    comm_id_byte_range, driver_ptx_for_cuda_version, validate_foreign_device_span,
+    check_driver_floor_ok, checked_row_bytes, collective_element_count, comm_id_byte_range,
+    driver_ptx_for_cuda_version, validate_foreign_device_span,
 };
 
 fn driver_too_old_error(version: i32) -> Error {
@@ -48,7 +48,7 @@ fn check_driver_floor(version: i32) -> Result<(), Error> {
 fn unavailable_driver_error(why: DriverError, load_error: Option<&sys::DynLoadError>) -> Error {
     match load_error {
         Some(sys::DynLoadError::RuntimeTooOld { runtime_version, .. })
-            if (*runtime_version as i32) < MIN_CUDA_DRIVER_VERSION =>
+            if !check_driver_floor_ok(*runtime_version as i32) =>
         {
             driver_too_old_error(*runtime_version as i32)
         }

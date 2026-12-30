@@ -26,29 +26,38 @@ verus! {
 /// Proves CUDA 12.8 floor admission, exact PTX ISA ceiling mapping, and global monotonicity across
 /// all supported driver versions.
 fn verify_driver_floor_and_ptx_monotonicity(v1: i32, v2: i32) {
+    let floor = min_cuda_driver_version();
+    assert(floor == SPEC_MIN_CUDA_DRIVER_VERSION);
     let ok1 = check_driver_floor_ok(v1);
-    assert(ok1 <==> v1 >= MIN_CUDA_DRIVER_VERSION);
-    assert(!check_driver_floor_ok(12_070));
-    assert(check_driver_floor_ok(12_080));
+    assert(ok1 <==> v1 >= SPEC_MIN_CUDA_DRIVER_VERSION);
+    let below = check_driver_floor_ok(12_070);
+    assert(!below);
+    let at_floor = check_driver_floor_ok(12_080);
+    assert(at_floor);
 
     let p1 = driver_ptx_for_cuda_version(v1);
     let p2 = driver_ptx_for_cuda_version(v2);
-    if v1 >= MIN_CUDA_DRIVER_VERSION && v1 <= v2 {
+    if v1 >= SPEC_MIN_CUDA_DRIVER_VERSION && v1 <= v2 {
         proof {
             lemma_ptx_version_monotone(v1 as int, v2 as int);
         }
         assert(ptx_le((8, 7), (p1.0 as int, p1.1 as int)));
         assert(ptx_le((p1.0 as int, p1.1 as int), (p2.0 as int, p2.1 as int)));
     }
-    assert(driver_ptx_for_cuda_version(12_080) == (8u16, 7u16));
-    assert(driver_ptx_for_cuda_version(12_090) == (8u16, 8u16));
-    assert(driver_ptx_for_cuda_version(13_000) == (9u16, 0u16));
-    assert(driver_ptx_for_cuda_version(13_040) == (9u16, 4u16));
-    assert(driver_ptx_for_cuda_version(14_000) == (10u16, 0u16));
+    let p_128 = driver_ptx_for_cuda_version(12_080);
+    assert(p_128 == (8u16, 7u16));
+    let p_129 = driver_ptx_for_cuda_version(12_090);
+    assert(p_129 == (8u16, 8u16));
+    let p_130 = driver_ptx_for_cuda_version(13_000);
+    assert(p_130 == (9u16, 0u16));
+    let p_134 = driver_ptx_for_cuda_version(13_040);
+    assert(p_134 == (9u16, 4u16));
+    let p_140 = driver_ptx_for_cuda_version(14_000);
+    assert(p_140 == (10u16, 0u16));
 }
 
-/// Proves foreign CUDA device buffer span validation accepts zero-byte views and rejects null or
-/// wrapping non-empty spans.
+/// Proves foreign CUDA device buffer span arithmetic validation accepts zero-byte views and
+/// rejects null or wrapping non-empty spans.
 fn verify_foreign_device_span(address: u64, bytes: usize) {
     let ok = validate_foreign_device_span(address, bytes);
     if bytes == 0 {
@@ -56,10 +65,14 @@ fn verify_foreign_device_span(address: u64, bytes: usize) {
     } else {
         assert(ok <==> address != 0 && (address as nat) + (bytes as nat) <= u64::MAX as nat);
     }
-    assert(validate_foreign_device_span(0, 0));
-    assert(!validate_foreign_device_span(0, 16));
-    assert(!validate_foreign_device_span(u64::MAX - 7, 16));
-    assert(validate_foreign_device_span(u64::MAX - 15, 15));
+    let empty_null = validate_foreign_device_span(0, 0);
+    assert(empty_null);
+    let nonempty_null = validate_foreign_device_span(0, 16);
+    assert(!nonempty_null);
+    let wrap_span = validate_foreign_device_span(u64::MAX - 7, 16);
+    assert(!wrap_span);
+    let max_span = validate_foreign_device_span(u64::MAX - 15, 15);
+    assert(max_span);
 }
 
 /// Proves communicator ID slice bounds + pairwise disjointness across distinct communicator
@@ -91,8 +104,10 @@ fn verify_comm_ranges_collective_counts_and_row_bytes(
             assert(e1 <= s2);
         }
     }
-    assert(comm_id_byte_range(0, 2, 128, 128).is_none());
-    assert(comm_id_byte_range(1, 2, 256, 128) == Some((128usize, 256usize)));
+    let truncated_comm = comm_id_byte_range(0, 2, 128, 128);
+    assert(truncated_comm.is_none());
+    let second_comm = comm_id_byte_range(1, 2, 256, 128);
+    assert(second_comm == Some((128usize, 256usize)));
 
     let elems = collective_element_count(tensor_bytes, elem_bytes);
     match elems {
@@ -104,9 +119,12 @@ fn verify_comm_ranges_collective_counts_and_row_bytes(
             assert(elem_bytes == 0 || (tensor_bytes as nat) % (elem_bytes as nat) != 0);
         }
     }
-    assert(collective_element_count(12, 4) == Some(3u64));
-    assert(collective_element_count(10, 4).is_none());
-    assert(collective_element_count(16, 0).is_none());
+    let exact_elems = collective_element_count(12, 4);
+    assert(exact_elems == Some(3u64));
+    let indiv_elems = collective_element_count(10, 4);
+    assert(indiv_elems.is_none());
+    let zero_w = collective_element_count(16, 0);
+    assert(zero_w.is_none());
 
     let stride = checked_row_bytes(dims, elem_bytes);
     match stride {
