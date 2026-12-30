@@ -73,7 +73,8 @@ use crate::codegen::rows::pointwise::{
     mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::quantize::{
-    RouterGroupScore, RouterOptions, RouterScore, block_quantize_uses_tiled_transpose_params,
+    BlockQuantizeOptions, RouterGroupScore, RouterOptions, RouterScore,
+    block_quantize_per_row_46_legal, block_quantize_uses_tiled_transpose_params,
     router_warp_grouped, validate_router_plan_with_options,
 };
 use crate::codegen::rows::row_map::{
@@ -1264,6 +1265,10 @@ pub struct BlockQuantizePriceOpts {
     pub slice_copies: u32,
     /// Multi-slice NVFP4 quantization passes `max(slices) + 1` (`0` or `1` means single pass).
     pub slice_terms: u32,
+    /// Per-row `amax / 1536` + 4/6 minimum-MAE NVFP4 quantization mode.
+    pub per_row_46_mae: bool,
+    /// Static column hint for `per_row_46_mae` single-pass SMEM row caching (`0` = two-pass).
+    pub row_width_hint: u32,
 }
 
 impl BlockQuantizePriceOpts {
@@ -1273,6 +1278,12 @@ impl BlockQuantizePriceOpts {
             self.slice_copies = slices.len() as u32;
             self.slice_terms = slices.iter().copied().max().map_or(1, |m| u32::from(m) + 1);
         }
+        self
+    }
+
+    pub const fn with_per_row_46(mut self, per_row_46_mae: bool, row_width_hint: u32) -> Self {
+        self.per_row_46_mae = per_row_46_mae;
+        self.row_width_hint = row_width_hint;
         self
     }
 }
@@ -8230,6 +8241,18 @@ fn row_launch_work(
             prologue,
         } => {
             let group_blocks = if scale_group_blocks == 0 { 1 } else { scale_group_blocks };
+            let per_row_46 = prologue.per_row_46_mae;
+            let has_slices = prologue.slice_copies > 1 || prologue.slice_terms > 1;
+            if per_row_46
+                && !block_quantize_per_row_46_legal(
+                    spec,
+                    group_blocks,
+                    decoded_dtype.is_some(),
+                    has_slices,
+                )
+            {
+                return Err(RowSpecError::InvalidBlockQuantConfig);
+            }
             let base_spec = BlockQuantizeSpec {
                 keep_activation: false,
                 ..spec
@@ -8251,7 +8274,8 @@ fn row_launch_work(
             let multi_slice = matches!(spec.format, BlockQuantFormat::NvFp4)
                 && !spec.dual_orientation
                 && !spec.fused_gated_swiglu
-                && decoded_dtype.is_none();
+                && decoded_dtype.is_none()
+                && !per_row_46;
             let slice_copies = if multi_slice { prologue.slice_copies.max(1) } else { 1 };
             let slice_terms = if multi_slice { prologue.slice_terms.max(1) } else { 1 };
             let copies = if spec.dual_orientation { 2.0 } else { f64::from(slice_copies) };
@@ -8270,11 +8294,24 @@ fn row_launch_work(
                 total_elems * f64::from(dec_dt.element_bytes())
             } else {
                 copies * (total_elems * code_bytes_per_elem + total_elems / block_sz)
+                    + if per_row_46 { r * 4.0 } else { 0.0 }
             };
+            let pr_opts = BlockQuantizeOptions {
+                per_row_46_mae: per_row_46,
+                row_width_hint: prologue.row_width_hint,
+                ..Default::default()
+            };
+            let pr_reg = pr_opts.per_row_46_reg_resident_for_cols(cols, threads);
+            let pr_cached =
+                per_row_46 && !pr_reg && pr_opts.per_row_46_cache_cols(threads, *facts) >= cols;
+            let read_passes = if per_row_46 && !pr_reg && !pr_cached { 2.0 } else { 1.0 };
             let device_bytes = parts * total_elems * elem
                 + out_bytes
                 + kept_bytes
                 + prologue.prologue_side_bytes as f64;
+            let l2_bytes = device_bytes
+                + (read_passes - 1.0)
+                    * (parts * total_elems * elem + prologue.prologue_side_bytes as f64);
             let tiled_tr = block_quantize_uses_tiled_transpose_params(
                 spec,
                 group_blocks,
@@ -8282,7 +8319,12 @@ fn row_launch_work(
                 threads,
             );
             let grid_b = i64::from(batch.min(65_535));
-            let (programs, shared, shared_traffic) = if spec.dual_orientation || tiled_tr {
+            let (programs, shared, shared_traffic) = if per_row_46 {
+                let sh = pr_opts.per_row_46_smem_bytes(threads, *facts);
+                let traf =
+                    if pr_cached { elems * 8.0 } else { 0.0 } + r * f64::from(threads / 32) * 8.0;
+                (i64::from(rows), sh, traf)
+            } else if spec.dual_orientation || tiled_tr {
                 let tr = i64::from(rows.div_ceil(32));
                 let tc = i64::from(cols.div_ceil(32));
                 let tiles = f64::from(batch) * (tr as f64) * (tc as f64);
@@ -8308,27 +8350,50 @@ fn row_launch_work(
                     if group_blocks > 1 { total_elems / 8.0 } else { 0.0 },
                 )
             };
+            let cand_mult = if per_row_46 { 2.0 } else { 1.0 };
+            let pr_ops = if pr_reg {
+                3.0 * cand_mult + 2.0
+            } else if per_row_46 {
+                5.0 * cand_mult + 8.0
+            } else {
+                5.0 * work_copies
+            };
+            let pr_shuffles = if per_row_46 {
+                let warps = (threads / 32).max(1);
+                let w0_steps = if warps > 1 { warps.next_power_of_two().trailing_zeros() } else { 0 };
+                let row_red = warp_reduce_shuffles(r, threads, 1.0) + r * 32.0 * f64::from(w0_steps);
+                if pr_reg { row_red } else { row_red + total_elems * 14.0 }
+            } else {
+                total_elems * 4.0 * work_copies
+            };
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes,
+                l2_bytes,
                 shared_bytes: shared_traffic,
                 operations: total_elems
-                    * (5.0 * work_copies
-                        + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 } else { 0.0 }
-                        + f64::from(prologue.prologue_fp_ops)),
+                    * (pr_ops
+                        + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 * read_passes } else { 0.0 }
+                        + f64::from(prologue.prologue_fp_ops) * read_passes),
                 exponentials: total_elems
-                    * (if spec.fused_gated_swiglu { 1.0 } else { 0.0 }
-                        + f64::from(prologue.prologue_special_ops)),
-                integer_operations: total_elems * f64::from(prologue.prologue_int_ops),
+                    * (if spec.fused_gated_swiglu { read_passes } else { 0.0 }
+                        + f64::from(prologue.prologue_special_ops) * read_passes),
+                integer_operations: total_elems * f64::from(prologue.prologue_int_ops) * read_passes,
                 conversions: total_elems
-                    * (2.0 * work_copies
-                        + if elem < 4.0 { parts } else { 0.0 }
-                        + f64::from(prologue.prologue_convs)),
-                shuffles: total_elems * 4.0 * work_copies,
+                    * (2.0 * work_copies * cand_mult
+                        + if per_row_46 { if pr_reg { 2.0 } else { 4.0 } } else { 0.0 }
+                        + if elem < 4.0 { parts * read_passes } else { 0.0 }
+                        + f64::from(prologue.prologue_convs) * read_passes),
+                shuffles: pr_shuffles,
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.dual_orientation || tiled_tr { 64 } else { 40 };
+            // Every `per_row_46_mae` PTX kernel compiles both `L_FAST` and `L_P1`/`L_P2` in one
+            // `.entry`, so both runtime branches share one static register allocation (`64`).
+            let live_regs = if spec.dual_orientation || tiled_tr || per_row_46 {
+                64
+            } else {
+                40
+            };
             Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec, opts) => {
@@ -8760,6 +8825,9 @@ fn row_candidate_warps(
                 w <= max_warps && w <= cols.div_ceil(width * 32).max(1)
             })
             .collect(),
+        RowPriceSpec::BlockQuantize { prologue, .. } if prologue.per_row_46_mae => {
+            pow2(cols.div_ceil(32))
+        }
         RowPriceSpec::BlockQuantize { spec: bq, .. } => {
             pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
         }
@@ -10085,6 +10153,47 @@ mod tests {
         assert_eq!(tr_progs, 2, "64x16 tiled transpose launches 2x1 [32x32] CTAs");
         assert_eq!(tr_smem, BLOCK_QUANT_DUAL_SMEM_BYTES);
         assert_eq!(tr_w.shared_bytes, 2.0 * 8192.0);
+        // Per-row 4/6 MAE NVFP4: cached vs uncached L2/SMEM traffic, 1 CTA/row, and warp cap.
+        let pr46_base = BlockQuantizeSpec {
+            format: BlockQuantFormat::NvFp4,
+            transpose: false,
+            threads_per_block: 128,
+            ..bq_tr_spec
+        };
+        let mk_pr46 = |spec, hint| RowPriceSpec::BlockQuantize {
+            spec,
+            input_parts: 1,
+            decoded_dtype: None,
+            kept_dtype: None,
+            scale_group_blocks: 1,
+            prologue: BlockQuantizePriceOpts::default().with_per_row_46(true, hint),
+        };
+        let pr46_cached = mk_pr46(pr46_base, 2304);
+        let pr46_uncached = mk_pr46(pr46_base, 0);
+        let (pr_wc, pr_pc, _, pr_smc, pr_rc) = row_launch_work(pr46_cached, 32, 2304, &sm103).unwrap();
+        let (pr_wu, pr_pu, _, pr_smu, _) = row_launch_work(pr46_uncached, 32, 2304, &sm103).unwrap();
+        assert_eq!((pr_pc, pr_pu, pr_rc), (32, 32, 64));
+        assert_eq!(pr_smc, 16 + 2304 * 4);
+        assert_eq!(pr_smu, 16);
+        assert_eq!(pr_wc.l2_bytes, pr_wc.device_bytes);
+        assert!(pr_wu.l2_bytes > pr_wc.l2_bytes, "uncached per_row_46_mae must charge Pass-2 reread");
+        // Register-resident (`cols <= threads * 16`, `cols % 16 == 0`): 0 SMEM cache, lane-accurate row shuffles.
+        let (pr_wr, pr_pr, _, pr_smr, pr_rr) =
+            row_launch_work(mk_pr46(pr46_base, 1152), 32, 1152, &sm103).unwrap();
+        let row_red_128t = 32.0 * (128.0 * 5.0 + 32.0 * 2.0);
+        assert_eq!((pr_pr, pr_smr, pr_rr), (32, 16, 64));
+        assert_eq!(pr_wr.l2_bytes, pr_wr.device_bytes);
+        assert_eq!(pr_wr.shuffles, row_red_128t);
+        assert_eq!(pr_wc.shuffles, row_red_128t + 32.0 * 2304.0 * 14.0);
+        // Wide-hint kernel invoked at narrower `cols` retains the kernel's allocated SMEM bytes.
+        let (_, _, _, pr_smw, pr_rw) = row_launch_work(pr46_cached, 32, 1152, &sm103).unwrap();
+        assert_eq!((pr_smw, pr_rw), (16 + 2304 * 4, 64));
+        assert_eq!(row_candidate_warps(pr46_cached, 32, 64, &sm103), vec![1, 2]);
+        assert!(
+            row_launch_work(mk_pr46(BlockQuantizeSpec { transpose: true, ..pr46_base }, 64), 32, 64, &sm103)
+                .is_err(),
+            "per_row_46_mae with transpose=true must be rejected by pricing"
+        );
         // Batched [2, 16, 32] NVFP4 transpose launches 2 CTAs (1 tile per batch plane), not 1.
         let bq_tr_batched = RowPriceSpec::BlockQuantize {
             spec: BlockQuantizeSpec { batched: true, ..bq_tr_spec },

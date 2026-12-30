@@ -32,10 +32,11 @@ use crate::codegen::gemm::epilogue::{
     step_scale_row, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
+    GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group,
+    emit_bank_group, emit_gmm_tma_atoms, emit_load_first, extend_bank_group_registers,
     emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_pos_ceil_div_u32,
     emit_scattered_row, emit_tgmm_grid_setup, emit_tgmm_mn_rows_copy,
-    emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers, scatter_registers,
+    emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, scatter_registers,
     tgmm_copy_registers, tgmm_element, tgmm_mn_copies, tgmm_reads, tgmm_stage_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
@@ -3001,10 +3002,11 @@ fn build_ws_tcgen05_kernel(
 ) -> PtxKernel {
     let req = cfg.req;
     let is_gmm = cfg.is_gmm;
-    let (hooks, first) = (call.hooks, call.first);
+    let (hooks, bg) = (call.hooks, call.bank_group());
     let hooked = hooks.epilogue();
-    // The bank's matrix a group multiplies, where the call's matrices are a bank's (`GroupedCall::first`).
-    let gw = bank_group(first);
+    // The bank's matrix a group multiplies, where the call's matrices are a bank's (`GroupedCall::first`)
+    // or a single matrix shared across all logical groups (`GroupedCall::shared_matrix`).
+    let gw = bank_group(bg);
     // An element of the output: its row, column and group, the row it lies at (where a grouped call
     // scatters its rows, loaded at each tile's rows), the extents the program's sides are laid over.
     let element = Element {
@@ -3033,6 +3035,7 @@ fn build_ws_tcgen05_kernel(
     let is_block_scaled_tc = req.dtype.is_block_scaled_fp4() || is_mxfp8;
     let is_const_fp4 = is_block_scaled_tc && !is_block_scaled_in;
     let is_swiglu = req.epilogue.is_gated_packed();
+    let plain_parted_bs = is_gmm && is_block_scaled_in && cfg.b_parts == 2 && !is_swiglu;
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
     let cta_mod = if cta_group == 2 { "cta_group::2" } else { "cta_group::1" };
     let sync_scope = if cta_group == 2 { "cluster" } else { "cta" };
@@ -3241,7 +3244,7 @@ fn build_ws_tcgen05_kernel(
         }
         body.push("ld.param.u64 %rd_off, [p_offsets];".into());
         body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-        emit_load_first(&mut body, first);
+        emit_load_first(&mut body, bg);
         emit_load_scatter(&mut body, call.scatter);
     } else if b_uses_tma {
         body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
@@ -3257,6 +3260,10 @@ fn build_ws_tcgen05_kernel(
         let sfb_reg = if is_gmm { "%rd_sfb_all" } else { "%rd_sfb" };
         body.push(format!("ld.param.u64 {sfb_reg}, [p_sfb];"));
         body.push(format!("cvta.to.global.u64 {sfb_reg}, {sfb_reg};"));
+        if plain_parted_bs {
+            body.push("ld.param.u64 %rd_sfb1_all, [p_sfb1];".into());
+            body.push("cvta.to.global.u64 %rd_sfb1_all, %rd_sfb1_all;".into());
+        }
     }
     if has_gather {
         body.push("ld.param.u64 %rd_gath, [p_gather];".into());
@@ -3309,6 +3316,9 @@ fn build_ws_tcgen05_kernel(
         }
     }
     emit_gated_rows(&mut body, is_swiglu, cfg.b_parts);
+    if plain_parted_bs {
+        body.push("shr.u32 %r_part_n, %r_N, 1;".into());
+    }
     emit_step_scale_row(&mut body, tiled_steps);
     if !a_uses_tma || !b_uses_tma {
         let k_elem_shift = match req.dtype {
@@ -3549,7 +3559,7 @@ fn build_ws_tcgen05_kernel(
                            setup_sfb_ptr: bool| {
         if is_gmm {
             let emit_gmm_group_ptrs = |body: &mut Vec<String>| {
-                emit_bank_group(body, first);
+                emit_bank_group(body, bg);
                 if setup_ep_ptrs && req.epilogue.has_bias() {
                     body.push(format!("mul.wide.u32 %rd_ep_off, {gw}, %r_N;"));
                     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
@@ -3569,19 +3579,25 @@ fn build_ws_tcgen05_kernel(
                     }
                 }
                 if setup_sfb_ptr && is_block_scaled_in {
+                    let sfb_n_reg = if plain_parted_bs { "%r_part_n" } else { "%r_N" };
                     if cfg.input_tiled_scales {
-                        body.push("add.u32 %r_tmp, %r_N, 127;".into());
+                        body.push(format!("add.u32 %r_tmp, {sfb_n_reg}, 127;"));
                         body.push("shr.u32 %r_tmp, %r_tmp, 7;".into());
                         body.push("add.u32 %r_sb_k, %r_kblks, 3;".into());
                         body.push("shr.u32 %r_sb_k, %r_sb_k, 2;".into());
                         body.push("mul.wide.u32 %rd_ep_off, %r_tmp, %r_sb_k;".into());
                         body.push("shl.b64 %rd_ep_off, %rd_ep_off, 9;".into());
                     } else {
-                        body.push("mul.wide.u32 %rd_ep_off, %r_N, %r_kblks;".into());
+                        body.push(format!("mul.wide.u32 %rd_ep_off, {sfb_n_reg}, %r_kblks;"));
                     }
                     body.push(format!("cvt.u64.u32 %rd_ep_ptr, {gw};"));
                     body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
+                    if plain_parted_bs {
+                        body.push("add.u64 %rd_sfb0, %rd_sfb_all, %rd_ep_off;".into());
+                        body.push("add.u64 %rd_sfb1, %rd_sfb1_all, %rd_ep_off;".into());
+                    } else {
+                        body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
+                    }
                 }
                 if setup_sfb_ptr && has_step_scales {
                     body.push("shr.u32 %r_tmp, %r_K, 7;".into());
@@ -3607,6 +3623,16 @@ fn build_ws_tcgen05_kernel(
                         ));
                     } else {
                         body.push("mov.u32 %r_bcol, %r_dcol;".into());
+                    }
+                    if plain_parted_bs {
+                        body.push("setp.ge.u32 %p_bpart1, %r_dcol, %r_part_n;".into());
+                        body.push("sub.u32 %r_dcol_sf, %r_dcol, %r_part_n;".into());
+                        body.push("selp.u32 %r_dcol_sf, %r_dcol_sf, %r_dcol, %p_bpart1;".into());
+                        body.push("sub.u32 %r_bcol_loc, %r_bcol, %r_part_n;".into());
+                        body.push("selp.u32 %r_bcol_loc, %r_bcol_loc, %r_bcol, %p_bpart1;".into());
+                        if setup_sfb_ptr {
+                            body.push("selp.b64 %rd_sfb, %rd_sfb1, %rd_sfb0, %p_bpart1;".into());
+                        }
                     }
                 }
             };
@@ -3919,27 +3945,40 @@ fn build_ws_tcgen05_kernel(
                     "gmma",
                 );
             }
-            emit_gmm_tma_atoms(
-                &mut body,
-                req.dtype,
-                plan.swizzle,
-                plan.tile_k,
-                local_m,
-                local_n,
-                (a_uses_tma && !a_gather4, b_uses_tma),
-                "%r_sbase",
-                "%r_bbase",
-                "%r_kcoord",
-                "%r_arow",
-                "%r_bcol",
-                gw,
-                tma_up(cfg.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
-                "%r_bar",
-                a_bytes,
-                if is_swiglu { 2 } else { 0 },
-                cfg.b_kn_swz,
-                tma_cluster,
-            );
+            let emit_gmm_b_tma = |body: &mut Vec<String>, b_map: &str, bcol_reg: &str| {
+                emit_gmm_tma_atoms(
+                    body,
+                    req.dtype,
+                    plan.swizzle,
+                    plan.tile_k,
+                    local_m,
+                    local_n,
+                    (a_uses_tma && !a_gather4, b_uses_tma),
+                    "%r_sbase",
+                    "%r_bbase",
+                    "%r_kcoord",
+                    "%r_arow",
+                    bcol_reg,
+                    gw,
+                    b_map,
+                    tma_up(cfg.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
+                    "%r_bar",
+                    a_bytes,
+                    if is_swiglu { 2 } else { 0 },
+                    cfg.b_kn_swz,
+                    tma_cluster,
+                );
+            };
+            if plain_parted_bs {
+                body.push("@%p_bpart1 bra L_TMA_BP1;".into());
+                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol_loc");
+                body.push("bra L_TMA_BP_DONE;".into());
+                body.push("L_TMA_BP1:".into());
+                emit_gmm_b_tma(&mut body, "%rd_tmap_w1", "%r_bcol_loc");
+                body.push("L_TMA_BP_DONE:".into());
+            } else {
+                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol");
+            }
         } else if has_tma_producer {
             let emit_tma_plane = |body: &mut Vec<String>, sbase: &str, arow: &str, bcol: &str| {
                 emit_tma_2d_atoms_stage4(
@@ -4096,7 +4135,12 @@ fn build_ws_tcgen05_kernel(
                     lbl,
                 );
             };
-            emit_sf_plane(&mut body, ("%r_arow", a_lim_reg), gather_a, ("%r_dcol", "%r_N"), ("ws", "L_WS_SF_SLOT"));
+            let (sf_dcol, sf_blim) = if plain_parted_bs {
+                ("%r_dcol_sf", "%r_part_n")
+            } else {
+                ("%r_dcol", "%r_N")
+            };
+            emit_sf_plane(&mut body, ("%r_arow", a_lim_reg), gather_a, (sf_dcol, sf_blim), ("ws", "L_WS_SF_SLOT"));
             if residual2 {
                 body.push(format!(
                     "mul.lo.u32 %r_kblk, %r_kidx, {};",
@@ -4733,15 +4777,18 @@ fn build_ws_tcgen05_kernel(
         reg_decls.push(PtxRegDecl::named(PtxType::B128, &["%q_clc"]));
     }
     let mut reg_decls = staging.with_registers(reg_decls);
-    if first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, bg);
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
     if has_step_scales {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", plan.tile_n));
         reg_decls.push(step_scale_registers());
+    }
+    if plain_parted_bs {
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bpart1"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_dcol_sf", "%r_bcol_loc"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_sfb0", "%rd_sfb1", "%rd_sfb1_all"]));
     }
     if residual2 {
         reg_decls.push(PtxRegDecl::named(

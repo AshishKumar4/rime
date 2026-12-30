@@ -215,6 +215,7 @@ pub(crate) struct GroupedMatmulExtras {
     pub(crate) gather_mode: GemmGatherMode,
     pub(crate) gather_val: Option<ValueId>,
     pub(crate) first_val: Option<ValueId>,
+    pub(crate) shared_matrix: bool,
 }
 
 impl Default for GroupedMatmulExtras {
@@ -225,6 +226,7 @@ impl Default for GroupedMatmulExtras {
             gather_mode: GemmGatherMode::None,
             gather_val: None,
             first_val: None,
+            shared_matrix: false,
         }
     }
 }
@@ -1617,7 +1619,8 @@ fn validate_explicit_output_dtype(
 }
 
 /// Validates a grouped composite's `offsets` (`S32[groups + 1]` with `groups >= 1`) and, when
-/// `bank_opt = Some((bank, first))`, enforces `bank >= groups` (`first=true`) or `bank == groups`.
+/// `bank_opt = Some((bank, first))`, enforces `bank >= groups` (`first=true`) or
+/// `bank == groups || (bank == 1 && groups > 1)` (`shared_matrix`).
 fn validated_group_count(
     graph: &Graph,
     offsets_val: ValueId,
@@ -1629,7 +1632,7 @@ fn validated_group_count(
     }
     let groups = off_sh.dims[0] - 1;
     if let Some((bank, first)) = bank_opt
-        && (if first { bank < groups } else { bank != groups })
+        && (if first { bank < groups } else { bank != groups && !(bank == 1 && groups > 1) })
     {
         return None;
     }
@@ -1919,6 +1922,7 @@ fn match_gemm_composite_inner(
                 gather_mode,
                 gather_val,
                 first_val,
+                shared_matrix: !first && b_shape.dims[0] == 1 && groups > 1,
             },
             m,
             n,
@@ -2229,9 +2233,11 @@ fn try_fuse_matmul_inner(
         };
 
         let first = mm.grouped_extras.first_val.is_some();
+        let shared_matrix = mm.grouped_extras.shared_matrix;
         let effective_det = mm.grouped.is_none() && (options.deterministic || mm.controls.deterministic);
         let launch_opts = |plan_b_kn: bool| GemmLaunchOptions {
             first,
+            shared_matrix,
             deterministic: effective_det,
             ..GemmLaunchOptions::plain(plan_b_kn)
         };
@@ -3260,7 +3266,7 @@ fn score_existing_saved_seconds(
     (saved > 0.0).then_some(saved)
 }
 
-/// Validates block-scaled `(sfa, sfb)` operands at `operands[idx..idx+2]`, returning
+/// Validates block-scaled `(sfa, sfb0, [sfb1])` operands starting at `operands[idx]`, returning
 /// `(input_tiled_scales, next_idx)`.
 fn parse_block_scaled_operands(
     graph: &Graph,
@@ -3268,6 +3274,7 @@ fn parse_block_scaled_operands(
     idx: usize,
     scale_mode: GemmScaleMode,
     sfb_rank_delta: usize,
+    b_parts: u8,
 ) -> Option<(bool, usize)> {
     let sfa_sh = graph.value_shape(*operands.get(idx)?);
     let sfb_sh = graph.value_shape(*operands.get(idx + 1)?);
@@ -3284,7 +3291,10 @@ fn parse_block_scaled_operands(
     if sfa_sh.rank() != expected_sfa_rank || sfb_sh.rank() != expected_sfa_rank + sfb_rank_delta {
         return None;
     }
-    Some((tiled, idx + 2))
+    if b_parts == 2 && graph.value_shape(*operands.get(idx + 2)?) != sfb_sh {
+        return None;
+    }
+    Some((tiled, idx + 1 + usize::from(b_parts)))
 }
 
 /// Validates optional epilogue tensor/column scale operands at `operands[idx..]`, returning `next_idx`.
@@ -3713,7 +3723,14 @@ fn try_fuse_existing_product(
     }
     let scale_mode = common.scale_mode;
     let tiled_scales_attr = common.tiled_scales_attr;
-    if launch_opts.b_parts == 2 && !epilogue.is_gated_packed() {
+    let is_bs_in = matches!(
+        scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    if launch_opts.b_parts == 2
+        && !epilogue.is_gated_packed()
+        && !(grouped && matches!(epilogue, GemmEpilogue::Plain) && is_bs_in)
+    {
         return None;
     }
     let past = usize::from(launch_opts.b_parts) - 1;
@@ -3733,11 +3750,6 @@ fn try_fuse_existing_product(
     let bare_out_dtype = validate_explicit_output_dtype(common.explicit_output_dtype, out_sh.dtype)?;
     let (read_a_owned, read_b_owned, mma_dtype) =
         resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
-
-    let is_bs_in = matches!(
-        scale_mode,
-        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
-    );
     let raw_k = if mma_dtype.is_block_scaled_fp4() && a_sh.dtype == Dtype::U8 {
         a_sh.dims.get(1)?.checked_mul(2)?
     } else {
@@ -3761,6 +3773,7 @@ fn try_fuse_existing_product(
             *node.operands.get(idx)?,
             Some((b_sh.dims[0], launch_opts.first)),
         )?;
+        launch_opts.shared_matrix = !launch_opts.first && b_sh.dims[0] == 1 && g_val > 1;
         idx += 1;
         g_val
     } else {
@@ -3797,7 +3810,7 @@ fn try_fuse_existing_product(
             .is_some_and(|cols| cols != n_raw && cols == n_raw.div_ceil(128));
     } else if is_bs_in {
         let (tiled, next_idx) = parse_block_scaled_operands(
-            graph, &node.operands, idx, scale_mode, usize::from(grouped),
+            graph, &node.operands, idx, scale_mode, usize::from(grouped), launch_opts.b_parts,
         )?;
         launch_opts.input_tiled_scales = tiled;
         idx = next_idx;
@@ -4072,7 +4085,7 @@ fn try_fuse_grouped_tgmm(
         } else {
             a_sh.dims[1]
         };
-        let (tiled, next_idx) = parse_block_scaled_operands(graph, &node.operands, idx, scale_mode, 0)?;
+        let (tiled, next_idx) = parse_block_scaled_operands(graph, &node.operands, idx, scale_mode, 0, 1)?;
         input_tiled_scales = tiled;
         idx = next_idx;
         (m_val, a_sh.dims[0], b_sh.dims[0])
@@ -4389,6 +4402,7 @@ pub(crate) struct GemmLaunchOptions {
     pub(crate) input_tiled_scales: bool,
     pub(crate) round_pre_act: bool,
     pub(crate) first: bool,
+    pub(crate) shared_matrix: bool,
     pub(crate) scatter: bool,
     pub(crate) deterministic: bool,
 }
@@ -4402,6 +4416,7 @@ impl GemmLaunchOptions {
             input_tiled_scales: false,
             round_pre_act: false,
             first: false,
+            shared_matrix: false,
             scatter: false,
             deterministic: false,
         }
@@ -4428,7 +4443,14 @@ fn plan_gemm_launch_full(
                 round_pre_act: opts.round_pre_act,
             };
             plan_grouped_gmm_called(
-                gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
+                gspec,
+                target,
+                GroupedCall {
+                    hooks,
+                    first: opts.first,
+                    scatter: opts.scatter,
+                    shared_matrix: opts.shared_matrix,
+                },
             )
             .ok()
             .map(PlannedGemm::single)

@@ -48,13 +48,30 @@ pub(super) fn emit(body: &mut Vec<String>, c: u32, a_addr: &str, tid: &str, bar:
         body.push(format!("selp.f32 {value}, 0f3F800000, 0f00000000, %p_inv_test;"));
     }
     for r in 1..b {
-        for k in 0..r {
+        let mut k = 0u32;
+        while k + 4 <= r {
+            body.push(format!(
+                "ld.shared.v4.f32 {{%f_inv_l0, %f_inv_l1, %f_inv_l2, %f_inv_l3}}, [%r_inv_ptr + {}];",
+                r * row + k * 4
+            ));
+            for lane in 0..4u32 {
+                let idx = (k + lane) as usize;
+                body.push(if idx == 0 {
+                    format!("mul.f32 %f_inv_sum, %f_inv_l0, {};", held[0])
+                } else {
+                    format!("fma.rn.f32 %f_inv_sum, %f_inv_l{lane}, {}, %f_inv_sum;", held[idx])
+                });
+            }
+            k += 4;
+        }
+        while k < r {
             body.push(format!("ld.shared.f32 %f_inv_a, [%r_inv_ptr + {}];", r * row + k * 4));
             body.push(if k == 0 {
                 format!("mul.f32 %f_inv_sum, %f_inv_a, {};", held[0])
             } else {
                 format!("fma.rn.f32 %f_inv_sum, %f_inv_a, {}, %f_inv_sum;", held[k as usize])
             });
+            k += 1;
         }
         body.push("neg.f32 %f_inv_sum, %f_inv_sum;".into());
         body.push(format!("setp.lt.u32 %p_inv_test, %r_inv_k, {r};"));
@@ -103,6 +120,7 @@ fn merge_pairs(body: &mut Vec<String>, c: u32, side: u32, base: &str, tid: &str,
         "add.u32 %r_inv_ptr, %r_inv_ptr, %r_inv_off;".into(),
         "add.u32 %r_inv_dst, %r_inv_col, %r_inv_off;".into(),
     ]);
+    debug_assert!(rows >= 4 && rows.is_multiple_of(4));
     for negate in [false, true] {
         let (step, left, right) = if negate { ("RBL", side * 4, side * pitch) } else { ("BL", 0, 0) };
         let label = format!("L_INV_{side}_{step}");
@@ -112,6 +130,12 @@ fn merge_pairs(body: &mut Vec<String>, c: u32, side: u32, base: &str, tid: &str,
             body.push(format!("mov.f32 %f_tcol{r}, 0f00000000;"));
         }
         body.push("mov.u32 %r_inv_k, 0;".into());
+        if negate {
+            // `R` is lower triangular: strip `s` only reads `k < (s + 1) * rows` (multiple of 4;
+            // divergence-free at `side == 32`, and halves warp 0's iterations at `side == 16`).
+            body.push("add.u32 %r_inv_first, %r_inv_idx, 1;".into());
+            body.push(format!("mul.lo.u32 %r_inv_first, %r_inv_first, {rows};"));
+        }
         body.push(format!("{label}:"));
         // Four adjacent reduction terms from each row share one aligned
         // load. The upper triangle of each diagonal inverse is zero.
@@ -127,11 +151,12 @@ fn merge_pairs(body: &mut Vec<String>, c: u32, side: u32, base: &str, tid: &str,
                 body.push(format!("fma.rn.f32 %f_tcol{r}, %f_inv_l{k}, %f_inv_r{k}, %f_tcol{r};"));
             }
         }
+        let k_limit = if negate { "%r_inv_first".to_owned() } else { side.to_string() };
         body.extend([
             "add.u32 %r_inv_left, %r_inv_left, 16;".into(),
             format!("add.u32 %r_inv_right, %r_inv_right, {};", 4 * pitch),
             "add.u32 %r_inv_k, %r_inv_k, 4;".into(),
-            format!("setp.lt.u32 %p_inv_test, %r_inv_k, {side};"),
+            format!("setp.lt.u32 %p_inv_test, %r_inv_k, {k_limit};"),
             format!("@%p_inv_test bra {label};"),
             bar.into(),
         ]);

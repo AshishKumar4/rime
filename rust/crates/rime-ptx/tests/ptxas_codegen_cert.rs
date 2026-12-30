@@ -2341,10 +2341,36 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
             uses_pdl: false,
             span_tokens: 0,
         };
-        let walk = emit_channel_walk_with_facts(forked, NvidiaTargetFacts::for_sm(sm).unwrap(), true).unwrap();
-        for launch in walk.launches {
-            let kernel = launch.kernel;
-            check_clean_cubin("selective_fork_bwd", &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+        let walk_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        for (tag, spec, bwd) in [
+            ("selective_fork_bwd", forked, true),
+            (
+                "walk_diag_bf16_bwd",
+                ChannelWalkSpec {
+                    kind: WalkKind::Diagonal,
+                    gate_dtype: ReductionIoDType::F32,
+                    gate_group: 4,
+                    has_starts: true,
+                    ..forked
+                },
+                true,
+            ),
+            (
+                "walk_wkv4_bf16_bwd",
+                ChannelWalkSpec {
+                    kind: WalkKind::Wkv4,
+                    gate_dtype: ReductionIoDType::F32,
+                    has_starts: true,
+                    ..forked
+                },
+                true,
+            ),
+        ] {
+            let walk = emit_channel_walk_with_facts(spec, walk_facts, bwd).unwrap();
+            for launch in walk.launches {
+                let kernel = launch.kernel;
+                check_clean_cubin(tag, &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+            }
         }
     }
     report
@@ -3169,6 +3195,56 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     &scratch,
                     &mut report,
                 );
+            }
+            // Per-row 4/6 MAE NVFP4 quantizer (cached plain + 2-part gated prologue with row side).
+            let pr46_pro = {
+                use rime_ptx::codegen::hooks::{
+                    Binary as HookBinary, Builder as HookBuilder, Dtype as HookDtype,
+                    Index as HookIndex, Unary as HU,
+                };
+                let mut b = HookBuilder::new(2);
+                let g = b.lane(0).unwrap();
+                let u = b.lane(1).unwrap();
+                let gs = b.declare(HookDtype::F32, HookIndex::ROW).unwrap();
+                let gv = b.read(gs).unwrap();
+                let act = b.unary(HU::Silu, g).unwrap();
+                let gu = b.binary(HookBinary::Mul, act, u).unwrap();
+                let out = b.binary(HookBinary::Mul, gu, gv).unwrap();
+                b.output(out, HookDtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let pr46_spec = BlockQuantizeSpec {
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::NvFp4,
+                transpose: false,
+                tiled_scales: true,
+                ..bq_base
+            };
+            let pr46_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (label, pro, parts, hint, tpb, keep) in [
+                ("rows_nvfp4_pr46_cached", None, 1u32, 2304u32, 128u32, false),
+                ("rows_nvfp4_pr46_pro2_cached", Some(&pr46_pro), 2u32, 2304u32, 128u32, false),
+                ("rows_nvfp4_pr46_reg_fast", None, 1u32, 1152u32, 128u32, false),
+                ("rows_nvfp4_pr46_pro2_reg_fast", Some(&pr46_pro), 2u32, 1152u32, 128u32, true),
+                ("rows_nvfp4_pr46_pro2_256t_reg", Some(&pr46_pro), 2u32, 2304u32, 256u32, false),
+            ] {
+                let k = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        threads_per_block: tpb,
+                        keep_activation: keep,
+                        ..pr46_spec
+                    },
+                    BlockQuantizeOptions {
+                        prologue: pro,
+                        input_parts: parts,
+                        per_row_46_mae: true,
+                        row_width_hint: hint,
+                        ..Default::default()
+                    },
+                    pr46_facts,
+                )
+                .unwrap();
+                check_clean_cubin(label, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
         }
     }
@@ -4840,6 +4916,64 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         &scratch,
                         &mut report,
                     );
+                }
+                if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                    use rime_ptx::codegen::hooks::{Axis as HAxis, Binary as HBinary, Builder as HBuilder, Dtype as HDtype, Index as HIndex};
+                    let bparts_hook = {
+                        let gidx = HIndex { group: true, row: HAxis::Broadcast, col: HAxis::Broadcast };
+                        let mut hb = HBuilder::new(1);
+                        let (acc, rs, t0, t1, sel) = (
+                            hb.lane(0).unwrap(),
+                            hb.side(HDtype::F32, HIndex::ROW).unwrap(),
+                            hb.side(HDtype::F32, gidx).unwrap(),
+                            hb.side(HDtype::F32, gidx).unwrap(),
+                            hb.side(HDtype::F32, HIndex::COL).unwrap(),
+                        );
+                        let rt0 = hb.binary(HBinary::Mul, rs, t0).unwrap();
+                        let st1 = hb.binary(HBinary::Mul, sel, t1).unwrap();
+                        let sc = hb.binary(HBinary::Add, rt0, st1).unwrap();
+                        let y = hb.binary(HBinary::Mul, acc, sc).unwrap();
+                        hb.output(y, HDtype::Bf16).unwrap();
+                        hb.finish().unwrap()
+                    };
+                    let facts_bs = NvidiaTargetFacts::for_sm(sm).unwrap();
+                    for (tag, dt, scale_mode, m_rows, req_tm, req_tn, tiled_in) in [
+                        ("gmm_nvfp4_bparts2_wasa", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 64u32, 16u32, 128u32, true),
+                        ("gmm_nvfp4_bparts2_std", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 4096u32, 128u32, 128u32, true),
+                        ("gmm_nvfp4_bparts2_2cta", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 4096u32, 256u32, 256u32, true),
+                        ("gmm_mxfp8_bparts2_std", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 4096u32, 128u32, 128u32, false),
+                    ] {
+                        let k_bp = emit_grouped_gmm_ptx_called(
+                            GroupedGemmSpec {
+                                target_sm: sm,
+                                req: GemmPlanRequest {
+                                    kind: GemmKernelKind::GroupedGmm, dtype: dt,
+                                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                                    scale_mode, gather_mode: GemmGatherMode::GatheredRows,
+                                    m: m_rows, n: 1024, k: 2048, groups: 128, persistent: true,
+                                    requested_tile_m: req_tm, requested_tile_n: req_tn,
+                                    requested_tile_k: 128, ..base_req
+                                },
+                                b_kn: false, b_parts: 2, epilogue_scales: GemmEpilogueScales::default(),
+                                input_tiled_scales: tiled_in, round_pre_act: false,
+                            },
+                            facts_bs,
+                            GroupedCall {
+                                hooks: Hooks { epilogue: Some(&bparts_hook), ..Hooks::default() },
+                                first: true, scatter: false, shared_matrix: false,
+                            },
+                        )
+                        .unwrap();
+                        check_clean_cubin(
+                            tag,
+                            &k_bp,
+                            sm,
+                            &k_bp.module.kernels[0].name,
+                            ptxas,
+                            &scratch,
+                            &mut report,
+                        );
+                    }
                 }
                 for (tag, dt, scale_mode, tiled_in) in [
                     ("tgmm_mxfp8_tiled", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true),

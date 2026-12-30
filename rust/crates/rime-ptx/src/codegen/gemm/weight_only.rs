@@ -31,9 +31,9 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::gemv::emit_ue8m0_byte_to_f32;
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, bank_group, emit_aligned_vec_in_bounds, emit_bank_group,
-    emit_load_first, emit_load_scatter, emit_pos_ceil_div_u32, emit_scattered_row, first_registers,
-    scatter_registers,
+    BankGroup, GroupedCall, GroupedGemmSpec, bank_group, emit_aligned_vec_in_bounds,
+    emit_bank_group, emit_load_first, emit_load_scatter, emit_pos_ceil_div_u32,
+    emit_scattered_row, extend_bank_group_registers, scatter_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Kept, epilogue_element};
 use crate::codegen::hooks::Coordinate;
@@ -380,12 +380,12 @@ fn emit_role_tile_enter(
     need_coords: bool,
     need_w_ptrs: bool,
     need_ep_ptrs: bool,
-    first: bool,
+    bg: BankGroup,
     parted: bool,
     has_bias: bool,
     has_b_col_scales: bool,
 ) {
-    let gw = bank_group(first);
+    let gw = bank_group(bg);
 
     body.push("mov.u32 %r_my_tile, %r_cx;".into());
     body.push(format!("L_{role}_PTILE:"));
@@ -393,7 +393,7 @@ fn emit_role_tile_enter(
     body.push(format!("@%p_tdone bra {done_lbl};"));
     if need_coords {
         emit_expert_bsearch_smem(body, groups);
-        emit_bank_group(body, first);
+        emit_bank_group(body, bg);
         if need_w_ptrs {
             body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
             body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
@@ -463,8 +463,9 @@ pub(crate) fn emit_wo_v4_tile_in_bounds(
 struct WasAPrologueCfg<'a> {
     banner: &'a str,
     uses_pdl: bool,
-    first: bool,
+    bg: BankGroup,
     halve_ldo: bool,
+    double_n: bool,
     out_tile_n: u32,
     tile_m: u32,
     tile_k: u32,
@@ -490,9 +491,12 @@ fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>
     }
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    emit_load_first(body, cfg.first);
+    emit_load_first(body, cfg.bg);
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
+    if cfg.double_n {
+        body.push("shl.b32 %r_N, %r_N, 1;".into());
+    }
     body.push("ld.param.u32 %r_K, [p_k];".into());
     body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
     if cfg.halve_ldo {
@@ -668,7 +672,7 @@ struct WasAMmaCfg {
     groups: u32,
     tile_m: u32,
     out_tile_n: u32,
-    first: bool,
+    bg: BankGroup,
     parted: bool,
     stages: u32,
     stage_stride: u32,
@@ -701,7 +705,7 @@ fn emit_was_a_mma_begin(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
     }
     emit_role_tile_enter(
         body, "MMA", "L_MMA_DRAIN", cfg.groups, cfg.tile_m, cfg.out_tile_n,
-        false, false, false, cfg.first, cfg.parted, false, false,
+        false, false, false, cfg.bg, cfg.parted, false, false,
     );
     body.push("shl.b32 %r_boff, %r_turn, 3;".into());
     body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
@@ -778,9 +782,7 @@ fn finish_was_a_kernel(
     mut reg_decls: Vec<PtxRegDecl>,
     body: Vec<String>,
 ) -> PtxKernel {
-    if call.first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, call.bank_group());
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
@@ -808,7 +810,7 @@ pub(crate) fn build_tcgen05_weight_only(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let first = call.first;
+    let bg = call.bank_group();
     let req = spec.req;
     let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let scale_kind = if is_nvfp4 { BlockScaleKind::NvFp4 } else { BlockScaleKind::MxFp8 };
@@ -850,7 +852,7 @@ pub(crate) fn build_tcgen05_weight_only(
     emit_was_a_prologue_and_init(
         &mut body,
         WasAPrologueCfg {
-            banner: &banner, uses_pdl: req.uses_pdl, first, halve_ldo: is_gated && !parted,
+            banner: &banner, uses_pdl: req.uses_pdl, bg, halve_ldo: is_gated && !parted, double_n: false,
             out_tile_n, tile_m, tile_k, threads_per_block: plan.threads_per_block,
             tmem_columns: layout.tmem_columns, stages, turns, full_arrivals,
             full_bars_off: layout.full_bars_off, empty_bars_off: layout.empty_bars_off,
@@ -877,7 +879,7 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "X", "L_REJOIN", req.groups, tile_m, out_tile_n, true, false, false, first, parted, false, false,
+        &mut body, "X", "L_REJOIN", req.groups, tile_m, out_tile_n, true, false, false, bg, parted, false, false,
     );
     if has_gather {
         emit_was_a_x_gather_cache(&mut body, tile_m, layout.gath_off, "XG");
@@ -982,7 +984,7 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "W", "L_REJOIN", req.groups, tile_m, out_tile_n, true, true, false, first, parted, false, false,
+        &mut body, "W", "L_REJOIN", req.groups, tile_m, out_tile_n, true, true, false, bg, parted, false, false,
     );
 
     let elems_per_sub = atom_elems / 4; // 16 for B128, 8 for B64
@@ -1551,7 +1553,7 @@ pub(crate) fn build_tcgen05_weight_only(
         groups: req.groups,
         tile_m,
         out_tile_n,
-        first,
+        bg,
         parted,
         stages,
         stage_stride,
@@ -1720,7 +1722,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     call: GroupedCall<'_>,
     cfg: WasAEpilogueCfg,
 ) {
-    let (hooks, first) = (call.hooks, call.first);
+    let (hooks, bg) = (call.hooks, call.bank_group());
     let hooked = hooks.epilogue();
     let req = spec.req;
     let is_gated = req.epilogue.is_gated_packed();
@@ -1774,7 +1776,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
         true,
         false,
         true,
-        first,
+        bg,
         parted,
         req.epilogue.has_bias(),
         spec.epilogue_scales.has_b_column_scales,
@@ -2096,7 +2098,8 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     spec: GroupedGemmSpec, plan: GemmLaunchPlan, facts: NvidiaTargetFacts,
     kernel_name: String, params: Vec<PtxParam>, call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (first, req) = (call.first, spec.req);
+    let (bg, req) = (call.bank_group(), spec.req);
+    let parted = spec.b_parts == 2;
     let is_fp4 = req.dtype.is_block_scaled_fp4();
     let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
     let is_mxfp4 = matches!(req.dtype, MmaDType::MxFp4);
@@ -2149,7 +2152,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     let ctas_per_sm =
         super::plan::block_scaled_was_a_occupancy(facts, plan.smem_bytes, plan.tmem_columns);
     let w_tma_bytes = tile_n * k_row_bytes;
-    let gw = bank_group(first);
+    let gw = bank_group(bg);
     // Warp 4 (32 threads: X + sfb + sfa) + Warp 5 lane 0 (1 arrival + `w_tma_bytes` 3D TMA W) = 33 arrivals.
     const FULL_ARRIVALS: u32 = 33;
 
@@ -2236,7 +2239,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     emit_was_a_prologue_and_init(
         &mut body,
         WasAPrologueCfg {
-            banner: &banner, uses_pdl: req.uses_pdl, first, halve_ldo: false,
+            banner: &banner, uses_pdl: req.uses_pdl, bg, halve_ldo: false, double_n: parted,
             out_tile_n: tile_n, tile_m, tile_k, threads_per_block: plan.threads_per_block,
             tmem_columns: plan.tmem_columns, stages, turns, full_arrivals: FULL_ARRIVALS,
             full_bars_off, empty_bars_off, tfull_bars_off, tempty_bars_off,
@@ -2254,6 +2257,11 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
     body.push("ld.param.u64 %rd_sfb_all, [p_sfb];".into());
     body.push("cvta.to.global.u64 %rd_sfb_all, %rd_sfb_all;".into());
+    if parted {
+        body.push("ld.param.u64 %rd_sfb1_all, [p_sfb1];".into());
+        body.push("cvta.to.global.u64 %rd_sfb1_all, %rd_sfb1_all;".into());
+        body.push("shr.u32 %r_part_n, %r_N, 1;".into());
+    }
     if has_gather {
         body.push("ld.param.u64 %rd_gath, [p_gather];".into());
         body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
@@ -2265,24 +2273,33 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         body.push("mov.u32 %r_kbytes, %r_K;".into());
     }
     body.push(format!("shr.u32 %r_kblks, %r_K, {block_shift};"));
+    let sfb_n_reg = if parted { "%r_part_n" } else { "%r_N" };
     if spec.input_tiled_scales {
-        body.push("add.u32 %r_tmp, %r_N, 127; shr.u32 %r_tmp, %r_tmp, 7;".into());
+        body.push(format!("add.u32 %r_tmp, {sfb_n_reg}, 127; shr.u32 %r_tmp, %r_tmp, 7;"));
         body.push("add.u32 %r_sf_k_st, %r_kblks, 3; shr.u32 %r_sf_k_st, %r_sf_k_st, 2;".into());
         body.push("mul.wide.u32 %rd_sf_stride, %r_tmp, %r_sf_k_st;".into());
         body.push("shl.b64 %rd_sf_stride, %rd_sf_stride, 9;".into());
     } else {
-        body.push("mul.wide.u32 %rd_sf_stride, %r_N, %r_kblks;".into());
+        body.push(format!("mul.wide.u32 %rd_sf_stride, {sfb_n_reg}, %r_kblks;"));
     }
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars_off};"));
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "X", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, first, false, false, false,
+        &mut body, "X", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, bg, false, false, false,
     );
     body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
     body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_sf_stride;".into());
-    body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
+    if parted {
+        body.push("setp.ge.u32 %p_hi, %r_bcol, %r_part_n;".into());
+        body.push("selp.b64 %rd_sfb, %rd_sfb1_all, %rd_sfb_all, %p_hi;".into());
+        body.push("add.u64 %rd_sfb, %rd_sfb, %rd_ep_off;".into());
+        body.push("sub.u32 %r_bcol_loc, %r_bcol, %r_part_n;".into());
+        body.push("selp.u32 %r_bcol_loc, %r_bcol_loc, %r_bcol, %p_hi;".into());
+    } else {
+        body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
+    }
     if has_gather {
         emit_was_a_x_gather_cache(&mut body, tile_m, gath_off, "BSXG");
     }
@@ -2355,11 +2372,12 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         }
     }
 
+    let bcol_sf = if parted { "%r_bcol_loc" } else { "%r_bcol" };
     if spec.input_tiled_scales {
         // Full 128-row × (sf_slots*4)-block tiled panel fast path: 1× `ld.global.v4.b32` + 1×
         // `st.shared.v4.b32` per 512 B panel (32 lanes × 16 B = 512 B in one coalesced transaction).
-        body.push("setp.lt.u32 %p_sf_fast, %r_bcol, %r_N;".into());
-        body.push("sub.u32 %r_sb_u, %r_N, %r_bcol;".into());
+        body.push(format!("setp.lt.u32 %p_sf_fast, {bcol_sf}, {sfb_n_reg};"));
+        body.push(format!("sub.u32 %r_sb_u, {sfb_n_reg}, {bcol_sf};"));
         body.push("setp.ge.u32 %p_kb_ok, %r_sb_u, 128;".into());
         body.push("and.pred %p_sf_fast, %p_sf_fast, %p_kb_ok;".into());
         body.push("setp.lt.u32 %p_kb_ok, %r_kblk, %r_kblks;".into());
@@ -2372,7 +2390,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         body.push("setp.eq.u32 %p_kb_ok, %r_sb_acc, 0;".into());
         body.push("and.pred %p_sf_fast, %p_sf_fast, %p_kb_ok;".into());
         body.push("@!%p_sf_fast bra L_BW_TILED_SLOW;".into());
-        body.push("shr.u32 %r_sb_u, %r_bcol, 7;".into());
+        body.push(format!("shr.u32 %r_sb_u, {bcol_sf}, 7;"));
         body.push("shr.u32 %r_sb_acc, %r_kblk, 2;".into());
         body.push("mad.lo.u32 %r_sb_u, %r_sb_u, %r_sf_k_st, %r_sb_acc;".into());
         body.push("cvt.u64.u32 %rd_ep_off, %r_sb_u;".into());
@@ -2401,8 +2419,8 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         } else {
             body.push(format!("add.u32 %r_lr, %r_lane, {};", q * 32));
         }
-        body.push("add.u32 %r_wrow, %r_bcol, %r_lr;".into());
-        body.push("setp.lt.u32 %p_r_in, %r_wrow, %r_N;".into());
+        body.push(format!("add.u32 %r_wrow, {bcol_sf}, %r_lr;"));
+        body.push(format!("setp.lt.u32 %p_r_in, %r_wrow, {sfb_n_reg};"));
         emit_stage_flat_scale_slots(
             &mut body,
             "%rd_sfb",
@@ -2429,13 +2447,23 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("@!%p_l0 bra L_REJOIN;".into());
     body.push("mov.u64 %rd_tmap_w, tmap_w;".into());
     body.push("cvta.param.u64 %rd_tmap_w, %rd_tmap_w;".into());
+    if parted {
+        body.push("mov.u64 %rd_tmap_w1, tmap_w1;".into());
+        body.push("cvta.param.u64 %rd_tmap_w1, %rd_tmap_w1;".into());
+        body.push("shr.u32 %r_part_n, %r_N, 1;".into());
+    }
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars_off};"));
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "W", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, first, false, false, false,
+        &mut body, "W", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, bg, false, false, false,
     );
+    if parted {
+        body.push("setp.ge.u32 %p_hi, %r_bcol, %r_part_n;".into());
+        body.push("sub.u32 %r_bcol_loc, %r_bcol, %r_part_n;".into());
+        body.push("selp.u32 %r_bcol_loc, %r_bcol_loc, %r_bcol, %p_hi;".into());
+    }
 
     body.push("mov.u32 %r_kidx, 0;".into());
     body.push("L_W_K:".into());
@@ -2457,9 +2485,22 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         body.push(format!("add.u32 %r_dst, %r_sbase, {w_off};"));
         "%r_dst"
     };
-    body.push(format!(
-        "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst}], [%rd_tmap_w, {{%r_kbyte, %r_bcol, {gw}}}], [%r_bar];"
-    ));
+    if parted {
+        body.push("@%p_hi bra L_W_TMA_P1;".into());
+        body.push(format!(
+            "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst}], [%rd_tmap_w, {{%r_kbyte, %r_bcol_loc, {gw}}}], [%r_bar];"
+        ));
+        body.push("bra L_W_TMA_DONE;".into());
+        body.push("L_W_TMA_P1:".into());
+        body.push(format!(
+            "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst}], [%rd_tmap_w1, {{%r_kbyte, %r_bcol_loc, {gw}}}], [%r_bar];"
+        ));
+        body.push("L_W_TMA_DONE:".into());
+    } else {
+        body.push(format!(
+            "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst}], [%rd_tmap_w, {{%r_kbyte, %r_bcol, {gw}}}], [%r_bar];"
+        ));
+    }
     emit_wo_stage_advance(&mut body, stages, "L_W_K", false);
     body.push("L_W_K_END:".into());
     emit_role_tile_exit(&mut body, "W", plan.active_ctas);
@@ -2471,7 +2512,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         groups: req.groups,
         tile_m,
         out_tile_n: tile_n,
-        first,
+        bg,
         parted: false,
         stages,
         stage_stride,
@@ -2536,7 +2577,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         },
     );
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
@@ -2599,5 +2640,10 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             ],
         ),
     ];
+    if parted {
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_hi"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_bcol_loc"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_tmap_w1", "%rd_sfb1_all"]));
+    }
     finish_was_a_kernel(kernel_name, params, plan, ctas_per_sm, call, reg_decls, body)
 }

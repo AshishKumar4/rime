@@ -286,8 +286,8 @@ fn plan_row_map_inner(
     let ((r_idx, r_dim, r_div), (c_idx, c_dim, c_div)) = row_map_anchors(program)?;
     let r_arg = u8::try_from(r_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
     let c_arg = u8::try_from(c_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let rows_ext = Extent { arg: r_arg, dim: r_dim, div: r_div };
-    let cols_ext = Extent { arg: c_arg, dim: c_dim, div: c_div };
+    let rows_ext = Extent::divided(r_arg, r_dim, r_div);
+    let cols_ext = Extent::divided(c_arg, c_dim, c_div);
 
     let mut side_specs = program
         .side_specs(rows_ext, cols_ext, DimConstraint::AnyPos)

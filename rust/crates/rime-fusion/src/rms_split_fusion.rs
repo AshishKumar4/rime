@@ -95,6 +95,7 @@ struct ExistingProductConsumer {
     b_parts: u8,
     round_pre_act: bool,
     first: bool,
+    shared_matrix: bool,
     scatter: bool,
     accumulate: bool,
     tiled_scales: bool,
@@ -750,6 +751,7 @@ fn try_split_row_norm(
                     input_tiled_scales: false,
                     round_pre_act: prod.round_pre_act,
                     first: prod.first,
+                    shared_matrix: prod.shared_matrix,
                     scatter: prod.scatter,
                     deterministic: effective_det,
                 };
@@ -1041,8 +1043,9 @@ fn try_split_row_norm(
                 };
                 let bq_rows = u32::try_from(*rows).ok()?;
                 let bq_cols = u32::try_from(*cols).ok()?;
-                let fused_bq_price_opts =
-                    block_quantize_price_opts(Some(&hook.program), bq_rows, bq_cols);
+                let row_width_hint = if parsed.per_row_46_mae { bq_cols } else { 0 };
+                let fused_bq_price_opts = block_quantize_price_opts(Some(&hook.program), bq_rows, bq_cols)
+                    .with_per_row_46(parsed.per_row_46_mae, row_width_hint);
                 let (fused_chosen, fused_bq_s) = resolve_row_plan_seconds(
                     RowPriceSpec::BlockQuantize {
                         spec: base_spec,
@@ -1069,6 +1072,8 @@ fn try_split_row_norm(
                     scale_group_blocks: parsed.scale_group_blocks,
                     slices: &[],
                     slice_planes: false,
+                    per_row_46_mae: parsed.per_row_46_mae,
+                    row_width_hint,
                 };
                 plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
                 let (rep, _side_bytes) = build_norm_row_consumer_replacement(
@@ -1099,7 +1104,8 @@ fn try_split_row_norm(
                         decoded_dtype: parsed.decoded_dtype,
                         kept_dtype: parsed.kept_dtype,
                         scale_group_blocks: parsed.scale_group_blocks,
-                        prologue: BlockQuantizePriceOpts::default(),
+                        prologue: BlockQuantizePriceOpts::default()
+                            .with_per_row_46(parsed.per_row_46_mae, row_width_hint),
                     },
                     bq_rows,
                     bq_cols,
@@ -1509,7 +1515,9 @@ fn match_existing_product(
             } else {
                 a_sh.dims[0]
             };
-            let g_raw = if first { off_sh.dims[0] - 1 } else { b_sh.dims[0] };
+            let offsets_g = off_sh.dims[0] - 1;
+            let shared_gmm = !first && b_sh.dims[0] == 1 && offsets_g > 1;
+            let g_raw = if first || shared_gmm { offsets_g } else { b_sh.dims[0] };
             let w_n = b_sh.dims[1 + usize::from(b_kn)].checked_mul(u64::from(b_parts))?;
             (m_raw, w_n, a_sh.dims[1], g_raw, a_sh.dims[0], a_sh.dims[1])
         }
@@ -1560,6 +1568,10 @@ fn match_existing_product(
         return None;
     }
 
+    let shared_matrix = matches!(kind, GemmKernelKind::GroupedGmm)
+        && !first
+        && b_sh.dims[0] == 1
+        && groups > 1;
     Some(ExistingProductConsumer {
         kind,
         is_a,
@@ -1574,6 +1586,7 @@ fn match_existing_product(
         b_parts,
         round_pre_act,
         first,
+        shared_matrix,
         scatter,
         accumulate,
         tiled_scales,
