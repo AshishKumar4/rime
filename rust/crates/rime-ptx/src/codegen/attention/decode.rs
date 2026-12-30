@@ -3513,7 +3513,7 @@ mod plan_only_tests {
                                 let want_bits = f32_to_bf16(want_unfused_f32);
                                 let ulps = bf16_ulp_dist(got_bits, want_bits);
                                 assert!(
-                                    ulps <= 1 || want_unfused_f32.abs() < 1e-4,
+                                    ulps <= 1,
                                     "{tag} gate={gate:?} b={b} qi={qi} h={h} d={dd}: got={} (0x{got_bits:04x}) unfused_f32={} (0x{want_bits:04x}) ulps={ulps}",
                                     got_o[bh_row * d + dd],
                                     want_unfused_f32
