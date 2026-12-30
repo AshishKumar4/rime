@@ -1723,6 +1723,46 @@ ptxas: &Path, version: Version) -> Report {
                     assert_eq!((emitted.smem_bytes, emitted.tmem_columns), (want_smem, want_tmem), "{lbl}");
                     check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
                 }
+                // Blackwell Dedicated Correction WG forward (`corr_wg`: 1-WG 384t, 2-WG 512t `3K+2V`, 2-CTA pair 384t),
+                // 4-WG `Tcgen05KeysFirst` backward (`64x128` 512t `D=64/128`, `softcap`, `gqa_splits=4`), and
+                // 3-WG warp-specialized `pair_bwd` (`384t/CTA`, `D=256 st=1` & `D=128 st=2`).
+                for (tag, dir, (bq, bkv, hd, st), pair, softcap, gqa_splits, want_t) in [
+                    ("fwd_corr_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, 0u32, 384u32),
+                    ("fwd_corr_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 512),
+                    ("fwd_corr_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 512),
+                    ("fwd_corr_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 384),
+                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
+                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 4), false, false, 0, 512),
+                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 4), false, true, 4, 512),
+                    ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, 0, 384),
+                    ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, 0, 384),
+                ] {
+                    let lbl = format!("attn_{tag}_sm100a");
+                    let sp = AttentionCodegenSpec {
+                        symbol: format!("rime_{lbl}"),
+                        direction: dir,
+                        block_q: bq,
+                        block_kv: bkv,
+                        head_dim: hd,
+                        value_dim: hd,
+                        stages: st,
+                        cluster_ctas: if pair { 2 } else { 1 },
+                        uses_cta_group_2: pair,
+                        softcap,
+                        surface: AttentionSurface {
+                            layout: AttentionLayout::Bshd,
+                            heads: 32,
+                            narrow_output: dir == AttentionDirection::Forward,
+                            output_only: dir != AttentionDirection::Forward,
+                            gqa_splits,
+                            ..AttentionSurface::default()
+                        },
+                        ..spec.clone()
+                    };
+                    let emitted = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+                    assert_eq!(emitted.threads_per_block, want_t, "{lbl}: threads mismatch");
+                    check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
+                }
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }

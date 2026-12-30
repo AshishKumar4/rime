@@ -5555,7 +5555,7 @@ mod tests {
             else {
                 panic!("expected Attention plan");
             };
-            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (128, 128, 1, 1, false) };
+            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (64, 128, 4, 1, false) };
             assert_eq!(
                 (abq, abkv, ast, actas, acg2),
                 want_auto,
@@ -6606,7 +6606,7 @@ mod tests {
 
     #[test]
     fn stage4_attention_sparse_gqa_packing_and_blackwell_pair_fwd_select_and_compile() {
-        let b300 = target(10, 3, true, 232_448, 148);
+        let b300 = DeviceTarget { sm_count: 148, ..target(10, 3, true, 232_448, 8) };
         let (b, s, hq, hkv, d) = (1u64, 4096u64, 32u64, 4u64, 256u64);
         let words = s.div_ceil(32);
         let run_case = |dir: &str, extra_attrs: &[(&str, AttrValue)], ops: Vec<TensorDesc>, res: Vec<TensorDesc>| {
@@ -6818,12 +6818,19 @@ mod tests {
                         scratch_dir: None,
                     })
                     .unwrap();
+                    if gpu == "B300" && d == 64 {
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d64 bwd must select 512t Tcgen05KeysFirst");
+                    }
                     if gpu == "B300" && d == 128 {
-                        let bsmem = comp.launches.last().unwrap().shared_memory_bytes;
-                        assert_eq!(bsmem, 230_400, "B300 {b}x{s} d128 bwd must emit 230,400 B overlapped ring");
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t Tcgen05KeysFirst");
+                        assert_eq!(bl.shared_memory_bytes, 231_424, "B300 {b}x{s} d128 bwd must emit 231,424 B Tcgen05KeysFirst st=3 ring");
                     }
                     if gpu == "B300" && d == 256 {
-                        assert_eq!(comp.launches.last().unwrap().cluster_dims, [2, 1, 1], "B300 {b}x{s} d256 bwd must use pair_bwd");
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.cluster_dims, [2, 1, 1], "B300 {b}x{s} d256 bwd must use pair_bwd");
+                        assert_eq!(bl.block_dims, [384, 1, 1], "B300 {b}x{s} d256 pair_bwd must use 384t 3-WG warp specialization");
                     }
                 }
             }
