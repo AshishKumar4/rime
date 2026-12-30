@@ -191,6 +191,7 @@ struct SkuFeatureRates {
     clock_hz: f64,
     dram_per_s: f64,
     l2_per_s: Option<f64>,
+    xbar_per_sm_per_s: Option<f64>,
     shared_per_s: Option<f64>,
     tensor16_flops_per_s: f64,
     tensor8_flops_per_s: Option<f64>,
@@ -236,6 +237,11 @@ impl SkuFeatureRates {
                 .zip(facts.l2_slice_bytes_per_cycle.filter(|&v| v > 0))
                 .and_then(|(slices, bpc)| pos_f64((slices as f64) * (bpc as f64) * clock_hz))
         };
+
+        let xbar_per_sm_per_s = facts
+            .xbar_bytes_per_cycle
+            .filter(|&v| v > 0)
+            .and_then(|bpc| pos_f64((bpc as f64) * clock_hz));
 
         let shared_per_s = facts
             .l1_bytes_per_cycle
@@ -299,6 +305,7 @@ impl SkuFeatureRates {
             clock_hz,
             dram_per_s,
             l2_per_s,
+            xbar_per_sm_per_s,
             shared_per_s,
             tensor16_flops_per_s,
             tensor8_flops_per_s,
@@ -431,7 +438,8 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
 
         let programs = launch.programs.max(1) as f64;
         let resident = launch.resident.max(1);
-        let full_slots = rates.sms * (resident as f64);
+        let resident_f = resident as f64;
+        let full_slots = rates.sms * resident_f;
         let slots = launch
             .wave_slots
             .filter(|&s| s > 0)
@@ -442,22 +450,44 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         } else {
             1.0
         };
-        // When GPC cluster limits hold simultaneous slots below `sms * resident` (e.g. 132 vs
-        // 148 SMs on Blackwell 4-CTA clusters), per-SM pipelines run at `slots / full_slots` of
-        // chip-wide peak (`work.rs:1959`) while chip-wide DRAM/L2 keep full bandwidth.
-        let sm_scale = (full_slots / slots).max(1.0);
+        // Keep `lean_total` on the exact formula the shipped GBDT was trained against
+        // (features 20 `log_rime_over_lean` and 22 `lean_total.log10()`).
+        let full_other = [t_dram, t_shared, t_tensor_total, t_mufu, t_issue]
+            .into_iter()
+            .fold(0.0f64, f64::max);
+        lean_total += full_other.max(t_l2) * tail + rates.kernel_gap_s;
+
+        // Physical lower bound (`floor`):
+        // - Per-SM pipelines (`sm_other`) scale with the busiest SM's CTA count (`ceil(programs / sm_cap)`
+        //   on `sm_cap = (slots / resident).min(sms)` active SMs), avoiding false 2x tail penalties when
+        //   `resident > 1` fills every SM while faithfully charging GPC slot loss (`sm_cap < sms`).
+        // - Chip-wide DRAM (`t_dram`), compulsory L2 (`t_l2_comp`), and the distribution-free L2+DRAM
+        //   hierarchy bound `l2_bytes / (l2_per_s + dram_per_s)` (eliminating unknown hit fraction H
+        //   in `max(H / l2_per_s, (R - H) / dram_per_s)`) do not multiply by wave tail.
+        // - Per-SM inbound XBAR bounds underfilled launches (`active_sms = programs.min(sm_cap)`).
+        let sm_cap = (slots / resident_f).min(rates.sms).max(1.0);
+        let sm_tail = (programs / sm_cap).ceil() * (rates.sms / programs);
         let sm_other = [t_shared, t_tensor_total, t_mufu, t_issue]
             .into_iter()
             .fold(0.0f64, f64::max)
-            * sm_scale;
-        let other = t_dram.max(sm_other);
-        let service = |l2: f64| other.max(l2) * tail + rates.kernel_gap_s;
-        lean_total += service(t_l2);
-        floor += service(demand_time(w.compulsory_l2(), rates.l2_per_s, "compulsory L2 bytes")?);
+            * sm_tail;
+        let t_l2_comp = demand_time(w.compulsory_l2(), rates.l2_per_s, "compulsory L2 bytes")?;
+        let t_l2_hier = rates.l2_per_s.map_or(0.0, |l2| w.l2_bytes / (l2 + rates.dram_per_s));
+        let active_sms = programs.min(sm_cap);
+        let t_xbar = rates
+            .xbar_per_sm_per_s
+            .map_or(0.0, |per_sm| w.l2_bytes / (active_sms * per_sm));
+        floor += sm_other
+            .max(t_dram)
+            .max(t_l2_comp)
+            .max(t_l2_hier)
+            .max(t_xbar)
+            + rates.kernel_gap_s;
 
         for i in 0..8 {
             term_sums[i] += terms[i];
         }
+        let sm_scale = (full_slots / slots).max(1.0);
         max_waves = max_waves.max(waves);
         max_tail = max_tail.max(tail * sm_scale);
 
@@ -473,7 +503,6 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         // aggregating across launches so heterogeneous launches never combine incompatible maxima.
         let warps = check_nonneg(launch.warps, "warps")?;
         let live_regs = check_nonneg(launch.live_regs, "live_regs")?;
-        let resident_f = resident as f64;
         let threads = warps * 32.0;
         let occ_threads = (resident_f * threads) / rates.threads_per_sm;
         let regs_pressure = if threads > 0.0 {
@@ -1796,6 +1825,67 @@ mod tests {
         .unwrap();
         let smem_per_sm = b300_facts.smem_per_sm.unwrap() as f64;
         assert!((het_f[12] - 0.5).abs() < 1e-12, "occupancy_threads={}", het_f[12]);
+
+        // 8. Physics floor tracks busiest-SM `sm_tail` (no false 2x penalty when `resident=2`
+        //    fills all SMs), distribution-free `l2_bytes / (l2_per_s + dram_per_s)`, and
+        //    per-active-SM inbound XBAR without multiplying chip-wide DRAM/L2 by wave tail.
+        let h100_facts = pinned_facts_for("h100").unwrap();
+        let h100_rates = SkuFeatureRates::from_facts(h100_facts).unwrap();
+        let full_sm_res2 = LaunchFeatureInput {
+            work: Work { flops: h100_rates.tensor16_flops_per_s * 1e-3, ..Work::default() },
+            programs: 132,
+            resident: 2,
+            warps: 8.0,
+            live_regs: 64.0,
+            shared_bytes_cta: 0,
+            wave_slots: None,
+        };
+        let (res2_floor, _) = extract_residual_features("h100", &[full_sm_res2], None, None).unwrap();
+        assert!(
+            (res2_floor - (1e-3 + h100_rates.kernel_gap_s)).abs() < 1e-12,
+            "132 CTAs at resident=2 fills all 132 H100 SMs (sm_tail=1.0), got {res2_floor}",
+        );
+        let tiled_h100 = LaunchFeatureInput {
+            work: Work {
+                device_bytes: 100e6,
+                l2_bytes: 4.8e9,
+                compulsory_l2_bytes: 100e6,
+                ..Work::default()
+            },
+            programs: 132,
+            resident: 1,
+            warps: 8.0,
+            live_regs: 64.0,
+            shared_bytes_cta: 0,
+            wave_slots: None,
+        };
+        let (hier_floor, _) = extract_residual_features("h100", &[tiled_h100], None, None).unwrap();
+        let expected_hier = 4.8e9 / (h100_rates.l2_per_s.unwrap() + h100_rates.dram_per_s)
+            + h100_rates.kernel_gap_s;
+        assert!(
+            (hier_floor - expected_hier).abs() / expected_hier < 1e-12,
+            "hierarchy floor mismatch: got {hier_floor}, expected {expected_hier}",
+        );
+        let few_sm = LaunchFeatureInput {
+            work: Work {
+                device_bytes: 1e6,
+                l2_bytes: 20e6,
+                compulsory_l2_bytes: 1e6,
+                ..Work::default()
+            },
+            programs: 2,
+            resident: 1,
+            warps: 8.0,
+            live_regs: 64.0,
+            shared_bytes_cta: 0,
+            wave_slots: None,
+        };
+        let (xbar_floor, _) = extract_residual_features("h100", &[few_sm], None, None).unwrap();
+        let expected_xbar = 20e6 / (2.0 * h100_rates.xbar_per_sm_per_s.unwrap()) + h100_rates.kernel_gap_s;
+        assert!(
+            (xbar_floor - expected_xbar).abs() / expected_xbar < 1e-12,
+            "2-SM XBAR floor mismatch: got {xbar_floor}, expected {expected_xbar}",
+        );
         assert!((het_f[13] - 1.0).abs() < 1e-12, "regs_pressure={}", het_f[13]);
         assert!((het_f[14] - (64.0 / 255.0)).abs() < 1e-12, "regs_per_thread={}", het_f[14]);
         assert!(

@@ -3027,6 +3027,24 @@ fn gemm_work_slices(
             chain.exposed += exposed;
         }
     }
+    if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && crate::codegen::gemm::plan::hopper_mcast_2x1(plan)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && let Ok(t) = priced_target(facts)
+        && let Some(pf) = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
+        && let (Some(cluster_cyc), Some(clock_hz)) = (
+            pf.sync_cluster_mbarrier_latency.filter(|&c| c > 0),
+            t.spec().loaded_clock_hz().filter(|&c| c > 0.0),
+        )
+    {
+        // Pure-TMA Hopper 2x1 cluster multicast still pays one cluster barrier sync at startup/drain.
+        let cta_bar = t.spec().barrier_seconds().unwrap_or(0.0);
+        let extra = (f64::from(cluster_cyc) / clock_hz - cta_bar).max(0.0);
+        if let Some(consumer) = chains.iter_mut().find(|ch| ch.products > 0.0) {
+            consumer.exposed += extra;
+        }
+    }
     if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && plan.blackwell_a_mcast_peers() > 1
         && let Ok(t) = priced_target(facts)
@@ -3058,13 +3076,37 @@ fn gemm_work_slices(
         && l2_cap > 0.0
     {
         // On targets without an analytic L2 rate (H100, B300, A10), charge physically unavoidable
-        // L2-capacity evictions into `device_bytes` equally for quoting and tile ranking:
-        // - Dense planar-snake sweeps `grid_block_n` N cluster-columns per strip (`tiles_n / bw_a_peers`
-        //   columns total on Blackwell 4-CTA A-multicast), reusing B within a strip (`b_strip`)
-        //   while re-reading A across `n_bands` strips when `a_distinct + b_strip > l2_cap`.
-        //   Non-persistent Ampere/Blackwell and CLC launches walk row-major across all N
-        //   cluster-columns per M-row (`band_clusters = tn_clusters`, `n_bands = 1`).
-        // - Grouped GEMM spills excess tiled L2 reads when total working set exceeds `l2_cap`.
+        // L2-capacity evictions into `device_bytes` equally for quoting and tile ranking, strictly
+        // across temporally separated waves (concurrent CTAs in one wave share K-steps in L2):
+        // - Dense & GroupedGmm walk `band_clusters` N cluster-columns per planar-snake strip
+        //   (`tiles_n / bw_a_peers` on Blackwell 4-CTA A-multicast; non-persistent Ampere/Blackwell
+        //   and CLC walk row-major with `band_clusters = tn_clusters`). GroupedGmm applies this per
+        //   expert group, excluding write-only `result` from the L2 read working set.
+        // - GroupedTgmm spills per-group excess L2 reads when per-group operands exceed `l2_cap`.
+        let wave_clusters_f = wave_clusters as f64;
+        let spill_planar_snake =
+            |tm: f64, tn_clusters: u64, band_clusters: u64, a_d: f64, b_d: f64, a_l: f64, b_l: f64| {
+                let n_bands = tn_clusters.div_ceil(band_clusters.max(1)).max(1) as f64;
+                let b_strip = (b_d * (band_clusters as f64 / tn_clusters.max(1) as f64)).min(b_d);
+                let strip_ws = a_d + b_strip;
+                let mut spill = 0.0;
+                let strip_clusters = (tm * (band_clusters.max(1) as f64)).max(1.0);
+                let bands_per_wave = (wave_clusters_f / strip_clusters).max(1.0);
+                let band_passes = (n_bands / bands_per_wave).max(1.0);
+                if strip_ws > l2_cap && band_passes > 1.0 && a_l > a_d {
+                    let a_spill_frac = (1.0 - l2_cap / strip_ws).clamp(0.0, 1.0);
+                    let a_rereads = ((band_passes - 1.0) * a_d).min(a_l - a_d);
+                    spill += a_rereads * a_spill_frac;
+                }
+                let m_per_wave = (wave_clusters_f / (band_clusters.max(1) as f64)).max(1.0);
+                let m_passes = (tm / m_per_wave).max(1.0);
+                if b_strip > l2_cap && m_passes > 1.0 && b_l > b_d {
+                    let b_spill_frac = (1.0 - l2_cap / b_strip).clamp(0.0, 1.0);
+                    let b_rereads = ((m_passes - 1.0) * b_d).min(b_l - b_d);
+                    spill += b_rereads * b_spill_frac;
+                }
+                spill
+            };
         match req.kind {
             GemmKernelKind::Dense => {
                 let tn_clusters = (u64::try_from(tiles_n.max(1)).unwrap_or(1)
@@ -3080,24 +3122,37 @@ fn gemm_work_slices(
                 } else {
                     tn_clusters
                 };
-                let n_bands = tn_clusters.div_ceil(band_clusters.max(1)).max(1) as f64;
-                let b_strip = (b_distinct * (band_clusters as f64 / tn_clusters as f64)).min(b_distinct);
-                let strip_ws = a_distinct + b_strip;
-                if strip_ws > l2_cap && a_lying > a_distinct {
-                    let a_spill_frac = (1.0 - l2_cap / strip_ws).clamp(0.0, 1.0);
-                    let a_rereads = ((n_bands - 1.0) * a_distinct).min(a_lying - a_distinct);
-                    device_bytes += a_rereads * a_spill_frac;
-                }
-                if b_strip > l2_cap && b_lying > b_distinct {
-                    let b_spill_frac = (1.0 - l2_cap / b_strip).clamp(0.0, 1.0);
-                    device_bytes += (b_lying - b_distinct) * b_spill_frac;
-                }
+                device_bytes += spill_planar_snake(
+                    tiles_m.max(1) as f64,
+                    tn_clusters,
+                    band_clusters,
+                    a_distinct,
+                    b_distinct,
+                    a_lying,
+                    b_lying,
+                );
             }
-            GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
-                if device_bytes > l2_cap && l2_bytes > device_bytes =>
-            {
-                let overflow_frac = (1.0 - l2_cap / device_bytes).clamp(0.0, 1.0);
-                device_bytes += (l2_bytes - device_bytes) * overflow_frac;
+            GemmKernelKind::GroupedGmm => {
+                let g = f64::from(product_groups(req).max(1));
+                let tn_g = u64::try_from(tiles_n.max(1)).unwrap_or(1);
+                let band_g = u64::from(plan.grid_block_n.max(1)).min(tn_g);
+                device_bytes += g * spill_planar_snake(
+                    (tiles_m.max(1) as f64 / g).max(1.0),
+                    tn_g,
+                    band_g,
+                    a_distinct / g,
+                    b_distinct / g,
+                    a_lying / g,
+                    b_lying / g,
+                );
+            }
+            GemmKernelKind::GroupedTgmm if l2_bytes > device_bytes => {
+                let g = f64::from(req.groups.max(1));
+                let op_g = operands / g;
+                if op_g > l2_cap {
+                    let overflow_frac = (1.0 - l2_cap / op_g).clamp(0.0, 1.0);
+                    device_bytes += (l2_bytes - device_bytes) * overflow_frac;
+                }
             }
             _ => {}
         }
@@ -16012,8 +16067,11 @@ mod tests {
             gemm_launch_geometry(&big_cl2_clc_req, &big_cl2_clc_plan, &b300, GemmReads::NONE).unwrap();
         let (big_cl2_np_w, _) =
             gemm_launch_geometry(&big_cl2_np_req, &big_cl2_np_plan, &b300, GemmReads::NONE).unwrap();
+        let cl2_res = gemm_resident_ctas(&big_cl2_clc_req, &big_cl2_clc_plan, &b300, GemmReads::NONE);
+        let cl2_wave_clusters = gemm_wave_clusters(&big_cl2_clc_plan, &b300, cl2_res) as f64;
+        let cl2_m_passes = 32.0 / (cl2_wave_clusters / 64.0).max(1.0);
         let expected_row_major = (a_dist + b_dist + out_dist)
-            + (32.0 - 1.0) * b_dist * (1.0 - l2_cap / b_dist);
+            + (cl2_m_passes - 1.0) * b_dist * (1.0 - l2_cap / b_dist);
         assert!(
             (big_cl2_clc_w.device_bytes - expected_row_major).abs() <= 1.0
                 && (big_cl2_np_w.device_bytes - expected_row_major).abs() <= 1.0
@@ -16023,6 +16081,29 @@ mod tests {
             big_cl2_clc_w.device_bytes,
             big_cl2_np_w.device_bytes,
             expected_row_major,
+        );
+
+        // Concurrent single-wave band (`H100 1024x8192x24576 128x256 cl=1`, `8 * 16 = 128 <= 132`
+        // SMs) shares B per K-step across all 128 active CTAs without intra-strip DRAM B spill.
+        let h100_big_req = GemmPlanRequest {
+            persistent: true,
+            requested_tile_m: 128,
+            requested_tile_n: 256,
+            requested_tile_k: 64,
+            ..request(1024, 8192, 24576)
+        };
+        let (h100_big_plan, _) = derive_gemm_plan_for_destination(
+            h100_big_req, h100, (true, 1), GemmReads::NONE, DenseDestination::WHOLE, 1,
+        )
+        .unwrap();
+        let (h100_big_w, _) =
+            gemm_launch_geometry(&h100_big_req, &h100_big_plan, &h100, GemmReads::NONE).unwrap();
+        let h100_distinct = (1024.0 * 24576.0 + 8192.0 * 24576.0 + 1024.0 * 8192.0) * 2.0;
+        assert!(
+            h100_big_w.device_bytes < h100_distinct + 64.0 * 1024.0 * 1024.0,
+            "H100 1024x8192x24576 128x256 cl=1 must not spill concurrent single-wave B reads: dev={} distinct={}",
+            h100_big_w.device_bytes,
+            h100_distinct,
         );
     }
 }
