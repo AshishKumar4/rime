@@ -763,9 +763,11 @@ struct CudaScratch {
     live: Mutex<Vec<u64>>,
 }
 
+#[allow(unsafe_code)]
 // SAFETY: `CUstream` and `CUmemoryPool` handles are thread-safe CUDA driver handles; `context` is
 // bound before every driver call and `live` is mutex-guarded.
 unsafe impl Send for CudaScratch {}
+#[allow(unsafe_code)]
 // SAFETY: same as `Send`.
 unsafe impl Sync for CudaScratch {}
 

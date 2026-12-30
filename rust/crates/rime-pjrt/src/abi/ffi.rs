@@ -348,7 +348,7 @@ fn validate_attrs(attrs: &[(String, FfiAttr)]) -> Result<(), Error> {
             }
             FfiAttr::Array { element, count, bytes } => {
                 let elem_bytes = element.bytes();
-                let expected = usize::try_from(*count).ok().and_then(|c| c.checked_mul(elem_bytes));
+                let expected = count.checked_mul(elem_bytes);
                 if elem_bytes == 0 || expected != Some(bytes.len()) {
                     return Err(Error::invalid(format!(
                         "FFI array attribute `{name}` has {} bytes for {count} x {element}",

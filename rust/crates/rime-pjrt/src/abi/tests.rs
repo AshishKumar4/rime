@@ -2439,7 +2439,7 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
                 execute: Some(ffi_test_execute),
                 record: None,
             },
-            XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE,
+            PJRT_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE as u32,
         );
 
         // Register the SAME target name on GPU via `PJRT_Gpu_Custom_Call` with a panicking sentinel
