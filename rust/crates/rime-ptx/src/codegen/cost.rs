@@ -5198,7 +5198,13 @@ fn rank_dense_gemm_tiles_pass(
                         vec![128, 256]
                     }
                 } else if swapped_ab_tile || (swapped_ab_m64 && cl == 2) {
-                    vec![req.requested_tile_k]
+                    if req.requested_tile_k > 0 {
+                        vec![req.requested_tile_k]
+                    } else if matches!(req.dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2) {
+                        vec![128, 256]
+                    } else {
+                        vec![64, 128]
+                    }
                 } else if ampere_tgmm_k64 {
                     if u64::from(k_step) <= max_k { vec![k_step] } else { Vec::new() }
                 } else if ampere_pow2_k {
@@ -16260,10 +16266,14 @@ mod tests {
                 uses_pdl: false,
                 ..request(16, 4096, 4096)
             };
-            let skinny_dense_lp = plan_stage4_gemm_with_facts(
+            // On wide-N single-launch decode (`16x16384x4096`, 1 wave of 64 2-CTA clusters vs 2 waves
+            // of 64x64) and on narrow-N SplitPair decode (`16x4096x4096`, Split-K saturating SMs),
+            // B300 selects swapped-AB over ordinary 64x64.
+            let skinny_wide_req = GemmPlanRequest { n: 16384, ..skinny_dense_req };
+            let skinny_wide_lp = plan_stage4_gemm_with_facts(
                 Stage4GemmSpec {
                     target_sm: TargetSm::Sm103a,
-                    req: skinny_dense_req,
+                    req: skinny_wide_req,
                     b_kn: false,
                     b_parts: 1,
                     epilogue_scales: GemmEpilogueScales::default(),
@@ -16276,8 +16286,30 @@ mod tests {
             .launch_plan
             .unwrap();
             assert!(
-                crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(skinny_dense_req, skinny_dense_lp),
-                "B300 skinny dense 16x4096x4096 should select swapped-AB, got {skinny_dense_lp:?}",
+                crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(skinny_wide_req, skinny_wide_lp),
+                "B300 skinny wide-N dense 16x16384x4096 should select swapped-AB, got {skinny_wide_lp:?}",
+            );
+            let skinny_pair_lp = crate::codegen::gemm::persistent::plan_stage4_gemm_pair(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: skinny_dense_req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                b300,
+                Hooks::default(),
+            )
+            .unwrap()
+            .expect("B300 skinny 16x4096x4096 should plan a SplitPair")
+            .sums
+            .launch_plan
+            .unwrap();
+            assert!(
+                crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(skinny_dense_req.fp32_sums(), skinny_pair_lp),
+                "B300 skinny SplitPair 16x4096x4096 should select swapped-AB, got {skinny_pair_lp:?}",
             );
 
             // Swapped-AB `16x256x64` fully pinned (`cl=0` auto-promotes to `cl=2`) and prices

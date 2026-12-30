@@ -11340,7 +11340,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k.threads_per_block, 256);
-        assert!(k.ptx_text.contains("st.global.v4.b32"));
+        // `blackwell_epilogue_slack_smem` reserves double-buffered TMA epilogue SMEM on 2-CTA/SM tier.
+        assert!(k.ptx_text.contains("cp.async.bulk.tensor.2d.global.shared::cta"));
 
         let (m, n, kk) = (128usize, 256usize, 256usize);
         let a: Vec<f32> = (0..m * kk)
@@ -20525,12 +20526,14 @@ mod tests {
             };
             let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
             let stmts = kern.module.kernels[0].body.stmts().unwrap();
-            assert!(
-                stmts.iter().any(|s| matches!(
-                    s,
-                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
-                )),
-                "{sm:?} {out_dt:?} must emit 16 B st.global.v4.b32 warp-local SMEM epilogue",
+            let has_v4_global = stmts.iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+            ));
+            let row_aligned_16 = (n * out_dt.element_bytes() as usize).is_multiple_of(16);
+            assert_eq!(
+                has_v4_global, row_aligned_16,
+                "{sm:?} {out_dt:?} N={n}: 16 B st.global.v4.b32 warp-local SMEM epilogue must match row alignment",
             );
             let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
             let a: Vec<f32> = (0..m * k).map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625)).collect();
@@ -21195,7 +21198,7 @@ mod tests {
                         m: m_tok as u32, n: n_dim as u32, k: k_dim as u32, groups: groups as u32,
                         accumulate: false, tiled_scales: false, persistent: true, uses_pdl: false,
                         uses_clc: false, accurate: false, requested_tile_m: 64,
-                        requested_tile_n: tn, requested_tile_k: 32, requested_stages: 2,
+                        requested_tile_n: tn, requested_tile_k: 32, requested_stages: 0,
                         requested_splits: 2,
                     },
                     b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
