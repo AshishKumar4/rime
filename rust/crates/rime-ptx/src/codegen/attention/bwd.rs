@@ -1842,6 +1842,7 @@ fn emit_tile_tma_from_origin(
     slots: [&str; 2],
     bar: &str,
     stage_meta: Option<(&str, u32)>,
+    load_descs: bool,
 ) {
     let bytes = |dtype: MmaDType, rows: u32, width: u32| dtype.checked_tile_bytes(rows * width).unwrap_or(0);
     let grad = grad_tile(spec).0;
@@ -1870,7 +1871,9 @@ fn emit_tile_tma_from_origin(
     ));
     let is_query = !spec.walks_keys();
     for (slot, (map, sym, dtype, width)) in slots.into_iter().zip(tiles) {
-        emit_tma_desc(body, map, sym);
+        if load_descs {
+            emit_tma_desc(body, map, sym);
+        }
         emit_bwd_tma_load(body, spec, is_query, dtype, width, rows, slot, map, ("%r_load_q", "%r_load_bh", "%r_load_head"), bar);
     }
 }
@@ -1885,7 +1888,7 @@ fn emit_tile_tma(
     stage_meta: Option<(&str, u32)>,
 ) {
     emit_tile_origin(body, spec, tile, ("%r_load_q", "%r_load_bh", "%r_load_head"), active_q_off);
-    emit_tile_tma_from_origin(body, spec, slots, bar, stage_meta);
+    emit_tile_tma_from_origin(body, spec, slots, bar, stage_meta, true);
 }
 
 /// Which single tile `emit_single_tile_tma` loads.
@@ -11222,14 +11225,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     } else {
         Vec::new()
     };
-    // `q_split && split` (`128x128 D=64` with FP32 `dO`) runs the fused single-pass softmax so `%f_s` frees
-    // incrementally per group after `wgmma.wait_group 0` rather than pinning 64 live `%f_dp` WGMMA regs across Phase 1.
     let fast_softmax = !spec.surface.bias_grads
         && !spec.surface.delta
         && spec.surface.dropout.is_none()
         && !spec.surface.fill
-        && !spec.softcap
-        && !(q_split && split);
+        && !spec.softcap;
     // Derive Hopper `setmaxnreg` budgets strictly within the CTA's allocated entry pool
     // (`3 * 168 = 504` WG-regs -> `(40, 232)` default; for simple `!skip_bits` split-grad `kv_split`,
     // shift 16 producer regs across the 2 consumers (`(40 - 16, 232 + 8) = (24, 240)`, exact same `504` pool)).
@@ -11450,17 +11450,20 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         if !skip_bits {
             body.extend(["elect.sync _|%p_prod, 0xffffffff;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
         }
+        emit_tma_desc(&mut body, "%rd_tmap_k", "tmap_k");
+        emit_tma_desc(&mut body, "%rd_tmap_v", "tmap_v");
     } else {
         emit_elected_tma_issue(&mut body, "%p_done", "L_HP_HELD_DONE", true, |body| {
+            emit_tma_desc(body, "%rd_tmap_k", "tmap_k");
+            emit_tma_desc(body, "%rd_tmap_v", "tmap_v");
             body.push(format!(
                 "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + {kv_bar_off}], {kv_tx_bytes};"
             ));
             let emit_held_kv = |body: &mut Vec<String>, k_slot: &str, v_slot: &str, kv_row: &str, rows: u32| {
-                for (slot, map, sym, width, swz) in [
-                    (k_slot, "%rd_tmap_k", "tmap_k", head_cols, d_swizzle),
-                    (v_slot, "%rd_tmap_v", "tmap_v", value_cols, v_swizzle),
+                for (slot, map, width, swz) in [
+                    (k_slot, "%rd_tmap_k", head_cols, d_swizzle),
+                    (v_slot, "%rd_tmap_v", value_cols, v_swizzle),
                 ] {
-                    emit_tma_desc(body, map, sym);
                     emit_tma_tile_atoms(
                         body,
                         spec.dtype,
@@ -11489,6 +11492,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         if !skip_bits {
             body.extend(["elect.sync _|%p_prod, 0xffffffff;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
         }
+        emit_tma_desc(&mut body, "%rd_tmap_q", "tmap_q");
+        emit_tma_desc(&mut body, "%rd_tmap_do", "tmap_do");
     }
     let prod_done = if skip_bits {
         "L_H_PROD_SENTINEL"
@@ -11624,6 +11629,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ["%r_load_slot", "%r_load_do"],
         "%r_load_bar",
         skip_bits.then_some(("%r_stage", stage_meta_off)),
+        false,
     );
     if skip_bits {
         body.extend(["L_H_PROD_AFTER_TMA:".into(), "bar.warp.sync 0xffffffff;".into()]);
@@ -13716,9 +13722,29 @@ fn emit_halves_tiles(
     emit_halves_tiles_bar(body, spec, (src, hi, lo), threads, tag, meets, "bar.sync 0;");
 }
 
-/// Number of register passes per thread needed by `emit_halves_tiles_bar`: per-atom conversion holds only one
-/// 16-bit TMA atom (`atom_passes`, e.g. 2 passes = 16 regs for `D=256`) live at a time instead of the whole tile.
-fn halves_register_passes(spec: &AttentionCodegenSpec, threads: u32) -> (bool, u32) {
+#[derive(Clone, Copy)]
+enum HalvesMode {
+    PerAtom { passes: u32 },
+    PerRowSlab { slab_rows: u32, n_slabs: u32 },
+    Flat { passes: u32 },
+}
+
+impl HalvesMode {
+    const fn passes(self) -> u32 {
+        match self {
+            Self::PerAtom { passes } | Self::Flat { passes } => passes,
+            Self::PerRowSlab { .. } => 1,
+        }
+    }
+}
+
+/// Conversion schedule and per-thread register pass count for `emit_halves_tiles_bar`:
+/// - `PerAtom` (`num_v_atoms >= 2`): rolled loop over 16-bit TMA atoms, holding `1/n` regs live.
+/// - `PerRowSlab` (`num_v_atoms == 1`, `words_atom == halves_atom`, `rows * halves_atom % 1024 == 0`):
+///   rolled loop over disjoint whole-row slabs (`1` pass = 8 regs), preventing `ptxas` LICM hoisting
+///   across outer backward loops under tight `setmaxnreg` budgets.
+/// - `Flat`: unrolled fallback for small/irregular tiles.
+fn halves_mode(spec: &AttentionCodegenSpec, threads: u32) -> HalvesMode {
     let (rows, cols) = (spec.block_q, spec.value_cols());
     let (grad, grad_swz) = grad_tile(spec);
     let v_swz = effective_local_swizzle(spec.dtype, cols, spec.swizzle);
@@ -13733,12 +13759,25 @@ fn halves_register_passes(spec: &AttentionCodegenSpec, threads: u32) -> (bool, u
         && words_row == 2 * halves_row
         && (2 * halves_atom).is_multiple_of(words_atom)
         && cols.is_multiple_of(num_v_atoms);
-    let chunks = if per_atom {
-        rows * (cols / num_v_atoms) / 8
-    } else {
-        rows * cols / 8
-    };
-    (per_atom, chunks.div_ceil(threads.max(1)).max(1))
+    if per_atom {
+        let chunks = rows * (cols / num_v_atoms) / 8;
+        return HalvesMode::PerAtom { passes: chunks.div_ceil(threads.max(1)).max(1) };
+    }
+    let row_chunks = cols / 8;
+    if num_v_atoms == 1
+        && words_row == 2 * halves_row
+        && words_atom == halves_atom
+        && atom_tile_bytes.is_multiple_of(1024)
+        && row_chunks > 0
+        && threads.is_multiple_of(row_chunks)
+    {
+        let slab_rows = threads / row_chunks;
+        if slab_rows > 0 && rows > slab_rows && rows.is_multiple_of(slab_rows) {
+            return HalvesMode::PerRowSlab { slab_rows, n_slabs: rows / slab_rows };
+        }
+    }
+    let chunks = rows * cols / 8;
+    HalvesMode::Flat { passes: chunks.div_ceil(threads.max(1)).max(1) }
 }
 
 fn emit_halves_tiles_bar(
@@ -13763,20 +13802,11 @@ fn emit_halves_tiles_bar(
         )
     };
     let (words, halves) = (tile(grad, grad_swz), tile(spec.dtype, v_swz));
-    let (per_atom, passes) = halves_register_passes(spec, threads);
+    let mode = halves_mode(spec, threads);
     if meets_first {
         body.push(bar.into());
     }
-    let emit_read_pass = |body: &mut Vec<String>, pass: u32, chunks: u32, row_chunks: u32, col8_base: Option<&str>, label: &str| {
-        body.extend([
-            format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
-            format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
-            format!("@%p_hf bra {label};"),
-        ]);
-        surface::emit_div_rem_const(body, ("%r_hf_r", "%r_hf_c"), "%r_hf_c", row_chunks);
-        if let Some(base_reg) = col8_base {
-            body.push(format!("add.u32 %r_hf_c, %r_hf_c, {base_reg};"));
-        }
+    let emit_convert_chunk = |body: &mut Vec<String>, base: u32| {
         for half in 0..2u32 {
             body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
             emit_composed_place(body, &words, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
@@ -13788,7 +13818,6 @@ fn emit_halves_tiles_bar(
                 4 * half + 3
             ));
         }
-        let base = pass * 4;
         for pair in 0..4u32 {
             emit_halves(
                 body,
@@ -13797,9 +13826,52 @@ fn emit_halves_tiles_bar(
                 (&format!("%r_hf_hi{}", base + pair), &format!("%r_hf_lo{}", base + pair)),
             );
         }
+    };
+    let emit_read_pass = |body: &mut Vec<String>, pass: u32, chunks: u32, row_chunks: u32, col8_base: Option<&str>, label: &str| {
+        body.extend([
+            format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
+            format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
+            format!("@%p_hf bra {label};"),
+        ]);
+        surface::emit_div_rem_const(body, ("%r_hf_r", "%r_hf_c"), "%r_hf_c", row_chunks);
+        if let Some(base_reg) = col8_base {
+            body.push(format!("add.u32 %r_hf_c, %r_hf_c, {base_reg};"));
+        }
+        emit_convert_chunk(body, pass * 4);
         body.push(format!("{label}:"));
     };
-    if per_atom {
+    let emit_write_halves = |body: &mut Vec<String>, base: u32| {
+        for (at, regs) in [(hi, "%r_hf_hi"), (lo, "%r_hf_lo")] {
+            body.push("shl.b32 %r_hf_col, %r_hf_c, 4;".into());
+            emit_composed_place(body, &halves, ("%r_hf_addr", at), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+            body.push(format!(
+                "st.shared.v4.b32 [%r_hf_addr], {{{regs}{}, {regs}{}, {regs}{}, {regs}{}}};",
+                base,
+                base + 1,
+                base + 2,
+                base + 3
+            ));
+        }
+    };
+    match mode {
+    HalvesMode::PerRowSlab { slab_rows, n_slabs } => {
+        surface::emit_div_rem_const(body, ("%r_hf_base", "%r_hf_c"), "%r_tid", cols / 8);
+        body.extend([
+            "mov.u32 %r_hf_k, 0;".into(),
+            format!("L_HALVES_R_{tag}:"),
+            ".pragma \"nounroll\";".into(),
+            format!("mad.lo.u32 %r_hf_r, %r_hf_k, {slab_rows}, %r_hf_base;"),
+        ]);
+        emit_convert_chunk(body, 0);
+        body.push(bar.into());
+        emit_write_halves(body, 0);
+        body.extend([
+            "add.u32 %r_hf_k, %r_hf_k, 1;".into(),
+            format!("setp.lt.u32 %p_hf, %r_hf_k, {n_slabs};"),
+            format!("@%p_hf bra L_HALVES_R_{tag};"),
+        ]);
+    }
+    HalvesMode::PerAtom { passes } => {
         // Per-atom in-place conversion in a rolled `.pragma "nounroll"` loop over `k in 0..n`:
         // each 16-bit atom occupies two contiguous FP32 atoms `[2k, 2k+2) * atom_tile_bytes`, holding
         // `1/n` live registers and preventing cross-atom address hoisting under tight `setmaxnreg` budgets,
@@ -13889,39 +13961,27 @@ fn emit_halves_tiles_bar(
                 format!("L_HALVES_SWE_{tag}_{si}:"),
             ]);
         }
-        if meets_after {
-            body.extend(["fence.proxy.async.shared::cta;".into(), bar.into()]);
-        }
-        return;
     }
-    let chunks = rows * cols / 8;
-    // Phase 1: read all fp32 chunks out of `src` into per-pass registers before overwriting `src` in-place.
-    for pass in 0..passes {
-        emit_read_pass(body, pass, chunks, cols / 8, None, &format!("L_HALVES_RD_{tag}_{pass}"));
-    }
-    // Barrier ensures every thread finished reading fp32 `src` before in-place `(dhi, dlo)` stores begin.
-    body.push(bar.into());
-    // Phase 2: write packed 16-bit `(dhi, dlo)` halves in-place into `(hi, lo)`.
-    for pass in 0..passes {
-        let base = pass * 4;
-        body.extend([
-            format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
-            format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
-            format!("@%p_hf bra L_HALVES_WR_{tag}_{pass};"),
-        ]);
-        surface::emit_div_rem_const(body, ("%r_hf_r", "%r_hf_c"), "%r_hf_c", cols / 8);
-        for (at, regs) in [(hi, "%r_hf_hi"), (lo, "%r_hf_lo")] {
-            body.push("shl.b32 %r_hf_col, %r_hf_c, 4;".into());
-            emit_composed_place(body, &halves, ("%r_hf_addr", at), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
-            body.push(format!(
-                "st.shared.v4.b32 [%r_hf_addr], {{{regs}{}, {regs}{}, {regs}{}, {regs}{}}};",
-                base,
-                base + 1,
-                base + 2,
-                base + 3
-            ));
+    HalvesMode::Flat { passes } => {
+        let chunks = rows * cols / 8;
+        // Phase 1: read all fp32 chunks out of `src` into per-pass registers before overwriting `src` in-place.
+        for pass in 0..passes {
+            emit_read_pass(body, pass, chunks, cols / 8, None, &format!("L_HALVES_RD_{tag}_{pass}"));
         }
-        body.push(format!("L_HALVES_WR_{tag}_{pass}:"));
+        // Barrier ensures every thread finished reading fp32 `src` before in-place `(dhi, dlo)` stores begin.
+        body.push(bar.into());
+        // Phase 2: write packed 16-bit `(dhi, dlo)` halves in-place into `(hi, lo)`.
+        for pass in 0..passes {
+            body.extend([
+                format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
+                format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
+                format!("@%p_hf bra L_HALVES_WR_{tag}_{pass};"),
+            ]);
+            surface::emit_div_rem_const(body, ("%r_hf_r", "%r_hf_c"), "%r_hf_c", cols / 8);
+            emit_write_halves(body, pass * 4);
+            body.push(format!("L_HALVES_WR_{tag}_{pass}:"));
+        }
+    }
     }
     if meets_after {
         body.extend(["fence.proxy.async.shared::cta;".into(), bar.into()]);
@@ -13938,7 +13998,7 @@ fn halves_registers(spec: &AttentionCodegenSpec, threads: u32) -> Vec<PtxRegDecl
     if !spec.surface.split_grads {
         return Vec::new();
     }
-    let (_, passes) = halves_register_passes(spec, threads);
+    let passes = halves_mode(spec, threads).passes();
     vec![
         PtxRegDecl::named(PtxType::B32, &["%r_ga0", "%r_ga1", "%r_ga2", "%r_ga3", "%r_gb0", "%r_gb1"]),
         PtxRegDecl::bank(PtxType::B32, "%r_hf_hi", 4 * passes),

@@ -6636,29 +6636,47 @@ fn backward_attention_work_with_grid_waves(
         };
         work.shared_bytes = split_ctas * walked * (stage_bytes + p_stage_bytes + s_dp_reads + dkv_reads + dq_reads) * active_heads
             + held_bytes * gqa_split_f;
-        work.control = 2.0 * split_ctas * walked * f64::from(plan.threads_per_block) * active_heads;
     } else {
-        let consumers = f64::from(match plan.family {
-            NvidiaIsaFamily::HopperWgmmaTma => crate::codegen::attention::plan::hopper_bwd_consumers(
+        let stage_reads = if plan.family == NvidiaIsaFamily::HopperWgmmaTma {
+            let wide = crate::codegen::attention::plan::wide_heads(req.dtype, plan.head_dim, plan.value_dim);
+            let consumers = f64::from(crate::codegen::attention::plan::hopper_bwd_consumers(
                 walks_keys,
-                crate::codegen::attention::plan::wide_heads(req.dtype, plan.head_dim, plan.value_dim),
+                wide,
                 plan.block_q,
                 plan.block_kv,
-            ),
-            _ => 1,
-        });
-        // Hopper `q_split` (`block_q == 128`) splits query rows across its 2 consumer WGs so each WG reads
-        // only its half of `Q`/`dO` during `S`/`dP` (`1.0 + 0.5` vs `2.0` for `kv_split` where both WGs read all rows).
-        let stage_readers = if plan.family == NvidiaIsaFamily::HopperWgmmaTma && plan.block_q == 128 {
-            1.5
+            ));
+            if walks_keys {
+                // Query-stationary (`BackwardDq`) stages `K + V`; every consumer WG reads all `K + V`
+                // in `S`/`dP` plus all `K` in `dQ = dS @ K`.
+                let k_stage = block_kv * head_cols * element;
+                consumers * (stage_bytes + if makes.query_grads { k_stage } else { 0.0 })
+            } else {
+                // Key-stationary (`BackwardDkvDq`) stages `Q + dO`: `q_split` (`block_q == 128`) splits query rows
+                // across its 2 WGs so `S`/`dP` reads `Q + dO` once total, while `dK`/`dV` (`makes.key_grads`)
+                // has each WG read all query rows (split by head columns when `wide`).
+                let s_dp_readers = if plan.block_q == 128 { 1.0 } else { consumers };
+                let dkv_readers = if !makes.key_grads {
+                    0.0
+                } else if wide {
+                    1.0
+                } else {
+                    consumers
+                };
+                (s_dp_readers + dkv_readers) * stage_bytes
+            }
         } else {
-            consumers
+            stage_bytes
         };
-        work.shared_bytes = split_ctas * walked * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + stage_readers * stage_bytes) * active_heads
+        work.shared_bytes = split_ctas * walked * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + stage_reads) * active_heads
             + held_bytes * gqa_split_f;
-        if plan.family == NvidiaIsaFamily::HopperWgmmaTma {
-            work.control = 2.0 * split_ctas * walked * f64::from(plan.threads_per_block) * active_heads;
-        }
+    }
+    if matches!(
+        plan.family,
+        NvidiaIsaFamily::AmpereAdaMmaSync
+            | NvidiaIsaFamily::BlackwellConsumerMmaTma
+            | NvidiaIsaFamily::HopperWgmmaTma
+    ) {
+        work.control += 2.0 * split_ctas * walked * f64::from(plan.threads_per_block) * active_heads;
     }
     work.kernels = 1.0;
     let mmas_per_step = 2.0
@@ -14708,6 +14726,41 @@ mod tests {
         let h_fa3_bwd_d64 = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..h_fa3_fwd_d64 };
         let (_, p_h_bwd64) = cheapest_attention_request_with_admit(h_fa3_bwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();
         assert_eq!((p_h_bwd64.block_q, p_h_bwd64.block_kv, p_h_bwd64.threads_per_block), (128, 128, 384), "H100 D=64 bwd must select 128x128 q_split");
+        // Verify phase-derived Hopper backward SMEM stage reads across query-stationary (`walks_keys`),
+        // key-stationary `q_split` with/without `key_grads`, and `kv_split`, plus `Quad` `work.control` preservation.
+        let h_bwd64_128_req = AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 128, ..h_fa3_bwd_d64 };
+        let h_bwd64_64_req = AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 128, ..h_fa3_bwd_d64 };
+        let h_bwd64_128_p = derive_attention_plan(h_bwd64_128_req, sm90).unwrap();
+        let h_bwd64_64_p = derive_attention_plan(h_bwd64_64_req, sm90).unwrap();
+        let w_qs_dkv = backward_attention_work(&h_bwd64_128_req, &h_bwd64_128_p).unwrap();
+        let w_kv_dkv = backward_attention_work(&h_bwd64_64_req, &h_bwd64_64_p).unwrap();
+        assert!(w_qs_dkv.shared_bytes < w_kv_dkv.shared_bytes, "key-stationary q_split must read less Q/dO SMEM than kv_split (3x vs 4x)");
+        let h_bwd64_dq_only_req = AttentionPlanRequest {
+            makes: BackwardMakes { key_grads: false, query_grads: true, adds_query_grads: true, ..BackwardMakes::default() },
+            ..h_bwd64_128_req
+        };
+        let w_qs_dq_only = backward_attention_work(&h_bwd64_dq_only_req, &derive_attention_plan(h_bwd64_dq_only_req, sm90).unwrap()).unwrap();
+        assert!(w_qs_dq_only.shared_bytes < w_qs_dkv.shared_bytes, "q_split without key_grads must drop dK/dV Q/dO stage reads");
+        let h_bwd64_wk_req = AttentionPlanRequest {
+            makes: BackwardMakes { key_grads: false, query_grads: true, adds_query_grads: false, ..BackwardMakes::default() },
+            ..h_bwd64_128_req
+        };
+        let h_bwd64_wk64_req = AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, ..h_bwd64_wk_req };
+        let w_wk128 = backward_attention_work(&h_bwd64_wk_req, &derive_attention_plan(h_bwd64_wk_req, sm90).unwrap()).unwrap();
+        let w_wk64 = backward_attention_work(&h_bwd64_wk64_req, &derive_attention_plan(h_bwd64_wk64_req, sm90).unwrap()).unwrap();
+        assert!(w_wk128.shared_bytes > w_qs_dq_only.shared_bytes, "query-stationary walks_keys 128x128 reads K/V in both WGs without Q/dO discount");
+        assert!(w_wk128.shared_bytes < w_wk64.shared_bytes, "query-stationary 128x128 still beats 64x64 on half walked tiles");
+        let h_d256_rope_req = AttentionPlanRequest {
+            head_dim: 256, value_dim: 256, seq_q: 256, seq_kv: 256,
+            ..h_fa3_bwd_d64
+        };
+        let h_d256_rope_p = derive_attention_plan(h_d256_rope_req, sm90).unwrap();
+        let s_quad = AttentionCostSurface { gqa_splits: 2, has_dropout: true, has_key_rope: true, ..AttentionCostSurface::default() };
+        let s_no_rope = AttentionCostSurface { gqa_splits: 2, has_dropout: true, has_key_rope: false, ..AttentionCostSurface::default() };
+        let w_quad = attention_launch_entries_with_grid(&h_d256_rope_req, &h_d256_rope_p, (1, 1), s_quad, &sm90).unwrap().unwrap();
+        let w_no_rope = attention_launch_entries_with_grid(&h_d256_rope_req, &h_d256_rope_p, (1, 1), s_no_rope, &sm90).unwrap().unwrap();
+        assert!(w_quad.last().unwrap().0.control > w_no_rope.last().unwrap().0.control, "Hopper backward work.control += must preserve Quad reduction control");
+
         let h_fa3_bwd_d128 = AttentionPlanRequest { head_dim: 128, value_dim: 128, ..h_fa3_bwd_d64 };
         let (_, p_h_bwd128) = cheapest_attention_request_with_admit(h_fa3_bwd_d128, (1, 1), &sm90, |_| Ok(())).unwrap();
         assert_eq!((p_h_bwd128.block_q, p_h_bwd128.block_kv, p_h_bwd128.threads_per_block), (64, 128, 384), "H100 D=128 bwd must select 64x128 kv_split");

@@ -2768,13 +2768,12 @@ private theorem validate_prefill_tiles_spec
           have hq_ok := hholds rfl
           cases is_bwd
           · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
-            first
-            | (apply WP.spec_bind (hopper_rows_hold_values_spec local_q block_kv value_dim)
-               intro hopper_ok _
-               cases hopper_ok with
-               | false => simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-               | true => simp only [↓reduceIte])
-            | skip
+            try
+              apply WP.spec_bind (hopper_rows_hold_values_spec local_q block_kv value_dim)
+              intro hopper_ok _
+              cases hopper_ok
+              on_goal 1 => simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              simp only [↓reduceIte]
             by_cases hkv16 : block_kv < 16#u32
             · simp only [hkv16, ↓reduceIte, WP.spec_ok]
             · simp only [hkv16, ↓reduceIte]
@@ -2839,7 +2838,9 @@ private theorem validate_prefill_tiles_spec
                           · first | exact absurd rfl hnh | omega
                           · first
                             | exact Or.inr (Or.inr rfl)
-                            | (rcases hnw rfl (hwide.mpr hw) with hh | hnt; · exact absurd hh (by decide); · exact Or.inr (Or.inl ⟨h, hnt⟩))
+                            | (cases hnw rfl (hwide.mpr hw) with
+                               | inl hh => exact absurd hh (by decide)
+                               | inr hnt => exact Or.inr (Or.inl ⟨h, hnt⟩))
                         · have hle : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
                             have hnot : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
                               intro hor; exact absurd (hwide.mpr hor) (by simp [hnw0])
@@ -2849,12 +2850,16 @@ private theorem validate_prefill_tiles_spec
                           · first | exact absurd rfl hnh | exact absurd hhop (by decide)
                           · first
                             | exact Or.inr (Or.inr rfl)
-                            | (rcases hnw rfl (hwide.mpr hw) with hh | hnt; · exact absurd hh (by decide); · exact Or.inr (Or.inl ⟨h, hnt⟩))
+                            | (cases hnw rfl (hwide.mpr hw) with
+                               | inl hh => exact absurd hh (by decide)
+                               | inr hnt => exact Or.inr (Or.inl ⟨h, hnt⟩))
                         · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
                             (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inl hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
                           first
                           | exact Or.inr (Or.inr rfl)
-                          | (rcases hnw rfl (hwide.mpr hw) with hh | hnt; · exact absurd hh (by decide); · exact Or.inr (Or.inl ⟨h, hnt⟩))
+                          | (cases hnw rfl (hwide.mpr hw) with
+                             | inl hh => exact absurd hh (by decide)
+                             | inr hnt => exact Or.inr (Or.inl ⟨h, hnt⟩))
                         · have hle : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
                             have hnot : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
                               intro hor; exact absurd (hwide.mpr hor) (by simp [hnw0])
@@ -2863,7 +2868,9 @@ private theorem validate_prefill_tiles_spec
                             (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inr ⟨hq64, h128, hle.1, hle.2⟩, fun _ => by omega, fun _ hw => ?_⟩⟩
                           first
                           | exact Or.inr (Or.inr rfl)
-                          | (rcases hnw rfl (hwide.mpr hw) with hh | hnt; · exact absurd hh (by decide); · exact Or.inr (Or.inl ⟨h, hnt⟩))
+                          | (cases hnw rfl (hwide.mpr hw) with
+                             | inl hh => exact absurd hh (by decide)
+                             | inr hnt => exact Or.inr (Or.inl ⟨h, hnt⟩))
                       · rcases hb_or with hb | ⟨hnhop, hnw0⟩ | ⟨hhop, hn64⟩
                         · exact absurd hb (by decide)
                         · have hle : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
