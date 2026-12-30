@@ -31,9 +31,9 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::gemv::emit_ue8m0_byte_to_f32;
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, bank_group, emit_aligned_vec_in_bounds, emit_bank_group,
-    emit_load_first, emit_load_scatter, emit_pos_ceil_div_u32, emit_scattered_row, first_registers,
-    scatter_registers,
+    BankGroup, GroupedCall, GroupedGemmSpec, bank_group, emit_aligned_vec_in_bounds,
+    emit_bank_group, emit_load_first, emit_load_scatter, emit_pos_ceil_div_u32,
+    emit_scattered_row, extend_bank_group_registers, scatter_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Kept, epilogue_element};
 use crate::codegen::hooks::Coordinate;
@@ -380,12 +380,12 @@ fn emit_role_tile_enter(
     need_coords: bool,
     need_w_ptrs: bool,
     need_ep_ptrs: bool,
-    first: bool,
+    bg: BankGroup,
     parted: bool,
     has_bias: bool,
     has_b_col_scales: bool,
 ) {
-    let gw = bank_group(first);
+    let gw = bank_group(bg);
 
     body.push("mov.u32 %r_my_tile, %r_cx;".into());
     body.push(format!("L_{role}_PTILE:"));
@@ -393,7 +393,7 @@ fn emit_role_tile_enter(
     body.push(format!("@%p_tdone bra {done_lbl};"));
     if need_coords {
         emit_expert_bsearch_smem(body, groups);
-        emit_bank_group(body, first);
+        emit_bank_group(body, bg);
         if need_w_ptrs {
             body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
             body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
@@ -463,7 +463,7 @@ pub(crate) fn emit_wo_v4_tile_in_bounds(
 struct WasAPrologueCfg<'a> {
     banner: &'a str,
     uses_pdl: bool,
-    first: bool,
+    bg: BankGroup,
     halve_ldo: bool,
     out_tile_n: u32,
     tile_m: u32,
@@ -490,7 +490,7 @@ fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>
     }
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    emit_load_first(body, cfg.first);
+    emit_load_first(body, cfg.bg);
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -668,7 +668,7 @@ struct WasAMmaCfg {
     groups: u32,
     tile_m: u32,
     out_tile_n: u32,
-    first: bool,
+    bg: BankGroup,
     parted: bool,
     stages: u32,
     stage_stride: u32,
@@ -701,7 +701,7 @@ fn emit_was_a_mma_begin(body: &mut Vec<String>, cfg: &WasAMmaCfg) {
     }
     emit_role_tile_enter(
         body, "MMA", "L_MMA_DRAIN", cfg.groups, cfg.tile_m, cfg.out_tile_n,
-        false, false, false, cfg.first, cfg.parted, false, false,
+        false, false, false, cfg.bg, cfg.parted, false, false,
     );
     body.push("shl.b32 %r_boff, %r_turn, 3;".into());
     body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
@@ -778,9 +778,7 @@ fn finish_was_a_kernel(
     mut reg_decls: Vec<PtxRegDecl>,
     body: Vec<String>,
 ) -> PtxKernel {
-    if call.first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, call.bank_group());
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
@@ -808,7 +806,7 @@ pub(crate) fn build_tcgen05_weight_only(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let first = call.first;
+    let bg = call.bank_group();
     let req = spec.req;
     let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let scale_kind = if is_nvfp4 { BlockScaleKind::NvFp4 } else { BlockScaleKind::MxFp8 };
@@ -850,7 +848,7 @@ pub(crate) fn build_tcgen05_weight_only(
     emit_was_a_prologue_and_init(
         &mut body,
         WasAPrologueCfg {
-            banner: &banner, uses_pdl: req.uses_pdl, first, halve_ldo: is_gated && !parted,
+            banner: &banner, uses_pdl: req.uses_pdl, bg, halve_ldo: is_gated && !parted,
             out_tile_n, tile_m, tile_k, threads_per_block: plan.threads_per_block,
             tmem_columns: layout.tmem_columns, stages, turns, full_arrivals,
             full_bars_off: layout.full_bars_off, empty_bars_off: layout.empty_bars_off,
@@ -877,7 +875,7 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "X", "L_REJOIN", req.groups, tile_m, out_tile_n, true, false, false, first, parted, false, false,
+        &mut body, "X", "L_REJOIN", req.groups, tile_m, out_tile_n, true, false, false, bg, parted, false, false,
     );
     if has_gather {
         emit_was_a_x_gather_cache(&mut body, tile_m, layout.gath_off, "XG");
@@ -982,7 +980,7 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "W", "L_REJOIN", req.groups, tile_m, out_tile_n, true, true, false, first, parted, false, false,
+        &mut body, "W", "L_REJOIN", req.groups, tile_m, out_tile_n, true, true, false, bg, parted, false, false,
     );
 
     let elems_per_sub = atom_elems / 4; // 16 for B128, 8 for B64
@@ -1551,7 +1549,7 @@ pub(crate) fn build_tcgen05_weight_only(
         groups: req.groups,
         tile_m,
         out_tile_n,
-        first,
+        bg,
         parted,
         stages,
         stage_stride,
@@ -1720,7 +1718,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     call: GroupedCall<'_>,
     cfg: WasAEpilogueCfg,
 ) {
-    let (hooks, first) = (call.hooks, call.first);
+    let (hooks, bg) = (call.hooks, call.bank_group());
     let hooked = hooks.epilogue();
     let req = spec.req;
     let is_gated = req.epilogue.is_gated_packed();
@@ -1774,7 +1772,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
         true,
         false,
         true,
-        first,
+        bg,
         parted,
         req.epilogue.has_bias(),
         spec.epilogue_scales.has_b_column_scales,
@@ -2096,7 +2094,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     spec: GroupedGemmSpec, plan: GemmLaunchPlan, facts: NvidiaTargetFacts,
     kernel_name: String, params: Vec<PtxParam>, call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (first, req) = (call.first, spec.req);
+    let (bg, req) = (call.bank_group(), spec.req);
     let is_fp4 = req.dtype.is_block_scaled_fp4();
     let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
     let is_mxfp4 = matches!(req.dtype, MmaDType::MxFp4);
@@ -2149,7 +2147,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     let ctas_per_sm =
         super::plan::block_scaled_was_a_occupancy(facts, plan.smem_bytes, plan.tmem_columns);
     let w_tma_bytes = tile_n * k_row_bytes;
-    let gw = bank_group(first);
+    let gw = bank_group(bg);
     // Warp 4 (32 threads: X + sfb + sfa) + Warp 5 lane 0 (1 arrival + `w_tma_bytes` 3D TMA W) = 33 arrivals.
     const FULL_ARRIVALS: u32 = 33;
 
@@ -2236,7 +2234,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     emit_was_a_prologue_and_init(
         &mut body,
         WasAPrologueCfg {
-            banner: &banner, uses_pdl: req.uses_pdl, first, halve_ldo: false,
+            banner: &banner, uses_pdl: req.uses_pdl, bg, halve_ldo: false,
             out_tile_n: tile_n, tile_m, tile_k, threads_per_block: plan.threads_per_block,
             tmem_columns: plan.tmem_columns, stages, turns, full_arrivals: FULL_ARRIVALS,
             full_bars_off, empty_bars_off, tfull_bars_off, tempty_bars_off,
@@ -2278,7 +2276,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "X", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, first, false, false, false,
+        &mut body, "X", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, bg, false, false, false,
     );
     body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
     body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_sf_stride;".into());
@@ -2434,7 +2432,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_role_tile_enter(
-        &mut body, "W", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, first, false, false, false,
+        &mut body, "W", "L_REJOIN", req.groups, tile_m, tile_n, true, false, false, bg, false, false, false,
     );
 
     body.push("mov.u32 %r_kidx, 0;".into());
@@ -2471,7 +2469,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         groups: req.groups,
         tile_m,
         out_tile_n: tile_n,
-        first,
+        bg,
         parted: false,
         stages,
         stage_stride,

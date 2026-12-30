@@ -104,17 +104,51 @@ pub struct GroupedCall<'a> {
     pub hooks: Hooks<'a>,
     pub first: bool,
     pub scatter: bool,
+    /// When `true` (`!first`, `W.dims[0] == 1`, `G > 1`), all `G` logical groups share matrix `0`
+    /// (`%r_gw = 0`) while keeping logical group `%r_g` for `offsets` and `[G, ...]` hook sides.
+    pub shared_matrix: bool,
 }
 
-/// The register holding the bank's matrix group `%r_g` multiplies: `%r_gw` (`%r_g + %r_first`, set at each
-/// group) where the call's matrices are a bank's from `first` on, else `%r_g` itself.
-pub(crate) const fn bank_group(first: bool) -> &'static str {
-    if first { "%r_gw" } else { "%r_g" }
+/// How a grouped GEMM indexes its matrix bank (`W`, its block scales, bias, and column scales):
+/// `PerGroup` uses `%r_g`, `Offset` (`first`) uses `%r_g + %r_first`, and `Shared`
+/// (`shared_matrix`) reuses matrix `0` (`%r_gw = 0`) across all `G` logical groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BankGroup {
+    #[default]
+    PerGroup,
+    Offset,
+    Shared,
 }
 
-/// Sets `%r_gw` at a group where the call's matrices are a bank's (`bank_group`).
-pub(crate) fn emit_bank_group(body: &mut Vec<String>, first: bool) {
-    if first {
+impl GroupedCall<'_> {
+    pub(crate) const fn bank_group(self) -> BankGroup {
+        if self.first {
+            BankGroup::Offset
+        } else if self.shared_matrix {
+            BankGroup::Shared
+        } else {
+            BankGroup::PerGroup
+        }
+    }
+
+    pub(crate) const fn bank_group_reg(self) -> (BankGroup, &'static str) {
+        let bg = self.bank_group();
+        (bg, bank_group(bg))
+    }
+}
+
+/// The register holding the bank's matrix group `%r_g` multiplies: `%r_gw` (`%r_g + %r_first`
+/// for `Offset`, or constant `0` for `Shared`), else `%r_g` itself.
+pub(crate) const fn bank_group(bg: BankGroup) -> &'static str {
+    match bg {
+        BankGroup::PerGroup => "%r_g",
+        BankGroup::Offset | BankGroup::Shared => "%r_gw",
+    }
+}
+
+/// Sets `%r_gw` at a group where the call's matrices are a bank's (`BankGroup::Offset`).
+pub(crate) fn emit_bank_group(body: &mut Vec<String>, bg: BankGroup) {
+    if bg == BankGroup::Offset {
         body.push("add.u32 %r_gw, %r_g, %r_first;".into());
     }
 }
@@ -128,20 +162,35 @@ pub(crate) fn first_registers() -> [PtxRegDecl; 3] {
     ]
 }
 
-/// Loads the bank's first matrix `%r_first` from `p_first` where the call reads one (`GroupedCall::first`), within
-/// the bank as XLA's dynamic slice takes it: a negative one from 0, and none past the bank's `p_bank` matrices
-/// less the call's `p_groups`, so that no group reads past the bank.
-pub(crate) fn emit_load_first(body: &mut Vec<String>, first: bool) {
-    if first {
-        body.push("ld.param.u64 %rd_first, [p_first];".into());
-        body.push("cvta.to.global.u64 %rd_first, %rd_first;".into());
-        body.push("ld.global.u32 %r_first, [%rd_first];".into());
-        body.push("ld.param.u32 %r_room, [p_bank];".into());
-        body.push("ld.param.u32 %r_gw, [p_groups];".into());
-        body.push("sub.u32 %r_room, %r_room, %r_gw;".into());
-        body.push("setp.ge.u32 %p_first, %r_first, 0x80000000;".into());
-        body.push("selp.u32 %r_first, 0, %r_first, %p_first;".into());
-        body.push("min.u32 %r_first, %r_first, %r_room;".into());
+/// Appends the bank-group registers needed for `bg` (`first_registers()` for `Offset`, only
+/// `%r_gw` for `Shared`).
+pub(crate) fn extend_bank_group_registers(reg_decls: &mut Vec<PtxRegDecl>, bg: BankGroup) {
+    match bg {
+        BankGroup::PerGroup => {}
+        BankGroup::Offset => reg_decls.extend(first_registers()),
+        BankGroup::Shared => reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_gw"])),
+    }
+}
+
+/// Loads the bank's first matrix `%r_first` from `p_first` (`BankGroup::Offset`), or initializes
+/// `%r_gw = 0` once (`BankGroup::Shared`).
+pub(crate) fn emit_load_first(body: &mut Vec<String>, bg: BankGroup) {
+    match bg {
+        BankGroup::PerGroup => {}
+        BankGroup::Shared => {
+            body.push("mov.u32 %r_gw, 0;".into());
+        }
+        BankGroup::Offset => {
+            body.push("ld.param.u64 %rd_first, [p_first];".into());
+            body.push("cvta.to.global.u64 %rd_first, %rd_first;".into());
+            body.push("ld.global.u32 %r_first, [%rd_first];".into());
+            body.push("ld.param.u32 %r_room, [p_bank];".into());
+            body.push("ld.param.u32 %r_gw, [p_groups];".into());
+            body.push("sub.u32 %r_room, %r_room, %r_gw;".into());
+            body.push("setp.ge.u32 %p_first, %r_first, 0x80000000;".into());
+            body.push("selp.u32 %r_first, 0, %r_first, %p_first;".into());
+            body.push("min.u32 %r_first, %r_first, %r_room;".into());
+        }
     }
 }
 
@@ -336,7 +385,10 @@ fn build_gmm_abi_and_params(
     b_kn_swz: Option<SwizzleMode>,
     call: GroupedCall<'_>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
-    let (hooks, first) = (call.hooks, call.first);
+    let (hooks, first, shared_matrix) = (call.hooks, call.first, call.shared_matrix);
+    if shared_matrix && (first || spec.req.groups <= 1) {
+        return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
+    }
     let req = spec.req;
     let w_n_dim: u8 = if spec.b_kn { 2 } else { 1 };
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
@@ -467,6 +519,14 @@ fn build_gmm_abi_and_params(
     let (bank, offsets_len) = if first {
         let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
         (DimConstraint::AtLeast(req.groups), DimConstraint::Fixed(offsets_len.into()))
+    } else if shared_matrix {
+        let offsets_len = if fixed_groups {
+            let len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
+            DimConstraint::Fixed(len.into())
+        } else {
+            DimConstraint::AtLeast(3)
+        };
+        (DimConstraint::Fixed(1), offsets_len)
     } else if fixed_groups {
         let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
         (DimConstraint::Fixed(req.groups.into()), DimConstraint::Fixed(offsets_len.into()))
@@ -771,7 +831,7 @@ fn build_gmm_abi_and_params(
         ScalarParamRule::Any,
         if fixed_groups {
             ScalarParamRule::Fixed(req.groups)
-        } else if first {
+        } else if first || shared_matrix {
             ScalarParamRule::SubArgDim { arg: offsets_arg, dim: 0, sub: 1 }
         } else {
             ScalarParamRule::EqArgDim { arg: 1, dim: 0 }
@@ -789,7 +849,7 @@ fn build_gmm_abi_and_params(
         arg_specs: &mut arg_specs,
         ret_specs: &mut ret_specs,
     };
-    let groups = if first {
+    let groups = if first || shared_matrix {
         DimConstraint::SubMulArgDim { arg: offsets_arg, dim: 0, sub: 1, mul: 1 }
     } else {
         DimConstraint::EqArgDim { arg: 1, dim: 0 }
@@ -935,10 +995,9 @@ fn build_gmm_hopper(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (hooks, first) = (call.hooks, call.first);
+    let (bg, gw) = call.bank_group_reg();
+    let (hooks, req) = (call.hooks, spec.req);
     let hooked = hooks.epilogue();
-    let gw = bank_group(first);
-    let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
     // Blockwise FP8 (`StepScales1x128`): each 128-deep step's products summed apart, then scaled by its rows' and
@@ -1061,7 +1120,7 @@ fn build_gmm_hopper(
     emit_load_b_part(&mut body, spec.b_parts, b_uses_tma, "w");
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    emit_load_first(&mut body, first);
+    emit_load_first(&mut body, bg);
     emit_load_scatter(&mut body, call.scatter);
     if has_gather {
         body.push("ld.param.u64 %rd_gath, [p_gather];".into());
@@ -1209,7 +1268,7 @@ fn build_gmm_hopper(
         body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
         body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
         body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
-        emit_bank_group(body, first);
+        emit_bank_group(body, bg);
         if !b_uses_tma {
             body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
             body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
@@ -1386,7 +1445,7 @@ fn build_gmm_hopper(
     body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
     body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
     body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
-    emit_bank_group(&mut body, first);
+    emit_bank_group(&mut body, bg);
     if req.epilogue.has_bias() {
         body.push(format!("mul.wide.u32 %rd_ep_off, {gw}, %r_N;"));
         body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
@@ -1442,7 +1501,7 @@ fn build_gmm_hopper(
     // zero (the tile's first step's are zeroed before its walk).
     let promote = |body: &mut Vec<String>, _kidx: &str| {
         if has_step_scales {
-            emit_promote_step(body, n_groups, (is_gated, has_gather, first, spec.input_tiled_scales));
+            emit_promote_step(body, n_groups, (is_gated, has_gather, bg, spec.input_tiled_scales));
             for fi in 0..n_acc_regs {
                 body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
             }
@@ -1750,9 +1809,7 @@ fn build_gmm_hopper(
     if !staging.is_empty() {
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_w", "%rd_wg", "%rd_w1", "%rd_wg1", "%rd_w_stride"]));
     }
-    if first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, bg);
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
@@ -1807,7 +1864,7 @@ fn build_gmm_hopper(
 fn emit_promote_step(
     body: &mut Vec<String>,
     n_groups: u32,
-    (is_gated, has_gather, first, tiled): (bool, bool, bool, bool),
+    (is_gated, has_gather, bg, tiled): (bool, bool, BankGroup, bool),
 ) {
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
@@ -1839,7 +1896,7 @@ fn emit_promote_step(
         body.push(format!("{label}:"));
     }
     // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long, a bank's group its matrix's.
-    body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, %r_kidx;", bank_group(first)));
+    body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, %r_kidx;", bank_group(bg)));
     body.push(format!("mul.wide.u32 %rd_ep_off, %r_tmp, {};", step_scale_row(tiled)));
     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
     body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
@@ -1896,12 +1953,11 @@ fn build_gmm_mma_sync(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (hooks, first) = (call.hooks, call.first);
+    let (bg, gw) = call.bank_group_reg();
+    let (hooks, req) = (call.hooks, spec.req);
     let hooked = hooks.epilogue();
-    let gw = bank_group(first);
     // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), spec.req.accurate);
-    let req = spec.req;
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
     let is_mxfp8 = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
@@ -2010,7 +2066,7 @@ fn build_gmm_mma_sync(
     emit_load_b_part(&mut body, spec.b_parts, w_uses_tma, "w");
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    emit_load_first(&mut body, first);
+    emit_load_first(&mut body, bg);
     emit_load_scatter(&mut body, call.scatter);
     if is_block_scaled_in {
         body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
@@ -2155,7 +2211,7 @@ fn build_gmm_mma_sync(
     body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
     body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
     body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
-    emit_bank_group(&mut body, first);
+    emit_bank_group(&mut body, bg);
     if !w_uses_tma {
         body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
         body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
@@ -2434,7 +2490,7 @@ fn build_gmm_mma_sync(
             if has_step_scales {
                 emit_promote_mma_sync_step(
                     body, kidx, (m_atoms, n_atoms), (warp_m, if is_gated { warp_n / 2 } else { warp_n }), is_gated,
-                    (has_gather, first, spec.input_tiled_scales),
+                    (has_gather, bg, spec.input_tiled_scales),
                 );
             }
     };
@@ -2678,7 +2734,7 @@ fn build_gmm_mma_sync(
         body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
         body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
         body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
-        emit_bank_group(&mut body, first);
+        emit_bank_group(&mut body, bg);
         body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
         body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
         body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
@@ -2741,7 +2797,7 @@ fn build_gmm_mma_sync(
         body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
         body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
         body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
-        emit_bank_group(&mut body, first);
+        emit_bank_group(&mut body, bg);
         body.push("L_PT_LOOP:".into());
         body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
         body.push("@%p_tdone bra L_PG_ADV;".into());
@@ -2816,7 +2872,7 @@ fn build_gmm_mma_sync(
             body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
             body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
             body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
-            emit_bank_group(&mut body, first);
+            emit_bank_group(&mut body, bg);
             body.push("L_AT_LOOP:".into());
             body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
             body.push("@%p_tdone bra L_AG_ADV;".into());
@@ -2930,9 +2986,7 @@ fn build_gmm_mma_sync(
             step_scale_registers(),
         ]);
     }
-    if first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, bg);
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
@@ -2970,7 +3024,7 @@ fn emit_promote_mma_sync_step(
     (m_atoms, n_atoms): (u32, u32),
     (warp_m, warp_out_n): (u32, u32),
     is_gated: bool,
-    (has_gather, first, tiled): (bool, bool, bool),
+    (has_gather, bg, tiled): (bool, BankGroup, bool),
 ) {
     body.push("and.b32 %r_ln, %r_tid, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -2981,7 +3035,7 @@ fn emit_promote_mma_sync_step(
     body.push("shl.b32 %r_tmp, %r_lquad, 1;".into());
     body.push("add.u32 %r_cbase_tile, %r_cbase_tile, %r_tmp;".into());
     // The step's row of each matrix's column scales: `sfb[group][k]`, `N` long, a bank's group its matrix's.
-    body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, {kidx};", bank_group(first)));
+    body.push(format!("mad.lo.u32 %r_tmp, {}, %r_kt, {kidx};", bank_group(bg)));
     body.push(format!("mul.wide.u32 %rd_ep_off, %r_tmp, {};", step_scale_row(tiled)));
     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
     body.push("add.u64 %rd_sfb_k, %rd_sfb, %rd_ep_off;".into());
@@ -3070,10 +3124,9 @@ fn build_gmm_weight_only(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (hooks, first) = (call.hooks, call.first);
+    let (bg, gw) = call.bank_group_reg();
+    let (hooks, req) = (call.hooks, spec.req);
     let hooked = hooks.epilogue();
-    let gw = bank_group(first);
-    let req = spec.req;
     let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let supports_fp8 = facts.supports_fp8;
     // BF16 activations decode two E2M1 weights per single `fma.rn.bf16x2`:
@@ -3150,7 +3203,7 @@ fn build_gmm_weight_only(
     body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    emit_load_first(&mut body, first);
+    emit_load_first(&mut body, bg);
     emit_load_scatter(&mut body, call.scatter);
     body.push("ld.param.u64 %rd_sfb_all, [p_sfb];".into());
     body.push("cvta.to.global.u64 %rd_sfb_all, %rd_sfb_all;".into());
@@ -3270,7 +3323,7 @@ fn build_gmm_weight_only(
     // Skip 64-bit group base pointer math whenever this CTA owns no tiles in expert `%r_g`.
     body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
     body.push("@%p_tdone bra L_GRP_ADV;".into());
-    emit_bank_group(&mut body, first);
+    emit_bank_group(&mut body, bg);
     body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
     body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
     body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
@@ -3993,9 +4046,7 @@ fn build_gmm_weight_only(
     if pack_scales_u32 {
         reg_decls.push(PtxRegDecl::bank(PtxType::U32, "%r_wbaddr", n_atoms));
     }
-    if first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, bg);
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
@@ -4150,9 +4201,10 @@ pub fn plan_grouped_gmm_called(
         String::new()
     };
     let hook_tag = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         hooks.tag(),
         if call.first { "_bank" } else { "" },
+        if call.shared_matrix { "_sm" } else { "" },
         if call.scatter { "_sct" } else { "" }
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);

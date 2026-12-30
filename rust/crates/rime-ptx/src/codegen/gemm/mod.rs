@@ -12473,6 +12473,7 @@ mod tests {
                     hooks: Hooks { epilogue: Some(&hook_prog), a: None, b: None },
                     first: false,
                     scatter: false,
+                    shared_matrix: false,
                 };
                 let pplan = plan_grouped_gmm_called(pspec, facts, pcall).unwrap().launch_plan.unwrap();
                 assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (16, 128, req_tk));
@@ -13306,7 +13307,7 @@ mod tests {
             &emit_stage4_gemm_ptx_hooked(hooked_dense, facts, hooks).unwrap(),
         );
         let hooked_gmm = GroupedGemmSpec { req: GemmPlanRequest { epilogue: GemmEpilogue::Plain, ..gmm_spec.req }, ..gmm_spec };
-        let call = GroupedCall { hooks, first: true, scatter: true };
+        let call = GroupedCall { hooks, first: true, scatter: true, shared_matrix: false };
         assert_planned_gemm_matches_emitted(
             "hooked_grouped_gmm",
             &plan_grouped_gmm_called(hooked_gmm, facts, call).unwrap(),
@@ -19654,6 +19655,7 @@ mod tests {
                 hooks: Hooks { epilogue: Some(&scale_hook), ..Hooks::default() },
                 first: first_off > 0,
                 scatter: false,
+                shared_matrix: false,
             };
             let kern = emit_grouped_gmm_ptx_called(wasa_spec, sm103_2, call).unwrap();
             let mut param_list: Vec<(&str, ParamVal)> = vec![
@@ -19987,6 +19989,130 @@ mod tests {
                         (gv - want).abs() <= 1e-2 * want.abs().max(1.0),
                         "2-CTA paired-interior TGMM mismatch g={g} ({r},{c}): got {gv} want {want}",
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_gmm_shared_matrix_executes_with_compact_group_epilogue_and_tail() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::gemm::hooked::Hooks;
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid,
+        };
+
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let g_scale = b.side(HookDtype::F32, Index { group: true, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
+        let scaled = b.binary(Binary::Mul, acc, g_scale).unwrap();
+        b.output(scaled, HookDtype::Bf16).unwrap();
+        let prog = b.finish().unwrap();
+
+        let (m_out, n, k, groups) = (48u32, 64u32, 64u32, 4u32);
+        // Ragged offsets with an empty group (`g = 1`) and unrouted tail rows (`36..48`).
+        let offsets = [0u32, 11, 11, 25, 36];
+        let a: Vec<f32> = (0..(m_out * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 11) as f32 - 5.0) * 0.125)))
+            .collect();
+        let w: Vec<f32> = (0..(n * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 9) as f32 - 4.0) * 0.125)))
+            .collect();
+        let g_scales: Vec<f32> = (0..(groups * n) as usize)
+            .map(|i| 0.5 + ((i * 3 + 1) % 7) as f32 * 0.25)
+            .collect();
+
+        for target_sm in [TargetSm::Sm86, TargetSm::Sm90a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            let capped = NvidiaTargetFacts { multiprocessors: facts.multiprocessors.min(4), ..facts };
+            for b_kn in [false, true] {
+                let spec = GroupedGemmSpec {
+                    target_sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                        m: m_out, n, k, groups, persistent: true,
+                        uses_pdl: false, uses_clc: false, accumulate: false, accurate: false,
+                        tiled_scales: false, requested_tile_m: 0, requested_tile_n: 0,
+                        requested_tile_k: 0, requested_stages: 0, requested_splits: 0,
+                    },
+                    b_kn, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
+                };
+                let call = GroupedCall {
+                    hooks: Hooks { epilogue: Some(&prog), ..Hooks::default() },
+                    first: false,
+                    scatter: false,
+                    shared_matrix: true,
+                };
+                let kern = emit_grouped_gmm_ptx_called(spec, capped, call).unwrap();
+                let grid_x = match kern.formal_abi.grid_rules[0] {
+                    GridDimRule::Fixed(count) => count,
+                    _ => 1,
+                };
+                let w_buf = if b_kn {
+                    let mut kn = vec![0.0f32; (k * n) as usize];
+                    for c in 0..n as usize {
+                        for kk in 0..k as usize {
+                            kn[kk * n as usize + c] = w[c * k as usize + kk];
+                        }
+                    }
+                    bf16_bytes(&kn)
+                } else {
+                    bf16_bytes(&w)
+                };
+                let mut params = vec![
+                    ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)), ("p_out", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups)), ("p_n", ParamVal::U32(n)),
+                    ("p_k", ParamVal::U32(k)), ("p_m_src", ParamVal::U32(m_out)),
+                    ("p_m_out", ParamVal::U32(m_out)), ("p_hook_s0", ParamVal::Buf(4)),
+                ];
+                for expected in &kern.formal_abi.tma_expectations {
+                    let (cols, rows) = (expected.box_dim[0], expected.box_dim[1]);
+                    let (name, base) = if expected.rank == 2 {
+                        ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m_out, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+                    } else if b_kn {
+                        ("tmap_w", ParamVal::Tma3d { buf: 1, batches: 1, rows: k, cols: n, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+                    } else {
+                        ("tmap_w", ParamVal::Tma3d { buf: 1, batches: 1, rows: n, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+                    };
+                    params.push((name, ParamVal::Swizzled(Box::new(base), expected.swizzle)));
+                }
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [grid_x, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &params,
+                    vec![
+                        bf16_bytes(&a),
+                        w_buf,
+                        offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        vec![0xABu8; (m_out * n * 2) as usize],
+                        f32_bytes(&g_scales),
+                    ],
+                );
+                let got = read_bf16s(&res.buffers[3]);
+                for r in [0usize, 10, 11, 24, 25, 35, 36, 47] {
+                    let grp = (0..groups as usize).find(|&g| r >= offsets[g] as usize && r < offsets[g + 1] as usize);
+                    for c in [0usize, 13, 31, 63] {
+                        let want = if let Some(g) = grp {
+                            let dot: f64 = (0..k as usize)
+                                .map(|kk| a[r * k as usize + kk] as f64 * w[c * k as usize + kk] as f64)
+                                .sum();
+                            bf16_to_f32(f32_to_bf16((dot as f32) * g_scales[g * n as usize + c])) as f64
+                        } else {
+                            0.0
+                        };
+                        let gv = got[r * n as usize + c] as f64;
+                        assert!(
+                            (gv - want).abs() <= 1e-2 * want.abs().max(1.0),
+                            "shared_matrix {target_sm:?} b_kn={b_kn} ({r},{c}) grp={grp:?}: got {gv} want {want}",
+                        );
+                    }
                 }
             }
         }

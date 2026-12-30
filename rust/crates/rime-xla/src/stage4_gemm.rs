@@ -201,6 +201,9 @@ pub struct Stage4GemmPlan {
     /// Whether a grouped GEMM's matrices are a bank's from its operand `first` on (`GroupedCall::first`), its
     /// composite's `first` attribute.
     pub first: bool,
+    /// Whether a grouped GEMM shares a single `[1, N, K]` / `[1, K, N]` matrix across `G > 1`
+    /// logical groups (`GroupedCall::shared_matrix`), derived when `!first && W.dims[0] == 1 && G > 1`.
+    pub shared_matrix: bool,
     /// Whether a grouped GEMM's rows lie where its last operand `scatter` says (`GroupedCall::scatter`), its
     /// composite's `scatter` attribute.
     pub scatter: bool,
@@ -234,6 +237,7 @@ impl Stage4GemmPlan {
             input_tiled_scales: false,
             hooks: PlanHooks::default(),
             first: false,
+            shared_matrix: false,
             scatter: false,
             deterministic: false,
         }
@@ -378,6 +382,13 @@ impl Stage4GemmPlan {
     fn validate_kind_fields(&self) -> Result<(), String> {
         if self.first && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("a bank's first matrix is read by rime.grouped_gmm alone".into());
+        }
+        if self.shared_matrix
+            && (!matches!(self.req.kind, GemmKernelKind::GroupedGmm)
+                || self.first
+                || self.req.groups <= 1)
+        {
+            return Err("shared_matrix is only valid for rime.grouped_gmm with G > 1 and without first".into());
         }
         if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("rows are scattered by rime.grouped_gmm alone".into());
@@ -678,7 +689,12 @@ impl Stage4GemmPlan {
                     input_tiled_scales: self.input_tiled_scales,
                     round_pre_act: self.round_pre_act,
                 },
-                GroupedCall { hooks: self.hooks.hooks(), first: self.first, scatter: self.scatter },
+                GroupedCall {
+                    hooks: self.hooks.hooks(),
+                    first: self.first,
+                    scatter: self.scatter,
+                    shared_matrix: self.shared_matrix,
+                },
             ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
                 GroupedGemmSpec {
@@ -863,6 +879,7 @@ impl Stage4GemmPlan {
             || gemm_splits
             || !self.hooks.is_empty()
             || self.first
+            || self.shared_matrix
             || self.scatter
             || self.b_parts != 1
             || self.deterministic;
@@ -892,9 +909,11 @@ impl Stage4GemmPlan {
                     write_wire(&mut out, stored)?;
                     write_wire(&mut out, program)?;
                 }
-                // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`),
-                // omitted when both are default (`0`).
-                let tail_flags = u8::from(self.deterministic) | if self.b_parts == 2 { 0x02 } else { 0 };
+                // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`,
+                // bit 2: `shared_matrix`), omitted when all are default (`0`).
+                let tail_flags = u8::from(self.deterministic)
+                    | if self.b_parts == 2 { 0x02 } else { 0 }
+                    | if self.shared_matrix { 0x04 } else { 0 };
                 if tail_flags != 0 {
                     out.push(tail_flags);
                 }
@@ -951,6 +970,7 @@ impl Stage4GemmPlan {
         let (emit_best, store_logits) = (outputs & 1 != 0, outputs & 2 != 0);
         let mut hooks = PlanHooks::default();
         let mut first = false;
+        let mut shared_matrix = false;
         let mut scatter = false;
         let mut b_parts = 1;
         let mut deterministic = false;
@@ -1015,7 +1035,7 @@ impl Stage4GemmPlan {
                 }
                 if cur.remaining() > 0 {
                     let tail_flags = cur.read_u8()?;
-                    if tail_flags == 0 || (tail_flags & !0x03) != 0 {
+                    if tail_flags == 0 || (tail_flags & !0x07) != 0 {
                         return Err(XlaError::Wire(format!(
                             "non-canonical Stage4GemmPlan tail flags {tail_flags:#x}"
                         )));
@@ -1024,6 +1044,7 @@ impl Stage4GemmPlan {
                     if (tail_flags & 0x02) != 0 {
                         b_parts = 2;
                     }
+                    shared_matrix = (tail_flags & 0x04) != 0;
                 }
                 (flags & 0x01) != 0
             } else {
@@ -1080,6 +1101,7 @@ impl Stage4GemmPlan {
             input_tiled_scales,
             hooks,
             first,
+            shared_matrix,
             scatter,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
@@ -1481,11 +1503,14 @@ fn build_gemm_plan(
                     } else {
                         req.operands[1].dims[1]
                     } * u64::from(b_parts);
+                    let offsets_g = req.operands[2 + past].dims[0].saturating_sub(1);
+                    let shared_gmm = !first && req.operands[1].dims[0] == 1 && offsets_g > 1;
                     let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
                         positive_u32_dim(m_raw, "M"),
-                        // A bank's matrices from `first` on: the call's groups are its offsets' (`GroupedCall`).
+                        // A bank's matrices from `first` on, or a single matrix shared across `G > 1`
+                        // logical groups (`shared_matrix`): the call's groups are its offsets' (`GroupedCall`).
                         positive_u32_dim(
-                            if first { req.operands[2 + past].dims[0].saturating_sub(1) } else { req.operands[1].dims[0] },
+                            if first || shared_gmm { offsets_g } else { req.operands[1].dims[0] },
                             "G",
                         ),
                         positive_u32_dim(w_n_raw, "N"),
@@ -1639,6 +1664,10 @@ fn build_gemm_plan(
             } else {
                 None
             };
+            let shared_matrix = matches!(kind, GemmKernelKind::GroupedGmm)
+                && !first
+                && req.operands[1].dims[0] == 1
+                && groups > 1;
             Stage4GemmPlan {
                 target_sm,
                 req: GemmPlanRequest {
@@ -1679,6 +1708,7 @@ fn build_gemm_plan(
                 input_tiled_scales,
                 hooks,
                 first,
+                shared_matrix,
                 scatter,
                 deterministic,
             }
@@ -1899,6 +1929,7 @@ fn build_gemm_plan(
                 input_tiled_scales: false,
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
                 first: false,
+                shared_matrix: false,
                 scatter: false,
                 deterministic: false,
             }
@@ -3425,6 +3456,50 @@ mod tests {
         );
         for operand in 3..5 {
             assert!(tgmm.arg_bindings.contains(&KernelArgBinding::Operand(operand)), "tgmm operand {operand} unbound");
+        }
+
+        // Shared-matrix `rime.grouped_gmm`: single `W [1, N, K]` / `[1, K, N]` shared across
+        // `G = offsets.len() - 1 = 4` logical groups with compact `[G, N]` epilogue hook side.
+        let a10 = target(8, 6, false, 101_376, 72, 1);
+        let group_scale_hook = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let mut b = Builder::new(1);
+            let acc = b.lane(0).unwrap();
+            let gs = b.side(HookDtype::F32, Index { group: true, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
+            let y = b.binary(Binary::Mul, acc, gs).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        for tgt in [a10, h100, b300] {
+            for b_kn in [false, true] {
+                let w_dims = if b_kn { vec![1, 128, 64] } else { vec![1, 64, 128] };
+                let (plan_resp, compiled) = plan_and_compile(
+                    COMPOSITE_GROUPED_GMM,
+                    tgt,
+                    vec![
+                        tensor(Dtype::Bf16, &[96, 128], false),
+                        tensor(Dtype::Bf16, &w_dims, false),
+                        tensor(Dtype::S32, &[5], false),
+                        tensor(Dtype::F32, &[4, 64], false),
+                    ],
+                    vec![tensor(Dtype::Bf16, &[96, 64], false)],
+                    vec![
+                        ("b_layout".into(), AttrValue::Str(if b_kn { "kn" } else { "nk" }.into())),
+                        ("output_dtype".into(), AttrValue::Str("bfloat16".into())),
+                        ("hook".into(), AttrValue::Str(group_scale_hook.clone())),
+                    ],
+                    false,
+                );
+                let decoded = Stage4GemmPlan::decode(&plan_resp.backend_config).unwrap();
+                assert!(decoded.shared_matrix && !decoded.first && decoded.req.groups == 4);
+                assert_eq!(Stage4GemmPlan::decode(&decoded.encode().unwrap()).unwrap(), decoded);
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(3)));
+                // Mutually exclusive `first && shared_matrix` is rejected on decode/encode.
+                let mut bad = decoded.clone();
+                bad.first = true;
+                assert!(bad.encode().is_err());
+            }
         }
     }
 
