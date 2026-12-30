@@ -6419,14 +6419,23 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, tile_layout,
     };
     use rime_ptx::codegen::ir::{KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+    use rime_ptx::codegen::legalize::{IsaRequest, legalize_nvidia_request};
 
     let scratch = scratch_root();
     let mut report = Report::default();
 
-    let mut check = |label: &str, sm: TargetSm, ptx_version: (u32, u32), threads: u32, cluster: Option<[u32; 3]>, params: Vec<PtxParam>, reg_decls: Vec<PtxRegDecl>, body: Vec<String>| {
+    let mut check = |label: &str, sm: TargetSm, threads: u32, cluster: Option<[u32; 3]>, uses_tma: bool, params: Vec<PtxParam>, reg_decls: Vec<PtxRegDecl>, body: Vec<String>| {
         if !ptxas_supports_target(version, sm) {
             return;
         }
+        let ptx_version = legalize_nvidia_request(IsaRequest {
+            target_sm: sm, mma_dtype: MmaDType::Bf16, tile_m: 128, tile_n: 128, tile_k: 16,
+            stages: 1, smem_bytes: 0, tmem_columns: 0, threads_per_block: threads,
+            cluster_ctas: cluster.map_or(1, |[x, y, z]| x * y * z), allow_nonportable_cluster: false,
+            uses_tma, uses_mma: false, uses_cta_group_2: cluster.is_some(), uses_clc: false, uses_pdl: false,
+        })
+        .expect("legalize cute cert target")
+        .ptx_version;
         let name = format!("cert_cute_{label}");
         let kernel = PtxKernel {
             name: name.clone(),
@@ -6481,7 +6490,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         emit_vec_global_store(&mut body, CopyAtom::StgVec { bytes: 8 }, "%rd_g", &["%r_b0", "%r_b1"], Some("%p_in"));
         body.push("st.global.f32 [%rd_g], %f_c0; ret;".into());
         check(
-            "sm80", TargetSm::Sm80, (8, 0), 32, None,
+            "sm80", TargetSm::Sm80, 32, None, false,
             vec![PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) }],
             vec![
                 PtxRegDecl::named(PtxType::U64, &["%rd_g", "%rd_s"]),
@@ -6517,7 +6526,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         emit_wgmma_wait(&mut body, 0);
         body.push("st.global.f32 [%rd_out], %f_c0; ret;".into());
         check(
-            "sm90a", TargetSm::Sm90a, (8, 5), 128, None,
+            "sm90a", TargetSm::Sm90a, 128, None, true,
             vec![
                 PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
                 PtxParam { name: "p_tm".into(), kind: PtxParamKind::TensorMap },
@@ -6535,43 +6544,45 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
 
     // 3. Blackwell (sm_100a & sm_103a): separate 1-CTA and 2-CTA kernels with paired `.collector::a::*`
     //    lifecycles, SS/TS/block-scaled `tcgen05.mma`, `tcgen05.{commit,cp,ld,st,wait}`, and 1/2-CTA TMA.
-    for (label, sm, ptx_ver, bs_kind) in [
-        ("sm100a", TargetSm::Sm100a, (8, 8), Tcgen05Kind::Mxf4Nvf4),
-        ("sm103a", TargetSm::Sm103a, (9, 1), Tcgen05Kind::Mxf4Nvf4Block16),
+    for (label, sm, bs_kind) in [
+        ("sm100a", TargetSm::Sm100a, Tcgen05Kind::Mxf4Nvf4),
+        ("sm103a", TargetSm::Sm103a, Tcgen05Kind::Mxf4Nvf4Block16),
     ] {
         let tc1 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 1, 128, 128, 16, false), [1, 1, 1], [1, 1, 1]).unwrap();
         let tc2 = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::Bf16, 2, 256, 128, 16, false), [1, 1, 1], [1, 1, 1]).unwrap();
         let tc_bs = TiledMma::new(MmaAtom::tcgen05(MmaOperandType::NvFp4, 2, 256, 128, 64, true), [1, 1, 1], [1, 1, 1]).unwrap();
+        let bw_params = || vec![
+            PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "p_tm".into(), kind: PtxParamKind::TensorMap },
+        ];
+        let bw_init = |tmem_init: &str, extra: &str| vec![
+            "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
+            "mov.u64 %rd_tm, p_tm; cvta.param.u64 %rd_tm, %rd_tm;".into(),
+            "mov.u64 %rd_s, smem_cute; cvt.u32.u64 %r_sm, %rd_s; mov.u32 %r_bar, %r_sm;".into(),
+            tmem_init.into(),
+            extra.into(),
+            "mov.u32 %r_c0, 0; mov.u32 %r_c1, 0; mov.u32 %r_y1, 1; mov.u32 %r_y2, 2; mov.u32 %r_y3, 3;".into(),
+            "setp.eq.u32 %p_mma, %tid.x, 0; setp.ne.u32 %p_acc, %tid.x, 0;".into(),
+        ];
+        let emit_tc = |body: &mut Vec<String>, tiled, a, scale_tmem, kind, collector| {
+            emit_tcgen05_mma(body, tiled, Tcgen05Operands {
+                pred: Some("%p_mma"), d_tmem: "%r_td", a,
+                b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
+                scale_tmem, kind, collector,
+            });
+        };
 
         // 3a. 1-CTA Blackwell: paired AFill -> AUse -> ALastUse -> ADiscard on cta_group::1 before TS,
         //     plus commit, cp, 32x32b & 16x256b ld/st/wait, and 1-CTA Gather4.
         {
-            let mut body = vec![
-                "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
-                "mov.u64 %rd_tm, p_tm; cvta.param.u64 %rd_tm, %rd_tm;".into(),
-                "mov.u64 %rd_s, smem_cute; cvt.u32.u64 %r_sm, %rd_s; mov.u32 %r_bar, %r_sm;".into(),
-                "mov.b32 %r_td, 0; mov.b32 %r_ta, 0; mov.b32 %r_id, 0;".into(),
-                "mov.b64 %rd_da, 0; mov.b64 %rd_db, 0;".into(),
-                "mov.u32 %r_c0, 0; mov.u32 %r_c1, 0; mov.u32 %r_y1, 1; mov.u32 %r_y2, 2; mov.u32 %r_y3, 3;".into(),
-                "setp.eq.u32 %p_mma, %tid.x, 0; setp.ne.u32 %p_acc, %tid.x, 0;".into(),
-            ];
-            for col in [
-                Tcgen05Collector::AFill,
-                Tcgen05Collector::AUse,
-                Tcgen05Collector::ALastUse,
-                Tcgen05Collector::ADiscard,
-            ] {
-                emit_tcgen05_mma(&mut body, tc1, Tcgen05Operands {
-                    pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
-                    b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-                    scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(col),
-                });
+            let mut body = bw_init(
+                "mov.b32 %r_td, 0; mov.b32 %r_ta, 0; mov.b32 %r_id, 0;",
+                "mov.b64 %rd_da, 0; mov.b64 %rd_db, 0;",
+            );
+            for col in [Tcgen05Collector::AFill, Tcgen05Collector::AUse, Tcgen05Collector::ALastUse, Tcgen05Collector::ADiscard] {
+                emit_tc(&mut body, tc1, Tcgen05A::SmemDesc("%rd_da"), None, Tcgen05Kind::F16, Some(col));
             }
-            emit_tcgen05_mma(&mut body, tc1, Tcgen05Operands {
-                pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::TmemAddr("%r_ta"),
-                b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-                scale_tmem: None, kind: Tcgen05Kind::F16, collector: None,
-            });
+            emit_tc(&mut body, tc1, Tcgen05A::TmemAddr("%r_ta"), None, Tcgen05Kind::F16, None);
             emit_tcgen05_commit(&mut body, 1, Some("%p_mma"), "%r_bar", None);
             emit_tcgen05_cp_32x128b(&mut body, 1, "%r_td", "%rd_da");
             emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &["%r0", "%r1", "%r2", "%r3"], "%r_td");
@@ -6582,11 +6593,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
             emit_tma_copy(&mut body, 2, TmaCopyMode::Gather4 { bar: "%r_bar", cta_group: 1 }, "%r_sm", "%rd_tm", &["%r_c0", "%r_c1", "%r_y1", "%r_y2", "%r_y3"]);
             body.push("st.global.b32 [%rd_out], %r0; ret;".into());
             check(
-                &format!("{label}_g1"), sm, ptx_ver, 128, None,
-                vec![
-                    PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_tm".into(), kind: PtxParamKind::TensorMap },
-                ],
+                &format!("{label}_g1"), sm, 128, None, true, bw_params(),
                 vec![
                     PtxRegDecl::named(PtxType::U64, &["%rd_out", "%rd_tm", "%rd_s"]),
                     PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
@@ -6601,30 +6608,13 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         // 3b. 2-CTA Blackwell cluster: paired AFill -> ALastUse on cta_group::2, block-scaled ADiscard,
         //     multicast commit, 2-CTA cp, and Paired2Cta / Paired2CtaMulticast / Gather4 TMA.
         {
-            let mut body = vec![
-                "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
-                "mov.u64 %rd_tm, p_tm; cvta.param.u64 %rd_tm, %rd_tm;".into(),
-                "mov.u64 %rd_s, smem_cute; cvt.u32.u64 %r_sm, %rd_s; mov.u32 %r_bar, %r_sm;".into(),
-                "mov.b32 %r_td, 0; mov.b32 %r_sfa, 0; mov.b32 %r_sfb, 0; mov.b32 %r_id, 0;".into(),
-                "mov.b64 %rd_da, 0; mov.b64 %rd_db, 0; mov.u16 %rh_mc, 3;".into(),
-                "mov.u32 %r_c0, 0; mov.u32 %r_c1, 0; mov.u32 %r_y1, 1; mov.u32 %r_y2, 2; mov.u32 %r_y3, 3;".into(),
-                "setp.eq.u32 %p_mma, %tid.x, 0; setp.ne.u32 %p_acc, %tid.x, 0;".into(),
-            ];
-            emit_tcgen05_mma(&mut body, tc2, Tcgen05Operands {
-                pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
-                b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-                scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::AFill),
-            });
-            emit_tcgen05_mma(&mut body, tc2, Tcgen05Operands {
-                pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
-                b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-                scale_tmem: None, kind: Tcgen05Kind::F16, collector: Some(Tcgen05Collector::ALastUse),
-            });
-            emit_tcgen05_mma(&mut body, tc_bs, Tcgen05Operands {
-                pred: Some("%p_mma"), d_tmem: "%r_td", a: Tcgen05A::SmemDesc("%rd_da"),
-                b_desc: "%rd_db", idesc_reg: "%r_id", acc_pred: "%p_acc",
-                scale_tmem: Some(("%r_sfa", "%r_sfb")), kind: bs_kind, collector: Some(Tcgen05Collector::ADiscard),
-            });
+            let mut body = bw_init(
+                "mov.b32 %r_td, 0; mov.b32 %r_sfa, 0; mov.b32 %r_sfb, 0; mov.b32 %r_id, 0;",
+                "mov.b64 %rd_da, 0; mov.b64 %rd_db, 0; mov.u16 %rh_mc, 3;",
+            );
+            emit_tc(&mut body, tc2, Tcgen05A::SmemDesc("%rd_da"), None, Tcgen05Kind::F16, Some(Tcgen05Collector::AFill));
+            emit_tc(&mut body, tc2, Tcgen05A::SmemDesc("%rd_da"), None, Tcgen05Kind::F16, Some(Tcgen05Collector::ALastUse));
+            emit_tc(&mut body, tc_bs, Tcgen05A::SmemDesc("%rd_da"), Some(("%r_sfa", "%r_sfb")), bs_kind, Some(Tcgen05Collector::ADiscard));
             emit_tcgen05_commit(&mut body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mc"));
             emit_tcgen05_cp_32x128b(&mut body, 2, "%r_td", "%rd_da");
             emit_tma_copy(&mut body, 2, TmaCopyMode::Load { bar: "%r_bar", cluster: TmaClusterMode::Paired2Cta }, "%r_sm", "%rd_tm", &["%r_c0", "%r_c1"]);
@@ -6632,11 +6622,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
             emit_tma_copy(&mut body, 2, TmaCopyMode::Gather4 { bar: "%r_bar", cta_group: 2 }, "%r_sm", "%rd_tm", &["%r_c0", "%r_c1", "%r_y1", "%r_y2", "%r_y3"]);
             body.push("st.global.u32 [%rd_out], %r_sm; ret;".into());
             check(
-                &format!("{label}_g2"), sm, ptx_ver, 128, Some([2, 1, 1]),
-                vec![
-                    PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                    PtxParam { name: "p_tm".into(), kind: PtxParamKind::TensorMap },
-                ],
+                &format!("{label}_g2"), sm, 128, Some([2, 1, 1]), true, bw_params(),
                 vec![
                     PtxRegDecl::named(PtxType::U64, &["%rd_out", "%rd_tm", "%rd_s"]),
                     PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
@@ -6662,7 +6648,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         emit_mma_sync_atom(&mut body, MmaDType::NvFp4, &["%f0", "%f1", "%f2", "%f3"], &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], &["%r_b0", "%r_b1"], &["%f0", "%f1", "%f2", "%f3"], MmaSyncScale::BlockScaled { sfa: "%r_sfa", sfb: "%r_sfb" });
         body.push("st.global.f32 [%rd_out], %f0; ret;".into());
         check(
-            "sm120a", TargetSm::Sm120a, (8, 8), 32, None,
+            "sm120a", TargetSm::Sm120a, 32, None, false,
             vec![PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) }],
             vec![
                 PtxRegDecl::named(PtxType::U64, &["%rd_out"]),
