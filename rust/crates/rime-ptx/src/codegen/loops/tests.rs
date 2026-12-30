@@ -4037,7 +4037,7 @@ fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses(
 
 #[test]
 fn descending_column_vector_width_preserves_residency_and_predicated_stores() {
-    use crate::codegen::inst::{PtxInst, PtxStmt};
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
 
     // 1. Column-vectorized BF16 fold `[rows, cols]` over `K = 4`: on a 1-SM target (`resident =
     //    2048`), `cols = 256` wants `width = 8`, which gives `16 * 32 = 512 < 2048` threads at
@@ -4046,7 +4046,7 @@ fn descending_column_vector_width_preserves_residency_and_predicated_stores() {
     //    2048`) at `rows = 32` instead of dropping straight to 2-byte scalar `lanes = 1`, while
     //    tiny `rows = 4` (`1024 < 2048`) stays scalar to spread across warps.
     let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm103a facts");
-    facts.sm_count = 1;
+    facts.multiprocessors = 1;
     let one_sm_par = Parallelism::of(&facts).expect("1-SM parallelism");
     let fold_part_for = |rows: u64, cols: u64, k: u64| {
         let in_at = Index::dim(0)

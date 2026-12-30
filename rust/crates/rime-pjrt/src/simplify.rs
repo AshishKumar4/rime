@@ -253,9 +253,11 @@ enum IdentityRewrite {
     Const(Literal, Vec<Value>),
 }
 
-/// Maximum representable non-negative value of a signed integer `Element`.
-fn signed_max(el: Element) -> Option<u64> {
-    (el.class() == Class::Signed).then(|| (1u64 << (el.width() - 1)) - 1)
+/// Reads the integer value of a splat constant `v` when known and integer-typed.
+fn splat_int_val(program: &Program, known: &HashMap<Value, Literal>, v: Value) -> Option<i128> {
+    let lit = known.get(&v)?;
+    let el = program.values[v].element;
+    (lit.splat && el.is_integer()).then(|| Number::read(el, &lit.bytes).integer(el))
 }
 
 /// Evaluates `x <op> rhs` when `x` is a provably non-negative signed integer (`x >= 0`).
@@ -301,19 +303,17 @@ fn record_nonneg(
     let [dst] = node.results[..] else { return };
     let dst_shape = &program.values[dst];
     let dst_el = dst_shape.element;
-    let Some(max_signed) = signed_max(dst_el) else { return };
-    let int_val = |v: Value| {
-        let lit = known.get(&v)?;
-        (lit.splat && program.values[v].element.is_integer())
-            .then(|| Number::read(program.values[v].element, &lit.bytes).integer(program.values[v].element))
-    };
+    if !dst_el.is_signed() {
+        return;
+    }
+    let Some(max_signed) = dst_el.most() else { return };
     let is_nonneg = match (&node.op, &node.operands[..]) {
         (Op::Constant(lit), []) => {
             lit.splat && Number::read(dst_el, &lit.bytes).integer(dst_el) >= 0
         }
         (Op::Iota { dim }, []) => {
             let ext = dst_shape.dims[*dim];
-            ext == 0 || ext - 1 <= max_signed
+            ext == 0 || i128::from(ext - 1) <= max_signed
         }
         (
             Op::Reshape
@@ -340,20 +340,16 @@ fn record_nonneg(
         }
         (Op::Binary(Binary::ShiftRightArithmetic), &[a, _]) => nonneg.contains(&a),
         (Op::Binary(Binary::ShiftRightLogical), &[a, b]) => {
-            nonneg.contains(&a) || int_val(b).is_some_and(|k| k >= 1)
+            nonneg.contains(&a) || splat_int_val(program, known, b).is_some_and(|k| k >= 1)
         }
         (Op::Binary(Binary::Divide), &[a, b]) => {
-            nonneg.contains(&a) && int_val(b).is_some_and(|d| d > 0)
+            nonneg.contains(&a) && splat_int_val(program, known, b).is_some_and(|d| d > 0)
         }
         (Op::Binary(Binary::Remainder), &[a, _]) => nonneg.contains(&a),
-        (Op::Unary(Unary::Popcnt | Unary::LeadingZeros), &[_]) => u64::from(dst_el.width()) <= max_signed,
+        (Op::Unary(Unary::Popcnt | Unary::LeadingZeros), &[_]) => i128::from(dst_el.width()) <= max_signed,
         (Op::Convert, &[src]) => {
             let src_el = program.values[src].element;
-            src_el == Element::Pred
-                || (src_el.class() == Class::Unsigned && src_el.width() < dst_el.width())
-                || (src_el.class() == Class::Signed
-                    && src_el.width() <= dst_el.width()
-                    && nonneg.contains(&src))
+            src_el == Element::Pred || (dst_el.holds(src_el) && (!src_el.is_signed() || nonneg.contains(&src)))
         }
         _ => false,
     };
@@ -377,11 +373,7 @@ fn algebraic_identity(
     let [dst] = node.results[..] else { return None };
     let dst_el = program.values[dst].element;
     let same_space = |orig: Value| hosted.contains(&dst) == hosted.contains(&orig);
-    let int_val = |v: Value| {
-        let lit = known.get(&v)?;
-        (lit.splat && program.values[v].element.is_integer())
-            .then(|| Number::read(program.values[v].element, &lit.bytes).integer(program.values[v].element))
-    };
+    let int_val = |v: Value| splat_int_val(program, known, v);
     let bool_val = |v: Value| {
         let lit = known.get(&v)?;
         (lit.splat && program.values[v].element == Element::Pred).then(|| lit.bytes[0] != 0)
@@ -431,7 +423,7 @@ fn algebraic_identity(
             let truth = matches!(op, Compare::Eq | Compare::Le | Compare::Ge);
             Some(IdentityRewrite::Const(splat_lit(Element::Pred, i64::from(truth)), vec![a]))
         }
-        (Op::Compare(op), &[a, b]) if program.values[a].element.class() == Class::Signed => {
+        (Op::Compare(op), &[a, b]) if program.values[a].element.is_signed() => {
             let truth = if nonneg.contains(&a)
                 && let Some(rhs) = int_val(b)
             {
@@ -3448,6 +3440,7 @@ mod tests {
 
     #[test]
     fn signed_nonneg_dataflow_elides_negative_index_wraparound_and_respects_overflow_bounds() {
+        use crate::fuse::tests::Maker;
         let mut m = Maker::new(95);
         let x = m.param(Element::S32, &[4]);
         let y = m.param(Element::S32, &[4]);
