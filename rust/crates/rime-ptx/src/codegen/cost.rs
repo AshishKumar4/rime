@@ -4379,6 +4379,32 @@ fn causal_wave_chain_tiles(tiles: &[u64], copies_per_tile: u64, wave_slots: u64,
     (sum as f64) / (waves as f64)
 }
 
+/// Relative surviving tile fraction when packing `packed > 1` GQA query heads into one `block_q` tile
+/// under `spans.bits`: all `packed` heads share one key bitmask, so each tile unions `tile_tokens = block_q / packed`
+/// distinct token bitmasks instead of `block_q` (`(1 - (1 - p)^tile_tokens) / (1 - (1 - p)^block_q)` at
+/// `p = block_kv / seq_kv`, reducing identically to `1.0` when unpacked, non-bitmask, or `seq_kv <= block_kv`).
+fn sparse_pack_tile_retention(
+    surface: AttentionCostSurface,
+    packed: u32,
+    tile_tokens: u32,
+    block_q: u32,
+    block_kv: u32,
+    seq_kv: u32,
+) -> f64 {
+    if !surface.has_key_bits || packed <= 1 || tile_tokens >= block_q || block_kv == 0 || seq_kv <= block_kv {
+        return 1.0;
+    }
+    let p = f64::from(block_kv) / f64::from(seq_kv);
+    let log_miss = (-p).ln_1p();
+    let p_unpacked = -(f64::from(block_q) * log_miss).exp_m1();
+    let p_packed = -(f64::from(tile_tokens) * log_miss).exp_m1();
+    if p_unpacked > 0.0 {
+        (p_packed / p_unpacked).clamp(1.0 / f64::from(packed), 1.0)
+    } else {
+        1.0
+    }
+}
+
 fn normalized_decode_plan(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -4588,10 +4614,17 @@ fn attention_work_with_grid_waves(
         let max_t = total.iter().copied().max().unwrap_or(0);
         (total, walked, max_t)
     };
+    let sparse_keep = if is_decode {
+        1.0
+    } else {
+        sparse_pack_tile_retention(surface, packed, tile_tokens, plan.block_q, plan.block_kv, req.seq_kv)
+    };
+    let walked = walked * sparse_keep;
     let longest = if is_decode || persistent_batch_ctas > 0 {
         max_tiles_u64 as f64
     } else {
-        causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, 1)
+        let base = causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, 1);
+        (base * sparse_keep).max(if max_tiles_u64 > 0 { 1.0 } else { 0.0 })
     };
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
@@ -5022,8 +5055,12 @@ fn backward_attention_work_with_grid_waves(
     };
     let gqa_raw = u64::from(gqa_raw_u32);
     let gqa = (gqa_raw / gqa_splits).max(1);
-    let walked = (tiles.iter().sum::<u64>() * gqa_raw) as f64;
-    let longest = causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, gqa);
+    let sparse_keep =
+        sparse_pack_tile_retention(surface, packed, tile_tokens, plan.block_q, plan.block_kv, req.seq_kv);
+    let walked = (tiles.iter().sum::<u64>() * gqa_raw) as f64 * sparse_keep;
+    let has_tiles = tiles.iter().any(|&t| t > 0);
+    let longest = (causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, gqa) * sparse_keep)
+        .max(if has_tiles { 1.0 } else { 0.0 });
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let active_heads = if walks_keys {
@@ -12455,6 +12492,28 @@ mod tests {
         assert!(
             pk_dkv_w.flops < unpk_dkv_w.flops / 4.0,
             "packed dKV at S=16 must walk 1 tile (group=1), not 8 sequential GQA heads"
+        );
+        // At long causal `S=4096` with `spans.bits`, packing 8 heads narrows the per-tile bitmask union
+        // (`128 -> 16` tokens), strictly cutting surviving tile work and quoted seconds over unpacked `gqa_splits=8`.
+        let long_req = AttentionPlanRequest {
+            seq_q: 4096,
+            seq_kv: 4096,
+            mask: AttentionMask::Causal,
+            ..pk_dkv_req
+        };
+        let long_pk_surf = AttentionCostSurface::from_surface(&pk_surf, MmaDType::Bf16, 1);
+        let long_unpk_surf = AttentionCostSurface::from_surface(&pk_surf, MmaDType::Bf16, 8);
+        let t_long_pk = attention_plan_seconds_with_surface(&long_req, &pk_dkv_plan, (1, 1), long_pk_surf, &sm103)
+            .unwrap()
+            .unwrap();
+        let t_long_unpk = attention_plan_seconds_with_surface(&long_req, &unpk_dkv_plan, (1, 1), long_unpk_surf, &sm103)
+            .unwrap()
+            .unwrap();
+        assert!(
+            t_long_pk < t_long_unpk,
+            "bitmask-sparse packed dKV ({:.1} us) must beat unpacked split-8 dKV ({:.1} us)",
+            t_long_pk * 1e6,
+            t_long_unpk * 1e6
         );
         let pk_dkv_entries = attention_launch_entries_with_grid(
             &pk_dkv_req,
