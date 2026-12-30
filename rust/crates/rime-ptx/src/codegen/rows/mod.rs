@@ -9660,9 +9660,10 @@ mod tests {
             emit_mixed_sources_ptx_with_options(mk_spec(64, 256), tbl_opts, b200).unwrap().module.kernels[0].name,
         );
 
-        // Tight-SMEM `want_dweights` boundary (`Sm86`, 256t, `table_rows=25000` leaves exactly one
-        // 1024 B `dweights` tile past the base head): reduction scratch must stay within budget so
-        // `k_tile >= 1` still plans and emits cleanly.
+        // Tight-SMEM `want_dweights` boundary: `Sm86` 256t with `table_rows=25000` leaves exactly
+        // one 1024 B `dweights` tile past the base head; verify exact planning on `sm86` and full
+        // emission + protocol certification on an isomorphic small-trip tight budget (`1408 B`,
+        // `table_rows=8`, `k_tile=1`) so the symbolic protocol audit finishes in milliseconds.
         let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
         let tight_spec = MixedSourcesSpec {
             target_sm: TargetSm::Sm86,
@@ -9678,8 +9679,12 @@ mod tests {
             table_rows: 25_000,
             want_dweights: true,
         };
-        let tight_k = emit_mixed_sources_ptx_with_options(tight_spec, tight_opts, sm86).unwrap();
-        assert!(tight_k.smem_bytes <= sm86.max_smem_bytes);
+        let tight_plan = plan_mixed_sources_with_options(tight_spec, tight_opts, sm86).unwrap();
+        assert!(tight_plan.formal_abi.smem_bytes <= sm86.max_smem_bytes);
+        let small_tight_facts = NvidiaTargetFacts { max_smem_bytes: 1_408, ..sm86 };
+        let small_tight_opts = MixedSourcesOptions { table_rows: 8, ..tight_opts };
+        let tight_k = emit_mixed_sources_ptx_with_options(tight_spec, small_tight_opts, small_tight_facts).unwrap();
+        assert!(tight_k.smem_bytes <= small_tight_facts.max_smem_bytes);
         audit_kernel_ir(&tight_k.module.kernels[0]).unwrap();
 
         // 1. Aligned vector (`v4.f32`/`v2.b32`) vs misaligned-`p_query` (`BufFrom(pad=4)`) scalar
