@@ -12027,13 +12027,23 @@ def codegen.attention.plan.output_delta_resources
                                 pv_k := rows
                               })
                   else
-                    ok (core.result.Result.Ok
-                      {
-                        smem_bytes,
-                        tmem_columns := 0#u32,
-                        threads_per_block := 128#u32,
-                        pv_k := rows
-                      })
+                    if block_q > 64#u32
+                    then
+                      ok (core.result.Result.Ok
+                        {
+                          smem_bytes,
+                          tmem_columns := 0#u32,
+                          threads_per_block := 256#u32,
+                          pv_k := rows
+                        })
+                    else
+                      ok (core.result.Result.Ok
+                        {
+                          smem_bytes,
+                          tmem_columns := 0#u32,
+                          threads_per_block := 128#u32,
+                          pv_k := rows
+                        })
                 | core.ops.control_flow.ControlFlow.Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     codegen.attention.plan.PrefillResources

@@ -14655,6 +14655,108 @@ pub(crate) mod tests {
                 check_tol("Sm90a 128x128 d32 B64 dK", &read_f32s(&res_hq32.buffers[8]), &r_dk32, 3.5e-2);
                 check_tol("Sm90a 128x128 d32 B64 dV", &read_f32s(&res_hq32.buffers[9]), &r_dv32, 3.5e-2);
 
+                // (b2) Hopper `128x128 D=64` split-grad accurate output delta (`256`t, 2 WGs) + one-key backward:
+                //      non-BF16 FP32 `dO` (non-zero low half `dO_lo`) with `O[r] == V[0]` bitwise must yield bitwise
+                //      `D[r] == dP[r, 0]` (`dS == 0` -> exact `dQ == 0`, `dK == 0`) across all 128 rows, plus Ampere
+                //      `sm_80` `128x128` accurate delta at `256` threads (`WarpGrid::of(128, 256).cols == 1`).
+                {
+                    let (sq1, d1) = (128usize, 64usize);
+                    let mut q1 = vec![0.0f32; sq1 * d1];
+                    let mut k1 = vec![0.0f32; d1];
+                    k1[0] = 1.0;
+                    let v1 = hash_bf16(701, d1, 1.0);
+                    let mut o1 = vec![0.0f32; sq1 * d1];
+                    let mut do1 = vec![0.0f32; sq1 * d1];
+                    let mut lse1 = vec![0.0f32; sq1];
+                    let mut ref_d1 = vec![0.0f64; sq1];
+                    let mut ref_dv1 = vec![0.0f64; d1];
+                    let sc1 = 1.0f32;
+                    for r in 0..sq1 {
+                        q1[r * d1] = rbf16(((r % 17) as f32 - 8.0) * 0.125);
+                        lse1[r] = q1[r * d1] * sc1;
+                        for c in 0..d1 {
+                            let vc = v1[c];
+                            o1[r * d1 + c] = vc;
+                            // Deterministic FP32 with non-zero low half (`hi + lo`) to exercise fused split_a_delta.
+                            let raw = (((r * 37 + c * 13 + 7) % 1009) as f32 - 504.0) * 1.137e-3;
+                            do1[r * d1 + c] = raw;
+                            ref_d1[r] += f64::from(raw) * f64::from(vc);
+                            ref_dv1[c] += f64::from(raw);
+                        }
+                    }
+                    let delta_surf = AttentionSurface {
+                        delta: true, delta_products: false, dq_only: true,
+                        split_grads: true, accurate: true, narrow_output: true,
+                        ..AttentionSurface::default()
+                    };
+                    let delta_h_spec = AttentionCodegenSpec {
+                        symbol: "rime_c6_h_delta_acc_sg_128_d64".into(), target_sm: TargetSm::Sm90a,
+                        direction: AttentionDirection::BackwardDkvDq, dtype: MmaDType::Bf16,
+                        block_q: 128, block_kv: 128, head_dim: 64, value_dim: 64, stages: 1,
+                        mask: AttentionMask::Full, gqa_ratio: 1, swizzle: SwizzleMode::B128,
+                        surface: delta_surf, ..hq128_spec.clone()
+                    };
+                    let run_delta1 = |spec: &AttentionCodegenSpec, tag: &str| {
+                        let k = emit_attention_ptx(spec).unwrap_or_else(|e| panic!("{tag} emit: {e}"));
+                        assert_eq!(k.threads_per_block, 256, "{tag} must launch 256 threads for block_q=128");
+                        let res = run_ptx_grid_3d(
+                            &k.ptx_text, [1, 1, 1], 256, k.smem_bytes,
+                            &[
+                                ("ptr_q", ParamVal::Buf(0)), ("ptr_k", ParamVal::Buf(1)), ("ptr_v", ParamVal::Buf(2)),
+                                ("ptr_do", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                                ("ptr_d_row", ParamVal::Buf(6)), ("ptr_dq", ParamVal::Buf(7)),
+                                ("seq_q", ParamVal::U32(sq1 as u32)), ("seq_kv", ParamVal::U32(1)), ("scale_log2e", ParamVal::F32(sc1)),
+                            ],
+                            vec![
+                                bf16_bytes(&q1), bf16_bytes(&k1), bf16_bytes(&v1), f32_bytes(&do1),
+                                f32_bytes(&lse1), vec![0u8; sq1 * 4], bf16_bytes(&o1), vec![0u8; sq1 * 4],
+                            ],
+                        );
+                        let d_out = read_f32s(&res.buffers[7]);
+                        check_tol(tag, &d_out, &ref_d1, 1e-4);
+                        d_out
+                    };
+                    let d_out = run_delta1(&delta_h_spec, "Sm90a 128x128 accurate split_grads delta D");
+
+                    let bwd1_spec = AttentionCodegenSpec {
+                        symbol: "rime_c6_h_128x128_sg_onekey".into(), stages: 2,
+                        surface: AttentionSurface { split_grads: true, ..AttentionSurface::default() },
+                        ..delta_h_spec.clone()
+                    };
+                    let k_b1 = emit_attention_ptx(&bwd1_spec).expect("Hopper 128x128 split_grads one-key bwd emit");
+                    let tma1 = |buf: usize, rows: u32, box_cols: u32, eb: u32| ParamVal::Tma3d {
+                        buf, batches: 1, rows, cols: 64, box_rows: 128, box_cols, elem_bytes: eb,
+                    };
+                    let res_b1 = run_ptx_grid_3d(
+                        &k_b1.ptx_text, [1, 1, 1], 384, k_b1.smem_bytes,
+                        &[
+                            ("tmap_q", tma1(0, sq1 as u32, 64, 2)), ("tmap_k", tma1(1, 1, 64, 2)),
+                            ("tmap_v", tma1(2, 1, 64, 2)), ("tmap_do", tma1(3, sq1 as u32, 32, 4)),
+                            ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                            ("tmap_dq", ParamVal::Writable(Box::new(tma1(7, sq1 as u32, 32, 4)))),
+                            ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
+                            ("seq_q", ParamVal::U32(sq1 as u32)), ("seq_kv", ParamVal::U32(1)), ("scale_log2e", ParamVal::F32(sc1)),
+                        ],
+                        vec![
+                            bf16_bytes(&q1), bf16_bytes(&k1), bf16_bytes(&v1), f32_bytes(&do1),
+                            f32_bytes(&lse1), vec![0u8; sq1 * 4], f32_bytes(&d_out),
+                            vec![0u8; sq1 * d1 * 4], nan_bytes(d1), nan_bytes(d1),
+                        ],
+                    );
+                    let dq1 = read_f32s(&res_b1.buffers[7]);
+                    let dk1 = read_f32s(&res_b1.buffers[8]);
+                    let dv1 = read_f32s(&res_b1.buffers[9]);
+                    assert!(dq1.iter().all(|&x| x == 0.0), "Sm90a 128x128 split_grads one-key dQ must be bitwise 0 (D == dP)");
+                    assert!(dk1.iter().all(|&x| x == 0.0), "Sm90a 128x128 split_grads one-key dK must be bitwise 0 (D == dP)");
+                    check_tol("Sm90a 128x128 split_grads one-key dV", &dv1, &ref_dv1, 1e-3);
+
+                    let delta_a_spec = AttentionCodegenSpec {
+                        symbol: "rime_c6_a80_delta_acc_sg_128_d64".into(), target_sm: TargetSm::Sm80,
+                        swizzle: SwizzleMode::None, ..delta_h_spec
+                    };
+                    run_delta1(&delta_a_spec, "Sm80 128x128 accurate split_grads delta D");
+                }
+
                 // (c) Ampere `sm_80` 64x64 `D=256` & `D=224` (`256`t, 2 col-groups, derived `<=32`-col chunked `dQ`
                 //     slices including `112 = 32+32+32+16` remainder) Causal backward vs FP64.
                 let (sa, hqa, hkva) = (128usize, 2usize, 1usize);

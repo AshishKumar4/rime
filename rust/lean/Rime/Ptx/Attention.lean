@@ -3922,7 +3922,8 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
       match r with
       | .Err _ => True
       | .Ok res => outputDeltaSmem family dtype split accurate block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val ∧
-          res.threads_per_block.val = (if accurate then 128 else 512) ∧ res.tmem_columns.val ≤ 512 ∧
+          128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 512 ∧
+          res.threads_per_block.val % 32 = 0 ∧ res.tmem_columns.val ≤ 512 ∧
           (family = .BlackwellTcgen05Tmem → accurate = true →
             32 ≤ res.tmem_columns.val ∧ (min block_kv.val block_q.val ≤ 512 → min block_kv.val block_q.val ≤ res.tmem_columns.val)) ⦄ := by
   unfold codegen.attention.plan.output_delta_resources
@@ -3934,7 +3935,8 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
       omega
   intro rows hrows
   cases accurate
-  · simp [WP.spec_ok, outputDeltaSmem]
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, outputDeltaSmem]
+    exact ⟨by decide, by decide, by decide, by decide, by decide, fun _ h => nomatch h⟩
   · simp only [↓reduceIte, lift, bind_ok]
     cases hm : U32.checked_mul block_q value_dim with
     | none => simp only [WP.spec_ok]
@@ -3988,18 +3990,19 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
                     simp only [bind_ok, ↓reduceIte]
                     split_ifs with h32 h64 h128 h256
                     · simp only [WP.spec_ok]
-                      exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
+                      exact ⟨hsm, by decide, by decide, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
                     · simp only [WP.spec_ok]
-                      exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
+                      exact ⟨hsm, by decide, by decide, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
                     · simp only [WP.spec_ok]
-                      exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
+                      exact ⟨hsm, by decide, by decide, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
                     · simp only [WP.spec_ok]
-                      exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
+                      exact ⟨hsm, by decide, by decide, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
                     · simp only [WP.spec_ok]
-                      exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun hle => by rw [← hrows] at hle; scalar_tac⟩⟩
+                      exact ⟨hsm, by decide, by decide, by decide, by decide, fun _ => ⟨by decide, fun hle => by rw [← hrows] at hle; scalar_tac⟩⟩
                   all_goals
-                    simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                    exact ⟨hsm, by decide, by decide, fun h => nomatch h⟩
+                    simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+                    split_ifs <;> simp only [WP.spec_ok] <;>
+                      exact ⟨hsm, by decide, by decide, by decide, by decide, fun h => nomatch h⟩
 
 /-- Whether a backward makes at least one gradient (`makes_gradients`), as `makesGradients` has it. -/
 @[step]
@@ -4292,8 +4295,8 @@ private theorem try_prefill_candidate_spec
       | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
       | Ok res =>
         simp only [attn_try_branch_ok, bind_ok]
-        obtain ⟨hsm, hthr, h512, hbw⟩ := hrr
-        apply hchecks res (by rw [← hb]; simpa using hsm) (by cases accurate <;> simp at hthr <;> omega) (by cases accurate <;> simp at hthr <;> omega) h512
+        obtain ⟨hsm, hthr_lo, hthr_hi, hthr_mod, h512, hbw⟩ := hrr
+        apply hchecks res (by rw [← hb]; simpa using hsm) (by omega) (by omega) h512
         intro hb'
         refine ⟨fun hor => ?_, fun _ => by rw [← hb]; simpa using fun ha => (hbw hb' ha).2 (by omega), fun h => absurd h (by decide)⟩
         rcases hor with hno | ha

@@ -1286,9 +1286,15 @@ pub fn output_delta_resources(
     let smem = smem_reserve(smem, 1, 1024)?;
     let smem = smem_reserve_pair(smem, do_bytes, o_bytes)?;
     let smem_bytes = smem.bytes();
-    let tmem_columns = if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-        0
-    } else if rows <= 32 {
+    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return Ok(PrefillResources {
+            smem_bytes,
+            tmem_columns: 0,
+            threads_per_block: if block_q > 64 { 256 } else { 128 },
+            pv_k: rows,
+        });
+    }
+    let tmem_columns = if rows <= 32 {
         32
     } else if rows <= 64 {
         64

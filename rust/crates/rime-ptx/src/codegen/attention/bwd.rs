@@ -10639,33 +10639,6 @@ fn hopper_bwd_overlap_parts(parts: &[(u32, u32)], dtype: MmaDType, swizzle: Swiz
     Some((len0, (len0 - len1) / 2))
 }
 
-/// Emits one complete Hopper SS `wgmma.mma_async` contraction across `k_dim` into `{acc_prefix}0..`, as a group of its
-/// own that the caller waits for where it reads the product or frees its operands, so that products issue back to back.
-#[allow(clippy::too_many_arguments)]
-fn emit_hopper_wgmma_ss(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    (m_rows, (first, n_cols, tile_n), k_dim): (u32, (u32, u32, u32), u32),
-    (a_mn_major, b_mn_major): (bool, bool),
-    (a_swizzle, b_swizzle): (SwizzleMode, SwizzleMode),
-    (a_base_reg, b_base_reg): (&str, &str),
-    acc_prefix: &str,
-    accumulate: bool,
-) {
-    emit_hopper_wgmma_ss_opt(
-        body,
-        dtype,
-        ((m_rows, m_rows), (first, n_cols, tile_n), k_dim),
-        (a_mn_major, b_mn_major),
-        (a_swizzle, b_swizzle),
-        ((a_base_reg, 0), (b_base_reg, 0)),
-        acc_prefix,
-        accumulate,
-        true,
-        (0, 0),
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_hopper_wgmma_ss_opt(
     body: &mut Vec<String>,
@@ -13024,23 +12997,28 @@ fn emit_dp_product(
             let bases: &[(&str, &str)] = if spec.surface.split_grads { &[(LO_HALF, b), (a, b)] } else { &[(a, b)] };
             emit_tcgen05_gemm_issue(body, spec.dtype, m, n, k, false, false, v_swizzle, v_swizzle, bases, dst, "%p_acc_zero", bar_off);
         }
-        // An fp32 gradient's halves' tiles (`halves_tiled`): `a` the first's, `LO_HALF` the second's, whose product comes
-        // first.
-        DpFamily::Wgmma if spec.surface.split_grads => {
-            for (half, accumulate) in [(LO_HALF, false), (a, true)] {
-                emit_hopper_wgmma_ss(body, spec.dtype, (m, (first, len, n), k), (false, false), (v_swizzle, v_swizzle), (half, b), dst, accumulate);
-            }
+        // An fp32 gradient's halves' tiles (`halves_tiled`): `a` is `dO_hi` and `a + half_tile` is `dO_lo`,
+        // fused per K-step via `split_a_delta` to match Hopper backward `dP` accumulation order bitwise.
+        DpFamily::Wgmma => {
+            let half_tile = align_up(spec.dtype.checked_tile_bytes(m * k).unwrap_or(0), 1024);
+            let (wg_q, a_wg_stride) = if m == 128 {
+                (64, 64 * tma_atom_bytes(spec.dtype, v_swizzle, k))
+            } else {
+                (m, 0)
+            };
+            emit_hopper_wgmma_ss_opt(
+                body,
+                spec.dtype,
+                ((wg_q, m), (first, len, n), k),
+                (false, false),
+                (v_swizzle, v_swizzle),
+                ((a, 0), (b, 0)),
+                dst,
+                false,
+                true,
+                (a_wg_stride, 0, spec.surface.split_grads.then_some(half_tile)),
+            );
         }
-        DpFamily::Wgmma => emit_hopper_wgmma_ss(
-            body,
-            spec.dtype,
-            (m, (first, len, n), k),
-            (false, false),
-            (v_swizzle, v_swizzle),
-            (a, b),
-            dst,
-            false,
-        ),
         DpFamily::MmaSync { uses_tma, staged, double_b } => {
             emit_mma_sync_gemm_on(
                 body,
@@ -16332,6 +16310,9 @@ pub(super) fn build_attention_delta_kernel(
         }
         if j == 0 && !blackwell {
             WarpGrid::of(bq, threads).emit(&mut body);
+            if matches!(dp_family, DpFamily::Wgmma) && bq == 128 {
+                body.push("shr.u32 %r_wg_idx, %r_warp, 2;".into());
+            }
         }
         if j == 0 && matches!(dp_family, DpFamily::MmaSync { .. }) {
             emit_mma_sync_lanes(&mut body);
@@ -16436,6 +16417,7 @@ pub(super) fn build_attention_delta_kernel(
                 "%r_dcol", "%r_trow", "%r_at", "%r_step_a", "%r_step_b", "%r_p_off", "%r_swz", "%r_cvt",
                 "%r_lm_arow", "%r_warp_arow", "%r_lm_acol", "%r_lm_n_row", "%r_lm_bcol", "%r_lm_b_row", "%r_lm_hi", "%r_lm_col8_b",
                 "%r_lm_b_krow", "%r_ld_a", "%r_ld_b", "%r_zero", "%r_row_ld", "%r_col_ld", "%r_atom",
+                "%r_wg_idx", "%r_a_wg", "%r_b_wg",
             ]),
             PtxRegDecl::named(PtxType::B32, &["%r_v0", "%r_v1", "%r_v2", "%r_v3", "%r_p0", "%r_p1", "%r_p2", "%r_p3", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_a4", "%r_a5", "%r_a6", "%r_a7", "%r_b0", "%r_b1", "%r_b2", "%r_b3", "%r_b4", "%r_b5", "%r_b6", "%r_b7"]),
             PtxRegDecl::named(PtxType::B16, &["%h_lo", "%h_hi", "%h_p0", "%h_p1", "%h_p2", "%h_p3"]),
