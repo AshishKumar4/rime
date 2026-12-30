@@ -467,8 +467,6 @@ pub struct RowMapPriceOpts {
     pub vec_sides_8: u32,
     /// Count of `col_vector_sides(program, 4)` operands.
     pub vec_sides_4: u32,
-    /// Whether any `col_vector_sides(program, 8)` operand has `Dtype::F32`.
-    pub any_f32_col_side: bool,
 }
 
 /// Summarizes a `rime.row_map` program and outputs for Stage 4 cost ranking and shared
@@ -519,15 +517,13 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
             }
         }
     }
-    let (vec_sides_8, vec_sides_4, any_f32_col_side) = if vectorizable {
-        let s8 = col_vector_sides(program, 8);
-        let s4 = col_vector_sides(program, 4);
-        let any_f32 = s8
-            .iter()
-            .any(|&(s, _)| matches!(program.sides()[usize::from(s)].dtype, Dtype::F32));
-        (s8.len() as u32, s4.len() as u32, any_f32)
+    let (vec_sides_8, vec_sides_4) = if vectorizable {
+        (
+            col_vector_sides(program, 8).len() as u32,
+            col_vector_sides(program, 4).len() as u32,
+        )
     } else {
-        (0, 0, false)
+        (0, 0)
     };
     RowMapPriceOpts {
         io_bytes,
@@ -540,7 +536,6 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
         has_parted_gt1,
         vec_sides_8,
         vec_sides_4,
-        any_f32_col_side,
     }
 }
 
@@ -556,9 +551,9 @@ pub(crate) fn row_map_vec_width_and_regs(
         return (1, scalar_regs);
     }
     let per_thread = target_thread_reg_budget(threads, facts);
-    // `col_vector_sides` allocates 4 slots per F32 side (`4 * 4 = 16 B` at `v = 4`), so cap to
-    // `v = 4` whenever any F32 vector side or F32 output is present.
-    let start_v = if opts.max_out_bytes == 4 || opts.any_f32_col_side { 4 } else { 8 };
+    // `emit_load_row_col_vector_sides` reloads F32 sides every 4 elements in the same 4 `%hkv`
+    // registers, so BF16/F16 outputs keep `v = 8` (128-bit stores) alongside F32 sides.
+    let start_v = if opts.max_out_bytes == 4 { 4 } else { 8 };
     let mut v = start_v;
     while v >= 4 {
         let side_count = if v == 8 { opts.vec_sides_8 } else { opts.vec_sides_4 };
@@ -701,27 +696,25 @@ pub fn emit_row_map_ptx_with_facts(
         body.push(format!("mul.wide.u32 %rd_col, %r_tid, {vlen};"));
         body.push("L_rm_vec: setp.ge.u64 %p_done, %rd_col, %rd_vlim; @%p_done bra L_rm_vec_end;".into());
         body.push("cvt.u32.u64 %r_col, %rd_col;".into());
-        if !vec_sides.is_empty() {
-            emit_load_row_col_vector_sides(
-                &mut body,
-                program,
-                RowHookRole::Cotangent,
-                "%r_row",
-                "%r_col",
-                "%r_rows",
-                "%r_cols",
-                spec.accurate,
-                &vec_sides,
-                0,
-                "RM",
-            );
-        }
         for e in 0..vlen {
             if e == 0 {
                 body.push("mov.u32 %r_ce, %r_col;".into());
             } else {
                 body.push(format!("add.u32 %r_ce, %r_col, {e};"));
             }
+            emit_load_row_col_vector_sides(
+                &mut body,
+                program,
+                RowHookRole::Cotangent,
+                "%r_row",
+                "%r_ce",
+                "%r_rows",
+                "%r_cols",
+                spec.accurate,
+                &vec_sides,
+                e,
+                "RM",
+            );
             let out_regs = emit_program_where_preloaded(
                 &mut body,
                 program,

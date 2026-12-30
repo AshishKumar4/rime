@@ -7867,38 +7867,44 @@ mod tests {
         //    proves 128-bit `v4` loads for `%hkvp` (8x BF16) and 4-elem-reloaded `%hkv` (2x4 F32
         //    without cross-side aliasing), both 16B-aligned and unaligned side pointers.
         {
-            let mut ep_b = Builder::new();
-            let ypre = ep_b.lane(Kind::F32).unwrap();
-            let es_bf16 = ep_b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
-            let es_f32 = ep_b.side(Dtype::F32, Index::ELEMENT).unwrap();
-            let e_sum = ep_b.binary(Binary::Add, ypre, es_bf16).unwrap();
-            let e_out = ep_b.binary(Binary::Mul, e_sum, es_f32).unwrap();
-            ep_b.output(e_out, Dtype::F32).unwrap();
+            let mut ep_b = HBuild::new(1);
+            let ypre = ep_b.lane(0).unwrap();
+            let es_bf16 = ep_b.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let es_f32 = ep_b.side(HDt::F32, HIdx::ELEMENT).unwrap();
+            let e_sum = ep_b.binary(HBin::Add, ypre, es_bf16).unwrap();
+            let e_out = ep_b.binary(HBin::Mul, e_sum, es_f32).unwrap();
+            ep_b.output(e_out, HDt::F32).unwrap();
             let ep_prog = ep_b.finish().unwrap();
 
-            let mut cot_b = Builder::new();
-            let dx_l = cot_b.lane(Kind::F32).unwrap();
-            let cs_bf16 = cot_b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
-            let cs_f32_a = cot_b.side(Dtype::F32, Index::ELEMENT).unwrap();
-            let cs_f32_b = cot_b.side(Dtype::F32, Index::ELEMENT).unwrap();
-            let c0 = cot_b.binary(Binary::Add, dx_l, cs_bf16).unwrap();
-            let c1 = cot_b.binary(Binary::Mul, cs_f32_a, cs_f32_b).unwrap();
-            let c_out = cot_b.binary(Binary::Add, c0, c1).unwrap();
-            cot_b.output(c_out, Dtype::F32).unwrap();
+            let mut cot_b = HBuild::new(1);
+            let dx_l = cot_b.lane(0).unwrap();
+            let cs_bf16 = cot_b.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let cs_f32_a = cot_b.side(HDt::F32, HIdx::ELEMENT).unwrap();
+            let cs_f32_b = cot_b.side(HDt::F32, HIdx::ELEMENT).unwrap();
+            let c0 = cot_b.binary(HBin::Add, dx_l, cs_bf16).unwrap();
+            let c1 = cot_b.binary(HBin::Mul, cs_f32_a, cs_f32_b).unwrap();
+            let c_out = cot_b.binary(HBin::Add, c0, c1).unwrap();
+            cot_b.output(c_out, HDt::F32).unwrap();
             let cot_prog = cot_b.finish().unwrap();
 
-            let has_v4_side = |k: &GeneratedKernel, prefix: &str| {
+            let has_v4_side = |k: &crate::codegen::ir::GeneratedKernel, want_ty: crate::codegen::ir::PtxType, prefix: &str| {
                 k.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
                     matches!(
                         s,
                         crate::codegen::inst::PtxStmt::Op {
                             inst: crate::codegen::inst::PtxInst::Load {
                                 space: crate::codegen::inst::Space::Global,
+                                ty,
                                 dst,
                                 ..
                             },
                             ..
-                        } if dst.len() == 4 && dst[0].as_str().starts_with(prefix)
+                        } if *ty == want_ty
+                            && dst.len() == 4
+                            && dst[0]
+                                .as_str()
+                                .strip_prefix(prefix)
+                                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
                     )
                 })
             };
@@ -7916,8 +7922,16 @@ mod tests {
             };
             let k_fwd = emit_row_norm_fwd_ptx_with_operands(stream_spec, fwd_ops, facts).unwrap();
             let k_bwd = emit_row_norm_bwd_ptx_with_operands(stream_spec, bwd_ops, facts).unwrap();
-            assert!(has_v4_side(&k_fwd, "%hkvp") && has_v4_side(&k_fwd, "%hkv"), "fwd must emit v4 hook side loads");
-            assert!(has_v4_side(&k_bwd, "%hkvp") && has_v4_side(&k_bwd, "%hkv"), "bwd must emit v4 hook side loads");
+            assert!(
+                has_v4_side(&k_fwd, crate::codegen::ir::PtxType::B32, "%hkvp")
+                    && has_v4_side(&k_fwd, crate::codegen::ir::PtxType::F32, "%hkv"),
+                "fwd must emit both v4.b32 %hkvp and v4.f32 %hkv hook side loads"
+            );
+            assert!(
+                has_v4_side(&k_bwd, crate::codegen::ir::PtxType::B32, "%hkvp")
+                    && has_v4_side(&k_bwd, crate::codegen::ir::PtxType::F32, "%hkv"),
+                "bwd must emit both v4.b32 %hkvp and v4.f32 %hkv hook side loads"
+            );
 
             let (rows, cols) = (1usize, 2064usize);
             let x_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.11).sin()).collect::<Vec<_>>());
