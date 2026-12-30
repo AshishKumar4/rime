@@ -19848,6 +19848,149 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn blackwell_2cta_mn_tgmm_paired_interior_and_ragged_tails() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
+        // Multi-group ragged 2-CTA MN-major TGMM on 1 cluster (2 SMs, 2 stages): exercises
+        // direct `.cta_group::2.shared::cluster` paired TMA on all full interior stages plus
+        // tail-only local `tmad_bars` + peer `pfull_bars` zeroing across stage wraps, empty
+        // groups, aligned groups, and repeated partial tails on both stage slots.
+        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        facts.multiprocessors = 2;
+        let (groups, n_dim, k_dim) = (5usize, 256usize, 128usize);
+        // Group 0: 96 (1 full + 32 tail on slot 1)
+        // Group 1: 0 (empty)
+        // Group 2: 128 (2 full, no tail)
+        // Group 3: 80 (1 full + 16 tail on slot 1 -> flips tail parity on slot 1)
+        // Group 4: 20 (20 tail on slot 0 -> exercises slot 0 tail)
+        let offsets: [u32; 6] = [0, 96, 96, 224, 304, 324];
+        let m_tok = *offsets.last().unwrap() as usize;
+        let dy: Vec<f32> = (0..m_tok * n_dim)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.0625)))
+            .collect();
+        let x: Vec<f32> = (0..m_tok * k_dim)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.0625)))
+            .collect();
+        let spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: m_tok as u32,
+                n: n_dim as u32,
+                k: k_dim as u32,
+                groups: groups as u32,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accumulate: false,
+                accurate: false,
+                tiled_scales: false,
+                requested_tile_m: 256,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 2,
+                requested_splits: 1,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
+        assert_eq!(kern.formal_abi.required_cluster, [2, 1, 1]);
+        {
+            use crate::codegen::inst::{PtxInst, PtxStmt};
+            let stmts = kern.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: true, .. }, .. }
+                )),
+                "paired-interior 2-CTA TGMM must emit typed cta_group::2 paired TMA loads",
+            );
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: false, .. }, .. }
+                )),
+                "paired-interior 2-CTA TGMM must emit typed local TMA loads for partial tails",
+            );
+            assert_eq!(
+                stmts
+                    .iter()
+                    .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MapaCluster { bits64: true, .. }, .. }))
+                    .count(),
+                2,
+                "paired-interior 2-CTA TGMM must have only tail-zeroer + epilogue 64-bit cluster maps (no MMA peer relay)",
+            );
+        }
+        let tma_param = |name: &str, buf: usize, cols: usize| {
+            let idx = kern.module.kernels[0].params.iter().position(|p| p.name == name).unwrap();
+            let exp = kern
+                .formal_abi
+                .tma_expectations
+                .iter()
+                .find(|e| usize::from(e.param_index) == idx)
+                .unwrap();
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: m_tok as u32,
+                    cols: cols as u32,
+                    box_rows: exp.box_dim[1],
+                    box_cols: exp.box_dim[0],
+                    elem_bytes: 2,
+                }),
+                exp.swizzle,
+            )
+        };
+        let params = [
+            ("tmap_a", tma_param("tmap_a", 0, n_dim)), ("tmap_b", tma_param("tmap_b", 1, k_dim)),
+            ("p_offsets", ParamVal::Buf(2)), ("p_dw", ParamVal::Buf(3)),
+            ("p_groups", ParamVal::U32(groups as u32)), ("p_n", ParamVal::U32(n_dim as u32)),
+            ("p_k", ParamVal::U32(k_dim as u32)), ("p_m_tok", ParamVal::U32(m_tok as u32)),
+            ("p_m_src", ParamVal::U32(m_tok as u32)),
+        ];
+        let res = run_ptx_grid(
+            &kern.ptx_text,
+            [2, 1],
+            kern.threads_per_block,
+            kern.smem_bytes,
+            &params,
+            vec![
+                bf16_bytes(&dy),
+                bf16_bytes(&x),
+                offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                vec![0u8; groups * n_dim * k_dim * 4],
+            ],
+        );
+        let got = read_f32s(&res.buffers[3]);
+        for g in 0..groups {
+            let s0 = offsets[g] as usize;
+            let s1 = offsets[g + 1] as usize;
+            for r in [0usize, 15, 127, 128, 191, 255] {
+                for c in [0usize, 7, 63, 64, 95, 127] {
+                    let want: f64 = (s0..s1)
+                        .map(|t| dy[t * n_dim + r] as f64 * x[t * k_dim + c] as f64)
+                        .sum();
+                    let gv = got[(g * n_dim + r) * k_dim + c] as f64;
+                    assert!(
+                        (gv - want).abs() <= 1e-2 * want.abs().max(1.0),
+                        "2-CTA paired-interior TGMM mismatch g={g} ({r},{c}): got {gv} want {want}",
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
