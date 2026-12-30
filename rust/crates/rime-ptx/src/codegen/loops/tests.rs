@@ -2195,14 +2195,20 @@ fn radix_sort_keys_descending_and_stability() {
             )
             .expect("Stage 2 from=1 reference");
             // Key-only SMEM: `2048 * 8 = 16,384 B` (vs `2048 * 12 + 16384 = 40,960 B` staged!),
-            // and starting at `k = 2 * from = 128` skips all 21 intra-run compare-exchange layers.
+            // and starting at `k = 2 * from = 128` skips all 21 intra-run compare-exchange layers
+            // (18 register layers * 8 + 3 warp-shuffle layers * 16 = 192 `min.u64` ops, and 3 * 16 * 2
+            // = 96 `shfl.sync` B64 halves at `steps = 16`).
             assert_eq!(k_stage2.formal_abi.smem_bytes, 16_384);
-            assert!(
-                count_ptx_ops(&k_stage2) < count_ptx_ops(&k_stage2_from1) * 75 / 100,
-                "from=64 Stage-2 merge must skip intra-run layers: from=64 has {} ops vs from=1 {} ops",
-                count_ptx_ops(&k_stage2),
-                count_ptx_ops(&k_stage2_from1),
-            );
+            let steps_s2 = 2048 / usize::from(k_stage2.formal_abi.required_block[0] as u16);
+            assert_eq!(steps_s2, 16);
+            let min_from1 = count_scalar_ops(&k_stage2_from1, |op| op == crate::codegen::inst::ScalarOp::MinU64);
+            let min_from64 = count_scalar_ops(&k_stage2, |op| op == crate::codegen::inst::ScalarOp::MinU64);
+            assert_eq!(min_from1 - min_from64, 18 * (steps_s2 / 2) + 3 * steps_s2);
+            let shfl_ops = |k: &GeneratedKernel| {
+                count_ptx_stmts(k, |s| matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::Shfl { .. }, .. }))
+            };
+            assert_eq!(shfl_ops(&k_stage2_from1) - shfl_ops(&k_stage2), 3 * steps_s2 * 2);
+            assert!(count_ptx_ops(&k_stage2) < count_ptx_ops(&k_stage2_from1));
             // Emulator stability + partial-tail (`1300 = 20 * 64 + 20`) check on pre-sorted 64-runs.
             let (mut s2_k, mut s2_v, mut s2_p, mut w2_k, mut w2_v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for line in 0..2usize {
@@ -4139,20 +4145,17 @@ fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses(
     );
 }
 
+fn count_ptx_stmts(k: &GeneratedKernel, pred: impl Fn(&crate::codegen::inst::PtxStmt) -> bool) -> usize {
+    k.module.kernels[0].body.stmts().expect("parse PTX").iter().filter(|s| pred(s)).count()
+}
+
 fn count_ptx_ops(k: &GeneratedKernel) -> usize {
-    k.module.kernels[0]
-        .body
-        .stmts()
-        .expect("parse PTX")
-        .iter()
-        .filter(|s| matches!(s, crate::codegen::inst::PtxStmt::Op { .. }))
-        .count()
+    count_ptx_stmts(k, |s| matches!(s, crate::codegen::inst::PtxStmt::Op { .. }))
 }
 
 fn count_scalar_ops(k: &GeneratedKernel, pred: impl Fn(crate::codegen::inst::ScalarOp) -> bool) -> usize {
     use crate::codegen::inst::{PtxInst, PtxStmt};
-    let stmts = k.module.kernels[0].body.stmts().expect("parse PTX");
-    stmts.iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op))).count()
+    count_ptx_stmts(k, |s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op)))
 }
 
 #[test]
