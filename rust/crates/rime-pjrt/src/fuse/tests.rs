@@ -13004,6 +13004,593 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
 }
 
 #[test]
+fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
+    let f32_vals = |bytes: &[u8]| -> Vec<f32> {
+        bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    };
+
+    // 1. Uneven `replica_groups` (`[[0, 1, 2], [3, -1, -1]]`) on `stablehlo.all_reduce`:
+    //    both cross-replica (`4x1`) and flattened global IDs (`1x4`, `channel_id = 1`) execute
+    //    identically on device vs interpreter, with rank 3 passing through untouched.
+    for (label, attrs, replicas, partitions) in [
+        (
+            "cross_replica",
+            "replica_groups = dense<[[0, 1, 2], [3, -1, -1]]> : tensor<2x3xi64>",
+            4,
+            1,
+        ),
+        (
+            "global_ids",
+            "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, replica_groups = dense<[[0, 1, 2], [3, -1, -1]]> : tensor<2x3xi64>, use_global_device_ids",
+            1,
+            4,
+        ),
+    ] {
+        let mlir = format!(
+            r#""builtin.module"() ({{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<2xf32>) -> tensor<2xf32>}}> ({{
+              ^bb0(%x: tensor<2xf32>):
+                %r = "stablehlo.all_reduce"(%x) <{{{attrs}}}> ({{
+                ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                  %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                  "stablehlo.return"(%s) : (tensor<f32>) -> ()
+                }}) : (tensor<2xf32>) -> tensor<2xf32>
+                "func.return"(%r) : (tensor<2xf32>) -> ()
+              }}) : () -> ()
+            }}) {{mhlo.num_partitions = {partitions} : i32, mhlo.num_replicas = {replicas} : i32}} : () -> ()"#
+        );
+        let prog = Program::read(mlir.as_bytes()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(prog.unknown().is_empty(), "{label}: {:?}", prog.unknown());
+        let opts = Options { replicas, partitions, ..Options::default() };
+        let target = Target { device: Some(B200), devices: vec![0, 1, 2, 3], ..Target::default() };
+        let compiled = compile(prog.clone(), &opts, &target).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let host = compile(prog, &opts, &Target { devices: vec![0, 1, 2, 3], ..Target::default() })
+            .unwrap_or_else(|e| panic!("{label} host: {e}"));
+        let inputs: Held = (0..4usize)
+            .map(|d| {
+                let base = (d + 1) as f32;
+                vec![[base, base * 10.0].into_iter().flat_map(f32::to_le_bytes).collect()]
+            })
+            .collect();
+        let found = run(&compiled, &inputs);
+        let wanted = run(&host, &inputs);
+        assert_eq!(found, wanted, "{label}: device vs interpreter mismatch");
+        for (rank, out) in found.iter().enumerate().take(3) {
+            assert_eq!(f32_vals(&out[0]), vec![6.0, 60.0], "{label} rank {rank}");
+        }
+        assert_eq!(f32_vals(&found[3][0]), vec![4.0, 40.0], "{label} singleton rank 3");
+    }
+    // Uneven `all_gather` still refuses as Unimplemented; all-`-1` empty row rejects as InvalidArgument.
+    let uneven_ag = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> tensor<6xf32>}> ({
+      ^bb0(%x: tensor<2xf32>):
+        %g = "stablehlo.all_gather"(%x) <{
+          all_gather_dim = 0 : i64,
+          replica_groups = dense<[[0, 1, 2], [3, -1, -1]]> : tensor<2x3xi64>
+        }> : (tensor<2xf32>) -> tensor<6xf32>
+        "func.return"(%g) : (tensor<6xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 4 : i32} : () -> ()"#;
+    assert_eq!(Program::read(uneven_ag.as_bytes()).unwrap_err().code, crate::Code::Unimplemented);
+    let empty_row_ar = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>):
+        %r = "stablehlo.all_reduce"(%x) <{
+          replica_groups = dense<[[0, 1], [-1, -1]]> : tensor<2x2xi64>
+        }> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<2xf32>) -> tensor<2xf32>
+        "func.return"(%r) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
+    assert_eq!(Program::read(empty_row_ar.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+
+    // 2. Device-to-device `stablehlo.send`/`stablehlo.recv`:
+    //    (a) 4-partition ring (`channel = 1`, compute overlapped between send and recv) +
+    //        LIFO-chained partial-target multi-tensor pair (`channel = 2, 3`, untargeted ranks zeroed).
+    let d2d_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>, tensor<2xf32>)}> ({
+      ^bb0(%x: tensor<2xf32>, %y: tensor<2xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %t1 = "stablehlo.send"(%x, %t0) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 2], [2, 3], [3, 0]]> : tensor<4x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %local = "stablehlo.add"(%x, %y) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+        %r1:2 = "stablehlo.recv"(%t1) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 2], [2, 3], [3, 0]]> : tensor<4x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        %out0 = "stablehlo.add"(%r1#0, %local) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+        %t3 = "stablehlo.send"(%x, %y, %r1#1) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 2], [1, 3]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %t4 = "stablehlo.send"(%y, %t3) <{
+          channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[3, 1]]> : tensor<1x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %r3:2 = "stablehlo.recv"(%t4) <{
+          channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[3, 1]]> : tensor<1x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        %r2:3 = "stablehlo.recv"(%r3#1) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 2], [1, 3]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, tensor<2xf32>, !stablehlo.token)
+        %out1 = "stablehlo.add"(%r2#0, %r2#1) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+        "func.return"(%out0, %out1, %r3#0) : (tensor<2xf32>, tensor<2xf32>, tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let d2d_prog = Program::read(d2d_mlir.as_bytes()).expect("read d2d send/recv");
+    assert!(d2d_prog.unknown().is_empty(), "d2d send/recv must lower cleanly: {:?}", d2d_prog.unknown());
+    let d2d_opts = Options { replicas: 1, partitions: 4, ..Options::default() };
+    let d2d_dev = compile(
+        d2d_prog.clone(),
+        &d2d_opts,
+        &Target { device: Some(B200), devices: vec![0, 1, 2, 3], ..Target::default() },
+    )
+    .expect("compile d2d send/recv");
+    let d2d_host = compile(
+        d2d_prog,
+        &d2d_opts,
+        &Target { devices: vec![0, 1, 2, 3], ..Target::default() },
+    )
+    .expect("compile d2d host");
+    let d2d_in: Held = (0..4usize)
+        .map(|d| {
+            let x = [(d + 1) as f32, (d + 1) as f32 * 2.0];
+            let y = [10.0 * (d + 1) as f32, 20.0 * (d + 1) as f32];
+            vec![
+                x.into_iter().flat_map(f32::to_le_bytes).collect(),
+                y.into_iter().flat_map(f32::to_le_bytes).collect(),
+            ]
+        })
+        .collect();
+    let d2d_found = run(&d2d_dev, &d2d_in);
+    let d2d_wanted = run(&d2d_host, &d2d_in);
+    assert_eq!(d2d_found, d2d_wanted);
+    // Ring: rank 0 receives from rank 3 (`x3=[4,8]`) + local (`x0+y0=[11,22]`) = `[15, 30]`.
+    assert_eq!(f32_vals(&d2d_found[0][0]), vec![15.0, 30.0]);
+    // Partial ch=2 (`0->2, 1->3`): rank 0 & 1 receive zeros, rank 2 gets `x0+y0=[11,22]`.
+    assert_eq!(f32_vals(&d2d_found[0][1]), vec![0.0, 0.0]);
+    assert_eq!(f32_vals(&d2d_found[2][1]), vec![11.0, 22.0]);
+    // Partial ch=3 (`3->1`): only rank 1 gets `y3=[40,80]`, others get zeros.
+    assert_eq!(f32_vals(&d2d_found[1][2]), vec![40.0, 80.0]);
+    assert_eq!(f32_vals(&d2d_found[0][2]), vec![0.0, 0.0]);
+
+    // (b) Cross-replica `channel_id = 0` (`2x2` replicas x partitions) + negative checks
+    //     (wrong `channel_type = 2`, mismatched pairs, and sandwiched host fence).
+    let xrep_d2d = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %t1 = "stablehlo.send"(%x, %t0) <{
+          channel_handle = #stablehlo.channel_handle<handle = 0, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %ry:2 = "stablehlo.recv"(%t1) <{
+          channel_handle = #stablehlo.channel_handle<handle = 0, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        "func.return"(%ry#0) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
+    let xrep_prog = Program::read(xrep_d2d.as_bytes()).expect("read cross-replica d2d");
+    assert!(xrep_prog.unknown().is_empty());
+    let xrep_opts = Options { replicas: 2, partitions: 2, ..Options::default() };
+    let xrep_dev = compile(
+        xrep_prog,
+        &xrep_opts,
+        &Target { device: Some(B200), devices: vec![0, 1, 2, 3], ..Target::default() },
+    )
+    .expect("compile cross-replica d2d");
+    let xrep_in: Held = (0..4usize)
+        .map(|d| vec![[(d + 1) as f32, (d + 10) as f32].into_iter().flat_map(f32::to_le_bytes).collect()])
+        .collect();
+    let xrep_out = run(&xrep_dev, &xrep_in);
+    // Replica 0 <-> Replica 1 within each partition: 0<->2 and 1<->3.
+    assert_eq!(f32_vals(&xrep_out[0][0]), vec![3.0, 12.0]);
+    assert_eq!(f32_vals(&xrep_out[1][0]), vec![4.0, 13.0]);
+    assert_eq!(f32_vals(&xrep_out[2][0]), vec![1.0, 10.0]);
+    assert_eq!(f32_vals(&xrep_out[3][0]), vec![2.0, 11.0]);
+
+    let bad_type = xrep_d2d.replace("type = 1", "type = 2");
+    assert_eq!(Program::read(bad_type.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+    let sandwiched_fence = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %t1 = "stablehlo.send"(%x, %t0) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %th = "stablehlo.send"(%x, %t1) <{
+          channel_handle = #stablehlo.channel_handle<handle = 9, type = 2>,
+          is_host_transfer = true
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %ry:2 = "stablehlo.recv"(%th) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        "func.return"(%ry#0) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let fence_prog = Program::read(sandwiched_fence.as_bytes()).expect("sandwiched fence parses");
+    assert!(!fence_prog.unknown().is_empty(), "sandwiched host transfer must block lowering");
+
+    // (c) Nested `Case` capturing `send_tok_out` must block moving `send` across it.
+    let case_capture_send = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>, tensor<i1>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>, %p: tensor<i1>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %t1 = "stablehlo.send"(%x, %t0) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %t_mid = "stablehlo.if"(%p) ({
+          %th = "stablehlo.send"(%x, %t1) <{
+            channel_handle = #stablehlo.channel_handle<handle = 9, type = 2>,
+            is_host_transfer = true
+          }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+          "stablehlo.return"(%th) : (!stablehlo.token) -> ()
+        }, {
+          "stablehlo.return"(%t1) : (!stablehlo.token) -> ()
+        }) : (tensor<i1>) -> !stablehlo.token
+        %ry:2 = "stablehlo.recv"(%t_mid) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        "func.return"(%ry#0) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let case_prog = Program::read(case_capture_send.as_bytes()).expect("case-capture send parses");
+    assert!(!case_prog.unknown().is_empty(), "Case capturing send_tok_out must block lowering");
+
+    let d2d_2p_module = |body: &str| -> String {
+        format!(
+            "\"builtin.module\"() ({{\n\
+               \"func.func\"() <{{sym_name = \"main\", function_type = (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>}}> ({{\n\
+               ^bb0(%x: tensor<2xf32>, %z: tensor<2xf32>):\n\
+                 %t0 = \"stablehlo.create_token\"() : () -> !stablehlo.token\n\
+                 %t1 = \"stablehlo.send\"(%x, %t0) <{{\n\
+                   channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,\n\
+                   is_host_transfer = false,\n\
+                   source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>\n\
+                 }}> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token\n\
+                 {body}\n\
+               }}) : () -> ()\n\
+             }}) {{mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+        )
+    };
+    let count_2p_perms = |label: &str, body: &str| -> usize {
+        let mlir = d2d_2p_module(body);
+        let prog = Program::read(mlir.as_bytes()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(prog.unknown().is_empty(), "{label}: {:?}", prog.unknown());
+        let opts = Options { replicas: 1, partitions: 2, ..Options::default() };
+        let dev = compile(
+            prog,
+            &opts,
+            &Target { device: Some(B200), devices: vec![0, 1], ..Target::default() },
+        )
+        .unwrap_or_else(|e| panic!("{label} compile: {e}"));
+        dev.steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::Permute(_))))
+            .count()
+    };
+
+    // (d) Token-only live `recv` (unused data, live output token feeding host send) keeps the
+    //     exchange alive, and two identical permutations separated by a host token fence stay
+    //     distinct (never merged across the host callback by `Frame::join`).
+    assert_eq!(
+        count_2p_perms(
+            "token-fenced permutations",
+            r#"%rd1:2 = "stablehlo.recv"(%t1) <{
+              channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+            %t3 = "stablehlo.send"(%z, %rd1#1) <{
+              channel_handle = #stablehlo.channel_handle<handle = 7, type = 2>,
+              is_host_transfer = true
+            }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+            %t4 = "stablehlo.send"(%z, %t3) <{
+              channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+            %rd2:2 = "stablehlo.recv"(%t4) <{
+              channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+            "func.return"(%rd2#0) : (tensor<2xf32>) -> ()"#,
+        ),
+        2,
+        "token-only live recv must stay alive and host-separated identical permutations must not merge",
+    );
+
+    // (e) `AtRecv(false)` with an independent `optimization_barrier` between `send(x, t0) -> t1`
+    //     and `recv(t1) -> (y, t2)` must eliminate the `t1` self-edge with valid SSA, AND
+    //     `AtRecv(true)` with `t1 = send; j = after_all(t1); (dead, t2) = recv(j); host_send(z, j)`
+    //     must preserve the transitive token frontier so `drop_unused` keeps the Exchange alive.
+    assert_eq!(
+        count_2p_perms(
+            "barrier+frontier d2d",
+            r#"%bx = "stablehlo.optimization_barrier"(%x) : (tensor<2xf32>) -> tensor<2xf32>
+            %re1:2 = "stablehlo.recv"(%t1) <{
+              channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+            %t3 = "stablehlo.send"(%bx, %re1#1) <{
+              channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+            %j = "stablehlo.after_all"(%t3) : (!stablehlo.token) -> !stablehlo.token
+            %re2:2 = "stablehlo.recv"(%j) <{
+              channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+            %th = "stablehlo.send"(%z, %j) <{
+              channel_handle = #stablehlo.channel_handle<handle = 8, type = 2>,
+              is_host_transfer = true
+            }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+            "func.return"(%re1#0) : (tensor<2xf32>) -> ()"#,
+        ),
+        2,
+        "both barrier-separated AtRecv and transitive-frontier Exchange must survive",
+    );
+
+    // (f) LIFO inner-pair token frontier: `t1 = sendA(t0); t2 = sendB(t1); (_, t3) = recvB(t2);
+    //     (dead, t4) = recvA(t3); host_send(z, t3)` must keep BOTH ExchangeB AND dead-data ExchangeA.
+    assert_eq!(
+        count_2p_perms(
+            "lifo inner-pair frontier",
+            r#"%t2 = "stablehlo.send"(%z, %t1) <{
+              channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+            %rf1:2 = "stablehlo.recv"(%t2) <{
+              channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+            %rf2:2 = "stablehlo.recv"(%rf1#1) <{
+              channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+              is_host_transfer = false,
+              source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+            }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+            %th = "stablehlo.send"(%z, %rf1#1) <{
+              channel_handle = #stablehlo.channel_handle<handle = 9, type = 2>,
+              is_host_transfer = true
+            }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+            "func.return"(%rf1#0) : (tensor<2xf32>) -> ()"#,
+        ),
+        2,
+        "LIFO inner-pair token feeding host_send must keep both ExchangeB and dead-data ExchangeA",
+    );
+
+    // 3. `recover_roundtrip_manuals` with zero-element / constant-folded boundary lanes, unused
+    //    `GlobalToLocalShape` lane, standalone constant-folded `LocalToGlobalShape`, and dead `g2l`.
+    let roundtrip_zero_mlir = r##""builtin.module"() ({
+      "func.func"() <{
+        sym_name = "main",
+        function_type = (tensor<4x4xf32>, tensor<0x4xf32>) -> (tensor<4x4xf32>, tensor<0x4xf32>, tensor<4x2xf32>),
+        arg_attrs = [
+          {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{\"dp\"}, {\"tp\"}]>"}},
+          {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{}, {\"tp\"}]>"}}
+        ],
+        res_attrs = [
+          {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{\"dp\"}, {\"tp\"}]>"}},
+          {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{}, {\"tp\"}]>"}},
+          {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{\"dp\"}, {\"tp\"}]>"}}
+        ]
+      }> ({
+      ^bb0(%x: tensor<4x4xf32>, %empty_in: tensor<0x4xf32>):
+        %dead_g2l = "stablehlo.custom_call"(%empty_in) <{
+          call_target_name = "xla.sdy.GlobalToLocalShape"
+        }> {
+          mhlo.frontend_attributes = {
+            xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh, [{}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<0x4xf32>) -> tensor<0x2xf32>
+        %l:2 = "stablehlo.custom_call"(%x, %empty_in) <{
+          call_target_name = "xla.sdy.GlobalToLocalShape"
+        }> {
+          mhlo.frontend_attributes = {
+            xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>, <@mesh, [{}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x4xf32>, tensor<0x4xf32>) -> (tensor<4x2xf32>, tensor<0x2xf32>)
+        %zero_local = "stablehlo.constant"() <{value = dense<> : tensor<0x2xf32>}> : () -> tensor<0x2xf32>
+        %c_bias = "stablehlo.constant"() <{value = dense<2.5> : tensor<4x2xf32>}> : () -> tensor<4x2xf32>
+        %ly = "func.call"(%l#0, %zero_local, %c_bias) <{callee = @shmap_body}> : (tensor<4x2xf32>, tensor<0x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+        %g:2 = "stablehlo.custom_call"(%ly, %zero_local) <{
+          call_target_name = "xla.sdy.LocalToGlobalShape"
+        }> {
+          mhlo.frontend_attributes = {
+            xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>, <@mesh, [{}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x2xf32>, tensor<0x2xf32>) -> (tensor<4x4xf32>, tensor<0x4xf32>)
+        %c_only = "stablehlo.constant"() <{value = dense<7.0> : tensor<4x1xf32>}> : () -> tensor<4x1xf32>
+        %gconst = "stablehlo.custom_call"(%c_only) <{
+          call_target_name = "xla.sdy.LocalToGlobalShape"
+        }> {
+          mhlo.frontend_attributes = {
+            xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x1xf32>) -> tensor<4x2xf32>
+        "func.return"(%g#0, %g#1, %gconst) : (tensor<4x4xf32>, tensor<0x4xf32>, tensor<4x2xf32>) -> ()
+      }) : () -> ()
+      "func.func"() <{
+        sym_name = "shmap_body",
+        function_type = (tensor<4x2xf32>, tensor<0x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+      }> ({
+      ^bb0(%a: tensor<4x2xf32>, %z0: tensor<0x2xf32>, %b: tensor<4x2xf32>):
+        %a_cast = "builtin.unrealized_conversion_cast"(%a) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+        %one = "stablehlo.constant"() <{value = dense<1.0> : tensor<f32>}> : () -> tensor<f32>
+        %mapped = "stablehlo.map"(%a_cast, %b) <{dimensions = array<i64: 0, 1>}> ({
+        ^bb0(%ma: tensor<f32>, %mb: tensor<f32>):
+          %s = "stablehlo.add"(%ma, %mb) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          %s1 = "stablehlo.add"(%s, %one) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s1) : (tensor<f32>) -> ()
+        }) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+        %neg = "stablehlo.negate"(%mapped) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+        "func.return"(%neg) : (tensor<4x2xf32>) -> ()
+      }) : () -> ()
+    }) {
+      mhlo.frontend_attributes = {xla.sdy.meshes = "{mesh = #sdy.mesh<[\"dp\"=2, \"tp\"=2]>}"},
+      mhlo.num_partitions = 4 : i32,
+      mhlo.num_replicas = 1 : i32
+    } : () -> ()"##;
+    let rt_prog = Program::read(roundtrip_zero_mlir.as_bytes()).expect("read zero-lane roundtrip manual");
+    assert!(rt_prog.unknown().is_empty(), "zero-lane roundtrip must recover cleanly: {:?}", rt_prog.unknown());
+    let (_, rt_found, rt_wanted) = both_as(&rt_prog, &mut Random(111), B200, true);
+    assert_eq!(rt_found, rt_wanted);
+    for (rank, out) in rt_found.iter().enumerate() {
+        assert!(out[1].is_empty(), "zero-element output must stay 0 bytes");
+        assert_eq!(f32_vals(&out[2]), vec![7.0, 7.0], "standalone constant l2g rank {rank}");
+    }
+    // Malformed `GlobalToLocalShape` (1 operand, 2 results) must return InvalidArgument, never panic.
+    let bad_g2l_arity = r##""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4x4xf32>) -> tensor<4x2xf32>}> ({
+      ^bb0(%x: tensor<4x4xf32>):
+        %ab:2 = "stablehlo.custom_call"(%x) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+          mhlo.frontend_attributes = {
+            xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x4xf32>) -> (tensor<4x2xf32>, tensor<4x2xf32>)
+        "func.return"(%ab#1) : (tensor<4x2xf32>) -> ()
+      }) : () -> ()
+    }) {
+      mhlo.frontend_attributes = {xla.sdy.meshes = "{mesh = #sdy.mesh<[\"dp\"=2, \"tp\"=2]>}"},
+      mhlo.num_partitions = 4 : i32,
+      mhlo.num_replicas = 1 : i32
+    } : () -> ()"##;
+    assert_eq!(Program::read(bad_g2l_arity.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+    // A `!stablehlo.token` bypassing `GlobalToLocalShape` must NOT be fabricated as an empty constant.
+    let token_bypass_g2l = r##""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4x4xf32>) -> tensor<4x4xf32>}> ({
+      ^bb0(%x: tensor<4x4xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %lx = "stablehlo.custom_call"(%x) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+          mhlo.frontend_attributes = {
+            xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x4xf32>) -> tensor<4x2xf32>
+        %ly = "func.call"(%lx, %t0) <{callee = @tok_body}> : (tensor<4x2xf32>, !stablehlo.token) -> tensor<4x2xf32>
+        %gy = "stablehlo.custom_call"(%ly) <{call_target_name = "xla.sdy.LocalToGlobalShape"}> {
+          mhlo.frontend_attributes = {
+            xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@mesh, [{\"dp\"}, {\"tp\"}]>]>",
+            xla.sdy.manual_axes = "#sdy<manual_axes{\"tp\"}>"
+          }
+        } : (tensor<4x2xf32>) -> tensor<4x4xf32>
+        "func.return"(%gy) : (tensor<4x4xf32>) -> ()
+      }) : () -> ()
+      "func.func"() <{sym_name = "tok_body", function_type = (tensor<4x2xf32>, !stablehlo.token) -> tensor<4x2xf32>}> ({
+      ^bb0(%a: tensor<4x2xf32>, %t: !stablehlo.token):
+        %th = "stablehlo.send"(%a, %t) <{
+          channel_handle = #stablehlo.channel_handle<handle = 5, type = 2>,
+          is_host_transfer = true
+        }> : (tensor<4x2xf32>, !stablehlo.token) -> !stablehlo.token
+        "func.return"(%a) : (tensor<4x2xf32>) -> ()
+      }) : () -> ()
+    }) {
+      mhlo.frontend_attributes = {xla.sdy.meshes = "{mesh = #sdy.mesh<[\"dp\"=2, \"tp\"=2]>}"},
+      mhlo.num_partitions = 4 : i32,
+      mhlo.num_replicas = 1 : i32
+    } : () -> ()"##;
+    let tok_rt = Program::read(token_bypass_g2l.as_bytes()).expect("token bypass parses");
+    assert!(
+        !tok_rt.unknown().is_empty(),
+        "token bypassing GlobalToLocalShape must not be erased as an empty constant",
+    );
+
+    // 4. `stablehlo.map`: 2-input mixed-dtype 2D map calling an inner helper + capturing an outer
+    //    scalar constant (fusing into 1 `loops` launch), plus 0-D scalar map and bad `dimensions`.
+    let map_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "scale_add", function_type = (tensor<f32>, tensor<f32>) -> tensor<f32>}> ({
+      ^bb0(%u: tensor<f32>, %v: tensor<f32>):
+        %s = "stablehlo.map"(%u, %v) <{dimensions = array<i64>}> ({
+        ^bb0(%mu: tensor<f32>, %mv: tensor<f32>):
+          %two = "stablehlo.constant"() <{value = dense<2.0> : tensor<f32>}> : () -> tensor<f32>
+          %p = "stablehlo.multiply"(%mu, %two) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          %sum = "stablehlo.add"(%p, %mv) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%sum) : (tensor<f32>) -> ()
+        }) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+        "func.return"(%s) : (tensor<f32>) -> ()
+      }) : () -> ()
+      "func.func"() <{sym_name = "main", function_type = (tensor<4x8xf32>, tensor<4x8xi32>, tensor<f32>) -> (tensor<4x8xf32>, tensor<f32>)}> ({
+      ^bb0(%x: tensor<4x8xf32>, %k: tensor<4x8xi32>, %bias: tensor<f32>):
+        %mapped = "stablehlo.map"(%x, %k) <{dimensions = array<i64: 0, 1>}> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<i32>):
+          %bf = "stablehlo.convert"(%b) : (tensor<i32>) -> tensor<f32>
+          %z = "stablehlo.constant"() <{value = dense<0> : tensor<i32>}> : () -> tensor<i32>
+          %pos = "stablehlo.compare"(%b, %z) <{comparison_direction = #stablehlo<comparison_direction GT>}> : (tensor<i32>, tensor<i32>) -> tensor<i1>
+          %called = "func.call"(%a, %bf) <{callee = @scale_add}> : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          %with_bias = "stablehlo.add"(%called, %bias) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          %res = "stablehlo.select"(%pos, %with_bias, %a) : (tensor<i1>, tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%res) : (tensor<f32>) -> ()
+        }) : (tensor<4x8xf32>, tensor<4x8xi32>) -> tensor<4x8xf32>
+        %scalar_mapped = "stablehlo.map"(%bias) <{dimensions = array<i64>}> ({
+        ^bb0(%s: tensor<f32>):
+          %sq = "stablehlo.multiply"(%s, %s) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%sq) : (tensor<f32>) -> ()
+        }) : (tensor<f32>) -> tensor<f32>
+        "func.return"(%mapped, %scalar_mapped) : (tensor<4x8xf32>, tensor<f32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let map_prog = Program::read(map_mlir.as_bytes()).expect("read stablehlo.map");
+    assert!(map_prog.unknown().is_empty(), "stablehlo.map must lower cleanly: {:?}", map_prog.unknown());
+    let (map_compiled, map_found, map_wanted) = both_on(&map_prog, &mut Random(112), B200);
+    assert_eq!(map_found, map_wanted);
+    assert!(
+        launch_names(&map_compiled).iter().all(|&n| n == "loops"),
+        "stablehlo.map must fuse cleanly into portable loops; got {:?}",
+        launch_names(&map_compiled),
+    );
+    let bad_map_dims = map_mlir.replace("array<i64: 0, 1>", "array<i64: 1, 0>");
+    assert_eq!(Program::read(bad_map_dims.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+    // Recursive `stablehlo.map` calling its enclosing function must be rejected cleanly.
+    let rec_map = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<f32>) -> tensor<f32>}> ({
+      ^bb0(%x: tensor<f32>):
+        %r = "stablehlo.map"(%x) <{dimensions = array<i64>}> ({
+        ^bb0(%a: tensor<f32>):
+          %c = "func.call"(%a) <{callee = @main}> : (tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%c) : (tensor<f32>) -> ()
+        }) : (tensor<f32>) -> tensor<f32>
+        "func.return"(%r) : (tensor<f32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    assert_eq!(Program::read(rec_map.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+}
+
+#[test]
 fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
     let (rows, cols, out_cols) = (256u64, 192u64, 128u64);
     let mut maker = Maker::new(207320);
