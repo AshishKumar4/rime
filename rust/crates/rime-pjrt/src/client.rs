@@ -269,6 +269,24 @@ impl Drop for ClearDispatch {
     }
 }
 
+struct RestoreDispatch(Option<DispatchQueues>);
+impl Drop for RestoreDispatch {
+    fn drop(&mut self) {
+        ACTIVE_DISPATCH.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Suspends the current thread-local dispatch frame across an external callout (`then`,
+/// `loaded.run`, `backend.duplicate`, or a custom-executor `Event::dispatch`) so independent
+/// completions triggered inside it run their own complete frame without queuing behind the callout.
+fn with_suspended_dispatch<R>(f: impl FnOnce() -> R) -> R {
+    let saved = ACTIVE_DISPATCH.with(|slot| slot.borrow_mut().take());
+    let _restore = RestoreDispatch(saved);
+    f()
+}
+
 /// Schedules deferred submission work (`duplicate` / `loaded.run`): inside an active dispatch
 /// frame, queues it in `submit` (keeping it off CUDA `Ends` and before inline user callbacks);
 /// outside a dispatch frame, runs it immediately on the caller thread.
@@ -479,7 +497,8 @@ impl Event {
     /// Notify waiters, publish forwarded outcomes transitively, and drain non-blocking internal
     /// continuations before handing deferred submissions and external user callbacks to `send`.
     pub fn dispatch(&self, outcome: Result<(), Error>, send: impl FnMut(Release)) -> bool {
-        self.dispatch_inner(outcome, send, false)
+        // Suspend any outer inline dispatch frame so a custom `send` executor is always honored.
+        with_suspended_dispatch(|| self.dispatch_inner(outcome, send, false))
     }
 
     fn dispatch_inner(
@@ -1505,9 +1524,9 @@ fn start_backing_read(
                     Err(err) => {
                         out_done.set(Err(err));
                     }
-                    Ok(shared) => match shared.memory().start_read(at, len, &Event::over(Ok(()))) {
+                    Ok(shared) => match with_suspended_dispatch(|| shared.memory().start_read(at, len, &Event::over(Ok(())))) {
                         Ok(pending) => {
-                            let ev = pending(then);
+                            let ev = with_suspended_dispatch(|| pending(then));
                             ev.on_internal(move |r| {
                                 drop(shared);
                                 drop(backing);
@@ -1765,7 +1784,10 @@ impl Buffer {
                     Err(err) => fulfill.fulfill_error(err),
                     Ok(()) => enqueue_submit(Box::new(move || {
                         match backing.resolved_handle().and_then(|shared| {
-                            Ok((backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))?, shared))
+                            let dup = with_suspended_dispatch(|| {
+                                backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))
+                            })?;
+                            Ok((dup, shared))
                         }) {
                             Ok(((copy, ev), shared)) => {
                                 let ev_drop = ev.clone();
@@ -2380,7 +2402,7 @@ impl DeferredJob {
             Ok(pair) => pair,
             Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
         };
-        let ends = match loaded.run(runs, invocation) {
+        let ends = match with_suspended_dispatch(|| loaded.run(runs, invocation)) {
             Ok(ends) => ends,
             Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
         };
@@ -3087,6 +3109,56 @@ mod tests {
         });
         assert!(inline_ev.set(Ok(())));
         assert!(awaited.load(Ordering::Acquire));
+
+        // Suspended-frame isolation: inside a synchronous host `read_then(A)` callback triggered
+        // by completing pending H2D `A`, completing an independent pending H2D `B` with a pending
+        // `C = copy_to(B)` must publish `C` immediately (not queue `C` behind the active `then`),
+        // and a nested `Event::dispatch` with its own `send` executor must honor that executor.
+        let c = client();
+        let dev0 = c.devices()[0];
+        let dev1 = c.devices()[1];
+        let shape = Shape { element: Element::F32, dims: vec![2] };
+        let mgr_a = c.create_async_h2d_manager(dev0, Space::Device, vec![shape.clone()]);
+        let buf_a = mgr_a.retrieve_buffer(0).unwrap();
+        let mgr_b = c.create_async_h2d_manager(dev0, Space::Device, vec![shape]);
+        let buf_b = mgr_b.retrieve_buffer(0).unwrap();
+        let buf_c = buf_b.copy_to(dev1, Space::Device).unwrap();
+        let c_ready = buf_c.ready();
+        let seen_outcome = Arc::new(Mutex::new(None));
+        let seen_nested_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_outcome_cb = Arc::clone(&seen_outcome);
+        let seen_nested_cb = Arc::clone(&seen_nested_send);
+        let bytes_a: Vec<u8> = [1.0f32, 2.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let bytes_a_want = bytes_a.clone();
+        let bytes_b: Vec<u8> = [3.0f32, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let read_ev = buf_a
+            .read_then(
+                0,
+                8,
+                Box::new(move |got| {
+                    assert_eq!(got, bytes_a_want.as_slice());
+                    mgr_b.transfer_data(0, 0, &bytes_b, true).unwrap();
+                    *lock(&seen_outcome_cb) = c_ready.outcome();
+                    assert_eq!(c_ready.wait(), Ok(()));
+                    // Nested custom-executor `dispatch` honors its own `send` even during a callback.
+                    let custom = Event::default();
+                    let custom_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let custom_ran_cb = Arc::clone(&custom_ran);
+                    custom.on_over(move |_| custom_ran_cb.store(true, Ordering::Release));
+                    let mut custom_jobs = Vec::new();
+                    custom.dispatch(Ok(()), |job| custom_jobs.push(job));
+                    assert!(!custom_ran.load(Ordering::Acquire));
+                    assert_eq!(custom_jobs.len(), 1);
+                    custom_jobs.pop().unwrap()();
+                    seen_nested_cb.store(custom_ran.load(Ordering::Acquire), Ordering::Release);
+                }),
+            )
+            .unwrap();
+        mgr_a.transfer_data(0, 0, &bytes_a, true).unwrap();
+        assert_eq!(read_ev.wait(), Ok(()));
+        assert_eq!(*lock(&seen_outcome), Some(Ok(())));
+        assert!(seen_nested_send.load(Ordering::Acquire));
+        assert_eq!(numbers(&buf_c), vec![3.0, 4.0]);
     }
 
     #[test]
