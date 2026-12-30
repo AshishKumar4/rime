@@ -115,7 +115,7 @@ impl Tensor {
         read: impl FnOnce(&[u8]) -> Result<(), RuntimeError>,
     ) -> Result<bool, RuntimeError> {
         let bytes = self.storage.len_bytes();
-        if at.checked_add(len).is_none_or(|end| end > bytes) {
+        if crate::runtime_abi::checked_slice_span(at, len, bytes).is_none() {
             return Err(RuntimeError::Outside { at, len, bytes });
         }
         let Some(host) = &self.host else {
@@ -164,7 +164,7 @@ impl Tensor {
         len: usize,
     ) -> Result<Option<PinnedReadLease>, RuntimeError> {
         let bytes = self.storage.len_bytes();
-        if at.checked_add(len).is_none_or(|end| end > bytes) {
+        if crate::runtime_abi::checked_slice_span(at, len, bytes).is_none() {
             return Err(RuntimeError::Outside { at, len, bytes });
         }
         let Some(host) = &self.host else {

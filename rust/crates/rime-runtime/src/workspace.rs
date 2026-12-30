@@ -17,6 +17,7 @@ use crate::RuntimeError;
 use crate::error::oom;
 use crate::gpu::Kept;
 use crate::owned::Owned;
+use crate::runtime_abi::{align_up_granularity, workspace_map_address, workspace_unmap_offset};
 
 /// Shared live and high-water byte counters across pool tensors and physical VMM/collective
 /// workspaces, updated in O(1) on every allocation/release transition with zero CUDA driver calls.
@@ -140,6 +141,9 @@ fn recommended(prop: &sys::CUmemAllocationProp) -> Result<usize, DriverError> {
 
 /// Lets `devices` read and write the `bytes` mapped at `at`.
 fn grant(at: sys::CUdeviceptr, bytes: usize, devices: &[sys::CUdevice]) -> Result<(), DriverError> {
+    if devices.is_empty() {
+        return Ok(());
+    }
     let access: Vec<sys::CUmemAccessDesc> = (devices.iter())
         .map(|device| {
             // SAFETY: all of a `CUmemAccessDesc`'s bytes zero are one, which is then filled in.
@@ -173,7 +177,17 @@ impl Workspace {
         (pool, kept, tracker): (Arc<Owned<Arc<MemPool>>>, Arc<Kept>, Arc<MemoryTracker>),
     ) -> Result<Self, RuntimeError> {
         let granularity = granularity(context)?;
-        let reserved = usize::try_from(device_bytes).unwrap_or(usize::MAX).next_multiple_of(granularity);
+        if granularity == 0 {
+            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE).into());
+        }
+        let reserved = usize::try_from(device_bytes)
+            .ok()
+            .and_then(|bytes| align_up_granularity(bytes, granularity))
+            .ok_or(RuntimeError::OutOfMemory {
+                device: context.cu_device(),
+                bytes: device_bytes,
+                host: false,
+            })?;
         let mut base = 0;
         // SAFETY: as above; the driver writes one address.
         unsafe { sys::cuMemAddressReserve(&mut base, reserved, 0, 0, 0) }
@@ -199,7 +213,12 @@ impl Workspace {
     /// `bytes` of it from its first address, until the lease is dropped.
     pub(crate) fn lease(self: &Arc<Self>, bytes: usize) -> Result<Lease, RuntimeError> {
         let mut held = lock(&self.held);
-        let (wanted, mapped) = (bytes.next_multiple_of(self.granularity), mapped(&held));
+        let wanted = align_up_granularity(bytes, self.granularity).ok_or(RuntimeError::OutOfMemory {
+            device: self.context.cu_device(),
+            bytes: bytes as u64,
+            host: false,
+        })?;
+        let mapped = mapped(&held);
         if wanted > mapped {
             self.map(&mut held, mapped, wanted - mapped)?;
         }
@@ -240,16 +259,15 @@ impl Workspace {
     /// Maps `bytes` more of the device's memory at `at`, reachable from its device and its peers.
     fn map(&self, held: &mut Held, at: usize, bytes: usize) -> Result<(), RuntimeError> {
         let device = self.context.cu_device();
-        if at + bytes > self.reserved {
+        let Some(address) = workspace_map_address(self.base, self.reserved, at, bytes) else {
             return Err(RuntimeError::OutOfMemory { device, bytes: bytes as u64, host: false });
-        }
+        };
         self.room()?;
         let mut handle = 0;
         // SAFETY: the context is current, and the driver writes one handle.
         unsafe { sys::cuMemCreate(&mut handle, bytes, &on_device(device), 0) }
             .result()
             .map_err(|err| oom(err, device, bytes as u64, false))?;
-        let address = self.base + at as u64;
         // SAFETY: the addresses are this range's, past all that is mapped, and the memory was just made.
         if let Err(why) = unsafe { sys::cuMemMap(address, bytes, 0, handle, 0) }.result() {
             // SAFETY: nothing maps it.
@@ -273,12 +291,21 @@ impl Workspace {
     pub(crate) fn reach(&self, devices: &[sys::CUdevice]) -> Result<(), RuntimeError> {
         let mut held = lock(&self.held);
         let own = self.context.cu_device();
-        let new: Vec<sys::CUdevice> = (devices.iter().copied())
-            .filter(|device| *device != own && !held.peers.contains(device))
-            .collect();
-        let mut at = 0;
+        let mut new = Vec::new();
+        for &device in devices {
+            if device != own && !held.peers.contains(&device) && !new.contains(&device) {
+                new.push(device);
+            }
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        let mut at = 0usize;
         for &(_, bytes) in &held.pieces {
-            grant(self.base + at as u64, bytes, &new)?;
+            let Some(address) = workspace_map_address(self.base, self.reserved, at, bytes) else {
+                return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE).into());
+            };
+            grant(address, bytes, &new)?;
             at += bytes;
         }
         held.peers.extend(new);
@@ -288,14 +315,18 @@ impl Workspace {
     /// Unmaps the pieces at its end that no lease reaches. Nothing runs that uses them: each lease is held by every
     /// submission of the graph whose it is, until it is done.
     fn shrink(&self, held: &mut Held) {
-        let keep = held.leases.iter().max().map_or(0, |end| end.next_multiple_of(self.granularity));
+        let keep = held
+            .leases
+            .iter()
+            .max()
+            .map_or(0, |&end| align_up_granularity(end, self.granularity).unwrap_or(self.reserved));
         while let Some(&(handle, bytes)) = held.pieces.last() {
             let mapped = mapped(held);
-            if mapped - bytes < keep {
+            let Some((_, address)) = workspace_unmap_offset(self.base, mapped, keep, bytes) else {
                 break;
-            }
+            };
             // SAFETY: the piece is mapped there, and nothing uses it.
-            let unmapped = unsafe { sys::cuMemUnmap(self.base + (mapped - bytes) as u64, bytes) };
+            let unmapped = unsafe { sys::cuMemUnmap(address, bytes) };
             self.context.record_err(unmapped.result());
             // SAFETY: nothing maps it now.
             self.context.record_err(unsafe { sys::cuMemRelease(handle) }.result());
@@ -379,7 +410,9 @@ impl Backing {
         let mut allocate = |handles| -> Result<Arc<Self>, (DriverError, u64)> {
             prop.requestedHandleTypes = handles;
             let alignment = recommended(&prop).map_err(|e| (e, bytes as u64))?;
-            let mapped = bytes.next_multiple_of(alignment);
+            let Some(mapped) = align_up_granularity(bytes, alignment) else {
+                return Err((DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY), bytes as u64));
+            };
             let mut handle = 0;
             // SAFETY: the driver writes one handle to the new allocation.
             unsafe { sys::cuMemCreate(&mut handle, mapped, &prop, 0) }

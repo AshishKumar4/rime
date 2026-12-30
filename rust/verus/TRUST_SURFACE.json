@@ -107,6 +107,28 @@
         "verify_no_buffers_take_nothing",
         "verify_peak_is_independent_of_the_budget"
       ]
+    },
+    "rust/verus/rime_runtime_abi.rs": {
+      "sources": [
+        "rust/crates/rime-runtime/src/runtime_abi.rs",
+        "rust/verus/rime_runtime_abi.rs"
+      ],
+      "required_verified": [
+        "runtime_abi::align_up_granularity",
+        "runtime_abi::checked_device_offset",
+        "runtime_abi::checked_slice_span",
+        "runtime_abi::find_sorted_range_overlap",
+        "runtime_abi::find_sorted_spans_write_overlap",
+        "runtime_abi::merge_sorted_nonempty_ranges",
+        "runtime_abi::plan_fill_params",
+        "runtime_abi::plan_slab_bump",
+        "runtime_abi::ranges_overlap_u64",
+        "runtime_abi::workspace_map_address",
+        "runtime_abi::workspace_unmap_offset",
+        "verify_graph_bindings_disjointness",
+        "verify_slab_bump_and_transfer_params",
+        "verify_vmm_workspace_bounds"
+      ]
     }
   },
   "external_body": {

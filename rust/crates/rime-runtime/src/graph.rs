@@ -154,7 +154,9 @@ impl Layout {
         Some(match *action {
             Action::Fill { slot, byte, span } => {
                 let (offset, bytes) = span.unwrap_or((0, self.slots[slot].bytes));
-                fill_node(context, self.addresses[slot] + offset, byte, bytes)
+                let addr = crate::runtime_abi::checked_device_offset(self.addresses[slot], offset, bytes)
+                    .expect("validated fill span does not wrap u64");
+                fill_node(context, addr, byte, bytes)
             }
             Action::Copy { from, to } => {
                 copy_node(context, self.addresses[from], self.addresses[to], self.slots[from].bytes)
@@ -191,43 +193,33 @@ pub(crate) fn apart((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> Resul
     Ok(())
 }
 
-/// A nonempty range a replay uses.
-#[derive(Clone, Copy)]
-struct Span {
-    at: u64,
-    bytes: u64,
-    written: bool,
-}
-
 /// The union of fixed spans, once for all buffers and once for writers. The disjoint ranges in each
 /// index end in the order they start, so only the first extending past a new argument can overlap it.
 struct Bindings {
-    fixed: [Vec<Range<u64>>; 2],
+    fixed: [Vec<(u64, u64)>; 2],
     moved: Vec<(usize, u64)>,
-    spans: Vec<Span>,
+    spans: Vec<(u64, u64, bool)>,
 }
 
 impl Bindings {
     fn new(buffers: &[(RawDeviceBuffer, bool)], shared_workspace: Option<Range<u64>>, count: usize) -> Self {
         let fixed = std::array::from_fn(|writers| {
-            let mut ranges: Vec<_> = buffers.iter()
+            let mut ranges: Vec<(u64, u64)> = buffers
+                .iter()
                 .filter(|(_, written)| writers == 0 || *written)
-                .map(|(storage, _)| {
+                .filter_map(|(storage, _)| {
+                    let len = storage.len_bytes() as u64;
+                    if len == 0 {
+                        return None;
+                    }
                     let at = storage.cu_deviceptr();
-                    at..at + storage.len_bytes() as u64
+                    let end = at.checked_add(len).expect("device buffer range fits in u64");
+                    Some((at, end))
                 })
-                .chain(shared_workspace.clone())
-                .filter(|range| !range.is_empty())
+                .chain(shared_workspace.clone().filter(|range| range.start < range.end).map(|r| (r.start, r.end)))
                 .collect();
-            ranges.sort_unstable_by_key(|range| range.start);
-            ranges.dedup_by(|next, prev| {
-                let joins = next.start <= prev.end;
-                if joins {
-                    prev.end = prev.end.max(next.end);
-                }
-                joins
-            });
-            ranges
+            ranges.sort_unstable_by_key(|&(start, _)| start);
+            crate::runtime_abi::merge_sorted_nonempty_ranges(&ranges)
         });
         Self { fixed, moved: Vec::with_capacity(count), spans: Vec::with_capacity(count) }
     }
@@ -255,9 +247,15 @@ impl Bindings {
             let at = storage.cu_deviceptr();
             if at != layout.addresses[arg.slot] {
                 crate::tensor::aligned(at, arg.alignment)?;
+                let bytes = layout.slots[arg.slot].bytes;
+                if crate::runtime_abi::checked_device_offset(at, 0, bytes).is_none() {
+                    return Err(RuntimeError::Buffers(format!(
+                        "buffer of {bytes} bytes at {at:#x} wraps 64-bit address space"
+                    )));
+                }
                 let ranges = &self.fixed[usize::from(!arg.written)];
-                if let Some(range) = ranges.get(ranges.partition_point(|range| range.end <= at)) {
-                    apart((at, layout.slots[arg.slot].bytes), (range.start, range.end - range.start))?;
+                if let Some((start, end)) = crate::runtime_abi::find_sorted_range_overlap(ranges, at, bytes) {
+                    apart((at, bytes), (start, end - start))?;
                 }
                 self.moved.push((index, at));
             }
@@ -268,20 +266,19 @@ impl Bindings {
         // Validate simultaneous swaps against the new set. In start order, only the previous span
         // reaching furthest matters, among writers for a read and among all for a write.
         self.spans.clear();
-        self.spans.extend(args.iter().zip(given).map(|(arg, tensor)| Span {
-            at: tensor.storage().cu_deviceptr(), bytes: layout.slots[arg.slot].bytes, written: arg.written,
-        }));
-        self.spans.sort_unstable_by_key(|span| span.at);
-        let mut furthest: [Option<Span>; 2] = [None; 2];
-        for span in &self.spans {
-            if let Some(other) = furthest[usize::from(!span.written)] {
-                apart((other.at, other.bytes), (span.at, span.bytes))?;
+        for (arg, tensor) in args.iter().zip(given) {
+            let at = tensor.storage().cu_deviceptr();
+            let bytes = layout.slots[arg.slot].bytes;
+            if crate::runtime_abi::checked_device_offset(at, 0, bytes).is_none() {
+                return Err(RuntimeError::Buffers(format!(
+                    "buffer of {bytes} bytes at {at:#x} wraps 64-bit address space"
+                )));
             }
-            for kept in &mut furthest[..1 + usize::from(span.written)] {
-                if kept.is_none_or(|prev| prev.at + prev.bytes < span.at + span.bytes) {
-                    *kept = Some(*span);
-                }
-            }
+            self.spans.push((at, bytes, arg.written));
+        }
+        self.spans.sort_unstable_by_key(|&(at, _, _)| at);
+        if let Some(ov) = crate::runtime_abi::find_sorted_spans_write_overlap(&self.spans) {
+            apart((ov.a, ov.a_bytes), (ov.b, ov.b_bytes))?;
         }
         Ok(())
     }

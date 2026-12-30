@@ -1,0 +1,741 @@
+//! Formally verified (Verus unbounded SMT) memory-safety and race-freedom checks for
+//! `rime-runtime`.
+//!
+//! Compiled directly by Cargo (under `#[cfg(not(verus_keep_ghost))]`) AND verified directly by
+//! Verus (`rust/verus/rime_runtime_abi.rs`, under `#[cfg(verus_keep_ghost)]`) with zero shadow
+//! models, zero `external_body` functions, and zero `assume_specification` declarations.
+//!
+//! Owns:
+//! 1. VMM granularity alignment and reservation/map/shrink address arithmetic
+//!    (`align_up_granularity`, `workspace_map_address`, `workspace_unmap_offset`).
+//! 2. Pinned 64-byte cache-line upload bump-slab allocation (`plan_slab_bump`).
+//! 3. Host slice & GPU device-pointer offset bounds (`checked_slice_span`,
+//!    `checked_device_offset`).
+//! 4. Aligned CUDA graph memset parameter selection (`plan_fill_params`).
+//! 5. CUDA graph dynamic replay overlap exclusion (`merge_sorted_nonempty_ranges`,
+//!    `find_sorted_range_overlap`, `find_sorted_spans_write_overlap`), proving unbounded soundness
+//!    and completeness of `Bindings`'s `O(log N)` fixed-buffer binary search and `O(N)`
+//!    simultaneous-rebind write-conflict sweep.
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
+macro_rules! proof {
+    ($($tt:tt)*) => {};
+}
+
+/// Pair of conflicting GPU buffer intervals detected during replay argument validation.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpanOverlap {
+    pub a: u64,
+    pub a_bytes: u64,
+    pub b: u64,
+    pub b_bytes: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+vstd::prelude::verus! {
+    /// Exact specification for minimal granularity alignment `ceil(bytes / granularity) * granularity`.
+    pub open spec fn align_up_spec(bytes: nat, granularity: nat, out: nat) -> bool {
+        granularity > 0
+            && out >= bytes
+            && out % granularity == 0
+            && out - bytes < granularity
+            && out <= usize::MAX as nat
+    }
+
+    /// Exact interval overlap predicate on half-open `[a, a + a_bytes)` and `[b, b + b_bytes)`,
+    /// matching `rime_graph::overlap`.
+    pub open spec fn intervals_overlap_spec(a: u64, a_bytes: u64, b: u64, b_bytes: u64) -> bool {
+        a_bytes > 0
+            && b_bytes > 0
+            && (a as nat) < (b as nat) + (b_bytes as nat)
+            && (b as nat) < (a as nat) + (a_bytes as nat)
+    }
+
+    /// Sorted nonempty half-open ranges `(start, end)` with `start < end` and non-decreasing starts.
+    pub open spec fn ranges_sorted_nonempty(ranges: Seq<(u64, u64)>) -> bool {
+        (forall|i: int| 0 <= i < ranges.len() ==> ranges[i].0 < ranges[i].1)
+            && (forall|i: int, j: int| 0 <= i < j < ranges.len() ==> ranges[i].0 <= ranges[j].0)
+    }
+
+    /// Sorted, merged, pairwise-disjoint nonempty half-open ranges `(start, end)`.
+    pub open spec fn ranges_sorted_disjoint(ranges: Seq<(u64, u64)>) -> bool {
+        (forall|i: int| 0 <= i < ranges.len() ==> ranges[i].0 < ranges[i].1)
+            && (forall|i: int, j: int| 0 <= i < j < ranges.len() ==> ranges[i].1 < ranges[j].0)
+    }
+
+    /// Whether `addr` falls inside at least one half-open range `(start, end)` of `ranges`.
+    pub open spec fn addr_in_ranges(ranges: Seq<(u64, u64)>, addr: u64) -> bool {
+        exists|i: int| 0 <= i < ranges.len() && ranges[i].0 <= addr && addr < ranges[i].1
+    }
+
+    /// Sorted `(at, bytes, written)` spans that never wrap past `u64::MAX`.
+    pub open spec fn spans_sorted_nonwrapping(spans: Seq<(u64, u64, bool)>) -> bool {
+        (forall|i: int| 0 <= i < spans.len() ==> (spans[i].0 as nat) + (spans[i].1 as nat) <= u64::MAX as nat)
+            && (forall|i: int, j: int| 0 <= i < j < spans.len() ==> spans[i].0 <= spans[j].0)
+    }
+
+    /// Whether distinct spans `i != j` have a write-read or write-write byte overlap.
+    pub open spec fn spans_write_conflict_pair(spans: Seq<(u64, u64, bool)>, i: int, j: int) -> bool {
+        0 <= i < spans.len()
+            && 0 <= j < spans.len()
+            && i != j
+            && (spans[i].2 || spans[j].2)
+            && intervals_overlap_spec(spans[i].0, spans[i].1, spans[j].0, spans[j].1)
+    }
+
+    /// Exact broadcast of `byte` across `element_size in {1, 2, 4}` lanes (endian-independent).
+    pub open spec fn fill_value_spec(byte: u8, element_size: u32) -> u32 {
+        if element_size == 4 {
+            ((byte as nat) * 0x0101_0101nat) as u32
+        } else if element_size == 2 {
+            ((byte as nat) * 0x0101nat) as u32
+        } else {
+            byte as u32
+        }
+    }
+
+    proof fn lemma_align_up_multiple(bytes: nat, g: nat)
+        requires
+            g > 0,
+            bytes % g != 0,
+        ensures
+            (bytes + (g - bytes % g)) % g == 0,
+    {
+        let q = bytes / g;
+        let r = bytes % g;
+        assert(bytes == q * g + r) by (nonlinear_arith)
+            requires
+                g > 0,
+                q == bytes / g,
+                r == bytes % g;
+        assert(bytes + (g - r) == (q + 1) * g) by (nonlinear_arith)
+            requires
+                bytes == q * g + r;
+        assert(((q + 1) * g) % g == 0) by (nonlinear_arith)
+            requires
+                g > 0;
+    }
+
+    proof fn lemma_no_smaller_multiple(bytes: nat, g: nat, cand: nat)
+        requires
+            g > 0,
+            bytes % g != 0,
+            cand >= bytes,
+            cand % g == 0,
+        ensures
+            cand >= bytes + (g - bytes % g),
+    {
+        let q_b = bytes / g;
+        let r_b = bytes % g;
+        let q_c = cand / g;
+        assert(bytes == q_b * g + r_b && 0 < r_b < g) by (nonlinear_arith)
+            requires
+                g > 0,
+                q_b == bytes / g,
+                r_b == bytes % g,
+                bytes % g != 0;
+        assert(cand == q_c * g) by (nonlinear_arith)
+            requires
+                g > 0,
+                q_c == cand / g,
+                cand % g == 0;
+        assert(q_c >= q_b + 1) by (nonlinear_arith)
+            requires
+                g > 0,
+                r_b > 0,
+                q_c * g >= q_b * g + r_b;
+        assert(q_c * g >= (q_b + 1) * g) by (nonlinear_arith)
+            requires
+                g > 0,
+                q_c >= q_b + 1;
+        assert((q_b + 1) * g == bytes + (g - r_b)) by (nonlinear_arith)
+            requires
+                bytes == q_b * g + r_b;
+    }
+
+    proof fn lemma_aligned_sum_multiple(a: nat, b: nat, g: nat)
+        requires
+            g > 0,
+            a % g == 0,
+            b % g == 0,
+        ensures
+            (a + b) % g == 0,
+    {
+        let qa = a / g;
+        let qb = b / g;
+        assert(a == qa * g && b == qb * g) by (nonlinear_arith)
+            requires
+                g > 0,
+                qa == a / g,
+                qb == b / g,
+                a % g == 0,
+                b % g == 0;
+        assert(a + b == (qa + qb) * g) by (nonlinear_arith)
+            requires
+                a == qa * g,
+                b == qb * g;
+        assert(((qa + qb) * g) % g == 0) by (nonlinear_arith)
+            requires
+                g > 0;
+    }
+}
+
+/// Rounds `bytes` up to the smallest multiple of `granularity`, returning `None` when
+/// `granularity == 0` or the rounded multiple would overflow `usize`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(out) => align_up_spec(bytes as nat, granularity as nat, out as nat),
+            None => granularity == 0
+                || forall|cand: nat| !align_up_spec(bytes as nat, granularity as nat, cand),
+        }
+))]
+pub fn align_up_granularity(bytes: usize, granularity: usize) -> Option<usize> {
+    if granularity == 0 {
+        return None;
+    }
+    let rem = bytes % granularity;
+    if rem == 0 {
+        Some(bytes)
+    } else {
+        let add = granularity - rem;
+        let out = bytes.checked_add(add);
+        proof! {
+            lemma_align_up_multiple(bytes as nat, granularity as nat);
+            if out.is_none() {
+                assert forall|cand: nat| !align_up_spec(bytes as nat, granularity as nat, cand) by {
+                    if cand >= bytes as nat && cand % (granularity as nat) == 0 {
+                        lemma_no_smaller_multiple(bytes as nat, granularity as nat, cand);
+                    }
+                };
+            }
+        }
+        out
+    }
+}
+
+/// Validates that a GPU byte range `[base + offset, base + offset + len)` does not wrap `u64::MAX`,
+/// returning `Some(base + offset)`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(addr) => {
+                addr as nat == (base as nat) + (offset as nat)
+                    && (addr as nat) + (len as nat) <= u64::MAX as nat
+            }
+            None => (base as nat) + (offset as nat) + (len as nat) > u64::MAX as nat,
+        }
+))]
+pub const fn checked_device_offset(base: u64, offset: u64, len: u64) -> Option<u64> {
+    let Some(addr) = base.checked_add(offset) else {
+        return None;
+    };
+    if addr.checked_add(len).is_none() {
+        return None;
+    }
+    Some(addr)
+}
+
+/// Computes the GPU virtual address for mapping `add_bytes` at offset `mapped` inside a reserved
+/// VMM range `[base, base + reserved)`, proving no reservation overrun and no `u64` wraparound.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(addr) => {
+                (mapped as nat) + (add_bytes as nat) <= reserved as nat
+                    && addr as nat == (base as nat) + (mapped as nat)
+                    && (addr as nat) + (add_bytes as nat) <= u64::MAX as nat
+            }
+            None => {
+                (mapped as nat) + (add_bytes as nat) > reserved as nat
+                    || (base as nat) + (mapped as nat) + (add_bytes as nat) > u64::MAX as nat
+            }
+        }
+))]
+pub const fn workspace_map_address(
+    base: u64,
+    reserved: usize,
+    mapped: usize,
+    add_bytes: usize,
+) -> Option<u64> {
+    let Some(end) = mapped.checked_add(add_bytes) else {
+        return None;
+    };
+    if end > reserved {
+        return None;
+    }
+    checked_device_offset(base, mapped as u64, add_bytes as u64)
+}
+
+/// Computes `(new_mapped, unmap_addr)` when shrinking a trailing VMM piece of `piece_bytes` from
+/// total `mapped` bytes while retaining `[0, keep)` for active leases.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some((new_mapped, addr)) => {
+                piece_bytes <= mapped
+                    && new_mapped == mapped - piece_bytes
+                    && new_mapped >= keep
+                    && addr as nat == (base as nat) + (new_mapped as nat)
+                    && (addr as nat) + (piece_bytes as nat) <= u64::MAX as nat
+            }
+            None => {
+                piece_bytes > mapped
+                    || mapped - piece_bytes < keep
+                    || (base as nat) + (mapped as nat) > u64::MAX as nat
+            }
+        }
+))]
+pub const fn workspace_unmap_offset(
+    base: u64,
+    mapped: usize,
+    keep: usize,
+    piece_bytes: usize,
+) -> Option<(usize, u64)> {
+    let Some(new_mapped) = mapped.checked_sub(piece_bytes) else {
+        return None;
+    };
+    if new_mapped < keep {
+        return None;
+    }
+    let Some(addr) = checked_device_offset(base, new_mapped as u64, piece_bytes as u64) else {
+        return None;
+    };
+    Some((new_mapped, addr))
+}
+
+/// Plans one cache-line-aligned bump allocation `(start, next_offset)` inside a pinned upload slab
+/// of `capacity` bytes. When `unique` is true (all prior slices retired), resets the cursor to `0`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    requires
+        align > 0,
+        unique || offset % align == 0,
+    ensures
+        match ret {
+            Some((start, next_offset)) => {
+                let eff = if unique { 0usize } else { offset };
+                bytes > 0
+                    && start == eff
+                    && start % align == 0
+                    && next_offset % align == 0
+                    && (start as nat) + (bytes as nat) <= next_offset as nat
+                    && next_offset <= capacity
+                    && next_offset - start >= bytes
+            }
+            None => {
+                let eff = if unique { 0usize } else { offset };
+                bytes == 0
+                    || forall|stride: nat| align_up_spec(bytes as nat, align as nat, stride)
+                        ==> (eff as nat) + stride > capacity as nat
+            }
+        }
+))]
+pub fn plan_slab_bump(
+    offset: usize,
+    capacity: usize,
+    bytes: usize,
+    align: usize,
+    unique: bool,
+) -> Option<(usize, usize)> {
+    if bytes == 0 {
+        return None;
+    }
+    let start = if unique { 0 } else { offset };
+    let Some(stride) = align_up_granularity(bytes, align) else {
+        return None;
+    };
+    let Some(next_offset) = start.checked_add(stride) else {
+        return None;
+    };
+    if next_offset > capacity {
+        return None;
+    }
+    proof! {
+        assert(start % align == 0);
+        assert(stride % align == 0);
+        lemma_aligned_sum_multiple(start as nat, stride as nat, align as nat);
+    }
+    Some((start, next_offset))
+}
+
+/// Validates `[at, at + len) <= total` with zero overflow, returning `Some(at + len)`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(end) => (at as nat) + (len as nat) == end as nat && end <= total,
+            None => (at as nat) + (len as nat) > total as nat,
+        }
+))]
+pub const fn checked_slice_span(at: usize, len: usize, total: usize) -> Option<usize> {
+    let Some(end) = at.checked_add(len) else {
+        return None;
+    };
+    if end > total {
+        return None;
+    }
+    Some(end)
+}
+
+/// Selects the widest aligned CUDA graph memset width `(element_size, width, value)` for filling
+/// `bytes` bytes at `address` with `byte`.
+// Verus models `%` directly and its bundled rustc predates stabilized `u64::is_multiple_of`.
+#[allow(clippy::manual_is_multiple_of)]
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some((element_size, width, value)) => {
+                (element_size == 1 || element_size == 2 || element_size == 4)
+                    && address % (element_size as u64) == 0
+                    && (width as nat) * (element_size as nat) == bytes as nat
+                    && value == fill_value_spec(byte, element_size)
+            }
+            None => bytes > usize::MAX as u64,
+        }
+))]
+pub const fn plan_fill_params(address: u64, byte: u8, bytes: u64) -> Option<(u32, usize, u32)> {
+    let max_usize_u64 = usize::MAX as u64;
+    let b = byte as u32;
+    if address % 4 == 0 && bytes % 4 == 0 {
+        let w = bytes / 4;
+        if w > max_usize_u64 {
+            return None;
+        }
+        Some((4, w as usize, b * 0x0101_0101u32))
+    } else if address % 2 == 0 && bytes % 2 == 0 {
+        let w = bytes / 2;
+        if w > max_usize_u64 {
+            return None;
+        }
+        Some((2, w as usize, b * 0x0101u32))
+    } else {
+        if bytes > max_usize_u64 {
+            return None;
+        }
+        Some((1, bytes as usize, b))
+    }
+}
+
+/// Exact overflow-free overlap check on `[a, a + a_bytes)` and `[b, b + b_bytes)`, matching
+/// `rime_graph::overlap`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret <==> intervals_overlap_spec(a, a_bytes, b, b_bytes)
+))]
+pub const fn ranges_overlap_u64(a: u64, a_bytes: u64, b: u64, b_bytes: u64) -> bool {
+    if a <= b {
+        b_bytes > 0 && b - a < a_bytes
+    } else {
+        a_bytes > 0 && a - b < b_bytes
+    }
+}
+
+/// Coalesces sorted nonempty half-open ranges `(start, end)` into strictly disjoint sorted ranges
+/// covering the exact same set of GPU byte addresses.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    requires
+        ranges_sorted_nonempty(sorted@),
+    ensures
+        ranges_sorted_disjoint(ret@),
+        forall|addr: u64| addr_in_ranges(ret@, addr) <==> addr_in_ranges(sorted@, addr),
+))]
+pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let n = sorted.len();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    if n == 0 {
+        return out;
+    }
+    let (mut cur_start, mut cur_end) = sorted[0];
+    let mut i: usize = 1;
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            1 <= i <= n,
+            n == sorted@.len(),
+            ranges_sorted_nonempty(sorted@),
+            ranges_sorted_disjoint(out@),
+            cur_start < cur_end,
+            out@.len() > 0 ==> out@[out@.len() - 1].1 < cur_start,
+            i < n ==> cur_start <= sorted@[i as int].0,
+            forall|addr: u64|
+                (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
+                    <==> (exists|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1),
+        decreases n - i,
+    ))]
+    while i < n {
+        let (start, end) = sorted[i];
+        if start <= cur_end {
+            let old_end = cur_end;
+            if end > cur_end {
+                cur_end = end;
+            }
+            proof! {
+                assert forall|addr: u64|
+                    (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
+                        <==> (exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1)
+                by {
+                    if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end) {
+                        if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < old_end) {
+                            let k = choose|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1;
+                            assert(0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1);
+                        } else {
+                            assert(old_end <= addr && addr < cur_end);
+                            assert(sorted@[i as int].0 <= addr && addr < sorted@[i as int].1);
+                        }
+                    }
+                    if exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1 {
+                        let k = choose|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1;
+                        if k < i as int {
+                            assert(addr_in_ranges(out@, addr) || (cur_start <= addr && addr < old_end));
+                        } else {
+                            assert(cur_start <= start && start <= addr && addr < end && end <= cur_end);
+                        }
+                    }
+                };
+            }
+        } else {
+            let prev_start = cur_start;
+            let prev_end = cur_end;
+            let prev_len = out.len();
+            out.push((prev_start, prev_end));
+            cur_start = start;
+            cur_end = end;
+            proof! {
+                assert(out@[prev_len as int] == (prev_start, prev_end));
+                assert forall|addr: u64|
+                    (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
+                        <==> (exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1)
+                by {
+                    if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end) {
+                        if cur_start <= addr && addr < cur_end {
+                            assert(sorted@[i as int].0 <= addr && addr < sorted@[i as int].1);
+                        } else {
+                            let idx = choose|idx: int| 0 <= idx < out@.len() && out@[idx].0 <= addr && addr < out@[idx].1;
+                            if idx < prev_len as int {
+                                assert(exists|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1);
+                            } else {
+                                assert(prev_start <= addr && addr < prev_end);
+                                assert(exists|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1);
+                            }
+                        }
+                    }
+                    if exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1 {
+                        let k = choose|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1;
+                        if k < i as int {
+                            if prev_start <= addr && addr < prev_end {
+                                assert(out@[prev_len as int].0 <= addr && addr < out@[prev_len as int].1);
+                            } else {
+                                let idx = choose|idx: int| 0 <= idx < prev_len && out@[idx].0 <= addr && addr < out@[idx].1;
+                                assert(out@[idx].0 <= addr && addr < out@[idx].1);
+                            }
+                        } else {
+                            assert(cur_start <= addr && addr < cur_end);
+                        }
+                    }
+                };
+            }
+        }
+        i += 1;
+    }
+    let last_len = out.len();
+    out.push((cur_start, cur_end));
+    proof! {
+        assert(out@[last_len as int] == (cur_start, cur_end));
+        assert forall|addr: u64| addr_in_ranges(out@, addr) <==> addr_in_ranges(sorted@, addr) by {
+            if addr_in_ranges(out@, addr) {
+                let idx = choose|idx: int| 0 <= idx < out@.len() && out@[idx].0 <= addr && addr < out@[idx].1;
+                if idx < last_len as int {
+                    assert(addr_in_ranges(sorted@, addr));
+                } else {
+                    assert(cur_start <= addr && addr < cur_end);
+                    assert(addr_in_ranges(sorted@, addr));
+                }
+            }
+            if addr_in_ranges(sorted@, addr) {
+                if cur_start <= addr && addr < cur_end {
+                    assert(out@[last_len as int].0 <= addr && addr < out@[last_len as int].1);
+                } else {
+                    let idx = choose|idx: int| 0 <= idx < last_len && out@[idx].0 <= addr && addr < out@[idx].1;
+                    assert(out@[idx].0 <= addr && addr < out@[idx].1);
+                }
+            }
+        };
+    }
+    out
+}
+
+/// Binary-searches sorted disjoint fixed buffer ranges for any overlap with `[at, at + bytes)`.
+/// Proves both soundness (returned range overlaps) and completeness (`None` implies zero overlap
+/// with every range in `ranges`).
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    requires
+        ranges_sorted_disjoint(ranges@),
+    ensures
+        match ret {
+            Some((s, e)) => exists|i: int|
+                0 <= i < ranges@.len()
+                    && ranges@[i] == (s, e)
+                    && intervals_overlap_spec(at, bytes, s, (e - s) as u64),
+            None => forall|i: int|
+                0 <= i < ranges@.len()
+                    ==> !intervals_overlap_spec(at, bytes, ranges@[i].0, (ranges@[i].1 - ranges@[i].0) as u64),
+        }
+))]
+pub fn find_sorted_range_overlap(ranges: &[(u64, u64)], at: u64, bytes: u64) -> Option<(u64, u64)> {
+    if bytes == 0 || ranges.is_empty() {
+        return None;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = ranges.len();
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            lo <= hi <= ranges@.len(),
+            ranges_sorted_disjoint(ranges@),
+            forall|k: int| 0 <= k < lo ==> ranges@[k].1 <= at,
+            forall|k: int| hi <= k < ranges@.len() ==> ranges@[k].1 > at,
+        decreases hi - lo,
+    ))]
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ranges[mid].1 <= at {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < ranges.len() {
+        let (s, e) = ranges[lo];
+        if ranges_overlap_u64(at, bytes, s, e - s) {
+            proof! {
+                assert(ranges@[lo as int] == (s, e));
+            }
+            return Some((s, e));
+        }
+        proof! {
+            assert(e > at);
+            assert(s as nat >= (at as nat) + (bytes as nat));
+            assert forall|i: int| 0 <= i < ranges@.len()
+                ==> !intervals_overlap_spec(at, bytes, ranges@[i].0, (ranges@[i].1 - ranges@[i].0) as u64)
+            by {
+                if i < lo as int {
+                    assert(ranges@[i].1 <= at);
+                } else if i > lo as int {
+                    assert(ranges@[lo as int].1 < ranges@[i].0);
+                }
+            };
+        }
+    }
+    None
+}
+
+/// Linear-time sweep over start-sorted `(at, bytes, written)` replay argument spans proving
+/// complete soundness and completeness of write-read and write-write disjointness.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    requires
+        spans_sorted_nonwrapping(spans@),
+    ensures
+        match ret {
+            Some(ov) => exists|i: int, j: int|
+                spans_write_conflict_pair(spans@, i, j)
+                    && (spans@[i].0, spans@[i].1) == (ov.a, ov.a_bytes)
+                    && (spans@[j].0, spans@[j].1) == (ov.b, ov.b_bytes),
+            None => forall|i: int, j: int| !spans_write_conflict_pair(spans@, i, j),
+        }
+))]
+pub fn find_sorted_spans_write_overlap(spans: &[(u64, u64, bool)]) -> Option<SpanOverlap> {
+    let n = spans.len();
+    let mut furthest_any: Option<usize> = None;
+    let mut furthest_written: Option<usize> = None;
+    let mut k: usize = 0;
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            k <= n,
+            n == spans@.len(),
+            spans_sorted_nonwrapping(spans@),
+            match furthest_any {
+                Some(idx) => {
+                    idx < k
+                        && spans@[idx as int].1 > 0
+                        && forall|j: int| 0 <= j < k && spans@[j].1 > 0
+                            ==> (spans@[j].0 as nat) + (spans@[j].1 as nat)
+                                <= (spans@[idx as int].0 as nat) + (spans@[idx as int].1 as nat)
+                }
+                None => forall|j: int| 0 <= j < k ==> spans@[j].1 == 0,
+            },
+            match furthest_written {
+                Some(idx) => {
+                    idx < k
+                        && spans@[idx as int].1 > 0
+                        && spans@[idx as int].2
+                        && forall|j: int| 0 <= j < k && spans@[j].1 > 0 && spans@[j].2
+                            ==> (spans@[j].0 as nat) + (spans@[j].1 as nat)
+                                <= (spans@[idx as int].0 as nat) + (spans@[idx as int].1 as nat)
+                }
+                None => forall|j: int| 0 <= j < k ==> (spans@[j].1 == 0 || !spans@[j].2),
+            },
+            forall|i: int, j: int| 0 <= i < k && 0 <= j < k ==> !spans_write_conflict_pair(spans@, i, j),
+        decreases n - k,
+    ))]
+    while k < n {
+        let (at, bytes, written) = spans[k];
+        if bytes > 0 {
+            let check = if written { furthest_any } else { furthest_written };
+            if let Some(other_idx) = check {
+                let (other_at, other_bytes, _) = spans[other_idx];
+                if ranges_overlap_u64(other_at, other_bytes, at, bytes) {
+                    proof! {
+                        assert(spans_write_conflict_pair(spans@, other_idx as int, k as int));
+                    }
+                    return Some(SpanOverlap { a: other_at, a_bytes: other_bytes, b: at, b_bytes: bytes });
+                }
+            }
+            proof! {
+                assert forall|j: int| 0 <= j < k ==> !spans_write_conflict_pair(spans@, j, k as int)
+                    && !spans_write_conflict_pair(spans@, k as int, j)
+                by {
+                    if spans@[j].1 > 0 && (spans@[j].2 || written) {
+                        assert(spans@[j].0 <= at);
+                        if written {
+                            let idx = furthest_any.unwrap();
+                            assert((spans@[j].0 as nat) + (spans@[j].1 as nat)
+                                <= (spans@[idx as int].0 as nat) + (spans@[idx as int].1 as nat));
+                            assert((spans@[idx as int].0 as nat) + (spans@[idx as int].1 as nat) <= at as nat);
+                        } else {
+                            let idx = furthest_written.unwrap();
+                            assert((spans@[j].0 as nat) + (spans@[j].1 as nat)
+                                <= (spans@[idx as int].0 as nat) + (spans@[idx as int].1 as nat));
+                            assert((spans@[idx as int].0 as nat) + (spans@[idx as int].1 as nat) <= at as nat);
+                        }
+                    }
+                };
+            }
+            let end = at + bytes;
+            let replace_any = match furthest_any {
+                Some(idx) => {
+                    let prev = spans[idx];
+                    prev.0 + prev.1 < end
+                }
+                None => true,
+            };
+            if replace_any {
+                furthest_any = Some(k);
+            }
+            if written {
+                let replace_w = match furthest_written {
+                    Some(idx) => {
+                        let prev = spans[idx];
+                        prev.0 + prev.1 < end
+                    }
+                    None => true,
+                };
+                if replace_w {
+                    furthest_written = Some(k);
+                }
+            }
+        }
+        k += 1;
+    }
+    None
+}
