@@ -19966,7 +19966,7 @@ mod tests {
             let mut b = Builder::new(1);
             let acc = b.lane(0).unwrap();
             b.output(acc, HookDtype::Bf16).unwrap();
-            b.output_summed(acc, HookDtype::F32, span).unwrap();
+            b.output_summed(acc, span).unwrap();
             b.finish().unwrap()
         };
         let sum256 = make_sum_hook(256);
