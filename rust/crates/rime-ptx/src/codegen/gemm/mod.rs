@@ -19907,8 +19907,32 @@ mod tests {
         };
         let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
         assert_eq!(kern.formal_abi.required_cluster, [2, 1, 1]);
-        assert!(kern.ptx_text.contains("cta_group::2.shared::cluster"));
-        assert!(!kern.ptx_text.contains("L_MMA_PEER:"));
+        {
+            use crate::codegen::inst::{PtxInst, PtxStmt};
+            let stmts = kern.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: true, .. }, .. }
+                )),
+                "paired-interior 2-CTA TGMM must emit typed cta_group::2 paired TMA loads",
+            );
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: false, .. }, .. }
+                )),
+                "paired-interior 2-CTA TGMM must emit typed local TMA loads for partial tails",
+            );
+            assert_eq!(
+                stmts
+                    .iter()
+                    .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MapaCluster { bits64: true, .. }, .. }))
+                    .count(),
+                2,
+                "paired-interior 2-CTA TGMM must have only tail-zeroer + epilogue 64-bit cluster maps (no MMA peer relay)",
+            );
+        }
         let tma_param = |name: &str, buf: usize, cols: usize| {
             let idx = kern.module.kernels[0].params.iter().position(|p| p.name == name).unwrap();
             let exp = kern
