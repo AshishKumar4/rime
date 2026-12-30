@@ -3086,24 +3086,58 @@ fn gemm_work_slices(
         let wave_clusters_f = wave_clusters as f64;
         let spill_planar_snake =
             |tm: f64, tn_clusters: u64, band_clusters: u64, a_d: f64, b_d: f64, a_l: f64, b_l: f64| {
-                let n_bands = tn_clusters.div_ceil(band_clusters.max(1)).max(1) as f64;
-                let b_strip = (b_d * (band_clusters as f64 / tn_clusters.max(1) as f64)).min(b_d);
-                let strip_ws = a_d + b_strip;
-                let mut spill = 0.0;
-                let strip_clusters = (tm * (band_clusters.max(1) as f64)).max(1.0);
-                let bands_per_wave = (wave_clusters_f / strip_clusters).max(1.0);
-                let band_passes = (n_bands / bands_per_wave).max(1.0);
-                if strip_ws > l2_cap && band_passes > 1.0 && a_l > a_d {
-                    let a_spill_frac = (1.0 - l2_cap / strip_ws).clamp(0.0, 1.0);
-                    let a_rereads = ((band_passes - 1.0) * a_d).min(a_l - a_d);
-                    spill += a_rereads * a_spill_frac;
+                let tn = tn_clusters.max(1);
+                let band = band_clusters.max(1).min(tn);
+                let total_clusters = tm * (tn as f64);
+                if total_clusters <= wave_clusters_f {
+                    return 0.0;
                 }
-                let m_per_wave = (wave_clusters_f / (band_clusters.max(1) as f64)).max(1.0);
-                let m_passes = (tm / m_per_wave).max(1.0);
-                if b_strip > l2_cap && m_passes > 1.0 && b_l > b_d {
-                    let b_spill_frac = (1.0 - l2_cap / b_strip).clamp(0.0, 1.0);
-                    let b_rereads = ((m_passes - 1.0) * b_d).min(b_l - b_d);
-                    spill += b_rereads * b_spill_frac;
+                let full_bands = tn / band;
+                let rem = tn % band;
+                let mut spill = 0.0;
+                // A cross-band spill: evaluate exact post-wave-1 fraction of full bands `k >= 1`
+                // and the short final band (`rem` columns), never padding the short band to `band`.
+                let full_c = (tm * (band as f64)).max(1.0);
+                let full_end = (full_bands as f64) * full_c;
+                let b_full = (b_d * (band as f64 / tn as f64)).min(b_d);
+                let strip_ws = a_d + b_full;
+                if strip_ws > l2_cap && (full_bands > 1 || (full_bands >= 1 && rem > 0)) && a_l > a_d {
+                    let full_extra = if full_bands > 1 {
+                        (full_end - full_c.max(wave_clusters_f)).max(0.0) / full_c
+                    } else {
+                        0.0
+                    };
+                    let rem_extra = if rem > 0 {
+                        let rem_c = (tm * (rem as f64)).max(1.0);
+                        (total_clusters - full_end.max(wave_clusters_f)).max(0.0) / rem_c
+                    } else {
+                        0.0
+                    };
+                    let extra_bands = full_extra + rem_extra;
+                    if extra_bands > 0.0 {
+                        let a_spill_frac = (1.0 - l2_cap / strip_ws).clamp(0.0, 1.0);
+                        let a_rereads = (extra_bands * a_d).min(a_l - a_d);
+                        spill += a_rereads * a_spill_frac;
+                    }
+                }
+                // B intra-strip spill: evaluate each band at its actual column width (`band` for
+                // full bands, `rem` for a short final band).
+                let band_b_spill = |width: u64| -> f64 {
+                    let frac = width as f64 / tn as f64;
+                    let b_band = (b_d * frac).min(b_d);
+                    let m_per_wave = (wave_clusters_f / (width as f64)).max(1.0);
+                    let m_passes = (tm / m_per_wave).max(1.0);
+                    if b_band > l2_cap && m_passes > 1.0 && b_l > b_d {
+                        let b_spill_frac = (1.0 - l2_cap / b_band).clamp(0.0, 1.0);
+                        let b_rereads = ((m_passes - 1.0) * b_band).min((b_l - b_d) * frac);
+                        b_rereads * b_spill_frac
+                    } else {
+                        0.0
+                    }
+                };
+                spill += (full_bands as f64) * band_b_spill(band);
+                if rem > 0 {
+                    spill += band_b_spill(rem);
                 }
                 spill
             };
@@ -3135,7 +3169,13 @@ fn gemm_work_slices(
             GemmKernelKind::GroupedGmm => {
                 let g = f64::from(product_groups(req).max(1));
                 let tn_g = u64::try_from(tiles_n.max(1)).unwrap_or(1);
-                let band_g = u64::from(plan.grid_block_n.max(1)).min(tn_g);
+                // Blackwell tcgen05 weight-only and block-scaled W-as-A (`weight_only.rs:431–435`)
+                // walk tiles row-major (`mt = ltile / tn, nt = ltile % tn`), bypassing planar-snake.
+                let band_g = if tcgen05_weights || tcgen05_wasa {
+                    tn_g
+                } else {
+                    u64::from(plan.grid_block_n.max(1)).min(tn_g)
+                };
                 device_bytes += g * spill_planar_snake(
                     (tiles_m.max(1) as f64 / g).max(1.0),
                     tn_g,
@@ -3160,7 +3200,10 @@ fn gemm_work_slices(
     Some(Work {
         device_bytes,
         l2_bytes,
-        compulsory_l2_bytes: l2_bytes.min(device_bytes),
+        // Concrete tiled GEMM launches physically fetch every CTA's tiles across L2 (multicast
+        // reuse is already divided out of `a_lying`/`b_lying`), so keep `compulsory_l2_bytes`
+        // unset (`0.0` -> `compulsory_l2() == l2_bytes`) uniformly for both `quote` and `rank_key`.
+        compulsory_l2_bytes: 0.0,
         // `mem.l1BytesPerCycle` (128 B/clk/SM) is the unidirectional LSU SMEM port rate
         // that the shipped GBDT and `staged` counts were calibrated against; raw-slot
         // settle (`moved`) pays two extra LSU transfers (`ld` + `st`), and direct
@@ -3986,7 +4029,6 @@ fn product_price_slices<E>(
             auxiliary += shared_rate.per((waves_per_sm as f64) * f64::from(zero_a_bytes));
         }
     }
-    work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
     let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
     let seconds = score_launches_with_slots(
         facts,
@@ -4008,9 +4050,8 @@ pub fn gemm_plan_rank_key_hooked(
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
 ) -> Result<Option<f64>, GemmPlanError> {
-    // The split count differs by tile. Rank with the same reduction and clear costs included in
-    // the selected launch's quote (full tiled `l2_bytes` enters analytic + GBDT features, while
-    // `compulsory_l2_bytes` bounds the physics floor).
+    // The split count differs by tile. Rank with the same reduction, clear, and CTA L2 demand
+    // included in the selected launch's quote (`rank_key == quote`).
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
     product_price_inner(req, plan, facts, b_kn, (reads, hooks), DrainMode::default(), rank_key)
 }
@@ -15782,8 +15823,9 @@ mod tests {
             gemm_launch_geometry(&gemm_req, &gemm_plan, &b300, GemmReads::NONE).unwrap();
         assert!(
             gemm_w.l2_bytes > gemm_w.device_bytes
-                && gemm_w.compulsory_l2() == gemm_w.device_bytes,
-            "GEMM must bound compulsory L2 to distinct bytes: l2={} dev={} comp={}",
+                && gemm_w.compulsory_l2_bytes == 0.0
+                && gemm_w.compulsory_l2() == gemm_w.l2_bytes,
+            "Concrete tiled GEMM retains full CTA L2 fetch demand uniformly across quote and rank_key: l2={} dev={} comp={}",
             gemm_w.l2_bytes,
             gemm_w.device_bytes,
             gemm_w.compulsory_l2()
@@ -16090,10 +16132,11 @@ mod tests {
             requested_tile_m: 128,
             requested_tile_n: 256,
             requested_tile_k: 64,
+            requested_splits: 1,
             ..request(1024, 8192, 24576)
         };
         let (h100_big_plan, _) = derive_gemm_plan_for_destination(
-            h100_big_req, h100, (true, 1), GemmReads::NONE, DenseDestination::WHOLE, 1,
+            h100_big_req, h100, (false, 1), GemmReads::NONE, DenseDestination::WHOLE, 1,
         )
         .unwrap();
         let (h100_big_w, _) =
@@ -16104,6 +16147,30 @@ mod tests {
             "H100 1024x8192x24576 128x256 cl=1 must not spill concurrent single-wave B reads: dev={} distinct={}",
             h100_big_w.device_bytes,
             h100_distinct,
+        );
+
+        // Short final band (`H100 1280x3072x24576 128x256 cl=1`, `10 * 12 = 120 <= 132` SMs,
+        // `grid_block_n = 8`, short tail = 4) must not pad the tail to 160 clusters or spill A.
+        let h100_short_tail_req = GemmPlanRequest {
+            persistent: true,
+            requested_tile_m: 128,
+            requested_tile_n: 256,
+            requested_tile_k: 64,
+            requested_splits: 1,
+            ..request(1280, 3072, 24576)
+        };
+        let (h100_short_plan, _) = derive_gemm_plan_for_destination(
+            h100_short_tail_req, h100, (false, 1), GemmReads::NONE, DenseDestination::WHOLE, 1,
+        )
+        .unwrap();
+        let (h100_short_w, _) =
+            gemm_launch_geometry(&h100_short_tail_req, &h100_short_plan, &h100, GemmReads::NONE).unwrap();
+        let h100_short_distinct = (1280.0 * 24576.0 + 3072.0 * 24576.0 + 1280.0 * 3072.0) * 2.0;
+        assert!(
+            (h100_short_w.device_bytes - h100_short_distinct).abs() <= 1.0,
+            "H100 1280x3072x24576 128x256 cl=1 (120 <= 132 CTAs, short tail band) must not spill: dev={} distinct={}",
+            h100_short_w.device_bytes,
+            h100_short_distinct,
         );
     }
 }
