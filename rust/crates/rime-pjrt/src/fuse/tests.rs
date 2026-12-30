@@ -6948,10 +6948,11 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_eq!(cost.model_flops, Some(0.0));
     }
 
-    // 1d. End-to-end witness for `rime.row_norm_fwd` split directly into one fused
-    //     `b_parts=2, epilogue="swiglu", prologue_a=...` `rime.grouped_gmm` launch:
-    //     - cost-gated compile at HBM-bound `[16384, 1024]` (`n_half=64`, logical `N=128`) on H100
-    //       admits `[rime.row_norm_fwd, rime.grouped_gmm]` with `inv`-only workspace;
+    // 1d. End-to-end witness for `rime.row_norm_fwd` split directly into fused SwiGLU:
+    //     - cost-gated compile at `[16384, 1024]` (`n_half=64`, logical `N=128`) on H100 admits
+    //       `[rime.row_norm_fwd, rime.grouped_gmm]` with `inv`-only workspace;
+    //     - matched full-wave single-N-tile `[18944, 1024]` (`n_half=128`, logical `N=256`) on B300
+    //       admits `[rime.row_norm_fwd, rime.gemm]` under default cost gating with `inv`-only workspace;
     //     - tiny `[128, 128]` B200 execution witness (`use_cost_gate=false` since 32 KiB sits in L2)
     //       verifies `[rime.row_norm_fwd, rime.grouped_gmm]`, `<= 1024 B` workspace, and 1-ULP
     //       BF16 match against Host.
@@ -6982,6 +6983,36 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             dev_c.workspace <= rows_c * 8,
             "cost-gated RMSNorm+MoE SwiGLU must avoid [16384,1024] intermediates, got {}",
             dev_c.workspace
+        );
+
+        let full_b300 = Target {
+            device: Some(DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 }),
+            devices: vec![0],
+            ..Target::default()
+        };
+        let mut mb = Maker::new(207402);
+        let (rows_b, cols_b, nh_b) = (18944u64, 1024u64, 128u64);
+        let xb = mb.param(Element::Bf16, &[rows_b, cols_b]);
+        let nwb = mb.param(Element::F32, &[cols_b]);
+        let wgb = mb.param(Element::Bf16, &[nh_b, cols_b]);
+        let wub = mb.param(Element::Bf16, &[nh_b, cols_b]);
+        let (ynb, msqb) = build_rms_composite(&mut mb, xb, nwb, rows_b, cols_b);
+        let dot_nk = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
+        let gb = mb.op(0, Op::Dot(dot_nk.clone()), &[ynb, wgb], (Element::F32, &[rows_b, nh_b]));
+        let ub = mb.op(0, Op::Dot(dot_nk), &[ynb, wub], (Element::F32, &[rows_b, nh_b]));
+        let ob = raw_f32_swiglu_in(&mut mb, 0, gb, ub, &[rows_b, nh_b]);
+        let dev_b = compile(mb.returns(&[ob, msqb]), &Options::default(), &full_b300)
+            .expect("dev B300 cost-gated rms+dense swiglu");
+        assert_eq!(
+            launch_names(&dev_b),
+            vec!["rime.row_norm_fwd", "rime.gemm"],
+            "B300 default-cost RMSNorm -> SwiGLU must fuse into [stats_only, rime.gemm], got {:?}",
+            launch_names(&dev_b)
+        );
+        assert!(
+            dev_b.workspace <= rows_b * 8,
+            "B300 default-cost RMSNorm -> SwiGLU must avoid [18944,1024] materialized norm, got {}",
+            dev_b.workspace
         );
 
         let mut m = Maker::new(207401);

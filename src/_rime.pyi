@@ -1178,12 +1178,20 @@ class PlannedStep:
     def name(self) -> str | None: ...
     @property
     def write_names(self) -> tuple[str | None, ...]: ...
+    @property
+    def collective(self) -> str | None: ...
+    @property
+    def replica_groups(self) -> tuple[tuple[int, ...], ...]: ...
+    @property
+    def overlaps_compute(self) -> bool: ...
 
 class PlannedLoop:
     @property
     def start(self) -> int: ...
     @property
     def end(self) -> int: ...
+    @property
+    def trip_count(self) -> int | None: ...
     @property
     def stacked(self) -> tuple[int, ...]: ...
     @property
@@ -3436,6 +3444,7 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     key_tape: bool = False,
     query_tape: bool = False,
     wide: bool = False,
+    step_decay: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,
@@ -3466,6 +3475,7 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     score_tape: bool = False,
     key_tape: bool = False,
     query_tape: bool = False,
+    step_decay: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,
