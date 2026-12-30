@@ -74,6 +74,34 @@ use crate::codegen::ir::{
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
+/// Initializes per-warpgroup Hopper epilogue SMEM base and `stmatrix`/row offsets.
+fn emit_hopper_ep_smem_base(
+    body: &mut Vec<String>,
+    output_dtype: GemmOutputDType,
+    ep: crate::codegen::gemm::persistent::HopperTmaEpilogue,
+    consumer_wgs: u32,
+) {
+    if consumer_wgs > 1 {
+        body.push("setp.eq.u32 %p_cwg1, %r_cwg, 1;".into());
+    }
+    body.push(format!("add.u32 %r_ep_wg_base, %r_smem, {};", ep.base_offset));
+    body.push(format!("mad.lo.u32 %r_ep_wg_base, %r_cwg, {}, %r_ep_wg_base;", ep.bufs * ep.sub_bytes));
+    if matches!(output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
+        body.push("shl.b32 %r_stm_row, %r_w4, 4;".into());
+        body.push("and.b32 %r_st0, %r_ln, 15;".into());
+        body.push("add.u32 %r_stm_row, %r_stm_row, %r_st0;".into());
+        body.push(format!("mul.lo.u32 %r_stm_base, %r_stm_row, {};", ep.atom_bytes));
+        body.push("shr.u32 %r_st0, %r_ln, 4;".into());
+        body.push("shl.b32 %r_st0, %r_st0, 4;".into());
+        body.push("add.u32 %r_stm_base, %r_stm_base, %r_st0;".into());
+    } else {
+        body.push("shl.b32 %r_st1, %r_w4, 4;".into());
+        body.push("add.u32 %r_st1, %r_st1, %r_grp;".into());
+        body.push(format!("mul.lo.u32 %r_ep_r0, %r_st1, {};", ep.atom_bytes));
+        body.push(format!("add.u32 %r_ep_r1, %r_ep_r0, {};", 8 * ep.atom_bytes));
+    }
+}
+
 /// Complete Stage 4 MoE grouped GEMM (`gmm` or `tgmm`) specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupedGemmSpec {
@@ -1369,25 +1397,7 @@ fn build_gmm_hopper(
         true,
     );
     if let Some(ep) = gmm_ep {
-        if consumer_wgs > 1 {
-            body.push("setp.eq.u32 %p_cwg1, %r_cwg, 1;".into());
-        }
-        body.push(format!("add.u32 %r_ep_wg_base, %r_smem, {};", ep.base_offset));
-        body.push(format!("mad.lo.u32 %r_ep_wg_base, %r_cwg, {}, %r_ep_wg_base;", ep.bufs * ep.sub_bytes));
-        if matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
-            body.push("shl.b32 %r_stm_row, %r_w4, 4;".into());
-            body.push("and.b32 %r_st0, %r_ln, 15;".into());
-            body.push("add.u32 %r_stm_row, %r_stm_row, %r_st0;".into());
-            body.push(format!("mul.lo.u32 %r_stm_base, %r_stm_row, {};", ep.atom_bytes));
-            body.push("shr.u32 %r_st0, %r_ln, 4;".into());
-            body.push("shl.b32 %r_st0, %r_st0, 4;".into());
-            body.push("add.u32 %r_stm_base, %r_stm_base, %r_st0;".into());
-        } else {
-            body.push("shl.b32 %r_st1, %r_w4, 4;".into());
-            body.push("add.u32 %r_st1, %r_st1, %r_grp;".into());
-            body.push(format!("mul.lo.u32 %r_ep_r0, %r_st1, {};", ep.atom_bytes));
-            body.push(format!("add.u32 %r_ep_r1, %r_ep_r0, {};", 8 * ep.atom_bytes));
-        }
+        emit_hopper_ep_smem_base(&mut body, req.output_dtype, ep, consumer_wgs);
     }
 
     let wgmma_atom = MmaAtom::wgmma(cute::mma_operand_type(req.dtype), tile_n, wk);
@@ -5700,28 +5710,7 @@ fn build_tgmm_hopper(
         body.push("and.b32 %r_ln, %r_twg, 31;".into());
         body.push("shr.u32 %r_grp, %r_ln, 2;".into());
         body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-        if consumer_wgs > 1 {
-            body.push("setp.eq.u32 %p_cwg1, %r_cwg, 1;".into());
-        }
-        body.push(format!("add.u32 %r_ep_wg_base, %r_smem, {};", ep.base_offset));
-        body.push(format!(
-            "mad.lo.u32 %r_ep_wg_base, %r_cwg, {}, %r_ep_wg_base;",
-            ep.bufs * ep.sub_bytes
-        ));
-        if matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
-            body.push("shl.b32 %r_stm_row, %r_w4, 4;".into());
-            body.push("and.b32 %r_st0, %r_ln, 15;".into());
-            body.push("add.u32 %r_stm_row, %r_stm_row, %r_st0;".into());
-            body.push(format!("mul.lo.u32 %r_stm_base, %r_stm_row, {};", ep.atom_bytes));
-            body.push("shr.u32 %r_st0, %r_ln, 4;".into());
-            body.push("shl.b32 %r_st0, %r_st0, 4;".into());
-            body.push("add.u32 %r_stm_base, %r_stm_base, %r_st0;".into());
-        } else {
-            body.push("shl.b32 %r_st1, %r_w4, 4;".into());
-            body.push("add.u32 %r_st1, %r_st1, %r_grp;".into());
-            body.push(format!("mul.lo.u32 %r_ep_r0, %r_st1, {};", ep.atom_bytes));
-            body.push(format!("add.u32 %r_ep_r1, %r_ep_r0, {};", 8 * ep.atom_bytes));
-        }
+        emit_hopper_ep_smem_base(&mut body, req.output_dtype, ep, consumer_wgs);
     }
     let wgmma_atom = MmaAtom::wgmma(cute::mma_operand_type(req.dtype), tile_n, wk);
     let mn = mn_major.is_some();

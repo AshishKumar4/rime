@@ -883,6 +883,31 @@ pub(crate) const fn tcgen05_tiled_mma(
     }
 }
 
+/// Derives `(k_unit, tc_kind, tc_tiled, idesc)` for a Blackwell `tcgen05.mma` tile from one owner.
+pub(crate) const fn tcgen05_tile_spec(
+    dtype: MmaDType,
+    cta_group: u8,
+    tile_m: u32,
+    tile_n: u32,
+    block_scaled: bool,
+    a_mn_major: bool,
+    b_mn_major: bool,
+) -> (u32, Tcgen05Kind, TiledMma, u32) {
+    let k_unit = dtype.tcgen05_k();
+    let tc_kind = tcgen05_kind_for(dtype, block_scaled);
+    let tc_tiled = tcgen05_tiled_mma(dtype, cta_group, tile_m, tile_n, k_unit, block_scaled);
+    let idesc = cute::tcgen05_idesc(tc_tiled.atom, dtype, a_mn_major, b_mn_major, None);
+    (k_unit, tc_kind, tc_tiled, idesc)
+}
+
+/// Derives `(tma_bars, mma_bars, tmem_addr_off)` trailer byte offsets for single-tile Blackwell rings.
+pub(crate) const fn spec_ring_bar_offsets(plan: GemmLaunchPlan) -> (u32, u32, u32) {
+    let tma_bars = plan.stage_stride_bytes * plan.stages;
+    let mma_bars = tma_bars + plan.stages * 8;
+    let tmem_addr_off = mma_bars + plan.stages * 8;
+    (tma_bars, mma_bars, tmem_addr_off)
+}
+
 impl<'a> TmaLoadCluster<'a> {
     pub const fn to_cute(self) -> TmaClusterMode<'a> {
         match self {
@@ -1861,20 +1886,37 @@ pub(crate) fn emit_stage_rows(
             body.push(format!("add.u64 %rd_ep_off, %rd_ep_off, {row_base};"));
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
             body.push("add.u64 %rd_ep_ptr, %rd_ep_off, %rd_ep_ptr;".into());
-            if whole {
-                cute::emit_cp_async(body, CopyAtom::CpAsync { bytes: 16, cache_global: true }, "%r_dst", "%rd_ep_ptr", Some("%r_remk"));
-            } else {
-                for byte in (0..16).step_by(elem_bytes as usize) {
-                    body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
-                    body.push(format!("mov.{zero} {elem}, 0;"));
-                    body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
-                    body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
-                }
-            }
+            emit_cp_async_or_scalar_piece(body, whole, elem_bytes, zero, ty, elem);
             body.push(format!("L_{path}_{tag}_{v}:"));
         }
     }
     body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+fn emit_cp_async_or_scalar_piece(
+    body: &mut Vec<String>,
+    whole: bool,
+    elem_bytes: u32,
+    zero: &str,
+    ty: &str,
+    elem: &str,
+) {
+    if whole {
+        cute::emit_cp_async(
+            body,
+            CopyAtom::CpAsync { bytes: 16, cache_global: true },
+            "%r_dst",
+            "%rd_ep_ptr",
+            Some("%r_remk"),
+        );
+    } else {
+        for byte in (0..16).step_by(elem_bytes as usize) {
+            body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
+            body.push(format!("mov.{zero} {elem}, 0;"));
+            body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
+            body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
+        }
+    }
 }
 
 /// Copies a gathered `[tile_rows, tile_k]` tile to `sbase` as the tensor cores' core matrices lay it
@@ -1999,16 +2041,7 @@ pub(crate) fn emit_stage_cached_gathered_rows(
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
         }
-        if whole {
-            cute::emit_cp_async(body, CopyAtom::CpAsync { bytes: 16, cache_global: true }, "%r_dst", "%rd_ep_ptr", Some("%r_remk"));
-        } else {
-            for byte in (0..16).step_by(elem_bytes as usize) {
-                body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
-                body.push(format!("mov.{zero} {elem}, 0;"));
-                body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
-                body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
-            }
-        }
+        emit_cp_async_or_scalar_piece(body, whole, elem_bytes, zero, ty, elem);
         if looped {
             if invariant_k {
                 body.push(format!("add.u32 %r_lr, %r_lr, {row_step};"));

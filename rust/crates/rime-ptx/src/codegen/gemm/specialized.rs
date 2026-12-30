@@ -31,8 +31,8 @@ use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, StageLayout, TileRowSource, TmaLoadCluster, emit_epilogue_elem_f32,
     emit_epilogue_load_f32, emit_epilogue_store_f32, emit_mma_sync_quad,
     emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
-    epilogue_side_elem_bytes, legalize_gemm_isa_request, smem_offset_expr, tcgen05_kind_for,
-    tcgen05_tiled_mma,
+    epilogue_side_elem_bytes, legalize_gemm_isa_request, smem_offset_expr, spec_ring_bar_offsets,
+    tcgen05_tile_spec,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
@@ -463,20 +463,10 @@ fn build_spec_blackwell(
     let a_bytes = cfg.dtype.checked_tile_bytes(tile_m * tile_k).unwrap_or(0);
     let b_bytes = cfg.dtype.checked_tile_bytes(tile_n * tile_k).unwrap_or(0);
     let tx_bytes = a_bytes + b_bytes * (p_cnt as u32);
-    let stage_stride = plan.stage_stride_bytes;
-    let stages = plan.stages;
-    let tma_bars = stage_stride * stages;
-    let mma_bars = tma_bars + stages * 8;
-    let tmem_addr_off = mma_bars + stages * 8;
-    let k_unit = cfg.dtype.tcgen05_k();
-    let tc_kind = tcgen05_kind_for(cfg.dtype, false);
-    let tc_tiled = tcgen05_tiled_mma(cfg.dtype, 1, tile_m, tile_n, k_unit, false);
-    let idesc = cute::tcgen05_idesc(
-        tc_tiled.atom,
-        cfg.dtype,
-        cfg.a_km_swz.is_some(),
-        cfg.b_kn_swz.is_some(),
-        None,
+    let (stage_stride, stages) = (plan.stage_stride_bytes, plan.stages);
+    let (tma_bars, mma_bars, tmem_addr_off) = spec_ring_bar_offsets(plan);
+    let (k_unit, tc_kind, tc_tiled, idesc) = tcgen05_tile_spec(
+        cfg.dtype, 1, tile_m, tile_n, false, cfg.a_km_swz.is_some(), cfg.b_kn_swz.is_some(),
     );
     let k_minor_desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
