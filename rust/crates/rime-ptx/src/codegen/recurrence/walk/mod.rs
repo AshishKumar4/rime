@@ -1330,19 +1330,12 @@ impl WalkBody<'_> {
         }
     }
 
-    /// Each token of the turn from `%r_tk`: issues all `g`, `x`, and `dy` global loads first
-    /// (with hoisted `%rd_el` and batched 16-bit transfers) before evaluating `exp(g_t)` and
-    /// document-start masks so every token's global loads overlap in flight.
+    /// Each token of the turn from `%r_tk`: loads decays (`as_`), then overlaps `x` and `dy`
+    /// global transfers with hoisted `%rd_el`. When `has_starts` is set, starts masking runs
+    /// right after gate loads so `%rd_starts` and start predicates stay disjoint from `x`/`dy`.
     fn emit_turn_loads(&self, body: &mut Vec<String>, xs: Option<&[Vec<String>]>, as_: &[Vec<String>], dys: Option<&[Vec<String>]>) {
         let spec = self.spec;
         let (channels, turn) = (spec.channels, self.layout.turn as usize);
-        self.emit_turn_gate_loads(body, as_);
-        if let Some(xs) = xs {
-            self.emit_turn_stream_loads(body, "%rd_x", xs, channels, "%rd_c", spec.io_dtype);
-        }
-        if let Some(dys) = dys {
-            self.emit_turn_stream_loads(body, "%rd_dy", dys, channels, "%rd_c", spec.io_dtype);
-        }
         let emit_decay = |body: &mut Vec<String>, i: usize, has_starts: bool| {
             for a in at(as_, i) {
                 body.push(format!("mul.f32 {a}, {a}, 0f{LOG2_E_BITS:08x};"));
@@ -1352,12 +1345,20 @@ impl WalkBody<'_> {
                 }
             }
         };
+        self.emit_turn_gate_loads(body, as_);
         if spec.has_starts {
             self.emit_turn_starts(body, |body, i| {
                 body.push("setp.ne.u32 %p_first, %r_first, 0;".into());
                 emit_decay(body, i as usize, true);
             });
-        } else {
+        }
+        if let Some(xs) = xs {
+            self.emit_turn_stream_loads(body, "%rd_x", xs, channels, "%rd_c", spec.io_dtype);
+        }
+        if let Some(dys) = dys {
+            self.emit_turn_stream_loads(body, "%rd_dy", dys, channels, "%rd_c", spec.io_dtype);
+        }
+        if !spec.has_starts {
             for i in 0..turn {
                 emit_decay(body, i, false);
             }
@@ -1667,9 +1668,11 @@ impl WalkBody<'_> {
                     body.push(format!("mov.f32 {}, %f_w;", xs[v][i]));
                 }
             }
-            emit_turn_base_el(body, "%r_tk", spec.channels, "%rd_c");
-            if turn > 1 {
-                body.push(format!("add.u64 %rd_el, %rd_el, {};", u64::from((turn - 1) as u32) * u64::from(spec.channels)));
+            if !grouped {
+                emit_turn_base_el(body, "%r_tk", spec.channels, "%rd_c");
+                if turn > 1 {
+                    body.push(format!("add.u64 %rd_el, %rd_el, {};", u64::from((turn - 1) as u32) * u64::from(spec.channels)));
+                }
             }
             for i in (0..turn).rev() {
                 for v in 0..vec {
@@ -1678,16 +1681,20 @@ impl WalkBody<'_> {
                     body.push(format!("mul.f32 {0}, {0}, {1};", grad[v], as_[v][i]));
                 }
                 self.emit_token(body, i as u32);
-                emit_el_ptr(body, Part::Tokens.register(), spec.io_dtype.element_bytes());
+                if grouped {
+                    emit_token_ptr(body, Part::Tokens.register(), "%r_t", spec.channels, "%rd_c", spec.io_dtype.element_bytes());
+                } else {
+                    emit_el_ptr(body, Part::Tokens.register(), spec.io_dtype.element_bytes());
+                }
                 emit_lanes_store(body, &carry, spec.io_dtype, "%p_ld");
                 if grouped {
                     self.emit_share(body, &grad, i as u32);
                 } else {
                     emit_el_ptr(body, "%rd_dg", spec.gate_dtype.element_bytes());
                     emit_lanes_store(body, &grad, spec.gate_dtype, "%p_ld");
-                }
-                if i > 0 {
-                    body.push(format!("sub.u64 %rd_el, %rd_el, {};", spec.channels));
+                    if i > 0 {
+                        body.push(format!("sub.u64 %rd_el, %rd_el, {};", spec.channels));
+                    }
                 }
                 for v in 0..vec {
                     body.push(format!("mul.f32 {0}, {0}, {1};", carry[v], as_[v][i]));

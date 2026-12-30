@@ -97,7 +97,8 @@ pub(super) fn emit_lanes_fetch(
     }
     match held {
         [word] if dsts.len() == 1 => {
-            body.push(format!("@{pred} ld.global.u16 {word}, [%rd_ptr];"));
+            body.push(format!("@{pred} ld.global.b16 %h0, [%rd_ptr];"));
+            body.push(format!("@{pred} mov.b32 {word}, {{%h0, %h0}};"));
         }
         [word] => body.push(format!("@{pred} ld.global.b32 {word}, [%rd_ptr];")),
         _ => body.push(format!("@{pred} ld.global.v{}.b32 {{{}}}, [%rd_ptr];", held.len(), held.join(", "))),

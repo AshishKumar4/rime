@@ -1279,27 +1279,18 @@ mod tests {
         let pool_k = emit_recurrence_step_pool_ptx(RecurrenceStepSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::F32,
-            req: RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::RecurrentStepPool,
-                dtype: MmaDType::Tf32,
-                decay: DecayKind::PerKeyDim,
-                delta_rule: true,
-                batch: b_sz as u32,
-                seq_len: 1,
-                num_heads: h_cnt as u32,
-                key_dim: dk as u32,
-                value_dim: dv as u32,
-                conv_width: 0,
-                has_skip: true,
-                has_state_in: true,
-                has_state_out: true,
-                has_silu: false,
-                has_bias: false,
-                accurate: true,
-                uses_pdl: false,
-                requested_chunk_size: 0,
-                requested_value_block: 0,
-            },
+            req: test_f32_step_plan_req(
+                RecurrenceKernelKind::RecurrentStepPool,
+                DecayKind::PerKeyDim,
+                true,
+                b_sz as u32,
+                1,
+                h_cnt as u32,
+                dk as u32,
+                dv as u32,
+                true,
+                true,
+            ),
             has_active: false,
         })
         .unwrap();
@@ -1455,27 +1446,18 @@ mod tests {
             let snap_k = emit_recurrence_step_pool_ptx(RecurrenceStepSpec {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::F32,
-                req: RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::RecurrentStepPool,
-                    dtype: MmaDType::Tf32,
-                    decay: DecayKind::None,
-                    delta_rule: false,
-                    batch: 2,
-                    seq_len: 1,
-                    num_heads: 1,
-                    key_dim: 1,
-                    value_dim: 4,
-                    conv_width: 0,
-                    has_skip: false,
-                    has_state_in: true,
-                    has_state_out: true,
-                    has_silu: false,
-                    has_bias: false,
-                    accurate: true,
-                    uses_pdl: false,
-                    requested_chunk_size: 0,
-                    requested_value_block: 0,
-                },
+                req: test_f32_step_plan_req(
+                    RecurrenceKernelKind::RecurrentStepPool,
+                    DecayKind::None,
+                    false,
+                    2,
+                    1,
+                    1,
+                    1,
+                    4,
+                    false,
+                    true,
+                ),
                 has_active: false,
             })
             .unwrap();
@@ -2965,6 +2947,42 @@ mod tests {
         (ys, h_all, h_prev, loss)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn test_f32_step_plan_req(
+        kind: RecurrenceKernelKind,
+        decay: DecayKind,
+        delta_rule: bool,
+        batch: u32,
+        seq_len: u32,
+        num_heads: u32,
+        key_dim: u32,
+        value_dim: u32,
+        has_skip: bool,
+        has_state_out: bool,
+    ) -> RecurrencePlanRequest {
+        RecurrencePlanRequest {
+            kind,
+            dtype: MmaDType::Tf32,
+            decay,
+            delta_rule,
+            batch,
+            seq_len,
+            num_heads,
+            key_dim,
+            value_dim,
+            conv_width: 0,
+            has_skip,
+            has_state_in: true,
+            has_state_out,
+            has_silu: false,
+            has_bias: false,
+            accurate: true,
+            uses_pdl: false,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        }
+    }
+
     #[test]
     fn behavioral_witness_recurrence_bwd_vec4_unroll_and_alignment() {
         use crate::codegen::machine::launch::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
@@ -2980,27 +2998,18 @@ mod tests {
             let bwd_k = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
                 target_sm: TargetSm::Sm100a,
                 io_dtype: ReductionIoDType::F32,
-                req: RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::RecurrentBackward,
-                    dtype: MmaDType::Tf32,
+                req: test_f32_step_plan_req(
+                    RecurrenceKernelKind::RecurrentBackward,
                     decay,
                     delta_rule,
-                    batch: batch as u32,
-                    seq_len: steps as u32,
-                    num_heads: heads as u32,
-                    key_dim: dk as u32,
-                    value_dim: dv as u32,
-                    conv_width: 0,
-                    has_skip: true,
-                    has_state_in: true,
+                    batch as u32,
+                    steps as u32,
+                    heads as u32,
+                    dk as u32,
+                    dv as u32,
+                    true,
                     has_state_out,
-                    has_silu: false,
-                    has_bias: false,
-                    accurate: true,
-                    uses_pdl: false,
-                    requested_chunk_size: 0,
-                    requested_value_block: 0,
-                },
+                ),
                 has_active: false,
             })
             .unwrap();
@@ -3127,11 +3136,12 @@ mod tests {
                 check_fd("dBeta", &aligned[5], &[0, bh * steps - 1], &|i, d| eval_loss(&qf, &kf, &vf, &gf, &bump(&bf, i, d), &skf, &h0f).1);
             }
             let got_dskip = aligned.last().unwrap();
-            for h_idx in 0..heads {
+            assert_eq!(got_dskip.len(), heads);
+            for (h_idx, &got) in got_dskip.iter().enumerate() {
                 let fd = (eval_loss(&qf, &kf, &vf, &gf, &bf, &bump(&skf, h_idx, eps), &h0f).1
                     - eval_loss(&qf, &kf, &vf, &gf, &bf, &bump(&skf, h_idx, -eps), &h0f).1)
                     / (2.0 * eps);
-                assert!((f64::from(got_dskip[h_idx]) - fd).abs() < 5e-4, "dSkip[{h_idx}]={} fd={fd}", got_dskip[h_idx]);
+                assert!((f64::from(got) - fd).abs() < 5e-4, "dSkip[{h_idx}]={got} fd={fd}");
             }
         };
 

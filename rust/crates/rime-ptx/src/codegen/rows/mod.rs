@@ -5935,16 +5935,11 @@ mod tests {
                             params.push((name, ParamVal::Buf(bufs.len())));
                             bufs.push(vec![0u8; len]);
                         }
-                        params.push(("p_rows", ParamVal::U32(rows as u32)));
-                        params.push(("p_cols", ParamVal::U32(cols as u32)));
-                        let res = run_ptx_grid(
-                            &k.ptx_text,
-                            [rows as u32, 1],
-                            k.threads_per_block,
-                            k.smem_bytes,
-                            &params,
-                            bufs,
-                        );
+                        params.extend([
+                            ("p_rows", ParamVal::U32(rows as u32)),
+                            ("p_cols", ParamVal::U32(cols as u32)),
+                        ]);
+                        let res = run_ptx_grid(&k.ptx_text, [rows as u32, 1], k.threads_per_block, k.smem_bytes, &params, bufs);
                         (base_out, res.buffers)
                     };
                     let (o, fast) = run(0);
