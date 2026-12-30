@@ -495,6 +495,16 @@ fn blackwell_drain_kind(
     ) {
         return Some(BlackwellDrainKind::TmaStore(ep));
     }
+    if crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(*req, *plan) {
+        let elem_bytes = req.output_dtype.element_bytes();
+        let out_row_bytes = u64::from(req.n).saturating_mul(u64::from(elem_bytes));
+        let vec_bytes = if out_row_bytes.is_multiple_of(16) { 16 } else { elem_bytes };
+        return Some(BlackwellDrainKind::SmemCoalesced {
+            sub_bytes: 128,
+            stage_elem_bytes: elem_bytes,
+            vec_bytes,
+        });
+    }
     let base_off = plan
         .stage_stride_bytes
         .saturating_mul(plan.stages)
@@ -4150,6 +4160,19 @@ fn gemm_tile(
                     // box) so `live-buffers` sees zero unreferenced trailing SMEM.
                     plan.smem_bytes =
                         base_smem.saturating_add(ep.bufs.saturating_mul(ep.sub_bytes));
+                } else if crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(req, plan) {
+                    let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
+                    let (_, _, single_ep) =
+                        crate::codegen::gemm::plan::blackwell_swapped_ab_epilogue_box(
+                            req.output_dtype,
+                            plan.tile_m,
+                            ep_slack,
+                            false,
+                        );
+                    if single_ep == 0 {
+                        return Err(GemmPlanError::SmemBudgetExceeded);
+                    }
+                    plan.smem_bytes = base_smem.saturating_add(single_ep);
                 } else if drain.is_pair() || drain.inline_stores {
                     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
                     let ep_slack = plan.smem_bytes.saturating_sub(base_smem);

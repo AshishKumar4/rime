@@ -4086,18 +4086,8 @@ fn plan_blackwell_dense_swapped_ab(
     let tile_n = 128 * cg;
     let local_m = tile_m / cg;
     let local_n = 128u32;
-    let k_unit = req.dtype.tcgen05_k();
-    let tile_k = if req.requested_tile_k > 0 {
-        req.requested_tile_k
-    } else {
-        derive_gemm_tile_k(req, facts.family)?
-    };
-    if tile_k == 0
-        || tile_k < k_unit
-        || !tile_k.is_multiple_of(k_unit)
-        || tile_k > 256
-        || 256 > facts.max_threads_per_block
-    {
+    let tile_k = derive_gemm_tile_k(req, facts.family)?;
+    if 256 > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if !gemm_row_stride_tma_aligned(req.dtype, req.k) {
@@ -4114,7 +4104,7 @@ fn plan_blackwell_dense_swapped_ab(
     }
     let swizzle = derive_gemm_swizzle(facts.family, req.dtype, tile_k);
     if matches!(swizzle, SwizzleMode::None)
-        || crate::codegen::tma::tma_atom_bytes(req.dtype, swizzle, tile_k) < 32
+        || !gemm_tma_swizzle_legal(facts.family, req.dtype, tile_k, swizzle)
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }

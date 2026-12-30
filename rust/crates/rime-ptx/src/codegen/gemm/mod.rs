@@ -21239,6 +21239,111 @@ mod tests {
                 }
             }
         }
+
+        // Explicit `8x128` swapped-AB with `b_column_scales` (coalesced `p_out` v4 drain + per-col
+        // scale application), `hooks.epilogue` explicit rejection, `Launch::Sums` ordered Split-K
+        // pair (verifying single-buffer SMEM trimming + `st.global.v4.f32`), and NK `tile_k=320`.
+        let bcs_spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                m: 8, n: 128, k: 64, groups: 1, accumulate: false, tiled_scales: false,
+                persistent: false, uses_pdl: false, uses_clc: false, accurate: false,
+                requested_tile_m: 8, requested_tile_n: 128, requested_tile_k: 64,
+                requested_stages: 2, requested_splits: 1,
+            },
+            b_kn: false, b_parts: 1,
+            epilogue_scales: GemmEpilogueScales { has_b_column_scales: true, ..GemmEpilogueScales::default() },
+            input_tiled_scales: false, round_pre_act: false,
+        };
+        let bcs_kern = emit_stage4_gemm_ptx_with_facts(bcs_spec, b300).unwrap();
+        let a8: Vec<f32> = (0..8 * 64).map(|i| r_bf16((((i * 7 + 1) % 9) as f32 - 4.0) * 0.0625)).collect();
+        let b8: Vec<f32> = (0..128 * 64).map(|i| r_bf16((((i * 5 + 3) % 11) as f32 - 5.0) * 0.0625)).collect();
+        let bcol_s: Vec<f32> = (0..128).map(|c| 0.5 + (c % 7) as f32 * 0.25).collect();
+        let bcs_res = run_ptx_grid_3d(
+            &bcs_kern.ptx_text, [1, 1, 1], bcs_kern.threads_per_block, bcs_kern.smem_bytes,
+            &[
+                ("tmap_a", swizzled_tma2d_param(&bcs_kern.formal_abi, 0, 0, (8, 64), 2)),
+                ("tmap_b", swizzled_tma2d_param(&bcs_kern.formal_abi, 1, 1, (128, 64), 2)),
+                ("p_b_col_scales", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_m", ParamVal::U32(8)), ("p_n", ParamVal::U32(128)), ("p_k", ParamVal::U32(64)),
+            ],
+            vec![
+                bf16_bytes(&a8), bf16_bytes(&b8),
+                bcol_s.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                vec![0u8; 8 * 128 * 2],
+            ],
+        );
+        let bcs_got = read_bf16s(&bcs_res.buffers[3]);
+        for r in [0usize, 3, 7] {
+            for c in [0usize, 15, 64, 127] {
+                let dot: f64 = (0..64).map(|kk| f64::from(a8[r * 64 + kk]) * f64::from(b8[c * 64 + kk])).sum();
+                let want = f64::from(r_bf16(dot as f32 * bcol_s[c]));
+                let gv = f64::from(bcs_got[r * 128 + c]);
+                assert!((gv - want).abs() <= 2e-2 * want.abs().max(1.0), "swab b_col_s ({r},{c}): {gv} vs {want}");
+            }
+        }
+        let ep_hook = {
+            let mut b = crate::codegen::hooks::Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let c = b.constant(1.0).unwrap();
+            let y = b.binary(crate::codegen::hooks::Binary::Add, x, c).unwrap();
+            b.output(y, crate::codegen::hooks::Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        assert!(
+            plan_stage4_gemm_hooked(
+                Stage4GemmSpec { epilogue_scales: GemmEpilogueScales::default(), ..bcs_spec },
+                b300,
+                Hooks { epilogue: Some(&ep_hook), ..Hooks::default() },
+            )
+            .is_err(),
+            "explicit swapped-AB tile must reject unsupported epilogue hooks instead of dropping them",
+        );
+        let pair_spec = Stage4GemmSpec {
+            req: GemmPlanRequest { k: 256, requested_splits: 2, ..bcs_spec.req },
+            epilogue_scales: GemmEpilogueScales::default(),
+            ..bcs_spec
+        };
+        let pair = emit_stage4_gemm_pair_for(pair_spec, b300, Hooks::default(), true)
+            .unwrap()
+            .expect("swapped-AB 8x128 ordered split-K pair");
+        assert!(
+            pair.sums.module.kernels[0].body.stmts().unwrap().iter().any(|s| matches!(
+                s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+            )),
+            "swapped-AB Launch::Sums must keep single-buffer transpose SMEM and emit v4 stores",
+        );
+        let a_sp: Vec<f32> = (0..8 * 256).map(|i| r_bf16((((i * 7 + 1) % 9) as f32 - 4.0) * 0.0625)).collect();
+        let b_sp: Vec<f32> = (0..128 * 256).map(|i| r_bf16((((i * 5 + 3) % 11) as f32 - 5.0) * 0.0625)).collect();
+        let sp_res = run_ptx_grid_3d(
+            &pair.sums.ptx_text, [1, 1, 2], pair.sums.threads_per_block, pair.sums.smem_bytes,
+            &[
+                ("tmap_a", swizzled_tma2d_param(&pair.sums.formal_abi, 0, 0, (8, 256), 2)),
+                ("tmap_b", swizzled_tma2d_param(&pair.sums.formal_abi, 1, 1, (128, 256), 2)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(8)), ("p_n", ParamVal::U32(128)), ("p_k", ParamVal::U32(256)),
+            ],
+            vec![bf16_bytes(&a_sp), bf16_bytes(&b_sp), vec![0x55u8; 2 * 8 * 128 * 4]],
+        );
+        let planes = read_f32s(&sp_res.buffers[2]);
+        for r in [0usize, 4, 7] {
+            for c in [0usize, 31, 64, 127] {
+                let want: f64 = (0..256).map(|kk| f64::from(a_sp[r * 256 + kk]) * f64::from(b_sp[c * 256 + kk])).sum();
+                let gv = f64::from(planes[r * 128 + c] + planes[8 * 128 + r * 128 + c]);
+                assert!((gv - want).abs() <= 2e-2 * want.abs().max(1.0), "swab ord sums ({r},{c}): {gv} vs {want}");
+            }
+        }
+        let nk320 = Stage4GemmSpec {
+            req: GemmPlanRequest { k: 640, requested_tile_k: 320, ..bcs_spec.req },
+            epilogue_scales: GemmEpilogueScales::default(),
+            ..bcs_spec
+        };
+        let nk320_k = emit_stage4_gemm_ptx_with_facts(nk320, b300).unwrap();
+        assert_eq!(nk320_k.formal_abi.tma_expectations.len(), 3);
     }
 }
 

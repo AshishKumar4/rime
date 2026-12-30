@@ -1700,11 +1700,26 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
     } else {
         blackwell_swapped_ab_epilogue_box(out_dtype, plan.tile_m, plan.smem_bytes.saturating_sub(base_smem_off), false).0
     };
+    assert!(chunk_m > 0, "swapped-AB epilogue SMEM box missing from planned smem_bytes");
     let atom_bytes = chunk_m * 128;
     let n_chunks = plan.tile_m / chunk_m;
     let eb_shift = out_elem.trailing_zeros();
     let ptr_reg = if ep_reduce { "%rd_red_ptr" } else { "%rd_ep_ptr" };
     let al_reg = if ep_reduce { "%r_red_al" } else { "%r_ep_al" };
+
+    if epilogue_scales.has_b_column_scales {
+        body.push("add.u32 %r_gcol, %r_bcol, %r_tid;".into());
+        body.push("mov.f32 %f_cs, 0f00000000;".into());
+        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
+        body.push("@!%p_col_ok bra L_BSW_BCS_DONE;".into());
+        body.push("mul.wide.u32 %rd_ep_off, %r_gcol, 4;".into());
+        body.push("add.u64 %rd_ep_ptr, %rd_b_col_s, %rd_ep_off;".into());
+        body.push("ld.global.f32 %f_cs, [%rd_ep_ptr];".into());
+        body.push("L_BSW_BCS_DONE:".into());
+        if epilogue_scales.has_tensor_scale() {
+            body.push("mul.f32 %f_cs, %f_cs, %f_ab_ts;".into());
+        }
+    }
 
     for ci in 0..n_chunks {
         let m_off = ci * chunk_m;
@@ -1720,7 +1735,11 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
         if ci + 1 == n_chunks {
             on_tmem_released(body);
         }
-        if epilogue_scales.has_tensor_scale() {
+        if epilogue_scales.has_b_column_scales {
+            for r in &regs {
+                body.push(format!("mul.f32 {r}, {r}, %f_cs;"));
+            }
+        } else if epilogue_scales.has_tensor_scale() {
             for r in &regs {
                 body.push(format!("mul.f32 {r}, {r}, %f_ab_ts;"));
             }
