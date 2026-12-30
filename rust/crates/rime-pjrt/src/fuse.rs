@@ -700,6 +700,24 @@ impl Open {
         }
     }
 
+    /// Whether `self` is a single-store pure linear copy reading `expected` (through any chain of
+    /// `Made::Same` redirects) with no guards, atomics, or fold.
+    fn is_pure_linear_copy_of(&self, expected: &At, of: &Shape) -> bool {
+        if self.stores.len() != 1 || !Pass::is_linear_grid(self, &expected.1, of) {
+            return false;
+        }
+        let put = &self.stores[0];
+        let linear = Index::ravel(&counters(self.dims.len()), &self.dims).over(&self.dims);
+        if !put.inside.is_empty() || put.by.is_some() || put.at.over(&self.dims) != linear {
+            return false;
+        }
+        let mut cur = &put.of;
+        while let Some(Made::Same(next)) = self.known.get(cur) {
+            cur = next;
+        }
+        cur == expected
+    }
+
     /// Checks that a non-folding `Open` part only references values in `targets` at indices
     /// equivalent (over `self.dims`) to `expected` using only the first `use_rows` counters,
     /// collecting every distinct `(value, at)` key referenced so a merged fold part can bind each
@@ -1944,11 +1962,10 @@ impl Fuser<'_> {
                                         continue;
                                     }
                                     if row_epilogue
-                                        && (!use_part
+                                        && !use_part
                                             .stores
                                             .iter()
                                             .all(|p| p.inside.is_empty() && p.by.is_none() && !p.unique)
-                                            || (use_part.known.is_empty() && use_part.stores.len() == 1))
                                     {
                                         continue;
                                     }
@@ -1961,6 +1978,14 @@ impl Fuser<'_> {
                                     };
                                     let expected_at: Vec<Index> =
                                         mapped_fold_rows.iter().map(|ix| ix.over(&use_part.dims)).collect();
+                                    if row_epilogue
+                                        && use_grp.results.len() == 1
+                                        && eligible_results.iter().any(|&r| {
+                                            use_part.is_pure_linear_copy_of(&(r, expected_at.clone()), self.shape(r))
+                                        })
+                                    {
+                                        continue;
+                                    }
                                     if let Some(refs) =
                                         use_part.collect_target_refs(&fold_result_set, &expected_at, use_rows)
                                         && !refs.is_empty()
@@ -4371,20 +4396,7 @@ impl Pass<'_, '_> {
         {
             return false;
         }
-        let open = &parts[part];
-        if open.stores.len() != 1 || !Self::is_linear_grid(open, at, of) {
-            return false;
-        }
-        let put = &open.stores[0];
-        let linear = Index::ravel(&counters(open.dims.len()), &open.dims).over(&open.dims);
-        if !put.inside.is_empty() || put.by.is_some() || put.at.over(&open.dims) != linear {
-            return false;
-        }
-        let mut cur = &put.of;
-        while let Some(Made::Same(next)) = open.known.get(cur) {
-            cur = next;
-        }
-        cur.0 == result && cur.1 == at
+        parts[part].is_pure_linear_copy_of(&(result, at.to_vec()), of)
     }
 
     /// Whether `asked` is a single pure linear copy (e.g. `Reshape(Concatenate)` feeding a GEMM).

@@ -13689,20 +13689,38 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
             (Element::F32, &[]),
         )
     };
-    let near_ulp = |found: &Held, want: &Held, compiled: &Compiled| {
+    let bf16_ordered = |bits: u16| -> i32 {
+        if bits & 0x7fff == 0 {
+            0
+        } else if bits & 0x8000 != 0 {
+            -((bits & 0x7fff) as i32)
+        } else {
+            bits as i32
+        }
+    };
+    let near_bf16_1ulp = |found: &Held, want: &Held, compiled: &Compiled| {
         for ((f_buf, w_buf), shape) in found[0].iter().zip(&want[0]).zip(&compiled.results) {
-            let nums = |bytes: &[u8]| -> Vec<f64> {
-                bytes
-                    .chunks_exact(shape.element.bytes())
-                    .map(|b| Number::read(shape.element, b).float())
-                    .collect()
-            };
-            let tol = |w: f64| match shape.element {
-                Element::Bf16 => w.abs() / 128.0 + 1e-6,
-                _ => 1e-5 * w.abs().max(1.0),
-            };
-            for (f, w) in nums(f_buf).into_iter().zip(nums(w_buf)) {
-                assert!(f == w || (f - w).abs() <= tol(w), "{f} for {w} ({:?})", shape.element);
+            if shape.element == Element::Bf16 {
+                for (fb, wb) in f_buf.chunks_exact(2).zip(w_buf.chunks_exact(2)) {
+                    let fu = u16::from_le_bytes([fb[0], fb[1]]);
+                    let wu = u16::from_le_bytes([wb[0], wb[1]]);
+                    let ff = Number::read(Element::Bf16, fb).float();
+                    let wf = Number::read(Element::Bf16, wb).float();
+                    assert!(
+                        ff.is_finite() && wf.is_finite() && bf16_ordered(fu).abs_diff(bf16_ordered(wu)) <= 1,
+                        "BF16 > 1 ULP: {ff} (0x{fu:04x}) for {wf} (0x{wu:04x})"
+                    );
+                }
+            } else {
+                let nums = |bytes: &[u8]| -> Vec<f64> {
+                    bytes
+                        .chunks_exact(shape.element.bytes())
+                        .map(|b| Number::read(shape.element, b).float())
+                        .collect()
+                };
+                for (f, w) in nums(f_buf).into_iter().zip(nums(w_buf)) {
+                    assert!(f == w || (f - w).abs() <= 1e-5 * w.abs().max(1.0), "{f} for {w}");
+                }
             }
         }
     };
@@ -13739,7 +13757,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let ln_out = m_ln.op(0, Op::Convert, &[shifted], (Element::Bf16, &[rows, cols]));
     let ln_prog = m_ln.returns(&[ln_out]);
     let (ln_compiled, ln_found, ln_wanted) = both_on(&ln_prog, &mut Random(207327), B200);
-    near_ulp(&ln_found, &ln_wanted, &ln_compiled);
+    near_bf16_1ulp(&ln_found, &ln_wanted, &ln_compiled);
     assert_eq!(
         launch_names(&ln_compiled),
         vec!["loops", "loops"],
@@ -13828,7 +13846,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         m.returns(&[z, g, y])
     };
     let (mo_compiled, mo_found, mo_wanted) = both_on(&build_mo(false), &mut Random(207333), B200);
-    near_ulp(&mo_found, &mo_wanted, &mo_compiled);
+    near_bf16_1ulp(&mo_found, &mo_wanted, &mo_compiled);
     let mo_loops = launch_names(&mo_compiled).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(
         mo_loops,
@@ -13837,7 +13855,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         launch_names(&mo_compiled)
     );
     let (bar_compiled, bar_found, bar_wanted) = both_on(&build_mo(true), &mut Random(207334), B200);
-    near_ulp(&bar_found, &bar_wanted, &bar_compiled);
+    near_bf16_1ulp(&bar_found, &bar_wanted, &bar_compiled);
     let bar_loops = launch_names(&bar_compiled).into_iter().filter(|&n| n == "loops").count();
     assert!(
         bar_loops >= 2,
@@ -14021,7 +14039,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let rmid = m_ret.op(0, Op::Dot(rdot.clone()), &[ru2, rv2], (Element::Bf16, &[32, 256]));
     let rz = m_ret.op(0, Op::Binary(Binary::Multiply), &[ry, rscale], (Element::Bf16, &[32, 256]));
     let (c_ret, f_ret, w_ret) = both_on(&m_ret.returns(&[ry, rmid, rz]), &mut Random(207344), B200);
-    near_ulp(&f_ret, &w_ret, &c_ret);
+    near_bf16_1ulp(&f_ret, &w_ret, &c_ret);
     let ret_loops = launch_names(&c_ret).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(
         ret_loops,
@@ -14051,7 +14069,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let tz = m_tr.op(0, Op::Binary(Binary::Multiply), &[ty, tscale], (Element::Bf16, &[32, 256]));
     let tlast = m_tr.op(0, Op::Dot(rdot.clone()), &[ty, tw], (Element::Bf16, &[32, 128]));
     let (c_tr, f_tr, w_tr) = both_on(&m_tr.returns(&[tmid, tz, tlast]), &mut Random(207346), B200);
-    near_ulp(&f_tr, &w_tr, &c_tr);
+    near_bf16_1ulp(&f_tr, &w_tr, &c_tr);
     let tr_loops = launch_names(&c_tr).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(
         tr_loops,
@@ -14085,7 +14103,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let eh_z = m_eh.op(0, Op::Binary(Binary::Multiply), &[eh_y, eh_scale], (Element::Bf16, &[32, 256]));
     let eh_c = m_eh.op(0, Op::Dot(rdot.clone()), &[eh_y, eh_v], (Element::Bf16, &[32, 128]));
     let (c_eh, f_eh, w_eh) = both_on(&m_eh.returns(&[eh_a, eh_b, eh_z, eh_c]), &mut Random(207356), B200);
-    near_ulp(&f_eh, &w_eh, &c_eh);
+    near_bf16_1ulp(&f_eh, &w_eh, &c_eh);
     let eh_loops = launch_names(&c_eh).into_iter().filter(|&n| n == "loops").count();
     assert!(
         eh_loops >= 3,
@@ -14117,7 +14135,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let vs_z = m_vs.op(0, Op::Binary(Binary::Multiply), &[vs_y, vs_scale], (Element::Bf16, &[32, 256]));
     let vs_c = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_y, vs_w1], (Element::Bf16, &[32, 128]));
     let (c_vs, f_vs, w_vs) = both_on(&m_vs.returns(&[vs_a, vs_b, vs_z, vs_c]), &mut Random(207360), B200);
-    near_ulp(&f_vs, &w_vs, &c_vs);
+    near_bf16_1ulp(&f_vs, &w_vs, &c_vs);
     let vs_loops = launch_names(&c_vs).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(
         vs_loops,
@@ -14146,16 +14164,50 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         m.returns(&[dz, dy, dg])
     };
     let (c_rev, f_rev, w_rev) = both_on(&build_donated(true, 207347), &mut Random(207348), B200);
-    near_ulp(&f_rev, &w_rev, &c_rev);
+    assert_eq!(f_rev[0][0], w_rev[0][0], "donated z = x + reverse(x) must stay bit-exact");
+    assert_eq!(f_rev[0][1], w_rev[0][1], "reverse(x) must stay bit-exact");
+    near_bf16_1ulp(&f_rev, &w_rev, &c_rev);
     let rev_copies = c_rev.steps.iter().filter(|s| matches!(s.action, Action::Copy)).count();
     assert_eq!(rev_copies, 0, "donated z = x + reverse(x) must preserve zero-copy donation");
     let rev_loops = launch_names(&c_rev).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(rev_loops, 2, "donated z = x + reverse(x) must keep reverse(x) separate; got {:?}", launch_names(&c_rev));
 
     let (c_same, f_same, w_same) = both_on(&build_donated(false, 207349), &mut Random(207350), B200);
-    near_ulp(&f_same, &w_same, &c_same);
+    assert_eq!(f_same[0][0], w_same[0][0], "donated z = x + (x*x) must stay bit-exact");
+    assert_eq!(f_same[0][1], w_same[0][1], "y = x*x must stay bit-exact");
+    near_bf16_1ulp(&f_same, &w_same, &c_same);
     let same_copies = c_same.steps.iter().filter(|s| matches!(s.action, Action::Copy)).count();
     assert_eq!(same_copies, 0, "donated z = x + (x*x) must keep zero-copy donation");
     let same_loops = launch_names(&c_same).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(same_loops, 1, "same-index donated z = x + (x*x) must fuse into 1 multi-output launch; got {:?}", launch_names(&c_same));
+
+    //    (f) Saved fold + Reshape feeding a GEMM (`s = reduce_sum(x[1024, 256], 1)` +
+    //        `GEMM(reshape(s, [32, 32]), w)`, returning `(s, gemm)`): `fuse_fold_into_consumers`
+    //        must NOT merge the pure linear `Reshape` copy into `s` (which would emit a 2-store
+    //        loop and defeat `views.same`).
+    let mut m_rs = Maker::new(207361);
+    let rs_x = m_rs.param(Element::Bf16, &[1024, 256]);
+    let rs_w = m_rs.param(Element::Bf16, &[32, 64]);
+    let rs_xf = m_rs.op(0, Op::Convert, &[rs_x], (Element::F32, &[1024, 256]));
+    let rs_sum_f = m_rs.reduce(0, rs_xf, &[1], Binary::Add, 0);
+    let rs_sum = m_rs.op(0, Op::Convert, &[rs_sum_f], (Element::Bf16, &[1024]));
+    let rs_mat = m_rs.op(0, Op::Reshape, &[rs_sum], (Element::Bf16, &[32, 32]));
+    let rs_g = m_rs.op(0, Op::Dot(rdot), &[rs_mat, rs_w], (Element::Bf16, &[32, 64]));
+    let rs_prog = m_rs.returns(&[rs_sum, rs_g]);
+    let rs_frame = fuse_main_frame(&rs_prog, &b200_target, &[]);
+    let fold_loop_outputs: Vec<usize> = rs_frame
+        .work
+        .iter()
+        .filter_map(|w| match &w.doing {
+            Doing::Loops(loops) => Some(loops.outputs.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fold_loop_outputs,
+        vec![1],
+        "saved fold + Reshape feeding GEMM must stay a 1-output fold with zero-copy views.same; got {fold_loop_outputs:?}"
+    );
+    let (c_rs, f_rs, w_rs) = both_on(&rs_prog, &mut Random(207362), B200);
+    near_bf16_1ulp(&f_rs, &w_rs, &c_rs);
 }
