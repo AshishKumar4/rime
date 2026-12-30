@@ -682,7 +682,11 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
         Op::Concatenate { dim } => Some(Fused::Concatenate { dim: *dim }),
         Op::Slice { start, stride } => {
             let to = &shape(&node.results[0]).dims;
-            let limits = start.iter().zip(stride).zip(to).map(|((start, stride), size)| start + size.saturating_sub(1) * stride + 1);
+            let limits = start
+                .iter()
+                .zip(stride)
+                .zip(to)
+                .map(|((start, stride), size)| if *size == 0 { *start } else { start + (size - 1) * stride + 1 });
             Some(Fused::Slice { starts: start.clone(), limits: limits.collect(), strides: stride.clone() })
         }
         // A product recognition fuses is one Rime's kernels compute as this one asks (`on_tensor_cores`).
@@ -835,5 +839,50 @@ mod tests {
             let inputs = vec![vec![arm.to_le_bytes().to_vec(), x_bytes.clone(), w_bytes.clone()]];
             assert_eq!(run(&c1, &inputs), run(&defined, &inputs), "arm {arm} mismatch");
         }
+    }
+
+    #[test]
+    fn empty_slice_keeps_zero_width_limits_in_fusion_graph() {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<1x128xbf16>) -> (tensor<0x128xbf16>, tensor<0x128xbf16>)}> ({
+          ^bb0(%x: tensor<1x128xbf16>):
+            %s0 = "stablehlo.slice"(%x) <{
+              start_indices = array<i64: 0, 0>,
+              limit_indices = array<i64: 0, 128>,
+              strides = array<i64: 1, 1>
+            }> : (tensor<1x128xbf16>) -> tensor<0x128xbf16>
+            %s1 = "stablehlo.slice"(%x) <{
+              start_indices = array<i64: 1, 0>,
+              limit_indices = array<i64: 1, 128>,
+              strides = array<i64: 1, 1>
+            }> : (tensor<1x128xbf16>) -> tensor<0x128xbf16>
+            "func.return"(%s0, %s1) : (tensor<0x128xbf16>, tensor<0x128xbf16>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut prog = Program::read(mlir.as_bytes()).expect("read empty slices");
+        let body = prog.main().body;
+        let read = super::Read::of(&mut prog, body);
+        let slices: Vec<_> = read
+            .graph
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.op {
+                super::Fused::Slice { starts, limits, strides } => {
+                    Some((starts.clone(), limits.clone(), strides.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            slices,
+            vec![
+                (vec![0, 0], vec![0, 128], vec![1, 1]),
+                (vec![1, 0], vec![1, 128], vec![1, 1]),
+            ]
+        );
+        let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let compiled = compile(prog, &Options::default(), &target).expect("compile empty slices");
+        assert_eq!(compiled.tensors[compiled.outputs[0]].shape.dims, vec![0, 128]);
+        assert_eq!(compiled.tensors[compiled.outputs[1]].shape.dims, vec![0, 128]);
     }
 }
