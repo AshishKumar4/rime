@@ -3257,9 +3257,40 @@ fn boundary_fusion_e2e_compiles_dq_dh_cast_decode_merge_and_routed_block_quantiz
     }
 }
 
+/// Parses parameter names, optional extern shared symbol, and body statements from emitted PTX.
+fn parse_entry_ptx(
+    ptx: &str,
+) -> (Vec<String>, Option<String>, Vec<rime_ptx::codegen::inst::PtxStmt>) {
+    let lines = || ptx.lines().map(str::trim);
+    let params = lines()
+        .skip_while(|line| !(line.starts_with(".visible .entry") || line.starts_with(".entry")))
+        .skip(1)
+        .take_while(|line| !line.starts_with(')'))
+        .filter(|line| line.starts_with(".param"))
+        .map(|line| {
+            let last = line.trim_end_matches([',', ')']).rsplit(' ').next().unwrap_or(line);
+            last.split_once('[').map_or(last, |(name, _)| name).to_owned()
+        })
+        .collect();
+    let shared = lines()
+        .find_map(|line| line.strip_prefix(".extern .shared "))
+        .and_then(|rest| rest.split_once('[')?.0.split_whitespace().last())
+        .map(str::to_owned);
+    let body_lines: Vec<&str> = lines()
+        .skip_while(|line| *line != "{")
+        .skip(1)
+        .take_while(|line| *line != "}")
+        .filter(|line| !line.is_empty() && !line.starts_with('.'))
+        .collect();
+    let stmts = rime_ptx::codegen::inst::parse_ptx_body(&body_lines)
+        .unwrap_or_else(|why| panic!("parse_ptx_body failed: {why}"));
+    (params, shared, stmts)
+}
+
 /// Executes a 1-lane `hooks::Program` over `[rows=1, cols]` through the real PTX emitter
-/// (`hooks::emit::emit` + `declared`) and `rime_ptx` PTX interpreter, returning the FP32 register
-/// outputs (and, for `F8E4M3` outputs, the stored OCP E4M3Fn bytes from `cvt.rn.satfinite`).
+/// (`hooks::emit::emit` + `declared`) and public `rime_ptx::codegen::numbers::run`, returning the
+/// FP32 register outputs (and, for `F8E4M3` outputs, the stored OCP E4M3Fn bytes from
+/// `cvt.rn.satfinite`).
 fn eval_1lane_hook_ptx(
     prog: &rime_ptx::codegen::hooks::Program,
     lane0: &[f32],
@@ -3270,7 +3301,7 @@ fn eval_1lane_hook_ptx(
         KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl, PtxType,
         audit_kernel_ir,
     };
-    use rime_ptx::codegen::machine::launch::{ParamVal, read_f32s, run_ptx_grid};
+    use rime_ptx::codegen::numbers::{Argument, Shape as LaunchShape, run};
 
     let cols = lane0.len();
     assert!(cols > 0 && cols <= 32);
@@ -3367,23 +3398,40 @@ fn eval_1lane_hook_ptx(
     }
     .emit_text()
     .expect("emit hook PTX");
+    let (_, shared, stmts) = parse_entry_ptx(&ptx);
 
     let in_bytes: Vec<u8> = lane0.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut buffers = vec![in_bytes, vec![0u8; cols * 4], vec![0u8; cols]];
-    let mut param_vals: Vec<(String, ParamVal)> = vec![
-        ("p_in".into(), ParamVal::Buf(0)),
-        ("p_out_f32".into(), ParamVal::Buf(1)),
-        ("p_out_u8".into(), ParamVal::Buf(2)),
+    let mut arg_names: Vec<String> = vec!["p_in".into(), "p_out_f32".into(), "p_out_u8".into()];
+    let mut arg_vals: Vec<Argument> = vec![
+        Argument::Buffer { buffer: 0, first: 0 },
+        Argument::Buffer { buffer: 1, first: 0 },
+        Argument::Buffer { buffer: 2, first: 0 },
     ];
     for (i, sb) in sides.into_iter().enumerate() {
         let bidx = buffers.len();
         buffers.push(sb);
-        param_vals.push((format!("p_s{i}"), ParamVal::Buf(bidx)));
+        arg_names.push(format!("p_s{i}"));
+        arg_vals.push(Argument::Buffer { buffer: bidx, first: 0 });
     }
-    let param_refs: Vec<(&str, ParamVal)> =
-        param_vals.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-    let res = run_ptx_grid(&ptx, [1, 1], 32, 0, &param_refs, buffers);
-    (read_f32s(&res.buffers[1]), res.buffers[2].clone())
+    let arguments: Vec<(&str, Argument)> = arg_names
+        .iter()
+        .zip(arg_vals)
+        .map(|(n, v)| (n.as_str(), v))
+        .collect();
+    let shape = LaunchShape {
+        grid: [1, 1, 1],
+        block: [32, 1, 1],
+        cluster: [1, 1, 1],
+        shared_bytes: 0,
+        turns: 0,
+    };
+    let res = run(&stmts, shared.as_deref(), shape, &arguments, buffers).expect("eval hook PTX");
+    let f32s: Vec<f32> = res.buffers[1]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    (f32s, res.buffers[2].clone())
 }
 
 fn f32_to_bf16_bits(x: f32) -> u16 {
@@ -3399,67 +3447,56 @@ fn f32_bytes(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|&x| x.to_le_bytes()).collect()
 }
 
-/// Executes a compiled non-TMA Stage 4 launch directly through `run_ptx_grid_3d` using its exact
-/// emitted `.param` header and `arg_bindings`.
+/// Executes a compiled non-TMA Stage 4 launch directly through public
+/// `rime_ptx::codegen::numbers::run` using its exact emitted `.param` header and `arg_bindings`.
 fn run_compiled_launch(
     launch: &rime_xla::wire::KernelLaunchSpec,
     operand_bufs: Vec<Vec<u8>>,
     result_sizes: &[usize],
 ) -> Vec<Vec<u8>> {
-    use rime_ptx::codegen::machine::launch::{ParamVal, run_ptx_grid_3d};
+    use rime_ptx::codegen::numbers::{Argument, Shape as LaunchShape, run};
     use rime_xla::wire::{CompiledKernelPayload, KernelArgBinding};
 
     let CompiledKernelPayload::Ptx(ptx) = &launch.payload else {
         panic!("expected PTX payload for interpreter execution");
     };
     assert!(launch.tma_descriptors.is_empty(), "non-TMA launch expected");
-    let mut param_names: Vec<String> = Vec::new();
-    let mut in_header = false;
-    for line in ptx.lines() {
-        let t = line.trim();
-        if t.starts_with(".visible .entry") || t.starts_with(".entry") {
-            in_header = true;
-            continue;
-        }
-        if in_header {
-            if t.starts_with(')') || t.starts_with('{') {
-                break;
-            }
-            if t.starts_with(".param") {
-                let name = t.split_whitespace().last().unwrap().trim_end_matches([',', ')']);
-                param_names.push(name.to_owned());
-            }
-        }
-    }
+    let (param_names, shared, stmts) = parse_entry_ptx(ptx);
     assert_eq!(param_names.len(), launch.arg_bindings.len(), "param count vs arg_bindings");
     let res_base = operand_bufs.len();
     let mut buffers = operand_bufs;
     for &sz in result_sizes {
         buffers.push(vec![0u8; sz]);
     }
-    let param_vals: Vec<(&str, ParamVal)> = param_names
+    let arguments: Vec<(&str, Argument)> = param_names
         .iter()
         .zip(&launch.arg_bindings)
         .map(|(name, b)| {
             let v = match *b {
-                KernelArgBinding::Operand(i) => ParamVal::Buf(i as usize),
-                KernelArgBinding::Result(i) => ParamVal::Buf(res_base + i as usize),
-                KernelArgBinding::ScalarU32(x) => ParamVal::U32(x),
-                KernelArgBinding::ScalarF32Bits(bits) => ParamVal::F32(f32::from_bits(bits)),
+                KernelArgBinding::Operand(i) => Argument::Buffer { buffer: i as usize, first: 0 },
+                KernelArgBinding::Result(i) => {
+                    Argument::Buffer { buffer: res_base + i as usize, first: 0 }
+                }
+                KernelArgBinding::ScalarU32(x) | KernelArgBinding::ScalarF32Bits(x) => {
+                    Argument::Word(u64::from(x))
+                }
+                KernelArgBinding::ScalarU64(x) | KernelArgBinding::ScalarF64Bits(x) => {
+                    Argument::Word(x)
+                }
                 other => panic!("unsupported arg binding {other:?}"),
             };
             (name.as_str(), v)
         })
         .collect();
-    let out = run_ptx_grid_3d(
-        ptx,
-        launch.grid_dims,
-        launch.cluster_dims,
-        launch.block_dims[0],
-        launch.shared_memory_bytes,
-        &param_vals,
-        buffers,
-    );
+    let shape = LaunchShape {
+        grid: launch.grid_dims,
+        block: launch.block_dims,
+        cluster: launch.cluster_dims,
+        shared_bytes: launch.shared_memory_bytes,
+        turns: 0,
+    };
+    let out = run(&stmts, shared.as_deref(), shape, &arguments, buffers)
+        .unwrap_or_else(|why| panic!("numbers::run failed for {}: {why}", launch.entry_symbol));
     out.buffers[res_base..].to_vec()
 }
 
