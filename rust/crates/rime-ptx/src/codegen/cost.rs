@@ -5736,8 +5736,13 @@ fn rank_dense_gemm_tiles_pass(
             0
         };
         let in_flight_k = if plan.uses_cta_group_2 {
-            let in_flight_cap = req.dtype.tcgen05_k().saturating_mul(16).max(plan.tile_k);
-            eff_stages.saturating_mul(plan.tile_k).min(red_k).min(in_flight_cap)
+            let raw = eff_stages.saturating_mul(plan.tile_k).min(red_k);
+            let sat = req.dtype.tcgen05_k().saturating_mul(16);
+            if eff_stages >= 2 {
+                raw.min(sat.max(plan.tile_k))
+            } else {
+                raw.min(sat.saturating_sub(1))
+            }
         } else {
             eff_stages.saturating_mul(plan.tile_k).min(red_k)
         };
