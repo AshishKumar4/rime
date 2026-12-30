@@ -3921,7 +3921,8 @@ pub const fn block_scaled_was_a_eligible(
         && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && facts.supports_tma
         && !b_kn
-        && b_parts == 1
+        && b_parts != 0
+        && b_parts <= 2
         && !req.uses_clc
         && !req.epilogue.is_gated_packed()
         && !req.output_dtype.is_block_quant()

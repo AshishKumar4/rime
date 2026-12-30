@@ -1043,8 +1043,9 @@ fn try_split_row_norm(
                 };
                 let bq_rows = u32::try_from(*rows).ok()?;
                 let bq_cols = u32::try_from(*cols).ok()?;
-                let fused_bq_price_opts =
-                    block_quantize_price_opts(Some(&hook.program), bq_rows, bq_cols);
+                let row_width_hint = if parsed.per_row_46_mae { bq_cols } else { 0 };
+                let fused_bq_price_opts = block_quantize_price_opts(Some(&hook.program), bq_rows, bq_cols)
+                    .with_per_row_46(parsed.per_row_46_mae, row_width_hint);
                 let (fused_chosen, fused_bq_s) = resolve_row_plan_seconds(
                     RowPriceSpec::BlockQuantize {
                         spec: base_spec,
@@ -1071,6 +1072,8 @@ fn try_split_row_norm(
                     scale_group_blocks: parsed.scale_group_blocks,
                     slices: &[],
                     slice_planes: false,
+                    per_row_46_mae: parsed.per_row_46_mae,
+                    row_width_hint,
                 };
                 plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
                 let (rep, _side_bytes) = build_norm_row_consumer_replacement(
@@ -1101,7 +1104,8 @@ fn try_split_row_norm(
                         decoded_dtype: parsed.decoded_dtype,
                         kept_dtype: parsed.kept_dtype,
                         scale_group_blocks: parsed.scale_group_blocks,
-                        prologue: BlockQuantizePriceOpts::default(),
+                        prologue: BlockQuantizePriceOpts::default()
+                            .with_per_row_46(parsed.per_row_46_mae, row_width_hint),
                     },
                     bq_rows,
                     bq_cols,

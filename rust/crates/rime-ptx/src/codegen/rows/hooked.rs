@@ -293,7 +293,7 @@ pub(crate) fn declare_formed_sides_anchoring_cols(
         .ok_or(RowSpecError::InvalidChainConfig)?;
     let anchor_arg = u8::try_from(base_arg + anchor_idx)
         .map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let cols = Extent { arg: anchor_arg, dim: anchor_col_dim, div };
+    let cols = Extent::divided(anchor_arg, anchor_col_dim, div);
 
     let (param_prefix, _) = RowHookRole::Formed.prefixes();
     let mut specs = formed

@@ -376,7 +376,7 @@ fn plan_gated_read_inner(
                 prog,
                 RowHookRole::Cotangent,
                 Extent::of(0, 0),
-                Extent { arg: 0, dim: 1, div: ways_u16 },
+                Extent::divided(0, 1, ways_u16),
             )?;
         }
         if let Some(prog) = hooks.streams_prologue {
@@ -417,7 +417,7 @@ fn plan_gated_read_inner(
                 outs,
                 ways,
                 Extent::of(0, 0),
-                Extent { arg: 0, dim: 1, div: ways_u16 },
+                Extent::divided(0, 1, ways_u16),
             )?;
         } else {
             params.push(PtxParam { name: "p_dstreams".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
