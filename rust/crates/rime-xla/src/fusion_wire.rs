@@ -1828,9 +1828,21 @@ mod tests {
         // (ii) HC `GatedResidual` fan-out: `row_norm_fwd(residual="injected", weight_offset=true,
         // weight_period=4)` -> shared reshape `[2048, 2048] -> [512, 8192]` feeding BOTH
         // `down+inject` `rime.gemm` AND `rime.gated_read`:
-        // - Single-N-tile `N=128` wins the cost gate (2x total norm replay beats writing `[2048, 2048]`).
-        // - Two-N-tile `N=260` replays the norm 3x and drops `down` off B300 2-CTA Layout B, so the
-        //   cost gate declines while `use_cost_gate=false` still plans and compiles all 3 kernels.
+        // - On H100 (`sm_90a`, 96 settle threads, 3.35 TB/s HBM), single-N-tile `N=128` wins the
+        //   cost gate (2x norm replay beats writing `[2048, 2048]`).
+        // - On B300 (`sm_103a`), two-N-tile `N=260` replays the norm 3x and declines under CM02
+        //   while `use_cost_gate=false` still plans and compiles all 3 kernels to B300 PTX.
+        let sm90_target = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 132,
+            clock_mhz: 1980,
+            smem_per_block_optin: 227 * 1024,
+            l2_bytes: 50 * 1024 * 1024,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 5,
+        };
         let build_hc_fwd = |down_n: u64| {
             let mut hcg = Graph::default();
             let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
@@ -1885,12 +1897,38 @@ mod tests {
             (hcg, hc_norm_id, hc_down_id, hc_read_id)
         };
         let (hcg, hc_norm_id, hc_down_id, hc_read_id) = build_hc_fwd(128);
-        let hc_plan = assert_all_plan_and_compile(
-            "hc_fwd",
-            &hcg,
-            &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
+        let hc_plan = rewrite_graph_admitted(&hcg, sm90_target, &RewriteOptions::default())
+            .expect("sm90 hc_fwd rms split rewrite");
+        assert_eq!(
+            hc_plan.replacements.len(),
+            3,
+            "[hc_fwd sm90] expected 3 replacements, got {:?}",
+            hc_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>()
         );
-        assert_eq!(hc_plan.replacements.len(), 3);
+        for rep in &hc_plan.replacements {
+            let plan_resp = plan_replacement(sm90_target, rep).unwrap().expect("sm90 hc_fwd must plan");
+            #[cfg(not(miri))]
+            {
+                let creq = CompileKernelRequest {
+                    target: sm90_target,
+                    backend_config: plan_resp.backend_config,
+                    operands: rep.operands.iter().map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    }).collect(),
+                    results: rep.results.iter().map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    }).collect(),
+                    output_aliases: Vec::new(),
+                    ptxas_path: None,
+                    scratch_dir: None,
+                };
+                assert!(!compile_kernel(&creq).expect("sm90 hc_fwd PTX").launches.is_empty());
+            }
+        }
         let hc_norm_rep = rep_by_anchor(&hc_plan, hc_norm_id, "rime.row_norm_fwd");
         let hc_down_rep = rep_by_anchor(&hc_plan, hc_down_id, "rime.gemm");
         let hc_read_rep = rep_by_anchor(&hc_plan, hc_read_id, "rime.gated_read");
@@ -1899,6 +1937,13 @@ mod tests {
         assert!(hc_read_rep.attrs.iter().any(|(k, _)| k == "streams_prologue"));
         assert!(hc_down_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
         assert!(hc_read_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
+        let hc_b300_ungated = assert_all_plan_and_compile_with(
+            "hc_fwd_b300",
+            &hcg,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
+            false,
+        );
+        assert_eq!(hc_b300_ungated.replacements.len(), 3);
         let (hcg_wide, _, _, _) = build_hc_fwd(260);
         let hc_wide_plan = assert_all_plan_and_compile_declined(
             "hc_fwd_2ntile",
@@ -4071,25 +4116,28 @@ mod tests {
                 g.push_node(Op::Convert, vec![sw[0]], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]).1[0]
             };
             let dot_nk = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] };
-            let make_dense_split = |rows: u64, n_half: u64, acc: bool| {
+            let make_dense_split_shaped = |rows: u64, cols: u64, n_half: u64, acc: bool| {
                 let mut g = Graph::default();
-                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, 1024])]);
-                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
-                let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [n_half, 1024])]);
-                let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [n_half, 1024])]);
-                let norm = add_norm(&mut g, x[0], nw[0], rows, acc);
+                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [cols])]);
+                let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [n_half, cols])]);
+                let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [n_half, cols])]);
+                let norm = add_norm_shaped(&mut g, x[0], nw[0], rows, cols, acc);
                 let (_, dg) = g.push_node(Op::Dot(dot_nk.clone()), vec![norm[0], wg[0]], vec![Shape::new(FusionDtype::F32, [rows, n_half])]);
                 let (_, du) = g.push_node(Op::Dot(dot_nk.clone()), vec![norm[0], wu[0]], vec![Shape::new(FusionDtype::F32, [rows, n_half])]);
                 (g, norm, dg[0], du[0])
             };
+            let make_dense_split = |rows: u64, n_half: u64, acc: bool| {
+                make_dense_split_shaped(rows, 1024, n_half, acc)
+            };
 
-            // 9a. Single-N-tile (`18944x1024`, 2 full waves on 148 SMs, `n_half=64`, logical `N=128`)
+            // 9a. Single-N-tile (`37888x2048`, 4 full waves on 148 SMs, `n_half=64`, logical `N=128`)
             //     admits under default CM02 cost gate; wide-N (`512x1024`, `n_half=1024`, 16 N-tiles)
             //     declines norm split (no double-counting SwiGLU savings) while still emitting TMA
             //     `b_parts=2`; escaping gate falls back to 2 `prologue_a` launches.
             {
-                let (mut g, norm, dg, du) = make_dense_split(18944, 64, false);
-                let out = add_raw_sw(&mut g, dg, du, 18944, 64);
+                let (mut g, norm, dg, du) = make_dense_split_shaped(37888, 2048, 64, false);
+                let out = add_raw_sw(&mut g, dg, du, 37888, 64);
                 g.outputs = vec![out, norm[1]];
                 let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
                 let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("stats_only norm");
@@ -4129,17 +4177,17 @@ mod tests {
                 assert!(egemms.iter().all(|r| r.attrs.iter().any(|(k, _)| k == "prologue_a")));
             }
 
-            // 9b. Dense packed `Dot([16384, 128])` -> half-slices -> raw SwiGLU -> `Bf16` (cost-gated).
+            // 9b. Dense packed `Dot([37888, 128])` -> half-slices -> raw SwiGLU -> `Bf16` (cost-gated).
             {
                 let mut g = Graph::default();
-                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
-                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
-                let (_, wp) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 1024])]);
-                let norm = add_norm(&mut g, x[0], nw[0], 16384, false);
-                let (_, dp) = g.push_node(Op::Dot(dot_nk.clone()), vec![norm[0], wp[0]], vec![Shape::new(FusionDtype::F32, [16384, 128])]);
-                let (_, s0) = g.push_node(Op::Slice { starts: vec![0, 0], limits: vec![16384, 64], strides: vec![1, 1] }, vec![dp[0]], vec![Shape::new(FusionDtype::F32, [16384, 64])]);
-                let (_, s1) = g.push_node(Op::Slice { starts: vec![0, 64], limits: vec![16384, 128], strides: vec![1, 1] }, vec![dp[0]], vec![Shape::new(FusionDtype::F32, [16384, 64])]);
-                let out = add_raw_sw(&mut g, s0[0], s1[0], 16384, 64);
+                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [37888, 2048])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [2048])]);
+                let (_, wp) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 2048])]);
+                let norm = add_norm_shaped(&mut g, x[0], nw[0], 37888, 2048, false);
+                let (_, dp) = g.push_node(Op::Dot(dot_nk.clone()), vec![norm[0], wp[0]], vec![Shape::new(FusionDtype::F32, [37888, 128])]);
+                let (_, s0) = g.push_node(Op::Slice { starts: vec![0, 0], limits: vec![37888, 64], strides: vec![1, 1] }, vec![dp[0]], vec![Shape::new(FusionDtype::F32, [37888, 64])]);
+                let (_, s1) = g.push_node(Op::Slice { starts: vec![0, 64], limits: vec![37888, 128], strides: vec![1, 1] }, vec![dp[0]], vec![Shape::new(FusionDtype::F32, [37888, 64])]);
+                let out = add_raw_sw(&mut g, s0[0], s1[0], 37888, 64);
                 g.outputs = vec![out, norm[1]];
                 let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
                 let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused packed gemm");
@@ -4179,7 +4227,7 @@ mod tests {
             //     -> `rime.block_quantize(mxfp8)` with `accurate = true` propagated from norm and
             //     `uses_pdl = true` preserved on B300 (declined on Ampere where PDL is unsupported).
             {
-                let (mut g, norm, dg, du) = make_dense_split(16384, 64, true);
+                let (mut g, norm, dg, du) = make_dense_split_shaped(37888, 2048, 64, true);
                 let (_, sw) = g.push_node(
                     Op::Composite {
                         name: "rime.swiglu".into(),
@@ -4191,12 +4239,12 @@ mod tests {
                         ],
                     },
                     vec![dg, du],
-                    vec![Shape::new(FusionDtype::F32, [16384, 64])],
+                    vec![Shape::new(FusionDtype::F32, [37888, 64])],
                 );
                 let (_, bq) = g.push_node(
                     Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))] },
                     vec![sw[0]],
-                    vec![Shape::new(FusionDtype::F8E4M3Fn, [16384, 64]), Shape::new(FusionDtype::F8E8M0Fnu, [16384, 2])],
+                    vec![Shape::new(FusionDtype::F8E4M3Fn, [37888, 64]), Shape::new(FusionDtype::F8E8M0Fnu, [37888, 2])],
                 );
                 g.outputs = vec![bq[0], bq[1], norm[1]];
                 let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
