@@ -1619,7 +1619,7 @@ pub(crate) fn build_tcgen05_weight_only(
     );
 
     let tmem_chunk: u32 = layout.ep_rows.min(16);
-    let mut reg_decls = vec![
+    let reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
@@ -2586,7 +2586,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         },
     );
 
-    let mut reg_decls = vec![
+    let reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[

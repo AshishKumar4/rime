@@ -14742,12 +14742,8 @@ mod tests {
             let nvf4_req = GemmPlanRequest { dtype: MmaDType::NvFp4, ..mxf4_req };
             let mxf4_plan = crate::codegen::gemm::plan::derive_gemm_plan(mxf4_req, b300).unwrap();
             let nvf4_plan = crate::codegen::gemm::plan::derive_gemm_plan(nvf4_req, b300).unwrap();
-            let (mxf4_work, _) = gemm_launch_geometry(
-                &mxf4_req, &mxf4_plan, &b300, false, GemmReads::NONE, DrainMode::default(),
-            ).unwrap();
-            let (nvf4_work, _) = gemm_launch_geometry(
-                &nvf4_req, &nvf4_plan, &b300, false, GemmReads::NONE, DrainMode::default(),
-            ).unwrap();
+            let (mxf4_work, _) = gemm_launch_geometry(&mxf4_req, &mxf4_plan, &b300, false).unwrap();
+            let (nvf4_work, _) = gemm_launch_geometry(&nvf4_req, &nvf4_plan, &b300, false).unwrap();
             assert!(
                 mxf4_work.device_bytes < nvf4_work.device_bytes,
                 "MXFP4 (/32 scales) must price fewer device_bytes than NVFP4 (/16): mxf4={} nvf4={}",

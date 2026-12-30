@@ -26618,6 +26618,44 @@ def codegen.gemm.plan.weight_only_tcgen05_min_ep_rows
   then ok 16#u32
   else ok tile_m
 
+/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_min_base]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
+def codegen.gemm.plan.block_scaled_was_a_min_base
+  (tile_m : Std.U32) (stages : Std.U32) (stage_stride : Std.U32)
+  (groups : Std.U32) (max_smem_bytes : Std.U32) :
+  Result (core.result.Result ((Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
+    Std.U32 × Std.U32) × Std.U32 × Std.U32) codegen.gemm.plan.GemmPlanError)
+  := do
+  let min_ep ← codegen.gemm.plan.weight_only_tcgen05_min_ep_rows tile_m
+  let r ←
+    codegen.gemm.plan.weight_only_tcgen05_trailer_layout_for_ep tile_m 128#u32
+      min_ep stages groups
+  match r with
+  | core.result.Result.Ok t =>
+    let (ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0) := t
+    let o ← lift (U32.checked_mul stage_stride stages)
+    match o with
+    | none =>
+      ok (core.result.Result.Err
+        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+    | some ring =>
+      let o1 ← lift (U32.checked_add ring tr0)
+      match o1 with
+      | none =>
+        ok (core.result.Result.Err
+          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+      | some base0 =>
+        if base0 > max_smem_bytes
+        then
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+        else
+          ok (core.result.Result.Ok ((min_ep, ep_rel0, mbar_rel0, prefix_rel0,
+            gath_rel0, tr0), ring, base0))
+  | core.result.Result.Err _ =>
+    ok (core.result.Result.Err
+      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_occupancy]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
@@ -26635,29 +26673,26 @@ def codegen.gemm.plan.block_scaled_was_a_occupancy
       let cta_smem ←
         lift (core.num.U32.saturating_add smem_bytes
           facts.reserved_smem_per_cta)
-      let occ ←
-        if cta_smem > 0#u32
-        then facts.smem_per_sm / cta_smem
-        else ok 1#u32
+      let by_smem ← facts.smem_per_sm / cta_smem
       let by_tmem ← facts.max_tmem_columns / tmem_columns
       let by_thr ← facts.resident_threads / 224#u32
       let i ← 224#u32 * 96#u32
       let by_regs ← facts.block_registers / i
-      let occ1 ← if by_tmem < occ
-                   then ok by_tmem
-                   else ok occ
-      let occ2 ← if by_thr < occ1
+      let occ ← if by_tmem < by_smem
+                  then ok by_tmem
+                  else ok by_smem
+      let occ1 ← if by_thr < occ
                    then ok by_thr
-                   else ok occ1
-      let occ3 ← if by_regs < occ2
+                   else ok occ
+      let occ2 ← if by_regs < occ1
                    then ok by_regs
-                   else ok occ2
-      let occ4 ←
-        if facts.resident_blocks < occ3
+                   else ok occ1
+      let occ3 ←
+        if facts.resident_blocks < occ2
         then ok facts.resident_blocks
-        else ok occ3
-      if occ4 >= 1#u32
-      then ok occ4
+        else ok occ2
+      if occ3 >= 1#u32
+      then ok occ3
       else ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_resolved_layout]: loop body 0:
@@ -26672,13 +26707,13 @@ def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
   (i7 : Std.U32) (i8 : Std.U32) (i9 : Std.U32) (i10 : Std.U32) (i11 : Std.U32)
   (b : Bool) (b1 : Bool) (b2 : Bool) (b3 : Bool) (b4 : Bool) (b5 : Bool)
   (b6 : Bool) (o : Option codegen.legalize.RingTiming) (min_ep : Std.U32)
-  (ring : Std.U32) (target_occ : Std.U32) (min_ep1 : Std.U32)
-  (ep_rel0 : Std.U32) (mbar_rel0 : Std.U32) (prefix_rel0 : Std.U32)
-  (gath_rel0 : Std.U32) (tr0 : Std.U32) (ep : Std.U32) :
+  (i12 : Std.U32) (i13 : Std.U32) (i14 : Std.U32) (i15 : Std.U32)
+  (i16 : Std.U32) (ring : Std.U32) (min_ep1 : Std.U32) (target_occ : Std.U32)
+  (ep : Std.U32) :
   Result (ControlFlow Std.U32 (Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
     Std.U32 × Std.U32))
   := do
-  if ep > min_ep
+  if ep > min_ep1
   then
     let b7 ← core.num.U32.is_multiple_of tile_m ep
     if b7
@@ -26696,7 +26731,7 @@ def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
         | some tot =>
           if tot <= i
           then
-            let i12 ←
+            let i17 ←
               codegen.gemm.plan.block_scaled_was_a_occupancy
                 {
                   target_sm := ts,
@@ -26722,7 +26757,7 @@ def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
                   supports_pingpong := b6,
                   ring := o
                 } tot tmem_columns
-            if i12 >= target_occ
+            if i17 >= target_occ
             then ok (done (ep, er, mr, pr, gr, tr))
             else let ep1 ← ep / 2#u32
                  ok (cont ep1)
@@ -26732,7 +26767,7 @@ def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
                                     ok (cont ep1)
     else let ep1 ← ep / 2#u32
          ok (cont ep1)
-  else ok (done (min_ep1, ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0))
+  else ok (done (min_ep, i12, i13, i14, i15, i16))
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_resolved_layout]: loop 0:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
@@ -26746,16 +26781,16 @@ def codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop
   (i7 : Std.U32) (i8 : Std.U32) (i9 : Std.U32) (i10 : Std.U32) (i11 : Std.U32)
   (b : Bool) (b1 : Bool) (b2 : Bool) (b3 : Bool) (b4 : Bool) (b5 : Bool)
   (b6 : Bool) (o : Option codegen.legalize.RingTiming) (min_ep : Std.U32)
-  (ring : Std.U32) (target_occ : Std.U32) (min_ep1 : Std.U32)
-  (ep_rel0 : Std.U32) (mbar_rel0 : Std.U32) (prefix_rel0 : Std.U32)
-  (gath_rel0 : Std.U32) (tr0 : Std.U32) (ep : Std.U32) :
+  (i12 : Std.U32) (i13 : Std.U32) (i14 : Std.U32) (i15 : Std.U32)
+  (i16 : Std.U32) (ring : Std.U32) (min_ep1 : Std.U32) (target_occ : Std.U32)
+  (ep : Std.U32) :
   Result (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32)
   := do
   loop
     (fun ep1 => codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop.body
       tile_m stages groups tmem_columns ts nif i i1 i2 i3 i4 i5 i6 i7 i8 i9 i10
-      i11 b b1 b2 b3 b4 b5 b6 o min_ep ring target_occ min_ep1 ep_rel0
-      mbar_rel0 prefix_rel0 gath_rel0 tr0 ep1)
+      i11 b b1 b2 b3 b4 b5 b6 o min_ep i12 i13 i14 i15 i16 ring min_ep1
+      target_occ ep1)
     ep
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_resolved_layout]:
@@ -26768,47 +26803,26 @@ def codegen.gemm.plan.block_scaled_was_a_resolved_layout
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
     Std.U32 × Std.U32) codegen.gemm.plan.GemmPlanError)
   := do
-  let min_ep ← codegen.gemm.plan.weight_only_tcgen05_min_ep_rows tile_m
   let r ←
-    codegen.gemm.plan.weight_only_tcgen05_trailer_layout_for_ep tile_m 128#u32
-      min_ep stages groups
+    codegen.gemm.plan.block_scaled_was_a_min_base tile_m stages stage_stride
+      groups facts.max_smem_bytes
   match r with
   | core.result.Result.Ok t =>
-    let (ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0) := t
-    let o ← lift (U32.checked_mul stage_stride stages)
-    match o with
-    | none =>
-      ok (core.result.Result.Err
-        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-    | some ring =>
-      let o1 ← lift (U32.checked_add ring tr0)
-      match o1 with
-      | none =>
-        ok (core.result.Result.Err
-          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-      | some base0 =>
-        if base0 > facts.max_smem_bytes
-        then
-          ok (core.result.Result.Err
-            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-        else
-          let target_occ ←
-            codegen.gemm.plan.block_scaled_was_a_occupancy facts base0
-              tmem_columns
-          let (i, i1, i2, i3, i4, i5) ←
-            codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop tile_m
-              stages groups tmem_columns facts.target_sm facts.family
-              facts.max_smem_bytes facts.smem_per_sm
-              facts.reserved_smem_per_cta facts.max_tmem_columns
-              facts.max_threads_per_block facts.resident_threads
-              facts.resident_blocks facts.thread_registers
-              facts.block_registers facts.multiprocessors
-              facts.portable_cluster_ctas facts.hw_cluster_ctas
-              facts.supports_tma facts.supports_pdl facts.supports_clc
-              facts.supports_cta_group_2 facts.supports_fp8 facts.supports_fp4
-              facts.supports_pingpong facts.ring min_ep ring target_occ min_ep
-              ep_rel0 mbar_rel0 prefix_rel0 gath_rel0 tr0 tile_m
-          ok (core.result.Result.Ok (i, i1, i2, i3, i4, i5))
+    let ((min_ep, i, i1, i2, i3, i4), ring, base0) := t
+    let target_occ ←
+      codegen.gemm.plan.block_scaled_was_a_occupancy facts base0 tmem_columns
+    let (i5, i6, i7, i8, i9, i10) ←
+      codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop tile_m stages
+        groups tmem_columns facts.target_sm facts.family facts.max_smem_bytes
+        facts.smem_per_sm facts.reserved_smem_per_cta facts.max_tmem_columns
+        facts.max_threads_per_block facts.resident_threads
+        facts.resident_blocks facts.thread_registers facts.block_registers
+        facts.multiprocessors facts.portable_cluster_ctas facts.hw_cluster_ctas
+        facts.supports_tma facts.supports_pdl facts.supports_clc
+        facts.supports_cta_group_2 facts.supports_fp8 facts.supports_fp4
+        facts.supports_pingpong facts.ring min_ep i i1 i2 i3 i4 ring min_ep
+        target_occ tile_m
+    ok (core.result.Result.Ok (i5, i6, i7, i8, i9, i10))
   | core.result.Result.Err _ =>
     ok (core.result.Result.Err
       codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
@@ -26847,8 +26861,9 @@ def codegen.gemm.plan.block_scaled_was_a_try_stages
 @[rust_loop_body]
 def codegen.gemm.plan.block_scaled_was_a_scan_stages_loop.body
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (min_s : Std.U32) (cap : Std.U32)
-  (facts : codegen.legalize.NvidiaTargetFacts) (s : Std.U32) :
+  (tmem_columns : Std.U32) (cap : Std.U32)
+  (facts : codegen.legalize.NvidiaTargetFacts) (min_s : Std.U32) (s : Std.U32)
+  :
   Result (ControlFlow Std.U32 (Option (Std.U32 × Std.U32)))
   := do
   if s >= min_s
@@ -26867,35 +26882,35 @@ def codegen.gemm.plan.block_scaled_was_a_scan_stages_loop.body
 @[rust_loop]
 def codegen.gemm.plan.block_scaled_was_a_scan_stages_loop
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (min_s : Std.U32) (cap : Std.U32)
-  (facts : codegen.legalize.NvidiaTargetFacts) (s : Std.U32) :
+  (tmem_columns : Std.U32) (cap : Std.U32)
+  (facts : codegen.legalize.NvidiaTargetFacts) (min_s : Std.U32) (s : Std.U32)
+  :
   Result (Option (Std.U32 × Std.U32))
   := do
   loop
     (fun s1 => codegen.gemm.plan.block_scaled_was_a_scan_stages_loop.body
-      tile_m stage_stride_bytes groups tmem_columns min_s cap facts s1)
+      tile_m stage_stride_bytes groups tmem_columns cap facts min_s s1)
     s
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_scan_stages]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
-@[reducible]
 def codegen.gemm.plan.block_scaled_was_a_scan_stages
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (min_s : Std.U32) (max_s : Std.U32) (cap : Std.U32)
-  (facts : codegen.legalize.NvidiaTargetFacts) :
+  (tmem_columns : Std.U32) (stage_bounds : (Std.U32 × Std.U32))
+  (cap : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (Option (Std.U32 × Std.U32))
   := do
+  let (min_s, max_s) := stage_bounds
   codegen.gemm.plan.block_scaled_was_a_scan_stages_loop tile_m
-    stage_stride_bytes groups tmem_columns min_s cap facts max_s
+    stage_stride_bytes groups tmem_columns cap facts min_s max_s
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop body 0:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 @[rust_loop_body]
 def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop.body
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (max_auto : Std.U32)
-  (facts : codegen.legalize.NvidiaTargetFacts)
-  (chosen : Option (Std.U32 × Std.U32)) (occ : Std.U32) :
+  (tmem_columns : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
+  (max_auto : Std.U32) (chosen : Option (Std.U32 × Std.U32)) (occ : Std.U32) :
   Result (ControlFlow ((Option (Std.U32 × Std.U32)) × Std.U32) (Option
     (Std.U32 × Std.U32)))
   := do
@@ -26915,7 +26930,7 @@ def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop.body
         if cap > 0#u32
         then
           codegen.gemm.plan.block_scaled_was_a_scan_stages tile_m
-            stage_stride_bytes groups tmem_columns min_s max_auto cap facts
+            stage_stride_bytes groups tmem_columns (min_s, max_auto) cap facts
         else ok chosen
       let occ1 ← occ - 1#u32
       ok (cont (chosen1, occ1))
@@ -26927,40 +26942,73 @@ def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop.body
 @[rust_loop]
 def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (max_auto : Std.U32)
-  (facts : codegen.legalize.NvidiaTargetFacts)
-  (chosen : Option (Std.U32 × Std.U32)) (occ : Std.U32) :
+  (tmem_columns : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
+  (max_auto : Std.U32) (chosen : Option (Std.U32 × Std.U32)) (occ : Std.U32) :
   Result (Option (Std.U32 × Std.U32))
   := do
   loop
     (fun (chosen1, occ1) =>
       codegen.gemm.plan.block_scaled_was_a_pick_stages_loop.body tile_m
-      stage_stride_bytes groups tmem_columns max_auto facts chosen1 occ1)
+      stage_stride_bytes groups tmem_columns facts max_auto chosen1 occ1)
     (chosen, occ)
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.block_scaled_was_a_pick_stages
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (max_auto : Std.U32) (max_occ : Std.U32)
+  (tmem_columns : Std.U32) (auto_bounds : (Std.U32 × Std.U32))
   (single_wave : Bool) (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (Option (Std.U32 × Std.U32))
   := do
+  let (max_auto, max_occ) := auto_bounds
   if single_wave
   then
     codegen.gemm.plan.block_scaled_was_a_scan_stages tile_m stage_stride_bytes
-      groups tmem_columns 1#u32 max_auto facts.max_smem_bytes facts
+      groups tmem_columns (1#u32, max_auto) facts.max_smem_bytes facts
   else
     let chosen ←
       codegen.gemm.plan.block_scaled_was_a_pick_stages_loop tile_m
-        stage_stride_bytes groups tmem_columns max_auto facts none max_occ
+        stage_stride_bytes groups tmem_columns facts max_auto none max_occ
     let b := core.option.Option.is_some chosen
     if b
     then ok chosen
     else
       codegen.gemm.plan.block_scaled_was_a_scan_stages tile_m
-        stage_stride_bytes groups tmem_columns 1#u32 max_auto
+        stage_stride_bytes groups tmem_columns (1#u32, max_auto)
         facts.max_smem_bytes facts
+
+/-- [rime_ptx::codegen::gemm::plan::balanced_grouped_m_tiles]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
+    Visibility: public -/
+def codegen.gemm.plan.balanced_grouped_m_tiles
+  (m : Std.U32) (groups : Std.U32) (tile_m : Std.U32) : Result Std.U64 := do
+  if tile_m = 0#u32
+  then ok 0#u64
+  else
+    if groups <= 1#u32
+    then
+      let i ← core.num.U32.div_ceil m tile_m
+      ok (core.convert.num.FromU64U32.from i)
+    else
+      let active_g ← lift (core.cmp.impls.OrdU32.min m groups)
+      if active_g = 0#u32
+      then ok 0#u64
+      else
+        let base ← m / active_g
+        let rem ← m % active_g
+        let i ← lift (core.convert.num.FromU64U32.from base)
+        let i1 ← lift (core.convert.num.FromU64U32.from tile_m)
+        let t_base ← core.num.U64.div_ceil i i1
+        let i2 ← lift (core.convert.num.FromU64U32.from base)
+        let i3 ← i2 + 1#u64
+        let i4 ← lift (core.convert.num.FromU64U32.from tile_m)
+        let t_plus ← core.num.U64.div_ceil i3 i4
+        let i5 ← active_g - rem
+        let i6 ← lift (core.convert.num.FromU64U32.from i5)
+        let i7 ← core.num.U64.saturating_mul i6 t_base
+        let i8 ← lift (core.convert.num.FromU64U32.from rem)
+        let i9 ← core.num.U64.saturating_mul i8 t_plus
+        ok (core.num.U64.saturating_add i7 i9)
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_sf_slots]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
@@ -27204,26 +27252,27 @@ def codegen.gemm.plan.plan_block_scaled_was_a_gmm
                       codegen.gemm.plan.GemmPlanError.TmemBudgetExceeded)
                   else
                     let n_tiles ← core.num.U32.div_ceil req.n 128#u32
-                    let i ← lift (core.cmp.impls.OrdU32.min req.groups req.m)
-                    let active_g ← lift (core.cmp.impls.OrdU32.max i 1#u32)
-                    let i1 ← core.num.U32.div_ceil req.m req.requested_tile_m
                     let est_m_tiles ←
-                      lift (core.cmp.impls.OrdU32.max i1 active_g)
-                    let i2 ← lift (UScalar.cast .U64 est_m_tiles)
-                    let i3 ← lift (UScalar.cast .U64 n_tiles)
-                    let total_tiles ← core.num.U64.saturating_mul i2 i3
-                    let i4 ← lift (UScalar.cast .U64 facts.multiprocessors)
-                    let i5 ← core.num.U32.div_ceil req.k tile_k
-                    let k_steps ← lift (core.cmp.impls.OrdU32.max i5 1#u32)
-                    let i6 ← facts.max_smem_bytes / stage_stride_bytes
+                      codegen.gemm.plan.balanced_grouped_m_tiles req.m
+                        req.groups req.requested_tile_m
+                    let i ← lift (UScalar.cast .U64 n_tiles)
+                    let total_tiles ←
+                      core.num.U64.saturating_mul est_m_tiles i
+                    let i1 ← lift (UScalar.cast .U64 facts.multiprocessors)
+                    let i2 ← core.num.U32.div_ceil req.k tile_k
+                    let k_steps ← lift (core.cmp.impls.OrdU32.max i2 1#u32)
+                    let i3 ← facts.max_smem_bytes / stage_stride_bytes
                     let max_fit_stages ←
-                      lift (core.cmp.impls.OrdU32.max i6 1#u32)
-                    let i7 ←
+                      lift (core.cmp.impls.OrdU32.max i3 1#u32)
+                    let i4 ←
                       lift (core.cmp.impls.OrdU32.min k_steps max_fit_stages)
-                    let i8 ←
-                      lift (core.cmp.impls.OrdU32.min i7
+                    let capped_stages ←
+                      lift (core.cmp.impls.OrdU32.min i4
                         codegen.gemm.plan.GEMM_MAX_STAGES)
-                    let max_auto ← lift (core.cmp.impls.OrdU32.max i8 2#u32)
+                    let max_auto ←
+                      if capped_stages < 2#u32
+                      then ok 2#u32
+                      else ok capped_stages
                     let max_occ ←
                       codegen.gemm.plan.block_scaled_was_a_occupancy facts
                         1#u32 val1
@@ -27242,18 +27291,18 @@ def codegen.gemm.plan.plan_block_scaled_was_a_gmm
                         let occ ←
                           codegen.gemm.plan.block_scaled_was_a_occupancy facts
                             smem val1
-                        let i9 ←
+                        let i5 ←
                           lift (UScalar.cast .U64 facts.multiprocessors)
-                        let i10 ← lift (UScalar.cast .U64 occ)
-                        let i11 ← core.num.U64.saturating_mul i9 i10
+                        let i6 ← lift (UScalar.cast .U64 occ)
+                        let i7 ← core.num.U64.saturating_mul i5 i6
                         let sm_cap ←
-                          lift (core.cmp.impls.OrdU64.max i11 1#u64)
-                        let i12 ←
+                          lift (core.cmp.impls.OrdU64.max i7 1#u64)
+                        let i8 ←
                           lift (core.cmp.impls.OrdU64.min total_tiles sm_cap)
-                        let i13 ← lift (core.cmp.impls.OrdU64.max i12 1#u64)
-                        let i14 ← lift (UScalar.cast .U64 core.num.U32.MAX)
-                        let i15 ← lift (core.cmp.impls.OrdU64.min i13 i14)
-                        let active_ctas ← lift (UScalar.cast .U32 i15)
+                        let i9 ← lift (core.cmp.impls.OrdU64.max i8 1#u64)
+                        let i10 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+                        let i11 ← lift (core.cmp.impls.OrdU64.min i9 i10)
+                        let active_ctas ← lift (UScalar.cast .U32 i11)
                         if is_fp4
                         then
                           if tile_k = 128#u32
@@ -27342,7 +27391,7 @@ def codegen.gemm.plan.plan_block_scaled_was_a_gmm
                       let o ←
                         codegen.gemm.plan.block_scaled_was_a_pick_stages
                           req.requested_tile_m stage_stride_bytes req.groups
-                          val1 max_auto max_occ (total_tiles <= i4) facts
+                          val1 (max_auto, max_occ) (total_tiles <= i1) facts
                       match o with
                       | none =>
                         ok (core.result.Result.Err
@@ -27352,18 +27401,18 @@ def codegen.gemm.plan.plan_block_scaled_was_a_gmm
                         let occ ←
                           codegen.gemm.plan.block_scaled_was_a_occupancy facts
                             smem_bytes val1
-                        let i9 ←
+                        let i5 ←
                           lift (UScalar.cast .U64 facts.multiprocessors)
-                        let i10 ← lift (UScalar.cast .U64 occ)
-                        let i11 ← core.num.U64.saturating_mul i9 i10
+                        let i6 ← lift (UScalar.cast .U64 occ)
+                        let i7 ← core.num.U64.saturating_mul i5 i6
                         let sm_cap ←
-                          lift (core.cmp.impls.OrdU64.max i11 1#u64)
-                        let i12 ←
+                          lift (core.cmp.impls.OrdU64.max i7 1#u64)
+                        let i8 ←
                           lift (core.cmp.impls.OrdU64.min total_tiles sm_cap)
-                        let i13 ← lift (core.cmp.impls.OrdU64.max i12 1#u64)
-                        let i14 ← lift (UScalar.cast .U64 core.num.U32.MAX)
-                        let i15 ← lift (core.cmp.impls.OrdU64.min i13 i14)
-                        let active_ctas ← lift (UScalar.cast .U32 i15)
+                        let i9 ← lift (core.cmp.impls.OrdU64.max i8 1#u64)
+                        let i10 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+                        let i11 ← lift (core.cmp.impls.OrdU64.min i9 i10)
+                        let active_ctas ← lift (UScalar.cast .U32 i11)
                         if is_fp4
                         then
                           if tile_k = 128#u32
