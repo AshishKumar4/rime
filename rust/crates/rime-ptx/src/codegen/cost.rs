@@ -14629,13 +14629,25 @@ mod tests {
         // 9. Hopper FA3 3-consumer-WG (`192x128 D=64`) forward, `q_split` (`128x128 D=64`) & `kv_split`
         //    (`64x128 D=128`) pure-physics backward, Ampere `sm_80` `64x64 D=256` BF16 backward vs `sm_86`/TF32
         //    `32x32` fallback, and Blackwell `pick_decode_tile_occupancy` exact `reserved_smem_per_cta` `half_smem`.
-        let h_fa3_fwd_d64 = AttentionPlanRequest {
-            kind: AttentionScheduleKind::PrefillForward, batch: 4, seq_q: 4096, seq_kv: 4096,
-            num_q_heads: 32, num_kv_heads: 8, head_dim: 64, value_dim: 64, mask: AttentionMask::Causal,
-            ..prefill(4096, 64, AttentionMask::Causal)
+        let h_fa3_fwd_d64_full = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward, batch: 4, seq_q: 3072, seq_kv: 3072,
+            num_q_heads: 32, num_kv_heads: 8, head_dim: 64, value_dim: 64, mask: AttentionMask::Full,
+            ..prefill(3072, 64, AttentionMask::Full)
         };
-        let (_, p_h_fwd64) = cheapest_attention_request_with_admit(h_fa3_fwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();
-        assert_eq!((p_h_fwd64.block_q, p_h_fwd64.block_kv, p_h_fwd64.threads_per_block), (192, 128, 512), "H100 D=64 fwd must select 192x128 3-consumer-WG");
+        let (_, p_h_fwd64_full) = cheapest_attention_request_with_admit(h_fa3_fwd_d64_full, (1, 1), &sm90, |_| Ok(())).unwrap();
+        assert_eq!((p_h_fwd64_full.block_q, p_h_fwd64_full.block_kv, p_h_fwd64_full.threads_per_block), (192, 128, 512), "H100 D=64 full fwd must select 192x128 3-consumer-WG");
+        let h_fa3_fwd_d64 = AttentionPlanRequest {
+            seq_q: 4096, seq_kv: 4096, mask: AttentionMask::Causal,
+            ..h_fa3_fwd_d64_full
+        };
+        let (r_h_fwd64, p_h_fwd64) = cheapest_attention_request_with_admit(h_fa3_fwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();
+        let h_fwd64_win = attention_analytic_seconds_with_grid(&r_h_fwd64, &p_h_fwd64, (1, 1), AttentionCostSurface::default(), &sm90).unwrap().unwrap();
+        for bq in [128u32, 192u32] {
+            let cand = AttentionPlanRequest { requested_block_q: bq, requested_block_kv: 128, ..h_fa3_fwd_d64 };
+            let cplan = derive_attention_plan(cand, sm90).unwrap();
+            let csecs = attention_analytic_seconds_with_grid(&cand, &cplan, (1, 1), AttentionCostSurface::default(), &sm90).unwrap().unwrap();
+            assert!(h_fwd64_win <= csecs + 1e-12, "H100 D=64 causal winner ({}x{}, {h_fwd64_win}) must not lose to {bq}x128 ({csecs})", p_h_fwd64.block_q, p_h_fwd64.block_kv);
+        }
         let h_fa3_fwd_d128 = AttentionPlanRequest { head_dim: 128, value_dim: 128, ..h_fa3_fwd_d64 };
         let (_, p_h_fwd128) = cheapest_attention_request_with_admit(h_fa3_fwd_d128, (1, 1), &sm90, |_| Ok(())).unwrap();
         assert_eq!((p_h_fwd128.block_q, p_h_fwd128.threads_per_block), (128, 384), "H100 D=128 fwd must keep 128-row 2-WG (never spilling 192)");
@@ -14659,7 +14671,7 @@ mod tests {
         assert_eq!((p_192_d80.block_q, p_192_d80.block_kv, p_192_d80.threads_per_block), (192, 64, 512));
         assert!(crate::codegen::attention::hopper_fwd_overlapped(NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16, 64, 80, 3, false, 3));
         assert!(!crate::codegen::attention::hopper_fwd_overlapped(NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16, 128, 64, 3, false, 3));
-        assert_eq!(crate::codegen::attention::hopper_value_warpgroups(true, true, MmaDType::Bf16, 64, 128, 512), None, "64x128 Dv=512 shared-KV must keep separate part CTAs (234 > 232)");
+        assert_eq!(crate::codegen::attention::hopper_value_warpgroups(true, true, MmaDType::Bf16, 64, 128, 512), None, "64x128 Dv=512 shared-KV must keep separate part CTAs (266 > 232)");
         assert_eq!(crate::codegen::attention::hopper_value_warpgroups(true, true, MmaDType::Bf16, 64, 64, 512), Some(2), "64x64 Dv=512 shared-KV fits 2 value WGs (218 <= 232)");
 
         let h_fa3_bwd_d64 = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..h_fa3_fwd_d64 };

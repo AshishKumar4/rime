@@ -8179,9 +8179,10 @@ def codegen.attention.plan.hopper_fwd_consumer_regs_fit
   (extra_regs : Std.U32) :
   Result Bool
   := do
-  let total_wgs ← if consumer_wgs >= 7#u32
-                    then ok 8#u32
-                    else 1#u32 + consumer_wgs
+  let total_wgs ←
+    if consumer_wgs >= 7#u32
+    then ok 8#u32
+    else 1#u32 + consumer_wgs
   let (_, raw_cap) ← codegen.ir.hopper_setmaxnreg_budgets total_wgs 1#u32
   let cap ← if raw_cap > 255#u32
               then ok 255#u32

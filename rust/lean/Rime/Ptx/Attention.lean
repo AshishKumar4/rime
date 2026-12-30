@@ -2098,23 +2098,52 @@ private theorem warpgroups_hold_spec (is_hopper is_bwd wide narrow_d64 : Bool) (
   unfold codegen.attention.plan.warpgroups_hold
   by_cases h64 : rows = 64#u32
   · simp only [h64, ↓reduceIte]
-    cases is_hopper <;> cases is_bwd <;> cases wide <;> cases narrow_d64 <;> cases dtype <;>
-      simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok] <;> decide
+    cases is_hopper
+    · cases is_bwd
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        intro _; exact Or.inl ⟨by decide, fun h _ => nomatch h⟩
+      · cases dtype <;> cases wide <;>
+          simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+        all_goals intro h
+        all_goals first
+          | exact absurd h (by decide)
+          | exact Or.inl ⟨by decide, fun _ _ => Or.inr (by intro he; cases he)⟩
+          | exact Or.inl ⟨by decide, fun _ hw => nomatch hw⟩
+    · simp only [↓reduceIte, WP.spec_ok]
+      intro _; exact Or.inl ⟨by decide, fun _ _ => Or.inl rfl⟩
   · simp only [h64, ↓reduceIte]
     by_cases h128 : rows = 128#u32
     · simp only [h128, ↓reduceIte]
-      cases is_bwd <;> cases is_hopper <;> cases wide <;> cases narrow_d64 <;>
-        simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
+      cases is_bwd
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        intro _; exact Or.inr (Or.inl ⟨by decide, Or.inl rfl⟩)
+      · cases is_hopper
+        · cases wide
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            intro _; exact Or.inr (Or.inl ⟨by decide, Or.inr (Or.inl ⟨rfl, rfl⟩)⟩)
+          · simp only [↓reduceIte, WP.spec_ok]; intro h; exact absurd h (by decide)
+        · cases narrow_d64
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; exact absurd h (by decide)
+          · simp only [↓reduceIte, WP.spec_ok]
+            intro _; exact Or.inr (Or.inl ⟨by decide, Or.inr (Or.inr ⟨rfl, rfl⟩)⟩)
     · simp only [h128, ↓reduceIte]
       by_cases h192 : rows = 192#u32
       · simp only [h192, ↓reduceIte]
-        cases is_hopper <;> cases is_bwd <;> cases narrow_d64 <;>
-          simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
+        cases is_hopper <;> cases is_bwd <;>
+          simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        · intro h; exact absurd h (by decide)
+        · intro h; exact absurd h (by decide)
+        · intro _; exact Or.inr (Or.inr (Or.inl ⟨by decide, rfl, rfl⟩))
+        · intro h; exact absurd h (by decide)
       · simp only [h192, ↓reduceIte]
         by_cases h32 : rows = 32#u32
         · simp only [h32, ↓reduceIte]
-          cases is_bwd <;> cases is_hopper <;> cases narrow_d64 <;>
-            simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
+          cases is_bwd <;> cases is_hopper <;>
+            simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          · intro h; exact absurd h (by decide)
+          · intro h; exact absurd h (by decide)
+          · intro _; exact Or.inr (Or.inr (Or.inr ⟨by decide, rfl, rfl⟩))
+          · intro h; exact absurd h (by decide)
         · simp only [h32, ↓reduceIte, WP.spec_ok]; intro h; cases h
 
 @[step]
@@ -4330,7 +4359,6 @@ private theorem pick_prefill_kv_spec
           | Ok res => simp only [WP.spec_ok]; exact hr1
           | Err _ => simp only [WP.spec_ok]
 
-/-- `hopper_rows_hold_values` never panics. -/
 @[step]
 private theorem pick_prefill_rows_spec
     (req : codegen.attention.plan.AttentionPlanRequest)

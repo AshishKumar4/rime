@@ -10677,7 +10677,7 @@ fn emit_hopper_wgmma_ss_opt(
     acc_prefix: &str,
     accumulate: bool,
     fence: bool,
-    (a_wg_stride, b_wg_stride): (u32, u32),
+    (a_wg_stride, b_wg_stride, split_a_delta): (u32, u32, Option<u32>),
 ) {
     let wk = dtype.wgmma_k();
     let steps = (k_dim / wk).max(1);
@@ -10705,22 +10705,7 @@ fn emit_hopper_wgmma_ss_opt(
     }
     let a_desc_expr = format!("{a_desc_base:#018x}");
     let b_desc_expr = format!("{b_desc_base:#018x}");
-    let (mut prev_a, mut prev_b) = (None, None);
-    for s in 0..steps {
-        let a_off = a_const_off
-            + if a_mn_major {
-                s * wk * a_atom_bytes
-            } else {
-                tma_atom_subtile_offset(a_pitch, a_atom_bytes, sub_k_bytes, s)
-            };
-        let b_off = b_const_off
-            + b_part
-            + if b_mn_major { s * wk * b_atom_bytes } else { tma_atom_subtile_offset(tile_n, b_atom_bytes, sub_k_bytes, s) };
-        let scale_d = accumulate || s > 0;
-        super::emit_smem_desc_step(body, ("%rd_desc_a", &a_desc_expr), (a_src, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
-        super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_src, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
-        prev_a = Some(a_off);
-        prev_b = Some(b_off);
+    let emit_atom = |body: &mut Vec<String>, scale_d: bool| {
         cute::emit_wgmma_atom(
             body,
             atom,
@@ -10733,6 +10718,39 @@ fn emit_hopper_wgmma_ss_opt(
             a_mn_major,
             b_mn_major,
         );
+    };
+    let (mut prev_a, mut prev_b) = (None, None);
+    for s in 0..steps {
+        let a_off = a_const_off
+            + if a_mn_major {
+                s * wk * a_atom_bytes
+            } else {
+                tma_atom_subtile_offset(a_pitch, a_atom_bytes, sub_k_bytes, s)
+            };
+        let b_off = b_const_off
+            + b_part
+            + if b_mn_major { s * wk * b_atom_bytes } else { tma_atom_subtile_offset(tile_n, b_atom_bytes, sub_k_bytes, s) };
+        let scale_d = accumulate || s > 0;
+        super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_src, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
+        prev_b = Some(b_off);
+        if let Some(half_delta) = split_a_delta {
+            // Fused split-grad A halves (`dO_lo` at `+half_delta`, then `dO_hi` at `+0`): shares `%rd_desc_b`
+            // per K-step and emits one commit group, preventing `ptxas` CSE from hoisting 64-bit B descriptors.
+            super::emit_smem_desc_step(
+                body,
+                ("%rd_desc_a", &a_desc_expr),
+                (a_src, a_off + half_delta, prev_a),
+                ("%r_step_a", "%rd_tmp"),
+            );
+            emit_atom(body, scale_d);
+            body.push(format!("sub.u64 %rd_desc_a, %rd_desc_a, {};", half_delta >> 4));
+            prev_a = Some(a_off);
+            emit_atom(body, true);
+        } else {
+            super::emit_smem_desc_step(body, ("%rd_desc_a", &a_desc_expr), (a_src, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
+            prev_a = Some(a_off);
+            emit_atom(body, scale_d);
+        }
     }
     cute::emit_wgmma_commit(body);
 }
@@ -10755,6 +10773,7 @@ fn emit_hopper_wgmma_ss_parts(
     accumulate: bool,
     fence: bool,
     a_wg_stride: u32,
+    split_a_delta: Option<u32>,
 ) {
     let uniform = !parts.is_empty() && parts.iter().all(|&(_, len)| len == parts[0].1);
     if uniform {
@@ -10780,7 +10799,7 @@ fn emit_hopper_wgmma_ss_parts(
             &acc_prefix_fn(len),
             accumulate,
             fence,
-            (a_wg_stride, b_wg_stride),
+            (a_wg_stride, b_wg_stride, split_a_delta),
         );
     } else if b_mn_major
         && let Some((len0, _)) = hopper_bwd_overlap_parts(parts, dtype, b_swizzle, tile_n)
@@ -10799,7 +10818,7 @@ fn emit_hopper_wgmma_ss_parts(
             &acc_prefix_fn(len0),
             accumulate,
             fence,
-            (a_wg_stride, b_wg_stride),
+            (a_wg_stride, b_wg_stride, split_a_delta),
         );
     } else {
         wg_grid.emit_parts(body, parts, tag, |body, first, len| {
@@ -10813,7 +10832,7 @@ fn emit_hopper_wgmma_ss_parts(
                 &acc_prefix_fn(len),
                 accumulate,
                 fence,
-                (a_wg_stride, 0),
+                (a_wg_stride, 0, split_a_delta),
             );
         });
     }
@@ -11741,9 +11760,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"),
         format!("add.u32 {held_first}, %r_smem32, {held_off};"),
         format!("add.u32 {held_second}, %r_smem32, {};", held_off + held_a),
-        format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
-        format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
     ]);
+    if kv_split {
+        body.extend([
+            format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
+            format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
+        ]);
+    }
     if dedicated_dq {
         body.push(format!("add.u32 %r_dq_buf, %r_smem32, {dq_buf_off};"));
     }
@@ -11906,6 +11929,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ("%r_smem32", held_off + held_a)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a)
+    } else if !keys_walk {
+        ("%r_q_addr", ring_a)
     } else {
         (grad_addr, 0)
     };
@@ -11913,8 +11938,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ("%r_smem32", held_off + held_a + half_tile)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a + half_tile)
+    } else if !keys_walk {
+        ("%r_q_addr", ring_a + half_tile)
     } else {
-        (LO_HALF, 0)
+        (grad_addr, half_tile)
     };
     let wgmma_k_base: (&str, u32) = if !kv_split && !keys_walk {
         ("%r_smem32", held_off)
@@ -11948,27 +11975,25 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             false,
             false,
             q_wg_a_stride,
+            None,
         );
         if with_dp {
-            let dp_halves: &[((&str, u32), bool)] =
-                if split { &[(wgmma_dlo_base, false), (wgmma_do_base, true)] } else { &[(wgmma_do_base, false)] };
-            for &(half, acc) in dp_halves {
-                emit_hopper_wgmma_ss_parts(
-                    body,
-                    wg_grid,
-                    &s_parts,
-                    &format!("HP_DP_{tag}"),
-                    spec.dtype,
-                    ((wg_q, spec.block_q), wg_kv, value_cols),
-                    (false, false),
-                    (v_swizzle, v_swizzle),
-                    (half, wgmma_v_base),
-                    |_| "%f_dp".to_string(),
-                    acc,
-                    false,
-                    do_wg_a_stride,
-                );
-            }
+            emit_hopper_wgmma_ss_parts(
+                body,
+                wg_grid,
+                &s_parts,
+                &format!("HP_DP_{tag}"),
+                spec.dtype,
+                ((wg_q, spec.block_q), wg_kv, value_cols),
+                (false, false),
+                (v_swizzle, v_swizzle),
+                (wgmma_do_base, wgmma_v_base),
+                |_| "%f_dp".to_string(),
+                false,
+                false,
+                do_wg_a_stride,
+                split.then_some(half_tile),
+            );
         }
     };
     let emit_stage_step = |body: &mut Vec<String>| {
@@ -12087,7 +12112,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             &dq_bank(chunk),
             false,
             true,
-            (ds_wg_a_stride, b_wg_stride),
+            (ds_wg_a_stride, b_wg_stride, None),
         );
     };
     // Shared branchless overlapping-atom `dQ` emitter for non-uniform 2-WG `col_split` (`Dqk = 192`):
@@ -12259,6 +12284,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 true,
                 false,
                 kv_wg_a_stride,
+                None,
             );
         }
     };
@@ -12292,6 +12318,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                     true,
                     true,
                     ds_wg_a_stride,
+                    None,
                 );
             } else {
                 if col_split {
@@ -12351,6 +12378,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 true,
                 false,
                 kv_wg_a_stride,
+                None,
             );
         }
     };
@@ -12423,7 +12451,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         if fast_softmax && pass == Pass::Whole {
             // Overlap `S -> P` (`ex2` + SMEM store) AND `LSE`/`D` global loads with in-flight `dP = dO @ V^T`,
             // keeping `%f_lse0/1`, `%f_lse_tail0/1`, `%f_drow0/1` (6 regs) completely dead across `S` and `dP` WGMMA!
-            cute::emit_wgmma_wait(body, if split { 2 } else { 1 });
+            cute::emit_wgmma_wait(body, 1);
             if !keys_walk {
                 load_stats(body, true);
             }
@@ -12434,8 +12462,14 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             if !cache_key_ids {
                 surface::emit_key_ids_pointer(body, spec);
             }
+            if !kv_split && spec.makes_key_grads() {
+                body.push(format!("add.u32 %r_p_addr, %r_smem32, {p_off};"));
+            }
             emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids, !keys_walk);
             cute::emit_wgmma_wait(body, 0);
+            if !kv_split {
+                body.push(format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"));
+            }
             emit_hopper_bwd_phase2_ds(body, spec, p_swizzle, wg_grid, wg_kv, use_rs_dq, |b, n| emit_hopper_f16_ds(b, n, tag));
             body.push("fence.proxy.async.shared::cta;".into());
             emit_wg_bar(body, tag);
@@ -12451,6 +12485,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             ]);
             if !cache_key_ids {
                 surface::emit_key_ids_pointer(body, spec);
+            }
+            if !kv_split {
+                body.extend([
+                    format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
+                    format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
+                ]);
             }
             let stage_bar = if kv_split { "" } else { consumer_bar.as_str() };
             emit_two_row_bwd_p_and_ds_stage_bar(
@@ -12487,7 +12527,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         // Non-draining cross-iteration overlapped pipeline (stages >= 2, including split_grads, 2-pass dQ/dKV, and skip_bits):
         // Prologue acquires tile 0 and issues `S_0` + `dP_0`; each iteration overlaps `P_t` with `dP_t`,
         // `dQ_t` adds/TMA-reduce with `dV_t`+`dK_t`, and `S_{t+1}`+`dP_{t+1}` with draining `dV_t`+`dK_t` (or `dQ_t`).
-        let s_dp_groups = if split { 3u32 } else { 2u32 };
+        let s_dp_groups = 2u32;
         let kv_groups = if makes_keys { if split { 3u32 } else { 2u32 } } else { 0u32 };
         if !skip_bits {
             body.extend([
@@ -12642,6 +12682,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                         &consumer_bar,
                     );
                 } else {
+                    if spec.surface.deterministic && surface::bias_sums_columns(spec) {
+                        body.push(format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"));
+                    }
                     emit_ordered_columns_bar(
                         &mut body,
                         spec,
@@ -12687,6 +12730,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     }
     let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide);
     if keys_walk {
+        body.push(format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"));
         emit_query_grads_out_bar(&mut body, spec, wg_grid, &d_parts, ("%r_ds_addr", held_off), consumer_threads, &consumer_bar, true, dk_overlap_off);
     } else if staged_dk_rope {
         emit_staged_key_grads_out_bar(&mut body, spec, wg_grid, &d_parts, held_off, consumer_threads, &consumer_bar, dk_overlap_off);
