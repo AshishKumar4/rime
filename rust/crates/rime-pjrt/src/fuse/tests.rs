@@ -4280,7 +4280,8 @@ fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace(
         )
     };
     let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1");
-    let wide_program = Program::read(make_mlir(256, 4096, 4096).as_bytes()).expect("matrix-first dot parses");
+    // Wave-filling M=1024 keeps unsplit `rime.gemm` with zero weight-transpose or split-K scratch.
+    let wide_program = Program::read(make_mlir(1024, 4096, 4096).as_bytes()).expect("matrix-first dot parses");
     let compiled = compile(wide_program, &Options::default(), &h100).expect("H100 compile");
     let gemms = compiled
         .steps
@@ -4295,6 +4296,22 @@ fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace(
     assert_eq!(gemms, 1, "matrix-first einsum must compile to one rime.gemm");
     assert_eq!(loops, 0, "matrix-first einsum must not emit weight or output transpose loops");
     assert_eq!(compiled.workspace, 0, "no weight-transpose workspace should be allocated");
+
+    // Original underfilled M=256 shape must likewise emit zero transpose launches or transpose
+    // workspace; only the selected split-K `rime.gemm` plan's own scratch is allowed.
+    let underfilled_program = Program::read(make_mlir(256, 4096, 4096).as_bytes()).expect("M=256 dot parses");
+    let underfilled = compile(underfilled_program, &Options::default(), &h100).expect("H100 M=256 compile");
+    assert_eq!(underfilled.steps.len(), 1, "M=256 matrix-first einsum must compile to one step");
+    let Action::Launch(k) = &underfilled.steps[0].action else {
+        panic!("expected rime.gemm launch for M=256, got {:?}", underfilled.steps[0].action);
+    };
+    assert_eq!(k.name, "rime.gemm", "M=256 matrix-first einsum must not emit transpose loops");
+    let split_scratch: u64 = k.scratch.iter().map(|&b| b.next_multiple_of(rime_graph::ALIGN)).sum();
+    assert_eq!(
+        underfilled.workspace,
+        split_scratch,
+        "M=256 matrix-first einsum workspace must hold only split-K scratch, not weight/output transpose"
+    );
 
     let h100_1sm = Target::cuda_offline("h100:1", &[("sm_count".into(), crate::Value::Integer(1))])
         .expect("1-SM h100 target");
@@ -6327,46 +6344,74 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         );
     }
 
-    // 2. Unbatched K-major `Op::Dot` (`splits == 1` on H100) + `add(0.0)` + `Broadcast -> Slice ->
-    //    Reshape` round-trip (leaving a dead Broadcast that `simplify` DCE sweeps) + `mul(scalar)` +
-    //    `bf16` cast fuses into one `rime.grouped_tgmm`, AND a companion `Op::Dot` + constant-seeded
-    //    full-tensor `DUS` + `mul(scalar)` + `bf16` fuses into one `rime.gemm` with zero `loops`
-    //    and zero workspace.
+    // 2. Unbatched K-major `Op::Dot` + `add(0.0)` + `Broadcast -> Slice -> Reshape` round-trip
+    //    (leaving a dead Broadcast that `simplify` DCE sweeps) + `mul(scalar)` + `bf16` cast fuses
+    //    into one `rime.grouped_tgmm`, AND a companion `Op::Dot` + constant-seeded full-tensor
+    //    `DUS` + `mul(scalar)` + `bf16` fuses into one `rime.gemm` with zero `loops` — zero
+    //    workspace on wave-filling `M=1024, V=2048` and split-K-scratch-only on underfilled
+    //    `M=256, V=16384`.
     {
-        let mut maker = Maker::new(207371);
-        let dy = maker.param(Element::Bf16, &[256, 16384]);
-        let h = maker.param(Element::Bf16, &[256, 2560]);
-        let w = maker.param(Element::Bf16, &[16384, 2560]);
-        let inv = maker.param(Element::F32, &[]);
-        let dw = maker.op(0, Op::Dot(dot_k.clone()), &[dy, h], (Element::F32, &[16384, 2560]));
-        let zero = maker.splat(0, Element::F32, &[16384, 2560], 0);
-        let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[16384, 2560]));
-        let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, 16384, 2560]));
-        let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, 16384, 2560]));
-        let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[16384, 2560]));
-        let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[16384, 2560]));
-        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[16384, 2560]));
-        let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
-
-        let dh = maker.op(0, Op::Dot(dot_n.clone()), &[dy, w], (Element::F32, &[256, 2560]));
-        let zero_dh = maker.splat(0, Element::F32, &[256, 2560], 0);
-        let z0 = maker.splat(0, Element::S32, &[], 0);
-        let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[256, 2560]));
-        let inv_dh = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[256, 2560]));
-        let scaled_dh = maker.op(0, Op::Binary(Binary::Multiply), &[inv_dh, dh_dus], (Element::F32, &[256, 2560]));
-        let narrow_dh = maker.op(0, Op::Convert, &[scaled_dh], (Element::Bf16, &[256, 2560]));
-
-        let prog = maker.returns(&[narrow_dw, narrow_dh]);
         let h100 = Target { device: Some(DeviceTarget { sm_major: 9, sm_count: 132, ..B200 }), devices: vec![0], ..Target::default() };
-        let compiled = compile(prog, &Options::default(), &h100).expect("compile vocab TGMM+GEMM scale+cast");
-        let mut names = launch_names(&compiled);
-        names.sort_unstable();
+        let compile_vocab_pair = |seed: u64, m: u64, vocab: u64| -> Compiled {
+            let mut maker = Maker::new(seed);
+            let dy = maker.param(Element::Bf16, &[m, vocab]);
+            let h = maker.param(Element::Bf16, &[m, 2560]);
+            let w = maker.param(Element::Bf16, &[vocab, 2560]);
+            let inv = maker.param(Element::F32, &[]);
+            let dw = maker.op(0, Op::Dot(dot_k.clone()), &[dy, h], (Element::F32, &[vocab, 2560]));
+            let zero = maker.splat(0, Element::F32, &[vocab, 2560], 0);
+            let dw0 = maker.op(0, Op::Binary(Binary::Add), &[zero, dw], (Element::F32, &[vocab, 2560]));
+            let dw_b = maker.op(0, Op::Broadcast { dims: vec![1, 2] }, &[dw0], (Element::F32, &[1, vocab, 2560]));
+            let dw_s = maker.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dw_b], (Element::F32, &[1, vocab, 2560]));
+            let dw_r = maker.op(0, Op::Reshape, &[dw_s], (Element::F32, &[vocab, 2560]));
+            let inv_b = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[vocab, 2560]));
+            let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw_r], (Element::F32, &[vocab, 2560]));
+            let narrow_dw = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[vocab, 2560]));
+
+            let dh = maker.op(0, Op::Dot(dot_n.clone()), &[dy, w], (Element::F32, &[m, 2560]));
+            let zero_dh = maker.splat(0, Element::F32, &[m, 2560], 0);
+            let z0 = maker.splat(0, Element::S32, &[], 0);
+            let dh_dus = maker.op(0, Op::DynamicUpdateSlice, &[zero_dh, dh, z0, z0], (Element::F32, &[m, 2560]));
+            let inv_dh = maker.op(0, Op::Broadcast { dims: vec![] }, &[inv], (Element::F32, &[m, 2560]));
+            let scaled_dh = maker.op(0, Op::Binary(Binary::Multiply), &[inv_dh, dh_dus], (Element::F32, &[m, 2560]));
+            let narrow_dh = maker.op(0, Op::Convert, &[scaled_dh], (Element::Bf16, &[m, 2560]));
+
+            let prog = maker.returns(&[narrow_dw, narrow_dh]);
+            compile(prog, &Options::default(), &h100).expect("compile vocab TGMM+GEMM scale+cast")
+        };
+
+        let wave_filled = compile_vocab_pair(207371, 1024, 2048);
+        let mut wave_names = launch_names(&wave_filled);
+        wave_names.sort_unstable();
         assert_eq!(
-            names,
+            wave_names,
             vec!["rime.gemm", "rime.grouped_tgmm"],
-            "expected hooked rime.grouped_tgmm + rime.gemm with zero loops, got {names:?}"
+            "expected unsplit hooked rime.grouped_tgmm + rime.gemm with zero loops, got {wave_names:?}"
         );
-        assert_eq!(compiled.workspace, 0, "fused TGMM+GEMM scale+cast must allocate zero f32 workspace");
+        assert_eq!(wave_filled.workspace, 0, "wave-filling fused TGMM+GEMM scale+cast must allocate zero workspace");
+
+        let large_vocab = compile_vocab_pair(207372, 256, 16384);
+        let mut step_names: Vec<&str> = Vec::new();
+        let mut max_step_scratch = 0u64;
+        for step in &large_vocab.steps {
+            let Action::Launch(k) = &step.action else {
+                panic!("expected only fused launch steps on M=256 V=16384, got {:?}", step.action);
+            };
+            step_names.push(k.name.as_str());
+            let step_scratch: u64 = k.scratch.iter().map(|&b| b.next_multiple_of(rime_graph::ALIGN)).sum();
+            max_step_scratch = max_step_scratch.max(step_scratch);
+        }
+        step_names.sort_unstable();
+        assert_eq!(
+            step_names,
+            vec!["rime.gemm", "rime.grouped_tgmm"],
+            "M=256 V=16384 must fuse into one rime.grouped_tgmm and one rime.gemm with zero standalone loops, got {step_names:?}"
+        );
+        assert_eq!(
+            large_vocab.workspace,
+            max_step_scratch,
+            "M=256 V=16384 workspace must hold only the selected split plan's scratch, no standalone f32 scale/cast buffer"
+        );
     }
 
     // 3. `simplify` centralizes `checkpoint_name` label transfer across ALL `same`-forwarded paths
