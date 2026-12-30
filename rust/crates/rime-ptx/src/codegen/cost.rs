@@ -4341,7 +4341,10 @@ fn blackwell_fwd_reg_resident_cap(
     let Some((prod_r, cons_r)) =
         crate::codegen::attention::blackwell_fwd_setmaxnreg(persistent, two_cta, consumers, threads)
     else {
-        return 1;
+        // Unpromoted 192-thread CTAs with `block_kv > 64` hold >=96..128 live score regs + O + scalars
+        // (~180-220 regs/thread -> `192 * 180 > 32,768` -> 1 CTA/SM), whereas `block_kv <= 64` 4-CTA-capable
+        // tiles (e.g. `128x64 D=64 st=2`, clamped `DecodeSplitKv`) retain their SMEM/TMEM residency.
+        return if plan.block_kv > 64 { 1 } else { u32::MAX };
     };
     let cta_regs = 128u64 * (u64::from(prod_r) + u64::from(consumers) * u64::from(cons_r));
     u64::from(facts.block_registers)
@@ -5475,16 +5478,28 @@ fn attention_launch_entries_with_grid(
                         ))
                     })
                     .unwrap_or(false);
-                let bw_smem = blackwell_fwd_choice_for_plan(
+                let bw_choice = blackwell_fwd_choice_for_plan(
                     req,
                     &eff_plan,
                     p_ctas > 0,
                     shares,
                     surface,
                     facts.max_smem_bytes,
-                )
-                .map(|c| c.smem_bytes);
-                let final_smem = bw_smem.unwrap_or(eff_plan.smem_bytes);
+                );
+                let final_smem = bw_choice.map(|c| c.smem_bytes).unwrap_or(eff_plan.smem_bytes);
+                let bw_lookahead = if bw_choice.is_some_and(|c| c.split_kv_d256) {
+                    2
+                } else if blackwell {
+                    let n_pv_u32 = crate::codegen::attention::plan::pair_value_cols(
+                        req.dtype,
+                        raw_part,
+                        eff_plan.uses_cta_group_2,
+                    )
+                    .unwrap_or(raw_part);
+                    blackwell_prefill_lookahead(consumers, eff_plan.block_kv, n_pv_u32, eff_plan.stages, 512)
+                } else {
+                    1
+                };
                 let mma_split_kv = mma_sync_fwd_2frag_split_kv(req, &eff_plan, surface);
                 let base_threads = if blackwell && !eff_plan.uses_cta_group_2 && consumers == 1 {
                     192
@@ -5545,9 +5560,10 @@ fn attention_launch_entries_with_grid(
                     return Ok(None);
                 };
                 debug_assert_eq!(smem_override.unwrap_or(eff_plan.smem_bytes), final_smem);
-                // Single-warpgroup decode CTAs (`consumers == 1`) serialize tensor + issue unless 2+ CTAs/SM overlap;
-                // multi-warpgroup CTAs (`256x64` = 2 softmax WGs) ping-pong tensor & softmax internally.
-                let serial = (is_decode && consumers == 1)
+                // Single-warpgroup decode CTAs (`consumers == 1`) and unoverlapped single-consumer Blackwell
+                // prefill CTAs (`lookahead < 2`, e.g. `128x128 st=1` or `256x64 st=2` pair) serialize tensor +
+                // softmax issue unless multiple CTAs/SM overlap; `lookahead >= 2` and 2-WG CTAs overlap them.
+                let serial = ((is_decode || (blackwell && bw_lookahead < 2)) && consumers == 1)
                     .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
                 // 4-warp 2-fragment split-KV forward runs two independent 16-row fragments per warp (2x ILP).
                 let issue_ilp = if mma_split_kv { 2.0 } else { 1.0 };
@@ -5592,6 +5608,13 @@ fn attention_launch_entries_with_grid(
                 } else {
                     None
                 };
+                let multi_tile = crate::codegen::attention::mask_may_walk_multiple_tiles(
+                    walks_keys,
+                    req.mask,
+                    tile_tokens,
+                    plan.block_kv,
+                    heads,
+                );
                 let base_tmem = single_visit.as_ref().map_or(plan.tmem_columns, |s| s.columns);
                 let final_tmem = crate::codegen::attention::blackwell_bwd_wide_tmem(
                     plan.family,
@@ -5604,6 +5627,7 @@ fn attention_launch_entries_with_grid(
                     req.makes.delta_of_output,
                     req.split_grads,
                     single_visit.is_some(),
+                    multi_tile,
                     base_tmem,
                     plan.smem_bytes,
                     facts.max_smem_bytes,
@@ -5624,7 +5648,7 @@ fn attention_launch_entries_with_grid(
                     req.split_grads,
                     req.makes.bias_grads,
                     surface.has_spans,
-                    visits > 1,
+                    multi_tile,
                     final_tmem,
                     plan.smem_bytes,
                     facts.max_smem_bytes,
@@ -5666,7 +5690,7 @@ fn attention_launch_entries_with_grid(
                         .min(mma_cap)
                         .max(1),
                 );
-                let wave_slots = if !surface.has_spans && packed == 1 {
+                let wave_slots = if packed == 1 {
                     u64::from(facts.multiprocessors).saturating_mul(resident as u64)
                 } else {
                     0

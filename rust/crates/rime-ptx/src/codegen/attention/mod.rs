@@ -102,6 +102,26 @@ pub enum AttentionMask {
     SlidingWindow { window_size: u32 },
 }
 
+/// O(1) loop-free exact check for whether [`max_walked_tiles_for_mask`] exceeds `1` (used by
+/// Kani-verified `to_isa_request_with_facts` and backward TMEM/ring helpers without loop unwinding).
+pub fn mask_may_walk_multiple_tiles(
+    forward: bool,
+    mask: AttentionMask,
+    tile_tokens: u32,
+    block_kv: u32,
+    gqa_ratio: u32,
+) -> bool {
+    let AttentionMask::SlidingWindow { window_size } = mask else {
+        return true;
+    };
+    let (block, tile, heads) =
+        if forward { (tile_tokens, block_kv, 1) } else { (block_kv, tile_tokens, gqa_ratio) };
+    if block == 0 || tile == 0 || window_size == 0 {
+        return true;
+    }
+    heads > 1 || window_size > 1 || block > tile || !tile.is_multiple_of(block)
+}
+
 /// Upper bound on key/query tiles walked by one CTA under `mask` for non-cache layouts, shared by
 /// `AttentionCodegenSpec::most_tiles` and CM02 prefill stage capping (`cost.rs`).
 pub fn max_walked_tiles_for_mask(
@@ -771,6 +791,13 @@ impl AttentionCodegenSpec {
         if is_bwd && is_blackwell_dc && !self.uses_cta_group_2 {
             let adds_dq = bwd::walk_adds_dq(self);
             let single = self.single_visit().is_some();
+            let multi_tile = mask_may_walk_multiple_tiles(
+                self.walks_keys(),
+                self.walk_mask(),
+                self.tile_tokens(),
+                self.block_kv,
+                self.bwd_gqa_group(),
+            );
             res.tmem_columns = blackwell_bwd_wide_tmem(
                 family,
                 self.walks_keys(),
@@ -782,6 +809,7 @@ impl AttentionCodegenSpec {
                 self.surface.delta,
                 self.surface.split_grads,
                 single,
+                multi_tile,
                 res.tmem_columns,
                 res.smem_bytes,
                 facts.max_smem_bytes,
@@ -802,7 +830,7 @@ impl AttentionCodegenSpec {
                 self.surface.split_grads,
                 self.surface.bias_grads,
                 self.surface.spans.is_some(),
-                self.most_tiles() > 1,
+                multi_tile,
                 res.tmem_columns,
                 res.smem_bytes,
                 facts.max_smem_bytes,
@@ -5126,14 +5154,17 @@ pub(crate) fn blackwell_bwd_asym_q_ring(
         return None;
     }
     let q_slot = align_up(dtype.checked_tile_bytes(block_q.checked_mul(head_cols)?)?, 1024);
+    let do_slot = align_up(dtype.checked_tile_bytes(block_q.checked_mul(value_cols)?)?, 1024);
     let total = base_smem.checked_add(q_slot)?;
-    (total <= max_smem_bytes).then_some(total)
+    // Only upgrade a 1-stage ring to asymmetric `2×Q + 1×dO` when a uniform 2-stage (`2×Q + 2×dO`)
+    // ring does not fit in SMEM (so the 1-stage `dO` ring leaves no unused room for a second `dO` slot).
+    (total <= max_smem_bytes && total.saturating_add(do_slot) > max_smem_bytes).then_some(total)
 }
 
-/// Single source of truth for upgrading a 1-CTA Blackwell backward CTA's TMEM allocation to `512`
-/// columns when SMEM already caps residency at 1 CTA/SM (`2 * smem_bytes > max_smem_bytes`), giving
-/// `D=64 128×128` (`dK64|dV64|S128|dP128|dQ64 = 448`) and `D=64 128×64 st>=3` (`320`) disjoint
-/// `S`, `dP`, and `dQ` columns with zero occupancy loss.
+/// Single source of truth for upgrading a multi-tile 1-CTA Blackwell backward CTA's TMEM allocation
+/// to `512` columns when SMEM already caps residency at 1 CTA/SM (`2 * smem_bytes > max_smem_bytes`)
+/// and separate `S` + `dP` require `> base_tmem` (`<= 512`), giving `D=64 128×128` (`dK64|dV64|S128|dP128 = 384`)
+/// full `dP`/softmax overlap with zero occupancy loss.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn blackwell_bwd_wide_tmem(
     family: NvidiaIsaFamily,
@@ -5146,6 +5177,7 @@ pub(crate) fn blackwell_bwd_wide_tmem(
     delta: bool,
     split_grads: bool,
     single_visit: bool,
+    multi_tile: bool,
     base_tmem: u32,
     smem_bytes: u32,
     max_smem_bytes: u32,
@@ -5157,6 +5189,7 @@ pub(crate) fn blackwell_bwd_wide_tmem(
         || delta
         || split_grads
         || single_visit
+        || !multi_tile
         || base_tmem >= 512
         || smem_bytes.saturating_mul(2) <= max_smem_bytes
         || splits_key_tile(block_kv, head_cols, value_cols, key_grads)
@@ -5164,12 +5197,7 @@ pub(crate) fn blackwell_bwd_wide_tmem(
         return base_tmem;
     }
     let sep_dp = head_cols.saturating_add(value_cols).saturating_add(block_kv.saturating_mul(2));
-    let disjoint_dq = sep_dp.saturating_add(head_cols);
-    if (disjoint_dq > base_tmem && disjoint_dq <= 512) || (sep_dp > base_tmem && sep_dp <= 512) {
-        512
-    } else {
-        base_tmem
-    }
+    if sep_dp > base_tmem && sep_dp <= 512 { 512 } else { base_tmem }
 }
 
 /// Whether a forward causal kernel remaps its 3D CTA/cluster grid so `q_blk` is outermost reversed
@@ -13935,9 +13963,9 @@ pub(crate) mod tests {
                 run_fwd6("Sm103a d64 fwd remap", &mk6("rime_c6_bw_d64_fwd", TargetSm::Sm103a, AttentionDirection::Forward, (128, 64, 3), false, bshd_surf), 128, 64, 64, 64, 2);
                 let k_bw64 = run_bwd6("Sm103a d64 wide_tmem bwd", &mk6("rime_c6_bw_d64_bwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), false, bshd_out_only), 128, 128, 2, false);
                 assert_eq!(k_bw64.tmem_columns, 512, "D=64 128x128 1-CTA/SM must upgrade to 512 TMEM for disjoint S|dP|dQ");
-                // Explicitly pinned `st=1` at `D=64 128x128`: both `disjoint_dq` (512 TMEM) AND `asym_q_ring` (`[Q0|Q1|dO]`) active.
-                let k_bw64_st1 = run_bwd6("Sm103a d64 st1 asym+disjoint bwd", &mk6("rime_c6_bw_d64_st1", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, false);
-                assert_eq!((k_bw64_st1.tmem_columns, k_bw64_st1.smem_bytes), (512, 148_480), "D=64 128x128 st=1 must pair 512 TMEM with 2xQ+1xdO ring");
+                // Explicitly pinned `st=1` at `D=64 128x128`: `st=2` fits SMEM, so `asym_q_ring` stays off while 512 TMEM still unlocks `separate_dp`.
+                let k_bw64_st1 = run_bwd6("Sm103a d64 st1 wide512 bwd", &mk6("rime_c6_bw_d64_st1", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, false);
+                assert_eq!((k_bw64_st1.tmem_columns, k_bw64_st1.smem_bytes), (512, 132_096), "D=64 128x128 st=1 must use 512 TMEM with standard ring");
                 // Small-SMEM `D=64 64x128 st=1`: `2*smem <= max_smem` keeps 256 TMEM (`!separate_dp`), so `asym_q_ring` must stay off.
                 let k_bw64_64x128 = run_bwd6("Sm103a d64 64x128 st1 non-asym bwd", &mk6("rime_c6_bw_d64_64x128", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 1), false, bshd_out_only), 64, 128, 2, false);
                 assert_eq!((k_bw64_64x128.tmem_columns, k_bw64_64x128.smem_bytes), (256, 82_944), "D=64 64x128 st=1 must keep 256 TMEM and standard ring");

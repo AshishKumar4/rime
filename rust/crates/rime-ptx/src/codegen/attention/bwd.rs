@@ -92,6 +92,7 @@ fn emit_tcgen05_dq_smem_issue(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (p_swizzle, d_swizzle): (SwizzleMode, SwizzleMode),
+    dst_tmem: &str,
     acc_pred: &str,
     bar_off: u32,
 ) {
@@ -106,7 +107,7 @@ fn emit_tcgen05_dq_smem_issue(
         p_swizzle,
         d_swizzle,
         &[("%r_ds_addr", "%r_k_addr")],
-        "%r_tmem_dq",
+        dst_tmem,
         acc_pred,
         bar_off,
     );
@@ -3092,6 +3093,13 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let std_q_off = std_v_off + align_up(raw_v_tile, 1024);
     let std_p_off = std_q_off + (q_slot + do_slot) * spec.stages;
     let std_base_smem = std_p_off + if spec.surface.delta { 0 } else { 2 * p_bytes } + if own_p { p_bytes } else { 0 };
+    let multi_tile = super::mask_may_walk_multiple_tiles(
+        spec.walks_keys(),
+        spec.walk_mask(),
+        spec.tile_tokens(),
+        spec.block_kv,
+        spec.bwd_gqa_group(),
+    );
     let asym_q_ring = super::blackwell_bwd_asym_q_ring(
         NvidiaIsaFamily::BlackwellTcgen05Tmem,
         spec.walks_keys(),
@@ -3108,7 +3116,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         spec.surface.split_grads,
         bias_grads,
         spec.surface.spans.is_some(),
-        spec.most_tiles() > 1,
+        multi_tile,
         tmem_columns,
         std_base_smem,
         max_smem_bytes,
@@ -3163,31 +3171,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let scratch_end = if single && !split { dv_tmem_off } else { tmem_columns };
     let separate_dp = spec.surface.delta || (!halves && scratch_tmem_off + 2 * spec.block_kv <= scratch_end);
     let dp_tmem_off = if separate_dp { spec.block_kv } else { 0 };
-    let disjoint_dq = separate_dp
-        && !spec.surface.delta
-        && adds_dq
-        && !split
-        && scratch_tmem_off + 2 * spec.block_kv + head_cols <= scratch_end;
-    let dq_over_dp = !disjoint_dq
-        && separate_dp
-        && !spec.surface.delta
-        && adds_dq
-        && !split
-        && scratch_tmem_off + spec.block_kv + head_cols <= scratch_end;
-    let dq_tmem_off = if disjoint_dq {
-        2 * spec.block_kv
-    } else if dq_over_dp {
-        dp_tmem_off
-    } else {
-        0
-    };
-    let overlap_dq_next = (disjoint_dq || dq_over_dp)
-        && (spec.stages >= 2 || asym_q_ring)
-        && spec.most_tiles() > 1
-        && keys_too
-        && !halves
-        && !bwd_skips_bits(spec)
-        && !bias_grads;
     let causal_remap = can_causal_bwd_grid_remap(spec);
 
     let mut body: Vec<String> = Vec::with_capacity(256);
@@ -3243,12 +3226,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         format!("add.u32 %r_tmem_dv, %r_tmem_dk, {dv_tmem_off};"),
         format!("add.u32 %r_tmem_scr, %r_tmem_dk, {scratch_tmem_off};"),
         format!("add.u32 %r_tmem_dp, %r_tmem_scr, {dp_tmem_off};"),
-        format!("add.u32 %r_tmem_dq, %r_tmem_scr, {dq_tmem_off};"),
         "shl.b32 %r_tmem_row, %r_warp, 21;".into(),
         "add.u32 %r_tmem_dk_row, %r_tmem_row, %r_tmem_dk;".into(),
         "add.u32 %r_tmem_dv_row, %r_tmem_row, %r_tmem_dv;".into(),
         "add.u32 %r_tmem_scr_row, %r_tmem_row, %r_tmem_scr;".into(),
-        "add.u32 %r_tmem_dq_row, %r_tmem_row, %r_tmem_dq;".into(),
     ]);
     // A deterministic call draws its tile once its tensor memory is its own, so that a CTA it waits on holds its own: the
     // ticket passes through a word of the header no barrier holds.
@@ -3483,18 +3464,13 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     };
     let issue_s_only = |body: &mut Vec<String>, tag: &str| emit_scores_step(body, tag, false);
     let multiply_scores = |body: &mut Vec<String>, tag: &str| emit_scores_step(body, tag, separate_dp);
-    let issue_dp_only = |body: &mut Vec<String>, tag: &str, wait_do_par: Option<&str>| {
+    let issue_dp_asym = |body: &mut Vec<String>, tag: &str, do_par: &str| {
         body.extend([
             "setp.lt.u32 %p_multiplies, %r_kidx, %r_tiles;".into(),
             "and.pred %p_multiplies, %p_multiplies, %p_mma;".into(),
             format!("@!%p_multiplies bra L_DP_ISS_{tag};"),
         ]);
-        if let Some(par) = wait_do_par {
-            emit_spin(body, &format!("%r_smem32 + {do_bars_off}"), par, &format!("L_WAIT_DO_{tag}"));
-        } else {
-            ring.emit_stage_address(body);
-            body.push(format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"));
-        }
+        emit_spin(body, &format!("%r_smem32 + {do_bars_off}"), do_par, &format!("L_WAIT_DO_{tag}"));
         emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, (grad_addr, "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
         body.push(format!("L_DP_ISS_{tag}:"));
     };
@@ -4068,7 +4044,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         emit_spin(&mut body, &format!("%r_smem32 + {kv_bar_off}"), "0", "L_WAIT_KV");
         body.push("L_KEYS_HERE:".into());
         issue_s_only(&mut body, "FIRST");
-        issue_dp_only(&mut body, "FIRST", Some("0"));
+        issue_dp_asym(&mut body, "FIRST", "0");
     } else {
         body.extend([
             "mov.u32 %r_load_tile, 0;".into(),
@@ -4599,7 +4575,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         // so that `dQ`, issued first, is added to memory while `tcgen05` still runs `dV` and `dK`; a walk of two passes
         // leaves `dQ` to the other.
         if adds_dq {
-            emit_tcgen05_dq_smem_issue(&mut body, spec, (p_swizzle, d_swizzle), "%p_acc_zero", dq_bar_off);
+            emit_tcgen05_dq_smem_issue(&mut body, spec, (p_swizzle, d_swizzle), "%r_tmem_scr", "%p_acc_zero", dq_bar_off);
         }
         if keys_too {
             if !split && !values_overlapped {
@@ -4626,26 +4602,18 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         if bias_grads {
             add_bias_grads(&mut body, (s_col_chunks - 1) * 8);
         }
-        if overlap_dq_next {
-            // Advance the ring to `t + 1` before draining `dQ_t` (`%r_q_tok`/`%r_bid_bh`/`%r_q_head`/`%p_load_q`
-            // are already in registers): pre-issue `S_{t+1}` (and `dP_{t+1}` when disjoint on a uniform stage ring,
-            // or wait `dV_t` and launch `dO_{t+1}` TMA on the asymmetric `[Q0|Q1|dO]` ring).
-            ring.emit_next_step(&mut body);
-            if disjoint_dq && !asym_q_ring {
-                multiply_scores(&mut body, "NEXT");
-            } else {
-                issue_s_only(&mut body, "NEXT");
-                if asym_q_ring {
-                    body.extend([
-                        "setp.lt.u32 %p_has_next, %r_kidx, %r_tiles;".into(),
-                        "@!%p_has_next bra L_SKIP_DO_NEXT;".into(),
-                    ]);
-                    emit_mbarrier_wait_phase(&mut body, dv_bar_off, "%r_iter_phase", false, "DV_ASYM");
-                    body.push("fence.proxy.async.shared::cta;".into());
-                    load_do_asym(&mut body, "%r_kidx", "L_DO_NEXT_ISSUED");
-                    body.push("L_SKIP_DO_NEXT:".into());
-                }
-            }
+        if asym_q_ring {
+            // Wait `dV_t` (issued before Step 4, so already done) and launch `dO_{t+1}` TMA BEFORE draining `dQ_t`,
+            // overlapping `dO_{t+1}` TMA with `dQ_t`'s TMEM drain and HBM atomics without stalling `Q` prefetch.
+            body.extend([
+                "add.u32 %r_next_kidx, %r_kidx, 1;".into(),
+                "setp.lt.u32 %p_has_next, %r_next_kidx, %r_tiles;".into(),
+                "@!%p_has_next bra L_SKIP_DO_NEXT;".into(),
+            ]);
+            emit_mbarrier_wait_phase(&mut body, dv_bar_off, "%r_iter_phase", false, "DV_ASYM");
+            body.push("fence.proxy.async.shared::cta;".into());
+            load_do_asym(&mut body, "%r_next_kidx", "L_DO_NEXT_ISSUED");
+            body.push("L_SKIP_DO_NEXT:".into());
         }
         if adds_dq {
             // A separable bias's query term, as `dQ` adds.
@@ -4659,7 +4627,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 &mut body,
                 spec,
                 Side::Query,
-                ("%r_tmem_dq_row", "%rd_ptr", "%rd_dq_base"),
+                ("%r_tmem_scr_row", "%rd_ptr", "%rd_dq_base"),
                 ("%r_q_tok", "%r_seq_q"),
                 ("%r_bid_bh", "%r_q_head"),
                 spec.head_dim,
@@ -4676,12 +4644,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_tmem_barrier(&mut tmem_bar, 1);
             body.splice(dq_drained..dq_drained, tmem_bar);
         }
-        if overlap_dq_next && (!disjoint_dq || asym_q_ring) {
-            issue_dp_only(&mut body, "NEXT", asym_q_ring.then_some("%r_do_par"));
-            if asym_q_ring {
-                body.push("@%p_has_next xor.b32 %r_do_par, %r_do_par, 1;".into());
-            }
-        }
         // The tile's columns, in the order of the warps, through the header's words past the spans' reach.
         emit_ordered_row_columns(&mut body, spec, skip_smem.columns_off, threads_per_block / 32);
         emit_ordered_band_step(&mut body, spec, (band_off, band_orig_off), threads_per_block, "BW");
@@ -4695,9 +4657,13 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "L_STEP_DONE:".into(),
         ]);
     }
-    if !overlap_dq_next {
-        ring.emit_next_step(&mut body);
-        if repeats {
+    ring.emit_next_step(&mut body);
+    if repeats {
+        if asym_q_ring {
+            issue_s_only(&mut body, "NEXT");
+            issue_dp_asym(&mut body, "NEXT", "%r_do_par");
+            body.push("@%p_has_next xor.b32 %r_do_par, %r_do_par, 1;".into());
+        } else {
             delta_halves(&mut body, "NEXT");
             multiply_scores(&mut body, "NEXT");
         }
@@ -4842,7 +4808,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             PtxRegDecl::named(
                 PtxType::B32,
                 &[
-                    &["%r_tmem_dk", "%r_tmem_dv", "%r_tmem_scr", "%r_tmem_dp", "%r_tmem_dq", "%r_idesc"][..],
+                    &["%r_tmem_dk", "%r_tmem_dv", "%r_tmem_scr", "%r_tmem_dp", "%r_idesc"][..],
                     if split_bf16_128 { &["%r_s_tmem", "%r_s_tmem_nxt"][..] } else { &[] },
                 ]
                 .concat(),
@@ -4883,7 +4849,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                         "%r_tmem_dk_row",
                         "%r_tmem_dv_row",
                         "%r_tmem_scr_row",
-                        "%r_tmem_dq_row",
                         "%r_tmem_col",
                         "%r_iter_phase",
                         "%r_step_a",
@@ -4911,7 +4876,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                             "%r_s_row",
                         ][..]
                     } else if asym_q_ring {
-                        &["%r_do_par"][..]
+                        &["%r_do_par", "%r_next_kidx"][..]
                     } else {
                         &[]
                     },
@@ -6673,7 +6638,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             dq_bar,
         );
     } else {
-        emit_tcgen05_dq_smem_issue(&mut body, spec, (p_swizzle, d_swizzle), "%p_acc_dq", dq_bar);
+        emit_tcgen05_dq_smem_issue(&mut body, spec, (p_swizzle, d_swizzle), "%r_tmem_dq", "%p_acc_dq", dq_bar);
     }
     body.extend([
         "setp.eq.u32 %p_acc_dq, %r_tid, %r_tid;".into(),

@@ -1706,7 +1706,7 @@ ptxas: &Path, version: Version) -> Report {
                 };
                 for (tag, hd, st, want_smem, want_tmem) in [
                     ("d64_wide512", 64u32, 2u32, 164_864u32, 512u32),
-                    ("d64_st1_asym_wide512", 64, 1, 148_480, 512),
+                    ("d64_st1_wide512", 64, 1, 132_096, 512),
                     ("d128_asym230k", 128, 1, 230_400, 512),
                 ] {
                     let lbl = format!("attn_bwd_{tag}_sm100a");
