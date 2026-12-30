@@ -5742,7 +5742,8 @@ private theorem plan_decode_forward_spec
     | Ok res1 =>
       simp only [attn_try_branch_ok, bind_ok]
       rw [htok] at hrr
-      obtain ⟨_, _, hsm_max1, htp128_1, htp1024_1, htp_hw1, htm_hw1, htm512_1, _⟩ := hrr
+      have hrr' := hrr
+      obtain ⟨_, _, hsm_max1, htp128_1, htp1024_1, htp_hw1, htm_hw1, htm512_1, _⟩ := hrr'
       apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
       intro sm _
       simp only [WP.spec_ok]
