@@ -2566,9 +2566,8 @@ fn plan_chunk_fwd_o_internal(
         if spec.own { "_own" } else { "" },
     );
     if spec.score_tape {
-        let score_io = if eb == 4 { dtype_bit(crate::codegen::tma::BufferDType::F32) } else { io };
         params.push(pointer("p_scores"));
-        ret_specs.push(token_operand(score_io, hv, CHUNK));
+        ret_specs.push(token_output(io, hv, CHUNK, spec.mixed_whole()));
         shape.push_str("_scores");
     }
     if spec.query_tape {
@@ -8507,6 +8506,56 @@ mod tests {
                 let dqk = emit_recurrence_chunk_bwd_dq_dh_ptx(mk_spec(
                     RecurrenceKernelKind::ChunkBwdDqDh, run_io, false, score_tape, wide, false, readout,
                 )).unwrap();
+                if score_tape && run_io != ReductionIoDType::F32 {
+                    use crate::codegen::tma::{BufferContract, BufferDType};
+                    let bc = |dtype: BufferDType, dims: &[usize]| -> BufferContract {
+                        let mut d = [0u64; 5];
+                        for (dst, &v) in d.iter_mut().zip(dims) {
+                            *dst = v as u64;
+                        }
+                        BufferContract { dtype, rank: dims.len() as u8, dims: d }
+                    };
+                    let io_bdt = match run_io {
+                        ReductionIoDType::F32 => BufferDType::F32,
+                        ReductionIoDType::Bf16 => BufferDType::Bf16,
+                        ReductionIoDType::F16 => BufferDType::F16,
+                    };
+                    let out_bdt = if wide { BufferDType::F32 } else { io_bdt };
+                    let mut o_args = vec![
+                        bc(io_bdt, &[BATCH, t, KEY_HEADS, dk]),
+                        bc(io_bdt, &[BATCH, t, KEY_HEADS, dk]),
+                        bc(io_bdt, &[BATCH, t, HEADS, dv]),
+                        bc(BufferDType::F32, &[BATCH, HEADS, nc, dk, dv]),
+                        bc(BufferDType::F32, &[BATCH, t, HEADS]),
+                    ];
+                    if packed {
+                        o_args.push(bc(BufferDType::S32, &[BATCH, nc, 4]));
+                    }
+                    let o_rets = [bc(out_bdt, &[BATCH, t, HEADS, dv]), bc(BufferDType::F32, &[BATCH, t, HEADS, c])];
+                    ok.formal_abi.eval_launch(sm, &o_args, &o_rets, &[], None).unwrap();
+                    let o_rets_bad = [bc(out_bdt, &[BATCH, t, HEADS, dv]), bc(io_bdt, &[BATCH, t, HEADS, c])];
+                    assert!(ok.formal_abi.eval_launch(sm, &o_args, &o_rets_bad, &[], None).is_err());
+
+                    let mut dq_args = vec![
+                        bc(io_bdt, &[BATCH, t, KEY_HEADS, dk]),
+                        bc(io_bdt, &[BATCH, t, KEY_HEADS, dk]),
+                        bc(io_bdt, &[BATCH, t, HEADS, dv]),
+                        bc(BufferDType::F32, &[BATCH, t, HEADS]),
+                        bc(BufferDType::F32, &[BATCH, HEADS, dk, dv]),
+                        bc(BufferDType::F32, &[BATCH, t, HEADS, c]),
+                    ];
+                    if packed {
+                        dq_args.push(bc(BufferDType::S32, &[BATCH, nc, 4]));
+                    }
+                    let dq_rets = [
+                        bc(BufferDType::F32, &[BATCH, HEADS, nc, dk, dv]),
+                        bc(BufferDType::F32, &[BATCH, HEADS, dk, dv]),
+                        bc(out_bdt, &[BATCH, t, HEADS, dv]),
+                    ];
+                    dqk.formal_abi.eval_launch(sm, &dq_args, &dq_rets, &[], None).unwrap();
+                    dq_args[5] = bc(io_bdt, &[BATCH, t, HEADS, c]);
+                    assert!(dqk.formal_abi.eval_launch(sm, &dq_args, &dq_rets, &[], None).is_err());
+                }
                 let (_, [dx, dy]) = state_blocks_and_grid(&dqk, ROWS as u32);
                 let mut dq_n = vec!["p_q", "p_k", "p_do", "p_g", "p_dh_final"];
                 let mut dq_b = vec![qb.clone(), kb.clone(), dob.clone(), g_b.clone(), dhf_b.clone()];

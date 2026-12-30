@@ -2694,11 +2694,6 @@ fn plan_chunk_bwd_dq_dh_internal(
         }
     }
 
-    let score_mask = if chunk_elem_bytes(req.dtype) == 4 {
-        dtype_bit(crate::codegen::tma::BufferDType::F32)
-    } else {
-        io_mask
-    };
     let mut dhf_arg_idx: Option<u8> = None;
     let terminal_g = spec.terminal_gate();
     let optional = [
@@ -2708,7 +2703,7 @@ fn plan_chunk_bwd_dq_dh_internal(
             ("p_g", g, tma)
         }),
         req.has_state_out.then(|| ("p_dh_final", head_state(hv, dk, dv), None)),
-        spec.score_tape.then(|| ("p_scores", token_operand(score_mask, hv, c), Some((c, tok_tma_dt, 2u32)))),
+        spec.score_tape.then(|| ("p_scores", token_output(io_mask, hv, c, spec.mixed_whole()), Some((c, tok_tma_dt, 2u32)))),
     ];
     for (name, arg, tma) in optional.into_iter().flatten() {
         let idx = arg_specs.len() as u8;

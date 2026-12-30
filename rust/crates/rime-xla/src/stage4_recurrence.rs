@@ -3840,6 +3840,22 @@ mod tests {
             ("whole".into(), AttrValue::Bool(true)),
         ]);
         assert!(!matches!(plan_region(&bad_scores), Ok(PlanOutcome::Accepted(_))), "whole score_tape requires F32 scores");
+        let mut bad_scores_bwd = request(
+            COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+            vec![keys(), keys(), tokens(d), gates(), state(), scores_bf16()],
+            vec![chunks(), state(), tokens(d)],
+            false,
+        );
+        bad_scores_bwd.attrs.extend([
+            ("delta_rule".into(), AttrValue::Bool(false)),
+            ("has_state_out".into(), AttrValue::Bool(true)),
+            ("score_tape".into(), AttrValue::Bool(true)),
+            ("whole".into(), AttrValue::Bool(true)),
+        ]);
+        assert!(
+            !matches!(plan_region(&bad_scores_bwd), Ok(PlanOutcome::Accepted(_))),
+            "whole bwd_dq_dh score_tape requires F32 scores"
+        );
         let mut bad_tape = request(
             COMPOSITE_RECURRENCE_CHUNK_H,
             vec![keys(), tokens(d), gates(), state()],
