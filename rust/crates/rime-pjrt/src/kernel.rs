@@ -664,7 +664,7 @@ fn plan_request(
     (target, deterministic): (&DeviceTarget, bool),
 ) -> Result<Result<RegionPlanRequest, String>, Error> {
     if deterministic {
-        if name == COMPOSITE_STAGE4_GEMM {
+        if name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM {
             if let Some(at) = attrs.iter().position(|(attr, _)| attr == "deterministic") {
                 match &attrs[at].1 {
                     AttrValue::Bool(_) => attrs[at].1 = AttrValue::Bool(true),
