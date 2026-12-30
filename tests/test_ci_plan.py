@@ -374,24 +374,30 @@ class CiMatrixDerivationTests(TestCase):
             self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
             self.assertNotIn(str(base_bin), path_entries)
 
-    def test_sync_tree_preserves_mtime_for_new_files_and_bumps_modified_files(self):
-        from tools.sync_tree import synced
+    def test_source_times_restores_matching_root_files_and_bumps_changed_files(self):
+        from tools.ci.source_times import keep, restore
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src, dst = root / "src", root / "dst"
-            src.mkdir()
-            f = src / "lib.rs"
-            f.write_text("v1", encoding="utf-8")
+            synced = root / "synced"
+            rel = Path("rust-toolchain.toml")
+            src = Path(__file__).resolve().parents[1] / rel
+            dst = synced / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
             old_ns = 1_700_000_000_000_000_000
-            os.utime(f, ns=(old_ns, old_ns))
-            synced(str(src), str(dst))
-            self.assertEqual((dst / "lib.rs").stat().st_mtime_ns, old_ns)
-            # Modifying bytes with an older source mtime must stamp a fresh destination mtime so Cargo rebuilds.
-            f.write_text("v2", encoding="utf-8")
-            os.utime(f, ns=(old_ns - 1_000_000_000, old_ns - 1_000_000_000))
-            synced(str(src), str(dst))
-            self.assertGreater((dst / "lib.rs").stat().st_mtime_ns, old_ns)
+            os.utime(dst, ns=(old_ns, old_ns))
+            rec = root / "source-times.json"
+            keep(rec, root=synced)
+            # Re-creating synced file with fresh mtime restores old_ns only when content matches.
+            dst.write_bytes(src.read_bytes())
+            restore(rec, root=synced)
+            self.assertEqual(dst.stat().st_mtime_ns, old_ns)
+            # Changing bytes stamps a fresh mtime even if source carried an older mtime.
+            dst.write_text("changed\n", encoding="utf-8")
+            os.utime(dst, ns=(old_ns - 1_000_000_000, old_ns - 1_000_000_000))
+            restore(rec, root=synced)
+            self.assertGreater(dst.stat().st_mtime_ns, old_ns)
 
 
 class TestBundleTests(TestCase):

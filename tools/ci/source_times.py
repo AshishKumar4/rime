@@ -11,36 +11,47 @@ another run may have built and kept that directory after this checkout wrote the
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 
 
-def digests() -> dict[str, str]:
-    """The digest of each regular file git tracks here."""
+def digests(root: Path = Path(".")) -> dict[str, tuple[str, Path]]:
+    """The digest of each regular file git tracks here that exists under `root`."""
     listed = subprocess.run(["git", "ls-files", "-z"], stdout=subprocess.PIPE, text=True, check=True).stdout
-    paths = [path for path in listed.split("\0") if path and os.path.isfile(path) and not os.path.islink(path)]
-    return {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths}
+    out: dict[str, tuple[str, Path]] = {}
+    for rel in listed.split("\0"):
+        if not rel:
+            continue
+        full = root / rel
+        if full.is_file() and not full.is_symlink():
+            out[rel] = (hashlib.sha256(full.read_bytes()).hexdigest(), full)
+    return out
 
 
-def keep(record: Path) -> None:
-    held = {path: (digest, os.stat(path).st_mtime_ns) for path, digest in digests().items()}
+def keep(record: Path, root: Path = Path(".")) -> None:
+    held = {rel: (digest, os.stat(full).st_mtime_ns) for rel, (digest, full) in digests(root).items()}
     record.write_text(json.dumps(held))
 
 
-def restore(record: Path) -> None:
+def restore(record: Path, root: Path = Path(".")) -> None:
     held = json.loads(record.read_text()) if record.exists() else {}
     now, same = time.time_ns(), 0
-    for path, digest in digests().items():
-        kept, modified = held.get(path, (None, now))
+    for rel, (digest, full) in digests(root).items():
+        kept, modified = held.get(rel, (None, now))
         same += kept == digest
-        os.utime(path, ns=(modified if kept == digest else now,) * 2)
+        os.utime(full, ns=(modified if kept == digest else now,) * 2)
     print(f"{same} of {len(held)} files are as the last build read them")
 
 
 if __name__ == "__main__":
-    {"keep": keep, "restore": restore}[sys.argv[1]](Path(sys.argv[2]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("keep", "restore"))
+    parser.add_argument("record", type=Path)
+    parser.add_argument("--root", type=Path, default=Path("."))
+    args = parser.parse_args()
+    {"keep": keep, "restore": restore}[args.action](args.record, args.root)

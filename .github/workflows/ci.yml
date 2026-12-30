@@ -473,10 +473,6 @@ jobs:
           echo "DEPS=$DEPS" >> "$GITHUB_ENV"
           bash tools/ci/wheel_deps.sh restore
 
-      - name: Give unchanged sources the times they were built with
-        if: ${{ !inputs.upload_artifacts && !inputs.candidate }}
-        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
-
       - name: Set up Python 3.12 packaging environment
         run: python3 tools/ci/setup_env.py --mode packages
 
@@ -484,8 +480,12 @@ jobs:
         env:
           GLIBC: ${{ matrix.glibc }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
+          USE_SOURCE_TIMES: ${{ !inputs.upload_artifacts && !inputs.candidate }}
         run: |
           set -euo pipefail
+          if [ "$USE_SOURCE_TIMES" = "true" ]; then
+            export DEW_RUST_SOURCE_TIMES="$HOME/.cache/dew/rust/target/source-times.json"
+          fi
           dist_dir="$RUNNER_TEMP/rime-dist"
           rm -rf "$dist_dir"
           mkdir -p "$dist_dir"
@@ -768,7 +768,7 @@ jobs:
 
       - name: Keep the times of the sources this packages target was built of
         if: ${{ github.ref == 'refs/heads/main' && !inputs.upload_artifacts && !inputs.candidate }}
-        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
+        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json --root ~/.cache/dew/rust/src
 
       - name: Keep main's Rust packages target for every branch
         if: ${{ github.ref == 'refs/heads/main' && !inputs.upload_artifacts && !inputs.candidate && steps.packages-target.outputs.cache-hit != 'true' }}

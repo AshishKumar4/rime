@@ -238,23 +238,22 @@ sync_sources() {
   done
   python3 "$tools/sync_tree.py" rust "$home/src/rust" "$@"
   if [ -f rust-toolchain.toml ]; then
-    if [ ! -f "$home/src/rust-toolchain.toml" ]; then
-      cp -p rust-toolchain.toml "$home/src/rust-toolchain.toml"
-    elif ! cmp -s rust-toolchain.toml "$home/src/rust-toolchain.toml"; then
+    if [ ! -f "$home/src/rust-toolchain.toml" ] || ! cmp -s rust-toolchain.toml "$home/src/rust-toolchain.toml"; then
       rm -f "$home/src/rust-toolchain.toml"
       cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
     fi
   fi
   if [ -f licenses/highs-LICENSE ]; then
     make_dir "$home/src/licenses"
-    if [ ! -f "$home/src/licenses/highs-LICENSE" ]; then
-      cp -p licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"
-    elif ! cmp -s licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"; then
+    if [ ! -f "$home/src/licenses/highs-LICENSE" ] || ! cmp -s licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"; then
       rm -f "$home/src/licenses/highs-LICENSE"
       cp licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"
     fi
   else
     rm -f "$home/src/licenses/highs-LICENSE"
+  fi
+  if [ -n "${DEW_RUST_SOURCE_TIMES:-}" ] && [ -f "$tools/ci/source_times.py" ]; then
+    python3 "$tools/ci/source_times.py" restore "$DEW_RUST_SOURCE_TIMES" --root "$home/src"
   fi
 }
 
