@@ -1406,6 +1406,62 @@ pub(super) fn emit_ring_load_tokens(
     }
 }
 
+/// Shared per-head scalar row loader for `ChunkFwdH` (`p_g`/`p_beta`) and `ChunkBwdDqDh` (`p_g`),
+/// supporting both cumulative base-2 clamping (`async_copy` via `cp.async` or synchronous load)
+/// and per-step natural-log scaling (`step_scale = true`, zeroing tail rows).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_ring_scalar_row(
+    body: &mut Vec<String>,
+    c: u32,
+    src: &str,
+    stage_off: u32,
+    stride_bytes: u64,
+    tag: &str,
+    suffix: &str,
+    step_scale: bool,
+    async_copy: bool,
+) {
+    if stage_off == 0 {
+        body.push("mov.u32 %r_load_dst, %r_sbase;".into());
+    } else {
+        body.push(format!("add.u32 %r_load_dst, %r_sbase, {stage_off};"));
+    }
+    body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
+    body.push(format!("@!%p_in bra L_{tag}_{suffix};"));
+    body.push("shl.b32 %r_idx, %r_tid, 2;".into());
+    body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
+    if step_scale {
+        body.push("setp.lt.u32 %p_rowok, %r_tid, %r_valid_ld;".into());
+        body.push("cvt.u64.u32 %rd_tmp, %r_tid;".into());
+        body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
+        body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {stride_bytes};"));
+        body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
+        body.push("mov.f32 %f_tmp, 0f00000000;".into());
+        body.push("@%p_rowok ld.global.f32 %f_tmp, [%rd_load_src];".into());
+        body.push(format!("mul.f32 %f_tmp, %f_tmp, {};", super::lanes::LOG2_E_F32_HEX));
+        body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+    } else {
+        body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
+        body.push("cvt.u64.u32 %rd_tmp, %r_lr_src;".into());
+        body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
+        body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {stride_bytes};"));
+        body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
+        if async_copy {
+            emit_cp_async(
+                body,
+                CopyAtom::CpAsync { bytes: 4, cache_global: false },
+                "%r_saddr",
+                "%rd_load_src",
+                None,
+            );
+        } else {
+            body.push("ld.global.f32 %f_tmp, [%rd_load_src];".into());
+            body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+        }
+    }
+    body.push(format!("L_{tag}_{suffix}:"));
+}
+
 pub(super) const COPY_U32: [&str; 3] = ["%r_cp", "%r_src_sz", "%r_lr_src"];
 pub(super) const COPY_PRED: [&str; 2] = ["%p_cp_done", "%p_cp_row"];
 
@@ -2528,17 +2584,23 @@ pub(super) fn derive_dq_dh_layout(
         let new_total = new_dh_f32_off + dh_bytes;
         let stage_span = new_dh_f32_off - layout.g_off;
         let new_smem = if plan.stages > 1 { new_total + stage_span } else { new_total };
-        if new_smem <= facts.max_smem_bytes {
+        let promote_smem = if new_smem <= facts.max_smem_bytes {
+            Some((plan.stages, new_smem))
+        } else if plan.stages > 1 && new_total <= facts.max_smem_bytes {
+            Some((1, new_total))
+        } else {
+            None
+        };
+        if let Some((new_stages, smem)) = promote_smem {
             let dh16_delta = layout.dh_16_off - layout.dh_f32_off;
             layout.s_off = new_s_off;
             layout.dh_f32_off = new_dh_f32_off;
             layout.dh_16_off = new_dh_f32_off + dh16_delta;
             layout.total_bytes = new_total;
-            plan.smem_bytes = new_smem;
+            plan.stages = new_stages;
+            plan.smem_bytes = smem;
             staged_s = true;
         } else if plan.stages > 1 {
-            // Two ring stages plus staged `S` do not fit; drop to 1 stage so synchronous
-            // `delayed("SCORES")` into `%r_q_addr` never allocates an unused second buffer.
             plan.stages = 1;
             plan.smem_bytes = layout.total_bytes;
         }
@@ -3050,44 +3112,13 @@ pub fn emit_scaled_query_adjoint(
     };
     // Copies the operands of a chunk (`emit_load_chunk`: its tokens `%r_valid_ld`, fewer than `C` in a tail, and
     // its last): `Q_c`, `K_c` and `W_c` of `[C, dk_pad]`, `dO_c[C, bv]` and `g_c`.
+    let sync_ring = !uses_tma && spec.mixed_whole() && plan.stages == 1;
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
         reversed(body, step, "%r_load");
         let load_per_head_g = |body: &mut Vec<String>, async_copy: bool| {
-            body.push("mov.u32 %r_load_dst, %r_sbase;".into());
-            body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
-            body.push(format!("@!%p_in bra L_GPH_{suffix};"));
-            body.push("shl.b32 %r_idx, %r_tid, 2;".into());
-            body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
-            if spec.step_exponents {
-                body.push("setp.lt.u32 %p_rowok, %r_tid, %r_valid_ld;".into());
-                body.push("cvt.u64.u32 %rd_tmp, %r_tid;".into());
-                body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
-                body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", token_stride(hv, 1) * 4));
-                body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
-                body.push("mov.f32 %f_tmp, 0f00000000;".into());
-                body.push("@%p_rowok ld.global.f32 %f_tmp, [%rd_load_src];".into());
-                body.push(format!("mul.f32 %f_tmp, %f_tmp, {};", super::lanes::LOG2_E_F32_HEX));
-                body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-            } else {
-                body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
-                body.push("cvt.u64.u32 %rd_tmp, %r_lr_src;".into());
-                body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
-                body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", token_stride(hv, 1) * 4));
-                body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
-                if async_copy {
-                    emit_cp_async(
-                        body,
-                        CopyAtom::CpAsync { bytes: 4, cache_global: false },
-                        "%r_saddr",
-                        "%rd_load_src",
-                        None,
-                    );
-                } else {
-                    body.push("ld.global.f32 %f_tmp, [%rd_load_src];".into());
-                    body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-                }
-            }
-            body.push(format!("L_GPH_{suffix}:"));
+            emit_ring_scalar_row(
+                body, c, "%rd_g", 0, token_stride(hv, 1) * 4, "GPH", suffix, spec.step_exponents, async_copy,
+            );
         };
         let scalar_g = matches!(req.decay, DecayKind::PerHead) || terminal_g;
         if uses_tma {
@@ -3141,9 +3172,9 @@ pub fn emit_scaled_query_adjoint(
         emit_load_chunk(body, spec, c, "%r_load", "%rd_load");
         if terminal_g {
             body.push("mov.u32 %r_load_dst, %r_sbase;".into());
-            emit_terminal_g_row(body, dk, hv, true, suffix);
+            emit_terminal_g_row(body, dk, hv, !sync_ring, suffix);
         } else if matches!(req.decay, DecayKind::PerHead) {
-            load_per_head_g(body, true);
+            load_per_head_g(body, !sync_ring);
         }
         // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
         // of every head, `token_stride`, in 64 bits).
@@ -3172,7 +3203,17 @@ pub fn emit_scaled_query_adjoint(
             emit_ring_load_tokens(body, spec, core_matrix, "%rd_w", layout.w_off - layout.g_off, dk, dk_pad, token_stride(hv, dk), plan.threads_per_block, &format!("W_{suffix}"));
         }
         if staged_s {
-            copy(body, "%rd_scores", layout.s_off, (c * eb, c * eb, token_stride(hv, c) * u64::from(eb)), core_matrix, Tail::Zeros("%r_valid_ld"), "SC");
+            if sync_ring {
+                body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", layout.s_off - layout.g_off));
+                body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {};", token_stride(hv, c) * 4));
+                body.push("add.u64 %rd_load_src, %rd_load_src, %rd_scores;".into());
+                emit_stage_tile(
+                    body, Staged::F32, "%rd_load_src", "%r_load_dst", (c, "%r_valid_ld"), (c, c),
+                    token_stride(hv, c), false, plan.threads_per_block, &format!("SC_{suffix}"),
+                );
+            } else {
+                copy(body, "%rd_scores", layout.s_off, (c * eb, c * eb, token_stride(hv, c) * u64::from(eb)), core_matrix, Tail::Zeros("%r_valid_ld"), "SC");
+            }
         }
     };
     let step = |body: &mut Vec<String>| {
@@ -3726,7 +3767,9 @@ pub fn emit_scaled_query_adjoint(
         body.push(format!("mul.wide.u32 %rd_do_v, %r_voff, {io_eb};"));
         body.push("add.u64 %rd_do_v, %rd_do_v, %rd_do;".into());
     }
-    let copies = if !uses_tma {
+    let copies = if sync_ring {
+        Copies::Sync
+    } else if !uses_tma {
         Copies::CpAsync { tensor_cores: core_matrix }
     } else if matches!(req.decay, DecayKind::PerHead) || terminal_g {
         Copies::TmaWithScalar { bars: "%r_bars", bar: "%r_fbar" }
