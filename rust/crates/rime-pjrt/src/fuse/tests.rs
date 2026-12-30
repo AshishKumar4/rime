@@ -13025,8 +13025,9 @@ fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
     let out = maker.op(0, Op::Convert, &[added], (Element::Bf16, &[rows, out_cols]));
     let prog = maker.returns(&[out, msq]);
 
-    // Fusible canceling transpose swaps before `fusion::recognize`, unlocking both RMSNorm
-    // prologue split and bias+cast epilogue fusion in native launches with zero `loops`.
+    // Fusible canceling transpose swaps before `fusion::recognize`, unlocking bias+cast epilogue
+    // fusion into native `rime.gemm` with zero `loops` (under F2's honest TMA cost gate on B200,
+    // a single small 96 KiB consumer may keep `Plain` norm + TMA GEMM).
     let (compiled, found, wanted) = both_on(&prog, &mut Random(207321), B200);
     compiled.program.clone().checked().expect("fused matrix-first program must stay well-typed");
     let names = launch_names(&compiled);
@@ -13034,16 +13035,48 @@ fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
         names.contains(&"rime.row_norm_fwd")
             && names.contains(&"rime.gemm")
             && names.iter().all(|&n| matches!(n, "rime.row_norm_fwd" | "rime.gemm")),
-        "matrix-first dot + canceling transpose must fuse RMSNorm prologue and bias+cast epilogue; got {names:?}"
+        "matrix-first dot + canceling transpose must fuse bias+cast epilogue with zero loops; got {names:?}"
     );
-    let norm = compiled
+    near(&found, &wanted, &compiled);
+
+    // Paired matrix-first SwiGLU projections (`dot(w_gate, y)^T` and `dot(w_up, y)^T`) swap
+    // before `fusion::recognize`, unlocking `stats_only` RMSNorm split + single-launch `b_parts=2`
+    // `prologue_a` + `SwiGLU` fusion on B200 with zero `[rows, cols]` workspace.
+    let mut m_swiglu = Maker::new(207324);
+    let sx = m_swiglu.param(Element::Bf16, &[rows, cols]);
+    let ssc = m_swiglu.param(Element::F32, &[cols]);
+    let wg = m_swiglu.param(Element::Bf16, &[cols, out_cols]);
+    let wu = m_swiglu.param(Element::Bf16, &[cols, out_cols]);
+    let sfwd = row_norm_fwd_composite(&mut m_swiglu, (rows, cols), sx, ssc, false);
+    let sy = m_swiglu.value(Element::Bf16, &[rows, cols]);
+    let smsq = m_swiglu.value(Element::F32, &[rows]);
+    m_swiglu.node(0, Op::Composite(sfwd), &[sx, ssc], vec![sy, smsq]);
+    let sdot = Dot { contract: vec![(0, 1)], ..Dot::default() };
+    let gd = m_swiglu.op(0, Op::Dot(sdot.clone()), &[wg, sy], (Element::F32, &[out_cols, rows]));
+    let gt = m_swiglu.op(0, Op::Transpose { dims: vec![1, 0] }, &[gd], (Element::F32, &[rows, out_cols]));
+    let ud = m_swiglu.op(0, Op::Dot(sdot), &[wu, sy], (Element::F32, &[out_cols, rows]));
+    let ut = m_swiglu.op(0, Op::Transpose { dims: vec![1, 0] }, &[ud], (Element::F32, &[rows, out_cols]));
+    let sig = m_swiglu.op(0, Op::Unary(Unary::Logistic), &[gt], (Element::F32, &[rows, out_cols]));
+    let silu = m_swiglu.op(0, Op::Binary(Binary::Multiply), &[gt, sig], (Element::F32, &[rows, out_cols]));
+    let sw_f32 = m_swiglu.op(0, Op::Binary(Binary::Multiply), &[silu, ut], (Element::F32, &[rows, out_cols]));
+    let sw_out = m_swiglu.op(0, Op::Convert, &[sw_f32], (Element::Bf16, &[rows, out_cols]));
+    let sw_prog = m_swiglu.returns(&[sw_out, smsq]);
+    let (sw_compiled, sw_found, sw_wanted) = both_on(&sw_prog, &mut Random(207325), B200);
+    sw_compiled.program.clone().checked().expect("fused matrix-first SwiGLU must stay well-typed");
+    let sw_names = launch_names(&sw_compiled);
+    assert_eq!(
+        sw_names,
+        vec!["rime.row_norm_fwd", "rime.gemm"],
+        "paired matrix-first SwiGLU must split norm and fuse into 1 b_parts=2 rime.gemm; got {sw_names:?}"
+    );
+    let norm = sw_compiled
         .steps
         .iter()
         .find(|step| matches!(&step.action, Action::Launch(k) if k.name == "rime.row_norm_fwd"))
         .expect("stats-only row_norm_fwd");
-    assert!(norm.writes.iter().all(|&t| compiled.tensors[t].shape.bytes() <= rows as usize * 4));
-    assert!(!compiled.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
-    near(&found, &wanted, &compiled);
+    assert!(norm.writes.iter().all(|&t| sw_compiled.tensors[t].shape.bytes() <= rows as usize * 4));
+    assert!(!sw_compiled.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
+    near(&sw_found, &sw_wanted, &sw_compiled);
 
     // When the returned consumer transpose is marked `no_fusion` (with no trailing bias/cast and
     // equal output/weight byte size `[64, 128, 256]`), neither pre-fusion swap, `in_kernel_order`'s
