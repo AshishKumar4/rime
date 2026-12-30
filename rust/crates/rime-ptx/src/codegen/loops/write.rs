@@ -1715,17 +1715,14 @@ impl<'a> Body<'a> {
         ))
     }
 
-    /// Assigns `0` to cached registers in `cache.regs` (all turns/stages when `None`, or a single
-    /// partial-warp tail turn recorded in `only_stage` on inactive lanes) to preserve strict CFG
-    /// definite-assignment.
-    fn zero_init_fold_cache(&mut self, cache: &FoldCache, only_turn: Option<u64>, only_stage: Option<usize>) {
+    /// Assigns `0` to cached registers recorded in `stage` (all turns when `only_turn` is `None`,
+    /// or a single partial-warp tail turn on inactive lanes) to preserve strict CFG
+    /// definite-assignment without clobbering earlier stages' live cached registers.
+    fn zero_init_fold_cache(&mut self, cache: &FoldCache, only_turn: Option<u64>, stage: usize) {
         let mut regs: BTreeMap<&str, Bank> = BTreeMap::new();
         for ((turn, input, canon, _), reg) in &cache.regs {
-            if only_turn.is_some_and(|want| *turn != want) {
-                continue;
-            }
-            if let Some(want_stage) = only_stage
-                && cache.first_stage.get(&(*input, canon.clone())) != Some(&want_stage)
+            if only_turn.is_some_and(|want| *turn != want)
+                || cache.first_stage.get(&(*input, canon.clone())) != Some(&stage)
             {
                 continue;
             }
@@ -1775,90 +1772,50 @@ impl<'a> Body<'a> {
         let stages = fold.stage_ranges().expect("validated fold stages");
         self.known.push(HashMap::new());
         self.held = vec![Vec::new(); fold.inits.len()];
-        let (fold_lanes, planned_cache) = match preplanned.or_else(|| self.try_plan_fold_cache(fold, lanes)) {
+        let (fold_lanes, mut cache) = match preplanned.or_else(|| self.try_plan_fold_cache(fold, lanes)) {
             Some((cache, cache_lanes)) => (cache_lanes, Some(cache)),
             None => (lanes, None),
         };
-        let (scalars, done) = (self.out.label(), self.out.label());
-        if stages.len() == 1 {
-            let stage = stages[0].clone();
+        for (s, stage) in stages.iter().enumerate() {
+            if let Some(c) = &mut cache {
+                c.stage_idx = Some(s);
+                c.turn = 0;
+            }
+            let (scalars, done) = (self.out.label(), self.out.label());
+            // Keep `self.vectors = false` during `fold_start`/`before_loop` so hoisted invariants
+            // never emit unguarded vector loads before the alignment branch, while sharing ONE
+            // `fold_end` (`shfl.sync`) after `{done}:` so every warp shuffle executes on every launch.
+            self.vectors = false;
+            self.lanes = fold_lanes;
             let (banks, sums) = self.fold_start(fold, stage.clone(), 1);
             let before = self.known.clone();
             self.branch_if_unaligned(&scalars);
             self.vectors = true;
             self.lanes = fold_lanes;
-            self.needs = needs_of(part, self.axis, Some(0), fold_lanes);
-            self.fold_cache = planned_cache;
+            self.needs = needs_of(part, self.axis, Some(stage.start), fold_lanes);
+            self.fold_cache = cache;
             self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, fold_lanes);
-            let mut cache = self.fold_cache.take();
+            cache = self.fold_cache.take();
             self.out.put(format!("bra {done};"));
             self.out.put(format!("{scalars}:"));
             self.known.clone_from(&before);
             self.vectors = false;
             self.lanes = 1;
-            self.needs = needs_of(part, self.axis, Some(0), 1);
+            self.needs = needs_of(part, self.axis, Some(stage.start), 1);
             self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, 1);
-            if let Some(cache) = &cache {
-                self.zero_init_fold_cache(cache, None, None);
+            if let Some(c) = &cache
+                && c.records_in_stage(s)
+            {
+                self.zero_init_fold_cache(c, None, s);
             }
             self.out.put(format!("{done}:"));
             self.known = before;
-            self.fold_end(fold, stage, &banks, sums);
-            self.needs = needs_of(part, self.axis, None, 1);
-            if let Some(cache) = &mut cache {
-                cache.stage_idx = None;
-                cache.turn = 0;
-            }
-            self.stores(1, cache);
-            self.known.pop();
-            return;
-        }
-        let before = self.known.clone();
-        self.branch_if_unaligned(&scalars);
-        self.vectors = true;
-        self.lanes = fold_lanes;
-        self.fold_cache = planned_cache;
-        let mut stage_banks: Vec<Bank> = Vec::with_capacity(fold.inits.len());
-        let mut stage_regs: Vec<Vec<String>> = vec![Vec::new(); fold.inits.len()];
-        for (s, stage) in stages.iter().enumerate() {
-            if let Some(cache) = &mut self.fold_cache {
-                cache.stage_idx = Some(s);
-                cache.turn = 0;
-            }
-            let (banks, sums) = self.fold_start(fold, stage.clone(), 1);
-            stage_banks.extend_from_slice(&banks);
-            self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, fold_lanes);
-            self.fold_end(fold, stage.clone(), &banks, sums);
-            for h in stage.clone() {
-                stage_regs[h].clone_from(&self.held[h]);
-            }
-        }
-        let mut cache = self.fold_cache.take();
-        self.out.put(format!("bra {done};"));
-        self.out.put(format!("{scalars}:"));
-        self.known.clone_from(&before);
-        self.held = vec![Vec::new(); fold.inits.len()];
-        self.vectors = false;
-        self.lanes = 1;
-        for stage in &stages {
-            let (banks, sums) = self.fold_start(fold, stage.clone(), 1);
-            self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, 1);
             self.fold_end(fold, stage.clone(), &banks, sums);
         }
-        let scalar_held = std::mem::take(&mut self.held);
-        for (h, (dst, src)) in stage_regs.iter().zip(&scalar_held).enumerate() {
-            self.set(stage_banks[h], &dst[0], &src[0]);
-        }
-        if let Some(cache) = &cache {
-            self.zero_init_fold_cache(cache, None, None);
-        }
-        self.out.put(format!("{done}:"));
-        self.known = before;
-        self.held = stage_regs;
         self.needs = needs_of(part, self.axis, None, 1);
-        if let Some(cache) = &mut cache {
-            cache.stage_idx = None;
-            cache.turn = 0;
+        if let Some(c) = &mut cache {
+            c.stage_idx = None;
+            c.turn = 0;
         }
         self.stores(1, cache);
         self.known.pop();
@@ -2530,7 +2487,7 @@ impl<'a> Body<'a> {
                         self.out.put(format!("bra {done_tail};"));
                         self.out.put(format!("{else_tail}:"));
                         if let Some(cache) = self.fold_cache.take() {
-                            self.zero_init_fold_cache(&cache, Some(full_turns), Some(stage_idx));
+                            self.zero_init_fold_cache(&cache, Some(full_turns), stage_idx);
                             self.fold_cache = Some(cache);
                         }
                     }
