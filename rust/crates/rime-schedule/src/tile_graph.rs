@@ -442,6 +442,11 @@ pub enum TileOpAttachment {
     Drain(DrainMode),
     /// Attach a canonical `rime_ptx::codegen::hooks::Program` expression to `ScheduleOp::Elementwise`.
     Hook { program_canonical: String },
+    /// Row-wise masking on `ScheduleOp::Elementwise { inputs: [data, row_mask], output }`:
+    /// for each row `r` of a rank-2 `[R, C]` tile `data` where `row_mask[r] == 0` (`I32[R]`),
+    /// writes exact zero; otherwise preserves `data[r, c]`. Used to sanitize doc-0 padding rows
+    /// in staged buffers before contractions so `NaN` payloads cannot poison live rows via `0 * NaN`.
+    ZeroMaskedRows,
     /// Unified row-wise `[R, C]` element program attached to `ScheduleOp::Elementwise`, carrying
     /// a canonical `hooks::Program`, typed per-output layout/reduction kinds, `accurate` / `uses_pdl`
     /// flags, target `min_cta_per_sm` occupancy hint, and symbolic `row_width_hint`.
@@ -1466,6 +1471,42 @@ pub fn validate_tiled_program_with_access_plan(
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
                         detail: format!("invalid canonical hook program: {e}"),
+                    });
+                }
+            }
+            TileOpAttachment::ZeroMaskedRows => {
+                let ScheduleOp::Elementwise { inputs, output, .. } = op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "ZeroMaskedRows attachment requires ScheduleOp::Elementwise".into(),
+                    });
+                };
+                if inputs.len() != 2 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "ZeroMaskedRows requires [data, row_mask] inputs".into(),
+                    });
+                }
+                let (Some(dv), Some(mv), Some(ov)) = (
+                    sched.views.iter().find(|v| v.id == inputs[0]),
+                    sched.views.iter().find(|v| v.id == inputs[1]),
+                    sched.views.iter().find(|v| v.id == *output),
+                ) else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "ZeroMaskedRows references unknown view".into(),
+                    });
+                };
+                if dv.rank() != 2 || ov.shape != dv.shape || ov.dtype != dv.dtype {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "ZeroMaskedRows requires rank-2 data matching output shape and dtype".into(),
+                    });
+                }
+                if mv.shape != [dv.shape[0]] || mv.dtype != crate::ir::ScalarDType::I32 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "ZeroMaskedRows requires I32[rows] mask input".into(),
                     });
                 }
             }
@@ -3555,20 +3596,40 @@ fn push_bhsd_prolog_aux_and_score_cfg(
     }
 }
 
+fn push_zero_masked_rows(
+    ops: &mut Vec<ScheduleOp>,
+    atts: &mut BTreeMap<usize, TileOpAttachment>,
+    data: BufferId,
+    mask: BufferId,
+) {
+    atts.insert(ops.len(), TileOpAttachment::ZeroMaskedRows);
+    ops.push(ScheduleOp::elementwise(vec![data, mask], data, 0));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_bhsd_kv_copies(
     k_g: BufferId,
     k_s: BufferId,
     v_g: BufferId,
     v_s: BufferId,
+    stage_space: MemorySpace,
     aux: &BhsdAuxViews,
     views: &TileViews,
     ops: &mut Vec<ScheduleOp>,
+    atts: &mut BTreeMap<usize, TileOpAttachment>,
 ) {
     push_copy(ops, views, k_g, k_s);
     push_copy(ops, views, v_g, v_s);
     for pair in [(aux.bias_g, aux.bias_s), (aux.mask_g, aux.mask_s), (aux.kv_seg_g, aux.kv_seg_s)] {
         if let (Some(g), Some(s)) = pair {
             push_copy(ops, views, g, s);
+        }
+    }
+    if let Some(kv_seg_s) = aux.kv_seg_s {
+        push_zero_masked_rows(ops, atts, k_s, kv_seg_s);
+        push_zero_masked_rows(ops, atts, v_s, kv_seg_s);
+        if stage_space == MemorySpace::Smem {
+            ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
         }
     }
 }
@@ -3618,9 +3679,15 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
     push_copy(&mut ops, &views, q_g, q_s);
     let mut op_attachments = BTreeMap::new();
     let score_cfg = push_bhsd_prolog_aux_and_score_cfg(&cfg, q_g, &aux, &views, &mut ops);
+    if let Some(q_seg_s) = aux.q_seg_s {
+        push_zero_masked_rows(&mut ops, &mut op_attachments, q_s, q_seg_s);
+        if stage_space == MemorySpace::Smem {
+            ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+        }
+    }
 
     ops.push(ScheduleOp::LoopStart { trip_count_hint: c.kv_tiles, role: 0 });
-    push_bhsd_kv_copies(k_g, k_s, v_g, v_s, &aux, &views, &mut ops);
+    push_bhsd_kv_copies(k_g, k_s, v_g, v_s, stage_space, &aux, &views, &mut ops, &mut op_attachments);
     let qk_idx = ops.len();
     ops.push(ScheduleOp::Product { lhs: q_s, rhs: k_s, acc: s_s, m: cfg.tile_q, n: cfg.tile_kv, k: c.d32, cta_group: 1, role: 0 });
     op_attachments.insert(qk_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
@@ -3764,10 +3831,17 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
     push_copy(&mut ops, &views, lse_g, lse_s);
     let mut op_attachments = BTreeMap::new();
     let score_cfg = push_bhsd_prolog_aux_and_score_cfg(&cfg, q_g, &aux, &views, &mut ops);
+    if let Some(q_seg_s) = aux.q_seg_s {
+        push_zero_masked_rows(&mut ops, &mut op_attachments, q_s, q_seg_s);
+        push_zero_masked_rows(&mut ops, &mut op_attachments, do_s, q_seg_s);
+        if stage_space == MemorySpace::Smem {
+            ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+        }
+    }
 
     let emit_kv_scores = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>| {
         ops.push(ScheduleOp::LoopStart { trip_count_hint: c.kv_tiles, role: 0 });
-        push_bhsd_kv_copies(k_g, k_s, v_g, v_s, &aux, &views, ops);
+        push_bhsd_kv_copies(k_g, k_s, v_g, v_s, stage_space, &aux, &views, ops, atts);
         atts.insert(ops.len(), TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
         ops.push(ScheduleOp::Product { lhs: q_s, rhs: k_s, acc: s_s, m: cfg.tile_q, n: cfg.tile_kv, k: c.d32, cta_group: 1, role: 0 });
         atts.insert(ops.len(), TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
@@ -6122,5 +6196,65 @@ mod tests {
             validate_tiled_program(&correlated_grid_div(true)),
             Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 0, .. })
         ));
+    }
+
+    #[test]
+    fn zero_masked_rows_contract_and_bhsd_doc0_sanitization() {
+        let mk_zmr = |data_shape: Vec<u64>, mask_dtype: ScalarDType, mask_shape: Vec<u64>| {
+            let ddims = vec!["d"; data_shape.len()];
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, data_shape.clone(), &ddims, MemorySpace::Gmem, false),
+                TensorView::row_major(1, mask_dtype, mask_shape.clone(), &["r"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::Bf16, data_shape.clone(), &ddims, MemorySpace::Smem, false),
+                TensorView::row_major(3, mask_dtype, mask_shape, &["r"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, data_shape, &ddims, MemorySpace::Gmem, true),
+            ];
+            let ops = vec![
+                ScheduleOp::AsyncCopy { src: 0, dst: 2, ring: None, slot: 0, bytes: views[0].bytes(), role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 3, ring: None, slot: 0, bytes: views[1].bytes(), role: 0, multicast_mask: 0 },
+                ScheduleOp::elementwise(vec![2, 3], 2, 0),
+                ScheduleOp::AsyncCopy { src: 2, dst: 4, ring: None, slot: 0, bytes: views[2].bytes(), role: 0, multicast_mask: 0 },
+            ];
+            let mut prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+                "zmr_contract", KernelFamily::Attention, LaunchVariant::Main, [1; 3], 32, views, ops,
+            ));
+            prog.op_attachments.insert(2, TileOpAttachment::ZeroMaskedRows);
+            prog
+        };
+        validate_tiled_program(&mk_zmr(vec![8, 16], ScalarDType::I32, vec![8]))
+            .expect("valid I32[R] ZeroMaskedRows passes validation");
+        assert!(matches!(
+            validate_tiled_program(&mk_zmr(vec![8, 16], ScalarDType::F32, vec![8])),
+            Err(TiledProgramError::InvalidAttachment { op_idx: 2, .. })
+        ));
+        assert!(matches!(
+            validate_tiled_program(&mk_zmr(vec![8, 16], ScalarDType::I32, vec![4])),
+            Err(TiledProgramError::InvalidAttachment { op_idx: 2, .. })
+        ));
+        let mut wrong_op = mk_zmr(vec![8, 16], ScalarDType::I32, vec![8]);
+        wrong_op.op_attachments.remove(&2);
+        wrong_op.op_attachments.insert(0, TileOpAttachment::ZeroMaskedRows);
+        assert!(matches!(
+            validate_tiled_program(&wrong_op),
+            Err(TiledProgramError::InvalidAttachment { op_idx: 0, .. })
+        ));
+
+        let cfg = FlashAttentionConfig {
+            batch: 1, num_q_heads: 2, num_kv_heads: 2, seq_q: 128, seq_kv: 128, head_dim: 64,
+            tile_q: 128, tile_kv: 128, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
+            scale_bits: 0.125f32.to_bits(), softcap_bits: 0, causal: false,
+            window_left: None, window_right: None, bias: None, mask: None,
+            sinks: SinksKind::None, has_segment_ids: true, has_q_start: false,
+        };
+        let fwd = build_tiled_bhsd_flash_attention_fwd("bhsd_seg_fwd", cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
+        let bwd = build_tiled_bhsd_flash_attention_bwd("bhsd_seg_bwd", cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
+        let fwd_zmr = fwd.op_attachments.values().filter(|a| **a == TileOpAttachment::ZeroMaskedRows).count();
+        let bwd_zmr = bwd.op_attachments.values().filter(|a| **a == TileOpAttachment::ZeroMaskedRows).count();
+        assert_eq!(fwd_zmr, 3, "BHSD segmented fwd must sanitize Q, K, and V staged tiles");
+        assert_eq!(bwd_zmr, 6, "BHSD segmented bwd must sanitize Q, dO, and both passes of K and V");
+
+        let no_seg_cfg = FlashAttentionConfig { has_segment_ids: false, ..cfg };
+        let fwd_plain = build_tiled_bhsd_flash_attention_fwd("bhsd_plain_fwd", no_seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
+        assert!(!fwd_plain.op_attachments.values().any(|a| *a == TileOpAttachment::ZeroMaskedRows));
     }
 }

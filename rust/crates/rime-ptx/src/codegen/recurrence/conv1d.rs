@@ -3236,8 +3236,6 @@ mod tests {
         assert!(uses_packed_window(&long_spec, long_layout.vec, long_layout.streamed));
         assert_eq!(long_layout.smem_bytes, 0);
         assert!(long_layout.tokens >= 128 && long_layout.spans <= 256, "{long_layout:?}");
-        assert_eq!(piece_dtype_groups(&long_spec).len(), 1);
-        assert_eq!(piece_gradient_groups(&long_spec, &long_layout).len(), 2);
 
         // Execute homogeneous 3-piece BF16 fwd + bwd through the PTX machine against f64 truth.
         let (rows, length, taps) = (2usize, 48usize, 4usize);

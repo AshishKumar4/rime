@@ -3677,6 +3677,53 @@ pub fn lower_tiled_schedule(
                     if hook_guarded {
                         body.push(format!("{l_ewn}:"));
                     }
+                } else if matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::ZeroMaskedRows)) {
+                    let data_id = inputs[0];
+                    let mask_id = inputs[1];
+                    let dv = view_by_id[&data_id];
+                    let mv = view_by_id[&mask_id];
+                    let dst = view_storage[&data_id];
+                    let mst = view_storage[&mask_id];
+                    let cols = u32::try_from(dv.shape[1]).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("ZeroMaskedRows cols exceed u32".into())
+                    })?;
+                    body.push(format!("div.u32 %r_row, %r_i, {cols};"));
+                    let (mg, mp) = emit_view_elem_addr(
+                        &mut body, mv, mst, consumer_ring_view_off.get(&mask_id).map(|v| v.2),
+                        &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                    )?;
+                    let mspace = if mg { "global" } else { "shared" };
+                    let maddr = if mg { "%rd_a" } else { "%r_saddr" };
+                    if mp {
+                        body.push("mov.u32 %r_tmp, 0;".into());
+                        body.push(format!("@%p_inb ld.{mspace}.u32 %r_tmp, [{maddr}];"));
+                    } else {
+                        body.push(format!("ld.{mspace}.u32 %r_tmp, [{maddr}];"));
+                    }
+                    body.push("setp.ne.u32 %p_tchk, %r_tmp, 0;".into());
+                    let l_zskip = format!("L_ZMR_S_{op_idx}");
+                    let l_zdone = format!("L_ZMR_D_{op_idx}");
+                    consumer_ring_view_off.remove(output);
+                    if data_id == *output {
+                        body.push(format!("@%p_tchk bra {l_zdone};"));
+                        body.push("mov.f32 %f_acc, 0f00000000;".into());
+                    } else {
+                        body.push("mov.f32 %f_acc, 0f00000000;".into());
+                        body.push(format!("@!%p_tchk bra {l_zskip};"));
+                        let (dg, dp) = emit_view_elem_addr(
+                            &mut body, dv, dst, consumer_ring_view_off.get(&data_id).map(|v| v.2),
+                            &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, dg, dp, if dg { "%rd_a" } else { "%r_saddr" }, dv.dtype, "%f_acc")?;
+                        body.push(format!("{l_zskip}:"));
+                    }
+                    let (og, op) = emit_view_elem_addr(
+                        &mut body, out_v, out_st, None, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_store_elem_f32(&mut body, og, op, drain_mode, if og { "%rd_a" } else { "%r_saddr" }, out_v.dtype, "%f_acc")?;
+                    if data_id == *output {
+                        body.push(format!("{l_zdone}:"));
+                    }
                 } else {
                     body.push("mov.f32 %f_acc, 0f00000000;".into());
                     for inp in inputs {
@@ -6975,5 +7022,193 @@ mod tests {
         assert_eq!(read_f32s(&out_bob.buffers[7]), [0.0; 8], "bias-only singleton dK must be bit-exact 0.0");
         assert_eq!(read_f32s(&out_bob.buffers[8]), [0.0, 0.0, 0.0, 0.0, 1.5, -2.0, 0.0, 0.0]);
         assert_eq!(read_f32s(&out_bob.buffers[9]), [6.25], "bias-only singleton D must be exact dP[2]");
+    }
+
+    #[test]
+    fn zero_masked_rows_prevents_nan_doc0_poisoning_in_fwd_and_bwd_products() {
+        let to_i32_bytes = |xs: &[i32]| -> Vec<u8> {
+            xs.iter().flat_map(|x| x.to_le_bytes()).collect()
+        };
+
+        // 1. Forward `P @ V` where `kv_seg = [1, 0, 2, 0]` and doc-0 rows (1, 3) of `V` carry `NaN`,
+        //    while `P[:, 1] = 0.0, P[:, 3] = 0.0`: WITHOUT `ZeroMaskedRows`, `0 * NaN` poisons live
+        //    outputs; WITH `ZeroMaskedRows`, live rows are exact finite across both F32 and BF16.
+        let p_vals: Vec<f32> = vec![
+            0.25, 0.0, 0.75, 0.0,
+            0.0,  0.0, 0.0,  0.0,
+            0.50, 0.0, 0.50, 0.0,
+            0.0,  0.0, 0.0,  0.0,
+        ];
+        let v_vals: Vec<f32> = vec![
+            2.0,  -4.0,  6.0,  -8.0,
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+            10.0, 20.0, -30.0, 40.0,
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+        ];
+        let kv_seg = [1i32, 0, 2, 0];
+        let expected_pv: Vec<f32> = vec![
+            8.0, 14.0, -21.0, 28.0,
+            0.0,  0.0,   0.0,  0.0,
+            6.0,  8.0, -12.0, 16.0,
+            0.0,  0.0,   0.0,  0.0,
+        ];
+
+        for (dtype, sanitize) in [
+            (ScalarDType::F32, false),
+            (ScalarDType::F32, true),
+            (ScalarDType::Bf16, true),
+        ] {
+            let views = vec![
+                TensorView::row_major(0, dtype, vec![4, 4], &["q", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, dtype, vec![4, 4], &["k", "d"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::I32, vec![4], &["k"], MemorySpace::Gmem, false),
+                TensorView::row_major(3, ScalarDType::F32, vec![4, 4], &["q", "d"], MemorySpace::Gmem, true),
+                TensorView::row_major(4, dtype, vec![4, 4], &["q", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(5, dtype, vec![4, 4], &["k", "d"], MemorySpace::Smem, false),
+                TensorView::row_major(6, ScalarDType::I32, vec![4], &["k"], MemorySpace::Smem, false),
+                TensorView::row_major(7, ScalarDType::F32, vec![4, 4], &["q", "d"], MemorySpace::Smem, false),
+            ];
+            let mut ops = vec![
+                ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: None, slot: 0, bytes: views[0].bytes(), role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: None, slot: 0, bytes: views[1].bytes(), role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 2, dst: 6, ring: None, slot: 0, bytes: views[2].bytes(), role: 0, multicast_mask: 0 },
+            ];
+            let mut atts = BTreeMap::new();
+            if sanitize {
+                atts.insert(ops.len(), TileOpAttachment::ZeroMaskedRows);
+                ops.push(ScheduleOp::elementwise(vec![5, 6], 5, 0));
+                ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+            }
+            ops.push(ScheduleOp::Product { lhs: 4, rhs: 5, acc: 7, m: 4, n: 4, k: 4, cta_group: 1, role: 0 });
+            ops.push(ScheduleOp::AsyncCopy { src: 7, dst: 3, ring: None, slot: 0, bytes: views[3].bytes(), role: 0, multicast_mask: 0 });
+            let mut prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+                "zmr_pv_nan", KernelFamily::Attention, LaunchVariant::Main, [1; 3], 32, views, ops,
+            ));
+            prog.op_attachments = atts;
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let enc = |v: &[f32]| if dtype == ScalarDType::Bf16 { bf16_bytes(v) } else { to_f32_bytes(v) };
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 32,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0"]),
+                vec![enc(&p_vals), enc(&v_vals), to_i32_bytes(&kv_seg), vec![0u8; 64]],
+            ).unwrap();
+            let got = read_f32s(&run.buffers[3]);
+            if !sanitize {
+                assert!(got[0].is_nan(), "unsanitized 0 * NaN must reproduce NaN poisoning, got {got:?}");
+            } else {
+                assert_eq!(got, expected_pv, "sanitized {dtype:?} P @ V must match exact finite live output");
+            }
+        }
+
+        // 2. Backward-style contractions `dQ = dS @ K`, `dK = dS^T @ Q`, `dV = P^T @ dO` with
+        //    mixed live/doc-0 tiles (`q_seg = [1, 0, 1, 0]`, `kv_seg = [0, 1, 0, 1]`) and `NaN` in
+        //    every doc-0 row of `Q`, `dO`, and `K` (plus out-of-place `ZeroMaskedRows` on `K`).
+        let ds_vals: Vec<f32> = vec![
+            0.0,  2.0, 0.0, -1.0,
+            0.0,  0.0, 0.0,  0.0,
+            0.0, -3.0, 0.0,  4.0,
+            0.0,  0.0, 0.0,  0.0,
+        ];
+        let q_vals: Vec<f32> = vec![
+            1.0, 2.0, 3.0, 4.0,
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+            5.0, 6.0, 7.0, 8.0,
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+        ];
+        let do_vals: Vec<f32> = vec![
+            -1.0, 0.5, 2.0, -0.5,
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+            3.0, -2.0, 1.0, 4.0,
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+        ];
+        let k_vals: Vec<f32> = vec![
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+            2.0, 0.0, -1.0, 3.0,
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+            -4.0, 1.0, 2.0, 0.0,
+        ];
+        let q_seg = [1i32, 0, 1, 0];
+        let kv_seg_bwd = [0i32, 1, 0, 1];
+        let views = vec![
+            TensorView::row_major(0, ScalarDType::Bf16, vec![4, 4], &["q", "k"], MemorySpace::Gmem, false), // dS (and P)
+            TensorView::row_major(1, ScalarDType::Bf16, vec![4, 4], &["q", "d"], MemorySpace::Gmem, false), // Q
+            TensorView::row_major(2, ScalarDType::Bf16, vec![4, 4], &["q", "d"], MemorySpace::Gmem, false), // dO
+            TensorView::row_major(3, ScalarDType::Bf16, vec![4, 4], &["k", "d"], MemorySpace::Gmem, false), // K
+            TensorView::row_major(4, ScalarDType::I32, vec![4], &["q"], MemorySpace::Gmem, false),          // q_seg
+            TensorView::row_major(5, ScalarDType::I32, vec![4], &["k"], MemorySpace::Gmem, false),          // kv_seg
+            TensorView::row_major(6, ScalarDType::F32, vec![4, 4], &["q", "d"], MemorySpace::Gmem, true),   // dQ
+            TensorView::row_major(7, ScalarDType::F32, vec![4, 4], &["k", "d"], MemorySpace::Gmem, true),   // dK
+            TensorView::row_major(8, ScalarDType::F32, vec![4, 4], &["k", "d"], MemorySpace::Gmem, true),   // dV
+            TensorView::row_major(9, ScalarDType::Bf16, vec![4, 4], &["q", "k"], MemorySpace::Smem, false),  // ds_s
+            TensorView::row_major(10, ScalarDType::Bf16, vec![4, 4], &["q", "d"], MemorySpace::Smem, false), // q_s
+            TensorView::row_major(11, ScalarDType::Bf16, vec![4, 4], &["q", "d"], MemorySpace::Smem, false), // do_s
+            TensorView::row_major(12, ScalarDType::Bf16, vec![4, 4], &["k", "d"], MemorySpace::Smem, false), // k_s
+            TensorView::row_major(13, ScalarDType::Bf16, vec![4, 4], &["k", "d"], MemorySpace::Smem, false), // k_clean_s (out-of-place!)
+            TensorView::row_major(14, ScalarDType::I32, vec![4], &["q"], MemorySpace::Smem, false),          // q_seg_s
+            TensorView::row_major(15, ScalarDType::I32, vec![4], &["k"], MemorySpace::Smem, false),          // kv_seg_s
+            TensorView::row_major(16, ScalarDType::F32, vec![4, 4], &["q", "d"], MemorySpace::Smem, false),  // dq_s
+            TensorView::row_major(17, ScalarDType::F32, vec![4, 4], &["k", "d"], MemorySpace::Smem, false),  // dk_s
+            TensorView::row_major(18, ScalarDType::F32, vec![4, 4], &["k", "d"], MemorySpace::Smem, false),  // dv_s
+        ];
+        let mut ops = vec![
+            ScheduleOp::AsyncCopy { src: 0, dst: 9, ring: None, slot: 0, bytes: 32, role: 0, multicast_mask: 0 },
+            ScheduleOp::AsyncCopy { src: 1, dst: 10, ring: None, slot: 0, bytes: 32, role: 0, multicast_mask: 0 },
+            ScheduleOp::AsyncCopy { src: 2, dst: 11, ring: None, slot: 0, bytes: 32, role: 0, multicast_mask: 0 },
+            ScheduleOp::AsyncCopy { src: 3, dst: 12, ring: None, slot: 0, bytes: 32, role: 0, multicast_mask: 0 },
+            ScheduleOp::AsyncCopy { src: 4, dst: 14, ring: None, slot: 0, bytes: 16, role: 0, multicast_mask: 0 },
+            ScheduleOp::AsyncCopy { src: 5, dst: 15, ring: None, slot: 0, bytes: 16, role: 0, multicast_mask: 0 },
+        ];
+        let mut atts = BTreeMap::new();
+        for (src, mask, dst) in [(10, 14, 10), (11, 14, 11), (12, 15, 13)] {
+            atts.insert(ops.len(), TileOpAttachment::ZeroMaskedRows);
+            ops.push(ScheduleOp::elementwise(vec![src, mask], dst, 0));
+        }
+        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+        ops.push(ScheduleOp::Product { lhs: 9, rhs: 13, acc: 16, m: 4, n: 4, k: 4, cta_group: 1, role: 0 });
+        atts.insert(ops.len(), TileOpAttachment::Product { transpose_lhs: true, transpose_rhs: false });
+        ops.push(ScheduleOp::Product { lhs: 9, rhs: 10, acc: 17, m: 4, n: 4, k: 4, cta_group: 1, role: 0 });
+        atts.insert(ops.len(), TileOpAttachment::Product { transpose_lhs: true, transpose_rhs: false });
+        ops.push(ScheduleOp::Product { lhs: 9, rhs: 11, acc: 18, m: 4, n: 4, k: 4, cta_group: 1, role: 0 });
+        ops.push(ScheduleOp::AsyncCopy { src: 16, dst: 6, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 });
+        ops.push(ScheduleOp::AsyncCopy { src: 17, dst: 7, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 });
+        ops.push(ScheduleOp::AsyncCopy { src: 18, dst: 8, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 });
+        let mut bwd_prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+            "zmr_bwd_nan", KernelFamily::Attention, LaunchVariant::Backward, [1; 3], 32, views, ops,
+        ));
+        bwd_prog.op_attachments = atts;
+        let lowered_b = NvidiaPtxLowerer.lower_tiled(&bwd_prog, &TargetSm::Sm103a).unwrap();
+        audit_protocol(&lowered_b.kernel, &lowered_b.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+        let run_b = crate::codegen::machine::launch::try_run_ptx_stmts(
+            lowered_b.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 32,
+            lowered_b.smem_bytes,
+            &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_arg_5", "p_ret_0", "p_ret_1", "p_ret_2"]),
+            vec![
+                bf16_bytes(&ds_vals), bf16_bytes(&q_vals), bf16_bytes(&do_vals), bf16_bytes(&k_vals),
+                to_i32_bytes(&q_seg), to_i32_bytes(&kv_seg_bwd),
+                vec![0u8; 64], vec![0u8; 64], vec![0u8; 64],
+            ],
+        ).unwrap();
+        let got_dq = read_f32s(&run_b.buffers[6]);
+        let got_dk = read_f32s(&run_b.buffers[7]);
+        let got_dv = read_f32s(&run_b.buffers[8]);
+        assert_eq!(got_dq, vec![
+            8.0, -1.0, -4.0, 6.0,
+            0.0,  0.0,  0.0, 0.0,
+            -22.0, 4.0, 11.0, -9.0,
+            0.0,  0.0,  0.0, 0.0,
+        ]);
+        assert_eq!(got_dk, vec![
+            0.0, 0.0, 0.0, 0.0,
+            -13.0, -14.0, -15.0, -16.0,
+            0.0, 0.0, 0.0, 0.0,
+            19.0, 22.0, 25.0, 28.0,
+        ]);
+        assert_eq!(got_dv, vec![
+            0.0, 0.0, 0.0, 0.0,
+            -11.0, 7.0, 1.0, -13.0,
+            0.0, 0.0, 0.0, 0.0,
+            13.0, -8.5, 2.0, 16.5,
+        ]);
     }
 }
