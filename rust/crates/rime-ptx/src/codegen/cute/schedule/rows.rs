@@ -172,6 +172,16 @@ fn check_row_scratch_view(prog: &TiledProgram, want_smem: u32) -> Result<(), Row
     Ok(())
 }
 
+fn parse_and_validate_row_hook(
+    canonical: &str,
+    lanes: u8,
+    facts: NvidiaTargetFacts,
+) -> Result<Program, RowSpecError> {
+    let prog = Program::parse(canonical).map_err(|_| RowSpecError::InvalidChainConfig)?;
+    validate_row_program(&prog, lanes, facts)?;
+    Ok(prog)
+}
+
 fn decode_row_program(
     prog: &TiledProgram,
     facts: NvidiaTargetFacts,
@@ -191,8 +201,7 @@ fn decode_row_program(
     if *uses_pdl && !facts.supports_pdl {
         return Err(RowSpecError::PdlUnsupportedOnTarget);
     }
-    let hooks_prog = Program::parse(program_canonical).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    validate_row_program(&hooks_prog, 0, facts)?;
+    let hooks_prog = parse_and_validate_row_hook(program_canonical, 0, facts)?;
     if hooks_prog.sides().is_empty()
         || kind_bindings.is_empty()
         || op_inputs.len() != hooks_prog.sides().len()
@@ -1039,13 +1048,14 @@ fn decode_row_reduce_program(
     else {
         return Err(RowSpecError::InvalidChainConfig);
     };
-    if *uses_pdl && !facts.supports_pdl {
+    let (pre_prog, post_prog) = if *uses_pdl && !facts.supports_pdl {
         return Err(RowSpecError::PdlUnsupportedOnTarget);
-    }
-    let pre_prog = Program::parse(pre_program).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    validate_row_program(&pre_prog, 0, facts)?;
-    let post_prog = Program::parse(post_program).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    validate_row_program(&post_prog, 3, facts)?;
+    } else {
+        (
+            parse_and_validate_row_hook(pre_program, 0, facts)?,
+            parse_and_validate_row_hook(post_program, 3, facts)?,
+        )
+    };
     if op_inputs.is_empty()
         || out_views.is_empty()
         || out_views[0] != op_output
