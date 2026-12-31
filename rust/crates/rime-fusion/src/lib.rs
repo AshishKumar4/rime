@@ -5716,7 +5716,7 @@ mod tests {
             saved_seconds: tile_saved,
             atomic_group: None,
             external_operands: Some(vec![x[0], sc[0], bi[0]]),
-            replacement: Some(tile_rep),
+            replacement: Some(tile_rep.clone()),
         }];
         let opts = RewriteOptions::default();
         // Without TileLoop candidate: `rime.row_norm_fwd` + `rime.swiglu` are selected.
