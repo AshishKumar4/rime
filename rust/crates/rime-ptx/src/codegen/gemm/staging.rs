@@ -2049,11 +2049,17 @@ fn emit_narrow_word(body: &mut Vec<String>, placed: MmaDType, first: u32, out: &
             let pair = if placed == MmaDType::Bf16 { "bf16x2" } else { "f16x2" };
             body.push(format!("cvt.rn.{pair}.f32 {out}, {}, {};", e(1), e(0)));
         }
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 => {
-            let pair = if placed == MmaDType::F8E4M3 { "e4m3x2" } else { "e5m2x2" };
-            body.push(format!("cvt.rn.satfinite.{pair}.f32 %rs_sg_h0, {}, {};", e(1), e(0)));
-            body.push(format!("cvt.rn.satfinite.{pair}.f32 %rs_sg_h1, {}, {};", e(3), e(2)));
+        MmaDType::F8E4M3 => {
+            body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %rs_sg_h0, {}, {};", e(1), e(0)));
+            body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %rs_sg_h1, {}, {};", e(3), e(2)));
             body.push(format!("mov.b32 {out}, {{%rs_sg_h0, %rs_sg_h1}};"));
+        }
+        MmaDType::F8E5M2 => {
+            crate::codegen::hooks::emit::emit_e5m2_nonsat_word(
+                body,
+                [&e(0), &e(1), &e(2), &e(3)],
+                out,
+            );
         }
         MmaDType::NvFp4 | MmaDType::MxFp4 => {
             defect(body, "a GEMM operand read through a program multiplies packed FP4 elements");
