@@ -3163,50 +3163,73 @@ mod tests {
           }) : () -> ()
         }) : () -> ()"#;
         let compiled_case = client.compile(cond_mlir, &[]).unwrap();
-        let mut direct = compiled_case.compiled().clone();
-        let sel_tensor = direct
-            .steps
+        let compiled = compiled_case.compiled();
+        let mut steps = compiled.steps.clone();
+        let sel_tensor = steps
             .iter()
             .find_map(|s| match s.action {
                 Action::Loop { until: Until::Select(sel), .. } => Some(sel),
                 _ => None,
             })
             .expect("2-arm case must emit Until::Select");
-        let sel_writer = direct
-            .steps
+        let sel_writer = steps
             .iter_mut()
             .find(|s| s.writes.contains(&sel_tensor))
             .expect("selector writer step");
-        // Stand-in driver does not execute PTX loops; copy the 4-byte input selector directly so
-        // `1u32` deterministically selects `arm0` (`when_nonzero`) and `0u32` selects `arm1` (`when_zero`).
+        // Stand-in driver does not execute PTX loops; lower the real `compiled.steps` through
+        // `Writer` + `Step` with the selector copied directly from input 0 so `1u32` selects
+        // `arm0` (`when_nonzero`) and `0u32` selects `arm1` (`when_zero`).
         sel_writer.action = Action::Copy;
-        sel_writer.reads = vec![direct.inputs[0]];
+        sel_writer.reads = vec![compiled.inputs[0]];
         sel_writer.writes = vec![sel_tensor];
+
         let cuda = Cuda::open().expect("open cuda");
-        let team = Team::new(&[0], &cuda.target().topology, None, &direct.fingerprint).unwrap();
-        let loaded = cuda.load(Arc::new(direct), team).expect("load 2-arm custom-call executable");
-        let (x_mem, x_ev) = cuda.allocate_from_host(0, Space::Device, &0u32.to_le_bytes()).unwrap();
+        let dev = cuda.device(0).expect("device 0");
+        let mut stream = dev.gpu.stream().unwrap();
+        let mut step = Step::new().serial_compute();
+        let mut values: Vec<Option<Value>> = vec![None; compiled.tensors.len()];
+        let bytes = |t: usize| compiled.tensors[t].shape.bytes() as u64;
+        for &t in compiled.inputs.iter().chain(&compiled.outputs) {
+            if bytes(t) > 0 && values[t].is_none() {
+                values[t] = Some(step.argument(BufferDType::U8, &[bytes(t)]).unwrap());
+            }
+        }
+        let mut inside = vec![false; compiled.tensors.len()];
+        for_each(&steps, &mut |s| {
+            if let Action::Loop { own, .. } = &s.action {
+                for &slot in own { inside[slot] = true; }
+            }
+        });
+        for (t, value) in values.iter_mut().enumerate().filter(|(t, _)| bytes(*t) > 0) {
+            if value.is_none() && !inside[t] && compiled.tensors[t].within.is_none() {
+                *value = Some(step.workspace(BufferDType::U8, &[bytes(t)]).unwrap());
+            }
+        }
+        let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(compiled, true).unwrap();
+        let mut custom_iter = ffi.steps().iter();
+        let joined = HashMap::new();
+        let mut writer = Writer {
+            kernel: &|_| unreachable!("selector launch replaced with Copy"),
+            context: Arc::clone(dev.gpu.context()),
+            own: 0,
+            joined: &joined,
+            tensors: &compiled.tensors,
+            custom_calls: &mut custom_iter,
+        };
+        writer.add(&mut step, &steps, &mut values).unwrap();
+        assert!(custom_iter.next().is_none(), "both arm FFI instances must be bound");
+        let mut graph = dev.gpu.compile(&mut stream, step).unwrap();
+        let x_t = dev.gpu.from_host(&mut stream, BufferDType::U8, &[4], &0u32.to_le_bytes()).unwrap();
+        let out_t = dev.gpu.zeros(&mut stream, BufferDType::U8, &[4]).unwrap();
         for (sel_word, want_word, want_counts) in [
             (1u32, 0x1111_1111u32, (1, 0)),
             (0u32, 0x2222_2222u32, (1, 1)),
         ] {
-            let (sel_mem, sel_ev) = cuda.allocate_from_host(0, Space::Device, &sel_word.to_le_bytes()).unwrap();
-            let out_mem = cuda.allocate(0, Space::Device, 4).unwrap();
-            let run = Run {
-                inputs: vec![sel_mem, x_mem.clone()],
-                outputs: vec![out_mem.clone()],
-                after: vec![sel_ev, x_ev.clone()],
-                transfers: None,
-                context: None,
-                run_id: 0,
-            };
-            let events = loaded.run(vec![run], Invocation::default()).unwrap();
-            for ev in events {
-                ev.wait().unwrap();
-            }
-            let mut got = [0u8; 4];
-            out_mem.read(0, &mut got).unwrap();
-            assert_eq!(u32::from_le_bytes(got), want_word, "sel={sel_word} bound wrong arm FFI handler");
+            let sel_t = dev.gpu.from_host(&mut stream, BufferDType::U8, &[4], &sel_word.to_le_bytes()).unwrap();
+            stream.replay_with(&mut graph, &[&sel_t, &x_t, &out_t], None).unwrap();
+            stream.synchronize().unwrap();
+            let got: Vec<u8> = out_t.to_host(&mut stream).unwrap();
+            assert_eq!(u32::from_le_bytes(got.try_into().unwrap()), want_word, "sel={sel_word} bound wrong arm FFI handler");
             assert_eq!(
                 (ARM_A_CALLS.load(Ordering::Acquire), ARM_B_CALLS.load(Ordering::Acquire)),
                 want_counts
