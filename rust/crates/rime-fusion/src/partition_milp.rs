@@ -513,6 +513,11 @@ fn check_contraction_acyclic(
     Err(vec![(fallback, Vec::new())])
 }
 
+type BreakableEdges = HashSet<(usize, usize)>;
+type NodeDroppers = HashMap<usize, Vec<usize>>;
+type CompCacheKey = (Vec<usize>, Vec<usize>);
+type CompCacheVal = (Vec<usize>, bool);
+
 /// Computes the exact set of raw directed edges `(src, dst)` dropped by at least one valid
 /// candidate's `external_operands` (i.e. candidate covers `dst`, omits `src`, and has no value in
 /// `external_operands` produced by `src`), together with per-node lists of candidates capable of
@@ -522,7 +527,7 @@ fn compute_breakable_edges(
     ge: &GraphEdges,
     candidates: &[FusedRegionCandidate],
     valid_covers: &[Option<Vec<NodeId>>],
-) -> (HashSet<(usize, usize)>, HashMap<usize, Vec<usize>>) {
+) -> (BreakableEdges, NodeDroppers) {
     let mut breakable: HashSet<(usize, usize)> = HashSet::new();
     let mut node_droppers: HashMap<usize, Vec<usize>> = HashMap::new();
     for (c_idx, (cand, cover_opt)) in candidates.iter().zip(valid_covers).enumerate() {
@@ -1607,7 +1612,7 @@ fn solve_component(
         let ok_one = local_cuts.iter().all(|c| {
             let pos_ones = isize::from(c.pos.contains(&0));
             let neg_ones = isize::from(c.neg.contains(&0));
-            pos_ones - neg_ones <= (c.pos.len() as isize) - 1
+            pos_ones - neg_ones < (c.pos.len() as isize)
         });
         return (if ok_one { vec![v] } else { Vec::new() }, false);
     }
@@ -1783,7 +1788,7 @@ pub(crate) fn select_unified_fusion_regions_with_signed_cuts(
     let mut used_fallback_exact = oracle.is_none();
     // Cache solved connected components `(sorted_global_vars, sorted_cut_indices)` across lazy
     // cycle-cut rounds so components untouched by a new cut resolve in O(1).
-    let mut comp_cache: HashMap<(Vec<usize>, Vec<usize>), (Vec<usize>, bool)> = HashMap::new();
+    let mut comp_cache: HashMap<CompCacheKey, CompCacheVal> = HashMap::new();
     let mut global_to_local = vec![usize::MAX; vars.len()];
 
     loop {
