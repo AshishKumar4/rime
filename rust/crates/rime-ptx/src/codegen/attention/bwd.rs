@@ -5811,9 +5811,33 @@ fn emit_kf_stats_stage_load(
     (q_reg, bh_reg, stage_reg): (&str, &str, &str),
     tag: &str,
 ) {
+    // For power-of-2 `packed_heads` (`2..=32`), map contiguous lanes across contiguous query tokens
+    // (`t = lane & (tile_tokens - 1)`, `head = h * heads_per_half + (lane >> shift)`) so adjacent
+    // lanes coalesce `[B, Hq, S]` statistics into 1 L2 sector per head (`8x` fewer sectors at GQA=8)
+    // while storing into the exact `t * packed_heads + head` SMEM layout expected by compute WGs.
+    let packed_coalesced = spec.packed_heads > 1
+        && spec.packed_heads.is_power_of_two()
+        && spec.packed_heads <= 32
+        && 64u32.is_multiple_of(spec.packed_heads);
+    let (co_toks, co_shift, co_heads_half, half_st_off) = if packed_coalesced {
+        let toks = 64 / spec.packed_heads;
+        let h_half = 32 / toks;
+        (toks, toks.trailing_zeros(), h_half, h_half * 4)
+    } else {
+        (0, 0, 0, 128)
+    };
+    body.push(format!("mad.lo.u32 %r_st_addr, {stage_reg}, {KF_STATS_STAGE_BYTES}, %r_smem32;"));
+    if packed_coalesced {
+        body.extend([
+            format!("and.b32 %r_step_a, %r_lane, {};", co_toks - 1),
+            format!("shr.u32 %r_step_b, %r_lane, {co_shift};"),
+            format!("mad.lo.u32 %r_step_a, %r_step_a, {}, %r_step_b;", spec.packed_heads),
+            "shl.b32 %r_step_a, %r_step_a, 2;".into(),
+        ]);
+    } else {
+        body.push("shl.b32 %r_step_a, %r_lane, 2;".into());
+    }
     body.extend([
-        format!("mad.lo.u32 %r_st_addr, {stage_reg}, {KF_STATS_STAGE_BYTES}, %r_smem32;"),
-        "shl.b32 %r_step_a, %r_lane, 2;".into(),
         "add.u32 %r_st_addr, %r_st_addr, %r_step_a;".into(),
         format!("add.u32 %r_st_addr, %r_st_addr, {stats_off};"),
     ]);
@@ -5822,7 +5846,18 @@ fn emit_kf_stats_stage_load(
         (1, "%f_st_lse1", "%f_st_d1", "1"),
     ];
     for &(h, f_lse, f_d, tail_slot) in &halves {
-        let stats_bh = if spec.packed_heads > 1 {
+        let stats_bh = if packed_coalesced {
+            body.extend([
+                format!("and.b32 %r_q_tok, %r_lane, {};", co_toks - 1),
+                format!("add.u32 %r_q_tok, {q_reg}, %r_q_tok;"),
+                format!("shr.u32 %r_step_b, %r_lane, {co_shift};"),
+            ]);
+            if h == 1 {
+                body.push(format!("add.u32 %r_step_b, %r_step_b, {co_heads_half};"));
+            }
+            body.push(format!("add.u32 %r_step_b, {bh_reg}, %r_step_b;"));
+            "%r_step_b"
+        } else if spec.packed_heads > 1 {
             if h == 0 {
                 body.push("mov.u32 %r_step_a, %r_lane;".into());
             } else {
@@ -5865,16 +5900,17 @@ fn emit_kf_stats_stage_load(
     }
     for &(h, f_lse, f_d, tail_slot) in &halves {
         emit_normalize_lse(body, f_lse, "%p_m2");
+        let off = h * half_st_off;
         body.extend([
             format!("neg.f32 {f_lse}, {f_lse};"),
             format!("neg.f32 {f_d}, {f_d};"),
-            format!("st.shared.f32 [%r_st_addr + {}], {f_lse};", h * 128),
-            format!("st.shared.f32 [%r_st_addr + {}], {f_d};", 256 + h * 128),
+            format!("st.shared.f32 [%r_st_addr + {off}], {f_lse};"),
+            format!("st.shared.f32 [%r_st_addr + {}], {f_d};", 256 + off),
         ]);
         if spec.keeps_tail() {
             body.extend([
                 format!("neg.f32 %f_lse_tail{tail_slot}, %f_lse_tail{tail_slot};"),
-                format!("st.shared.f32 [%r_st_addr + {}], %f_lse_tail{tail_slot};", 512 + h * 128),
+                format!("st.shared.f32 [%r_st_addr + {}], %f_lse_tail{tail_slot};", 512 + off),
             ]);
         }
     }
@@ -8266,16 +8302,6 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     let first_round_cnt = if pk_sparse_bits { "%r_act_cnt" } else { "%r_kidx" };
     body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
-        format!("setp.lt.u32 %p_first_round, {first_round_cnt}, 2;"),
-        "@%p_first_round bra L_PK64_COMP_P_FREE;".into(),
-        "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
-        format!("add.u32 %r_bar, %r_bar, {p_empty_off};"),
-        "xor.b32 %r_parity, %r_tpar, 1;".into(),
-    ]);
-    wait_bar(&mut body, "%r_bar", "%r_parity", true, "COMP_PE");
-    body.extend([
-        "fence.proxy.async.shared::cta;".into(),
-        "L_PK64_COMP_P_FREE:".into(),
         format!("mad.lo.u32 %r_st_addr, %r_stage, {KF_STATS_STAGE_BYTES}, %r_smem32;"),
         "shl.b32 %r_step_a, %r_half, 7;".into(),
         "add.u32 %r_st_addr, %r_st_addr, %r_step_a;".into(),
@@ -8309,6 +8335,22 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             for p in 0..4u32 {
                 body.push(format!("cvt.rn.bf16x2.f32 %r_p{p}, %f_p{}, %f_p{};", p * 2 + 1, p * 2));
                 body.push(format!("cvt.rn.bf16x2.f32 %r_ds{p}, %f_s{}, %f_s{};", reg_off + p * 2 + 1, reg_off + p * 2));
+            }
+            if ch == 0 && half == 0 {
+                // Defer `p_empty[turn]` wait until right before the first `P`/`dS` SMEM store so
+                // `tcgen05.ld` + stats preload + first-chunk softmax ALU overlap behind `dV`/`dK` MMA.
+                body.extend([
+                    format!("setp.lt.u32 %p_first_round, {first_round_cnt}, 2;"),
+                    "@%p_first_round bra L_PK64_COMP_P_FREE;".into(),
+                    "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
+                    format!("add.u32 %r_bar, %r_bar, {p_empty_off};"),
+                    "xor.b32 %r_parity, %r_tpar, 1;".into(),
+                ]);
+                wait_bar(&mut body, "%r_bar", "%r_parity", true, "COMP_PE");
+                body.extend([
+                    "fence.proxy.async.shared::cta;".into(),
+                    "L_PK64_COMP_P_FREE:".into(),
+                ]);
             }
             if col8 == 0 {
                 body.push("add.u32 %r_p_off, %r_p_st_base, %r_row_swz;".into());

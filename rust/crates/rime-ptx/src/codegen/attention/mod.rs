@@ -8371,6 +8371,8 @@ fn build_blackwell_tcgen05_attn_kernel(
         if skip_dead_warps {
             body.push("@!%p_warp_active bra L_SM_O_EMPTY;".into());
         }
+        // Order async-proxy `Q` TMA / `S` MMA retirement before generic SMEM overwrite of `q_off`.
+        body.push("fence.proxy.async.shared::cta;".into());
         emit_stage_o_half(&mut body, 0);
         emit_flush_o_half(&mut body, 0, "H0");
         body.push("bar.warp.sync 0xffffffff;".into());
