@@ -165,6 +165,9 @@ struct FreeDim {
     least: u64,
     /// Elements one CTA (or one copy box) covers.
     tile: Option<u64>,
+    /// Smallest extent past a `CeilDivArgDimClamped` grid ceiling so CTA 0 takes a second
+    /// persistent iteration during protocol audit (proving synchronizing loop turnover).
+    clamp_extent: Option<u64>,
     /// Tiles that launch together: the grid holds whole clusters of CTAs.
     cluster_tiles: u64,
     /// Whether the grid grows with it, as opposed to a loop inside each CTA.
@@ -346,7 +349,7 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
                 DimConstraint::AtLeastMultipleOf { min, mul } => (mul.into(), min.into()),
                 _ => (1, 1),
             };
-            FreeDim { at, step, least, tile: None, cluster_tiles: 1, in_grid: false }
+            FreeDim { at, step, least, tile: None, clamp_extent: None, cluster_tiles: 1, in_grid: false }
         })
         .collect();
     for (rule, cluster) in abi.grid_rules.iter().zip(abi.required_cluster) {
@@ -409,9 +412,31 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
                 let at = DimRef { side: Side::Ret, buffer: ret.into(), dim: dim.into() };
                 refine(at, cluster.into(), Some(1), true);
             }
-            GridDimRule::CeilDivArgDim { arg, dim, div, .. }
-            | GridDimRule::CeilDivArgDimClamped { arg, dim, div, .. } => {
+            GridDimRule::CeilDivArgDim { arg, dim, div, .. } => {
                 refine(arg_dim(arg, dim), 1, Some(div.into()), true);
+            }
+            GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
+                let at = arg_dim(arg, dim);
+                refine(at, 1, Some(div.into()), true);
+                if let Some((root, factor)) = root_of(abi, at)
+                    && let Some(free_dim) = free.iter_mut().find(|f| f.at == root)
+                {
+                    // `grid = min(ceil(extent / div) * mul, max)`: once `extent` exceeds
+                    // `ceil(max / mul) * div`, CTA 0 wraps past `nctaid` and executes a second
+                    // persistent iteration.
+                    let tiles = u64::from(max.div_ceil(mul.max(1)));
+                    let past_cap = tiles
+                        .saturating_mul(u64::from(div))
+                        .saturating_add(1)
+                        .saturating_mul(factor);
+                    if past_cap <= u64::from(u32::MAX) {
+                        free_dim.clamp_extent = Some(
+                            free_dim
+                                .clamp_extent
+                                .map_or(past_cap, |prev| prev.min(past_cap)),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1565,6 +1590,19 @@ impl Audit<'_> {
             }
         }
         self.run_shapes(&shapes)?;
+        if self.missed().is_some() {
+            let mut clamped_shapes = Vec::new();
+            for &i in &gridded {
+                if let Some(past_cap) = self.free[i].clamp_extent {
+                    let mut shape = vec![Extent::Whole(1); dims];
+                    shape[i] = Extent::Elements(past_cap);
+                    clamped_shapes.push((shape, Values::Ordinary));
+                }
+            }
+            if !clamped_shapes.is_empty() {
+                self.run_shapes(&clamped_shapes)?;
+            }
+        }
         let turns = &self.kernel.body.samples.turns;
         if !turns.is_empty() && self.missed().is_some() {
             let mut shape = vec![Extent::Whole(1); dims];

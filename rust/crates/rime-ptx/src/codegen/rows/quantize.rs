@@ -4306,7 +4306,7 @@ pub(crate) fn gather_row_launch_config(
 ) -> GatherLaunchConfig {
     let is_dot = matches!(spec.kind, GatherRowKind::GatherDot);
     let routes = spec.routes;
-    let vlen = (16 / spec.io_dtype.element_bytes()) as u32;
+    let vlen = 16 / spec.io_dtype.element_bytes();
     let target_threads = (facts.resident_threads / 2).min(1024);
     let by_threads = (target_threads / plan.threads_per_block).max(1);
 
@@ -4338,7 +4338,7 @@ pub(crate) fn gather_row_launch_config(
     // wide GPUs without spilling; drop to 2-way on very wide blocks or high route counts (`>8`).
     let batch_routes = if !hoisted_routes || routes <= 1 {
         1usize
-    } else if routes >= 4 && routes <= 8 && plan.threads_per_block <= 256 && hoist_reg_budget >= 48 {
+    } else if (4..=8).contains(&routes) && plan.threads_per_block <= 256 && hoist_reg_budget >= 48 {
         4usize
     } else {
         2usize
@@ -4355,11 +4355,10 @@ pub(crate) fn gather_row_launch_config(
     } else {
         plan.total_smem_bytes
     };
-    let by_smem = if smem_bytes == 0 {
-        by_threads
-    } else {
-        (facts.max_smem_bytes / smem_bytes).max(1)
-    };
+    let by_smem = facts
+        .max_smem_bytes
+        .checked_div(smem_bytes)
+        .map_or(by_threads, |v| v.max(1));
     let min_cta_per_sm = by_threads.min(by_smem).clamp(1, 8);
     let max_grid = facts
         .multiprocessors
@@ -4497,17 +4496,10 @@ pub fn emit_gather_row_ptx_with_facts(
     let routes = spec.routes;
     let tbl_off = plan.reduce_scratch_bytes;
     let wgt_off = tbl_off + align_up(routes * 4, 16);
-    let GatherLaunchConfig {
-        hoisted_routes,
-        unrolled_sum,
-        fused_dot,
-        direct_routes,
-        batch_routes,
-        smem_bytes,
-        min_cta_per_sm,
-        max_grid,
-        ..
-    } = cfg;
+    let (hoisted_routes, unrolled_sum, fused_dot, direct_routes) =
+        (cfg.hoisted_routes, cfg.unrolled_sum, cfg.fused_dot, cfg.direct_routes);
+    let (batch_routes, smem_bytes, min_cta_per_sm, max_grid) =
+        (cfg.batch_routes, cfg.smem_bytes, cfg.min_cta_per_sm, cfg.max_grid);
 
     let out_tag = if !is_dot && spec.out_dtype != spec.io_dtype {
         format!("_to_{}", spec.out_dtype.tag())
@@ -4692,8 +4684,7 @@ pub fn emit_gather_row_ptx_with_facts(
                     body.push(format!("@%p_inv{k} bra L_gcv_sk_{k};"));
                     match spec.io_dtype {
                         ReductionIoDType::F32 => {
-                            for w in 0..4usize {
-                                let ar = acc_vec[w];
+                            for (w, &ar) in acc_vec.iter().take(4).enumerate() {
                                 if spec.has_weights {
                                     body.push(format!("fma.rn.f32 {ar}, %f_g{slot}_{w}, %f_rw{k}, {ar};"));
                                 } else {
@@ -4702,8 +4693,7 @@ pub fn emit_gather_row_ptx_with_facts(
                             }
                         }
                         ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                            for w in 0..4usize {
-                                let (a0, a1) = (acc_vec[w * 2], acc_vec[w * 2 + 1]);
+                            for (w, &[a0, a1]) in acc_vec.as_chunks::<2>().0.iter().enumerate() {
                                 body.push(format!(
                                     "mov.b32 {{%h0, %h1}}, %b_g{slot}_{w}; {cvt_16} %f_v0, %h0; {cvt_16} %f_v1, %h1;"
                                 ));
@@ -4848,15 +4838,14 @@ pub fn emit_gather_row_ptx_with_facts(
                     body.push(format!("@%p_inv{k} bra L_dcv_sk_{k};"));
                     match spec.io_dtype {
                         ReductionIoDType::F32 => {
-                            for w in 0..4usize {
-                                body.push(format!("fma.rn.f32 %f_acc{k}, %f_g{slot}_{w}, {}, %f_acc{k};", acc_vec[w]));
+                            for (w, &av) in acc_vec.iter().take(4).enumerate() {
+                                body.push(format!("fma.rn.f32 %f_acc{k}, %f_g{slot}_{w}, {av}, %f_acc{k};"));
                             }
                         }
                         ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                            for w in 0..4usize {
+                            for (w, &[a0, a1]) in acc_vec.as_chunks::<2>().0.iter().enumerate() {
                                 body.push(format!(
-                                    "mov.b32 {{%h0, %h1}}, %b_g{slot}_{w}; {cvt_16} %f_v0, %h0; {cvt_16} %f_v1, %h1; fma.rn.f32 %f_acc{k}, %f_v0, {}, %f_acc{k}; fma.rn.f32 %f_acc{k}, %f_v1, {}, %f_acc{k};",
-                                    acc_vec[w * 2], acc_vec[w * 2 + 1]
+                                    "mov.b32 {{%h0, %h1}}, %b_g{slot}_{w}; {cvt_16} %f_v0, %h0; {cvt_16} %f_v1, %h1; fma.rn.f32 %f_acc{k}, %f_v0, {a0}, %f_acc{k}; fma.rn.f32 %f_acc{k}, %f_v1, {a1}, %f_acc{k};"
                                 ));
                             }
                         }
@@ -4975,10 +4964,10 @@ pub fn emit_gather_row_ptx_with_facts(
         for slot in 0..batch_routes {
             match spec.io_dtype {
                 ReductionIoDType::F32 => {
-                    reg_decls.push(PtxRegDecl::bank(PtxType::F32, &format!("%f_g{slot}_"), 4));
+                    reg_decls.push(PtxRegDecl::bank(PtxType::F32, format!("%f_g{slot}_"), 4));
                 }
                 ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                    reg_decls.push(PtxRegDecl::bank(PtxType::B32, &format!("%b_g{slot}_"), 4));
+                    reg_decls.push(PtxRegDecl::bank(PtxType::B32, format!("%b_g{slot}_"), 4));
                 }
             }
         }
