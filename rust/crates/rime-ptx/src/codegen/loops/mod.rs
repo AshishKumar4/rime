@@ -1039,6 +1039,7 @@ pub struct StreamGrid {
 #[derive(Clone, Copy, Debug)]
 pub struct Parallelism {
     pub resident: u64,
+    multiprocessors: u32,
     stream: Option<Stream>,
     sums: bool,
     max_smem_bytes: u32,
@@ -1048,6 +1049,10 @@ pub struct Parallelism {
 impl Parallelism {
     pub fn of(facts: &NvidiaTargetFacts) -> Result<Self, IsaLegalityError> {
         Self::for_device(facts, rime_facts::quote::sku_of(facts.target_sm), None)
+    }
+
+    pub const fn multiprocessors(self) -> u32 {
+        self.multiprocessors
     }
 
     pub(super) const fn max_smem_bytes(self) -> u32 {
@@ -1084,6 +1089,7 @@ impl Parallelism {
         };
         Ok(Self {
             resident,
+            multiprocessors: sms,
             stream,
             sums,
             max_smem_bytes: facts.max_smem_bytes,
@@ -1266,12 +1272,21 @@ impl Phases {
 }
 
 impl Loops {
-    /// The steps that a launch of it takes on `device`: one each a block of
-    /// [`Phases`] has where there are no more than [`BLOCK`].
-    pub fn steps(&self, device: Parallelism) -> Result<u64, LoopsError> {
+    fn steps_in(&self, device: Parallelism, allow_cta: bool) -> Result<u64, LoopsError> {
         let mut loops = self.clone();
         loops.parts.iter_mut().for_each(Part::simplify);
-        write::steps(&loops, device)
+        write::steps_in(&loops, device, allow_cta)
+    }
+
+    /// The steps that a standalone launch of it takes on `device`.
+    pub fn steps(&self, device: Parallelism) -> Result<u64, LoopsError> {
+        self.steps_in(device, true)
+    }
+
+    /// The steps that one phase of [`Phases`] takes on `device`, using `write_phases`'s exact
+    /// simplification and single-block (`allow_cta = false`) distribution.
+    pub fn phase_steps(&self, device: Parallelism) -> Result<u64, LoopsError> {
+        self.steps_in(device, false)
     }
 
     /// The operations its threads take one after another, at least: a step of each element of each part, and a turn of

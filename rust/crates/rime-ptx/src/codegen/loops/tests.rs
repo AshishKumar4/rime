@@ -370,6 +370,7 @@ fn streaming_words_fold_only_the_columns_the_thread_owns() {
         let stream = Some(Stream { l2: 0, latency: BLOCK as u32, units, cycles: 1, sms: 1 });
         let device = Parallelism {
             resident: BLOCK,
+            multiprocessors: 1,
             stream,
             sums: false,
             max_smem_bytes: facts.max_smem_bytes,
@@ -5087,9 +5088,10 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
 fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
     use crate::codegen::inst::{PtxInst, PtxStmt, Space};
 
-    // 1. 2D `[4, 2048]` BF16 warp-shared fold + `then` epilogue (`AHEAD = 4` turns = 1024 elems/iter):
-    //    `y[r, d] = x[r, d] * (sum_k x[r, k]) + w[d]` with fold-invariant BF16 scale `s[r]`.
-    let (rows, cols) = (4u64, 2048u64);
+    // 1. 2D `[4, 8192]` BF16 CTA-wide block fold + `then` epilogue (`4` vector turns = 2048 elems/turn,
+    //    4096 B stride between turns): `y[r, d] = x[r, d] * (sum_k x[r, k]) + w[d]` with fold-invariant
+    //    BF16 scale `s[r]`, proving vectorized `AHEAD = 4` immediate-offset sharing (`>= 4096 B`).
+    let (rows, cols) = (4u64, 8192u64);
     let at_fold = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
     let at_then = Index::ravel(&[Index::dim(0), Index::dim(2)], &[rows, cols]);
     let part = Part {
@@ -5146,19 +5148,19 @@ fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
     let stmts = kernel.module.kernels[0].body.stmts().expect("parse PTX");
     let immediate_loads = stmts
         .iter()
-        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, addr, .. }, .. } if addr.offset >= 512))
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, addr, .. }, .. } if addr.offset >= 4096))
         .count();
     let immediate_stores = stmts
         .iter()
-        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, addr, .. }, .. } if addr.offset >= 512))
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, addr, .. }, .. } if addr.offset >= 4096))
         .count();
     assert!(
         immediate_loads >= 3,
-        "AHEAD-unrolled fold/then loads must reuse turn-0 base via immediate offsets (>=512 B), got {immediate_loads}"
+        "AHEAD-unrolled vectorized fold/then loads must reuse turn-0 base via immediate offsets (>=4096 B), got {immediate_loads}"
     );
     assert!(
         immediate_stores >= 3,
-        "AHEAD-unrolled then stores must reuse turn-0 base via immediate offsets (>=512 B), got {immediate_stores}"
+        "AHEAD-unrolled vectorized then stores must reuse turn-0 base via immediate offsets (>=4096 B), got {immediate_stores}"
     );
 
     let to_bf16 = |v: f32| {
@@ -6336,6 +6338,7 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90 facts");
         let device = Parallelism {
             resident: 16,
+            multiprocessors: 1,
             stream: None,
             sums: false,
             max_smem_bytes: facts.max_smem_bytes,
@@ -6844,12 +6847,22 @@ fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit(
                 let mx = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let exps: Vec<f64> = row.iter().map(|&v| (v - mx).exp()).collect();
                 let denom: f64 = exps.iter().sum();
+                let bf16_order = |b: u16| -> i32 {
+                    if b & 0x7fff == 0 {
+                        0
+                    } else if b & 0x8000 != 0 {
+                        -(i32::from(b & 0x7fff))
+                    } else {
+                        i32::from(b)
+                    }
+                };
                 for (c, &e) in exps.iter().enumerate() {
-                    let got_v = f32::from_bits(u32::from(got_u16[r * cols as usize + c]) << 16);
-                    let want_v = (e / denom) as f32;
+                    let got_b = got_u16[r * cols as usize + c];
+                    let want_b = f32_to_bf16((e / denom) as f32);
+                    let ulps = (bf16_order(got_b) - bf16_order(want_b)).abs();
                     assert!(
-                        (got_v - want_v).abs() <= 1e-3,
-                        "D=3072 BF16 block Softmax shift={shift} ({r},{c}): {got_v} vs {want_v}"
+                        ulps <= 1,
+                        "D=3072 BF16 block Softmax shift={shift} ({r},{c}): got {got_b:#06x} vs want {want_b:#06x} ({ulps} ULPs)"
                     );
                 }
             }
@@ -6931,25 +6944,72 @@ fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit(
         assert_eq!(got[2], vec![1, 0]);
     }
 
-    // 4. Non-multiple-of-vector (`D=1026`, `lanes=2`, `tail_lanes=1`) and scalar (`D=1025`, `lanes=1`)
-    //    CTA-wide block folds exercise `rest`/`tail` paths across all 256 threads with exact parity.
+    // 4. Genuine vectorized `rest > 0` CTA-wide block fold + `then` (`lanes = 4`, `whole = 256`,
+    //    `rest = 1 / 2`) using 4-aligned padded row stride `1028` and a distinct sentinel at the
+    //    final remainder element `cols - 1`, verified at both `shift = 0` and `shift = 4`.
     for cols in [1025u64, 1026u64] {
-        let rows = 2u64;
+        let (rows, stride) = (2u64, 1028u64);
+        let fold_at = Index::dim(0).times(stride as i64).plus(&Index::dim(1));
+        let then_at = Index::dim(0).times(stride as i64).plus(&Index::dim(2));
         let lp = Loops {
-            inputs: vec![buffer(Ty::F32, rows * cols)],
-            outputs: vec![buffer(Ty::F32, rows)],
-            parts: vec![make_sum_part(rows, cols, 0, 0)],
+            inputs: vec![buffer(Ty::F32, rows * stride)],
+            outputs: vec![buffer(Ty::F32, rows), buffer(Ty::F32, rows * stride)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes: vec![
+                    Node::Const(Ty::F32, 0),
+                    Node::Held(0),
+                    Node::Load { input: 0, at: fold_at },
+                    Node::Binary(Binary::Add, 1, 2),
+                    Node::Beside(0),
+                    Node::Binary(Binary::Add, 1, 4),
+                    Node::Load { input: 0, at: then_at.clone() },
+                    Node::Binary(Binary::Add, 6, 1),
+                ],
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0],
+                    next: vec![3],
+                    joined: vec![5],
+                    then: vec![cols],
+                    stages: Vec::new(),
+                }),
+                stores: vec![
+                    Store::new(0, Index::dim(0), 1),
+                    Store::new(1, then_at, 7),
+                ],
+            }],
             in_place: Vec::new(),
             scalars: Vec::new(),
         };
-        let kernel = emit(&lp, TargetSm::Sm100a).expect("emit odd-width CTA block fold");
+        let kernel = emit(&lp, TargetSm::Sm100a).expect("emit padded rest>0 CTA block fold+then");
         assert_eq!(kernel.formal_abi.required_block, [256, 1, 1]);
         assert_eq!(kernel.formal_abi.smem_bytes, 80);
-        let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 7) as f32) * 0.25).collect();
-        let got = read(&run(&lp, &[floats(&x)], 0)[0]);
+        let mut x = vec![0.0f32; (rows * stride) as usize];
         for r in 0..rows as usize {
-            let want: f32 = x[r * cols as usize..(r + 1) * cols as usize].iter().sum();
-            assert!((got[r] - want).abs() <= 1e-3, "cols={cols} r={r}: {} vs {want}", got[r]);
+            for c in 0..cols as usize {
+                x[r * stride as usize + c] = ((c % 7) as f32) * 0.25;
+            }
+            x[r * stride as usize + cols as usize - 1] = 17.5 + r as f32 * 4.0;
+        }
+        let xb = floats(&x);
+        for shift in [0u64, 4] {
+            let got = run_shifted(&lp, std::slice::from_ref(&xb), &[shift, 0, shift]);
+            let got_sum = read(&got[0]);
+            let got_out = read(&got[1]);
+            for r in 0..rows as usize {
+                let row = &x[r * stride as usize..r * stride as usize + cols as usize];
+                let want_sum: f32 = row.iter().sum();
+                assert!((got_sum[r] - want_sum).abs() <= 1e-3, "cols={cols} shift={shift} r={r} sum");
+                for (c, &v) in row.iter().enumerate() {
+                    let actual = got_out[r * stride as usize + c];
+                    let expected = v + want_sum;
+                    assert!(
+                        (actual - expected).abs() <= 1e-3,
+                        "cols={cols} shift={shift} ({r},{c}): {actual} vs {expected}"
+                    );
+                }
+            }
         }
     }
 

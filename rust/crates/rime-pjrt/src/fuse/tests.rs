@@ -14479,7 +14479,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
                 unreachable!();
             };
             assert_eq!(kernel.launches.len(), 1);
-            let abi = &kernel.launches[0].kernel.formal_abi;
+            let abi = &kernel.launches[0].code.abi;
             let grid_x = match abi.grid_rules[0] {
                 rime_ptx::codegen::abi::GridDimRule::Fixed(g) => g,
                 other => panic!("expected fixed grid_x, got {other:?}"),
@@ -14546,5 +14546,85 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
             "D=8192 BF16 Softmax must read x 1x via CTA-wide block FoldCache"
         );
         near_bf16_1ulp(&f_sm8k, &w_sm8k, &c_sm8k);
+
+        // (c) Multi-row `Phases` sizing uses `Loops::phase_steps` (`allow_cta = false`), matching
+        //     `write_phases`: both `[4, 1024]` and `[4, 2048]` F32 row-sums feeding a `[4] -> []`
+        //     scalar reduction pack into 1 `Doing::Phases` launch (`128` threads, `smem == 0`),
+        //     preserving warp-cooperative `fold.joined` (never serializing `[4, 1024]` via `alone`
+        //     and never rejecting `[4, 2048]` into 2 launches).
+        for cols_ph in [1024u64, 2048u64] {
+            let mut m_ph = Maker::new(207381 + cols_ph);
+            let px = m_ph.param(Element::F32, &[4, cols_ph]);
+            let row_sums = m_ph.reduce(0, px, &[1], Binary::Add, 0);
+            let total = m_ph.reduce(0, row_sums, &[0], Binary::Add, 0);
+            let ph_prog = m_ph.returns(&[row_sums, total]);
+            let ph_frame = fuse_main_frame(&ph_prog, &b200_target, &[]);
+            assert_eq!(ph_frame.work.len(), 1, "[4, {cols_ph}] -> [] must pack into 1 Phases work item");
+            let Doing::Phases(phases) = &ph_frame.work[0].doing else {
+                panic!("expected Doing::Phases for [4, {cols_ph}] -> [], got {:?}", ph_frame.work[0].doing);
+            };
+            assert_eq!(phases.phases.len(), 2);
+            assert!(
+                !phases.phases[0].parts[0].fold.as_ref().expect("phase 0 fold").joined.is_empty(),
+                "Phase 0 of [4, {cols_ph}] must stay warp-cooperative, not serialized via alone"
+            );
+            let (c_ph, f_ph, w_ph) = both_on(&ph_prog, &mut Random(207383 + cols_ph), B200);
+            assert_eq!(launch_names(&c_ph), vec!["loops"]);
+            assert_eq!(single_launch_abi(&c_ph), (1, [128, 1, 1], 0));
+            near(&f_ph, &w_ph, &c_ph);
+        }
+
+        // (d) Planner/emitter agreement on uncollapsible multi-dim folds and SM89 (`1536` resident
+        //     threads/SM):
+        //     - H100 (`132` SMs) `[160, 128, 64]` reducing `[1, 2]` with per-axis bias `[160, 128]`
+        //       preventing axis collapse has `shared_extent = 128 < 4096` (so emitter would use
+        //       WARP, not BLOCK); planner keeps WARP limits (`4096`) and splits across SMs.
+        //     - SM89 (`58` SMs, `1536` resident threads/SM) uses `parallel.multiprocessors()` (`58`)
+        //       directly rather than `resident / 8` (`43.5`), so `rows = 50` (`44..57`) splits `8192`
+        //       while `rows = 58` keeps 1 unsplit CTA-wide launch (`[58, 1, 1]`, `block=[256,1,1]`).
+        {
+            let h100_target = Target { device: Some(h100), devices: vec![0], ..Target::default() };
+            let mut m_uncoll = Maker::new(207390);
+            let ux = m_uncoll.param(Element::F32, &[160, 128, 64]);
+            let ub = m_uncoll.param(Element::F32, &[160, 128]);
+            let ub_b = m_uncoll.op(0, Op::Broadcast { dims: vec![0, 1] }, &[ub], (Element::F32, &[160, 128, 64]));
+            let uadd = m_uncoll.op(0, Op::Binary(Binary::Add), &[ux, ub_b], (Element::F32, &[160, 128, 64]));
+            let usum = m_uncoll.reduce(0, uadd, &[1, 2], Binary::Add, 0);
+            let c_uncoll = compile(m_uncoll.returns(&[usum]), &Options::default(), &h100_target)
+                .expect("compile uncollapsible [160,128,64]");
+            assert_eq!(
+                launch_names(&c_uncoll).len(),
+                2,
+                "uncollapsible [160,128,64] (shared_extent=128) must split rather than taking CTA unsplit limit"
+            );
+            let mut m_coll = Maker::new(207393);
+            let cx = m_coll.param(Element::F32, &[160, 128, 64]);
+            let csum = m_coll.reduce(0, cx, &[1, 2], Binary::Add, 0);
+            let c_coll = compile(m_coll.returns(&[csum]), &Options::default(), &h100_target)
+                .expect("compile collapsible [160,128,64]");
+            assert_eq!(launch_names(&c_coll), vec!["loops"]);
+            assert_eq!(single_launch_abi(&c_coll), (160, [256, 1, 1], 80));
+
+            let l4_target = Target::cuda_offline("l4:1", &[]).expect("l4:1");
+            let l4_sms = u64::from(l4_target.device.expect("l4 device").sm_count);
+            assert!(l4_sms > 4, "L4 catalog SM count must exceed 4");
+            let below_sms = l4_sms - 4;
+            let mut m_below = Maker::new(207391);
+            let bx = m_below.param(Element::Bf16, &[below_sms, 8192]);
+            let bxf = m_below.op(0, Op::Convert, &[bx], (Element::F32, &[below_sms, 8192]));
+            let bsum = m_below.reduce(0, bxf, &[1], Binary::Add, 0);
+            let c_below = compile(m_below.returns(&[bsum]), &Options::default(), &l4_target)
+                .expect("compile SM89 below-SM 8192");
+            assert_eq!(
+                launch_names(&c_below).len(),
+                2,
+                "SM89 ({l4_sms} SMs, 1536 thr/SM) {below_sms} rows < {l4_sms} SMs must split 8192 instead of using resident/8"
+            );
+
+            let p_at = make_bf16_softmax(207392, l4_sms, 8192, false);
+            let c_at = compile(p_at, &Options::default(), &l4_target).expect("compile SM89 at-SM 8192");
+            assert_eq!(launch_names(&c_at), vec!["loops"]);
+            assert_eq!(single_launch_abi(&c_at), (l4_sms as u32, [256, 1, 1], 80));
+        }
     }
 }

@@ -988,8 +988,8 @@ fn covers_results(loops: &Loops) -> bool {
     true
 }
 
-pub(super) fn steps(loops: &Loops, device: Parallelism) -> Result<u64, LoopsError> {
-    Ok(laid_out(&distribution(loops, device, true))?.1)
+pub(super) fn steps_in(loops: &Loops, device: Parallelism, allow_cta: bool) -> Result<u64, LoopsError> {
+    Ok(laid_out(&distribution(loops, device, allow_cta))?.1)
 }
 
 /// Maximum increment added to a loop counter in one step (`AHEAD * BLOCK * VECTOR`), reserving
