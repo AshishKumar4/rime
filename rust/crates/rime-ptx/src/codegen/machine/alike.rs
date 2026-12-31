@@ -202,23 +202,22 @@ fn deciding(program: &Program<'_>) -> Vec<bool> {
     decides
 }
 
-/// The bits of what `op` makes, of a register that decides: of those whose turns move it by as much as the turn
-/// before, sums and copies, choices between such, comparisons and their truths, and products by a number that stays
-/// as it is (`stays`); nothing else.
+/// The bits of what `op` makes (its typed result), of a register that decides: of those whose turns move it by as
+/// much as the turn before, sums and copies, choices between such, comparisons and their truths, and products by a
+/// number that stays as it is (`stays`); nothing else.
 fn width(op: ScalarOp, srcs: &[u32], stays: &dyn Fn(u32) -> bool) -> Option<u32> {
     use ScalarOp::*;
     let one_moves = || srcs.iter().take(2).filter(|reg| !stays(**reg)).count() <= 1;
-    match op {
-        MovPred | AndPred | OrPred | NotPred | XorPred => Some(1),
-        _ if op.typing().int_order().is_some() => Some(1),
-        MovB32 | MovS32 | MovU32 | AddU32 | SubU32 | SelpB32 | SelpU32 | CvtU32U64 => Some(32),
-        MovB64 | MovU64 | AddU64 | SubU64 | SelpB64 | CvtU64U32 | CvtaGlobalU64 => Some(64),
-        MulLoU32 | MadLoU32 if one_moves() => Some(32),
-        MulLoU64 | MadLoU64 | MulWideU32 | MadWideU32 if one_moves() => Some(64),
-        ShlB32 if stays(srcs[1]) => Some(32),
-        ShlB64 if stays(srcs[1]) => Some(64),
-        _ => None,
-    }
+    let decides = match op {
+        MovPred | AndPred | OrPred | NotPred | XorPred => true,
+        _ if op.typing().int_order().is_some() => true,
+        MovB32 | MovS32 | MovU32 | MovB64 | MovU64 | AddU32 | AddU64 | SubU32 | SubU64 | SelpB32 | SelpU32 | SelpB64
+        | CvtU32U64 | CvtU64U32 | CvtaGlobalU64 => true,
+        MulLoU32 | MadLoU32 | MulLoU64 | MadLoU64 | MulWideU32 | MadWideU32 => one_moves(),
+        ShlB32 | ShlB64 => stays(srcs[1]),
+        _ => false,
+    };
+    decides.then_some(op.typing().result.bits)
 }
 
 /// The loops of `program` whose alike turns can be taken at once, by their first statement.
