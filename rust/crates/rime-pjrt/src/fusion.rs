@@ -95,7 +95,7 @@ fn body_has_template_seed(body: &Body) -> bool {
                 | Op::Grouped(_)
                 | Op::Composite(_)
                 | Op::Reduce { .. }
-                | Op::Unary(Unary::Logistic | Unary::Exponential | Unary::Rsqrt)
+                | Op::Unary(Unary::Logistic | Unary::Exp | Unary::Rsqrt)
         )
     })
 }
@@ -198,7 +198,7 @@ pub(crate) fn partition_unified(
                     .iter()
                     .filter_map(|&sel_id| body_nodes.get(sel_id).cloned())
                     .collect();
-                Ok((unified, winners))
+                Ok::<_, Error>((unified, winners))
             },
         )?
     };

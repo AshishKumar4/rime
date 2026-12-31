@@ -1142,6 +1142,10 @@ fn run_single_round(
         }
     }
 
+    for (rep, aux) in contested_attention_norms {
+        push_single(rep, aux, &mut seen_single_keys, &mut candidates, &mut payloads);
+    }
+
     type CollectPassFn<'a> =
         dyn Fn(&dyn Fn(&Replacement) -> bool, &mut HashSet<NodeId>) -> Vec<(Replacement, Vec<Option<ValueId>>)> + 'a;
     let mut collect_pass = |run: &CollectPassFn<'_>| {
@@ -1164,9 +1168,6 @@ fn run_single_round(
     };
     let no_aux = |reps: Vec<Replacement>| reps.into_iter().map(|r| (r, Vec::new())).collect();
 
-    for (rep, aux) in contested_attention_norms {
-        push_single(rep, aux, &mut seen_single_keys, &mut candidates, &mut payloads);
-    }
     if options.fuse_products || options.fuse_row_hooks {
         collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_producer_boundaries(graph, index, target, a, lc)));
     }
