@@ -268,12 +268,15 @@ def partition_manifest(
                 share = share % share_total + 1
             held[share] += 1
             assigned[test_key(entry, test_name)] = share
+    # In whole milliseconds, so each move below lowers the loads' sum of squares exactly, and the moves end.
     measured = sorted(seconds[key] for key in assigned if key in seconds)
-    cost = {key: seconds.get(key, measured[len(measured) // 2] if measured else 1.0) for key in assigned}
-    load = dict.fromkeys(range(1, share_total + 1), 0.0)
+    middle = measured[len(measured) // 2] if measured else 1.0
+    cost = {key: round(1000 * seconds.get(key, middle)) for key in assigned}
+    load = dict.fromkeys(range(1, share_total + 1), 0)
     for key, share in assigned.items():
         load[share] += cost[key]
-    movable = sorted((key for key in assigned if key in seconds), key=lambda key: (-cost[key], key))
+    # A test of no measurable time evens nothing out, and would move back and forth for ever.
+    movable = sorted((key for key in assigned if key in seconds and cost[key] > 0), key=lambda key: (-cost[key], key))
     # Each move takes less than the two shares' gap, so the loads' sum of squares falls each time: it ends.
     while True:
         dearest = max(load, key=lambda share: (load[share], -share))

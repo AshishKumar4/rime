@@ -727,7 +727,8 @@ raise SystemExit(1 if failed else 0)
         [dear] = [pair for share in range(1, RUST_SHARD_COUNT + 1)
                   if len(pair := [key for key in unmeasured if "cert_" in key and unmeasured[key] == share]) == 2][:1]
         seconds = {test_key(certificates, test): 1.0 for test in certificates["tests"]} | dict.fromkeys(dear, 281.0)
-        seconds |= {test_key(light, test): 1.0 for test in light["tests"][:30]}
+        # Half the light ones measured, some of them at no time at all, which moves nothing.
+        seconds |= {test_key(light, test): float(index % 3) for index, test in enumerate(light["tests"][:30])}
         evened = shares(seconds)
         self.assertEqual(evened.keys(), unmeasured.keys())
         self.assertNotEqual(evened[dear[0]], evened[dear[1]])
