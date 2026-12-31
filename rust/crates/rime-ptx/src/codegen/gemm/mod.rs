@@ -23697,7 +23697,7 @@ mod tests {
                 round_pre_act: false,
             };
             let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
-            let has_bulk = kern.module.kernels[0].stmts().iter().any(|s| {
+            let has_bulk = kern.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
                 matches!(
                     s,
                     crate::codegen::inst::PtxStmt::Op {
@@ -23782,7 +23782,7 @@ mod tests {
             facts,
         )
         .unwrap();
-        assert!(nv_k96.module.kernels[0].stmts().iter().any(|s| {
+        assert!(nv_k96.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
             matches!(
                 s,
                 crate::codegen::inst::PtxStmt::Op {
