@@ -4596,6 +4596,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     score_tape=false,
     key_tape=false,
     query_tape=false,
+    tapes_only=false,
     step_decay=false,
     whole=false,
     step_exponents=false,
@@ -4632,6 +4633,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     score_tape: bool,
     key_tape: bool,
     query_tape: bool,
+    tapes_only: bool,
     step_decay: bool,
     whole: bool,
     step_exponents: bool,
@@ -4655,6 +4657,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         score_tape,
         key_tape,
         query_tape,
+        tapes_only,
         step_decay,
         step_exponents,
         ..ChunkRecurrenceBwdSpec::plain(

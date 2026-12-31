@@ -1347,7 +1347,11 @@ fn work_of(
                     (w, w, false, p.chunk_spec().uses_tensor_cores())
                 }
                 Recurrence::ChunkFwdO => {
-                    (state + c * v + grams(2), state + c * v + c * k, false, p.chunk_spec().uses_tensor_cores())
+                    if p.tapes_only {
+                        (c * k, c * k, false, p.chunk_spec().uses_tensor_cores())
+                    } else {
+                        (state + c * v + grams(2), state + c * v + c * k, false, p.chunk_spec().uses_tensor_cores())
+                    }
                 }
                 Recurrence::ChunkBwdDqDh => {
                     let spec = p.chunk_spec();
@@ -1575,6 +1579,14 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
             vec![("requested_value_block", AttrValue::I64(64))],
             r * (st + cv + 2.0 * ck),
             r * (st + cv + ck),
+        ),
+        (
+            rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![f32_tok(64), f32_tok(64), gates()],
+            vec![f32_tok(64)],
+            vec![("score_tape", AttrValue::Bool(true)), ("tapes_only", AttrValue::Bool(true))],
+            r * ck,
+            r * ck,
         ),
         (
             rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
