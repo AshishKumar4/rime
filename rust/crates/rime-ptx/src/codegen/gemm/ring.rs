@@ -3636,18 +3636,16 @@ fn emit_next_turn(body: &mut Vec<String>, turns: u32) {
     }
 }
 
-/// Both roles reach the same barrier phase. A split register file
-/// requires separate exit blocks, so neither can promise a common PC.
+/// Register-specialized roles retire from separate blocks. Cluster
+/// alignment is warp-wide, whereas bar.sync requires the whole CTA.
 fn emit_ring_rejoin(body: &mut Vec<String>, cluster: bool, disjoint: bool) {
     body.push("tcgen05.fence::before_thread_sync;".into());
-    match (cluster, disjoint) {
-        (true, true) => {
-            body.push("barrier.cluster.arrive.release;".into());
-            body.push("barrier.cluster.wait.acquire;".into());
-        }
-        (true, false) => cute::emit_cluster_barrier(body),
-        (false, true) => body.push("barrier.sync 0;".into()),
-        (false, false) => cute::emit_bar_sync(body, 0),
+    if cluster {
+        cute::emit_cluster_barrier(body);
+    } else if disjoint {
+        body.push("barrier.sync 0;".into());
+    } else {
+        cute::emit_bar_sync(body, 0);
     }
 }
 

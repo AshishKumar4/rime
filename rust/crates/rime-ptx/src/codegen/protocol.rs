@@ -3238,6 +3238,28 @@ mod tests {
     }
 
     #[test]
+    fn aligned_cluster_barriers_require_one_site_per_warp() {
+        let split = |cut| handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, {cut};
+             @!%p0 bra L_OTHER;
+             barrier.cluster.arrive.release.aligned;
+             barrier.cluster.wait.acquire.aligned;
+             bra L_WRITE;
+             L_OTHER: barrier.cluster.arrive.release.aligned;
+             barrier.cluster.wait.acquire.aligned;
+             L_WRITE: mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+        ));
+        assert_eq!(split(64), Ok(()));
+        assert!(split(63).is_err());
+    }
+
+    #[test]
     fn paired_cta_defects_are_rejected() {
         fn commit_to(stmts: &mut [PtxStmt], mask: u64) {
             let at = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
@@ -3245,7 +3267,7 @@ mod tests {
                 *peers = Some(Operand::Imm(Imm::Dec(mask)));
             }
         }
-        const IS_CLUSTER_WAIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ClusterWait { .. });
+        const IS_CLUSTER_WAIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ClusterWait);
         rejects(
             TargetSm::Sm100a,
             2,
@@ -3274,12 +3296,6 @@ mod tests {
                     let dealloc = all(s, |i| matches!(i, PtxInst::Tcgen05Dealloc { .. }))[0];
                     let wait = all(&s[..dealloc], IS_CLUSTER_WAIT).pop().unwrap();
                     s.remove(wait);
-                }),
-                ("only one role uses an aligned cluster exit", |s| {
-                    let at = all(s, IS_CLUSTER_WAIT).pop().unwrap();
-                    if let Some(PtxInst::ClusterWait { aligned }) = inst_mut(&mut s[at]) {
-                        *aligned = true;
-                    }
                 }),
                 ("the pair allocates before both its CTAs run", |s| drop_first(s, IS_CLUSTER_WAIT)),
             ],

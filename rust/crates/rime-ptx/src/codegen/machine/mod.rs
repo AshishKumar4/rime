@@ -2877,26 +2877,6 @@ struct Places {
     one: bool,
 }
 
-/// Each CTA that promises an aligned rendezvous must use one instruction
-/// site for that phase. Register-specialized roles may use disjoint sites
-/// when both participants omit the alignment promise.
-#[derive(Default)]
-struct ClusterPhase {
-    clock: Clock,
-    arrivals: HashMap<usize, Option<usize>>,
-    waits: HashMap<usize, Option<usize>>,
-}
-
-impl ClusterPhase {
-    fn meet(sites: &mut HashMap<usize, Option<usize>>, cta: usize, pc: usize, aligned: bool) -> Step<()> {
-        let site = aligned.then_some(pc);
-        if *sites.entry(cta).or_insert(site) != site {
-            return Err("aligned cluster barrier reached at different instructions in one CTA".into());
-        }
-        Ok(())
-    }
-}
-
 /// One cluster running one launch.
 pub(crate) struct Machine<'a> {
     program: &'a Program<'a>,
@@ -2914,7 +2894,7 @@ pub(crate) struct Machine<'a> {
     /// Symbols the kernel names without declaring them, by the register that stands for each.
     undeclared: Vec<(u32, String)>,
     /// Joined clocks of each cluster-barrier phase.
-    cluster_phases: Vec<ClusterPhase>,
+    cluster_phases: Vec<Clock>,
     pending_tiles: VecDeque<[u32; 3]>,
     /// Times of the warpgroups' WGMMA queues.
     group_time: Vec<u32>,
@@ -6007,8 +5987,8 @@ impl<'a> Machine<'a> {
             | PtxInst::LdMatrix { .. }
             | PtxInst::StMatrix { .. }
             | PtxInst::MmaSync { .. }
-            | PtxInst::ClusterArrive { .. }
-            | PtxInst::ClusterWait { .. }
+            | PtxInst::ClusterArrive
+            | PtxInst::ClusterWait
             | PtxInst::WgmmaFence
             | PtxInst::WgmmaMma { .. }
             | PtxInst::WgmmaCommit
@@ -6225,19 +6205,17 @@ impl<'a> Machine<'a> {
                     self.ctas[c].warps[w].regs.fill(reg, ALL_LANES, Val::unknown(pc));
                 }
             }
-            PtxInst::ClusterArrive { aligned } => {
+            PtxInst::ClusterArrive => {
                 let clock = self.release(c, w, ALL_LANES);
                 let warp = &mut self.ctas[c].warps[w];
                 let phase = warp.cluster_arrivals;
                 warp.cluster_arrivals += 1;
                 if self.cluster_phases.len() <= phase {
-                    self.cluster_phases.push(ClusterPhase::default());
+                    self.cluster_phases.push(Clock::default());
                 }
-                let turn = &mut self.cluster_phases[phase];
-                ClusterPhase::meet(&mut turn.arrivals, c, pc, *aligned)?;
-                turn.clock.acquire(&clock);
+                self.cluster_phases[phase].acquire(&clock);
             }
-            PtxInst::ClusterWait { aligned } => {
+            PtxInst::ClusterWait => {
                 let phase = self.ctas[c].warps[w].cluster_arrivals;
                 if phase == 0 {
                     return Err("waits on a cluster barrier it never arrived at".into());
@@ -6249,11 +6227,10 @@ impl<'a> Machine<'a> {
                 if !all {
                     return Ok(Next::Wait(Park::Poll));
                 }
-                let turn = &mut self.cluster_phases[phase - 1];
-                ClusterPhase::meet(&mut turn.waits, c, pc, *aligned)?;
+                let joined = self.cluster_phases[phase - 1].clone();
                 let warp = &mut self.ctas[c].warps[w];
                 warp.converge();
-                warp.clock.acquire(&turn.clock);
+                warp.clock.acquire(&joined);
                 warp.met_cluster = true;
             }
             PtxInst::Tcgen05Alloc { group, dst, columns } => {

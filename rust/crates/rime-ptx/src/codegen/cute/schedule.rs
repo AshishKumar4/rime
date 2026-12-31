@@ -4648,7 +4648,7 @@ mod tests {
                 started = true;
                 true
             }
-            PtxStmt::Op { inst: PtxInst::ClusterArrive { .. } | PtxInst::ClusterWait { .. }, .. } => started,
+            PtxStmt::Op { inst: PtxInst::ClusterArrive | PtxInst::ClusterWait, .. } => started,
             _ => true,
         });
         assert!(run_tmem(&missing, 2, lowered_pair.smem_bytes).is_err());
