@@ -1071,7 +1071,7 @@ private theorem execGraph_congr_of_readsBound {ops : List AtomicOp} {Good : Nat 
     rcases ha with hga | ⟨o, ho, hwo⟩
     · exact Or.inl (Or.inl hga)
     · rcases List.mem_cons.mp ho with hoeq | horest
-      · rw [← hoeq] at hwo
+      · rw [hoeq] at hwo
         exact Or.inl (Or.inr hwo)
       · exact Or.inr ⟨o, horest, hwo⟩
 
@@ -1106,8 +1106,7 @@ final `GlobalMem` on every byte. -/
 theorem captured_external_subgraph_equiv (pre subOps post : List AtomicOp)
     (ext : AtomicOp) (hext : ∀ cur, execAtomic ext cur = execGraph subOps cur) (m : GlobalMem) :
     execGraph (pre ++ [ext] ++ post) m = execGraph (pre ++ subOps ++ post) m := by
-  simp only [execGraph_append, execGraph, List.foldl_cons, List.foldl_nil]
-  rw [hext]
+  simp only [execGraph_append, execGraph_cons, execGraph_nil, hext]
 
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
