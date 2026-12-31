@@ -3140,46 +3140,42 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     }
 }
 
-/// Waits for the current stage's `full_bars` (and peer CTA `pfull_bars` in relayed 2-CTA mode),
-/// bridging generic `cp.async` writes into the async proxy when `aux_uses_cp` is true.
-fn emit_mma_wait_full_stage_tagged(
-    body: &mut Vec<String>,
-    cta_group: u32,
-    aux_uses_cp: bool,
-    direct_2cta_tma: bool,
-    tag: &str,
-) {
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-    body.push(format!("L_MMA_SPIN_F{tag}:"));
-    let f_scope = if direct_2cta_tma { "cluster" } else { "cta" };
-    body.push(format!(
-        "mbarrier.try_wait.parity.acquire.{f_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
-    ));
-    body.push(format!("@!%p_wait bra L_MMA_SPIN_F{tag};"));
-    if cta_group == 2 && !direct_2cta_tma {
-        body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
-        body.push(format!("L_MMA_SPIN_PF{tag}:"));
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
-                .into(),
-        );
-        body.push(format!("@!%p_wait bra L_MMA_SPIN_PF{tag};"));
-    }
-    if aux_uses_cp {
-        // `cp.async.mbarrier.arrive.noinc` completes generic-proxy writes asynchronously; bridge
-        // generic -> async proxy on the consumer before issuing `tcgen05.mma`.
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
+/// How the MMA warp learns that all inputs to a stage are visible.
+/// Multicast and direct paired TMA can signal a remote CTA's full
+/// barrier, including when a separate peer relay is also necessary.
+#[derive(Clone, Copy)]
+struct StageArrivals {
+    full_scope: cute::Scope,
+    relay: bool,
+    copies_land_async: bool,
 }
 
-fn emit_mma_wait_full_stage(
-    body: &mut Vec<String>,
-    cta_group: u32,
-    aux_uses_cp: bool,
-    direct_2cta_tma: bool,
-) {
-    emit_mma_wait_full_stage_tagged(body, cta_group, aux_uses_cp, direct_2cta_tma, "");
+impl StageArrivals {
+    fn new(plan: GemmLaunchPlan, direct: bool, copies_land_async: bool) -> Self {
+        let full_scope = if direct || plan.blackwell_a_mcast_peers() > 1 {
+            cute::Scope::Cluster
+        } else {
+            cute::Scope::Cta
+        };
+        Self { full_scope, relay: plan.uses_cta_group_2 && !direct, copies_land_async }
+    }
+
+    fn wait(self, body: &mut Vec<String>, tag: &str, peer: bool) {
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        let mut poll = |bar: &str, label: &str, scope| {
+            body.push(format!("add.u32 %r_bar, {bar}, %r_boff;"));
+            cute::emit_mbar_try_wait_spin(body, label, "%p_wait", "%r_bar", "%r_par", scope)
+                .expect("shared stages use CTA or cluster barriers");
+        };
+        poll("%r_full_bars", &format!("L_MMA_SPIN_F{tag}"), self.full_scope);
+        if self.relay && !peer {
+            poll("%r_pfull_bars", &format!("L_MMA_SPIN_PF{tag}"), cute::Scope::Cluster);
+        }
+        if self.copies_land_async {
+            // Bridge completed cp.async writes from the generic proxy.
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+    }
 }
 
 /// Emits post-mbarrier-init CTA/cluster sync, `%r_tmem_base` load, and optional constant-scale FP4
@@ -3369,6 +3365,7 @@ fn emit_stage_block_scale_slots(
 #[allow(clippy::too_many_arguments)]
 fn emit_sm103_k96_triple_loop(
     body: &mut Vec<String>,
+    arrivals: StageArrivals,
     cta_group: u32,
     empty_mask: &str,
     tile_m: u32,
@@ -3515,7 +3512,7 @@ fn emit_sm103_k96_triple_loop(
     body.push("@%p_kdone bra L_MMA_K;".into());
 
     // Stage X (`%r_sbase`, barrier offset `%r_st0`): Pair 0 (`X+0`, `X+48`).
-    emit_mma_wait_full_stage_tagged(body, cta_group, false, false, "_K96X");
+    arrivals.wait(body, "_K96X", false);
     body.push("mov.u32 %r_st0, %r_boff;".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     emit_advance(body);
@@ -3524,7 +3521,7 @@ fn emit_sm103_k96_triple_loop(
     emit_mma_k96(body, "%r_sbase", 48, "%r_sbase", 1, 2, false);
 
     // Stage Y (`%r_bbase`, barrier offset `%r_st1`): Pair 1 (`X+96 -> Y`, release X, `Y+16`).
-    emit_mma_wait_full_stage_tagged(body, cta_group, false, false, "_K96Y");
+    arrivals.wait(body, "_K96Y", false);
     body.push("mov.u32 %r_st1, %r_boff;".into());
     body.push(format!("mad.lo.u32 %r_bbase, %r_stage, {stage_stride}, %r_smem;"));
     emit_advance(body);
@@ -3534,7 +3531,7 @@ fn emit_sm103_k96_triple_loop(
     emit_mma_k96(body, "%r_bbase", 16, "%r_bbase", 1, 2, false);
 
     // Stage Z (reuses `%r_sbase`, `%r_st0`): Pair 2 (`Y+64`, `Y+112 -> Z`, release Y) + Pair 3 (`Z+32`, `Z+80`, release Z).
-    emit_mma_wait_full_stage_tagged(body, cta_group, false, false, "_K96Z");
+    arrivals.wait(body, "_K96Z", false);
     body.push("mov.u32 %r_st0, %r_boff;".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     emit_advance(body);
@@ -3588,7 +3585,7 @@ fn emit_mma_copy_block_scales(
 /// present, and signals leader CTA's `pfull_bars` via `mapa.shared::cluster` + cluster arrive.
 fn emit_mma_peer_k_loop(
     body: &mut Vec<String>,
-    aux_uses_cp: bool,
+    arrivals: StageArrivals,
     stages: u32,
     init_inst: &str,
     cond_inst: &str,
@@ -3599,18 +3596,7 @@ fn emit_mma_peer_k_loop(
     body.push("L_MMA_PEER_K:".into());
     body.push(cond_inst.into());
     body.push("@%p_kdone bra L_MMA_NEXT;".into());
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-    body.push("L_MMA_PEER_SPIN:".into());
-    body.push(
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into(),
-    );
-    body.push("@!%p_wait bra L_MMA_PEER_SPIN;".into());
-    if aux_uses_cp {
-        // Bridge peer CTA's completed `cp.async` generic-proxy writes into async proxy before
-        // notifying leader CTA's `tcgen05.mma.cta_group::2`.
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
+    arrivals.wait(body, "_PEER", true);
     body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
     body.push("cvt.u64.u32 %rd_pbar, %r_bar;".into());
     body.push("mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_lrank;".into());
@@ -5073,9 +5059,11 @@ fn build_ws_tcgen05_kernel(
         }
     }
     body.push("mov.u32 %r_kidx, %r_kstart;".into());
+    let arrivals = StageArrivals::new(plan, direct_2cta_tma, a_copied);
     if k96_triples(cfg.target_sm, req, plan, b_kn_atom_bytes.is_some()) {
         emit_sm103_k96_triple_loop(
             &mut body,
+            arrivals,
             cta_group,
             if is_bw_mcast_a { "%rh_empty" } else { "%rh0" },
             plan.tile_m,
@@ -5099,7 +5087,7 @@ fn build_ws_tcgen05_kernel(
         emit_tcgen05_wait_tmem_turn(&mut body, sync_scope, turns, turn_stride);
     }
 
-    emit_mma_wait_full_stage(&mut body, cta_group, a_copied, direct_2cta_tma);
+    arrivals.wait(&mut body, "", false);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
 
@@ -5156,10 +5144,10 @@ fn build_ws_tcgen05_kernel(
         &mut body, cta_group, has_step_scales, turns, stages, "add.u32 %r_kidx, %r_kidx, 1;",
     );
 
-    if cta_group == 2 && !direct_2cta_tma {
+    if arrivals.relay {
         emit_mma_peer_k_loop(
             &mut body,
-            a_copied,
+            arrivals,
             stages,
             "mov.u32 %r_kidx, %r_kstart;",
             "setp.ge.u32 %p_kdone, %r_kidx, %r_kend;",
@@ -6846,7 +6834,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         emit_turn_wait(&mut body);
     }
 
-    emit_mma_wait_full_stage(&mut body, cta_group, copies_land_async, direct_2cta_tma);
+    let arrivals = StageArrivals::new(plan, direct_2cta_tma, copies_land_async);
+    arrivals.wait(&mut body, "", false);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     if is_block_scaled_in {
@@ -6898,12 +6887,12 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         &mut body, cta_group, has_step_scales, turns, stages, &format!("add.u32 %r_t, %r_t, {tile_k};"),
     );
 
-    if cta_group == 2 && !direct_2cta_tma {
+    if arrivals.relay {
         // The peer's copying lanes arrive as their copies land, through the generic proxy, which the leader's products
         // read through the async one.
         emit_mma_peer_k_loop(
             &mut body,
-            copies_land_async,
+            arrivals,
             stages,
             "mov.u32 %r_t, %r_sstart;",
             "setp.ge.u32 %p_kdone, %r_t, %r_send;",

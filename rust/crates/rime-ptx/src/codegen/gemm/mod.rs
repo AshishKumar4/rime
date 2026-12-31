@@ -19304,6 +19304,7 @@ mod tests {
             ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2, true, false),
             ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1, true, true),
             ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 128, 768, 256, 128, true, 2, true, true),
+            ("sm103_4cta_k96_plus_tail", TargetSm::Sm103a, 256, 256, 1024, 256, 128, true, 4, true, true),
             ("sm103_4cta_2stage_k64", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4, true, false),
             ("sm103_4cta_nonpersist_odd_n", TargetSm::Sm103a, 256, 768, 768, 256, 256, true, 4, false, false),
         ] {
@@ -19357,7 +19358,21 @@ mod tests {
             };
             assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k, lp.cluster_ctas, lp.persistent), (tile_m, tile_n, 256, want_cluster, persistent), "{label}");
             if want_cluster == 4 {
-                assert_eq!(lp.stages, 2, "{label}: 4-CTA 256x256x256 2-slice must plan 2 stages");
+                use crate::codegen::inst::{PtxInst, PtxStmt, Scope};
+                if tile_n == 256 {
+                    assert_eq!(lp.stages, 2, "{label}: 4-CTA 256x256x256 2-slice must plan 2 stages");
+                }
+                // All stages in this pure multicast ring receive remote
+                // arrivals, including both peers' relayed full barriers.
+                let polls = kern.module.kernels[0].body.stmts().unwrap().iter().filter_map(|stmt| {
+                    if let PtxStmt::Op { inst: PtxInst::MbarTryWait { scope, .. }, .. } = stmt {
+                        Some(*scope)
+                    } else {
+                        None
+                    }
+                }).collect::<Vec<_>>();
+                assert!(!polls.is_empty() && polls.iter().all(|&s| s == Scope::Cluster), "{label}");
+
             }
             if want_k96 {
                 assert!(lp.stages >= 3, "{label}: K96 fixture must plan >= 3 stages, got {}", lp.stages);
