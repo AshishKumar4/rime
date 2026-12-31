@@ -5992,11 +5992,11 @@ mod tests {
     }
 
     /// Regression witness for the Stage 6 Rung-1 `+3.88 GiB` workspace regression:
-    /// when `RMSNorm` feeds `Convert(bf16) -> Dot` (`rms_split_fusion` eliminating the entire
-    /// `[18944, 1024]` norm output buffer in Round 1), a competing Stage 6 `TileLoop` covering
-    /// only the `RMSNorm` nodes MUST NOT win prematurely in Round 0 and block `rms_split_fusion`.
-    /// Phase 1 composes `rms_split_fusion` first, then Phase 2 competes the full composed atomic
-    /// group against the `TileLoop` on their true CM02 savings, so `rms_split_fusion` wins.
+    /// when raw `RMSNorm` feeds a `GatedMLP` (`gate + up -> silu(gate) * up`), Phase 1 composes
+    /// `rime.row_norm_fwd` (Round 0) -> `rms_split_fusion` (`stats_only` + `b_parts=2` `SwiGLU`
+    /// `prologue_a` `rime.gemm`, eliminating the `[18944, 1024]` norm output and SwiGLU buffers),
+    /// then Phase 2 competes the full composed atomic group against a competing standalone norm
+    /// `TileLoop` on their true CM02 savings, so `rms_split_fusion` wins.
     #[test]
     fn composed_rms_split_fusion_beats_standalone_norm_tile_loop_in_phase2_milp() {
         let facts = sm103_facts();
@@ -6006,11 +6006,14 @@ mod tests {
         let sh_row = Shape::new(Dtype::F32, [rows]);
         let sh_row1 = Shape::new(Dtype::F32, [rows, 1]);
         let sh_s = Shape::new(Dtype::F32, []);
+        let sh_out_f32 = Shape::new(Dtype::F32, [rows, n]);
+        let sh_out_bf16 = Shape::new(Dtype::Bf16, [rows, n]);
 
         let mut g = Graph::default();
         let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![sh_bf16.clone()]);
         let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [k])]);
-        let (_, b) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [k, n])]);
+        let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [k, n])]);
+        let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [k, n])]);
         let (n_xf, xf) = g.push_node(Op::Convert, vec![x[0]], vec![sh_f32.clone()]);
         let (n_sq, sq) = g.push_node(Op::Binary(BinaryOp::Mul), vec![xf[0], xf[0]], vec![sh_f32.clone()]);
         let (n_sum, sum) = g.push_node(
@@ -6032,12 +6035,13 @@ mod tests {
         let (n_wb, wb) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![wf[0]], vec![sh_f32.clone()]);
         let (n_scaled, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![norm[0], wb[0]], vec![sh_f32]);
         let (n_ybf16, ybf16) = g.push_node(Op::Convert, vec![scaled[0]], vec![sh_bf16]);
-        let (_, dot) = g.push_node(
-            Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-            vec![ybf16[0], b[0]],
-            vec![Shape::new(Dtype::Bf16, [rows, n])],
-        );
-        g.outputs = vec![dot[0]];
+        let dot_dims = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] };
+        let (_, gate) = g.push_node(Op::Dot(dot_dims.clone()), vec![ybf16[0], wg[0]], vec![sh_out_f32.clone()]);
+        let (_, up) = g.push_node(Op::Dot(dot_dims), vec![ybf16[0], wu[0]], vec![sh_out_f32.clone()]);
+        let (_, act) = g.push_node(Op::Unary(UnaryOp::Silu), vec![gate[0]], vec![sh_out_f32.clone()]);
+        let (_, mul) = g.push_node(Op::Binary(BinaryOp::Mul), vec![act[0], up[0]], vec![sh_out_f32]);
+        let (_, out) = g.push_node(Op::Convert, vec![mul[0]], vec![sh_out_bf16]);
+        g.outputs = vec![out[0]];
 
         let norm_nodes = vec![
             n_xf, n_sq, n_sum, n_invk, n_invk_b, n_mean, n_eps, n_eps_b,
@@ -6067,9 +6071,11 @@ mod tests {
         );
         assert!(
             unified.plan.replacements.iter().any(|r| {
-                r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "prologue_a")
+                r.composite_name == "rime.gemm"
+                    && r.attrs.iter().any(|(k, _)| k == "prologue_a")
+                    && r.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into()))
             }),
-            "rms_split_fusion prologue_a GEMM must win over standalone norm TileLoop: {:?}",
+            "rms_split_fusion prologue_a + swiglu GEMM must win over standalone norm TileLoop: {:?}",
             unified.plan.replacements
         );
     }

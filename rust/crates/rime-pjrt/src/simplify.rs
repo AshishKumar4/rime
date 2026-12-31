@@ -1043,6 +1043,9 @@ fn rewrite_gather_concat_splat(
     let mut iv_dim: Option<usize> = None;
     let mut mapped_dims: Vec<usize> = Vec::new();
     let mut seen_out: HashSet<usize> = HashSet::new();
+    if gather.starts.len() > starts_shape.dims.len() {
+        return None;
+    }
     for (s_dim, mapped) in gather.starts.iter().enumerate() {
         match *mapped {
             None => {
@@ -1059,6 +1062,17 @@ fn rewrite_gather_concat_splat(
                 }
                 mapped_dims.push(out_dim);
             }
+        }
+    }
+    if gather.starts.len() < starts_shape.dims.len() {
+        if starts_shape.dims.len() == gather.starts.len() + 1
+            && iv_dim.is_none()
+            && starts_shape.dims[gather.starts.len()] == 1
+            && coord_k == 0
+        {
+            iv_dim = Some(gather.starts.len());
+        } else {
+            return None;
         }
     }
     if iv_dim.is_none() && coord_k != 0 {
