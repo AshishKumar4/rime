@@ -4,18 +4,19 @@ import NV.Formal.RunEvents
 import Rime.Semantics.GraphToTiled
 
 /-!
-# Layer 2 Refinement: `TiledProgram -> NV.PTX` (`Rime.Semantics.TiledToPtx`)
+# Layer 2 Reference Memory-Model Refinement: `TiledProgram -> NV.Formal.Program` (`Rime.Semantics.TiledToPtx`)
 
-Formalizes the concrete lowering from device-agnostic `TiledProg UInt64` (`elementwise2d`,
-`rowReduce`, `rmsNorm`, `gemm2d`) into executable multi-CTA `NV.Formal.Program`s over pinned
+Formalizes a single-lane-per-CTA reference `NV.Formal.Program` lowering from device-agnostic
+`TiledProg UInt64` (`elementwise2d`, `rowReduce`, `rmsNorm`, `gemm2d`) over pinned
 `NV.Formal.Outcomes` (`nvgpu-lean`), and proves `RefinesTiledToPtx` directly against the PTX
 memory consistency model (`NV.PTX.Execution.consistent`, `NV.Uniform`, `Candidate.IsFinal`):
 
-- **Byte-exact PTX load/store lowering (`ldWordReq`, `stWordReq`, `ptxStep`, `buildPtxProgram`):**
-  every CTA `(rx, ry, rz)` evaluates `prog.gridRemap.eval`, resolves its tile window from
-  `prog.tileMaps`, lowers every owned element's input reads into 4-byte global `ld.weak` requests,
-  computes the element result in registers, and lowers the output write into 4-byte global
-  `st.weak` requests.
+- **Reference memory-model lowering (`ldWordReq`, `stWordReq`, `ptxStep`, `buildPtxProgram`):**
+  every CTA `(rx, ry, rz)` is modeled as one single-lane agent (`lanes := 1`) that evaluates
+  `prog.gridRemap.eval`, resolves its tile window from `prog.tileMaps`, lowers every owned
+  element's input reads into 4-byte global `ld.weak` requests, evaluates the element computation
+  via a `LoweredTask.compute` Lean closure (not yet the decoded multi-thread `rime-ptx`
+  instruction stream), and lowers the output write into 4-byte global `st.weak` requests.
 - **Master NV-memory-model theorems (`buildPtx_exists_done`, `buildPtx_done_exact`,
   `buildPtx_no_fault`, `buildPtx_no_unsupported`):**
   for ANY multi-CTA lowered task schedule whose 8-byte aligned global read and write addresses
@@ -26,10 +27,13 @@ memory consistency model (`NV.PTX.Execution.consistent`, `NV.Uniform`, `Candidat
   3. Zero faults (`¬ NV.Formal.Outcomes P (.fault msg)`), and
   4. Zero unsupported outcomes (`¬ NV.Formal.Outcomes P (.unsupported msg)`, via global 4-byte
      alignment proving `NV.Uniform`).
-- **Per-family Layer 2 theorems + full end-to-end `StableHLO/RimeGraph -> NV.SASS` composition:**
+- **Per-family Layer 2 theorems + conditional end-to-end composition:**
   `lowerElementwise_refines_ptx`, `lowerRowReduce_refines_ptx`, `lowerRmsNorm_refines_ptx`,
-  `lowerGemm_refines_ptx`, `graph_to_sass_elementwise_equiv`, `graph_to_sass_rmsnorm_equiv`,
-  and `graph_to_sass_gemm_equiv`.
+  and `lowerGemm_refines_ptx` discharge `RefinesTiledToPtx` for the reference model;
+  `graph_to_sass_elementwise_equiv`, `graph_to_sass_rmsnorm_equiv`, and
+  `graph_to_sass_gemm_equiv` conditionally compose Layer 1 + Layer 2 with any supplied Layer 3
+  `sassOutcomes` satisfying `RefinesPtxToSass` (to be instantiated once the emitted PTX/SASS
+  translation-validation bridge is wired).
 -/
 
 namespace Rime.Semantics
@@ -212,26 +216,28 @@ theorem stWordReq_written (addr : Nat) (w : UInt32) (rd : List UInt8) :
   have hlen : (NV.wordBytes w).length = 4 := by simp [NV.wordBytes]
   simp [List.extract, hlen]
 
-/-- One lowered output-element task inside a CTA: reads `reads` (64-bit global addresses),
-evaluates `compute` in registers, and stores the 64-bit result to `writeAddr`. -/
+/-- One lowered output-element task inside a CTA's reference memory-model trace: reads `reads`
+(64-bit global addresses via 32-bit `ld.weak`), evaluates the pure Lean closure `compute`, and
+stores the 64-bit result to `writeAddr` (via 32-bit `st.weak`). -/
 structure LoweredTask where
   reads : List Nat
   compute : List UInt64 → UInt64
   writeAddr : Nat
 
-/-- Execution phase of a single `LoweredTask` on a PTX thread. -/
+/-- Execution phase of a single `LoweredTask` on a single-lane CTA reference agent. -/
 inductive TaskPhase where
   | loadLo (remReads : List Nat) (acc : List UInt64)
   | loadHi (addr : Nat) (remReads : List Nat) (lo : UInt32) (acc : List UInt64)
   | storeLo (val : UInt64)
   | storeHi (val : UInt64)
 
-/-- Thread state executing a CTA's lowered task list. -/
+/-- Agent state executing a CTA's lowered task list in the Layer 2 reference memory model. -/
 structure PtxState where
   cur : Option (LoweredTask × TaskPhase)
   rest : List LoweredTask
 
-/-- Concrete PTX step function emitting weak 32-bit global loads/stores and exiting cleanly. -/
+/-- Reference `NV.Effect` step function emitting weak 32-bit global loads/stores, evaluating each
+task's Lean closure `compute` between loads and stores, and exiting cleanly. -/
 def ptxStep : PtxState → NV.Effect PtxState
   | ⟨none, []⟩ => .exit
   | ⟨none, t :: ts⟩ => .next ⟨some (t, .loadLo t.reads []), ts⟩
@@ -249,7 +255,9 @@ def ptxStep : PtxState → NV.Effect PtxState
     .mem (fun _ => stWordReq (t.writeAddr + 4) (hiU32 v)) ⟨none, ts⟩
       (fun _ _ => ⟨none, ts⟩)
 
-/-- Concrete `NV.Formal.Program` for a grid of CTAs executing `ctaTasks`. -/
+/-- Single-lane-per-CTA reference `NV.Formal.Program` for a grid of CTAs executing `ctaTasks`
+over `NV.Formal.Outcomes` (`lanes := 1` per CTA, modeling global memory consistency and byte
+layout independently of intra-CTA instruction emission). -/
 def buildPtxProgram (ctaTasks : List (List LoweredTask)) (initG : GlobalMem) :
     NV.Formal.Program PtxState where
   step := ptxStep
@@ -3292,11 +3300,14 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
     rw [ha_get _ hkk, hb_get _ hkk]
   · simp [hkk]
 
-/-! ## 6. Concrete End-to-End `StableHLO/RimeGraph -> TiledProgram -> NV.PTX -> NV.SASS` Theorems -/
+/-! ## 6. Conditional End-to-End Composition Theorems (assuming Layer 3 `RefinesPtxToSass`) -/
 
-/-- **End-to-End Elementwise Equivalence (`graph_to_sass_elementwise_equiv`)**:
-Instantiates `end_to_end_pipeline_equivalence` across Layer 1 (`lowerElementwise_refines_graph`),
-Layer 2 (`lowerElementwise_refines_ptx` over `NV.Formal.Outcomes`), and Layer 3 (`RefinesPtxToSass`)! -/
+/-- **Conditional End-to-End Elementwise Composition (`graph_to_sass_elementwise_equiv`)**:
+Conditionally composes Layer 1 (`lowerElementwise_refines_graph`) and the Layer 2 reference
+memory-model proof (`lowerElementwise_refines_ptx` over `loweredPtxOutcomes`) with ANY caller-
+supplied `sassOutcomes` and Layer 3 proof `h3 : RefinesPtxToSass` (which supplies SASS progress,
+global-byte agreement, and fault/unsupported refinement; actual emitted PTX/SASS instantiation
+remains Layer 3). -/
 theorem graph_to_sass_elementwise_equiv (ops : ValueOps UInt64) (layout : BufferLayout)
     (bufSize : BufferId → Nat) (hlay : DisjointLayout64 layout bufSize)
     (name : String) (primaryBuf : BufferId) (sideBufs : List BufferId) (outBuf : BufferId)
@@ -3334,9 +3345,11 @@ theorem graph_to_sass_elementwise_equiv (ops : ValueOps UInt64) (layout : Buffer
     fun initG msg => hfull.2.2.1 initG msg trivial,
     fun initG msg => hfull.2.2.2 initG msg trivial⟩
 
-/-- **End-to-End RMSNorm Equivalence (`graph_to_sass_rmsnorm_equiv`)**:
-Instantiates `end_to_end_pipeline_equivalence` across Layer 1 (`lowerRmsNorm_refines_graph`),
-Layer 2 (`lowerRmsNorm_refines_ptx` over `NV.Formal.Outcomes`), and Layer 3 (`RefinesPtxToSass`)! -/
+/-- **Conditional End-to-End RMSNorm Composition (`graph_to_sass_rmsnorm_equiv`)**:
+Conditionally composes Layer 1 (`lowerRmsNorm_refines_graph`) and the Layer 2 reference
+memory-model proof (`lowerRmsNorm_refines_ptx` over `loweredPtxOutcomes`) with ANY caller-
+supplied `sassOutcomes` and Layer 3 proof `h3 : RefinesPtxToSass` (actual emitted PTX/SASS
+instantiation remains Layer 3). -/
 theorem graph_to_sass_rmsnorm_equiv (ops : ValueOps UInt64) (layout : BufferLayout)
     (bufSize : BufferId → Nat) (hlay : DisjointLayout64 layout bufSize)
     (name : String) (srcBuf outBuf : BufferId) (weightView : Option BufferId)
@@ -3378,9 +3391,11 @@ theorem graph_to_sass_rmsnorm_equiv (ops : ValueOps UInt64) (layout : BufferLayo
     fun initG msg => hfull.2.2.1 initG msg trivial,
     fun initG msg => hfull.2.2.2 initG msg trivial⟩
 
-/-- **End-to-End GEMM Equivalence (`graph_to_sass_gemm_equiv`)**:
-Instantiates `end_to_end_pipeline_equivalence` across Layer 1 (`lowerGemm_refines_graph`),
-Layer 2 (`lowerGemm_refines_ptx` over `NV.Formal.Outcomes`), and Layer 3 (`RefinesPtxToSass`)! -/
+/-- **Conditional End-to-End GEMM Composition (`graph_to_sass_gemm_equiv`)**:
+Conditionally composes Layer 1 (`lowerGemm_refines_graph`) and the Layer 2 reference
+memory-model proof (`lowerGemm_refines_ptx` over `loweredPtxOutcomes`) with ANY caller-
+supplied `sassOutcomes` and Layer 3 proof `h3 : RefinesPtxToSass` (actual emitted PTX/SASS
+instantiation remains Layer 3). -/
 theorem graph_to_sass_gemm_equiv (ops : ValueOps UInt64) (hmon : AddMonoidOps ops)
     (layout : BufferLayout) (bufSize : BufferId → Nat) (hlay : DisjointLayout64 layout bufSize)
     (name : String) (aBuf bBuf outBuf : BufferId)
@@ -3411,12 +3426,12 @@ theorem graph_to_sass_gemm_equiv (ops : ValueOps UInt64) (hmon : AddMonoidOps op
     fun initG msg => hfull.2.2.1 initG msg trivial,
     fun initG msg => hfull.2.2.2 initG msg trivial⟩
 
-/-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
+/-! ## Local Module-Wide Zero-Axiom Audit (runs at `lake build Rime` time; separate from `Rime.Audit`) -/
 
 section TiledToPtxAxiomAudit
 open Lean
 
-private def tiledToPtxAuditTheorems : List Name :=
+private def tiledToPtxRequiredTheorems : List Name :=
   [ ``Rime.Semantics.combineU32_lo_hi,
     ``Rime.Semantics.buildPtx_uniform,
     ``Rime.Semantics.buildPtx_no_fault,
@@ -3436,14 +3451,21 @@ private def allowedTiledToPtxAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]
 
 run_cmd do
+  let env ← getEnv
   let mut failures : Array MessageData := #[]
-  for thmName in tiledToPtxAuditTheorems do
-    for ax in ← collectAxioms thmName do
-      unless allowedTiledToPtxAxioms.contains ax do
-        failures := failures.push m!"{thmName} depends on disallowed axiom {ax}"
+  for thmName in tiledToPtxRequiredTheorems do
+    unless env.contains thmName do
+      failures := failures.push m!"required theorem {thmName} missing"
+  let mut audited : Nat := 0
+  for (name, ci) in env.constants.map₂.toList do
+    if ci matches .thmInfo _ then
+      audited := audited + 1
+      for ax in ← collectAxioms name do
+        unless allowedTiledToPtxAxioms.contains ax do
+          failures := failures.push m!"{name} depends on disallowed axiom {ax}"
   unless failures.isEmpty do
     throwError MessageData.joinSep failures.toList "\n"
-  logInfo m!"Rime.Semantics.TiledToPtx: {tiledToPtxAuditTheorems.length} Layer-2 & end-to-end theorems verified axiom-clean"
+  logInfo m!"Rime.Semantics.TiledToPtx: all {audited} local theorems (incl. {tiledToPtxRequiredTheorems.length} required) verified axiom-clean"
 
 end TiledToPtxAxiomAudit
 
