@@ -4837,10 +4837,10 @@ mod tests {
         let current = crate::codegen::recurrence::derive_chunk_bwd_smem_layout(
             false, spec.req.decay, true, CHUNK, spec.req.key_dim, spec.req.requested_value_block,
         ).unwrap();
-        // On Blackwell (`Sm103a`, 148 SMs), register carry + header-packed per-head `g` +
-        // residency-safe `split_tiles` auto-select `bv=32` (256 CTAs, 2 CTAs/SM) on `B=2, Hv=32`
+        // On Blackwell (`Sm103a`, 148 SMs), register carry + wave-gated header-packed per-head `g`
+        // + residency-safe `split_tiles` auto-select `bv=32` (256 CTAs, 2 CTAs/SM) on `B=2, Hv=32`
         // for both `cfwd_h` (84,992 B) and `cbwd_dqdh` (115,712 B == 2-CTA cap), while `B=1`
-        // retains `split_tiles` (123,904 B, 1 wave).
+        // (already 1 wave) retains `split_tiles` with standard `g` placement (125,952 B, 1 wave).
         let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut b300_h = h_spec(TargetSm::Sm103a, DecayKind::PerHead, 32768, 128, 128);
         b300_h.req.batch = 2;
@@ -4863,7 +4863,7 @@ mod tests {
         let mut b300_b1 = b300_bwd;
         b300_b1.req.batch = 1;
         let b300_b1_k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_b1, sm103).unwrap();
-        assert_eq!(b300_b1_k.smem_bytes, 123_904);
+        assert_eq!(b300_b1_k.smem_bytes, 125_952);
 
         // TF32 (`Sm89` native F32 and mixed-IO `whole` F16 accurate) drops the unused 1024 B
         // mbarrier header and lays `Q` right after 256 B `PerHead` `g`, preserving 2 CTAs/SM on
