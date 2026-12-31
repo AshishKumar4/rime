@@ -354,12 +354,7 @@ theorem denoteTiledProg_eval {V : Type} (ops : ValueOps V) (prog : TiledProg V)
       refine ⟨(lx, ly, lz), ?_, hown⟩
       refine List.mem_map.mpr ⟨raw, mem_gridCoords.mpr hraw_b, ?_⟩
       exact hbij
-  by_cases h : ∃ lx ly lz, lx < prog.gridX ∧ ly < prog.gridY ∧ lz < prog.gridZ ∧
-      ctaOwns prog.op (lx, ly, lz) buf idx
-  · have h' := hiff.mpr h
-    simp only [h', h, ↓reduceIte]
-  · have h' := fun hm => h (hiff.mp hm)
-    simp only [h', h, ↓reduceIte]
+  simp only [hiff]
 
 /-- **GridRemap / CTA-Order Invariance Theorem**: Replacing `prog.gridRemap` with ANY other
 `GridRemap` (`Identity`, `SwizzleGroup`, `CausalBandPartition`) produces the EXACT SAME final
