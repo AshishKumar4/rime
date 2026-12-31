@@ -2184,6 +2184,45 @@ mod tests {
                 assert!(res.is_err(), "disjoint bar.warp.sync mask must report a race");
             }
         }
+        // Sub-warp `bar.warp.sync` mbarrier poll coverage: lanes 0..15 polling phase 0 then
+        // synchronizing on mask 0xffff lets lane 0 advance phase 1 safely, whereas an extra
+        // non-participating waiter (lane 16) outside 0xffff must still be caught as a poll race.
+        for (poll_lanes, expect_ok) in [(16u32, true), (17u32, false)] {
+            let poll_limit = format!("setp.lt.u32 %p_pl, %r_t, {poll_lanes};");
+            let lines = [
+                "mov.u32 %r_t, %tid.x;",
+                "mov.u64 %rd_s, smem_relay;",
+                "cvt.u32.u64 %r_s, %rd_s;",
+                "setp.eq.u32 %p_w, %r_t, 0;",
+                "@%p_w mbarrier.init.shared::cta.b64 [%r_s], 1;",
+                "bar.sync 0;",
+                "@%p_w mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_s];",
+                poll_limit.as_str(),
+                "@!%p_pl bra L_SKIP_POLL;",
+                "L_POLL0:",
+                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_ok, [%r_s], 0;",
+                "@!%p_ok bra L_POLL0;",
+                "L_SKIP_POLL:",
+                "setp.lt.u32 %p_g16, %r_t, 16;",
+                "@!%p_g16 bra L_SKIP_SYNC16;",
+                "bar.warp.sync 0x0000ffff;",
+                "L_SKIP_SYNC16:",
+                "@%p_w mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_s];",
+                "ret;",
+            ];
+            let stmts = crate::codegen::inst::parse_ptx_body(&lines).expect("parse poll coverage");
+            let res = crate::codegen::machine::launch::try_run_ptx_stmts(
+                &stmts,
+                Some("smem_relay"),
+                [1, 1, 1],
+                [1, 1, 1],
+                32,
+                16,
+                &[],
+                vec![],
+            );
+            assert_eq!(res.is_ok(), expect_ok, "sub-warp mbarrier poll_lanes={poll_lanes} verdict mismatch: {res:?}");
+        }
 
         let uniform_sched = |name: &str,
                              family: KernelFamily,
