@@ -2441,6 +2441,15 @@ pub fn lower_tiled_schedule(
                     continue;
                 }
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                // Any generic-proxy SMEM reader (e.g. `mma.sync` or scalar/hook consumer) releasing
+                // a TMA ring slot must fence its generic reads to the async proxy before lane 0
+                // arrives on `empty_barrier`, so the producer's TMA refill never races generic reads.
+                if let Some((rid, _, false)) = tma_ring::ring_for_barrier(schedule, *barrier)
+                    && tma_ring::ring_is_tma(&tma_plan, rid)
+                {
+                    emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                }
                 emit_role_sync(&mut body, role_ctx)?;
                 hazards.clear_role(role);
                 body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
