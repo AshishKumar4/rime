@@ -5206,7 +5206,7 @@ mod tests {
                 assert!(rep_b.replaced_nodes.contains(&cat_id), "private padded Concat must be absorbed");
                 assert!(rep_b.attrs.iter().any(|(k, v)| k == "routes" && *v == AttrVal::I64(8)));
                 assert!(rep_b.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
-                let (_, _, compiled_b) = compile_rep(rep_b);
+                let (_, compiled_b) = compile_rep(rep_b);
                 assert!(
                     matches!(
                         &compiled_b.launches[0].payload,

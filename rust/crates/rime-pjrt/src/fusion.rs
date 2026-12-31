@@ -1137,7 +1137,7 @@ mod tests {
         assert!(
             prog.bodies[main].nodes.iter().any(|n| matches!(
                 &n.op,
-                Op::Composite(c) if c.name == "rime.gather_row"
+                super::Op::Composite(c) if c.name == "rime.gather_row"
             )),
             "Stage 6 must recognize bounds-guarded weighted gather into rime.gather_row: {:?}",
             prog.bodies[main].nodes
