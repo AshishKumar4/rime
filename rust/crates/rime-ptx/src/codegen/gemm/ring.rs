@@ -48,8 +48,8 @@ use crate::codegen::gemm::persistent::{
     emit_tma_2d_atoms_stage4, tma_up,
 };
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
-    blackwell_epilogue_smem_box, blackwell_gmm_a_gather4, blackwell_gmm_uses_prefix,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest,
+    GemmScaleMode, blackwell_epilogue_smem_box, blackwell_gmm_a_gather4, blackwell_gmm_uses_prefix,
     blackwell_swapped_ab_epilogue_box, blackwell_swapped_ab_tmem_turn_stride,
     block_scale_sf_slots, block_scale_smem_bytes_per_stage, gemm_stage_trailer_bytes,
     is_blackwell_dense_swapped_ab, tgmm_gathers,
@@ -63,7 +63,7 @@ use crate::codegen::ir::{
     core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_smem_desc,
     encode_tcgen05_smem_desc_abs, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::sync_check::{
     AUX_STAGERS, CONSUMERS, Consumed, OwnedArrival, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide,
 };
@@ -1215,21 +1215,58 @@ pub(crate) fn emit_coalesced_row_stores(
 
 /// A program's further outputs kept over a row of `width` of a thread's elements, stored as the row's own
 /// (`emit_coalesced_row_stores`) at `row` from `%r_gcol` on, `tag` the row's.
-fn store_kept(body: &mut Vec<String>, hooked: Option<&Hooked<'_>>, row: &str, width: u32, tag: &str) {
+#[allow(clippy::too_many_arguments)]
+fn store_kept(
+    body: &mut Vec<String>,
+    hooked: Option<&Hooked<'_>>,
+    smem_ep: Option<BlackwellWarpSmem>,
+    local_m: u32,
+    layout_b: bool,
+    row: &str,
+    row_lim_reg: &str,
+    is_scattered: bool,
+    width: u32,
+    tag: &str,
+) {
     if let Some(hooked) = hooked {
         hooked.store_kept(body, width, |body, regs, dtype, base| {
-            emit_coalesced_row_stores(
-                body,
-                regs,
-                dtype,
-                false,
-                false,
-                base,
-                row,
-                "%r_gcol",
-                "%r_ldo",
-                &format!("{tag}_{}", base.trim_start_matches('%')),
-            );
+            let ktag = format!("{tag}_{}", base.trim_start_matches('%'));
+            if smem_ep.is_some() {
+                // Output 0 and every prior kept output end `emit_blackwell_smem_coalesced_stores`
+                // with `bar.warp.sync 0xffffffff`, so reusing warp-local `smem_ep` is race-free.
+                emit_blackwell_smem_coalesced_stores(
+                    body,
+                    smem_ep,
+                    local_m,
+                    layout_b,
+                    regs,
+                    dtype,
+                    false,
+                    false,
+                    base,
+                    None,
+                    row,
+                    "%r_arow",
+                    "%r_gcol",
+                    "%r_ldo",
+                    row_lim_reg,
+                    is_scattered,
+                    &ktag,
+                );
+            } else {
+                emit_coalesced_row_stores(
+                    body,
+                    regs,
+                    dtype,
+                    false,
+                    false,
+                    base,
+                    row,
+                    "%r_gcol",
+                    "%r_ldo",
+                    &ktag,
+                );
+            }
         });
     }
 }
@@ -1373,6 +1410,132 @@ pub(crate) fn emit_tcgen05_wait_tmem_turn(
     }
 }
 
+/// Returns whether a plain unhooked narrow-float (`Bf16`/`F16`) Blackwell `GroupedGmm` launch is
+/// eligible for full-cache-line `128 B` (`64`-column) warp-local coalesced SMEM epilogue staging,
+/// returning `(ep_rows, ep_128_bytes)` when eligible.
+fn blackwell_gmm_ep128_dims(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    cta_group: u32,
+    has_elem_ops: bool,
+) -> Option<(u32, u32)> {
+    let exec_family = plan.exec_family();
+    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !matches!(req.kind, GemmKernelKind::GroupedGmm)
+        || !matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
+        || !matches!(req.epilogue, GemmEpilogue::Plain)
+        || req.accumulate
+        || has_elem_ops
+        || req.scale_mode.is_weight_only()
+        || req.scale_mode.is_per_step()
+        || super::plan::is_block_scaled_tcgen05_was_a(req, plan)
+        || cta_group == 0
+    {
+        return None;
+    }
+    let local_m = plan.tile_m / cta_group;
+    if local_m != 64 && local_m != 128 {
+        return None;
+    }
+    let layout_b = super::plan::blackwell_is_layout_b(exec_family, plan.tile_m, cta_group);
+    let ep_rows = if layout_b { 128 } else { local_m };
+    let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+    let out_row_bytes = u64::from(req.n).saturating_mul(2);
+    if ep_tile_n < 64
+        || !ep_tile_n.is_multiple_of(64)
+        || out_row_bytes < 128
+        || !out_row_bytes.is_multiple_of(16)
+    {
+        return None;
+    }
+    Some((ep_rows, ep_rows.saturating_mul(128)))
+}
+
+/// Expands `plan.smem_bytes` in place within already-free occupancy-preserving SMEM slack to hold
+/// a full-cache-line `128 B` (`64`-column) warp-local epilogue box for plain unhooked `Bf16`/`F16`
+/// Blackwell `GroupedGmm`, preserving `blackwell_gmm_uses_prefix` and resident CTA occupancy.
+pub(crate) fn blackwell_gmm_expand_epilogue_smem(
+    plan: &mut GemmLaunchPlan,
+    req: GemmPlanRequest,
+    has_elem_ops: bool,
+    facts: NvidiaTargetFacts,
+) -> bool {
+    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let Some((_, ep_128_bytes)) = blackwell_gmm_ep128_dims(req, *plan, cta_group, has_elem_ops) else {
+        return false;
+    };
+    let Some(base_smem) = plan
+        .stage_stride_bytes
+        .checked_mul(plan.stages)
+        .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
+    else {
+        return false;
+    };
+    let resident = (plan.active_ctas / facts.multiprocessors.max(1)).max(1);
+    let per_cta_cap = if resident <= 1 {
+        facts.max_smem_bytes
+    } else {
+        (facts.smem_per_sm / resident)
+            .saturating_sub(facts.reserved_smem_per_cta)
+            .min(facts.max_smem_bytes)
+    };
+    let orig_uses_prefix = super::plan::blackwell_gmm_uses_prefix(req, *plan);
+    if req.groups > 1 && !orig_uses_prefix {
+        return false;
+    }
+    let free_slack = per_cta_cap.saturating_sub(base_smem);
+    let pfx_bytes = if orig_uses_prefix {
+        super::plan::blackwell_gmm_prefix_smem_bytes(req, plan.exec_family(), free_slack)
+    } else {
+        0
+    };
+    if orig_uses_prefix && pfx_bytes == 0 {
+        return false;
+    }
+    let Some(need_total) = base_smem
+        .checked_add(ep_128_bytes)
+        .and_then(|v| v.checked_add(pfx_bytes))
+    else {
+        return false;
+    };
+    if need_total <= per_cta_cap && need_total > plan.smem_bytes {
+        plan.smem_bytes = need_total;
+        return true;
+    }
+    false
+}
+
+/// Single owner for the non-TMA Blackwell warp-local coalesced SMEM epilogue box `(row_bytes, bufs,
+/// smem_bytes)` shared by `blackwell_tcgen05_drain_chunk`, `build_ws_tcgen05_kernel`, and `cost.rs`.
+pub(crate) fn blackwell_lsu_epilogue_smem_box(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    cta_group: u32,
+    has_elem_ops: bool,
+    avail_smem: u32,
+) -> (u32, u32, u32) {
+    if let Some((_, ep_128_bytes)) = blackwell_gmm_ep128_dims(req, plan, cta_group, has_elem_ops) {
+        let pfx_bytes = if super::plan::blackwell_gmm_uses_prefix(req, plan) {
+            super::plan::blackwell_gmm_prefix_smem_bytes(req, plan.exec_family(), avail_smem)
+        } else {
+            0
+        };
+        if ep_128_bytes.saturating_add(pfx_bytes) <= avail_smem {
+            return (128, 1, ep_128_bytes);
+        }
+    }
+    blackwell_epilogue_smem_box(
+        req,
+        plan.exec_family(),
+        plan.tile_m,
+        plan.tile_n,
+        cta_group,
+        plan.splits,
+        avail_smem,
+        false,
+    )
+}
+
 /// Single owner for the Blackwell `tcgen05` epilogue drain chunk width (shared by
 /// `persistent::blackwell_tma_epilogue` and `emit_ws_tcgen05_epilogue`).
 pub(crate) fn blackwell_tcgen05_drain_chunk(
@@ -1396,16 +1559,20 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
             .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
             .and_then(|base| plan.smem_bytes.checked_sub(base))
     {
-        super::plan::blackwell_epilogue_smem_box(
-            req,
-            plan.exec_family(),
-            plan.tile_m,
-            plan.tile_n,
-            cta_group,
-            plan.splits,
-            slack,
-            allow_tma,
-        )
+        if allow_tma {
+            super::plan::blackwell_epilogue_smem_box(
+                req,
+                plan.exec_family(),
+                plan.tile_m,
+                plan.tile_n,
+                cta_group,
+                plan.splits,
+                slack,
+                true,
+            )
+        } else {
+            blackwell_lsu_epilogue_smem_box(req, plan, cta_group, has_elem_ops, slack)
+        }
         .0
     } else {
         0
@@ -3145,7 +3312,18 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 tag,
             );
         }
-        store_kept(body, hooked, element.stored, regs.len() as u32, tag);
+        store_kept(
+            body,
+            hooked,
+            smem_ep,
+            local_m,
+            layout_b,
+            element.stored,
+            row_lim_reg,
+            is_scattered,
+            regs.len() as u32,
+            tag,
+        );
     };
 
     let emit_gated_chunk = |body: &mut Vec<String>, col_base: &str, base_off: u32, w: u32, tag: &str| {
@@ -3247,7 +3425,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body, &regs, GemmOutputDType::MxFp8, req.tiled_scales, req.accurate,
                 "%rd_out", "%rd_os", None, element.stored, "%r_gcol", "%r_ldo",
             );
-            store_kept(body, hooked, element.stored, 32, &format!("Q{cc}"));
+            store_kept(body, hooked, None, local_m, layout_b, element.stored, row_lim_reg, is_scattered, 32, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
         }
     } else if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !is_swiglu {
@@ -3281,7 +3459,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body, &regs, GemmOutputDType::NvFp4, req.tiled_scales, req.accurate,
                 "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
             );
-            store_kept(body, hooked, element.stored, 16, &format!("Q{cc}"));
+            store_kept(body, hooked, None, local_m, layout_b, element.stored, row_lim_reg, is_scattered, 16, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
         }
     } else if is_swiglu && req.output_dtype.is_block_quant() {
@@ -3303,7 +3481,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body, &gate_regs, req.output_dtype, req.tiled_scales, req.accurate,
                 "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
             );
-            store_kept(body, hooked, element.stored, blk_elems, "SWQ");
+            store_kept(body, hooked, None, local_m, layout_b, element.stored, row_lim_reg, is_scattered, blk_elems, "SWQ");
             body.push("L_EPSWQ_SKIP:".into());
             if dynamic {
                 body.push(format!("add.u32 %r_ch_off, %r_ch_off, {blk_elems};"));
@@ -3335,7 +3513,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                         body, &regs, req.output_dtype, req.tiled_scales, req.accurate,
                         "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
                     );
-                    store_kept(body, hooked, element.stored, blk_elems, &format!("SWQ_{p}_{b}"));
+                    store_kept(body, hooked, None, local_m, layout_b, element.stored, row_lim_reg, is_scattered, blk_elems, &format!("SWQ_{p}_{b}"));
                     body.push(format!("L_EPSWQ_{p}_{b}:"));
                 }
             }
@@ -4361,16 +4539,21 @@ fn build_ws_tcgen05_kernel(
     let gathered_rows_off = (raw_bars_off + staging.bar_bytes()).next_multiple_of(16);
     let base_smem_off = stage_stride * stages + gemm_stage_trailer_bytes(stages);
     let ep_slack = plan.smem_bytes.saturating_sub(base_smem_off);
-    let (ep_row_bytes, _, ep_smem_need) = blackwell_epilogue_smem_box(
-        req,
-        plan.family,
-        plan.tile_m,
-        plan.tile_n,
-        cta_group,
-        splits,
-        ep_slack,
-        cfg.tma_ep.is_some(),
-    );
+    let has_elem_ops = cfg.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some();
+    let (ep_row_bytes, _, ep_smem_need) = if cfg.tma_ep.is_some() {
+        blackwell_epilogue_smem_box(
+            req,
+            plan.family,
+            plan.tile_m,
+            plan.tile_n,
+            cta_group,
+            splits,
+            ep_slack,
+            true,
+        )
+    } else {
+        blackwell_lsu_epilogue_smem_box(req, plan, cta_group, has_elem_ops, ep_slack)
+    };
     let smem_ep = (cfg.tma_ep.is_none() && ep_row_bytes > 0 && ep_smem_need > 0).then_some(BlackwellWarpSmem {
         off: base_smem_off,
         row_bytes: ep_row_bytes,
