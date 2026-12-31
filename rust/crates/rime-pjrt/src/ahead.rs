@@ -94,21 +94,32 @@ pub(crate) fn share(
     }
     uses.add_link_edges();
     let mut overlap_pinned = Vec::new();
+    let mut overlap_applied = false;
     if let Some((order, pinned)) =
         overlap_compute_with_exchanges(steps, &is_own, &uses, &takes, workspace_budget)
     {
         apply_order(steps, &mut takes, &mut uses, &order);
         overlap_pinned = pinned;
+        overlap_applied = true;
     }
     let pre_ws = WorkspaceTracks::build(steps.len(), &is_own, &uses);
     let pre_times_peak = pre_ws.peak_live(0..steps.len(), &pre_ws.freed_static);
     let allowed_final_peak = workspace_budget.map_or(u64::MAX, |limit| pre_times_peak.max(limit));
-    let candidate_times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned);
-    let candidate_order = candidate_times.order();
-    let keeps_deps = is_topological(&uses.waits, &candidate_order);
-    let keeps_peak = workspace_budget.is_none()
-        || peak_for_order(steps.len(), &is_own, &uses, &candidate_order) <= allowed_final_peak;
-    let (mut order, times) = if keeps_deps && keeps_peak {
+    let mut candidate_times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, false);
+    let mut candidate_order = candidate_times.order(&uses.waits);
+    let fits_peak = |order: &[usize]| {
+        !overlap_applied
+            || workspace_budget.is_none()
+            || peak_for_order(steps.len(), &is_own, &uses, order) <= allowed_final_peak
+    };
+    if !fits_peak(&candidate_order) {
+        // Keep non-early exchanges at their budget-checked compute slot so `Times::of` cannot
+        // pull an exchange back ahead of a workspace-releasing step while still preserving
+        // `early` buffer sharing for just-in-time prefetches.
+        candidate_times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, true);
+        candidate_order = candidate_times.order(&uses.waits);
+    }
+    let (mut order, times) = if fits_peak(&candidate_order) {
         (candidate_order, candidate_times)
     } else {
         ((0..steps.len()).collect(), Times::in_order(steps, &uses, &takes))
@@ -196,7 +207,7 @@ pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds
     let is_own = |tensor: &usize| matches!(memory[*tensor], Memory::Workspace { .. });
     let accesses = Uses::of(steps, tensors);
     let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
-    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, &takes, &[]);
+    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, &takes, &[], false);
     let wrote = |tensor: &usize| accesses.wrote(*tensor);
     let mut all = Vec::new();
     for made in (0..steps.len()).filter(|nth| early[*nth]) {
@@ -727,6 +738,32 @@ fn loop_ranks(step: &Step, out: &mut BTreeSet<u32>) {
     }
 }
 
+/// Marks single-write workspace steps whose sole dependents in the DAG are `target_exchanges`
+/// (or other marked prefetch producers), e.g. NCCL registration copies and weight casts.
+fn exchange_prefetch_producers(
+    steps: &[Step],
+    is_own: &dyn Fn(&usize) -> bool,
+    accesses: &Uses<'_>,
+    is_exchange: &[bool],
+    target_exchanges: &[bool],
+    succs: &[Vec<usize>],
+) -> Vec<bool> {
+    let n = steps.len();
+    let mut prefetch_only = vec![false; n];
+    for nth in (0..n).rev() {
+        if is_exchange[nth] || is_schedule_fence(&steps[nth]) || succs[nth].is_empty() {
+            continue;
+        }
+        let own_writes = steps[nth].writes.iter().all(|t| {
+            is_own(t) && accesses.wrote(*t).len() == 1 && !accesses.read(*t).contains(&nth)
+        });
+        if own_writes && succs[nth].iter().all(|&s| target_exchanges[s] || prefetch_only[s]) {
+            prefetch_only[nth] = true;
+        }
+    }
+    prefetch_only
+}
+
 /// Orders independent collectives (and their private prefetch producers such as weight casts) in
 /// Earliest-Deadline-First order using true data dependencies alone, eliminating head-of-line
 /// blocking where future-layer `AllGather`s stall urgent small collectives on the same rank link.
@@ -753,26 +790,10 @@ fn order_exchanges(
         }
     }
 
-    // Steps that solely feed collectives (e.g. f32 -> bf16 weight casts) float with their
-    // consumer collective instead of pinning compute time or holding buffers prematurely.
-    let mut prefetch_only = vec![false; n];
-    for nth in (0..n).rev() {
-        if is_exchange[nth]
-            || matches!(
-                steps[nth].action,
-                Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) | Action::Barrier
-            )
-            || succs[nth].is_empty()
-        {
-            continue;
-        }
-        let own_writes = steps[nth].writes.iter().all(|t| {
-            is_own(t) && accesses.wrote(*t).len() == 1 && !accesses.read(*t).contains(&nth)
-        });
-        if own_writes && succs[nth].iter().all(|&s| is_exchange[s] || prefetch_only[s]) {
-            prefetch_only[nth] = true;
-        }
-    }
+    // Steps that solely feed collectives (e.g. NCCL registration copies and weight casts) float
+    // with their consumer collective instead of pinning compute time or holding buffers early.
+    let prefetch_only =
+        exchange_prefetch_producers(steps, is_own, accesses, &is_exchange, &is_exchange, &succs);
 
     // Approximate compute stream timeline for non-prefetch compute steps, keeping their order.
     let mut comp_start = vec![0.0f64; n];
@@ -1002,14 +1023,6 @@ fn peak_for_order(
     peak
 }
 
-fn is_topological(waits: &[Vec<usize>], order: &[usize]) -> bool {
-    let mut pos = vec![0usize; order.len()];
-    for (p, &nth) in order.iter().enumerate() {
-        pos[nth] = p;
-    }
-    waits.iter().enumerate().all(|(nth, deps)| deps.iter().all(|&b| pos[b] < pos[nth]))
-}
-
 /// Overlaps independent compute steps with in-flight collectives inside a monolithic `CUgraphExec`
 /// under `Step::serial_compute()`:
 /// 1. Pulls ready collective producer chains ahead of unrelated compute so collectives launch early.
@@ -1017,9 +1030,12 @@ fn is_topological(waits: &[Vec<usize>], order: &[usize]) -> bool {
 ///    fills that stall shadow with ready independent compute (e.g., backward `dW` or MoE shared
 ///    experts while `AllReduce`/`RaggedAllToAll` runs).
 ///
-/// Global collective link order (`uses.add_link_edges()`) and control/host/barrier epoch fences
-/// (`uses.add_fence_edges(...)`) remain strictly unchanged across all ranks (zero deadlock risk),
-/// and peak workspace memory never exceeds `baseline_peak.max(workspace_budget)`.
+/// Just-in-time `early` prefetch chains (`early` exchanges and their private producers such as
+/// NCCL registration copies) are left for `Times::of` so FSDP weight prefetches keep their
+/// bounded double-buffered reuse instead of hoisting all layers to step 0. Global collective link
+/// order (`uses.add_link_edges()`) and control/host/barrier epoch fences remain strictly unchanged
+/// across all ranks (zero deadlock risk), and peak workspace memory never exceeds
+/// `baseline_peak.max(workspace_budget)`.
 fn overlap_compute_with_exchanges(
     steps: &[Step],
     is_own: &dyn Fn(&usize) -> bool,
@@ -1051,7 +1067,15 @@ fn overlap_compute_with_exchanges(
         }
     }
 
-    // Earliest collective reachable within the same fence-free epoch.
+    let early = Times::early_flags(steps, is_own, accesses, takes, &[]);
+    let early_exchanges: Vec<bool> = (0..n).map(|i| early[i] && is_exchange[i]).collect();
+    let early_producers =
+        exchange_prefetch_producers(steps, is_own, accesses, &is_exchange, &early_exchanges, &succs);
+    let is_early_prefetch: Vec<bool> = (0..n)
+        .map(|i| early_exchanges[i] || (early[i] && early_producers[i]))
+        .collect();
+
+    // Earliest non-early collective reachable within the same fence-free epoch.
     let mut feeds_exchange: Vec<Option<usize>> = vec![None; n];
     for nth in (0..n).rev() {
         if is_schedule_fence(&steps[nth]) {
@@ -1062,7 +1086,11 @@ fn overlap_compute_with_exchanges(
             if is_schedule_fence(&steps[s]) {
                 continue;
             }
-            let cand = if is_exchange[s] { Some(s) } else { feeds_exchange[s] };
+            let cand = if is_exchange[s] && !is_early_prefetch[s] {
+                Some(s)
+            } else {
+                feeds_exchange[s]
+            };
             best = match (best, cand) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -1097,11 +1125,11 @@ fn overlap_compute_with_exchanges(
     let mut new_peak = 0u64;
 
     while order.len() < n {
-        let nth = if let Some(ex) = ready_exchanges
-            .first()
-            .copied()
-            .filter(|&e| live.saturating_add(ws.alloc[e]) <= allowed_peak || ready_compute.is_empty())
-        {
+        let next_non_prefetch = ready_compute.iter().copied().find(|&i| !is_early_prefetch[i]);
+        let nth = if let Some(ex) = ready_exchanges.iter().copied().find(|&e| {
+            let allow_order = !is_early_prefetch[e] || next_non_prefetch.is_none_or(|c| e < c);
+            allow_order && (live.saturating_add(ws.alloc[e]) <= allowed_peak || ready_compute.is_empty())
+        }) {
             ready_exchanges.remove(&ex);
             let dep_ready = waits[ex].iter().map(|&b| end_time[b]).fold(0.0f64, f64::max);
             let link_ready = accesses.links[ex]
@@ -1124,7 +1152,8 @@ fn overlap_compute_with_exchanges(
                 .iter()
                 .copied()
                 .filter(|&i| {
-                    feeds_exchange[i].is_some()
+                    !is_early_prefetch[i]
+                        && feeds_exchange[i].is_some()
                         && data_ready(i) <= compute_clock + 1e-12
                         && fits_peak(i)
                 })
@@ -1141,7 +1170,9 @@ fn overlap_compute_with_exchanges(
                 && let Some(fill) = ready_compute
                     .iter()
                     .copied()
-                    .filter(|&i| data_ready(i) <= compute_clock + 1e-12 && fits_peak(i))
+                    .filter(|&i| {
+                        !is_early_prefetch[i] && data_ready(i) <= compute_clock + 1e-12 && fits_peak(i)
+                    })
                     .min_by_key(|&i| {
                         (
                             live.saturating_add(ws.alloc[i]) > baseline_peak,
@@ -1157,15 +1188,16 @@ fn overlap_compute_with_exchanges(
                 ready_compute
                     .iter()
                     .copied()
+                    .filter(|&i| !is_early_prefetch[i] && fits_peak(i))
                     .min_by_key(|&i| (OrdF64(data_ready(i)), feeds_exchange[i].unwrap_or(usize::MAX), i))
-                    .expect("non-empty ready_compute")
+                    .unwrap_or(head)
             };
             ready_compute.remove(&chosen);
             let start = compute_clock.max(data_ready(chosen));
             let finish = start + takes[chosen];
             end_time[chosen] = finish;
             compute_clock = finish;
-            if start < max_comm_end - 1e-12 {
+            if !is_early_prefetch[chosen] && start < max_comm_end - 1e-12 {
                 overlapped[order.len()] = true;
             }
             chosen
@@ -1214,13 +1246,13 @@ impl Times {
         Self { early: vec![false; steps.len()], begins, ends }
     }
 
-    fn of(
+    fn early_flags(
         steps: &[Step],
         is_own: &dyn Fn(&usize) -> bool,
         accesses: &Uses<'_>,
         takes: &[f64],
         overlap_pinned: &[bool],
-    ) -> Self {
+    ) -> Vec<bool> {
         let waits = &accesses.waits;
         let wrote = |tensor: &usize| accesses.wrote(*tensor);
         // How much later each could begin than what it waits for lets it, if all that waits for nothing went on at once, and
@@ -1245,6 +1277,19 @@ impl Times {
                 && step.writes.iter().all(made)
                 && step.reads.iter().all(|tensor| wrote(tensor).iter().filter(|by| **by < nth).all(|by| early[*by]));
         }
+        early
+    }
+
+    fn of(
+        steps: &[Step],
+        is_own: &dyn Fn(&usize) -> bool,
+        accesses: &Uses<'_>,
+        takes: &[f64],
+        overlap_pinned: &[bool],
+        anchor_non_early_exchanges: bool,
+    ) -> Self {
+        let waits = &accesses.waits;
+        let early = Self::early_flags(steps, is_own, accesses, takes, overlap_pinned);
 
         // Intersecting groups already have a wait. Two disjoint groups
         // can start at the same time as each other and a compute kernel.
@@ -1253,11 +1298,11 @@ impl Times {
         let (mut begins, mut ends) = (vec![0.0f64; steps.len()], vec![0.0f64; steps.len()]);
         let mut compute = 0.0f64;
         for nth in 0..steps.len() {
-            let beside = is_exchange[nth] || is_beside(nth);
+            let beside = (is_exchange[nth] && (!anchor_non_early_exchanges || early[nth])) || is_beside(nth);
             let first = if beside { 0.0 } else { compute };
             begins[nth] = waits[nth].iter().fold(first, |ready, by| ready.max(ends[*by]));
             ends[nth] = begins[nth] + takes[nth];
-            if !beside {
+            if !is_exchange[nth] && !is_beside(nth) {
                 compute = ends[nth];
             }
         }
@@ -1288,11 +1333,36 @@ impl Times {
         Self { early, begins, ends }
     }
 
-    /// The steps in the order in which they begin, which is one that the program allows: what is early waits only for what
-    /// is too, and goes before the others that begin with it.
-    fn order(&self) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.early.len()).collect();
-        order.sort_by(|a, b| self.begins[*a].total_cmp(&self.begins[*b]).then(self.early[*b].cmp(&self.early[*a])));
+    /// Topological order keyed by `(begins, !early, idx)`, guaranteeing every `waits` edge holds
+    /// even when a zero-duration fence (such as `Action::Barrier`) ties with an `early` successor.
+    fn order(&self, waits: &[Vec<usize>]) -> Vec<usize> {
+        let n = self.early.len();
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indeg = vec![0usize; n];
+        for (nth, deps) in waits.iter().enumerate() {
+            indeg[nth] = deps.len();
+            for &b in deps {
+                succs[b].push(nth);
+            }
+        }
+        let key_of = |i: usize| (OrdF64(self.begins[i]), !self.early[i], i);
+        let mut ready: BinaryHeap<Reverse<(OrdF64, bool, usize)>> = BinaryHeap::new();
+        for (nth, &deg) in indeg.iter().enumerate() {
+            if deg == 0 {
+                ready.push(Reverse(key_of(nth)));
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        while let Some(Reverse((_, _, nth))) = ready.pop() {
+            order.push(nth);
+            for &s in &succs[nth] {
+                indeg[s] -= 1;
+                if indeg[s] == 0 {
+                    ready.push(Reverse(key_of(s)));
+                }
+            }
+        }
+        debug_assert_eq!(order.len(), n);
         order
     }
 }
@@ -1407,7 +1477,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
     let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
     let uses = Uses::of(&steps, &tensors);
     let takes: Vec<f64> = steps.iter().map(|step| seconds(step, &tensors, &speeds)).collect();
-    let times = Times::of(&steps, &|_| false, &uses, &takes, &[]);
+    let times = Times::of(&steps, &|_| false, &uses, &takes, &[], false);
     assert_eq!(times.begins[0], times.begins[1]);
     assert!(times.begins[2] >= times.ends[0] && times.begins[2] >= times.ends[1]);
     assert_eq!(exposed(&steps, &tensors, &speeds).0, times.ends[2]);
@@ -1494,9 +1564,10 @@ fn order_for_memory_prefers_smaller_alloc_spike_and_seconds_excludes_fill_inputs
 fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_cm02_seconds() {
     use std::sync::Arc;
     use crate::exchange::{Exchange, Kind};
-    use crate::kernel::{Found, Kernel, KernelCost};
+    use crate::fuse::tests::Maker;
+    use crate::kernel::{Found, Kernel};
     use crate::number::Element;
-    use crate::program::{Program, Shape, Space};
+    use crate::program::{Dot, Op, Shape, Space};
     use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
     let shape = Shape { element: Element::U8, dims: vec![4096] };
@@ -1510,16 +1581,8 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     };
     let mk_launch = |name: &str, est_s: f64, reads: Vec<usize>, writes: Vec<usize>| Step {
         action: Action::Launch(Arc::new(Kernel {
-            name: name.into(),
-            launches: Vec::new(),
-            scratch: Vec::new(),
-            products: 0.0,
-            turns: 0.0,
-            cost: KernelCost::default(),
-            updates: Vec::new(),
-            optional_updates: Vec::new(),
-            fill_inputs: Vec::new(),
             estimated_seconds: Some(est_s),
+            ..Kernel::empty(name)
         })),
         reads,
         writes,
@@ -1690,10 +1753,16 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         driver_ptx_major: 9,
         driver_ptx_minor: 0,
     };
-    let prog = Program::read(
-        b"module { func.func @main(%a: tensor<512x512xbf16>, %b: tensor<512x512xbf16>) -> tensor<512x512xbf16> { %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<512x512xbf16>, tensor<512x512xbf16>) -> tensor<512x512xbf16> return %0 : tensor<512x512xbf16> } }",
-    )
-    .expect("parse bf16 dot program");
+    let mut maker = Maker::new(1);
+    let a = maker.param(Element::Bf16, &[512, 512]);
+    let b = maker.param(Element::Bf16, &[512, 512]);
+    let out = maker.op(
+        0,
+        Op::Dot(Dot { contract: vec![(1, 0)], ..Dot::default() }),
+        &[a, b],
+        (Element::Bf16, &[512, 512]),
+    );
+    let prog = maker.returns(&[out]);
     let dot = &prog.bodies[prog.main().body].nodes[0];
     let found = Kernel::for_node(&prog, dot, (&b200, false), &crate::kernel::Kernels::default())
         .expect("plan B200 bf16 GEMM");
@@ -1811,5 +1880,93 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         nws.peak_live(0..nsteps.len(), &nws.freed_static),
         4096,
         "final workspace peak must remain 4 KiB under workspace_budget = Some(0)"
+    );
+
+    // 7. Mixed FSDP registration-copy prefetch chain (`Copy_k -> AllGather_k -> L_k`) +
+    //    trailing data-dependent AllReduce (`Grad -> AR -> Out`) with sibling `dW`:
+    //    `Copy_1..7` and `AG_1..7` stay just-in-time (not hoisted or pinned by overlap) so the
+    //    8 gathered weight buffers share into <= 4 workspace tensors while `dW` still overlaps `AR`.
+    let gather_shape = Shape { element: Element::U8, dims: vec![64 * 1024] };
+    let mut pt = vec![mk_sized(4096, false)]; // 0: initial activation x_0
+    let mut psteps = Vec::new();
+    let mut cur_x = 0usize;
+    let ag_comm_s = speeds.start + (64.0 * 1024.0) / speeds.link_rate(&[vec![0, 1]]);
+    for layer in 0..8usize {
+        let shard = pt.len();
+        pt.push(mk_sized(16 * 1024, false));
+        let reg = pt.len();
+        pt.push(mk_sized(16 * 1024, true));
+        let full_w = pt.len();
+        pt.push(mk_sized(64 * 1024, true));
+        let next_x = pt.len();
+        pt.push(mk_sized(4096, true));
+        psteps.push(Step {
+            action: Action::Copy,
+            reads: vec![shard],
+            writes: vec![reg],
+            definitions: Vec::new(),
+            assembling: Vec::new(),
+            recomputed: false,
+        });
+        psteps.push(Step {
+            action: Action::Exchange(
+                Exchange { kind: Kind::AllGather { dim: 0 }, groups: vec![vec![0, 1]] },
+                vec![gather_shape.clone()],
+            ),
+            reads: vec![reg],
+            writes: vec![full_w],
+            definitions: Vec::new(),
+            assembling: Vec::new(),
+            recomputed: false,
+        });
+        psteps.push(mk_launch(&format!("L{layer}"), ag_comm_s * 10.0, vec![cur_x, full_w], vec![next_x]));
+        cur_x = next_x;
+    }
+    let g_ws = pt.len();
+    pt.push(mk_sized(4096, true));
+    let ar_ws = pt.len();
+    pt.push(mk_sized(4096, true));
+    let out_ext = pt.len();
+    pt.push(mk_sized(4096, false));
+    let dw_ext = pt.len();
+    pt.push(mk_sized(4096, false));
+    psteps.push(mk_launch("Grad", small_s, vec![cur_x], vec![g_ws]));
+    psteps.push(mk_allreduce(g_ws, ar_ws));
+    psteps.push(mk_launch("Out", small_s, vec![ar_ws], vec![out_ext]));
+    psteps.push(mk_launch("dW", shadow_s, vec![cur_x], vec![dw_ext]));
+    let mut pm: Vec<Memory> = pt
+        .iter()
+        .map(|t| {
+            if t.in_workspace {
+                let bytes = t.shape.bytes() as u64;
+                Memory::Workspace { bytes, least: bytes }
+            } else {
+                Memory::Elsewhere
+            }
+        })
+        .collect();
+    share(&mut psteps, None, &mut pt, &mut pm, &speeds, None);
+    let ag_tensors: BTreeSet<usize> = psteps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::AllGather { .. })))
+        .flat_map(|s| s.writes.iter().copied())
+        .collect();
+    assert!(
+        ag_tensors.len() <= 4,
+        "FSDP registration-copy prefetches must share weight buffers (<= 4 tensors), got {}",
+        ag_tensors.len()
+    );
+    let tail_names: Vec<&str> = psteps
+        .iter()
+        .filter_map(|s| match &s.action {
+            Action::Launch(k) if matches!(k.name.as_str(), "Grad" | "Out" | "dW") => Some(k.name.as_str()),
+            Action::Exchange(w, _) if matches!(w.kind, Kind::AllReduce(_)) => Some("AR"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tail_names,
+        vec!["Grad", "AR", "dW", "Out"],
+        "sibling dW must still overlap trailing AllReduce alongside FSDP prefetches"
     );
 }

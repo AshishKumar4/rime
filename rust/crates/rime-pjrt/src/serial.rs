@@ -36,7 +36,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 25;
+const FORMAT: u32 = 26;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -569,34 +569,9 @@ impl Serial for Arc<Kernel> {
 }
 
 fields!(KernelCost { hardware_flops, model_flops, bounded, exact_group, unknown_work, folded_provenance });
-impl Serial for Kernel {
-    fn put(&self, out: &mut Writer) -> Result<(), Error> {
-        self.name.put(out)?;
-        self.launches.put(out)?;
-        self.scratch.put(out)?;
-        self.products.put(out)?;
-        self.turns.put(out)?;
-        self.cost.put(out)?;
-        self.updates.put(out)?;
-        self.optional_updates.put(out)?;
-        self.fill_inputs.put(out)
-    }
-
-    fn take(from: &mut Reader<'_>, _: &str) -> Result<Self, Error> {
-        Ok(Self {
-            name: from.field("name")?,
-            launches: from.field("launches")?,
-            scratch: from.field("scratch")?,
-            products: from.field("products")?,
-            turns: from.field("turns")?,
-            cost: from.field("cost")?,
-            updates: from.field("updates")?,
-            optional_updates: from.field("optional_updates")?,
-            fill_inputs: from.field("fill_inputs")?,
-            estimated_seconds: None,
-        })
-    }
-}
+fields!(Kernel {
+    name, launches, scratch, products, turns, cost, updates, optional_updates, fill_inputs, estimated_seconds,
+});
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
 fields!(Code { symbol, target, ptx, abi, turns, repeatable });
 fields!(BufferContract { dtype, rank, dims });
