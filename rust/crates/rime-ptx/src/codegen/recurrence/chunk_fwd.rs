@@ -4843,6 +4843,36 @@ mod tests {
         let b300_b1_k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_b1, sm103).unwrap();
         assert_eq!(b300_b1_k.smem_bytes, 123_904);
 
+        // TF32 (`Sm89` native F32 and mixed-IO `whole` F16 accurate) drops the unused 1024 B
+        // mbarrier header and lays `Q` right after 256 B `PerHead` `g`, preserving 2 CTAs/SM on
+        // tight `Sm89` shapes and zero idle SMEM bytes under `live-buffers`.
+        let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
+        let mut sm89_f32 = h_spec(TargetSm::Sm89, DecayKind::PerHead, 64, 64, 32);
+        sm89_f32.io_dtype = ReductionIoDType::F32;
+        sm89_f32.req.dtype = MmaDType::Tf32;
+        sm89_f32.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
+        sm89_f32.req.delta_rule = false;
+        sm89_f32.req.has_state_in = false;
+        sm89_f32.req.requested_value_block = 32;
+        sm89_f32.requested_chunks = 1;
+        let sm89_f32_k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(sm89_f32, sm89).unwrap();
+        assert!(
+            sm89.smem_per_sm / (sm89_f32_k.smem_bytes + sm89.reserved_smem_per_cta) >= 2,
+            "compact TF32 PerHead cbwd_dqdh must fit 2 CTAs/SM on Sm89 (got {} B)",
+            sm89_f32_k.smem_bytes
+        );
+        for sm in [TargetSm::Sm89, TargetSm::Sm90a] {
+            let f = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let mut whole_f16 = h_spec(sm, DecayKind::PerHead, 128, 64, 64);
+            whole_f16.io_dtype = ReductionIoDType::F16;
+            whole_f16.req.dtype = MmaDType::Tf32;
+            whole_f16.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
+            whole_f16.req.has_state_in = false;
+            whole_f16.req.accurate = true;
+            let k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(whole_f16, f).unwrap();
+            assert!(k.smem_bytes <= f.max_smem_bytes);
+        }
+
         // The reverse walk keeps the fp32 state in the registers of its products and packs
         // single-column per-head `g` inside the 1024 B header.
         assert_eq!(reverse.smem_bytes, current.total_bytes - (current.dh_16_off - current.dh_f32_off) - 1024);
