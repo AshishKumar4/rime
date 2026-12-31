@@ -1009,10 +1009,22 @@ fn parse_op_attachments(
             "drain_store" => TileOpAttachment::Drain(DrainMode::Store),
             "drain_reduce_add" => TileOpAttachment::Drain(DrainMode::ReduceAdd),
             "drain_release_before_store" => TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore),
-            "product" => TileOpAttachment::Product {
-                transpose_lhs: opt_or(d, "transpose_lhs", false)?,
-                transpose_rhs: opt_or(d, "transpose_rhs", false)?,
-            },
+            "product" | "product_accum" => {
+                let transpose_lhs = opt_or(d, "transpose_lhs", false)?;
+                let transpose_rhs = opt_or(d, "transpose_rhs", false)?;
+                let accumulate_after_first = opt_or(d, "accumulate_after_first", false)?;
+                let defer_wait = opt_or(d, "defer_wait", false)?;
+                if kind == "product_accum" || accumulate_after_first || defer_wait {
+                    TileOpAttachment::ProductAccum {
+                        transpose_lhs,
+                        transpose_rhs,
+                        accumulate_after_first,
+                        defer_wait,
+                    }
+                } else {
+                    TileOpAttachment::Product { transpose_lhs, transpose_rhs }
+                }
+            }
             "softmax_bwd_accum_d" => {
                 let scale: f32 = req(d, "scale")?.extract()?;
                 let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
@@ -1080,6 +1092,7 @@ fn parse_op_attachments(
             "hook" => TileOpAttachment::Hook {
                 program_canonical: req(d, "program")?.extract()?,
             },
+            "zero_masked_rows" => TileOpAttachment::ZeroMaskedRows,
             other => return Err(val_err(format!("unknown TileOpAttachment kind {other:?}"))),
         };
         out.insert(op_idx, att);

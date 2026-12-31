@@ -99,6 +99,7 @@ structure Program where
 @[rime_discriminant isize]
 inductive ranks.Turns where
 | Count : Std.U32 → ranks.Turns
+| If : Std.Usize → ranks.Turns
 | While : Std.Usize → Std.Usize → ranks.Turns
 
 /-- [rime_graph::ranks::Reduction]

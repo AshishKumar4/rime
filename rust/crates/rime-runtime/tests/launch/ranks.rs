@@ -829,6 +829,62 @@ fn loops_that_ranks_could_leave_apart_are_refused() {
         [rank.read(&turns), rank.read(&flag)]
     });
     assert_eq!(found, [[vec![1 << 3], vec![0]], [vec![1 << 3], vec![0]]]);
+
+    // Collective `if_nonzero` (one-shot `Turns::If`):
+    // 1. Ordinary one-shot collective inside `if_nonzero` needs NO selector rewrite inside its body
+    //    and runs cleanly on both nonzero (body runs once) and zero (body skipped) flags.
+    driver.set(b"stand_in_reach_out", 0);
+    for (flag_init, want_out) in [(1u32, 2u32), (0u32, 1u32)] {
+        let res = on_ranks(2, |mut rank| {
+            let world = rank.world();
+            let [src, flag, val] = [flag_init, 0, 1].map(|w| rank.words(&[w]));
+            let mut step = Step::new();
+            let [src_, flag_, val_] = [&src, &flag, &val].map(|t| step.tensor(t));
+            step.collective(&world, MAX, &[(src_, flag_)]).unwrap();
+            step.if_nonzero(flag_, |s| s.collective(&world, SUM, &[(val_, val_)]))
+                .unwrap();
+            let mut graph = rank.compile(step).unwrap();
+            rank.replay(&mut graph);
+            rank.read(&val)
+        });
+        assert_eq!(res, [vec![want_out], vec![want_out]], "flag_init={flag_init}");
+    }
+    // 2. Mixed control kinds: rank 0 uses `if_nonzero` (`Turns::If`) and rank 1 uses `repeat_while`
+    //    (`Turns::While`) over the same body (even with a body selector rewrite!) MUST disagree at
+    //    compile time instead of passing agreement and hanging on a second turn.
+    on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let [src, flag, val] = [1, 0, 1].map(|w| rank.words(&[w]));
+        let mut step = Step::new();
+        let [src_, flag_, val_] = [&src, &flag, &val].map(|t| step.tensor(t));
+        step.collective(&world, MAX, &[(src_, flag_)]).unwrap();
+        let body = |s: &mut Step| {
+            s.collective(&world, SUM, &[(val_, val_)])?;
+            s.collective(&world, MAX, &[(src_, flag_)])
+        };
+        if rank.number == 0 {
+            step.if_nonzero(flag_, body).unwrap();
+        } else {
+            step.repeat_while(flag_, body).unwrap();
+        }
+        let refused = rank.compile(step).map(drop);
+        assert!(
+            matches!(refused, Err(RuntimeError::Disagreement(Stuck { .. }))),
+            "mixed if_nonzero/repeat_while ranks must be rejected: {refused:?}"
+        );
+    });
+    // 3. One-shot `if_nonzero` with a private (non-all-reduced) flag containing a collective must
+    //    still be rejected with `OwnWord`.
+    on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let [flag, val] = [1, 1].map(|w| rank.words(&[w]));
+        let mut step = Step::new();
+        let [flag_, val_] = [&flag, &val].map(|t| step.tensor(t));
+        step.if_nonzero(flag_, |s| s.collective(&world, SUM, &[(val_, val_)]))
+            .unwrap();
+        let refused = rank.compile(step).map(drop);
+        assert!(matches!(refused, Err(RuntimeError::OwnWord)), "{refused:?}");
+    });
     assert_sound(&mut driver);
 }
 
@@ -1440,5 +1496,41 @@ fn uneven_subgroup_repeat_while_agrees_on_potential_host_cuts() {
         });
     }
     driver.set(b"stand_in_reach_out", 0);
+    assert_sound(&mut driver);
+}
+
+/// Stand-alone `Step::peer_permute` must intern its full `from[]` permutation in the collective
+/// schedule so matching ranks compile cleanly (even without a preceding NCCL `permute`) and
+/// ranks with mismatched `from[]` permutations are rejected by schedule agreement.
+#[test]
+fn peer_permute_interns_permutation_and_rejects_rank_mismatch() {
+    let mut driver = Driver::take();
+    // 1. Matching stand-alone `peer_permute` compiles cleanly with no preceding NCCL permute.
+    on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let src = rank.words(&[10 + rank.number as u32, 20 + rank.number as u32]);
+        let dst = rank.words(&[0, 0]);
+        let mut step = Step::new();
+        let (vs, vd) = (step.tensor(&src), step.tensor(&dst));
+        step.peer_permute(&world, &[Some(1), Some(0)], &[(vs, vd)]).unwrap();
+        let graph = rank.compile(step).unwrap();
+        assert!(!graph.waits_for_host());
+    });
+    // 2. Mismatched `from[]` across ranks must fail schedule verification (`RuntimeError::Ranks`).
+    on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let src = rank.words(&[1, 2]);
+        let dst = rank.words(&[0, 0]);
+        let mut step = Step::new();
+        let (vs, vd) = (step.tensor(&src), step.tensor(&dst));
+        let from = if rank.number == 0 {
+            [Some(1), Some(0)]
+        } else {
+            [Some(0), Some(1)]
+        };
+        step.peer_permute(&world, &from, &[(vs, vd)]).unwrap();
+        let res = rank.compile(step).map(drop);
+        assert!(matches!(res, Err(RuntimeError::Disagreement(_))), "rank {} expected Disagreement mismatch, got {res:?}", rank.number);
+    });
     assert_sound(&mut driver);
 }

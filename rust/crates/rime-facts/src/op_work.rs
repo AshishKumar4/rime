@@ -360,28 +360,12 @@ impl DtypeInfo {
         nan_codes: 0,
     };
 
-    pub const fn signed_int(bits: u16) -> Self {
+    /// The integers of `bits` bits, signed or not.
+    pub const fn integer(bits: u16, signed: bool) -> Self {
         Self {
             is_floating: false,
             is_integer: true,
-            is_signed: true,
-            is_bool: false,
-            itemsize: bits.div_ceil(8) as u8,
-            bits,
-            minexp: 0,
-            maxexp: 0,
-            nmant: 0,
-            negative_zero: false,
-            infinities: false,
-            nan_codes: 0,
-        }
-    }
-
-    pub const fn unsigned_int(bits: u16) -> Self {
-        Self {
-            is_floating: false,
-            is_integer: true,
-            is_signed: false,
+            is_signed: signed,
             is_bool: false,
             itemsize: bits.div_ceil(8) as u8,
             bits,
@@ -413,18 +397,18 @@ impl DtypeInfo {
             "float4_e2m1fn" => Some(Self::F4_E2M1FN),
             "complex64" => Some(Self::COMPLEX64),
             "complex128" => Some(Self::COMPLEX128),
-            "int2" => Some(Self::signed_int(2)),
-            "int4" => Some(Self::signed_int(4)),
-            "int8" => Some(Self::signed_int(8)),
-            "int16" => Some(Self::signed_int(16)),
-            "int32" => Some(Self::signed_int(32)),
-            "int64" => Some(Self::signed_int(64)),
-            "uint2" => Some(Self::unsigned_int(2)),
-            "uint4" => Some(Self::unsigned_int(4)),
-            "uint8" => Some(Self::unsigned_int(8)),
-            "uint16" => Some(Self::unsigned_int(16)),
-            "uint32" => Some(Self::unsigned_int(32)),
-            "uint64" => Some(Self::unsigned_int(64)),
+            "int2" => Some(Self::integer(2, true)),
+            "int4" => Some(Self::integer(4, true)),
+            "int8" => Some(Self::integer(8, true)),
+            "int16" => Some(Self::integer(16, true)),
+            "int32" => Some(Self::integer(32, true)),
+            "int64" => Some(Self::integer(64, true)),
+            "uint2" => Some(Self::integer(2, false)),
+            "uint4" => Some(Self::integer(4, false)),
+            "uint8" => Some(Self::integer(8, false)),
+            "uint16" => Some(Self::integer(16, false)),
+            "uint32" => Some(Self::integer(32, false)),
+            "uint64" => Some(Self::integer(64, false)),
             "float0" | "void" | "token" => Some(Self::OPAQUE),
             other if other.starts_with("key<") || other.starts_with("prng_key") => {
                 Some(Self::OPAQUE)
@@ -808,10 +792,6 @@ pub fn is_reduction_prim(name: &str) -> bool {
 
 pub fn is_special_prim(name: &str) -> bool {
     SPECIAL_PRIMS.contains(&name)
-}
-
-pub fn is_elementwise_prim(name: &str) -> bool {
-    is_operation_prim(name) || is_special_prim(name) || EXTRA_ELEMENTWISE_PRIMS.contains(&name)
 }
 
 pub fn is_free_prim(name: &str) -> bool {

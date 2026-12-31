@@ -10,8 +10,8 @@ use rime_schedule::tile_graph::{AttentionScoreConfig, TiledProgramReport, ViewTi
 
 use crate::layout::format_mlir_vector;
 use crate::mlir::{
-    TpuLowerError, emit_tpu_axis_offset, emit_tpu_load_f32_vec, emit_tpu_store_f32_vec,
-    is_smem_scalar_view,
+    TpuLowerError, emit_tpu_axis_offset, emit_tpu_load_f32_vec, emit_tpu_load_i32_vec,
+    emit_tpu_store_f32_vec, is_smem_scalar_view,
 };
 
 pub(crate) struct TpuCoordCtx<'a> {
@@ -319,19 +319,7 @@ fn emit_tpu_attention_logits_and_valid(
             }
         };
         if let Some((qsv, qsloc)) = inputs.q_start_v {
-            let qoff = if is_smem_scalar_view(qsv) {
-                let s = next_ssa("qs_s");
-                let b = next_ssa("qs_v");
-                let _ = writeln!(out, "{indent}{s} = memref.load {}[%c0] : {}", qsloc.0, qsloc.1);
-                let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : i32 to {i32_m_vty}");
-                b
-            } else {
-                let s = next_ssa("qs_l");
-                let b = next_ssa("qs_v");
-                let _ = writeln!(out, "{indent}{s} = vector.load {}[%c0] : {}, vector<1xi32>", qsloc.0, qsloc.1);
-                let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : vector<1xi32> to {i32_m_vty}");
-                b
-            };
+            let qoff = emit_tpu_load_i32_vec(out, indent, next_ssa, qsv, qsloc, m, "qs_v");
             let shifted = next_ssa("qpos1");
             let _ = writeln!(out, "{indent}{shifted} = arith.addi {q1}, {qoff} : {i32_m_vty}");
             q1 = shifted;
@@ -378,9 +366,9 @@ fn emit_tpu_attention_logits_and_valid(
         }
     }
 
-    if let (Some((_, qsloc)), Some((_, kvsloc))) = (inputs.q_seg_v, inputs.kv_seg_v) {
-        let qs = next_ssa("qseg");
-        let kvs = next_ssa("kvseg");
+    if let (Some((qsv, qsloc)), Some((kvsv, kvsloc))) = (inputs.q_seg_v, inputs.kv_seg_v) {
+        let qs = emit_tpu_load_i32_vec(out, indent, next_ssa, qsv, qsloc, m, "qseg");
+        let kvs = emit_tpu_load_i32_vec(out, indent, next_ssa, kvsv, kvsloc, n, "kvseg");
         let qs1 = next_ssa("qseg1");
         let qs2 = next_ssa("qseg2");
         let kvs2 = next_ssa("kvseg2");
@@ -388,8 +376,6 @@ fn emit_tpu_attention_logits_and_valid(
         let qnz = next_ssa("qseg_nz");
         let eq = next_ssa("seg_eq");
         let dok = next_ssa("doc_ok");
-        let _ = writeln!(out, "{indent}{qs} = vector.load {}[%c0] : {}, {i32_m_vty}", qsloc.0, qsloc.1);
-        let _ = writeln!(out, "{indent}{kvs} = vector.load {}[%c0] : {}, {i32_n_vty}", kvsloc.0, kvsloc.1);
         let _ = writeln!(out, "{indent}{qs1} = vector.shape_cast {qs} : {i32_m_vty} to {i32_m1_vty}");
         let _ = writeln!(out, "{indent}{qs2} = vector.broadcast {qs1} : {i32_m1_vty} to {i32_2d_vty}");
         let _ = writeln!(out, "{indent}{kvs2} = vector.broadcast {kvs} : {i32_n_vty} to {i32_2d_vty}");

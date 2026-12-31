@@ -9,240 +9,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use crate::catalog::target_by_sku;
+use crate::json::{self, JsonVal};
 use crate::{FactsError, ProvenanceKind};
-
-/// Minimal self-contained JSON DOM for `nvgpu-lean` facts files (zero extra crate dependencies).
-#[derive(Debug, Clone, PartialEq)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(BTreeMap<String, JsonVal>),
-}
-
-impl JsonVal {
-    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
-        match self {
-            Self::Obj(m) => Some(m),
-            _ => None,
-        }
-    }
-    fn as_arr(&self) -> Option<&[JsonVal]> {
-        match self {
-            Self::Arr(a) => Some(a),
-            _ => None,
-        }
-    }
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    text: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            text: input,
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
-                _ => break,
-            }
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonVal, FactsError> {
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(JsonVal::Str),
-            Some(b't') => self.expect_lit(b"true", JsonVal::Bool(true)),
-            Some(b'f') => self.expect_lit(b"false", JsonVal::Bool(false)),
-            Some(b'n') => self.expect_lit(b"null", JsonVal::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            other => Err(FactsError::InvalidJson(format!(
-                "unexpected byte {other:?} at offset {}",
-                self.pos
-            ))),
-        }
-    }
-
-    fn expect_lit(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, FactsError> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(FactsError::InvalidJson(format!(
-                "invalid literal at offset {}",
-                self.pos
-            )))
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, FactsError> {
-        self.skip_ws();
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err(FactsError::InvalidJson(format!(
-                "expected '\"' at offset {}",
-                self.pos
-            )));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            // What stands before a quote or a backslash, taken whole: either is a character of its own.
-            let start = self.pos;
-            while self.bytes.get(self.pos).is_some_and(|b| !matches!(b, b'"' | b'\\')) {
-                self.pos += 1;
-            }
-            out.push_str(self.text.get(start..self.pos).ok_or_else(|| {
-                FactsError::InvalidJson(format!("a character split by an escape at offset {start}"))
-            })?);
-            let Some(&b) = self.bytes.get(self.pos) else { break };
-            self.pos += 1;
-            if b == b'"' {
-                return Ok(out);
-            }
-            if self.pos >= self.bytes.len() {
-                return Err(FactsError::InvalidJson("unterminated string escape".into()));
-            }
-            let esc = self.bytes[self.pos];
-            self.pos += 1;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000c}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'u' => {
-                    if self.pos + 4 > self.bytes.len() {
-                        return Err(FactsError::InvalidJson("short \\u escape".into()));
-                    }
-                    let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                        .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
-                    let code = u32::from_str_radix(hex, 16)
-                        .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
-                    self.pos += 4;
-                    if let Some(ch) = char::from_u32(code) {
-                        out.push(ch);
-                    }
-                }
-                other => out.push(other as char),
-            }
-        }
-        Err(FactsError::InvalidJson("unterminated string".into()))
-    }
-
-    fn parse_number(&mut self) -> Result<JsonVal, FactsError> {
-        self.skip_ws();
-        let start = self.pos;
-        if self.bytes.get(self.pos) == Some(&b'-') {
-            self.pos += 1;
-        }
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-            )
-        {
-            self.pos += 1;
-        }
-        let slice = &self.text[start..self.pos];
-        let val: f64 = slice
-            .parse()
-            .map_err(|e| FactsError::InvalidJson(format!("bad number {slice:?}: {e}")))?;
-        Ok(JsonVal::Num(val))
-    }
-
-    fn parse_array(&mut self) -> Result<JsonVal, FactsError> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Arr(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Arr(items));
-                }
-                other => {
-                    return Err(FactsError::InvalidJson(format!(
-                        "expected ',' or ']' in array, got {other:?} at {}",
-                        self.pos
-                    )));
-                }
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonVal, FactsError> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Obj(map));
-        }
-        loop {
-            let key = self.parse_string()?;
-            if self.peek() != Some(b':') {
-                return Err(FactsError::InvalidJson(format!(
-                    "expected ':' after key {key:?} at {}",
-                    self.pos
-                )));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Obj(map));
-                }
-                other => {
-                    return Err(FactsError::InvalidJson(format!(
-                        "expected ',' or '}}' in object, got {other:?} at {}",
-                        self.pos
-                    )));
-                }
-            }
-        }
-    }
-}
 
 /// Parsed execution-pipe timing specification (`"<pipe>, every <interval>, latency <latency>"`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -485,15 +253,6 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let smsps = obj.get("smsps").and_then(JsonVal::as_f64).map(|v| v as i64);
     let clock_mhz = obj.get("clockMHz").and_then(JsonVal::as_f64);
 
-    let mut target_isa: Option<String> = None;
-    let mut max_ctas_per_sm: Option<i64> = None;
-    let mut max_threads_per_sm: Option<i64> = None;
-    let mut max_warps_per_sm: Option<i64> = None;
-    let mut regs_per_sm: Option<i64> = None;
-    let mut smem_per_sm: Option<i64> = None;
-    let mut smem_per_cta_max: Option<i64> = None;
-    let mut smem_reserved_per_cta: Option<i64> = None;
-    let mut l1_bytes_per_cycle: Option<i64> = None;
     let as_u32 = |n: Option<f64>| {
         n.filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
             .map(|v| v as u32)
@@ -502,10 +261,6 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         n.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64)
     };
 
-    let mut l2_bytes: Option<i64> = None;
-    let mut l2_partitions: Option<i64> = None;
-    let mut l2_slices: Option<i64> = None;
-    let mut l2_slice_bytes_per_cycle: Option<i64> = None;
     let mut l2_resource: Option<(u64, u64, u64)> = None;
     if let Some(res_arr) = obj.get("resources").and_then(JsonVal::as_arr) {
         for item in res_arr {
@@ -526,36 +281,10 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
             }
         }
     }
-    let mut dram_bytes_per_sec: Option<f64> = None;
-    let mut dram_stream_bytes_per_sec: Option<f64> = None;
-    let mut xbar_bytes_per_cycle: Option<i64> = None;
-    let mut gpc_link_bytes_per_cycle: Option<i64> = None;
-    let mut l2_near_hit_latency: Option<u32> = None;
-    let mut l2_far_hit_latency: Option<u32> = None;
-    let mut dram_latency: Option<u32> = None;
-    let mut smem_latency: Option<u32> = None;
-    let mut tensor_fma_per_cycle_16: Option<i64> = None;
-    let mut tensor_fma_per_cycle_tf32: Option<i64> = None;
-    let mut tensor_fma_per_cycle_8: Option<i64> = None;
-    let mut tensor_fma_per_cycle_4: Option<i64> = None;
-    let mut tensor_fma_per_cycle_4_k96: Option<i64> = None;
-    let mut tensor_fma_per_cycle_f64: Option<i64> = None;
-    let mut tensor_tcgen05_min_cycles: Option<u32> = None;
-    let mut tma_issue_bytes_per_sec: Option<f64> = None;
-    let mut max_cluster_ctas: Option<i64> = None;
     let mut pipes: BTreeMap<String, PipeSpec> = BTreeMap::new();
-    let mut sync_mbarrier_latency: Option<u32> = None;
-    let mut sync_cluster_mbarrier_latency: Option<u32> = None;
-    let mut sync_named_barrier_latency: Option<u32> = None;
-    let mut sync_fence_acq_rel_sys: Option<u32> = None;
-    let mut sync_atom_acq_rel_gpu: Option<u32> = None;
-    let mut sync_atom_relaxed_gpu: Option<u32> = None;
-    let mut sync_ld_acquire_gpu: Option<u32> = None;
-    let mut sync_red_release_gpu: Option<u32> = None;
-    let mut sync_flag_hop_ps: Option<u64> = None;
-    let mut launch_empty_graph_ps: Option<u64> = None;
-    let mut launch_kernel_gap_ps: Option<u64> = None;
-    let mut launch_kernel_gap_pdl_ps: Option<u64> = None;
+    // Each row's number, by its name: a later row of a name stands for it.
+    let mut numbers: BTreeMap<String, Option<f64>> = BTreeMap::new();
+    let mut target_isa: Option<String> = None;
 
     let mut rows = Vec::new();
     if let Some(arr) = obj.get("facts").and_then(JsonVal::as_arr) {
@@ -608,47 +337,6 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                         target_isa = Some(v.trim().to_string());
                     }
                 }
-                "maxCtasPerSM" => max_ctas_per_sm = number.map(|v| v as i64),
-                "maxThreadsPerSM" => max_threads_per_sm = number.map(|v| v as i64),
-                "maxWarpsPerSM" => max_warps_per_sm = number.map(|v| v as i64),
-                "regsPerSM" => regs_per_sm = number.map(|v| v as i64),
-                "smemPerSM" => smem_per_sm = number.map(|v| v as i64),
-                "smemPerCtaMax" => smem_per_cta_max = number.map(|v| v as i64),
-                "smemReservedPerCta" => smem_reserved_per_cta = number.map(|v| v as i64),
-                "mem.l1BytesPerCycle" => l1_bytes_per_cycle = number.map(|v| v as i64),
-                "mem.l2Bytes" => l2_bytes = number.map(|v| v as i64),
-                "mem.l2Partitions" => l2_partitions = number.map(|v| v as i64),
-                "mem.l2Slices" => l2_slices = number.map(|v| v as i64),
-                "mem.l2SliceBytesPerCycle" => l2_slice_bytes_per_cycle = number.map(|v| v as i64),
-                "mem.dramBytesPerSec" => dram_bytes_per_sec = number,
-                "mem.dramStreamBytesPerSec" => dram_stream_bytes_per_sec = number,
-                "mem.xbarBytesPerCycle" => xbar_bytes_per_cycle = number.map(|v| v as i64),
-                "mem.gpcLinkBytesPerCycle" => gpc_link_bytes_per_cycle = number.map(|v| v as i64),
-                "mem.l2NearHitLatency" => l2_near_hit_latency = as_u32(number),
-                "mem.l2FarHitLatency" => l2_far_hit_latency = as_u32(number),
-                "mem.dramLatency" => dram_latency = as_u32(number),
-                "mem.smemLatency" => smem_latency = as_u32(number),
-                "tensor.fmaPerCycle16" => tensor_fma_per_cycle_16 = number.map(|v| v as i64),
-                "tensor.fmaPerCycleTF32" => tensor_fma_per_cycle_tf32 = number.map(|v| v as i64),
-                "tensor.fmaPerCycle8" => tensor_fma_per_cycle_8 = number.map(|v| v as i64),
-                "tensor.fmaPerCycle4" => tensor_fma_per_cycle_4 = number.map(|v| v as i64),
-                "tensor.fmaPerCycle4K96" => tensor_fma_per_cycle_4_k96 = number.map(|v| v as i64),
-                "tensor.fmaPerCycleF64" => tensor_fma_per_cycle_f64 = number.map(|v| v as i64),
-                "tensor.tcgen05MinCycles" => tensor_tcgen05_min_cycles = as_u32(number),
-                "tma.issueBytesPerSec" => tma_issue_bytes_per_sec = number,
-                "maxClusterCtas" => max_cluster_ctas = number.map(|v| v as i64),
-                "sync.mbarrierLatency" => sync_mbarrier_latency = as_u32(number),
-                "sync.clusterMbarrierLatency" => sync_cluster_mbarrier_latency = as_u32(number),
-                "sync.namedBarrierLatency" => sync_named_barrier_latency = as_u32(number),
-                "sync.fenceAcqRelSys" => sync_fence_acq_rel_sys = as_u32(number),
-                "sync.atomAcqRelGpu" => sync_atom_acq_rel_gpu = as_u32(number),
-                "sync.atomRelaxedGpu" => sync_atom_relaxed_gpu = as_u32(number),
-                "sync.ldAcquireGpu" => sync_ld_acquire_gpu = as_u32(number),
-                "sync.redReleaseGpu" => sync_red_release_gpu = as_u32(number),
-                "sync.flagHopPs" => sync_flag_hop_ps = as_u64(number),
-                "launch.emptyGraphPs" => launch_empty_graph_ps = as_u64(number),
-                "launch.kernelGapPs" => launch_kernel_gap_ps = as_u64(number),
-                "launch.kernelGapPdlPs" => launch_kernel_gap_pdl_ps = as_u64(number),
                 _ => {
                     if let Some(ref v) = value
                         && let Some(spec) = parse_pipe_spec(v)
@@ -657,6 +345,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                     }
                 }
             }
+            numbers.insert(name.clone(), number);
 
             rows.push(NvgpuFactRow {
                 name,
@@ -671,62 +360,65 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
             });
         }
     }
+    let number = |name: &str| numbers.get(name).copied().flatten();
+    let int = |name: &str| number(name).map(|v| v as i64);
+    let cycles = |name: &str| as_u32(number(name));
+    let picoseconds = |name: &str| as_u64(number(name));
     Ok(NvgpuLeanFacts {
         part,
         target_isa,
         sms,
         smsps,
         clock_mhz,
-        max_ctas_per_sm,
-        max_threads_per_sm,
-        max_warps_per_sm,
-        regs_per_sm,
-        smem_per_sm,
-        smem_per_cta_max,
-        smem_reserved_per_cta,
-        l1_bytes_per_cycle,
-        l2_bytes,
-        l2_partitions,
-        l2_slices,
-        l2_slice_bytes_per_cycle,
+        max_ctas_per_sm: int("maxCtasPerSM"),
+        max_threads_per_sm: int("maxThreadsPerSM"),
+        max_warps_per_sm: int("maxWarpsPerSM"),
+        regs_per_sm: int("regsPerSM"),
+        smem_per_sm: int("smemPerSM"),
+        smem_per_cta_max: int("smemPerCtaMax"),
+        smem_reserved_per_cta: int("smemReservedPerCta"),
+        l1_bytes_per_cycle: int("mem.l1BytesPerCycle"),
+        l2_bytes: int("mem.l2Bytes"),
+        l2_partitions: int("mem.l2Partitions"),
+        l2_slices: int("mem.l2Slices"),
+        l2_slice_bytes_per_cycle: int("mem.l2SliceBytesPerCycle"),
         l2_resource,
-        dram_bytes_per_sec,
-        dram_stream_bytes_per_sec,
-        xbar_bytes_per_cycle,
-        gpc_link_bytes_per_cycle,
-        l2_near_hit_latency,
-        l2_far_hit_latency,
-        dram_latency,
-        smem_latency,
-        tensor_fma_per_cycle_16,
-        tensor_fma_per_cycle_tf32,
-        tensor_fma_per_cycle_8,
-        tensor_fma_per_cycle_4,
-        tensor_fma_per_cycle_4_k96,
-        tensor_fma_per_cycle_f64,
-        tensor_tcgen05_min_cycles,
-        tma_issue_bytes_per_sec,
-        max_cluster_ctas,
+        dram_bytes_per_sec: number("mem.dramBytesPerSec"),
+        dram_stream_bytes_per_sec: number("mem.dramStreamBytesPerSec"),
+        xbar_bytes_per_cycle: int("mem.xbarBytesPerCycle"),
+        gpc_link_bytes_per_cycle: int("mem.gpcLinkBytesPerCycle"),
+        l2_near_hit_latency: cycles("mem.l2NearHitLatency"),
+        l2_far_hit_latency: cycles("mem.l2FarHitLatency"),
+        dram_latency: cycles("mem.dramLatency"),
+        smem_latency: cycles("mem.smemLatency"),
+        tensor_fma_per_cycle_16: int("tensor.fmaPerCycle16"),
+        tensor_fma_per_cycle_tf32: int("tensor.fmaPerCycleTF32"),
+        tensor_fma_per_cycle_8: int("tensor.fmaPerCycle8"),
+        tensor_fma_per_cycle_4: int("tensor.fmaPerCycle4"),
+        tensor_fma_per_cycle_4_k96: int("tensor.fmaPerCycle4K96"),
+        tensor_fma_per_cycle_f64: int("tensor.fmaPerCycleF64"),
+        tensor_tcgen05_min_cycles: cycles("tensor.tcgen05MinCycles"),
+        tma_issue_bytes_per_sec: number("tma.issueBytesPerSec"),
+        max_cluster_ctas: int("maxClusterCtas"),
         pipes,
-        sync_mbarrier_latency,
-        sync_cluster_mbarrier_latency,
-        sync_named_barrier_latency,
-        sync_fence_acq_rel_sys,
-        sync_atom_acq_rel_gpu,
-        sync_atom_relaxed_gpu,
-        sync_ld_acquire_gpu,
-        sync_red_release_gpu,
-        sync_flag_hop_ps,
-        launch_empty_graph_ps,
-        launch_kernel_gap_ps,
-        launch_kernel_gap_pdl_ps,
+        sync_mbarrier_latency: cycles("sync.mbarrierLatency"),
+        sync_cluster_mbarrier_latency: cycles("sync.clusterMbarrierLatency"),
+        sync_named_barrier_latency: cycles("sync.namedBarrierLatency"),
+        sync_fence_acq_rel_sys: cycles("sync.fenceAcqRelSys"),
+        sync_atom_acq_rel_gpu: cycles("sync.atomAcqRelGpu"),
+        sync_atom_relaxed_gpu: cycles("sync.atomRelaxedGpu"),
+        sync_ld_acquire_gpu: cycles("sync.ldAcquireGpu"),
+        sync_red_release_gpu: cycles("sync.redReleaseGpu"),
+        sync_flag_hop_ps: picoseconds("sync.flagHopPs"),
+        launch_empty_graph_ps: picoseconds("launch.emptyGraphPs"),
+        launch_kernel_gap_ps: picoseconds("launch.kernelGapPs"),
+        launch_kernel_gap_pdl_ps: picoseconds("launch.kernelGapPdlPs"),
         rows,
     })
 }
 
 pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
-    let mut parser = JsonParser::new(json_text);
-    let root = parser.parse_value()?;
+    let root = json::parse(json_text)?;
     let obj = root
         .as_obj()
         .ok_or_else(|| FactsError::InvalidJson("facts root must be a JSON object".into()))?;
@@ -735,8 +427,7 @@ pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
 
 /// Parses a JSON array of pinned `nvgpu-lean` SKU fact documents using the exact same parser.
 pub fn parse_pinned_sku_facts_bundle(json_text: &str) -> Result<Vec<NvgpuLeanFacts>, FactsError> {
-    let mut parser = JsonParser::new(json_text);
-    let root = parser.parse_value()?;
+    let root = json::parse(json_text)?;
     let arr = root
         .as_arr()
         .ok_or_else(|| FactsError::InvalidJson("pinned SKU facts bundle must be a JSON array".into()))?;

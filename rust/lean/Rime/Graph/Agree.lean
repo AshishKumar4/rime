@@ -787,9 +787,11 @@ theorem sig_congr (hR : Ready S rk) {m m' : ℕ → ℕ → ℕ} {r e : ℕ} (hr
   | none => rfl
   | some v =>
     rw [hv] at hsense
-    rcases v with c | (k | ⟨f, g⟩) | _
+    rcases v with c | (k | f | ⟨f, g⟩) | _
     · simp only [hlevel]
     · simp only [hlevel]
+    · simp only at hsense ⊢
+      rw [h _ hsense.1, hlevel]
     · simp only at hsense ⊢
       rw [h _ hsense.1, hlevel]
     · simp only at hsense ⊢
@@ -798,7 +800,8 @@ theorem sig_congr (hR : Ready S rk) {m m' : ℕ → ℕ → ℕ} {r e : ℕ} (hr
         cases hw : S[r]!.events.val[cell rk.loops r e - 1]? with
         | none => rfl
         | some w =>
-          rcases w with c | (k | ⟨f, g⟩) | _
+          rcases w with c | (k | f | ⟨f, g⟩) | _
+          · rfl
           · rfl
           · rfl
           · exact h _ (hsense.2 f g hw).1
@@ -956,10 +959,11 @@ theorem Met.go_on (hR : Ready S rk) (hM : Met S rk st) {r : ℕ} {rs : alloc.vec
           cases h5
         | some v =>
           rw [hv] at h5
-          rcases v with c' | (k | ⟨f, g⟩) | _
+          rcases v with c' | (k | f | ⟨f, g⟩) | _
           · have h7 := Option.some.inj h5
             injection h7 with h8 h9
             exact hneed.group c' hv q (by rw [h8]; exact hq)
+          · cases Option.some.inj h5
           · cases Option.some.inj h5
           · cases Option.some.inj h5
           · cases Option.some.inj h5
@@ -990,7 +994,8 @@ theorem Met.go_on (hR : Ready S rk) (hM : Met S rk st) {r : ℕ} {rs : alloc.vec
           cases h5
         | some v =>
           rw [hv] at h5
-          rcases v with c' | (k | ⟨f, g⟩) | _
+          rcases v with c' | (k | f | ⟨f, g⟩) | _
+          · cases Option.some.inj h5
           · cases Option.some.inj h5
           · cases Option.some.inj h5
           · cases Option.some.inj h5
@@ -1319,7 +1324,7 @@ section Meaning
 variable {S : List rime_graph.ranks.Schedule} {rk : rime_graph.ranks.Ranks} {st : rime_graph.ranks.State}
 
 def Sig.level : Sig → ℕ
-  | .collective _ l | .count _ l | .while_ _ l | .stop _ l => l
+  | .collective _ l | .count _ l | .if_ _ l | .while_ _ l | .stop _ l => l
 
 theorem sig_level (N m : ℕ → ℕ → ℕ) {r e : ℕ} {s : Sig} (h : sigOf S N m r e = some s) :
     s.level = levelOf N m r e := by
@@ -1330,7 +1335,7 @@ theorem sig_level (N m : ℕ → ℕ → ℕ) {r e : ℕ} {s : Sig} (h : sigOf S
     cases h
   | some v =>
     rw [hv] at h
-    rcases v with c | (k | ⟨f, g⟩) | _ <;> (cases h; rfl)
+    rcases v with c | (k | f | ⟨f, g⟩) | _ <;> (cases h; rfl)
 
 /-- The loop an event is in. -/
 def insideOf (rk : rime_graph.ranks.Ranks) (r e : ℕ) : Option ℕ := placeOf (cell rk.loops r e)
@@ -1390,7 +1395,7 @@ theorem Met.meetings_of (hR : Ready S rk) (hM : Met S rk st) (hall : ∀ r < S.l
       unfold sigOf at hs
       rw [List.getElem?_eq_getElem he] at hs
       generalize S[r]!.events.val[e] = w at hs
-      rcases w with c | (k | ⟨f, g⟩) | _ <;> cases hs
+      rcases w with c | (k | f | ⟨f, g⟩) | _ <;> cases hs
     | some s => rw [← sig_level _ _ hs, ← sig_level _ _ (h.symm.trans hs)]
   have hloop : ∀ {r e : ℕ}, r < S.length → e < events S r → cell rk.loops r e ≤ e := fun hr he =>
     (hR.through _ hr).le _ he.le
@@ -1453,11 +1458,12 @@ theorem Met.meetings_of (hR : Ready S rk) (hM : Met S rk st) (hall : ∀ r < S.l
       unfold sigOf at h3
       rw [h4, h6] at h3
       generalize S[q]!.events.val[e'] = w' at h3 ⊢
-      rcases w' with c' | (k | ⟨f, g⟩) | _
+      rcases w' with c' | (k | f | ⟨f, g⟩) | _
       · have h7 := Option.some.inj h3
         injection h7 with h8 h9
         show some (Event.collective (whatOf S[q]! c')) = _
         rw [← h8]
+      · cases Option.some.inj h3
       · cases Option.some.inj h3
       · cases Option.some.inj h3
       · cases Option.some.inj h3
@@ -1478,15 +1484,36 @@ theorem Met.meetings_of (hR : Ready S rk) (hM : Met S rk st) (hall : ∀ r < S.l
       cases u with
       | Count n =>
         generalize S[q]!.events.val[e'] = w' at h7 ⊢
-        rcases w' with c' | (k | ⟨f, g⟩) | _
+        rcases w' with c' | (k | f | ⟨f, g⟩) | _
         · cases Option.some.inj h7
         · injection Option.some.inj h7 with h8 h9
           exact ⟨_, rfl, h8⟩
         · cases Option.some.inj h7
         · cases Option.some.inj h7
+        · cases Option.some.inj h7
+      | If f =>
+        generalize hw : S[q]!.events.val[e'] = w' at h6 h7 ⊢
+        rcases w' with c' | (k | f' | ⟨f', g'⟩) | _
+        · cases Option.some.inj h7
+        · cases Option.some.inj h7
+        · injection Option.some.inj h7 with h8 h9
+          have hbr := (hR.through r hr).sense e h1
+          have hbq := (hR.through q hq).sense e' h2
+          unfold Sense at hbr hbq
+          rw [h4] at hbr
+          rw [h6] at hbq
+          have h28 := hbr.1
+          have h29 := hbq.1
+          refine ⟨_, rfl, ?_⟩
+          show meetingOf S st r f.val = meetingOf S st q f'.val
+          rw [hnum (by omega), hnum (by omega)]
+          exact h8
+        · cases Option.some.inj h7
+        · cases Option.some.inj h7
       | While f g =>
         generalize hw : S[q]!.events.val[e'] = w' at h6 h7 ⊢
-        rcases w' with c' | (k | ⟨f', g'⟩) | _
+        rcases w' with c' | (k | f' | ⟨f', g'⟩) | _
+        · cases Option.some.inj h7
         · cases Option.some.inj h7
         · cases Option.some.inj h7
         swap
@@ -1519,7 +1546,8 @@ theorem Met.meetings_of (hR : Ready S rk) (hM : Met S rk st) (hall : ∀ r < S.l
         unfold sigOf at h19
         rw [h13, h21] at h19
         generalize S[q]!.events.val[y] = w2 at h19 h21
-        rcases w2 with c' | (k | ⟨f2, g2⟩) | _
+        rcases w2 with c' | (k | f2 | ⟨f2, g2⟩) | _
+        · cases Option.some.inj h19
         · cases Option.some.inj h19
         · cases Option.some.inj h19
         · cases Option.some.inj h19

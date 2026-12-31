@@ -64,6 +64,9 @@ impl Driver {
             &b"stand_in_reach_out"[..],
             b"stand_in_delay",
             b"stand_in_refuse_joining",
+            b"stand_in_refuse_node_updates",
+            b"stand_in_refuse_child_updates",
+            b"stand_in_refuse_child_updates_invalid",
         ] {
             driver.refuse(setting, false);
         }
@@ -3114,17 +3117,15 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
     let x = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
     let y = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
     let z = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
-    let s0 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
-    let s1 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
-    let s2 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
+    let stats: [_; 4] = std::array::from_fn(|_| gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap());
     let mut step = Step::new();
     let (vx, vy, vz) = (step.tensor(&x), step.tensor(&y), step.tensor(&z));
-    let (vs0, vs1, vs2) = (step.tensor(&s0), step.tensor(&s1), step.tensor(&s2));
+    let vs = stats.each_ref().map(|s| step.tensor(s));
     let mid = step.workspace(BufferDType::F32, &[2, 64]).unwrap();
     step.zero(vx).unwrap();
-    step.launch(&pdl_k, &[vx], &[mid, vs0], &[EPS]).unwrap();
-    step.launch(&pdl_k, &[mid], &[vy, vs1], &[EPS]).unwrap();
-    step.launch(&plain_k, &[mid], &[vz, vs2], &[EPS]).unwrap();
+    step.launch(&pdl_k, &[vx], &[mid, vs[0]], &[EPS]).unwrap();
+    step.launch(&pdl_k, &[mid], &[vy, vs[1]], &[EPS]).unwrap();
+    step.launch(&plain_k, &[mid], &[vz, vs[2]], &[EPS]).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     stream.replay(&mut graph).unwrap();
     stream.synchronize().unwrap();
@@ -3136,7 +3137,62 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
         .map(String::as_str)
         .collect();
     assert_eq!(pdl_edges, vec![want_edge.as_str()]);
-    drop((graph, s2, s1, s0, z, y, x, plain_k, pdl_k, stream, gpu));
+
+    // 1b. Verified CUBIN `ImageEntry` (`Kernel::load`) preserves separate producer/consumer PDL
+    //     roles identically to `Kernel::load_ptx`, verified in isolated steps with independent
+    //     outputs so no WAW edges conflate direction:
+    //     - both-role -> both-role (+ plain branch) emits exactly 1 `pdl-edge`,
+    //     - producer-only -> consumer-only emits exactly 1 `pdl-edge`,
+    //     - consumer-only -> producer-only emits 0 `pdl-edge`s,
+    //     - producer-only -> producer-only emits 0 `pdl-edge`s.
+    let pdl_img = image(&pdl_gen);
+    let plain_img = image(&plain_gen);
+    assert_eq!(pdl_img.record.pdl_roles, rime_ptx::codegen::abi::PdlRoles::BOTH);
+    assert_eq!(plain_img.record.pdl_roles, rime_ptx::codegen::abi::PdlRoles::NONE);
+    let with_roles = |tag: u8, roles: rime_ptx::codegen::abi::PdlRoles| {
+        rime_ffi::bundle::ImageEntry::new_with_abi(
+            pdl_img.cubin.clone(),
+            [tag; 32],
+            pdl_img.record.target_sm,
+            pdl_img.record.entry_symbol.clone(),
+            pdl_img.record.smem_bytes,
+            roles,
+            0,
+            0,
+            0,
+            pdl_img.record.abi_spec.clone(),
+        )
+    };
+    let prod_only_img = with_roles(1, rime_ptx::codegen::abi::PdlRoles { producer: true, consumer: false });
+    let cons_only_img = with_roles(2, rime_ptx::codegen::abi::PdlRoles { producer: false, consumer: true });
+    // SAFETY: `pdl_img` and `plain_img` were compiled by `ptxas` from verified `rime-ptx` output.
+    let [pdl_kc, plain_kc, prod_kc, cons_kc] = [&pdl_img, &plain_img, &prod_only_img, &cons_only_img]
+        .map(|img| unsafe { Kernel::load(&gpu, img) }.unwrap());
+    let mut run_pair_pdl_edges = |first: &Kernel, second: &Kernel, extra_plain: Option<&Kernel>, driver: &mut Driver| {
+        let mark = driver.journal().len();
+        let mut s = Step::new();
+        let (ix, iy, iz) = (s.tensor(&x), s.tensor(&y), s.tensor(&z));
+        let is = stats.each_ref().map(|t| s.tensor(t));
+        let m = s.workspace(BufferDType::F32, &[2, 64]).unwrap();
+        s.launch(first, &[ix], &[m, is[0]], &[EPS]).unwrap();
+        s.launch(second, &[m], &[iy, is[1]], &[EPS]).unwrap();
+        if let Some(plain) = extra_plain {
+            s.launch(plain, &[m], &[iz, is[2]], &[EPS]).unwrap();
+        }
+        let mut g = gpu.compile(&mut stream, s).unwrap();
+        stream.replay(&mut g).unwrap();
+        stream.synchronize().unwrap();
+        driver.journal()[mark..]
+            .iter()
+            .filter(|line| line.starts_with("pdl-edge "))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run_pair_pdl_edges(&pdl_kc, &pdl_kc, Some(&plain_kc), &mut driver), vec![want_edge.clone()]);
+    assert_eq!(run_pair_pdl_edges(&prod_kc, &cons_kc, None, &mut driver), vec![want_edge]);
+    assert!(run_pair_pdl_edges(&cons_kc, &prod_kc, None, &mut driver).is_empty());
+    assert!(run_pair_pdl_edges(&prod_kc, &prod_kc, None, &mut driver).is_empty());
+    drop((graph, stats, z, y, x, cons_kc, prod_kc, plain_kc, pdl_kc, plain_k, pdl_k, stream, gpu));
     driver.assert_no_misuse();
 
     // 2. On sm_80 (Ampere, capability < 9.0), legal Sm80 kernels emit zero programmatic edges.
@@ -3550,10 +3606,14 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
         "conditional replays must dispatch captured child graphs on device without re-invoking callbacks"
     );
 
-    // 3. Rejecting an argument-rooted buffer passed to `captured_external_call`.
+    // 3. Rejecting an argument-rooted buffer passed to `captured_external_call` inside dynamic
+    //    control (`if_else`), while top-level argument-rooted `captured_external_call` is allowed.
     let mut bad = Step::new();
+    let flag_arg = bad.argument(BufferDType::U32, &[1]).unwrap();
     let arg = bad.argument(BufferDType::U8, &[16]).unwrap();
-    let err = bad.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())));
+    let err = bad.if_nonzero(flag_arg, |s| {
+        s.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())))
+    });
     assert!(matches!(err, Err(RuntimeError::Buffers(_))));
 
     // 4. Captured external call recording an external CUDA event inside `if_else` promotes to
@@ -3671,5 +3731,363 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     );
     drop((straight_1, straight_2, hosted_a, hosted_b, queue_a, queue_b, flag_one, in_a, in_b, out_a, out_b));
     drop((cgraph, cond_out, flag, dst, src, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+/// Argument-bound `captured_external_call` defers initial capture until first replay, preserves a
+/// rebindable slot across empty->non-empty child-graph topology transitions (rebuilding cleanly on
+/// `CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE` while propagating genuine driver errors), retains sibling
+/// in-place updates across subsequent rebuilds, guards against cross-stream scratch overlap, and
+/// deduplicates unrolled counted-loop turns to one callback capture per relocation.
+#[test]
+fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_loops() {
+    use cuda_core::IntoResult;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, stream_handle) = driver.stream(&gpu);
+    let mut other_stream = gpu.stream().unwrap();
+
+    // 1. Empty initial capture (equal read-only arguments, zero workspace) -> non-empty relocated
+    //    capture triggers `CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE` topology rebuild, executes the
+    //    relocated copy, and still enforces the fixed writable guard lease against cross-stream
+    //    overlap while a prior launch is in flight.
+    let a1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x11u8; 16]).unwrap();
+    let a2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x22u8; 16]).unwrap();
+    let sink = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let sink_ptr = address(&sink);
+    let empty_calls = Arc::new(AtomicUsize::new(0));
+    let empty_calls_cb = Arc::clone(&empty_calls);
+    let mut step = Step::new();
+    let arg0 = step.argument(BufferDType::U8, &[16]).unwrap();
+    let arg1 = step.argument(BufferDType::U8, &[16]).unwrap();
+    step.captured_external_call(
+        &[Some(arg0), Some(arg1)],
+        &[],
+        &[],
+        Arc::new(move |ctx| {
+            empty_calls_cb.fetch_add(1, Ordering::SeqCst);
+            let p0 = ctx.inputs[0].expect("arg0");
+            let p1 = ctx.inputs[1].expect("arg1");
+            if p0 != p1 {
+                // SAFETY: `p1` and `sink_ptr` are live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(sink_ptr, p1, 16, ctx.stream) }.result()?;
+            }
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let before_compile_allocs = driver.journal().len();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert!(
+        !driver.journal()[before_compile_allocs..]
+            .iter()
+            .any(|line| line.starts_with("allocate ")),
+        "read-only captured external graph must use zero-allocation Network turn lock, not dummy GPU memory"
+    );
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 0, "argument-bound capture must defer until replay");
+
+    // First replay: `a1 == a1` captures an empty child graph and retains a rebindable slot.
+    stream.replay_with(&mut graph, &[&a1, &a1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.to_host::<u8>(&mut stream).unwrap(), [0u8; 16]);
+
+    // Second replay: `a1 != a2` changes topology from 0 nodes to 1 copy node -> safe rebuild.
+    stream.replay_with(&mut graph, &[&a1, &a2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(sink.to_host::<u8>(&mut stream).unwrap(), [0x22u8; 16]);
+
+    // Cross-stream overlap check while a launch on `stream` is held: even though both arguments
+    // are read-only and workspace is 0, the fixed guard buffer rejects concurrent overlap on
+    // `other_stream` so callback-owned scratch cannot race across streams.
+    driver.hold(stream_handle);
+    stream.replay_with(&mut graph, &[&a1, &a2], None).unwrap();
+    assert_driver_error(
+        other_stream.replay_with(&mut graph, &[&a1, &a2], None),
+        sys::cudaError_enum_CUDA_ERROR_NOT_READY,
+    );
+    driver.finish(stream_handle);
+    stream.synchronize().unwrap();
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 2, "unchanged addresses must not recapture");
+
+    // 2. Two argument-bound captured externals with a trailing non-child `Patch::Memory` node:
+    //    (a) failing a non-child update (`stand_in_refuse_node_updates`) after `ext0` is dirty
+    //        must NOT leave `ext0` stale across a same-bind retry + sibling topology rebuild;
+    //    (b) genuine non-topology child update failure (`stand_in_refuse_child_updates`) must
+    //        propagate directly without rebuilding.
+    let x1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x31u8; 16]).unwrap();
+    let x2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x32u8; 16]).unwrap();
+    let y1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x41u8; 16]).unwrap();
+    let y2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x42u8; 16]).unwrap();
+    let out_x = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let copy_x = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let out_y = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let y2_addr = address(&y2);
+    let mut step2 = Step::new();
+    let vx = step2.argument(BufferDType::U8, &[16]).unwrap();
+    let vy = step2.argument(BufferDType::U8, &[16]).unwrap();
+    let vox = step2.tensor(&out_x);
+    let vcx = step2.tensor(&copy_x);
+    let voy = step2.tensor(&out_y);
+    step2
+        .captured_external_call(
+            &[Some(vx)],
+            &[Some(vox)],
+            &[],
+            Arc::new(|ctx| {
+                let src = ctx.inputs[0].expect("x");
+                let dst = ctx.outputs[0].expect("ox");
+                // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+    // Non-child `Patch::Memory` node after `ext0` using the same moved argument `vx`.
+    step2.copy(vx, vcx).unwrap();
+    step2
+        .captured_external_call(
+            &[Some(vy)],
+            &[Some(voy)],
+            &[],
+            Arc::new(move |ctx| {
+                let src = ctx.inputs[0].expect("y");
+                let dst = ctx.outputs[0].expect("oy");
+                // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                if src == y2_addr {
+                    // Add a second copy node to trigger topology rebuild.
+                    // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                    unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                }
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let mut graph2 = gpu.compile(&mut stream, step2).unwrap();
+    stream.replay_with(&mut graph2, &[&x1, &y1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_x.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
+    assert_eq!(copy_x.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
+    assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x41u8; 16]);
+
+    // (a) Mixed patch error: `ext0` moved (`x1 -> x2`), non-child `Patch::Memory` fails with OOM,
+    //     followed by same-bind retry `(x2, y1)` and then sibling topology change `(x2, y2)`.
+    driver.refuse(b"stand_in_refuse_node_updates", true);
+    let mixed_oom = stream.replay_with(&mut graph2, &[&x2, &y1], None);
+    driver.refuse(b"stand_in_refuse_node_updates", false);
+    assert_driver_error(mixed_oom, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+
+    // (b) Genuine non-topology child update failure also propagates directly.
+    driver.refuse(b"stand_in_refuse_child_updates", true);
+    let child_oom = stream.replay_with(&mut graph2, &[&x2, &y1], None);
+    driver.refuse(b"stand_in_refuse_child_updates", false);
+    assert_driver_error(child_oom, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+
+    // Same-bind retry `(x2, y1)` must update both `ext0` and `Prepared::captured_externals[0]`,
+    // then sibling topology change `(x2, y2)` rebuilds and MUST preserve `ext0`'s `x2` capture.
+    stream.replay_with(&mut graph2, &[&x2, &y1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
+    assert_eq!(copy_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
+    stream.replay_with(&mut graph2, &[&x2, &y2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        out_x.to_host::<u8>(&mut stream).unwrap(),
+        [0x32u8; 16],
+        "ext0 capture must not revert to stale x1 after mixed patch error + same-bind retry + sibling rebuild"
+    );
+    assert_eq!(copy_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
+    assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x42u8; 16]);
+
+    // (c) Unchanged 2-node child topology receiving `CUDA_ERROR_INVALID_VALUE` for an unrelated
+    //     reason must NOT guess topology mismatch or rebuild — it must propagate directly.
+    let y3 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x43u8; 16]).unwrap();
+    let mut step_two = Step::new();
+    let v_in2 = step_two.argument(BufferDType::U8, &[16]).unwrap();
+    let v_out2 = step_two.tensor(&out_y);
+    step_two
+        .captured_external_call(
+            &[Some(v_in2)],
+            &[Some(v_out2)],
+            &[],
+            Arc::new(|ctx| {
+                let src = ctx.inputs[0].expect("in2");
+                let dst = ctx.outputs[0].expect("out2");
+                // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let mut graph_two = gpu.compile(&mut stream, step_two).unwrap();
+    stream.replay_with(&mut graph_two, &[&y2], None).unwrap();
+    stream.synchronize().unwrap();
+    driver.refuse(b"stand_in_refuse_child_updates_invalid", true);
+    let unrelated_invalid = stream.replay_with(&mut graph_two, &[&y3], None);
+    driver.refuse(b"stand_in_refuse_child_updates_invalid", false);
+    assert_driver_error(unrelated_invalid, sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE);
+    stream.replay_with(&mut graph_two, &[&y3], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x43u8; 16]);
+    drop((graph_two, y3));
+
+    // Shared two-function PTX module for counted-loop relocation and CUfunction-mismatch tests.
+    const TWO_FUNCS_PTX: &str = "\
+        .version 8.0\n\
+        .target sm_80\n\
+        .address_size 64\n\
+        .visible .entry rime_test_fn_a(.param .u64 p) { ret; }\n\
+        .visible .entry rime_test_fn_b(.param .u64 p) { ret; }\n";
+    struct OwnedFunc {
+        _module: Arc<cuda_core::Module>,
+        func: cuda_core::Function,
+    }
+    impl OwnedFunc {
+        fn raw(&self) -> sys::CUfunction {
+            // SAFETY: `_module` keeps the underlying `CUmodule` alive for `&self`.
+            unsafe { self.func.cu_function() }
+        }
+    }
+    // SAFETY: `CUmodule` and its immutable `CUfunction` handles are thread-safe to retain and
+    // launch under `Graph`'s serialized execution.
+    unsafe impl Send for OwnedFunc {}
+    // SAFETY: `OwnedFunc` exposes only read-only immutable `CUfunction` access.
+    unsafe impl Sync for OwnedFunc {}
+    let two_mod = Arc::new(gpu.context().load_module_from_ptx_src(TWO_FUNCS_PTX).unwrap());
+    let fn_a_loop = OwnedFunc { _module: Arc::clone(&two_mod), func: two_mod.load_function("rime_test_fn_a").unwrap() };
+
+    // 3. Counted loop (`repeat(3, ...)`) unrolled via `CU_EVENT_RECORD_EXTERNAL` must share ONE
+    //    callback capture per relocation across all 3 unrolled child-graph nodes.
+    let loop_calls = Arc::new(AtomicUsize::new(0));
+    let loop_calls_cb = Arc::clone(&loop_calls);
+    let ev = gpu.context().new_event_with_flags(None).unwrap();
+    let loop_out = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let mut step3 = Step::new();
+    let v_in = step3.argument(BufferDType::U8, &[16]).unwrap();
+    let v_out = step3.tensor(&loop_out);
+    step3
+        .repeat(3, |body| {
+            body.captured_external_call(
+                &[Some(v_in)],
+                &[Some(v_out)],
+                &[],
+                Arc::new(move |ctx| {
+                    loop_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    let mut src = ctx.inputs[0].expect("loop in");
+                    let dst = ctx.outputs[0].expect("loop out");
+                    // SAFETY: `ev` is retained inside this closure and `ctx.stream` is capturing.
+                    let err = unsafe {
+                        sys::cuEventRecordWithFlags(
+                            ev.cu_event(),
+                            ctx.stream,
+                            sys::CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL,
+                        )
+                    };
+                    assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
+                    let mut params: [*mut c_void; 1] = [(&raw mut src).cast()];
+                    // SAFETY: `fn_a_loop` stays live in this closure and `ctx.stream` is capturing.
+                    unsafe {
+                        sys::cuLaunchKernel(
+                            fn_a_loop.raw(), 1, 1, 1, 1, 1, 1, 0, ctx.stream, params.as_mut_ptr(), std::ptr::null_mut(),
+                        )
+                    }
+                    .result()?;
+                    // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                    unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                    Ok(())
+                }),
+            )
+        })
+        .unwrap();
+    let mut graph3 = gpu.compile(&mut stream, step3).unwrap();
+    stream.replay_with(&mut graph3, &[&x1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(loop_calls.load(Ordering::SeqCst), 1, "initial bind must capture counted-loop external once");
+    assert_eq!(loop_out.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
+
+    let before_loop_k = driver.launches().len();
+    stream.replay_with(&mut graph3, &[&x2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        loop_calls.load(Ordering::SeqCst),
+        2,
+        "relocation across 3 unrolled loop turns must recapture once, not once per turn"
+    );
+    assert_eq!(loop_out.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
+    let relocated_ptrs: Vec<Vec<u64>> = driver.launches()[before_loop_k..]
+        .iter()
+        .filter(|l| l.symbol == "rime_test_fn_a")
+        .map(pointers)
+        .collect();
+    assert_eq!(
+        relocated_ptrs,
+        vec![vec![address(&x2)]; 3],
+        "all 3 unrolled child-graph nodes must execute with the relocated address"
+    );
+
+    // 4. Same node count & node type (`KERNEL` -> `KERNEL`) with different `CUfunction` is
+    //    detected via `cuGraphKernelNodeGetParams_v2` in `ChildTopology` (with zero eager
+    //    launches during stream capture), rebuilds cleanly to launch `rime_test_fn_b`, and
+    //    launches `rime_test_fn_b` again on an unchanged third replay with zero recapture.
+    let fn_a = OwnedFunc { _module: Arc::clone(&two_mod), func: two_mod.load_function("rime_test_fn_a").unwrap() };
+    let fn_b = OwnedFunc { _module: Arc::clone(&two_mod), func: two_mod.load_function("rime_test_fn_b").unwrap() };
+    let x2_addr = address(&x2);
+    let k_calls = Arc::new(AtomicUsize::new(0));
+    let k_calls_cb = Arc::clone(&k_calls);
+    let mut step4 = Step::new();
+    let v_karg = step4.argument(BufferDType::U8, &[16]).unwrap();
+    step4
+        .captured_external_call(
+            &[Some(v_karg)],
+            &[],
+            &[],
+            Arc::new(move |ctx| {
+                k_calls_cb.fetch_add(1, Ordering::SeqCst);
+                let mut ptr = ctx.inputs[0].expect("karg");
+                let mut params: [*mut c_void; 1] = [(&raw mut ptr).cast()];
+                let func = if ptr == x2_addr { fn_b.raw() } else { fn_a.raw() };
+                // SAFETY: `func` is kept live by `OwnedFunc` inside this closure and `ctx.stream` is capturing.
+                unsafe {
+                    sys::cuLaunchKernel(
+                        func, 1, 1, 1, 1, 1, 1, 0, ctx.stream, params.as_mut_ptr(), std::ptr::null_mut(),
+                    )
+                }
+                .result()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let mut graph4 = gpu.compile(&mut stream, step4).unwrap();
+    let before_k1 = driver.launches().len();
+    stream.replay_with(&mut graph4, &[&x1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(k_calls.load(Ordering::SeqCst), 1);
+    let k1_syms: Vec<String> = driver.launches()[before_k1..].iter().map(|l| l.symbol.clone()).collect();
+    assert_eq!(k1_syms, vec!["rime_test_fn_a"], "first replay must capture and launch only rime_test_fn_a");
+
+    let before_k2 = driver.launches().len();
+    stream.replay_with(&mut graph4, &[&x2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(k_calls.load(Ordering::SeqCst), 2);
+    let k2_syms: Vec<String> = driver.launches()[before_k2..].iter().map(|l| l.symbol.clone()).collect();
+    assert_eq!(k2_syms, vec!["rime_test_fn_b"], "CUfunction mismatch must rebuild and launch only rime_test_fn_b");
+
+    // Third replay with unchanged `&x2` must launch `rime_test_fn_b` from the rebuilt graph with
+    // zero callback re-invocation (proving capture recorded a real KERNEL node, not eager launch).
+    let before_k3 = driver.launches().len();
+    stream.replay_with(&mut graph4, &[&x2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(k_calls.load(Ordering::SeqCst), 2, "unchanged third replay must not recapture");
+    let k3_syms: Vec<String> = driver.launches()[before_k3..].iter().map(|l| l.symbol.clone()).collect();
+    assert_eq!(k3_syms, vec!["rime_test_fn_b"], "unchanged third replay must launch rebuilt rime_test_fn_b");
+
+    drop(graph4);
+    drop((two_mod, graph3, loop_out, graph2, out_y, copy_x, out_x, y2, y1, x2, x1, graph, sink, a2, a1, other_stream, stream, gpu));
     driver.assert_no_misuse();
 }

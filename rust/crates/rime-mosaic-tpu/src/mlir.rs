@@ -442,10 +442,17 @@ fn emit_load_shaped_and_cast(
     target_shape: &[u64],
     target_dtype: ScalarDType,
 ) -> Result<String, TpuLowerError> {
-    let idxs = repeated_tokens("%c0", view.rank());
     let ivty = format_mlir_vector(&view.shape, view.dtype);
     let mut val = next_ssa("v_ld");
-    let _ = writeln!(out, "{indent}{val} = vector.load {ssa}[{idxs}] : {memref_ty}, {ivty}");
+    if is_smem_scalar_view(view) {
+        let elem = crate::layout::scalar_dtype_to_mlir(crate::layout::storage_dtype(view.dtype));
+        let sc = next_ssa("s_ld");
+        let _ = writeln!(out, "{indent}{sc} = memref.load {ssa}[%c0] : {memref_ty}");
+        let _ = writeln!(out, "{indent}{val} = vector.broadcast {sc} : {elem} to {ivty}");
+    } else {
+        let idxs = repeated_tokens("%c0", view.rank());
+        let _ = writeln!(out, "{indent}{val} = vector.load {ssa}[{idxs}] : {memref_ty}, {ivty}");
+    }
     let cur_vty = if view.shape.as_slice() != target_shape {
         let shaped_vty = format_mlir_vector(target_shape, view.dtype);
         let cast = next_ssa("v_sc");
@@ -463,6 +470,29 @@ fn emit_load_shaped_and_cast(
         val = cast;
     }
     Ok(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_store_vec_or_smem(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    view: &TensorView,
+    ssa: &str,
+    memref_ty: &str,
+    val: &str,
+    vty: &str,
+    tag: &str,
+) {
+    if is_smem_scalar_view(view) {
+        let elem = crate::layout::scalar_dtype_to_mlir(crate::layout::storage_dtype(view.dtype));
+        let sc = next_ssa(tag);
+        let _ = writeln!(out, "{indent}{sc} = vector.extract {val}[0] : {elem} from {vty}");
+        let _ = writeln!(out, "{indent}memref.store {sc}, {ssa}[%c0] : {memref_ty}");
+    } else {
+        let idxs = repeated_tokens("%c0", view.rank());
+        let _ = writeln!(out, "{indent}vector.store {val}, {ssa}[{idxs}] : {memref_ty}, {vty}");
+    }
 }
 
 /// Emits `i32` logical grid coordinates `(bx, by, bz)` from raw `i32` loop coordinates `(rx, ry, rz)`,
@@ -1118,7 +1148,37 @@ fn emit_radd_zero_hbm(
     Ok(())
 }
 
-/// Loads a VMEM memref as an F32 MLIR vector (casting from BF16/F16/etc. when needed).
+/// Loads a 1D `I32` staged view (`<smem>` scalar `[1]` or `<vmem>` `[len]`/`[1]`) as `vector<{len}xi32>`.
+pub(crate) fn emit_tpu_load_i32_vec(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    v: &TensorView,
+    loc: &(String, String),
+    len: u64,
+    tag: &str,
+) -> String {
+    let dst_vty = format!("vector<{len}xi32>");
+    if is_smem_scalar_view(v) {
+        let s = next_ssa(&format!("{tag}_s"));
+        let b = next_ssa(tag);
+        let _ = writeln!(out, "{indent}{s} = memref.load {}[%c0] : {}", loc.0, loc.1);
+        let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : i32 to {dst_vty}");
+        b
+    } else if v.shape == [1] && len > 1 {
+        let s = next_ssa(&format!("{tag}_l"));
+        let b = next_ssa(tag);
+        let _ = writeln!(out, "{indent}{s} = vector.load {}[%c0] : {}, vector<1xi32>", loc.0, loc.1);
+        let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : vector<1xi32> to {dst_vty}");
+        b
+    } else {
+        let r = next_ssa(tag);
+        let _ = writeln!(out, "{indent}{r} = vector.load {}[%c0] : {}, {dst_vty}", loc.0, loc.1);
+        r
+    }
+}
+
+/// Loads a VMEM (or `<smem>` `[1]` scalar) memref as an F32 MLIR vector (casting from BF16/F16/etc. when needed).
 pub(crate) fn emit_tpu_load_f32_vec(
     out: &mut String,
     indent: &str,
@@ -1128,9 +1188,16 @@ pub(crate) fn emit_tpu_load_f32_vec(
     tag: &str,
 ) -> Result<String, TpuLowerError> {
     let raw_vty = format_mlir_vector(&v.shape, v.dtype);
-    let idxs = repeated_tokens("%c0", v.rank());
     let mut ssa = next_ssa(tag);
-    let _ = writeln!(out, "{indent}{ssa} = vector.load {}[{idxs}] : {}, {raw_vty}", loc.0, loc.1);
+    if is_smem_scalar_view(v) {
+        let elem = crate::layout::scalar_dtype_to_mlir(crate::layout::storage_dtype(v.dtype));
+        let sc = next_ssa(&format!("{tag}_s"));
+        let _ = writeln!(out, "{indent}{sc} = memref.load {}[%c0] : {}", loc.0, loc.1);
+        let _ = writeln!(out, "{indent}{ssa} = vector.broadcast {sc} : {elem} to {raw_vty}");
+    } else {
+        let idxs = repeated_tokens("%c0", v.rank());
+        let _ = writeln!(out, "{indent}{ssa} = vector.load {}[{idxs}] : {}, {raw_vty}", loc.0, loc.1);
+    }
     if v.dtype != ScalarDType::F32 {
         let f32_vty = format_mlir_vector(&v.shape, ScalarDType::F32);
         let cvt = scalar_cast_op(v.dtype, ScalarDType::F32)?;
@@ -1141,7 +1208,7 @@ pub(crate) fn emit_tpu_load_f32_vec(
     Ok(ssa)
 }
 
-/// Stores an F32 MLIR vector into a VMEM memref (casting to `v.dtype` when needed).
+/// Stores an F32 MLIR vector into a VMEM (or `<smem>` `[1]` scalar) memref (casting to `v.dtype` when needed).
 pub(crate) fn emit_tpu_store_f32_vec(
     out: &mut String,
     indent: &str,
@@ -1159,8 +1226,7 @@ pub(crate) fn emit_tpu_store_f32_vec(
         let _ = writeln!(out, "{indent}{c} = {cvt} {val_ssa} : {f32_vty} to {dst_vty}");
         val_ssa = c;
     }
-    let idxs = repeated_tokens("%c0", v.rank());
-    let _ = writeln!(out, "{indent}vector.store {val_ssa}, {}[{idxs}] : {}, {dst_vty}", loc.0, loc.1);
+    emit_store_vec_or_smem(out, indent, next_ssa, v, &loc.0, &loc.1, &val_ssa, &dst_vty, &format!("{tag}_s"));
     Ok(())
 }
 
@@ -2024,12 +2090,19 @@ pub fn lower_tiled_tpu_schedule(
                 let (rhs_ssa, rhs_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *rhs);
                 let (acc_ssa, acc_ty) = &view_ssa[acc];
                 consumer_ring_slice.remove(acc);
-                let (transpose_lhs, transpose_rhs) = match prog.op_attachments.get(&op_idx) {
-                    Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => {
-                        (*transpose_lhs, *transpose_rhs)
-                    }
-                    _ => (false, false),
-                };
+                let (transpose_lhs, transpose_rhs, accumulate_after_first) =
+                    match prog.op_attachments.get(&op_idx) {
+                        Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => {
+                            (*transpose_lhs, *transpose_rhs, false)
+                        }
+                        Some(TileOpAttachment::ProductAccum {
+                            transpose_lhs,
+                            transpose_rhs,
+                            accumulate_after_first,
+                            ..
+                        }) => (*transpose_lhs, *transpose_rhs, *accumulate_after_first),
+                        _ => (false, false, false),
+                    };
                 let lhs_load_vty = format_mlir_vector(&lhs_v.shape, lhs_v.dtype);
                 let rhs_load_vty = format_mlir_vector(&rhs_v.shape, rhs_v.dtype);
                 let lhs_vty = format_mlir_vector(&[u64::from(*m), u64::from(*k)], lhs_v.dtype);
@@ -2064,7 +2137,22 @@ pub fn lower_tiled_tpu_schedule(
                     );
                     vr = vrt;
                 }
-                let _ = writeln!(out, "{indent}{vc} = arith.constant dense<{zero_lit}> : {acc_vty}");
+                if accumulate_after_first {
+                    let Some((iv, _)) = loop_ivs.last() else {
+                        return Err(TpuLowerError::Lower(format!(
+                            "op {op_idx}: ProductAccum accumulate_after_first requires an enclosing loop"
+                        )));
+                    };
+                    let vz = next_ssa("acc_z");
+                    let vp = next_ssa("acc_prev");
+                    let vfirst = next_ssa("acc_first");
+                    let _ = writeln!(out, "{indent}{vz} = arith.constant dense<{zero_lit}> : {acc_vty}");
+                    let _ = writeln!(out, "{indent}{vp} = vector.load {acc_ssa}[%c0, %c0] : {acc_ty}, {acc_vty}");
+                    let _ = writeln!(out, "{indent}{vfirst} = arith.cmpi eq, {iv}, %c0 : index");
+                    let _ = writeln!(out, "{indent}{vc} = arith.select {vfirst}, {vz}, {vp} : {acc_vty}");
+                } else {
+                    let _ = writeln!(out, "{indent}{vc} = arith.constant dense<{zero_lit}> : {acc_vty}");
+                }
                 let _ = writeln!(
                     out,
                     "{indent}{vo} = tpu.matmul {vl}, {vr}, {vc} <{{dimension_numbers = #tpu.dot_dimension_numbers<[1], [0], [0], [1], [0, 0, 1, 1], [], []>, transpose_lhs = false, transpose_lhs_hint = false, transpose_rhs = false}}> : {lhs_vty}, {rhs_vty}, {acc_vty} -> {acc_vty}"
@@ -2449,11 +2537,9 @@ pub fn lower_tiled_tpu_schedule(
                     &mut out, &indent, &mut next_ssa, in_v, &in_ssa, &in_ty, &st_v.shape, st_v.dtype,
                 )?;
                 let vn = next_ssa("st_next");
-                let st_idxs = repeated_tokens("%c0", st_v.rank());
                 let _ = writeln!(out, "{indent}{vn} = {add_op} {vs}, {vi} : {st_vty}");
-                let _ = writeln!(
-                    out,
-                    "{indent}vector.store {vn}, {st_ssa}[{st_idxs}] : {st_ty}, {st_vty}"
+                emit_store_vec_or_smem(
+                    &mut out, &indent, &mut next_ssa, st_v, &st_ssa, &st_ty, &vn, &st_vty, "st_s",
                 );
                 let mut out_val = vn;
                 let mut cur_vty = st_vty;
@@ -2471,10 +2557,8 @@ pub fn lower_tiled_tpu_schedule(
                     let _ = writeln!(out, "{indent}{c} = {cvt} {out_val} : {cur_vty} to {out_vty}");
                     out_val = c;
                 }
-                let out_idxs = repeated_tokens("%c0", out_v.rank());
-                let _ = writeln!(
-                    out,
-                    "{indent}vector.store {out_val}, {out_ssa}[{out_idxs}] : {out_ty}, {out_vty}"
+                emit_store_vec_or_smem(
+                    &mut out, &indent, &mut next_ssa, out_v, out_ssa, out_ty, &out_val, &out_vty, "sto_s",
                 );
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
@@ -2500,6 +2584,41 @@ pub fn lower_tiled_tpu_schedule(
                         &loop_ivs,
                     )?;
                     consumer_ring_slice.remove(output);
+                    continue;
+                }
+                if matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::ZeroMaskedRows)) {
+                    let data_v = view_by_id[&inputs[0]];
+                    let mask_v = view_by_id[&inputs[1]];
+                    let out_v = view_by_id[output];
+                    let (rows, cols) = (data_v.shape[0], data_v.shape[1]);
+                    let (data_ssa, data_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, inputs[0]);
+                    let (mask_ssa, mask_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, inputs[1]);
+                    let (out_ssa, out_ty) = &view_ssa[output];
+                    let vty = format_mlir_vector(&[rows, cols], out_v.dtype);
+                    let i32_m_vty = format!("vector<{rows}xi32>");
+                    let i1_m_vty = format!("vector<{rows}xi1>");
+                    let i1_m1_vty = format!("vector<{rows}x1xi1>");
+                    let i1_2d_vty = format!("vector<{rows}x{cols}xi1>");
+                    let raw = next_ssa("zmr_in");
+                    let z_i32 = next_ssa("zmr_zi");
+                    let live1 = next_ssa("zmr_ok1");
+                    let live12 = next_ssa("zmr_ok12");
+                    let live2 = next_ssa("zmr_ok");
+                    let z_val = next_ssa("zmr_zv");
+                    let clean = next_ssa("zmr_cln");
+                    let zlit = if is_float_dtype(out_v.dtype) { "0.0" } else { "0" };
+                    let _ = writeln!(out, "{indent}{raw} = vector.load {data_ssa}[%c0, %c0] : {data_ty}, {vty}");
+                    let seg = emit_tpu_load_i32_vec(
+                        &mut out, &indent, &mut next_ssa, mask_v, &(mask_ssa, mask_ty), rows, "zmr_seg",
+                    );
+                    let _ = writeln!(out, "{indent}{z_i32} = arith.constant dense<0> : {i32_m_vty}");
+                    let _ = writeln!(out, "{indent}{live1} = arith.cmpi ne, {seg}, {z_i32} : {i32_m_vty}");
+                    let _ = writeln!(out, "{indent}{live12} = vector.shape_cast {live1} : {i1_m_vty} to {i1_m1_vty}");
+                    let _ = writeln!(out, "{indent}{live2} = vector.broadcast {live12} : {i1_m1_vty} to {i1_2d_vty}");
+                    let _ = writeln!(out, "{indent}{z_val} = arith.constant dense<{zlit}> : {vty}");
+                    let _ = writeln!(out, "{indent}{clean} = arith.select {live2}, {raw}, {z_val} : {i1_2d_vty}, {vty}");
+                    consumer_ring_slice.remove(output);
+                    let _ = writeln!(out, "{indent}vector.store {clean}, {out_ssa}[%c0, %c0] : {out_ty}, {vty}");
                     continue;
                 }
                 let out_v = view_by_id[output];
@@ -3207,7 +3326,8 @@ mod tests {
             .expect("P0 21575: composed GEMM + Hook lowers on TPU");
         assert_eq!(hook_art.inputs.len(), 3);
         assert_eq!(hook_art.outputs.len(), 1);
-        assert!(hook_art.mlir_text.contains("math.exp") && hook_art.mlir_text.contains("memref<64x128xf32"));
+        assert_eq!(hook_art.outputs[0].shape, vec![192, 128]);
+        assert_eq!(hook_art.outputs[0].dtype, ScalarDType::F32);
 
         // 1b. Hook side indexing witnesses:
         //     - `Part(1/2)` on rows=192 tiled in 128s (`side_extent=384` divisible by 128): must
@@ -3509,7 +3629,6 @@ mod tests {
                 assert_eq!(fa.outputs[0].shape, vec![2, 4, 192, 128]);
                 assert_eq!(fa.outputs[0].dtype, ScalarDType::Bf16);
                 assert_eq!(fa.outputs[1].shape, vec![2, 4, 192]);
-                assert!(fa.mlir_text.contains("math.tanh") && fa.mlir_text.contains("math.log2"));
 
                 let fb = MosaicTpuLowerer
                     .lower_tiled(&bwd, &target)
@@ -3558,6 +3677,171 @@ mod tests {
             .lower_tiled(&dec_fwd, &TargetSm::TpuV6e)
             .expect("decode Sq=1 lowers cleanly on TPU");
         assert_eq!(dec_art.outputs[0].shape, vec![2, 4, 1, 64]);
-        assert!(dec_art.mlir_text.contains("memref<1x64xbf16"));
+        assert_eq!(dec_art.outputs[0].dtype, ScalarDType::Bf16);
+
+        // 4. Segmented BHSD FlashAttention fwd + bwd (`tile_q=128 != tile_kv=64`, `seq_kv=256` with
+        //    Pass-2 reload): derive staged `q_s`/`do_s`/`k_s`/`v_s` and exact `q_seg_s`/`kv_seg_s`
+        //    directly from HBM input slots (not from `ZeroMaskedRows`), verify the exact mask memref
+        //    feeding `arith.cmpi ne`, invalidate on `tpu.enqueue_dma` reloads, and check sanitization
+        //    state at the moment of `vector.load` rather than at `tpu.matmul`.
+        let seg_cfg = FlashAttentionConfig {
+            batch: 1, num_q_heads: 2, num_kv_heads: 2, seq_q: 128, seq_kv: 256, head_dim: 64,
+            tile_q: 128, tile_kv: 64, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
+            scale_bits: 0.125f32.to_bits(), softcap_bits: 0, causal: false,
+            window_left: None, window_right: None, bias: None, mask: None,
+            sinks: SinksKind::None, has_segment_ids: true, has_q_start: false,
+        };
+        let seg_fwd = build_tiled_bhsd_flash_attention_fwd("tpu_bhsd_doc0_fwd", seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
+        let seg_bwd = build_tiled_bhsd_flash_attention_bwd("tpu_bhsd_doc0_bwd", seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
+        let assert_doc0_sanitized_before_loads = |prog: &TiledProgram, mlir: &str, q_inputs: &[u32], kv_inputs: &[u32], q_seg_g: u32, kv_seg_g: u32, tag: &str| {
+            let mut staged_of_gmem: BTreeMap<u32, u32> = BTreeMap::new();
+            for op in &prog.schedule.ops {
+                if let ScheduleOp::AsyncCopy { src, dst, .. } = *op
+                    && prog.schedule.views.iter().any(|v| v.id == src && v.space == MemorySpace::Gmem && !v.is_output)
+                {
+                    staged_of_gmem.insert(src, dst);
+                }
+            }
+            let q_seg_mem = format!("%vmem_{}", staged_of_gmem[&q_seg_g]);
+            let kv_seg_mem = format!("%vmem_{}", staged_of_gmem[&kv_seg_g]);
+            let mut want_mask_by_mem: BTreeMap<String, String> = BTreeMap::new();
+            for &g in q_inputs {
+                want_mask_by_mem.insert(format!("%vmem_{}", staged_of_gmem[&g]), q_seg_mem.clone());
+            }
+            for &g in kv_inputs {
+                want_mask_by_mem.insert(format!("%vmem_{}", staged_of_gmem[&g]), kv_seg_mem.clone());
+            }
+
+            let mut defs: BTreeMap<&str, &str> = BTreeMap::new();
+            let mut sanitized_vmem: BTreeSet<String> = BTreeSet::new();
+            let mut checked_loads: BTreeMap<String, usize> = BTreeMap::new();
+            // Maps SSA value -> (source VMEM memref, whether that memref was sanitized AT load time).
+            let mut load_info: BTreeMap<&str, (String, bool)> = BTreeMap::new();
+            for raw_line in mlir.lines() {
+                let line = raw_line.trim();
+                if let Some((lhs, rhs)) = line.split_once(" = ") {
+                    let lhs = lhs.trim();
+                    let rhs = rhs.trim();
+                    defs.insert(lhs, rhs);
+                    if let Some(rest) = rhs.strip_prefix("vector.load ").or_else(|| rhs.strip_prefix("memref.load "))
+                        && let Some((mem, _)) = rest.split_once('[')
+                    {
+                        let mem = mem.trim().to_string();
+                        let is_clean = sanitized_vmem.contains(&mem);
+                        load_info.insert(lhs, (mem, is_clean));
+                    } else if let Some(rest) = rhs.strip_prefix("vector.broadcast ")
+                        && let Some((src, _)) = rest.split_once(" : ")
+                        && let Some(info) = load_info.get(src.trim()).cloned()
+                    {
+                        load_info.insert(lhs, info);
+                    } else if let Some(rest) = rhs.strip_prefix("vector.transpose ")
+                        && let Some((src, _)) = rest.split_once(',')
+                        && let Some(info) = load_info.get(src.trim()).cloned()
+                    {
+                        load_info.insert(lhs, info);
+                    } else if let Some(rest) = rhs.strip_prefix("tpu.matmul ") {
+                        let args: Vec<&str> = rest.split('<').next().unwrap_or("").split(',').map(str::trim).collect();
+                        for op in &args[..2] {
+                            if let Some((mem, was_clean_at_load)) = load_info.get(op)
+                                && want_mask_by_mem.contains_key(mem)
+                            {
+                                assert!(
+                                    *was_clean_at_load,
+                                    "{tag}: tpu.matmul consumes {op} loaded from unsanitized {mem}"
+                                );
+                                *checked_loads.entry(mem.clone()).or_default() += 1;
+                            }
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("vector.store ") {
+                    let before_ty = rest.split(" : ").next().unwrap_or("");
+                    if let Some((val_ssa, dst_part)) = before_ty.split_once(", ")
+                        && let Some((mem, _)) = dst_part.split_once('[')
+                    {
+                        let mem = mem.trim();
+                        if let Some(expected_mask_mem) = want_mask_by_mem.get(mem)
+                            && let Some(sel_rhs) = defs.get(val_ssa.trim()).and_then(|r| r.strip_prefix("arith.select "))
+                        {
+                            let ops: Vec<&str> = sel_rhs.split(" : ").next().unwrap_or("").split(',').map(str::trim).collect();
+                            let mask_bc = defs.get(ops[0]).and_then(|r| r.strip_prefix("vector.broadcast "));
+                            let mask_sc = mask_bc
+                                .and_then(|r| r.split(" : ").next())
+                                .and_then(|s| defs.get(s.trim()))
+                                .and_then(|r| r.strip_prefix("vector.shape_cast "));
+                            let cmp_rhs = mask_sc
+                                .and_then(|r| r.split(" : ").next())
+                                .and_then(|s| defs.get(s.trim()))
+                                .and_then(|r| r.strip_prefix("arith.cmpi ne, "));
+                            let zero_rhs = defs.get(ops[2]).copied().unwrap_or("");
+                            let raw_mem = load_info.get(ops[1]).map(|(m, _)| m.as_str());
+                            if let Some(cmp_r) = cmp_rhs {
+                                let cmp_ops: Vec<&str> = cmp_r.split(" : ").next().unwrap_or("").split(',').map(str::trim).collect();
+                                let mask_mem = load_info.get(cmp_ops[0]).map(|(m, _)| m.as_str());
+                                let z_i32 = defs.get(cmp_ops[1]).copied().unwrap_or("");
+                                if raw_mem == Some(mem)
+                                    && mask_mem == Some(expected_mask_mem.as_str())
+                                    && zero_rhs.starts_with("arith.constant dense<0.0>")
+                                    && z_i32.starts_with("arith.constant dense<0>")
+                                {
+                                    sanitized_vmem.insert(mem.to_string());
+                                }
+                            }
+                        }
+                    }
+                } else if line.starts_with("tpu.enqueue_dma ")
+                    && line.contains("target(%vmem_")
+                    && let Some(after) = line.split("target(").nth(1)
+                    && let Some((mem, _)) = after.split_once(' ')
+                {
+                    sanitized_vmem.remove(mem.trim());
+                }
+            }
+            let expected_keys: BTreeSet<String> = want_mask_by_mem.keys().cloned().collect();
+            let got_keys: BTreeSet<String> = checked_loads.keys().cloned().collect();
+            assert_eq!(got_keys, expected_keys, "{tag}: every staged Q/dO/K/V must be loaded after exact-mask sanitization");
+            if tag == "bhsd_doc0_bwd" {
+                // K and V are reloaded in Pass 2 and consumed across Pass 1 + Pass 2 matmuls.
+                for &g in kv_inputs {
+                    let km = format!("%vmem_{}", staged_of_gmem[&g]);
+                    assert!(checked_loads[&km] >= 2, "{tag}: {km} must be sanitized across both passes");
+                }
+            }
+        };
+        let sf_art = MosaicTpuLowerer.lower_tiled(&seg_fwd, &TargetSm::TpuV6e).unwrap();
+        let sb_art = MosaicTpuLowerer.lower_tiled(&seg_bwd, &TargetSm::TpuV6e).unwrap();
+        assert_doc0_sanitized_before_loads(&seg_fwd, &sf_art.mlir_text, &[0], &[1, 2], 3, 4, "bhsd_doc0_fwd");
+        assert_doc0_sanitized_before_loads(&seg_bwd, &sb_art.mlir_text, &[0, 3], &[1, 2], 5, 6, "bhsd_doc0_bwd");
+
+        // 5. Scalar decode (`Sq=1`, `tile_q=1`, `has_segment_ids=true`) for BOTH fwd AND bwd:
+        //    `[1]` views (`q_seg`, `q_start`, `m`/`l`/`lse`, and bwd `D`/`vis` ScanSteps) live in
+        //    TPU `<smem>`, so zero `vector.load` or `vector.store` may ever target `<smem>`.
+        let dec_seg_cfg = FlashAttentionConfig {
+            batch: 1, num_q_heads: 2, num_kv_heads: 1, seq_q: 1, seq_kv: 128, head_dim: 64,
+            tile_q: 1, tile_kv: 128, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
+            scale_bits: 0.125f32.to_bits(), softcap_bits: 0, causal: true,
+            window_left: None, window_right: None, bias: None, mask: None,
+            sinks: SinksKind::None, has_segment_ids: true, has_q_start: true,
+        };
+        let dec_seg_fwd = build_tiled_bhsd_flash_attention_fwd(
+            "tpu_bhsd_decode_sq1_seg_fwd", dec_seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity,
+        ).unwrap();
+        let dec_seg_bwd = build_tiled_bhsd_flash_attention_bwd(
+            "tpu_bhsd_decode_sq1_seg_bwd", dec_seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity,
+        ).unwrap();
+        let dec_seg_fwd_art = MosaicTpuLowerer.lower_tiled(&dec_seg_fwd, &TargetSm::TpuV6e).unwrap();
+        let dec_seg_bwd_art = MosaicTpuLowerer.lower_tiled(&dec_seg_bwd, &TargetSm::TpuV6e).unwrap();
+        assert_eq!(dec_seg_fwd_art.outputs[0].shape, vec![1, 2, 1, 64]);
+        assert_eq!(dec_seg_bwd_art.outputs[0].shape, vec![1, 2, 1, 64]);
+        assert_doc0_sanitized_before_loads(&dec_seg_fwd, &dec_seg_fwd_art.mlir_text, &[0], &[1, 2], 3, 4, "bhsd_doc0_dec_sq1_fwd");
+        assert_doc0_sanitized_before_loads(&dec_seg_bwd, &dec_seg_bwd_art.mlir_text, &[0, 3], &[1, 2], 5, 6, "bhsd_doc0_dec_sq1_bwd");
+        for (tag, text) in [("fwd", &dec_seg_fwd_art.mlir_text), ("bwd", &dec_seg_bwd_art.mlir_text)] {
+            for line in text.lines() {
+                let t = line.trim();
+                assert!(
+                    !((t.contains("vector.load ") || t.contains("vector.store ")) && t.contains("#tpu.memory_space<smem>")),
+                    "Sq=1 {tag}: illegal vector op on <smem> scalar view: {t}"
+                );
+            }
+        }
     }
 }

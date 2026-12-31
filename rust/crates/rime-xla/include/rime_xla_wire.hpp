@@ -1105,6 +1105,7 @@ enum class GraphOpTag : uint8_t {
   kComposite = 17,
   kOpaque = 18,
   kIota = 19,
+  kGather = 20,
 };
 
 struct GraphShape {
@@ -1125,6 +1126,11 @@ struct GraphNode {
   std::vector<uint64_t> slice_starts;
   std::vector<uint64_t> slice_limits;
   std::vector<uint64_t> slice_strides;
+  std::vector<uint32_t> gather_offset_dims;
+  std::vector<uint32_t> gather_collapsed_slice_dims;
+  std::vector<uint32_t> gather_start_index_map;
+  uint32_t gather_index_vector_dim = 0;
+  std::vector<uint64_t> gather_slice_sizes;
   std::string text;           // Composite name or Opaque opcode.
   std::vector<NamedAttr> attrs;
   std::vector<uint32_t> operands;
@@ -1376,6 +1382,14 @@ inline bool EncodeGraphRewriteRequest(const GraphRewriteRequest& req,
         break;
       case GraphOpTag::kOpaque:
         if (!w.WriteStr(node.text, err)) return false;
+        break;
+      case GraphOpTag::kGather:
+        detail::WriteU32Vec(w, node.gather_offset_dims);
+        detail::WriteU32Vec(w, node.gather_collapsed_slice_dims);
+        detail::WriteU32Vec(w, node.gather_start_index_map);
+        w.WriteU32(node.gather_index_vector_dim);
+        w.WriteU32(static_cast<uint32_t>(node.gather_slice_sizes.size()));
+        for (uint64_t s : node.gather_slice_sizes) w.WriteU64(s);
         break;
     }
     detail::WriteU32Vec(w, node.operands);

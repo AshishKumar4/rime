@@ -30,6 +30,7 @@ def AllReduces (d : What) : Prop := ∃ r, d.kind = .AllReduce r
 
 def turnsOf : rime_graph.ranks.Turns → Turns
   | .Count n => .count n.val
+  | .If first => .if_ first.val
   | .While first again => .while_ first.val again.val
 
 /-- The name and the ranks of a rank's `g`th group. -/
@@ -315,7 +316,7 @@ def KindKnown (s : rime_graph.ranks.Schedule) (k : rime_graph.ranks.Kind) : Prop
 def Sense (s : rime_graph.ranks.Schedule) (I : ℕ → ℕ) (e : ℕ) : Prop :=
   match s.events.val[e]? with
   | some (.Collective c) => c.group.val < s.groups.val.length ∧ KindKnown s c.kind
-  | some (.Begin (.While first _)) => first.val < e ∧ I first.val = I e ∧
+  | some (.Begin (.If first)) | some (.Begin (.While first _)) => first.val < e ∧ I first.val = I e ∧
       ∃ c, s.events.val[first.val]? = some (.Collective c) ∧ AllReduces (whatOf s c)
   | some (.Begin (.Count _)) => True
   | some .End => I e ≠ 0 ∧ ∀ first again, s.events.val[I e - 1]? = some (.Begin (.While first again)) →
@@ -459,6 +460,27 @@ theorem makes_sense_spec (s : rime_graph.ranks.Schedule) (I : Slice Std.Usize) (
   | Begin t =>
     cases t with
     | Count n => simp [WP.spec_ok]
+    | If first =>
+      simp only
+      by_cases h : first.val < e.val
+      · rw [if_pos' ((UScalar.lt_equiv _ _).mpr h)]
+        have hfl : first.val < I.val.length := by omega
+        refine WP.spec_bind (Slice.index_usize_spec _ first hfl) fun a ha => ?_
+        refine WP.spec_bind (Slice.index_usize_spec _ e hIe) fun b hb => ?_
+        have hav : a.val = at! I first.val := by
+          rw [ha]
+          exact at!_eq I first.val hfl
+        have hbv : b.val = at! I e.val := by
+          rw [hb]
+          exact at!_eq I e.val hIe
+        by_cases h1 : a.val = b.val
+        · rw [if_pos' (usize_eq_iff.mpr h1)]
+          exact WP.spec_mono (all_reduces_spec s first (h.trans he)) fun b hb hbt =>
+            ⟨h, by rw [← hav, ← hbv]; exact h1, hb hbt⟩
+        · rw [if_neg' (fun h2 => h1 (usize_eq_iff.mp h2)), WP.spec_ok]
+          simp
+      · rw [if_neg' (fun h1 => h ((UScalar.lt_equiv _ _).mp h1)), WP.spec_ok]
+        simp
     | While first again =>
       simp only
       by_cases h : first.val < e.val
@@ -508,6 +530,9 @@ theorem makes_sense_spec (s : rime_graph.ranks.Schedule) (I : Slice Std.Usize) (
     | Begin t =>
       cases t with
       | Count n =>
+        simp only [WP.spec_ok]
+        exact fun _ => ⟨hne, fun _ _ h1 => by cases h1⟩
+      | If _ =>
         simp only [WP.spec_ok]
         exact fun _ => ⟨hne, fun _ _ h1 => by cases h1⟩
       | While first again =>
@@ -565,6 +590,8 @@ theorem Sense.congr {s : rime_graph.ranks.Schedule} {I J : ℕ → ℕ} {e : ℕ
   rw [hIJ e (le_refl _)]
   split at h
   · exact h
+  · obtain ⟨h1, h2, h3⟩ := h
+    exact ⟨h1, by rw [hIJ _ h1.le]; exact h2, h3⟩
   · obtain ⟨h1, h2, h3⟩ := h
     exact ⟨h1, by rw [hIJ _ h1.le]; exact h2, h3⟩
   · trivial
@@ -640,6 +667,7 @@ theorem Through.nested {s : rime_graph.ranks.Schedule} {I : ℕ → ℕ}
     | Begin t =>
       cases t with
       | Count n => cases h3
+      | If _ => cases h3
       | While first again =>
         cases h3
         unfold Sense at h5
@@ -648,6 +676,24 @@ theorem Through.nested {s : rime_graph.ranks.Schedule} {I : ℕ → ℕ}
         refine ⟨h6, congrArg placeOf h7, whatOf s c, ?_, h9⟩
         rw [eventsOf_get, h8]
         rfl
+  · intro b f hb
+    obtain ⟨h1, w, h2, h3⟩ := hget b _ hb
+    have h5 := h.sense b h1
+    cases w with
+    | Collective c => cases h3
+    | End => cases h3
+    | Begin t =>
+      cases t with
+      | Count n => cases h3
+      | If first =>
+        cases h3
+        unfold Sense at h5
+        rw [h2] at h5
+        obtain ⟨h6, h7, c, h8, h9⟩ := h5
+        refine ⟨h6, congrArg placeOf h7, whatOf s c, ?_, h9⟩
+        rw [eventsOf_get, h8]
+        rfl
+      | While _ _ => cases h3
   · intro e b f g he hb hbs
     obtain ⟨h1, w, h2, h3⟩ := hget e _ he
     have h5 := h.sense e h1
@@ -673,6 +719,7 @@ theorem Through.nested {s : rime_graph.ranks.Schedule} {I : ℕ → ℕ}
       | Begin t =>
         cases t with
         | Count n => cases h11
+        | If _ => cases h11
         | While first again =>
           cases h11
           obtain ⟨h12, h13, c, h14, h15⟩ := h7 first again (by rw [h8]; exact h10)

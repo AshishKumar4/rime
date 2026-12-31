@@ -28,6 +28,8 @@ use crate::codegen::abi::{
 };
 use crate::codegen::inst::{PtxInst, ScalarOp, Space, SpecialReg};
 use crate::codegen::machine::values::eval_scalar;
+use crate::codegen::semantics::{self, Comparison};
+use crate::codegen::typing::Ty;
 
 /// Controls whether launch dimensions and scalar parameters are treated as fixed concrete values
 /// or symbolically universal across all launches admitted by a `FormalKernelAbi`.
@@ -1200,118 +1202,13 @@ impl CheckCtx<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum IntCmpRel {
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Eq,
-    Ne,
-}
-
-impl IntCmpRel {
-    const fn flip(self) -> Self {
-        match self {
-            Self::Lt => Self::Gt,
-            Self::Le => Self::Ge,
-            Self::Gt => Self::Lt,
-            Self::Ge => Self::Le,
-            Self::Eq => Self::Eq,
-            Self::Ne => Self::Ne,
-        }
-    }
-
-    const fn negate(self) -> Self {
-        match self {
-            Self::Lt => Self::Ge,
-            Self::Le => Self::Gt,
-            Self::Gt => Self::Le,
-            Self::Ge => Self::Lt,
-            Self::Eq => Self::Ne,
-            Self::Ne => Self::Eq,
-        }
-    }
-
-    const fn eval(self, a: i128, b: i128) -> bool {
-        match self {
-            Self::Lt => a < b,
-            Self::Le => a <= b,
-            Self::Gt => a > b,
-            Self::Ge => a >= b,
-            Self::Eq => a == b,
-            Self::Ne => a != b,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum IntCmpWidth {
-    U32,
-    S32,
-    U64,
-    S64,
-}
-
-impl IntCmpWidth {
-    const fn domain(self) -> (i128, i128) {
-        match self {
-            Self::U32 => (0, u32::MAX as i128),
-            Self::S32 => (i32::MIN as i128, i32::MAX as i128),
-            Self::U64 => (0, u64::MAX as i128),
-            Self::S64 => (i64::MIN as i128, i64::MAX as i128),
-        }
-    }
-
-    const fn decode_const(self, raw: i128) -> Option<i128> {
-        let bits = raw as u64;
-        let v = match self {
-            Self::U32 => (bits as u32) as i128,
-            Self::S32 => (bits as u32 as i32) as i128,
-            Self::U64 => bits as i128,
-            Self::S64 => (bits as i64) as i128,
-        };
-        let (lo, hi) = self.domain();
-        if v >= lo && v <= hi { Some(v) } else { None }
-    }
-}
-
-const fn classify_int_setp(op: ScalarOp) -> Option<(IntCmpRel, IntCmpWidth)> {
-    use IntCmpRel::*;
-    use IntCmpWidth::*;
-    match op {
-        ScalarOp::SetpLtU32 => Some((Lt, U32)),
-        ScalarOp::SetpLeU32 => Some((Le, U32)),
-        ScalarOp::SetpGtU32 => Some((Gt, U32)),
-        ScalarOp::SetpGeU32 => Some((Ge, U32)),
-        ScalarOp::SetpEqU32 => Some((Eq, U32)),
-        ScalarOp::SetpNeU32 => Some((Ne, U32)),
-        ScalarOp::SetpLtS32 => Some((Lt, S32)),
-        ScalarOp::SetpLeS32 => Some((Le, S32)),
-        ScalarOp::SetpGtS32 => Some((Gt, S32)),
-        ScalarOp::SetpGeS32 => Some((Ge, S32)),
-        ScalarOp::SetpEqS32 => Some((Eq, S32)),
-        ScalarOp::SetpLtU64 => Some((Lt, U64)),
-        ScalarOp::SetpLeU64 => Some((Le, U64)),
-        ScalarOp::SetpGtU64 => Some((Gt, U64)),
-        ScalarOp::SetpGeU64 => Some((Ge, U64)),
-        ScalarOp::SetpEqU64 => Some((Eq, U64)),
-        ScalarOp::SetpNeU64 => Some((Ne, U64)),
-        ScalarOp::SetpLtS64 => Some((Lt, S64)),
-        ScalarOp::SetpLeS64 => Some((Le, S64)),
-        ScalarOp::SetpGtS64 => Some((Gt, S64)),
-        ScalarOp::SetpGeS64 => Some((Ge, S64)),
-        _ => None,
-    }
-}
-
 /// Solves exact `n_true >= 0` such that `rel(v0 + step * j, lim)` is TRUE for all `0 <= j < n_true`
-/// and FALSE at `j = n_true`, with both operands staying strictly within `width.domain()` across
+/// and FALSE at `j = n_true`, with both operands staying strictly within `width.integers()` across
 /// all cluster indices `0..=max_idx` and all `0 <= j <= n_true` (zero finite-width wrap). Returns
 /// `None` if non-terminating, wrapping, or non-affine.
 fn solve_cmp_true_count(
-    rel: IntCmpRel,
-    width: IntCmpWidth,
+    rel: Comparison,
+    width: Ty,
     lhs: Sym,
     rhs: Sym,
     continue_when_true: bool,
@@ -1325,7 +1222,7 @@ fn solve_cmp_true_count(
     if lbuf != rbuf || lc[..3] != rc[..3] {
         return None;
     }
-    if lbuf.is_some() && !matches!(width, IntCmpWidth::U64) {
+    if lbuf.is_some() && width != Ty::int(64, false) {
         return None;
     }
     let (v0_raw, step, lim_raw, norm_rel) = if lc[3] != 0 && rc[3] == 0 {
@@ -1336,21 +1233,21 @@ fn solve_cmp_true_count(
         return None;
     };
     let cont_rel = if continue_when_true { norm_rel } else { norm_rel.negate() };
-    let (dom_lo, dom_hi) = width.domain();
+    let (dom_lo, dom_hi) = width.integers();
     let (v0, lim) = if lbuf.is_some() {
         if v0_raw < dom_lo || v0_raw > dom_hi || lim_raw < dom_lo || lim_raw > dom_hi {
             return None;
         }
         (v0_raw, lim_raw)
     } else {
-        let lim = width.decode_const(lim_raw)?;
+        let lim = width.integer(lim_raw as u64);
         if v0_raw < dom_lo || v0_raw > dom_hi {
             return None;
         }
         (v0_raw, lim)
     };
 
-    if !cont_rel.eval(v0, lim) {
+    if !semantics::holds(cont_rel, v0, lim) {
         let zero_idx = [max_idx[0], max_idx[1], max_idx[2], 0];
         if !fits_range(lb, lc, zero_idx, dom_lo, dom_hi)
             || !fits_range(rb, rc, zero_idx, dom_lo, dom_hi)
@@ -1360,40 +1257,40 @@ fn solve_cmp_true_count(
         return Some(0);
     }
     let n: i128 = match (cont_rel, step > 0) {
-        (IntCmpRel::Lt, true) => {
+        (Comparison::Lt, true) => {
             let diff = lim.checked_sub(v0)?;
             if diff <= 0 { return None; }
             (diff - 1) / step + 1
         }
-        (IntCmpRel::Le, true) => {
+        (Comparison::Le, true) => {
             let diff = lim.checked_sub(v0)?;
             if diff < 0 { return None; }
             diff / step + 1
         }
-        (IntCmpRel::Gt, false) => {
+        (Comparison::Gt, false) => {
             let diff = v0.checked_sub(lim)?;
             let pos = step.checked_neg()?;
             if diff <= 0 { return None; }
             (diff - 1) / pos + 1
         }
-        (IntCmpRel::Ge, false) => {
+        (Comparison::Ge, false) => {
             let diff = v0.checked_sub(lim)?;
             let pos = step.checked_neg()?;
             if diff < 0 { return None; }
             diff / pos + 1
         }
-        (IntCmpRel::Ne, true) => {
+        (Comparison::Ne, true) => {
             let diff = lim.checked_sub(v0)?;
             if diff <= 0 || diff % step != 0 { return None; }
             diff / step
         }
-        (IntCmpRel::Ne, false) => {
+        (Comparison::Ne, false) => {
             let diff = v0.checked_sub(lim)?;
             let pos = step.checked_neg()?;
             if diff <= 0 || diff % pos != 0 { return None; }
             diff / pos
         }
-        (IntCmpRel::Eq, _) => 1,
+        (Comparison::Eq, _) => 1,
         _ => return None,
     };
     if n < 0 {
@@ -1411,7 +1308,7 @@ fn solve_cmp_true_count(
     }
     if n > 0 {
         let v_prev = v0.checked_add(step.checked_mul(n - 1)?)?;
-        if !cont_rel.eval(v_prev, lim) || cont_rel.eval(v_last, lim) {
+        if !semantics::holds(cont_rel, v_prev, lim) || semantics::holds(cont_rel, v_last, lim) {
             return None;
         }
     }
@@ -1428,8 +1325,8 @@ struct NaturalLoop {
     top_exit_pc: Option<usize>,
     loop_exit: usize,
     setp_pc: usize,
-    rel: IntCmpRel,
-    width: IntCmpWidth,
+    rel: Comparison,
+    width: Ty,
     continue_when_true: bool,
     /// Verified single-entry, scratch-free nested natural loops inside `[header..latch]` indexed by
     /// their header pc.
@@ -1440,8 +1337,8 @@ fn find_unique_setp_def(
     program: &Program<'_>,
     pred_reg: u32,
     range: Range<usize>,
-) -> Option<(usize, IntCmpRel, IntCmpWidth)> {
-    let mut found: Option<(usize, IntCmpRel, IntCmpWidth)> = None;
+) -> Option<(usize, Comparison, Ty)> {
+    let mut found: Option<(usize, Comparison, Ty)> = None;
     for at in range {
         let op = &program.ops[at];
         if op.defs.contains(&pred_reg) {
@@ -1449,7 +1346,7 @@ fn find_unique_setp_def(
                 return None;
             }
             if let PtxInst::Scalar { op: sop, .. } = &op.inst
-                && let Some((rel, width)) = classify_int_setp(*sop)
+                && let Some((rel, width)) = sop.typing().int_order()
             {
                 found = Some((at, rel, width));
             } else {
@@ -2086,10 +1983,10 @@ fn summarize_scratch_free_inner_loop(
     if lbuf != rbuf || lc != [0; 4] || rc != [0; 4] {
         return None;
     }
-    let lv = if lbuf.is_some() { lb } else { inner.width.decode_const(lb)? };
-    let rv = if rbuf.is_some() { rb } else { inner.width.decode_const(rb)? };
+    let lv = if lbuf.is_some() { lb } else { inner.width.integer(lb as u64) };
+    let rv = if rbuf.is_some() { rb } else { inner.width.integer(rb as u64) };
     let cont_rel = if inner.continue_when_true { inner.rel } else { inner.rel.negate() };
-    if !cont_rel.eval(lv, rv) {
+    if !semantics::holds(cont_rel, lv, rv) {
         // Exits immediately on iteration 0.
         let mut post = inner_regs_0;
         if let Some(exit_pc) = inner.top_exit_pc {
@@ -5144,7 +5041,7 @@ pub(crate) fn verify_reduction_bounds_sound(
                     is_wide_reg[d as usize] = true;
                 }
             }
-            PtxInst::Scalar { op: sop, dst, .. } if sop.result_bits() > 32 => {
+            PtxInst::Scalar { op: sop, dst, .. } if sop.typing().result.bits > 32 => {
                 is_wide_reg[*dst as usize] = true;
             }
             _ => {}

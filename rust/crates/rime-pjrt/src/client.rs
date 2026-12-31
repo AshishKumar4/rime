@@ -773,7 +773,7 @@ impl Client {
         let target = self.backend.target();
         let (limit, _) = target.memory_for(&devices);
         let fits = limit.is_none_or(|most| compiled.bytes() <= most);
-        if !fits || !alike || compiled.sku != target.sku() || !target.same_routes(&compiled.steps, &devices) {
+        if !fits || !alike || compiled.sku != target.sku() || !target.same_routes(&compiled.steps, &devices, &compiled.program.links) {
             let options = Options { devices: devices.clone(), ..asked };
             let recompiled = compile(Program::read(&made_code)?, &options, self.backend.target())?;
             return self.load(Arc::new(recompiled), (made_code, given), devices);

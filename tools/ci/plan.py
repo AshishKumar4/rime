@@ -247,6 +247,13 @@ def passed_jobs(repository: str, run_id: str) -> list[str]:
     )
 
 
+def rust_share(i: int) -> dict[str, str]:
+    """Rust test share `i`: its job's name, its `test_bundle.py --share`, and the artifact its tests' seconds are shown
+    in, which stays the share's own when credit leaves other shares out of a run."""
+    share = f"{i}/{RUST_SHARD_COUNT}"
+    return {"part": f"tests {share}", "share": share, "seconds": f"test-seconds-{i}"}
+
+
 def compute_ci_plan(
     *,
     ref: str,
@@ -274,10 +281,7 @@ def compute_ci_plan(
         rust_tests_matrix = (
             []
             if packages_only
-            else [
-                {"part": f"tests {i}/{RUST_SHARD_COUNT}", "share": f"{i}/{RUST_SHARD_COUNT}"}
-                for i in range(1, RUST_SHARD_COUNT + 1)
-            ]
+            else [rust_share(i) for i in range(1, RUST_SHARD_COUNT + 1)]
         )
         rust_build = not packages_only
         packages_matrix = [dict(PACKAGE_X86_64), dict(PACKAGE_AARCH64)]
@@ -291,7 +295,7 @@ def compute_ci_plan(
         run_clippy = want_rust and "rust-clippy" not in passed_cells
         rust_tests_matrix = (
             [
-                {"part": f"tests {i}/{RUST_SHARD_COUNT}", "share": f"{i}/{RUST_SHARD_COUNT}"}
+                rust_share(i)
                 for i in range(1, RUST_SHARD_COUNT + 1)
                 if f"rust-{i}" not in passed_cells
             ]

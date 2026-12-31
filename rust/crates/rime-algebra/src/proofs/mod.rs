@@ -1420,7 +1420,7 @@ mod kani_proofs {
             0 => DtypeInfo::F32,
             1 => DtypeInfo::BF16,
             2 => DtypeInfo::F8_E4M3FN,
-            _ => DtypeInfo::signed_int(32),
+            _ => DtypeInfo::integer(32, true),
         };
         let clamped = held_apart(raw, Some(dt));
         if dt.is_floating && raw.number {

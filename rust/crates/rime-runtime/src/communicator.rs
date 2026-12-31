@@ -29,6 +29,9 @@ pub(crate) struct Window {
 // SAFETY: only passed to NCCL on the capture thread and in Drop, with
 // exclusive ownership and the communicator locked.
 unsafe impl Send for Window {}
+// SAFETY: immutable once shared in `Arc<Vec<Window>>`; `register` requires `&mut self` before
+// sharing, and deregistration runs only in `Drop` when uniquely owned.
+unsafe impl Sync for Window {}
 
 impl Window {
     /// Every rank has reserved a new physical handle on its communicator

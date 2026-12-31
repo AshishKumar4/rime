@@ -108,18 +108,20 @@ impl Step {
         for _ in 0..random.below(5) {
             let group = groups[random.below(groups.len())];
             if depth < 2 && random.below(4) == 0 {
-                let turns = random.below(3);
-                let first = if turns == 0 {
+                let kind = random.below(4);
+                let first = if kind <= 1 {
                     all_reduce(random, group, &mut parts, made)
                 } else {
                     0
                 };
                 let mut body = self.some(random, group, depth + 1, made);
-                let turns = if turns == 0 {
-                    let again = all_reduce(random, group, &mut body, made);
-                    Turns::While { first, again }
-                } else {
-                    Turns::Count(turns as u32)
+                let turns = match kind {
+                    0 => {
+                        let again = all_reduce(random, group, &mut body, made);
+                        Turns::While { first, again }
+                    }
+                    1 => Turns::If(first),
+                    n => Turns::Count((n - 1) as u32),
                 };
                 parts.push(Part::Loop(group, turns, body));
                 continue;
@@ -207,6 +209,7 @@ impl Step {
                         continue;
                     }
                     let turns = match *turns {
+                        Turns::If(first) => Turns::If(place(numbers, first)),
                         Turns::While { first, again } => Turns::While {
                             first: place(numbers, first),
                             again: place(numbers, again),
@@ -246,6 +249,7 @@ fn run(schedules: &[Schedule], random: &mut Random) -> bool {
                 Event::Begin(turns) => {
                     let turns = match turns {
                         Turns::Count(count) => count,
+                        Turns::If(first) => u32::from(rank.words[first] != 0),
                         Turns::While { first, .. } => rank.words[first] as u32,
                     };
                     if turns > 0 {
@@ -372,6 +376,9 @@ fn change(schedules: &mut [Schedule], random: &mut Random) {
             2 => what.joined = !what.joined,
             _ => what.kind = [Kind::AllGather, Kind::AllReduce(Reduction::Max)][random.below(2)],
         },
+        (_, Event::Begin(Turns::If(first))) => {
+            *first = random.below(count);
+        }
         (_, Event::Begin(Turns::While { first, again })) => {
             *[first, again][random.below(2)] = random.below(count);
         }
@@ -517,6 +524,30 @@ fn the_answer_says_who_waits_for_whom() {
             other: 1,
             at: 2
         })
+    );
+    // One-shot conditional (`Turns::If`): requires no selector rewrite in the body, agrees on
+    // matching entry all-reduce, and rejects mismatched `If` vs `While` even with identical body.
+    let one_shot = |first| {
+        pair(&[
+            all_reduce(0),
+            all_reduce(0),
+            Event::Begin(Turns::If(first)),
+            all_reduce(0),
+            Event::End,
+        ])
+    };
+    assert_eq!(agree(&[one_shot(1), one_shot(1)]), Ok(()));
+    assert_eq!(
+        agree(&[one_shot(1), one_shot(0)]),
+        Err(Stuck { rank: 0, event: 2, other: 1, at: 2 })
+    );
+    assert_eq!(
+        agree(&[one_shot(1), looped(1)]),
+        Err(Stuck { rank: 0, event: 2, other: 1, at: 2 })
+    );
+    assert_eq!(
+        Schedule::from_bytes(&one_shot(1).to_bytes()).as_ref(),
+        Some(&one_shot(1))
     );
     let gathered = |event| match event {
         Event::Collective(what) => Event::Collective(Collective {

@@ -7092,7 +7092,6 @@ fn attention_work_with_grid_waves(
             packed,
             kv_splits,
             part_ctas_u32,
-            cta_div,
         ),
         req.seq_kv,
         tiles.len() as u64,
@@ -7577,7 +7576,6 @@ fn backward_attention_work_with_grid_waves(
                     packed,
                     1,
                     1,
-                    1,
                 ),
                 req.seq_kv,
                 tiles.len() as u64,
@@ -7733,7 +7731,6 @@ fn backward_attention_work_with_grid_waves(
         && makes.query_grads
         && makes.adds_query_grads
         && (bw_keys_first
-            || bw_pair_keys64
             || crate::codegen::attention::hopper_reduces_dq(
                 plan.family,
                 req.dtype,
@@ -8074,10 +8071,9 @@ fn backward_attention_work_with_grid_waves(
         )
     } else if bw_pair_keys64 {
         let pk_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_bands, wave_slots, 0, gqa, 2).0;
-        let dqa = if makes.adds_query_grads { 1.0 } else { 0.0 };
         (
-            (2.0 * pk_turns + 2.0 + dqa) * split_mult,
-            pk_turns * ((2.0 + dqa) * block_q) + chain_key_widths,
+            (2.0 * pk_turns + 2.0) * split_mult,
+            pk_turns * (2.0 * block_q) + chain_key_widths,
             pk_turns * chain_walks,
         )
     } else {
@@ -8433,8 +8429,7 @@ fn attention_launch_entries_with_grid_and_balance(
                             plan.head_dim,
                             plan.value_dim,
                             plan.stages,
-                            bw_cfg.adds_query_grads,
-                            bw_cfg.pk64_sparse_bits && !bw_cfg.adds_query_grads,
+                            bw_cfg.pk64_sparse_bits,
                             tile_tokens,
                             facts.max_smem_bytes,
                         )
@@ -8451,8 +8446,7 @@ fn attention_launch_entries_with_grid_and_balance(
                 let (final_tmem, final_smem, eff_threads, asym_flag) = if let Some(kf_smem) = bw_kf_smem {
                     (512, kf_smem, 512, false)
                 } else if let Some(pk64_smem) = bw_pk64_smem {
-                    let (pk_tmem, pk_threads) = if bw_cfg.adds_query_grads { (512, 512) } else { (base_tmem, 384) };
-                    (pk_tmem, pk64_smem, pk_threads, false)
+                    (base_tmem, pk64_smem, 384, false)
                 } else if bw_pair_3wg {
                     (base_tmem, plan.smem_bytes, 384, false)
                 } else {
@@ -10290,11 +10284,22 @@ fn row_launch_work(
             // Selection caches `in`/`keep` in registers when `cols <= 8 * threads` (`scan.rs:212-216`),
             // reading once; wider rows scan global memory across all `k` rounds plus Pass 2 (`k + 1` reads).
             let extra_l2_reads = if radix {
-                3.0 * elems * elem
+                3.0 * in_read
             } else if cols <= 8 * plan.threads_per_block {
                 0.0
             } else {
                 k * in_read
+            };
+            let shuffles = if radix {
+                let p4_iters = f64::from(cols.div_ceil(4 * plan.threads_per_block));
+                let warp_scan_steps = f64::from(plan.warps_per_block.next_power_of_two().trailing_zeros());
+                let hist_refine = r * 3.0 * 15.0 * 32.0;
+                let tie_scans = r
+                    * p4_iters
+                    * (5.0 * f64::from(plan.threads_per_block) + 32.0 * warp_scan_steps);
+                warp_reduce_shuffles(r, plan.threads_per_block, passes) + hist_refine + tie_scans
+            } else {
+                warp_reduce_shuffles(r, plan.threads_per_block, passes)
             };
             let work = Work {
                 device_bytes,
@@ -10307,7 +10312,7 @@ fn row_launch_work(
                     },
                 operations: elems * (if radix { 10.0 } else { k + 3.0 }),
                 conversions: if elem < 4.0 { elems } else { 0.0 },
-                shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
+                shuffles,
                 whole_reductions: r * passes,
                 kernels: 1.0,
                 ..Work::default()
@@ -12273,7 +12278,7 @@ mod tests {
         let (_, _, s_threads, s_smem, s_regs) = row_launch_work(sink_h12, 1024, 144, &sm103).unwrap();
         assert_eq!(s_regs, 144 + ROW_CONTROL_REGISTERS);
         assert_eq!(rows_resident(&sm103, s_threads, s_smem, s_regs).unwrap(), 1);
-        let topk_radix = RowPriceSpec::TopKMask(TopKMaskSpec {
+        let topk_radix_spec = TopKMaskSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::F32,
             top_k: 2048,
@@ -12283,10 +12288,33 @@ mod tests {
             mask_output: false,
             uses_pdl: false,
             threads_per_block: 256,
-        });
-        let (_, _, tk_threads, tk_smem, tk_regs) = row_launch_work(topk_radix, 64, 8192, &sm103).unwrap();
+        };
+        let (tk_work, _, tk_threads, tk_smem, tk_regs) =
+            row_launch_work(RowPriceSpec::TopKMask(topk_radix_spec), 64, 8192, &sm103).unwrap();
         assert_eq!(tk_regs, 64);
         assert_eq!(rows_resident(&sm103, tk_threads, tk_smem, tk_regs).unwrap(), 4);
+        assert_eq!(
+            tk_work.l2_bytes - tk_work.device_bytes,
+            3.0 * (64.0 * 8192.0 * (4.0 + 1.0)),
+            "radix TopK L2 reread must include p_keep bytes when has_keep=true"
+        );
+        assert_eq!(
+            tk_work.shuffles,
+            64.0 * 17_568.0,
+            "radix TopK shuffles must include histogram warp-0 refinement and Pass-4 tie scans"
+        );
+        let topk_radix_128_spec = TopKMaskSpec {
+            has_keep: false,
+            threads_per_block: 128,
+            ..topk_radix_spec
+        };
+        let (_, _, t128, s128, r128) =
+            row_launch_work(RowPriceSpec::TopKMask(topk_radix_128_spec), 64, 8192, &sm103).unwrap();
+        let plan128 = validate_top_k_mask_spec(topk_radix_128_spec, sm103).unwrap();
+        let (min_cta128, live128) =
+            crate::codegen::rows::scan::topk_radix_launch_config(plan128, sm103);
+        assert_eq!((min_cta128, live128, r128), (8, 64, 64));
+        assert_eq!(rows_resident(&sm103, t128, s128, r128).unwrap(), i64::from(min_cta128));
         let mk_gdot = |routes: u32, tpb: u32| {
             RowPriceSpec::GatherRow(GatherRowSpec {
                 target_sm: TargetSm::Sm103a,
@@ -16538,18 +16566,16 @@ mod tests {
                 "A10 6 MiB L2 1x4096 D={hd} causal bwd must prefer gqa_splits=4 ({t4:.4e}s) over gqa_splits=1 ({t1:.4e}s)"
             );
         }
-        // Verify B300 forward width-derived L2-bounded KV-head banding + SM wave floor:
-        // D=64 (`L2/16`) bands `2x8192` into 6 balanced bands (`[12,12,12,12,8,8]` copies),
-        // D=128 (`L2/2`) bands `2x8192` into `[32, 32]`, D=256 (`2*L2` causal half-triangle)
-        // stays unbanded at `2x8192` (`uniform(64)`) and still bands at `2x32768` (`[24, 20, 20]`).
+        // Verify B300 forward half-L2 KV-head banding (`l2_bytes / 2`): paired `2x8192x256`
+        // (`128` physical copies = `64` logical) bands as `[48, 40, 40]`, 1-CTA `2x8192x256` (`64`
+        // logical copies) bands as `[24, 20, 20]`, and `2x8192x128` bands as `[32, 32]`.
         for (seq, hd, tiles_n, total, want_band) in [
-            (8192u32, 64u32, 64u64, 64u64, CausalBandPartition { hi_bands: 4, hi_copies: 12, lo_copies: 8 }),
+            (4096u32, 256u32, 32u64, 32u64, CausalBandPartition::uniform(32)),
+            (8192, 256, 64, 64, CausalBandPartition { hi_bands: 1, hi_copies: 24, lo_copies: 20 }),
             (8192, 128, 64, 64, CausalBandPartition::uniform(32)),
-            (8192, 256, 64, 64, CausalBandPartition::uniform(64)),
-            (32768, 256, 256, 64, CausalBandPartition { hi_bands: 1, hi_copies: 24, lo_copies: 20 }),
         ] {
             let bp = crate::codegen::attention::fwd_causal_l2_band_params(
-                TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1, 1,
+                TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1,
             );
             assert_eq!(
                 crate::codegen::attention::fwd_causal_l2_bands(bp, seq, tiles_n, total),
@@ -16600,10 +16626,10 @@ mod tests {
             ).unwrap().unwrap();
             let pair_tiles = prefill_key_tiles(&b300_gz_req, 256, 128);
             let (want_pair_chain, want_pair_imb) = causal_wave_schedule(
-                &pair_tiles, 128, CausalBandPartition::uniform(128), 148, 148, 1, 1,
+                &pair_tiles, 128, CausalBandPartition { hi_bands: 1, hi_copies: 48, lo_copies: 40 }, 148, 148, 1, 1,
             );
-            assert_eq!(pair_launch.entries[0].0.chains[0].barriers, want_pair_chain, "paired 2x8192x256 chain must stay unbanded");
-            assert_eq!(pair_launch.tail_imbalance, want_pair_imb, "paired 2x8192x256 must price unbanded 128 physical copies");
+            assert_eq!(pair_launch.entries[0].0.chains[0].barriers, want_pair_chain, "paired 2x8192x256 chain must match [48,40,40]");
+            assert_eq!(pair_launch.tail_imbalance, want_pair_imb, "paired 2x8192x256 must price [48,40,40] physical bands");
             let single_req = AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 64, ..b300_gz_req };
             let p_single = derive_attention_plan(single_req, sm103).unwrap();
             let single_launch = attention_launch_entries_with_grid_and_balance(
@@ -16611,10 +16637,10 @@ mod tests {
             ).unwrap().unwrap();
             let single_tiles = prefill_key_tiles(&single_req, 128, 64);
             let (want_single_chain, want_single_imb) = causal_wave_schedule(
-                &single_tiles, 64, CausalBandPartition::uniform(64), 148, 148, 1, 1,
+                &single_tiles, 64, CausalBandPartition { hi_bands: 1, hi_copies: 24, lo_copies: 20 }, 148, 148, 1, 1,
             );
-            assert_eq!(single_launch.entries[0].0.chains[0].barriers, want_single_chain, "1-CTA grid_z=(32,8) 2x8192x256 chain must stay unbanded");
-            assert_eq!(single_launch.tail_imbalance, want_single_imb, "1-CTA BSHD grid_z=(32,8) 2x8192x256 must price unbanded 64 copies");
+            assert_eq!(single_launch.entries[0].0.chains[0].barriers, want_single_chain, "1-CTA grid_z=(32,8) 2x8192x256 chain must match [24,20,20]");
+            assert_eq!(single_launch.tail_imbalance, want_single_imb, "1-CTA BSHD grid_z=(32,8) 2x8192x256 must price [24,20,20] bands");
             for hd in [64u32, 128u32] {
                 let pair512_spec = AttentionCodegenSpec {
                     symbol: format!("bw_pair_512x128_d{hd}"),

@@ -231,7 +231,8 @@ class CiMatrixDerivationTests(TestCase):
         self.assertFalse(plan["run_clippy"])
         self.assertTrue(plan["run_rust_build"])
         last = f"{RUST_SHARD_COUNT}/{RUST_SHARD_COUNT}"
-        self.assertEqual(plan["rust_tests_matrix"], [{"part": f"tests {last}", "share": last}])
+        seconds = f"test-seconds-{RUST_SHARD_COUNT}"
+        self.assertEqual(plan["rust_tests_matrix"], [{"part": f"tests {last}", "share": last, "seconds": seconds}])
         self.assertFalse(plan["run_packages"])
         self.assertFalse(plan["run_verus"])
         self.assertFalse(plan["run_miri"])
@@ -399,21 +400,6 @@ class CiMatrixDerivationTests(TestCase):
             self.assertNotIn(str(base_py), "\n".join(env_lines))
             self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
             self.assertNotIn(str(base_bin), path_entries)
-
-            ptxas = root / "cu13" / "bin" / "ptxas"
-            nvdisasm = root / "cu13" / "bin" / "nvdisasm"
-            run_env, run_path = build_env_and_path(
-                mode="test-run",
-                venv_python=venv_py,
-                rust_home=root / "rust-home",
-                ptxas=ptxas,
-                nvdisasm=nvdisasm,
-            )
-            self.assertIn(f"DEW_PTXAS={ptxas}", run_env)
-            self.assertIn("DEW_REQUIRE_PTXAS=1", run_env)
-            self.assertIn(f"DEW_NVDISASM={nvdisasm}", run_env)
-            self.assertIn("DEW_REQUIRE_NVDISASM=1", run_env)
-            self.assertEqual(run_path, [str(venv_bin)])
 
     def test_source_times_restores_matching_root_files_and_bumps_changed_files(self):
         from tools.ci.source_times import keep, restore

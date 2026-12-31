@@ -44487,7 +44487,7 @@ def codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES : Std.U32 := 16640#u32
     Source: 'crates/rime-ptx/src/codegen/rows/plan.rs'
     Visibility: public -/
 @[global_simps, irreducible]
-def codegen.rows.plan.TOPK_RADIX_REGISTERS : Std.U32 := 80#u32
+def codegen.rows.plan.TOPK_RADIX_REGISTERS : Std.U32 := 64#u32
 
 /-- [rime_ptx::codegen::rows::plan::derive_row_warps]:
     Source: 'crates/rime-ptx/src/codegen/rows/plan.rs'
@@ -48977,7 +48977,8 @@ def codegen.semantics.min_max
           else ok b
 
 /-- [rime_ptx::codegen::semantics::holds]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
 def codegen.semantics.holds
   («by» : codegen.semantics.Comparison) (a : Std.I128) (b : Std.I128) :
   Result Bool

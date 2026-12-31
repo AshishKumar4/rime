@@ -280,11 +280,13 @@ def test_stage4_ptx_emit_abi_validation_and_bundle_v4_roundtrip() -> None:
             [],
         )
 
-    # KernelBundle v4 roundtrip MUST preserve abi_spec, param_signature, required_block/cluster.
+    # KernelBundle v5 roundtrip MUST preserve abi_spec, verified PDL roles, param_signature,
+    # required_block/cluster, and reject bare uses_pdl=True without explicit roles or contradictions.
     rime.clear_image_registry()
-    recipe_key = rime.blake3_domain_bytes("rime.test.stage4.recipe", b"rmsnorm_v4")
+    recipe_key = rime.blake3_domain_bytes("rime.test.stage4.recipe", b"rmsnorm_v5")
+    cubin = _minimal_cuda_cubin(red["symbol"], elf_sm=100)
     digest = rime.install_verified_image(
-        _minimal_cuda_cubin(red["symbol"], elf_sm=100),
+        cubin,
         recipe_key,
         "sm_100a",
         red["symbol"],
@@ -298,13 +300,49 @@ def test_stage4_ptx_emit_abi_validation_and_bundle_v4_roundtrip() -> None:
     bundle = rime.export_kernel_bundle([digest])
     rime.clear_image_registry()
     schema_version, entries = rime.install_kernel_bundle_entries(bundle)
-    assert schema_version == 4 and len(entries) == 1
+    assert schema_version == rime.BUNDLE_SCHEMA_VERSION == 5 and len(entries) == 1
     entry = entries[0]
     assert entry["image_digest"] == digest
+    assert entry["uses_pdl"] is False
+    assert entry["pdl_producer"] is False
+    assert entry["pdl_consumer"] is False
     assert entry["abi_spec"] == red["abi_spec"]
     assert entry["param_signature"] == red["param_signature"]
     assert entry["required_block"] == red["required_block"]
     assert entry["required_cluster"] == red["required_cluster"]
+
+    # Explicit producer-only PDL role round-trips cleanly without upgrading consumer to True.
+    pdl_digest = rime.install_verified_image(
+        cubin,
+        recipe_key,
+        "sm_100a",
+        red["symbol"],
+        red["smem_bytes"],
+        32,
+        0,
+        abi_spec=red["abi_spec"],
+        pdl_producer=True,
+        pdl_consumer=False,
+    )
+    pdl_bundle = rime.export_kernel_bundle([pdl_digest])
+    rime.clear_image_registry()
+    pdl_ver, pdl_entries = rime.install_kernel_bundle_entries(pdl_bundle)
+    assert pdl_ver == 5 and len(pdl_entries) == 1
+    assert pdl_entries[0]["uses_pdl"] is True
+    assert pdl_entries[0]["pdl_producer"] is True
+    assert pdl_entries[0]["pdl_consumer"] is False
+
+    # Bare uses_pdl=True without explicit roles or contradictory uses_pdl=False + role=True must fail.
+    for kwargs in (
+        {"uses_pdl": True},
+        {"uses_pdl": False, "pdl_producer": True},
+        {"uses_pdl": True, "pdl_producer": False, "pdl_consumer": False},
+    ):
+        with pytest.raises(ValueError):
+            rime.install_verified_image(
+                cubin, recipe_key, "sm_100a", red["symbol"], red["smem_bytes"], 32, 0,
+                abi_spec=red["abi_spec"], **kwargs,
+            )
 
 
 def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
