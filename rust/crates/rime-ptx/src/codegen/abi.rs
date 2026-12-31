@@ -77,7 +77,7 @@ pub fn ptx_entry_pdl_roles(ptx: &str, symbol: &str) -> PdlRoles {
     let len = bytes.len();
     let mut i = 0usize;
 
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'%');
     let next_token = |idx: &mut usize| -> Option<&str> {
         while *idx < len {
             let b = bytes[*idx];
@@ -2990,10 +2990,18 @@ mod tests {
                 griddepcontrol.launch_dependents;
                 ret;
             }
+            .visible .entry %entry(.param .u64 p0) {
+                griddepcontrol.wait;
+                ret;
+            }
         "#;
         assert_eq!(
             ptx_entry_pdl_roles(ptx, "target"),
             PdlRoles { producer: true, consumer: false }
+        );
+        assert_eq!(
+            ptx_entry_pdl_roles(ptx, "%entry"),
+            PdlRoles { producer: false, consumer: true }
         );
         assert_eq!(ptx_entry_pdl_roles(ptx, "sibling"), PdlRoles::BOTH);
         assert_eq!(ptx_entry_pdl_roles(ptx, "missing"), PdlRoles::NONE);

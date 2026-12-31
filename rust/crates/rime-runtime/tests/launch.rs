@@ -3168,7 +3168,7 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
     // SAFETY: `pdl_img` and `plain_img` were compiled by `ptxas` from verified `rime-ptx` output.
     let [pdl_kc, plain_kc, prod_kc, cons_kc] = [&pdl_img, &plain_img, &prod_only_img, &cons_only_img]
         .map(|img| unsafe { Kernel::load(&gpu, img) }.unwrap());
-    let mut run_pair_pdl_edges = |first: &Kernel, second: &Kernel, extra_plain: Option<&Kernel>, driver: &Driver| {
+    let mut run_pair_pdl_edges = |first: &Kernel, second: &Kernel, extra_plain: Option<&Kernel>, driver: &mut Driver| {
         let mark = driver.journal().len();
         let mut s = Step::new();
         let (ix, iy, iz) = (s.tensor(&x), s.tensor(&y), s.tensor(&z));
@@ -3188,10 +3188,10 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
             .cloned()
             .collect::<Vec<_>>()
     };
-    assert_eq!(run_pair_pdl_edges(&pdl_kc, &pdl_kc, Some(&plain_kc), &driver), vec![want_edge.clone()]);
-    assert_eq!(run_pair_pdl_edges(&prod_kc, &cons_kc, None, &driver), vec![want_edge]);
-    assert!(run_pair_pdl_edges(&cons_kc, &prod_kc, None, &driver).is_empty());
-    assert!(run_pair_pdl_edges(&prod_kc, &prod_kc, None, &driver).is_empty());
+    assert_eq!(run_pair_pdl_edges(&pdl_kc, &pdl_kc, Some(&plain_kc), &mut driver), vec![want_edge.clone()]);
+    assert_eq!(run_pair_pdl_edges(&prod_kc, &cons_kc, None, &mut driver), vec![want_edge]);
+    assert!(run_pair_pdl_edges(&cons_kc, &prod_kc, None, &mut driver).is_empty());
+    assert!(run_pair_pdl_edges(&prod_kc, &prod_kc, None, &mut driver).is_empty());
     drop((graph, stats, z, y, x, cons_kc, prod_kc, plain_kc, pdl_kc, plain_k, pdl_k, stream, gpu));
     driver.assert_no_misuse();
 
