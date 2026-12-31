@@ -1473,7 +1473,7 @@ fn peer_permute_interns_permutation_and_rejects_rank_mismatch() {
             [Some(0), Some(1)]
         };
         step.peer_permute(&world, &from, &[(vs, vd)]).unwrap();
-        let res = rank.compile(step);
+        let res = rank.compile(step).map(drop);
         assert!(matches!(res, Err(RuntimeError::Ranks(_))), "rank {} expected Ranks mismatch, got {res:?}", rank.number);
     });
     assert_sound(&mut driver);

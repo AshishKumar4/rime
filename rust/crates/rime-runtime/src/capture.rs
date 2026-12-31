@@ -117,11 +117,17 @@ pub(crate) struct Captured {
     /// NCCL's graph does where it reaches another machine.
     pub(crate) calls_host: bool,
     pub(crate) empty: bool,
+    /// Ordered `(depth, CUgraphNodeType)` fingerprint of all nodes in this capture (including
+    /// nested child graphs) for upfront topology-change detection before child-graph update.
+    pub(crate) topology: Vec<(u32, sys::CUgraphNodeType)>,
     context: Arc<Context>,
 }
 
 // SAFETY: the driver lets any thread use a graph, one at a time.
 unsafe impl Send for Captured {}
+// SAFETY: immutable after construction; `graph` is cleared only under unique ownership
+// (`Arc::get_mut` when moving into a parent graph or in `Drop`).
+unsafe impl Sync for Captured {}
 
 impl Captured {
     /// Captures stream-ordered work emitted by `record` on `stream` under relaxed capture mode,
@@ -149,6 +155,7 @@ impl Captured {
             _among: among,
             calls_host: false,
             empty: false,
+            topology: Vec::new(),
             context: context.clone(),
         };
         started?;
@@ -158,9 +165,10 @@ impl Captured {
             let invalidated = sys::cudaError_enum_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
             return Err(DriverError(invalidated).into());
         }
-        let nodes = Self::nodes(graph)?;
-        captured.empty = nodes.is_empty();
-        captured.calls_host = Self::calls_host(nodes)?;
+        let (calls_host, topology) = Self::inspect(graph)?;
+        captured.empty = topology.is_empty();
+        captured.calls_host = calls_host;
+        captured.topology = topology;
         Ok(captured)
     }
 
@@ -199,17 +207,32 @@ impl Captured {
         Ok(nodes)
     }
 
-    /// CUDA's conditional-body restrictions extend to all child graphs in the capture.
-    fn calls_host(mut nodes: Vec<sys::CUgraphNode>) -> Result<bool, DriverError> {
-        while let Some(node) = nodes.pop() {
+    pub(crate) fn is_live_graph(graph: sys::CUgraph) -> bool {
+        !graph.is_null() && Self::nodes(graph).is_ok()
+    }
+
+    /// Walks `graph` (recursing into nested child graphs) to check CUDA's conditional-body
+    /// restrictions and record its ordered `(depth, CUgraphNodeType)` topology fingerprint.
+    fn inspect(graph: sys::CUgraph) -> Result<(bool, Vec<(u32, sys::CUgraphNodeType)>), DriverError> {
+        let mut calls_host = false;
+        let mut topology = Vec::new();
+        let mut stack: Vec<(u32, sys::CUgraphNode)> = Self::nodes(graph)?
+            .into_iter()
+            .rev()
+            .map(|node| (0, node))
+            .collect();
+        while let Some((depth, node)) = stack.pop() {
             let mut kind = 0;
             // SAFETY: the node is of a live graph.
             unsafe { sys::cuGraphNodeGetType(node, &mut kind) }.result()?;
+            topology.push((depth, kind));
             if kind == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH {
                 let mut child = null_mut();
                 // SAFETY: this is a child graph node, still owned by the live capture.
                 unsafe { sys::cuGraphChildGraphNodeGetGraph(node, &mut child) }.result()?;
-                nodes.extend(Self::nodes(child)?);
+                for child_node in Self::nodes(child)?.into_iter().rev() {
+                    stack.push((depth + 1, child_node));
+                }
             }
             if matches!(
                 kind,
@@ -217,10 +240,10 @@ impl Captured {
                     | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EVENT_RECORD
                     | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_WAIT_EVENT
             ) {
-                return Ok(true);
+                calls_host = true;
             }
         }
-        Ok(false)
+        Ok((calls_host, topology))
     }
 }
 

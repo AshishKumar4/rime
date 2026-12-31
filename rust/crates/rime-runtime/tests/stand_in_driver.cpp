@@ -120,6 +120,7 @@ int capability[2] = {10, 3};
 bool refusing_launches = false, refusing_events = false;
 std::atomic<int> refusing_allocs{0};  // bitmask: 1=pool/vmm cuMemCreate, 2=pinned host, 4=cuMemSetAccess, 8=cuMemMap
 thread_local bool refusing_graphs = false;
+thread_local bool refusing_node_updates = false;
 thread_local bool refusing_child_updates = false;
 int primary_contexts[kDevices], host_context;
 thread_local CUcontext current = nullptr;
@@ -542,6 +543,7 @@ void stand_in_refuse_allocs(int mask) {
 }
 // On the calling thread alone.
 void stand_in_refuse_graphs(int refuse) { refusing_graphs = refuse; }
+void stand_in_refuse_node_updates(int refuse) { refusing_node_updates = refuse; }
 void stand_in_refuse_child_updates(int refuse) { refusing_child_updates = refuse; }
 void stand_in_hold(CUstream stream) {
     Guard guard(lock);
@@ -1096,6 +1098,7 @@ static bool has(const Graph* graph, const Node* node) {
 }
 CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraphNodeParams* params) {
     Guard guard(lock);
+    if (refusing_node_updates) return CUDA_ERROR_OUT_OF_MEMORY;
     auto* node = reinterpret_cast<Node*>(handle);
     // What it is, CUDA does not let change, nor which function it launches here.
     if (!has(reinterpret_cast<Graph*>(exec), node) || node->type != params->type) return CUDA_ERROR_INVALID_VALUE;
@@ -1112,11 +1115,11 @@ CUresult CUDAAPI cuGraphExecChildGraphNodeSetParams(CUgraphExec exec, CUgraphNod
         return CUDA_ERROR_INVALID_VALUE;
     Graph* dst = node->child;
     Graph* src = of(childGraph);
-    if (dst->nodes.size() != src->nodes.size()) return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+    if (dst->nodes.size() != src->nodes.size()) return CUDA_ERROR_INVALID_VALUE;
     for (size_t i = 0; i < dst->nodes.size(); ++i) {
-        if (dst->nodes[i]->type != src->nodes[i]->type) return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+        if (dst->nodes[i]->type != src->nodes[i]->type) return CUDA_ERROR_INVALID_VALUE;
         if (dst->nodes[i]->function && dst->nodes[i]->function != src->nodes[i]->function)
-            return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
+            return CUDA_ERROR_INVALID_VALUE;
     }
     for (size_t i = 0; i < dst->nodes.size(); ++i) {
         dst->nodes[i]->run = src->nodes[i]->run;

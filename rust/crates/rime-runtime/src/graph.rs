@@ -1348,16 +1348,7 @@ impl Graph {
             other => other,
         };
         let shared_span = shared_workspace.as_ref().map(|(ws, bytes)| ws.base()..ws.base() + *bytes as u64);
-        // Ensure any graph with captured externals owns at least one fixed writable buffer lease
-        // so `Stream::submit` rejects overlapping launches from a second stream while a prior
-        // execution (potentially sharing callback-owned `CapturedScratch`) is still in flight.
-        if frame.has_captured_externals() && !buffers.iter().any(|(_, is_written)| *is_written) {
-            let guard = gpu
-                .uninitialized(stream, BufferDType::U8, &[1])?
-                .storage()
-                .clone();
-            buffers.push((guard, true));
-        }
+        let has_captured_externals = frame.has_captured_externals();
         let layout = Layout { slots, addresses };
         let mut prepared = Prepared {
             frame,
@@ -1399,7 +1390,16 @@ impl Graph {
             arguments,
             buffers,
             shared_workspace,
-            network: collective.then(|| gpu.network().clone()),
+            // Collective graphs share `gpu.network()`; unguarded captured-external graphs take a
+            // private zero-allocation `Network` turn lock so concurrent launches from a second
+            // stream return `CUDA_ERROR_NOT_READY` instead of racing callback-owned scratch.
+            network: if collective {
+                Some(gpu.network().clone())
+            } else if has_captured_externals && !buffers.iter().any(|(_, is_written)| *is_written) {
+                Some(Arc::default())
+            } else {
+                None
+            },
             plan: Arc::new(plan),
         };
         Ok((graph, schedule))
@@ -1602,13 +1602,14 @@ enum Patch {
         call: ExternalCall,
         last_inputs: Vec<Option<u64>>,
         last_outputs: Vec<Option<u64>>,
+        /// Ordered `(depth, CUgraphNodeType)` fingerprint of the currently embedded child graph.
+        last_topology: Vec<(u32, sys::CUgraphNodeType)>,
         /// Additional unrolled sibling child-graph nodes sharing this logical external call.
         extra_nodes: Vec<(usize, sys::CUgraphNode)>,
     },
 }
 
 struct PreparedExternal {
-    dirty_pos: usize,
     use_idx: usize,
     ext_idx: usize,
     captured: Arc<Captured>,
@@ -1671,7 +1672,6 @@ fn rebind(
                 }
                 let captured = Arc::new(capture_one_external(gpu, &mut capture_stream, &inputs, &outputs, call)?);
                 prepared_externals.push(PreparedExternal {
-                    dirty_pos,
                     use_idx,
                     ext_idx: *ext_idx,
                     captured,
@@ -1682,25 +1682,13 @@ fn rebind(
             Patch::Memory(_) | Patch::Send { .. } => {}
         }
     }
-    // Phase 2: patch cached `Work` parameter tables in place and call `cuGraphExecNodeSetParams`,
-    // reusing a single pointer scratch vector across all dirty nodes.
+    // Phase 2a: patch all non-child-graph nodes first so no Launch/Memory/Send/Test failure can
+    // ever occur after a `CapturedExternal` child graph update.
     let context = gpu.context();
     context.bind_to_thread()?;
     let mut ptrs: Vec<*mut c_void> = Vec::new();
     let mut tmas = prepared_tmas.into_iter();
-    let mut ext_pos = 0usize;
     let cancel_addr = run.cancel.as_ref().map_or(0, Cancellation::address);
-    let poison_externals = |uses: &mut [(usize, sys::CUgraphNode, Patch)], preps: &[PreparedExternal]| {
-        for p in preps {
-            if let Patch::CapturedExternal { last_inputs, last_outputs, .. } = &mut uses[p.use_idx].2 {
-                for slot in last_inputs.iter_mut().chain(last_outputs.iter_mut()) {
-                    if slot.is_some() {
-                        *slot = Some(u64::MAX);
-                    }
-                }
-            }
-        }
-    };
     for (dirty_pos, &use_idx) in dirty.iter().enumerate() {
         let (nth, node, patch) = &mut uses[use_idx];
         let launchable = run.executables[*nth].launchable();
@@ -1756,58 +1744,101 @@ fn rebind(
                 // SAFETY: as above, with the same function as the original node.
                 unsafe { work.set_with_scratch(launchable, *node, &mut ptrs) }?;
             }
-            Patch::CapturedExternal { last_inputs, last_outputs, extra_nodes, .. } => {
-                let Some(prep) = prepared_externals.get(ext_pos).filter(|p| p.dirty_pos == dirty_pos) else {
-                    continue;
-                };
-                ext_pos += 1;
-                // SAFETY: `*node` and every `e_node` are `CU_GRAPH_NODE_TYPE_GRAPH` child nodes in
-                // their respective `launchable`, `prep.captured.graph` is a live freshly captured
-                // child graph, and CUDA copies updated parameters before `prep.captured` drops.
-                let mut update_err = unsafe {
-                    sys::cuGraphExecChildGraphNodeSetParams(launchable, *node, prep.captured.graph)
-                }
-                .result()
-                .err();
-                if update_err.is_none() {
-                    for &(e_nth, e_node) in extra_nodes.iter() {
-                        let e_launch = run.executables[e_nth].launchable();
-                        if let Err(err) = unsafe {
-                            sys::cuGraphExecChildGraphNodeSetParams(e_launch, e_node, prep.captured.graph)
-                        }
-                        .result()
-                        {
-                            update_err = Some(err);
-                            break;
-                        }
-                    }
-                }
-                if let Some(err) = update_err {
-                    poison_externals(uses, &prepared_externals);
-                    // Rebuild only on genuine child-graph topology mismatch; propagate all other
-                    // CUDA driver errors (OOM, invalid context, illegal address, etc.).
-                    if matches!(
-                        err.0,
-                        sys::cudaError_enum_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE
-                            | sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED
-                    ) {
-                        let changed = prepared_externals
-                            .into_iter()
-                            .map(|p| (p.ext_idx, p.captured))
-                            .collect();
-                        return Ok(RebindOutcome::TopologyChanged(changed));
-                    }
-                    return Err(err.into());
-                }
-                *last_inputs = prep.inputs.clone();
-                *last_outputs = prep.outputs.clone();
-            }
+            Patch::CapturedExternal { .. } => {}
         }
     }
-    let updated = prepared_externals
-        .into_iter()
-        .map(|p| (p.ext_idx, p.captured))
-        .collect();
+    // Phase 2b: apply all child-graph updates last, leaving every `last_inputs`/`last_outputs`
+    // uncommitted until all child updates succeed so `last_*` can never advance ahead of
+    // `Prepared::captured_externals`.
+    let poison_externals = |uses: &mut [(usize, sys::CUgraphNode, Patch)], preps: &[PreparedExternal]| {
+        for p in preps {
+            if let Patch::CapturedExternal { last_inputs, last_outputs, .. } = &mut uses[p.use_idx].2 {
+                for slot in last_inputs.iter_mut().chain(last_outputs.iter_mut()) {
+                    if slot.is_some() {
+                        *slot = Some(u64::MAX);
+                    }
+                }
+            }
+        }
+    };
+    for prep in &prepared_externals {
+        let (nth, node, patch) = &uses[prep.use_idx];
+        let Patch::CapturedExternal { last_topology, extra_nodes, .. } = patch else {
+            unreachable!("prepared external references a CapturedExternal patch");
+        };
+        // Detect empty<->non-empty, node-count, node-type, or nested child-graph topology changes
+        // upfront before invoking `cuGraphExecChildGraphNodeSetParams`.
+        if prep.captured.topology != *last_topology {
+            poison_externals(uses, &prepared_externals);
+            let changed = prepared_externals
+                .into_iter()
+                .map(|p| (p.ext_idx, p.captured))
+                .collect();
+            return Ok(RebindOutcome::TopologyChanged(changed));
+        }
+        let launchable = run.executables[*nth].launchable();
+        // SAFETY: `*node` and every `e_node` are `CU_GRAPH_NODE_TYPE_GRAPH` child nodes in
+        // their respective `launchable`, `prep.captured.graph` is a live freshly captured
+        // child graph, and CUDA copies updated parameters before `prep.captured` drops.
+        let mut update_err = unsafe {
+            sys::cuGraphExecChildGraphNodeSetParams(launchable, *node, prep.captured.graph)
+        }
+        .result()
+        .err();
+        if update_err.is_none() {
+            for &(e_nth, e_node) in extra_nodes.iter() {
+                let e_launch = run.executables[e_nth].launchable();
+                // SAFETY: `e_node` is a `CU_GRAPH_NODE_TYPE_GRAPH` sibling child node belonging
+                // to `e_launch`, and `prep.captured.graph` is a live child graph.
+                if let Err(err) = unsafe {
+                    sys::cuGraphExecChildGraphNodeSetParams(e_launch, e_node, prep.captured.graph)
+                }
+                .result()
+                {
+                    update_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = update_err {
+            poison_externals(uses, &prepared_externals);
+            // CUDA 13 `cuGraphExecChildGraphNodeSetParams` returns `CUDA_ERROR_INVALID_VALUE` when
+            // two same-type child graphs differ in kernel `CUfunction` or edge wiring; rebuild only
+            // when that mismatch is possible and the captured graph is verified live, propagating
+            // all unrelated driver errors (`OOM`, `INVALID_CONTEXT`, single non-kernel failures).
+            let may_mismatch_same_types = prep.captured.topology.len() >= 2
+                || prep
+                    .captured
+                    .topology
+                    .iter()
+                    .any(|&(_, k)| k == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL);
+            let is_topology_mismatch = match err.0 {
+                sys::cudaError_enum_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE
+                | sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED => true,
+                sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE => {
+                    may_mismatch_same_types && Captured::is_live_graph(prep.captured.graph)
+                }
+                _ => false,
+            };
+            if is_topology_mismatch {
+                let changed = prepared_externals
+                    .into_iter()
+                    .map(|p| (p.ext_idx, p.captured))
+                    .collect();
+                return Ok(RebindOutcome::TopologyChanged(changed));
+            }
+            return Err(err.into());
+        }
+    }
+    let mut updated = Vec::with_capacity(prepared_externals.len());
+    for prep in prepared_externals {
+        if let Patch::CapturedExternal { last_inputs, last_outputs, last_topology, .. } = &mut uses[prep.use_idx].2 {
+            *last_inputs = prep.inputs;
+            *last_outputs = prep.outputs;
+            *last_topology = prep.captured.topology.clone();
+        }
+        updated.push((prep.ext_idx, prep.captured));
+    }
     Ok(RebindOutcome::Updated(updated))
 }
 
@@ -2602,6 +2633,7 @@ impl Builder<'_> {
                                     let use_idx = self.uses.len();
                                     let last_inputs = reads.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
                                     let last_outputs = writes.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
+                                    let last_topology = self.captured_externals[ext_idx].topology.clone();
                                     self.remember(
                                         node,
                                         added,
@@ -2612,6 +2644,7 @@ impl Builder<'_> {
                                             call: Arc::clone(call),
                                             last_inputs,
                                             last_outputs,
+                                            last_topology,
                                             extra_nodes: Vec::new(),
                                         },
                                     );

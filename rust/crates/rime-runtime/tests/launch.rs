@@ -64,6 +64,7 @@ impl Driver {
             &b"stand_in_reach_out"[..],
             b"stand_in_delay",
             b"stand_in_refuse_joining",
+            b"stand_in_refuse_node_updates",
             b"stand_in_refuse_child_updates",
         ] {
             driver.refuse(setting, false);
@@ -3723,7 +3724,14 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
         }),
     )
     .unwrap();
+    let before_compile_allocs = driver.journal().len();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert!(
+        !driver.journal()[before_compile_allocs..]
+            .iter()
+            .any(|line| line.starts_with("allocate ")),
+        "read-only captured external graph must use zero-allocation Network turn lock, not dummy GPU memory"
+    );
     assert_eq!(empty_calls.load(Ordering::SeqCst), 0, "argument-bound capture must defer until replay");
 
     // First replay: `a1 == a1` captures an empty child graph and retains a rebindable slot.
@@ -3751,20 +3759,24 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
     stream.synchronize().unwrap();
     assert_eq!(empty_calls.load(Ordering::SeqCst), 2, "unchanged addresses must not recapture");
 
-    // 2. Two argument-bound captured externals: in-place update of `ext0` on Replay 2 must be
-    //    preserved when `ext1` triggers a topology rebuild on Replay 3, and genuine non-topology
-    //    driver failures (`CUDA_ERROR_OUT_OF_MEMORY`) must propagate without rebuilding.
+    // 2. Two argument-bound captured externals with a trailing non-child `Patch::Memory` node:
+    //    (a) failing a non-child update (`stand_in_refuse_node_updates`) after `ext0` is dirty
+    //        must NOT leave `ext0` stale across a same-bind retry + sibling topology rebuild;
+    //    (b) genuine non-topology child update failure (`stand_in_refuse_child_updates`) must
+    //        propagate directly without rebuilding.
     let x1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x31u8; 16]).unwrap();
     let x2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x32u8; 16]).unwrap();
     let y1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x41u8; 16]).unwrap();
     let y2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x42u8; 16]).unwrap();
     let out_x = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let copy_x = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
     let out_y = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
     let y2_addr = address(&y2);
     let mut step2 = Step::new();
     let vx = step2.argument(BufferDType::U8, &[16]).unwrap();
     let vy = step2.argument(BufferDType::U8, &[16]).unwrap();
     let vox = step2.tensor(&out_x);
+    let vcx = step2.tensor(&copy_x);
     let voy = step2.tensor(&out_y);
     step2
         .captured_external_call(
@@ -3780,6 +3792,8 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
             }),
         )
         .unwrap();
+    // Non-child `Patch::Memory` node after `ext0` using the same moved argument `vx`.
+    step2.copy(vx, vcx).unwrap();
     step2
         .captured_external_call(
             &[Some(vy)],
@@ -3802,22 +3816,36 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
     stream.replay_with(&mut graph2, &[&x1, &y1], None).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(out_x.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
+    assert_eq!(copy_x.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
     assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x41u8; 16]);
 
-    // Genuine non-topology driver failure on in-place child update must propagate directly.
-    driver.refuse(b"stand_in_refuse_child_updates", true);
-    let oom = stream.replay_with(&mut graph2, &[&x2, &y1], None);
-    driver.refuse(b"stand_in_refuse_child_updates", false);
-    assert_driver_error(oom, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+    // (a) Mixed patch error: `ext0` moved (`x1 -> x2`), non-child `Patch::Memory` fails with OOM,
+    //     followed by same-bind retry `(x2, y1)` and then sibling topology change `(x2, y2)`.
+    driver.refuse(b"stand_in_refuse_node_updates", true);
+    let mixed_oom = stream.replay_with(&mut graph2, &[&x2, &y1], None);
+    driver.refuse(b"stand_in_refuse_node_updates", false);
+    assert_driver_error(mixed_oom, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
 
-    // Retry succeeds in-place for `ext0` (`x1 -> x2`), then `ext1` (`y1 -> y2`) rebuilds topology
-    // and MUST retain `ext0`'s `x2` capture (not stale `x1`).
+    // (b) Genuine non-topology child update failure also propagates directly.
+    driver.refuse(b"stand_in_refuse_child_updates", true);
+    let child_oom = stream.replay_with(&mut graph2, &[&x2, &y1], None);
+    driver.refuse(b"stand_in_refuse_child_updates", false);
+    assert_driver_error(child_oom, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+
+    // Same-bind retry `(x2, y1)` must update both `ext0` and `Prepared::captured_externals[0]`,
+    // then sibling topology change `(x2, y2)` rebuilds and MUST preserve `ext0`'s `x2` capture.
     stream.replay_with(&mut graph2, &[&x2, &y1], None).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(out_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
+    assert_eq!(copy_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
     stream.replay_with(&mut graph2, &[&x2, &y2], None).unwrap();
     stream.synchronize().unwrap();
-    assert_eq!(out_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16], "sibling in-place update must survive rebuild");
+    assert_eq!(
+        out_x.to_host::<u8>(&mut stream).unwrap(),
+        [0x32u8; 16],
+        "ext0 capture must not revert to stale x1 after mixed patch error + same-bind retry + sibling rebuild"
+    );
+    assert_eq!(copy_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
     assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x42u8; 16]);
 
     // 3. Counted loop (`repeat(3, ...)`) unrolled via `CU_EVENT_RECORD_EXTERNAL` must share ONE
@@ -3876,6 +3904,64 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
         .count();
     assert_eq!(relocated_copies, 3, "all 3 unrolled child-graph nodes must execute with the relocated address");
 
-    drop((graph3, loop_out, graph2, out_y, out_x, y2, y1, x2, x1, graph, sink, a2, a1, other_stream, stream, gpu));
+    // 4. Same node count & node type (`KERNEL` -> `KERNEL`) with different `CUfunction` triggers
+    //    real CUDA 13 `CUDA_ERROR_INVALID_VALUE` from `cuGraphExecChildGraphNodeSetParams` and
+    //    rebuilds cleanly to launch the new kernel function.
+    const TWO_FUNCS_PTX: &str = "\
+        .version 8.0\n\
+        .target sm_80\n\
+        .address_size 64\n\
+        .visible .entry rime_test_fn_a(.param .u64 p) { ret; }\n\
+        .visible .entry rime_test_fn_b(.param .u64 p) { ret; }\n";
+    #[derive(Clone, Copy)]
+    struct SendFn(sys::CUfunction);
+    // SAFETY: `CUfunction` handle stays valid while `two_mod` outlives `graph4`.
+    unsafe impl Send for SendFn {}
+    // SAFETY: `CUfunction` handle is immutable and read-only across threads while `two_mod` lives.
+    unsafe impl Sync for SendFn {}
+    let two_mod = gpu.context().load_module_from_ptx_src(TWO_FUNCS_PTX).unwrap();
+    let f_a = two_mod.load_function("rime_test_fn_a").unwrap();
+    let f_b = two_mod.load_function("rime_test_fn_b").unwrap();
+    // SAFETY: `f_a`, `f_b`, and `two_mod` outlive `graph4` and are dropped after it.
+    let fn_a = SendFn(unsafe { f_a.cu_function() });
+    // SAFETY: `f_a`, `f_b`, and `two_mod` outlive `graph4` and are dropped after it.
+    let fn_b = SendFn(unsafe { f_b.cu_function() });
+    let x2_addr = address(&x2);
+    let mut step4 = Step::new();
+    let v_karg = step4.argument(BufferDType::U8, &[16]).unwrap();
+    step4
+        .captured_external_call(
+            &[Some(v_karg)],
+            &[],
+            &[],
+            Arc::new(move |ctx| {
+                let mut ptr = ctx.inputs[0].expect("karg");
+                let mut params: [*mut c_void; 1] = [(&raw mut ptr).cast()];
+                let func = if ptr == x2_addr { fn_b.0 } else { fn_a.0 };
+                // SAFETY: `func` is a live loaded function in `two_mod` and `ctx.stream` is capturing.
+                unsafe {
+                    sys::cuLaunchKernel(
+                        func, 1, 1, 1, 1, 1, 1, 0, ctx.stream, params.as_mut_ptr(), std::ptr::null_mut(),
+                    )
+                }
+                .result()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let mut graph4 = gpu.compile(&mut stream, step4).unwrap();
+    stream.replay_with(&mut graph4, &[&x1], None).unwrap();
+    stream.synchronize().unwrap();
+    let before_k2 = driver.launches().len();
+    stream.replay_with(&mut graph4, &[&x2], None).unwrap();
+    stream.synchronize().unwrap();
+    let k2_launches = &driver.launches()[before_k2..];
+    assert!(
+        k2_launches.iter().any(|l| l.symbol == "rime_test_fn_b"),
+        "same-type kernel CUfunction change must rebuild on CUDA_ERROR_INVALID_VALUE and launch rime_test_fn_b"
+    );
+
+    drop(graph4);
+    drop((two_mod, graph3, loop_out, graph2, out_y, copy_x, out_x, y2, y1, x2, x1, graph, sink, a2, a1, other_stream, stream, gpu));
     driver.assert_no_misuse();
 }
