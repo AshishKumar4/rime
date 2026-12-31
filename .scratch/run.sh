@@ -29,6 +29,14 @@ export CUDA_TOOLKIT_PATH="$site/nvidia/cu13"
 export DEW_PTXAS="$site/nvidia/cu13/bin/ptxas"
 export LIBCLANG_PATH="$site/clang/native"
 export NCCL_PATH="$site/nvidia/nccl"
+clang_inc=""
+for d in "$site/clang/native/include" /usr/lib/clang/*/include /usr/lib/llvm-*/lib/clang/*/include "$(gcc -print-file-name=include 2>/dev/null || true)"; do
+  if [ -n "$d" ] && [ -f "$d/stddef.h" ]; then clang_inc="$d"; break; fi
+done
+if [ -n "$clang_inc" ]; then
+  export BINDGEN_EXTRA_CLANG_ARGS="-isystem $clang_inc"
+fi
+echo "BINDGEN_EXTRA_CLANG_ARGS=${BINDGEN_EXTRA_CLANG_ARGS:-<none>}"
 
 for f in stage4_ptx_cert.rs tsim_stage4_canon.rs tsim_probe_waterfall.rs tsim_probe_mhc_ext.rs; do
   cp "$REPO_PWD/.scratch/$f" "$RUNNER_TEMP/$f"
