@@ -1,3 +1,5 @@
+#![feature(proc_macro_hygiene)]
+
 //! Unbounded Verus SMT verification harness for `rime-ffi`'s production `unsafe` XLA FFI v0.5
 //! boundary (`rust/crates/rime-ffi/src/ffi_abi.rs` + shared `rust/crates/rime-ffi/src/abi_primitives.rs`).
 //!
