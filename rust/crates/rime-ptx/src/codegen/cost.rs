@@ -11652,15 +11652,18 @@ mod tests {
             64.0 * 17_568.0,
             "radix TopK shuffles must include histogram warp-0 refinement and Pass-4 tie scans"
         );
-        let (_, _, t128, s128, r128) = row_launch_work(
-            RowPriceSpec::TopKMask(TopKMaskSpec { has_keep: false, threads_per_block: 128, ..topk_radix_spec }),
-            64,
-            8192,
-            &sm103,
-        )
-        .unwrap();
-        assert_eq!(r128, 64);
-        assert_eq!(rows_resident(&sm103, t128, s128, r128).unwrap(), 8);
+        let topk_radix_128_spec = TopKMaskSpec {
+            has_keep: false,
+            threads_per_block: 128,
+            ..topk_radix_spec
+        };
+        let (_, _, t128, s128, r128) =
+            row_launch_work(RowPriceSpec::TopKMask(topk_radix_128_spec), 64, 8192, &sm103).unwrap();
+        let plan128 = validate_top_k_mask_spec(topk_radix_128_spec, sm103).unwrap();
+        let (min_cta128, live128) =
+            crate::codegen::rows::scan::topk_radix_launch_config(plan128, sm103);
+        assert_eq!((min_cta128, live128, r128), (8, 64, 64));
+        assert_eq!(rows_resident(&sm103, t128, s128, r128).unwrap(), min_cta128);
         let mk_gdot = |routes: u32, tpb: u32| {
             RowPriceSpec::GatherRow(GatherRowSpec {
                 target_sm: TargetSm::Sm103a,

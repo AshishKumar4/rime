@@ -2653,6 +2653,7 @@ mod tests {
             .unwrap()
         };
         let radix_u8 = make_radix_u8(128);
+        assert_eq!(radix_u8.module.kernels[0].directives.minnctapersm, Some(8));
         let radix_u8_192 = make_radix_u8(192);
         for radix_k in [&radix_u8, &radix_u8_192] {
             let threads = radix_k.threads_per_block;
