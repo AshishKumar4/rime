@@ -1051,7 +1051,6 @@ impl ResidualCalibrator {
         &self.family_cells
     }
 
-    #[inline]
     /// Borrowed O(log S + log F) lookup of the `(sku, family)` pair cell with zero allocation.
     #[inline]
     pub fn pair_cell(&self, sku: &str, family: &str) -> Option<&ResidualCell> {

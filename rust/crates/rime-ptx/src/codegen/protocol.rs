@@ -6420,7 +6420,7 @@ mod tests {
             abi.required_cluster = [group, 1, 1];
             abi.grid_rules[0] = GridDimRule::Fixed(group);
             let cluster_sync = if group == 2 {
-                "barrier.cluster.arrive.relaxed.aligned; barrier.cluster.wait.acquire.aligned;"
+                "barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;"
             } else {
                 ""
             };
@@ -6433,11 +6433,12 @@ mod tests {
                 "@%p0 tcgen05.cp.cta_group::{group}.32x128b.warpx4 [%r4], %rd2;\n"
             )
             .repeat(copies);
+            let wait_scope = if group == 2 { "cluster" } else { "cta" };
             let commit_and_wait = if copies > 0 {
                 format!(
                     "@%p0 tcgen05.commit.cta_group::{group}.mbarrier::arrive::one.shared::cluster.b64 [%r1];
                      @!%p0 bra L_AFTER_WAIT;
-                     L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                     L_POLL: mbarrier.try_wait.parity.acquire.{wait_scope}.shared::cta.b64 %p3, [%r1], 0;
                      @!%p3 bra L_POLL;
                      L_AFTER_WAIT:"
                 )
