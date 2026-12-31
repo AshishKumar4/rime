@@ -2550,7 +2550,7 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
-  rw [if_pos hex]
+  rw [ite_eq_left_iff.mpr fun h => absurd hex h]
   simp only [ctaCompute, tp, lowerElementwiseToTiled]
   have hbij := (gridRemap_bijective remap (ceilDiv rows tileM) (ceilDiv cols tileN) 1).2
     (r / tileM) (c / tileN) 0 hlx hly Nat.zero_lt_one
@@ -2563,7 +2563,8 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
   have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
     rw [htasks_eq]
     refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
-    dsimp only; rw [hbij, List.mem_map]
+    dsimp only; rw [hbij]; dsimp only
+    rw [List.mem_map]
     refine ⟨(r, c), mem_tileCoords2d.mpr ?_, rfl⟩
     exact ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega,
            hclt, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩
@@ -2693,13 +2694,15 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
     have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
       rw [htasks_eq]
       refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
-      dsimp only; rw [hbij, List.mem_map]
+      dsimp only; rw [hbij]; dsimp only
+      rw [List.mem_map]
       exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
     rcases hts_in with ⟨ts, hts, ht⟩
     have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
     change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
     rw [hdone]
-    simp only [t, tp, lowerRowReduceToTiled, ctaCompute, foldRowReduceU64, foldSumU64, rowReduce,
+    change foldRowReduceU64 ops false ws = _
+    simp only [tp, lowerRowReduceToTiled, ctaCompute, foldRowReduceU64, foldSumU64, rowReduce,
       Bool.false_eq_true, ↓reduceIte, hws_len]
     exact sumRange_congr_u64 ops fun j hj => by simpa [ravel2] using hws_get j hj
   | true =>
@@ -2707,13 +2710,15 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
     have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
       rw [htasks_eq]
       refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
-      dsimp only; rw [hbij, List.mem_map]
+      dsimp only; rw [hbij]; dsimp only
+      rw [List.mem_map]
       exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
     rcases hts_in with ⟨ts, hts, ht⟩
     have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
     change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
     rw [hdone]
-    simp only [t, tp, lowerRowReduceToTiled, ctaCompute, foldRowReduceU64, rowReduce, ↓reduceIte, hws_len]
+    change foldRowReduceU64 ops true ws = _
+    simp only [tp, lowerRowReduceToTiled, ctaCompute, foldRowReduceU64, rowReduce, ↓reduceIte, hws_len]
     cases hcols : cols with
     | zero => rfl
     | succ n =>
@@ -2948,7 +2953,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
               rw [Nat.add_mul, Nat.one_mul] at this; omega
             · have : (lg2.1 + 1) * tileM ≤ lg1.1 * tileM := Nat.mul_le_mul_right tileM hgt
               rw [Nat.add_mul, Nat.one_mul] at this; omega
-          exact hne (gridRemap_inj_on_grid remap _ _ _ hraw1 hraw2 (Prod.ext hlx_eq (Prod.ext (by omega) (by omega))))
+          have hlg_eq : lg1 = lg2 := Prod.ext hlx_eq (Prod.ext (by omega) (by omega))
+          exact hne (gridRemap_inj_on_grid remap _ _ _ hraw1 hraw2 hlg_eq)
         exact hrow_disj r1 r2 hr1_lt hr2_lt hr_ne a ha1 b hb2
   refine ⟨fun initG _ => buildPtx_exists_done htasks_wf initG, ?_,
     fun initG msg _ => buildPtx_no_fault _ initG msg,
@@ -3002,7 +3008,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
       change UInt64.ofNat (readLeNat (globalMemOf m') (elemAddr layout outBuf idx) 8) = _
       rw [show elemAddr layout outBuf idx = t.writeAddr from congrArg (elemAddr layout outBuf) hrav.symm, hdone]
-      simp only [t, tp, lowerRmsNormToTiled, rmsNormElem, rmsInvElem, hwb, Option.map_none]
+      simp only [t, tp, lowerRmsNormToTiled, ↓reduceIte, rmsNormElem, rmsInvElem, hwb, Option.map_none]
       have hsum : sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols =
           sumRange ops (fun j => let x := projectWordMem layout initG srcBuf (r * cols + j); ops.binary .mul x x) cols :=
         sumRange_congr_u64 ops fun j hj => by simpa [ravel2] using congrArg (fun x => ops.binary .mul x x) (hws_get j hj)
@@ -3034,7 +3040,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
       change UInt64.ofNat (readLeNat (globalMemOf m') (elemAddr layout outBuf idx) 8) = _
       rw [show elemAddr layout outBuf idx = t.writeAddr from congrArg (elemAddr layout outBuf) hrav.symm, hdone]
-      simp only [t, tp, lowerRmsNormToTiled, rmsNormElem, rmsInvElem, hwb, Option.map_some, List.map_cons,
+      simp only [t, tp, lowerRmsNormToTiled, ↓reduceIte, rmsNormElem, rmsInvElem, hwb, Option.map_some, List.map_cons,
         List.getD_cons_zero, List.drop_succ_cons, List.drop_zero]
       have hsum : sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols =
           sumRange ops (fun j => let x := projectWordMem layout initG srcBuf (r * cols + j); ops.binary .mul x x) cols :=
@@ -3056,9 +3062,9 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       exact absurd hb hbo
     | some ib =>
       simp only [tp, lowerRmsNormToTiled, hib, List.mem_cons, List.not_mem_nil, or_false] at hb
-      rcases hb with h1 | rfl
+      rcases hb with h1 | h2
       · exact absurd h1 hbo
-      · have hr : idx < rows := hidx
+      · subst b have hr : idx < rows := hidx
         have hlx : idx / tileM < ceilDiv rows tileM := div_lt_ceilDiv' hr htm
         have hrm := Nat.div_add_mod idx tileM; have hrm' := Nat.mod_lt idx htm
         have hown : ctaOwns tp.op (idx / tileM, 0, 0) ib idx := by
@@ -3233,7 +3239,7 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
-  rw [if_pos hex]
+  rw [ite_eq_left_iff.mpr fun h => absurd hex h]
   simp only [ctaCompute, tp, lowerGemmToTiled]
   have hbij := (gridRemap_bijective remap (ceilDiv m tileM) (ceilDiv n tileN) 1).2
     (r / tileM) (c / tileN) 0 hlx hly Nat.zero_lt_one
