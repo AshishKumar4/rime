@@ -232,6 +232,7 @@ pub fn verify_tiled_tpu_program(
                             lse_view,
                             mask_view,
                             bias_view,
+                            vis_view,
                             ..
                         },
                     )) => {
@@ -243,6 +244,9 @@ pub fn verify_tiled_tpu_program(
                         if let Some(bv) = bias_view {
                             require_vmem(*bv)?;
                         }
+                        if let Some(vv) = vis_view {
+                            require_vmem(*vv)?;
+                        }
                     }
                     Some(TileOpAttachment::Reduce(
                         rime_schedule::tile_graph::ReduceKind::SoftmaxBwdGrad {
@@ -252,6 +256,7 @@ pub fn verify_tiled_tpu_program(
                             p_view,
                             mask_view,
                             bias_view,
+                            vis_view,
                             ..
                         },
                     )) => {
@@ -264,6 +269,9 @@ pub fn verify_tiled_tpu_program(
                         }
                         if let Some(bv) = bias_view {
                             require_vmem(*bv)?;
+                        }
+                        if let Some(vv) = vis_view {
+                            require_vmem(*vv)?;
                         }
                     }
                     Some(TileOpAttachment::Reduce(

@@ -2444,6 +2444,7 @@ pub fn lower_tiled_schedule(
                     lse_view,
                     mask_view,
                     bias_view,
+                    vis_view,
                     scale_bits,
                     kv_bounds_from,
                 }
@@ -2452,6 +2453,7 @@ pub fn lower_tiled_schedule(
                     lse_view,
                     mask_view,
                     bias_view,
+                    vis_view,
                     scale_bits,
                     kv_bounds_from,
                     ..
@@ -2487,9 +2489,20 @@ pub fn lower_tiled_schedule(
                         r_ids.push(bv);
                     }
                     let mut w_ids = vec![*dst];
-                    if let ReduceKind::SoftmaxBwdGrad { d_view, p_view, .. } = red_kind {
-                        r_ids.push(d_view);
-                        w_ids.push(p_view);
+                    match red_kind {
+                        ReduceKind::SoftmaxBwdGrad { d_view, p_view, .. } => {
+                            r_ids.push(d_view);
+                            if let Some(vv) = vis_view {
+                                r_ids.push(vv);
+                            }
+                            w_ids.push(p_view);
+                        }
+                        ReduceKind::SoftmaxBwdAccumD { .. } => {
+                            if let Some(vv) = vis_view {
+                                w_ids.push(vv);
+                            }
+                        }
+                        _ => {}
                     }
                     let smem_reads = filter_mutable_views(&view_storage, &r_ids);
                     let smem_writes = filter_mutable_views(&view_storage, &w_ids);
@@ -2525,18 +2538,38 @@ pub fn lower_tiled_schedule(
                         emit_load_elem_f32(
                             &mut body, dg, dp_pred, if dg { "%rd_a" } else { "%r_saddr" }, dv.dtype, "%f_m",
                         )?;
+                        if let Some(vv_id) = vis_view {
+                            let vv = view_by_id[&vv_id];
+                            let vst = view_storage[&vv_id];
+                            let vring = consumer_ring_view_off.get(&vv_id).map(|&(_, _, off)| off);
+                            let (vg, vp) = emit_view_elem_addr(
+                                &mut body, vv, vst, vring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32(
+                                &mut body, vg, vp, if vg { "%rd_a" } else { "%r_saddr" }, vv.dtype, "%f_vis",
+                            )?;
+                        }
                     } else {
                         body.push("mov.f32 %f_acc, 0f00000000;".into());
+                        if vis_view.is_some() {
+                            body.push("mov.f32 %f_vis, 0f00000000;".into());
+                        }
                     }
                     body.push("mov.u32 %r_k, 0;".into());
                     body.push(format!("{l_k}:"));
                     body.push(format!("setp.ge.u32 %p_kdone, %r_k, {n_cols};"));
                     body.push(format!("@%p_kdone bra {l_ke};"));
                     body.push("add.u32 %r_idx, %r_off, %r_k;".into());
-                    // Load S[row, k] -> %f_a, scale -> %f_a, optional + bias -> %f_a.
+                    // Maintain score validity strictly in `%p_vld`, keeping `%p_inb` exclusively
+                    // for `emit_view_elem_addr` memory bounds so direct GMEM mapped loads/stores
+                    // never clobber row/score validity.
+                    body.push("and.pred %p_vld, %p_first, %p_first;".into());
                     let (sg, sp) = emit_view_elem_addr(
                         &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                     )?;
+                    if sp {
+                        body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                    }
                     emit_load_elem_f32(&mut body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
                     body.push("mul.f32 %f_a, %f_a, %f_sc;".into());
                     if let Some(bv_id) = bias_view {
@@ -2551,10 +2584,9 @@ pub fn lower_tiled_schedule(
                     }
                     body.push(format!("mul.f32 %f_a, %f_a, 0f{log2e_bits:08X};"));
                     body.push("sub.f32 %f_a, %f_a, %f_l;".into());
-                    // Combine validity predicate `%p_inb`: finite LSE && in-bounds KV && mask > 0.
-                    body.push("and.pred %p_inb, %p_first, %p_first;".into());
                     if let Some((kv_tm, kv_axis, kv_gdim)) = kv_tail_info {
-                        emit_kv_col_pred_inner(&mut body, kv_tm, kv_axis, kv_gdim, "%r_k", true);
+                        emit_kv_col_pred_inner(&mut body, kv_tm, kv_axis, kv_gdim, "%r_k", false);
+                        body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
                     }
                     if let Some(mv_id) = mask_view {
                         let mv = view_by_id[&mv_id];
@@ -2565,17 +2597,25 @@ pub fn lower_tiled_schedule(
                         )?;
                         emit_load_elem_f32(&mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, mv.dtype, "%f_b")?;
                         body.push("setp.gt.f32 %p_tchk, %f_b, 0f00000000;".into());
-                        body.push("and.pred %p_inb, %p_inb, %p_tchk;".into());
+                        body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
                     }
-                    body.push("@!%p_inb mov.f32 %f_a, 0f00000000;".into());
+                    body.push("@!%p_vld mov.f32 %f_a, 0f00000000;".into());
                     body.push("ex2.approx.f32 %f_a, %f_a;".into());
-                    body.push("@!%p_inb mov.f32 %f_a, 0f00000000;".into());
-                    // Load dP[row, k] -> %f_b.
+                    body.push("@!%p_vld mov.f32 %f_a, 0f00000000;".into());
+                    // Load dP[row, k] -> %f_b (memory predicate `%p_inb` does not touch `%p_vld`).
                     let (dpg, dpp) = emit_view_elem_addr(
                         &mut body, dp_v, dp_st, dp_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                     )?;
                     emit_load_elem_f32(&mut body, dpg, dpp, if dpg { "%rd_a" } else { "%r_saddr" }, dp_v.dtype, "%f_b")?;
                     if let ReduceKind::SoftmaxBwdGrad { p_view, .. } = red_kind {
+                        if vis_view.is_some() {
+                            // Exact singleton row handling (`vis_acc <= 1.0`): forces `P = 1.0`
+                            // on the sole visible key and `dS = 0.0` bit-exact even when forward
+                            // LSE rounded differently in f64 vs f32.
+                            body.push("setp.le.f32 %p_tchk, %f_vis, 0f3F800000;".into());
+                            body.push("and.pred %p_tchk, %p_tchk, %p_vld;".into());
+                            body.push("@%p_tchk mov.f32 %f_a, 0f3F800000;".into());
+                        }
                         let pv = view_by_id[&p_view];
                         let pst = view_storage[&p_view];
                         let (pg, pp) = emit_view_elem_addr(
@@ -2585,13 +2625,20 @@ pub fn lower_tiled_schedule(
                         body.push("sub.f32 %f_b, %f_b, %f_m;".into());
                         body.push("mul.f32 %f_b, %f_a, %f_b;".into());
                         body.push("mul.f32 %f_b, %f_b, %f_sc;".into());
-                        body.push("@!%p_inb mov.f32 %f_b, 0f00000000;".into());
+                        body.push("@!%p_vld mov.f32 %f_b, 0f00000000;".into());
+                        if vis_view.is_some() {
+                            body.push("setp.le.f32 %p_tchk, %f_vis, 0f3F800000;".into());
+                            body.push("@%p_tchk mov.f32 %f_b, 0f00000000;".into());
+                        }
                         let (dsg, dsp) = emit_view_elem_addr(
                             &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                         )?;
                         emit_store_elem_f32(&mut body, dsg, dsp, drain_mode, if dsg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_b")?;
                     } else {
-                        body.push("@%p_inb fma.rn.f32 %f_acc, %f_a, %f_b, %f_acc;".into());
+                        body.push("@%p_vld fma.rn.f32 %f_acc, %f_a, %f_b, %f_acc;".into());
+                        if vis_view.is_some() {
+                            body.push("@%p_vld add.f32 %f_vis, %f_vis, 0f3F800000;".into());
+                        }
                     }
                     body.push("add.u32 %r_k, %r_k, 1;".into());
                     body.push(format!("bra {l_k};"));
@@ -2601,6 +2648,15 @@ pub fn lower_tiled_schedule(
                             &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                         )?;
                         emit_store_elem_f32(&mut body, dg, dp_out, drain_mode, if dg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_acc")?;
+                        if let Some(vv_id) = vis_view {
+                            let vv = view_by_id[&vv_id];
+                            let vst = view_storage[&vv_id];
+                            let (vg, vp) = emit_view_elem_addr(
+                                &mut body, vv, vst, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_elem_f32(&mut body, vg, vp, DrainMode::Store, if vg { "%rd_a" } else { "%r_saddr" }, vv.dtype, "%f_vis")?;
+                            consumer_ring_view_off.remove(&vv_id);
+                        }
                     }
                     body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
                     body.push(format!("bra {l_o};"));
@@ -3112,7 +3168,7 @@ pub fn lower_tiled_schedule(
     let mut reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
-            &["%p_r0", "%p_r1", "%p_wait", "%p_done", "%p_kdone", "%p_inb", "%p_tchk", "%p_first"],
+            &["%p_r0", "%p_r1", "%p_wait", "%p_done", "%p_kdone", "%p_inb", "%p_tchk", "%p_first", "%p_vld"],
         ),
         PtxRegDecl::named(
             PtxType::U32,
@@ -3129,7 +3185,7 @@ pub fn lower_tiled_schedule(
         PtxRegDecl::named(
             PtxType::F32,
             if used_softmax {
-                &["%f_acc", "%f_a", "%f_b", "%f_m", "%f_l", "%f_alpha", "%f_sc"]
+                &["%f_acc", "%f_a", "%f_b", "%f_m", "%f_l", "%f_alpha", "%f_sc", "%f_vis"]
             } else {
                 &["%f_acc", "%f_a", "%f_b"]
             },
@@ -4961,6 +5017,149 @@ mod tests {
             assert!(got_dk[i].is_finite() && (f64::from(got_dk[i]) - dk_ref[i]).abs() < 1e-4, "dK[{i}] got={} want={}", got_dk[i], dk_ref[i]);
             assert!(got_dv[i].is_finite() && (f64::from(got_dv[i]) - dv_ref[i]).abs() < 1e-4, "dV[{i}] got={} want={}", got_dv[i], dv_ref[i]);
         }
+
+        // Nontrivial rounding singleton witness (`Q=1, K=9, V=dO=scale=1`, single visible key where
+        // `round32(9 * LOG2_E_64) != round32(9 * LOG2_E_32)`): explicit `vis_view` singleton guard
+        // guarantees `dQ == 0.0` BIT-EXACT and `dV == dO` BIT-EXACT despite f64->f32 LSE rounding!
+        let sgl_prog = rime_schedule::tile_graph::build_tiled_flash_attention_bwd_program(
+            "sched_tiled_fa_bwd_nontrivial_singleton",
+            (1, 2, 1),
+            (1, 2),
+            ScalarDType::F32,
+            MemorySpace::Smem,
+            32,
+            GridRemap::Identity,
+            1.0,
+            true,
+            false,
+        )
+        .expect("singleton rounding program valid");
+        let l_sgl = NvidiaPtxLowerer
+            .lower_tiled(&sgl_prog, &TargetSm::Sm103a)
+            .expect("lower singleton rounding");
+        let lse_9_f64 = (9.0f64 * std::f64::consts::LOG2_E) as f32;
+        assert_ne!(lse_9_f64, 9.0f32 * std::f32::consts::LOG2_E);
+        let out_sgl = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_sgl.kernel.body.stmts().expect("parse singleton"),
+            Some("smem_sched"),
+            [1, 1, 1],
+            [1, 1, 1],
+            32,
+            l_sgl.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_arg_2", ParamVal::Buf(2)),
+                ("p_arg_3", ParamVal::Buf(3)),
+                ("p_arg_4", ParamVal::Buf(4)),
+                ("p_arg_5", ParamVal::Buf(5)),
+                ("p_ret_0", ParamVal::Buf(6)),
+                ("p_ret_1", ParamVal::Buf(7)),
+                ("p_ret_2", ParamVal::Buf(8)),
+                ("p_ret_3", ParamVal::Buf(9)),
+            ],
+            vec![
+                to_f32_bytes(&[1.0]),
+                to_f32_bytes(&[9.0, 2.0]),
+                to_f32_bytes(&[1.0, 3.0]),
+                to_f32_bytes(&[1.0]),
+                to_f32_bytes(&[lse_9_f64]),
+                to_f32_bytes(&[1.0, 0.0]),
+                vec![0u8; 4],
+                vec![0u8; 8],
+                vec![0u8; 8],
+                vec![0u8; 4],
+            ],
+        )
+        .expect("run nontrivial rounding singleton");
+        assert_eq!(read_f32s(&out_sgl.buffers[6]), [0.0], "dQ must be bit-exact 0.0 on singleton");
+        assert_eq!(read_f32s(&out_sgl.buffers[7]), [0.0, 0.0], "dK must be bit-exact 0.0 on singleton");
+        assert_eq!(read_f32s(&out_sgl.buffers[8]), [1.0, 0.0], "dV must be bit-exact dO on singleton");
+
+        // Direct GMEM tail-mapped `mask_view` on an `lse = -inf` row must NOT clobber `%p_vld`
+        // when `emit_view_elem_addr` resets `%p_inb` for the in-range mask element.
+        let mut dm_att = BTreeMap::new();
+        dm_att.insert(
+            0,
+            TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad {
+                dp_view: 1,
+                lse_view: 2,
+                d_view: 3,
+                p_view: 5,
+                mask_view: Some(4),
+                bias_view: None,
+                vis_view: None,
+                scale_bits: 1.0f32.to_bits(),
+                kv_bounds_from: None,
+            }),
+        );
+        let dm_prog = TiledProgram {
+            schedule: KernelSchedule {
+                name: "sched_direct_gmem_tail_mask_lse_ninf".into(),
+                family: KernelFamily::Attention,
+                variant: LaunchVariant::Backward,
+                precision: PrecisionMode::FastDefault,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+                views: vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![1, 4], &["q", "k"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![1, 4], &["q", "k"], MemorySpace::Gmem, false),
+                    TensorView::row_major(2, ScalarDType::F32, vec![1], &["q"], MemorySpace::Gmem, false),
+                    TensorView::row_major(3, ScalarDType::F32, vec![1], &["q"], MemorySpace::Gmem, false),
+                    TensorView::row_major(4, ScalarDType::F32, vec![1, 4], &["q", "k"], MemorySpace::Gmem, false),
+                    TensorView::row_major(5, ScalarDType::F32, vec![1, 4], &["q", "k"], MemorySpace::Gmem, true),
+                    TensorView::row_major(6, ScalarDType::F32, vec![1, 4], &["q", "k"], MemorySpace::Gmem, true),
+                ],
+                barriers: vec![],
+                rings: vec![],
+                ops: vec![ScheduleOp::Reduce { src: 0, dst: 6, axis: 1, role: 0 }],
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap { view_id: 0, global_shape: vec![1, 3], mappings: vec![] },
+                ViewTileMap { view_id: 1, global_shape: vec![1, 3], mappings: vec![] },
+                ViewTileMap { view_id: 4, global_shape: vec![1, 3], mappings: vec![] },
+                ViewTileMap { view_id: 5, global_shape: vec![1, 3], mappings: vec![] },
+                ViewTileMap { view_id: 6, global_shape: vec![1, 3], mappings: vec![] },
+            ],
+            op_attachments: dm_att,
+        };
+        let l_dm = NvidiaPtxLowerer
+            .lower_tiled(&dm_prog, &TargetSm::Sm103a)
+            .expect("lower direct GMEM tail mask");
+        let out_dm = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_dm.kernel.body.stmts().expect("parse direct mask"),
+            None,
+            [1, 1, 1],
+            [1, 1, 1],
+            32,
+            l_dm.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_arg_2", ParamVal::Buf(2)),
+                ("p_arg_3", ParamVal::Buf(3)),
+                ("p_arg_4", ParamVal::Buf(4)),
+                ("p_ret_0", ParamVal::Buf(5)),
+                ("p_ret_1", ParamVal::Buf(6)),
+            ],
+            vec![
+                to_f32_bytes(&[1.0, 2.0, 3.0]),
+                to_f32_bytes(&[1.0, 1.0, 1.0]),
+                to_f32_bytes(&[f32::NEG_INFINITY]),
+                to_f32_bytes(&[0.0]),
+                to_f32_bytes(&[1.0, 1.0, 1.0]),
+                vec![0u8; 12],
+                vec![0u8; 12],
+            ],
+        )
+        .expect("run direct GMEM tail mask on lse=-inf");
+        assert_eq!(read_f32s(&out_dm.buffers[5]), [0.0, 0.0, 0.0], "P must remain 0.0 for lse=-inf");
+        assert_eq!(read_f32s(&out_dm.buffers[6]), [0.0, 0.0, 0.0], "dS must remain 0.0 for lse=-inf");
 
         // 11. Device-agnostic tiled RMSNorm (`build_tiled_row_norm_program`, odd rows 7x8, weight +
         //     residual + inv_rms) multi-CTA [2, 1, 1] execution witness.

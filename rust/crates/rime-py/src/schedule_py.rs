@@ -1007,6 +1007,7 @@ fn parse_op_attachments(
                     lse_view: req(d, "lse_view")?.extract()?,
                     mask_view: opt_or(d, "mask_view", None)?,
                     bias_view: opt_or(d, "bias_view", None)?,
+                    vis_view: opt_or(d, "vis_view", None)?,
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                 })
@@ -1022,6 +1023,7 @@ fn parse_op_attachments(
                     p_view: req(d, "p_view")?.extract()?,
                     mask_view: opt_or(d, "mask_view", None)?,
                     bias_view: opt_or(d, "bias_view", None)?,
+                    vis_view: opt_or(d, "vis_view", None)?,
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                 })

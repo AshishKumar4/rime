@@ -1322,6 +1322,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         lse_view,
                         mask_view,
                         bias_view,
+                        vis_view,
                         ..
                     }) => {
                         for r_id in [dp_view, lse_view]
@@ -1340,6 +1341,23 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             check_readable(&initialized, &consumer_active, rv, "SoftmaxBwdAccumD input")?;
                             hb.check_read(&consumer_active, rv, role, epoch)?;
                         }
+                        if let Some(vv_id) = vis_view {
+                            let vv = find_view(vv_id)?;
+                            check_writable(vv, "SoftmaxBwdAccumD vis_view")?;
+                            for other in [*dst, *src, dp_view, lse_view]
+                                .into_iter()
+                                .chain(mask_view)
+                                .chain(bias_view)
+                            {
+                                if canonical_root(vv_id) == canonical_root(other) {
+                                    return Err(ScheduleContractError::AliasConflict {
+                                        op: "SoftmaxBwdAccumD",
+                                        output: vv_id,
+                                        input: other,
+                                    });
+                                }
+                            }
+                        }
                     }
                     Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad {
                         dp_view,
@@ -1348,6 +1366,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         p_view,
                         mask_view,
                         bias_view,
+                        vis_view,
                         ..
                     }) => {
                         let pv = find_view(p_view)?;
@@ -1363,6 +1382,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             .into_iter()
                             .chain(mask_view)
                             .chain(bias_view)
+                            .chain(vis_view)
                         {
                             if canonical_root(*dst) == canonical_root(r_id) {
                                 return Err(ScheduleContractError::AliasConflict {
@@ -1470,6 +1490,15 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             consumer_active.remove(&av_id);
                             initialized.insert(av_id);
                         }
+                    }
+                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdAccumD {
+                        vis_view: Some(vv_id),
+                        ..
+                    }) => {
+                        let vv = find_view(vv_id)?;
+                        hb.check_write(vv, role, epoch, None)?;
+                        consumer_active.remove(&vv_id);
+                        initialized.insert(vv_id);
                     }
                     Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad { p_view, .. }) => {
                         let pv = find_view(p_view)?;

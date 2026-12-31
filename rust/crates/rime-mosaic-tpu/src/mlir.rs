@@ -14,7 +14,7 @@ use rime_schedule::ir::{
     TpuCapabilities, TensorView,
 };
 use rime_schedule::tile_graph::{
-    DrainMode, GridAxis, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment, TiledProgram,
+    DrainMode, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment, TiledProgram,
     TiledScheduleLowerer, ViewTileMap,
 };
 use rime_schedule::verify::VerifiedReport;
@@ -745,6 +745,7 @@ fn emit_tpu_softmax_bwd(
     lse_v: &TensorView,
     mask_v: Option<(&TensorView, &(String, String))>,
     bias_v: Option<(&TensorView, &(String, String))>,
+    vis_v: Option<(&TensorView, &(String, String))>,
     grad_views: Option<(&TensorView, &(String, String), &TensorView, &(String, String))>,
     src_loc: &(String, String),
     dst_loc: &(String, String),
@@ -809,13 +810,34 @@ fn emit_tpu_softmax_bwd(
     let diff = next_ssa("sb_diff");
     let safe_diff = next_ssa("sb_sdiff");
     let raw_p = next_ssa("sb_rawp");
-    let p_f32 = next_ssa("sb_p");
+    let mut p_f32 = next_ssa("sb_p");
+    let safe_dp = next_ssa("sb_sdp");
     let _ = writeln!(out, "{indent}{diff} = arith.subf {logits_l2}, {lse_2d} : {s_vty}");
     let _ = writeln!(out, "{indent}{safe_diff} = arith.select {valid}, {diff}, {z2d} : {mask_vty}, {s_vty}");
     let _ = writeln!(out, "{indent}{raw_p} = math.exp2 {safe_diff} : {s_vty}");
     let _ = writeln!(out, "{indent}{p_f32} = arith.select {valid}, {raw_p}, {z2d} : {mask_vty}, {s_vty}");
+    // Mask dP under `valid` before multiplying/subtracting so masked NaN/Inf dP cannot poison D or dS.
+    let _ = writeln!(out, "{indent}{safe_dp} = arith.select {valid}, {dp_f32}, {z2d} : {mask_vty}, {s_vty}");
 
     if let Some((d_v, d_loc, p_v, p_loc)) = grad_views {
+        let mut singleton_2d: Option<String> = None;
+        if let Some((vv, vloc)) = vis_v {
+            let vis_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, vv, vloc, "sb_vis")?;
+            let vis1 = next_ssa("sb_vis1");
+            let vis2d = next_ssa("sb_vis2d");
+            let one2d = next_ssa("sb_one2d");
+            let is_sgl = next_ssa("sb_sgl");
+            let p_one = next_ssa("sb_pone");
+            let p_adj = next_ssa("sb_padj");
+            let _ = writeln!(out, "{indent}{vis1} = vector.shape_cast {vis_f32} : {m_vty} to {m1_vty}");
+            let _ = writeln!(out, "{indent}{vis2d} = vector.broadcast {vis1} : {m1_vty} to {s_vty}");
+            let _ = writeln!(out, "{indent}{one2d} = arith.constant dense<1.0> : {s_vty}");
+            let _ = writeln!(out, "{indent}{is_sgl} = arith.cmpf ole, {vis2d}, {one2d} : {s_vty}");
+            let _ = writeln!(out, "{indent}{p_one} = arith.select {valid}, {one2d}, {z2d} : {mask_vty}, {s_vty}");
+            let _ = writeln!(out, "{indent}{p_adj} = arith.select {is_sgl}, {p_one}, {p_f32} : {mask_vty}, {s_vty}");
+            p_f32 = p_adj;
+            singleton_2d = Some(is_sgl);
+        }
         emit_tpu_store_f32_vec(out, indent, next_ssa, p_v, p_loc, p_f32.clone(), "sb_pcvt")?;
         let d_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, d_v, d_loc, "sb_d")?;
         let d1 = next_ssa("sb_d1");
@@ -823,22 +845,36 @@ fn emit_tpu_softmax_bwd(
         let dp_sub_d = next_ssa("sb_dpd");
         let pdpd = next_ssa("sb_pdpd");
         let ds_raw = next_ssa("sb_dsr");
-        let ds_f32 = next_ssa("sb_ds");
+        let mut ds_f32 = next_ssa("sb_ds");
         let _ = writeln!(out, "{indent}{d1} = vector.shape_cast {d_f32} : {m_vty} to {m1_vty}");
         let _ = writeln!(out, "{indent}{d2d} = vector.broadcast {d1} : {m1_vty} to {s_vty}");
-        let _ = writeln!(out, "{indent}{dp_sub_d} = arith.subf {dp_f32}, {d2d} : {s_vty}");
+        let _ = writeln!(out, "{indent}{dp_sub_d} = arith.subf {safe_dp}, {d2d} : {s_vty}");
         let _ = writeln!(out, "{indent}{pdpd} = arith.mulf {p_f32}, {dp_sub_d} : {s_vty}");
         let _ = writeln!(out, "{indent}{ds_raw} = arith.mulf {pdpd}, {sc_v} : {s_vty}");
         let _ = writeln!(out, "{indent}{ds_f32} = arith.select {valid}, {ds_raw}, {z2d} : {mask_vty}, {s_vty}");
+        if let Some(is_sgl) = singleton_2d {
+            let ds_adj = next_ssa("sb_dsz");
+            let _ = writeln!(out, "{indent}{ds_adj} = arith.select {is_sgl}, {z2d}, {ds_f32} : {mask_vty}, {s_vty}");
+            ds_f32 = ds_adj;
+        }
         emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, ds_f32, "sb_dscvt")?;
     } else {
         let pdp = next_ssa("sb_pdp");
         let z1d = next_ssa("sb_z1d");
         let d_out = next_ssa("sb_dout");
-        let _ = writeln!(out, "{indent}{pdp} = arith.mulf {p_f32}, {dp_f32} : {s_vty}");
+        let _ = writeln!(out, "{indent}{pdp} = arith.mulf {p_f32}, {safe_dp} : {s_vty}");
         let _ = writeln!(out, "{indent}{z1d} = arith.constant dense<0.0> : {m_vty}");
         let _ = writeln!(out, "{indent}{d_out} = vector.multi_reduction <add>, {pdp}, {z1d} [1] : {s_vty} to {m_vty}");
         emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, d_out, "sb_dcvt")?;
+        if let Some((vv, vloc)) = vis_v {
+            let one2d = next_ssa("sb_vone");
+            let v_sel = next_ssa("sb_vsel");
+            let v_cnt = next_ssa("sb_vcnt");
+            let _ = writeln!(out, "{indent}{one2d} = arith.constant dense<1.0> : {s_vty}");
+            let _ = writeln!(out, "{indent}{v_sel} = arith.select {valid}, {one2d}, {z2d} : {mask_vty}, {s_vty}");
+            let _ = writeln!(out, "{indent}{v_cnt} = vector.multi_reduction <add>, {v_sel}, {z1d} [1] : {s_vty} to {m_vty}");
+            emit_tpu_store_f32_vec(out, indent, next_ssa, vv, vloc, v_cnt, "sb_vcvt")?;
+        }
     }
     Ok(())
 }
@@ -1577,6 +1613,7 @@ pub fn lower_tiled_tpu_schedule(
                     lse_view,
                     mask_view,
                     bias_view,
+                    vis_view,
                     scale_bits,
                     ..
                 }
@@ -1585,6 +1622,7 @@ pub fn lower_tiled_tpu_schedule(
                     lse_view,
                     mask_view,
                     bias_view,
+                    vis_view,
                     scale_bits,
                     ..
                 } = red_kind
@@ -1599,14 +1637,25 @@ pub fn lower_tiled_tpu_schedule(
                     let lse_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, lse_view);
                     let mask_loc = mask_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
                     let bias_loc = bias_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
+                    let vis_loc = vis_view.map(|id| {
+                        if matches!(red_kind, ReduceKind::SoftmaxBwdAccumD { .. }) {
+                            view_ssa[&id].clone()
+                        } else {
+                            resolve_view_ssa(&consumer_ring_slice, &view_ssa, id)
+                        }
+                    });
                     if let Some(mv_id) = mask_view {
                         require_row_major_layout(view_by_id[&mv_id], "SoftmaxBwd mask_view")?;
                     }
                     if let Some(bv_id) = bias_view {
                         require_row_major_layout(view_by_id[&bv_id], "SoftmaxBwd bias_view")?;
                     }
+                    if let Some(vv_id) = vis_view {
+                        require_row_major_layout(view_by_id[&vv_id], "SoftmaxBwd vis_view")?;
+                    }
                     let mask_arg = mask_view.zip(mask_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     let bias_arg = bias_view.zip(bias_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
+                    let vis_arg = vis_view.zip(vis_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     let d_loc_opt = match red_kind {
                         ReduceKind::SoftmaxBwdGrad { d_view, p_view, .. } => {
                             require_row_major_layout(view_by_id[&d_view], "SoftmaxBwd d_view")?;
@@ -1633,6 +1682,7 @@ pub fn lower_tiled_tpu_schedule(
                         lse_v,
                         mask_arg,
                         bias_arg,
+                        vis_arg,
                         grad_arg,
                         &src_loc,
                         &dst_loc,
@@ -1641,6 +1691,9 @@ pub fn lower_tiled_tpu_schedule(
                         scale_bits,
                     )?;
                     consumer_ring_slice.remove(dst);
+                    if let ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } = red_kind {
+                        consumer_ring_slice.remove(&vv);
+                    }
                     if let ReduceKind::SoftmaxBwdGrad { p_view, .. } = red_kind {
                         consumer_ring_slice.remove(&p_view);
                     }
@@ -1889,6 +1942,7 @@ pub fn lower_tiled_tpu_schedule(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rime_schedule::tile_graph::GridAxis;
     use rime_schedule::ir::{
         BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RingSpec, RoleKind, RoleSpec,
         Scope,
