@@ -947,6 +947,7 @@ fn parse_tile_maps(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ViewTileMap>> {
                 "grid_y" => TileIndexSource::Grid(GridAxis::Y),
                 "grid_z" => TileIndexSource::Grid(GridAxis::Z),
                 "loop" => TileIndexSource::Loop(req(md, "depth")?.extract()?),
+                "loop_reverse" => TileIndexSource::LoopReverse(req(md, "depth")?.extract()?),
                 other => return Err(val_err(format!("unknown TileIndexSource {other:?}"))),
             };
             mappings.push(TileDimMap {
@@ -987,6 +988,8 @@ fn parse_op_attachments(
                     p_view: req(d, "p_view")?.extract()?,
                     sum_view: req(d, "sum_view")?.extract()?,
                     acc_view,
+                    mask_view: opt_or(d, "mask_view", None)?,
+                    bias_view: opt_or(d, "bias_view", None)?,
                     scale_log2_bits: scale_log2.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                 })
@@ -1095,6 +1098,49 @@ fn schedule_lower_tpu_mlir<'py>(
     target: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (prog, _) = parse_tiled_program(schedule)?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale_log2, has_mask=false, has_bias=false, causal_group_x=0))]
+fn schedule_lower_tpu_flash_attention_fwd<'py>(
+    py: Python<'py>,
+    name: &str,
+    seq_q: u64,
+    seq_kv: u64,
+    head_dim: u64,
+    tile_q: u32,
+    tile_kv: u32,
+    dtype: &str,
+    target: &str,
+    scale_log2: f32,
+    has_mask: bool,
+    has_bias: bool,
+    causal_group_x: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let remap = if causal_group_x > 0 {
+        GridRemap::CausalBandPartition {
+            group_x: causal_group_x,
+            longest_first: true,
+        }
+    } else {
+        GridRemap::Identity
+    };
+    let prog = rime_schedule::tile_graph::build_tiled_flash_attention_masked_program(
+        name,
+        (seq_q, seq_kv, head_dim),
+        (tile_q, tile_kv),
+        dt,
+        MemorySpace::Vmem,
+        1,
+        remap,
+        scale_log2,
+        has_mask,
+        has_bias,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
     lower_tpu_program_dict(py, &prog, target)
 }
 
@@ -1232,6 +1278,76 @@ fn schedule_lower_tpu_chunk_recurrence_fwd<'py>(
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, seq_len, dk, dv, chunk_size, dtype, target, scale=1.0, gated=true))]
+fn schedule_lower_tpu_chunk_recurrence_bwd<'py>(
+    py: Python<'py>,
+    name: &str,
+    seq_len: u64,
+    dk: u64,
+    dv: u64,
+    chunk_size: u32,
+    dtype: &str,
+    target: &str,
+    scale: f32,
+    gated: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let prog = rime_schedule::tile_graph::build_tiled_chunk_recurrence_bwd_program(
+        name,
+        (seq_len, dk, dv),
+        chunk_size,
+        dt,
+        MemorySpace::Vmem,
+        1,
+        scale,
+        gated,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, experts, m, n, k, tile_m, tile_n, tile_k, dtype, target, swizzle_group_x=0, transpose_b=false))]
+fn schedule_lower_tpu_grouped_gemm<'py>(
+    py: Python<'py>,
+    name: &str,
+    experts: u32,
+    m: u64,
+    n: u64,
+    k: u64,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    dtype: &str,
+    target: &str,
+    swizzle_group_x: u32,
+    transpose_b: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let remap = if swizzle_group_x > 1 {
+        GridRemap::SwizzleGroup {
+            group_x: swizzle_group_x,
+        }
+    } else {
+        GridRemap::Identity
+    };
+    let prog = rime_schedule::tile_graph::build_tiled_grouped_gemm_program(
+        name,
+        (experts, m, n, k),
+        (tile_m, tile_n, tile_k),
+        dt,
+        MemorySpace::Vmem,
+        1,
+        remap,
+        transpose_b,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
 fn schedule_to_ranker_graph<'py>(
     py: Python<'py>,
     schedule: &Bound<'_, PyDict>,
@@ -1286,10 +1402,13 @@ pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
         schedule_wavefronts,
         schedule_fragment_swizzle,
         schedule_lower_tpu_mlir,
+        schedule_lower_tpu_flash_attention_fwd,
         schedule_lower_tpu_flash_attention_bwd,
         schedule_lower_tpu_row_norm,
         schedule_lower_tpu_row_norm_bwd,
         schedule_lower_tpu_chunk_recurrence_fwd,
+        schedule_lower_tpu_chunk_recurrence_bwd,
+        schedule_lower_tpu_grouped_gemm,
     );
     Ok(())
 }

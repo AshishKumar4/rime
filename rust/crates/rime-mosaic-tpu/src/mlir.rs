@@ -462,7 +462,7 @@ fn emit_tpu_hbm_slice(
     base_ty: &str,
     tm: &ViewTileMap,
     grid_coords: &[String; 3],
-    loop_ivs: &[String],
+    loop_ivs: &[(String, u64)],
 ) -> Result<(String, String), TpuLowerError> {
     let tile_ty = format_tpu_memref(view, None).map_err(TpuLowerError::Lower)?;
     let mut axis_offs: Vec<String> = Vec::with_capacity(view.rank());
@@ -475,7 +475,7 @@ fn emit_tpu_hbm_slice(
             let idx_i32 = match m.source {
                 TileIndexSource::Grid(ga) => grid_coords[ga.index()].clone(),
                 TileIndexSource::Loop(depth) => {
-                    let iv = loop_ivs.get(depth as usize).ok_or_else(|| {
+                    let (iv, _) = loop_ivs.get(depth as usize).ok_or_else(|| {
                         TpuLowerError::Lower(format!(
                             "view {} references missing loop depth {depth}",
                             view.id
@@ -484,6 +484,27 @@ fn emit_tpu_hbm_slice(
                     let cast = next_ssa("lidx");
                     let _ = writeln!(out, "{indent}{cast} = arith.index_cast {iv} : index to i32");
                     cast
+                }
+                TileIndexSource::LoopReverse(depth) => {
+                    let (iv, trips) = loop_ivs.get(depth as usize).ok_or_else(|| {
+                        TpuLowerError::Lower(format!(
+                            "view {} references missing loop depth {depth}",
+                            view.id
+                        ))
+                    })?;
+                    let last = i32::try_from(trips.saturating_sub(1)).map_err(|_| {
+                        TpuLowerError::Lower(format!(
+                            "view {} LoopReverse trip count {trips} exceeds i32",
+                            view.id
+                        ))
+                    })?;
+                    let cast = next_ssa("lidx");
+                    let clast = next_ssa("rlast");
+                    let rev = next_ssa("ridx");
+                    let _ = writeln!(out, "{indent}{cast} = arith.index_cast {iv} : index to i32");
+                    let _ = writeln!(out, "{indent}{clast} = arith.constant {last} : i32");
+                    let _ = writeln!(out, "{indent}{rev} = arith.subi {clast}, {cast} : i32");
+                    rev
                 }
             };
             let c_step = next_ssa("step");
@@ -519,6 +540,8 @@ fn emit_tpu_online_softmax(
     p_v: &TensorView,
     l_v: &TensorView,
     acc_v: Option<&TensorView>,
+    mask_v: Option<(&TensorView, &(String, String))>,
+    bias_v: Option<(&TensorView, &(String, String))>,
     src_loc: &(String, String),
     dst_loc: &(String, String),
     p_loc: &(String, String),
@@ -532,27 +555,56 @@ fn emit_tpu_online_softmax(
     let m_vty = format_mlir_vector(&[m], ScalarDType::F32);
     let m1_vty = format_mlir_vector(&[m, 1], ScalarDType::F32);
     let m_i1_vty = format_mlir_vector(&[m], ScalarDType::Bool);
+    let mask_vty = format!("vector<{m}x{n}xi1>");
 
     let s_val = emit_load_shaped_and_cast(
         out, indent, next_ssa, src_v, &src_loc.0, &src_loc.1, &[m, n], ScalarDType::F32,
     )?;
     let sc_s = next_ssa("sc_s");
     let sc_v = next_ssa("sc_v");
-    let s_sc = next_ssa("s_sc");
+    let mut s_sc = next_ssa("s_sc");
     let _ = writeln!(out, "{indent}{sc_s} = arith.constant 0x{scale_log2_bits:08X} : f32");
     let _ = writeln!(out, "{indent}{sc_v} = vector.broadcast {sc_s} : f32 to {s_vty}");
     let _ = writeln!(out, "{indent}{s_sc} = arith.mulf {s_val}, {sc_v} : {s_vty}");
+    if let Some((bv, bloc)) = bias_v {
+        let b_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, bv, bloc, "sm_bias")?;
+        let sb = next_ssa("s_scb");
+        let _ = writeln!(out, "{indent}{sb} = arith.addf {s_sc}, {b_f32} : {s_vty}");
+        s_sc = sb;
+    }
 
     let ninf_s = next_ssa("ninf_s");
     let ninf_m = next_ssa("ninf_m");
     let zero_m = next_ssa("zero_m");
-    let m_tile = next_ssa("m_tile");
+    let zero_2d = next_ssa("zero_2d");
     let _ = writeln!(out, "{indent}{ninf_s} = arith.constant 0xFF800000 : f32");
     let _ = writeln!(out, "{indent}{ninf_m} = vector.broadcast {ninf_s} : f32 to {m_vty}");
     let _ = writeln!(out, "{indent}{zero_m} = arith.constant dense<0.0> : {m_vty}");
+    let _ = writeln!(out, "{indent}{zero_2d} = arith.constant dense<0.0> : {s_vty}");
+
+    // Explicit boolean exclusion (NO finite `-0.7 * f32max` floor added to logits): all-masked
+    // tiles keep m, l, acc strictly unchanged and emit P = 0.0 without `(-inf) - (-inf) = NaN`.
+    let valid_opt = if let Some((mv, mloc)) = mask_v {
+        let m_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, mv, mloc, "sm_msk")?;
+        let vld = next_ssa("sm_vld");
+        let _ = writeln!(out, "{indent}{vld} = arith.cmpf ogt, {m_f32}, {zero_2d} : {s_vty}");
+        Some(vld)
+    } else {
+        None
+    };
+    let s_for_max = if let Some(ref vld) = valid_opt {
+        let ninf_2d = next_ssa("ninf_2d");
+        let masked = next_ssa("s_mskd");
+        let _ = writeln!(out, "{indent}{ninf_2d} = vector.broadcast {ninf_s} : f32 to {s_vty}");
+        let _ = writeln!(out, "{indent}{masked} = arith.select {vld}, {s_sc}, {ninf_2d} : {mask_vty}, {s_vty}");
+        masked
+    } else {
+        s_sc.clone()
+    };
+    let m_tile = next_ssa("m_tile");
     let _ = writeln!(
         out,
-        "{indent}{m_tile} = vector.multi_reduction <maximumf>, {s_sc}, {ninf_m} [1] : {s_vty} to {m_vty}"
+        "{indent}{m_tile} = vector.multi_reduction <maximumf>, {s_for_max}, {ninf_m} [1] : {s_vty} to {m_vty}"
     );
 
     let (is_first_opt, m_prev, l_prev) = if let Some(iv) = active_iv {
@@ -630,12 +682,26 @@ fn emit_tpu_online_softmax(
     let m1 = next_ssa("m1");
     let m2d = next_ssa("m2d");
     let p_sub = next_ssa("p_sub");
-    let mut p_val = next_ssa("p_val");
+    let mut p_val = if let Some(ref vld) = valid_opt {
+        let p_sdiff = next_ssa("p_sdiff");
+        let p_raw = next_ssa("p_raw");
+        let p_sel = next_ssa("p_val");
+        let _ = writeln!(out, "{indent}{m1} = vector.shape_cast {m_new} : {m_vty} to {m1_vty}");
+        let _ = writeln!(out, "{indent}{m2d} = vector.broadcast {m1} : {m1_vty} to {s_vty}");
+        let _ = writeln!(out, "{indent}{p_sub} = arith.subf {s_sc}, {m2d} : {s_vty}");
+        let _ = writeln!(out, "{indent}{p_sdiff} = arith.select {vld}, {p_sub}, {zero_2d} : {mask_vty}, {s_vty}");
+        let _ = writeln!(out, "{indent}{p_raw} = math.exp2 {p_sdiff} : {s_vty}");
+        let _ = writeln!(out, "{indent}{p_sel} = arith.select {vld}, {p_raw}, {zero_2d} : {mask_vty}, {s_vty}");
+        p_sel
+    } else {
+        let pv = next_ssa("p_val");
+        let _ = writeln!(out, "{indent}{m1} = vector.shape_cast {m_new} : {m_vty} to {m1_vty}");
+        let _ = writeln!(out, "{indent}{m2d} = vector.broadcast {m1} : {m1_vty} to {s_vty}");
+        let _ = writeln!(out, "{indent}{p_sub} = arith.subf {s_sc}, {m2d} : {s_vty}");
+        let _ = writeln!(out, "{indent}{pv} = math.exp2 {p_sub} : {s_vty}");
+        pv
+    };
     let l_new = next_ssa("l_new");
-    let _ = writeln!(out, "{indent}{m1} = vector.shape_cast {m_new} : {m_vty} to {m1_vty}");
-    let _ = writeln!(out, "{indent}{m2d} = vector.broadcast {m1} : {m1_vty} to {s_vty}");
-    let _ = writeln!(out, "{indent}{p_sub} = arith.subf {s_sc}, {m2d} : {s_vty}");
-    let _ = writeln!(out, "{indent}{p_val} = math.exp2 {p_sub} : {s_vty}");
     let _ = writeln!(
         out,
         "{indent}{l_new} = vector.multi_reduction <add>, {p_val}, {l_scaled} [1] : {s_vty} to {m_vty}"
@@ -1503,7 +1569,7 @@ pub fn lower_tiled_tpu_schedule(
         raw_grid_i32
     };
 
-    let mut loop_ivs: Vec<String> = Vec::new();
+    let mut loop_ivs: Vec<(String, u64)> = Vec::new();
     let mut pending_dmas: BTreeMap<(u32, u32), Vec<PendingDma>> = BTreeMap::new();
     let mut ring_slot_slices: BTreeMap<(u32, u32), BTreeMap<BufferId, (String, String)>> =
         BTreeMap::new();
@@ -1802,6 +1868,8 @@ pub fn lower_tiled_tpu_schedule(
                     p_view,
                     sum_view,
                     acc_view,
+                    mask_view,
+                    bias_view,
                     scale_log2_bits,
                     ..
                 } = red_kind
@@ -1814,11 +1882,21 @@ pub fn lower_tiled_tpu_schedule(
                     if let Some(av) = acc_v {
                         require_row_major_layout(av, "OnlineSoftmax acc_view")?;
                     }
+                    if let Some(mv_id) = mask_view {
+                        require_row_major_layout(view_by_id[&mv_id], "OnlineSoftmax mask_view")?;
+                    }
+                    if let Some(bv_id) = bias_view {
+                        require_row_major_layout(view_by_id[&bv_id], "OnlineSoftmax bias_view")?;
+                    }
                     let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
                     let dst_loc = view_ssa[dst].clone();
                     let p_loc = view_ssa[&p_view].clone();
                     let l_loc = view_ssa[&sum_view].clone();
                     let acc_loc = acc_view.map(|id| view_ssa[&id].clone());
+                    let mask_loc = mask_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
+                    let bias_loc = bias_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
+                    let mask_arg = mask_view.zip(mask_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
+                    let bias_arg = bias_view.zip(bias_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     emit_tpu_online_softmax(
                         &mut out,
                         &indent,
@@ -1828,13 +1906,15 @@ pub fn lower_tiled_tpu_schedule(
                         p_v,
                         l_v,
                         acc_v,
+                        mask_arg,
+                        bias_arg,
                         &src_loc,
                         &dst_loc,
                         &p_loc,
                         &l_loc,
                         acc_loc.as_ref(),
                         scale_log2_bits,
-                        loop_ivs.last().map(String::as_str),
+                        loop_ivs.last().map(|(iv, _)| iv.as_str()),
                     )?;
                     consumer_ring_slice.remove(dst);
                     consumer_ring_slice.remove(&p_view);
@@ -2218,7 +2298,7 @@ pub fn lower_tiled_tpu_schedule(
                 let iv = next_ssa("iv");
                 let _ = writeln!(out, "{indent}{bound} = arith.constant {trip_count_hint} : index");
                 let _ = writeln!(out, "{indent}scf.for {iv} = %c0 to {bound} step %c1 {{");
-                loop_ivs.push(iv);
+                loop_ivs.push((iv, *trip_count_hint));
                 loop_depth += 1;
             }
             ScheduleOp::LoopEnd { .. } => {
@@ -2703,6 +2783,63 @@ mod tests {
                 .unwrap_or_else(|e| panic!("Linear chunk rec on {target} failed: {e}"));
             assert_eq!(rl_art.block_spec.grid, [1, 1, 1]);
             assert_eq!(rl_art.mlir_blake3, compute_mlir_blake3(&rl_art.mlir_text));
+        }
+
+        // 8. Device-agnostic chunked recurrence backward (`LoopReverse(0)`) & multi-expert MoE
+        //    grouped GEMM (`GridAxis::Z` experts + `SwizzleGroup`) across `v5e`/`v5p`/`v6e`/`tpu7x`.
+        let rec_bwd = rime_schedule::tile_graph::build_tiled_chunk_recurrence_bwd_program(
+            "tpu_tiled_chunk_rec_bwd",
+            (256, 128, 128),
+            128,
+            ScalarDType::Bf16,
+            MemorySpace::Vmem,
+            1,
+            0.088_388_35,
+            true,
+        )
+        .expect("build_tiled_chunk_recurrence_bwd_program valid");
+        let moe_gmm = rime_schedule::tile_graph::build_tiled_grouped_gemm_program(
+            "tpu_tiled_grouped_gemm",
+            (4, 256, 256, 256),
+            (128, 128, 128),
+            ScalarDType::Bf16,
+            MemorySpace::Vmem,
+            1,
+            GridRemap::SwizzleGroup { group_x: 2 },
+            true,
+        )
+        .expect("build_tiled_grouped_gemm_program valid");
+        for target in [TargetSm::TpuV5e, TargetSm::TpuV5p, TargetSm::TpuV6e, TargetSm::Tpu7x] {
+            let rb_art = MosaicTpuLowerer
+                .lower_tiled(&rec_bwd, &target)
+                .unwrap_or_else(|e| panic!("Chunk rec bwd on {target} failed: {e}"));
+            assert_eq!(rb_art.block_spec.grid, [1, 1, 1]);
+            assert_eq!(rb_art.mlir_blake3, compute_mlir_blake3(&rb_art.mlir_text));
+
+            let gm_art = MosaicTpuLowerer
+                .lower_tiled(&moe_gmm, &target)
+                .unwrap_or_else(|e| panic!("Grouped GEMM on {target} failed: {e}"));
+            assert_eq!(gm_art.block_spec.grid, [2, 2, 4]);
+            assert_eq!(gm_art.mlir_blake3, compute_mlir_blake3(&gm_art.mlir_text));
+
+            let fa_fwd_masked = rime_schedule::tile_graph::build_tiled_flash_attention_masked_program(
+                "tpu_tiled_fa_fwd_masked_biased",
+                (256, 256, 128),
+                (128, 128),
+                ScalarDType::Bf16,
+                MemorySpace::Vmem,
+                1,
+                GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
+                0.088_388_35 * std::f32::consts::LOG2_E,
+                true,
+                true,
+            )
+            .expect("build_tiled_flash_attention_masked_program valid");
+            let ffm_art = MosaicTpuLowerer
+                .lower_tiled(&fa_fwd_masked, &target)
+                .unwrap_or_else(|e| panic!("Masked/biased FA fwd on {target} failed: {e}"));
+            assert_eq!(ffm_art.block_spec.grid, [2, 1, 1]);
+            assert_eq!(ffm_art.mlir_blake3, compute_mlir_blake3(&ffm_art.mlir_text));
         }
     }
 }

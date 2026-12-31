@@ -7033,6 +7033,69 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 Err(e) => report.failures.push(format!("sched ({sm}): {e}")),
             }
         }
+
+        // 6. Real `ptxas` CUBIN + 0-spill certification for unified `TiledProgram` tensor-core
+        //    (`mma.sync.aligned.m16n8k16`) BF16 GEMM, MoE Grouped GEMM, FlashAttention fwd/bwd,
+        //    and ChunkRecurrence fwd/bwd across Sm80..Sm120a.
+        use rime_schedule::tile_graph::{
+            GridRemap, TiledScheduleLowerer, build_tiled_chunk_recurrence_bwd_program,
+            build_tiled_chunk_recurrence_fwd_program, build_tiled_flash_attention_bwd_program,
+            build_tiled_flash_attention_masked_program, build_tiled_gemm_program,
+            build_tiled_grouped_gemm_program,
+        };
+        let tiled_progs = vec![
+            build_tiled_gemm_program(
+                "cert_tiled_tc_gemm_bf16", (64, 64, 64), (32, 32, 16), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::SwizzleGroup { group_x: 2 }, 1,
+            ).expect("cert tiled gemm"),
+            build_tiled_grouped_gemm_program(
+                "cert_tiled_tc_moe_bf16", (4, 64, 64, 32), (32, 32, 16), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::SwizzleGroup { group_x: 2 }, true,
+            ).expect("cert tiled moe"),
+            build_tiled_flash_attention_masked_program(
+                "cert_tiled_tc_fa_fwd_bf16", (64, 64, 32), (32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
+                0.25 * std::f32::consts::LOG2_E, true, true,
+            ).expect("cert tiled fa fwd"),
+            build_tiled_flash_attention_bwd_program(
+                "cert_tiled_tc_fa_bwd_bf16", (64, 64, 32), (32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
+                0.25, true, true,
+            ).expect("cert tiled fa bwd"),
+            build_tiled_chunk_recurrence_fwd_program(
+                "cert_tiled_tc_rec_fwd_bf16", (64, 32, 32), 32, ScalarDType::Bf16,
+                MemorySpace::Smem, 128, 0.25, true,
+            ).expect("cert tiled rec fwd"),
+            build_tiled_chunk_recurrence_bwd_program(
+                "cert_tiled_tc_rec_bwd_bf16", (64, 32, 32), 32, ScalarDType::Bf16,
+                MemorySpace::Smem, 128, 0.25, true,
+            ).expect("cert tiled rec bwd"),
+        ];
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            for prog in &tiled_progs {
+                let lowered = NvidiaPtxLowerer
+                    .lower_tiled(prog, &sm)
+                    .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
+                match assemble_ptx(&lowered.ptx_text, sm, ptxas, &scratch, &[]) {
+                    Ok(a) => {
+                        let Some(entry) = a.info.kernels.iter().find(|k| k.name == prog.schedule.name && k.is_kernel_entry) else {
+                            report.failures.push(format!("{} ({sm}): missing kernel entry", prog.schedule.name));
+                            continue;
+                        };
+                        if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
+                            report.failures.push(format!(
+                                "{} ({sm}): register spill frame={} stack={} regs={}",
+                                prog.schedule.name, entry.frame_bytes, entry.min_stack_bytes, entry.registers
+                            ));
+                        }
+                    }
+                    Err(e) => report.failures.push(format!("{} ({sm}): {e}", prog.schedule.name)),
+                }
+            }
+        }
     }
 
     report

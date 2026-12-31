@@ -1319,6 +1319,29 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 }
                 // Check additional read operands before writes so aliasing/HB ordering stays exact.
                 match red_att {
+                    Some(crate::tile_graph::ReduceKind::OnlineSoftmax {
+                        p_view,
+                        sum_view,
+                        acc_view,
+                        mask_view,
+                        bias_view,
+                        ..
+                    }) => {
+                        for r_id in mask_view.into_iter().chain(bias_view) {
+                            let rv = find_view(r_id)?;
+                            check_readable(&initialized, &consumer_active, rv, "OnlineSoftmax input")?;
+                            hb.check_read(&consumer_active, rv, role, epoch)?;
+                            for w_id in [*dst, p_view, sum_view].into_iter().chain(acc_view) {
+                                if canonical_root(w_id) == canonical_root(r_id) {
+                                    return Err(ScheduleContractError::AliasConflict {
+                                        op: "OnlineSoftmax",
+                                        output: w_id,
+                                        input: r_id,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     Some(crate::tile_graph::ReduceKind::SoftmaxBwdAccumD {
                         dp_view,
                         lse_view,

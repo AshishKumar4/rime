@@ -1888,6 +1888,11 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                 assert len(res["mlir_blake3_hex"]) == 64
                 mod = ir.Module.parse(res["mlir_text"], context=ctx)
                 assert mod.operation.verify() is True
+            res_fwd = rime.schedule_lower_tpu_flash_attention_fwd(
+                "tpu_fa_fwd_masked", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835 * 1.442695, True, True, 2,
+            )
+            assert res_fwd["mxu_tile"] == want_mxu
+            assert ir.Module.parse(res_fwd["mlir_text"], context=ctx).operation.verify() is True
             res_bwd = rime.schedule_lower_tpu_flash_attention_bwd(
                 "tpu_fa_bwd", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835, True, True, 2,
             )
@@ -1909,6 +1914,16 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                 )
                 assert res_rec["mxu_tile"] == want_mxu
                 assert ir.Module.parse(res_rec["mlir_text"], context=ctx).operation.verify() is True
+                res_rec_bwd = rime.schedule_lower_tpu_chunk_recurrence_bwd(
+                    f"tpu_chunk_rec_bwd_{int(gated)}", 256, 128, 128, 128, "bf16", sku, 0.08838835, gated,
+                )
+                assert res_rec_bwd["mxu_tile"] == want_mxu
+                assert ir.Module.parse(res_rec_bwd["mlir_text"], context=ctx).operation.verify() is True
+            res_gmm = rime.schedule_lower_tpu_grouped_gemm(
+                "tpu_grouped_gemm", 4, 256, 256, 256, 128, 128, 128, "bf16", sku, 2, True,
+            )
+            assert res_gmm["mxu_tile"] == want_mxu
+            assert ir.Module.parse(res_gmm["mlir_text"], context=ctx).operation.verify() is True
 
     with pytest.raises(ValueError):
         rime.schedule_lower_tpu_mlir(ring_gemm, "sm_103a")

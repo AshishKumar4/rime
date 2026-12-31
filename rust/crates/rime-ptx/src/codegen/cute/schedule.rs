@@ -275,6 +275,10 @@ fn supports_cp_async(target: TargetSm) -> bool {
     target.compute_capability().is_some_and(|(maj, _)| maj >= 8)
 }
 
+fn supports_mma_sync_16(target: TargetSm) -> bool {
+    target.compute_capability().is_some_and(|(maj, _)| maj >= 8)
+}
+
 fn supports_mbarrier_parity(target: TargetSm) -> bool {
     target.compute_capability().is_some_and(|(maj, _)| maj >= 9)
 }
@@ -439,6 +443,7 @@ fn emit_store_from_f32(
 struct TiledAddrCtx<'a> {
     tile_maps: &'a BTreeMap<BufferId, &'a ViewTileMap>,
     tail_views: &'a BTreeSet<BufferId>,
+    active_loop_trips: &'a [u64],
 }
 
 fn global_phys_strides_u64(
@@ -509,6 +514,20 @@ fn emit_view_elem_addr(
                     }
                     TileIndexSource::Loop(depth) => {
                         body.push(format!("mad.lo.u64 %rd_lcoord, %rd_lp{depth}, {}, %rd_lcoord;", m.step));
+                    }
+                    TileIndexSource::LoopReverse(depth) => {
+                        let trips = tiled
+                            .active_loop_trips
+                            .get(depth as usize)
+                            .copied()
+                            .ok_or_else(|| {
+                                ScheduleLowerError::Emit(format!(
+                                    "LoopReverse({depth}) outside enclosing loop"
+                                ))
+                            })?;
+                        let last = trips.saturating_sub(1);
+                        body.push(format!("sub.u64 %rd_tmp, {last}, %rd_lp{depth};"));
+                        body.push(format!("mad.lo.u64 %rd_lcoord, %rd_tmp, {}, %rd_lcoord;", m.step));
                     }
                 }
             }
@@ -653,7 +672,8 @@ fn emit_kv_col_pred_inner(
     kv_gdim: u64,
     col_reg: &str,
     combine_existing: bool,
-) {
+    active_loop_trips: &[u64],
+) -> Result<(), ScheduleLowerError> {
     body.push(format!("cvt.u64.u32 %rd_lcoord, {col_reg};"));
     for m in kv_tm.mappings.iter().filter(|m| m.axis == kv_axis) {
         match m.source {
@@ -669,6 +689,14 @@ fn emit_kv_col_pred_inner(
             TileIndexSource::Loop(depth) => {
                 body.push(format!("mad.lo.u64 %rd_lcoord, %rd_lp{depth}, {}, %rd_lcoord;", m.step));
             }
+            TileIndexSource::LoopReverse(depth) => {
+                let trips = active_loop_trips.get(depth as usize).copied().ok_or_else(|| {
+                    ScheduleLowerError::Emit(format!("LoopReverse({depth}) outside enclosing loop"))
+                })?;
+                let last = trips.saturating_sub(1);
+                body.push(format!("sub.u64 %rd_tmp, {last}, %rd_lp{depth};"));
+                body.push(format!("mad.lo.u64 %rd_lcoord, %rd_tmp, {}, %rd_lcoord;", m.step));
+            }
         }
     }
     if combine_existing {
@@ -677,6 +705,7 @@ fn emit_kv_col_pred_inner(
     } else {
         body.push(format!("setp.lt.u64 %p_inb, %rd_lcoord, {kv_gdim};"));
     }
+    Ok(())
 }
 
 fn emit_grid_remap_prologue(body: &mut Vec<String>, grid: [u32; 3], remap: GridRemap) {
@@ -885,10 +914,6 @@ pub fn lower_tiled_schedule(
     let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
         prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
-    let tiled_ctx = TiledAddrCtx {
-        tile_maps: &tile_map_by_id,
-        tail_views: &tiled_report.views_needing_tail_bounds,
-    };
 
     for op in &schedule.ops {
         if matches!(op, ScheduleOp::MaskedStart { .. } | ScheduleOp::MaskedEnd { .. }) {
@@ -1407,9 +1432,11 @@ pub fn lower_tiled_schedule(
 
     let mut used_hook = false;
     let mut used_softmax = false;
+    let mut used_tc_mma = false;
 
     let mut max_loop_depth = 0usize;
     let mut active_loops: Vec<(usize, u32, u64)> = Vec::new();
+    let mut active_loop_trips: Vec<u64> = Vec::new();
     let mut loop_counter = 0usize;
     let mut consumer_ring_view_off: BTreeMap<BufferId, (u32, u32, u32)> = BTreeMap::new();
     let mut hazards = RoleSmemHazards::default();
@@ -1435,8 +1462,14 @@ pub fn lower_tiled_schedule(
             hazards = RoleSmemHazards::default();
             consumer_ring_view_off.clear();
             active_loops.clear();
+            active_loop_trips.clear();
         }
         for op_idx in op_indices {
+            let tiled_ctx = TiledAddrCtx {
+                tile_maps: &tile_map_by_id,
+                tail_views: &tiled_report.views_needing_tail_bounds,
+                active_loop_trips: &active_loop_trips,
+            };
             let op = &schedule.ops[op_idx];
             let skip = format!("L_OP_SKIP_{op_idx}");
             let role = op.role();
@@ -2157,7 +2190,191 @@ pub fn lower_tiled_schedule(
                         body.push(format!("{l_ke}:"));
                         Ok(())
                     };
-                if matches!(acc_st, ViewStorage::Tmem) {
+                let tc_mma_dtype = match (lhs_v.dtype, rhs_v.dtype) {
+                    (ScalarDType::Bf16, ScalarDType::Bf16) => Some(crate::codegen::ir::MmaDType::Bf16),
+                    (ScalarDType::F16, ScalarDType::F16) => Some(crate::codegen::ir::MmaDType::F16),
+                    _ => None,
+                };
+                if let (
+                    Some(mma_dt),
+                    ViewStorage::Smem { offset: lhs_smem_off },
+                    ViewStorage::Smem { offset: rhs_smem_off },
+                ) = (tc_mma_dtype, lhs_st, rhs_st)
+                    && supports_mma_sync_16(target)
+                    && acc_v.dtype == ScalarDType::F32
+                    && !matches!(acc_st, ViewStorage::Tmem)
+                    && *m >= 16
+                    && m.is_multiple_of(16)
+                    && *n >= 8
+                    && n.is_multiple_of(8)
+                    && *k >= 16
+                    && k.is_multiple_of(16)
+                    && span.start.is_multiple_of(32)
+                    && span.threads >= 32
+                    && span.threads.is_multiple_of(32)
+                {
+                    // Hardware tensor-core `mma.sync.aligned.m16n8k16` path via `codegen::cute::mma`
+                    // supporting BF16 & F16 across sm_80..sm_120a, all 4 transpose combinations,
+                    // arbitrary row/col SMEM majors, multi-warp CTAs, and SMEM/GMEM/tail/ReduceAdd
+                    // accumulators. Every warp executes full-mask warp-uniform tiles.
+                    used_tc_mma = true;
+                    consumer_ring_view_off.remove(acc);
+                    let a_base = lhs_ring.unwrap_or(lhs_smem_off);
+                    let b_base = rhs_ring.unwrap_or(rhs_smem_off);
+                    let a_trans_eff = lhs_col ^ transpose_lhs;
+                    let b_k_contig = rhs_col ^ transpose_rhs;
+                    let a_b32_ok = !a_trans_eff && a_base.is_multiple_of(4);
+                    let b_b32_ok = b_k_contig && b_base.is_multiple_of(4);
+                    let num_warps = span.threads / 32;
+                    let m_tiles = *m / 16;
+                    let n_tiles = *n / 8;
+                    let total_tiles = m_tiles.checked_mul(n_tiles).ok_or_else(|| {
+                        ScheduleLowerError::UnsupportedFeature("Product tile grid overflows u32".into())
+                    })?;
+                    let acc_col = is_col_major_2d(acc_v);
+
+                    let emit_a_pair = |body: &mut Vec<String>,
+                                       row_off: u32,
+                                       k_off: u32,
+                                       dst_b32: &str| {
+                        body.push("add.u32 %r_row, %r_tcm, %r_tcg;".into());
+                        if row_off > 0 {
+                            body.push(format!("add.u32 %r_row, %r_row, {row_off};"));
+                        }
+                        body.push("add.u32 %r_k, %r_tck, %r_tcc;".into());
+                        if k_off > 0 {
+                            body.push(format!("add.u32 %r_k, %r_k, {k_off};"));
+                        }
+                        if a_trans_eff {
+                            body.push(format!("mad.lo.u32 %r_idx, %r_k, {m}, %r_row;"));
+                        } else {
+                            body.push(format!("mad.lo.u32 %r_idx, %r_row, {k}, %r_k;"));
+                        }
+                        body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
+                        if a_base > 0 {
+                            body.push(format!("add.u32 %r_saddr, %r_saddr, {a_base};"));
+                        }
+                        body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
+                        if a_b32_ok {
+                            body.push(format!("ld.shared.b32 {dst_b32}, [%r_saddr];"));
+                        } else {
+                            let step_b = if a_trans_eff { m * 2 } else { 2 };
+                            body.push("ld.shared.b16 %h_lo, [%r_saddr];".into());
+                            body.push(format!("add.u32 %r_saddr, %r_saddr, {step_b};"));
+                            body.push("ld.shared.b16 %h_hi, [%r_saddr];".into());
+                            body.push(format!("mov.b32 {dst_b32}, {{%h_lo, %h_hi}};"));
+                        }
+                    };
+                    let emit_b_pair = |body: &mut Vec<String>, k_off: u32, dst_b32: &str| {
+                        body.push("add.u32 %r_col, %r_tcn, %r_tcg;".into());
+                        body.push("add.u32 %r_k, %r_tck, %r_tcc;".into());
+                        if k_off > 0 {
+                            body.push(format!("add.u32 %r_k, %r_k, {k_off};"));
+                        }
+                        if b_k_contig {
+                            body.push(format!("mad.lo.u32 %r_idx, %r_col, {k}, %r_k;"));
+                        } else {
+                            body.push(format!("mad.lo.u32 %r_idx, %r_k, {n}, %r_col;"));
+                        }
+                        body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
+                        if b_base > 0 {
+                            body.push(format!("add.u32 %r_saddr, %r_saddr, {b_base};"));
+                        }
+                        body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
+                        if b_b32_ok {
+                            body.push(format!("ld.shared.b32 {dst_b32}, [%r_saddr];"));
+                        } else {
+                            let step_b = if b_k_contig { 2 } else { n * 2 };
+                            body.push("ld.shared.b16 %h_lo, [%r_saddr];".into());
+                            body.push(format!("add.u32 %r_saddr, %r_saddr, {step_b};"));
+                            body.push("ld.shared.b16 %h_hi, [%r_saddr];".into());
+                            body.push(format!("mov.b32 {dst_b32}, {{%h_lo, %h_hi}};"));
+                        }
+                    };
+
+                    emit_role_local_tid(&mut body, span, "%r_i");
+                    body.push("div.u32 %r_tcw, %r_i, 32;".into());
+                    body.push("rem.u32 %r_tmp, %r_i, 32;".into());
+                    body.push("div.u32 %r_tcg, %r_tmp, 4;".into());
+                    body.push("rem.u32 %r_tcc, %r_tmp, 4;".into());
+                    body.push("mul.lo.u32 %r_tcc, %r_tcc, 2;".into());
+                    let l_tc = format!("L_TCW_{op_idx}");
+                    let l_tce = format!("L_TCWE_{op_idx}");
+                    let l_tck = format!("L_TCK_{op_idx}");
+                    let l_tcke = format!("L_TCKE_{op_idx}");
+                    body.push(format!("{l_tc}:"));
+                    body.push(format!("setp.ge.u32 %p_done, %r_tcw, {total_tiles};"));
+                    body.push(format!("@%p_done bra {l_tce};"));
+                    body.push(format!("div.u32 %r_tcm, %r_tcw, {n_tiles};"));
+                    body.push("mul.lo.u32 %r_tcm, %r_tcm, 16;".into());
+                    body.push(format!("rem.u32 %r_tcn, %r_tcw, {n_tiles};"));
+                    body.push("mul.lo.u32 %r_tcn, %r_tcn, 8;".into());
+                    body.push("mov.f32 %f_tcd0, 0f00000000;".into());
+                    body.push("mov.f32 %f_tcd1, 0f00000000;".into());
+                    body.push("mov.f32 %f_tcd2, 0f00000000;".into());
+                    body.push("mov.f32 %f_tcd3, 0f00000000;".into());
+                    body.push("mov.u32 %r_tck, 0;".into());
+                    body.push(format!("{l_tck}:"));
+                    body.push(format!("setp.ge.u32 %p_kdone, %r_tck, {k};"));
+                    body.push(format!("@%p_kdone bra {l_tcke};"));
+                    emit_a_pair(&mut body, 0, 0, "%r_tca0");
+                    emit_a_pair(&mut body, 8, 0, "%r_tca1");
+                    emit_a_pair(&mut body, 0, 8, "%r_tca2");
+                    emit_a_pair(&mut body, 8, 8, "%r_tca3");
+                    emit_b_pair(&mut body, 0, "%r_tcb0");
+                    emit_b_pair(&mut body, 8, "%r_tcb1");
+                    crate::codegen::cute::mma::emit_mma_sync_atom(
+                        &mut body,
+                        mma_dt,
+                        &["%f_tcd0", "%f_tcd1", "%f_tcd2", "%f_tcd3"],
+                        &["%r_tca0", "%r_tca1", "%r_tca2", "%r_tca3"],
+                        &["%r_tcb0", "%r_tcb1"],
+                        &["%f_tcd0", "%f_tcd1", "%f_tcd2", "%f_tcd3"],
+                        crate::codegen::cute::mma::MmaSyncScale::None,
+                    );
+                    body.push("add.u32 %r_tck, %r_tck, 16;".into());
+                    body.push(format!("bra {l_tck};"));
+                    body.push(format!("{l_tcke}:"));
+                    for (row_off, col_off, f_reg) in [
+                        (0u32, 0u32, "%f_tcd0"),
+                        (0, 1, "%f_tcd1"),
+                        (8, 0, "%f_tcd2"),
+                        (8, 1, "%f_tcd3"),
+                    ] {
+                        body.push("add.u32 %r_row, %r_tcm, %r_tcg;".into());
+                        if row_off > 0 {
+                            body.push(format!("add.u32 %r_row, %r_row, {row_off};"));
+                        }
+                        body.push("add.u32 %r_col, %r_tcn, %r_tcc;".into());
+                        if col_off > 0 {
+                            body.push(format!("add.u32 %r_col, %r_col, {col_off};"));
+                        }
+                        if acc_mapped || drain_mode == DrainMode::ReduceAdd {
+                            body.push(format!("mad.lo.u32 %r_idx, %r_row, {n}, %r_col;"));
+                            let (cg, cp) = emit_view_elem_addr(
+                                &mut body, acc_v, acc_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_elem_f32(
+                                &mut body, cg, cp, drain_mode, if cg { "%rd_a" } else { "%r_saddr" }, acc_v.dtype, f_reg,
+                            )?;
+                        } else {
+                            if acc_col {
+                                body.push(format!("mad.lo.u32 %r_idx, %r_col, {m}, %r_row;"));
+                            } else {
+                                body.push(format!("mad.lo.u32 %r_idx, %r_row, {n}, %r_col;"));
+                            }
+                            let c_glob = emit_phys_elem_addr(
+                                &mut body, acc_v, acc_st, None, "%r_idx", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_from_f32(
+                                &mut body, c_glob, if c_glob { "%rd_a" } else { "%r_saddr" }, acc_v.dtype, f_reg,
+                            )?;
+                        }
+                    }
+                    body.push(format!("add.u32 %r_tcw, %r_tcw, {num_warps};"));
+                    body.push(format!("bra {l_tc};"));
+                    body.push(format!("{l_tce}:"));
+                } else if matches!(acc_st, ViewStorage::Tmem) {
                     if !supports_tmem_ops(target)
                         || guarded
                         || total_threads != 128
@@ -2247,6 +2464,8 @@ pub fn lower_tiled_schedule(
                     p_view,
                     sum_view,
                     acc_view,
+                    mask_view,
+                    bias_view,
                     scale_log2_bits,
                     kv_bounds_from,
                 } = red_kind
@@ -2267,18 +2486,17 @@ pub fn lower_tiled_schedule(
                         } else {
                             None
                         };
-                    let emit_kv_col_pred = |body: &mut Vec<String>, src_has_pred: bool| -> Result<bool, ScheduleLowerError> {
-                        let Some((kv_tm, kv_axis, kv_gdim)) = kv_tail_info else {
-                            return Ok(src_has_pred);
-                        };
-                        emit_kv_col_pred_inner(body, kv_tm, kv_axis, kv_gdim, "%r_k", src_has_pred);
-                        Ok(true)
-                    };
                     let p_v = view_by_id[&p_view];
                     let p_st = view_storage[&p_view];
                     let l_v = view_by_id[&sum_view];
                     let l_st = view_storage[&sum_view];
                     let mut r_ids = vec![*src, *dst, sum_view];
+                    if let Some(mv) = mask_view {
+                        r_ids.push(mv);
+                    }
+                    if let Some(bv) = bias_view {
+                        r_ids.push(bv);
+                    }
                     let mut w_ids = vec![*dst, p_view, sum_view];
                     if let Some(av) = acc_view {
                         r_ids.push(av);
@@ -2306,26 +2524,47 @@ pub fn lower_tiled_schedule(
                     body.push(format!("setp.ge.u32 %p_kdone, %r_k, {n_cols};"));
                     body.push(format!("@%p_kdone bra {l_me};"));
                     body.push("add.u32 %r_idx, %r_off, %r_k;".into());
+                    body.push("setp.eq.u32 %p_vld, %r_tid, %r_tid;".into());
                     let (sg, sp) = emit_view_elem_addr(
                         &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                     )?;
-                    emit_load_elem_f32_default(
-                        &mut body,
-                        sg,
-                        sp,
-                        if sg { "%rd_a" } else { "%r_saddr" },
-                        src_v.dtype,
-                        "%f_a",
-                        "0fFF800000",
-                    )?;
-                    let col_masked = emit_kv_col_pred(&mut body, sp)?;
-                    if col_masked {
-                        body.push("@%p_inb mul.f32 %f_a, %f_a, %f_sc;".into());
-                        body.push("@!%p_inb mov.f32 %f_a, 0fFF800000;".into());
-                    } else {
-                        body.push("mul.f32 %f_a, %f_a, %f_sc;".into());
+                    if sp {
+                        body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
                     }
-                    body.push("max.f32 %f_m, %f_m, %f_a;".into());
+                    emit_load_elem_f32(&mut body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                    body.push("mul.f32 %f_a, %f_a, %f_sc;".into());
+                    if let Some(bv_id) = bias_view {
+                        let bv = view_by_id[&bv_id];
+                        let bst = view_storage[&bv_id];
+                        let bring = consumer_ring_view_off.get(&bv_id).map(|&(_, _, off)| off);
+                        let (bg, bp) = emit_view_elem_addr(
+                            &mut body, bv, bst, bring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        if bp {
+                            body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                        }
+                        emit_load_elem_f32(&mut body, bg, bp, if bg { "%rd_a" } else { "%r_saddr" }, bv.dtype, "%f_b")?;
+                        body.push("add.f32 %f_a, %f_a, %f_b;".into());
+                    }
+                    if let Some((kv_tm, kv_axis, kv_gdim)) = kv_tail_info {
+                        emit_kv_col_pred_inner(&mut body, kv_tm, kv_axis, kv_gdim, "%r_k", false, tiled_ctx.active_loop_trips)?;
+                        body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                    }
+                    if let Some(mv_id) = mask_view {
+                        let mv = view_by_id[&mv_id];
+                        let mst = view_storage[&mv_id];
+                        let mring = consumer_ring_view_off.get(&mv_id).map(|&(_, _, off)| off);
+                        let (mg, mp) = emit_view_elem_addr(
+                            &mut body, mv, mst, mring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        if mp {
+                            body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                        }
+                        emit_load_elem_f32(&mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, mv.dtype, "%f_b")?;
+                        body.push("setp.gt.f32 %p_tchk, %f_b, 0f00000000;".into());
+                        body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
+                    }
+                    body.push("@%p_vld max.f32 %f_m, %f_m, %f_a;".into());
                     body.push("add.u32 %r_k, %r_k, 1;".into());
                     body.push(format!("bra {l_m};"));
                     body.push(format!("{l_me}:"));
@@ -2395,25 +2634,51 @@ pub fn lower_tiled_schedule(
                     body.push(format!("setp.ge.u32 %p_kdone, %r_k, {n_cols};"));
                     body.push(format!("@%p_kdone bra {l_pe};"));
                     body.push("add.u32 %r_idx, %r_off, %r_k;".into());
+                    body.push("setp.eq.u32 %p_vld, %r_tid, %r_tid;".into());
                     let (sg2, sp2) = emit_view_elem_addr(
                         &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                     )?;
-                    emit_load_elem_f32_default(
-                        &mut body,
-                        sg2,
-                        sp2,
-                        if sg2 { "%rd_a" } else { "%r_saddr" },
-                        src_v.dtype,
-                        "%f_a",
-                        "0fFF800000",
-                    )?;
-                    let col_masked2 = emit_kv_col_pred(&mut body, sp2)?;
-                    body.push("mul.f32 %f_a, %f_a, %f_sc;".into());
-                    body.push("sub.f32 %f_a, %f_a, %f_b;".into());
-                    body.push("ex2.approx.f32 %f_a, %f_a;".into());
-                    if col_masked2 {
-                        body.push("@!%p_inb mov.f32 %f_a, 0f00000000;".into());
+                    if sp2 {
+                        body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
                     }
+                    emit_load_elem_f32(&mut body, sg2, sp2, if sg2 { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                    body.push("mul.f32 %f_a, %f_a, %f_sc;".into());
+                    if let Some(bv_id) = bias_view {
+                        let bv = view_by_id[&bv_id];
+                        let bst = view_storage[&bv_id];
+                        let bring = consumer_ring_view_off.get(&bv_id).map(|&(_, _, off)| off);
+                        let (bg, bp) = emit_view_elem_addr(
+                            &mut body, bv, bst, bring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        if bp {
+                            body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                        }
+                        emit_load_elem_f32(&mut body, bg, bp, if bg { "%rd_a" } else { "%r_saddr" }, bv.dtype, "%f_alpha")?;
+                        body.push("add.f32 %f_a, %f_a, %f_alpha;".into());
+                    }
+                    if let Some((kv_tm, kv_axis, kv_gdim)) = kv_tail_info {
+                        emit_kv_col_pred_inner(&mut body, kv_tm, kv_axis, kv_gdim, "%r_k", false, tiled_ctx.active_loop_trips)?;
+                        body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                    }
+                    if let Some(mv_id) = mask_view {
+                        let mv = view_by_id[&mv_id];
+                        let mst = view_storage[&mv_id];
+                        let mring = consumer_ring_view_off.get(&mv_id).map(|&(_, _, off)| off);
+                        let (mg, mp) = emit_view_elem_addr(
+                            &mut body, mv, mst, mring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        if mp {
+                            body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                        }
+                        emit_load_elem_f32(&mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, mv.dtype, "%f_alpha")?;
+                        body.push("setp.gt.f32 %p_tchk, %f_alpha, 0f00000000;".into());
+                        body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
+                    }
+                    body.push("sub.f32 %f_a, %f_a, %f_b;".into());
+                    // Guard BEFORE ex2 so all-masked tiles (`m_new == -inf`) never evaluate `-inf - (-inf) = NaN`.
+                    body.push("@!%p_vld mov.f32 %f_a, 0f00000000;".into());
+                    body.push("ex2.approx.f32 %f_a, %f_a;".into());
+                    body.push("@!%p_vld mov.f32 %f_a, 0f00000000;".into());
                     let (pg, pp) = emit_view_elem_addr(
                         &mut body, p_v, p_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                     )?;
@@ -2602,7 +2867,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("mul.f32 %f_a, %f_a, 0f{log2e_bits:08X};"));
                     body.push("sub.f32 %f_a, %f_a, %f_l;".into());
                     if let Some((kv_tm, kv_axis, kv_gdim)) = kv_tail_info {
-                        emit_kv_col_pred_inner(&mut body, kv_tm, kv_axis, kv_gdim, "%r_k", false);
+                        emit_kv_col_pred_inner(&mut body, kv_tm, kv_axis, kv_gdim, "%r_k", false, tiled_ctx.active_loop_trips)?;
                         body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
                     }
                     if let Some(mv_id) = mask_view {
@@ -3402,6 +3667,20 @@ pub fn lower_tiled_schedule(
                                 TileIndexSource::Loop(depth) => {
                                     body.push(format!("mad.lo.u64 {dst_coord}, %rd_lp{depth}, {}, {dst_coord};", m.step));
                                 }
+                                TileIndexSource::LoopReverse(depth) => {
+                                    let trips = tiled_ctx
+                                        .active_loop_trips
+                                        .get(depth as usize)
+                                        .copied()
+                                        .ok_or_else(|| {
+                                            ScheduleLowerError::Emit(format!(
+                                                "LoopReverse({depth}) outside enclosing loop"
+                                            ))
+                                        })?;
+                                    let last = trips.saturating_sub(1);
+                                    body.push(format!("sub.u64 %rd_tmp, {last}, %rd_lp{depth};"));
+                                    body.push(format!("mad.lo.u64 {dst_coord}, %rd_tmp, {}, {dst_coord};", m.step));
+                                }
                             }
                         }
                         if tiled_report.views_needing_tail_bounds.contains(output) {
@@ -3497,9 +3776,11 @@ pub fn lower_tiled_schedule(
                 body.push(format!("setp.ge.u64 %p_done, %rd_lp{depth}, {trips};"));
                 body.push(format!("@%p_done bra L_LPE_{id};"));
                 active_loops.push((id, depth as u32, trips));
+                active_loop_trips.push(trips);
             }
             ScheduleOp::LoopEnd { .. } => {
                 if let Some((id, depth, trips)) = active_loops.pop() {
+                    active_loop_trips.pop();
                     if !hazards.is_empty() || trips > 1 {
                         if in_disjoint_role {
                             emit_role_sync(&mut body, role_ctx)?;
@@ -3561,6 +3842,21 @@ pub fn lower_tiled_schedule(
         ),
         PtxRegDecl::named(PtxType::B16, &["%h_tmp"]),
     ];
+    if used_tc_mma {
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::B32,
+            &["%r_tca0", "%r_tca1", "%r_tca2", "%r_tca3", "%r_tcb0", "%r_tcb1"],
+        ));
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::U32,
+            &["%r_tcw", "%r_tcm", "%r_tcn", "%r_tck", "%r_tcg", "%r_tcc"],
+        ));
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::F32,
+            &["%f_tcd0", "%f_tcd1", "%f_tcd2", "%f_tcd3"],
+        ));
+        reg_decls.push(PtxRegDecl::named(PtxType::B16, &["%h_lo", "%h_hi"]));
+    }
     if gmem_param_count > 0 {
         reg_decls.push(PtxRegDecl::bank(
             PtxType::U64,
@@ -5855,5 +6151,425 @@ mod tests {
             0,
         )
         .expect("audit_protocol 2-slot ring RmsNorm + tail Elementwise");
+
+        // 15. Hardware tensor-core `mma.sync.aligned.m16n8k16` multi-warp (64t = 2 warps) BF16
+        //     and F16 GEMM (`32x16x32`, tile `16x16x16`, grid `[2, 1, 1]`) + transposed MoE grouped
+        //     GEMM (`E=3, 16x16x16`, `transpose_b=true`, 64t, grid `[1, 1, 3]`): proves real
+        //     `mma.sync.aligned.m16n8k16` emission, protocol audit, and exact numerical output.
+        let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        };
+        let trunc_bf16 = |v: f32| -> f32 { f32::from_bits(v.to_bits() & 0xFFFF_0000) };
+        let tc_gemm_prog = rime_schedule::tile_graph::build_tiled_gemm_program(
+            "sched_tc_mma_bf16_32x16x32",
+            (32, 16, 32),
+            (16, 16, 16),
+            ScalarDType::Bf16,
+            MemorySpace::Smem,
+            64,
+            GridRemap::Identity,
+            1,
+        )
+        .expect("BF16 tensor-core GEMM builds");
+        let l_tc = NvidiaPtxLowerer
+            .lower_tiled(&tc_gemm_prog, &TargetSm::Sm103a)
+            .expect("lower BF16 tensor-core GEMM");
+        assert!(
+            l_tc.kernel
+                .body
+                .stmts()
+                .expect("parse tc gemm")
+                .iter()
+                .any(|s| matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::MmaSync { .. }, .. })),
+            "BF16 16x16x16 Product must lower via hardware mma.sync"
+        );
+        audit_protocol(
+            &l_tc.kernel,
+            &l_tc.abi,
+            NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+            0,
+        )
+        .expect("audit_protocol BF16 tensor-core GEMM");
+        let a_tc: Vec<f32> = (0..32 * 32)
+            .map(|i| trunc_bf16(((i % 7) as f32 - 3.0) * 0.25))
+            .collect();
+        let b_tc: Vec<f32> = (0..32 * 16)
+            .map(|i| trunc_bf16(((i % 5) as f32 - 2.0) * 0.5))
+            .collect();
+        let out_tc = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_tc.kernel.body.stmts().expect("parse tc gemm"),
+            Some("smem_sched"),
+            [2, 1, 1],
+            [1, 1, 1],
+            64,
+            l_tc.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_ret_0", ParamVal::Buf(2)),
+            ],
+            vec![to_bf16_bytes(&a_tc), to_bf16_bytes(&b_tc), vec![0u8; 32 * 16 * 4]],
+        )
+        .expect("run 2-CTA 64-thread BF16 mma.sync GEMM");
+        let got_tc = read_f32s(&out_tc.buffers[2]);
+        for r in 0..32 {
+            for c in 0..16 {
+                let want: f64 = (0..32)
+                    .map(|k| f64::from(a_tc[r * 32 + k]) * f64::from(b_tc[k * 16 + c]))
+                    .sum();
+                assert!(
+                    (f64::from(got_tc[r * 16 + c]) - want).abs() < 1e-3,
+                    "tc mma BF16 C[{r},{c}] got={} want={want}",
+                    got_tc[r * 16 + c]
+                );
+            }
+        }
+
+        // F16 `transpose_lhs=true` (`A^T @ B`, 16x8x16, 32 threads) exercising BOTH `.f16.f16`
+        // tensor-core `mma.sync` AND `.b16`+`mov.b32` pack path for transposed A + non-transposed B.
+        let mut f16_tl_att = BTreeMap::new();
+        f16_tl_att.insert(
+            2,
+            TileOpAttachment::Product {
+                transpose_lhs: true,
+                transpose_rhs: false,
+            },
+        );
+        let f16_tl_prog = TiledProgram {
+            schedule: KernelSchedule {
+                name: "sched_tc_mma_f16_tl_16x8x16".into(),
+                family: KernelFamily::Gemm,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+                views: vec![
+                    TensorView::row_major(0, ScalarDType::F16, vec![16, 16], &["k", "m"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F16, vec![16, 8], &["k", "n"], MemorySpace::Gmem, false),
+                    TensorView::row_major(2, ScalarDType::F32, vec![16, 8], &["m", "n"], MemorySpace::Gmem, true),
+                    TensorView::row_major(3, ScalarDType::F16, vec![16, 16], &["k", "m"], MemorySpace::Smem, false),
+                    TensorView::row_major(4, ScalarDType::F16, vec![16, 8], &["k", "n"], MemorySpace::Smem, false),
+                ],
+                barriers: vec![],
+                rings: vec![],
+                ops: vec![
+                    ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 16 * 16 * 2, role: 0, multicast_mask: 0 },
+                    ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 16 * 8 * 2, role: 0, multicast_mask: 0 },
+                    ScheduleOp::Product { lhs: 3, rhs: 4, acc: 2, m: 16, n: 8, k: 16, cta_group: 1, role: 0 },
+                ],
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![],
+            op_attachments: f16_tl_att,
+        };
+        let l_f16 = NvidiaPtxLowerer
+            .lower_tiled(&f16_tl_prog, &TargetSm::Sm103a)
+            .expect("lower F16 transpose_lhs mma.sync");
+        assert!(
+            l_f16
+                .kernel
+                .body
+                .stmts()
+                .expect("parse f16 tc")
+                .iter()
+                .any(|s| matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::MmaSync { .. }, .. })),
+            "F16 16x8x16 Product must lower via hardware mma.sync"
+        );
+        // Exact F16 encoding for small dyadic values `n * 0.25` (exact in IEEE 754 binary16).
+        let f32_to_f16_bits = |v: f32| -> u16 {
+            if v == 0.0 {
+                return 0;
+            }
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = (((bits >> 23) & 0xFF) as i32) - 127 + 15;
+            let mant = ((bits >> 13) & 0x3FF) as u16;
+            sign | ((exp as u16) << 10) | mant
+        };
+        let a_f16: Vec<f32> = (0..256).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+        let b_f16: Vec<f32> = (0..128).map(|i| ((i % 5) as f32 - 2.0) * 0.5).collect();
+        let a_f16_bytes: Vec<u8> = a_f16.iter().flat_map(|&v| f32_to_f16_bits(v).to_le_bytes()).collect();
+        let b_f16_bytes: Vec<u8> = b_f16.iter().flat_map(|&v| f32_to_f16_bits(v).to_le_bytes()).collect();
+        let out_f16 = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_f16.kernel.body.stmts().expect("parse f16 tc"),
+            Some("smem_sched"),
+            [1, 1, 1],
+            [1, 1, 1],
+            32,
+            l_f16.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_ret_0", ParamVal::Buf(2)),
+            ],
+            vec![a_f16_bytes, b_f16_bytes, vec![0u8; 16 * 8 * 4]],
+        )
+        .expect("run F16 transpose_lhs mma.sync");
+        let got_f16 = read_f32s(&out_f16.buffers[2]);
+        for r in 0..16 {
+            for c in 0..8 {
+                let want: f64 = (0..16)
+                    .map(|k| f64::from(a_f16[k * 16 + r]) * f64::from(b_f16[k * 8 + c]))
+                    .sum();
+                assert!(
+                    (f64::from(got_f16[r * 8 + c]) - want).abs() < 1e-4,
+                    "tc mma F16 tl C[{r},{c}] got={} want={want}",
+                    got_f16[r * 8 + c]
+                );
+            }
+        }
+
+        // Multi-expert MoE grouped GEMM (`E=3, 16x16x16`, BF16, `transpose_b=true`, 64 threads ->
+        // exercises hardware `mma.sync` with `transpose_rhs=true` + 3-expert `GridAxis::Z`).
+        let moe_prog = rime_schedule::tile_graph::build_tiled_grouped_gemm_program(
+            "sched_tc_moe_grouped_bf16",
+            (3, 16, 16, 16),
+            (16, 16, 16),
+            ScalarDType::Bf16,
+            MemorySpace::Smem,
+            64,
+            GridRemap::Identity,
+            true,
+        )
+        .expect("MoE grouped GEMM builds");
+        let l_moe = NvidiaPtxLowerer
+            .lower_tiled(&moe_prog, &TargetSm::Sm103a)
+            .expect("lower MoE grouped GEMM");
+        audit_protocol(
+            &l_moe.kernel,
+            &l_moe.abi,
+            NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+            0,
+        )
+        .expect("audit_protocol MoE grouped GEMM");
+        let a_moe: Vec<f32> = (0..3 * 16 * 16)
+            .map(|i| trunc_bf16(((i % 9) as f32 - 4.0) * 0.25))
+            .collect();
+        let b_moe: Vec<f32> = (0..3 * 16 * 16)
+            .map(|i| trunc_bf16(((i % 7) as f32 - 3.0) * 0.25))
+            .collect();
+        let out_moe = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_moe.kernel.body.stmts().expect("parse moe gemm"),
+            Some("smem_sched"),
+            [1, 1, 3],
+            [1, 1, 1],
+            64,
+            l_moe.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_ret_0", ParamVal::Buf(2)),
+            ],
+            vec![to_bf16_bytes(&a_moe), to_bf16_bytes(&b_moe), vec![0u8; 3 * 16 * 16 * 4]],
+        )
+        .expect("run 3-expert BF16 mma.sync MoE grouped GEMM");
+        let got_moe = read_f32s(&out_moe.buffers[2]);
+        for e in 0..3 {
+            for r in 0..16 {
+                for c in 0..16 {
+                    let want: f64 = (0..16)
+                        .map(|k| {
+                            f64::from(a_moe[(e * 16 + r) * 16 + k])
+                                * f64::from(b_moe[(e * 16 + c) * 16 + k])
+                        })
+                        .sum();
+                    assert!(
+                        (f64::from(got_moe[(e * 16 + r) * 16 + c]) - want).abs() < 1e-3,
+                        "MoE E={e} C[{r},{c}] got={} want={want}",
+                        got_moe[(e * 16 + r) * 16 + c]
+                    );
+                }
+            }
+        }
+
+        // 16. Device-agnostic chunked gated recurrence backward (`LoopReverse(0)`, `8x4x4`,
+        //     `a_tok[2] = -100.0`) verified against exact reverse-mode f64 autograd (`dQ`, `dK`, `dV`, `dH_0`).
+        let rec_bwd_prog = rime_schedule::tile_graph::build_tiled_chunk_recurrence_bwd_program(
+            "sched_tiled_chunk_rec_bwd_8x4x4",
+            (8, 4, 4),
+            4,
+            ScalarDType::F32,
+            MemorySpace::Smem,
+            32,
+            0.5,
+            true,
+        )
+        .expect("build_tiled_chunk_recurrence_bwd_program valid");
+        let l_rbwd = NvidiaPtxLowerer
+            .lower_tiled(&rec_bwd_prog, &TargetSm::Sm103a)
+            .expect("lower_tiled chunk recurrence backward");
+        audit_protocol(
+            &l_rbwd.kernel,
+            &l_rbwd.abi,
+            NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+            0,
+        )
+        .expect("audit_protocol tiled chunk recurrence backward");
+        let do_rec: Vec<f32> = (0..32).map(|i| ((i % 7) as f32 - 3.0) * 0.2 + 0.05).collect();
+        let dhf_rec: Vec<f32> = (0..16).map(|i| ((i % 5) as f32 - 2.0) * 0.15 + 0.1).collect();
+        // Record chunk-entry states `H_0 = 0` and `H_1` (state after token 3) from forward f64 trace.
+        let mut h_chunks = vec![0.0f32; 32];
+        let mut h_trace = vec![[0.0f64; 16]; 9];
+        for t in 0..8 {
+            let dec = f64::from(a_tok[t]).exp();
+            for dk_i in 0..4 {
+                for dv_i in 0..4 {
+                    h_trace[t + 1][dk_i * 4 + dv_i] = h_trace[t][dk_i * 4 + dv_i] * dec
+                        + f64::from(k_rec[t * 4 + dk_i]) * f64::from(v_rec[t * 4 + dv_i]);
+                }
+            }
+        }
+        for i in 0..16 {
+            h_chunks[i] = h_trace[0][i] as f32;
+            h_chunks[16 + i] = h_trace[4][i] as f32;
+        }
+        let out_rbwd = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_rbwd.kernel.body.stmts().expect("parse chunk rec bwd"),
+            Some("smem_sched"),
+            [1, 1, 1],
+            [1, 1, 1],
+            32,
+            l_rbwd.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_arg_2", ParamVal::Buf(2)),
+                ("p_arg_3", ParamVal::Buf(3)),
+                ("p_arg_4", ParamVal::Buf(4)),
+                ("p_arg_5", ParamVal::Buf(5)),
+                ("p_arg_6", ParamVal::Buf(6)),
+                ("p_ret_0", ParamVal::Buf(7)),
+                ("p_ret_1", ParamVal::Buf(8)),
+                ("p_ret_2", ParamVal::Buf(9)),
+                ("p_ret_3", ParamVal::Buf(10)),
+            ],
+            vec![
+                to_f32_bytes(&q_rec),
+                to_f32_bytes(&k_rec),
+                to_f32_bytes(&v_rec),
+                to_f32_bytes(&do_rec),
+                to_f32_bytes(&h_chunks),
+                to_f32_bytes(&dhf_rec),
+                to_f32_bytes(&g_cum),
+                vec![0u8; 32 * 4],
+                vec![0u8; 32 * 4],
+                vec![0u8; 32 * 4],
+                vec![0u8; 16 * 4],
+            ],
+        )
+        .expect("run tiled chunk recurrence backward");
+        // Exact token-by-token reverse-mode autograd in f64:
+        let mut dh_cur = [0.0f64; 16];
+        for i in 0..16 {
+            dh_cur[i] = f64::from(dhf_rec[i]);
+        }
+        let mut dq_ref = [0.0f64; 32];
+        let mut dk_ref = [0.0f64; 32];
+        let mut dv_ref = [0.0f64; 32];
+        for t in (0..8).rev() {
+            for dk_i in 0..4 {
+                let mut dq_acc = 0.0f64;
+                for dv_i in 0..4 {
+                    let g_o = 0.5 * f64::from(do_rec[t * 4 + dv_i]);
+                    dq_acc += g_o * h_trace[t + 1][dk_i * 4 + dv_i];
+                    dh_cur[dk_i * 4 + dv_i] += g_o * f64::from(q_rec[t * 4 + dk_i]);
+                }
+                dq_ref[t * 4 + dk_i] = dq_acc;
+            }
+            for dk_i in 0..4 {
+                let mut acc = 0.0f64;
+                for dv_i in 0..4 {
+                    acc += dh_cur[dk_i * 4 + dv_i] * f64::from(v_rec[t * 4 + dv_i]);
+                }
+                dk_ref[t * 4 + dk_i] = acc;
+            }
+            for dv_i in 0..4 {
+                let mut acc = 0.0f64;
+                for dk_i in 0..4 {
+                    acc += dh_cur[dk_i * 4 + dv_i] * f64::from(k_rec[t * 4 + dk_i]);
+                }
+                dv_ref[t * 4 + dv_i] = acc;
+            }
+            let dec = f64::from(a_tok[t]).exp();
+            for v in &mut dh_cur {
+                *v *= dec;
+            }
+        }
+        let got_rb_dq = read_f32s(&out_rbwd.buffers[7]);
+        let got_rb_dk = read_f32s(&out_rbwd.buffers[8]);
+        let got_rb_dv = read_f32s(&out_rbwd.buffers[9]);
+        let got_rb_dh0 = read_f32s(&out_rbwd.buffers[10]);
+        for i in 0..32 {
+            assert!(got_rb_dq[i].is_finite() && (f64::from(got_rb_dq[i]) - dq_ref[i]).abs() < 1e-4, "rec_bwd dQ[{i}] got={} want={}", got_rb_dq[i], dq_ref[i]);
+            assert!(got_rb_dk[i].is_finite() && (f64::from(got_rb_dk[i]) - dk_ref[i]).abs() < 1e-4, "rec_bwd dK[{i}] got={} want={}", got_rb_dk[i], dk_ref[i]);
+            assert!(got_rb_dv[i].is_finite() && (f64::from(got_rb_dv[i]) - dv_ref[i]).abs() < 1e-4, "rec_bwd dV[{i}] got={} want={}", got_rb_dv[i], dv_ref[i]);
+        }
+        for i in 0..16 {
+            assert!(got_rb_dh0[i].is_finite() && (f64::from(got_rb_dh0[i]) - dh_cur[i]).abs() < 1e-4, "rec_bwd dH0[{i}] got={} want={}", got_rb_dh0[i], dh_cur[i]);
+        }
+
+        // 17. FlashAttention forward Invariant #2 witness: all-masked first KV tile followed by a
+        //     second KV tile containing a visible key with extreme bias = -f32::MAX must produce
+        //     ZERO NaNs and exact `O = V[visible_key], L = 1.0` (row 1 fully masked -> `O = 0, L = 0`).
+        let fa_m_prog = rime_schedule::tile_graph::build_tiled_flash_attention_masked_program(
+            "sched_tiled_fa_fwd_allmasked_tile_and_minbias",
+            (2, 4, 2),
+            (2, 2),
+            ScalarDType::F32,
+            MemorySpace::Smem,
+            32,
+            GridRemap::Identity,
+            1.0,
+            true,
+            true,
+        )
+        .expect("masked/biased FA fwd valid");
+        let l_fam = NvidiaPtxLowerer
+            .lower_tiled(&fa_m_prog, &TargetSm::Sm103a)
+            .expect("lower masked/biased FA fwd");
+        let out_fam = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_fam.kernel.body.stmts().expect("parse masked FA fwd"),
+            Some("smem_sched"),
+            [1, 1, 1],
+            [1, 1, 1],
+            32,
+            l_fam.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_arg_2", ParamVal::Buf(2)),
+                ("p_ret_0", ParamVal::Buf(3)),
+                ("p_ret_1", ParamVal::Buf(4)),
+                ("p_ret_2", ParamVal::Buf(5)),
+                ("p_arg_3", ParamVal::Buf(6)),
+                ("p_arg_4", ParamVal::Buf(7)),
+            ],
+            vec![
+                to_f32_bytes(&[0.0; 4]),
+                to_f32_bytes(&[0.0; 8]),
+                to_f32_bytes(&[9.0, 9.0, 8.0, 8.0, 2.5, -1.25, 7.0, 7.0]),
+                vec![0u8; 4 * 4],
+                vec![0u8; 2 * 4],
+                vec![0u8; 2 * 4],
+                // Row 0: tile 0 all masked [0,0], tile 1 key 2 visible [1,0]. Row 1: all masked [0,0,0,0].
+                to_f32_bytes(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                // Masked keys carry NaN/-inf bias while visible key 2 carries exact -f32::MAX.
+                to_f32_bytes(&[f32::NAN, f32::NEG_INFINITY, -f32::MAX, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN]),
+            ],
+        )
+        .expect("run all-masked first tile + -f32::MAX bias FA fwd");
+        let got_fam_o = read_f32s(&out_fam.buffers[3]);
+        let got_fam_m = read_f32s(&out_fam.buffers[4]);
+        let got_fam_l = read_f32s(&out_fam.buffers[5]);
+        assert_eq!(got_fam_o, [2.5, -1.25, 0.0, 0.0], "all-masked tile + -f32::MAX bias O mismatch");
+        assert_eq!(got_fam_l, [1.0, 0.0], "all-masked tile + -f32::MAX bias L mismatch");
+        assert_eq!(got_fam_m[0], -f32::MAX, "row 0 M must preserve -f32::MAX bias exactly");
+        assert_eq!(got_fam_m[1], f32::NEG_INFINITY, "fully masked row 1 M must remain -inf");
     }
 }
