@@ -14663,3 +14663,139 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         assert_eq!(ms_reads[&c_ms.inputs[1]], rows * cols * 4, "masked Softmax must read mask 1x from HBM");
     }
 }
+
+#[test]
+fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
+    let f32_const = |m: &mut Maker, v: f32| -> Value {
+        m.op(
+            0,
+            Op::Constant(Literal { bytes: v.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[]),
+        )
+    };
+    let build_layernorm_tail = |m: &mut Maker, inp: Value, r: u64, c: u64| -> Value {
+        let rc = [r, c];
+        let s_rc = (Element::F32, &rc[..]);
+        let s_r = (Element::F32, &[r][..]);
+        let inv = m.op(0, Op::Broadcast { dims: Vec::new() }, &[f32_const(m, 1.0 / c as f32)], s_r);
+        let s0 = m.reduce(0, inp, &[1], Binary::Add, 0);
+        let mu = m.op(0, Op::Binary(Binary::Multiply), &[s0, inv], s_r);
+        let mu_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[mu], s_rc);
+        let cen = m.op(0, Op::Binary(Binary::Subtract), &[inp, mu_b], s_rc);
+        let cen2 = m.op(0, Op::Binary(Binary::Multiply), &[cen, cen], s_rc);
+        let s1 = m.reduce(0, cen2, &[1], Binary::Add, 0);
+        let v0 = m.op(0, Op::Binary(Binary::Multiply), &[s1, inv], s_r);
+        let ep = m.op(0, Op::Broadcast { dims: Vec::new() }, &[f32_const(m, 1e-5)], s_r);
+        let den = m.op(0, Op::Unary(Unary::Rsqrt), &[m.op(0, Op::Binary(Binary::Add), &[v0, ep], s_r)], s_r);
+        let den_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[den], s_rc);
+        m.op(0, Op::Binary(Binary::Multiply), &[cen, den_b], s_rc)
+    };
+
+    // 1. Unified MILP: wider Stage 6 `TileLoop` (`x * scale + bias -> LayerNorm -> tanh`) beats
+    //    greedy `rime.row_norm_fwd` pre-commit, collapsing to 1 single `loops` launch with 0 ws.
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let mut m = Maker::new(207501);
+        let x = m.param(Element::F32, &[rows, cols]);
+        let scale = m.param(Element::F32, &[rows, cols]);
+        let bias = m.param(Element::F32, &[rows, cols]);
+        let scaled = m.op(0, Op::Binary(Binary::Multiply), &[x, scale], (Element::F32, &[rows, cols]));
+        let pre = m.op(0, Op::Binary(Binary::Add), &[scaled, bias], (Element::F32, &[rows, cols]));
+        let norm = build_layernorm_tail(&mut m, pre, rows, cols);
+        let out = m.op(0, Op::Unary(Unary::Tanh), &[norm], (Element::F32, &[rows, cols]));
+        let prog = m.returns(&[out]);
+        let (compiled, got, want) = both_on(&prog, &mut Random(207502), B200);
+        assert_eq!(
+            launch_names(&compiled),
+            vec!["loops"],
+            "unified MILP must let wider Stage 6 TileLoop beat greedy rime.row_norm_fwd"
+        );
+        assert_eq!(compiled.workspace, 0);
+        near(&got, &want, &compiled);
+    }
+
+    // 2. Unified MILP tie-break: plain standalone LayerNorm with no surrounding fusible ops still
+    //    routes to specialized Stage 4 `rime.row_norm_fwd` template.
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let mut m = Maker::new(207503);
+        let x = m.param(Element::F32, &[rows, cols]);
+        let norm = build_layernorm_tail(&mut m, x, rows, cols);
+        let prog = m.returns(&[norm]);
+        let (compiled, got, want) = both_on(&prog, &mut Random(207504), B200);
+        assert_eq!(
+            launch_names(&compiled),
+            vec!["rime.row_norm_fwd"],
+            "plain standalone LayerNorm must still select specialized rime.row_norm_fwd on exact tie"
+        );
+        near(&got, &want, &compiled);
+    }
+
+    // 3. Harvested `xla_dots._batch_summed` (`fold_batch_summed_dots`): `sum_b (A[b, K, M]^T @ B[b, K, N])`
+    //    folds batch axis 0 directly into contracting dims on fast default (`deterministic = false`),
+    //    compiling to 1 tensor-core launch with 0 workspace, while `deterministic = true` preserves
+    //    the explicit batched reduction.
+    {
+        let (b, k, m_dim, n_dim) = (4u64, 32u64, 64u64, 64u64);
+        let make_batch_sum_dot = |seed: u64| -> Program {
+            let mut m = Maker::new(seed);
+            let a = m.param(Element::Bf16, &[b, k, m_dim]);
+            let rhs = m.param(Element::Bf16, &[b, k, n_dim]);
+            let dot = Dot {
+                batch: vec![(0, 0)],
+                contract: vec![(1, 1)],
+                accumulator: Some(Element::F32),
+                tf32: false,
+            };
+            let prod = m.op(0, Op::Dot(dot), &[a, rhs], (Element::F32, &[b, m_dim, n_dim]));
+            let summed = m.reduce(0, prod, &[0], Binary::Add, 0);
+            m.returns(&[summed])
+        };
+        let prog_fast = make_batch_sum_dot(207505);
+        let (c_fast, got_fast, want_fast) = both_on(&prog_fast, &mut Random(207506), B200);
+        assert_eq!(
+            launch_names(&c_fast).len(),
+            1,
+            "batch-summed Dot must fold batch axis into contracting dims (1 launch, no reduce): {:?}",
+            launch_names(&c_fast)
+        );
+        assert_eq!(c_fast.workspace, 0);
+        near(&got_fast, &want_fast, &c_fast);
+
+        let prog_det = make_batch_sum_dot(207507);
+        let det_opts = Options { deterministic: true, ..Options::default() };
+        let b200_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let c_det = compile(prog_det, &det_opts, &b200_target).expect("compile deterministic batch dot");
+        assert!(
+            launch_names(&c_det).len() >= 2,
+            "deterministic mode must not reorder floating batch sum into Dot contraction: {:?}",
+            launch_names(&c_det)
+        );
+    }
+
+    // 4. End-to-end Stage 6 `TiledProgram` lowering via `LoopTarget::loops` -> `LoopsTiledLowerer`:
+    //    hooked elementwise (`silu(x) + bias`) and cooperative row reduction (`sum(x)`) execute
+    //    with 0 workspace and parity.
+    {
+        let mut m = Maker::new(207508);
+        let x = m.param(Element::F32, &[16, 64]);
+        let bias = m.param(Element::F32, &[64]);
+        let bias_b = m.op(0, Op::Broadcast { dims: vec![1] }, &[bias], (Element::F32, &[16, 64]));
+        let sig = m.op(0, Op::Unary(Unary::Logistic), &[x], (Element::F32, &[16, 64]));
+        let silu = m.op(0, Op::Binary(Binary::Multiply), &[x, sig], (Element::F32, &[16, 64]));
+        let y = m.op(0, Op::Binary(Binary::Add), &[silu, bias_b], (Element::F32, &[16, 64]));
+        let (c_ew, got_ew, want_ew) = both_on(&m.returns(&[y]), &mut Random(207509), B200);
+        assert_eq!(launch_names(&c_ew), vec!["loops"]);
+        assert_eq!(c_ew.workspace, 0);
+        near(&got_ew, &want_ew, &c_ew);
+
+        let mut mr = Maker::new(207510);
+        let rx = mr.param(Element::F32, &[4, 64]);
+        let rs = mr.reduce(0, rx, &[1], Binary::Add, 0);
+        let (c_red, got_red, want_red) = both_on(&mr.returns(&[rs]), &mut Random(207511), B200);
+        assert_eq!(launch_names(&c_red), vec!["loops"]);
+        assert_eq!(c_red.workspace, 0);
+        near(&got_red, &want_red, &c_red);
+    }
+}

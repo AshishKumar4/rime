@@ -24,7 +24,7 @@ use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use crate::Error;
 use crate::ahead;
-use crate::composed::{for_kernels, narrow_exact_dots};
+use crate::composed::{fold_batch_summed_dots, for_kernels, narrow_exact_dots};
 use crate::eval::literal;
 use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
@@ -675,22 +675,29 @@ pub(crate) fn finish(
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
     let viewable = viewable(&local.program);
-    if let Some(device) = &target.device {
+    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
+        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
+    if let (Some(device), Some(loop_target)) = (&target.device, &loops) {
         crate::apart::write_out(&mut local, &viewable)?;
         narrow_exact_dots(&mut local.program);
+        fold_batch_summed_dots(&mut local.program, deterministic);
         crate::simplify::simplify(&mut local.program)?;
         if crate::composed::prepare_dots_for_fusion(&mut local.program, device, deterministic)? {
             crate::simplify::simplify(&mut local.program)?;
         }
-        crate::fusion::recognize(&mut local.program, device, deterministic)?;
+        crate::fusion::partition_unified(
+            &mut local.program,
+            device,
+            loop_target.parallelism(),
+            &viewable,
+            deterministic,
+        )?;
         for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let mut stacks = stacks::analyze(&local.program);
-    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
-        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
     let mut main = frames(
         &mut local,
         &hosted,

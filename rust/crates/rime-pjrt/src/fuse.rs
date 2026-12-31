@@ -9,6 +9,7 @@
 //! looked at, everything that uses it has asked.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use rime_ptx::codegen::abi::CUDA_MAX_GRID_X;
 use rime_ptx::codegen::loops::Parallelism;
@@ -18,7 +19,7 @@ use rime_xla::loops::{
 };
 
 use crate::frames::{Doing, Frame, Turns, Work};
-use crate::kernel::KernelCost;
+use crate::kernel::{Kernel, KernelCost, on_tensor_cores};
 use crate::number::Element;
 use crate::program::{
     Binary, Compare, Dot, Gather, Literal, Node, Op, Program, RematState, Scatter, Shape, Space, Unary, Value,
@@ -1510,269 +1511,7 @@ impl Fuser<'_> {
             work
         });
         let work: Vec<Work> = work.collect();
-        let frame_args: HashSet<Value> = args.iter().map(|&v| self.views.viewed(v).0).collect();
-        let frame_results: HashSet<Value> = results.iter().copied().collect();
-        let alias_of: HashMap<Value, Value> = aliases
-            .iter()
-            .map(|&(res, old)| (self.views.is(res), self.views.is(old)))
-            .filter(|&(res, old)| res != old)
-            .collect();
-        let updated_in_frame: HashSet<Value> = aliases.iter().map(|&(_, old)| self.views.is(old)).collect();
-        let earliest_elsewhere_rev: HashMap<Value, usize> =
-            results.iter().map(|&v| (self.views.is(v), 0usize)).collect();
-        let mut pass = Pass {
-            frame_args,
-            frame_results,
-            alias_of,
-            needed: results.iter().copied().collect(),
-            earliest_elsewhere_rev,
-            earliest_update_rev: HashMap::new(),
-            asked: HashMap::new(),
-            groups: Vec::new(),
-            group_rev_pos: Vec::new(),
-            group_fence_epoch: Vec::new(),
-            group_emitted_epoch: Vec::new(),
-            fences_seen: 0,
-            emitted_work: 0,
-            latest_use_rev: results.iter().map(|&v| (v, 0usize)).collect(),
-            updated_in_frame,
-            rev_pos: 0,
-            makes: HashMap::new(),
-            fold_source: HashMap::new(),
-            pre_needed: HashSet::new(),
-            use_counts: HashMap::new(),
-            view_parent: HashMap::new(),
-            splats,
-            fuser: self,
-        };
-        let mut makes: Vec<(Value, Making)> = Vec::new();
-        let mut pre_needed: HashSet<Value> = results.iter().copied().collect();
-        let mut use_counts: HashMap<Value, usize> = HashMap::new();
-        let mut view_parent: HashMap<Value, Value> = HashMap::new();
-        for &r in &results {
-            *use_counts.entry(r).or_default() += 1;
-        }
-        for item in &work {
-            match &item.doing {
-                Doing::Node(node) if !pass.is_tensor(node) && !matches!(node.op, Op::Barrier) => {
-                    for &op_v in &node.operands {
-                        *use_counts.entry(op_v).or_default() += 1;
-                    }
-                    if matches!(node.op, Op::Place(Space::Device)) {
-                        pre_needed.extend(&node.results);
-                    }
-                    if let (
-                        Op::Reshape | Op::Bitcast | Op::BitcastBytes | Op::Slice { .. },
-                        [source],
-                        [result],
-                    ) = (&node.op, &node.operands[..], &node.results[..])
-                    {
-                        view_parent.insert(*result, *source);
-                        if matches!(node.op, Op::BitcastBytes)
-                            || pass.shape(*source).element == Element::C128
-                            || pass.shape(*result).element == Element::C128
-                            || (matches!(node.op, Op::Reshape)
-                                && pass.shape(*source).element != pass.shape(*result).element)
-                        {
-                            pre_needed.insert(*source);
-                        }
-                    }
-                    let reindexes = !preserves_element_index(&node.op);
-                    let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op);
-                    for &value in &node.results {
-                        let making = if light {
-                            Making::Light { operands: node.operands.clone(), reindexes }
-                        } else if is_root(&node.op) {
-                            Making::Stored
-                        } else {
-                            Making::Heavy { operands: node.operands.clone(), reindexes }
-                        };
-                        makes.push((value, making));
-                    }
-                }
-                Doing::Node(node) => {
-                    for &op_v in &node.operands {
-                        *use_counts.entry(op_v).or_default() += 1;
-                    }
-                    if matches!(node.op, Op::Barrier) {
-                        pre_needed.extend(&item.reads);
-                        for (&source, &result) in item.reads.iter().zip(&item.writes) {
-                            view_parent.insert(result, source);
-                        }
-                    }
-                    for &value in &node.results {
-                        makes.push((value, Making::Stored));
-                    }
-                }
-                _ => {
-                    for &r in &item.reads {
-                        *use_counts.entry(r).or_default() += 1;
-                        pre_needed.insert(r);
-                    }
-                }
-            }
-        }
-        // Build `fold_source` after `pre_needed` and `use_counts` are complete across the frame so
-        // no materialized or multi-use intermediate (`a = neg(sum)` returned or read elsewhere)
-        // can propagate fold-epilogue eligibility downstream.
-        let mut fold_source: HashMap<Value, ReduceSource> = HashMap::new();
-        for item in &work {
-            let Doing::Node(node) = &item.doing else {
-                continue;
-            };
-            if pass.is_tensor(node) || matches!(node.op, Op::Barrier) {
-                continue;
-            }
-            if let (Op::Reduce { dims, .. }, &[input, init], &[result]) =
-                (&node.op, &node.operands[..], &node.results[..])
-            {
-                let in_dims = &pass.shape(input).dims;
-                let kept: Vec<usize> = (0..in_dims.len()).filter(|d| !dims.contains(d)).collect();
-                let over: Vec<u64> = dims.iter().map(|&d| in_dims[d]).collect();
-                if over.iter().copied().product::<u64>() > 0 {
-                    fold_source.insert(
-                        result,
-                        ReduceSource {
-                            result,
-                            input,
-                            init,
-                            kept,
-                            dims: dims.clone(),
-                            over,
-                            input_rank: in_dims.len(),
-                            path: vec![result],
-                            extra_operands: Vec::new(),
-                        },
-                    );
-                }
-            } else if let &[result] = &node.results[..]
-                && preserves_element_index(&node.op)
-                && {
-                    let sh = pass.shape(result);
-                    is_cheap(&node.op)
-                        || is_sfu(&node.op, sh.element)
-                        || matches!(node.op, Op::Convert | Op::Bitcast)
-                }
-            {
-                let res_count = pass.shape(result).count();
-                let mut parent: Option<(Value, &ReduceSource)> = None;
-                let mut ok = true;
-                for &op_v in &node.operands {
-                    let op_count = pass.shape(op_v).count();
-                    if op_count > res_count {
-                        ok = false;
-                        break;
-                    }
-                    if let Some(s) = fold_source.get(&op_v) {
-                        if op_count != res_count
-                            || pre_needed.contains(&op_v)
-                            || use_counts.get(&op_v).copied().unwrap_or(0) != 1
-                            || parent.is_some_and(|(_, prev)| prev.result != s.result)
-                        {
-                            ok = false;
-                            break;
-                        }
-                        parent = Some((op_v, s));
-                    }
-                }
-                if ok && let Some((parent_val, s)) = parent {
-                    let mut next = s.clone();
-                    if parent_val != next.result {
-                        next.path.push(parent_val);
-                    }
-                    for &op_v in &node.operands {
-                        if op_v != parent_val
-                            && !next.path.contains(&op_v)
-                            && !next.extra_operands.contains(&op_v)
-                        {
-                            next.extra_operands.push(op_v);
-                        }
-                    }
-                    fold_source.insert(result, next);
-                }
-            }
-        }
-        pass.makes.extend(makes);
-        pass.fold_source = fold_source;
-        pass.pre_needed = pre_needed;
-        pass.use_counts = use_counts;
-        pass.view_parent = view_parent;
-        // A view of an offloaded bank is a base and indices. Preserve all
-        // those dependencies at a barrier without copying a slice into a
-        // second host allocation just to bring it back to the device.
-        let mut addressing = HashMap::new();
-        for work in &work {
-            if let Doing::Node(node) = &work.doing
-                && node.op.is_move() && pass.fuser.hosted.contains(&node.results[0])
-            {
-                addressing.insert(node.results[0], node.operands.clone());
-            }
-        }
-        // In reverse: work as it is, or a group. `rev_pos` starts at 1 (0 is reserved for frame
-        // results), so smaller `rev_pos` means later in forward execution order.
-        let mut found: Vec<Result<Work, usize>> = Vec::with_capacity(work.len());
-        for (rev_idx, mut work) in work.into_iter().rev().enumerate() {
-            let rev_pos = rev_idx + 1;
-            pass.rev_pos = rev_pos;
-            match work.doing {
-                Doing::Node(Node { op: Op::Barrier, .. }) => {
-                    let mut dependencies = BTreeSet::new();
-                    for (&source, result) in work.reads.iter().zip(work.writes.drain(..)) {
-                        pass.fuser.views.same.insert(result, source);
-                        if pass.frame_results.contains(&result) {
-                            pass.frame_results.insert(source);
-                        }
-                        if let Some(old) = pass.alias_of.get(&result).copied() {
-                            pass.alias_of.insert(source, old);
-                        }
-                        if let Some(&lu) = pass.latest_use_rev.get(&result) {
-                            pass.note_read(source, lu);
-                        }
-                        if pass.updated_in_frame.contains(&result) {
-                            pass.updated_in_frame.insert(pass.fuser.views.is(source));
-                        }
-                        if let Some(&u) = pass.earliest_update_rev.get(&result) {
-                            pass.note_update(source, u);
-                        }
-                        let mut root = source;
-                        if !pass.needed.contains(&result) && addressing.contains_key(&source) {
-                            for (group, part, at) in pass.asked.remove(&result).unwrap_or_default() {
-                                pass.groups[group].asks.remove(&result);
-                                let from = (source, at.clone());
-                                pass.groups[group].parts[part].known.insert((result, at), Made::Same(from.clone()));
-                                pass.ask((group, part), from);
-                            }
-                            while let Some(inputs) = addressing.get(&root) {
-                                dependencies.extend(inputs.iter().skip(1).copied());
-                                root = inputs[0];
-                            }
-                        }
-                        dependencies.insert(root);
-                    }
-                    work.reads = dependencies.into_iter().collect();
-                    pass.record_work(work, &mut found);
-                }
-                Doing::Node(ref node) if !pass.is_tensor(node) => {
-                    let first = pass.groups.len();
-                    pass.node(node);
-                    found.extend((first..pass.groups.len()).map(Err));
-                }
-                _ => {
-                    for (_, input) in work.updates() {
-                        pass.note_update(work.reads[input], rev_pos);
-                    }
-                    for &w in &work.writes {
-                        if let Some(old) = pass.alias_of.get(&pass.fuser.views.is(w)).copied() {
-                            pass.note_update(old, rev_pos);
-                        }
-                    }
-                    pass.record_work(work, &mut found);
-                }
-            }
-        }
-        let mut groups: Vec<Option<Group>> = pass.groups.into_iter().map(Some).collect();
-        let items: Vec<Result<Work, usize>> = found.into_iter().rev().collect();
-        self.fuse_fold_into_consumers(&items, &results, &mut groups);
+        let (items, mut groups) = self.fuse_work_to_groups(&args, work, &results, aliases, splats);
         let mut frame_defined: HashSet<Value> = HashSet::new();
         let mut mutated_in_frame: HashSet<Value> = HashSet::new();
         let mut reads_by_value: HashMap<Value, Vec<usize>> = HashMap::new();
@@ -1867,6 +1606,469 @@ impl Fuser<'_> {
         let work = beside(work, &results, &alias_of, &self.views, self.program);
         Frame { work: self.after(work, (&args, &results), device, splat_consts), args, results }
     }
+
+    /// Runs the reverse producer-consumer `Pass` and `fuse_fold_into_consumers` over `work`,
+    /// shared between [`Self::frame_in`] and [`propose_tile_loops`] so MILP candidate proposal
+    /// sees the exact same Stage 6 fusion legality and `FoldCache`/multi-stage fold grouping.
+    fn fuse_work_to_groups(
+        &mut self,
+        args: &[Value],
+        work: Vec<Work>,
+        results: &[Value],
+        aliases: &[(Value, Value)],
+        splats: &HashMap<Value, Vec<u8>>,
+    ) -> (Vec<Result<Work, usize>>, Vec<Option<Group>>) {
+        let frame_args: HashSet<Value> = args.iter().map(|&v| self.views.viewed(v).0).collect();
+        let frame_results: HashSet<Value> = results.iter().copied().collect();
+        let alias_of: HashMap<Value, Value> = aliases
+            .iter()
+            .map(|&(res, old)| (self.views.is(res), self.views.is(old)))
+            .filter(|&(res, old)| res != old)
+            .collect();
+        let updated_in_frame: HashSet<Value> = aliases.iter().map(|&(_, old)| self.views.is(old)).collect();
+        let earliest_elsewhere_rev: HashMap<Value, usize> =
+            results.iter().map(|&v| (self.views.is(v), 0usize)).collect();
+        let mut pass = Pass {
+            frame_args,
+            frame_results,
+            alias_of,
+            needed: results.iter().copied().collect(),
+            earliest_elsewhere_rev,
+            earliest_update_rev: HashMap::new(),
+            asked: HashMap::new(),
+            groups: Vec::new(),
+            group_rev_pos: Vec::new(),
+            group_fence_epoch: Vec::new(),
+            group_emitted_epoch: Vec::new(),
+            fences_seen: 0,
+            emitted_work: 0,
+            latest_use_rev: results.iter().map(|&v| (v, 0usize)).collect(),
+            updated_in_frame,
+            rev_pos: 0,
+            makes: HashMap::new(),
+            fold_source: HashMap::new(),
+            pre_needed: HashSet::new(),
+            use_counts: HashMap::new(),
+            view_parent: HashMap::new(),
+            splats,
+            fuser: self,
+        };
+        let mut makes: Vec<(Value, Making)> = Vec::new();
+        let mut pre_needed: HashSet<Value> = results.iter().copied().collect();
+        let mut use_counts: HashMap<Value, usize> = HashMap::new();
+        let mut view_parent: HashMap<Value, Value> = HashMap::new();
+        for &r in results {
+            *use_counts.entry(r).or_default() += 1;
+        }
+        for item in &work {
+            match &item.doing {
+                Doing::Node(node) if !pass.is_tensor(node) && !matches!(node.op, Op::Barrier) => {
+                    for &op_v in &node.operands {
+                        *use_counts.entry(op_v).or_default() += 1;
+                    }
+                    if matches!(node.op, Op::Place(Space::Device)) {
+                        pre_needed.extend(&node.results);
+                    }
+                    if let (
+                        Op::Reshape | Op::Bitcast | Op::BitcastBytes | Op::Slice { .. },
+                        [source],
+                        [result],
+                    ) = (&node.op, &node.operands[..], &node.results[..])
+                    {
+                        view_parent.insert(*result, *source);
+                        if matches!(node.op, Op::BitcastBytes)
+                            || pass.shape(*source).element == Element::C128
+                            || pass.shape(*result).element == Element::C128
+                            || (matches!(node.op, Op::Reshape)
+                                && pass.shape(*source).element != pass.shape(*result).element)
+                        {
+                            pre_needed.insert(*source);
+                        }
+                    }
+                    let reindexes = !preserves_element_index(&node.op);
+                    let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op);
+                    for &value in &node.results {
+                        let making = if light {
+                            Making::Light { operands: node.operands.clone(), reindexes }
+                        } else if is_root(&node.op) {
+                            Making::Stored
+                        } else {
+                            Making::Heavy { operands: node.operands.clone(), reindexes }
+                        };
+                        makes.push((value, making));
+                    }
+                }
+                Doing::Node(node) => {
+                    for &op_v in &node.operands {
+                        *use_counts.entry(op_v).or_default() += 1;
+                    }
+                    if matches!(node.op, Op::Barrier) {
+                        pre_needed.extend(&item.reads);
+                        for (&source, &result) in item.reads.iter().zip(&item.writes) {
+                            view_parent.insert(result, source);
+                        }
+                    }
+                    for &value in &node.results {
+                        makes.push((value, Making::Stored));
+                    }
+                }
+                _ => {
+                    for &r in &item.reads {
+                        *use_counts.entry(r).or_default() += 1;
+                        pre_needed.insert(r);
+                    }
+                }
+            }
+        }
+        let mut fold_source: HashMap<Value, ReduceSource> = HashMap::new();
+        for item in &work {
+            let Doing::Node(node) = &item.doing else {
+                continue;
+            };
+            if pass.is_tensor(node) || matches!(node.op, Op::Barrier) {
+                continue;
+            }
+            if let (Op::Reduce { dims, .. }, &[input, init], &[result]) =
+                (&node.op, &node.operands[..], &node.results[..])
+            {
+                let in_dims = &pass.shape(input).dims;
+                let kept: Vec<usize> = (0..in_dims.len()).filter(|d| !dims.contains(d)).collect();
+                let over: Vec<u64> = dims.iter().map(|&d| in_dims[d]).collect();
+                if over.iter().copied().product::<u64>() > 0 {
+                    fold_source.insert(
+                        result,
+                        ReduceSource {
+                            result,
+                            input,
+                            init,
+                            kept,
+                            dims: dims.clone(),
+                            over,
+                            input_rank: in_dims.len(),
+                            path: vec![result],
+                            extra_operands: Vec::new(),
+                        },
+                    );
+                }
+            } else if let &[result] = &node.results[..]
+                && preserves_element_index(&node.op)
+                && {
+                    let sh = pass.shape(result);
+                    is_cheap(&node.op)
+                        || is_sfu(&node.op, sh.element)
+                        || matches!(node.op, Op::Convert | Op::Bitcast)
+                }
+            {
+                let res_count = pass.shape(result).count();
+                let mut parent: Option<(Value, &ReduceSource)> = None;
+                let mut ok = true;
+                for &op_v in &node.operands {
+                    let op_count = pass.shape(op_v).count();
+                    if op_count > res_count {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(s) = fold_source.get(&op_v) {
+                        if op_count != res_count
+                            || pre_needed.contains(&op_v)
+                            || use_counts.get(&op_v).copied().unwrap_or(0) != 1
+                            || parent.is_some_and(|(_, prev)| prev.result != s.result)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        parent = Some((op_v, s));
+                    }
+                }
+                if ok && let Some((parent_val, s)) = parent {
+                    let mut next = s.clone();
+                    if parent_val != next.result {
+                        next.path.push(parent_val);
+                    }
+                    for &op_v in &node.operands {
+                        if op_v != parent_val
+                            && !next.path.contains(&op_v)
+                            && !next.extra_operands.contains(&op_v)
+                        {
+                            next.extra_operands.push(op_v);
+                        }
+                    }
+                    fold_source.insert(result, next);
+                }
+            }
+        }
+        pass.makes.extend(makes);
+        pass.fold_source = fold_source;
+        pass.pre_needed = pre_needed;
+        pass.use_counts = use_counts;
+        pass.view_parent = view_parent;
+        let mut addressing = HashMap::new();
+        for work in &work {
+            if let Doing::Node(node) = &work.doing
+                && node.op.is_move() && pass.fuser.hosted.contains(&node.results[0])
+            {
+                addressing.insert(node.results[0], node.operands.clone());
+            }
+        }
+        let mut found: Vec<Result<Work, usize>> = Vec::with_capacity(work.len());
+        for (rev_idx, mut work) in work.into_iter().rev().enumerate() {
+            let rev_pos = rev_idx + 1;
+            pass.rev_pos = rev_pos;
+            match work.doing {
+                Doing::Node(Node { op: Op::Barrier, .. }) => {
+                    let mut dependencies = BTreeSet::new();
+                    for (&source, result) in work.reads.iter().zip(work.writes.drain(..)) {
+                        pass.fuser.views.same.insert(result, source);
+                        if pass.frame_results.contains(&result) {
+                            pass.frame_results.insert(source);
+                        }
+                        if let Some(old) = pass.alias_of.get(&result).copied() {
+                            pass.alias_of.insert(source, old);
+                        }
+                        if let Some(&lu) = pass.latest_use_rev.get(&result) {
+                            pass.note_read(source, lu);
+                        }
+                        if pass.updated_in_frame.contains(&result) {
+                            pass.updated_in_frame.insert(pass.fuser.views.is(source));
+                        }
+                        if let Some(&u) = pass.earliest_update_rev.get(&result) {
+                            pass.note_update(source, u);
+                        }
+                        let mut root = source;
+                        if !pass.needed.contains(&result) && addressing.contains_key(&source) {
+                            for (group, part, at) in pass.asked.remove(&result).unwrap_or_default() {
+                                pass.groups[group].asks.remove(&result);
+                                let from = (source, at.clone());
+                                pass.groups[group].parts[part].known.insert((result, at), Made::Same(from.clone()));
+                                pass.ask((group, part), from);
+                            }
+                            while let Some(inputs) = addressing.get(&root) {
+                                dependencies.extend(inputs.iter().skip(1).copied());
+                                root = inputs[0];
+                            }
+                        }
+                        dependencies.insert(root);
+                    }
+                    work.reads = dependencies.into_iter().collect();
+                    pass.record_work(work, &mut found);
+                }
+                Doing::Node(ref node) if !pass.is_tensor(node) => {
+                    let first = pass.groups.len();
+                    pass.node(node);
+                    found.extend((first..pass.groups.len()).map(Err));
+                }
+                _ => {
+                    for (_, input) in work.updates() {
+                        pass.note_update(work.reads[input], rev_pos);
+                    }
+                    for &w in &work.writes {
+                        if let Some(old) = pass.alias_of.get(&pass.fuser.views.is(w)).copied() {
+                            pass.note_update(old, rev_pos);
+                        }
+                    }
+                    pass.record_work(work, &mut found);
+                }
+            }
+        }
+        let mut groups: Vec<Option<Group>> = pass.groups.into_iter().map(Some).collect();
+        let items: Vec<Result<Work, usize>> = found.into_iter().rev().collect();
+        self.fuse_fold_into_consumers(&items, results, &mut groups);
+        (items, groups)
+    }
+}
+
+/// One connected Stage 6 tile-loop cluster proposed by [`propose_tile_loops`] before templates are
+/// committed, ready to compete against Stage 4/5 templates in `rime_fusion::partition_milp`.
+#[derive(Clone, Debug)]
+pub(crate) struct ProposedTileLoop {
+    /// Sorted body node indices privately absorbed into this fused tile-loop launch.
+    pub(crate) nodes: Vec<usize>,
+    /// External operand values read by `nodes` from outside the cluster.
+    pub(crate) reads: Vec<Value>,
+    /// Values produced by `nodes` that escape to body results or consumers outside `nodes`.
+    pub(crate) writes: Vec<Value>,
+}
+
+/// Dry-runs Stage 6 producer-consumer loop fusion (`Pass` + `fuse_fold_into_consumers`, before
+/// unrelated `beside()` packing) on raw `program.bodies[body]` without mutating `program`,
+/// returning connected tile-loop clusters (`>= 2` nodes) so templates and tile-loops compete
+/// jointly in `partition_milp` before either is committed.
+pub(crate) fn propose_tile_loops(
+    program: &mut Program,
+    body: usize,
+    parallel: Parallelism,
+    viewable: &HashSet<Value>,
+    hosted: &HashSet<Value>,
+) -> Vec<ProposedTileLoop> {
+    let body_nodes_len = program.bodies[body].nodes.len();
+    if body_nodes_len < 2 {
+        return Vec::new();
+    }
+    let args = program.bodies[body].args.clone();
+    let results = program.bodies[body].results.clone();
+    let constants = crate::flat::constants(program);
+    let mut splats: HashMap<Value, Vec<u8>> = HashMap::new();
+    let opaque = Arc::new(Kernel::opaque_boundary());
+    let mut work = Vec::with_capacity(body_nodes_len);
+
+    // Precompute value -> producing body node index and total consumers inside `body`.
+    let mut val_to_node: HashMap<Value, usize> = HashMap::with_capacity(body_nodes_len);
+    let mut val_consumers: HashMap<Value, Vec<usize>> = HashMap::new();
+    let body_results: HashSet<Value> = results.iter().copied().collect();
+    for (nth, node) in program.bodies[body].nodes.iter().enumerate() {
+        for &r in &node.results {
+            val_to_node.insert(r, nth);
+        }
+        for &v in node.operands.iter().chain(&node.captures) {
+            val_consumers.entry(v).or_default().push(nth);
+        }
+    }
+
+    // Build dry-run work list using the exact same fusibility criteria as `Fuser::frame_in`.
+    let mut fresh = HashMap::new();
+    let orig_values_len = program.values.len();
+    let nodes_snapshot: Vec<Node> = program.bodies[body].nodes.clone();
+    let mut fuser = Fuser {
+        program,
+        parallel,
+        views: Views::default(),
+        constants,
+        viewable,
+        updated: HashMap::new(),
+        refused: BTreeSet::new(),
+        hosted,
+        fresh: &mut fresh,
+    };
+    for node in nodes_snapshot {
+        if let (Op::Constant(literal), &[value]) = (&node.op, &node.results[..])
+            && literal.splat
+            && fuser.shape(value).dims.is_empty()
+        {
+            splats.insert(value, literal.bytes.clone());
+        }
+        let is_fence_op = matches!(
+            node.op,
+            Op::While { .. }
+                | Op::Case { .. }
+                | Op::Exchange(_)
+                | Op::Send { .. }
+                | Op::Recv { .. }
+                | Op::CustomCall(_)
+                | Op::Call { .. }
+                | Op::Manual { .. }
+                | Op::After
+        );
+        let is_tensor_core_dot = matches!(
+            (&node.op, &node.operands[..], &node.results[..]),
+            (Op::Dot(dot), &[a, b], &[to])
+                if on_tensor_cores(dot, fuser.shape(a), fuser.shape(b), fuser.shape(to))
+        );
+        let is_opaque_op = is_tensor_core_dot
+            || fuser.program.is_no_fusion(&node)
+            || matches!(
+                node.op,
+                Op::Grouped(_)
+                    | Op::Composite(_)
+                    | Op::Constrain(_)
+                    | Op::PropagationBarrier { .. }
+                    | Op::Unknown(_)
+            )
+            || (!matches!(node.op, Op::Barrier) && !fuser.fits(&node));
+        let reads: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
+        let writes = node.results.clone();
+        let doing = if is_fence_op {
+            Doing::Transfer { channel: 0, to_host: false }
+        } else if is_opaque_op {
+            Doing::Kernel(Arc::clone(&opaque))
+        } else {
+            Doing::Node(node)
+        };
+        work.push(Work::new(reads, writes, doing));
+    }
+
+    let (_, groups) = fuser.fuse_work_to_groups(&args, work, &results, &[], &splats);
+    // Restore `program.values` and `program.origins` to exact pre-proposal state.
+    for v in orig_values_len..fuser.program.values.len() {
+        fuser.program.origins.remove(&v);
+    }
+    fuser.program.values.truncate(orig_values_len);
+
+    let mut proposals = Vec::new();
+    for group in groups.into_iter().flatten() {
+        // Gather all original body node indices computed inside `group`.
+        let mut raw_nodes: BTreeSet<usize> = BTreeSet::new();
+        let mut root_nodes: BTreeSet<usize> = BTreeSet::new();
+        for &r in &group.results {
+            if r < orig_values_len && let Some(&nth) = val_to_node.get(&r) {
+                raw_nodes.insert(nth);
+                root_nodes.insert(nth);
+            }
+        }
+        for part in &group.parts {
+            for &(v, _) in part.known.keys() {
+                if v < orig_values_len && let Some(&nth) = val_to_node.get(&v) {
+                    raw_nodes.insert(nth);
+                }
+            }
+        }
+        if raw_nodes.len() < 2 {
+            continue;
+        }
+        // Keep only nodes privately owned by this cluster (either a group root or all users lie
+        // inside `raw_nodes`) so cloned cheap constants/broadcasts shared across sibling loops
+        // never create artificial mutual exclusion in `partition_milp`.
+        let mut covered: BTreeSet<usize> = BTreeSet::new();
+        for &nth in &raw_nodes {
+            if root_nodes.contains(&nth) {
+                covered.insert(nth);
+                continue;
+            }
+            let node = &program.bodies[body].nodes[nth];
+            let all_private = node.results.iter().all(|v| {
+                !body_results.contains(v)
+                    && val_consumers
+                        .get(v)
+                        .is_none_or(|users| users.iter().all(|u| raw_nodes.contains(u)))
+            });
+            if all_private {
+                covered.insert(nth);
+            }
+        }
+        if covered.len() < 2 {
+            continue;
+        }
+        let mut reads_set: BTreeSet<Value> = BTreeSet::new();
+        let mut writes_set: BTreeSet<Value> = BTreeSet::new();
+        for &nth in &covered {
+            let node = &program.bodies[body].nodes[nth];
+            for &op_v in node.operands.iter().chain(&node.captures) {
+                if val_to_node.get(&op_v).is_none_or(|p| !covered.contains(p)) {
+                    reads_set.insert(op_v);
+                }
+            }
+            for &res_v in &node.results {
+                let escapes = body_results.contains(&res_v)
+                    || val_consumers
+                        .get(&res_v)
+                        .is_some_and(|users| users.iter().any(|u| !covered.contains(u)));
+                if escapes {
+                    writes_set.insert(res_v);
+                }
+            }
+        }
+        if writes_set.is_empty() {
+            continue;
+        }
+        proposals.push(ProposedTileLoop {
+            nodes: covered.into_iter().collect(),
+            reads: reads_set.into_iter().collect(),
+            writes: writes_set.into_iter().collect(),
+        });
+    }
+    proposals
+}
+
+impl Fuser<'_> {
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
         values.iter().map(|value| self.shape(*value).clone()).collect()

@@ -133,6 +133,22 @@ impl Kernel {
     pub fn allows_alias(&self, write: usize, read: usize) -> bool {
         self.updates.contains(&(write, read)) || self.optional_updates.contains(&(write, read))
     }
+
+    /// Lightweight non-fence opaque boundary placeholder used by `fuse::propose_tile_loops` so
+    /// dry-run tile-loop clustering respects tensor-core/composite boundaries without compiling.
+    pub(crate) fn opaque_boundary() -> Self {
+        Self {
+            name: String::new(),
+            launches: Vec::new(),
+            scratch: Vec::new(),
+            products: 0.0,
+            turns: 0.0,
+            cost: KernelCost::default(),
+            updates: Vec::new(),
+            optional_updates: Vec::new(),
+            fill_inputs: Vec::new(),
+        }
+    }
 }
 
 /// A kernel's code as a device loads it: the PTX of one entry, which the driver compiles for the device it finds, and the

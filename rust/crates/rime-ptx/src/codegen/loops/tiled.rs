@@ -1,0 +1,1524 @@
+//! Certified bidirectional lowering between Stage 6 [`Loops`] and device-agnostic
+//! [`rime_schedule::tile_graph::TiledProgram`] (`#![forbid(unsafe_code)]`).
+//!
+//! Enables Stage 6 tile-loops (1D/2D/3D pure or hooked elementwise regions and 2D row reductions)
+//! to be represented, verified (`verify_schedule` + `validate_tiled_program`), and lowered through
+//! the shared [`TiledProgram`] IR — emitting 16B-vectorized, `FoldCache`, block-cooperative PTX via
+//! [`LoopsTiledLowerer`] with zero performance regression, while delegating TMA/MMA/SMEM/multi-role
+//! tiled schedules cleanly to [`crate::codegen::cute::schedule::lower_tiled_schedule`].
+
+use std::collections::{BTreeMap, HashMap};
+
+use rime_facts::TargetSm;
+use rime_schedule::ir::{
+    BufferId, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, PrecisionMode,
+    ScalarDType, ScheduleOp, TargetCapabilities, TensorView,
+};
+use rime_schedule::tile_graph::{
+    GridAxis, GridRemap, ReduceKind, TileDimMap, TileIndexSource, TileOpAttachment,
+    TiledProgram, TiledProgramError, TiledScheduleLowerer, ViewTileMap, validate_tiled_program,
+    validate_tiled_program_with_access_plan,
+};
+use rime_schedule::verify::verify_schedule;
+
+use crate::codegen::abi::CUDA_MAX_GRID_X;
+use crate::codegen::certify::EmitError;
+use crate::codegen::cute::schedule::{LoweredSchedule, ScheduleLowerError, lower_tiled_schedule};
+use crate::codegen::hooks::{
+    Axis as HookAxis, Binary as HookBinary, Bits as HookBits, Builder as HookBuilder,
+    Compare as HookCompare, Convert as HookConvert, Coordinate as HookCoordinate,
+    Dtype as HookDtype, Index as HookIndex, Kind as HookKind, Logic as HookLogic, Node as HookNode,
+    Program as HookProgram, Unary as HookUnary, Value as HookValue,
+};
+use crate::codegen::ir::GeneratedKernel;
+use crate::codegen::legalize::NvidiaTargetFacts;
+
+use super::{
+    BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, Node, Parallelism, Part,
+    Store, Ty, Unary, emit_planned,
+};
+
+const MAX_GRID_YZ: u64 = 65_535;
+
+const fn ty_to_scalar_dtype(ty: Ty) -> Option<ScalarDType> {
+    match ty {
+        Ty::Bf16 => Some(ScalarDType::Bf16),
+        Ty::F16 => Some(ScalarDType::F16),
+        Ty::F32 => Some(ScalarDType::F32),
+        Ty::F64 => Some(ScalarDType::F64),
+        Ty::S32 => Some(ScalarDType::I32),
+        Ty::U32 => Some(ScalarDType::U32),
+        Ty::Pred => Some(ScalarDType::Bool),
+        _ => None,
+    }
+}
+
+const fn ty_to_hook_dtype(ty: Ty) -> Option<HookDtype> {
+    match ty {
+        Ty::F32 => Some(HookDtype::F32),
+        Ty::Bf16 => Some(HookDtype::Bf16),
+        Ty::F16 => Some(HookDtype::F16),
+        Ty::Pred => Some(HookDtype::Pred),
+        Ty::U32 => Some(HookDtype::U32),
+        _ => None,
+    }
+}
+
+const fn scalar_dtype_to_ty(dtype: ScalarDType) -> Option<Ty> {
+    match dtype {
+        ScalarDType::Bf16 => Some(Ty::Bf16),
+        ScalarDType::F16 => Some(Ty::F16),
+        ScalarDType::F32 => Some(Ty::F32),
+        ScalarDType::F64 => Some(Ty::F64),
+        ScalarDType::I32 => Some(Ty::S32),
+        ScalarDType::U32 => Some(Ty::U32),
+        ScalarDType::Bool => Some(Ty::Pred),
+        _ => None,
+    }
+}
+
+const fn hook_dtype_to_ty(dtype: HookDtype) -> Option<Ty> {
+    match dtype {
+        HookDtype::F32 => Some(Ty::F32),
+        HookDtype::Bf16 => Some(Ty::Bf16),
+        HookDtype::F16 => Some(Ty::F16),
+        HookDtype::Pred => Some(Ty::Pred),
+        HookDtype::U8 => Some(Ty::U8),
+        HookDtype::U32 => Some(Ty::U32),
+        _ => None,
+    }
+}
+
+fn is_tiled_float(ty: Ty) -> bool {
+    matches!(ty, Ty::F32 | Ty::Bf16 | Ty::F16)
+}
+
+fn canonical_linear_index(dims: &[u64]) -> Index {
+    let counters: Vec<Index> = (0..dims.len()).map(Index::dim).collect();
+    Index::ravel(&counters, dims).over(dims)
+}
+
+/// Classifies a `Node::Load { input, at }` inside a 1D/2D/3D elementwise `Part` of `dims` into
+/// its exact `hooks::Index` and global shape (matching `hooks::Program::side_specs`).
+fn classify_hook_index(dims: &[u64], at: &Index, count: u64) -> Option<(HookIndex, Vec<u64>)> {
+    let at = at.over(dims);
+    let zero = Index::constant(0);
+    if at == zero && count == 1 {
+        return Some((HookIndex::SCALAR, vec![1]));
+    }
+    match *dims {
+        [n] => {
+            if at == Index::dim(0).over(dims) && count == n {
+                Some((HookIndex::COL, vec![n]))
+            } else {
+                None
+            }
+        }
+        [m, n] => {
+            if at == Index::ravel(&[Index::dim(0), Index::dim(1)], &[m, n]).over(dims)
+                && count == m.checked_mul(n)?
+            {
+                Some((HookIndex::ELEMENT, vec![m, n]))
+            } else if at == Index::dim(0).over(dims) && count == m {
+                Some((HookIndex::ROW, vec![m]))
+            } else if at == Index::dim(1).over(dims) && count == n {
+                Some((HookIndex::COL, vec![n]))
+            } else {
+                None
+            }
+        }
+        [g, m, n] => {
+            if at == Index::ravel(&[Index::dim(0), Index::dim(1), Index::dim(2)], &[g, m, n]).over(dims)
+                && count == g.checked_mul(m)?.checked_mul(n)?
+            {
+                Some((HookIndex { group: true, row: HookAxis::EACH, col: HookAxis::EACH }, vec![g, m, n]))
+            } else if at == Index::ravel(&[Index::dim(0), Index::dim(1)], &[g, m]).over(dims)
+                && count == g.checked_mul(m)?
+            {
+                Some((HookIndex { group: true, row: HookAxis::EACH, col: HookAxis::Broadcast }, vec![g, m]))
+            } else if at == Index::ravel(&[Index::dim(0), Index::dim(2)], &[g, n]).over(dims)
+                && count == g.checked_mul(n)?
+            {
+                Some((HookIndex { group: true, row: HookAxis::Broadcast, col: HookAxis::EACH }, vec![g, n]))
+            } else if at == Index::dim(0).over(dims) && count == g {
+                Some((HookIndex { group: true, row: HookAxis::Broadcast, col: HookAxis::Broadcast }, vec![g]))
+            } else if at == Index::ravel(&[Index::dim(1), Index::dim(2)], &[m, n]).over(dims)
+                && count == m.checked_mul(n)?
+            {
+                Some((HookIndex::ELEMENT, vec![m, n]))
+            } else if at == Index::dim(1).over(dims) && count == m {
+                Some((HookIndex::ROW, vec![m]))
+            } else if at == Index::dim(2).over(dims) && count == n {
+                Some((HookIndex::COL, vec![n]))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_primary_hook_index(rank: usize, idx: HookIndex) -> bool {
+    match rank {
+        1 => idx == HookIndex::COL,
+        2 => idx == HookIndex::ELEMENT,
+        3 => idx == HookIndex { group: true, row: HookAxis::EACH, col: HookAxis::EACH },
+        _ => false,
+    }
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let shift = frac.leading_zeros() - 21;
+            let e = 127 - 14 - shift;
+            let m = (frac << (shift + 1)) & 0x3ff;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | (0xff << 23) | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+fn choose_elementwise_tiling(dims: &[u64]) -> Option<(Vec<u64>, [u32; 3])> {
+    let mut tile = Vec::with_capacity(dims.len());
+    let mut grid = [1u32; 3];
+    let default_tiles: &[u64] = match dims.len() {
+        1 => &[256],
+        2 => &[16, 16],
+        3 => &[1, 16, 16],
+        _ => return None,
+    };
+    for (axis, (&dim, &base)) in dims.iter().zip(default_tiles).enumerate() {
+        if dim == 0 || dim > u64::from(u32::MAX) {
+            return None;
+        }
+        let max_g = if axis == 0 { u64::from(CUDA_MAX_GRID_X) } else { MAX_GRID_YZ };
+        let t = dim.min(base).max(dim.div_ceil(max_g));
+        let g = dim.div_ceil(t);
+        if g == 0 || g > max_g || t > u64::from(u32::MAX) {
+            return None;
+        }
+        tile.push(t);
+        grid[axis] = g as u32;
+    }
+    let tile_elems: u64 = tile.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    if tile_elems > u64::from(u32::MAX) {
+        return None;
+    }
+    Some((tile, grid))
+}
+
+fn dim_names_for_rank(rank: usize) -> Vec<&'static str> {
+    match rank {
+        1 => vec!["c"],
+        2 => vec!["r", "c"],
+        3 => vec!["g", "r", "c"],
+        _ => Vec::new(),
+    }
+}
+
+fn target_caps_for(facts: &NvidiaTargetFacts) -> Option<TargetCapabilities> {
+    let spec = rime_facts::catalog::target_for_sm(facts.target_sm).ok()?;
+    let mut caps = TargetCapabilities::from_target_spec(&spec);
+    caps.max_smem_bytes = caps.max_smem_bytes.min(u64::from(facts.max_smem_bytes));
+    caps.max_threads_per_block = caps.max_threads_per_block.min(facts.max_threads_per_block);
+    Some(caps)
+}
+
+fn try_lift_elementwise_to_tiled(
+    loops: &Loops,
+    part: &Part,
+    store: &Store,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<TiledProgram>, TiledProgramError> {
+    let rank = part.dims.len();
+    if !(1..=3).contains(&rank) {
+        return Ok(None);
+    }
+    if store.at.over(&part.dims) != canonical_linear_index(&part.dims) {
+        return Ok(None);
+    }
+    let out_ty = loops.outputs[0].ty;
+    if !is_tiled_float(out_ty) || !is_tiled_float(loops.inputs[0].ty) {
+        return Ok(None);
+    }
+    let Some(out_hook_dt) = ty_to_hook_dtype(out_ty) else {
+        return Ok(None);
+    };
+    let Some(out_sched_dt) = ty_to_scalar_dtype(out_ty) else {
+        return Ok(None);
+    };
+    let Ok(node_types) = part.types(&loops.inputs, &loops.scalars) else {
+        return Ok(None);
+    };
+
+    // Inspect all loads so every input maps to one consistent HookIndex + global shape.
+    let mut input_layout: Vec<Option<(HookIndex, Vec<u64>)>> = vec![None; loops.inputs.len()];
+    for node in &part.nodes {
+        if let Node::Load { input, at } = node {
+            let Some(buf) = loops.inputs.get(*input) else {
+                return Ok(None);
+            };
+            let Some(info) = classify_hook_index(&part.dims, at, buf.count) else {
+                return Ok(None);
+            };
+            if let Some(prev) = &input_layout[*input] {
+                if *prev != info {
+                    return Ok(None);
+                }
+            } else {
+                input_layout[*input] = Some(info);
+            }
+        }
+    }
+    let Some((prim_idx, _)) = input_layout[0] else {
+        return Ok(None);
+    };
+    if !is_primary_hook_index(rank, prim_idx) {
+        return Ok(None);
+    }
+    // Every declared input must be read and representable in both hooks and TiledProgram views.
+    let mut side_specs: Vec<(HookDtype, ScalarDType, HookIndex, Vec<u64>)> =
+        Vec::with_capacity(loops.inputs.len().saturating_sub(1));
+    for (i, buf) in loops.inputs.iter().enumerate().skip(1) {
+        let Some((hidx, shape)) = input_layout[i].clone() else {
+            return Ok(None);
+        };
+        let (Some(hdt), Some(sdt)) = (ty_to_hook_dtype(buf.ty), ty_to_scalar_dtype(buf.ty)) else {
+            return Ok(None);
+        };
+        side_specs.push((hdt, sdt, hidx, shape));
+    }
+
+    let mut hb = HookBuilder::new(1);
+    let mut side_vals: Vec<HookValue> = Vec::with_capacity(side_specs.len());
+    for &(hdt, _, hidx, _) in &side_specs {
+        let Ok(sv) = hb.side(hdt, hidx) else {
+            return Ok(None);
+        };
+        side_vals.push(sv);
+    }
+    let Ok(lane0) = hb.lane(0) else {
+        return Ok(None);
+    };
+
+    // Translate `Part::nodes` into `HookBuilder` values. Note that `hooks` evaluates float ops in
+    // FP32; we preserve explicit narrow float rounding boundaries via `hb.round(...)` and decline
+    // ops without exact 1:1 hook semantics (such as `Fma`, `Cosine`, `Sine`, 64-bit, or signed int).
+    let mut hvals: Vec<Option<HookValue>> = vec![None; part.nodes.len()];
+    let mut build_node = |nth: usize, node: &Node, hvals: &mut [Option<HookValue>]| -> Option<()> {
+        let ty = node_types[nth];
+        let val = match *node {
+            Node::Load { input: 0, .. } => lane0,
+            Node::Load { input, .. } => side_vals[input - 1],
+            Node::Const(Ty::F32, bits) => hb.constant_bits(bits as u32).ok()?,
+            Node::Const(Ty::Bf16, bits) => hb.constant_bits((bits as u32) << 16).ok()?,
+            Node::Const(Ty::F16, bits) => hb.constant_bits(f16_bits_to_f32(bits as u16).to_bits()).ok()?,
+            Node::Const(Ty::U32, bits) => hb.integer(bits as u32).ok()?,
+            Node::Unary(op, a) => {
+                let av = hvals[a]?;
+                if ty == Ty::Pred && op == Unary::Not {
+                    hb.not(av).ok()?
+                } else if is_tiled_float(ty) {
+                    let hop = match op {
+                        Unary::Negate => HookUnary::Neg,
+                        Unary::Abs => HookUnary::Abs,
+                        Unary::Exp => HookUnary::Exp,
+                        Unary::Exp2 => HookUnary::Exp2,
+                        Unary::Log => HookUnary::Log,
+                        Unary::Log2 => HookUnary::Log2,
+                        Unary::Sqrt => HookUnary::Sqrt,
+                        Unary::Rsqrt => HookUnary::Rsqrt,
+                        Unary::Tanh => HookUnary::Tanh,
+                        Unary::Logistic => HookUnary::Sigmoid,
+                        Unary::Floor => HookUnary::Floor,
+                        Unary::Ceil => HookUnary::Ceil,
+                        Unary::RoundEven => HookUnary::RoundEven,
+                        _ => return None,
+                    };
+                    let r = hb.unary(hop, av).ok()?;
+                    match ty {
+                        Ty::Bf16 => hb.round(HookDtype::Bf16, r).ok()?,
+                        Ty::F16 => hb.round(HookDtype::F16, r).ok()?,
+                        _ => r,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            Node::Binary(op, a, b) => {
+                let (av, bv) = (hvals[a]?, hvals[b]?);
+                if ty == Ty::Pred {
+                    match op {
+                        Binary::And => hb.logic(HookLogic::And, av, bv).ok()?,
+                        Binary::Or => hb.logic(HookLogic::Or, av, bv).ok()?,
+                        _ => return None,
+                    }
+                } else if ty == Ty::U32 {
+                    let hop = match op {
+                        Binary::And => HookBits::And,
+                        Binary::Or => HookBits::Or,
+                        Binary::Xor => HookBits::Xor,
+                        Binary::ShiftLeft => HookBits::Shl,
+                        Binary::ShiftRightLogical => HookBits::Shr,
+                        Binary::Add => HookBits::Add,
+                        Binary::Subtract => HookBits::Sub,
+                        Binary::Multiply => HookBits::Mul,
+                        _ => return None,
+                    };
+                    hb.bits(hop, av, bv).ok()?
+                } else if is_tiled_float(ty) {
+                    let hop = match op {
+                        Binary::Add => HookBinary::Add,
+                        Binary::Subtract => HookBinary::Sub,
+                        Binary::Multiply => HookBinary::Mul,
+                        Binary::Divide => HookBinary::Div,
+                        Binary::Maximum => HookBinary::Max,
+                        Binary::Minimum => HookBinary::Min,
+                        _ => return None,
+                    };
+                    let r = hb.binary(hop, av, bv).ok()?;
+                    match ty {
+                        Ty::Bf16 => hb.round(HookDtype::Bf16, r).ok()?,
+                        Ty::F16 => hb.round(HookDtype::F16, r).ok()?,
+                        _ => r,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            Node::Compare(op, a, b) => {
+                let aty = node_types[a];
+                if !is_tiled_float(aty) && aty != Ty::U32 {
+                    return None;
+                }
+                let (av, bv) = (hvals[a]?, hvals[b]?);
+                let hop = match op {
+                    Compare::Lt => HookCompare::Lt,
+                    Compare::Le => HookCompare::Le,
+                    Compare::Gt => HookCompare::Gt,
+                    Compare::Ge => HookCompare::Ge,
+                    Compare::Eq => HookCompare::Eq,
+                    Compare::Ne => HookCompare::Ne,
+                };
+                hb.compare(hop, av, bv).ok()?
+            }
+            Node::Select(p, a, b) => {
+                let (pv, av, bv) = (hvals[p]?, hvals[a]?, hvals[b]?);
+                hb.select(pv, av, bv).ok()?
+            }
+            Node::Convert(to, a) => {
+                let from = node_types[a];
+                let av = hvals[a]?;
+                match (from, to) {
+                    (f, t) if f == t => av,
+                    (Ty::Bf16 | Ty::F16, Ty::F32) => av,
+                    (Ty::F32 | Ty::F16, Ty::Bf16) => hb.round(HookDtype::Bf16, av).ok()?,
+                    (Ty::F32 | Ty::Bf16, Ty::F16) => hb.round(HookDtype::F16, av).ok()?,
+                    (Ty::U32, Ty::F32) => hb.convert(HookConvert::ToF32, av).ok()?,
+                    (Ty::F32, Ty::U32) => hb.convert(HookConvert::ToU32, av).ok()?,
+                    _ => return None,
+                }
+            }
+            Node::Bitcast(to, a) => {
+                let from = node_types[a];
+                let av = hvals[a]?;
+                match (from, to) {
+                    (Ty::U32, Ty::F32) => hb.convert(HookConvert::FromBits, av).ok()?,
+                    (Ty::F32, Ty::U32) => hb.convert(HookConvert::ToBits, av).ok()?,
+                    (f, t) if f == t => av,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        hvals[nth] = Some(val);
+        Some(())
+    };
+    for (nth, node) in part.nodes.iter().enumerate() {
+        if build_node(nth, node, &mut hvals).is_none() {
+            return Ok(None);
+        }
+    }
+    let root_idx = match part.nodes[store.of] {
+        Node::Convert(to, inner) if to == out_ty && is_tiled_float(node_types[inner]) => inner,
+        _ => store.of,
+    };
+    let Some(root_val) = hvals[root_idx] else {
+        return Ok(None);
+    };
+    if hb.output(root_val, out_hook_dt).is_err() {
+        return Ok(None);
+    }
+    let Ok(hprog) = hb.finish() else {
+        return Ok(None);
+    };
+    let Some((tile_shape, grid)) = choose_elementwise_tiling(&part.dims) else {
+        return Ok(None);
+    };
+    let Some(prim_sched_dt) = ty_to_scalar_dtype(loops.inputs[0].ty) else {
+        return Ok(None);
+    };
+    let Some(caps) = target_caps_for(facts) else {
+        return Ok(None);
+    };
+    let block_threads = (BLOCK as u32).min(caps.max_threads_per_block).max(32);
+
+    let names = dim_names_for_rank(rank);
+    let mut views = Vec::with_capacity(loops.inputs.len() + 1);
+    let mut input_ids = Vec::with_capacity(loops.inputs.len());
+    views.push(TensorView::row_major(0, prim_sched_dt, tile_shape.clone(), &names, MemorySpace::Gmem, false));
+    input_ids.push(0);
+    for (idx, (_, sdt, _, shape)) in side_specs.iter().enumerate() {
+        let vid = (idx + 1) as BufferId;
+        let snames = dim_names_for_rank(shape.len());
+        views.push(TensorView::row_major(vid, *sdt, shape.clone(), &snames, MemorySpace::Gmem, false));
+        input_ids.push(vid);
+    }
+    let out_id = loops.inputs.len() as BufferId;
+    views.push(TensorView::row_major(out_id, out_sched_dt, tile_shape.clone(), &names, MemorySpace::Gmem, true));
+
+    let mappings: Vec<TileDimMap> = tile_shape
+        .iter()
+        .enumerate()
+        .map(|(axis, &step)| TileDimMap {
+            axis,
+            source: TileIndexSource::Grid(GridAxis::ALL[axis]),
+            step,
+        })
+        .collect();
+    let tile_maps = vec![
+        ViewTileMap { view_id: 0, global_shape: part.dims.clone(), mappings: mappings.clone() },
+        ViewTileMap { view_id: out_id, global_shape: part.dims.clone(), mappings },
+    ];
+    let mut op_attachments = BTreeMap::new();
+    op_attachments.insert(0, TileOpAttachment::Hook { program_canonical: hprog.canonical() });
+    let schedule = KernelSchedule::uniform_single_role(
+        "stage6_tiled_elementwise",
+        KernelFamily::Reduction,
+        LaunchVariant::Hooked,
+        grid,
+        block_threads,
+        views,
+        vec![ScheduleOp::elementwise(input_ids, out_id, 0)],
+    );
+    let tp = TiledProgram { schedule, grid_remap: GridRemap::Identity, tile_maps, op_attachments };
+    if verify_schedule(&tp.schedule, caps).is_err() {
+        return Ok(None);
+    }
+    validate_tiled_program(&tp)?;
+    Ok(Some(tp))
+}
+
+fn try_lift_row_reduce_to_tiled(
+    loops: &Loops,
+    part: &Part,
+    fold: &Fold,
+    store: &Store,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<TiledProgram>, TiledProgramError> {
+    if loops.inputs.len() != 1
+        || part.dims.len() != 1
+        || fold.dims.len() != 1
+        || !fold.then.is_empty()
+        || !fold.stages.is_empty()
+        || fold.inits.len() != 1
+        || fold.joined.is_empty()
+        || store.at != Index::dim(0)
+    {
+        return Ok(None);
+    }
+    let (rows, cols) = (part.dims[0], fold.dims[0]);
+    if rows == 0 || cols == 0 || rows > u64::from(u32::MAX) || cols > u64::from(u32::MAX) {
+        return Ok(None);
+    }
+    if loops.inputs[0].count != rows.saturating_mul(cols) || loops.outputs[0].count != rows {
+        return Ok(None);
+    }
+    let (in_ty, out_ty) = (loops.inputs[0].ty, loops.outputs[0].ty);
+    if !is_tiled_float(in_ty) || !is_tiled_float(out_ty) {
+        return Ok(None);
+    }
+    let (Some(in_dt), Some(out_dt)) = (ty_to_scalar_dtype(in_ty), ty_to_scalar_dtype(out_ty)) else {
+        return Ok(None);
+    };
+    let extents = [rows, cols];
+    let expected_load_at = Index::ravel(&[Index::dim(0), Index::dim(1)], &extents).over(&extents);
+    let unwrap_f32_load = |idx: usize| -> bool {
+        match &part.nodes[idx] {
+            Node::Load { input: 0, at } if at.over(&extents) == expected_load_at => in_ty == Ty::F32,
+            Node::Convert(Ty::F32, inner) => {
+                matches!(&part.nodes[*inner], Node::Load { input: 0, at } if at.over(&extents) == expected_load_at)
+            }
+            _ => false,
+        }
+    };
+    let init_node = &part.nodes[fold.inits[0]];
+    let red_kind = match (&part.nodes[fold.next[0]], init_node) {
+        (&Node::Binary(Binary::Add, a, b), &Node::Const(Ty::F32, bits))
+            if bits == 0.0f32.to_bits() as u64
+                && ((matches!(part.nodes[a], Node::Held(0)) && unwrap_f32_load(b))
+                    || (matches!(part.nodes[b], Node::Held(0)) && unwrap_f32_load(a))) =>
+        {
+            ReduceKind::Sum
+        }
+        (&Node::Binary(Binary::Maximum, a, b), &Node::Const(Ty::F32, bits))
+            if bits == f32::NEG_INFINITY.to_bits() as u64
+                && ((matches!(part.nodes[a], Node::Held(0)) && unwrap_f32_load(b))
+                    || (matches!(part.nodes[b], Node::Held(0)) && unwrap_f32_load(a))) =>
+        {
+            ReduceKind::Max
+        }
+        _ => return Ok(None),
+    };
+    let store_matches = match &part.nodes[store.of] {
+        Node::Held(0) => out_ty == Ty::F32,
+        Node::Convert(ty, inner) if *ty == out_ty => matches!(part.nodes[*inner], Node::Held(0)),
+        _ => false,
+    };
+    if !store_matches {
+        return Ok(None);
+    }
+    let Some(caps) = target_caps_for(facts) else {
+        return Ok(None);
+    };
+    let max_g = u64::from(CUDA_MAX_GRID_X);
+    let tile_rows = rows.min(32).max(rows.div_ceil(max_g));
+    let gx = rows.div_ceil(tile_rows);
+    if gx == 0 || gx > max_g || tile_rows > u64::from(u32::MAX) {
+        return Ok(None);
+    }
+    let block_threads = (BLOCK as u32).min(caps.max_threads_per_block).max(32);
+    let views = vec![
+        TensorView::row_major(0, in_dt, vec![tile_rows, cols], &["r", "c"], MemorySpace::Gmem, false),
+        TensorView::row_major(1, out_dt, vec![tile_rows], &["r"], MemorySpace::Gmem, true),
+    ];
+    let tile_maps = vec![
+        ViewTileMap {
+            view_id: 0,
+            global_shape: vec![rows, cols],
+            mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tile_rows }],
+        },
+        ViewTileMap {
+            view_id: 1,
+            global_shape: vec![rows],
+            mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tile_rows }],
+        },
+    ];
+    let mut op_attachments = BTreeMap::new();
+    op_attachments.insert(0, TileOpAttachment::Reduce(red_kind));
+    let schedule = KernelSchedule::uniform_single_role(
+        "stage6_tiled_row_reduce",
+        KernelFamily::Reduction,
+        LaunchVariant::Main,
+        [gx as u32, 1, 1],
+        block_threads,
+        views,
+        vec![ScheduleOp::Reduce { src: 0, dst: 1, axis: 1, role: 0 }],
+    );
+    let tp = TiledProgram { schedule, grid_remap: GridRemap::Identity, tile_maps, op_attachments };
+    if verify_schedule(&tp.schedule, caps).is_err() {
+        return Ok(None);
+    }
+    validate_tiled_program(&tp)?;
+    Ok(Some(tp))
+}
+
+/// Lifts an eligible Stage 6 [`Loops`] (1D/2D/3D pure or hooked elementwise loop, or 2D row
+/// `Sum`/`Max` reduction) into a verified device-agnostic [`TiledProgram`]. Returns `Ok(None)` for
+/// constructs outside the current `TiledProgram` vocabulary (`Gather`/`Scatter`/tiled transpose/
+/// multi-stage folds/64-bit/in-place updates) so callers lower those directly via `loops::emit_planned`.
+pub fn loops_to_tiled_program(
+    loops: &Loops,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<TiledProgram>, TiledProgramError> {
+    if loops.parts.len() != 1
+        || !loops.in_place.is_empty()
+        || !loops.scalars.is_empty()
+        || loops.inputs.is_empty()
+        || loops.outputs.len() != 1
+    {
+        return Ok(None);
+    }
+    let part = &loops.parts[0];
+    if part.stores.len() != 1 {
+        return Ok(None);
+    }
+    let store = &part.stores[0];
+    if store.output != 0 || store.when.is_some() || store.by.is_some() {
+        return Ok(None);
+    }
+    let Some(out_elems) = part.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) else {
+        return Ok(None);
+    };
+    if out_elems == 0 || loops.outputs[0].count != out_elems {
+        return Ok(None);
+    }
+    match &part.fold {
+        None => try_lift_elementwise_to_tiled(loops, part, store, facts),
+        Some(fold) => try_lift_row_reduce_to_tiled(loops, part, fold, store, facts),
+    }
+}
+
+fn hook_side_load_index(global_dims: &[u64], side_idx: HookIndex, side_shape: &[u64]) -> Option<Index> {
+    let rank = global_dims.len();
+    let mut coords = Vec::with_capacity(3);
+    if side_idx.group {
+        if rank != 3 {
+            return None;
+        }
+        coords.push(Index::dim(0));
+    }
+    let (row_dim, col_dim) = match rank {
+        1 => (None, 0usize),
+        2 => (Some(0usize), 1usize),
+        3 => (Some(1usize), 2usize),
+        _ => return None,
+    };
+    match side_idx.row {
+        HookAxis::Broadcast => {}
+        HookAxis::Block(1) => {
+            coords.push(row_dim.map_or_else(|| Index::constant(0), Index::dim));
+        }
+        _ => return None,
+    }
+    match side_idx.col {
+        HookAxis::Broadcast => {}
+        HookAxis::Block(1) => {
+            coords.push(Index::dim(col_dim));
+        }
+        _ => return None,
+    }
+    if coords.is_empty() {
+        return (side_shape == [1]).then(|| Index::constant(0));
+    }
+    if coords.len() != side_shape.len() {
+        return None;
+    }
+    Some(Index::ravel(&coords, side_shape))
+}
+
+fn lower_hook_program_to_loops(
+    hprog: &HookProgram,
+    global_dims: &[u64],
+    in_tys: &[Ty],
+    in_shapes: &[Vec<u64>],
+    out_ty: Ty,
+) -> Option<Loops> {
+    if hprog.lanes() != 1
+        || hprog.lane_kind(0) != HookKind::F32
+        || hprog.outputs().len() != 1
+        || hprog.outputs()[0].summed.is_some()
+        || in_tys.len() != 1 + hprog.sides().len()
+    {
+        return None;
+    }
+    let rank = global_dims.len();
+    if !(1..=3).contains(&rank) {
+        return None;
+    }
+    let out_elems: u64 = global_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    let mut inputs = Vec::with_capacity(in_tys.len());
+    for (&ty, sh) in in_tys.iter().zip(in_shapes) {
+        let count: u64 = sh.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+        inputs.push(Buffer { ty, count });
+    }
+    let outputs = vec![Buffer { ty: out_ty, count: out_elems }];
+    let mut nodes: Vec<Node> = Vec::new();
+    let linear = canonical_linear_index(global_dims);
+    let mut push = |node: Node| -> usize {
+        nodes.push(node);
+        nodes.len() - 1
+    };
+
+    let mut lane0_node: Option<usize> = None;
+    let mut side_nodes: HashMap<u8, usize> = HashMap::new();
+    let mut mapped: Vec<usize> = Vec::with_capacity(hprog.nodes().len());
+
+    let coord_dim = |c: HookCoordinate| -> Option<Index> {
+        match (rank, c) {
+            (1, HookCoordinate::Row) => Some(Index::constant(0)),
+            (1, HookCoordinate::Col) => Some(Index::dim(0)),
+            (2, HookCoordinate::Row) => Some(Index::dim(0)),
+            (2, HookCoordinate::Col) => Some(Index::dim(1)),
+            (3, HookCoordinate::Group) => Some(Index::dim(0)),
+            (3, HookCoordinate::Row) => Some(Index::dim(1)),
+            (3, HookCoordinate::Col) => Some(Index::dim(2)),
+            (_, HookCoordinate::Group) => Some(Index::constant(0)),
+            _ => None,
+        }
+    };
+
+    for hnode in hprog.nodes() {
+        let id = match *hnode {
+            HookNode::Lane(0) => {
+                if let Some(id) = lane0_node {
+                    id
+                } else {
+                    let ld = push(Node::Load { input: 0, at: linear.clone() });
+                    let f32_id = if in_tys[0] == Ty::F32 { ld } else { push(Node::Convert(Ty::F32, ld)) };
+                    lane0_node = Some(f32_id);
+                    f32_id
+                }
+            }
+            HookNode::Side(s) => {
+                if let Some(&id) = side_nodes.get(&s) {
+                    id
+                } else {
+                    let side = hprog.sides().get(usize::from(s))?;
+                    let inp_idx = 1 + usize::from(s);
+                    let at = hook_side_load_index(global_dims, side.index, &in_shapes[inp_idx])?;
+                    let ld = push(Node::Load { input: inp_idx, at });
+                    let val_id = match (side.dtype.kind(), in_tys[inp_idx]) {
+                        (HookKind::F32, Ty::F32) | (HookKind::Pred, Ty::Pred) | (HookKind::U32, Ty::U32) => ld,
+                        (HookKind::F32, Ty::Bf16 | Ty::F16) => push(Node::Convert(Ty::F32, ld)),
+                        (HookKind::U32, Ty::U8) => push(Node::Convert(Ty::U32, ld)),
+                        _ => return None,
+                    };
+                    side_nodes.insert(s, val_id);
+                    val_id
+                }
+            }
+            HookNode::Coordinate(c) => {
+                let cnt = push(Node::Count(coord_dim(c)?));
+                push(Node::Convert(Ty::F32, cnt))
+            }
+            HookNode::Index(c) => {
+                let cnt = push(Node::Count(coord_dim(c)?));
+                push(Node::Convert(Ty::U32, cnt))
+            }
+            HookNode::Constant(bits) => push(Node::Const(Ty::F32, u64::from(bits))),
+            HookNode::Integer(bits) => push(Node::Const(Ty::U32, u64::from(bits))),
+            HookNode::Unary(op, a) => {
+                let av = mapped[a.index()];
+                match op {
+                    HookUnary::Neg => push(Node::Unary(Unary::Negate, av)),
+                    HookUnary::Abs => push(Node::Unary(Unary::Abs, av)),
+                    HookUnary::Exp => push(Node::Unary(Unary::Exp, av)),
+                    HookUnary::Exp2 => push(Node::Unary(Unary::Exp2, av)),
+                    HookUnary::Log => push(Node::Unary(Unary::Log, av)),
+                    HookUnary::Log2 => push(Node::Unary(Unary::Log2, av)),
+                    HookUnary::Sqrt => push(Node::Unary(Unary::Sqrt, av)),
+                    HookUnary::Rsqrt => push(Node::Unary(Unary::Rsqrt, av)),
+                    HookUnary::Recip => {
+                        let one = push(Node::Const(Ty::F32, 1.0f32.to_bits() as u64));
+                        push(Node::Binary(Binary::Divide, one, av))
+                    }
+                    HookUnary::Tanh => push(Node::Unary(Unary::Tanh, av)),
+                    HookUnary::Sigmoid => push(Node::Unary(Unary::Logistic, av)),
+                    HookUnary::Silu => {
+                        let sig = push(Node::Unary(Unary::Logistic, av));
+                        push(Node::Binary(Binary::Multiply, av, sig))
+                    }
+                    HookUnary::Floor => push(Node::Unary(Unary::Floor, av)),
+                    HookUnary::Ceil => push(Node::Unary(Unary::Ceil, av)),
+                    HookUnary::RoundEven => push(Node::Unary(Unary::RoundEven, av)),
+                    HookUnary::GeluTanh | HookUnary::Erf | HookUnary::Trunc => return None,
+                }
+            }
+            HookNode::Binary(op, a, b) => {
+                let (av, bv) = (mapped[a.index()], mapped[b.index()]);
+                let lop = match op {
+                    HookBinary::Add => Binary::Add,
+                    HookBinary::Sub => Binary::Subtract,
+                    HookBinary::Mul => Binary::Multiply,
+                    HookBinary::Div => Binary::Divide,
+                    HookBinary::Max => Binary::Maximum,
+                    HookBinary::Min => Binary::Minimum,
+                };
+                push(Node::Binary(lop, av, bv))
+            }
+            HookNode::Bits(op, a, b) => {
+                let (av, bv) = (mapped[a.index()], mapped[b.index()]);
+                let lop = match op {
+                    HookBits::And => Binary::And,
+                    HookBits::Or => Binary::Or,
+                    HookBits::Xor => Binary::Xor,
+                    HookBits::Shl => Binary::ShiftLeft,
+                    HookBits::Shr => Binary::ShiftRightLogical,
+                    HookBits::Add => Binary::Add,
+                    HookBits::Sub => Binary::Subtract,
+                    HookBits::Mul => Binary::Multiply,
+                };
+                push(Node::Binary(lop, av, bv))
+            }
+            HookNode::Convert(op, a) => {
+                let av = mapped[a.index()];
+                match op {
+                    HookConvert::ToF32 => push(Node::Convert(Ty::F32, av)),
+                    HookConvert::ToU32 => push(Node::Convert(Ty::U32, av)),
+                    HookConvert::FromBits => push(Node::Bitcast(Ty::F32, av)),
+                    HookConvert::ToBits => push(Node::Bitcast(Ty::U32, av)),
+                }
+            }
+            HookNode::Compare(op, a, b) => {
+                let (av, bv) = (mapped[a.index()], mapped[b.index()]);
+                let lop = match op {
+                    HookCompare::Lt => Compare::Lt,
+                    HookCompare::Le => Compare::Le,
+                    HookCompare::Gt => Compare::Gt,
+                    HookCompare::Ge => Compare::Ge,
+                    HookCompare::Eq => Compare::Eq,
+                    HookCompare::Ne => Compare::Ne,
+                };
+                push(Node::Compare(lop, av, bv))
+            }
+            HookNode::Logic(op, a, b) => {
+                let (av, bv) = (mapped[a.index()], mapped[b.index()]);
+                let lop = match op {
+                    HookLogic::And => Binary::And,
+                    HookLogic::Or => Binary::Or,
+                };
+                push(Node::Binary(lop, av, bv))
+            }
+            HookNode::Not(a) => push(Node::Unary(Unary::Not, mapped[a.index()])),
+            HookNode::Select(p, a, b) => push(Node::Select(mapped[p.index()], mapped[a.index()], mapped[b.index()])),
+            HookNode::Round(dt, a) => {
+                let av = mapped[a.index()];
+                match dt {
+                    HookDtype::F32 => av,
+                    HookDtype::Bf16 => {
+                        let n = push(Node::Convert(Ty::Bf16, av));
+                        push(Node::Convert(Ty::F32, n))
+                    }
+                    HookDtype::F16 => {
+                        let n = push(Node::Convert(Ty::F16, av));
+                        push(Node::Convert(Ty::F32, n))
+                    }
+                    _ => return None,
+                }
+            }
+            HookNode::Lane(_) | HookNode::Entry(_, _) => return None,
+        };
+        mapped.push(id);
+    }
+
+    let out_spec = hprog.outputs()[0];
+    if hook_dtype_to_ty(out_spec.dtype) != Some(out_ty) {
+        return None;
+    }
+    let root = match hprog.nodes()[out_spec.value.index()] {
+        HookNode::Round(dt, inner) if dt == out_spec.dtype => mapped[inner.index()],
+        _ => mapped[out_spec.value.index()],
+    };
+    let stored = if out_ty == Ty::F32 { root } else { push(Node::Convert(out_ty, root)) };
+    let part = Part {
+        dims: global_dims.to_vec(),
+        nodes,
+        fold: None,
+        stores: vec![Store::new(0, linear, stored)],
+    };
+    Some(Loops {
+        inputs,
+        outputs,
+        parts: vec![part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    })
+}
+
+/// Lowers a validated single-role GMEM [`TiledProgram`] (`ScheduleOp::Elementwise` with/without
+/// `TileOpAttachment::Hook`, or `ScheduleOp::Reduce` with `ReduceKind::{Sum, Max, RmsNorm}`) into
+/// vectorized Stage 6 [`Loops`], preserving exact global tensor contracts while unlocking 16B
+/// vector loads/stores, warp/block-cooperative reductions, and `FoldCache`.
+pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, TiledProgramError> {
+    let report = validate_tiled_program(program)?;
+    let sched = &program.schedule;
+    if sched.roles.len() > 1
+        || !sched.rings.is_empty()
+        || !sched.barriers.is_empty()
+        || sched.ops.len() != 1
+        || sched.precision == PrecisionMode::Accurate
+    {
+        return Ok(None);
+    }
+    if sched.views.iter().any(|v| {
+        v.space != MemorySpace::Gmem
+            || v.aliased_input.is_some()
+            || !v.major_to_minor.iter().copied().eq(0..v.shape.len() as u32)
+    }) {
+        return Ok(None);
+    }
+    let view_map: BTreeMap<BufferId, &TensorView> = sched.views.iter().map(|v| (v.id, v)).collect();
+    let global_shape = |id: BufferId| -> Vec<u64> {
+        report
+            .global_shapes
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| view_map[&id].shape.clone())
+    };
+    let expected_inputs: Vec<BufferId> = sched.views.iter().filter(|v| !v.is_output).map(|v| v.id).collect();
+    let expected_outputs: Vec<BufferId> = sched.views.iter().filter(|v| v.is_output).map(|v| v.id).collect();
+
+    match &sched.ops[0] {
+        ScheduleOp::Elementwise { inputs, output, .. } => {
+            if *inputs != expected_inputs || expected_outputs != [*output] {
+                return Ok(None);
+            }
+            let out_shape = global_shape(*output);
+            let Some(out_ty) = scalar_dtype_to_ty(view_map[output].dtype) else {
+                return Ok(None);
+            };
+            let Some(in_tys) = inputs
+                .iter()
+                .map(|id| scalar_dtype_to_ty(view_map[id].dtype))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            let in_shapes: Vec<Vec<u64>> = inputs.iter().map(|&id| global_shape(id)).collect();
+            if let Some(TileOpAttachment::Hook { program_canonical }) = program.op_attachments.get(&0) {
+                let Ok(hprog) = HookProgram::parse(program_canonical) else {
+                    return Ok(None);
+                };
+                return Ok(lower_hook_program_to_loops(&hprog, &out_shape, &in_tys, &in_shapes, out_ty));
+            }
+            if program.op_attachments.contains_key(&0) {
+                return Ok(None);
+            }
+            // Plain Elementwise without Hook attachment sums all same-shape float inputs in FP32.
+            if inputs.is_empty()
+                || !is_tiled_float(out_ty)
+                || !in_tys.iter().all(|&t| is_tiled_float(t))
+                || !in_shapes.iter().all(|s| *s == out_shape)
+            {
+                return Ok(None);
+            }
+            let Some(out_elems) = out_shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) else {
+                return Ok(None);
+            };
+            let linear = canonical_linear_index(&out_shape);
+            let mut nodes = Vec::new();
+            let mut acc = None;
+            for (i, &ty) in in_tys.iter().enumerate() {
+                nodes.push(Node::Load { input: i, at: linear.clone() });
+                let mut cur = nodes.len() - 1;
+                if ty != Ty::F32 {
+                    nodes.push(Node::Convert(Ty::F32, cur));
+                    cur = nodes.len() - 1;
+                }
+                acc = Some(match acc {
+                    None => cur,
+                    Some(prev) => {
+                        nodes.push(Node::Binary(Binary::Add, prev, cur));
+                        nodes.len() - 1
+                    }
+                });
+            }
+            let Some(mut root) = acc else {
+                return Ok(None);
+            };
+            if out_ty != Ty::F32 {
+                nodes.push(Node::Convert(out_ty, root));
+                root = nodes.len() - 1;
+            }
+            let part = Part {
+                dims: out_shape,
+                nodes,
+                fold: None,
+                stores: vec![Store::new(0, linear, root)],
+            };
+            let buf_ins = in_tys.into_iter().map(|ty| Buffer { ty, count: out_elems }).collect();
+            Ok(Some(Loops {
+                inputs: buf_ins,
+                outputs: vec![Buffer { ty: out_ty, count: out_elems }],
+                parts: vec![part],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            }))
+        }
+        ScheduleOp::Reduce { src, dst, axis: 1, .. } => {
+            let red_kind = match program.op_attachments.get(&0) {
+                Some(TileOpAttachment::Reduce(k)) => *k,
+                None => ReduceKind::Sum,
+                _ => return Ok(None),
+            };
+            let src_shape = global_shape(*src);
+            if src_shape.len() != 2 {
+                return Ok(None);
+            }
+            let (rows, cols) = (src_shape[0], src_shape[1]);
+            let (Some(in_ty), Some(out_ty)) = (
+                scalar_dtype_to_ty(view_map[src].dtype),
+                scalar_dtype_to_ty(view_map[dst].dtype),
+            ) else {
+                return Ok(None);
+            };
+            if !is_tiled_float(in_ty) || !is_tiled_float(out_ty) {
+                return Ok(None);
+            }
+            match red_kind {
+                ReduceKind::Sum | ReduceKind::Max => {
+                    if expected_inputs != [*src] || expected_outputs != [*dst] {
+                        return Ok(None);
+                    }
+                    let (init_bits, bin_op) = match red_kind {
+                        ReduceKind::Sum => (0.0f32.to_bits() as u64, Binary::Add),
+                        ReduceKind::Max => (f32::NEG_INFINITY.to_bits() as u64, Binary::Maximum),
+                        _ => unreachable!(),
+                    };
+                    let mut nodes = vec![
+                        Node::Const(Ty::F32, init_bits),
+                        Node::Held(0),
+                        Node::Load { input: 0, at: Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]) },
+                    ];
+                    let elem = if in_ty == Ty::F32 {
+                        2
+                    } else {
+                        nodes.push(Node::Convert(Ty::F32, 2));
+                        nodes.len() - 1
+                    };
+                    nodes.push(Node::Binary(bin_op, 1, elem));
+                    let next = nodes.len() - 1;
+                    nodes.push(Node::Beside(0));
+                    let beside = nodes.len() - 1;
+                    nodes.push(Node::Binary(bin_op, 1, beside));
+                    let joined = nodes.len() - 1;
+                    let stored = if out_ty == Ty::F32 {
+                        1
+                    } else {
+                        nodes.push(Node::Convert(out_ty, 1));
+                        nodes.len() - 1
+                    };
+                    let part = Part {
+                        dims: vec![rows],
+                        nodes,
+                        fold: Some(Fold {
+                            dims: vec![cols],
+                            inits: vec![0],
+                            next: vec![next],
+                            joined: vec![joined],
+                            then: Vec::new(),
+                            stages: Vec::new(),
+                        }),
+                        stores: vec![Store::new(0, Index::dim(0), stored)],
+                    };
+                    Ok(Some(Loops {
+                        inputs: vec![Buffer { ty: in_ty, count: rows * cols }],
+                        outputs: vec![Buffer { ty: out_ty, count: rows }],
+                        parts: vec![part],
+                        in_place: Vec::new(),
+                        scalars: Vec::new(),
+                    }))
+                }
+                ReduceKind::RmsNorm { weight_view, inv_view, eps_bits } => {
+                    let mut want_in = vec![*src];
+                    if let Some(w) = weight_view {
+                        want_in.push(w);
+                    }
+                    let mut want_out = vec![*dst];
+                    if let Some(inv) = inv_view {
+                        want_out.push(inv);
+                    }
+                    if expected_inputs != want_in || expected_outputs != want_out {
+                        return Ok(None);
+                    }
+                    let w_ty = match weight_view {
+                        Some(w) => {
+                            let Some(t) = scalar_dtype_to_ty(view_map[&w].dtype) else {
+                                return Ok(None);
+                            };
+                            if !is_tiled_float(t) {
+                                return Ok(None);
+                            }
+                            Some(t)
+                        }
+                        None => None,
+                    };
+                    let inv_ty = match inv_view {
+                        Some(inv) => {
+                            let Some(t) = scalar_dtype_to_ty(view_map[&inv].dtype) else {
+                                return Ok(None);
+                            };
+                            if t != Ty::F32 {
+                                return Ok(None);
+                            }
+                            Some(t)
+                        }
+                        None => None,
+                    };
+                    // 1-pass cooperative RMSNorm (`FoldCache` keeps `x` in registers up to D=8192 BF16).
+                    let fold_at = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
+                    let then_at = Index::ravel(&[Index::dim(0), Index::dim(2)], &[rows, cols]);
+                    let mut nodes = vec![
+                        Node::Const(Ty::F32, 0.0f32.to_bits() as u64),
+                        Node::Const(Ty::F32, (1.0f32 / (cols as f32)).to_bits() as u64),
+                        Node::Const(Ty::F32, u64::from(eps_bits)),
+                        Node::Held(0),
+                        Node::Load { input: 0, at: fold_at },
+                    ];
+                    let xf_fold = if in_ty == Ty::F32 {
+                        4
+                    } else {
+                        nodes.push(Node::Convert(Ty::F32, 4));
+                        nodes.len() - 1
+                    };
+                    nodes.push(Node::Binary(Binary::Multiply, xf_fold, xf_fold));
+                    let xsq = nodes.len() - 1;
+                    nodes.push(Node::Binary(Binary::Add, 3, xsq));
+                    let next = nodes.len() - 1;
+                    nodes.push(Node::Beside(0));
+                    let beside = nodes.len() - 1;
+                    nodes.push(Node::Binary(Binary::Add, 3, beside));
+                    let joined = nodes.len() - 1;
+                    nodes.push(Node::Binary(Binary::Multiply, 3, 1));
+                    let msq = nodes.len() - 1;
+                    nodes.push(Node::Binary(Binary::Add, msq, 2));
+                    let veps = nodes.len() - 1;
+                    nodes.push(Node::Unary(Unary::Rsqrt, veps));
+                    let inv_node = nodes.len() - 1;
+                    nodes.push(Node::Load { input: 0, at: then_at.clone() });
+                    let x_then = nodes.len() - 1;
+                    let xf_then = if in_ty == Ty::F32 {
+                        x_then
+                    } else {
+                        nodes.push(Node::Convert(Ty::F32, x_then));
+                        nodes.len() - 1
+                    };
+                    nodes.push(Node::Binary(Binary::Multiply, xf_then, inv_node));
+                    let mut y_f = nodes.len() - 1;
+                    if let Some(wt) = w_ty {
+                        nodes.push(Node::Load { input: 1, at: Index::dim(2) });
+                        let w_ld = nodes.len() - 1;
+                        let wf = if wt == Ty::F32 {
+                            w_ld
+                        } else {
+                            nodes.push(Node::Convert(Ty::F32, w_ld));
+                            nodes.len() - 1
+                        };
+                        nodes.push(Node::Binary(Binary::Multiply, y_f, wf));
+                        y_f = nodes.len() - 1;
+                    }
+                    let y_out = if out_ty == Ty::F32 {
+                        y_f
+                    } else {
+                        nodes.push(Node::Convert(out_ty, y_f));
+                        nodes.len() - 1
+                    };
+                    let mut stores = vec![Store::new(0, then_at, y_out)];
+                    if inv_ty.is_some() {
+                        stores.push(Store::new(1, Index::dim(0), inv_node));
+                    }
+                    let mut inputs = vec![Buffer { ty: in_ty, count: rows * cols }];
+                    if let Some(wt) = w_ty {
+                        inputs.push(Buffer { ty: wt, count: cols });
+                    }
+                    let mut outputs = vec![Buffer { ty: out_ty, count: rows * cols }];
+                    if let Some(it) = inv_ty {
+                        outputs.push(Buffer { ty: it, count: rows });
+                    }
+                    let part = Part {
+                        dims: vec![rows],
+                        nodes,
+                        fold: Some(Fold {
+                            dims: vec![cols],
+                            inits: vec![0],
+                            next: vec![next],
+                            joined: vec![joined],
+                            then: vec![cols],
+                            stages: Vec::new(),
+                        }),
+                        stores,
+                    };
+                    Ok(Some(Loops {
+                        inputs,
+                        outputs,
+                        parts: vec![part],
+                        in_place: Vec::new(),
+                        scalars: Vec::new(),
+                    }))
+                }
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Vectorized NVIDIA `TiledScheduleLowerer` for Stage 6 tile-loops: certifies every [`TiledProgram`]
+/// through `verify_schedule` + `validate_tiled_program_with_access_plan`, lowers eligible GMEM
+/// elementwise/reduction tile-loops to 16B-vectorized `FoldCache`/block-cooperative PTX via
+/// [`emit_planned`], and delegates TMA/MMA/SMEM/OnlineSoftmax/multi-role schedules to
+/// [`lower_tiled_schedule`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoopsTiledLowerer;
+
+impl LoopsTiledLowerer {
+    /// Emits a certified vectorized [`GeneratedKernel`] for a validated GMEM [`TiledProgram`]
+    /// using caller-provided hardware `facts` and `parallel`, or returns `Ok(None)` when the
+    /// program uses staged/MMA/multi-role ops outside the `Loops` fast path.
+    pub fn emit_planned_tiled(
+        program: &TiledProgram,
+        facts: NvidiaTargetFacts,
+        parallel: Parallelism,
+    ) -> Result<Option<GeneratedKernel>, EmitError<LoopsError>> {
+        let Some(caps) = target_caps_for(&facts) else {
+            return Ok(None);
+        };
+        let mut active = program
+            .normalize_zero_trip_loops()
+            .map_err(|e| LoopsError::Malformed(format!("tiled schedule normalize failed: {e:?}")))?;
+        let (_, access_plan) = TiledProgram::prepare_access(
+            &mut active,
+            caps,
+            |e| LoopsError::Malformed(format!("tiled schedule verify failed: {e:?}")),
+            |e| LoopsError::Malformed(format!("tiled schedule contract failed: {e}")),
+        )?;
+        validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
+            .map_err(|e| LoopsError::Malformed(format!("tiled program validation failed: {e}")))?;
+        let Some(loops) = tiled_program_to_loops(active.as_ref())
+            .map_err(|e| LoopsError::Malformed(format!("tiled program lowering failed: {e}")))?
+        else {
+            return Ok(None);
+        };
+        emit_planned(&loops, facts, parallel).map(Some)
+    }
+}
+
+impl TiledScheduleLowerer for LoopsTiledLowerer {
+    type Target = TargetSm;
+    type Artifact = LoweredSchedule;
+    type Error = ScheduleLowerError;
+
+    fn lower_tiled(
+        &self,
+        program: &TiledProgram,
+        target: &Self::Target,
+    ) -> Result<Self::Artifact, Self::Error> {
+        let spec = rime_facts::catalog::target_for_sm(*target)
+            .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
+        let caps = TargetCapabilities::from_target_spec(&spec);
+        let mut active = program
+            .normalize_zero_trip_loops()
+            .map_err(ScheduleLowerError::Verify)?;
+        let (report, access_plan) = TiledProgram::prepare_access(
+            &mut active,
+            caps,
+            ScheduleLowerError::Verify,
+            ScheduleLowerError::OpContract,
+        )?;
+        validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))?;
+        if let Some(loops) = tiled_program_to_loops(active.as_ref())? {
+            let facts = NvidiaTargetFacts::for_sm(*target)
+                .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
+            let parallel = Parallelism::of(&facts)
+                .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
+            let generated = emit_planned(&loops, facts, parallel)
+                .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
+            let kernel = generated.module.kernels[0].clone();
+            return Ok(LoweredSchedule {
+                kernel,
+                module: generated.module,
+                ptx_text: generated.ptx_text,
+                abi: generated.formal_abi,
+                smem_bytes: generated.smem_bytes,
+                peak_tmem_columns: generated.tmem_columns,
+                report,
+            });
+        }
+        lower_tiled_schedule(program, *target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::abi::GridDimRule;
+    use crate::codegen::cute::schedule::NvidiaPtxLowerer;
+    use crate::codegen::machine::launch::{ParamVal, try_run_ptx_stmts};
+
+    fn run_lowered(lowered: &LoweredSchedule, bufs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let stmts = lowered.kernel.body.stmts().expect("parse lowered PTX");
+        let gx = match lowered.abi.grid_rules[0] {
+            GridDimRule::Fixed(g) => g,
+            other => panic!("expected fixed grid_x, got {other:?}"),
+        };
+        let gy = match lowered.abi.grid_rules[1] {
+            GridDimRule::Fixed(g) => g,
+            other => panic!("expected fixed grid_y, got {other:?}"),
+        };
+        let gz = match lowered.abi.grid_rules[2] {
+            GridDimRule::Fixed(g) => g,
+            other => panic!("expected fixed grid_z, got {other:?}"),
+        };
+        let args: Vec<(&str, ParamVal)> = lowered
+            .kernel
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.as_str(), ParamVal::Buf(i)))
+            .collect();
+        let threads = lowered.abi.required_block[0]
+            * lowered.abi.required_block[1]
+            * lowered.abi.required_block[2];
+        try_run_ptx_stmts(stmts, None, [gx, gy, gz], [1, 1, 1], threads, lowered.smem_bytes, &args, bufs)
+            .expect("run lowered PTX")
+            .buffers
+    }
+
+    fn to_f32_bytes(xs: &[f32]) -> Vec<u8> {
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn from_f32_bytes(bs: &[u8]) -> Vec<f32> {
+        bs.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    }
+
+    #[test]
+    fn stage6_loops_roundtrip_through_tiled_program_matches_nvidia_ptx_lowerer() {
+        let sm = TargetSm::Sm103a;
+        let facts = NvidiaTargetFacts::for_sm(sm).expect("sm103a facts");
+
+        // 1. 2D hooked elementwise (`sigmoid(x) * x + col_bias[c]`, odd tail `[7, 6]`):
+        //    Loops -> TiledProgram -> BOTH `LoopsTiledLowerer` AND `NvidiaPtxLowerer` agree.
+        let (rows, cols) = (7u64, 6u64);
+        let at_rc = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
+        let ew_loops = Loops {
+            inputs: vec![
+                Buffer { ty: Ty::F32, count: rows * cols },
+                Buffer { ty: Ty::F32, count: cols },
+            ],
+            outputs: vec![Buffer { ty: Ty::F32, count: rows * cols }],
+            parts: vec![Part {
+                dims: vec![rows, cols],
+                nodes: vec![
+                    Node::Load { input: 0, at: at_rc.clone() },
+                    Node::Load { input: 1, at: Index::dim(1) },
+                    Node::Unary(Unary::Logistic, 0),
+                    Node::Binary(Binary::Multiply, 0, 2),
+                    Node::Binary(Binary::Add, 3, 1),
+                ],
+                fold: None,
+                stores: vec![Store::new(0, at_rc, 4)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let tp = loops_to_tiled_program(&ew_loops, &facts)
+            .expect("lift elementwise loops")
+            .expect("eligible elementwise TiledProgram");
+        let lowered_loops = LoopsTiledLowerer.lower_tiled(&tp, &sm).expect("LoopsTiledLowerer ew");
+        let lowered_cute = NvidiaPtxLowerer.lower_tiled(&tp, &sm).expect("NvidiaPtxLowerer ew");
+
+        let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| (i as f32) * 0.125 - 2.0).collect();
+        let b: Vec<f32> = (0..cols as usize).map(|c| (c as f32) * 0.3 - 0.5).collect();
+        let out_loops = from_f32_bytes(&run_lowered(&lowered_loops, vec![to_f32_bytes(&x), to_f32_bytes(&b), vec![0u8; x.len() * 4]])[2]);
+        let out_cute = from_f32_bytes(&run_lowered(&lowered_cute, vec![to_f32_bytes(&x), to_f32_bytes(&b), vec![0u8; x.len() * 4]])[2]);
+        for i in 0..x.len() {
+            let want = x[i] / (1.0 + (-x[i]).exp()) + b[i % cols as usize];
+            assert!((out_loops[i] - want).abs() < 1e-5, "loops ew[{i}]: {} vs {want}", out_loops[i]);
+            assert!((out_loops[i] - out_cute[i]).abs() < 1e-5, "loops vs cute ew[{i}]: {} vs {}", out_loops[i], out_cute[i]);
+        }
+
+        // 2. 2D row `Sum` and `Max` reductions (`[3, 64] -> [3]`): Loops -> TiledProgram -> BOTH lowerers agree.
+        let (r_rows, r_cols) = (3u64, 64u64);
+        let at_red = Index::ravel(&[Index::dim(0), Index::dim(1)], &[r_rows, r_cols]);
+        for (bin, init) in [(Binary::Add, 0.0f32), (Binary::Maximum, f32::NEG_INFINITY)] {
+            let red_loops = Loops {
+                inputs: vec![Buffer { ty: Ty::F32, count: r_rows * r_cols }],
+                outputs: vec![Buffer { ty: Ty::F32, count: r_rows }],
+                parts: vec![Part {
+                    dims: vec![r_rows],
+                    nodes: vec![
+                        Node::Const(Ty::F32, init.to_bits() as u64),
+                        Node::Held(0),
+                        Node::Load { input: 0, at: at_red.clone() },
+                        Node::Binary(bin, 1, 2),
+                        Node::Beside(0),
+                        Node::Binary(bin, 1, 4),
+                    ],
+                    fold: Some(Fold {
+                        dims: vec![r_cols],
+                        inits: vec![0],
+                        next: vec![3],
+                        joined: vec![5],
+                        then: Vec::new(),
+                        stages: Vec::new(),
+                    }),
+                    stores: vec![Store::new(0, Index::dim(0), 1)],
+                }],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            };
+            let tp_red = loops_to_tiled_program(&red_loops, &facts)
+                .expect("lift row reduce")
+                .expect("eligible row reduce TiledProgram");
+            let l_loops = LoopsTiledLowerer.lower_tiled(&tp_red, &sm).expect("LoopsTiledLowerer red");
+            let l_cute = NvidiaPtxLowerer.lower_tiled(&tp_red, &sm).expect("NvidiaPtxLowerer red");
+            let rx: Vec<f32> = (0..(r_rows * r_cols) as usize)
+                .map(|i| ((i * 7) % 19) as f32 * 0.25 - 2.0)
+                .collect();
+            let o_loops = from_f32_bytes(&run_lowered(&l_loops, vec![to_f32_bytes(&rx), vec![0u8; r_rows as usize * 4]])[1]);
+            let o_cute = from_f32_bytes(&run_lowered(&l_cute, vec![to_f32_bytes(&rx), vec![0u8; r_rows as usize * 4]])[1]);
+            for r in 0..r_rows as usize {
+                assert!(
+                    (o_loops[r] - o_cute[r]).abs() < 1e-4,
+                    "reduce {bin:?} row {r}: loops={} vs cute={}",
+                    o_loops[r],
+                    o_cute[r]
+                );
+            }
+        }
+
+        // 3. Direct GMEM `ReduceKind::RmsNorm` TiledProgram lowers to vectorized 1-pass `FoldCache`
+        //    Loops PTX via `LoopsTiledLowerer` and matches `NvidiaPtxLowerer`.
+        let (n_rows, n_cols) = (2u64, 64u64);
+        let eps = 1e-5f32;
+        let mut rn_att = BTreeMap::new();
+        rn_att.insert(
+            0,
+            TileOpAttachment::Reduce(ReduceKind::RmsNorm {
+                weight_view: Some(1),
+                inv_view: Some(3),
+                eps_bits: eps.to_bits(),
+            }),
+        );
+        let rn_prog = TiledProgram {
+            schedule: KernelSchedule::uniform_single_role(
+                "tiled_gmem_rmsnorm",
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [1, 1, 1],
+                256,
+                vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![n_rows, n_cols], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![n_cols], &["c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(2, ScalarDType::F32, vec![n_rows, n_cols], &["r", "c"], MemorySpace::Gmem, true),
+                    TensorView::row_major(3, ScalarDType::F32, vec![n_rows], &["r"], MemorySpace::Gmem, true),
+                ],
+                vec![ScheduleOp::Reduce { src: 0, dst: 2, axis: 1, role: 0 }],
+            ),
+            grid_remap: GridRemap::Identity,
+            tile_maps: Vec::new(),
+            op_attachments: rn_att,
+        };
+        let rn_loops = LoopsTiledLowerer.lower_tiled(&rn_prog, &sm).expect("LoopsTiledLowerer rmsnorm");
+        let rn_cute = NvidiaPtxLowerer.lower_tiled(&rn_prog, &sm).expect("NvidiaPtxLowerer rmsnorm");
+        let nx: Vec<f32> = (0..(n_rows * n_cols) as usize).map(|i| (i as f32) * 0.05 - 1.5).collect();
+        let nw: Vec<f32> = (0..n_cols as usize).map(|c| 0.5 + (c as f32) * 0.02).collect();
+        let res_l = run_lowered(&rn_loops, vec![to_f32_bytes(&nx), to_f32_bytes(&nw), vec![0u8; nx.len() * 4], vec![0u8; n_rows as usize * 4]]);
+        let res_c = run_lowered(&rn_cute, vec![to_f32_bytes(&nx), to_f32_bytes(&nw), vec![0u8; nx.len() * 4], vec![0u8; n_rows as usize * 4]]);
+        let (yl, yc) = (from_f32_bytes(&res_l[2]), from_f32_bytes(&res_c[2]));
+        let (il, ic) = (from_f32_bytes(&res_l[3]), from_f32_bytes(&res_c[3]));
+        for i in 0..yl.len() {
+            assert!((yl[i] - yc[i]).abs() < 1e-4, "rmsnorm y[{i}]: {} vs {}", yl[i], yc[i]);
+        }
+        for r in 0..il.len() {
+            assert!((il[r] - ic[r]).abs() < 1e-4, "rmsnorm inv[{r}]: {} vs {}", il[r], ic[r]);
+        }
+
+        // 4. Non-eligible Loops (`in_place` update) cleanly returns `Ok(None)`.
+        let mut ip_loops = ew_loops;
+        ip_loops.in_place.push((0, 0));
+        assert!(loops_to_tiled_program(&ip_loops, &facts).expect("in_place check").is_none());
+    }
+}

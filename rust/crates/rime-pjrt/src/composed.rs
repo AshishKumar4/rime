@@ -2195,6 +2195,134 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
     }
 }
 
+/// Harvested from deleted `dew.algebra.xla_dots::_batch_summed` (`261b8db0111^`): folds a sole-use
+/// `Op::Reduce(Add, zero)` over leading batch axes of an `Op::Dot` directly into the dot's
+/// contracting axes, eliminating both the materialized batched intermediate and the reduction kernel
+/// (for example transposed batched weight gradients `sum_b (A_b^T @ B_b)`). Reorders floating sums,
+/// so floating dots fold only when `!deterministic`; integer sums fold unconditionally.
+pub(crate) fn fold_batch_summed_dots(program: &mut Program, deterministic: bool) {
+    let is_add_body = |body_id: usize, bodies: &[Body]| -> bool {
+        let body = &bodies[body_id];
+        body.args.len() == 2
+            && body.results.len() == 1
+            && body.nodes.len() == 1
+            && matches!(
+                (&body.nodes[0].op, &body.nodes[0].operands[..], &body.nodes[0].results[..]),
+                (Op::Binary(Binary::Add), &[a, b], &[r])
+                    if r == body.results[0]
+                        && ((a == body.args[0] && b == body.args[1])
+                            || (a == body.args[1] && b == body.args[0]))
+            )
+    };
+    let is_zero_splat = |val: Value, constants: &HashMap<Value, &Literal>, values: &[Shape]| -> bool {
+        let Some(lit) = constants.get(&val) else {
+            return false;
+        };
+        if !lit.splat {
+            return false;
+        }
+        let el = values[val].element;
+        match Number::read(el, &lit.bytes) {
+            Number::Int(0) => true,
+            Number::Float(f) => f == 0.0,
+            _ => false,
+        }
+    };
+
+    // Global capture/use count so a Dot result captured by a nested body is never folded away.
+    let mut global_uses: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        for &r in &body.results {
+            *global_uses.entry(r).or_default() += 1;
+        }
+        for node in &body.nodes {
+            for &v in node.operands.iter().chain(&node.captures) {
+                *global_uses.entry(v).or_default() += 1;
+            }
+        }
+    }
+
+    for body_idx in 0..program.bodies.len() {
+        let has_dot = program.bodies[body_idx].nodes.iter().any(|node| {
+            !program.is_no_fusion(node)
+                && matches!(&node.op, Op::Dot(dot) if !dot.batch.is_empty())
+        });
+        if !has_dot {
+            continue;
+        }
+        let old = std::mem::take(&mut program.bodies[body_idx].nodes);
+        let mut constants: HashMap<Value, &Literal> = HashMap::new();
+        let mut sole_reduce_of: HashMap<Value, usize> = HashMap::new();
+        for (nth, node) in old.iter().enumerate() {
+            if let (Op::Constant(lit), &[res]) = (&node.op, &node.results[..]) {
+                constants.insert(res, lit);
+            }
+            if !program.is_no_fusion(node)
+                && let (Op::Reduce { dims, body: red_body }, &[src, init], &[red_out]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                && !dims.is_empty()
+                && global_uses.get(&src).copied() == Some(1)
+                && program.values[src].element == program.values[red_out].element
+                && program.values[init].element == program.values[src].element
+                && is_add_body(*red_body, &program.bodies)
+                && is_zero_splat(init, &constants, &program.values)
+            {
+                sole_reduce_of.insert(src, nth);
+            }
+        }
+        let mut consumed_reduces: HashSet<usize> = HashSet::new();
+        let mut rewritten = Vec::with_capacity(old.len());
+        for (nth, node) in old.iter().enumerate() {
+            if consumed_reduces.contains(&nth) {
+                continue;
+            }
+            if !program.is_no_fusion(node)
+                && let (Op::Dot(dot), &[a, b], &[dot_out]) = (&node.op, &node.operands[..], &node.results[..])
+                && !dot.batch.is_empty()
+                && let Some(&red_idx) = sole_reduce_of.get(&dot_out)
+                && red_idx > nth
+            {
+                let el = program.values[dot_out].element;
+                let allowed_order = !deterministic || matches!(el.class(), Class::Signed | Class::Unsigned);
+                let Op::Reduce { dims, .. } = &old[red_idx].op else {
+                    unreachable!();
+                };
+                if allowed_order && dims.iter().all(|&d| d < dot.batch.len()) {
+                    let red_out = old[red_idx].results[0];
+                    let mut sorted_dims = dims.clone();
+                    sorted_dims.sort_unstable();
+                    sorted_dims.dedup();
+                    let mut new_batch = Vec::with_capacity(dot.batch.len() - sorted_dims.len());
+                    let mut new_contract = dot.contract.clone();
+                    for (bi, &pair) in dot.batch.iter().enumerate() {
+                        if sorted_dims.binary_search(&bi).is_ok() {
+                            new_contract.push(pair);
+                        } else {
+                            new_batch.push(pair);
+                        }
+                    }
+                    new_contract.sort_by_key(|&(la, _)| la);
+                    if !program.origins.contains_key(&red_out)
+                        && let Some(origin) = program.origins.get(&dot_out).cloned()
+                    {
+                        program.origins.insert(red_out, origin);
+                    }
+                    consumed_reduces.insert(red_idx);
+                    rewritten.push(Node {
+                        op: Op::Dot(Dot { batch: new_batch, contract: new_contract, ..dot.clone() }),
+                        operands: vec![a, b],
+                        results: vec![red_out],
+                        captures: node.captures.clone(),
+                    });
+                    continue;
+                }
+            }
+            rewritten.push(node.clone());
+        }
+        program.bodies[body_idx].nodes = rewritten;
+    }
+}
+
 /// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
 /// A sort that the device has too little memory for stays one. Where runs are to agree to the bit (`deterministic`), the
 /// updates of a scatter that go to one place are combined in the order they are given (`orderly`).
