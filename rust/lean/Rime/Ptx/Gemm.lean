@@ -7572,7 +7572,7 @@ private theorem epilogue_min_ring_avail_spec
       apply WP.spec_bind hmr
       intro min_ring hmr_lb
       by_cases hgt : max_smem_bytes > min_ring
-      · simp only [hgt, ↓reduceIte]
+      · rw [ite_eq_left hgt]
         have hsub : min_ring.val ≤ max_smem_bytes.val := Nat.le_of_lt hgt
         apply WP.spec_mono (U32.sub_spec hsub)
         intro av hav
@@ -7581,7 +7581,7 @@ private theorem epilogue_min_ring_avail_spec
         have h1024 : 1024 ≤ min_ring.val := hmr_lb.resolve_right hne
         have hmax_u32 : max_smem_bytes.val ≤ U32.max := by scalar_tac
         exact ⟨by omega, fun _ => by omega⟩
-      · simp only [hgt, ↓reduceIte, WP.spec_ok]
+      · rw [ite_eq_right hgt, WP.spec_ok]
         exact ⟨Nat.zero_le _, fun h => absurd h (by decide)⟩
     · simp only [hs0, ↓reduceIte, WP.spec_ok]
       exact ⟨Nat.zero_le _, fun h => absurd h (by decide)⟩
@@ -12547,7 +12547,6 @@ private theorem plan_blackwell_dense_swapped_ab_spec
     have : facts.max_smem_bytes.val ≤ U32.max := by scalar_tac
     omega
   step as ⟨smem_bytes, hsm_eq⟩
-  simp only [WP.spec_ok]
   have hswab : BlackwellDenseSwappedAb req {
       family := facts.family, tile_m := req.requested_tile_m, tile_n, tile_k,
       stages, cluster_ctas := cg, uses_cta_group_2 := decide (cg = 2#u32),
@@ -12769,7 +12768,9 @@ private theorem gemm_try_double_ctas_spec
       | Err _ => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
       | Ok val =>
         obtain ⟨turns1, cols1⟩ := val
-        simp only [try_branch_ok, bind_ok, WP.spec_ok]
+        simp only [try_branch_ok, bind_ok]
+        dsimp only
+        rw [WP.spec_ok]
         dsimp only at htm_r
         obtain ⟨ht1_12, hc1_max, hc1_512, hc1_32, h1_eq, _⟩ := htm_r
         exact ⟨hdc1, hc1_max, hc1_512, ht1_12, hc1_32, fun _ => h1_eq rfl⟩
@@ -12777,8 +12778,10 @@ private theorem gemm_try_double_ctas_spec
       refine ⟨hdc1, hcmax, hc512, hturns, hc32, fun hnt => False.elim (hnt ?_)⟩
       right; right; right; refine ⟨rfl, ?_⟩
       have hpeers1 : blackwellAMcastPeersNat f (decide (cta_group = 2#u32)) cluster_ctas.val = 1 := by
-        unfold blackwellAMcastPeersNat; rw [hfbw, hcl1_eq]; decide
-      rw [hpeers1, Nat.ceilDiv_one]
+        unfold blackwellAMcastPeersNat; rw [hfbw, hcl1_eq]; simp
+      have hcd1 : ∀ k : ℕ, k ⌈/⌉ 1 = k := fun k => by
+        rw [Nat.ceilDiv_eq_add_pred_div]; omega
+      rw [hpeers1, hcd1]
       have hgt : (UScalar.cast .U64 i10).val < total.val := by scalar_tac
       have hi10_c : (UScalar.cast .U64 i10).val = double_ctas.val / cluster_ctas.val := by
         have : (UScalar.cast .U64 i10).val = i10.val := by scalar_tac

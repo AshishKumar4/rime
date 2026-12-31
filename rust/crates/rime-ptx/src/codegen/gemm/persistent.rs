@@ -24,7 +24,7 @@ use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TileRowSource, TmaLoadCluster,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word,
-    emit_load_epilogue_scales, emit_planar_snake_coords, emit_quadlane_block_quantize_store,
+    emit_load_epilogue_scales, emit_pdl_consumer_exit, emit_planar_snake_coords, emit_quadlane_block_quantize_store,
     emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store, NMinorB, StageLayout,
     emit_mma_sync_quad, emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
     emit_step_scale_row, hopper_mcast_b_peer_sliced, mma_sync_row_swizzle, emit_tma_kn_b_atoms,
@@ -2643,11 +2643,10 @@ fn build_stage4_hopper_wgmma(
     if mcast {
         body.push("barrier.cluster.arrive.release.aligned;".into());
         body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else if req.uses_pdl {
-        body.push(format!("barrier.sync 1, {consumer_threads};"));
-        body.push("griddepcontrol.launch_dependents;".into());
+        body.push("ret;".into());
+    } else {
+        emit_pdl_consumer_exit(&mut body, req.uses_pdl, consumer_threads);
     }
-    body.push("ret;".into());
 
     let mut reg_decls = vec![
         PtxRegDecl::named(

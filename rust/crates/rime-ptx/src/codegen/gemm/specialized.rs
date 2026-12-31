@@ -31,7 +31,7 @@ use crate::codegen::prefetch::{
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, StageLayout, TileRowSource, TmaLoadCluster, emit_epilogue_elem_f32,
-    emit_epilogue_load_f32, emit_epilogue_store_f32, emit_mma_sync_quad,
+    emit_epilogue_load_f32, emit_epilogue_store_f32, emit_mma_sync_quad, emit_pdl_consumer_exit,
     emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
     epilogue_side_elem_bytes, legalize_gemm_aux_request, legalize_gemm_isa_request,
     smem_offset_expr, spec_ring_bar_offsets, tcgen05_tile_spec,
@@ -794,11 +794,7 @@ fn build_spec_hopper(
     body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_M;".into());
     body.push("add.u32 %r_gc0, %r_bcol, %r_pr;".into());
     emit_epilogue(&mut body, acc_per_p, n_groups);
-    if cfg.uses_pdl {
-        body.push(format!("barrier.sync 1, {consumer_threads};"));
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_consumer_exit(&mut body, cfg.uses_pdl, consumer_threads);
     if cfg.has_early_exit {
         body.push("L_EARLY_EXIT:".into());
         if cfg.uses_pdl {
