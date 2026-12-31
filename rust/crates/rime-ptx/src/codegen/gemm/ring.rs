@@ -5380,6 +5380,9 @@ fn build_ws_tcgen05_kernel(
 
     let emit_role_end = |body: &mut Vec<String>, role: &str, done_lbl: &str| {
         body.push(format!("L_{role}_NEXT:"));
+        if is_gmm && role == "TMA" && a_gather4 {
+            body.push("bar.warp.sync 0xffffffff;".into());
+        }
         if is_gmm {
             body.push(format!("add.u32 %r_my_tile, %r_my_tile, {tile_stride};"));
             if prefix_off.is_some() {
@@ -5649,13 +5652,15 @@ fn build_ws_tcgen05_kernel(
         if has_gather && !a_gather4 && !a_uses_tma && !a_copied {
             emit_load_gather(&mut body);
         }
+        if a_gather4 {
+            emit_load_gather(&mut body);
+            body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
+        }
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_par, 0;".into());
         emit_role_init(&mut body);
         emit_role_begin(&mut body, "TMA", prod_rejoin, true, false, false);
         if a_gather4 {
-            emit_load_gather(&mut body);
-            body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
             body.push(format!("add.u32 %r_g4_buf, %r_smem, {gathered_rows_off};"));
             emit_gather4_load_indices(
                 &mut body,
@@ -5666,9 +5671,8 @@ fn build_ws_tcgen05_kernel(
                 "%r_g4_buf",
                 "gmma",
             );
-            body.push("elect.sync _|%p_role, 0xffffffff;".into());
-            body.push("@!%p_role bra L_TMA_NEXT;".into());
-        } else if plan.uses_clc && staging.is_empty() {
+        }
+        if (plan.uses_clc || a_gather4) && staging.is_empty() {
             body.push("bar.warp.sync 0xffffffff;".into());
             body.push("elect.sync _|%p_role, 0xffffffff;".into());
             body.push("@!%p_role bra L_TMA_NEXT;".into());

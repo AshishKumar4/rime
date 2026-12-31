@@ -23565,22 +23565,10 @@ mod tests {
         threads_per_block: u32,
     ) -> crate::codegen::rows::BlockQuantizeSpec {
         crate::codegen::rows::BlockQuantizeSpec {
-            target_sm,
-            io_dtype,
-            format,
-            transpose: false,
-            tiled_scales,
-            dual_orientation: false,
-            tiled_scales_col: false,
-            batched: false,
-            has_live: false,
-            rounded_to: None,
-            dynamic_tensor_scale: false,
-            fused_gated_swiglu: false,
-            keep_activation: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block,
+            target_sm, io_dtype, format, tiled_scales, threads_per_block,
+            transpose: false, dual_orientation: false, tiled_scales_col: false, batched: false,
+            has_live: false, rounded_to: None, dynamic_tensor_scale: false,
+            fused_gated_swiglu: false, keep_activation: false, accurate: false, uses_pdl: false,
         }
     }
 
