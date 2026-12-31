@@ -9753,9 +9753,9 @@ mod tests {
                 schedule: sched,
                 grid_remap: GridRemap::Identity,
                 tile_maps: vec![
-                    ViewTileMap { view_id: 0, global_shape: vec![pm * 2, pk], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pm }] },
-                    ViewTileMap { view_id: 1, global_shape: vec![pk, pn], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: pn / 2 }] },
-                    ViewTileMap { view_id: 2, global_shape: vec![pm * 2, pn], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pm }] },
+                    ViewTileMap { view_id: 0, global_shape: vec![pm * 2, pk], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pm }] },
+                    ViewTileMap { view_id: 1, global_shape: vec![pk, pn], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: pn / 2 }] },
+                    ViewTileMap { view_id: 2, global_shape: vec![pm * 2, pn], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pm }] },
                 ],
                 op_attachments: atts,
             };

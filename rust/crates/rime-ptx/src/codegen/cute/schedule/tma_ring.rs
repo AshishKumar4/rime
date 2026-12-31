@@ -466,7 +466,13 @@ impl TmaSchedulePlan {
         // or its full/empty barriers must carry the exact same `loop_depth`, `slot == 0`, and
         // reside inside an enclosing loop at that depth (preventing partial-tag barrier hangs).
         if plan.uses_ring_cycle {
-            let mut endpoints: BTreeMap<u32, Vec<(usize, u32, Option<u8>, usize)>> = BTreeMap::new();
+            struct RingEndpoint {
+                op_idx: usize,
+                slot: u32,
+                depth: Option<u8>,
+                encl_depth: usize,
+            }
+            let mut endpoints: BTreeMap<u32, Vec<RingEndpoint>> = BTreeMap::new();
             let mut depth = 0usize;
             for (op_idx, op) in sched.ops.iter().enumerate() {
                 match op {
@@ -475,34 +481,35 @@ impl TmaSchedulePlan {
                     ScheduleOp::RingAcquire { ring, slot, .. }
                     | ScheduleOp::RingRelease { ring, slot, .. }
                     | ScheduleOp::AsyncCopy { ring: Some(ring), slot, .. } => {
-                        endpoints.entry(*ring).or_default().push((
+                        endpoints.entry(*ring).or_default().push(RingEndpoint {
                             op_idx,
-                            *slot,
-                            op_ring_cycle_depth(prog, op_idx),
-                            depth,
-                        ));
+                            slot: *slot,
+                            depth: op_ring_cycle_depth(prog, op_idx),
+                            encl_depth: depth,
+                        });
                     }
                     ScheduleOp::BarrierArrive { barrier, slot, .. }
                     | ScheduleOp::BarrierWait { barrier, slot, .. } => {
                         if let Some((rid, _, _)) = ring_for_barrier(sched, *barrier) {
-                            endpoints.entry(rid).or_default().push((
+                            endpoints.entry(rid).or_default().push(RingEndpoint {
                                 op_idx,
-                                *slot,
-                                op_ring_cycle_depth(prog, op_idx),
-                                depth,
-                            ));
+                                slot: *slot,
+                                depth: op_ring_cycle_depth(prog, op_idx),
+                                encl_depth: depth,
+                            });
                         }
                     }
                     _ => {}
                 }
             }
             for (rid, ops_for_ring) in endpoints {
-                let first_cycled = ops_for_ring.iter().find_map(|&(_, _, d, _)| d);
+                let first_cycled = ops_for_ring.iter().find_map(|e| e.depth);
                 if let Some(target_depth) = first_cycled {
-                    for (op_idx, slot, d, encl_depth) in ops_for_ring {
-                        if d != Some(target_depth) || slot != 0 || usize::from(target_depth) >= encl_depth {
+                    for e in ops_for_ring {
+                        if e.depth != Some(target_depth) || e.slot != 0 || usize::from(target_depth) >= e.encl_depth {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                                "ring {rid} op {op_idx}: inconsistent RingCycle endpoint (depth={d:?}, expected={target_depth}, slot={slot}, enclosing_loops={encl_depth})"
+                                "ring {rid} op {}: inconsistent RingCycle endpoint (depth={:?}, expected={target_depth}, slot={}, enclosing_loops={})",
+                                e.op_idx, e.depth, e.slot, e.encl_depth
                             )));
                         }
                     }

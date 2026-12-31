@@ -339,7 +339,14 @@ pub fn derive_conv1d_layout(
         scratch.tile(2, partials, 4).ok()?;
         Some(scratch.bytes())
     };
-    let best_threads_for_vec = |vec: u32| -> Option<(Vec<Option<HeadSum>>, u32, u32, u32, u64)> {
+    struct ConvVecPlan {
+        sums: Vec<Option<HeadSum>>,
+        threads: u32,
+        smem_bytes: u32,
+        resident: u32,
+        active: u64,
+    }
+    let best_threads_for_vec = |vec: u32| -> Option<ConvVecPlan> {
         let regs = u32::try_from(thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1)).ok()?;
         let alloc_regs = crate::codegen::rows::quantize::row_alloc_regs_per_thread(regs).max(8);
         let sums = head_sums_for(vec);
@@ -367,13 +374,13 @@ pub fn derive_conv1d_layout(
                 cand /= 2;
             }
         }
-        Some((sums, best_t, best_smem, best_ctas, best_active))
+        Some(ConvVecPlan { sums, threads: best_t, smem_bytes: best_smem, resident: best_ctas, active: best_active })
     };
     let target_active = u64::from((facts.resident_threads / 2).max(1));
     let vec = if can_vec8 {
         let best_wl = fitting(warp_budget)
             .filter(|&v| v >= 4 && warp_local(v))
-            .max_by_key(|&v| (best_threads_for_vec(v).map_or(0, |(_, _, _, _, a)| a).min(target_active), v));
+            .max_by_key(|&v| (best_threads_for_vec(v).map_or(0, |p| p.active).min(target_active), v));
         best_wl
             .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
             .or_else(|| fitting(budget).next())
@@ -386,7 +393,7 @@ pub fn derive_conv1d_layout(
     };
     // A program whole warps and, where a head sums through shared memory, whole groups of its threads: the
     // most of that multiple the planned threads hold, at least one.
-    let (sums, threads, smem_bytes, resident, _) =
+    let ConvVecPlan { sums, threads, smem_bytes, resident, .. } =
         best_threads_for_vec(vec).ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
     let block_channels = threads * vec;
     let mut starts = Vec::with_capacity(spec.pieces.len());

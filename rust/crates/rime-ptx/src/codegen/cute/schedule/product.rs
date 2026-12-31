@@ -108,10 +108,6 @@ impl Matrix {
     /// (`%r_smem + base [+ dyn_reg] + packed_offset`, then XOR-swizzled on the full SMEM address so
     /// `base_offset = 0` descriptors match hardware swizzling at any 128B-aligned `%r_smem`
     /// or `base`, including nonzero bases and dynamic `RingCycle` stage offsets).
-    pub(super) fn pack_addr(self, body: &mut Vec<String>, reg: &str, base: u32) {
-        self.pack_addr_with_reg(body, reg, base, None);
-    }
-
     pub(super) fn pack_addr_with_reg(
         self,
         body: &mut Vec<String>,
