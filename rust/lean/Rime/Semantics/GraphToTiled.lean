@@ -330,7 +330,7 @@ theorem lowerElementwise_refines_graph {V : Type} (ops : ValueOps V) (name : Str
       (lowerElementwiseToTiled name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap)
       (fun _ => rows * cols) := by
   intro mem b idx hb hidx
-  rcases List.mem_singleton.mp hb with rfl
+  rw [List.mem_singleton.mp hb]
   simp only [denoteNodes, List.foldl_cons, List.foldl_nil, stepNode, ↓reduceIte, evalGraphOp]
   exact lowerElementwise_correct ops name primaryBuf sideBufs outBuf hdisj rows cols tileM tileN
     hook remap hcols htm htn mem idx hidx
@@ -347,7 +347,7 @@ theorem lowerRmsNorm_refines_graph {V : Type} (ops : ValueOps V) (name : String)
       (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap)
       (fun _ => rows * cols) := by
   intro mem b idx hb hidx
-  rcases List.mem_singleton.mp hb with rfl
+  rw [List.mem_singleton.mp hb]
   simp only [denoteNodes, List.foldl_cons, List.foldl_nil, stepNode, ↓reduceIte]
   exact lowerRmsNorm_correct ops name srcBuf outBuf hdisj weightView invView rows cols tileM eps
     remap hcols htm mem idx hidx
@@ -364,7 +364,7 @@ theorem lowerGemm_refines_graph {V : Type} {ops : ValueOps V} (hmon : AddMonoidO
       (lowerGemmToTiled name aBuf bBuf outBuf m n k tileM tileN tileK remap)
       (fun _ => m * n) := by
   intro mem b idx hb hidx
-  rcases List.mem_singleton.mp hb with rfl
+  rw [List.mem_singleton.mp hb]
   simp only [denoteNodes, List.foldl_cons, List.foldl_nil, stepNode, ↓reduceIte]
   exact lowerGemm_correct hmon name aBuf bBuf outBuf hab hao hbo m n k tileM tileN tileK remap
     hn htm htn htk mem idx hidx
