@@ -9072,14 +9072,29 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
             near(&found, &want, &comp);
         }
         // `chlo.scan` F32 (`N = 256`, `init = 0.0`) routes through `rime.chunked_prefix_scan`,
-        // while explicit `init = -0.0` preserves bit-exact `-0.0` sign bits on `[-0.0; 16]`.
-        for (n, init_lit, expect_chunked) in [(256u64, "0.000000e+00", true), (16, "-0.000000e+00", false)] {
-            let mlir = format!(
+        // while explicit `init = -0.0` and runtime mixed-sign carry `[-0.0, +0.0]` preserve
+        // bit-exact `-0.0` / `+0.0` sign bits across every prefix output and final carry.
+        let chlo_scan_mlir = |n: u64, const_init: Option<&str>| {
+            let (fn_sig, block_args, init_def, init_var) = match const_init {
+                Some(lit) => (
+                    format!("(tensor<2x{n}xf32>) -> (tensor<2x{n}xf32>, tensor<2xf32>)"),
+                    format!("%x: tensor<2x{n}xf32>"),
+                    format!(r#"%z = "stablehlo.constant"() <{{value = dense<{lit}> : tensor<2xf32>}}> : () -> tensor<2xf32>"#),
+                    "%z",
+                ),
+                None => (
+                    format!("(tensor<2x{n}xf32>, tensor<2xf32>) -> (tensor<2x{n}xf32>, tensor<2xf32>)"),
+                    format!("%x: tensor<2x{n}xf32>, %init: tensor<2xf32>"),
+                    String::new(),
+                    "%init",
+                ),
+            };
+            format!(
                 r#""builtin.module"() ({{
-                  "func.func"() <{{sym_name = "main", function_type = (tensor<2x{n}xf32>) -> (tensor<2x{n}xf32>, tensor<2xf32>)}}> ({{
-                  ^bb0(%x: tensor<2x{n}xf32>):
-                    %z = "stablehlo.constant"() <{{value = dense<{init_lit}> : tensor<2xf32>}}> : () -> tensor<2xf32>
-                    %r:2 = "chlo.scan"(%x, %z) <{{
+                  "func.func"() <{{sym_name = "main", function_type = {fn_sig}}}> ({{
+                  ^bb0({block_args}):
+                    {init_def}
+                    %r:2 = "chlo.scan"(%x, {init_var}) <{{
                       dimension = 1 : i64, is_associative = true, is_reverse = false,
                       operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
                     }}> ({{
@@ -9090,8 +9105,10 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
                     "func.return"(%r#0, %r#1) : (tensor<2x{n}xf32>, tensor<2xf32>) -> ()
                   }}) : () -> ()
                 }}) : () -> ()"#
-            );
-            let prog = Program::read(mlir.as_bytes()).expect("parse f32 chlo.scan");
+            )
+        };
+        for (n, init_lit, expect_chunked) in [(256u64, "0.000000e+00", true), (16, "-0.000000e+00", false)] {
+            let prog = Program::read(chlo_scan_mlir(n, Some(init_lit)).as_bytes()).expect("parse f32 chlo.scan");
             if expect_chunked {
                 seed += 1;
                 let (comp, found, want) = both_on(&prog, &mut Random(seed), B200);
@@ -9114,6 +9131,27 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
                     (-0.0f32).to_bits(),
                     "explicit -0.0 chlo.scan must preserve -0.0 sign bit"
                 );
+            }
+        }
+        {
+            let prog = Program::read(chlo_scan_mlir(16, None).as_bytes()).expect("parse runtime mixed-sign chlo.scan");
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host mixed0");
+            let dev = compile(prog, &Options::default(), &b300_1).expect("dev mixed0");
+            let x_bytes: Vec<u8> = (0..32).flat_map(|_| (-0.0f32).to_le_bytes()).collect();
+            let init_bytes: Vec<u8> = [(-0.0f32).to_le_bytes(), 0.0f32.to_le_bytes()].concat();
+            let ins: Held = vec![vec![x_bytes, init_bytes]];
+            for (label, got) in [("host", run(&host, &ins)), ("dev", run(&dev, &ins))] {
+                let (prefixes, carries) = (&got[0][0], &got[0][1]);
+                for row in 0..2usize {
+                    let want_bits = if row == 0 { (-0.0f32).to_bits() } else { 0.0f32.to_bits() };
+                    for col in 0..16usize {
+                        let off = (row * 16 + col) * 4;
+                        let bits = u32::from_le_bytes(prefixes[off..off + 4].try_into().unwrap());
+                        assert_eq!(bits, want_bits, "{label} prefix ({row},{col}) sign bit mismatch");
+                    }
+                    let c_bits = u32::from_le_bytes(carries[row * 4..row * 4 + 4].try_into().unwrap());
+                    assert_eq!(c_bits, want_bits, "{label} carry ({row}) sign bit mismatch");
+                }
             }
         }
         // 2-device sharded along `rows` (`[4, 256]`) and `channels` (`[2, 256, 8]`): 0 collectives,

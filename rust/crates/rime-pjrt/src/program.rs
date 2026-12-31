@@ -2791,8 +2791,12 @@ impl Builder {
                 || matches!(by, Binary::Maximum | Binary::Minimum))
         {
             let init_is_identity = self.splats.get(init).is_some_and(|b| b == &identity);
+            // `rime.chunked_prefix_scan` seeds additive scans with `+0.0`, so only route F32 `Add`
+            // `chlo.scan` when `init` is a known non-`-0.0` splat (erasing `-0.0` vs `+0.0` signs
+            // when combined once at the end); runtime carries such as `[-0.0, +0.0]` stay bit-exact.
+            let init_excludes_neg_zero = self.splats.get(init).is_some_and(|b| b != &(-0.0f32).to_le_bytes());
             let allow_chunked = !self.is_no_fusion(op)
-                && !(element == Element::F32 && by == Binary::Add && init_is_identity);
+                && (element != Element::F32 || by != Binary::Add || init_excludes_neg_zero);
             let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
             maker.chlo_prefix_scan(
                 (*x, *init),
