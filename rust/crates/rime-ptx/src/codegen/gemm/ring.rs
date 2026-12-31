@@ -6609,8 +6609,10 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         !has_g4 || g4_batch_cap >= 4,
         "TGMM gather4 buffer overflows trailer"
     );
+    let single_copier_64 = mn_major.is_some() && copied.len() == 1 && tma_zero_ops.is_empty();
+    let copier_arrivals = if single_copier_64 { 64 } else { 32 * copied.len() as u32 };
     let full_arrivals = if tma_direct_full || mn_direct_interior {
-        1 + 32 * copied.len() as u32
+        1 + copier_arrivals
     } else {
         2 + 31 * copied.len() as u32
     };
@@ -7072,7 +7074,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
             body.push(format!("bra L_{tag}_TILE;"));
         };
-        let emit_copier = |body: &mut Vec<String>, copy: MnCopy<'_>, tag: &str| {
+        let emit_copier = |body: &mut Vec<String>, copy: MnCopy<'_>, aux_threads: u32, tag: &str| {
             let async_copy = copy.cp_async_bytes().is_some();
             body.push("mov.u32 %r_stage, 0;".into());
             body.push("mov.u32 %r_par, 0;".into());
@@ -7094,7 +7096,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             // Bridge prior async-tensor reads (`tcgen05.mma`) before generic writes.
             body.push("fence.proxy.async.shared::cta;".into());
             body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-            emit_tgmm_mn_rows_copy(body, req.dtype, copy, (tile_k, 32), ("%r_sbase", "%r_t"), true, tag);
+            emit_tgmm_mn_rows_copy(body, req.dtype, copy, (tile_k, aux_threads), ("%r_sbase", "%r_t"), true, tag);
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             if async_copy {
@@ -7106,17 +7108,20 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             }
             emit_advance(body, tag);
         };
-        body.push("mov.u32 %r_tid, %r_lane;".into());
-        body.push("setp.eq.u32 %p_role, %r_warp, 7;".into());
-        body.push("@%p_role bra L_AUX_W7;".into());
-        emit_copier(&mut body, first, "W6");
-        body.push("L_AUX_W7:".into());
-        if let Some((second, _)) = copied.next() {
-            emit_copier(&mut body, second, "W7");
-        } else if tma_zero_ops.is_empty() {
-            body.push("bra L_REJOIN;".into());
+        if single_copier_64 {
+            body.push("sub.u32 %r_tid, %r_tid, 192;".into());
+            emit_copier(&mut body, first, 64, "W67");
         } else {
-            emit_mn_tail_zeroer(&mut body, &tma_zero_ops, 32, "TZ");
+            body.push("mov.u32 %r_tid, %r_lane;".into());
+            body.push("setp.eq.u32 %p_role, %r_warp, 7;".into());
+            body.push("@%p_role bra L_AUX_W7;".into());
+            emit_copier(&mut body, first, 32, "W6");
+            body.push("L_AUX_W7:".into());
+            if let Some((second, _)) = copied.next() {
+                emit_copier(&mut body, second, 32, "W7");
+            } else {
+                emit_mn_tail_zeroer(&mut body, &tma_zero_ops, 32, "TZ");
+            }
         }
     } else if mn_direct_interior {
         body.push("sub.u32 %r_tid, %r_tid, 192;".into());
