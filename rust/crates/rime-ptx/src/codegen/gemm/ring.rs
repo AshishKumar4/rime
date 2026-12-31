@@ -5422,13 +5422,7 @@ fn build_ws_tcgen05_kernel(
             },
         );
     };
-    if has_step_scales {
-        for c in 0..plan.tile_n {
-            body.push(format!("mov.f32 %f_acc{c}, 0f00000000;"));
-        }
-        emit_k_loop_begin(&mut body, "L_EP_SS_K");
-        body.push("@%p_kdone bra L_EP_SS_DONE;".into());
-
+    let emit_ep_wait_tmem = |body: &mut Vec<String>| {
         body.push("shl.b32 %r_boff, %r_turn, 3;".into());
         body.push("add.u32 %r_bar, %r_smem, %r_boff;".into());
         body.push(format!("add.u32 %r_bar, %r_bar, {tmem_full_bars_off};"));
@@ -5447,6 +5441,14 @@ fn build_ws_tcgen05_kernel(
         }
         body.push("shl.b32 %r_wbase, %r_warp, 21;".into());
         body.push("add.u32 %r_wbase, %r_tmem_cur, %r_wbase;".into());
+    };
+    if has_step_scales {
+        for c in 0..plan.tile_n {
+            body.push(format!("mov.f32 %f_acc{c}, 0f00000000;"));
+        }
+        emit_k_loop_begin(&mut body, "L_EP_SS_K");
+        body.push("@%p_kdone bra L_EP_SS_DONE;".into());
+        emit_ep_wait_tmem(&mut body);
 
         body.push("mov.f32 %f_rs, 0f00000000;".into());
         body.push("@!%p_row_ok bra L_SS_RS_DONE;".into());
@@ -5560,28 +5562,8 @@ fn build_ws_tcgen05_kernel(
 
         emit_ep(&mut body, true);
     } else {
-        body.push("shl.b32 %r_boff, %r_turn, 3;".into());
-        body.push("add.u32 %r_bar, %r_smem, %r_boff;".into());
-        body.push(format!("add.u32 %r_bar, %r_bar, {tmem_full_bars_off};"));
-        body.push("L_EP_SPIN_TF:".into());
-        body.push(format!(
-            "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_tpar;"
-        ));
-        body.push("@!%p_wait bra L_EP_SPIN_TF;".into());
-        body.push("tcgen05.fence::after_thread_sync;".into());
-
-        if turns == 2 {
-            body.push(format!(
-                "mad.lo.u32 %r_tmem_cur, %r_turn, {turn_stride}, %r_tmem_base;"
-            ));
-        } else {
-            body.push("mov.u32 %r_tmem_cur, %r_tmem_base;".into());
-        }
-        body.push("shl.b32 %r_wbase, %r_warp, 21;".into());
-        body.push("add.u32 %r_wbase, %r_tmem_cur, %r_wbase;".into());
-
+        emit_ep_wait_tmem(&mut body);
         emit_ep(&mut body, false);
-
         emit_next_turn(&mut body, turns);
     }
     emit_role_end(&mut body, "EP", ep_done_lbl);
