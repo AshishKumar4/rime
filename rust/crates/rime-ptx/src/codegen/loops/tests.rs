@@ -6664,3 +6664,357 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         assert!((f64::from(read(&p_out.buffers[2])[0]) - 2.0 * p_want).abs() <= 1e-4);
     }
 }
+
+#[test]
+fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit() {
+    let make_sum_part = |rows: u64, cols: u64, input: usize, output: usize| -> Part {
+        let fold_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        Part {
+            dims: vec![rows],
+            nodes: vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                Node::Load { input, at: fold_at },
+                Node::Binary(Binary::Add, 1, 2),
+                Node::Beside(0),
+                Node::Binary(Binary::Add, 1, 4),
+            ],
+            fold: Some(Fold {
+                dims: vec![cols],
+                inits: vec![0],
+                next: vec![3],
+                joined: vec![5],
+                then: Vec::new(),
+                stages: Vec::new(),
+            }),
+            stores: vec![Store::new(output, Index::dim(0), 1)],
+        }
+    };
+
+    // 1. 2-stage F32 LayerNorm (`mean -> var -> norm`) at D=2048 (`8 KiB/row`):
+    //    Exceeds 1-warp FoldCache budget by 4x, but CTA-wide block fold (`256` threads = 8 warps)
+    //    cuts turns to `2` (`8` regs <= `16`), reading `x` exactly 1x from HBM across all 3 passes
+    //    with exact parity at both aligned (`shift=0`) and misaligned (`shift=4`) addresses.
+    {
+        let (rows, cols) = (2u64, 2048u64);
+        let fold_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let then_at = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+        let ln = Loops {
+            inputs: vec![buffer(Ty::F32, rows * cols)],
+            outputs: vec![buffer(Ty::F32, rows * cols)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes: vec![
+                    Node::Const(Ty::F32, 0.0f32.to_bits() as u64),
+                    Node::Const(Ty::F32, (1.0 / cols as f32).to_bits() as u64),
+                    Node::Const(Ty::F32, 1e-5f32.to_bits() as u64),
+                    Node::Held(0),
+                    Node::Held(1),
+                    Node::Load { input: 0, at: fold_at },
+                    Node::Binary(Binary::Add, 3, 5),
+                    Node::Binary(Binary::Multiply, 3, 1),
+                    Node::Binary(Binary::Subtract, 5, 7),
+                    Node::Binary(Binary::Multiply, 8, 8),
+                    Node::Binary(Binary::Add, 4, 9),
+                    Node::Beside(0),
+                    Node::Binary(Binary::Add, 3, 11),
+                    Node::Beside(1),
+                    Node::Binary(Binary::Add, 4, 13),
+                    Node::Binary(Binary::Multiply, 4, 1),
+                    Node::Binary(Binary::Add, 15, 2),
+                    Node::Unary(Unary::Rsqrt, 16),
+                    Node::Load { input: 0, at: then_at.clone() },
+                    Node::Binary(Binary::Subtract, 18, 7),
+                    Node::Binary(Binary::Multiply, 19, 17),
+                ],
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0, 0],
+                    next: vec![6, 10],
+                    joined: vec![12, 14],
+                    then: vec![cols],
+                    stages: vec![1, 2],
+                }),
+                stores: vec![Store::new(0, then_at, 20)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let kernel = emit(&ln, TargetSm::Sm100a).expect("emit D=2048 F32 block-fold LayerNorm");
+        assert_eq!(kernel.formal_abi.required_block, [256, 1, 1]);
+        assert_eq!(kernel.formal_abi.grid_rules[0], GridDimRule::Fixed(rows as u32));
+        assert_eq!(kernel.formal_abi.smem_bytes, 80, "1-acc/stage CTA join needs 80 B SMEM");
+        let x: Vec<f32> = (0..(rows * cols) as usize)
+            .map(|i| (((i * 7) % 29) as f32 - 14.0) * 0.25 + (i / cols as usize) as f32)
+            .collect();
+        let xb = floats(&x);
+        let out = run_emulated_outcome(&ln, std::slice::from_ref(&xb));
+        assert_eq!(
+            out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            rows * cols * 4,
+            "CTA-wide block fold must fit D=2048 F32 LayerNorm in FoldCache (1x HBM read)"
+        );
+        for shift in [0u64, 4] {
+            let got = read(&run_shifted(&ln, std::slice::from_ref(&xb), &[shift, shift])[0]);
+            for r in 0..rows as usize {
+                let row = &x[r * cols as usize..(r + 1) * cols as usize];
+                let mean: f64 = row.iter().map(|&v| f64::from(v)).sum::<f64>() / cols as f64;
+                let var: f64 = row.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / cols as f64;
+                let rstd = (var + 1e-5).sqrt().recip();
+                for (c, &v) in row.iter().enumerate() {
+                    let want = ((f64::from(v) - mean) * rstd) as f32;
+                    assert!(
+                        (got[r * cols as usize + c] - want).abs() <= 1e-4,
+                        "D=2048 block LayerNorm shift={shift} ({r},{c}): {} vs {want}",
+                        got[r * cols as usize + c]
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Partial-CTA tail `FoldCache` (`D=3072` BF16 Softmax: `full_turns=1, tail_lanes=128`):
+    //    Verifies `else_tail` zero-init + 2-stage CTA join + 1x HBM read + aligned/misaligned parity.
+    {
+        let (rows, cols) = (2u64, 3072u64);
+        let fold_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let then_at = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+        let sm = Loops {
+            inputs: vec![buffer(Ty::Bf16, rows * cols)],
+            outputs: vec![buffer(Ty::Bf16, rows * cols)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes: vec![
+                    Node::Const(Ty::F32, f32::NEG_INFINITY.to_bits() as u64),
+                    Node::Const(Ty::F32, 0.0f32.to_bits() as u64),
+                    Node::Held(0),
+                    Node::Held(1),
+                    Node::Load { input: 0, at: fold_at },
+                    Node::Convert(Ty::F32, 4),
+                    Node::Binary(Binary::Maximum, 2, 5),
+                    Node::Binary(Binary::Subtract, 5, 2),
+                    Node::Unary(Unary::Exp, 7),
+                    Node::Binary(Binary::Add, 3, 8),
+                    Node::Beside(0),
+                    Node::Binary(Binary::Maximum, 2, 10),
+                    Node::Beside(1),
+                    Node::Binary(Binary::Add, 3, 12),
+                    Node::Load { input: 0, at: then_at.clone() },
+                    Node::Convert(Ty::F32, 14),
+                    Node::Binary(Binary::Subtract, 15, 2),
+                    Node::Unary(Unary::Exp, 16),
+                    Node::Binary(Binary::Divide, 17, 3),
+                    Node::Convert(Ty::Bf16, 18),
+                ],
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0, 1],
+                    next: vec![6, 9],
+                    joined: vec![11, 13],
+                    then: vec![cols],
+                    stages: vec![1, 2],
+                }),
+                stores: vec![Store::new(0, then_at, 19)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let kernel = emit(&sm, TargetSm::Sm103a).expect("emit D=3072 BF16 block-fold Softmax");
+        assert_eq!(kernel.formal_abi.required_block, [256, 1, 1]);
+        assert_eq!(kernel.formal_abi.grid_rules[0], GridDimRule::Fixed(rows as u32));
+        assert_eq!(kernel.formal_abi.smem_bytes, 80);
+        let raw_bf16: Vec<u16> = (0..(rows * cols) as usize)
+            .map(|i| f32_to_bf16((((i * 11) % 31) as f32 - 15.0) * 0.25))
+            .collect();
+        let xb: Vec<u8> = raw_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = run_emulated_outcome(&sm, std::slice::from_ref(&xb));
+        assert_eq!(
+            out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            rows * cols * 2,
+            "partial-CTA tail D=3072 BF16 Softmax must fit in FoldCache (1x HBM read)"
+        );
+        for shift in [0u64, 2] {
+            let got_bytes = &run_shifted(&sm, std::slice::from_ref(&xb), &[shift, shift])[0];
+            let got_u16: Vec<u16> = got_bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            for r in 0..rows as usize {
+                let row: Vec<f64> = raw_bf16[r * cols as usize..(r + 1) * cols as usize]
+                    .iter()
+                    .map(|&b| f64::from(f32::from_bits(u32::from(b) << 16)))
+                    .collect();
+                let mx = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = row.iter().map(|&v| (v - mx).exp()).collect();
+                let denom: f64 = exps.iter().sum();
+                for (c, &e) in exps.iter().enumerate() {
+                    let got_v = f32::from_bits(u32::from(got_u16[r * cols as usize + c]) << 16);
+                    let want_v = (e / denom) as f32;
+                    assert!(
+                        (got_v - want_v).abs() <= 1e-3,
+                        "D=3072 BF16 block Softmax shift={shift} ({r},{c}): {got_v} vs {want_v}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Mixed-bank `(F32, S64, Pred)` tuple block fold at D=1024 F32 (`argmax` with lowest-index
+    //    tie-breaking + `any_gt_half: Pred`): exercises `b32`, `b64`, and `Pred` SMEM slots
+    //    simultaneously inside one 8-warp CTA join (`smem_bytes == 224`).
+    {
+        let (rows, cols) = (2u64, 1024u64);
+        let fold_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let tuple_fold = Loops {
+            inputs: vec![buffer(Ty::F32, rows * cols)],
+            outputs: vec![buffer(Ty::F32, rows), buffer(Ty::S64, rows), buffer(Ty::Pred, rows)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes: vec![
+                    Node::Const(Ty::F32, f32::NEG_INFINITY.to_bits() as u64),
+                    Node::Const(Ty::S64, i64::MAX as u64),
+                    Node::Const(Ty::Pred, 0),
+                    Node::Const(Ty::F32, 0.5f32.to_bits() as u64),
+                    Node::Held(0),
+                    Node::Held(1),
+                    Node::Held(2),
+                    Node::Load { input: 0, at: fold_at },
+                    Node::Count(Index::dim(1)),
+                    Node::Compare(Compare::Gt, 7, 4),
+                    Node::Compare(Compare::Eq, 7, 4),
+                    Node::Compare(Compare::Lt, 8, 5),
+                    Node::Binary(Binary::And, 10, 11),
+                    Node::Binary(Binary::Or, 9, 12),
+                    Node::Select(13, 7, 4),
+                    Node::Select(13, 8, 5),
+                    Node::Compare(Compare::Gt, 7, 3),
+                    Node::Binary(Binary::Or, 6, 16),
+                    Node::Beside(0),
+                    Node::Beside(1),
+                    Node::Beside(2),
+                    Node::Compare(Compare::Gt, 18, 4),
+                    Node::Compare(Compare::Eq, 18, 4),
+                    Node::Compare(Compare::Lt, 19, 5),
+                    Node::Binary(Binary::And, 22, 23),
+                    Node::Binary(Binary::Or, 21, 24),
+                    Node::Select(25, 18, 4),
+                    Node::Select(25, 19, 5),
+                    Node::Binary(Binary::Or, 6, 20),
+                ],
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0, 1, 2],
+                    next: vec![14, 15, 17],
+                    joined: vec![26, 27, 28],
+                    then: Vec::new(),
+                    stages: Vec::new(),
+                }),
+                stores: vec![
+                    Store::new(0, Index::dim(0), 4),
+                    Store::new(1, Index::dim(0), 5),
+                    Store::new(2, Index::dim(0), 6),
+                ],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let kernel = emit(&tuple_fold, TargetSm::Sm90a).expect("emit mixed-bank CTA block fold");
+        assert_eq!(kernel.formal_abi.required_block, [256, 1, 1]);
+        assert_eq!(kernel.formal_abi.smem_bytes, 224, "3-acc CTA join needs 224 B SMEM");
+        let mut x = vec![-2.0f32; (rows * cols) as usize];
+        // Row 0: tied max `3.25` in warp 3 (idx 391) and warp 7 (idx 903) -> must pick 391, any=true.
+        x[391] = 3.25;
+        x[903] = 3.25;
+        // Row 1: all <= 0.25 with unique max in warp 5 (idx 647) -> must pick 647, any=false.
+        x[cols as usize + 647] = 0.25;
+        let got = run(&tuple_fold, &[floats(&x)], 0);
+        assert_eq!(read(&got[0]), vec![3.25, 0.25]);
+        let got_idx: Vec<i64> = got[1].chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got_idx, vec![391, 647]);
+        assert_eq!(got[2], vec![1, 0]);
+    }
+
+    // 4. Non-multiple-of-vector (`D=1026`, `lanes=2`, `tail_lanes=1`) and scalar (`D=1025`, `lanes=1`)
+    //    CTA-wide block folds exercise `rest`/`tail` paths across all 256 threads with exact parity.
+    for cols in [1025u64, 1026u64] {
+        let rows = 2u64;
+        let lp = Loops {
+            inputs: vec![buffer(Ty::F32, rows * cols)],
+            outputs: vec![buffer(Ty::F32, rows)],
+            parts: vec![make_sum_part(rows, cols, 0, 0)],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let kernel = emit(&lp, TargetSm::Sm100a).expect("emit odd-width CTA block fold");
+        assert_eq!(kernel.formal_abi.required_block, [256, 1, 1]);
+        assert_eq!(kernel.formal_abi.smem_bytes, 80);
+        let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 7) as f32) * 0.25).collect();
+        let got = read(&run(&lp, &[floats(&x)], 0)[0]);
+        for r in 0..rows as usize {
+            let want: f32 = x[r * cols as usize..(r + 1) * cols as usize].iter().sum();
+            assert!((got[r] - want).abs() <= 1e-3, "cols={cols} r={r}: {} vs {want}", got[r]);
+        }
+    }
+
+    // 5. Multi-part `Loops` mixing a 1-warp fold (`[1, 64]`) and a CTA-wide block fold (`[2, 1024]`)
+    //    in BOTH part orders: `laid_out` aligns the block-fold part onto whole `BLOCK` CTA
+    //    boundaries so non-block CTAs never enter `bar.sync 0`, passing `audit_protocol` and parity.
+    for block_first in [false, true] {
+        let small = make_sum_part(1, 64, 0, 0);
+        let wide = make_sum_part(2, 1024, 1, 1);
+        let mixed = Loops {
+            inputs: vec![buffer(Ty::F32, 64), buffer(Ty::F32, 2 * 1024)],
+            outputs: vec![buffer(Ty::F32, 1), buffer(Ty::F32, 2)],
+            parts: if block_first { vec![wide, small] } else { vec![small, wide] },
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let kernel = emit(&mixed, TargetSm::Sm90a).expect("emit mixed warp+block multipart Loops");
+        assert_eq!(kernel.formal_abi.required_block, [256, 1, 1]);
+        assert_eq!(kernel.formal_abi.grid_rules[0], GridDimRule::Fixed(3));
+        assert_eq!(kernel.formal_abi.smem_bytes, 80);
+        let a: Vec<f32> = (0..64).map(|i| (i as f32) * 0.5).collect();
+        let b: Vec<f32> = (0..2048).map(|i| ((i % 11) as f32) * 0.25).collect();
+        let got = run(&mixed, &[floats(&a), floats(&b)], 0);
+        assert!((read(&got[0])[0] - a.iter().sum::<f32>()).abs() <= 1e-3);
+        let got_b = read(&got[1]);
+        assert!((got_b[0] - b[..1024].iter().sum::<f32>()).abs() <= 1e-3);
+        assert!((got_b[1] - b[1024..].iter().sum::<f32>()).abs() <= 1e-3);
+    }
+
+    // 6. Single-block `Phases` with a D=1024 F32 fold keeps `allow_cta = false` (`smem_bytes == 0`)
+    //    while the exact same standalone `Loops` uses CTA-wide block fold (`smem_bytes == 80`).
+    {
+        let wide_1row = Loops {
+            inputs: vec![buffer(Ty::F32, 1024)],
+            outputs: vec![buffer(Ty::F32, 1)],
+            parts: vec![make_sum_part(1, 1024, 0, 0)],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let standalone = emit(&wide_1row, TargetSm::Sm100a).expect("emit standalone 1x1024 block fold");
+        assert_eq!(standalone.formal_abi.smem_bytes, 80);
+        assert_eq!(standalone.formal_abi.required_block, [256, 1, 1]);
+        let phase2 = Loops {
+            inputs: vec![buffer(Ty::F32, 1)],
+            outputs: vec![buffer(Ty::F32, 1)],
+            parts: vec![each(&[1], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let ph_kernel = emit_phases(
+            &Phases { phases: vec![wide_1row, phase2], bound: vec![vec![None], vec![Some((0, 0))]] },
+            TargetSm::Sm100a,
+        )
+        .expect("emit Phases with D=1024 fold");
+        assert_eq!(ph_kernel.formal_abi.smem_bytes, 0, "Phases must disable CTA block-fold SMEM");
+        let x: Vec<f32> = (0..1024).map(|i| ((i % 9) as f32) * 0.25).collect();
+        let want: f32 = x.iter().sum();
+        let p_args = vec![
+            ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+            ("out0", Argument::Buffer { buffer: 1, first: 0 }),
+            ("out1", Argument::Buffer { buffer: 2, first: 0 }),
+        ];
+        let p_out = numbers::launch(&ph_kernel, &p_args, vec![floats(&x), vec![0u8; 4], vec![0u8; 4]])
+            .expect("emulate Phases with D=1024 fold");
+        assert!((read(&p_out.buffers[1])[0] - want).abs() <= 1e-3);
+        assert!((read(&p_out.buffers[2])[0] - 2.0 * want).abs() <= 1e-3);
+    }
+}

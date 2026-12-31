@@ -36,8 +36,14 @@ const WARP_FOLD: u64 = 128;
 /// Threads of a warp, which can share a fold.
 const WARP: u64 = 32;
 
-/// Shared warp-shared fold eligibility and unsplit turn limit for `(count, steps)` on `parallel`,
-/// used by both `Pass::fold_plan`/`Pass::shared` and `frames::device_rewrite_targets`.
+/// Shared cooperative fold eligibility and unsplit turn limit for `(count, steps)` on `parallel`,
+/// used by both `Pass::fold_plan`/`Pass::shared`, `Fuser::fuse_fold_into_consumers`, and
+/// `frames::device_rewrite_targets`.
+///
+/// A single warp (`32` threads) handles up to `alone.max(WARP_FOLD) * WARP` elements per row;
+/// once `steps` fills at least one `BLOCK`-thread CTA per SM (`steps * BLOCK >= resident / 8`)
+/// and `count >= BLOCK`, CTA-wide block-cooperative folds (`BLOCK = 256` threads = 8 warps)
+/// scale unsplit capacity 8× without starving SMs.
 pub(crate) fn warp_fold_unsplit_limit(parallel: Parallelism, count: u64, steps: u64) -> Option<u64> {
     let fits_grid = steps
         .checked_mul(WARP)
@@ -46,7 +52,12 @@ pub(crate) fn warp_fold_unsplit_limit(parallel: Parallelism, count: u64, steps: 
         return None;
     }
     let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
-    Some(alone.max(WARP_FOLD) * WARP)
+    let warps_per_block = BLOCK / WARP;
+    let block_eligible = count >= BLOCK
+        && steps <= u64::from(CUDA_MAX_GRID_X)
+        && steps.saturating_mul(BLOCK) >= parallel.resident.div_ceil(warps_per_block);
+    let group = if block_eligible { BLOCK } else { WARP };
+    Some(alone.max(WARP_FOLD) * group)
 }
 
 /// Byte identity is shared by fusion, placement and liveness. A view has a different shape

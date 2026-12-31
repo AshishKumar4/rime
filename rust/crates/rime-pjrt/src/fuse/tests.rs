@@ -14437,4 +14437,114 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         assert_eq!(ms_reads[&c_ms.inputs[0]], rows * cols * 4, "masked Softmax must read x 1x from HBM");
         assert_eq!(ms_reads[&c_ms.inputs[1]], rows * cols * 4, "masked Softmax must read mask 1x from HBM");
     }
+
+    // 6. CTA-wide block-cooperative folds (`BLOCK = 256` threads = 8 warps per row):
+    //    (a) `[4, 4096]` BF16 LayerNorm on H100 (`132` SMs) compiles to 1 CTA/row (`block = [256,1,1]`,
+    //        `smem = 80 B`), fits all 3 passes (`mean -> var -> norm`) inside `FoldCache` (`2` turns
+    //        = `8` regs <= `16`), reads `x` exactly 1x from HBM, and matches reference within 1 BF16 ULP.
+    //    (b) `[160, 8192]` BF16 Softmax and `[160, 32768]` BF16 LogSoftmax on B300 (`148` SMs) keep
+    //        all SMs active at 1 CTA/row (`160 >= 148`), staying 100% unsplit into 1 launch with 0
+    //        workspace (instead of 5 split launches + partial buffers), and `[2, 8192]` BF16 Softmax
+    //        executes end-to-end on 1-SM `B200` with 1x HBM read (`4` turns = `16` regs) and parity.
+    {
+        let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1").device.expect("h100 device");
+        let b300_target = Target::cuda_offline("b300:1", &[]).expect("b300:1");
+        let make_bf16_softmax = |seed: u64, r: u64, c: u64, log_sm: bool| -> Program {
+            let mut m = Maker::new(seed);
+            let x = m.param(Element::Bf16, &[r, c]);
+            let xf = m.op(0, Op::Convert, &[x], (Element::F32, &[r, c]));
+            let mx = m.reduce(0, xf, &[1], Binary::Maximum, -1_000_000);
+            let mx_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[mx], (Element::F32, &[r, c]));
+            let diff = m.op(0, Op::Binary(Binary::Subtract), &[xf, mx_b], (Element::F32, &[r, c]));
+            let ex = m.op(0, Op::Unary(Unary::Exp), &[diff], (Element::F32, &[r, c]));
+            let sm = m.reduce(0, ex, &[1], Binary::Add, 0);
+            let out_f = if log_sm {
+                let lse = m.op(0, Op::Unary(Unary::Log), &[sm], (Element::F32, &[r]));
+                let lse_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[lse], (Element::F32, &[r, c]));
+                m.op(0, Op::Binary(Binary::Subtract), &[diff, lse_b], (Element::F32, &[r, c]))
+            } else {
+                let sm_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[sm], (Element::F32, &[r, c]));
+                m.op(0, Op::Binary(Binary::Divide), &[ex, sm_b], (Element::F32, &[r, c]))
+            };
+            let out = m.op(0, Op::Convert, &[out_f], (Element::Bf16, &[r, c]));
+            m.returns(&[out])
+        };
+        let single_launch_abi = |compiled: &Compiled| -> (u32, [u32; 3], u32) {
+            let step = compiled
+                .steps
+                .iter()
+                .find(|s| matches!(s.action, Action::Launch(_)))
+                .expect("launch step");
+            let Action::Launch(kernel) = &step.action else {
+                unreachable!();
+            };
+            assert_eq!(kernel.launches.len(), 1);
+            let abi = &kernel.launches[0].kernel.formal_abi;
+            let grid_x = match abi.grid_rules[0] {
+                rime_ptx::codegen::abi::GridDimRule::Fixed(g) => g,
+                other => panic!("expected fixed grid_x, got {other:?}"),
+            };
+            (grid_x, abi.required_block, abi.smem_bytes)
+        };
+
+        // (a) [4, 4096] BF16 LayerNorm on H100 (132 SMs): 1 launch, 0 workspace, 1x HBM read.
+        let (ln_r, ln_c) = (4u64, 4096u64);
+        let mut m_wln = Maker::new(207375);
+        let wx = m_wln.param(Element::Bf16, &[ln_r, ln_c]);
+        let wxf = m_wln.op(0, Op::Convert, &[wx], (Element::F32, &[ln_r, ln_c]));
+        let wsum = m_wln.reduce(0, wxf, &[1], Binary::Add, 0);
+        let inv_c = f32_const(&mut m_wln, 1.0 / ln_c as f32);
+        let inv_cr = m_wln.op(0, Op::Broadcast { dims: Vec::new() }, &[inv_c], (Element::F32, &[ln_r]));
+        let wmean = m_wln.op(0, Op::Binary(Binary::Multiply), &[wsum, inv_cr], (Element::F32, &[ln_r]));
+        let wmean_b = m_wln.op(0, Op::Broadcast { dims: vec![0] }, &[wmean], (Element::F32, &[ln_r, ln_c]));
+        let wdiff = m_wln.op(0, Op::Binary(Binary::Subtract), &[wxf, wmean_b], (Element::F32, &[ln_r, ln_c]));
+        let wsq = m_wln.op(0, Op::Binary(Binary::Multiply), &[wdiff, wdiff], (Element::F32, &[ln_r, ln_c]));
+        let wsum_sq = m_wln.reduce(0, wsq, &[1], Binary::Add, 0);
+        let wvar = m_wln.op(0, Op::Binary(Binary::Multiply), &[wsum_sq, inv_cr], (Element::F32, &[ln_r]));
+        let weps = f32_const(&mut m_wln, 1e-5);
+        let weps_r = m_wln.op(0, Op::Broadcast { dims: Vec::new() }, &[weps], (Element::F32, &[ln_r]));
+        let wveps = m_wln.op(0, Op::Binary(Binary::Add), &[wvar, weps_r], (Element::F32, &[ln_r]));
+        let wrstd = m_wln.op(0, Op::Unary(Unary::Rsqrt), &[wveps], (Element::F32, &[ln_r]));
+        let wrstd_b = m_wln.op(0, Op::Broadcast { dims: vec![0] }, &[wrstd], (Element::F32, &[ln_r, ln_c]));
+        let wyf = m_wln.op(0, Op::Binary(Binary::Multiply), &[wdiff, wrstd_b], (Element::F32, &[ln_r, ln_c]));
+        let wy = m_wln.op(0, Op::Convert, &[wyf], (Element::Bf16, &[ln_r, ln_c]));
+        let wln_prog = m_wln.returns(&[wy]);
+        let (c_wln, f_wln, w_wln) = both_on(&wln_prog, &mut Random(207376), h100);
+        assert_eq!(launch_names(&c_wln), vec!["loops"]);
+        assert_eq!(c_wln.workspace, 0);
+        assert_eq!(single_launch_abi(&c_wln), (ln_r as u32, [256, 1, 1], 80));
+        assert_eq!(
+            single_launch_reads(&c_wln)[&c_wln.inputs[0]],
+            ln_r * ln_c * 2,
+            "H100 [4, 4096] BF16 LayerNorm must read x 1x via CTA-wide block FoldCache"
+        );
+        near_bf16_1ulp(&f_wln, &w_wln, &c_wln);
+
+        // (b) [160, 8192] Softmax and [160, 32768] LogSoftmax on B300 (148 SMs): 1 launch, 0 ws.
+        for (cols_wide, log_sm) in [(8192u64, false), (32768u64, true)] {
+            let p_wide = make_bf16_softmax(207377 + cols_wide, 160, cols_wide, log_sm);
+            let c_wide = compile(p_wide, &Options::default(), &b300_target)
+                .expect("B300 wide CTA block-fold compile");
+            assert_eq!(
+                launch_names(&c_wide),
+                vec!["loops"],
+                "B300 [160, {cols_wide}] BF16 must fuse into 1 CTA-wide launch"
+            );
+            assert_eq!(c_wide.workspace, 0, "B300 [160, {cols_wide}] must need 0 workspace");
+            assert_eq!(single_launch_abi(&c_wide), (160, [256, 1, 1], 80));
+        }
+
+        // Executed end-to-end 1x-HBM-read FoldCache parity at D=8192 BF16 (`4` turns = `16` regs).
+        let sm8k_prog = make_bf16_softmax(207379, 2, 8192, false);
+        let (c_sm8k, f_sm8k, w_sm8k) = both_on(&sm8k_prog, &mut Random(207380), B200);
+        assert_eq!(launch_names(&c_sm8k), vec!["loops"]);
+        assert_eq!(c_sm8k.workspace, 0);
+        assert_eq!(single_launch_abi(&c_sm8k), (2, [256, 1, 1], 80));
+        assert_eq!(
+            single_launch_reads(&c_sm8k)[&c_sm8k.inputs[0]],
+            2 * 8192 * 2,
+            "D=8192 BF16 Softmax must read x 1x via CTA-wide block FoldCache"
+        );
+        near_bf16_1ulp(&f_sm8k, &w_sm8k, &c_sm8k);
+    }
 }
