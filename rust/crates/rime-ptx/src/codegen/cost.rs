@@ -14259,16 +14259,33 @@ mod tests {
             ).unwrap();
             let t_two = quote(&req_dq, &plan_dq) + quote(&req_dkv, &plan_dkv);
             if hd == 256 {
-                // At D=256, 2-pass (`BackwardDq` + 2-CTA `Tcgen05PairedKeys64` `64x128 st=2`) and 1-pass
-                // `pair_bwd` (`128x128 st=1`) both crush 1-CTA split 1-pass, with overlapped 2-pass leading.
-                assert_eq!(
-                    (plan_dkv.block_q, plan_dkv.block_kv, plan_dkv.uses_cta_group_2, plan_dkv.stages),
-                    (64, 128, true, 2),
+                // At D=256, 2-pass (`BackwardDq` + 2-CTA `Tcgen05PairedKeys64` `64x128 st=2`) beats 1-CTA
+                // 2-pass (`128x64 st=1`), 1-pass `pair_bwd` (`128x128 st=1`), and 1-CTA split 1-pass.
+                let pk64_spec = mk_bwd_spec(
+                    "pk64_d256".into(),
+                    TargetSm::Sm103a,
+                    (64, 128, 2),
+                    (256, 256),
+                    true,
+                    4,
+                    SwizzleMode::B128,
+                    AttentionMask::Causal,
+                    AttentionSurface { separate_dq: true, ..bshd32 },
                 );
+                let pk64_plan = plan_attention_with_facts(&pk64_spec, sm103).expect("pk64 bwd must plan").to_launch_plan();
+                assert_eq!((pk64_plan.cluster_ctas, pk64_plan.uses_cta_group_2, pk64_plan.stages), (2, true, 2));
+                let pk64_req = AttentionPlanRequest {
+                    makes: two_pass_dkv,
+                    requested_block_q: 64,
+                    requested_block_kv: 128,
+                    requested_stages: 2,
+                    ..base_req
+                };
+                let t_two_pk64 = quote(&req_dq, &plan_dq) + quote(&pk64_req, &pk64_plan);
                 assert!(
-                    t_two < t_pair && t_pair < t_one,
-                    "sm103a D=256 expected 2-pass pk64 ({:.1} us) < pair st=1 ({:.1} us) < 1-CTA split ({:.1} us)",
-                    t_two * 1e6, t_pair * 1e6, t_one * 1e6,
+                    t_two_pk64 < t_two && t_two_pk64 < t_pair && t_pair < t_one,
+                    "sm103a D=256 expected 2-pass pk64 ({:.1} us) < 1-CTA 2-pass ({:.1} us) & pair st=1 ({:.1} us) < 1-CTA split ({:.1} us)",
+                    t_two_pk64 * 1e6, t_two * 1e6, t_pair * 1e6, t_one * 1e6,
                 );
             } else {
                 // At D=128, 1-CTA `Tcgen05KeysFirst` (`64x128 st=3`, `1x` Q/dO L2, zero `P` SMEM, TMA bulk `dQ`)

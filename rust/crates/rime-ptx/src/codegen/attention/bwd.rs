@@ -3905,7 +3905,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     // scores multiply while the tile before it still accumulates `dV` and `dK`, which hold its stage.
     let load_tile = |body: &mut Vec<String>, done: &str| {
         // Loads query tile `%r_load_tile`, if there is one, into stage `%r_load_stage`.
-        emit_warp0_elected(body, done, |body| {
+        emit_elected_tma_issue(body, "%p_loads", done, false, |body| {
             body.extend([
                 "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
                 format!("@!%p_loads bra {done};"),
@@ -3924,7 +3924,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         });
     };
     let load_q_asym = |body: &mut Vec<String>, done: &str| {
-        emit_warp0_elected(body, done, |body| {
+        emit_elected_tma_issue(body, "%p_loads", done, false, |body| {
             body.extend([
                 "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
                 format!("@!%p_loads bra {done};"),
@@ -3940,7 +3940,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         });
     };
     let load_do_asym = |body: &mut Vec<String>, tile_reg: &str, done: &str| {
-        emit_warp0_elected(body, done, |body| {
+        emit_elected_tma_issue(body, "%p_loads", done, false, |body| {
             body.extend([
                 format!("setp.lt.u32 %p_loads, {tile_reg}, %r_tiles;"),
                 format!("@!%p_loads bra {done};"),
@@ -5626,20 +5626,6 @@ fn emit_pair_tmem_grad_out(
         },
     );
     drained.unwrap_or(body.len())
-}
-
-/// Runs `emit` on warp 0's elected lane (`%p_loads`) with explicit full-warp reconvergence before
-/// `elect.sync` and after `done`, preventing sm_103a ITS lane drift across sequential prefill/refill calls.
-fn emit_warp0_elected(body: &mut Vec<String>, done: &str, emit: impl FnOnce(&mut Vec<String>)) {
-    body.extend([
-        "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
-        format!("@!%p_loads bra {done};"),
-        "bar.warp.sync 0xffffffff;".into(),
-        "elect.sync _|%p_loads, 0xffffffff;".into(),
-        format!("@!%p_loads bra {done};"),
-    ]);
-    emit(body);
-    body.extend([format!("{done}:"), "bar.warp.sync 0xffffffff;".into()]);
 }
 
 /// Shared `PtxKernel` wrapper for Blackwell `tcgen05` backward kernels (`1-CTA`, `Tcgen05KeysFirst`, `cta_group::2`).
@@ -8954,7 +8940,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
     ]);
     // Thread 0 loads tile `%r_load_tile`, if there is one, into stage `%r_load_stage`.
     let load_tile = |body: &mut Vec<String>, done: &str| {
-        emit_warp0_elected(body, done, |body| {
+        emit_elected_tma_issue(body, "%p_loads", done, false, |body| {
             body.extend([
                 "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
                 format!("@!%p_loads bra {done};"),
