@@ -17078,12 +17078,15 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let grad = grad_tile(spec).0;
     let do_wide = grad == MmaDType::Tf32;
     let o_wide = !spec.narrow_output();
+    let gate = spec.surface.gate;
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let do_elem = if do_wide { 4 } else { elem };
     let o_elem = if o_wide { 4 } else { elem };
-    // `tile_family` guarantees `dv % (16 / elem) == 0`, so `vec_w = 16 / max(do_elem, o_elem) ∈ {4, 8}`
+    let g_elem = gate.map_or(elem, |g| g.dtype.element_bytes());
+    let g_wide = gate.is_some_and(|g| g.dtype == crate::codegen::reduction::ReductionIoDType::F32);
+    // `tile_family` guarantees `dv % (16 / elem) == 0`, so `vec_w = 16 / max(do_elem, o_elem, g_elem) ∈ {4, 8}`
     // always divides `dv` and issues full 16-byte `LDG.E.128`/`STG.E.128` transactions.
-    let vec_w = 16 / do_elem.max(o_elem);
+    let vec_w = 16 / do_elem.max(o_elem).max(g_elem);
     debug_assert!(matches!(vec_w, 4 | 8) && dv.is_multiple_of(vec_w));
     let mut row_lanes = (dv / vec_w).clamp(1, 32).next_power_of_two().max(4);
     while row_lanes < 32 && !bq.is_multiple_of(32 / row_lanes) {
@@ -17092,7 +17095,6 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let subwarps = threads / row_lanes;
     let iters = dv.div_ceil(row_lanes * vec_w);
     let need_col_check = !dv.is_multiple_of(row_lanes * vec_w);
-    let gate = spec.surface.gate;
 
     let emit_store_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, n: u32| {
         debug_assert!(matches!(n, 4 | 8));
@@ -17163,16 +17165,23 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     surface::emit_row_address(&mut body, spec, Side::Query, "%rd_o_row", "%rd_o_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), o_elem * dv);
     if let Some(gate) = gate {
         let g_width = if gate.per_head { 1 } else { dv };
-        surface::emit_row_address(&mut body, spec, Side::Query, "%rd_gate_row", "%rd_g_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), elem * g_width);
-        surface::emit_row_address(&mut body, spec, Side::Query, "%rd_dg_row", "%rd_dg_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), elem * g_width);
+        surface::emit_row_address(&mut body, spec, Side::Query, "%rd_gate_row", "%rd_g_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), g_elem * g_width);
+        surface::emit_row_address(&mut body, spec, Side::Query, "%rd_dg_row", "%rd_dg_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), g_elem * g_width);
         surface::emit_row_address(&mut body, spec, Side::Query, "%rd_de_row", "%rd_de_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), do_elem * dv);
         if gate.per_head {
-            body.extend([
-                "mov.b16 %h_glo, 0;".into(),
-                "@%p_in_q ld.global.b16 %h_glo, [%rd_gate_row];".into(),
-                "mov.b32 %r_gw, {%h_glo, %h_glo};".into(),
-            ]);
-            surface::emit_gate_element(&mut body, spec, "%r_gw", false);
+            if g_wide {
+                body.extend([
+                    "mov.f32 %f_gx, 0f00000000;".into(),
+                    "@%p_in_q ld.global.f32 %f_gx, [%rd_gate_row];".into(),
+                ]);
+            } else {
+                body.extend([
+                    "mov.b16 %h_glo, 0;".into(),
+                    "@%p_in_q ld.global.b16 %h_glo, [%rd_gate_row];".into(),
+                    "mov.b32 %r_gw, {%h_glo, %h_glo};".into(),
+                ]);
+                surface::emit_gate_element(&mut body, gate.dtype, "%r_gw", false);
+            }
             surface::emit_gate_act(&mut body, gate.act, true);
             body.push("mov.f32 %f_gsum, 0f00000000;".into());
         }
@@ -17180,7 +17189,16 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     body.push("mov.f32 %f_dsum, 0f00000000;".into());
 
     let cvt2 = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
-    let cvt1 = if spec.dtype == MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
+    let g_cvt2 = if gate.is_some_and(|g| g.dtype == crate::codegen::reduction::ReductionIoDType::F16) {
+        "cvt.rn.f16x2.f32"
+    } else {
+        "cvt.rn.bf16x2.f32"
+    };
+    let g_cvt1 = if gate.is_some_and(|g| g.dtype == crate::codegen::reduction::ReductionIoDType::F16) {
+        "cvt.rn.f16.f32"
+    } else {
+        "cvt.rn.bf16.f32"
+    };
     for step in 0..iters {
         let base_c = step * row_lanes * vec_w;
         body.push(format!("shl.b32 %r_col, %r_slane, {};", vec_w.trailing_zeros()));
@@ -17218,10 +17236,15 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         }
         if gate.is_some_and(|g| !g.per_head) {
             body.extend([
-                format!("mul.wide.u32 %rd_off, %r_col, {elem};"),
+                format!("mul.wide.u32 %rd_off, %r_col, {g_elem};"),
                 "add.u64 %rd_ptr, %rd_gate_row, %rd_off;".into(),
             ]);
-            emit_load_16_vec(&mut body, pred, "%rd_ptr", 0, "%r_gw", vec_w);
+            if g_wide {
+                body.extend((0..4).map(|k| format!("mov.b32 %r_gw{k}, 0;")));
+                body.push(format!("@{pred} ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_ptr + 0];"));
+            } else {
+                emit_load_16_vec(&mut body, pred, "%rd_ptr", 0, "%r_gw", vec_w);
+            }
         }
         if !do_wide {
             emit_unpack_16_pairs(&mut body, spec.dtype, vec_w / 2, "%r_dv", "%f_p");
@@ -17234,7 +17257,11 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
             let scale = format!("0f{:08X}", gate.scale);
             for i in 0..vec_w {
                 if !gate.per_head {
-                    surface::emit_gate_element(&mut body, spec, &format!("%r_gw{}", i / 2), (i & 1) == 1);
+                    if g_wide {
+                        body.push(format!("mov.b32 %f_gx, %r_gw{i};"));
+                    } else {
+                        surface::emit_gate_element(&mut body, gate.dtype, &format!("%r_gw{}", i / 2), (i & 1) == 1);
+                    }
                     surface::emit_gate_act(&mut body, gate.act, true);
                 }
                 body.extend([
@@ -17249,13 +17276,17 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
             }
             if !gate.per_head {
                 body.extend([
-                    format!("mul.wide.u32 %rd_off, %r_col, {elem};"),
+                    format!("mul.wide.u32 %rd_off, %r_col, {g_elem};"),
                     "add.u64 %rd_ptr, %rd_dg_row, %rd_off;".into(),
                 ]);
-                for pair in 0..vec_w / 2 {
-                    body.push(format!("{cvt2} %r_dg{pair}, %f_dg{}, %f_dg{};", 2 * pair + 1, 2 * pair));
+                if g_wide {
+                    emit_store_f32_vec(&mut body, pred, "%rd_ptr", "%f_dg", vec_w);
+                } else {
+                    for pair in 0..vec_w / 2 {
+                        body.push(format!("{g_cvt2} %r_dg{pair}, %f_dg{}, %f_dg{};", 2 * pair + 1, 2 * pair));
+                    }
+                    emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_dg", vec_w);
                 }
-                emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_dg", vec_w);
             }
             body.extend([
                 format!("mul.wide.u32 %rd_off, %r_col, {do_elem};"),
@@ -17302,10 +17333,14 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         "@%p_w0_q st.global.f32 [%rd_dq_ptr], %f_dsum;".into(),
     ]);
     if gate.is_some_and(|g| g.per_head) {
-        body.extend([
-            format!("{cvt1} %h_glo, %f_gsum;"),
-            "@%p_w0_q st.global.b16 [%rd_dg_row], %h_glo;".into(),
-        ]);
+        if g_wide {
+            body.push("@%p_w0_q st.global.f32 [%rd_dg_row], %f_gsum;".into());
+        } else {
+            body.extend([
+                format!("{g_cvt1} %h_glo, %f_gsum;"),
+                "@%p_w0_q st.global.b16 [%rd_dg_row], %h_glo;".into(),
+            ]);
+        }
     }
     body.extend([
         format!("add.u32 %r_row, %r_row, {subwarps};"),
@@ -17489,9 +17524,13 @@ pub(super) fn build_attention_delta_kernel(
                     emit_store_8_elems_swizzled(&mut body, words, (atoms, swizzle), rows, cols, LO_HALF, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
                 }
             }
-            if gate.is_some_and(|gate| gate.per_head) {
-                let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
-                body.extend([format!("{cvt} %h_glo, %f_gsum;"), "@%p_in_q st.global.b16 [%rd_dg_row], %h_glo;".into()]);
+            if let Some(gate) = gate.filter(|gate| gate.per_head) {
+                if gate.dtype == crate::codegen::reduction::ReductionIoDType::F32 {
+                    body.push("@%p_in_q st.global.f32 [%rd_dg_row], %f_gsum;".into());
+                } else {
+                    let cvt = if gate.dtype == crate::codegen::reduction::ReductionIoDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
+                    body.extend([format!("{cvt} %h_glo, %f_gsum;"), "@%p_in_q st.global.b16 [%rd_dg_row], %h_glo;".into()]);
+                }
             }
         }
         // The tensor cores of Hopper and Blackwell read shared memory through the async proxy, after these stores.
@@ -17908,18 +17947,23 @@ fn emit_ordered_rows_bar<'a>(
 /// place (`%rd_ou_row`); a gate of each head is read here once, its activation and derivative kept.
 fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let g_elem = gate.dtype.element_bytes();
     let grad_elem = grad_tile(spec).0.checked_tile_bytes(1).unwrap_or(2);
     let o_elem = if spec.narrow_output() { elem } else { 4 };
     let (dv, width) = (spec.value_dim, if gate.per_head { 1 } else { spec.value_dim });
     let row = surface::QueryRow { tok: "%r_tok".into(), pos: "%r_tok".into(), head: "%r_q_head".into(), bh: "%r_bid_bh".into() };
     surface::emit_gate_rows(body, spec, &row, 0);
-    for (reg, param, bytes) in [("%rd_dg_row", "ptr_dgate", elem * width), ("%rd_de_row", "ptr_do_eff", grad_elem * dv), ("%rd_ou_row", "ptr_d_row", o_elem * dv)] {
+    for (reg, param, bytes) in [("%rd_dg_row", "ptr_dgate", g_elem * width), ("%rd_de_row", "ptr_do_eff", grad_elem * dv), ("%rd_ou_row", "ptr_d_row", o_elem * dv)] {
         body.extend([format!("ld.param.u64 %rd_gate_at, [{param}];"), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
         surface::emit_row_address(body, spec, Side::Query, reg, "%rd_gate_at", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), bytes);
     }
     if gate.per_head {
-        body.extend(["mov.b32 %r_gw, 0;".into(), "@%p_in_q ld.global.b16 %h_glo, [%rd_gate_row];".into(), "mov.b32 %r_gw, {%h_glo, %h_glo};".into()]);
-        surface::emit_gate_element(body, spec, "%r_gw", false);
+        if gate.dtype == crate::codegen::reduction::ReductionIoDType::F32 {
+            body.extend(["mov.f32 %f_gx, 0f00000000;".into(), "@%p_in_q ld.global.f32 %f_gx, [%rd_gate_row];".into()]);
+        } else {
+            body.extend(["mov.b16 %h_glo, 0;".into(), "@%p_in_q ld.global.b16 %h_glo, [%rd_gate_row];".into(), "mov.b32 %r_gw, {%h_glo, %h_glo};".into()]);
+            surface::emit_gate_element(body, gate.dtype, "%r_gw", false);
+        }
         surface::emit_gate_act(body, gate.act, true);
         body.push("mov.f32 %f_gsum, 0f00000000;".into());
     }
@@ -17927,48 +17971,83 @@ fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gat
 
 /// Emits a gated delta call's chunk `c` of eight columns of its row's output gradient `%f_p0..7` (`f32`): with the
 /// gate's scale `s`, its activation `a` and derivative `a'`, `dO a s` in their place, written out in `dO`'s type (fp32
-/// where it came in fp32, `AttentionSurface::split_grads`), and `dO s O_u a'`, the gate's gradient (summed over the row
-/// for a gate of each head).
+/// where it came in fp32, `AttentionSurface::split_grads`), and `dO s O_u a'`, the gate's gradient in `gate.dtype`
+/// (summed over the row for a gate of each head).
 fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate, c: u32) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let g_elem = gate.dtype.element_bytes();
     let o_narrow = spec.narrow_output();
     let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+    let g_cvt = if gate.dtype == crate::codegen::reduction::ReductionIoDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
     let scale = format!("0f{:08X}", gate.scale);
     if o_narrow {
         emit_load_16_vec(body, "%p_in_q", "%rd_ou_row", c * 8 * elem, "%r_v", 8);
     } else {
         emit_load_f32_vec(body, "%p_in_q", "%rd_ou_row", c * 32, "%f_x", 8);
     }
-    // A gate of each column: its eight elements, and their gradients, 16 bytes at a time.
-    if !gate.per_head {
-        emit_load_16_vec(body, "%p_in_q", "%rd_gate_row", c * 8 * elem, "%r_gw", 8);
-    }
     if o_narrow {
         emit_unpack_16_pairs(body, spec.dtype, 4, "%r_v", "%f_x");
     }
-    for pair in 0..4u32 {
-        for high in 0..2u32 {
-            let i = 2 * pair + high;
+    if gate.dtype == crate::codegen::reduction::ReductionIoDType::F32 {
+        for half in 0..2u32 {
+            let off = c * 32 + half * 16;
             if !gate.per_head {
-                surface::emit_gate_element(body, spec, &format!("%r_gw{pair}"), high == 1);
-                surface::emit_gate_act(body, gate.act, true);
+                body.extend((0..4).map(|k| format!("mov.b32 %r_gw{k}, 0;")));
+                body.push(format!("@%p_in_q ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_gate_row + {off}];"));
             }
-            body.extend([
-                format!("mul.f32 %f_gt0, %f_p{i}, {scale};"),
-                format!("mul.f32 %f_p{i}, %f_gt0, %f_ga;"),
-                format!("mul.f32 %f_gt0, %f_gt0, %f_x{i};"),
-                format!("mul.f32 %f_x{i}, %f_gt0, %f_gd;"),
-            ]);
-            if gate.per_head {
-                body.push(format!("add.f32 %f_gsum, %f_gsum, %f_x{i};"));
+            for k in 0..4u32 {
+                let i = half * 4 + k;
+                if !gate.per_head {
+                    body.push(format!("mov.b32 %f_gx, %r_gw{k};"));
+                    surface::emit_gate_act(body, gate.act, true);
+                }
+                body.extend([
+                    format!("mul.f32 %f_gt0, %f_p{i}, {scale};"),
+                    format!("mul.f32 %f_p{i}, %f_gt0, %f_ga;"),
+                    format!("mul.f32 %f_gt0, %f_gt0, %f_x{i};"),
+                    format!("mul.f32 %f_x{i}, %f_gt0, %f_gd;"),
+                ]);
+                if gate.per_head {
+                    body.push(format!("add.f32 %f_gsum, %f_gsum, %f_x{i};"));
+                }
+            }
+            if !gate.per_head {
+                let b = half * 4;
+                body.push(format!(
+                    "@%p_in_q st.global.v4.f32 [%rd_dg_row + {off}], {{%f_x{b}, %f_x{}, %f_x{}, %f_x{}}};",
+                    b + 1, b + 2, b + 3
+                ));
+            }
+        }
+    } else {
+        // A 16-bit gate of each column: its eight elements, and their gradients, 16 bytes at a time.
+        if !gate.per_head {
+            emit_load_16_vec(body, "%p_in_q", "%rd_gate_row", c * 8 * g_elem, "%r_gw", 8);
+        }
+        for pair in 0..4u32 {
+            for high in 0..2u32 {
+                let i = 2 * pair + high;
+                if !gate.per_head {
+                    surface::emit_gate_element(body, gate.dtype, &format!("%r_gw{pair}"), high == 1);
+                    surface::emit_gate_act(body, gate.act, true);
+                }
+                body.extend([
+                    format!("mul.f32 %f_gt0, %f_p{i}, {scale};"),
+                    format!("mul.f32 %f_p{i}, %f_gt0, %f_ga;"),
+                    format!("mul.f32 %f_gt0, %f_gt0, %f_x{i};"),
+                    format!("mul.f32 %f_x{i}, %f_gt0, %f_gd;"),
+                ]);
+                if gate.per_head {
+                    body.push(format!("add.f32 %f_gsum, %f_gsum, %f_x{i};"));
+                }
+            }
+            if !gate.per_head {
+                body.push(format!("{g_cvt} %r_dg{pair}, %f_x{}, %f_x{};", 2 * pair + 1, 2 * pair));
             }
         }
         if !gate.per_head {
-            body.push(format!("{cvt} %r_dg{pair}, %f_x{}, %f_x{};", 2 * pair + 1, 2 * pair));
+            body.push(format!("@%p_in_q st.global.v4.b32 [%rd_dg_row + {}], {{%r_dg0, %r_dg1, %r_dg2, %r_dg3}};", c * 8 * g_elem));
         }
-    }
-    if !gate.per_head {
-        body.push(format!("@%p_in_q st.global.v4.b32 [%rd_dg_row + {}], {{%r_dg0, %r_dg1, %r_dg2, %r_dg3}};", c * 8 * elem));
     }
     if grad_tile(spec).0 == MmaDType::Tf32 {
         body.extend([

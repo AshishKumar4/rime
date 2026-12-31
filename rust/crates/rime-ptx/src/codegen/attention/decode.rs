@@ -57,11 +57,32 @@ pub struct FlashDecodeSpec {
 }
 
 /// Extended surface options for Stage 4 vector FlashDecoding (`DecodeDirect` and `DecodeSplitKv`):
-/// per-query sinks (`[B, Sq, Hq]`) and additive `BandBias` (`[B|1, Hq|1, Sq|1, width]` F32 or BF16).
+/// per-query sinks (`[B, Sq, Hq]`), additive `BandBias` (`[B|1, Hq|1, Sq|1, width]` F32 or BF16),
+/// and an optional direct-decode output `Gate` (`[B, Sq, Hq, Dv|1]` in its own `gate.dtype`, applied
+/// in FP32 before single rounding to `io_dtype`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct FlashDecodeOptions {
     pub query_sinks: bool,
     pub band_bias: Option<BandBias>,
+    pub gate: Option<Gate>,
+}
+
+fn gate_spec_tag(gate: Option<Gate>) -> String {
+    match gate {
+        Some(gate) => format!(
+            "_g{}{}_{}_s{:08x}",
+            match gate.act {
+                GateAct::Sigmoid => "sig",
+                GateAct::Silu => "silu",
+                GateAct::Softplus => "sp",
+                GateAct::Softplus2 => "sp2",
+            },
+            if gate.per_head { "h" } else { "e" },
+            gate.dtype.tag(),
+            gate.scale,
+        ),
+        None => String::new(),
+    }
 }
 
 /// Emits 16B-vectorized (`LDG.E.128`) unpack of 4× `b32` words (`src[0..4]`) into FP32
@@ -254,6 +275,11 @@ fn plan_flash_decode_core(
     if opts.band_bias.is_some_and(|b| b.width == 0) {
         return Err(AttentionPlanError::InvalidDimensions);
     }
+    if let Some(gate) = opts.gate {
+        if !is_direct || gate.keeps_ungated || !f32::from_bits(gate.scale).is_finite() {
+            return Err(AttentionPlanError::InvalidDimensions);
+        }
+    }
     let plan = derive_vector_decode_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -286,8 +312,10 @@ fn plan_flash_decode_core(
         ),
     };
 
+    let gate_tag = gate_spec_tag(opts.gate);
+
     let spec_key = format!(
-        "rime_attn_decode_{mode_tag}{hm_tag}{spn_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}{}_{}",
+        "rime_attn_decode_{mode_tag}{hm_tag}{spn_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         req.num_kv_heads,
         plan.gqa_ratio,
@@ -300,6 +328,7 @@ fn plan_flash_decode_core(
         if req.softcap { "_cap" } else { "" },
         sink_tag,
         band_tag,
+        gate_tag,
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         arch,
@@ -476,6 +505,24 @@ fn plan_flash_decode_core(
             }
         };
         arg_specs.push(sink_spec);
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if let Some(gate) = opts.gate {
+        let gate_mask = dtype_bit(io_to_buffer_dtype(gate.dtype));
+        params.push(PtxParam { name: "p_gate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: gate_mask,
+            rank: Some(4),
+            dims: [
+                eq_b,
+                eq_sq,
+                eq_hq,
+                DimConstraint::Fixed(u64::from(if gate.per_head { 1 } else { req.value_dim })),
+                d_any,
+            ],
+            same_dtype_as_arg: None,
+        });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
@@ -774,13 +821,13 @@ fn emit_decode_common_prologue(
     body.push("min.u32 %r_kend, %r_kend, %r_khi;".into());
 }
 
-/// Puts a row's number in the 64-bit `%rd_row`, as a buffer may have more rows than 32 bits count: `first`, and for each
-/// `(count, at)` then `count` times what is there and `at` more. Overwrites `%rd_count`.
-/// Gates a merge's `sums` of the columns at `%rd_off` past the row's first (`%rd_gate_row`), each by `scale · act(gate)`
-/// (`surface::emit_gate_act`), the gate in `io_dtype`.
-fn emit_merge_gate(body: &mut Vec<String>, io_dtype: ReductionIoDType, gate: Gate, sums: &[&str]) {
+/// Gates a decode epilogue's FP32 `sums` (`1`, `4`, or `8` contiguous columns starting at `col_chunk_reg * sums.len()`)
+/// past `%rd_gate_row`, each by `scale · act(f32(gate))` (`surface::emit_gate_act`) where `gate` is loaded in its own
+/// `gate.dtype` independently of the output dtype. Shared across direct decode and split-KV merge.
+fn emit_decode_gate(body: &mut Vec<String>, gate: Gate, col_chunk_reg: &str, sums: &[&str]) {
+    let elem = gate.dtype.element_bytes();
     let column = |body: &mut Vec<String>, at: String| {
-        match io_dtype {
+        match gate.dtype {
             ReductionIoDType::F32 => body.push(format!("ld.global.f32 %f_gx, [{at}];")),
             ReductionIoDType::Bf16 => body.extend([
                 format!("ld.global.b16 %h0, [{at}];"),
@@ -802,10 +849,18 @@ fn emit_merge_gate(body: &mut Vec<String>, io_dtype: ReductionIoDType, gate: Gat
         }
         return;
     }
-    body.push("add.u64 %rd_gate_at, %rd_gate_row, %rd_off;".into());
-    let elem = io_dtype.element_bytes();
+    let chunk_bytes = (sums.len() as u32) * elem;
+    body.extend([
+        format!("mul.wide.u32 %rd_gate_at, {col_chunk_reg}, {chunk_bytes};"),
+        "add.u64 %rd_gate_at, %rd_gate_row, %rd_gate_at;".into(),
+    ]);
     for (c, sum) in sums.iter().enumerate() {
-        column(body, format!("%rd_gate_at + {}", c as u32 * elem));
+        let at = if c == 0 {
+            "%rd_gate_at".into()
+        } else {
+            format!("%rd_gate_at + {}", c as u32 * elem)
+        };
+        column(body, at);
         body.push(format!("mul.f32 {sum}, {sum}, %f_ga;"));
     }
 }
@@ -1211,12 +1266,29 @@ fn build_vec_gqa_decode_kernel(
         if is_direct {
             emit_row(body, "%r_b", &[("%r_Sq", "%r_qi"), (&h_q.to_string(), "%r_hq")]);
             emit_row_address(body, "%rd_orow", "%rd_po", u64::from(dv * elem_bytes));
+            if let Some(gate) = opts.gate {
+                body.extend([
+                    "ld.param.u64 %rd_gate_at, [p_gate];".into(),
+                    "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into(),
+                ]);
+                emit_row_address(
+                    body,
+                    "%rd_gate_row",
+                    "%rd_gate_at",
+                    u64::from(if gate.per_head { 1 } else { dv } * gate.dtype.element_bytes()),
+                );
+            }
         } else {
             emit_row_address(body, "%rd_orow", "%rd_po", u64::from(dv * 4));
         }
     };
-    // 2. Alignment-guarded 16B `st.global.v4.{b32,f32}` of `%f_u0..out_vec_elems` at `%rd_orow + %r_d * 16`.
+    // 2. Apply optional direct-decode gate in FP32 and emit alignment-guarded 16B `st.global.v4.{b32,f32}`
+    //    of `%f_u0..out_vec_elems` at `%rd_orow + %r_d * 16` (single rounding to `out_dtype`).
+    let u_regs = ["%f_u0", "%f_u1", "%f_u2", "%f_u3", "%f_u4", "%f_u5", "%f_u6", "%f_u7"];
     let emit_vec_o_store = |body: &mut Vec<String>, tag: &str| {
+        if let Some(gate) = opts.gate {
+            emit_decode_gate(body, gate, "%r_d", &u_regs[..out_vec_elems as usize]);
+        }
         body.extend([
             "mul.wide.u32 %rd_off, %r_d, 16;".into(),
             "add.u64 %rd_ptr, %rd_orow, %rd_off;".into(),
@@ -1897,6 +1969,11 @@ fn build_vec_gqa_decode_kernel(
                 "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
                 "ld.shared.f32 %f_ov, [%r_saddr];".into(),
                 "mul.f32 %f_ov, %f_ov, %f_invl;".into(),
+            ]);
+            if let Some(gate) = opts.gate {
+                emit_decode_gate(&mut body, gate, "%r_d", &["%f_ov"]);
+            }
+            body.extend([
                 format!("mul.wide.u32 %rd_off, %r_d, {out_elem_bytes};"),
                 "add.u64 %rd_ptr, %rd_orow, %rd_off;".into(),
             ]);
@@ -1980,6 +2057,14 @@ fn build_vec_gqa_decode_kernel(
             }
         }
     }
+    if opts.gate.is_some() {
+        reg_decls.extend([
+            PtxRegDecl::named(PtxType::F32, &surface::GATE_ACT_F32S),
+            PtxRegDecl::named(PtxType::B32, &["%r_gcv"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_gate_row", "%rd_gate_at"]),
+            PtxRegDecl::named(PtxType::Pred, &surface::GATE_ACT_PREDS),
+        ]);
+    }
     if striped {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%r_vv0", "%r_vv1", "%r_vv2", "%r_vv3"]));
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_ro", g_blk * vec_elems));
@@ -2019,7 +2104,7 @@ pub struct DecodeMergeSpec {
     pub heads: u32,
     pub sinks: Option<Sinks>,
     pub carried: Option<Carried>,
-    /// The output's gate (`[B, Sq, Hq, Dv|1]` in the output's type), which the merge applies as a whole forward does.
+    /// The output's gate (`[B, Sq, Hq, Dv|1]` in its own `gate.dtype`), which the merge applies in FP32 before rounding.
     pub gate: Option<Gate>,
     pub accurate: bool,
     pub uses_pdl: bool,
@@ -2054,20 +2139,7 @@ pub fn plan_decode_merge_with_facts(
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let gate_tag = match spec.gate {
-        Some(gate) => format!(
-            "_g{}{}_s{:08x}",
-            match gate.act {
-                GateAct::Sigmoid => "sig",
-                GateAct::Silu => "silu",
-                GateAct::Softplus => "sp",
-                GateAct::Softplus2 => "sp2",
-            },
-            if gate.per_head { "h" } else { "e" },
-            gate.scale,
-        ),
-        None => String::new(),
-    };
+    let gate_tag = gate_spec_tag(spec.gate);
     let spec_key = format!(
         "rime_attn_decode_merge_{}_sp{splits}_dv{dv}_h{heads}{}{}{}{}{}_{arch}",
         spec.io_dtype.tag(),
@@ -2123,7 +2195,8 @@ pub fn plan_decode_merge_with_facts(
         }
     }
     if let Some(gate) = spec.gate {
-        arg_specs.push(buffer(io_mask, &[batch, sq, DimConstraint::Fixed(heads.into()), DimConstraint::Fixed(u64::from(if gate.per_head { 1 } else { dv }))]));
+        let gate_mask = dtype_bit(io_to_buffer_dtype(gate.dtype));
+        arg_specs.push(buffer(gate_mask, &[batch, sq, DimConstraint::Fixed(heads.into()), DimConstraint::Fixed(u64::from(if gate.per_head { 1 } else { dv }))]));
         params.push(pointer("p_gate"));
     }
     let mut param_roles: Vec<FormalParamRole> = (0..arg_specs.len() as u8).map(FormalParamRole::DeviceArg).collect();
@@ -2431,10 +2504,10 @@ pub fn emit_decode_merge_ptx_with_facts(
         body.push(format!("ld.shared.f32 %f_cw, [%r_smem_base + {}];", splits * 4));
     }
     if let Some(gate) = spec.gate {
-        // The gate's row: `[B, Sq, Hq, Dv|1]`.
+        // The gate's row: `[B, Sq, Hq, Dv|1]` in its own `gate.dtype`.
         emit_row(&mut body, "%r_b", &[("%r_Sq", "%r_qi"), (&heads.to_string(), "%r_h")]);
         body.extend(["ld.param.u64 %rd_ptr, [p_gate];".into(), "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into()]);
-        emit_row_address(&mut body, "%rd_gate_row", "%rd_ptr", u64::from(if gate.per_head { 1 } else { dv } * elem_bytes));
+        emit_row_address(&mut body, "%rd_gate_row", "%rd_ptr", u64::from(if gate.per_head { 1 } else { dv } * gate.dtype.element_bytes()));
     }
 
     // Each thread sums some columns over the splits, whose loads for it are under way several at a time. A split of
@@ -2485,7 +2558,7 @@ pub fn emit_decode_merge_ptx_with_facts(
     }
     body.extend([format!("mul.wide.u32 %rd_off, %r_d, {};", width * elem_bytes), "add.u64 %rd_ptr, %rd_out_base, %rd_off;".into()]);
     if let Some(gate) = spec.gate {
-        emit_merge_gate(&mut body, spec.io_dtype, gate, &sums[..width as usize]);
+        emit_decode_gate(&mut body, gate, "%r_d", &sums[..width as usize]);
     }
     match spec.io_dtype {
         _ if !vec4 => emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_a0", spec.io_dtype),
@@ -2971,7 +3044,7 @@ mod plan_only_tests {
             };
             let bb = BandBias { width: band_w as u32, rows: true, heads: true, queries: true, origin_rows: true, bf16: bf16_band };
             let spec = FlashDecodeSpec { target_sm: sm, io_dtype: ReductionIoDType::Bf16, req: base_req, kv_head_major_pages: true, has_spans: true };
-            let opts = FlashDecodeOptions { query_sinks: true, band_bias: Some(bb) };
+            let opts = FlashDecodeOptions { query_sinks: true, band_bias: Some(bb), gate: None };
             let emitted = emit_flash_decode_direct_ptx_with_options(spec, opts, facts)
                 .unwrap_or_else(|e| panic!("emit decode direct band bf16={bf16_band}: {e}"));
             let band_dt = if bf16_band { BufferDType::Bf16 } else { BufferDType::F32 };
@@ -3096,7 +3169,7 @@ mod plan_only_tests {
                 },
                 ..spec
             };
-            let split_opts = FlashDecodeOptions { query_sinks: false, band_bias: Some(bb) };
+            let split_opts = FlashDecodeOptions { query_sinks: false, band_bias: Some(bb), gate: None };
             let split_emitted = emit_flash_decode_split_kv_ptx_with_options(split_spec, split_opts, facts)
                 .unwrap_or_else(|e| panic!("emit decode split band bf16={bf16_band}: {e}"));
             assert_eq!(split_emitted.formal_abi.arg_specs.len(), 9);
@@ -3146,12 +3219,14 @@ mod plan_only_tests {
         };
         let gate_variants = [
             None,
-            Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits() }),
-            Some(Gate { act: GateAct::Sigmoid, per_head: true, keeps_ungated: false, scale: 1.0f32.to_bits() }),
-            Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 0.75f32.to_bits() }),
-            Some(Gate { act: GateAct::Silu, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits() }),
-            Some(Gate { act: GateAct::Softplus, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits() }),
-            Some(Gate { act: GateAct::Softplus2, per_head: true, keeps_ungated: false, scale: 1.25f32.to_bits() }),
+            Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::Bf16 }),
+            Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::F32 }),
+            Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::F16 }),
+            Some(Gate { act: GateAct::Sigmoid, per_head: true, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::Bf16 }),
+            Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 0.75f32.to_bits(), dtype: ReductionIoDType::Bf16 }),
+            Some(Gate { act: GateAct::Silu, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::Bf16 }),
+            Some(Gate { act: GateAct::Softplus, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::F32 }),
+            Some(Gate { act: GateAct::Softplus2, per_head: true, keeps_ungated: false, scale: 1.25f32.to_bits(), dtype: ReductionIoDType::F32 }),
         ];
         let mut seen_names = HashSet::new();
         for gate in gate_variants {
@@ -3165,17 +3240,59 @@ mod plan_only_tests {
                 planned.kernel_name
             );
         }
-        // Unsupported `keeps_ungated` (merge returns 2 outputs only) and nonfinite scales must fail at plan time.
+        // Distinct gate configs and dtypes on DecodeDirect must also never collide and must match emission-free plans.
+        let dir_sym_spec = FlashDecodeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            kv_head_major_pages: false,
+            has_spans: false,
+            req: base_decode_req(AttentionScheduleKind::DecodeDirect, 1),
+        };
+        let mut seen_direct_names = HashSet::new();
+        for gate in gate_variants {
+            let opts = FlashDecodeOptions { gate, ..FlashDecodeOptions::default() };
+            let planned = plan_flash_decode_direct_with_options(dir_sym_spec, opts, facts).unwrap();
+            let emitted = emit_flash_decode_direct_ptx_with_options(dir_sym_spec, opts, facts).unwrap();
+            assert_planned_attention_matches_emitted("decode_direct_gated", &planned, &emitted);
+            assert!(
+                seen_direct_names.insert(planned.kernel_name.clone()),
+                "decode_direct kernel_name collision for gate={gate:?}: {}",
+                planned.kernel_name
+            );
+        }
+        // Unsupported `keeps_ungated` (decode returns 2 outputs only), nonfinite scales, and split-KV gates must fail at plan time.
         for bad_gate in [
-            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: true, scale: 1.0f32.to_bits() },
-            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: f32::NAN.to_bits() },
-            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: f32::INFINITY.to_bits() },
+            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: true, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::Bf16 },
+            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: f32::NAN.to_bits(), dtype: ReductionIoDType::Bf16 },
+            Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: f32::INFINITY.to_bits(), dtype: ReductionIoDType::F32 },
         ] {
             assert!(
                 plan_decode_merge_with_facts(DecodeMergeSpec { gate: Some(bad_gate), ..sym_base }, facts).is_err(),
                 "expected plan_decode_merge_with_facts to reject {bad_gate:?}"
             );
+            assert!(
+                plan_flash_decode_direct_with_options(
+                    dir_sym_spec,
+                    FlashDecodeOptions { gate: Some(bad_gate), ..FlashDecodeOptions::default() },
+                    facts,
+                )
+                .is_err(),
+                "expected plan_flash_decode_direct_with_options to reject {bad_gate:?}"
+            );
         }
+        let split_sym_spec = FlashDecodeSpec {
+            req: base_decode_req(AttentionScheduleKind::DecodeSplitKv, 2),
+            ..dir_sym_spec
+        };
+        assert!(
+            plan_flash_decode_split_kv_with_options(
+                split_sym_spec,
+                FlashDecodeOptions { gate: gate_variants[2], ..FlashDecodeOptions::default() },
+                facts,
+            )
+            .is_err(),
+            "DecodeSplitKv must reject output gate"
+        );
 
         // 2. End-to-end PTX execution comparing gated BF16 BSHD split-decode against BOTH unfused FP32
         //    merge + FP32 gate (rounded once to BF16) AND independent float64 direct softmax + gate.
@@ -3207,8 +3324,9 @@ mod plan_only_tests {
                 kv_lens: &[15],
                 sinks: Sinks::Head,
                 gates: &[
-                    Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits() },
-                    Gate { act: GateAct::Sigmoid, per_head: true, keeps_ungated: false, scale: 1.0f32.to_bits() },
+                    Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::Bf16 },
+                    Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::F32 },
+                    Gate { act: GateAct::Sigmoid, per_head: true, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::F32 },
                 ],
             },
             SplitGateCase {
@@ -3223,9 +3341,9 @@ mod plan_only_tests {
                 kv_lens: &[15, 7],
                 sinks: Sinks::Query,
                 gates: &[
-                    Gate { act: GateAct::Silu, per_head: false, keeps_ungated: false, scale: 0.75f32.to_bits() },
-                    Gate { act: GateAct::Softplus, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits() },
-                    Gate { act: GateAct::Softplus2, per_head: true, keeps_ungated: false, scale: 1.25f32.to_bits() },
+                    Gate { act: GateAct::Silu, per_head: false, keeps_ungated: false, scale: 0.75f32.to_bits(), dtype: ReductionIoDType::Bf16 },
+                    Gate { act: GateAct::Softplus, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::F32 },
+                    Gate { act: GateAct::Softplus2, per_head: true, keeps_ungated: false, scale: 1.25f32.to_bits(), dtype: ReductionIoDType::F32 },
                 ],
             },
         ];
@@ -3430,8 +3548,25 @@ mod plan_only_tests {
             for &gate in gates {
                 let dg = if gate.per_head { 1 } else { d };
                 let gate_bshd: Vec<f32> = (0..batch * sq * hq * dg)
-                    .map(|i| rbf16((((i * 13 + 5) % 17) as f32 - 8.0) * 0.25))
+                    .map(|i| {
+                        let raw = (((i * 13 + 5) % 17) as f32 - 8.0) * 0.25 + 0.0137;
+                        match gate.dtype {
+                            ReductionIoDType::Bf16 => rbf16(raw),
+                            ReductionIoDType::F32 => raw,
+                            ReductionIoDType::F16 => unreachable!(),
+                        }
+                    })
                     .collect();
+                let gate_buf = match gate.dtype {
+                    ReductionIoDType::Bf16 => bf16_bytes(&gate_bshd),
+                    ReductionIoDType::F32 => f32_bytes(&gate_bshd),
+                    ReductionIoDType::F16 => unreachable!(),
+                };
+                let gate_contract = BufferContract {
+                    dtype: io_to_buffer_dtype(gate.dtype),
+                    rank: 4,
+                    dims: [batch as u64, sq as u64, hq as u64, dg as u64, 1],
+                };
                 let gated_spec = DecodeMergeSpec {
                     io_dtype: ReductionIoDType::Bf16,
                     gate: Some(gate),
@@ -3446,7 +3581,7 @@ mod plan_only_tests {
                             BufferContract { dtype: BufferDType::F32, rank: 4, dims: [bh as u64, sq as u64, splits as u64, d as u64, 1] },
                             BufferContract { dtype: BufferDType::F32, rank: 3, dims: [bh as u64, sq as u64, splits as u64, 1, 1] },
                             sink_contract,
-                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, dg as u64, 1] },
+                            gate_contract,
                         ],
                         &[
                             BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [bh as u64, sq as u64, d as u64, 1, 1] },
@@ -3475,13 +3610,92 @@ mod plan_only_tests {
                         split_res.buffers[4].clone(),
                         split_res.buffers[5].clone(),
                         f32_bytes(&sink_vals),
-                        bf16_bytes(&gate_bshd),
+                        gate_buf.clone(),
                         vec![0xAAu8; bh * sq * d * 2],
                         vec![0xAAu8; bh * sq * 4],
                     ],
                 );
                 let got_o = read_bf16s(&gated_res.buffers[4]);
                 let got_lse = read_f32s(&gated_res.buffers[5]);
+
+                // Also execute `DecodeDirect` directly on the same inputs + gate (BF16 Q/K/V + BF16/FP32 gate)
+                // and verify single-rounded FP32 parity against `DecodeMerge` and float64 truth.
+                let direct_spec = FlashDecodeSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    kv_head_major_pages: false,
+                    has_spans: false,
+                    req: AttentionPlanRequest {
+                        kind: AttentionScheduleKind::DecodeDirect,
+                        has_sinks: true,
+                        requested_splits: 1,
+                        ..split_spec.req
+                    },
+                };
+                let direct_opts = FlashDecodeOptions {
+                    query_sinks: matches!(sinks, Sinks::Query),
+                    band_bias: None,
+                    gate: Some(gate),
+                };
+                let direct_k = emit_flash_decode_direct_ptx_with_options(direct_spec, direct_opts, facts).unwrap();
+                let direct_launch = direct_k
+                    .formal_abi
+                    .eval_launch(
+                        sm,
+                        &[
+                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
+                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, kv_cap as u64, hkv as u64, d as u64, 1] },
+                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, kv_cap as u64, hkv as u64, d as u64, 1] },
+                            BufferContract { dtype: BufferDType::S32, rank: 1, dims: [batch as u64, 1, 1, 1, 1] },
+                            sink_contract,
+                            gate_contract,
+                        ],
+                        &[
+                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
+                            BufferContract { dtype: BufferDType::F32, rank: 3, dims: [batch as u64, hq as u64, sq as u64, 1, 1] },
+                        ],
+                        &[
+                            KernelParamBinding::ScalarF32Bits(scale_log2e.to_bits()),
+                            KernelParamBinding::ScalarF32Bits(0),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                let direct_res = run_ptx_grid_3d(
+                    &direct_k.ptx_text,
+                    direct_launch.grid(),
+                    direct_k.threads_per_block,
+                    direct_k.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)),
+                        ("p_k", ParamVal::Buf(1)),
+                        ("p_v", ParamVal::Buf(2)),
+                        ("p_kv_lens", ParamVal::Buf(3)),
+                        ("p_sinks", ParamVal::Buf(4)),
+                        ("p_gate", ParamVal::Buf(5)),
+                        ("p_po", ParamVal::Buf(6)),
+                        ("p_plse", ParamVal::Buf(7)),
+                        ("p_batch", ParamVal::U32(batch as u32)),
+                        ("p_seq_q", ParamVal::U32(sq as u32)),
+                        ("p_kv_stride", ParamVal::U32(kv_cap as u32)),
+                        ("p_max_pages", ParamVal::U32(0)),
+                        ("p_num_pages", ParamVal::U32(batch as u32)),
+                        ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                        ("p_softcap", ParamVal::F32(0.0)),
+                    ],
+                    vec![
+                        bf16_bytes(&q),
+                        bf16_bytes(&k),
+                        bf16_bytes(&v),
+                        s32_bytes(kv_lens),
+                        f32_bytes(&sink_vals),
+                        gate_buf,
+                        vec![0xAAu8; batch * sq * hq * d * 2],
+                        vec![0xAAu8; bh * sq * 4],
+                    ],
+                );
+                let dir_got_o = read_bf16s(&direct_res.buffers[6]);
+                let dir_got_lse = read_f32s(&direct_res.buffers[7]);
                 let gscale_f32 = f32::from_bits(gate.scale);
                 let gscale = f64::from(gscale_f32);
                 let eval_act_f64 = |act: GateAct, x: f64| -> f64 {
@@ -3504,6 +3718,12 @@ mod plan_only_tests {
                                 got_lse[bh_row],
                                 unfused_lse[bh_row]
                             );
+                            assert!(
+                                (dir_got_lse[bh_row] - unfused_lse[bh_row]).abs() <= 1e-4,
+                                "{tag} direct gate={gate:?} b={b} qi={qi} h={h} lse mismatch: {} vs {}",
+                                dir_got_lse[bh_row],
+                                unfused_lse[bh_row]
+                            );
                             for dd in 0..d {
                                 let g_idx = bshd_row * dg + if gate.per_head { 0 } else { dd };
                                 let gx = gate_bshd[g_idx];
@@ -3518,11 +3738,24 @@ mod plan_only_tests {
                                     got_o[bh_row * d + dd],
                                     want_unfused_f32
                                 );
+                                let dir_bits = f32_to_bf16(dir_got_o[bshd_row * d + dd]);
+                                let dir_ulps = bf16_ulp_dist(dir_bits, got_bits);
+                                assert!(
+                                    dir_ulps <= 1,
+                                    "{tag} direct vs merge gate={gate:?} b={b} qi={qi} h={h} d={dd}: direct={} (0x{dir_bits:04x}) merge={} (0x{got_bits:04x}) ulps={dir_ulps}",
+                                    dir_got_o[bshd_row * d + dd],
+                                    got_o[bh_row * d + dd]
+                                );
                                 let want_f64 = f64_o[bshd_row * d + dd] * (gscale * eval_act_f64(gate.act, f64::from(gx)));
                                 let got = f64::from(got_o[bh_row * d + dd]);
                                 assert!(
                                     (got - want_f64).abs() <= 1.5e-2 * want_f64.abs() + 2e-3,
                                     "{tag} gate={gate:?} b={b} qi={qi} h={h} d={dd}: got={got} f64={want_f64}"
+                                );
+                                let dir_got = f64::from(dir_got_o[bshd_row * d + dd]);
+                                assert!(
+                                    (dir_got - want_f64).abs() <= 1.5e-2 * want_f64.abs() + 2e-3,
+                                    "{tag} direct gate={gate:?} b={b} qi={qi} h={h} d={dd}: got={dir_got} f64={want_f64}"
                                 );
                             }
                         }
@@ -3554,7 +3787,7 @@ mod plan_only_tests {
                 heads: 1,
                 sinks: None,
                 carried: None,
-                gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits() }),
+                gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, keeps_ungated: false, scale: 1.0f32.to_bits(), dtype: ReductionIoDType::F32 }),
                 accurate: false,
                 uses_pdl: false,
             },
@@ -3568,7 +3801,7 @@ mod plan_only_tests {
                 &[
                     BufferContract { dtype: BufferDType::F32, rank: 4, dims: [1, 1, 1, 4, 1] },
                     BufferContract { dtype: BufferDType::F32, rank: 3, dims: [1, 1, 1, 1, 1] },
-                    BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 1, 1, 4, 1] },
+                    BufferContract { dtype: BufferDType::F32, rank: 4, dims: [1, 1, 1, 4, 1] },
                 ],
                 &[
                     BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [1, 1, 4, 1, 1] },
@@ -3595,7 +3828,7 @@ mod plan_only_tests {
             vec![
                 f32_bytes(&[o_val; 4]),
                 f32_bytes(&[0.0f32]),
-                bf16_bytes(&[g_val; 4]),
+                f32_bytes(&[g_val; 4]),
                 vec![0xAAu8; 8],
                 vec![0xAAu8; 4],
             ],
@@ -3604,8 +3837,118 @@ mod plan_only_tests {
             assert_eq!(
                 f32_to_bf16(got),
                 single_round_bits,
-                "col {col}: gated decode_merge must round once in FP32 (0x{single_round_bits:04x}), not pre-round O (0x{pre_round_o_bits:04x})"
+                "col {col}: gated decode_merge (FP32 gate -> BF16 out) must round once in FP32 (0x{single_round_bits:04x}), not pre-round O (0x{pre_round_o_bits:04x})"
             );
+        }
+
+        // 4. Directed single-rounding witness on BF16 `DecodeDirect` with an FP32 gate (both striped `D=8`
+        //    and non-striped scalar `D=12`): `V[0] = 1.0`, `V[1] = 1.0 + 1/128` (`rbf16` exact) with equal
+        //    softmax weights yields exact FP32 `O_u = 1.0 + 1/256` (`rbf16(O_u) = 1.0`, round-to-even!).
+        //    With `gate = 1.0` (`sigmoid(1.0) = 0.7310586`), `rbf16(O_u * sigmoid(1.0)) = 0.734375` (`0x3f3c`)
+        //    whereas gating pre-rounded `rbf16(O_u) = 1.0` gives `0.73046875` (`0x3f3b`).
+        let d_o_f32 = 1.0f32 + 1.0f32 / 256.0f32;
+        let d_sig_f32 = eval_act_f32(GateAct::Sigmoid, 1.0f32);
+        let d_single = f32_to_bf16(d_o_f32 * d_sig_f32);
+        let d_preround = f32_to_bf16(rbf16(d_o_f32) * d_sig_f32);
+        assert_eq!(d_single, f32_to_bf16(0.734375), "single-round witness");
+        assert_eq!(d_preround, f32_to_bf16(0.73046875), "pre-rounded witness");
+        assert_ne!(d_single, d_preround);
+        let v_hi = 1.0f32 + 1.0f32 / 128.0f32;
+        for d_case in [8usize, 12usize] {
+            let direct_dir_spec = FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                kv_head_major_pages: false,
+                has_spans: false,
+                req: AttentionPlanRequest {
+                    kind: AttentionScheduleKind::DecodeDirect,
+                    dtype: MmaDType::Bf16,
+                    batch: 1,
+                    seq_q: 1,
+                    seq_kv: 2,
+                    num_q_heads: 1,
+                    num_kv_heads: 1,
+                    head_dim: d_case as u32,
+                    value_dim: d_case as u32,
+                    mask: AttentionMask::Full,
+                    requested_splits: 1,
+                    ..base_decode_req(AttentionScheduleKind::DecodeDirect, 1)
+                },
+            };
+            let direct_dir_opts = FlashDecodeOptions {
+                query_sinks: false,
+                band_bias: None,
+                gate: Some(Gate {
+                    act: GateAct::Sigmoid,
+                    per_head: false,
+                    keeps_ungated: false,
+                    scale: 1.0f32.to_bits(),
+                    dtype: ReductionIoDType::F32,
+                }),
+            };
+            let dd_k = emit_flash_decode_direct_ptx_with_options(direct_dir_spec, direct_dir_opts, facts).unwrap();
+            let dd_launch = dd_k
+                .formal_abi
+                .eval_launch(
+                    sm,
+                    &[
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 1, 1, d_case as u64, 1] },
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 2, 1, d_case as u64, 1] },
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 2, 1, d_case as u64, 1] },
+                        BufferContract { dtype: BufferDType::S32, rank: 1, dims: [1, 1, 1, 1, 1] },
+                        BufferContract { dtype: BufferDType::F32, rank: 4, dims: [1, 1, 1, d_case as u64, 1] },
+                    ],
+                    &[
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 1, 1, d_case as u64, 1] },
+                        BufferContract { dtype: BufferDType::F32, rank: 3, dims: [1, 1, 1, 1, 1] },
+                    ],
+                    &[
+                        KernelParamBinding::ScalarF32Bits(0.0f32.to_bits()),
+                        KernelParamBinding::ScalarF32Bits(0),
+                    ],
+                    None,
+                )
+                .unwrap();
+            let mut v_two = vec![1.0f32; d_case];
+            v_two.extend(std::iter::repeat_n(v_hi, d_case));
+            let dd_res = run_ptx_grid_3d(
+                &dd_k.ptx_text,
+                dd_launch.grid(),
+                dd_k.threads_per_block,
+                dd_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_kv_lens", ParamVal::Buf(3)),
+                    ("p_gate", ParamVal::Buf(4)),
+                    ("p_po", ParamVal::Buf(5)),
+                    ("p_plse", ParamVal::Buf(6)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(1)),
+                    ("p_kv_stride", ParamVal::U32(2)),
+                    ("p_max_pages", ParamVal::U32(0)),
+                    ("p_num_pages", ParamVal::U32(1)),
+                    ("p_scale_log2e", ParamVal::F32(0.0)),
+                    ("p_softcap", ParamVal::F32(0.0)),
+                ],
+                vec![
+                    bf16_bytes(&vec![0.0f32; d_case]),
+                    bf16_bytes(&vec![0.0f32; 2 * d_case]),
+                    bf16_bytes(&v_two),
+                    s32_bytes(&[2]),
+                    f32_bytes(&vec![1.0f32; d_case]),
+                    vec![0xAAu8; d_case * 2],
+                    vec![0xAAu8; 4],
+                ],
+            );
+            for (col, got) in read_bf16s(&dd_res.buffers[5]).into_iter().enumerate() {
+                assert_eq!(
+                    f32_to_bf16(got),
+                    d_single,
+                    "d={d_case} col {col}: BF16 DecodeDirect with FP32 gate must round once in FP32 (0x{d_single:04x}=0.734375), not pre-round O (0x{d_preround:04x}=0.73046875)"
+                );
+            }
         }
     }
 }

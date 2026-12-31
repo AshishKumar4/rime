@@ -1362,9 +1362,9 @@ pub fn plan_attention_with_facts(
         || spec.direction == AttentionDirection::BackwardDq && (surface.dq_only || surface.delta)
         // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
         || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
-        // The gate's, the query prologue's and the pullback's loads and stores are of 16-bit elements; a delta call's of
-        // 16-bit elements or fp32 words, as a plan of a delta call has them (`plan::makes_take`).
-        || !passes_take(spec.dtype) && (surface.gate.is_some() || surface.query_prologue.is_some() || surface.rope_pullback.is_some())
+        // The query prologue's and pullback's loads and stores are of 16-bit elements; gates carry their own
+        // `bf16`/`f16`/`f32` dtype independently, and a delta call reads 16-bit elements or fp32 words (`deltas_take`).
+        || !passes_take(spec.dtype) && (surface.query_prologue.is_some() || surface.rope_pullback.is_some())
         || surface.delta && !deltas_take(spec.dtype)
         // An output gradient in fp32 is a backward's beside 16-bit operands, whose products take its halves.
         || surface.split_grads && (forward || !passes_take(spec.dtype))
@@ -1730,9 +1730,14 @@ fn build_attention_formal_abi(
         });
         2
     };
-    // The gate, after the values: of each output column, or one a head (`Gate::per_head`).
-    let gate = surface.gate.map(|gate| {
-        args.push(rows_like(in_mask, q, Dim::Fixed(u64::from(if gate.per_head { 1 } else { spec.value_dim })), Some(q)));
+    // Prefill places the gate right after values; cached decode (`surface.cache.is_some()`) places it after sinks and
+    // carried state (last before any prologue), matching `rime.attention_decode_direct`. Its dtype is independent of `Q`.
+    let gate_spec = |gate: surface::Gate| {
+        let g_mask = dtype_bit(crate::codegen::rows::primitives::io_to_buffer_dtype(gate.dtype));
+        rows_like(g_mask, q, Dim::Fixed(u64::from(if gate.per_head { 1 } else { spec.value_dim })), None)
+    };
+    let gate_after_values = surface.gate.filter(|_| surface.cache.is_none()).map(|gate| {
+        args.push(gate_spec(gate));
         (args.len() - 1) as u8
     });
     // Statistics of each query and head: `[BH, Sq]`, or `[B, Hq, Sq]`.
@@ -1821,12 +1826,12 @@ fn build_attention_formal_abi(
                 rows_like(f32_mask, k, Dim::Fixed(spec.value_dim.into()), None),
             ]);
         }
-        // A gated delta call's output gradient through the gate, of the type it came in (`grads`), and the gate's.
+        // A gated delta call's output gradient through the gate, of the type it came in (`grads`), and the gate's own.
         if let Some(gate) = surface.gate {
             roles.extend([Role::DeviceRet(rets.len() as u8), Role::DeviceRet(rets.len() as u8 + 1)]);
             rets.extend([
                 rows_like(grads.0, q, Dim::Fixed(spec.value_dim.into()), grads.1),
-                rows_like(in_mask, q, Dim::Fixed(u64::from(if gate.per_head { 1 } else { spec.value_dim })), Some(q)),
+                gate_spec(gate),
             ]);
         }
         // A call that takes turns (`bwd::takes_turns`): its turns, a word a head and tile of queries, and a deterministic
@@ -1863,9 +1868,11 @@ fn build_attention_formal_abi(
         Some(pages) => Dim::MulDivArgDim { arg: table, dim: 1, mul: pages.size as u16, div: 1 },
         None => Dim::EqArgDim { arg: k, dim: 1 },
     };
-    if let Some(gate) = gate {
-        roles.push(Role::DeviceArg(gate));
-    }
+    let gate_role_idx = surface.gate.map(|_| {
+        let idx = roles.len();
+        roles.push(Role::DeviceArg(gate_after_values.unwrap_or(0)));
+        idx
+    });
     // The spans' bounds before a cache's lengths: an audit's bounds `[start, end)` lead the integer operands.
     let mut extra = Vec::new();
     if let Some(spans) = surface.spans {
@@ -2013,7 +2020,16 @@ fn build_attention_formal_abi(
             }
         }
     }
-    for operand in places.into_iter().chain(initial).chain(prologue) {
+    for operand in places.into_iter().chain(initial) {
+        roles.push(Role::DeviceArg(args.len() as u8));
+        args.push(operand);
+    }
+    if let (Some(gate), Some(role_idx)) = (surface.gate.filter(|_| surface.cache.is_some()), gate_role_idx) {
+        let gate_arg = args.len() as u8;
+        args.push(gate_spec(gate));
+        roles[role_idx] = Role::DeviceArg(gate_arg);
+    }
+    for operand in prologue {
         roles.push(Role::DeviceArg(args.len() as u8));
         args.push(operand);
     }

@@ -104,8 +104,8 @@ pub struct Stage4AttentionPlan {
     /// A merge's: the rows' sinks and carried state it folds (`DecodeMergeSpec`).
     pub merge_sinks: Option<Sinks>,
     pub merge_carried: Option<Carried>,
-    /// A merge's gate of its output.
-    pub merge_gate: Option<Gate>,
+    /// Output gate (`DecodeDirect` or `DecodeMerge`) with its own `dtype` (`bf16`/`f16`/`f32`).
+    pub gate: Option<Gate>,
 }
 
 impl Stage4AttentionPlan {
@@ -155,6 +155,7 @@ impl Stage4AttentionPlan {
         let opts = FlashDecodeOptions {
             query_sinks: self.query_sinks,
             band_bias: self.band_bias,
+            gate: if matches!(self.kind, Stage4AttentionKind::DecodeDirect) { self.gate } else { None },
         };
         let spec = match self.kind {
             Stage4AttentionKind::DecodeSplitKv => Stage4AttentionSpec::SplitKv(
@@ -175,7 +176,7 @@ impl Stage4AttentionPlan {
                 heads: self.num_q_heads,
                 sinks: self.merge_sinks,
                 carried: self.merge_carried,
-                gate: self.merge_gate,
+                gate: self.gate,
                 accurate: self.accurate,
                 uses_pdl: self.uses_pdl,
             }),
@@ -249,8 +250,8 @@ impl Stage4AttentionPlan {
                     // Heads lay out the states it folds, whole groups of the rows; without any, one stands for all.
                     || self.num_q_heads == 0
                     || !self.batch.is_multiple_of(self.num_q_heads)
-                    || self.num_q_heads != 1 && self.merge_sinks.is_none() && self.merge_carried.is_none() && self.merge_gate.is_none()
-                    || self.merge_gate.is_some_and(|g| g.keeps_ungated || !f32::from_bits(g.scale).is_finite())
+                    || self.num_q_heads != 1 && self.merge_sinks.is_none() && self.merge_carried.is_none() && self.gate.is_none()
+                    || self.gate.is_some_and(|g| g.keeps_ungated || !f32::from_bits(g.scale).is_finite())
                 {
                     return Err(XlaError::Wire(
                         "DecodeMerge plan carries unsupported decode/QSA-only fields".into(),
@@ -258,17 +259,18 @@ impl Stage4AttentionPlan {
                 }
                 Ok(())
             }
-            _ if self.merge_sinks.is_some() || self.merge_carried.is_some() || self.merge_gate.is_some() => {
-                Err(XlaError::Wire("only a DecodeMerge plan folds sinks, a carried state and a gate".into()))
+            _ if self.merge_sinks.is_some() || self.merge_carried.is_some() => {
+                Err(XlaError::Wire("only a DecodeMerge plan folds merge sinks or carried state".into()))
             }
             Stage4AttentionKind::DecodeSplitKv => {
                 if self.has_doc_ids
                     || self.query_sinks
+                    || self.gate.is_some()
                     || self.band_bias.is_some_and(|b| b.width == 0)
                     || (self.kv_head_major_pages && self.page_size == 0)
                 {
                     return Err(XlaError::Wire(
-                        "DecodeSplitKv plan carries invalid doc_ids, page layout, or requested_splits".into(),
+                        "DecodeSplitKv plan carries invalid doc_ids, gate, page layout, or requested_splits".into(),
                     ));
                 }
                 validate_attention_scale_softcap_bits(
@@ -281,11 +283,12 @@ impl Stage4AttentionPlan {
                 if self.has_doc_ids
                     || (self.query_sinks && !self.has_sinks)
                     || self.band_bias.is_some_and(|b| b.width == 0)
+                    || self.gate.is_some_and(|g| g.keeps_ungated || !f32::from_bits(g.scale).is_finite())
                     || self.requested_splits != 1
                     || (self.kv_head_major_pages && self.page_size == 0)
                 {
                     return Err(XlaError::Wire(
-                        "DecodeDirect plan requires has_doc_ids=false, requested_splits=1, and page_size>0 when kv_head_major_pages=true".into(),
+                        "DecodeDirect plan requires has_doc_ids=false, valid gate, requested_splits=1, and page_size>0 when kv_head_major_pages=true".into(),
                     ));
                 }
                 validate_attention_scale_softcap_bits(
@@ -341,19 +344,24 @@ impl Stage4AttentionPlan {
         let trailer = u8::from(self.kv_head_major_pages)
             | (sinks << 1)
             | (carried << 3)
-            | (u8::from(self.merge_gate.is_some()) << 5)
+            | (u8::from(self.gate.is_some()) << 5)
             | (u8::from(self.has_spans) << 6)
             | (u8::from(has_decode_ext) << 7);
         if trailer != 0 {
             out.push(trailer);
         }
-        if let Some(gate) = self.merge_gate {
+        if let Some(gate) = self.gate {
+            let dt_bits: u8 = match gate.dtype {
+                ReductionIoDType::Bf16 => 0,
+                ReductionIoDType::F16 => 1,
+                ReductionIoDType::F32 => 2,
+            };
             out.push(match gate.act {
                 GateAct::Sigmoid => 1,
                 GateAct::Silu => 2,
                 GateAct::Softplus => 3,
                 GateAct::Softplus2 => 4,
-            } | (u8::from(gate.per_head) << 4));
+            } | (u8::from(gate.per_head) << 4) | (dt_bits << 5));
             write_wire(&mut out, &gate.scale)?;
         }
         if has_decode_ext {
@@ -412,13 +420,15 @@ impl Stage4AttentionPlan {
             2 => Some(Carried { values: true }),
             v => return Err(XlaError::Wire(format!("unknown merge carried state {v}"))),
         };
-        let merge_gate = if trailer & 32 != 0 {
+        let gate = if trailer & 32 != 0 {
             let v = cur.read_u8()?;
-            if v >> 5 != 0 || !(1..=4).contains(&(v & 15)) {
-                return Err(XlaError::Wire(format!("unknown merge gate {v}")));
+            let dt_bits = (v >> 5) & 3;
+            if v >> 7 != 0 || !(1..=4).contains(&(v & 15)) || dt_bits > 2 {
+                return Err(XlaError::Wire(format!("unknown decode gate {v}")));
             }
             let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
-            Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: false, scale: cur.read_u32()? })
+            let dtype = [ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::F32][usize::from(dt_bits)];
+            Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: false, scale: cur.read_u32()?, dtype })
         } else {
             None
         };
@@ -449,11 +459,33 @@ impl Stage4AttentionPlan {
             target_sm, kind, io_dtype, batch, seq_q, seq_kv, num_q_heads, num_kv_heads, head_dim, value_dim,
             page_size, kv_head_major_pages, has_spans, mask, softcap, has_sinks, query_sinks, band_bias,
             has_doc_ids, accurate, uses_pdl, requested_block_kv, requested_splits, scale_log2e_bits,
-            softcap_val_bits, max_smem_bytes, sm_count, merge_sinks, merge_carried, merge_gate,
+            softcap_val_bits, max_smem_bytes, sm_count, merge_sinks, merge_carried, gate,
         };
         plan.validate_kind_fields()?;
         Ok(plan)
     }
+}
+
+fn parse_decode_gate_attrs(
+    attrs: &mut AttrMap<'_>,
+    composite: &str,
+) -> Result<Result<(Option<GateAct>, Option<f32>), String>, XlaError> {
+    let act = match attrs.take_str("gate")? {
+        None => None,
+        Some("sigmoid") => Some(GateAct::Sigmoid),
+        Some("silu") => Some(GateAct::Silu),
+        Some("softplus") => Some(GateAct::Softplus),
+        Some("softplus2") => Some(GateAct::Softplus2),
+        Some(other) => return Ok(Err(format!("{composite}: unsupported gate {other:?}"))),
+    };
+    let scale = attrs.take_opt_f32("output_scale")?;
+    if act.is_none() && scale.is_some() {
+        return Ok(Err(format!("{composite}: output_scale describes a gate: set gate")));
+    }
+    if scale.is_some_and(|s| !s.is_finite()) {
+        return Ok(Err(format!("{composite}: output_scale must be finite")));
+    }
+    Ok(Ok((act, scale)))
 }
 
 fn build_attention_plan(
@@ -551,6 +583,13 @@ fn build_attention_plan(
             }
             if let Some(values) = attrs.take_str("values")?.filter(|values| *values != "value") {
                 return Ok(Err(format!("{}: the vector decode kernels read values of their own, not {values:?}", req.composite_name)));
+            }
+            let (gate_act, gate_scale) = match parse_decode_gate_attrs(&mut attrs, &req.composite_name)? {
+                Ok(parsed) => parsed,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if !is_direct && gate_act.is_some() {
+                return Ok(Err(format!("{}: a split call's gate goes to its merge", req.composite_name)));
             }
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
@@ -667,6 +706,35 @@ fn build_attention_plan(
                 None
             };
 
+            let gate = if let Some(act) = gate_act {
+                let gate_at = kv_lens_at
+                    + 1
+                    + usize::from(page_size > 0)
+                    + 2 * usize::from(has_band_bias)
+                    + usize::from(has_sinks);
+                let Some(gate_op) = req.operands.get(gate_at) else {
+                    return Ok(Err(format!(
+                        "{}: gated direct decode requires gate operand at index {gate_at}",
+                        req.composite_name
+                    )));
+                };
+                let Some(gate_dtype) = wire_dtype_to_io_dtype(gate_op.dtype) else {
+                    return Ok(Err(format!(
+                        "{}: unsupported gate dtype {:?}",
+                        req.composite_name, gate_op.dtype
+                    )));
+                };
+                Some(Gate {
+                    act,
+                    per_head: value_dim != 1 && gate_op.dims.last() == Some(&1),
+                    scale: gate_scale.unwrap_or(1.0).to_bits(),
+                    keeps_ungated: false,
+                    dtype: gate_dtype,
+                })
+            } else {
+                None
+            };
+
             Stage4AttentionPlan {
                 target_sm,
                 kind: if is_direct { Stage4AttentionKind::DecodeDirect } else { Stage4AttentionKind::DecodeSplitKv },
@@ -674,7 +742,7 @@ fn build_attention_plan(
                 kv_head_major_pages, has_spans, mask, softcap, has_sinks, query_sinks, band_bias,
                 has_doc_ids: false, accurate, uses_pdl, requested_block_kv, requested_splits, scale_log2e_bits,
                 softcap_val_bits, max_smem_bytes: req.target.smem_per_block_optin, sm_count: req.target.sm_count,
-                merge_sinks: None, merge_carried: None, merge_gate: None,
+                merge_sinks: None, merge_carried: None, gate,
             }
         }
         COMPOSITE_ATTENTION_DECODE_MERGE => {
@@ -692,22 +760,11 @@ fn build_attention_plan(
                 Some("carried_values") => Some(Carried { values: true }),
                 Some(other) => return Ok(Err(format!("unsupported merge initial state {other:?}"))),
             };
-            // Then the gate of its output (`gate`, `output_scale`): `[B, Sq, Hq, Dv]` or one a head, in the output's type.
-            let act = match attrs.take_str("gate")? {
-                None => None,
-                Some("sigmoid") => Some(GateAct::Sigmoid),
-                Some("silu") => Some(GateAct::Silu),
-                Some("softplus") => Some(GateAct::Softplus),
-                Some("softplus2") => Some(GateAct::Softplus2),
-                Some(other) => return Ok(Err(format!("unsupported merge gate {other:?}"))),
+            // Then the gate of its output (`gate`, `output_scale`): `[B, Sq, Hq, Dv]` or one a head, in its own dtype.
+            let (act, scale) = match parse_decode_gate_attrs(&mut attrs, &req.composite_name)? {
+                Ok(parsed) => parsed,
+                Err(reason) => return Ok(Err(reason)),
             };
-            let scale = attrs.take_opt_f32("output_scale")?;
-            if act.is_none() && scale.is_some() {
-                return Ok(Err("rime.attention_decode_merge output_scale describes a gate: set gate".into()));
-            }
-            if scale.is_some_and(|s| !s.is_finite()) {
-                return Ok(Err("rime.attention_decode_merge output_scale must be finite".into()));
-            }
             let states = 2 + usize::from(merge_sinks.is_some()) + merge_carried.map_or(0, |carried| 2 + usize::from(carried.values));
             let count = states + usize::from(act.is_some());
             if req.operands.len() != count || (!results_optional && req.results.len() != 2) {
@@ -724,12 +781,24 @@ fn build_attention_plan(
                 (None, None) if act.is_some() => req.operands[2].dims.get(2).copied(),
                 (None, None) => Some(1),
             };
-            let merge_gate = act.map(|act| Gate {
-                act,
-                per_head: req.operands[states].dims.last() == Some(&1) && req.operands[0].dims.last() != Some(&1),
-                scale: scale.unwrap_or(1.0).to_bits(),
-                keeps_ungated: false,
-            });
+            let gate = match act {
+                None => None,
+                Some(act) => {
+                    let Some(gate_dtype) = wire_dtype_to_io_dtype(req.operands[states].dtype) else {
+                        return Ok(Err(format!(
+                            "unsupported decode merge gate dtype {:?}",
+                            req.operands[states].dtype
+                        )));
+                    };
+                    Some(Gate {
+                        act,
+                        per_head: req.operands[states].dims.last() == Some(&1) && req.operands[0].dims.last() != Some(&1),
+                        scale: scale.unwrap_or(1.0).to_bits(),
+                        keeps_ungated: false,
+                        dtype: gate_dtype,
+                    })
+                }
+            };
             let Some(heads) = heads_raw.and_then(|h| u32::try_from(h).ok()).filter(|&h| h > 0) else {
                 return Ok(Err("decode merge sinks or carried state hold no heads".into()));
             };
@@ -794,7 +863,7 @@ fn build_attention_plan(
                 sm_count: req.target.sm_count,
                 merge_sinks,
                 merge_carried,
-                merge_gate,
+                gate,
             }
         }
         other => {
@@ -1205,7 +1274,7 @@ mod tests {
                 sm_count: 0,
                 merge_sinks: None,
                 merge_carried: None,
-                merge_gate: None,
+                gate: None,
             }
             .to_plan_request(),
             kv_head_major_pages: false,
@@ -1958,11 +2027,124 @@ mod tests {
         let compiled_band = compile_one(band_plan.backend_config, band_plan.output_aliases, &band_req);
         assert_eq!(compiled_band.launches.len(), 1);
 
-        // Vector `Stage4AttentionPlan` wire round-trip with `BandBias` + `QuerySinks` remains intact.
+        // Vector `Stage4AttentionPlan` wire round-trip with `BandBias` + `QuerySinks` + FP32 `Gate` remains intact.
         let vec_band = Stage4AttentionPlan {
             band_bias: Some(BandBias { width: 1024, rows: true, heads: true, queries: true, origin_rows: true, bf16: true }),
+            gate: Some(Gate {
+                act: GateAct::Sigmoid,
+                per_head: false,
+                scale: 1.0f32.to_bits(),
+                keeps_ungated: false,
+                dtype: ReductionIoDType::F32,
+            }),
             ..dec
         };
         assert_eq!(Stage4AttentionPlan::decode(&vec_band.encode().unwrap()).unwrap(), vec_band);
+
+        // End-to-end mixed-dtype FP32 gate with BF16 Q/K/V across:
+        // 1. Vector `RXA4` `rime.attention_decode_direct` (`GQA=2, Sq=1`, `prefers_vector_decode = true`),
+        // 2. Tensor-core `RXF4` `rime.attention_decode_direct` (`GQA=8, Sq=1`, gate LAST after sinks + carried),
+        // 3. `rime.attention_decode_merge` (BF16 output + FP32 gate),
+        // matching both full plan and `results_optional = true` probe verdicts.
+        let rx_a4_gated = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 1, 4, 128], false),
+                tensor(Dtype::Bf16, &[2, 64, 2, 128], false),
+                tensor(Dtype::Bf16, &[2, 64, 2, 128], false),
+                tensor(Dtype::S32, &[2], false),
+                tensor(Dtype::F32, &[4], false),
+                tensor(Dtype::F32, &[2, 1, 4, 128], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[2, 1, 4, 128], false), tensor(Dtype::F32, &[2, 4, 1], false)],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("sinks".into(), AttrValue::Str("head".into())),
+                ("gate".into(), AttrValue::Str("sigmoid".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(a4_plan) = plan_region(&rx_a4_gated).unwrap() else {
+            panic!("expected BF16 Q/K/V + FP32 gate RXA4 direct decode accepted");
+        };
+        assert_eq!(&a4_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
+        let a4_dec = Stage4AttentionPlan::decode(&a4_plan.backend_config).unwrap();
+        assert_eq!(a4_dec.gate.map(|g| g.dtype), Some(ReductionIoDType::F32));
+        assert_eq!(a4_dec.encode().unwrap(), a4_plan.backend_config);
+        assert_eq!(compile_one(a4_plan.backend_config, a4_plan.output_aliases, &rx_a4_gated).launches.len(), 1);
+        let a4_probe = crate::stage4_families::plan_stage4_decode_qsa_detailed(
+            &RegionPlanRequest { results: Vec::new(), ..rx_a4_gated },
+            true,
+        )
+        .unwrap();
+        assert!(matches!(a4_probe.outcome, PlanOutcome::Accepted(_)));
+
+        let rx_f4_gated = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 1, 16, 128], false),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
+                tensor(Dtype::S32, &[2], false),
+                tensor(Dtype::F32, &[16], false),
+                tensor(Dtype::F32, &[2, 16, 1], false),
+                tensor(Dtype::F32, &[2, 16, 1], false),
+                tensor(Dtype::F32, &[2, 1, 16, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 128], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[2, 1, 16, 128], false), tensor(Dtype::F32, &[2, 16, 1], false)],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("sinks".into(), AttrValue::Str("head".into())),
+                ("initial".into(), AttrValue::Str("carried_values".into())),
+                ("gate".into(), AttrValue::Str("sigmoid".into())),
+                ("output_scale".into(), AttrValue::F64(0.5)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(f4_plan) = plan_region(&rx_f4_gated).unwrap() else {
+            panic!("expected BF16 Q/K/V + FP32 gate + carried RXF4 direct decode accepted");
+        };
+        assert_eq!(&f4_plan.backend_config[..4], crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN);
+        let f4_dec = crate::stage4_families::Stage4FamilyPlan::decode(&f4_plan.backend_config).unwrap();
+        assert_eq!(f4_dec.encode(), f4_plan.backend_config);
+        assert_eq!(compile_one(f4_plan.backend_config, f4_plan.output_aliases, &rx_f4_gated).launches.len(), 1);
+        let f4_probe = crate::stage4_families::plan_stage4_decode_qsa_detailed(
+            &RegionPlanRequest { results: Vec::new(), ..rx_f4_gated },
+            true,
+        )
+        .unwrap();
+        assert!(matches!(f4_probe.outcome, PlanOutcome::Accepted(_)));
+
+        let merge_f32_gate = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F32, &[32, 1, 4, 128], false),
+                tensor(Dtype::F32, &[32, 1, 4], false),
+                tensor(Dtype::F32, &[16], false),
+                tensor(Dtype::F32, &[2, 1, 16, 128], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[32, 1, 128], false), tensor(Dtype::F32, &[32, 1], false)],
+            attrs: vec![
+                ("sinks".into(), AttrValue::Str("head".into())),
+                ("gate".into(), AttrValue::Str("sigmoid".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(m_plan) = plan_region(&merge_f32_gate).unwrap() else {
+            panic!("expected BF16 output + FP32 gate decode_merge accepted");
+        };
+        let m_dec = Stage4AttentionPlan::decode(&m_plan.backend_config).unwrap();
+        assert_eq!(m_dec.io_dtype, ReductionIoDType::Bf16);
+        assert_eq!(m_dec.gate.map(|g| g.dtype), Some(ReductionIoDType::F32));
+        assert_eq!(compile_one(m_plan.backend_config, m_plan.output_aliases, &merge_f32_gate).launches.len(), 1);
     }
 }

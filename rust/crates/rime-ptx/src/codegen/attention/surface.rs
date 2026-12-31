@@ -7,6 +7,7 @@
 //! the least start of its rows to their greatest end; a backward walks the query tiles whose rows' intervals meet its keys.
 
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::tma::TileRows;
 
 use super::{AttentionCodegenSpec, AttentionDirection};
@@ -268,16 +269,18 @@ pub enum GateAct {
     Softplus2,
 }
 
-/// The output's gate (a forward, or a split call's merge): `O = scale · act(gate) · O_u` in `f32`, rounded once to the
-/// output's type, the gate in the queries' type `[B, S, Hq, Dv]`, or one a head (`[B, S, Hq, 1]`, `per_head`), its
-/// activation `act`; `scale` holds the bits of the `f32` scale. With `keeps_ungated`, the forward also returns `O_u` in the
-/// output's type, after its other results, which the backward's delta call takes.
+/// The output's gate (a forward, direct decode, or split merge): `O = scale · act(f32(gate)) · O_u` in `f32`, rounded
+/// once to the output's type, the gate in its own `dtype` (`bf16`, `f16` or `f32`, independent of Q/K/V) laid out as
+/// `[B, S, Hq, Dv]` or one per head (`[B, S, Hq, 1]`, `per_head`), its activation `act`; `scale` holds the bits of the
+/// `f32` scale. With `keeps_ungated`, the forward also returns `O_u` in the output's type, after its other results, which
+/// the backward's delta call takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Gate {
     pub act: GateAct,
     pub per_head: bool,
     pub scale: u32,
     pub keeps_ungated: bool,
+    pub dtype: ReductionIoDType,
 }
 
 /// Rotary position embedding of a head's `rotary_dim` channels, the leading ones or, `trailing`, those ending the head,
@@ -3753,9 +3756,10 @@ pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
     }
 }
 
-/// Emits `%f_gx`, the gate's element in the word `word` of two in the queries' type: its low half where `!high`.
-pub(super) fn emit_gate_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, word: &str, high: bool) {
-    if spec.dtype == crate::codegen::ir::MmaDType::F16 {
+/// Emits `%f_gx`, a 16-bit gate element (`Bf16` or `F16`) in the word `word` of two: its low half where `!high`.
+pub(super) fn emit_gate_element(body: &mut Vec<String>, dtype: ReductionIoDType, word: &str, high: bool) {
+    debug_assert!(matches!(dtype, ReductionIoDType::Bf16 | ReductionIoDType::F16));
+    if dtype == ReductionIoDType::F16 {
         body.extend([format!("mov.b32 {{%h_glo, %h_ghi}}, {word};"), format!("cvt.f32.f16 %f_gx, {};", if high { "%h_ghi" } else { "%h_glo" })]);
     } else if high {
         body.extend([format!("and.b32 %r_gcv, {word}, 0xFFFF0000;"), "mov.b32 %f_gx, %r_gcv;".into()]);
@@ -3768,7 +3772,7 @@ pub(super) fn emit_gate_element(body: &mut Vec<String>, spec: &AttentionCodegenS
 /// the gate (`%rd_ou_row`, rows of `out_row_bytes`).
 pub(super) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &QueryRow, out_row_bytes: u32) {
     let Some(gate) = spec.surface.gate else { return };
-    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let elem = gate.dtype.element_bytes();
     let width = if gate.per_head { 1 } else { spec.value_dim };
     body.extend(["ld.param.u64 %rd_gate_at, [ptr_gate];".into(), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
     emit_row_address(body, spec, Side::Query, "%rd_gate_row", "%rd_gate_at", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * width);
@@ -3783,10 +3787,10 @@ pub(super) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 }
 
 /// Gates the output's `regs` of columns from `col` on (`col_reg` a register holding it, else the immediate `col`), each by
-/// `scale · act(gate)`, the gate's row at `%rd_gate_row` (`emit_gate_rows`), its loads under `pred`.
+/// `scale · act(f32(gate))`, the gate's row at `%rd_gate_row` (`emit_gate_rows`) in `gate.dtype`, its loads under `pred`.
 pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
     let Some(gate) = spec.surface.gate else { return };
-    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let elem = gate.dtype.element_bytes();
     let scale = f32::from_bits(gate.scale);
     let scaled = |body: &mut Vec<String>| {
         emit_gate_act(body, gate.act, false);
@@ -3795,8 +3799,12 @@ pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSp
         }
     };
     if gate.per_head {
-        body.extend(["mov.b32 %r_gw, 0;".into(), format!("{pred}ld.global.b16 %h_glo, [%rd_gate_row];"), "mov.b32 %r_gw, {%h_glo, %h_glo};".into()]);
-        emit_gate_element(body, spec, "%r_gw", false);
+        if gate.dtype == ReductionIoDType::F32 {
+            body.extend(["mov.f32 %f_gx, 0f00000000;".into(), format!("{pred}ld.global.f32 %f_gx, [%rd_gate_row];")]);
+        } else {
+            body.extend(["mov.b16 %h_glo, 0;".into(), format!("{pred}ld.global.b16 %h_glo, [%rd_gate_row];"), "mov.b32 %r_gw, {%h_glo, %h_glo};".into()]);
+            emit_gate_element(body, gate.dtype, "%r_gw", false);
+        }
         scaled(body);
         for reg in regs {
             body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
@@ -3807,8 +3815,32 @@ pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSp
         Some(reg) => body.extend([format!("mul.wide.u32 %rd_gate_at, {reg}, {elem};"), "add.u64 %rd_gate_at, %rd_gate_at, %rd_gate_row;".into()]),
         None => body.push(format!("add.u64 %rd_gate_at, %rd_gate_row, {};", col * elem)),
     }
-    // Issue 16-byte `ld.global.v4.b32` (`LDG.E.128`) whenever 8-element chunks start on a 16-byte boundary.
-    if elem == 2 && col_reg.is_none() && col.is_multiple_of(8) && spec.value_dim.is_multiple_of(8) && regs.len().is_multiple_of(8) {
+    if gate.dtype == ReductionIoDType::F32 {
+        // Issue 16-byte `ld.global.v4.b32` (`LDG.E.128`) whenever 4-element FP32 chunks start on a 16-byte boundary.
+        if col_reg.is_none() && col.is_multiple_of(4) && spec.value_dim.is_multiple_of(4) && regs.len().is_multiple_of(4) {
+            for (blk, chunk) in regs.chunks(4).enumerate() {
+                let off = blk as u32 * 16;
+                body.extend((0..4).map(|k| format!("mov.b32 %r_gw{k}, 0;")));
+                body.push(format!(
+                    "{pred}ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_gate_at + {off}];"
+                ));
+                for (k, reg) in chunk.iter().enumerate() {
+                    body.push(format!("mov.b32 %f_gx, %r_gw{k};"));
+                    scaled(body);
+                    body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
+                }
+            }
+            return;
+        }
+        for (i, reg) in regs.iter().enumerate() {
+            body.extend(["mov.f32 %f_gx, 0f00000000;".into(), format!("{pred}ld.global.f32 %f_gx, [%rd_gate_at + {}];", i as u32 * 4)]);
+            scaled(body);
+            body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
+        }
+        return;
+    }
+    // Issue 16-byte `ld.global.v4.b32` (`LDG.E.128`) whenever 8-element 16-bit chunks start on a 16-byte boundary.
+    if col_reg.is_none() && col.is_multiple_of(8) && spec.value_dim.is_multiple_of(8) && regs.len().is_multiple_of(8) {
         for (blk, chunk) in regs.chunks(8).enumerate() {
             let off = blk as u32 * 16;
             body.extend((0..4).map(|k| format!("mov.b32 %r_gw{k}, 0;")));
@@ -3817,7 +3849,7 @@ pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSp
             ));
             for (pair, values) in chunk.chunks(2).enumerate() {
                 for (high, reg) in values.iter().enumerate() {
-                    emit_gate_element(body, spec, &format!("%r_gw{pair}"), high == 1);
+                    emit_gate_element(body, gate.dtype, &format!("%r_gw{pair}"), high == 1);
                     scaled(body);
                     body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
                 }
@@ -3828,7 +3860,7 @@ pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSp
     for (pair, values) in regs.chunks(2).enumerate() {
         body.extend(["mov.b32 %r_gw, 0;".into(), format!("{pred}ld.global.b32 %r_gw, [%rd_gate_at + {}];", pair as u32 * 2 * elem)]);
         for (high, reg) in values.iter().enumerate() {
-            emit_gate_element(body, spec, "%r_gw", high == 1);
+            emit_gate_element(body, gate.dtype, "%r_gw", high == 1);
             scaled(body);
             body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
         }
