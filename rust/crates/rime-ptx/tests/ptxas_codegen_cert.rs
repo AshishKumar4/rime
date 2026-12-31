@@ -3197,6 +3197,8 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         );
         for (tag, kind, out_dt, routes, hw, hi, tpb, width) in [
             ("rows_gather_sum_k8", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2560u32),
+            ("rows_gather_sum_k8_2048_256t", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, false, 256u32, 2048u32),
+            ("rows_gather_sum_k8_2048_128t_init", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2048u32),
             ("rows_gather_sum_k16_f32out_256t", GatherRowKind::GatherSum, ReductionIoDType::F32, 16u32, true, true, 256u32, 4096u32),
             ("rows_gather_sum_k8_f32out_512t", GatherRowKind::GatherSum, ReductionIoDType::F32, 8u32, true, true, 512u32, 4096u32),
             ("rows_gather_sum_k4_512t", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 4u32, true, true, 512u32, 4096u32),

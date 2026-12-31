@@ -9622,6 +9622,139 @@ mod tests {
             assert_eq!(aligned, misaligned, "gather_dot cancellation alignment drift (routes={routes})");
             assert_eq!(read_f32s(&aligned), vec![0.0f32; routes]);
         }
+
+        // 4. Persistent grid-stride execution (`grid.x = 3 < tokens = 11`) + zero-SMEM direct
+        //    routes (`routes = 8`) + `cheapest_row_spec` zero-dead-thread selection on `cols = 2048` BF16.
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let moe_spec = GatherRowSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::Bf16,
+            kind: GatherRowKind::GatherSum,
+            routes: 8,
+            has_weights: true,
+            has_initial: true,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 2048,
+        };
+        let picked = crate::codegen::cost::cheapest_row_spec(
+            crate::codegen::cost::RowPriceSpec::GatherRow(moe_spec),
+            131_072,
+            2048,
+            &b300,
+        )
+        .expect("cheapest_row_spec GatherRow B300 2048");
+        let picked_threads = picked.requested_threads();
+        assert!(
+            picked_threads > 0 && picked_threads <= 256,
+            "cols=2048 BF16 has 256 v4 vectors; must never pick >256 dead threads, got {picked_threads}"
+        );
+        let p_tokens = 11usize;
+        let p_cols = 24usize;
+        let p_src_rows = 7usize;
+        let p_routes = 8usize;
+        let p_src_f32: Vec<f32> = (0..p_src_rows * p_cols)
+            .map(|i| quant_io((((i * 7 + 3) % 19) as f32 - 9.0) * 0.25, ReductionIoDType::Bf16))
+            .collect();
+        let p_tbl: Vec<i32> = (0..p_tokens * p_routes)
+            .map(|i| if i % 5 == 0 { -1 } else if i % 7 == 0 { 99 } else { (i % p_src_rows) as i32 })
+            .collect();
+        let p_wgt: Vec<f32> = (0..p_tokens * p_routes).map(|i| 0.125 * ((i % 7) as f32 + 1.0)).collect();
+        let p_init_f32: Vec<f32> = (0..p_tokens * p_cols)
+            .map(|i| quant_io((i % 9) as f32 * 0.5 - 2.0, ReductionIoDType::Bf16))
+            .collect();
+        let pk_sum = emit_gather_row_ptx_with_facts(
+            GatherRowSpec { threads_per_block: 128, ..moe_spec },
+            b300,
+        )
+        .unwrap();
+        assert_eq!(pk_sum.smem_bytes, 0, "direct 8-route GatherSum must use 0 SMEM and 0 barriers");
+        let p_res = run_ptx_grid(
+            &pk_sum.ptx_text,
+            [3, 1],
+            pk_sum.threads_per_block,
+            pk_sum.smem_bytes,
+            &[
+                ("p_rows", ParamVal::Buf(0)),
+                ("p_table", ParamVal::Buf(1)),
+                ("p_weights", ParamVal::Buf(2)),
+                ("p_init", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_src_rows", ParamVal::U32(p_src_rows as u32)),
+                ("p_tokens", ParamVal::U32(p_tokens as u32)),
+                ("p_cols", ParamVal::U32(p_cols as u32)),
+            ],
+            vec![
+                encode_io(&p_src_f32, ReductionIoDType::Bf16),
+                s32_bytes(&p_tbl),
+                f32_bytes(&p_wgt),
+                encode_io(&p_init_f32, ReductionIoDType::Bf16),
+                vec![0u8; p_tokens * p_cols * 2],
+            ],
+        );
+        let mut p_want = vec![0.0f32; p_tokens * p_cols];
+        for t in 0..p_tokens {
+            for c in 0..p_cols {
+                let mut acc = 0.0f32;
+                for r in 0..p_routes {
+                    let idx = p_tbl[t * p_routes + r];
+                    if idx >= 0 && (idx as usize) < p_src_rows {
+                        acc = p_src_f32[(idx as usize) * p_cols + c].mul_add(p_wgt[t * p_routes + r], acc);
+                    }
+                }
+                p_want[t * p_cols + c] = acc + p_init_f32[t * p_cols + c];
+            }
+        }
+        assert_eq!(p_res.buffers[4], encode_io(&p_want, ReductionIoDType::Bf16), "persistent grid GatherSum mismatch");
+
+        let pk_dot = emit_gather_row_ptx_with_facts(
+            GatherRowSpec {
+                kind: GatherRowKind::GatherDot,
+                out_dtype: ReductionIoDType::F32,
+                has_weights: false,
+                has_initial: false,
+                threads_per_block: 64,
+                ..moe_spec
+            },
+            b300,
+        )
+        .unwrap();
+        let dot_res = run_ptx_grid(
+            &pk_dot.ptx_text,
+            [3, 1],
+            pk_dot.threads_per_block,
+            pk_dot.smem_bytes,
+            &[
+                ("p_rows", ParamVal::Buf(0)),
+                ("p_table", ParamVal::Buf(1)),
+                ("p_against", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_src_rows", ParamVal::U32(p_src_rows as u32)),
+                ("p_tokens", ParamVal::U32(p_tokens as u32)),
+                ("p_cols", ParamVal::U32(p_cols as u32)),
+            ],
+            vec![
+                encode_io(&p_src_f32, ReductionIoDType::Bf16),
+                s32_bytes(&p_tbl),
+                encode_io(&p_init_f32, ReductionIoDType::Bf16),
+                vec![0u8; p_tokens * p_routes * 4],
+            ],
+        );
+        let got_dot = read_f32s(&dot_res.buffers[3]);
+        for t in 0..p_tokens {
+            for r in 0..p_routes {
+                let idx = p_tbl[t * p_routes + r];
+                let exp: f64 = if idx >= 0 && (idx as usize) < p_src_rows {
+                    (0..p_cols)
+                        .map(|c| f64::from(p_src_f32[(idx as usize) * p_cols + c]) * f64::from(p_init_f32[t * p_cols + c]))
+                        .sum()
+                } else {
+                    0.0
+                };
+                assert!((f64::from(got_dot[t * p_routes + r]) - exp).abs() <= 1e-3);
+            }
+        }
     }
 
     #[test]

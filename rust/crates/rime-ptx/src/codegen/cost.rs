@@ -9461,6 +9461,7 @@ fn row_launch_work(
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
+            let cfg = crate::codegen::rows::quantize::gather_row_launch_config(spec, plan, *facts);
             let elem = f64::from(spec.io_dtype.element_bytes());
             let out_elem = f64::from(spec.out_dtype.element_bytes());
             let routes = f64::from(spec.routes);
@@ -9477,10 +9478,11 @@ fn row_launch_work(
                     routes,
                 ),
             };
+            let shared_table = if cfg.direct_routes { 0.0 } else { table_bytes * 2.0 };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
-                shared_bytes: table_bytes * 2.0 + warp_reduce_smem(r, plan.warps_per_block, passes),
+                shared_bytes: shared_table + warp_reduce_smem(r, plan.warps_per_block, passes),
                 operations: elems * 2.0 * routes,
                 conversions: if elem < 4.0 { elems * (routes + 1.0) } else { 0.0 },
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
@@ -9488,7 +9490,8 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 40))
+            let programs = i64::from(rows.min(cfg.max_grid));
+            Ok((work, programs, plan.threads_per_block, cfg.smem_bytes, cfg.live_regs))
         }
         RowPriceSpec::RowChain(spec) => {
             let plan = validate_row_chain_spec(spec, *facts)?;
@@ -9869,9 +9872,13 @@ fn row_candidate_warps(
                 })
                 .collect()
         }
+        RowPriceSpec::GatherRow(g) => {
+            let vlen = 16 / g.io_dtype.element_bytes();
+            let active = if cols.is_multiple_of(vlen) { cols / vlen } else { cols };
+            pow2(active.div_ceil(32).max(1))
+        }
         RowPriceSpec::MixedSources(..)
         | RowPriceSpec::Router(..)
-        | RowPriceSpec::GatherRow(_)
         | RowPriceSpec::RowChain(_)
         | RowPriceSpec::TopKMask(_) => pow2(cols.div_ceil(32)),
     }
