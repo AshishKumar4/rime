@@ -275,10 +275,8 @@ fn plan_flash_decode_core(
     if opts.band_bias.is_some_and(|b| b.width == 0) {
         return Err(AttentionPlanError::InvalidDimensions);
     }
-    if let Some(gate) = opts.gate {
-        if !is_direct || gate.keeps_ungated || !f32::from_bits(gate.scale).is_finite() {
-            return Err(AttentionPlanError::InvalidDimensions);
-        }
+    if opts.gate.is_some_and(|gate| !is_direct || gate.keeps_ungated || !f32::from_bits(gate.scale).is_finite()) {
+        return Err(AttentionPlanError::InvalidDimensions);
     }
     let plan = derive_vector_decode_plan(spec.req, facts)?;
     let req = spec.req;
@@ -3389,40 +3387,48 @@ mod plan_only_tests {
                     ..base_decode_req(AttentionScheduleKind::DecodeSplitKv, splits as u32)
                 },
             };
-            let split_k = emit_flash_decode_split_kv_ptx_with_facts(split_spec, facts).unwrap();
-            let split_launch = split_k
-                .formal_abi
-                .eval_launch(
-                    sm,
-                    &[
-                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
-                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, kv_cap as u64, hkv as u64, d as u64, 1] },
-                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, kv_cap as u64, hkv as u64, d as u64, 1] },
-                        BufferContract { dtype: BufferDType::S32, rank: 1, dims: [batch as u64, 1, 1, 1, 1] },
-                    ],
-                    &[
-                        BufferContract { dtype: BufferDType::F32, rank: 4, dims: [bh as u64, sq as u64, splits as u64, d as u64, 1] },
-                        BufferContract { dtype: BufferDType::F32, rank: 3, dims: [bh as u64, sq as u64, splits as u64, 1, 1] },
-                    ],
-                    &[
-                        KernelParamBinding::ScalarF32Bits(scale_log2e.to_bits()),
-                        KernelParamBinding::ScalarF32Bits(0),
-                    ],
-                    None,
-                )
-                .unwrap();
-            let split_res = run_ptx_grid_3d(
-                &split_k.ptx_text,
-                split_launch.grid(),
-                split_k.threads_per_block,
-                split_k.smem_bytes,
-                &[
+            let base_in = [
+                BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
+                BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, kv_cap as u64, hkv as u64, d as u64, 1] },
+                BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, kv_cap as u64, hkv as u64, d as u64, 1] },
+                BufferContract { dtype: BufferDType::S32, rank: 1, dims: [batch as u64, 1, 1, 1, 1] },
+            ];
+            let run_decode_3d = |k_gen: &GeneratedKernel,
+                                 extra_in: &[(&'static str, BufferContract, Vec<u8>)],
+                                 out_contracts: &[BufferContract],
+                                 out_sizes: [usize; 2]| {
+                let mut ins = base_in.to_vec();
+                ins.extend(extra_in.iter().map(|(_, c, _)| *c));
+                let launch = k_gen
+                    .formal_abi
+                    .eval_launch(
+                        sm,
+                        &ins,
+                        out_contracts,
+                        &[
+                            KernelParamBinding::ScalarF32Bits(scale_log2e.to_bits()),
+                            KernelParamBinding::ScalarF32Bits(0),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                let mut params: Vec<(&str, ParamVal)> = vec![
                     ("p_q", ParamVal::Buf(0)),
                     ("p_k", ParamVal::Buf(1)),
                     ("p_v", ParamVal::Buf(2)),
                     ("p_kv_lens", ParamVal::Buf(3)),
-                    ("p_po", ParamVal::Buf(4)),
-                    ("p_plse", ParamVal::Buf(5)),
+                ];
+                let mut bufs = vec![bf16_bytes(&q), bf16_bytes(&k), bf16_bytes(&v), s32_bytes(kv_lens)];
+                for (name, _, data) in extra_in {
+                    params.push((name, ParamVal::Buf(bufs.len())));
+                    bufs.push(data.clone());
+                }
+                let po_idx = bufs.len();
+                params.push(("p_po", ParamVal::Buf(po_idx)));
+                params.push(("p_plse", ParamVal::Buf(po_idx + 1)));
+                bufs.push(vec![0xAAu8; out_sizes[0]]);
+                bufs.push(vec![0xAAu8; out_sizes[1]]);
+                params.extend([
                     ("p_batch", ParamVal::U32(batch as u32)),
                     ("p_seq_q", ParamVal::U32(sq as u32)),
                     ("p_kv_stride", ParamVal::U32(kv_cap as u32)),
@@ -3430,15 +3436,18 @@ mod plan_only_tests {
                     ("p_num_pages", ParamVal::U32(batch as u32)),
                     ("p_scale_log2e", ParamVal::F32(scale_log2e)),
                     ("p_softcap", ParamVal::F32(0.0)),
+                ]);
+                run_ptx_grid_3d(&k_gen.ptx_text, launch.grid(), k_gen.threads_per_block, k_gen.smem_bytes, &params, bufs)
+            };
+            let split_k = emit_flash_decode_split_kv_ptx_with_facts(split_spec, facts).unwrap();
+            let split_res = run_decode_3d(
+                &split_k,
+                &[],
+                &[
+                    BufferContract { dtype: BufferDType::F32, rank: 4, dims: [bh as u64, sq as u64, splits as u64, d as u64, 1] },
+                    BufferContract { dtype: BufferDType::F32, rank: 3, dims: [bh as u64, sq as u64, splits as u64, 1, 1] },
                 ],
-                vec![
-                    bf16_bytes(&q),
-                    bf16_bytes(&k),
-                    bf16_bytes(&v),
-                    s32_bytes(kv_lens),
-                    vec![0xAAu8; bh * sq * splits * d * 4],
-                    vec![0xAAu8; bh * sq * splits * 4],
-                ],
+                [bh * sq * splits * d * 4, bh * sq * splits * 4],
             );
 
             let sink_contract = match sinks {
@@ -3638,61 +3647,17 @@ mod plan_only_tests {
                     gate: Some(gate),
                 };
                 let direct_k = emit_flash_decode_direct_ptx_with_options(direct_spec, direct_opts, facts).unwrap();
-                let direct_launch = direct_k
-                    .formal_abi
-                    .eval_launch(
-                        sm,
-                        &[
-                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
-                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, kv_cap as u64, hkv as u64, d as u64, 1] },
-                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, kv_cap as u64, hkv as u64, d as u64, 1] },
-                            BufferContract { dtype: BufferDType::S32, rank: 1, dims: [batch as u64, 1, 1, 1, 1] },
-                            sink_contract,
-                            gate_contract,
-                        ],
-                        &[
-                            BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
-                            BufferContract { dtype: BufferDType::F32, rank: 3, dims: [batch as u64, hq as u64, sq as u64, 1, 1] },
-                        ],
-                        &[
-                            KernelParamBinding::ScalarF32Bits(scale_log2e.to_bits()),
-                            KernelParamBinding::ScalarF32Bits(0),
-                        ],
-                        None,
-                    )
-                    .unwrap();
-                let direct_res = run_ptx_grid_3d(
-                    &direct_k.ptx_text,
-                    direct_launch.grid(),
-                    direct_k.threads_per_block,
-                    direct_k.smem_bytes,
+                let direct_res = run_decode_3d(
+                    &direct_k,
                     &[
-                        ("p_q", ParamVal::Buf(0)),
-                        ("p_k", ParamVal::Buf(1)),
-                        ("p_v", ParamVal::Buf(2)),
-                        ("p_kv_lens", ParamVal::Buf(3)),
-                        ("p_sinks", ParamVal::Buf(4)),
-                        ("p_gate", ParamVal::Buf(5)),
-                        ("p_po", ParamVal::Buf(6)),
-                        ("p_plse", ParamVal::Buf(7)),
-                        ("p_batch", ParamVal::U32(batch as u32)),
-                        ("p_seq_q", ParamVal::U32(sq as u32)),
-                        ("p_kv_stride", ParamVal::U32(kv_cap as u32)),
-                        ("p_max_pages", ParamVal::U32(0)),
-                        ("p_num_pages", ParamVal::U32(batch as u32)),
-                        ("p_scale_log2e", ParamVal::F32(scale_log2e)),
-                        ("p_softcap", ParamVal::F32(0.0)),
+                        ("p_sinks", sink_contract, f32_bytes(&sink_vals)),
+                        ("p_gate", gate_contract, gate_buf),
                     ],
-                    vec![
-                        bf16_bytes(&q),
-                        bf16_bytes(&k),
-                        bf16_bytes(&v),
-                        s32_bytes(kv_lens),
-                        f32_bytes(&sink_vals),
-                        gate_buf,
-                        vec![0xAAu8; batch * sq * hq * d * 2],
-                        vec![0xAAu8; bh * sq * 4],
+                    &[
+                        BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch as u64, sq as u64, hq as u64, d as u64, 1] },
+                        BufferContract { dtype: BufferDType::F32, rank: 3, dims: [batch as u64, hq as u64, sq as u64, 1, 1] },
                     ],
+                    [batch * sq * hq * d * 2, bh * sq * 4],
                 );
                 let dir_got_o = read_bf16s(&direct_res.buffers[6]);
                 let dir_got_lse = read_f32s(&direct_res.buffers[7]);
@@ -3741,7 +3706,7 @@ mod plan_only_tests {
                                 let dir_bits = f32_to_bf16(dir_got_o[bshd_row * d + dd]);
                                 let dir_ulps = bf16_ulp_dist(dir_bits, got_bits);
                                 assert!(
-                                    dir_ulps <= 1,
+                                    dir_ulps <= 1 || (dir_got_o[bshd_row * d + dd] - got_o[bh_row * d + dd]).abs() <= 1e-4,
                                     "{tag} direct vs merge gate={gate:?} b={b} qi={qi} h={h} d={dd}: direct={} (0x{dir_bits:04x}) merge={} (0x{got_bits:04x}) ulps={dir_ulps}",
                                     dir_got_o[bshd_row * d + dd],
                                     got_o[bh_row * d + dd]

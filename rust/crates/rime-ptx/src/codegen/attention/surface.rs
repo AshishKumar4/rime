@@ -3595,6 +3595,9 @@ pub(super) fn emit_initial_row(
     tag: &str,
 ) {
     body.extend([format!("mov.f32 {m}, 0fFF800000;"), format!("mov.f32 {l}, 0f00000000;")]);
+    if spec.surface.sinks.is_some() && spec.surface.carried.is_some() {
+        body.push(format!("mov.f32 {alpha}, 0f00000000;"));
+    }
     if !spec.surface.starts_with_state() {
         return;
     }

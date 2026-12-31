@@ -461,10 +461,12 @@ impl Stage4AttentionPlan {
     }
 }
 
+type DecodeGateAttrs = (Option<GateAct>, Option<f32>);
+
 fn parse_decode_gate_attrs(
     attrs: &mut AttrMap<'_>,
     composite: &str,
-) -> Result<Result<(Option<GateAct>, Option<f32>), String>, XlaError> {
+) -> Result<Result<DecodeGateAttrs, String>, XlaError> {
     let act = match attrs.take_str("gate")? {
         None => None,
         Some("sigmoid") => Some(GateAct::Sigmoid),

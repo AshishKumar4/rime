@@ -17988,6 +17988,17 @@ fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ga
     if o_narrow {
         emit_unpack_16_pairs(body, spec.dtype, 4, "%r_v", "%f_x");
     }
+    let apply_lane = |body: &mut Vec<String>, i: u32| {
+        body.extend([
+            format!("mul.f32 %f_gt0, %f_p{i}, {scale};"),
+            format!("mul.f32 %f_p{i}, %f_gt0, %f_ga;"),
+            format!("mul.f32 %f_gt0, %f_gt0, %f_x{i};"),
+            format!("mul.f32 %f_x{i}, %f_gt0, %f_gd;"),
+        ]);
+        if gate.per_head {
+            body.push(format!("add.f32 %f_gsum, %f_gsum, %f_x{i};"));
+        }
+    };
     if gate.dtype == crate::codegen::reduction::ReductionIoDType::F32 {
         for half in 0..2u32 {
             let off = c * 32 + half * 16;
@@ -17996,20 +18007,11 @@ fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ga
                 body.push(format!("@%p_in_q ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_gate_row + {off}];"));
             }
             for k in 0..4u32 {
-                let i = half * 4 + k;
                 if !gate.per_head {
                     body.push(format!("mov.b32 %f_gx, %r_gw{k};"));
                     surface::emit_gate_act(body, gate.act, true);
                 }
-                body.extend([
-                    format!("mul.f32 %f_gt0, %f_p{i}, {scale};"),
-                    format!("mul.f32 %f_p{i}, %f_gt0, %f_ga;"),
-                    format!("mul.f32 %f_gt0, %f_gt0, %f_x{i};"),
-                    format!("mul.f32 %f_x{i}, %f_gt0, %f_gd;"),
-                ]);
-                if gate.per_head {
-                    body.push(format!("add.f32 %f_gsum, %f_gsum, %f_x{i};"));
-                }
+                apply_lane(body, half * 4 + k);
             }
             if !gate.per_head {
                 let b = half * 4;
@@ -18026,20 +18028,11 @@ fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ga
         }
         for pair in 0..4u32 {
             for high in 0..2u32 {
-                let i = 2 * pair + high;
                 if !gate.per_head {
                     surface::emit_gate_element(body, gate.dtype, &format!("%r_gw{pair}"), high == 1);
                     surface::emit_gate_act(body, gate.act, true);
                 }
-                body.extend([
-                    format!("mul.f32 %f_gt0, %f_p{i}, {scale};"),
-                    format!("mul.f32 %f_p{i}, %f_gt0, %f_ga;"),
-                    format!("mul.f32 %f_gt0, %f_gt0, %f_x{i};"),
-                    format!("mul.f32 %f_x{i}, %f_gt0, %f_gd;"),
-                ]);
-                if gate.per_head {
-                    body.push(format!("add.f32 %f_gsum, %f_gsum, %f_x{i};"));
-                }
+                apply_lane(body, 2 * pair + high);
             }
             if !gate.per_head {
                 body.push(format!("{g_cvt} %r_dg{pair}, %f_x{}, %f_x{};", 2 * pair + 1, 2 * pair));

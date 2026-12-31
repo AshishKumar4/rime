@@ -1678,31 +1678,22 @@ ptxas: &Path, version: Version) -> Report {
             if sm == TargetSm::Sm90a {
                 // Certify Hopper `128x64 st=2` and `128x32 st=3` `D=256` ping-pong forward across surface variants (0 B spill).
                 let base_128 = AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, ..AttentionSurface::default() };
+                let packed_128 = AttentionSurface {
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                    gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true, dtype: ReductionIoDType::Bf16 }),
+                    query_prologue: Some(QueryPrologue {
+                        norm_eps: Some(1e-6f32.to_bits()),
+                        rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
+                        rope_first: false,
+                        keeps: true,
+                    }),
+                    ..base_128
+                };
                 for (tag, bkv, st, softcap, surface) in [
                     ("128x64_st2_plain", 64u32, 2u32, false, base_128),
                     ("128x32_st3_plain", 32, 3, false, base_128),
-                    ("128x64_st2_packed", 64, 2, false, AttentionSurface {
-                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true, dtype: ReductionIoDType::Bf16 }),
-                        query_prologue: Some(QueryPrologue {
-                            norm_eps: Some(1e-6f32.to_bits()),
-                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
-                            rope_first: false,
-                            keeps: true,
-                        }),
-                        ..base_128
-                    }),
-                    ("128x32_st3_packed", 32, 3, false, AttentionSurface {
-                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true, dtype: ReductionIoDType::Bf16 }),
-                        query_prologue: Some(QueryPrologue {
-                            norm_eps: Some(1e-6f32.to_bits()),
-                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
-                            rope_first: false,
-                            keeps: true,
-                        }),
-                        ..base_128
-                    }),
+                    ("128x64_st2_packed", 64, 2, false, packed_128),
+                    ("128x32_st3_packed", 32, 3, false, packed_128),
                     ("128x64_st2_acc", 64, 2, false, AttentionSurface { accurate: true, ..base_128 }),
                     ("128x64_st2_cap", 64, 2, true, base_128),
                     ("128x64_st2_drop", 64, 2, false, AttentionSurface { dropout: Some(Dropout::of_rate(0.1, true, false)), ..base_128 }),
