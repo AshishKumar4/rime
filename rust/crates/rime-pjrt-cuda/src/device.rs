@@ -1881,36 +1881,28 @@ mod tests {
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
             fn dlclose(handle: *mut c_void) -> c_int;
         }
-        struct BlockingGuard {
+        struct BlockingWorldGuard {
             handle: *mut c_void,
-            setter: unsafe extern "C" fn(c_int),
+            setter: unsafe extern "C" fn(*const c_char, c_int) -> c_int,
+            id_bytes: [u8; CommunicatorId::BYTES],
         }
-        impl Drop for BlockingGuard {
+        impl Drop for BlockingWorldGuard {
             fn drop(&mut self) {
-                // SAFETY: `setter` is resolved from the loaded stand-in driver (`libcuda.so.1`)
-                // and `handle` stays alive until `dlclose` below.
+                // SAFETY: `setter` is resolved from the loaded stand-in driver (`libcuda.so.1`),
+                // scoped strictly to this test's unique `CommunicatorId`, and `handle` stays alive
+                // until `dlclose` below.
                 unsafe {
-                    (self.setter)(0);
+                    let _ = (self.setter)(self.id_bytes.as_ptr().cast(), 0);
                     dlclose(self.handle);
                 }
             }
         }
         let cuda = Arc::new(Cuda::open().unwrap());
-        // SAFETY: `Cuda::open` loaded the stand-in `libcuda.so.1`, which exports
-        // `extern "C" fn stand_in_blocking_graph_launch(int)`.
-        let guard = unsafe {
-            let handle = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
-            assert!(!handle.is_null(), "libcuda.so.1 must already be loaded");
-            let sym = dlsym(handle, c"stand_in_blocking_graph_launch".as_ptr());
-            assert!(!sym.is_null(), "stand-in driver must export stand_in_blocking_graph_launch");
-            let setter: unsafe extern "C" fn(c_int) = std::mem::transmute(sym);
-            BlockingGuard { handle, setter }
-        };
         let id = CommunicatorId::new().unwrap();
         let devices = cuda.devices[..2].to_vec();
         let built = rime_pjrt::exchange::Room::run(devices, |peer, device| {
             let gpu = &device.gpu;
-            let mut stream = lock(&device.work);
+            let mut stream = gpu.stream().map_err(failed)?;
             let world = gpu.join(&id, &[0, 1], peer.own() as usize).map_err(failed)?;
             let src = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[peer.own() as u32 + 1, 5]).map_err(failed)?;
             let dst = gpu.zeros(&mut stream, BufferDType::U32, &[2]).map_err(failed)?;
@@ -1940,9 +1932,20 @@ mod tests {
         let (parts, dsts): (Vec<_>, Vec<_>) = built.into_iter().unzip();
         let program = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
         assert!(program.workers.is_some(), "multi-GPU non-hosted program must allocate concurrent launchers");
-        // SAFETY: toggles the stand-in driver's blocking `cuGraphLaunch` simulation on; `guard`
-        // unconditionally resets it to 0 on drop.
-        unsafe { (guard.setter)(1) };
+        // SAFETY: `Cuda::open` loaded the stand-in `libcuda.so.1`, which exports
+        // `extern "C" fn stand_in_blocking_graph_launch_world(const char*, int) -> int`.
+        // Scoping by `id` isolates blocking `cuGraphLaunch` strictly to this test's communicator world.
+        let guard = unsafe {
+            let handle = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
+            assert!(!handle.is_null(), "libcuda.so.1 must already be loaded");
+            let sym = dlsym(handle, c"stand_in_blocking_graph_launch_world".as_ptr());
+            assert!(!sym.is_null(), "stand-in driver must export stand_in_blocking_graph_launch_world");
+            let setter = std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char, c_int) -> c_int>(sym);
+            let id_bytes = id.to_bytes();
+            let guard = BlockingWorldGuard { handle, setter, id_bytes };
+            assert_eq!((guard.setter)(guard.id_bytes.as_ptr().cast(), 1), 1);
+            guard
+        };
         let runs: Vec<_> = (0..2)
             .map(|_| Run {
                 inputs: vec![],

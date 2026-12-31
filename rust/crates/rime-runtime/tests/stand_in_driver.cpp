@@ -116,7 +116,7 @@ uint64_t moves = 0;  // Counts all that was done, to see whether anything was.
 std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
-bool refusing_launches = false, refusing_events = false, blocking_graph_launch = false;
+bool refusing_launches = false, refusing_events = false;
 std::atomic<int> refusing_allocs{0};  // bitmask: 1=pool/vmm cuMemCreate, 2=pinned host, 4=cuMemSetAccess, 8=cuMemMap
 thread_local bool refusing_graphs = false;
 int primary_contexts[kDevices], host_context;
@@ -454,6 +454,7 @@ CUresult become(Node* node, CUgraphNodeParams* params) {
 
 // Tells the communicators of a graph, and of its loops, that it is gone.
 void forget(Graph* graph);
+bool graph_blocks_launch(const Graph* graph);
 Graph* copied(const Graph* graph);
 
 }  // namespace
@@ -484,10 +485,6 @@ void stand_in_refuse_launches(int refuse) {
 void stand_in_refuse_events(int refuse) {
     Guard guard(lock);
     refusing_events = refuse;
-}
-void stand_in_blocking_graph_launch(int block) {
-    Guard guard(lock);
-    blocking_graph_launch = block;
 }
 void stand_in_refuse_allocs(int mask) {
     refusing_allocs.store(mask, std::memory_order_release);
@@ -1008,7 +1005,7 @@ CUresult CUDAAPI cuGraphLaunch(CUgraphExec exec, CUstream stream) {
         });
         if (res != CUDA_SUCCESS) return res;
         target = of(stream)->submitted;
-        block = blocking_graph_launch;
+        block = graph_blocks_launch(graph);
     }
     if (block) return wait(of(stream), target);
     return CUDA_SUCCESS;

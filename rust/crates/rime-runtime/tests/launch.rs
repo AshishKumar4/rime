@@ -62,9 +62,8 @@ impl Driver {
         driver.set(b"stand_in_refuse_allocs", 0);
         for setting in [
             &b"stand_in_reach_out"[..],
-            &b"stand_in_delay"[..],
-            &b"stand_in_refuse_joining"[..],
-            &b"stand_in_blocking_graph_launch"[..],
+            b"stand_in_delay",
+            b"stand_in_refuse_joining",
         ] {
             driver.refuse(setting, false);
         }
@@ -181,6 +180,18 @@ impl Driver {
         type Set = unsafe extern "C" fn(c_int, c_int);
         // SAFETY: the stand-in defines this function with this signature.
         unsafe { self.library.get::<Set>(b"stand_in_set_capability").unwrap()(major, minor) }
+    }
+
+    fn set_blocking_launch_world(&self, id: &rime_runtime::CommunicatorId, block: bool) {
+        type SetWorld = unsafe extern "C" fn(*const std::ffi::c_char, c_int) -> c_int;
+        let bytes = id.to_bytes();
+        // SAFETY: the stand-in defines this function taking a 128-byte `ncclUniqueId` prefix.
+        let found = unsafe {
+            self.library
+                .get::<SetWorld>(b"stand_in_blocking_graph_launch_world")
+                .unwrap()(bytes.as_ptr().cast(), block.into())
+        };
+        assert_eq!(found, 1, "communicator world must exist before toggling blocking launch");
     }
 
     /// Leaves work put on `stream` undone, until it is waited for or let [`finish`](Self::finish).

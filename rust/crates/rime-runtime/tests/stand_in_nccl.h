@@ -38,6 +38,7 @@ struct World {
     // All that was sent, by who sent it and to whom, and how often it was asked for.
     std::map<std::pair<int, int>, std::vector<std::pair<Call, std::vector<uint8_t>>>> sent;
     std::map<std::pair<int, int>, size_t> asked;
+    bool blocking_launch = false;
 };
 struct Comm {
     World* world;
@@ -330,6 +331,16 @@ void forget(Graph* graph) {
     }
 }
 
+bool graph_blocks_launch(const Graph* graph) {
+    for (Comm* comm : graph->comms)
+        if (comm->world && comm->world->blocking_launch) return true;
+    for (const Node* node : graph->nodes) {
+        if (node->turn && graph_blocks_launch(of(node->turn))) return true;
+        if (node->child && graph_blocks_launch(node->child)) return true;
+    }
+    return false;
+}
+
 // A copy of `graph`, its nodes and children with it, as CUDA makes of a child graph it is not given; none of one
 // with a loop, which CUDA copies into no other.
 Graph* copied(const Graph* graph) {
@@ -515,6 +526,14 @@ ncclResult_t ncclSend(const void* from, size_t count, ncclDataType_t type, int p
 ncclResult_t ncclRecv(void* to, size_t count, ncclDataType_t type, int peer, ncclComm_t comm, cudaStream_t stream) {
     if (peer < 0 || peer >= of(comm)->ranks) return ncclInvalidArgument;
     return call(comm, stream, {Kind::Receive, nullptr, static_cast<uint8_t*>(to), count, type, ncclSum, peer});
+}
+
+int stand_in_blocking_graph_launch_world(const char* unique_id_128, int block) {
+    Guard guard(lock);
+    auto found = worlds.find(std::string(unique_id_128, sizeof(ncclUniqueId::internal)));
+    if (found == worlds.end() || !found->second) return 0;
+    found->second->blocking_launch = block != 0;
+    return 1;
 }
 
 }  // extern "C"

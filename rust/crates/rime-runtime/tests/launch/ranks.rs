@@ -1304,7 +1304,6 @@ fn collectives_that_make_no_sense_are_refused() {
 #[test]
 fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
     let mut driver = Driver::take();
-    driver.refuse(b"stand_in_blocking_graph_launch", true);
     let order = Arc::new(Mutex::new(()));
     let mut gpus = Vec::new();
     let mut streams = Vec::new();
@@ -1323,6 +1322,17 @@ fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    struct ResetBlocking<'a> {
+        driver: &'a Driver,
+        id: CommunicatorId,
+    }
+    impl Drop for ResetBlocking<'_> {
+        fn drop(&mut self) {
+            self.driver.set_blocking_launch_world(&self.id, false);
+        }
+    }
+    driver.set_blocking_launch_world(&id, true);
+    let blocking_guard = ResetBlocking { driver: &driver, id };
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     for (r, (gpu, stream)) in gpus.iter().zip(&streams).enumerate() {
@@ -1389,7 +1399,7 @@ fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
         let mut guard = stream.lock().unwrap();
         assert_eq!(out.to_host::<u32>(&mut guard).unwrap(), [3, 20], "rank {r}");
     }
-    driver.refuse(b"stand_in_blocking_graph_launch", false);
+    drop(blocking_guard);
     drop((rendezvous, graphs, outputs, inputs, comms, streams, gpus));
     assert_sound(&mut driver);
 }
