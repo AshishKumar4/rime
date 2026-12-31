@@ -577,6 +577,8 @@ struct Arrival {
     phase: RendezvousPhase,
 }
 
+type AbortPanic = Option<Box<dyn std::any::Any + Send>>;
+
 struct RendezvousState {
     arrivals: Vec<Option<Arrival>>,
     stopped: bool,
@@ -621,8 +623,9 @@ impl Rendezvous {
         rank: usize,
         run: &Run,
         nth: usize,
-    ) -> (std::sync::MutexGuard<'a, RendezvousState>, Result<(), DriverError>) {
+    ) -> (std::sync::MutexGuard<'a, RendezvousState>, Result<(), DriverError>, AbortPanic) {
         let own_res = self.enqueue(rank, run, nth);
+        let mut abort_panic = None;
         if own_res.is_err() {
             {
                 let mut state = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
@@ -630,14 +633,33 @@ impl Rendezvous {
                 self.changed.notify_all();
             }
             // A peer may already be spinning in this collective; cancel before waiting for peers.
-            (self.abort)();
+            // Defer any unwind from `self.abort` until this rank publishes `Done` and the leader
+            // finishes clearing the group, so sibling threads never block forever in `wait_while`.
+            abort_panic =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.abort)())).err();
         }
         let mut state = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = state.arrivals[rank].as_mut() {
             slot.phase = RendezvousPhase::Done;
         }
         self.changed.notify_all();
-        (state, own_res)
+        (state, own_res, abort_panic)
+    }
+
+    fn finish_submit(
+        own_res: Result<(), DriverError>,
+        abort_panic: AbortPanic,
+        aborted: bool,
+        rank: usize,
+    ) -> Result<(), RuntimeError> {
+        if let Some(payload) = abort_panic {
+            std::panic::resume_unwind(payload);
+        }
+        own_res?;
+        if aborted {
+            return Err(RuntimeError::Peer { rank });
+        }
+        Ok(())
     }
 
     fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, members: &Participants) -> Result<(), RuntimeError> {
@@ -687,7 +709,7 @@ impl Rendezvous {
             }
             // Every rank in `group` calls `cuGraphLaunch` concurrently on its own OS thread so
             // GPFIFO backpressure on one GPU waiting in a peer barrier never blocks sibling GPUs.
-            let (mut state, own_res) = self.run_enqueue(rank, run, nth);
+            let (mut state, own_res, abort_panic) = self.run_enqueue(rank, run, nth);
             // Hold `_order` until every local peer in `group` has exited `enqueue` (or exited early on stop).
             state = self
                 .changed
@@ -704,11 +726,7 @@ impl Rendezvous {
             self.changed.notify_all();
             drop(state);
             drop(_order);
-            own_res?;
-            if aborted {
-                return Err(stopped());
-            }
-            return Ok(());
+            return Self::finish_submit(own_res, abort_panic, aborted, rank);
         }
 
         // Follower: wait for the leader to acquire `self.order` and release the group to launch.
@@ -727,7 +745,7 @@ impl Rendezvous {
             return Err(stopped());
         }
         drop(state);
-        let (mut state, own_res) = self.run_enqueue(rank, run, nth);
+        let (mut state, own_res, abort_panic) = self.run_enqueue(rank, run, nth);
         // Wait until the leader clears our slot (holding `_order` until all peers finish enqueue).
         state = self
             .changed
@@ -735,11 +753,7 @@ impl Rendezvous {
             .unwrap_or_else(PoisonError::into_inner);
         let aborted = state.stopped;
         drop(state);
-        own_res?;
-        if aborted {
-            return Err(stopped());
-        }
-        Ok(())
+        Self::finish_submit(own_res, abort_panic, aborted, rank)
     }
 }
 
