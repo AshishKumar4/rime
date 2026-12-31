@@ -910,26 +910,27 @@ fn emit_top_k_mask_radix_ptx(
         if p > 0 {
             body.push("not.pred %p_hit, %p_exact; and.pred %p_win, %p_win, %p_hit;".into());
         }
-        // Warp-parallel refinement across all 32 lanes of warp 0 (zero serial loop):
-        // broadcast winning `(seg_hi, excl)` via ballot + `clz.b32` + `shfl.sync.idx.b32`,
-        // then load 2 bins/lane via `ld.shared.v2.u32` (Passes 0/1) or 1 bin/lane (Pass 2).
+        // Warp-parallel refinement across all 32 lanes of warp 0 (zero serial loop, zero divergent
+        // branch before `shfl.sync`): recover unique winning lane via `vote.sync.ballot` + `clz.b32`,
+        // compute exact descending bin indices via `(win_lane ^ 31, lane ^ 31)` bit-packing (proving
+        // 8B alignment and `[0..nbins)` SMEM bounds), load 2 bins/lane via `ld.shared.v2.u32`
+        // (Passes 0/1) or 1 bin/lane (Pass 2), and select the exact cutoff bin in one warp scan.
         body.push("vote.sync.ballot.b32 %b_shfl_in, %p_win, 0xffffffff;".into());
-        body.push("mov.b32 %r_tmp, %b_shfl_in; setp.eq.u32 %p_done, %r_tmp, 0;".into());
-        body.push(format!("@%p_done bra L_S{p}_DONE;"));
-        body.push("clz.b32 %r_tmp, %b_shfl_in; sub.u32 %r_win_lane, 31, %r_tmp;".into());
-        body.push("mov.b32 %b_shfl_in, %r_seg_hi; shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, %r_win_lane, 31, 0xffffffff; mov.b32 %r_seg_hi, %b_shfl_out;".into());
+        body.push("mov.b32 %r_tmp, %b_shfl_in; setp.ne.u32 %p_hit, %r_tmp, 0;".into());
+        body.push("clz.b32 %r_tmp, %b_shfl_in; sub.u32 %r_win_lane, 31, %r_tmp; and.b32 %r_win_lane, %r_win_lane, 31;".into());
         body.push("mov.b32 %b_shfl_in, %r_excl; shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, %r_win_lane, 31, 0xffffffff; mov.b32 %r_excl, %b_shfl_out;".into());
+        body.push("xor.b32 %r_tmp, %r_win_lane, 31; shl.b32 %r_tmp, %r_tmp, 5; xor.b32 %r_b, %r_lane, 31; or.b32 %r_tmp, %r_tmp, %r_b;".into());
         if per_lane == 64 {
-            body.push("shl.b32 %r_tmp, %r_lane, 1; sub.u32 %r_b, %r_seg_hi, %r_tmp; sub.u32 %r_b, %r_b, 1;".into());
-            body.push("shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+            body.push("shl.b32 %r_b, %r_tmp, 1; shl.b32 %r_soff, %r_tmp, 3; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
             body.push("ld.shared.v2.u32 {%r_hv_lo, %r_hv}, [%r_saddr]; add.u32 %r_cnt, %r_hv, %r_hv_lo;".into());
         } else {
-            body.push("sub.u32 %r_b, %r_seg_hi, %r_lane; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+            body.push("mov.u32 %r_b, %r_tmp; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
             body.push("ld.shared.u32 %r_hv, [%r_saddr]; mov.u32 %r_cnt, %r_hv;".into());
         }
         emit_warp_inclusive_scan_u32(&mut body, "%r_cnt", "%r_incl");
         body.push("sub.u32 %r_acc, %r_incl, %r_cnt; add.u32 %r_acc, %r_acc, %r_excl; add.u32 %r_next_acc, %r_acc, %r_cnt;".into());
         body.push("setp.lt.u32 %p_lo, %r_acc, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_next_acc; and.pred %p_win, %p_lo, %p_hi;".into());
+        body.push("and.pred %p_win, %p_win, %p_hit;".into());
         body.push(format!("@!%p_win bra L_S{p}_DONE;"));
         if per_lane == 64 {
             // Descending pair `(b_hi = %r_b + 1, b_lo = %r_b)`: pick `b_hi` iff `acc + hv_hi >= rem_k`.

@@ -2239,7 +2239,7 @@ mod tests {
             threads_per_block: 1024,
         })
         .unwrap();
-        let tk_radix_512 = emit_top_k_mask_ptx(TopKMaskSpec {
+        let tk_radix_spec = |tpb| TopKMaskSpec {
             target_sm: TargetSm::Sm89,
             io_dtype: ReductionIoDType::F32,
             top_k: 8,
@@ -2248,41 +2248,16 @@ mod tests {
             has_keep: false,
             mask_output: false,
             uses_pdl: false,
-            threads_per_block: 512,
-        })
-        .unwrap();
+            threads_per_block: tpb,
+        };
+        let tk_radix_512 = emit_top_k_mask_ptx(tk_radix_spec(512)).unwrap();
         assert_eq!(tk_radix_512.module.kernels[0].directives.minnctapersm, Some(2));
-        let tk_radix_1024 = emit_top_k_mask_ptx(TopKMaskSpec {
-            target_sm: TargetSm::Sm89,
-            io_dtype: ReductionIoDType::F32,
-            top_k: 8,
-            emit_indices: false,
-            emit_values: false,
-            has_keep: false,
-            mask_output: false,
-            uses_pdl: false,
-            threads_per_block: 1024,
-        })
-        .unwrap();
+        let tk_radix_1024 = emit_top_k_mask_ptx(tk_radix_spec(1024)).unwrap();
         assert_eq!(tk_radix_1024.module.kernels[0].directives.minnctapersm, Some(1));
         let mut tight_regs = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
         tight_regs.block_registers = 32_768;
         assert_eq!(
-            validate_top_k_mask_spec(
-                TopKMaskSpec {
-                    target_sm: TargetSm::Sm89,
-                    io_dtype: ReductionIoDType::F32,
-                    top_k: 8,
-                    emit_indices: false,
-                    emit_values: false,
-                    has_keep: false,
-                    mask_output: false,
-                    uses_pdl: false,
-                    threads_per_block: 1024,
-                },
-                tight_regs,
-            )
-            .unwrap_err(),
+            validate_top_k_mask_spec(tk_radix_spec(1024), tight_regs).unwrap_err(),
             RowSpecError::ThreadsExceedHardwareLimit
         );
         let sc_sm89 = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
