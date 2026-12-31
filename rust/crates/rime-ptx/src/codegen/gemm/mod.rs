@@ -22240,7 +22240,7 @@ mod tests {
         let dense_spec = Stage4GemmSpec {
             target_sm: TargetSm::Sm103a,
             req: mk_req(
-                GemmKernelKind::Dense, dense_m as u32, dense_n as u32, dense_k as u32, 1, (128, 128, 3),
+                GemmKernelKind::Dense, dense_m as u32, dense_n as u32, dense_k as u32, 1, (128, 128, 2),
             ),
             b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false, round_pre_act: false,
