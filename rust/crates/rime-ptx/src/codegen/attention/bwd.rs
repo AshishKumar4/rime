@@ -3033,6 +3033,97 @@ fn emit_tcgen05_issue_setup<'a>(
     (tmem_dst_reg, format!("{a_desc_base:#018x}"), format!("{b_desc_base:#018x}"))
 }
 
+/// Finds the smallest period `p` dividing `n` (`1 <= p < n`) where both offset sequences advance by
+/// constant 16-byte-aligned non-negative steps across `n / p >= 2` outer iterations, letting a rolled
+/// `.pragma "nounroll"` K-step loop replace `n` unrolled descriptors (eliminating SM100 UR LICM spills).
+fn periodic_step_plan(a: &[u32], b: &[u32]) -> Option<(usize, usize)> {
+    let n = a.len();
+    if n < 2 || b.len() != n {
+        return None;
+    }
+    let aligned_inc = |xs: &[u32]| {
+        (1..n).all(|s| xs[s] >= xs[s - 1] && (xs[s] - xs[s - 1]).is_multiple_of(16))
+    };
+    if !aligned_inc(a) || !aligned_inc(b) {
+        return None;
+    }
+    for p in 1..n {
+        if !n.is_multiple_of(p) {
+            continue;
+        }
+        let da = a[p] - a[0];
+        let db = b[p] - b[0];
+        if (p..n).all(|s| a[s] - a[s - p] == da && b[s] - b[s - p] == db) {
+            return Some((p, n / p));
+        }
+    }
+    None
+}
+
+/// Emits one SS-form `tcgen05.mma` K-step contraction over `(a_offs, b_offs)` via a rolled
+/// `.pragma "nounroll"` loop when periodic (`outer >= 2`), keeping only one 64-bit descriptor pair
+/// live instead of hoisting `steps` loop-invariant SMEM descriptors into SM100 uniform registers.
+#[allow(clippy::too_many_arguments)]
+fn emit_tcgen05_ss_k_steps(
+    body: &mut Vec<String>,
+    tiled: cute::TiledMma,
+    kind: cute::Tcgen05Kind,
+    tmem_dst_reg: &str,
+    (a_base_reg, a_desc_expr, a_offs): (&str, &str, &[u32]),
+    (b_base_reg, b_desc_expr, b_offs): (&str, &str, &[u32]),
+    acc_pred: &str,
+) {
+    if let Some((p, outer)) = periodic_step_plan(a_offs, b_offs) {
+        let uid = body.len();
+        super::emit_smem_desc_step(body, ("%rd_desc_a", a_desc_expr), (a_base_reg, a_offs[0], None), ("%r_step_a", "%rd_tmp"));
+        super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_expr), (b_base_reg, b_offs[0], None), ("%r_step_b", "%rd_tmp"));
+        body.extend([
+            format!("mov.pred %p_mma_acc, {acc_pred};"),
+            "mov.u32 %r_step_a, 0;".into(),
+            format!("L_TC_K_{uid}:"),
+            ".pragma \"nounroll\";".into(),
+        ]);
+        for j in 0..p {
+            if j > 0 {
+                let da = (a_offs[j] - a_offs[j - 1]) / 16;
+                let db = (b_offs[j] - b_offs[j - 1]) / 16;
+                if da != 0 {
+                    body.push(format!("add.u64 %rd_desc_a, %rd_desc_a, {da};"));
+                }
+                if db != 0 {
+                    body.push(format!("add.u64 %rd_desc_b, %rd_desc_b, {db};"));
+                }
+            }
+            let acc = if j == 0 { "%p_mma_acc" } else { "%p_acc_one" };
+            emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
+        }
+        let tail_da = (a_offs[p] - a_offs[p - 1]) / 16;
+        let tail_db = (b_offs[p] - b_offs[p - 1]) / 16;
+        if tail_da != 0 {
+            body.push(format!("add.u64 %rd_desc_a, %rd_desc_a, {tail_da};"));
+        }
+        if tail_db != 0 {
+            body.push(format!("add.u64 %rd_desc_b, %rd_desc_b, {tail_db};"));
+        }
+        body.extend([
+            "mov.pred %p_mma_acc, %p_acc_one;".into(),
+            "add.u32 %r_step_a, %r_step_a, 1;".into(),
+            format!("setp.lt.u32 %p_mma_k, %r_step_a, {outer};"),
+            format!("@%p_mma_k bra L_TC_K_{uid};"),
+        ]);
+        return;
+    }
+    let (mut prev_a, mut prev_b) = (None, None);
+    for (s, (&a_off, &b_off)) in a_offs.iter().zip(b_offs).enumerate() {
+        let acc = if s == 0 { acc_pred } else { "%p_acc_one" };
+        super::emit_smem_desc_step(body, ("%rd_desc_a", a_desc_expr), (a_base_reg, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
+        super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
+        prev_a = Some(a_off);
+        prev_b = Some(b_off);
+        emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
+    }
+}
+
 /// Issues one complete Blackwell `tcgen05.mma.cta_group::1` contraction loop + `tcgen05.commit`
 /// onto dynamic shared barrier address `bar_addr` without waiting, folding constant SMEM/TMEM offsets
 /// directly into descriptor stepping so static base registers never occupy SM100 uniform registers.
@@ -3059,33 +3150,45 @@ fn emit_tcgen05_gemm_issue_bar(
     let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid tcgen05 1-CTA TiledMma");
     let idesc = cute::tcgen05_idesc(atom, dtype, a_mn_major, b_mn_major, None);
 
+    let skip_uid = body.len();
+    body.push(format!("@!%p_mma bra L_TC_SKIP_{skip_uid};"));
     let (tmem_dst_reg, a_desc_expr, b_desc_expr) =
         emit_tcgen05_issue_setup(body, idesc, tmem_dst, (a_desc_base, b_desc_base));
     // Each pair of operands' products in turn onto the first's (an fp32 gradient's halves, `halves_tiled`).
     for (pair, &((a_base_reg, a_const_off), (b_base_reg, b_const_off))) in bases.iter().enumerate() {
-        let (mut prev_a, mut prev_b) = (None, None);
-        for s in 0..steps {
-            let a_off = a_const_off
-                + if a_mn_major {
-                    s * tk * a_atom_bytes
-                } else {
-                    tma_atom_subtile_offset(m_rows, a_atom_bytes, sub_k_bytes, s)
-                };
-            let b_off = b_const_off
-                + if b_mn_major {
-                    s * tk * b_atom_bytes
-                } else {
-                    tma_atom_subtile_offset(n_cols, b_atom_bytes, sub_k_bytes, s)
-                };
-            let acc = if pair == 0 && s == 0 { acc_pred } else { "%p_acc_one" };
-            super::emit_smem_desc_step(body, ("%rd_desc_a", &a_desc_expr), (a_base_reg, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
-            super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
-            prev_a = Some(a_off);
-            prev_b = Some(b_off);
-            emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
-        }
+        let a_offs: Vec<u32> = (0..steps)
+            .map(|s| {
+                a_const_off
+                    + if a_mn_major {
+                        s * tk * a_atom_bytes
+                    } else {
+                        tma_atom_subtile_offset(m_rows, a_atom_bytes, sub_k_bytes, s)
+                    }
+            })
+            .collect();
+        let b_offs: Vec<u32> = (0..steps)
+            .map(|s| {
+                b_const_off
+                    + if b_mn_major {
+                        s * tk * b_atom_bytes
+                    } else {
+                        tma_atom_subtile_offset(n_cols, b_atom_bytes, sub_k_bytes, s)
+                    }
+            })
+            .collect();
+        let pair_acc = if pair == 0 { acc_pred } else { "%p_acc_one" };
+        emit_tcgen05_ss_k_steps(
+            body,
+            tiled,
+            kind,
+            tmem_dst_reg,
+            (a_base_reg, &a_desc_expr, &a_offs),
+            (b_base_reg, &b_desc_expr, &b_offs),
+            pair_acc,
+        );
     }
     cute::emit_tcgen05_commit(body, 1, Some("%p_mma"), bar_addr, None);
+    body.push(format!("L_TC_SKIP_{skip_uid}:"));
 }
 
 /// Issues one complete Blackwell `tcgen05.mma.cta_group::1` contraction loop + `tcgen05.commit`
@@ -3146,6 +3249,8 @@ fn emit_tcgen05_tmem_a_gemm_issue(
     let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid tcgen05 TS TiledMma");
     let idesc = cute::tcgen05_idesc(atom, dtype, false, true, None);
 
+    let skip_uid = body.len();
+    body.push(format!("@!%p_mma bra L_TC_SKIP_{skip_uid};"));
     body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
     let tmem_dst_reg = if tmem_dst.1 == 0 {
         tmem_dst.0
@@ -3154,17 +3259,42 @@ fn emit_tcgen05_tmem_a_gemm_issue(
         "%r_tmem_dst"
     };
     let b_desc_expr = format!("{b_desc_base:#018x}");
-    let mut prev_b = None;
-    for s in 0..steps {
-        let a_col = tmem_a.1 + s * a_step_cols;
-        let b_off = b_base.1 + s * tk * b_atom_bytes;
-        let acc = if s == 0 { acc_pred } else { "%p_acc_one" };
-        body.push(format!("add.u32 %r_tmem_a, {}, {a_col};", tmem_a.0));
-        super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base.0, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
-        prev_b = Some(b_off);
-        emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), acc, kind);
+    let b_step = tk * b_atom_bytes;
+    super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base.0, b_base.1, None), ("%r_step_b", "%rd_tmp"));
+    if steps >= 2 && b_step.is_multiple_of(16) {
+        let uid = body.len();
+        body.extend([
+            format!("add.u32 %r_tmem_a, {}, {};", tmem_a.0, tmem_a.1),
+            format!("mov.pred %p_mma_acc, {acc_pred};"),
+            "mov.u32 %r_step_a, 0;".into(),
+            format!("L_TC_K_{uid}:"),
+            ".pragma \"nounroll\";".into(),
+        ]);
+        emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), "%p_mma_acc", kind);
+        body.extend([
+            format!("add.u32 %r_tmem_a, %r_tmem_a, {a_step_cols};"),
+            format!("add.u64 %rd_desc_b, %rd_desc_b, {};", b_step / 16),
+            "mov.pred %p_mma_acc, %p_acc_one;".into(),
+            "add.u32 %r_step_a, %r_step_a, 1;".into(),
+            format!("setp.lt.u32 %p_mma_k, %r_step_a, {steps};"),
+            format!("@%p_mma_k bra L_TC_K_{uid};"),
+        ]);
+    } else {
+        let mut prev_b = Some(b_base.1);
+        for s in 0..steps {
+            let a_col = tmem_a.1 + s * a_step_cols;
+            let b_off = b_base.1 + s * b_step;
+            let acc = if s == 0 { acc_pred } else { "%p_acc_one" };
+            body.push(format!("add.u32 %r_tmem_a, {}, {a_col};", tmem_a.0));
+            if s > 0 {
+                super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base.0, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
+                prev_b = Some(b_off);
+            }
+            emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), acc, kind);
+        }
     }
     cute::emit_tcgen05_commit(body, 1, Some("%p_mma"), &format!("%r_smem32 + {bar_off}"), None);
+    body.push(format!("L_TC_SKIP_{skip_uid}:"));
 }
 
 /// Spins on barrier address `bar_addr` for `phase_reg` parity completion, optionally toggling `phase_reg`.
@@ -5253,6 +5383,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                         "%p_acc_one",
                         "%p_acc_kv",
                         "%p_mma",
+                        "%p_mma_acc",
+                        "%p_mma_k",
                         "%p_multiplies",
                         "%p_q_end",
                         "%p_in_q",
@@ -5394,29 +5526,40 @@ fn emit_tcgen05_pair_gemm_mma_only(
     let idesc = cute::tcgen05_idesc(atom, MmaDType::Bf16, a_mn_major, b_mn_major, None);
     let b_block_bytes = (n_cols / 128) * 8192;
 
+    let skip_uid = body.len();
+    body.push(format!("@!%p_mma bra L_TC_SKIP_{skip_uid};"));
     let (tmem_dst_reg, a_desc_expr, b_desc_expr) =
         emit_tcgen05_issue_setup(body, idesc, tmem_dst, (a_desc_base, b_desc_base));
-    let (mut prev_a, mut prev_b) = (None, None);
-    for s in 0..steps {
-        let a_off = a_const_off
-            + if a_mn_major {
-                s * 2048
-            } else {
-                tma_atom_subtile_offset(64, 128, 32, s)
-            };
-        let b_off = b_const_off
-            + if b_mn_major {
-                (s / 4) * b_block_bytes + (s % 4) * 2048
-            } else {
-                tma_atom_subtile_offset(n_cols / 2, 128, 32, s)
-            };
-        let acc = if s == 0 { acc_pred } else { "%p_acc_one" };
-        super::emit_smem_desc_step(body, ("%rd_desc_a", &a_desc_expr), (a_base_reg, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
-        super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
-        prev_a = Some(a_off);
-        prev_b = Some(b_off);
-        emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, cute::Tcgen05Kind::F16);
-    }
+    let a_offs: Vec<u32> = (0..steps)
+        .map(|s| {
+            a_const_off
+                + if a_mn_major {
+                    s * 2048
+                } else {
+                    tma_atom_subtile_offset(64, 128, 32, s)
+                }
+        })
+        .collect();
+    let b_offs: Vec<u32> = (0..steps)
+        .map(|s| {
+            b_const_off
+                + if b_mn_major {
+                    (s / 4) * b_block_bytes + (s % 4) * 2048
+                } else {
+                    tma_atom_subtile_offset(n_cols / 2, 128, 32, s)
+                }
+        })
+        .collect();
+    emit_tcgen05_ss_k_steps(
+        body,
+        tiled,
+        cute::Tcgen05Kind::F16,
+        tmem_dst_reg,
+        (a_base_reg, &a_desc_expr, &a_offs),
+        (b_base_reg, &b_desc_expr, &b_offs),
+        acc_pred,
+    );
+    body.push(format!("L_TC_SKIP_{skip_uid}:"));
 }
 
 /// Emits one Blackwell `tcgen05.mma.cta_group::2` Layout B (`M=128`) contraction loop + multicast
@@ -7364,9 +7507,9 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     ]);
 
     let mut preds = vec![
-        "%p_w0", "%p_l0", "%p_role", "%p_alloc", "%p_leader", "%p_mma", "%p_done", "%p_wrap",
-        "%p_first_round", "%p_refill", "%p_acc_zero", "%p_acc_one", "%p_acc_kv", "%p_in_q",
-        "%p_in_kv", "%p_mask", "%p_m2", "%p_vm", "%p_cyc",
+        "%p_w0", "%p_l0", "%p_role", "%p_alloc", "%p_leader", "%p_mma", "%p_mma_acc", "%p_mma_k",
+        "%p_done", "%p_wrap", "%p_first_round", "%p_refill", "%p_acc_zero", "%p_acc_one",
+        "%p_acc_kv", "%p_in_q", "%p_in_kv", "%p_mask", "%p_m2", "%p_vm", "%p_cyc",
     ];
     if spec.surface.output_only {
         preds.extend(["%p_kv_le1", "%p_any_sg"]);
@@ -8481,6 +8624,8 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                         "%p_alloc",
                         "%p_leader",
                         "%p_mma",
+                        "%p_mma_acc",
+                        "%p_mma_k",
                         "%p_same_cta",
                         "%p_peer_cta",
                         "%p_done",
@@ -9382,7 +9527,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
-                    "%p_w0", "%p_alloc", "%p_done", "%p_active_q", "%p_acc_zero", "%p_acc_one", "%p_acc_dq", "%p_mma", "%p_in_q", "%p_load_q",
+                    "%p_w0", "%p_alloc", "%p_done", "%p_active_q", "%p_acc_zero", "%p_acc_one", "%p_acc_dq", "%p_mma", "%p_mma_acc", "%p_mma_k", "%p_in_q", "%p_load_q",
                     "%p_mask", "%p_m2", "%p_dq_next", "%p_q_end", "%p_has_next", "%p_kv_uni_doc", "%p_vm",
                 ],
             ),
@@ -17464,7 +17609,7 @@ pub(super) fn build_attention_delta_kernel(
         directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: Some(1), reqnctapercluster: None },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: [surface::surface_registers(spec, &["0"]), tf32_registers(spec), halves_registers(spec, threads), vec![
-            PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),
+            PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_mma_acc", "%p_mma_k", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),
             PtxRegDecl::named(PtxType::U32, &[
                 "%r_tid", "%r_lane", "%r_warp", "%r_group", "%r_col_lane", "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base",
                 "%r_seq_q", "%r_smem32", "%r_do_addr", "%r_o_addr", "%r_tok", "%r_local_q", "%r_local_q1", "%r_first",
