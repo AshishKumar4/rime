@@ -1131,27 +1131,31 @@ pub fn lower_tiled_schedule(
         });
     }
 
-    // Derive one stable, fill-order-independent 16B-aligned physical layout per `(ring, slot)`
-    // across all fills reaching any consumer (sorted by `BufferId`), so reversed-order loop
-    // refills (`[Bool1, A512]` in prefill vs `[A512, Bool1]` in loop refill) always map each view
-    // to the exact same aligned physical offset for both producer `AsyncCopy` and consumer
-    // `RingAcquire`.
-    let mut slot_views: BTreeMap<(u32, u32), BTreeSet<BufferId>> = BTreeMap::new();
-    for op in &schedule.ops {
-        if let ScheduleOp::AsyncCopy { dst, ring: Some(rid), slot, .. } = op {
-            slot_views.entry((*rid, *slot)).or_default().insert(*dst);
-        }
-    }
+    // Pack each producer fill's sorted view set (`BTreeSet<BufferId>`) at 16B alignment and size
+    // each ring stage to the maximum live fill:
+    // - Independent sequential generations (e.g. 64 KiB `A`-only then 64 KiB `B`-only in slot 0)
+    //   each start at offset 0 without growing stage bytes to their sum.
+    // - Any loop-carried refill (validated by `ir.rs` to hold the exact same view set on the
+    //   backedge) packs to the exact same offsets regardless of producer copy order (`[Bool1, A512]`
+    //   vs `[A512, Bool1]`).
     let mut ring_phys_stage_bytes: BTreeMap<u32, u64> = schedule
         .rings
         .iter()
         .map(|r| (r.id, r.bytes_per_stage.next_multiple_of(16)))
         .collect();
-    let mut slot_view_phys: BTreeMap<(u32, u32), BTreeMap<BufferId, u32>> = BTreeMap::new();
-    for ((rid, slot), vids) in &slot_views {
+    let mut cur_fill_ops: BTreeMap<(u32, u32), Vec<(usize, BufferId)>> = BTreeMap::new();
+    let mut ready_slot_phys: BTreeMap<(u32, u32), BTreeMap<BufferId, u32>> = BTreeMap::new();
+    let mut ring_copy_phys_view_base: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut consumer_ring_phys_bindings: BTreeMap<usize, BTreeMap<BufferId, u32>> = BTreeMap::new();
+    let pack_fill = |rid: u32,
+                     ops: &[(usize, BufferId)],
+                     stage_bytes: &mut BTreeMap<u32, u64>,
+                     copy_bases: &mut BTreeMap<usize, u32>|
+     -> Result<BTreeMap<BufferId, u32>, ScheduleLowerError> {
+        let vids: BTreeSet<BufferId> = ops.iter().map(|&(_, vid)| vid).collect();
         let mut cursor = 0u64;
         let mut vmap = BTreeMap::new();
-        for &vid in vids {
+        for vid in vids {
             let aligned = cursor.next_multiple_of(16);
             let end = aligned.checked_add(view_by_id[&vid].bytes()).ok_or_else(|| {
                 ScheduleLowerError::SmemOverflow {
@@ -1167,28 +1171,38 @@ pub fn lower_tiled_schedule(
             cursor = end;
         }
         let stage_need = cursor.next_multiple_of(16);
-        let max_s = ring_phys_stage_bytes.entry(*rid).or_insert(0);
+        let max_s = stage_bytes.entry(rid).or_insert(0);
         *max_s = (*max_s).max(stage_need);
-        slot_view_phys.insert((*rid, *slot), vmap);
-    }
-    let mut ring_copy_phys_view_base: BTreeMap<usize, u32> = BTreeMap::new();
-    let mut consumer_ring_phys_bindings: BTreeMap<usize, BTreeMap<BufferId, u32>> = BTreeMap::new();
+        for &(c_op, vid) in ops {
+            copy_bases.insert(c_op, vmap[&vid]);
+        }
+        Ok(vmap)
+    };
     for (op_idx, op) in schedule.ops.iter().enumerate() {
         match op {
+            ScheduleOp::RingAcquire { ring, slot, for_producer: true, .. } => {
+                ready_slot_phys.remove(&(*ring, *slot));
+                cur_fill_ops.insert((*ring, *slot), Vec::new());
+            }
             ScheduleOp::AsyncCopy { dst, ring: Some(rid), slot, .. } => {
-                let phys_base = slot_view_phys
-                    .get(&(*rid, *slot))
-                    .and_then(|m| m.get(dst).copied())
-                    .ok_or_else(|| {
-                        ScheduleLowerError::Emit(format!(
-                            "missing stable physical ring offset for copy op {op_idx} view {dst} in ring {rid} slot {slot}"
-                        ))
-                    })?;
-                ring_copy_phys_view_base.insert(op_idx, phys_base);
+                cur_fill_ops.entry((*rid, *slot)).or_default().push((op_idx, *dst));
+            }
+            ScheduleOp::RingRelease { ring, slot, for_producer: true, .. } => {
+                if let Some(ops) = cur_fill_ops.remove(&(*ring, *slot))
+                    && !ops.is_empty()
+                {
+                    let vmap = pack_fill(
+                        *ring,
+                        &ops,
+                        &mut ring_phys_stage_bytes,
+                        &mut ring_copy_phys_view_base,
+                    )?;
+                    ready_slot_phys.insert((*ring, *slot), vmap);
+                }
             }
             ScheduleOp::RingAcquire { ring, slot, for_producer: false, .. } => {
                 if let Some(logical_bound) = access_plan.consumer_ring_bindings.get(&op_idx) {
-                    let phys_map = slot_view_phys.get(&(*ring, *slot)).ok_or_else(|| {
+                    let phys_map = ready_slot_phys.get(&(*ring, *slot)).ok_or_else(|| {
                         ScheduleLowerError::Emit(format!(
                             "missing physical ring layout for consumer acquire op {op_idx} ring {ring} slot {slot}"
                         ))
@@ -1206,6 +1220,12 @@ pub fn lower_tiled_schedule(
                 }
             }
             _ => {}
+        }
+    }
+    // Pack any remaining un-released producer fill ops defensively (already checked by verify_schedule).
+    for ((rid, _), ops) in cur_fill_ops {
+        if !ops.is_empty() {
+            pack_fill(rid, &ops, &mut ring_phys_stage_bytes, &mut ring_copy_phys_view_base)?;
         }
     }
 
@@ -6283,13 +6303,13 @@ mod tests {
         //     512B BF16 `A [16, 16]` in slot 0. Both must align physical ring slots identically for
         //     producer & consumer, pass `audit_protocol`, and compute exact `mma.sync` numerics!
         {
-            let attach_ring = |mut s: KernelSchedule, stages: u32, arrivals: u32| -> TiledProgram {
+            let attach_ring = |mut s: KernelSchedule, stages: u32, arrivals: u32, bps: u64| -> TiledProgram {
                 s.barriers = vec![
                     BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: arrivals, track_tx_bytes: true },
                     BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
                 ];
                 s.rings = vec![RingSpec {
-                    id: 0, space: MemorySpace::Smem, stages, bytes_per_stage: 513,
+                    id: 0, space: MemorySpace::Smem, stages, bytes_per_stage: bps,
                     full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 0,
                 }];
                 TiledProgram::single_tile(s)
@@ -6326,7 +6346,7 @@ mod tests {
                         ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 0 },
                     ],
                 ),
-                2, 1,
+                2, 1, 513,
             );
             let a0_ob = vec![0.0f32; 256];
             let a1_ob: Vec<f32> = (0..256).map(|i| trunc_bf16(((i % 7) as f32 - 3.0) * 0.25)).collect();
@@ -6381,7 +6401,7 @@ mod tests {
                     pfx1_views.clone(),
                     pfx1_ops,
                 ),
-                1, 2,
+                1, 2, 513,
             );
             let out_p1 = exec_tiled(
                 &pfx1_prog,
@@ -6390,38 +6410,114 @@ mod tests {
             assert_eq!(out_p1.buffers[3], vec![1u8], "1B prefix Bool[1] must round-trip intact");
             assert_eq!(read_f32s(&out_p1.buffers[4]), got_ob, "1B-prefix BF16 MMA must match slot-1 MMA exactly");
 
-            // (c) Reversed-order loop refill witness: prefill 513B slot 0 as `[Bool1, A512]`,
-            //     then `Loop(2)` consume/release and refill in REVERSED order `[A512, Bool1]`,
-            //     then post-loop drain. Both fill orders must share one stable physical layout!
+            // (c) Reversed-order loop refill witness with DISTINCT refill data (`a1_ob` + `flag=1`
+            //     in prefill `[Bool1, A512]`; distinct `a2_ob` + `flag=7` in `Loop(2)` reversed
+            //     refill `[A512, Bool1]`), storing BOTH iterations into loop-mapped `[2, ...]`
+            //     outputs and draining post-loop via wait/acquire/release ONLY (zero overwrite!).
+            let mut lrf_views = pfx1_views;
+            lrf_views.push(TensorView::row_major(8, ScalarDType::Bool, vec![1], &["f2"], MemorySpace::Gmem, false));
+            lrf_views.push(TensorView::row_major(9, ScalarDType::Bf16, vec![16, 16], &["m", "k"], MemorySpace::Gmem, false));
             let mut lrf_ops = pfx1_prefill;
             lrf_ops.push(ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 });
             lrf_ops.extend(consume_slot0(0));
             lrf_ops.extend([
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 512, masked_drain: false },
-                ScheduleOp::AsyncCopy { src: 1, dst: 6, ring: Some(0), slot: 0, bytes: 512, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 9, dst: 6, ring: Some(0), slot: 0, bytes: 512, role: 0, multicast_mask: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 1, masked_drain: false },
-                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 1, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 8, dst: 5, ring: Some(0), slot: 0, bytes: 1, role: 0, multicast_mask: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
                 ScheduleOp::LoopEnd { role: 0 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 1 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: false, role: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
             ]);
-            lrf_ops.extend(consume_slot0(1));
-            let loop_rev_fill = attach_ring(
+            let mut loop_rev_fill = attach_ring(
                 KernelSchedule::uniform_single_role(
                     "sched_tc_mma_loop_rev_fill_order", KernelFamily::Gemm, LaunchVariant::Main, [1, 1, 1], 32,
-                    pfx1_views,
+                    lrf_views,
                     lrf_ops,
                 ),
-                1, 2,
+                1, 2, 513,
             );
+            loop_rev_fill.tile_maps = vec![
+                ViewTileMap {
+                    view_id: 3,
+                    global_shape: vec![2],
+                    mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 1 }],
+                },
+                ViewTileMap {
+                    view_id: 4,
+                    global_shape: vec![32, 8],
+                    mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 16 }],
+                },
+            ];
+            let a2_ob: Vec<f32> = (0..256).map(|i| trunc_bf16(((i % 9) as f32 - 4.0) * 0.5 + 0.25)).collect();
             let out_lrf = exec_tiled(
                 &loop_rev_fill,
-                vec![vec![1u8], bf16_bytes(&a1_ob), bf16_bytes(&b_ob), vec![0u8; 1], vec![0u8; 16 * 8 * 4]],
+                vec![
+                    vec![1u8], bf16_bytes(&a1_ob), bf16_bytes(&b_ob),
+                    vec![0u8; 2], vec![0u8; 32 * 8 * 4],
+                    vec![7u8], bf16_bytes(&a2_ob),
+                ],
             );
-            assert_eq!(out_lrf.buffers[3], vec![1u8], "reversed loop refill Bool[1] must round-trip intact");
-            assert_eq!(read_f32s(&out_lrf.buffers[4]), got_ob, "reversed loop refill BF16 MMA must stay exact across iterations");
+            assert_eq!(out_lrf.buffers[3], vec![1u8, 7u8], "iter 0 (prefill) & iter 1 (reversed refill) Bool must match distinct sources");
+            let got_lrf_c = read_f32s(&out_lrf.buffers[4]);
+            assert_eq!(&got_lrf_c[..128], got_ob.as_slice(), "iter 0 MMA must match prefill A1 @ B");
+            for r in 0..16 {
+                for c in 0..8 {
+                    let want2: f64 = (0..16).map(|k| f64::from(a2_ob[r * 16 + k]) * f64::from(b_ob[k * 8 + c])).sum();
+                    assert!(
+                        (f64::from(got_lrf_c[128 + r * 8 + c]) - want2).abs() < 1e-3,
+                        "iter 1 reversed-refill MMA [{r},{c}] got={} want={want2}",
+                        got_lrf_c[128 + r * 8 + c]
+                    );
+                }
+            }
 
-            // Negative backedge witness: loop refill omitting view 5 (`Bool1`) must fail `RingSlotConflict`.
+            // (d) Independent sequential slot reuse: one 64 KiB ring slot holding 64 KiB A-only in
+            //     generation 1 then 64 KiB B-only in generation 2 must pack each fill at offset 0
+            //     (64 KiB ring, NOT 128 KiB union!) so 2x64 KiB base views + 64 KiB ring fit on Sm103a.
+            let seq_64k = attach_ring(
+                KernelSchedule::uniform_single_role(
+                    "sched_seq_64k_ring_reuse_no_bloat", KernelFamily::Reduction, LaunchVariant::Main, [1, 1, 1], 32,
+                    vec![
+                        TensorView::row_major(0, ScalarDType::F32, vec![16384], &["n"], MemorySpace::Gmem, false),
+                        TensorView::row_major(1, ScalarDType::F32, vec![16384], &["n"], MemorySpace::Gmem, false),
+                        TensorView::row_major(2, ScalarDType::F32, vec![16384], &["n"], MemorySpace::Gmem, true),
+                        TensorView::row_major(3, ScalarDType::F32, vec![16384], &["n"], MemorySpace::Gmem, true),
+                        TensorView::row_major(4, ScalarDType::F32, vec![16384], &["n"], MemorySpace::Smem, false),
+                        TensorView::row_major(5, ScalarDType::F32, vec![16384], &["n"], MemorySpace::Smem, false),
+                    ],
+                    vec![
+                        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                        ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 65536, masked_drain: false },
+                        ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: Some(0), slot: 0, bytes: 65536, role: 0, multicast_mask: 0 },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                        ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                        ScheduleOp::AsyncCopy { src: 4, dst: 2, ring: None, slot: 0, bytes: 65536, role: 0, multicast_mask: 0 },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: true, role: 0 },
+                        ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 65536, masked_drain: false },
+                        ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: Some(0), slot: 0, bytes: 65536, role: 0, multicast_mask: 0 },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                        ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 1 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: false, role: 0 },
+                        ScheduleOp::AsyncCopy { src: 5, dst: 3, ring: None, slot: 0, bytes: 65536, role: 0, multicast_mask: 0 },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                    ],
+                ),
+                1, 1, 65536,
+            );
+            let l_s64 = NvidiaPtxLowerer
+                .lower_tiled(&seq_64k, &TargetSm::Sm103a)
+                .expect("sequential 64 KiB A-only then B-only fills must share 64 KiB stage without Sm103a SMEM overflow");
+            assert!(l_s64.smem_bytes < 210_000, "sequential 64 KiB fills must not bloat ring to 128 KiB: {}", l_s64.smem_bytes);
+
+            // Negative backedge witness 1: loop refill omitting view 5 (`Bool1`) must fail `RingSlotConflict`.
             let mut bad_backedge = loop_rev_fill.clone();
             bad_backedge.schedule.barriers[0].expected_arrivals = 1;
             bad_backedge.schedule.ops.remove(19);
@@ -6431,6 +6527,45 @@ mod tests {
             bad_backedge.schedule.ops.remove(6);
             assert!(matches!(
                 NvidiaPtxLowerer.lower_tiled(&bad_backedge, &TargetSm::Sm103a),
+                Err(ScheduleLowerError::OpContract(ScheduleContractError::RingSlotConflict { ring: 0, slot: 0, .. }))
+            ));
+
+            // Negative backedge witness 2: empty prefill (tx=0, no ring copy, reading Base(view 1))
+            // followed by Loop(2) consuming empty slot 0 then refilling view 1 -> empty != {1} must fail!
+            let empty_to_full = attach_ring(
+                KernelSchedule::uniform_single_role(
+                    "sched_empty_prefill_to_nonempty_loop_refill", KernelFamily::Reduction, LaunchVariant::Main, [1, 1, 1], 32,
+                    vec![
+                        TensorView::row_major(0, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, false),
+                        TensorView::row_major(1, ScalarDType::F32, vec![4], &["n"], MemorySpace::Smem, false),
+                        TensorView::row_major(2, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, true),
+                    ],
+                    vec![
+                        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                        ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: None, slot: 0, bytes: 16, role: 0, multicast_mask: 0 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                        ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                        ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                        ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                        ScheduleOp::AsyncCopy { src: 1, dst: 2, ring: None, slot: 0, bytes: 16, role: 0, multicast_mask: 0 },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: true, role: 0 },
+                        ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16, masked_drain: false },
+                        ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 0, bytes: 16, role: 0, multicast_mask: 0 },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                        ScheduleOp::LoopEnd { role: 0 },
+                        ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 1 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: false, role: 0 },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                    ],
+                ),
+                1, 1, 16,
+            );
+            assert!(matches!(
+                NvidiaPtxLowerer.lower_tiled(&empty_to_full, &TargetSm::Sm103a),
                 Err(ScheduleLowerError::OpContract(ScheduleContractError::RingSlotConflict { ring: 0, slot: 0, .. }))
             ));
         }

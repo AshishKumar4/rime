@@ -1077,16 +1077,20 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     ring_fills.insert((*ring, *slot), RingSlotFill::default());
                 } else {
                     hb.acquire_ring(*ring, *slot, role);
-                    if let Some(bound) = ready_slots.get(&(*ring, *slot)) {
-                        for frame in &mut loop_ring_stack {
-                            if !frame.filled_slots.contains(&(*ring, *slot)) {
-                                frame
-                                    .carried_consumed
-                                    .entry((*ring, *slot))
-                                    .or_default()
-                                    .extend(bound.keys().copied());
-                            }
+                    let bound_keys: std::collections::BTreeSet<BufferId> = ready_slots
+                        .get(&(*ring, *slot))
+                        .map(|b| b.keys().copied().collect())
+                        .unwrap_or_default();
+                    for frame in &mut loop_ring_stack {
+                        if !frame.filled_slots.contains(&(*ring, *slot)) {
+                            frame
+                                .carried_consumed
+                                .entry((*ring, *slot))
+                                .or_default()
+                                .extend(bound_keys.iter().copied());
                         }
+                    }
+                    if let Some(bound) = ready_slots.get(&(*ring, *slot)) {
                         for (&vid, &off) in bound {
                             if let Some(&(existing_ring, existing_slot, _, _)) = consumer_active.get(&vid)
                                 && (existing_ring, existing_slot) != (*ring, *slot)
