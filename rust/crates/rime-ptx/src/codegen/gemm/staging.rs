@@ -2190,11 +2190,11 @@ impl<'a> Staging<'a> {
     }
 
     /// Moves the address of each operand on to batch `batch`, `rows` being how many it has in each.
-    pub(crate) fn emit_batch(&self, body: &mut Vec<String>, batch: &str, rows: &[&str]) {
+    pub(crate) fn emit_batch(&self, body: &mut Vec<String>, operands: &[(&str, &str)]) {
         if self.is_empty() {
             return;
         }
-        for (i, rows) in rows.iter().enumerate() {
+        for (i, &(batch, rows)) in operands.iter().enumerate() {
             body.push(format!("mul.wide.u32 %rd_sg_off, {rows}, %r_sg_kstride;"));
             body.push(format!("cvt.u64.u32 %rd_sg_at, {batch};"));
             body.push("mul.lo.u64 %rd_sg_off, %rd_sg_off, %rd_sg_at;".into());
@@ -2222,6 +2222,37 @@ impl<'a> Staging<'a> {
     /// The raw slots' barriers as a staged ring's walks name them.
     pub(crate) fn raw_slots(&self) -> RawSlots<'static> {
         RawSlots { rows: "%r_raw_bars", moved: self.waits_for_slots().then_some("%r_moved_bars") }
+    }
+
+    /// The start of a single-tile Blackwell ring: past its stages in shared memory lie a barrier each that its operands
+    /// came and that they were read, where its tensor memory begins, and the barrier of its last product, then the raw
+    /// slots'. Warp 0 allocates the tensor memory and thread 0 initializes the barriers.
+    pub(crate) fn emit_ring_start(&self, body: &mut Vec<String>, plan: GemmLaunchPlan) {
+        let stages = plan.stages;
+        let tma_bars = plan.stage_stride_bytes * stages;
+        let mma_bars = tma_bars + stages * 8;
+        let tmem_addr_off = mma_bars + stages * 8;
+        body.push("mov.u64 %rd_smem, smem_pool;".into());
+        body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
+        body.push(format!("add.u32 %r_tma_bars, %r_smem, {tma_bars};"));
+        body.push(format!("add.u32 %r_mma_bars, %r_smem, {mma_bars};"));
+        body.push(format!("add.u32 %r_taddr, %r_smem, {tmem_addr_off};"));
+        body.push(format!("add.u32 %r_done, %r_smem, {};", tmem_addr_off + 8));
+        self.emit_bars(body, "%r_smem", tmem_addr_off + 16);
+        let loaded = self.loaded_arrivals(plan.uses_tma);
+        body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
+        body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
+        cute::emit_tmem_alloc(body, 1, "%p_w0", "L_ALLOC_DONE", "%r_taddr", plan.tmem_columns);
+        body.push("@!%p_t0 bra L_MBAR_DONE;".into());
+        for s in 0..stages {
+            let off = s * 8;
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_tma_bars + {off}], {loaded};"));
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_mma_bars + {off}], 1;"));
+            self.emit_bar_init(body, s);
+        }
+        body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
+        body.push("L_MBAR_DONE:".into());
+        body.push("fence.proxy.async.shared::cta;".into());
     }
 
     /// Initializes the barriers of raw slot `stage`: that its rows have come, and that they have moved on.

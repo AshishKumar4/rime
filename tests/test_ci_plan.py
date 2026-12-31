@@ -385,6 +385,21 @@ class CiMatrixDerivationTests(TestCase):
             self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
             self.assertNotIn(str(base_bin), path_entries)
 
+            ptxas = root / "cu13" / "bin" / "ptxas"
+            nvdisasm = root / "cu13" / "bin" / "nvdisasm"
+            run_env, run_path = build_env_and_path(
+                mode="test-run",
+                venv_python=venv_py,
+                rust_home=root / "rust-home",
+                ptxas=ptxas,
+                nvdisasm=nvdisasm,
+            )
+            self.assertIn(f"DEW_PTXAS={ptxas}", run_env)
+            self.assertIn("DEW_REQUIRE_PTXAS=1", run_env)
+            self.assertIn(f"DEW_NVDISASM={nvdisasm}", run_env)
+            self.assertIn("DEW_REQUIRE_NVDISASM=1", run_env)
+            self.assertEqual(run_path, [str(venv_bin)])
+
     def test_source_times_restores_matching_root_files_and_bumps_changed_files(self):
         from tools.ci.source_times import keep, restore
 
@@ -553,6 +568,15 @@ raise SystemExit(1 if failed else 0)
                 if entry["package"] != "rime-000-new"
             }
             self.assertEqual(before_shards, after_shards)
+            for entry in shifted_bins:
+                shares = [
+                    len(selected)
+                    for idx in range(1, RUST_SHARD_COUNT + 1)
+                    for each, selected in partition_manifest(shifted_bins, idx, RUST_SHARD_COUNT)
+                    if each["package"] == entry["package"]
+                ]
+                self.assertEqual(sum(shares), len(entry["tests"]))
+                self.assertLessEqual(max(shares, default=0), -(-len(entry["tests"]) // RUST_SHARD_COUNT))
             self.assertGreaterEqual(
                 len(set(before_shards.values())),
                 3,

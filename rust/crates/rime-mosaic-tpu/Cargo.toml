@@ -1,0 +1,17 @@
+[package]
+name = "rime-mosaic-tpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+blake3.workspace = true
+rime-cute = { path = "../rime-cute" }
+rime-facts = { path = "../rime-facts" }
+rime-schedule = { path = "../rime-schedule" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

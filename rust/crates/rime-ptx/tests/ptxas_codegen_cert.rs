@@ -6,6 +6,7 @@
 //! `DEW_REQUIRE_PTXAS=1` is set (standard on remote CPU fleet runs), missing `ptxas` fails loudly.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -18,15 +19,16 @@ use rime_ptx::codegen::attention::{
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx,
 };
 use rime_ptx::codegen::gemm::{
-    BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx, emit_chained_gemm_ptx,
-    emit_syrk_ptx,
+    BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_pair_with_facts,
+    emit_batched_gemm_ptx, emit_chained_gemm_ptx, emit_syrk_ptx,
     BilinearBasisMode, BilinearGemmSpec, GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales,
     GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, emit_bilinear_gemm_kernels,
     emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called,
     emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_called, GroupedCall,
-    emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_residual2_with_facts, Hooks,
+    emit_stage4_gemm_pair_for, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_residual2_with_facts,
+    Hooks,
     emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
     emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, plan_bilinear_gemm,
 };
@@ -69,13 +71,23 @@ use rime_ptx::codegen::rows::{
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
 };
+use rime_ptx::cubin::audit_sass;
 use rime_ptx::ptxas::{
     assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_mma_throughput,
-    ptxas_supports_target, require_blackwell_ptxas_if_enforced, resolve_ptxas_from_env,
+    ptxas_supports_target, require_blackwell_ptxas_if_enforced, resolve_nvdisasm_beside,
+    resolve_ptxas_from_env,
 };
 
 fn resolve_ptxas() -> Option<PathBuf> {
     resolve_ptxas_from_env().expect("resolve ptxas from env")
+}
+
+static NVDISASM: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn resolve_nvdisasm(ptxas: &Path) -> Option<&'static Path> {
+    NVDISASM
+        .get_or_init(|| resolve_nvdisasm_beside(ptxas).expect("resolve nvdisasm"))
+        .as_deref()
 }
 
 fn require_blackwell_targets_if_enforced(version: (u32, u32, u32)) {
@@ -122,6 +134,7 @@ fn accepted(certify: fn(&Path, Version) -> Report) {
     let Some(ptxas) = resolve_ptxas() else {
         return;
     };
+    let _ = resolve_nvdisasm(&ptxas);
     let version = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
     require_blackwell_targets_if_enforced(version);
     let failures = certify(&ptxas, version).failures;
@@ -211,7 +224,19 @@ fn check_clean_cubin(
     scratch: &Path,
     report: &mut Report,
 ) -> Option<u32> {
-    let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
+    check_clean_cubin_ptx(label, &kernel.ptx_text, sm, expected_symbol, ptxas, scratch, report)
+}
+
+fn check_clean_cubin_ptx(
+    label: &str,
+    ptx_text: &str,
+    sm: TargetSm,
+    expected_symbol: &str,
+    ptxas: &Path,
+    scratch: &Path,
+    report: &mut Report,
+) -> Option<u32> {
+    let assembled = match assemble_ptx(ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
             let short = err.to_string();
@@ -260,7 +285,7 @@ fn check_clean_cubin(
     let bad_notes: Vec<_> = assembled
         .notes
         .iter()
-        .filter(|n| matches!(n.code.as_str(), "C7507" | "C7508" | "C7511" | "C7519"))
+        .filter(|n| n.is_disallowed())
         .collect();
     if !bad_notes.is_empty() {
         report.failures.push(format!(
@@ -268,16 +293,73 @@ fn check_clean_cubin(
         ));
         return None;
     }
-    eprintln!(
-        "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={}",
-        label,
-        sm,
-        entry.name,
-        entry.registers,
-        entry.frame_bytes,
-        entry.static_smem_bytes,
-        assembled.notes.len()
-    );
+    let sass = if let Some(nvdisasm) = resolve_nvdisasm(ptxas) {
+        let audited = match audit_sass(&assembled.cubin, nvdisasm, scratch) {
+            Ok(s) => s,
+            Err(err) => {
+                report
+                    .failures
+                    .push(format!("{label} ({sm}): nvdisasm audit failed: {err}"));
+                return None;
+            }
+        };
+        if audited.has_spills() {
+            report.failures.push(format!(
+                "{label} ({sm}): SASS local spills ldl={} stl={} (regs={})",
+                audited.local_loads, audited.local_stores, entry.registers
+            ));
+            return None;
+        }
+        if audited.is_wgmma_serialized() {
+            report.failures.push(format!(
+                "{label} ({sm}): serialized WGMMA pipeline wgmma_mma={} depbars={} depbar_zero={} single_drains={} max_run={} notes={:?}",
+                audited.wgmma_mma_ops,
+                audited.warpgroup_depbars,
+                audited.warpgroup_depbar_zero,
+                audited.wgmma_single_drains,
+                audited.max_serialized_wgmma_run,
+                assembled.notes
+            ));
+            return None;
+        }
+        if audited.has_uniform_spills() {
+            report.failures.push(format!(
+                "{label} ({sm}): SASS uniform-register spills mov_spill={} r2ur_fill={} (regs={})",
+                audited.uniform_spills, audited.uniform_fills, entry.registers
+            ));
+            return None;
+        }
+        Some(audited)
+    } else {
+        None
+    };
+    if let Some(s) = sass {
+        eprintln!(
+            "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={} wgmma={}/dep0={} ur_spill={}/{}",
+            label,
+            sm,
+            entry.name,
+            entry.registers,
+            entry.frame_bytes,
+            entry.static_smem_bytes,
+            assembled.notes.len(),
+            s.wgmma_mma_ops,
+            s.warpgroup_depbar_zero,
+            s.uniform_spills,
+            s.uniform_fills,
+        );
+    } else {
+        eprintln!(
+            "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={}",
+            label,
+            sm,
+            entry.name,
+            entry.registers,
+            entry.frame_bytes,
+            entry.static_smem_bytes,
+            assembled.notes.len()
+        );
+    }
     Some(entry.registers)
 }
 
@@ -654,6 +736,7 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 output_dtype,
                 epilogue: GemmEpilogue::Bias,
                 batch: 3,
+                b_batch: 0,
                 m: 256,
                 n: 256,
                 k: 256,
@@ -665,6 +748,33 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 deterministic: false,
             };
             kernels.push(("batched", emit_batched_gemm_ptx(batched).expect("batched")));
+        }
+        if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let facts = NvidiaTargetFacts::for_sm(target_sm).expect("facts");
+            for (tag, out_dt) in [("bf16", GemmOutputDType::Bf16), ("f32", GemmOutputDType::F32)] {
+                let ord_spec = BatchedGemmSpec {
+                    target_sm,
+                    dtype,
+                    output_dtype: out_dt,
+                    epilogue: GemmEpilogue::Plain,
+                    batch: 12,
+                    b_batch: 0,
+                    m: 64,
+                    n: 64,
+                    k: 1024,
+                    a_km: false,
+                    b_kn: false,
+                    accumulate: false,
+                    uses_pdl: false,
+                    accurate: false,
+                    deterministic: true,
+                };
+                let pair = emit_batched_gemm_pair_with_facts(ord_spec, facts)
+                    .expect("batched ordered split pair")
+                    .expect("batched ordered split pair active");
+                kernels.push((if tag == "bf16" { "batched_ord_split_sums_bf16" } else { "batched_ord_split_sums_f32" }, pair.sums));
+                kernels.push((if tag == "bf16" { "batched_ord_split_finish_bf16" } else { "batched_ord_split_finish_f32" }, pair.finish));
+            }
         }
         for (num_outputs, n_dims) in [(2, vec![256, 256]), (3, vec![128, 256, 128]), (4, vec![64, 128, 64, 256])] {
             let chained = ChainedGemmSpec {
@@ -1743,21 +1853,22 @@ ptxas: &Path, version: Version) -> Report {
                     assert_eq!((emitted.smem_bytes, emitted.tmem_columns), (want_smem, want_tmem), "{lbl}");
                     check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
                 }
-                // Blackwell Dedicated Correction WG forward (`corr_wg`: 1-WG 384t, 2-WG 512t `3K+2V`, 2-CTA pair 384t),
+                // Blackwell forward of one softmax warpgroup (192t) and two (384t), alone and in pairs,
                 // 4-WG `Tcgen05KeysFirst` backward (`64x128` 512t `D=64/128`, `softcap`, `gqa_splits=4`), and
                 // 3-WG warp-specialized `pair_bwd` (`384t/CTA`, `D=256 st=1` & `D=128 st=2`).
                 for (tag, dir, (bq, bkv, hd, st), pair, softcap, gqa_splits, want_t) in [
-                    ("fwd_corr_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, 0u32, 384u32),
-                    ("fwd_corr_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 512),
-                    ("fwd_corr_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 512),
-                    ("fwd_corr_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 384),
-                    ("fwd_corr_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, 0, 512),
-                    ("fwd_corr_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, 0, 512),
+                    ("fwd_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, 0u32, 192u32),
+                    ("fwd_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 384),
+                    ("fwd_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 384),
+                    ("fwd_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 192),
+                    ("fwd_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, 0, 384),
+                    ("fwd_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, 0, 384),
                     ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
                     ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, 0, 512),
                     ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
                     ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, 0, 384),
                     ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, 0, 384),
+                    ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, false, 0, 384),
                 ] {
                     let lbl = format!("attn_{tag}_sm100a");
                     let sp = AttentionCodegenSpec {
@@ -1775,6 +1886,7 @@ ptxas: &Path, version: Version) -> Report {
                             layout: AttentionLayout::Bshd,
                             heads: 32,
                             narrow_output: dir == AttentionDirection::Forward,
+                            separate_dq: dir != AttentionDirection::Forward && pair && bq == 64,
                             output_only: dir != AttentionDirection::Forward,
                             gqa_splits,
                             ..AttentionSurface::default()
@@ -3499,6 +3611,32 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
+            for (label, m_dim, tm, tn, b_kn, out_dt, splits) in [
+                ("gemm_s4_blackwell_swab_1cta_bf16_kn", 16u32, 16u32, 128u32, true, GemmOutputDType::Bf16, 1u32),
+                ("gemm_s4_blackwell_swab_1cta_f32_splitk", 8, 8, 128, false, GemmOutputDType::F32, 2),
+            ] {
+                let swab = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        m: m_dim,
+                        output_dtype: out_dt,
+                        epilogue: GemmEpilogue::Plain,
+                        persistent: splits == 1,
+                        requested_tile_m: tm,
+                        requested_tile_n: tn,
+                        requested_splits: splits,
+                        ..base_req
+                    },
+                    b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                })
+                .unwrap();
+                check_clean_cubin(label, &swab, sm, &swab.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+
             for (label, tm, tn, k_dim) in [
                 ("gemm_s4_blackwell_nvfp4_res2_1cta", 128u32, 128u32, 1024u32),
                 ("gemm_s4_blackwell_nvfp4_res2_2cta", 256u32, 256u32, 768u32),
@@ -5099,7 +5237,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                             facts_bs,
                             GroupedCall {
                                 hooks: Hooks { epilogue: Some(&bparts_hook), ..Hooks::default() },
-                                first: true, scatter: false, shared_matrix: false,
+                                first: true, scatter: false, shared_matrix: false, b_tiled_scales: false,
                             },
                         )
                         .unwrap();
@@ -5108,6 +5246,40 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                             &k_bp,
                             sm,
                             &k_bp.module.kernels[0].name,
+                            ptxas,
+                            &scratch,
+                            &mut report,
+                        );
+                    }
+                    for (label, dtype, scale_mode, gather_mode, m, n, k, tile_m, tile_n, tile_k, b_parts, b_tiled) in [
+                        ("wasa_nvfp4_cg2_k512_bts", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 512u32, 2304u32, 2304u32, 32u32, 256u32, 512u32, 1u8, true),
+                        ("wasa_nvfp4_cg2_k512_gath", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 2304u32, 64u32, 256u32, 512u32, 1u8, false),
+                        ("wasa_nvfp4_c1_m8_k512_bts", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 8u32, 2304u32, 1152u32, 8u32, 128u32, 512u32, 1u8, true),
+                        ("wasa_mxfp8_cg2_k256_bts", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, GemmGatherMode::None, 4096u32, 2304u32, 2304u32, 64u32, 256u32, 256u32, 1u8, true),
+                        ("wasa_nvfp4_cg2_k512_p2_bts", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 512u32, 2048u32, 2048u32, 32u32, 256u32, 512u32, 2u8, true),
+                    ] {
+                        let k_wasa = emit_grouped_gmm_ptx_called(
+                            GroupedGemmSpec {
+                                target_sm: sm,
+                                req: GemmPlanRequest {
+                                    kind: GemmKernelKind::GroupedGmm, dtype,
+                                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                                    scale_mode, gather_mode, m, n, k, groups: 128, persistent: true,
+                                    uses_pdl: true, requested_tile_m: tile_m,
+                                    requested_tile_n: tile_n, requested_tile_k: tile_k, ..base_req
+                                },
+                                b_kn: false, b_parts, epilogue_scales: GemmEpilogueScales::default(),
+                                input_tiled_scales: false, round_pre_act: false,
+                            },
+                            facts_bs,
+                            GroupedCall { b_tiled_scales: b_tiled, ..GroupedCall::default() },
+                        )
+                        .unwrap();
+                        check_clean_cubin(
+                            label,
+                            &k_wasa,
+                            sm,
+                            &k_wasa.module.kernels[0].name,
                             ptxas,
                             &scratch,
                             &mut report,
@@ -5315,6 +5487,71 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             report.failures.push(format!(
                 "{label} ({sm}): expected <= {max_regs} regs for target occupancy, got {regs}"
             ));
+        }
+    }
+    for (sm, label_prefix, epilogue, tm, tn, tk, atomic_only) in [
+        (TargetSm::Sm80, "gemm_s4_sm80_splitk_f32", GemmEpilogue::Plain, 64u32, 64u32, 32u32, true),
+        (TargetSm::Sm86, "gemm_s4_sm86_splitk_ord_res_bf16", GemmEpilogue::ResidualAdd, 64, 64, 32, false),
+        (TargetSm::Sm120a, "gemm_s4_sm120a_splitk_ord_bf16", GemmEpilogue::Plain, 64, 64, 64, false),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let facts = NvidiaTargetFacts::for_sm(sm).expect("facts");
+        let spec = Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                output_dtype: if atomic_only { GemmOutputDType::F32 } else { GemmOutputDType::Bf16 },
+                epilogue,
+                m: 64,
+                n: 64,
+                k: 2048,
+                persistent: true,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                requested_splits: 4,
+                ..default_req(false)
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        if atomic_only {
+            let k_sp = emit_stage4_gemm_ptx(spec).expect("sm80 atomic split-k");
+            check_clean_cubin(
+                label_prefix,
+                &k_sp,
+                sm,
+                &k_sp.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        } else {
+            let pair = emit_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
+                .expect("ordered split-k pair")
+                .expect("ordered split-k pair active");
+            check_clean_cubin(
+                &format!("{label_prefix}_sums"),
+                &pair.sums,
+                sm,
+                &pair.sums.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+            check_clean_cubin(
+                &format!("{label_prefix}_finish"),
+                &pair.finish,
+                sm,
+                &pair.finish.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
         }
     }
     report
@@ -6779,11 +7016,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         let ptx = PtxModule { ptx_version, target_sm: sm, kernels: vec![kernel], mma_throughput: false }
             .emit_text()
             .expect("emit cute cert PTX");
-        match assemble_ptx(&ptx, sm, ptxas, &scratch, &[]) {
-            Ok(a) if a.info.kernels.iter().any(|k| k.name == name && k.is_kernel_entry) => {}
-            Ok(a) => report.failures.push(format!("{label} ({sm}): missing entry `{name}` in {:?}", a.info.kernels)),
-            Err(e) => report.failures.push(format!("{label} ({sm}): {e}")),
-        }
+        check_clean_cubin_ptx(label, &ptx, sm, &name, ptxas, &scratch, &mut report);
     };
 
     // 1. Ampere (sm_80): mma.sync (BF16/TF32), coords, composed_addr (nonzero offset), ldmatrix, cp.async, vec global.
@@ -6983,6 +7216,113 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
             ],
             body,
         );
+    }
+
+    // 5. Verified `rime-schedule` -> `NvidiaPtxLowerer` PTX certification across Sm80..Sm120a.
+    {
+        use rime_ptx::codegen::cute::NvidiaPtxLowerer;
+        use rime_schedule::ir::{
+            BarrierSpec, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, PrecisionMode,
+            RoleKind, RoleSpec, ScalarDType, ScheduleLowerer, ScheduleOp, Scope, TensorView,
+        };
+        let sched = KernelSchedule {
+            name: "cert_sched_bf16_gemm".into(),
+            family: KernelFamily::Gemm,
+            variant: LaunchVariant::Main,
+            precision: PrecisionMode::FastDefault,
+            grid: [1, 1, 1], block: [32, 1, 1], cluster: [1, 1, 1], cta_group: 1,
+            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+            views: vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![4, 8], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![8, 4], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![4, 8], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![8, 4], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(5, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Smem, false),
+            ],
+            barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
+            rings: vec![],
+            ops: vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 4, n: 4, k: 8, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+            ],
+            requires_gradient_barrier: false,
+        };
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            let lowered = NvidiaPtxLowerer
+                .lower(&sched, &sm)
+                .unwrap_or_else(|e| panic!("lower schedule on {sm}: {e}"));
+            check_clean_cubin_ptx(&sched.name, &lowered.ptx_text, sm, &sched.name, ptxas, &scratch, &mut report);
+        }
+
+        // 6. Real `ptxas` CUBIN + 0-spill certification for unified `TiledProgram` tensor-core
+        //    (`mma.sync.aligned.m16n8k16`) BF16 GEMM, MoE Grouped GEMM, FlashAttention fwd/bwd,
+        //    and ChunkRecurrence fwd/bwd across Sm80..Sm120a.
+        use rime_schedule::tile_graph::{
+            GridRemap, TiledScheduleLowerer, build_tiled_chunk_recurrence_bwd_program,
+            build_tiled_chunk_recurrence_fwd_program, build_tiled_flash_attention_bwd_program,
+            build_tiled_flash_attention_masked_program, build_tiled_gemm_program,
+            build_tiled_grouped_gemm_program,
+        };
+        let tiled_progs = vec![
+            build_tiled_gemm_program(
+                "cert_tiled_async_gemm", (256, 32, 64), (128, 32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::Identity, 1,
+            ).expect("staged warpgroup and tensor memory GEMM"),
+            build_tiled_gemm_program(
+                "cert_tiled_tc_gemm_bf16", (64, 64, 64), (32, 32, 16), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::SwizzleGroup { group_x: 2 }, 1,
+            ).expect("cert tiled gemm"),
+            build_tiled_grouped_gemm_program(
+                "cert_tiled_tc_moe_bf16", (4, 64, 64, 32), (32, 32, 16), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::SwizzleGroup { group_x: 2 }, true,
+            ).expect("cert tiled moe"),
+            build_tiled_flash_attention_masked_program(
+                "cert_tiled_tc_fa_fwd_bf16", (64, 64, 32), (32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
+                0.25, true, true,
+            ).expect("cert tiled fa fwd"),
+            build_tiled_flash_attention_bwd_program(
+                "cert_tiled_tc_fa_bwd_bf16", (64, 64, 32), (32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
+                0.25, true, true,
+            ).expect("cert tiled fa bwd"),
+            build_tiled_chunk_recurrence_fwd_program(
+                "cert_tiled_tc_rec_fwd_bf16", (64, 32, 32), 32, ScalarDType::Bf16,
+                MemorySpace::Smem, 128, 0.25, true,
+            ).expect("cert tiled rec fwd"),
+            build_tiled_chunk_recurrence_bwd_program(
+                "cert_tiled_tc_rec_bwd_bf16", (64, 32, 32), 32, ScalarDType::Bf16,
+                MemorySpace::Smem, 128, 0.25, true,
+            ).expect("cert tiled rec bwd"),
+        ];
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            for prog in &tiled_progs {
+                let lowered = NvidiaPtxLowerer
+                    .lower_tiled(prog, &sm)
+                    .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
+                check_clean_cubin_ptx(
+                    &prog.schedule.name,
+                    &lowered.ptx_text,
+                    sm,
+                    &prog.schedule.name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+        }
     }
 
     report

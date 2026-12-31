@@ -109,11 +109,11 @@ check() {
   done
 }
 
-# rime-xla's few tests are the longest, and share the machine with two crates' beside them.
+# As many processes as cores: rime-xla's four tests each have one, as the longest takes all of a job's minutes but two.
 cores=$(nproc)
 for crate in "${need[@]}"; do
   case $crate in
-    rime-xla) check rime-xla c_api:: $((cores > 2 ? cores / 2 : 1)) ;;
+    rime-xla) check rime-xla c_api:: "$cores" ;;
     rime-pjrt) check rime-pjrt abi:: "$cores" ;;
     # rime-fs's tests open files.
     rime-fs) MIRIFLAGS=-Zmiri-disable-isolation check rime-fs "" 1 ;;

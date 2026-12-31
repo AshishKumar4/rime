@@ -13,7 +13,7 @@ gpu=$2 module=$5 cubin=$7
 digest=$(sha256sum < "$module")
 kept=$PTXAS_KEPT/$gpu-${digest%% *}
 if [ -d "$kept" ]; then
-  touch "$kept"
+  touch "$kept/cubin" "$kept/notes"
   cat "$kept/notes" >&2
   exec cp "$kept/cubin" "$cubin"
 fi

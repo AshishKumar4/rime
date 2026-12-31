@@ -10,8 +10,9 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
-    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmOutputDType, PlannedGemmKernel, SyrkSpec,
-    emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx_with_facts, emit_syrk_ptx_with_facts,
+    BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmOutputDType, PlannedGemmKernel, SplitPair,
+    SyrkSpec, emit_batched_gemm_pair_with_facts, emit_batched_gemm_ptx_with_facts,
+    emit_chained_gemm_ptx_with_facts, emit_syrk_ptx_with_facts, plan_batched_gemm_pair_with_facts,
     plan_batched_gemm_with_facts, plan_chained_gemm_with_facts, plan_syrk_with_facts,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
@@ -20,11 +21,14 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
-    finalize_stage4_compile, finalize_stage4_plan_abi, positive_u32_dim, read_plan_header,
-    wire_dtype_to_mma_dtype, write_plan_header, write_wire,
+    AttrMap, Stage4LaunchInput, Stage4LaunchPlan, check_compile_target, check_plan_target,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile,
+    finalize_stage4_compile_launches, finalize_stage4_plan_abi, finalize_stage4_plan_launches,
+    positive_u32_dim, read_plan_header, wire_dtype_to_mma_dtype, write_plan_header, write_wire,
 };
-use crate::wire::{CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest};
+use crate::wire::{
+    CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest, ScratchBufferSpec,
+};
 use crate::XlaError;
 
 const TAG_SYRK: u8 = 2;
@@ -77,6 +81,7 @@ pub enum Stage4GemmExtKind {
         output_dtype: GemmOutputDType,
         epilogue: GemmEpilogue,
         batch: u32,
+        b_batch: u32,
         m: u32,
         n: u32,
         k: u32,
@@ -89,15 +94,30 @@ pub enum Stage4GemmExtKind {
 }
 
 impl Stage4GemmExtKind {
-    /// Whether the launch computes more than its product, as `Stage4GemmPlan::computes_more_than_its_product` says.
-    pub(crate) fn computes_more_than_its_product(&self) -> bool {
+    /// Names every non-product fused capability this specialized GEMM launch performs.
+    pub(crate) fn fused_parts(&self) -> Vec<&'static str> {
+        let mut parts = Vec::new();
         match self {
-            Self::Syrk { accumulate, .. } => *accumulate,
-            Self::ChainedGemm { has_bias, .. } => *has_bias,
+            Self::Syrk { accumulate, .. } => {
+                if *accumulate {
+                    parts.push("accumulate");
+                }
+            }
+            Self::ChainedGemm { has_bias, .. } => {
+                if *has_bias {
+                    parts.push("bias");
+                }
+            }
             Self::BatchedGemm { epilogue, accumulate, .. } => {
-                *accumulate || !matches!(epilogue, GemmEpilogue::Plain)
+                if !matches!(epilogue, GemmEpilogue::Plain) {
+                    parts.push(epilogue.tag());
+                }
+                if *accumulate {
+                    parts.push("accumulate");
+                }
             }
         }
+        parts
     }
 }
 
@@ -152,13 +172,14 @@ impl Stage4GemmExtPlan {
                 uses_pdl: self.uses_pdl,
             }),
             Stage4GemmExtKind::BatchedGemm {
-                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
+                dtype, output_dtype, epilogue, batch, b_batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
             } => Stage4GemmExtSpec::BatchedGemm(BatchedGemmSpec {
                 target_sm: self.target_sm,
                 dtype: *dtype,
                 output_dtype: *output_dtype,
                 epilogue: *epilogue,
                 batch: *batch,
+                b_batch: *b_batch,
                 m: *m,
                 n: *n,
                 k: *k,
@@ -171,6 +192,26 @@ impl Stage4GemmExtPlan {
             }),
         };
         Ok((spec, facts))
+    }
+
+    fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        match &spec {
+            Stage4GemmExtSpec::BatchedGemm(s) => {
+                plan_batched_gemm_pair_with_facts(*s, facts).map_err(emit_reason)
+            }
+            Stage4GemmExtSpec::Syrk(_) | Stage4GemmExtSpec::ChainedGemm(_) => Ok(None),
+        }
+    }
+
+    fn emit_pair(&self) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<String>> {
+        let (spec, facts) = self.to_spec_and_facts()?;
+        match &spec {
+            Stage4GemmExtSpec::BatchedGemm(s) => {
+                emit_batched_gemm_pair_with_facts(*s, facts).map_err(emit_reason)
+            }
+            Stage4GemmExtSpec::Syrk(_) | Stage4GemmExtSpec::ChainedGemm(_) => Ok(None),
+        }
     }
 
     fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
@@ -251,7 +292,7 @@ impl Stage4GemmExtPlan {
                 write_wire(&mut out, has_bias)?;
             }
             Stage4GemmExtKind::BatchedGemm {
-                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
+                dtype, output_dtype, epilogue, batch, b_batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
             } => {
                 out.push(TAG_BATCHED_GEMM);
                 write_wire(&mut out, dtype)?;
@@ -262,9 +303,16 @@ impl Stage4GemmExtPlan {
                 }
                 write_wire(&mut out, accumulate)?;
                 write_wire(&mut out, accurate)?;
-                let layout_flags = u8::from(*a_km) | (u8::from(*b_kn) << 1) | (u8::from(*deterministic) << 2);
+                let has_b_bcast = *b_batch != 0 && *b_batch != *batch;
+                let layout_flags = u8::from(*a_km)
+                    | (u8::from(*b_kn) << 1)
+                    | (u8::from(*deterministic) << 2)
+                    | (u8::from(has_b_bcast) << 3);
                 if layout_flags != 0 {
                     out.push(layout_flags);
+                    if has_b_bcast {
+                        write_wire(&mut out, b_batch)?;
+                    }
                 }
             }
         }
@@ -344,19 +392,30 @@ impl Stage4GemmExtPlan {
                 let k = cur.read_u32()?;
                 let accumulate = cur.read_bool()?;
                 let accurate = cur.read_bool()?;
-                let (a_km, b_kn, deterministic) = if cur.remaining() > 0 {
+                let (a_km, b_kn, deterministic, b_batch) = if cur.remaining() > 0 {
                     let flags = cur.read_u8()?;
-                    if flags == 0 || flags > 7 {
+                    if flags == 0 || flags > 15 {
                         return Err(XlaError::Wire(format!(
                             "invalid BatchedGemm layout trailer 0x{flags:02x}"
                         )));
                     }
-                    ((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0)
+                    let bb = if (flags & 8) != 0 {
+                        let v = cur.read_u32()?;
+                        if v == 0 || v >= batch || !batch.is_multiple_of(v) {
+                            return Err(XlaError::Wire(format!(
+                                "invalid BatchedGemm broadcast b_batch {v} for batch {batch}"
+                            )));
+                        }
+                        v
+                    } else {
+                        batch
+                    };
+                    ((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, bb)
                 } else {
-                    (false, false, false)
+                    (false, false, false, batch)
                 };
                 Stage4GemmExtKind::BatchedGemm {
-                    dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
+                    dtype, output_dtype, epilogue, batch, b_batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
                 }
             }
             other => {
@@ -432,6 +491,7 @@ impl Stage4GemmExtPlan {
                 output_dtype,
                 epilogue,
                 batch,
+                b_batch,
                 m,
                 n,
                 k,
@@ -443,8 +503,9 @@ impl Stage4GemmExtPlan {
                 {
                     return Err("BatchedGemm carries unsupported dtype/epilogue".into());
                 }
-                if *batch == 0 || *m == 0 || *n == 0 || *k == 0 {
-                    return Err("BatchedGemm dimensions must be positive".into());
+                let eff_bb = if *b_batch == 0 { *batch } else { *b_batch };
+                if *batch == 0 || eff_bb == 0 || eff_bb > *batch || !batch.is_multiple_of(eff_bb) || *m == 0 || *n == 0 || *k == 0 {
+                    return Err("BatchedGemm dimensions must be positive and b_batch must divide batch".into());
                 }
                 Ok(())
             }
@@ -690,8 +751,9 @@ fn build_plan(
             let deterministic = attrs.take_bool("deterministic", false)?;
             let (a_m_dim, a_k_dim) = if a_km { (2, 1) } else { (1, 2) };
             let (b_n_dim, b_k_dim) = if b_kn { (2, 1) } else { (1, 2) };
-            let (Ok(batch), Ok(m), Ok(n), Ok(k)) = (
+            let (Ok(batch), Ok(b_batch), Ok(m), Ok(n), Ok(k)) = (
                 positive_u32_dim(req.operands[0].dims[0], "B"),
+                positive_u32_dim(req.operands[1].dims[0], "B_b"),
                 positive_u32_dim(req.operands[0].dims[a_m_dim], "M"),
                 positive_u32_dim(req.operands[1].dims[b_n_dim], "N"),
                 positive_u32_dim(req.operands[0].dims[a_k_dim], "K"),
@@ -700,7 +762,7 @@ fn build_plan(
                     "rime.batched_gemm dimensions exceed u32 or are zero".into(),
                 ));
             };
-            if req.operands[1].dims[0] != req.operands[0].dims[0]
+            if !batch.is_multiple_of(b_batch)
                 || req.operands[1].dims[b_k_dim] != req.operands[0].dims[a_k_dim]
             {
                 return Ok(Err(
@@ -708,7 +770,7 @@ fn build_plan(
                 ));
             }
             Stage4GemmExtKind::BatchedGemm {
-                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
+                dtype, output_dtype, epilogue, batch, b_batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
             }
         }
         other => return Ok(Err(format!("unsupported specialized GEMM composite {other:?}"))),
@@ -750,6 +812,56 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
+    if let Some(pair) = match plan.plan_pair() {
+        Ok(p) => p,
+        Err(EmitError::Plan(reason)) => {
+            return Ok(PlanResult::declined(format!(
+                "Stage 4 {} kernel rejected: {reason}",
+                plan.composite_name()
+            )));
+        }
+        Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
+    } {
+        if want_inplace {
+            return Ok(PlanResult::declined(format!(
+                "in-place accumulator aliasing unsupported for split-K {}",
+                plan.composite_name()
+            )));
+        }
+        let scratch = vec![ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 }];
+        let plans = [
+            Stage4LaunchPlan {
+                formal_abi: &pair.sums.formal_abi,
+                ptx_version: pair.sums.isa_plan.ptx_version,
+                operand_indices: &pair.sums_operands,
+                result_indices: &[],
+                scratch_bindings: &[(0, 0)],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+            Stage4LaunchPlan {
+                formal_abi: &pair.finish.formal_abi,
+                ptx_version: pair.finish.isa_plan.ptx_version,
+                operand_indices: &pair.finish_operands,
+                result_indices: &[0],
+                scratch_bindings: &[(0, 0)],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+        ];
+        return Ok(finalize_stage4_plan_launches(
+            req,
+            target_sm,
+            Vec::new(),
+            scratch,
+            &plans,
+            plan.encode()?,
+            b"rime.xla.plan.stage4_gemm_ext.v1",
+            plan.composite_name(),
+            results_optional,
+        )?
+        .with_launch(pair.sums.launch_plan));
+    }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
@@ -800,6 +912,39 @@ pub fn compile_stage4_gemm_ext_kernel(
 ) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4GemmExtPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
+    if let Some(pair) = plan
+        .emit_pair()
+        .map_err(|err| emission_failure(plan.composite_name(), err))?
+    {
+        let scratch = vec![ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 }];
+        let inputs = vec![
+            Stage4LaunchInput {
+                emitted: pair.sums,
+                operand_indices: pair.sums_operands,
+                result_indices: Vec::new(),
+                scratch_bindings: vec![(0, 0)],
+                free_scalars: Vec::new(),
+                zeroed_scratch_regions: Vec::new(),
+                use_pdl: plan.uses_pdl,
+            },
+            Stage4LaunchInput {
+                emitted: pair.finish,
+                operand_indices: pair.finish_operands,
+                result_indices: vec![0],
+                scratch_bindings: vec![(0, 0)],
+                free_scalars: Vec::new(),
+                zeroed_scratch_regions: Vec::new(),
+                use_pdl: false,
+            },
+        ];
+        return finalize_stage4_compile_launches(
+            req,
+            target_sm,
+            scratch,
+            inputs,
+            plan.composite_name(),
+        );
+    }
     let emitted = plan
         .emit_kernel()
         .map_err(|err| emission_failure(plan.composite_name(), err))?;
@@ -1138,6 +1283,7 @@ mod tests {
                 output_dtype: GemmOutputDType::F32,
                 epilogue: GemmEpilogue::Plain,
                 batch: 2,
+                b_batch: 2,
                 m: 64,
                 n: 64,
                 k: 64,
@@ -1168,6 +1314,49 @@ mod tests {
                 "layout trailer 0x{bad_trailer:02x} must be rejected"
             );
         }
+        // Broadcast dim-3 (`b_batch` dividing `batch`): wire round-trip + composite planning/compile.
+        let mut bcast_plan = km_kn;
+        if let Stage4GemmExtKind::BatchedGemm { ref mut batch, ref mut b_batch, .. } = bcast_plan.kind {
+            *batch = 6;
+            *b_batch = 2;
+        }
+        let bcast_wire = bcast_plan.encode().unwrap();
+        assert_eq!(Stage4GemmExtPlan::decode(&bcast_wire).unwrap(), bcast_plan);
+        let bcast_req = RegionPlanRequest {
+            composite_name: COMPOSITE_BATCHED_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[6, 64, 64], false), tensor(Dtype::Bf16, &[2, 64, 64], false)],
+            results: vec![tensor(Dtype::F32, &[6, 64, 64], false)],
+            attrs: vec![("output_dtype".into(), crate::wire::AttrValue::Str("f32".into()))],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(bcast_resp) = plan_region(&bcast_req).unwrap() else {
+            panic!("expected accepted broadcast rime.batched_gemm");
+        };
+        let compiled_bcast = compile_kernel(&CompileKernelRequest {
+            backend_config: bcast_resp.backend_config,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[6, 64, 64], true),
+                tensor(Dtype::Bf16, &[2, 64, 64], true),
+            ],
+            results: vec![tensor(Dtype::F32, &[6, 64, 64], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("broadcast rime.batched_gemm compile failed");
+        assert_eq!(compiled_bcast.launches.len(), 1);
+        let bcast_launch = &compiled_bcast.launches[0];
+        assert_eq!(bcast_launch.grid_dims[2], 6);
+        assert_eq!(bcast_launch.tma_descriptors.len(), 2);
+        assert_eq!((bcast_launch.tma_descriptors[0].rank, bcast_launch.tma_descriptors[0].global_dims[2]), (3, 6));
+        assert_eq!((bcast_launch.tma_descriptors[1].rank, bcast_launch.tma_descriptors[1].global_dims[2]), (3, 2));
+        assert!(matches!(bcast_launch.payload, crate::wire::CompiledKernelPayload::Ptx(_)));
+        let mut bad_bcast = bcast_req;
+        bad_bcast.operands[1] = tensor(Dtype::Bf16, &[4, 64, 64], false);
+        assert!(matches!(plan_region(&bad_bcast).unwrap(), PlanOutcome::Declined(_)));
 
         // Batched & K-major `rime.syrk` planning, compilation, and frozen RXE4 tag 2 literal fixture.
         const PRIOR_SYRK_BYTES: &[u8] = &[
@@ -1365,5 +1554,52 @@ mod tests {
             has_inplace_accumulator: true,
         };
         assert!(matches!(plan_region(&chained_inplace).unwrap(), PlanOutcome::Declined(_)));
+
+        // Deterministic 2-launch ordered partial-plane Split-K `rime.batched_gemm` for BF16 & F32
+        // (zero atomics, zero memset, works under both `deterministic=false` and `true`).
+        for (out_str, out_dt, det) in [
+            ("bf16", Dtype::Bf16, true),
+            ("f32", Dtype::F32, true),
+            ("bf16", Dtype::Bf16, false),
+        ] {
+            let mut attrs = vec![("output_dtype".into(), crate::wire::AttrValue::Str(out_str.into()))];
+            if det {
+                attrs.push(("deterministic".into(), crate::wire::AttrValue::Bool(true)));
+            }
+            let split_req = RegionPlanRequest {
+                composite_name: COMPOSITE_BATCHED_GEMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[12, 64, 1024], false),
+                    tensor(Dtype::Bf16, &[12, 64, 1024], false),
+                ],
+                results: vec![tensor(out_dt, &[12, 64, 64], false)],
+                attrs,
+                has_inplace_accumulator: false,
+            };
+            let split_detailed = plan_region_with_output_dims(&split_req).unwrap();
+            assert!(split_detailed.splits.is_some_and(|s| s > 1));
+            let PlanOutcome::Accepted(split_plan) = split_detailed.outcome else {
+                panic!("expected Accepted for {out_str} det={det} split-K rime.batched_gemm");
+            };
+            assert_eq!(split_plan.scratch_buffers.len(), 1);
+            let split_compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: split_plan.backend_config,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[12, 64, 1024], true),
+                    tensor(Dtype::Bf16, &[12, 64, 1024], true),
+                ],
+                results: vec![tensor(out_dt, &[12, 64, 64], true)],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            assert_eq!(split_compiled.launches.len(), 2);
+            assert!(split_compiled.launches[0].zeroed_scratch_regions.is_empty());
+            assert!(split_compiled.launches[1].zeroed_scratch_regions.is_empty());
+        }
     }
 }

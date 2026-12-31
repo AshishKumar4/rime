@@ -1397,6 +1397,8 @@ impl Stage4FamilyPlan {
                 block_q: dq_bq,
                 block_kv: dq_bkv,
                 stages: dq_st,
+                cluster_ctas: 1,
+                uses_cta_group_2: false,
                 surface: dq_surface,
                 ..spec.clone()
             };
@@ -1426,6 +1428,8 @@ impl Stage4FamilyPlan {
                         block_q,
                         block_kv,
                         stages,
+                        cluster_ctas: 1,
+                        uses_cta_group_2: false,
                         surface: dq_surface,
                         ..spec.clone()
                     };
@@ -2299,32 +2303,28 @@ fn build_family_plan(
                             ))?
                             .map(Some)
                         };
-                        let two_res = match (dq_res, dkv_res) {
-                            (Ok(dq), Ok(dkv)) => Ok((dq, dkv)),
-                            (Err(e), _) | (_, Err(e)) => Err(e),
-                        };
-                        let pair_res = if !cluster_pinned
-                            && matches!(products_facts(facts, dtype).family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                        {
-                            let base_pair_req = make_plan_req(direction, surface, makes, false);
-                            let pair_splits = bwd_split_cands(direction, surface, makes, false, &base_pair_req);
-                            let pair_swizzle = req_swizzle.unwrap_or(SwizzleMode::B128);
-                            let mut best_pair: Option<(f64, u32, AttentionLaunchPlan)> = None;
-                            for &st in &[2u32, 1u32] {
-                                let mut legalized_st = false;
-                                for &s in &pair_splits {
+                        let rank_bw_pair = |tag: &str,
+                                            surf: AttentionSurface,
+                                            pass_makes: BackwardMakes,
+                                            bq: u32,
+                                            stages_list: &[u32]|
+                         -> Result<Option<(f64, u32, AttentionLaunchPlan)>, XlaError> {
+                            if cluster_pinned
+                                || !matches!(products_facts(facts, dtype).family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                            {
+                                return Ok(None);
+                            }
+                            let base_req = make_plan_req(direction, surf, pass_makes, false);
+                            let splits = bwd_split_cands(direction, surf, pass_makes, false, &base_req);
+                            let swz = req_swizzle.unwrap_or(SwizzleMode::B128);
+                            let mut best_p: Option<(f64, u32, AttentionLaunchPlan)> = None;
+                            for &st in stages_list {
+                                for &s in &splits {
                                     let cand_surface = AttentionSurface {
                                         gqa_splits: if s > 1 { s } else { 0 },
-                                        ..surface
+                                        ..surf
                                     };
-                                    let cand_spec = make_admit_spec(
-                                        "rime_attn_pair_bwd_admit",
-                                        (128, 128, st),
-                                        (2, true),
-                                        pair_swizzle,
-                                        cand_surface,
-                                        1,
-                                    );
+                                    let cand_spec = make_admit_spec(tag, (bq, 128, st), (2, true), swz, cand_surface, 1);
                                     let planned = match plan_attention_with_facts(&cand_spec, facts) {
                                         Ok(p) => p,
                                         Err(EmitError::Plan(_)) => continue,
@@ -2332,33 +2332,38 @@ fn build_family_plan(
                                             return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
                                         }
                                     };
-                                    legalized_st = true;
                                     let pair_plan = planned.to_launch_plan();
                                     let pair_req = AttentionPlanRequest {
                                         requested_block_q: pair_plan.block_q,
                                         requested_block_kv: pair_plan.block_kv,
                                         requested_stages: pair_plan.stages,
-                                        ..base_pair_req
+                                        ..base_req
                                     };
                                     let cost_surface = AttentionCostSurface::from_surface(&cand_surface, dtype, s);
                                     if let Ok(Some(secs)) = score_bwd_candidate(&pair_req, &pair_plan, cost_surface)
-                                        && best_pair.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
+                                        && best_p.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
                                     {
-                                        best_pair = Some((secs, if s > 1 { s } else { 0 }, pair_plan));
+                                        best_p = Some((secs, if s > 1 { s } else { 0 }, pair_plan));
                                     }
                                 }
-                                // Keep the deepest legal pair stage (`st=2` at `D=128`, `st=1` only when `st=2` does not fit at `D=256`).
-                                if legalized_st {
-                                    break;
-                                }
                             }
-                            best_pair
+                            Ok(best_p)
+                        };
+                        let pair_res = rank_bw_pair("rime_attn_pair_bwd_admit", surface, makes, 128, &[2, 1])?;
+                        let pk64_res = if needs_key_walk {
+                            rank_bw_pair(
+                                "rime_attn_pk64_bwd_admit",
+                                surface_two,
+                                two_pass_key_makes(surface_two),
+                                64,
+                                &[3, 2],
+                            )?
                         } else {
                             None
                         };
                         enum BwdWinner {
                             OnePass { splits: u32, plan: AttentionLaunchPlan },
-                            TwoPass { dq: AttentionLaunchPlan, dkv: Option<(u32, AttentionLaunchPlan)> },
+                            TwoPass { dq: AttentionLaunchPlan, dkv: Option<(u32, AttentionLaunchPlan, bool)> },
                             BlackwellPair { splits: u32, plan: AttentionLaunchPlan },
                         }
                         let base_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
@@ -2379,22 +2384,32 @@ fn build_family_plan(
                             },
                             Err(err) => decline_reason = Some(format!("Stage 4 prefill attention planner declined: {err:?}")),
                         }
-                        if let Ok(((_, req_dq, plan_dq), dkv_opt)) = two_res {
+                        if let Ok((_, req_dq, plan_dq)) = dq_res {
                             match quote_secs("dQ pass", &req_dq, &plan_dq, 1).and_then(|t_dq| {
-                                let t_dkv = match &dkv_opt {
-                                    Some((dkv_splits, req_dkv, plan_dkv)) => quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits)?,
-                                    None => 0.0,
+                                let dkv_best = if !needs_key_walk {
+                                    (0.0, None)
+                                } else {
+                                    let c1 = match &dkv_res {
+                                        Ok(Some((dkv_splits, req_dkv, plan_dkv))) => {
+                                            quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits)
+                                                .map(|t| (t, (*dkv_splits, *plan_dkv, false)))
+                                        }
+                                        Ok(None) => Err("Stage 4 prefill attention planner declined: missing dKV pass".into()),
+                                        Err(e) => Err(format!("Stage 4 prefill attention planner declined: {e:?}")),
+                                    };
+                                    match (c1, pk64_res) {
+                                        (Ok((t1, w1)), Some((t2, s2, p2))) => {
+                                            if t2 < t1 { (t2, Some((s2, p2, true))) } else { (t1, Some(w1)) }
+                                        }
+                                        (Ok((t1, w1)), None) => (t1, Some(w1)),
+                                        (Err(_), Some((t2, s2, p2))) => (t2, Some((s2, p2, true))),
+                                        (Err(e), None) => return Err(e),
+                                    }
                                 };
-                                Ok(t_dq + t_dkv)
+                                Ok((t_dq + dkv_best.0, dkv_best.1))
                             }) {
-                                Ok(t_two) if best.as_ref().is_none_or(|&(b, _)| t_two < b) => {
-                                    best = Some((
-                                        t_two,
-                                        BwdWinner::TwoPass {
-                                            dq: plan_dq,
-                                            dkv: dkv_opt.map(|(s, _, p)| (s, p)),
-                                        },
-                                    ));
+                                Ok((t_two, dkv_win)) if best.as_ref().is_none_or(|&(b, _)| t_two < b) => {
+                                    best = Some((t_two, BwdWinner::TwoPass { dq: plan_dq, dkv: dkv_win }));
                                 }
                                 Ok(_) => {}
                                 Err(reason) if decline_reason.is_none() => decline_reason = Some(reason),
@@ -2413,8 +2428,12 @@ fn build_family_plan(
                             }
                             Some((_, BwdWinner::TwoPass { dq, dkv })) => {
                                 surface = surface_two;
-                                if let Some((dkv_splits, plan_dkv)) = dkv {
+                                if let Some((dkv_splits, plan_dkv, dkv_pair)) = dkv {
                                     surface.gqa_splits = dkv_splits;
+                                    if dkv_pair {
+                                        cluster_ctas = 2;
+                                        uses_cta_group_2 = true;
+                                    }
                                     dq_tile = Some((dq.block_q, dq.block_kv, dq.stages));
                                     plan_dkv
                                 } else {
@@ -6745,6 +6764,48 @@ mod tests {
         assert_eq!((cluster_ctas, uses_cta_group_2, block_q, block_kv, packed_heads), (2, true, 256, 128, 1));
         assert_eq!(dense_comp.launches.len(), 1);
 
+        // 1b. Dense causal `2x8192x256` (`GQA=4`) backward on B300 automatically selects two-pass
+        //     (`BackwardDq` 1-CTA + `Tcgen05PairedKeys64` 2-CTA `64x128 st=2` `384t/CTA`) over `st=1`
+        //     single-pass `pair_bwd`.
+        let (b2, s2, hkv2) = (2u64, 8192u64, 8u64);
+        let dense_bwd_ops = vec![
+            tensor(Dtype::Bf16, &[b2, s2, hq, d], false),
+            tensor(Dtype::Bf16, &[b2, s2, hkv2, d], false),
+            tensor(Dtype::Bf16, &[b2, s2, hkv2, d], false),
+            tensor(Dtype::Bf16, &[b2, s2, hq, d], false),
+            tensor(Dtype::F32, &[b2, hq, s2], false),
+            tensor(Dtype::F32, &[b2, hq, s2], false),
+            tensor(Dtype::F32, &[b2, hq, s2], false),
+            tensor(Dtype::F32, &[b2, s2, hq, d], false),
+        ];
+        let dense_bwd_res = vec![
+            tensor(Dtype::F32, &[b2, s2, hq, d], false),
+            tensor(Dtype::F32, &[b2, s2, hkv2, d], false),
+            tensor(Dtype::F32, &[b2, s2, hkv2, d], false),
+        ];
+        let (bwd256_plan, bwd256_comp) = run_case(
+            "backward",
+            &[("output_only", AttrValue::Bool(true))],
+            dense_bwd_ops,
+            dense_bwd_res,
+        );
+        let Stage4FamilyPlan::Attention {
+            cluster_ctas: b_ctas,
+            uses_cta_group_2: b_cg2,
+            block_q: b_bq,
+            block_kv: b_bkv,
+            stages: b_st,
+            surface: b_surf,
+            dq_tile: b_dq_tile,
+            ..
+        } = bwd256_plan
+        else {
+            panic!("expected Attention");
+        };
+        assert_eq!((b_ctas, b_cg2, b_bq, b_bkv, b_st, b_surf.separate_dq), (2, true, 64, 128, 2, true));
+        assert!(b_dq_tile.is_some(), "two-pass B300 D=256 backward must store BackwardDq tile");
+        assert!(bwd256_comp.launches.len() >= 2, "two-pass B300 D=256 backward must emit dQ + paired dKV launches");
+
         // 2. Bitmask-sparse GQA=8 QSA on B300 selects `packed_heads = 8` on forward (128x64 `fwd_sparse_meta`)
         //    and two-pass backward (`dQ` + `dKV`, 2 launches).
         let span_attrs = [
@@ -6900,7 +6961,7 @@ mod tests {
                     if gpu == "B300" && d == 128 {
                         let bl = comp.launches.last().unwrap();
                         assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t Tcgen05KeysFirst");
-                        assert_eq!(bl.shared_memory_bytes, 231_424, "B300 {b}x{s} d128 bwd must emit 231,424 B Tcgen05KeysFirst st=3 ring");
+                        assert_eq!(bl.shared_memory_bytes, 232_448, "B300 {b}x{s} d128 bwd must emit 232,448 B Tcgen05KeysFirst st=3 ring");
                     }
                     if gpu == "B300" && d == 256 {
                         let bl = comp.launches.last().unwrap();

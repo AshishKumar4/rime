@@ -8971,6 +8971,231 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
         );
     }
 
+    // 4b. Hierarchical Stage 4 `rime.chunked_prefix_scan` routing for F32 `Add`/`Multiply`
+    //     `stablehlo.reduce_window` and `chlo.scan`:
+    //     - 1-tile (`N = 256` add, `N = 16` mul) forward & reverse: 1 launch, 0 workspace;
+    //     - Multi-tile (`N = 2051`, `ntiles = 3`) forward & reverse: 2 launches (down from 12);
+    //     - 2-level (`N = 8229`, `ntiles = 9`) forward & reverse: 3 launches (down from 14);
+    //     - 3-D channel axis (`[2, 1029, 6]`, `dim = 1`, `ntiles = 2`) forward & reverse: 2 launches;
+    //     - `chlo.scan` F32 (`N = 256`, `init = 0.0` vs `-0.0` signed-zero preservation);
+    //     - 2-device sharded along `rows` (`[4, 256]`) and `channels` (`[2, 256, 8]`): 0 exchanges.
+    {
+        let rw_mlir = |dims: &[u64], dim: usize, reverse: bool, op: &str, init: &str, shard: Option<&str>| {
+            let shape_s = dims.iter().map(u64::to_string).collect::<Vec<_>>().join("x");
+            let win_s = dims
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| if i == dim { d.to_string() } else { "1".to_owned() })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let pad_s = dims
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| {
+                    if i == dim {
+                        if reverse { format!("[0, {}]", d - 1) } else { format!("[{}, 0]", d - 1) }
+                    } else {
+                        "[0, 0]".to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ones_s = vec!["1"; dims.len()].join(", ");
+            let (mesh_line, func_attrs, mod_attrs) = match shard {
+                Some(s) => (
+                    r#""sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()"#.to_owned(),
+                    format!(
+                        "arg_attrs = [{{sdy.sharding = #sdy.sharding<@m, {s}>}}], res_attrs = [{{sdy.sharding = #sdy.sharding<@m, {s}>}}], "
+                    ),
+                    " {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32}",
+                ),
+                None => (String::new(), String::new(), ""),
+            };
+            format!(
+                r#""builtin.module"() ({{
+                  {mesh_line}
+                  "func.func"() <{{sym_name = "main", {func_attrs}function_type = (tensor<{shape_s}xf32>) -> tensor<{shape_s}xf32>}}> ({{
+                  ^bb0(%x: tensor<{shape_s}xf32>):
+                    %z = "stablehlo.constant"() <{{value = dense<{init}> : tensor<f32>}}> : () -> tensor<f32>
+                    %y = "stablehlo.reduce_window"(%x, %z) <{{
+                      window_dimensions = array<i64: {win_s}>,
+                      window_strides = array<i64: {ones_s}>,
+                      base_dilations = array<i64: {ones_s}>,
+                      window_dilations = array<i64: {ones_s}>,
+                      padding = dense<[{pad_s}]> : tensor<{}x2xi64>
+                    }}> ({{
+                    ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                      %s = "stablehlo.{op}"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                      "stablehlo.return"(%s) : (tensor<f32>) -> ()
+                    }}) : (tensor<{shape_s}xf32>, tensor<f32>) -> tensor<{shape_s}xf32>
+                    "func.return"(%y) : (tensor<{shape_s}xf32>) -> ()
+                  }}) : () -> ()
+                }}){mod_attrs} : () -> ()"#,
+                dims.len()
+            )
+        };
+        let launches_of = |compiled: &Compiled| -> Vec<String> {
+            compiled
+                .steps
+                .iter()
+                .filter_map(|s| match &s.action {
+                    Action::Launch(k) => Some(k.name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut seed = 19010u64;
+        // Single-tile 2-D forward & reverse add: 1 launch, 0 workspace.
+        for reverse in [false, true] {
+            seed += 1;
+            let prog = Program::read(rw_mlir(&[4, 256], 1, reverse, "add", "0.000000e+00", None).as_bytes())
+                .expect("parse 1-tile add scan");
+            let (comp, found, want) = both_on(&prog, &mut Random(seed), B200);
+            assert_eq!(launches_of(&comp), vec!["rime.chunked_prefix_scan"], "add rev={reverse}");
+            assert_eq!(comp.workspace, 0, "add rev={reverse} 0 workspace");
+            near(&found, &want, &comp);
+        }
+        // Single-tile 2-D forward & reverse mul (`4x16` with non-zero near-unit floats): 1 launch, 0 workspace.
+        let mul_bytes: Vec<u8> = (0..64usize)
+            .flat_map(|i| (0.94f32 + (i % 7) as f32 * 0.02).to_le_bytes())
+            .collect();
+        for reverse in [false, true] {
+            let prog = Program::read(rw_mlir(&[4, 16], 1, reverse, "multiply", "1.000000e+00", None).as_bytes())
+                .expect("parse 1-tile mul scan");
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host mul");
+            let dev = compile(prog, &Options::default(), &b300_1).expect("dev mul");
+            assert_eq!(launches_of(&dev), vec!["rime.chunked_prefix_scan"], "mul rev={reverse}");
+            assert_eq!(dev.workspace, 0, "mul rev={reverse} 0 workspace");
+            let ins: Held = vec![vec![mul_bytes.clone()]];
+            near(&run(&dev, &ins), &run(&host, &ins), &dev);
+        }
+        // Multi-tile 2-D (`N = 1539`, 2 tiles -> 2 launches; `N = 2051`, 3 tiles -> 3 launches;
+        // `N = 8229`, 9 tiles -> 3 launches).
+        for (n, want_launches) in [
+            (1539u64, vec!["rime.chunked_prefix_scan", "loops"]),
+            (2051u64, vec!["rime.chunked_prefix_scan", "rime.chunked_prefix_scan", "loops"]),
+            (8229u64, vec!["rime.chunked_prefix_scan", "rime.chunked_prefix_scan", "loops"]),
+        ] {
+            for reverse in [false, true] {
+                seed += 1;
+                let prog = Program::read(rw_mlir(&[2, n], 1, reverse, "add", "0.000000e+00", None).as_bytes())
+                    .expect("parse multi");
+                let (comp, found, want) = both_on(&prog, &mut Random(seed), B200);
+                assert_eq!(launches_of(&comp), want_launches, "N={n} rev={reverse}");
+                near(&found, &want, &comp);
+            }
+        }
+        // 3-D channel scan (`[2, 1029, 6]`, `dim = 1`, `channels = 6`, 2 tiles -> 2 launches).
+        for reverse in [false, true] {
+            seed += 1;
+            let prog = Program::read(rw_mlir(&[2, 1029, 6], 1, reverse, "add", "0.000000e+00", None).as_bytes())
+                .expect("parse 3d");
+            let (comp, found, want) = both_on(&prog, &mut Random(seed), B200);
+            assert_eq!(
+                launches_of(&comp),
+                vec!["rime.chunked_prefix_scan", "loops"],
+                "3-D channel scan rev={reverse}"
+            );
+            near(&found, &want, &comp);
+        }
+        // `chlo.scan` F32 (`N = 256`, `init = 0.0`) routes through `rime.chunked_prefix_scan`,
+        // while explicit `init = -0.0` and runtime mixed-sign carry `[-0.0, +0.0]` preserve
+        // bit-exact `-0.0` / `+0.0` sign bits across every prefix output and final carry.
+        let chlo_scan_mlir = |n: u64, const_init: Option<&str>| {
+            let (fn_sig, block_args, init_def, init_var) = match const_init {
+                Some(lit) => (
+                    format!("(tensor<2x{n}xf32>) -> (tensor<2x{n}xf32>, tensor<2xf32>)"),
+                    format!("%x: tensor<2x{n}xf32>"),
+                    format!(r#"%z = "stablehlo.constant"() <{{value = dense<{lit}> : tensor<2xf32>}}> : () -> tensor<2xf32>"#),
+                    "%z",
+                ),
+                None => (
+                    format!("(tensor<2x{n}xf32>, tensor<2xf32>) -> (tensor<2x{n}xf32>, tensor<2xf32>)"),
+                    format!("%x: tensor<2x{n}xf32>, %init: tensor<2xf32>"),
+                    String::new(),
+                    "%init",
+                ),
+            };
+            format!(
+                r#""builtin.module"() ({{
+                  "func.func"() <{{sym_name = "main", function_type = {fn_sig}}}> ({{
+                  ^bb0({block_args}):
+                    {init_def}
+                    %r:2 = "chlo.scan"(%x, {init_var}) <{{
+                      dimension = 1 : i64, is_associative = true, is_reverse = false,
+                      operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+                    }}> ({{
+                    ^bb0(%in0: tensor<2xf32>, %c0: tensor<2xf32>):
+                      %s = "stablehlo.add"(%in0, %c0) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+                      "stablehlo.return"(%s, %s) : (tensor<2xf32>, tensor<2xf32>) -> ()
+                    }}) : (tensor<2x{n}xf32>, tensor<2xf32>) -> (tensor<2x{n}xf32>, tensor<2xf32>)
+                    "func.return"(%r#0, %r#1) : (tensor<2x{n}xf32>, tensor<2xf32>) -> ()
+                  }}) : () -> ()
+                }}) : () -> ()"#
+            )
+        };
+        for (n, init_lit, expect_chunked) in [(256u64, "0.000000e+00", true), (16, "-0.000000e+00", false)] {
+            let prog = Program::read(chlo_scan_mlir(n, Some(init_lit)).as_bytes()).expect("parse f32 chlo.scan");
+            if expect_chunked {
+                seed += 1;
+                let (comp, found, want) = both_on(&prog, &mut Random(seed), B200);
+                assert!(
+                    launches_of(&comp).iter().any(|l| l == "rime.chunked_prefix_scan"),
+                    "f32 chlo.scan init=+0.0 must use rime.chunked_prefix_scan; got {:?}",
+                    launches_of(&comp)
+                );
+                near(&found, &want, &comp);
+            } else {
+                let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host neg0");
+                let dev = compile(prog, &Options::default(), &b300_1).expect("dev neg0");
+                let neg0: Vec<u8> = (0..32).flat_map(|_| (-0.0f32).to_le_bytes()).collect();
+                let ins: Held = vec![vec![neg0]];
+                let got_dev = run(&dev, &ins);
+                let got_host = run(&host, &ins);
+                assert_eq!(got_dev, got_host);
+                assert_eq!(
+                    u32::from_le_bytes(got_dev[0][0][0..4].try_into().unwrap()),
+                    (-0.0f32).to_bits(),
+                    "explicit -0.0 chlo.scan must preserve -0.0 sign bit"
+                );
+            }
+        }
+        {
+            let prog = Program::read(chlo_scan_mlir(16, None).as_bytes()).expect("parse runtime mixed-sign chlo.scan");
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host mixed0");
+            let dev = compile(prog, &Options::default(), &b300_1).expect("dev mixed0");
+            let x_bytes: Vec<u8> = (0..32).flat_map(|_| (-0.0f32).to_le_bytes()).collect();
+            let init_bytes: Vec<u8> = [(-0.0f32).to_le_bytes(), 0.0f32.to_le_bytes()].concat();
+            let ins: Held = vec![vec![x_bytes, init_bytes]];
+            for (label, got) in [("host", run(&host, &ins)), ("dev", run(&dev, &ins))] {
+                let (prefixes, carries) = (&got[0][0], &got[0][1]);
+                for row in 0..2usize {
+                    let want_bits = if row == 0 { (-0.0f32).to_bits() } else { 0.0f32.to_bits() };
+                    for col in 0..16usize {
+                        let off = (row * 16 + col) * 4;
+                        let bits = u32::from_le_bytes(prefixes[off..off + 4].try_into().unwrap());
+                        assert_eq!(bits, want_bits, "{label} prefix ({row},{col}) sign bit mismatch");
+                    }
+                    let c_bits = u32::from_le_bytes(carries[row * 4..row * 4 + 4].try_into().unwrap());
+                    assert_eq!(c_bits, want_bits, "{label} carry ({row}) sign bit mismatch");
+                }
+            }
+        }
+        // 2-device sharded along `rows` (`[4, 256]`) and `channels` (`[2, 256, 8]`): 0 collectives,
+        // keeping `rime.chunked_prefix_scan` whole on each device.
+        for (dims, shard) in [(&[4u64, 256][..], r#"[{"d"}, {}]"#), (&[2, 256, 8][..], r#"[{}, {}, {"d"}]"#)] {
+            let prog = Program::read(rw_mlir(dims, 1, false, "add", "0.000000e+00", Some(shard)).as_bytes())
+                .expect("parse sharded f32 scan");
+            let opts = Options { partitions: 2, ..Options::default() };
+            let comp = compile(prog, &opts, &b300_2).expect("compile sharded f32 scan");
+            assert!(
+                !comp.steps.iter().any(|s| matches!(s.action, Action::Exchange(..) | Action::Peer(..))),
+                "sharded f32 scan {dims:?} must incur 0 collectives"
+            );
+            assert_eq!(launches_of(&comp), vec!["rime.chunked_prefix_scan"], "sharded {dims:?}");
+        }
+    }
+
     // 5. Stage 6 sparse `output_only=true` QSA backward (`ids=false`, `bits=true`, `runs=1`)
     //    preserves `rime_attn_row_support`'s `ScalarU32(seq_kv)` free scalar binding end to end.
     {

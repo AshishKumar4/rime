@@ -1940,6 +1940,20 @@ pub fn launch_seconds(
     launch_seconds_with_slots(work, programs, priced, resident, warps, serial, None)
 }
 
+/// A placement constraint can reduce a wave, never increase the number of
+/// simultaneously resident CTAs beyond the hardware's capacity.
+pub(crate) fn wave_geometry(
+    sms: NonZeroU32,
+    resident: u64,
+    slots: Option<u64>,
+) -> (NonZeroU32, NonZeroU64) {
+    let resident = NonZeroU64::new(resident).unwrap_or(NonZeroU64::MIN);
+    let full = NonZeroU64::from(sms).saturating_mul(resident);
+    let cap = slots.and_then(NonZeroU64::new).map_or(full, |n| n.min(full));
+    let active = cap.get().div_ceil(resident.get());
+    (NonZeroU32::new(active as u32).expect("between one and the device SM count"), cap)
+}
+
 /// [`launch_seconds`] with optional explicit chip-wide simultaneous CTA slots (`wave_slots`),
 /// e.g. `33 * 4 = 132` for GPC-limited 4-CTA Blackwell clusters on 148 SMs.
 pub fn launch_seconds_with_slots(
@@ -1954,23 +1968,12 @@ pub fn launch_seconds_with_slots(
     let target = priced.spec();
     let count = programs.max(1);
     let per_program = work.scaled_per_program(at_least_one(count));
-    let (sms, wave_cap) = match wave_slots.filter(|&s| s > 0) {
-        Some(slots) => {
-            let eff_sms = (slots as u64).div_ceil(resident.max(1) as u64).max(1);
-            (
-                NonZeroU64::new(eff_sms).unwrap_or(NonZeroU64::MIN),
-                NonZeroU64::new(slots as u64).unwrap_or(NonZeroU64::MIN),
-            )
-        }
-        None => (
-            match target.multiprocessors {
-                Some(m) => NonZeroU64::from(m),
-                None => NonZeroU64::MIN,
-            },
-            wave(target.multiprocessors, resident),
-        ),
-    };
-    let per_sm = spread(count, sms);
+    let (sms, wave_cap) = wave_geometry(
+        target.multiprocessors.unwrap_or(NonZeroU32::MIN),
+        resident.max(1) as u64,
+        wave_slots.and_then(|n| u64::try_from(n).ok()),
+    );
+    let per_sm = spread(count, NonZeroU64::from(sms));
     let waves = spread(count, wave_cap);
     let at = priced.core_rates();
     let on_units = units(&per_program, at).0;
@@ -2029,7 +2032,7 @@ pub fn launch_seconds_with_slots(
         };
     let wave_secs = busiest
         .larger((waves as f64) * walked)
-        .larger(streamed_busiest(&per_program, count, resident, priced, wave_slots));
+        .larger(streamed_busiest(&per_program, count, priced, sms, wave_cap));
     (wave_secs + target.launch_seconds().unwrap_or(0.0)).larger(seconds(work, priced))
 }
 
@@ -2042,31 +2045,17 @@ pub fn launch_seconds_with_slots(
 fn streamed_busiest(
     per_program: &Work,
     programs: i64,
-    resident: i64,
     priced: &PricedTarget,
-    wave_slots: Option<i64>,
+    sms: NonZeroU32,
+    cap: NonZeroU64,
 ) -> f64 {
     let target = priced.spec();
-    if target.is_tpu() {
+    if target.is_tpu() || target.multiprocessors.is_none() {
         return 0.0;
     }
-    match (target.multiprocessors, priced.rates(true).device) {
-        (Some(sms), Some(bandwidth)) => {
-            let (eff_sms, cap) = match wave_slots.filter(|&s| s > 0) {
-                Some(slots) => {
-                    let s_u32 = u32::try_from((slots as u64).div_ceil(resident.max(1) as u64).max(1))
-                        .ok()
-                        .and_then(NonZeroU32::new)
-                        .unwrap_or(sms);
-                    (s_u32, NonZeroU64::new(slots as u64).unwrap_or(NonZeroU64::MIN))
-                }
-                None => (sms, wave(Some(sms), resident)),
-            };
-            let busiest = busiest_programs(programs, cap, eff_sms);
-            streamed(per_program.device_bytes, busiest, bandwidth, eff_sms)
-        }
-        _ => 0.0,
-    }
+    priced.rates(true).device.map_or(0.0, |bandwidth| {
+        streamed(per_program.device_bytes, busiest_programs(programs, cap, sms), bandwidth, sms)
+    })
 }
 
 /// The largest of `first` and every piece of `rest` (`Settled::larger`).

@@ -1145,6 +1145,7 @@ pub enum TmaCopy<'a> {
 /// on `paired`, CTA 0 arrives with `expect_tx` on its local mbarrier while CTA 1 remaps `bar_reg` to
 /// CTA 0 via `mapa.shared::cluster.u32` so both CTAs' `.cta_group::2.shared::cluster` TMA loads
 /// complete CTA 0's mbarrier directly.
+#[cfg(not(rime_auditor))]
 pub fn emit_tma_expect_tx_expr(
     body: &mut Vec<String>,
     bar_reg: &str,
@@ -1152,18 +1153,29 @@ pub fn emit_tma_expect_tx_expr(
     paired: bool,
 ) {
     if paired {
-        body.push(format!(
-            "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_expr};"
-        ));
+        crate::codegen::cute::sync::emit_mbar_arrive(
+            body,
+            bar_reg,
+            crate::codegen::cute::sync::Scope::Cta,
+            Some(tx_expr),
+            Some("%p_leader"),
+        )
+        .expect("CTA expect_tx arrive");
         body.push(format!("@!%p_leader mapa.shared::cluster.u32 {bar_reg}, {bar_reg}, 0;"));
     } else {
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_expr};"
-        ));
+        crate::codegen::cute::sync::emit_mbar_arrive(
+            body,
+            bar_reg,
+            crate::codegen::cute::sync::Scope::Cta,
+            Some(tx_expr),
+            None,
+        )
+        .expect("CTA expect_tx arrive");
     }
 }
 
 /// Convenience wrapper over [`emit_tma_expect_tx_expr`] for compile-time per-CTA byte counts.
+#[cfg(not(rime_auditor))]
 pub fn emit_tma_expect_tx(
     body: &mut Vec<String>,
     bar_reg: &str,
@@ -1176,11 +1188,9 @@ pub fn emit_tma_expect_tx(
 
 /// Wraps a single-lane TMA issue batch (`mbarrier.arrive.expect_tx` + its copies, or bulk reductions + commit/wait)
 /// in one converged `elect.sync` block so `ptxas` never if-converts a uniform `UTMALDG`/`UTMAREDG` across divergent
-/// groups of a warp. Reconverges the warp via `bar.warp.sync 0xffffffff` before `elect.sync` and after `done_label`
-/// so Independent Thread Scheduling cannot advance non-elected lanes into a subsequent `elect.sync` (such as a
-/// multi-stage prefill loop) before the elected lane finishes issuing its batch. When `single_warp` is false, warps
-/// other than warp 0 skip via a uniform `%r_tid < 32` branch; when true, the caller already branched uniformly to a
-/// single warp whose 32 lanes arrive converged.
+/// groups of a warp. When `single_warp` is false, warps other than warp 0 skip via a uniform `%r_tid < 32` branch;
+/// when true, the caller already branched uniformly to a single warp whose 32 lanes arrive converged.
+#[cfg(not(rime_auditor))]
 pub fn emit_elected_tma_issue(
     body: &mut Vec<String>,
     pred: &str,
@@ -1188,25 +1198,33 @@ pub fn emit_elected_tma_issue(
     single_warp: bool,
     issue: impl FnOnce(&mut Vec<String>),
 ) {
-    if !single_warp {
-        body.push(format!("setp.lt.u32 {pred}, %r_tid, 32;"));
-        body.push(format!("@!{pred} bra {done_label};"));
-    }
-    body.push("bar.warp.sync 0xffffffff;".into());
-    body.push(format!("elect.sync _|{pred}, 0xffffffff;"));
-    body.push(format!("@!{pred} bra {done_label};"));
-    issue(body);
-    body.push(format!("{done_label}:"));
-    body.push("bar.warp.sync 0xffffffff;".into());
+    crate::codegen::cute::sync::emit_elected_region(
+        body,
+        pred,
+        done_label,
+        single_warp,
+        "%r_tid",
+        issue,
+    );
 }
 
-/// Registers reserved by [`emit_tma_tile_atoms_rolled`] when rolling multi-atom (`num_atoms >= 5`) TMA copies.
+// A rolled copy keeps one destination, one column and one counter.
+const ATOM_LOOP_STATE: &[&str] = &["%r_tma_a_dst", "%r_tma_a_col", "%r_tma_a_cnt"];
+
+/// Base registers kept simultaneously by a swizzle-atom transfer.
+/// Each unrolled atom needs its own address. Reuse the loop state once
+/// it occupies fewer registers than those live addresses.
+pub(crate) fn tma_atom_registers(atoms: u32) -> u32 {
+    atoms.min(ATOM_LOOP_STATE.len() as u32)
+}
+
+/// Registers reserved for a loop over TMA atoms.
 #[cfg(not(rime_auditor))]
 pub(crate) fn tma_atom_loop_registers() -> Vec<crate::codegen::ir::PtxRegDecl> {
     use crate::codegen::ir::{PtxRegDecl, PtxType};
     vec![
         PtxRegDecl::named(PtxType::Pred, &["%p_tma_a"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_tma_a_dst", "%r_tma_a_col", "%r_tma_a_cnt"]),
+        PtxRegDecl::named(PtxType::U32, ATOM_LOOP_STATE),
     ]
 }
 
@@ -1263,7 +1281,7 @@ fn emit_tma_tile_atoms_inner(
             });
         }
     };
-    if roll_many && num_atoms >= 5 {
+    if roll_many && num_atoms > tma_atom_registers(num_atoms) {
         let tag = body.len();
         body.push(format!("mov.u32 %r_tma_a_dst, {dst_reg};"));
         match col_offset {
@@ -1324,7 +1342,7 @@ pub fn emit_tma_tile_atoms_offset(
     );
 }
 
-/// Like [`emit_tma_tile_atoms_offset`], rolling `num_atoms >= 5` into a `.pragma "nounroll"` loop
+/// Like [`emit_tma_tile_atoms_offset`], rolling a copy into a `.pragma "nounroll"` loop when it saves registers
 /// (using [`tma_atom_loop_registers`]) so wide narrow-swizzle tiles (`B32`/`MLA`) stay free of uniform spills.
 #[cfg(not(rime_auditor))]
 pub(crate) fn emit_tma_tile_atoms_rolled(

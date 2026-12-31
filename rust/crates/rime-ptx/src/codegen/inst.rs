@@ -1067,7 +1067,7 @@ pub enum PtxInst<R = Reg> {
     ElectSync { dst: Option<R>, pred: R, mask: Operand<R> },
     BarWarpSync { mask: Operand<R> },
     /// `bar.sync id` over the whole CTA, or over the first `threads` arrivals.
-    BarSync { id: u32, threads: Option<u32> },
+    BarSync { id: u32, threads: Option<u32>, aligned: bool },
     LdMatrix { trans: bool, dst: Vec<R>, addr: Addr<R> },
     StMatrix { trans: bool, addr: Addr<R>, src: Vec<R> },
     MmaSync {
@@ -1107,6 +1107,9 @@ pub enum PtxInst<R = Reg> {
         cta_group_2: bool,
         gather4: bool,
     },
+    /// 1D TMA bulk copy from global memory into local CTA shared memory with mbarrier byte completion
+    /// (`cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [dst], [src], bytes, [bar]`).
+    BulkLoad { dst: Addr<R>, src: Addr<R>, bytes: Operand<R>, bar: Addr<R> },
     /// Tiled TMA store of the copy box at `coords` (innermost first) from shared memory at `src`
     /// into the global tensor of `map`, tracked by the bulk async-group (`.bulk_group`).
     TmaStore { map: R, coords: Vec<Operand<R>>, src: Addr<R> },
@@ -1287,7 +1290,9 @@ impl<R> PtxInst<R> {
                 PtxInst::ElectSync { dst: dst.as_ref().map(|d| f(Def, d)), pred: f(Def, pred), mask }
             }
             Self::BarWarpSync { mask } => PtxInst::BarWarpSync { mask: mask.map(f) },
-            Self::BarSync { id, threads } => PtxInst::BarSync { id: *id, threads: *threads },
+            Self::BarSync { id, threads, aligned } => {
+                PtxInst::BarSync { id: *id, threads: *threads, aligned: *aligned }
+            }
             Self::LdMatrix { trans, dst, addr } => {
                 let addr = addr.map(f);
                 PtxInst::LdMatrix { trans: *trans, dst: map_all(Def, dst, f), addr }
@@ -1346,6 +1351,12 @@ impl<R> PtxInst<R> {
                 peers: peers.as_ref().map(|p| p.map(f)),
                 cta_group_2: *cta_group_2,
                 gather4: *gather4,
+            },
+            Self::BulkLoad { dst, src, bytes, bar } => PtxInst::BulkLoad {
+                dst: dst.map(f),
+                src: src.map(f),
+                bytes: bytes.map(f),
+                bar: bar.map(f),
             },
             Self::TmaStore { map, coords, src } => PtxInst::TmaStore {
                 map: f(Use, map),
@@ -1488,6 +1499,9 @@ impl<R> PtxInst<R> {
             Self::TmaLoad { dst, coords, bar, peers, .. } => {
                 once(&mut dst.base).chain(coords).chain(once(&mut bar.base)).chain(peers).collect()
             }
+            Self::BulkLoad { dst, src, bytes, bar } => {
+                vec![&mut dst.base, &mut src.base, bytes, &mut bar.base]
+            }
             Self::TmaStore { coords, src, .. } | Self::TmaReduceAdd { coords, src, .. } => {
                 coords.iter_mut().chain(once(&mut src.base)).collect()
             }
@@ -1570,6 +1584,7 @@ impl<R> PtxInst<R> {
                 | Self::ProxyFence { .. }
                 | Self::MbarInitFence
                 | Self::TmaLoad { .. }
+                | Self::BulkLoad { .. }
                 | Self::TmaStore { .. }
                 | Self::TmaReduceAdd { .. }
                 | Self::BulkCommit
@@ -1649,7 +1664,8 @@ impl<R> PtxInst<R> {
             Self::VoteBallot { .. } => "vote.sync.ballot.b32".into(),
             Self::ElectSync { .. } => "elect.sync".into(),
             Self::BarWarpSync { .. } => "bar.warp.sync".into(),
-            Self::BarSync { .. } => "bar.sync".into(),
+            Self::BarSync { aligned: true, .. } => "bar.sync".into(),
+            Self::BarSync { aligned: false, .. } => "barrier.sync".into(),
             Self::LdMatrix { trans, dst, .. } => format!(
                 "ldmatrix.sync.aligned.m8n8.x{}{}.shared.b16",
                 dst.len(),
@@ -1716,6 +1732,9 @@ impl<R> PtxInst<R> {
                         "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes{mcast}.cta_group::2"
                     ),
                 }
+            }
+            Self::BulkLoad { .. } => {
+                "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes".into()
             }
             Self::TmaStore { coords, .. } => format!(
                 "cp.async.bulk.tensor.{}d.global.shared::cta.bulk_group",
@@ -1845,8 +1864,8 @@ impl<R: Display> Display for PtxInst<R> {
             Self::ElectSync { dst: None, pred, mask } => write!(f, " _|{pred}, {mask}"),
             Self::ElectSync { dst: Some(dst), pred, mask } => write!(f, " {dst}|{pred}, {mask}"),
             Self::BarWarpSync { mask } => write!(f, " {mask}"),
-            Self::BarSync { id, threads: None } => write!(f, " {id}"),
-            Self::BarSync { id, threads: Some(threads) } => write!(f, " {id}, {threads}"),
+            Self::BarSync { id, threads: None, .. } => write!(f, " {id}"),
+            Self::BarSync { id, threads: Some(threads), .. } => write!(f, " {id}, {threads}"),
             Self::LdMatrix { dst, addr, .. } => write!(f, " {}, {addr}", Tuple(dst)),
             Self::StMatrix { addr, src, .. } => write!(f, " {addr}, {}", Tuple(src)),
             Self::MmaSync { d, a, b, c, scales, .. } => {
@@ -1869,6 +1888,9 @@ impl<R: Display> Display for PtxInst<R> {
             }
             Self::TmaLoad { dst, map, coords, bar, peers: Some(peers), .. } => {
                 write!(f, " {dst}, [{map}, {}], {bar}, {peers}", Tuple(coords))
+            }
+            Self::BulkLoad { dst, src, bytes, bar } => {
+                write!(f, " {dst}, {src}, {bytes}, {bar}")
             }
             Self::TmaStore { map, coords, src } => {
                 write!(f, " [{map}, {}], {src}", Tuple(coords))
@@ -2476,9 +2498,15 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             Some(PtxInst::ElectSync { dst, pred, mask: args.operand()? })
         }
         (_, "bar.warp.sync") => Some(PtxInst::BarWarpSync { mask: args.operand()? }),
-        (_, "bar.sync") => Some(PtxInst::BarSync {
+        (_, "bar.sync" | "barrier.sync.aligned") => Some(PtxInst::BarSync {
             id: args.count()?,
             threads: if args.is_empty() { None } else { Some(args.count()?) },
+            aligned: true,
+        }),
+        (_, "barrier.sync") => Some(PtxInst::BarSync {
+            id: args.count()?,
+            threads: if args.is_empty() { None } else { Some(args.count()?) },
+            aligned: false,
         }),
         (_, "fence.proxy.async.shared::cta") => Some(PtxInst::ProxyFence { cluster: false }),
         (_, "fence.proxy.async.shared::cluster") => Some(PtxInst::ProxyFence { cluster: true }),
@@ -2531,6 +2559,10 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         (_, "cp.async.bulk.commit_group") => Some(PtxInst::BulkCommit),
         (_, "cp.async.bulk.wait_group") => Some(PtxInst::BulkWait { pending: args.count()?, read: false }),
         (_, "cp.async.bulk.wait_group.read") => Some(PtxInst::BulkWait { pending: args.count()?, read: true }),
+        (_, "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes") => {
+            let (dst, src, bytes, bar) = (args.addr()?, args.addr()?, args.operand()?, args.addr()?);
+            Some(PtxInst::BulkLoad { dst, src, bytes, bar })
+        }
         ("cp", _) if opcode.starts_with("cp.async.bulk.tensor.") && opcode.contains(".global.shared::cta.") => {
             let Arg::Tile(map, coords) = args.left.next()? else {
                 return None;

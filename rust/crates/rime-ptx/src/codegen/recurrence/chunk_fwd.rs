@@ -949,6 +949,7 @@ fn chunk_registers(
         PtxRegDecl::named(PtxType::U64, u64s),
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
+    decls.extend(crate::codegen::tma::tma_atom_loop_registers());
     decls.extend(slice_acc_bank_decls(family, dtype, slice_widths));
     decls
 }

@@ -475,9 +475,18 @@ impl<'a> Hooks<'a> {
             return Ok(());
         };
         let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
-        let layout_b = super::plan::blackwell_is_layout_b(family, plan.tile_m, cta_group);
+        let transposed_was_a = super::plan::is_block_scaled_tcgen05_was_a(req, *plan)
+            || super::plan::is_weight_only_tcgen05(req, *plan);
+        let layout_b = !transposed_was_a
+            && super::plan::blackwell_is_layout_b(family, plan.tile_m, cta_group);
         let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
-        let tile = if layout_b { out_tile_n / 2 } else { out_tile_n };
+        let tile = if transposed_was_a {
+            out_tile_n / cta_group
+        } else if layout_b {
+            out_tile_n / 2
+        } else {
+            out_tile_n
+        };
         let whole_runs = tile > 0
             && program
                 .outputs()

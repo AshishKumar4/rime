@@ -144,18 +144,20 @@ pub fn plan_config(config: &[u8]) -> Result<(&[u8], Vec<ScratchBufferSpec>), Xla
     })
 }
 
-/// Typed family and effective issue arithmetic decoded from a planned `"__rime$kernel"`
-/// `backend_config` wire payload (Row 20615 attribution).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Typed family, effective issue arithmetic, and named fused parts decoded from a planned
+/// `"__rime$kernel"` `backend_config` wire payload (Rows 20615 & 21180 attribution).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanDescription {
     /// One of `"gemm"`, `"attention"`, `"recurrence"`, `"rows"`, `"reduce"`.
     pub family: &'static str,
     /// Effective issue arithmetic for GEMM-family kernels: `"bf16"`, `"fp16"`, `"tf32"`, `"fp8"`,
     /// `"nvfp4"`, or `"f32"` (for vector Split-K GEMV); `None` for non-GEMM families.
     pub arithmetic: Option<&'static str>,
-    /// Whether a GEMM's launch computes more than its product (`Stage4GemmPlan::computes_more_than_its_product`): a
+    /// Whether a GEMM's launch computes more than its product (`!parts.is_empty()`): a
     /// program whose launch was fused with what reads it and lost that shows here. `None` for non-GEMM families.
     pub fused: Option<bool>,
+    /// Named non-product capabilities fused into this GEMM launch (empty for plain products and non-GEMM families).
+    pub parts: Vec<&'static str>,
 }
 
 const fn mma_dtype_arithmetic(dtype: MmaDType) -> &'static str {
@@ -175,6 +177,7 @@ fn describe_gemm_plan(plan: &Stage4GemmPlan) -> Option<PlanDescription> {
             family: "reduce",
             arithmetic: None,
             fused: None,
+            parts: Vec::new(),
         }),
         GemmKernelKind::SplitKGemv => {
             // Reuse the hooked planner (`plan_kernel`) so invalid/unadmitted plans propagate `None`
@@ -185,23 +188,29 @@ fn describe_gemm_plan(plan: &Stage4GemmPlan) -> Option<PlanDescription> {
             } else {
                 "f32"
             };
+            let parts = plan.fused_parts();
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some(arithmetic),
-                fused: Some(plan.computes_more_than_its_product()),
+                fused: Some(!parts.is_empty()),
+                parts,
             })
         }
         GemmKernelKind::Dense
         | GemmKernelKind::GroupedGmm
         | GemmKernelKind::GroupedTgmm
-        | GemmKernelKind::LinearCe => Some(PlanDescription {
-            family: "gemm",
-            // `WeightOnlyMxFp8` and `WeightOnlyNvFp4` carry their decompressed MMA issue type
-            // (`Bf16`/`F16`) in `plan.req.dtype`, so `mma_dtype_arithmetic` reports the effective
-            // tensor-core issue precision directly.
-            arithmetic: Some(mma_dtype_arithmetic(plan.req.dtype)),
-            fused: Some(plan.computes_more_than_its_product()),
-        }),
+        | GemmKernelKind::LinearCe => {
+            let parts = plan.fused_parts();
+            Some(PlanDescription {
+                family: "gemm",
+                // `WeightOnlyMxFp8` and `WeightOnlyNvFp4` carry their decompressed MMA issue type
+                // (`Bf16`/`F16`) in `plan.req.dtype`, so `mma_dtype_arithmetic` reports the effective
+                // tensor-core issue precision directly.
+                arithmetic: Some(mma_dtype_arithmetic(plan.req.dtype)),
+                fused: Some(!parts.is_empty()),
+                parts,
+            })
+        }
     }
 }
 
@@ -220,10 +229,12 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             | Stage4GemmExtKind::ChainedGemm { dtype, .. }
             | Stage4GemmExtKind::BatchedGemm { dtype, .. } => dtype,
         };
+        let parts = plan.kind.fused_parts();
         Some(PlanDescription {
             family: "gemm",
             arithmetic: Some(mma_dtype_arithmetic(dtype)),
-            fused: Some(plan.kind.computes_more_than_its_product()),
+            fused: Some(!parts.is_empty()),
+            parts,
         })
     } else if inner.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         Stage4RowsPlan::decode(inner).ok()?;
@@ -231,6 +242,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             family: "rows",
             arithmetic: None,
             fused: None,
+            parts: Vec::new(),
         })
     } else if inner.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
         match Stage4FamilyPlan::decode(inner).ok()? {
@@ -238,6 +250,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
                 family: "rows",
                 arithmetic: None,
                 fused: None,
+                parts: Vec::new(),
             }),
             Stage4FamilyPlan::Attention { dtype, surface, .. } => Some(PlanDescription {
                 family: "attention",
@@ -247,6 +260,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
                     "f32"
                 }),
                 fused: None,
+                parts: Vec::new(),
             }),
         }
     } else if inner.starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN) {
@@ -256,12 +270,14 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
                 family: "reduce",
                 arithmetic: None,
                 fused: None,
+                parts: Vec::new(),
             }),
             Stage4AttentionKind::DecodeSplitKv | Stage4AttentionKind::DecodeDirect => {
                 Some(PlanDescription {
                     family: "attention",
                     arithmetic: Some("f32"),
                     fused: None,
+                    parts: Vec::new(),
                 })
             }
         }
@@ -271,6 +287,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             family: "attention",
             arithmetic: None,
             fused: None,
+            parts: Vec::new(),
         })
     } else if inner.starts_with(crate::stage4_indexer::MAGIC_STAGE4_INDEXER_PLAN) {
         let plan = IndexerPlan::decode(inner).ok()?;
@@ -278,6 +295,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             family: "attention",
             arithmetic: Some(mma_dtype_arithmetic(plan.spec.dtype)),
             fused: None,
+            parts: Vec::new(),
         })
     } else if inner.starts_with(crate::stage4_recurrence::MAGIC_STAGE4_RECURRENCE_PLAN) {
         let plan = Stage4RecurrencePlan::decode(inner).ok()?;
@@ -299,6 +317,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             family: "recurrence",
             arithmetic: Some(arithmetic),
             fused: None,
+            parts: Vec::new(),
         })
     } else if inner.starts_with(crate::stage4_walk::MAGIC_STAGE4_WALK_PLAN) {
         WalkPlan::decode(inner).ok()?;
@@ -306,6 +325,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             family: "recurrence",
             arithmetic: Some("f32"),
             fused: None,
+            parts: Vec::new(),
         })
     } else {
         None
@@ -861,6 +881,7 @@ mod tests {
             family: "gemm",
             arithmetic: Some("bf16"),
             fused: Some(false),
+            parts: Vec::new(),
         });
         let hook = "h1 l1;lane 0;round bf16 0;neg 1;o 2 bf16";
         assert_eq!(
@@ -869,6 +890,7 @@ mod tests {
                 family: "gemm",
                 arithmetic: Some("bf16"),
                 fused: Some(true),
+                parts: vec!["hook_epilogue"],
             })
         );
         assert_eq!(describe_plan_b64(&b64), expected);
@@ -877,14 +899,47 @@ mod tests {
             expected
         );
 
-        // 1b. A sum onto an accumulator and a result in blocks, whose scales the launch computes, are more than the
-        //     product with no epilogue of its own; quantized operands are not (3).
+        // 1b. A sum onto an accumulator, a result in blocks, and grouped table reads (`gather_rows`,
+        //     `scatter`, `first`) are named in `parts` alongside `fused`.
         let fused = |bytes: &[u8]| describe_plan_bytes(bytes).and_then(|described| described.fused);
         let u8_desc = |dims: Vec<u64>| TensorDesc { dtype: Dtype::U8, dims, minor_to_major: vec![1, 0] };
         let mut quantized = product(vec![("output_dtype", "nvfp4")]);
         quantized.results = vec![u8_desc(vec![256, 128]), u8_desc(vec![256, 16])];
         quantized.attrs.push(("out_tensor_scale".into(), AttrValue::F64(1.5)));
-        assert_eq!(fused(&plan_for(quantized)), Some(true));
+        let q_desc = describe_plan_bytes(&plan_for(quantized)).unwrap();
+        assert_eq!(q_desc.fused, Some(true));
+        assert_eq!(q_desc.parts, vec!["block_quant_out", "epilogue_scales"]);
+        // Row 21180: grouped table reads (`gather_rows`, `scatter`, `first`) count as fused parts.
+        let s32_desc = |dims: Vec<u64>| TensorDesc { dtype: Dtype::S32, dims, minor_to_major: vec![0] };
+        let mut gmm_req = RegionPlanRequest {
+            composite_name: crate::stage4_gemm::COMPOSITE_GROUPED_GMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                bf16_desc(vec![64, 128], vec![1, 0]),
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![4, 128, 128], minor_to_major: vec![2, 1, 0] },
+                s32_desc(vec![5]),
+                s32_desc(vec![64]),
+                s32_desc(vec![1]),
+                s32_desc(vec![64]),
+            ],
+            results: vec![bf16_desc(vec![64, 128], vec![1, 0])],
+            attrs: vec![
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                ("first".into(), AttrValue::Bool(true)),
+                ("scatter".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let gmm_desc = describe_plan_bytes(&plan_for(gmm_req.clone())).unwrap();
+        assert_eq!(gmm_desc.fused, Some(true));
+        assert_eq!(gmm_desc.parts, vec!["gather_rows", "scatter", "first"]);
+        gmm_req.operands.truncate(3);
+        gmm_req.attrs.truncate(1);
+        let bare_gmm_desc = describe_plan_bytes(&plan_for(gmm_req)).unwrap();
+        assert_eq!(bare_gmm_desc.fused, Some(false));
+        assert!(bare_gmm_desc.parts.is_empty());
         for accumulate in [false, true] {
             let batched = Stage4GemmExtPlan {
                 target_sm: TargetSm::Sm103a,
@@ -896,6 +951,7 @@ mod tests {
                     output_dtype: GemmOutputDType::Bf16,
                     epilogue: GemmEpilogue::Plain,
                     batch: 4,
+                    b_batch: 4,
                     m: 256,
                     n: 256,
                     k: 256,
@@ -930,6 +986,7 @@ mod tests {
                 family: "gemm",
                 arithmetic: Some("fp8"),
                 fused: Some(false),
+                parts: Vec::new(),
             })
         );
 
@@ -957,6 +1014,7 @@ mod tests {
                 family: "gemm",
                 arithmetic: Some("nvfp4"),
                 fused: Some(false),
+                parts: Vec::new(),
             })
         );
 
@@ -985,7 +1043,8 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("bf16"),
-                fused: Some(false),
+                fused: Some(true),
+                parts: vec!["gather_rows"],
             })
         );
 
@@ -1020,6 +1079,7 @@ mod tests {
                 family: "attention",
                 arithmetic: Some("bf16"),
                 fused: None,
+                parts: Vec::new(),
             })
         );
         // Mutating decoded attention plan: `highest` keeps bf16 tensor arithmetic, while default
@@ -1034,6 +1094,7 @@ mod tests {
                 family: "attention",
                 arithmetic: Some("bf16"),
                 fused: None,
+                parts: Vec::new(),
             })
         );
         if let Stage4FamilyPlan::Attention {
@@ -1054,6 +1115,7 @@ mod tests {
                 family: "attention",
                 arithmetic: Some("f32"),
                 fused: None,
+                parts: Vec::new(),
             })
         );
 
@@ -1080,6 +1142,7 @@ mod tests {
                 family: "gemm",
                 arithmetic: Some("bf16"),
                 fused: Some(true),
+                parts: vec!["geglu"],
             })
         );
         let vec_gemv = plan_for(RegionPlanRequest {
@@ -1100,7 +1163,10 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("f32"),
-                fused: Some(false),
+                // The partial sum reads selected rows. Activation belongs
+                // to the merge, so only the gather is fused here.
+                fused: Some(true),
+                parts: vec!["gather_rows"],
             })
         );
         let mut bad_gemv = Stage4GemmPlan::decode(&vec_gemv).unwrap();
@@ -1126,6 +1192,7 @@ mod tests {
                 family: "rows",
                 arithmetic: None,
                 fused: None,
+                parts: Vec::new(),
             })
         );
 

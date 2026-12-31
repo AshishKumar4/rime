@@ -2332,16 +2332,12 @@ fn numbers_splits(tiles: u64, splits: u32) -> bool {
 
 /// Whether parts of K may be summed by different blocks, which add to an FP32 output that a launch of its own has
 /// zeroed, or the caller has filled.
-fn gemm_splits_k(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
+fn gemm_splits_k(req: GemmPlanRequest, _exec_family: NvidiaIsaFamily) -> bool {
     if !matches!(req.output_dtype, GemmOutputDType::F32) || req.scale_mode.is_per_step() {
         return false;
     }
     req.kind.is_tgmm()
         || (req.kind.is_dense()
-            && matches!(
-                exec_family,
-                NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-            )
             && matches!(req.epilogue, GemmEpilogue::Plain)
             && !req.accumulate
             && !req.uses_clc)
@@ -2715,7 +2711,7 @@ fn gemm_tile_k(
         return Ok(tile_k);
     }
     let probe = GemmPlanRequest { requested_stages: 0, ..req };
-    match gemm_stages(probe, exec_family, facts, tile, 1, false, loaded, raw_bytes, 1) {
+    match gemm_stages(probe, exec_family, facts, tile, 1, false, loaded, raw_bytes, 1, 0) {
         Ok(_) => Ok(tile_k),
         Err(_) => Ok(tile_k / 2),
     }
@@ -3020,6 +3016,29 @@ fn pinned_ring_k_cap(
     if steps == 0 { 1 } else { steps }
 }
 
+/// Remaining SMEM beyond a `min_stages`-stage ring (`min_stages * align_up(raw_stage, 1024) + 1024`)
+/// available for epilogue reservation on `max_smem_bytes` (`0` when `min_stages` would already fill SMEM).
+#[allow(clippy::implicit_saturating_sub)]
+const fn epilogue_min_ring_avail(max_smem_bytes: u32, raw_stage: u32, min_stages: u32) -> u32 {
+    match checked_align_up(raw_stage, 1024) {
+        Some(stride) if stride > 0 => {
+            let min_ring = match stride.checked_mul(min_stages) {
+                Some(v) => match v.checked_add(1024) {
+                    Some(t) => t,
+                    None => max_smem_bytes,
+                },
+                None => max_smem_bytes,
+            };
+            if max_smem_bytes > min_ring {
+                max_smem_bytes - min_ring
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// The ring of a block: its stages (up to `max_stages`), bytes from one to the next, and shared
 /// memory with its trailer (`gemm_stage_budget_bounded`), each stage `ring_stage_bytes`.
 #[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
@@ -3057,43 +3076,49 @@ fn gemm_ring(
                     GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
                 )))
     {
-        match checked_align_up(raw_stage, 1024) {
-            Some(stride) if stride > 0 => {
-                let min_ring = match stride.checked_mul(4) {
-                    Some(v) => match v.checked_add(1024) {
-                        Some(t) => t,
-                        None => facts.max_smem_bytes,
-                    },
-                    None => facts.max_smem_bytes,
-                };
-                let avail = if facts.max_smem_bytes > min_ring {
-                    facts.max_smem_bytes - min_ring
-                } else {
+        let avail = epilogue_min_ring_avail(facts.max_smem_bytes, raw_stage, 4);
+        let ep_bytes = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+            if avail == 0 {
+                0
+            } else {
+                let (atom, _, bytes) = hopper_epilogue_tma_box(
+                    req,
+                    exec_family,
+                    warpgroups,
+                    tile_n,
+                    avail,
+                    loaded.a_tma || loaded.b_tma,
+                    persistent,
+                );
+                if atom > 0 { bytes } else { 0 }
+            }
+        } else {
+            let ep4 = if avail == 0 {
+                0
+            } else {
+                blackwell_epilogue_and_prefix_smem(
+                    req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail,
+                )
+            };
+            if ep4 > 0 {
+                ep4
+            } else {
+                // Wide 56 KiB stages (`256x192x128`) fit 4 stages with only 2 KiB left, starving
+                // the TMA epilogue; fall back to a 3-stage ring reservation so TMA stays enabled.
+                let avail3 = epilogue_min_ring_avail(facts.max_smem_bytes, raw_stage, 3);
+                if avail3 == 0 {
                     0
-                };
-                let ep_bytes = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
-                    let (atom, _, bytes) = hopper_epilogue_tma_box(
-                        req,
-                        exec_family,
-                        warpgroups,
-                        tile_n,
-                        avail,
-                        loaded.a_tma || loaded.b_tma,
-                        persistent,
-                    );
-                    if atom > 0 { bytes } else { 0 }
                 } else {
                     blackwell_epilogue_and_prefix_smem(
-                        req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail,
+                        req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail3,
                     )
-                };
-                if ep_bytes > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
-                    facts.max_smem_bytes - ep_bytes
-                } else {
-                    facts.max_smem_bytes
                 }
             }
-            _ => facts.max_smem_bytes,
+        };
+        if ep_bytes > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
+            facts.max_smem_bytes - ep_bytes
+        } else {
+            facts.max_smem_bytes
         }
     } else if requested_stages == 0
         && matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync)
@@ -3167,6 +3192,210 @@ fn ring_stage_bytes(
     }
 }
 
+/// Maximum stage cap for single-CTA unscaled dense/grouped Blackwell `tcgen05` tiles that fit
+/// 2 resident CTAs/SM in both TMEM (`2 * tmem_columns <= max_tmem_columns`) and SMEM
+/// (`smem_bytes + reserved <= smem_per_sm / 2`):
+/// - Single-step (`K <= tile_k`) `128×<=128` (and grouped `64×<=128`) tiles cap at 2 stages;
+/// - Shallow-K (`2..=8` K-tiles) multi-wave (`total_tiles >= 2 * sms`) `{64,128}×<=128` tiles
+///   cap at `min(k_tiles, 4)` stages so high-wave skinny-K products double occupancy to 2 CTAs/SM
+///   (`2 * sms` active CTAs) and hide cold-DRAM tile switches.
+pub(crate) const fn blackwell_shallow_2cta_target_stages(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32),
+) -> u32 {
+    let (tile_m, tile_n, tile_k, cluster_ctas) = tile;
+    if !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        || !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !matches!(req.scale_mode, GemmScaleMode::None)
+        || req.dtype.is_block_scaled_fp4()
+        || cluster_ctas != 1
+        || req.m == 0
+        || req.n == 0
+        || req.k == 0
+        || tile_m == 0
+        || tile_k == 0
+        || tile_n == 0
+        || tile_n > 128
+    {
+        return 0;
+    }
+    let k_tiles = (req.k - 1) / tile_k + 1;
+    if k_tiles == 1
+        && (tile_m == 128 || (matches!(req.kind, GemmKernelKind::GroupedGmm) && tile_m == 64))
+    {
+        return 2;
+    }
+    if (tile_m == 64 || tile_m == 128) && k_tiles >= 2 && k_tiles <= 8 {
+        let tiles_m = if matches!(req.kind, GemmKernelKind::GroupedGmm) {
+            balanced_grouped_m_tiles(req.m, req.groups, tile_m)
+        } else {
+            ((req.m - 1) / tile_m + 1) as u64
+        };
+        let tiles_n = ((req.n - 1) / tile_n + 1) as u64;
+        let total_tiles = tiles_m.saturating_mul(tiles_n);
+        if total_tiles >= (facts.multiprocessors as u64).saturating_mul(2) {
+            return if k_tiles < 4 { k_tiles } else { 4 };
+        }
+    }
+    0
+}
+
+/// Whether a shallow-K single-CTA unscaled dense/grouped Blackwell `tcgen05` tile fits 2 resident
+/// CTAs/SM in both TMEM (`2 * tmem_columns <= max_tmem_columns`) and SMEM
+/// (`smem_bytes + reserved <= smem_per_sm / 2`). Shared across stage capping (`gemm_stages`),
+/// epilogue slack (`blackwell_epilogue_slack_smem`), and 2-CTA/SM persistent grid sizing.
+pub(crate) const fn blackwell_shallow_2cta_fits(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32),
+    tmem_columns: u32,
+    smem_bytes: u32,
+) -> bool {
+    blackwell_shallow_2cta_target_stages(req, exec_family, facts, tile) > 0
+        && tmem_columns > 0
+        && tmem_columns.saturating_mul(2) <= facts.max_tmem_columns
+        && smem_bytes > 0
+        && (smem_bytes as u64).saturating_add(facts.reserved_smem_per_cta as u64)
+            <= (facts.smem_per_sm / 2) as u64
+}
+
+/// Resident CTA occupancy tier (`>= 1` CTAs/SM, capped by `max_res`) derived from target
+/// SMEM/TMEM budgets for a Blackwell `tcgen05` CTA. Shared across epilogue SMEM slack
+/// (`blackwell_epilogue_slack_smem`) and `build_ws_tcgen05_kernel` (`setmaxnreg` / `.minnctapersm`).
+pub(crate) const fn blackwell_tcgen05_cta_occupancy_tier(
+    facts: NvidiaTargetFacts,
+    tmem_columns: u32,
+    smem_bytes: u32,
+    max_res: u32,
+) -> u32 {
+    if max_res <= 1 || tmem_columns == 0 || smem_bytes == 0 {
+        return 1;
+    }
+    let by_tmem = match facts.max_tmem_columns.checked_div(tmem_columns) {
+        Some(v) => v,
+        None => 1,
+    };
+    let cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta);
+    let by_smem = match facts.smem_per_sm.checked_div(cta_smem) {
+        Some(v) => v,
+        None => 1,
+    };
+    let by_hw = if by_tmem < by_smem { by_tmem } else { by_smem };
+    let tier = if by_hw < max_res { by_hw } else { max_res };
+    if tier == 0 { 1 } else { tier }
+}
+
+/// Reservation-aware and TMEM-aware epilogue SMEM slack for Blackwell `tcgen05` CTAs:
+/// persistent 1-CTA/SM launches claim the full remaining SMEM instead of reserving space for
+/// unlaunched CTAs, while 2-CTA/SM eligible launches preserve the exact `smem_per_sm / tier` cap.
+#[allow(clippy::too_many_arguments)]
+const fn blackwell_epilogue_slack_smem(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32),
+    persistent: bool,
+    has_staged_reads: bool,
+    tmem_columns: u32,
+    base_smem: u32,
+) -> u32 {
+    if base_smem == 0 || base_smem >= facts.max_smem_bytes {
+        return 0;
+    }
+    let by_tmem = match facts.max_tmem_columns.checked_div(tmem_columns) {
+        Some(v) => v,
+        None => 1,
+    };
+    let max_res = if persistent && !req.uses_clc && !has_staged_reads {
+        if blackwell_shallow_2cta_fits(req, exec_family, facts, tile, tmem_columns, base_smem) {
+            2
+        } else {
+            1
+        }
+    } else {
+        by_tmem
+    };
+    let res_tier = blackwell_tcgen05_cta_occupancy_tier(facts, tmem_columns, base_smem, max_res);
+    let cap = if res_tier <= 1 {
+        facts.max_smem_bytes
+    } else {
+        let per_cta = (facts.smem_per_sm / res_tier).saturating_sub(facts.reserved_smem_per_cta);
+        if per_cta < facts.max_smem_bytes { per_cta } else { facts.max_smem_bytes }
+    };
+    cap.saturating_sub(base_smem)
+}
+
+/// Largest shallow-K 2-CTA/SM stage count fitting half-SMEM (reserving epilogue slack on
+/// multi-step/grouped tiles), or `0` when the tile does not qualify or cannot fit 2 CTAs/SM.
+#[allow(clippy::too_many_arguments)]
+fn blackwell_shallow_2cta_stage_cap(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32, u32),
+    loaded: GemmRows,
+    extra_bytes: u32,
+    tmem_columns: u32,
+    k_tiles: u32,
+) -> u32 {
+    let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
+    let target_2cta = blackwell_shallow_2cta_target_stages(
+        req,
+        exec_family,
+        facts,
+        (tile_m, tile_n, tile_k, cluster_ctas),
+    );
+    if target_2cta == 0 {
+        return 0;
+    }
+    let raw = match ring_stage_bytes(
+        req,
+        exec_family,
+        tile_m,
+        tile_n,
+        tile_k,
+        cta_group,
+        cluster_ctas,
+        loaded,
+        extra_bytes,
+    ) {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    let stride = match checked_align_up(raw, 1024) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let min_s = if k_tiles >= 3 { 3u32 } else { 2u32 };
+    let ep_reserve = if k_tiles == 1 && !req.kind.is_grouped() {
+        0u32
+    } else {
+        tile_m.saturating_mul(64)
+    };
+    let mut s = target_2cta;
+    while s >= min_s {
+        let total = stride
+            .saturating_mul(s)
+            .saturating_add(gemm_stage_trailer_bytes(s))
+            .saturating_add(ep_reserve);
+        if blackwell_shallow_2cta_fits(
+            req,
+            exec_family,
+            facts,
+            (tile_m, tile_n, tile_k, cluster_ctas),
+            tmem_columns,
+            total,
+        ) {
+            return s;
+        }
+        s -= 1;
+    }
+    0
+}
+
 /// Stages, bytes from one to the next, and shared memory of a block, with `raw_bytes` in each stage beside the operands.
 #[allow(clippy::question_mark, clippy::too_many_arguments)]
 fn gemm_stages(
@@ -3179,6 +3408,7 @@ fn gemm_stages(
     loaded: GemmRows,
     raw_bytes: u32,
     splits: u32,
+    tmem_columns: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
     let uses_tma = loaded.a_tma;
@@ -3199,11 +3429,30 @@ fn gemm_stages(
         crate::codegen::prefetch::CP_ASYNC_PENDING + 1
     };
     let k_cap = pinned_ring_k_cap(req, streams_across_tiles, loaded, tile_k, splits);
-    let max_stages = if k_cap > 0 && k_cap < base_max_stages {
+    // Shallow-K single-CTA Blackwell dense/grouped products cap stages to fit 2 CTAs/SM in half-SMEM.
+    let shallow_k_cap = if req.requested_stages == 0 && !req.kind.is_tgmm() && req.k > 0 {
+        let k_tiles = (req.k - 1) / tile_k + 1;
+        blackwell_shallow_2cta_stage_cap(
+            req,
+            exec_family,
+            facts,
+            tile,
+            loaded,
+            extra_bytes,
+            tmem_columns,
+            k_tiles,
+        )
+    } else {
+        0u32
+    };
+    let mut max_stages = if k_cap > 0 && k_cap < base_max_stages {
         k_cap
     } else {
         base_max_stages
     };
+    if shallow_k_cap > 0 && shallow_k_cap < max_stages {
+        max_stages = shallow_k_cap;
+    }
     // A `tgmm` whose threads all multiply each step also wait for each step's loads, its issuer among them, so a second
     // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead. Likewise, a packed read prologue whose
     // ABI fixes K to a single K-tile on a per-tile-resetting ring only ever occupies 1 stage.
@@ -3677,6 +3926,74 @@ pub(crate) fn ampere_2cta_per_sm(
             <= (facts.smem_per_sm / 2) as u64
 }
 
+#[allow(clippy::too_many_arguments)]
+fn gemm_try_double_ctas(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32, u32),
+    warpgroups: u32,
+    persistent: bool,
+    a_tma: bool,
+    stage_smem: u32,
+    smem_bytes: u32,
+    splits: u32,
+    cur: (u32, u32, u32),
+) -> Result<(u32, u32, u32), GemmPlanError> {
+    let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
+    let (_, tmem_turns, tmem_columns) = cur;
+    if !persistent || req.uses_clc {
+        return Ok(cur);
+    }
+    let amp = ampere_2cta_per_sm(
+        req,
+        exec_family,
+        facts,
+        tile_m,
+        tile_n,
+        warpgroups,
+        a_tma,
+        stage_smem,
+    );
+    let bw = !amp
+        && blackwell_shallow_2cta_fits(
+            req,
+            exec_family,
+            facts,
+            (tile_m, tile_n, tile_k, cluster_ctas),
+            tmem_columns,
+            smem_bytes,
+        );
+    if !amp && !bw {
+        return Ok(cur);
+    }
+    let double_ctas = derive_gemm_active_ctas(
+        true,
+        facts.multiprocessors.saturating_mul(2),
+        cluster_ctas,
+        1,
+        1,
+    );
+    if !can_launch(double_ctas as u64, 1, 1) {
+        return Ok(cur);
+    }
+    // Doubling persistent CTAs on shallow-K Dense can drop tiles/CTA to <= 1; collapse TMEM to a
+    // single turn so Turn 1 never becomes unreachable dead storage.
+    if bw && tmem_turns > 1 && !req.kind.is_grouped() && !req.scale_mode.is_per_step() {
+        let tiles_m = (req.m - 1) / tile_m + 1;
+        let tiles_n = (req.n - 1) / tile_n + 1;
+        let total = (tiles_m as u64)
+            .saturating_mul(tiles_n as u64)
+            .saturating_mul(splits as u64);
+        if total <= (double_ctas / cluster_ctas) as u64 {
+            let (turns1, cols1) =
+                gemm_tmem(req, exec_family, facts, tile_m, tile_n, tile_k, cta_group, false)?;
+            return Ok((double_ctas, turns1, cols1));
+        }
+    }
+    Ok((double_ctas, tmem_turns, tmem_columns))
+}
+
 fn plan_gemm_rows_cluster(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -3705,7 +4022,10 @@ fn plan_gemm_rows_cluster_once(
     requested_cluster: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     if is_was_a_request(req, facts, rows, requested_cluster) {
-        return plan_block_scaled_was_a_gmm(req, facts);
+        return plan_block_scaled_was_a_gmm(req, facts, rows, requested_cluster);
+    }
+    if is_swapped_ab_request(req, facts, rows, requested_cluster) {
+        return plan_blackwell_dense_swapped_ab(req, facts, rows, requested_cluster);
     }
     let persistent = !req.kind.is_linear_ce() && (req.persistent || req.uses_clc);
     let exec_family = gemm_exec_family(req, facts, rows)?;
@@ -3751,8 +4071,22 @@ fn plan_gemm_rows_cluster_once(
         loaded,
         raw_bytes,
         splits,
+        tmem_columns,
     )?;
-    let ep_slack = hopper_epilogue_slack_smem(facts, base_smem, threads_per_block, tmem_columns);
+    let ep_slack = if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        blackwell_epilogue_slack_smem(
+            req,
+            exec_family,
+            facts,
+            (tile_m, tile_n, tile_k, cluster_ctas),
+            persistent,
+            raw_bytes > 0,
+            tmem_columns,
+            base_smem,
+        )
+    } else {
+        hopper_epilogue_slack_smem(facts, base_smem, threads_per_block, tmem_columns)
+    };
     let (_, _, hop_ep) = hopper_epilogue_tma_box(
         req,
         exec_family,
@@ -3767,36 +4101,19 @@ fn plan_gemm_rows_cluster_once(
     );
     let ep_smem = if hop_ep > 0 { hop_ep } else { bw_total };
     let smem_bytes = base_smem + ep_smem;
-    let active_ctas = if persistent
-        && !req.uses_clc
-        && ampere_2cta_per_sm(
-            req,
-            exec_family,
-            facts,
-            tile_m,
-            tile_n,
-            warpgroups,
-            loaded.a_tma,
-            stages.saturating_mul(stage_stride_bytes),
-        )
-    {
-        let tiles_m = (req.m - 1) / tile_m + 1;
-        let tiles_n = (req.n - 1) / tile_n + 1;
-        let double_ctas = derive_gemm_active_ctas(
-            true,
-            facts.multiprocessors.saturating_mul(2),
-            cluster_ctas,
-            tiles_m.saturating_mul(splits),
-            tiles_n,
-        );
-        if can_launch(double_ctas as u64, 1, 1) {
-            double_ctas
-        } else {
-            active_ctas
-        }
-    } else {
-        active_ctas
-    };
+    let (active_ctas, tmem_turns, tmem_columns) = gemm_try_double_ctas(
+        req,
+        exec_family,
+        facts,
+        tile,
+        warpgroups,
+        persistent,
+        loaded.a_tma,
+        stages.saturating_mul(stage_stride_bytes),
+        smem_bytes,
+        splits,
+        (active_ctas, tmem_turns, tmem_columns),
+    )?;
 
     Ok(GemmLaunchPlan {
         family: facts.family,
@@ -3936,8 +4253,8 @@ const fn is_was_a_request(
 ) -> bool {
     block_scaled_was_a_eligible(req, facts, rows.b_n_minor, 1)
         && rows.b_tma
-        && requested_cluster <= 1
-        && matches!(req.requested_tile_m, 16 | 32 | 64)
+        && requested_cluster <= 2
+        && matches!(req.requested_tile_m, 8 | 16 | 32 | 64)
 }
 
 /// Single owner predicate for whether a planned GEMM runs `weight_only::build_tcgen05_block_scaled_was_a`.
@@ -3948,10 +4265,291 @@ pub const fn is_block_scaled_tcgen05_was_a(req: GemmPlanRequest, plan: GemmLaunc
             GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::BlockScaledMxFp8
         )
         && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && plan.cluster_ctas == 1
-        && !plan.uses_cta_group_2
-        && plan.tile_n == 128
-        && matches!(plan.tile_m, 16 | 32 | 64)
+        && ((plan.cluster_ctas == 1
+            && !plan.uses_cta_group_2
+            && plan.tile_n == 128
+            && matches!(plan.tile_m, 8 | 16 | 32 | 64))
+            || (plan.cluster_ctas == 2
+                && plan.uses_cta_group_2
+                && plan.tile_n == 256
+                && matches!(plan.tile_m, 16 | 32 | 64)))
+}
+
+/// Epilogue SMEM element width (`2` B for direct BF16/F16 transpose, `4` B for F32/hooked/scaled)
+/// shared by `plan_block_scaled_was_a_gmm`, `cost::gemm_tile`, `grouped::plan_grouped_gmm_called`,
+/// and `weight_only::build_tcgen05_block_scaled_was_a`.
+pub const fn block_scaled_was_a_ep_elem_bytes(req: GemmPlanRequest, elem_ops: bool) -> u32 {
+    if !elem_ops
+        && !req.accumulate
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
+    {
+        2
+    } else {
+        4
+    }
+}
+
+/// Eligibility predicate for Blackwell (`sm_100a`/`sm_103a`) dense swapped-A/B execution
+/// (`C^T[N, M] = B[N, K] @ A[M, K]^T`, `M_mma = tile_n = 128 * cta_group`, `N_mma = tile_m`):
+/// eliminates `M < 64` (1-CTA) and `M < 128` (2-CTA) padding waste while preserving full-rate
+/// `M_mma ∈ {128, 256}` `tcgen05.mma` utilization and `B128` 2D TMA store / coalesced stores.
+pub const fn blackwell_dense_swapped_ab_eligible(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    b_parts: u8,
+) -> bool {
+    matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && facts.supports_tma
+        && matches!(
+            req.dtype,
+            MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::Tf32
+        )
+        && matches!(
+            req.output_dtype,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+        )
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !req.accumulate
+        && !req.uses_clc
+        && b_parts == 1
+}
+
+/// Single owner predicate for whether a planned dense Blackwell `tcgen05` kernel executes swapped
+/// `C^T[N, M] = B[N, K] @ A[M, K]^T`. Uniquely identified by `tile_n == 128 * cg` and
+/// `tile_m < 64 * cg` (`tile_m ∈ {8, 16, 32}` for 1-CTA; `{16, 32, 64}` for 2-CTA), strictly
+/// disjoint from unswapped `tcgen05` (`tile_m >= 64 * cg`).
+pub const fn is_blackwell_dense_swapped_ab(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
+    let cg = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && plan.tile_n == 128 * cg
+        && plan.tile_m < 64 * cg
+        && matches!(plan.tile_m, 8 | 16 | 32 | 64)
+}
+
+/// Single owner for the per-turn TMEM column stride of Blackwell dense swapped-A/B (`tile_m`
+/// columns per turn so `2 * tile_m` fits tightly inside `next_tmem_pow2(2 * tile_m)` for `LiveBuffers`).
+pub(crate) const fn blackwell_swapped_ab_tmem_turn_stride(tile_m: u32) -> u32 {
+    tile_m
+}
+
+/// Derives the `B128`-swizzled transpose epilogue SMEM box `(chunk_m, bufs, smem_bytes)` for
+/// Blackwell dense swapped-A/B (`128` output columns per CTA × `chunk_m` output rows per pass).
+/// Double-buffering is only enabled when `allow_double` holds and more than one chunk/tile can
+/// issue (`persistent || tile_m > chunk_m`), avoiding dead second-buffer SMEM on single-chunk
+/// non-persistent launches.
+pub const fn blackwell_swapped_ab_epilogue_box(
+    out_dtype: GemmOutputDType,
+    tile_m: u32,
+    avail_smem: u32,
+    allow_double: bool,
+    persistent: bool,
+) -> (u32, u32, u32) {
+    let (chunk_m, row_bytes) = match out_dtype {
+        GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
+            let cm = if tile_m >= 32 { 32 } else { tile_m };
+            (cm, 256u32)
+        }
+        GemmOutputDType::F32 => {
+            let cm = if tile_m >= 16 { 16 } else { tile_m };
+            (cm, 512u32)
+        }
+        _ => return (0, 0, 0),
+    };
+    if chunk_m == 0 || !chunk_m.is_multiple_of(8) {
+        return (0, 0, 0);
+    }
+    let one = chunk_m * row_bytes;
+    if one > avail_smem {
+        return (0, 0, 0);
+    }
+    if allow_double && (persistent || tile_m > chunk_m) && one * 2 <= avail_smem {
+        (chunk_m, 2, one * 2)
+    } else {
+        (chunk_m, 1, one)
+    }
+}
+
+const fn swapped_ab_cta_group(req: GemmPlanRequest, requested_cluster: u32) -> u32 {
+    if requested_cluster == 2
+        || (requested_cluster == 0
+            && req.requested_tile_n == 256
+            && matches!(req.requested_tile_m, 16 | 32))
+    {
+        2
+    } else {
+        1
+    }
+}
+
+const fn is_swapped_ab_request(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    rows: GemmRows,
+    requested_cluster: u32,
+) -> bool {
+    if !blackwell_dense_swapped_ab_eligible(req, facts, 1)
+        || !rows.a_tma
+        || !rows.b_tma
+        || !matches!(rows.a_raw, RawOperand::Elements(_))
+        || !matches!(rows.b_raw, RawOperand::Elements(_))
+    {
+        return false;
+    }
+    if swapped_ab_cta_group(req, requested_cluster) == 2 {
+        facts.supports_cta_group_2
+            && blackwell_max_active_clusters(facts.multiprocessors, 2) > 0
+            && matches!(req.requested_tile_m, 16 | 32 | 64)
+            && matches!(req.requested_tile_n, 0 | 256)
+    } else {
+        requested_cluster <= 1
+            && matches!(req.requested_tile_m, 8 | 16 | 32)
+            && matches!(req.requested_tile_n, 0 | 128)
+    }
+}
+
+fn swapped_ab_check_b_n_minor(
+    b_n_minor: bool,
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    n: u32,
+    local_n: u32,
+) -> Result<(), GemmPlanError> {
+    if !b_n_minor {
+        return Ok(());
+    }
+    if !gemm_row_stride_tma_aligned(dtype, n) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    match gemm_n_minor_swizzle(family, dtype, local_n, SwizzleMode::B128) {
+        Some(swz) if gemm_tma_swizzle_legal(family, dtype, local_n, swz) => Ok(()),
+        _ => Err(GemmPlanError::TileUnsupportedOnFamily),
+    }
+}
+
+fn swapped_ab_tmem(
+    takes_turns: bool,
+    tile_m: u32,
+    max_tmem_columns: u32,
+) -> Result<(u32, u32), GemmPlanError> {
+    let turn_cols = blackwell_swapped_ab_tmem_turn_stride(tile_m);
+    let (tmem_turns, tmem_columns) = if takes_turns {
+        derive_blackwell_tmem_turns(turn_cols, false, max_tmem_columns)?
+    } else {
+        (1, next_tmem_pow2(turn_cols)?)
+    };
+    if tmem_columns > max_tmem_columns {
+        return Err(GemmPlanError::TmemBudgetExceeded);
+    }
+    Ok((tmem_turns, tmem_columns))
+}
+
+#[allow(clippy::implicit_saturating_sub)]
+fn swapped_ab_ring_budget(
+    req: GemmPlanRequest,
+    raw_stage: u32,
+    max_smem_bytes: u32,
+    allow_double: bool,
+) -> u32 {
+    if req.requested_stages != 0 {
+        return max_smem_bytes;
+    }
+    let avail = epilogue_min_ring_avail(max_smem_bytes, raw_stage, 4);
+    let (_, _, ep_res) = blackwell_swapped_ab_epilogue_box(
+        req.output_dtype,
+        req.requested_tile_m,
+        avail,
+        allow_double,
+        req.persistent,
+    );
+    if ep_res > 0 && max_smem_bytes > ep_res + 1024 {
+        max_smem_bytes - ep_res
+    } else {
+        max_smem_bytes
+    }
+}
+
+#[allow(clippy::question_mark, clippy::implicit_saturating_sub)]
+fn plan_blackwell_dense_swapped_ab(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    rows: GemmRows,
+    requested_cluster: u32,
+) -> Result<GemmLaunchPlan, GemmPlanError> {
+    let cg = swapped_ab_cta_group(req, requested_cluster);
+    let tile_m = req.requested_tile_m;
+    let tile_n = 128 * cg;
+    let local_m = tile_m / cg;
+    let local_n = 128u32;
+    let tile_k = derive_gemm_tile_k(req, facts.family)?;
+    if 256 > facts.max_threads_per_block {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    if !gemm_row_stride_tma_aligned(req.dtype, req.k) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    swapped_ab_check_b_n_minor(rows.b_n_minor, facts.family, req.dtype, req.n, local_n)?;
+    let swizzle = derive_gemm_swizzle(facts.family, req.dtype, tile_k);
+    if matches!(swizzle, SwizzleMode::None)
+        || !gemm_tma_swizzle_legal(facts.family, req.dtype, tile_k, swizzle)
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let persistent = req.persistent;
+    let tile = (tile_m, tile_n, tile_k, cg, cg);
+    let (splits, active_ctas, grid_block_n, takes_turns) =
+        gemm_grid(req, facts.family, facts, tile, persistent, false)?;
+    let (tmem_turns, tmem_columns) = swapped_ab_tmem(takes_turns, tile_m, facts.max_tmem_columns)?;
+    let raw_stage = placed_stage_bytes(req.dtype, local_m, local_n, tile_k, 1, false, 0)?;
+    let allow_double = blackwell_dense_tma_epilogue_allowed(req, facts.family, true, true, splits);
+    let budget = swapped_ab_ring_budget(req, raw_stage, facts.max_smem_bytes, allow_double);
+    let (stages, stage_stride_bytes, base_smem) =
+        gemm_stage_budget_bounded(raw_stage, budget, req.requested_stages, GEMM_MAX_STAGES)?;
+    let ep_slack = if facts.max_smem_bytes > base_smem {
+        facts.max_smem_bytes - base_smem
+    } else {
+        0
+    };
+    let (_, _, ep_smem) = blackwell_swapped_ab_epilogue_box(
+        req.output_dtype,
+        tile_m,
+        ep_slack,
+        allow_double,
+        persistent,
+    );
+    if ep_smem == 0 {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    }
+    Ok(GemmLaunchPlan {
+        family: facts.family,
+        tile_m,
+        tile_n,
+        tile_k,
+        stages,
+        cluster_ctas: cg,
+        uses_cta_group_2: cg == 2,
+        warpgroups: 1,
+        threads_per_block: 256,
+        stage_stride_bytes,
+        smem_bytes: base_smem + ep_smem,
+        tmem_columns,
+        tmem_turns,
+        grid_block_n,
+        pingpong: false,
+        persistent,
+        uses_clc: false,
+        uses_tma: true,
+        b_uses_tma: true,
+        splits,
+        swizzle,
+        active_ctas,
+    })
 }
 
 /// Number of 512 B `128x4` scale-factor panels per operand per K-stage for Blackwell transposed
@@ -3966,16 +4564,20 @@ pub const fn block_scaled_was_a_sf_slots(dtype: MmaDType, tile_k: u32) -> u32 {
 
 /// Exact `rime-cute` `SmemStorage` stage byte geometry for Blackwell transposed `W`-as-`A`
 /// native block-scaled grouped GEMM: `(w_off, x_off, sfa_off, sfb_off, stage_stride, sf_slots)`.
+/// `local_m` is `tile_m / cta_group` (each CTA holds 128 rows of `W` and `local_m` rows of `X`).
 pub const fn block_scaled_was_a_stage_layout(
     dtype: MmaDType,
-    tile_m: u32,
+    local_m: u32,
     tile_k: u32,
 ) -> Result<(u32, u32, u32, u32, u32, u32), GemmPlanError> {
     let Some(k_row_bytes) = dtype.checked_tile_bytes(tile_k) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
     let sf_slots = block_scaled_was_a_sf_slots(dtype, tile_k);
-    if sf_slots == 0 || (k_row_bytes != 64 && k_row_bytes != 128) {
+    if sf_slots == 0
+        || local_m == 0
+        || (k_row_bytes != 64 && k_row_bytes != 128 && k_row_bytes != 256)
+    {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let Ok(mut stage) = rime_cute::SmemStorage::new(128) else {
@@ -3984,7 +4586,7 @@ pub const fn block_scaled_was_a_stage_layout(
     let Ok(w_off) = stage.tile(128, k_row_bytes, 1) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
-    let Ok(x_off) = stage.tile(tile_m, k_row_bytes, 1) else {
+    let Ok(x_off) = stage.tile(local_m, k_row_bytes, 1) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
     let Ok(sfa_off) = stage.tile(sf_slots, 512, 1) else {
@@ -4018,28 +4620,29 @@ pub fn block_scaled_was_a_tmem_cols(
 
 /// Balanced expected M-row tile count across `groups` ragged groups (`rem` groups of `base + 1`
 /// rows and `active_g - rem` groups of `base` rows). Shared by the planner and CM02 cost model.
-pub fn balanced_grouped_m_tiles(m: u32, groups: u32, tile_m: u32) -> u64 {
-    if tile_m == 0 {
+pub const fn balanced_grouped_m_tiles(m: u32, groups: u32, tile_m: u32) -> u64 {
+    if tile_m == 0 || m == 0 {
         return 0;
     }
     if groups <= 1 {
-        return u64::from(m.div_ceil(tile_m));
+        return ((m - 1) / tile_m + 1) as u64;
     }
-    let active_g = m.min(groups);
-    if active_g == 0 {
-        return 0;
-    }
+    let active_g = if m < groups { m } else { groups };
     let base = m / active_g;
     let rem = m % active_g;
-    let t_base = u64::from(base).div_ceil(u64::from(tile_m));
-    let t_plus = (u64::from(base) + 1).div_ceil(u64::from(tile_m));
-    u64::from(active_g - rem)
+    let t_base = if base == 0 {
+        0u64
+    } else {
+        ((base - 1) / tile_m + 1) as u64
+    };
+    let t_plus = (base / tile_m + 1) as u64;
+    ((active_g - rem) as u64)
         .saturating_mul(t_base)
-        .saturating_add(u64::from(rem).saturating_mul(t_plus))
+        .saturating_add((rem as u64).saturating_mul(t_plus))
 }
 
 /// Reservation-, TMEM-, register-, and thread-aware resident CTA occupancy for Blackwell
-/// transposed `W`-as-`A` block-scaled grouped GEMM (224 threads/CTA, >=96 regs/thread budget).
+/// transposed `W`-as-`A` block-scaled grouped GEMM (256 threads/CTA, >=96 regs/thread budget).
 pub const fn block_scaled_was_a_occupancy(
     facts: NvidiaTargetFacts,
     smem_bytes: u32,
@@ -4051,8 +4654,8 @@ pub const fn block_scaled_was_a_occupancy(
     let cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta);
     let by_smem = facts.smem_per_sm / cta_smem;
     let by_tmem = facts.max_tmem_columns / tmem_columns;
-    let by_thr = facts.resident_threads / 224;
-    let by_regs = facts.block_registers / (224 * 96);
+    let by_thr = facts.resident_threads / 256;
+    let by_regs = facts.block_registers / (256 * 96);
     let by_blks = facts.resident_blocks;
     let mut occ = by_smem;
     if by_tmem < occ { occ = by_tmem; }
@@ -4064,19 +4667,91 @@ pub const fn block_scaled_was_a_occupancy(
 
 type WasATrailer = (u32, u32, u32, u32, u32, u32);
 
+/// Shared `rime-cute` `SmemStorage` trailer layout `(ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)`
+/// for Blackwell `tcgen05` `W`-as-`A` and weight-only grouped GEMM kernels.
+const fn grouped_tcgen05_trailer_layout(
+    tile_m: u32,
+    ep_cols: u32,
+    ep_rows: u32,
+    ep_elem_bytes: u32,
+    stages: u32,
+    bars_per_stage: u32,
+    groups: u32,
+) -> Result<(u32, u32, u32, u32, u32), GemmPlanError> {
+    if stages == 0 || groups == 0 || ep_rows == 0 || !tile_m.is_multiple_of(ep_rows) {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    }
+    let Some(mbar_stage) = stages.checked_mul(bars_per_stage) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Some(mbar_bars) = mbar_stage.checked_add(WEIGHT_ONLY_TMEM_TURNS * 2) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Some(mbar_raw) = mbar_bars.checked_mul(8) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Some(mbar_bytes) = mbar_raw.checked_add(16) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Some(prefix_len) = groups.checked_add(1) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Ok(mut tail) = rime_cute::SmemStorage::new(128) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Ok(ep_rel) = tail.tile(ep_rows, ep_cols, ep_elem_bytes) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Ok(mbar_rel) = tail.tile(1, mbar_bytes, 1) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Ok(prefix_rel) = tail.tile(prefix_len, 1, 4) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Ok(gath_rel) = tail.tile(tile_m, 1, 4) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Some(trailer_bytes) = checked_align_up(tail.bytes(), 1024) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    Ok((ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes))
+}
+
+/// Exact trailer layout `(ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)` for Blackwell
+/// transposed `W`-as-`A` block-scaled grouped GEMM (`cta_group ∈ {1, 2}` reserves `peer_full_bars`
+/// when `cta_group == 2`, and `ep_elem_bytes ∈ {2, 4}` sizes the epilogue transpose buffer).
+pub const fn block_scaled_was_a_trailer_layout_for_ep(
+    tile_m: u32,
+    ep_rows: u32,
+    ep_elem_bytes: u32,
+    stages: u32,
+    groups: u32,
+    cta_group: u32,
+) -> Result<(u32, u32, u32, u32, u32), GemmPlanError> {
+    if ep_elem_bytes != 2 && ep_elem_bytes != 4 {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    }
+    let bars_per_stage = 2u32 + ((cta_group == 2) as u32);
+    grouped_tcgen05_trailer_layout(
+        tile_m, 128, ep_rows, ep_elem_bytes, stages, bars_per_stage, groups,
+    )
+}
+
 const fn block_scaled_was_a_min_base(
     tile_m: u32,
     stages: u32,
     stage_stride: u32,
     groups: u32,
+    cta_group: u32,
+    ep_elem_bytes: u32,
     max_smem_bytes: u32,
 ) -> Result<(WasATrailer, u32, u32), GemmPlanError> {
     let Some(ring) = stage_stride.checked_mul(stages) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
-    let min_ep = weight_only_tcgen05_min_ep_rows(tile_m);
+    let min_ep = if tile_m > 8 { 8 } else { tile_m };
     let Ok((ep_rel0, mbar_rel0, prefix_rel0, gath_rel0, tr0)) =
-        weight_only_tcgen05_trailer_layout_for_ep(tile_m, 128, min_ep, stages, groups)
+        block_scaled_was_a_trailer_layout_for_ep(tile_m, min_ep, ep_elem_bytes, stages, groups, cta_group)
     else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
@@ -4090,19 +4765,29 @@ const fn block_scaled_was_a_min_base(
 }
 
 /// Resolved `(ep_rows, ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)` for Blackwell
-/// transposed `W`-as-`A` block-scaled grouped GEMM: starts at `min_ep_rows` to maximize residency
-/// and stages, then expands `ep_rows` to the largest divisor of `tile_m` preserving residency.
+/// transposed `W`-as-`A` block-scaled grouped GEMM: starts at `min_ep = min(tile_m, 8)` to
+/// maximize deep-stage fit and residency, then expands `ep_rows` to the largest divisor of
+/// `tile_m` preserving residency.
+#[allow(clippy::too_many_arguments)]
 pub const fn block_scaled_was_a_resolved_layout(
     tile_m: u32,
     stages: u32,
     stage_stride: u32,
     groups: u32,
     tmem_columns: u32,
+    cta_group: u32,
+    ep_elem_bytes: u32,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, u32), GemmPlanError> {
-    let Ok((mut best, ring, base0)) =
-        block_scaled_was_a_min_base(tile_m, stages, stage_stride, groups, facts.max_smem_bytes)
-    else {
+    let Ok((mut best, ring, base0)) = block_scaled_was_a_min_base(
+        tile_m,
+        stages,
+        stage_stride,
+        groups,
+        cta_group,
+        ep_elem_bytes,
+        facts.max_smem_bytes,
+    ) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
     let min_ep = best.0;
@@ -4110,8 +4795,14 @@ pub const fn block_scaled_was_a_resolved_layout(
     let mut ep = tile_m;
     while ep > min_ep {
         if tile_m.is_multiple_of(ep)
-            && let Ok((er, mr, pr, gr, tr)) =
-                weight_only_tcgen05_trailer_layout_for_ep(tile_m, 128, ep, stages, groups)
+            && let Ok((er, mr, pr, gr, tr)) = block_scaled_was_a_trailer_layout_for_ep(
+                tile_m,
+                ep,
+                ep_elem_bytes,
+                stages,
+                groups,
+                cta_group,
+            )
             && let Some(tot) = ring.checked_add(tr)
             && tot <= facts.max_smem_bytes
             && block_scaled_was_a_occupancy(facts, tot, tmem_columns) >= target_occ
@@ -4124,18 +4815,21 @@ pub const fn block_scaled_was_a_resolved_layout(
     Ok(best)
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn block_scaled_was_a_try_stages(
     tile_m: u32,
     stages: u32,
     stage_stride: u32,
     groups: u32,
     tmem_columns: u32,
+    cta_group: u32,
+    ep_elem_bytes: u32,
     cap: u32,
     facts: NvidiaTargetFacts,
 ) -> Option<u32> {
-    let Ok((_, _, _, _, _, tr)) =
-        block_scaled_was_a_resolved_layout(tile_m, stages, stage_stride, groups, tmem_columns, facts)
-    else {
+    let Ok((_, _, _, _, _, tr)) = block_scaled_was_a_resolved_layout(
+        tile_m, stages, stage_stride, groups, tmem_columns, cta_group, ep_elem_bytes, facts,
+    ) else {
         return None;
     };
     let Some(ring) = stage_stride.checked_mul(stages) else {
@@ -4152,20 +4846,18 @@ const fn block_scaled_was_a_try_stages(
 }
 
 fn block_scaled_was_a_scan_stages(
-    tile_m: u32,
-    stage_stride_bytes: u32,
-    groups: u32,
-    tmem_columns: u32,
+    geom: (u32, u32, u32, u32, u32, u32),
     stage_bounds: (u32, u32),
     cap: u32,
     facts: NvidiaTargetFacts,
 ) -> Option<(u32, u32)> {
+    let (tile_m, stage_stride_bytes, groups, tmem_columns, cta_group, ep_elem_bytes) = geom;
     let (min_s, max_s) = stage_bounds;
     let mut chosen = None;
     let mut s = max_s;
     while s >= min_s {
         if let Some(smem) = block_scaled_was_a_try_stages(
-            tile_m, s, stage_stride_bytes, groups, tmem_columns, cap, facts,
+            tile_m, s, stage_stride_bytes, groups, tmem_columns, cta_group, ep_elem_bytes, cap, facts,
         ) {
             chosen = Some((s, smem));
             break;
@@ -4175,74 +4867,168 @@ fn block_scaled_was_a_scan_stages(
     chosen
 }
 
+#[allow(clippy::too_many_arguments)]
 fn block_scaled_was_a_pick_stages(
     tile_m: u32,
     stage_stride_bytes: u32,
     groups: u32,
     tmem_columns: u32,
+    cta_group: u32,
+    ep_elem_bytes: u32,
+    k_row_bytes: u32,
     auto_bounds: (u32, u32),
     single_wave: bool,
     facts: NvidiaTargetFacts,
 ) -> Option<(u32, u32)> {
     let (max_auto, max_occ) = auto_bounds;
+    let geom = (tile_m, stage_stride_bytes, groups, tmem_columns, cta_group, ep_elem_bytes);
     if single_wave {
-        return block_scaled_was_a_scan_stages(
-            tile_m, stage_stride_bytes, groups, tmem_columns, (1, max_auto), facts.max_smem_bytes, facts,
-        );
+        return block_scaled_was_a_scan_stages(geom, (1, max_auto), facts.max_smem_bytes, facts);
     }
     let mut chosen = None;
     let mut occ = max_occ;
     while occ >= 2 && chosen.is_none() {
         let cap = weight_only_cta_smem_cap(facts, occ);
-        let min_s = if occ >= 3 && max_auto >= 3 { 3u32 } else { 2u32 };
+        // Keep deep 256 B/row rings (`tile_k=512` FP4 / `tile_k=256` MXFP8) at 4-5 stages
+        // unless >=3 stages also fit at multi-CTA occupancy.
+        let min_s = if (occ >= 3 || k_row_bytes >= 256) && max_auto >= 3 {
+            3u32
+        } else {
+            2u32
+        };
         if cap > 0 {
-            chosen = block_scaled_was_a_scan_stages(
-                tile_m, stage_stride_bytes, groups, tmem_columns, (min_s, max_auto), cap, facts,
-            );
+            chosen = block_scaled_was_a_scan_stages(geom, (min_s, max_auto), cap, facts);
         }
         occ -= 1;
     }
     if chosen.is_some() {
         chosen
     } else {
-        block_scaled_was_a_scan_stages(
-            tile_m, stage_stride_bytes, groups, tmem_columns, (1, max_auto), facts.max_smem_bytes, facts,
-        )
+        block_scaled_was_a_scan_stages(geom, (1, max_auto), facts.max_smem_bytes, facts)
     }
 }
 
-fn plan_block_scaled_was_a_gmm(
+const fn block_scaled_was_a_cta_tile(
+    tile_m: u32,
+    req_n: u32,
+    requested_cluster: u32,
+    facts: NvidiaTargetFacts,
+) -> Result<(u32, u32), GemmPlanError> {
+    if requested_cluster == 2 || req_n == 256 {
+        if requested_cluster == 1
+            || (req_n > 0 && req_n != 256)
+            || !matches!(tile_m, 16 | 32 | 64)
+            || !facts.supports_cta_group_2
+            || blackwell_max_active_clusters(facts.multiprocessors, 2) == 0
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        Ok((2, 256))
+    } else if requested_cluster == 1 || req_n == 128 || tile_m == 8 || req_n == 0 {
+        if req_n > 0 && req_n != 128 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        Ok((1, 128))
+    } else {
+        Err(GemmPlanError::TileUnsupportedOnFamily)
+    }
+}
+
+const fn block_scaled_was_a_tile_k(
+    req_k: u32,
+    k: u32,
+    is_fp4: bool,
+) -> Result<u32, GemmPlanError> {
+    let tile_k = if req_k > 0 {
+        req_k
+    } else if k > 128 {
+        256
+    } else {
+        128
+    };
+    let legal_k = if is_fp4 {
+        matches!(tile_k, 128 | 256 | 512)
+    } else {
+        matches!(tile_k, 128 | 256)
+    };
+    if legal_k {
+        Ok(tile_k)
+    } else {
+        Err(GemmPlanError::TileUnsupportedOnFamily)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_scaled_was_a_select_stages(
+    tile_m: u32, requested_stages: u32, stage_stride_bytes: u32, groups: u32,
+    tmem_columns: u32, cta_group: u32, ep_elem_bytes: u32, k_row_bytes: u32,
+    auto_bounds: (u32, u32), single_wave: bool, facts: NvidiaTargetFacts,
+) -> Result<(u32, u32), GemmPlanError> {
+    if requested_stages > 0 {
+        let Some(smem) = block_scaled_was_a_try_stages(
+            tile_m, requested_stages, stage_stride_bytes, groups, tmem_columns,
+            cta_group, ep_elem_bytes, facts.max_smem_bytes, facts,
+        ) else {
+            return Err(GemmPlanError::SmemBudgetExceeded);
+        };
+        Ok((requested_stages, smem))
+    } else {
+        let Some(pair) = block_scaled_was_a_pick_stages(
+            tile_m, stage_stride_bytes, groups, tmem_columns, cta_group,
+            ep_elem_bytes, k_row_bytes, auto_bounds, single_wave, facts,
+        ) else {
+            return Err(GemmPlanError::SmemBudgetExceeded);
+        };
+        Ok(pair)
+    }
+}
+
+fn block_scaled_was_a_active_ctas(
+    facts: NvidiaTargetFacts,
+    total_tiles: u64,
+    cta_group: u32,
+    occ: u32,
+) -> u32 {
+    if cta_group == 2 {
+        let pair_cap = ((facts.multiprocessors as u64).saturating_mul(occ as u64) / 2).max(1);
+        let active_pairs = total_tiles.min(pair_cap).max(1);
+        active_pairs.saturating_mul(2).min(u32::MAX as u64) as u32
+    } else {
+        let sm_cap = (facts.multiprocessors as u64).saturating_mul(occ as u64).max(1);
+        total_tiles.min(sm_cap).max(1).min(u32::MAX as u64) as u32
+    }
+}
+
+const fn block_scaled_was_a_swizzle(is_fp4: bool, tile_k: u32) -> SwizzleMode {
+    if is_fp4 && tile_k == 128 { SwizzleMode::B64 } else { SwizzleMode::B128 }
+}
+
+pub(crate) fn plan_block_scaled_was_a_gmm_with_ep(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
+    a_tma: bool,
+    requested_cluster: u32,
+    ep_elem_bytes: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let tile_m = req.requested_tile_m;
-    let legal_m = matches!(tile_m, 16 | 32 | 64);
-    let legal_n = matches!(req.requested_tile_n, 0 | 128);
-    if !legal_m || !legal_n || req.requested_splits > 1 || 224 > facts.max_threads_per_block {
+    let legal_m = matches!(tile_m, 8 | 16 | 32 | 64);
+    if !legal_m || req.requested_splits > 1 || 256 > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.requested_stages > GEMM_MAX_STAGES {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
-    let tile_n = 128u32;
+    let (cta_group, tile_n) =
+        block_scaled_was_a_cta_tile(tile_m, req.requested_tile_n, requested_cluster, facts)?;
+    let local_m = tile_m / cta_group;
     let is_fp4 = req.dtype.is_block_scaled_fp4();
-    let tile_k = if req.requested_tile_k > 0 {
-        req.requested_tile_k
-    } else if is_fp4 {
-        if req.k > 128 { 256 } else { 128 }
-    } else {
-        128
+    let tile_k = block_scaled_was_a_tile_k(req.requested_tile_k, req.k, is_fp4)?;
+    let k_row_bytes = match req.dtype.checked_tile_bytes(tile_k) {
+        Some(b) => b,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
-    let legal_k = if is_fp4 {
-        matches!(tile_k, 128 | 256)
-    } else {
-        matches!(tile_k, 128)
-    };
-    if !legal_k {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
     let (_, _, _, _, stage_stride_bytes, _) =
-        block_scaled_was_a_stage_layout(req.dtype, tile_m, tile_k)?;
+        block_scaled_was_a_stage_layout(req.dtype, local_m, tile_k)?;
     let tmem_columns = block_scaled_was_a_tmem_cols(req.dtype, tile_m, tile_k)?;
     if tmem_columns > facts.max_tmem_columns {
         return Err(GemmPlanError::TmemBudgetExceeded);
@@ -4250,38 +5036,69 @@ fn plan_block_scaled_was_a_gmm(
     let n_tiles = req.n.div_ceil(tile_n);
     let est_m_tiles = balanced_grouped_m_tiles(req.m, req.groups, tile_m);
     let total_tiles = est_m_tiles.saturating_mul(n_tiles as u64);
-    let single_wave = total_tiles <= facts.multiprocessors as u64;
+    let total_ctas = total_tiles.saturating_mul(cta_group as u64);
+    let single_wave = total_ctas <= facts.multiprocessors as u64;
     let k_steps = req.k.div_ceil(tile_k).max(1);
     let max_fit_stages = (facts.max_smem_bytes / stage_stride_bytes).max(1);
     let capped_stages = k_steps.min(max_fit_stages).min(GEMM_MAX_STAGES);
     let max_auto = if capped_stages < 2 { 2 } else { capped_stages };
     let max_occ = block_scaled_was_a_occupancy(facts, 1, tmem_columns);
-    let (stages, smem_bytes) = if req.requested_stages > 0 {
-        let Some(smem) = block_scaled_was_a_try_stages(
-            tile_m, req.requested_stages, stage_stride_bytes, req.groups, tmem_columns, facts.max_smem_bytes, facts,
-        ) else {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        };
-        (req.requested_stages, smem)
-    } else {
-        let Some(pair) = block_scaled_was_a_pick_stages(
-            tile_m, stage_stride_bytes, req.groups, tmem_columns, (max_auto, max_occ), single_wave, facts,
-        ) else {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        };
-        pair
-    };
+    let (stages, smem_bytes) = block_scaled_was_a_select_stages(
+        tile_m,
+        req.requested_stages,
+        stage_stride_bytes,
+        req.groups,
+        tmem_columns,
+        cta_group,
+        ep_elem_bytes,
+        k_row_bytes,
+        (max_auto, max_occ),
+        single_wave,
+        facts,
+    )?;
     let occ = block_scaled_was_a_occupancy(facts, smem_bytes, tmem_columns);
-    let sm_cap = (facts.multiprocessors as u64).saturating_mul(occ as u64).max(1);
-    let active_ctas = total_tiles.min(sm_cap).max(1).min(u32::MAX as u64) as u32;
-    let swizzle = if is_fp4 && tile_k == 128 { SwizzleMode::B64 } else { SwizzleMode::B128 };
+    let active_ctas = block_scaled_was_a_active_ctas(facts, total_tiles, cta_group, occ);
+    let swizzle = block_scaled_was_a_swizzle(is_fp4, tile_k);
+    let uses_tma = matches!(req.gather_mode, GemmGatherMode::None) && a_tma;
     Ok(GemmLaunchPlan {
-        family: facts.family, tile_m, tile_n, tile_k, stages,
-        cluster_ctas: 1, uses_cta_group_2: false, warpgroups: 1, threads_per_block: 224,
-        stage_stride_bytes, smem_bytes, tmem_columns, tmem_turns: WEIGHT_ONLY_TMEM_TURNS,
-        grid_block_n: 1, pingpong: false, persistent: true, uses_clc: false,
-        uses_tma: false, b_uses_tma: true, splits: 1, swizzle, active_ctas,
+        family: facts.family,
+        tile_m,
+        tile_n,
+        tile_k,
+        stages,
+        cluster_ctas: cta_group,
+        uses_cta_group_2: cta_group == 2,
+        warpgroups: 1,
+        threads_per_block: 256,
+        stage_stride_bytes,
+        smem_bytes,
+        tmem_columns,
+        tmem_turns: WEIGHT_ONLY_TMEM_TURNS,
+        grid_block_n: 1,
+        pingpong: false,
+        persistent: true,
+        uses_clc: false,
+        uses_tma,
+        b_uses_tma: true,
+        splits: 1,
+        swizzle,
+        active_ctas,
     })
+}
+
+fn plan_block_scaled_was_a_gmm(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    rows: GemmRows,
+    requested_cluster: u32,
+) -> Result<GemmLaunchPlan, GemmPlanError> {
+    plan_block_scaled_was_a_gmm_with_ep(
+        req,
+        facts,
+        rows.a_tma,
+        requested_cluster,
+        block_scaled_was_a_ep_elem_bytes(req, false),
+    )
 }
 
 /// Derives `rime-cute` `SmemStorage` stage byte geometry for Blackwell `tcgen05` weight-only
@@ -4390,43 +5207,7 @@ pub const fn weight_only_tcgen05_trailer_layout_for_ep(
     stages: u32,
     groups: u32,
 ) -> Result<(u32, u32, u32, u32, u32), GemmPlanError> {
-    if stages == 0 || groups == 0 || ep_rows == 0 || !tile_m.is_multiple_of(ep_rows) {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    }
-    let Some(mbar_stage) = stages.checked_mul(2) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(mbar_bars) = mbar_stage.checked_add(WEIGHT_ONLY_TMEM_TURNS * 2) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(mbar_raw) = mbar_bars.checked_mul(8) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(mbar_bytes) = mbar_raw.checked_add(16) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(prefix_len) = groups.checked_add(1) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(mut tail) = rime_cute::SmemStorage::new(128) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(ep_rel) = tail.tile(ep_rows, tile_n, 4) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(mbar_rel) = tail.tile(1, mbar_bytes, 1) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(prefix_rel) = tail.tile(prefix_len, 1, 4) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Ok(gath_rel) = tail.tile(tile_m, 1, 4) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    let Some(trailer_bytes) = checked_align_up(tail.bytes(), 1024) else {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    };
-    Ok((ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes))
+    grouped_tcgen05_trailer_layout(tile_m, tile_n, ep_rows, 4, stages, 2, groups)
 }
 
 /// Minimum-trailer (`ep_rows = min(tile_m, 16)`) layout used during K-depth and stage-count fitting.
@@ -5269,19 +6050,31 @@ pub(super) fn batched_mn_swizzles(
     (a_km_swz, b_kn_swz)
 }
 
+/// Split-K policy for [`derive_batched_gemm_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchedSplitPolicy {
+    /// Never split `K` (`SYRK`, deterministic single-launch `BatchedGemm`).
+    None,
+    /// Single-launch FP32 atomic Split-K (`red.global.add.f32`, F32 output only).
+    Atomic,
+    /// Two-launch ordered partial-plane `SplitPair` (`F32`/`Bf16`/`F16`, zero atomics,
+    /// zero memset, bit-exact deterministic).
+    OrderedPair,
+}
+
 /// Derives a complete single-CTA `GemmLaunchPlan` and MN-major SMEM swizzles `(a_km_swz, b_kn_swz)`
 /// for 3D Batched GEMM (`a_m_minor` = `A[B, K, M]`, `b_n_minor` = `B[B, K, N]`), checking each
 /// operand's physical contiguous stride (`M` / `N` vs `K`), sizing coupled TMA or raw staging slots
-/// together through [`gemm_stages`], and computing the actual `[tiles_n, tiles_m, batch]` grid
-/// (`splits = 1`).
+/// together through [`gemm_stages`], and computing the actual `[tiles_n, tiles_m, batch * splits]`
+/// grid under `split_policy`.
 pub(super) fn derive_batched_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
-    batch: u32,
+    (batch, b_batch): (u32, u32),
     (a_m_minor, b_n_minor): (bool, bool),
-    allow_split_k: bool,
+    split_policy: BatchedSplitPolicy,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>, Option<SwizzleMode>), GemmPlanError> {
-    if batch == 0 {
+    if batch == 0 || b_batch == 0 {
         return Err(GemmPlanError::InvalidDimensions);
     }
     validate_gemm_epilogue_and_scales(req, facts)?;
@@ -5375,6 +6168,7 @@ pub(super) fn derive_batched_gemm_plan(
             lay_res.loaded,
             lay_res.raw_bytes,
             1,
+            0,
         )
         .is_ok()
             || req.requested_tile_k > 0
@@ -5397,19 +6191,27 @@ pub(super) fn derive_batched_gemm_plan(
         .saturating_mul(4);
     let in_elem_bytes = u64::from(req.dtype.checked_tile_bytes(1).unwrap_or(2));
     let operand_bytes = u64::from(batch)
-        .saturating_mul(u64::from(req.m).saturating_add(u64::from(req.n)))
+        .saturating_mul(u64::from(req.m))
+        .saturating_add(u64::from(b_batch).saturating_mul(u64::from(req.n)))
         .saturating_mul(u64::from(req.k))
         .saturating_mul(in_elem_bytes);
-    // Derive atomic Split-K directly from `rime-facts`'s `split_parts_at_most` (comparing split
-    // span + output reduction cost against unsplit `k_tiles`, zero hardcoded K-tile cutoff),
-    // capped by CUDA grid.z, >= 2 K-tiles per split, and atomic traffic <= 1x operand read traffic.
+    let split_out_ok = match split_policy {
+        BatchedSplitPolicy::None => false,
+        BatchedSplitPolicy::Atomic => matches!(req.output_dtype, GemmOutputDType::F32),
+        BatchedSplitPolicy::OrderedPair => matches!(
+            req.output_dtype,
+            GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
+        ),
+    };
+    // Derive Split-K directly from `rime-facts`'s `split_parts_at_most` (comparing split span +
+    // output write/finish cost against unsplit `k_tiles`, zero hardcoded K-tile/scratch caps),
+    // capped by CUDA grid.z, >= 2 K-tiles per split, and partial-plane traffic <= 1x operand traffic.
     let max_by_bw = operand_bytes / out_plane_bytes.max(1);
-    let splits = if allow_split_k
+    let splits = if split_out_ok
         && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
         && loaded.a_tma
         && loaded.b_tma
-        && matches!(req.output_dtype, GemmOutputDType::F32)
         && matches!(req.epilogue, GemmEpilogue::Plain)
         && !req.accumulate
         && !req.accurate
@@ -5417,12 +6219,16 @@ pub(super) fn derive_batched_gemm_plan(
         && k_tiles >= 2
         && max_by_bw >= 2
     {
-        let max_by_grid = u64::from(crate::codegen::abi::CUDA_MAX_GRID_Y / batch.max(1)).max(1);
+        let max_by_grid = u64::from(CUDA_MAX_GRID_Z / batch.max(1)).max(1);
         let max_by_k = u64::from(k_tiles / 2).max(1);
         let cap = (max_by_grid.min(max_by_k).min(max_by_bw) as u32).max(1);
         let out_steps = output_steps(req.dtype, tile_m, tile_n, tile_k);
+        let joined = match split_policy {
+            BatchedSplitPolicy::OrderedPair => PARTS_MERGED_AT_ONCE,
+            BatchedSplitPolicy::Atomic | BatchedSplitPolicy::None => 0,
+        };
         let wave = blackwell_max_active_clusters(facts.multiprocessors, cluster_ctas).max(1);
-        split_parts_at_most(out_tiles, k_tiles, out_steps, 0, wave, cap)
+        split_parts_at_most(out_tiles, k_tiles, out_steps, joined, wave, cap)
     } else {
         1
     };
@@ -5439,8 +6245,29 @@ pub(super) fn derive_batched_gemm_plan(
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_m, tile_n, tile_k, cta_group, false)?;
-    let (stages, stage_stride_bytes, base_smem) =
-        gemm_stages(req, exec_family, facts, tile, warpgroups, false, loaded, raw_bytes, splits)?;
+    let (max_stages, stage_stride_bytes, mut base_smem) = gemm_stages(
+        req,
+        exec_family,
+        facts,
+        tile,
+        warpgroups,
+        false,
+        loaded,
+        raw_bytes,
+        splits,
+        tmem_columns,
+    )?;
+    let useful_stages = k_tiles.div_ceil(splits).max(2);
+    let stages = if req.requested_stages == 0 && useful_stages < max_stages {
+        // Non-persistent `BatchedGemm` / `SYRK` resets to stage 0 per tile, so ring slots beyond
+        // `max(2, ceil(k_tiles / splits))` waste SMEM and lower concurrent CTA occupancy.
+        base_smem = stage_stride_bytes
+            .saturating_mul(useful_stages)
+            .saturating_add(gemm_stage_trailer_bytes(useful_stages));
+        useful_stages
+    } else {
+        max_stages
+    };
     Ok((
         GemmLaunchPlan {
             family: facts.family,

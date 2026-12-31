@@ -3238,6 +3238,28 @@ mod tests {
     }
 
     #[test]
+    fn aligned_cluster_barriers_require_one_site_per_warp() {
+        let split = |cut| handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, {cut};
+             @!%p0 bra L_OTHER;
+             barrier.cluster.arrive.release.aligned;
+             barrier.cluster.wait.acquire.aligned;
+             bra L_WRITE;
+             L_OTHER: barrier.cluster.arrive.release.aligned;
+             barrier.cluster.wait.acquire.aligned;
+             L_WRITE: mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+        ));
+        assert_eq!(split(64), Ok(()));
+        assert!(split(63).is_err());
+    }
+
+    #[test]
     fn paired_cta_defects_are_rejected() {
         fn commit_to(stmts: &mut [PtxStmt], mask: u64) {
             let at = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
@@ -3276,7 +3298,14 @@ mod tests {
                         *scope = crate::codegen::inst::Scope::Cta;
                     }
                 }),
-                ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
+                ("tensor memory is freed under the peer", |s| {
+                    // Register-specialized producers retire through a different
+                    // block. Remove the wait that orders the actual deallocation.
+                    let dealloc = all(s, |i| matches!(i, PtxInst::Tcgen05Dealloc { .. }))[0];
+                    let wait = all(&s[..dealloc], IS_CLUSTER_WAIT).pop().unwrap();
+                    s.remove(wait);
+                }),
+                ("the pair allocates before both its CTAs run", |s| drop_first(s, IS_CLUSTER_WAIT)),
             ],
         );
     }
@@ -6314,6 +6343,64 @@ mod tests {
         assert!(many.contains("counts at most"), "{many}");
     }
 
+    #[test]
+    fn tmem_store_requires_the_half_written_by_the_product() {
+        use crate::codegen::ir::{encode_tcgen05_idesc, encode_tcgen05_smem_desc};
+        let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B32);
+        let desc = encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::B32);
+        let idesc = encode_tcgen05_idesc(MmaDType::Bf16, 64, 8);
+        let copy = |written: u32, read: u32| handwritten_for(TargetSm::Sm100a, 1, format!(
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 2048;
+             mov.u32 %r7, 2056;
+             shl.b32 %r6, %r0, 4;
+             st.shared.v4.b32 [%r6], {{%r0, %r0, %r0, %r0}};
+             setp.lt.u32 %p0, %r0, 32;
+             setp.eq.u32 %p1, %r0, 0;
+             @%p1 mbarrier.init.shared::cta.b64 [%r7], 1;
+             @!%p0 bra L_READY;
+             tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r1], 32;
+             tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+             L_READY: fence.proxy.async.shared::cta;
+             tcgen05.fence::before_thread_sync;
+             bar.sync 0;
+             tcgen05.fence::after_thread_sync;
+             ld.shared.u32 %r2, [%r1];
+             mov.b64 %rd2, {desc};
+             mov.b32 %r8, {idesc};
+             setp.ne.u32 %p2, %r0, %r0;
+             add.u32 %r9, %r2, {destination};
+             @%p1 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd2, %rd2, %r8, %p2;
+             @%p1 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r7];
+             L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r7], 0;
+             @!%p3 bra L_POLL;
+             tcgen05.fence::after_thread_sync;
+             add.u32 %r10, %r2, {source};
+             tcgen05.ld.sync.aligned.16x256b.x1.b32 {{%r3, %r4, %r5, %r6}}, [%r10];
+             tcgen05.wait::ld.sync.aligned;
+             tcgen05.st.sync.aligned.32x32b.x1.b32 [%r2 + 8], {{%r3}};
+             tcgen05.wait::st.sync.aligned;
+             tcgen05.ld.sync.aligned.32x32b.x1.b32 {{%r4}}, [%r2 + 8];
+             tcgen05.wait::ld.sync.aligned;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.u32 [%rd1], %r4;
+             tcgen05.fence::before_thread_sync;
+             bar.sync 0;
+             tcgen05.fence::after_thread_sync;
+             @!%p0 bra L_DONE;
+             tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r2, 32;
+             L_DONE: ret;",
+            destination = written << 16,
+            source = read << 16,
+        ));
+        for half in [0, 16] {
+            assert_eq!(copy(half, half), Ok(()));
+            assert!(copy(half, 16 - half).is_err());
+        }
+    }
+
     /// A commit arrives once the products that its own thread issued are done, and says nothing of another lane's.
     #[test]
     fn a_commit_is_for_the_products_of_its_own_lane() {
@@ -6817,6 +6904,7 @@ mod tests {
             output_dtype: GemmOutputDType::F32,
             epilogue: GemmEpilogue::Plain,
             batch: 1,
+            b_batch: 0,
             m: 128,
             n: 64,
             k: 128,
