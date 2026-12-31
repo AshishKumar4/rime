@@ -3117,17 +3117,15 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
     let x = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
     let y = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
     let z = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
-    let s0 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
-    let s1 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
-    let s2 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
+    let stats: [_; 4] = std::array::from_fn(|_| gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap());
     let mut step = Step::new();
     let (vx, vy, vz) = (step.tensor(&x), step.tensor(&y), step.tensor(&z));
-    let (vs0, vs1, vs2) = (step.tensor(&s0), step.tensor(&s1), step.tensor(&s2));
+    let vs = stats.each_ref().map(|s| step.tensor(s));
     let mid = step.workspace(BufferDType::F32, &[2, 64]).unwrap();
     step.zero(vx).unwrap();
-    step.launch(&pdl_k, &[vx], &[mid, vs0], &[EPS]).unwrap();
-    step.launch(&pdl_k, &[mid], &[vy, vs1], &[EPS]).unwrap();
-    step.launch(&plain_k, &[mid], &[vz, vs2], &[EPS]).unwrap();
+    step.launch(&pdl_k, &[vx], &[mid, vs[0]], &[EPS]).unwrap();
+    step.launch(&pdl_k, &[mid], &[vy, vs[1]], &[EPS]).unwrap();
+    step.launch(&plain_k, &[mid], &[vz, vs[2]], &[EPS]).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     stream.replay(&mut graph).unwrap();
     stream.synchronize().unwrap();
@@ -3139,8 +3137,6 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
         .map(String::as_str)
         .collect();
     assert_eq!(pdl_edges, vec![want_edge.as_str()]);
-    drop((graph, s2, s1, s0, z, y, x, plain_k, pdl_k, stream, gpu));
-    driver.assert_no_misuse();
 
     // 1b. Verified CUBIN `ImageEntry` (`Kernel::load`) preserves separate producer/consumer PDL
     //     roles identically to `Kernel::load_ptx`:
@@ -3148,71 +3144,42 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
     //     - producer-only -> consumer-only emits `pdl-edge`,
     //     - consumer-only -> producer-only emits NO `pdl-edge`.
     let cubin_start = driver.journal().len();
-    let gpu_c = Gpu::open(0).unwrap();
-    let mut stream_c = gpu_c.stream().unwrap();
     let pdl_img = image(&pdl_gen);
     let plain_img = image(&plain_gen);
     assert_eq!(pdl_img.record.pdl_roles, rime_ptx::codegen::abi::PdlRoles::BOTH);
     assert_eq!(plain_img.record.pdl_roles, rime_ptx::codegen::abi::PdlRoles::NONE);
-    let prod_only_img = rime_ffi::bundle::ImageEntry::new_with_abi_and_pdl(
-        pdl_img.cubin.clone(),
-        [1; 32],
-        pdl_img.record.target_sm,
-        pdl_img.record.entry_symbol.clone(),
-        pdl_img.record.smem_bytes,
-        rime_ptx::codegen::abi::PdlRoles { producer: true, consumer: false },
-        0,
-        0,
-        0,
-        pdl_img.record.abi_spec.clone(),
-    );
-    let cons_only_img = rime_ffi::bundle::ImageEntry::new_with_abi_and_pdl(
-        pdl_img.cubin.clone(),
-        [2; 32],
-        pdl_img.record.target_sm,
-        pdl_img.record.entry_symbol.clone(),
-        pdl_img.record.smem_bytes,
-        rime_ptx::codegen::abi::PdlRoles { producer: false, consumer: true },
-        0,
-        0,
-        0,
-        pdl_img.record.abi_spec.clone(),
-    );
+    let with_roles = |tag: u8, roles: rime_ptx::codegen::abi::PdlRoles| {
+        rime_ffi::bundle::ImageEntry::new_with_abi(
+            pdl_img.cubin.clone(),
+            [tag; 32],
+            pdl_img.record.target_sm,
+            pdl_img.record.entry_symbol.clone(),
+            pdl_img.record.smem_bytes,
+            roles,
+            0,
+            0,
+            0,
+            pdl_img.record.abi_spec.clone(),
+        )
+    };
+    let prod_only_img = with_roles(1, rime_ptx::codegen::abi::PdlRoles { producer: true, consumer: false });
+    let cons_only_img = with_roles(2, rime_ptx::codegen::abi::PdlRoles { producer: false, consumer: true });
     // SAFETY: `pdl_img` and `plain_img` were compiled by `ptxas` from verified `rime-ptx` output.
-    let pdl_kc = unsafe { Kernel::load(&gpu_c, &pdl_img) }.unwrap();
-    let plain_kc = unsafe { Kernel::load(&gpu_c, &plain_img) }.unwrap();
-    let prod_kc = unsafe { Kernel::load(&gpu_c, &prod_only_img) }.unwrap();
-    let cons_kc = unsafe { Kernel::load(&gpu_c, &cons_only_img) }.unwrap();
-
-    let cx = gpu_c.zeros(&mut stream_c, BufferDType::F32, &[2, 64]).unwrap();
-    let cy = gpu_c.zeros(&mut stream_c, BufferDType::F32, &[2, 64]).unwrap();
-    let cz = gpu_c.zeros(&mut stream_c, BufferDType::F32, &[2, 64]).unwrap();
-    let cs0 = gpu_c.zeros(&mut stream_c, BufferDType::F32, &[2]).unwrap();
-    let cs1 = gpu_c.zeros(&mut stream_c, BufferDType::F32, &[2]).unwrap();
-    let cs2 = gpu_c.zeros(&mut stream_c, BufferDType::F32, &[2]).unwrap();
-    let cs3 = gpu_c.zeros(&mut stream_c, BufferDType::F32, &[2]).unwrap();
+    let [pdl_kc, plain_kc, prod_kc, cons_kc] = [&pdl_img, &plain_img, &prod_only_img, &cons_only_img]
+        .map(|img| unsafe { Kernel::load(&gpu, img) }.unwrap());
     let mut step_c = Step::new();
-    let (vcx, vcy, vcz) = (step_c.tensor(&cx), step_c.tensor(&cy), step_c.tensor(&cz));
-    let (vcs0, vcs1, vcs2, vcs3) = (
-        step_c.tensor(&cs0),
-        step_c.tensor(&cs1),
-        step_c.tensor(&cs2),
-        step_c.tensor(&cs3),
-    );
-    let cm0 = step_c.workspace(BufferDType::F32, &[2, 64]).unwrap();
-    let cm1 = step_c.workspace(BufferDType::F32, &[2, 64]).unwrap();
-    let cm2 = step_c.workspace(BufferDType::F32, &[2, 64]).unwrap();
-    // Both-role -> both-role (`pdl-edge` #1) -> plain (default edge).
-    step_c.launch(&pdl_kc, &[vcx], &[cm0, vcs0], &[EPS]).unwrap();
-    step_c.launch(&pdl_kc, &[cm0], &[vcy, vcs1], &[EPS]).unwrap();
-    step_c.launch(&plain_kc, &[cm0], &[vcz, vcs2], &[EPS]).unwrap();
-    // Consumer-only -> producer-only (NO `pdl-edge`), then producer-only -> consumer-only (`pdl-edge` #2).
-    step_c.launch(&cons_kc, &[vcx], &[cm1, vcs3], &[EPS]).unwrap();
-    step_c.launch(&prod_kc, &[cm1], &[cm2, vcs0], &[EPS]).unwrap();
-    step_c.launch(&cons_kc, &[cm2], &[vcy, vcs1], &[EPS]).unwrap();
-    let mut graph_c = gpu_c.compile(&mut stream_c, step_c).unwrap();
-    stream_c.replay(&mut graph_c).unwrap();
-    stream_c.synchronize().unwrap();
+    let (vcx, vcy, vcz) = (step_c.tensor(&x), step_c.tensor(&y), step_c.tensor(&z));
+    let vcs = stats.each_ref().map(|s| step_c.tensor(s));
+    let [cm0, cm1, cm2] = std::array::from_fn(|_| step_c.workspace(BufferDType::F32, &[2, 64]).unwrap());
+    step_c.launch(&pdl_kc, &[vcx], &[cm0, vcs[0]], &[EPS]).unwrap();
+    step_c.launch(&pdl_kc, &[cm0], &[vcy, vcs[1]], &[EPS]).unwrap();
+    step_c.launch(&plain_kc, &[cm0], &[vcz, vcs[2]], &[EPS]).unwrap();
+    step_c.launch(&cons_kc, &[vcx], &[cm1, vcs[3]], &[EPS]).unwrap();
+    step_c.launch(&prod_kc, &[cm1], &[cm2, vcs[0]], &[EPS]).unwrap();
+    step_c.launch(&cons_kc, &[cm2], &[vcy, vcs[1]], &[EPS]).unwrap();
+    let mut graph_c = gpu.compile(&mut stream, step_c).unwrap();
+    stream.replay(&mut graph_c).unwrap();
+    stream.synchronize().unwrap();
     let cubin_pdl_edges: Vec<&str> = driver.journal()[cubin_start..]
         .iter()
         .filter(|line| line.starts_with("pdl-edge "))
@@ -3223,7 +3190,7 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
         vec![want_edge.as_str(), want_edge.as_str()],
         "ImageEntry Kernel::load must emit programmatic edges for both-role and producer->consumer pairs only"
     );
-    drop((graph_c, cs3, cs2, cs1, cs0, cz, cy, cx, cons_kc, prod_kc, plain_kc, pdl_kc, stream_c, gpu_c));
+    drop((graph_c, graph, stats, z, y, x, cons_kc, prod_kc, plain_kc, pdl_kc, plain_k, pdl_k, stream, gpu));
     driver.assert_no_misuse();
 
     // 2. On sm_80 (Ampere, capability < 9.0), legal Sm80 kernels emit zero programmatic edges.

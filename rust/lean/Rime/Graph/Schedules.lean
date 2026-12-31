@@ -592,6 +592,8 @@ theorem Sense.congr {s : rime_graph.ranks.Schedule} {I J : ℕ → ℕ} {e : ℕ
   · exact h
   · obtain ⟨h1, h2, h3⟩ := h
     exact ⟨h1, by rw [hIJ _ h1.le]; exact h2, h3⟩
+  · obtain ⟨h1, h2, h3⟩ := h
+    exact ⟨h1, by rw [hIJ _ h1.le]; exact h2, h3⟩
   · trivial
   · obtain ⟨h1, h2⟩ := h
     refine ⟨h1, fun f g h3 => ?_⟩

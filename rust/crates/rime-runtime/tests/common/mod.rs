@@ -148,7 +148,7 @@ pub fn image(kernel: &GeneratedKernel) -> ImageEntry {
     } else {
         rime_ptx::codegen::abi::PdlRoles::NONE
     };
-    ImageEntry::new_with_abi_and_pdl(
+    ImageEntry::new_with_abi(
         built.cubin,
         [0; 32],
         target,

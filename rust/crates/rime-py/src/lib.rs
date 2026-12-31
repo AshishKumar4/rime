@@ -414,7 +414,7 @@ fn install_verified_image(
             roles
         }
     };
-    let entry = ImageEntry::new_with_abi_and_pdl(
+    let entry = ImageEntry::new_with_abi(
         cubin.to_vec(),
         parse_hash32(recipe_key_hex)?,
         sm,

@@ -62,6 +62,13 @@ impl PdlRoles {
     }
 }
 
+impl From<bool> for PdlRoles {
+    #[inline]
+    fn from(uses_pdl: bool) -> Self {
+        if uses_pdl { Self::BOTH } else { Self::NONE }
+    }
+}
+
 /// Whether `target` supports Hopper/Blackwell Programmatic Dependent Launch (`griddepcontrol`, sm_90+).
 #[inline]
 pub const fn target_supports_pdl(target: TargetSm) -> bool {

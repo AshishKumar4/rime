@@ -89,7 +89,6 @@ fn encode_record_metadata_into(
     cubin_digest: &[u8; 32],
     recipe_key: &[u8; 32],
     target_sm: TargetSm,
-    uses_pdl: bool,
     pdl_roles: PdlRoles,
     smem_bytes: u32,
     required_features: u32,
@@ -101,7 +100,7 @@ fn encode_record_metadata_into(
     out.extend_from_slice(cubin_digest);
     out.extend_from_slice(recipe_key);
     out.extend_from_slice(&target_sm.as_u16().to_le_bytes());
-    out.push(u8::from(uses_pdl));
+    out.push(u8::from(pdl_roles.any()));
     out.push(pdl_roles.to_bits());
     out.extend_from_slice(&smem_bytes.to_le_bytes());
     out.extend_from_slice(&required_features.to_le_bytes());
@@ -115,66 +114,17 @@ fn encode_record_metadata_into(
 /// metadata field (including `pdl_roles` and `abi_spec`) so distinct symbols, PDL roles, ABIs,
 /// or recipes sharing one CUBIN never collide.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_record_digest_with_pdl(
-    cubin_digest: &[u8; 32],
-    recipe_key: &[u8; 32],
-    target_sm: TargetSm,
-    uses_pdl: bool,
-    pdl_roles: PdlRoles,
-    smem_bytes: u32,
-    required_features: u32,
-    reg_count: u32,
-    frame_bytes: u32,
-    entry_symbol: &str,
-    abi_spec: &[u8],
+pub fn compute_record_digest(
+    cubin_digest: &[u8; 32], recipe_key: &[u8; 32], target_sm: TargetSm,
+    pdl_roles: impl Into<PdlRoles>, smem_bytes: u32, required_features: u32,
+    reg_count: u32, frame_bytes: u32, entry_symbol: &str, abi_spec: &[u8],
 ) -> [u8; 32] {
     let mut buf = Vec::with_capacity(100 + entry_symbol.len() + abi_spec.len());
     encode_record_metadata_into(
-        &mut buf,
-        cubin_digest,
-        recipe_key,
-        target_sm,
-        uses_pdl,
-        pdl_roles,
-        smem_bytes,
-        required_features,
-        reg_count,
-        frame_bytes,
-        entry_symbol,
-        abi_spec,
+        &mut buf, cubin_digest, recipe_key, target_sm, pdl_roles.into(),
+        smem_bytes, required_features, reg_count, frame_bytes, entry_symbol, abi_spec,
     );
     blake3_domain(LAUNCH_RECORD_DOMAIN, &buf)
-}
-
-/// Computes the canonical launch-record identity for uniform PDL flags (`uses_pdl` maps to
-/// `PdlRoles::BOTH` or `PdlRoles::NONE`).
-#[allow(clippy::too_many_arguments)]
-pub fn compute_record_digest(
-    cubin_digest: &[u8; 32],
-    recipe_key: &[u8; 32],
-    target_sm: TargetSm,
-    uses_pdl: bool,
-    smem_bytes: u32,
-    required_features: u32,
-    reg_count: u32,
-    frame_bytes: u32,
-    entry_symbol: &str,
-    abi_spec: &[u8],
-) -> [u8; 32] {
-    let pdl_roles = if uses_pdl { PdlRoles::BOTH } else { PdlRoles::NONE };
-    compute_record_digest_with_pdl(
-        cubin_digest,
-        recipe_key,
-        target_sm,
-        uses_pdl,
-        pdl_roles,
-        smem_bytes,
-        required_features,
-        reg_count,
-        frame_bytes,
-        entry_symbol,
-        abi_spec,
-    )
 }
 
 /// Zero-drop, stack-only wire decode error used inside `Cursor` and borrowed frame parsers.
@@ -382,102 +332,33 @@ impl LaunchRecord {
     /// Constructs a `LaunchRecord` with empty `abi_spec` (legacy Stage 1 leaf path).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        cubin_digest: [u8; 32],
-        recipe_key: [u8; 32],
-        target_sm: TargetSm,
-        entry_symbol: String,
-        smem_bytes: u32,
-        uses_pdl: bool,
-        required_features: u32,
-        reg_count: u32,
-        frame_bytes: u32,
+        cubin_digest: [u8; 32], recipe_key: [u8; 32], target_sm: TargetSm, entry_symbol: String,
+        smem_bytes: u32, pdl_roles: impl Into<PdlRoles>, required_features: u32,
+        reg_count: u32, frame_bytes: u32,
     ) -> Self {
         Self::new_with_abi(
-            cubin_digest,
-            recipe_key,
-            target_sm,
-            entry_symbol,
-            smem_bytes,
-            uses_pdl,
-            required_features,
-            reg_count,
-            frame_bytes,
-            Vec::new(),
+            cubin_digest, recipe_key, target_sm, entry_symbol, smem_bytes,
+            pdl_roles, required_features, reg_count, frame_bytes, Vec::new(),
         )
     }
 
-    /// Constructs a `LaunchRecord` computing its canonical `image_digest` over `cubin_digest`,
-    /// all launch metadata (including uniform PDL flags), and authenticated `abi_spec`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_abi(
-        cubin_digest: [u8; 32],
-        recipe_key: [u8; 32],
-        target_sm: TargetSm,
-        entry_symbol: String,
-        smem_bytes: u32,
-        uses_pdl: bool,
-        required_features: u32,
-        reg_count: u32,
-        frame_bytes: u32,
-        abi_spec: Vec<u8>,
-    ) -> Self {
-        let pdl_roles = if uses_pdl { PdlRoles::BOTH } else { PdlRoles::NONE };
-        Self::new_with_abi_and_pdl(
-            cubin_digest,
-            recipe_key,
-            target_sm,
-            entry_symbol,
-            smem_bytes,
-            pdl_roles,
-            required_features,
-            reg_count,
-            frame_bytes,
-            abi_spec,
-        )
-    }
-
-    /// Constructs a `LaunchRecord` with separate verified producer/consumer [`PdlRoles`]
+    /// Constructs a `LaunchRecord` with verified producer/consumer [`PdlRoles`] (or `bool`)
     /// authenticated into `image_digest` alongside `abi_spec`.
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_abi_and_pdl(
-        cubin_digest: [u8; 32],
-        recipe_key: [u8; 32],
-        target_sm: TargetSm,
-        entry_symbol: String,
-        smem_bytes: u32,
-        pdl_roles: PdlRoles,
-        required_features: u32,
-        reg_count: u32,
-        frame_bytes: u32,
-        abi_spec: Vec<u8>,
+    pub fn new_with_abi(
+        cubin_digest: [u8; 32], recipe_key: [u8; 32], target_sm: TargetSm, entry_symbol: String,
+        smem_bytes: u32, pdl_roles: impl Into<PdlRoles>, required_features: u32,
+        reg_count: u32, frame_bytes: u32, abi_spec: Vec<u8>,
     ) -> Self {
+        let pdl_roles = pdl_roles.into();
         let uses_pdl = pdl_roles.any();
-        let image_digest = compute_record_digest_with_pdl(
-            &cubin_digest,
-            &recipe_key,
-            target_sm,
-            uses_pdl,
-            pdl_roles,
-            smem_bytes,
-            required_features,
-            reg_count,
-            frame_bytes,
-            &entry_symbol,
-            &abi_spec,
+        let image_digest = compute_record_digest(
+            &cubin_digest, &recipe_key, target_sm, pdl_roles, smem_bytes,
+            required_features, reg_count, frame_bytes, &entry_symbol, &abi_spec,
         );
         Self {
-            image_digest,
-            cubin_digest,
-            recipe_key,
-            target_sm,
-            entry_symbol,
-            smem_bytes,
-            uses_pdl,
-            pdl_roles,
-            required_features,
-            reg_count,
-            frame_bytes,
-            abi_spec,
+            image_digest, cubin_digest, recipe_key, target_sm, entry_symbol,
+            smem_bytes, uses_pdl, pdl_roles, required_features, reg_count, frame_bytes, abi_spec,
         }
     }
 
@@ -485,18 +366,9 @@ impl LaunchRecord {
     pub fn encode_frame_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.image_digest);
         encode_record_metadata_into(
-            out,
-            &self.cubin_digest,
-            &self.recipe_key,
-            self.target_sm,
-            self.uses_pdl,
-            self.pdl_roles,
-            self.smem_bytes,
-            self.required_features,
-            self.reg_count,
-            self.frame_bytes,
-            &self.entry_symbol,
-            &self.abi_spec,
+            out, &self.cubin_digest, &self.recipe_key, self.target_sm, self.pdl_roles,
+            self.smem_bytes, self.required_features, self.reg_count, self.frame_bytes,
+            &self.entry_symbol, &self.abi_spec,
         );
     }
 
@@ -528,18 +400,10 @@ impl LaunchRecord {
                 ))));
             }
         }
-        let computed = compute_record_digest_with_pdl(
-            &self.cubin_digest,
-            &self.recipe_key,
-            self.target_sm,
-            self.uses_pdl,
-            self.pdl_roles,
-            self.smem_bytes,
-            self.required_features,
-            self.reg_count,
-            self.frame_bytes,
-            &self.entry_symbol,
-            &self.abi_spec,
+        let computed = compute_record_digest(
+            &self.cubin_digest, &self.recipe_key, self.target_sm, self.pdl_roles,
+            self.smem_bytes, self.required_features, self.reg_count, self.frame_bytes,
+            &self.entry_symbol, &self.abi_spec,
         );
         if computed != self.image_digest {
             return Err(FfiError::DigestMismatch {
@@ -598,88 +462,29 @@ impl ImageEntry {
     /// `image_digest` (canonical launch-record BLAKE3 committing to `cubin_digest` + metadata).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        cubin: impl Into<Arc<[u8]>>,
-        recipe_key: [u8; 32],
-        target_sm: TargetSm,
-        entry_symbol: String,
-        smem_bytes: u32,
-        uses_pdl: bool,
-        required_features: u32,
-        reg_count: u32,
-        frame_bytes: u32,
+        cubin: impl Into<Arc<[u8]>>, recipe_key: [u8; 32], target_sm: TargetSm,
+        entry_symbol: String, smem_bytes: u32, pdl_roles: impl Into<PdlRoles>,
+        required_features: u32, reg_count: u32, frame_bytes: u32,
     ) -> Self {
         Self::new_with_abi(
-            cubin,
-            recipe_key,
-            target_sm,
-            entry_symbol,
-            smem_bytes,
-            uses_pdl,
-            required_features,
-            reg_count,
-            frame_bytes,
-            Vec::new(),
+            cubin, recipe_key, target_sm, entry_symbol, smem_bytes,
+            pdl_roles, required_features, reg_count, frame_bytes, Vec::new(),
         )
     }
 
-    /// Constructs an `ImageEntry` binding an authenticated Stage 4 `FormalKernelAbi` byte payload
-    /// into `record.abi_spec` and `record.image_digest`.
+    /// Constructs an `ImageEntry` binding verified [`PdlRoles`] (or `bool`) and an authenticated
+    /// Stage 4 `FormalKernelAbi` byte payload into `record.abi_spec` and `record.image_digest`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_abi(
-        cubin: impl Into<Arc<[u8]>>,
-        recipe_key: [u8; 32],
-        target_sm: TargetSm,
-        entry_symbol: String,
-        smem_bytes: u32,
-        uses_pdl: bool,
-        required_features: u32,
-        reg_count: u32,
-        frame_bytes: u32,
-        abi_spec: Vec<u8>,
-    ) -> Self {
-        let pdl_roles = if uses_pdl { PdlRoles::BOTH } else { PdlRoles::NONE };
-        Self::new_with_abi_and_pdl(
-            cubin,
-            recipe_key,
-            target_sm,
-            entry_symbol,
-            smem_bytes,
-            pdl_roles,
-            required_features,
-            reg_count,
-            frame_bytes,
-            abi_spec,
-        )
-    }
-
-    /// Constructs an `ImageEntry` binding both separate verified producer/consumer [`PdlRoles`]
-    /// and an authenticated Stage 4 `FormalKernelAbi` payload into `record.image_digest`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_abi_and_pdl(
-        cubin: impl Into<Arc<[u8]>>,
-        recipe_key: [u8; 32],
-        target_sm: TargetSm,
-        entry_symbol: String,
-        smem_bytes: u32,
-        pdl_roles: PdlRoles,
-        required_features: u32,
-        reg_count: u32,
-        frame_bytes: u32,
-        abi_spec: Vec<u8>,
+        cubin: impl Into<Arc<[u8]>>, recipe_key: [u8; 32], target_sm: TargetSm,
+        entry_symbol: String, smem_bytes: u32, pdl_roles: impl Into<PdlRoles>,
+        required_features: u32, reg_count: u32, frame_bytes: u32, abi_spec: Vec<u8>,
     ) -> Self {
         let cubin: Arc<[u8]> = cubin.into();
         let cubin_digest = *blake3::hash(&cubin).as_bytes();
-        let record = LaunchRecord::new_with_abi_and_pdl(
-            cubin_digest,
-            recipe_key,
-            target_sm,
-            entry_symbol,
-            smem_bytes,
-            pdl_roles,
-            required_features,
-            reg_count,
-            frame_bytes,
-            abi_spec,
+        let record = LaunchRecord::new_with_abi(
+            cubin_digest, recipe_key, target_sm, entry_symbol, smem_bytes,
+            pdl_roles, required_features, reg_count, frame_bytes, abi_spec,
         );
         Self { record, cubin }
     }
@@ -1979,42 +1784,22 @@ pub(crate) mod tests {
         // Separate verified PDL producer/consumer roles round-trip through KernelBundle and
         // RIMEREC1 with distinct digests, while contradictory flags or pre-sm_90 PDL are rejected.
         let pdl_cubin = minimal_elf_cubin_for_symbol("rime_pdl_kern");
-        let prod_only = ImageEntry::new_with_abi_and_pdl(
-            pdl_cubin.clone(),
-            [0x61; 32],
-            TargetSm::Sm103a,
-            "rime_pdl_kern".into(),
-            0,
-            PdlRoles { producer: true, consumer: false },
-            0,
-            32,
-            0,
-            Vec::new(),
-        );
-        let cons_only = ImageEntry::new_with_abi_and_pdl(
-            pdl_cubin.clone(),
-            [0x61; 32],
-            TargetSm::Sm103a,
-            "rime_pdl_kern".into(),
-            0,
-            PdlRoles { producer: false, consumer: true },
-            0,
-            32,
-            0,
-            Vec::new(),
-        );
-        let both_roles = ImageEntry::new_with_abi_and_pdl(
-            pdl_cubin.clone(),
-            [0x61; 32],
-            TargetSm::Sm103a,
-            "rime_pdl_kern".into(),
-            0,
-            PdlRoles::BOTH,
-            0,
-            32,
-            0,
-            Vec::new(),
-        );
+        let mk_pdl = |key: u8, sm: TargetSm, roles: PdlRoles| {
+            ImageEntry::new(
+                pdl_cubin.clone(),
+                [key; 32],
+                sm,
+                "rime_pdl_kern".into(),
+                0,
+                roles,
+                0,
+                32,
+                0,
+            )
+        };
+        let prod_only = mk_pdl(0x61, TargetSm::Sm103a, PdlRoles { producer: true, consumer: false });
+        let cons_only = mk_pdl(0x61, TargetSm::Sm103a, PdlRoles { producer: false, consumer: true });
+        let both_roles = mk_pdl(0x61, TargetSm::Sm103a, PdlRoles::BOTH);
         assert_ne!(prod_only.record.image_digest, cons_only.record.image_digest);
         assert_ne!(prod_only.record.image_digest, both_roles.record.image_digest);
         let mut pdl_bundle = KernelBundle::new();
@@ -2039,18 +1824,7 @@ pub(crate) mod tests {
         assert!(rec_rt.uses_pdl);
 
         // Pre-sm_90 PDL and contradictory flag/role bytes must be rejected by both verify and wire decode.
-        let sm80_pdl = ImageEntry::new_with_abi_and_pdl(
-            pdl_cubin,
-            [0x62; 32],
-            TargetSm::Sm80,
-            "rime_pdl_kern".into(),
-            0,
-            PdlRoles::BOTH,
-            0,
-            32,
-            0,
-            Vec::new(),
-        );
+        let sm80_pdl = mk_pdl(0x62, TargetSm::Sm80, PdlRoles::BOTH);
         assert!(matches!(sm80_pdl.verify(), Err(FfiError::InvalidBundle(_))));
         assert!(matches!(
             LaunchRecord::decode_and_verify_file(&sm80_pdl.encode_record_file()),
