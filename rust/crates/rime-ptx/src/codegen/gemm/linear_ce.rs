@@ -662,15 +662,22 @@ fn build_linear_ce_blackwell(
     let drain_regs: Vec<String> = (0..drain).map(|i| format!("%f{i}")).collect();
     let drain_refs: Vec<&str> = drain_regs.iter().map(String::as_str).collect();
     let emit_chunk_body = |body: &mut Vec<String>, tag: &str, next_lbl: &str| {
-        // Keep the full-vs-edge column branch CTA-uniform (independent of `%p_row_ok`) so every
-        // warp stays convergent across coalesced SMEM logit staging even when `M % tile_m != 0`.
+        // When `smem_ep` is active, keep the full-vs-edge column branch CTA-uniform so every warp
+        // stays convergent into coalesced SMEM logit staging while guarding softmax math on `%p_row_ok`
+        // (so inactive `tile_m == 64` lanes `16..31` never read unwritten TMEM lanes).
         body.push("add.u32 %r_gcol, %r_bcol, %r_ch_off;".into());
         body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
         body.push("sub.u32 %r_zend, %r_V, %r_gcol;".into());
         body.push(format!("setp.ge.u32 %p_valid, %r_zend, {drain};"));
         body.push("and.pred %p_valid, %p_valid, %p_col_ok;".into());
+        if smem_ep.is_none() {
+            body.push("and.pred %p_valid, %p_valid, %p_row_ok;".into());
+        }
         body.push(format!("@!%p_valid bra L_P1_EDGE_{tag};"));
-        // Full in-bounds column chunk fast path (CTA-uniform; OOB rows never write outputs).
+        // Full in-bounds column chunk fast path.
+        if smem_ep.is_some() {
+            body.push(format!("@!%p_row_ok bra L_P1_F_POST_SKIP_{tag};"));
+        }
         body.push("mov.f32 %f_m0, %f_m;".into());
         for c in 0..drain {
             let reg = format!("%f{c}");
@@ -682,6 +689,9 @@ fn build_linear_ce_blackwell(
             body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
             body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
         }
+        if smem_ep.is_some() {
+            body.push(format!("L_P1_F_POST_SKIP_{tag}:"));
+        }
         if spec.store_logits {
             if smem_ep.is_some() {
                 body.push("add.u32 %r_zcol, %r_bcol, %r_ch_off;".into());
@@ -691,10 +701,11 @@ fn build_linear_ce_blackwell(
                     &format!("LCE_{tag}"),
                 );
             } else {
-                body.push(format!("@!%p_row_ok bra L_Z_SKIP_{tag};"));
                 emit_store_logit_chunk(body, req.dtype, drain, true, &format!("F_{tag}"));
-                body.push(format!("L_Z_SKIP_{tag}:"));
             }
+        }
+        if smem_ep.is_some() {
+            body.push(format!("@!%p_row_ok bra L_P1_F_SUM_SKIP_{tag};"));
         }
         body.push("setp.eq.f32 %p_col_ok, %f_m0, %f_m;".into());
         body.push(format!("@%p_col_ok bra L_P1_F_NORSC_{tag};"));
@@ -713,6 +724,9 @@ fn build_linear_ce_blackwell(
             body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
             body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
             body.push("add.f32 %f_r, %f_r, %f_e;".into());
+        }
+        if smem_ep.is_some() {
+            body.push(format!("L_P1_F_SUM_SKIP_{tag}:"));
         }
         body.push(format!("bra {next_lbl};"));
 
