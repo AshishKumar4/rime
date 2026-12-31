@@ -3393,13 +3393,7 @@ fn build_ws_tcgen05_kernel(
 
     // 1. Allocate TMEM once (warp 0 of each CTA) and initialize all ring mbarriers (thread 0).
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
-    body.push(format!(
-        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        plan.tmem_columns
-    ));
-    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
-    body.push("L_AFTER_ALLOC:".into());
+    cute::emit_tmem_alloc(&mut body, cta_group, "%p_w0", "L_AFTER_ALLOC", "%r_taddr", plan.tmem_columns);
 
     // Warps 6..7: a thread arrives once its own copies are there, and once for what it wrote itself. Where all they do
     // is write scales, a lane of each arrives for its warp.
@@ -5409,13 +5403,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
 
     // 1. Allocate TMEM & initialize mbarriers (`full_bars` arrived by warps 6 & 7: `full_arrivals`).
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
-    body.push(format!(
-        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        plan.tmem_columns
-    ));
-    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
-    body.push("L_AFTER_ALLOC:".into());
+    cute::emit_tmem_alloc(&mut body, cta_group, "%p_w0", "L_AFTER_ALLOC", "%r_taddr", plan.tmem_columns);
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_AFTER_MBAR;".into());

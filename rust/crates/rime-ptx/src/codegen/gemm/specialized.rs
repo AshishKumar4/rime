@@ -513,13 +513,7 @@ fn build_spec_blackwell(
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
 
-    body.push("@!%p_w0 bra L_ALLOC_DONE;".into());
-    body.push(format!(
-        "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        plan.tmem_columns
-    ));
-    body.push("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into());
-    body.push("L_ALLOC_DONE:".into());
+    cute::emit_tmem_alloc(&mut body, 1, "%p_w0", "L_ALLOC_DONE", "%r_taddr", plan.tmem_columns);
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
     for s in 0..stages {
         let off = s * 8;

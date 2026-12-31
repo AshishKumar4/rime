@@ -6246,14 +6246,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     if persistent {
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {o_empty_off}], 4;"));
     }
-    body.extend([
-        "@!%p_alloc bra L_ATTN_AFTER_ALLOC;".into(),
-        format!(
-            "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot_off}], {tmem_columns};"
-        ),
-        format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"),
-        "L_ATTN_AFTER_ALLOC:".into(),
-    ]);
+    crate::codegen::cute::emit_tmem_alloc(
+        &mut body, cta_group, "%p_alloc", "L_ATTN_AFTER_ALLOC", &format!("%r_smem32 + {tmem_slot_off}"), tmem_columns,
+    );
     if pv_k > spec.block_kv {
         // TMA fills rows `0..block_kv` of each `V` atom. The products read `pv_k`, so zero the rest once.
         let v_row_bytes = spec.dtype.checked_tile_bytes(local_dv).unwrap_or(0);
