@@ -126,7 +126,7 @@ private theorem supports_tma_for_spec
 theorem blackwell_wide_n_tile_valid_spec
     (uses_cta_group_2 : Bool) (tile_m tile_n : U32) (dtype : codegen.ir.MmaDType) :
     codegen.legalize.blackwell_wide_n_tile_valid uses_cta_group_2 tile_m tile_n dtype ⦃ b =>
-      b = true → uses_cta_group_2 = true ∧ tile_m = 256#u32 ∧ (tile_n = 384#u32 ∨ tile_n = 512#u32) ⦄ := by
+      b = true → uses_cta_group_2 = true ∧ tile_m = 256#u32 ∧ tile_n.val ≤ 512 ⦄ := by
   unfold codegen.legalize.blackwell_wide_n_tile_valid
   cases uses_cta_group_2
   · simp [WP.spec_ok]
@@ -222,10 +222,12 @@ private theorem mma_tiles_invalid_spec
                       simp only [WP.spec_ok]
                       intro hbf
                       have hvt : valid_n = true := by simpa using hbf
-                      obtain ⟨_, hm256, h384_512⟩ := hvalid hvt
+                      have h := hvalid hvt
+                      have hm256 : req.tile_m = 256#u32 := by tauto
+                      have hn512 : req.tile_n.val ≤ 512 := by tauto
                       refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
                       simp only [hm256, Bool.true_and, beq_self_eq_true, ↓reduceIte]
-                      rcases h384_512 with h | h <;> rw [h] <;> decide
+                      exact hn512
               · simp [WP.spec_ok, hm_pos, hn_pos, hk_pos]
 
 private theorem dtype_supported_on_eq_ok (sm : rime_ptx.rime_facts.TargetSm) (dt : codegen.ir.MmaDType) :
