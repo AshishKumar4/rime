@@ -5823,7 +5823,6 @@ mod tests {
                     ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
                     ScheduleOp::Reduce { src: 2, dst: 3, axis: 1, role: 0 },
                     ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
-                    ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                     ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, phase: 0 },
                     ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 0 },
                     ScheduleOp::Elementwise {
@@ -5834,7 +5833,6 @@ mod tests {
                         fast_flush_approx: false,
                     },
                     ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 0 },
-                    ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 0, masked_drain: false },
                 ],
                 requires_gradient_barrier: false,
             },

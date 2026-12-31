@@ -3420,7 +3420,6 @@ mod tests {
                 });
             }
             ops.push(ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 });
-            ops.push(ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
             ops.push(ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, phase: 0 });
             ops.push(ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 0 });
             if rms_on_slot1 {
@@ -3443,7 +3442,6 @@ mod tests {
                 });
             }
             ops.push(ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 0 });
-            ops.push(ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 0, masked_drain: false });
             TiledProgram {
                 schedule: KernelSchedule {
                     name: "ring_slot_provenance".into(),
@@ -3530,7 +3528,6 @@ mod tests {
             ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
             ScheduleOp::ScanStep { state: 2, input: 0, output: 3, role: 0 },
             ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
-            ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
         ];
         let sr_rms_idx = sr_ops.len();
         sr_ops.push(ScheduleOp::Reduce { src: 2, dst: 4, axis: 1, role: 0 });
