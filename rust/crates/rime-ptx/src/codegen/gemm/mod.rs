@@ -22438,6 +22438,237 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn blackwell_gmm_ep128_and_coalesced_kept_outputs_exact() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Unary};
+        use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid,
+        };
+
+        let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let mut b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        b300.multiprocessors = 2;
+
+        // 1. Plain BF16 `b_kn=true` 2-CTA `GroupedGmm` expands `smem_ep` to full-cache-line `128 B`
+        //    (`chunk=64`, `_ep128`) within occupancy-preserving slack while preserving prefix SMEM.
+        let (m1, n1, k1, g1) = (134usize, 256usize, 64usize, 2usize);
+        let bounds1 = [0i32, 69, 134];
+        let spec1 = GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: m1 as u32,
+                n: n1 as u32,
+                k: k1 as u32,
+                groups: g1 as u32,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 256,
+                requested_tile_n: 256,
+                requested_tile_k: 64,
+                requested_stages: 0,
+                requested_splits: 1,
+            },
+            b_kn: true,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let planned1 = plan_grouped_gmm_called(spec1, b300, GroupedCall::default()).unwrap();
+        let lp1 = planned1.launch_plan.unwrap();
+        let base1 = lp1.stage_stride_bytes * lp1.stages + plan::gemm_stage_trailer_bytes(lp1.stages);
+        assert!(plan::blackwell_gmm_uses_prefix(spec1.req, lp1));
+        let ep_box1 = ring::blackwell_lsu_epilogue_smem_box(
+            spec1.req, lp1, 2, false, lp1.smem_bytes - base1,
+        );
+        assert_eq!(ep_box1, (128, 1, 16_384));
+        assert_eq!(ring::blackwell_tcgen05_drain_chunk(spec1.req, false, lp1, 2), 64);
+        let k1_gen = emit_grouped_gmm_ptx_called(spec1, b300, GroupedCall::default()).unwrap();
+        let GridDimRule::Fixed(gx1) = k1_gen.formal_abi.grid_rules[0] else { panic!("fixed grid") };
+        let a1: Vec<f32> = (0..m1 * k1)
+            .map(|i| r_bf16((((i * 5 + 3) % 9) as f32 - 4.0) * 0.125))
+            .collect();
+        let w1: Vec<f32> = (0..g1 * k1 * n1)
+            .map(|i| r_bf16((((i * 7 + 1) % 9) as f32 - 4.0) * 0.125))
+            .collect();
+        let off1: Vec<u8> = bounds1.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut p1 = vec![
+            ("p_offsets", ParamVal::Buf(2)),
+            ("p_out", ParamVal::Buf(3)),
+            ("p_groups", ParamVal::U32(g1 as u32)),
+            ("p_n", ParamVal::U32(n1 as u32)),
+            ("p_k", ParamVal::U32(k1 as u32)),
+            ("p_m_src", ParamVal::U32(m1 as u32)),
+            ("p_m_out", ParamVal::U32(m1 as u32)),
+        ];
+        for exp in &k1_gen.formal_abi.tma_expectations {
+            let (cols, rows) = (exp.box_dim[0], exp.box_dim[1]);
+            p1.push(if exp.rank == 2 {
+                ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m1 as u32, cols: k1 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+            } else {
+                ("tmap_w", ParamVal::Tma3d { buf: 1, batches: g1 as u32, rows: k1 as u32, cols: n1 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+            });
+        }
+        let res1 = run_ptx_grid(
+            &k1_gen.ptx_text,
+            [gx1, 1],
+            k1_gen.threads_per_block,
+            k1_gen.smem_bytes,
+            &p1,
+            vec![bf16_bytes(&a1), bf16_bytes(&w1), off1, vec![0u8; m1 * n1 * 2]],
+        );
+        let got1 = read_bf16s(&res1.buffers[3]);
+        for g in 0..g1 {
+            for r in (bounds1[g] as usize)..(bounds1[g + 1] as usize) {
+                for c in 0..n1 {
+                    let mut sum = 0.0f32;
+                    for kk in 0..k1 {
+                        sum += a1[r * k1 + kk] * w1[(g * k1 + kk) * n1 + c];
+                    }
+                    let want = r_bf16(sum);
+                    let gv = got1[r * n1 + c];
+                    assert!(!gv.is_nan() && gv == want, "gmm ep128 g={g} ({r},{c}): {gv} vs {want}");
+                }
+            }
+        }
+
+        // 2. Paired 3-output SwiGLU `GroupedGmm` (`b_parts=2`, outputs `silu(gate)*up`, `gate`, `up`):
+        //    all 3 outputs drain cooperatively through warp-local `smem_ep` (`st.shared.v4` +
+        //    `st.global.v4.b32`) with exact BF16 outputs across every row and column.
+        let swiglu_keep = {
+            let mut b = Builder::new(2);
+            let g = b.lane(0).unwrap();
+            let u = b.lane(1).unwrap();
+            let act = b.unary(Unary::Silu, g).unwrap();
+            let y = b.binary(Binary::Mul, act, u).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.output(g, HookDtype::Bf16).unwrap();
+            b.output(u, HookDtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let (m2, out_n2, k2, g2) = (132usize, 128usize, 64usize, 2usize);
+        let bounds2 = [0i32, 67, 132];
+        let spec2 = GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                epilogue: GemmEpilogue::SwigluPacked,
+                m: m2 as u32,
+                n: (out_n2 * 2) as u32,
+                k: k2 as u32,
+                groups: g2 as u32,
+                ..spec1.req
+            },
+            b_kn: false,
+            b_parts: 2,
+            ..spec1
+        };
+        let call2 = GroupedCall {
+            hooks: Hooks { epilogue: Some(&swiglu_keep), ..Hooks::default() },
+            ..GroupedCall::default()
+        };
+        let k2_gen = emit_grouped_gmm_ptx_called(spec2, b300, call2).unwrap();
+        let stmts2 = k2_gen.module.kernels[0].body.stmts().unwrap();
+        let smem_v4_stores = stmts2
+            .iter()
+            .filter(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Shared, src, .. }, .. } if src.len() == 4
+            ))
+            .count();
+        assert!(
+            smem_v4_stores >= 6,
+            "3-output SwiGLU GMM must stage primary + both kept outputs through SMEM v4 stores (got {smem_v4_stores})",
+        );
+        let GridDimRule::Fixed(gx2) = k2_gen.formal_abi.grid_rules[0] else { panic!("fixed grid") };
+        let a2: Vec<f32> = (0..m2 * k2)
+            .map(|i| r_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.125))
+            .collect();
+        let wg2: Vec<f32> = (0..g2 * out_n2 * k2)
+            .map(|i| r_bf16((((i * 5 + 2) % 7) as f32 - 3.0) * 0.125))
+            .collect();
+        let wu2: Vec<f32> = (0..g2 * out_n2 * k2)
+            .map(|i| r_bf16((((i * 7 + 4) % 7) as f32 - 3.0) * 0.125))
+            .collect();
+        let off2: Vec<u8> = bounds2.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut p2 = vec![
+            ("p_offsets", ParamVal::Buf(3)),
+            ("p_out", ParamVal::Buf(4)),
+            ("p_hook_o1", ParamVal::Buf(5)),
+            ("p_hook_o2", ParamVal::Buf(6)),
+            ("p_groups", ParamVal::U32(g2 as u32)),
+            ("p_n", ParamVal::U32((out_n2 * 2) as u32)),
+            ("p_k", ParamVal::U32(k2 as u32)),
+            ("p_m_src", ParamVal::U32(m2 as u32)),
+            ("p_m_out", ParamVal::U32(m2 as u32)),
+        ];
+        for exp in &k2_gen.formal_abi.tma_expectations {
+            let (cols, rows) = (exp.box_dim[0], exp.box_dim[1]);
+            let name = k2_gen.module.kernels[0].params[usize::from(exp.param_index)].name.as_str();
+            p2.push(match name {
+                "tmap_a" => ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 }),
+                "tmap_w" => ("tmap_w", ParamVal::Tma3d { buf: 1, batches: g2 as u32, rows: out_n2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 }),
+                "tmap_w1" => ("tmap_w1", ParamVal::Tma3d { buf: 2, batches: g2 as u32, rows: out_n2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 }),
+                other => panic!("unexpected TMA param {other}"),
+            });
+        }
+        let res2 = run_ptx_grid(
+            &k2_gen.ptx_text,
+            [gx2, 1],
+            k2_gen.threads_per_block,
+            k2_gen.smem_bytes,
+            &p2,
+            vec![
+                bf16_bytes(&a2),
+                bf16_bytes(&wg2),
+                bf16_bytes(&wu2),
+                off2,
+                vec![0u8; m2 * out_n2 * 2],
+                vec![0u8; m2 * out_n2 * 2],
+                vec![0u8; m2 * out_n2 * 2],
+            ],
+        );
+        let (got_y, got_g, got_u) = (
+            read_bf16s(&res2.buffers[4]),
+            read_bf16s(&res2.buffers[5]),
+            read_bf16s(&res2.buffers[6]),
+        );
+        let (mut y_num, mut y_den) = (0.0f64, 0.0f64);
+        for g in 0..g2 {
+            for r in (bounds2[g] as usize)..(bounds2[g + 1] as usize) {
+                for c in 0..out_n2 {
+                    let (mut gv, mut uv) = (0.0f32, 0.0f32);
+                    for kk in 0..k2 {
+                        let av = a2[r * k2 + kk];
+                        gv += av * wg2[(g * out_n2 + c) * k2 + kk];
+                        uv += av * wu2[(g * out_n2 + c) * k2 + kk];
+                    }
+                    let want_g = r_bf16(gv);
+                    let want_u = r_bf16(uv);
+                    let want_y = f64::from(gv) / (1.0 + (-f64::from(gv)).exp()) * f64::from(uv);
+                    let idx = r * out_n2 + c;
+                    assert!(got_g[idx] == want_g, "kept gate g={g} ({r},{c}): {} vs {want_g}", got_g[idx]);
+                    assert!(got_u[idx] == want_u, "kept up g={g} ({r},{c}): {} vs {want_u}", got_u[idx]);
+                    let d = f64::from(got_y[idx]) - want_y;
+                    y_num += d * d;
+                    y_den += want_y * want_y;
+                }
+            }
+        }
+        assert!(y_den > 0.0 && (y_num / y_den).sqrt() < 1e-2, "swiglu y rel L2 {}", (y_num / y_den).sqrt());
+    }
 }
 
 #[cfg(kani)]

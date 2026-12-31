@@ -4223,7 +4223,7 @@ pub fn plan_grouped_gmm_called(
         legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
         Ok(())
     };
-    let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
+    let (_, mut plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         req,
         &facts,
         (spec.b_kn, spec.b_parts),
@@ -4238,6 +4238,12 @@ pub fn plan_grouped_gmm_called(
         None,
         admit_plan,
     )?;
+    let expanded_ep128 = super::ring::blackwell_gmm_expand_epilogue_smem(
+        &mut plan,
+        req,
+        spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+        facts,
+    );
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {
@@ -4307,7 +4313,7 @@ pub fn plan_grouped_gmm_called(
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4329,6 +4335,7 @@ pub fn plan_grouped_gmm_called(
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+        if expanded_ep128 { "_ep128" } else { "" },
         hook_tag,
         grp_tag,
         plan.tile_m,

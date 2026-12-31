@@ -556,8 +556,8 @@ fn blackwell_drain_kind(
         .saturating_mul(plan.stages)
         .saturating_add(gemm_stage_trailer_bytes(plan.stages));
     let ep_slack = plan.smem_bytes.saturating_sub(base_off);
-    let (bw_rb, _, _) = crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
-        *req, family, plan.tile_m, plan.tile_n, cta_div, plan.splits, ep_slack, false,
+    let (bw_rb, _, _) = crate::codegen::gemm::ring::blackwell_lsu_epilogue_smem_box(
+        *req, *plan, cta_div, drain.elem_ops, ep_slack,
     );
     let dense_split_k = plan.splits > 1 && (req.kind.is_dense() || req.kind.is_tgmm());
     let (chunk, coalesced_acc) = crate::codegen::gemm::ring::blackwell_tcgen05_lsu_drain_chunk(
