@@ -373,7 +373,9 @@ impl Products {
                         if let Some(&top) = lstack.last() {
                             op_loop_info[i] = Some(top);
                             if matches!(op, ScheduleOp::Product { .. }) {
-                                *loop_product_count.entry(top.1).or_insert(0) += 1;
+                                for &(_, ls) in &lstack {
+                                    *loop_product_count.entry(ls).or_insert(0) += 1;
+                                }
                             }
                         }
                     }
@@ -726,11 +728,15 @@ impl Products {
                 if (l_start + 1..l_end).any(|k| k != p_idx && matches!(ops[k], ScheduleOp::Product { .. })) {
                     continue;
                 }
+                let partial_v = views[&partial];
                 let st_v = views[&state];
                 let out_v = views[&output];
-                if st_v.space != MemorySpace::Smem
+                if partial_v.space != MemorySpace::Smem
+                    || partial_v.is_output
+                    || st_v.space != MemorySpace::Smem
                     || st_v.dtype != ScalarDType::F32
                     || is_col_major_2d(st_v)
+                    || out_v.space != MemorySpace::Smem
                     || out_v.is_output
                     || st_v.shape != [u64::from(prod.m), u64::from(prod.n)]
                 {

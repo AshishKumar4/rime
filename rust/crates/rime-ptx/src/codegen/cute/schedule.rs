@@ -1098,6 +1098,47 @@ fn emit_legacy_mbar_fallback(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn commit_role_cp_async(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    guarded: bool,
+    skip_label: &str,
+    ring_slot: (u32, u32),
+    same_role: bool,
+    target: TargetSm,
+    unawaited: &mut BTreeMap<u32, Vec<(u32, u32)>>,
+    hazards: &mut RoleSmemHazards,
+) -> Result<(), ScheduleLowerError> {
+    emit_role_guard_enter(body, role_ctx, guarded, skip_label);
+    if same_role && supports_mbarrier_parity(target) {
+        let q = unawaited.entry(role_ctx.id).or_default();
+        if q.len() >= 8 {
+            // Retire oldest group strictly BEFORE issuing the 9th commit, publishing to role peers.
+            emit_cp_async_wait(body, 7);
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+            emit_role_sync(body, role_ctx)?;
+            hazards.clear_role(role_ctx.id);
+            q.remove(0);
+        }
+        emit_cp_async_commit(body);
+        q.push(ring_slot);
+    } else {
+        emit_cp_async_commit(body);
+        emit_cp_async_wait(body, 0);
+        if supports_mbarrier_parity(target) {
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+        }
+        unawaited.remove(&role_ctx.id);
+    }
+    if guarded {
+        body.push(format!("{skip_label}:"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flush_deferred_ring_arrivals(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
@@ -1632,16 +1673,19 @@ pub fn lower_tiled_schedule(
         })?)
     };
 
-    let mut rbs_smem_offsets: BTreeMap<usize, u32> = BTreeMap::new();
-    for (&op_idx, &stage_bytes) in &products.rbs_smem_stage_bytes {
-        let off = smem
-            .tile(1, stage_bytes.max(1), 1)
-            .map_err(|_| ScheduleLowerError::SmemOverflow {
-                needed: u64::from(smem.bytes()).saturating_add(u64::from(stage_bytes)),
+    // Reuse ONE shared SMEM staging buffer across sequential wide (`N > 128`) `ReleaseBeforeStore` drains.
+    let rbs_shared_stage_off = if let Some(max_rbs_bytes) =
+        products.rbs_smem_stage_bytes.values().copied().max()
+    {
+        Some(
+            smem.tile(1, max_rbs_bytes.max(1), 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+                needed: u64::from(smem.bytes()).saturating_add(u64::from(max_rbs_bytes)),
                 limit: caps.max_smem_bytes,
-            })?;
-        rbs_smem_offsets.insert(op_idx, off);
-    }
+            })?,
+        )
+    } else {
+        None
+    };
 
     let smem_bytes = smem.bytes();
     if u64::from(smem_bytes) > caps.max_smem_bytes {
@@ -2085,40 +2129,29 @@ pub fn lower_tiled_schedule(
                     continue;
                 }
                 if let Some(&(bar, fslot, count, prod_role)) = access_plan.ring_full_flushes.get(&op_idx) {
+                    let prod_ctx = role_of(prod_role);
+                    let p_guarded = !in_disjoint_role && prod_ctx.is_partial();
                     if let Some(rs) = schedule.rings.iter().find(|r| r.full_barrier == bar)
                         && dirty_cp_async_slots.remove(&(prod_role, rs.id, fslot))
                     {
-                        let prod_ctx = role_of(prod_role);
-                        let p_guarded = !in_disjoint_role && prod_ctx.is_partial();
-                        let p_skip = format!("L_FLUSH_CP_{op_idx}");
-                        emit_role_guard_enter(&mut body, prod_ctx, p_guarded, &p_skip);
-                        emit_cp_async_commit(&mut body);
-                        if rs.producer_role != rs.consumer_role || !supports_mbarrier_parity(target) {
-                            emit_cp_async_wait(&mut body, 0);
-                            if supports_mbarrier_parity(target) {
-                                emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
-                                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
-                            }
-                            unawaited_cp_commits.remove(&prod_role);
-                        } else {
-                            let q = unawaited_cp_commits.entry(prod_role).or_default();
-                            if q.len() >= 8 {
-                                emit_cp_async_wait(&mut body, 7);
-                                q.remove(0);
-                            }
-                            q.push((rs.id, fslot));
-                        }
-                        if p_guarded {
-                            body.push(format!("{p_skip}:"));
-                        }
+                        commit_role_cp_async(
+                            &mut body,
+                            prod_ctx,
+                            p_guarded,
+                            &format!("L_FLUSH_CP_{op_idx}"),
+                            (rs.id, fslot),
+                            rs.producer_role == rs.consumer_role,
+                            target,
+                            &mut unawaited_cp_commits,
+                            &mut hazards,
+                        )?;
                     }
                     let bar_spec = barrier_specs[&bar];
                     let off = barrier_offsets[&bar] + fslot * 8;
-                    let prod_ctx = role_of(prod_role);
                     flush_deferred_ring_arrivals(
                         &mut body,
                         prod_ctx,
-                        !in_disjoint_role && prod_ctx.is_partial(),
+                        p_guarded,
                         &format!("L_FLUSH_ARR_{op_idx}"),
                         count,
                         off,
@@ -2204,26 +2237,17 @@ pub fn lower_tiled_schedule(
                 if *for_producer {
                     if dirty_cp_async_slots.remove(&(role, *ring, *slot)) {
                         let rs = ring_specs[ring];
-                        emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                        emit_cp_async_commit(&mut body);
-                        if rs.producer_role != rs.consumer_role || !supports_mbarrier_parity(target) {
-                            emit_cp_async_wait(&mut body, 0);
-                            if supports_mbarrier_parity(target) {
-                                emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
-                                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
-                            }
-                            unawaited_cp_commits.remove(&role);
-                        } else {
-                            let q = unawaited_cp_commits.entry(role).or_default();
-                            if q.len() >= 8 {
-                                emit_cp_async_wait(&mut body, 7);
-                                q.remove(0);
-                            }
-                            q.push((*ring, *slot));
-                        }
-                        if guarded {
-                            body.push(format!("{skip}:"));
-                        }
+                        commit_role_cp_async(
+                            &mut body,
+                            role_ctx,
+                            guarded,
+                            &skip,
+                            (*ring, *slot),
+                            rs.producer_role == rs.consumer_role,
+                            target,
+                            &mut unawaited_cp_commits,
+                            &mut hazards,
+                        )?;
                     }
                     if supports_mbarrier_parity(target)
                         && let Some(&(bar, fslot, count, prod_role)) =
@@ -2601,7 +2625,7 @@ pub fn lower_tiled_schedule(
                             n_cols,
                             Some(slice),
                             is_rbs,
-                            rbs_smem_offsets.get(&op_idx).copied(),
+                            is_rbs.then_some(rbs_shared_stage_off).flatten(),
                             store_scalar,
                             v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                         )?;
@@ -7991,23 +8015,61 @@ mod tests {
                 assert!((val - 1.0).abs() < 1e-4, "BHSD fwd tile {idx}: got {val}, expected 1.0");
             }
 
+            // Multi-tile BHSD backward at tile_q=128, tile_kv=32, seq_kv=64 (fits Sm103a SMEM
+            // and exercises tcgen05 on dQ=dS@K) with exact closed-form nonzero dQ, dK, and dV!
+            let bwd_cfg = FlashAttentionConfig {
+                seq_kv: 64, tile_kv: 32, ..cfg
+            };
             let bwd = build_tiled_bhsd_flash_attention_bwd(
-                "bhsd_bwd_no_clobber", cfg, MemorySpace::Smem, 128, GridRemap::Identity,
+                "bhsd_bwd_no_clobber", bwd_cfg, MemorySpace::Smem, 128, GridRemap::Identity,
             ).unwrap();
             let lowered_bwd = NvidiaPtxLowerer.lower_tiled(&bwd, &TargetSm::Sm103a).unwrap();
             audit_protocol(&lowered_bwd.kernel, &lowered_bwd.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
-            let lse = vec![(128.0f32).ln(); 128];
+            let mut qb = vec![0.0f32; 128 * 64];
+            let mut dob = vec![0.0f32; 128 * 64];
+            for i in 0..128 {
+                qb[i * 64] = 1.0;
+                dob[i * 64] = 1.0;
+            }
+            let mut kb = vec![0.0f32; 64 * 64];
+            let mut vb = vec![1.0f32; 64 * 64];
+            for j in 32..64 {
+                kb[j * 64] = 4.0;
+                for d in 0..64 { vb[j * 64 + d] = 2.0; }
+            }
+            let z = 32.0f32 + 32.0f32 * (0.5f32).exp();
+            let lse = vec![z.ln(); 128];
+            let p0 = 1.0 / z;
+            let p1 = (0.5f32).exp() / z;
+            let d_row = 32.0 * p0 * 1.0 + 32.0 * p1 * 2.0;
+            let ds0 = p0 * (1.0 - d_row);
+            let ds1 = p1 * (2.0 - d_row);
+            let want_dq0 = 0.125 * 32.0 * ds1 * 4.0;
+            let want_dk0 = 0.125 * 128.0 * ds0;
+            let want_dk1 = 0.125 * 128.0 * ds1;
+            let want_dv0 = 128.0 * p0;
+            let want_dv1 = 128.0 * p1;
+            assert!(want_dq0.abs() > 1e-2 && want_dk0.abs() > 1e-2 && want_dv1.abs() > 1e-2);
             let run_bwd = crate::codegen::machine::launch::try_run_ptx_stmts(
                 lowered_bwd.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
                 lowered_bwd.smem_bytes,
                 &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_ret_0", "p_ret_1", "p_ret_2"]),
                 vec![
-                    bf16_bytes(&q), bf16_bytes(&k), bf16_bytes(&v), bf16_bytes(&v), to_f32_bytes(&lse),
-                    vec![0u8; 128 * 64 * 4], vec![0u8; 128 * 64 * 4], vec![0u8; 128 * 64 * 4],
+                    bf16_bytes(&qb), bf16_bytes(&kb), bf16_bytes(&vb), bf16_bytes(&dob), to_f32_bytes(&lse),
+                    vec![0u8; 128 * 64 * 4], vec![0u8; 64 * 64 * 4], vec![0u8; 64 * 64 * 4],
                 ],
             ).unwrap();
-            for (idx, &val) in read_f32s(&run_bwd.buffers[7]).iter().enumerate() {
-                assert!((val - 1.0).abs() < 1e-3, "BHSD bwd dV[{idx}]: got {val}, expected 1.0");
+            let got_dq = read_f32s(&run_bwd.buffers[5]);
+            let got_dk = read_f32s(&run_bwd.buffers[6]);
+            let got_dv = read_f32s(&run_bwd.buffers[7]);
+            for i in 0..128 {
+                assert!((got_dq[i * 64] - want_dq0).abs() < 2e-3, "BHSD bwd dQ[{i},0]: got {}, want {want_dq0}", got_dq[i * 64]);
+            }
+            for j in 0..64 {
+                let wdk = if j < 32 { want_dk0 } else { want_dk1 };
+                let wdv = if j < 32 { want_dv0 } else { want_dv1 };
+                assert!((got_dk[j * 64] - wdk).abs() < 2e-3, "BHSD bwd dK[{j},0]: got {}, want {wdk}", got_dk[j * 64]);
+                assert!((got_dv[j * 64] - wdv).abs() < 2e-3, "BHSD bwd dV[{j},0]: got {}, want {wdv}", got_dv[j * 64]);
             }
         }
 
