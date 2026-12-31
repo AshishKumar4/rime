@@ -688,6 +688,7 @@ struct Builder {
     pending_transfer: Option<DeviceTransferInfo>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
+    functions: Vec<Function>,
     open: VecDeque<(usize, BlockId, bool)>,
     /// True while filling a scalar element combiner body (`stablehlo.reduce` / `stablehlo.sort`),
     /// where trivial empty rank-0 `sdy.sharding_constraint` ops are no-ops.
@@ -731,6 +732,7 @@ impl Builder {
             pending_transfer: None,
             values,
             bodies,
+            functions: Vec::new(),
             open,
             in_scalar_combiner: false,
             splats,
@@ -791,7 +793,7 @@ impl Builder {
                 self.meshes.add_roundtrip(name.clone(), &parsed, *mesh)?;
             }
         }
-        let mut functions: Vec<Function> = functions
+        self.functions = functions
             .into_iter()
             .map(|(op, name)| self.function(op, name))
             .collect::<Result<_, Error>>()?;
@@ -799,7 +801,7 @@ impl Builder {
             self.fill(body, block, scalar_combiner)?;
         }
         if !self.func_result_shardings.is_empty() {
-            for function in &mut functions {
+            for function in &mut self.functions {
                 let body = &self.bodies[function.body];
                 let same_of: HashMap<Value, Value> = body
                     .nodes
@@ -834,7 +836,7 @@ impl Builder {
             replicas: self.replicas,
             partitions: self.partitions,
             values: self.values,
-            functions,
+            functions: self.functions,
             main,
             bodies: self.bodies,
             origins: self.origins,
@@ -1467,9 +1469,13 @@ impl Builder {
                 let by = self.combines(op, 0).filter(|by| {
                     self.splats.get(&inits[0]).is_some_and(|init| is_worth_nothing(of.element, *by, init))
                 });
+                let allow_chunked = !self.is_no_fusion(op)
+                    && !(of.element == Element::F32
+                        && by == Some(Binary::Add)
+                        && self.splats.get(&inits[0]).is_some_and(|b| b == &(-0.0f32).to_le_bytes()));
                 let body = self.region(op, 0)?;
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
-                maker.window((inputs, inits), &windows, (body, by), results);
+                maker.window((inputs, inits), &windows, (body, by), results, &mut self.functions, allow_chunked);
                 done = Some(maker.nodes);
             }
             ("chlo.scan", operands, results) => {
@@ -2785,8 +2791,16 @@ impl Builder {
                 || matches!(by, Binary::Maximum | Binary::Minimum))
         {
             let init_is_identity = self.splats.get(init).is_some_and(|b| b == &identity);
+            let allow_chunked = !self.is_no_fusion(op)
+                && !(element == Element::F32 && by == Binary::Add && init_is_identity);
             let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
-            maker.chlo_prefix_scan(*x, *init, dim, is_reverse, by, &identity, init_is_identity, [*out, *final_carry]);
+            maker.chlo_prefix_scan(
+                (*x, *init),
+                (dim, is_reverse, by),
+                (&identity, init_is_identity, allow_chunked),
+                [*out, *final_carry],
+                &mut self.functions,
+            );
             return Ok(maker.nodes);
         }
 
