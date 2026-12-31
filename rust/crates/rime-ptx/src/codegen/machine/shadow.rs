@@ -695,6 +695,17 @@ impl Shadow {
         page.fill(part.words, val);
     }
 
+    /// Invalidate only a word's contents. Its physical write must
+    /// still participate in ordering and race detection.
+    pub(super) fn undefine(&mut self, word: usize) {
+        let page = &mut self.pages[word / PAGE];
+        let in_page = word % PAGE;
+        for written in &mut page.written {
+            *written &= !(1 << in_page);
+        }
+        page.set_val(in_page, Val::NEVER_WRITTEN);
+    }
+
     /// The words that something wrote.
     pub(super) fn written(&self) -> impl Iterator<Item = usize> + '_ {
         let pages = self.pages.iter().enumerate();

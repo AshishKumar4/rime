@@ -8148,6 +8148,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         "max.f32 %f_rmax2, %f_rmax2, %f_rmax3;".into(),
         "max.f32 %f_row_max, %f_row_max, %f_rmax2;".into(),
     ]);
+    if rows == 64 {
+        // In a 64-row product only half of each warp has scores.
+        // Inactive lanes still vote, so give them the neutral peak.
+        body.push("@!%p_active_warp mov.f32 %f_row_max, 0fFF800000;".into());
+    }
     // A first walk's tile only finds its rows' peaks, which every tile of the second takes as their maxima.
     if rounds {
         body.extend(["@%p_peak bra L_SM_PEAKED;".into(), "max.f32 %f_row_max, %f_row_max, %f_peak0;".into()]);
