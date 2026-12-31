@@ -14034,6 +14034,21 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ]);
         emit_elected_tma_issue(body, "%p_done", &format!("L_DQ_REDUCE_{tag}"), false, |body| {
             body.extend(["mov.u64 %rd_tmap_dq, tmap_dq;".into(), "cvta.param.u64 %rd_tmap_dq, %rd_tmap_dq;".into()]);
+            let dq_rows = if !skip_bits && !keys_walk {
+                // Recompute the tile origin on the elected TMA lane so `%r_q_head`/`%r_q` stay dead
+                // across softmax/WGMMA and `kv_split` keeps 0 B spill under non-aligned `barrier.sync`.
+                emit_tile_origin_order(
+                    body,
+                    spec,
+                    "%r_kidx",
+                    ("%r_dq_y", "%r_dq_l0", "%r_dq_at"),
+                    None,
+                    hopper_walk_order,
+                );
+                surface::tile_rows(spec, "%r_dq_y", "%r_dq_l0", "%r_dq_at")
+            } else {
+                surface::tile_rows(spec, "%r_q", "%r_bid_bh", "%r_q_head")
+            };
             emit_tma_tile_atoms_offset(
                 body,
                 MmaDType::Tf32,
@@ -14044,7 +14059,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 "%rd_tmap_dq",
                 None,
                 "",
-                surface::tile_rows(spec, "%r_q", "%r_bid_bh", "%r_q_head"),
+                dq_rows,
                 TmaCopy::ReduceAdd,
             );
             body.push("cp.async.bulk.commit_group;".into());
