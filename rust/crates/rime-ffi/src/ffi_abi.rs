@@ -1114,7 +1114,7 @@ vstd::prelude::verus! {
             && actual_dims.len() == expected_rank as nat
             && expected_dims.len() >= expected_rank as nat
             && (forall|d: int| 0 <= d < expected_rank as int ==> (
-                actual_dims[d] >= 0 && (actual_dims[d] as u64) == expected_dims[d]
+                actual_dims[d] >= 0 && (actual_dims[d] as int) == (expected_dims[d] as int)
             ))
     }
 }
@@ -1134,6 +1134,7 @@ vstd::prelude::verus! {
             *elem_strides,
         ),
 ))]
+#[allow(clippy::manual_is_multiple_of)]
 pub fn validate_tma_raw_encode_bounds(
     rank: u32,
     global_addr: u64,
@@ -1283,37 +1284,25 @@ pub fn validate_ffi_buffer_contract_dims(
             actual_dims@.len() == rank,
             expected_dims@.len() >= rank,
             forall|k: int| 0 <= k < d as int ==> (
-                actual_dims@[k] >= 0 && (actual_dims@[k] as u64) == expected_dims@[k]
+                actual_dims@[k] >= 0 && (actual_dims@[k] as int) == (expected_dims@[k] as int)
             ),
         decreases rank - d,
     ))]
     while d < rank {
         let actual = actual_dims[d];
-        if actual < 0 || (actual as u64) != expected_dims[d] {
+        let expected = expected_dims[d];
+        if actual < 0 || (actual as u64) != expected {
             proof! {
                 assert(0 <= d as int && (d as int) < expected_rank as int);
-                assert(!(actual_dims@[d as int] >= 0 && (actual_dims@[d as int] as u64) == expected_dims@[d as int]));
+                assert(!(actual_dims@[d as int] >= 0 && (actual_dims@[d as int] as int) == (expected_dims@[d as int] as int)));
             }
             return false;
         }
         proof! {
-            assert forall|k: int| 0 <= k < (d as int) + 1
-                implies actual_dims@[k] >= 0 && (actual_dims@[k] as u64) == expected_dims@[k]
-            by {
-                if k == d as int {
-                    assert(actual_dims@[d as int] == actual);
-                }
-            };
+            assert((actual as u64) as int == actual as int);
+            assert((actual_dims@[d as int] as int) == (expected_dims@[d as int] as int));
         }
         d += 1;
-    }
-    proof! {
-        assert(d == rank && rank == expected_rank as usize);
-        assert forall|k: int| 0 <= k < expected_rank as int
-            implies actual_dims@[k] >= 0 && (actual_dims@[k] as u64) == expected_dims@[k]
-        by {
-            assert(0 <= k && k < d as int);
-        };
     }
     true
 }
