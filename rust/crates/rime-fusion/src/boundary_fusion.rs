@@ -4126,17 +4126,45 @@ fn try_fuse_swiglu_into_block_quantize(
         return None;
     }
     let sw_node = graph.node(sw_id);
-    let Op::Composite { name, version: 1, attrs: sw_attrs } = &sw_node.op else {
-        return None;
-    };
-    if name != "rime.swiglu" || sw_node.operands.len() != 1 || sw_node.results.len() != 1 {
-        return None;
-    }
-    let (sw_accurate, sw_uses_pdl) = parse_fwd_swiglu_attrs(sw_attrs, SwigluMatchLayout::Packed)?;
-    if sw_accurate != parsed.accurate {
-        return None;
-    }
-    let packed_in = sw_node.operands[0];
+    let (packed_in, sw_nodes, sw_uses_pdl) =
+        if let Op::Composite { name, version: 1, attrs: sw_attrs } = &sw_node.op {
+            if name != "rime.swiglu" || sw_node.operands.len() != 1 || sw_node.results.len() != 1 {
+                return None;
+            }
+            let (sw_accurate, sw_uses_pdl) = parse_fwd_swiglu_attrs(sw_attrs, SwigluMatchLayout::Packed)?;
+            if sw_accurate != parsed.accurate {
+                return None;
+            }
+            (sw_node.operands[0], vec![sw_id], sw_uses_pdl)
+        } else if options.recognize_patterns {
+            let mul_id = match &sw_node.op {
+                Op::Binary(BinaryOp::Mul) => sw_id,
+                Op::Convert => {
+                    let &src = sw_node.operands.first()?;
+                    let (pid, _) = index.producer_of(src)?;
+                    if claimed.contains(&pid) || !matches!(graph.node(pid).op, Op::Binary(BinaryOp::Mul)) {
+                        return None;
+                    }
+                    pid
+                }
+                _ => return None,
+            };
+            let raw = crate::recognize::match_raw_swiglu(graph, index, claimed, mul_id)?;
+            if raw.out_val != sw_val || !raw.matches_standalone_swiglu {
+                return None;
+            }
+            let (packed, s0, s1) =
+                crate::recognize::match_packed_halves(graph, index, claimed, raw.gate_val, raw.up_val)?;
+            let mut nodes = raw.nodes;
+            nodes.push(s0);
+            nodes.push(s1);
+            if nodes.iter().any(|n| claimed.contains(n)) {
+                return None;
+            }
+            (packed, nodes, false)
+        } else {
+            return None;
+        };
     let packed_sh = graph.value_shape(packed_in);
     let x_sh = graph.value_shape(x_in);
     x_sh.dtype.to_row_io_dtype()?;
@@ -4150,15 +4178,19 @@ fn try_fuse_swiglu_into_block_quantize(
         return None;
     }
 
-    let mut replaced_nodes = vec![sw_id];
+    let mut replaced_nodes = sw_nodes;
     replaced_nodes.extend(&view_nodes);
     replaced_nodes.push(bq_id);
     let rep_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
-    // Views between `sw_val` and `x_in` must not escape; `sw_val` itself may escape via `keep_activation=true`.
-    if view_nodes
-        .iter()
-        .any(|&vn| index.escapes(graph.node(vn).results[0], &rep_set))
-    {
+    // Internal SwiGLU / view nodes must not escape; `sw_val` itself may escape via `keep_activation=true`.
+    if replaced_nodes.iter().any(|&nid| {
+        nid != bq_id
+            && graph
+                .node(nid)
+                .results
+                .iter()
+                .any(|&r| r != sw_val && index.escapes(r, &rep_set))
+    }) {
         return None;
     }
     let sw_escapes = index.escapes(sw_val, &rep_set);

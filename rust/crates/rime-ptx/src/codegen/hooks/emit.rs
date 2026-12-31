@@ -636,17 +636,16 @@ pub(crate) fn emit_store(body: &mut Vec<String>, value: &str, dtype: Dtype, addr
             body.push(format!("cvt.rn.f16.f32 {HALF}0, {value};"));
             body.push(format!("st.global.b16 [{address}], {HALF}0;"));
         }
-        Dtype::F8E4M3 | Dtype::F8E5M2 => {
-            let pair = if dtype == Dtype::F8E4M3 {
-                "e4m3x2"
-            } else {
-                "e5m2x2"
-            };
+        Dtype::F8E4M3 => {
             body.push(format!(
-                "cvt.rn.satfinite.{pair}.f32 {HALF}0, {value}, {value};"
+                "cvt.rn.satfinite.e4m3x2.f32 {HALF}0, {value}, {value};"
             ));
             body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
             body.push(format!("and.b32 {INDEX}3, {PAIR}0, 255;"));
+            body.push(format!("st.global.u8 [{address}], {INDEX}3;"));
+        }
+        Dtype::F8E5M2 => {
+            emit_e5m2_nonsat_byte(body, value, &format!("{INDEX}3"));
             body.push(format!("st.global.u8 [{address}], {INDEX}3;"));
         }
         Dtype::F8E8M0 | Dtype::U8 | Dtype::U32 => {
@@ -698,7 +697,48 @@ fn emit_e8m0_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
     body.push(format!("mov.b32 {dst}, {bits};"));
 }
 
-/// `dst`, `a` rounded to nearest even in `dtype` (an FP8 type's largest where it is past it), read back.
+/// Encodes FP32 `val_f32` into the low 8 bits of `dst_u32` (`.u32`) as non-saturating IEEE/OCP
+/// `E5M2`: finite `|x| < 61440.0` rounds identically under `cvt.rn.satfinite.e5m2x2.f32`;
+/// `|x| >= 61440.0` (including the exact odd-LSB tie `61440.0` and `±Inf`) becomes signed infinity
+/// (`0x7c` / `0xfc`); `NaN` stays `NaN`. Uses only `%hk*` scratch registers (`declared`).
+pub fn emit_e5m2_nonsat_byte(body: &mut Vec<String>, val_f32: &str, dst_u32: &str) {
+    body.push(format!("cvt.rn.satfinite.e5m2x2.f32 {HALF}0, 0f00000000, {val_f32};"));
+    body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
+    body.push(format!("and.b32 {dst_u32}, {PAIR}0, 255;"));
+    body.push(format!("abs.f32 {SCRATCH}0, {val_f32};"));
+    body.push(format!("setp.ge.f32 {SCRATCH_PREDICATE}0, {SCRATCH}0, 0f47700000;"));
+    body.push(format!("mov.b32 {INDEX}4, {val_f32};"));
+    body.push(format!("shr.u32 {INDEX}4, {INDEX}4, 24;"));
+    body.push(format!("and.b32 {INDEX}4, {INDEX}4, 128;"));
+    body.push(format!("or.b32 {INDEX}4, {INDEX}4, 124;"));
+    body.push(format!("selp.u32 {dst_u32}, {INDEX}4, {dst_u32}, {SCRATCH_PREDICATE}0;"));
+}
+
+/// Packs two FP32 elements into one 16-bit word of non-saturating `E5M2` bytes in `out_b16`.
+pub(crate) fn emit_e5m2_nonsat_half(body: &mut Vec<String>, lo_f32: &str, hi_f32: &str, out_b16: &str) {
+    emit_e5m2_nonsat_byte(body, lo_f32, &format!("{INDEX}5"));
+    emit_e5m2_nonsat_byte(body, hi_f32, &format!("{INDEX}3"));
+    body.push(format!("shl.b32 {INDEX}3, {INDEX}3, 8;"));
+    body.push(format!("or.b32 {INDEX}3, {INDEX}3, {INDEX}5;"));
+    body.push(format!("cvt.u16.u32 {out_b16}, {INDEX}3;"));
+}
+
+/// Packs four FP32 elements into one 32-bit word of non-saturating `E5M2` bytes in `out_u32`.
+pub(crate) fn emit_e5m2_nonsat_word(body: &mut Vec<String>, vals: [&str; 4], out_u32: &str) {
+    for (i, val) in vals.into_iter().enumerate() {
+        emit_e5m2_nonsat_byte(body, val, &format!("{INDEX}3"));
+        if i == 0 {
+            body.push(format!("mov.b32 {out_u32}, {INDEX}3;"));
+        } else {
+            body.push(format!("shl.b32 {INDEX}3, {INDEX}3, {};", i * 8));
+            body.push(format!("or.b32 {out_u32}, {out_u32}, {INDEX}3;"));
+        }
+    }
+}
+
+/// `dst`, `a` rounded to nearest even in `dtype` (`E5M2` overflows to signed infinity for
+/// `|x| >= 61440.0`; `E4M3` uses `cvt.rn.satfinite` with callers guarding non-saturating overflow),
+/// read back.
 pub(crate) fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
     match dtype {
         // A mask's, e8m0, or unsigned type, which no rounding takes (`Builder::round`).
@@ -723,11 +763,7 @@ pub(crate) fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &st
             emit_e4m3_byte(body, &format!("{INDEX}3"), dst);
         }
         Dtype::F8E5M2 => {
-            body.push(format!(
-                "cvt.rn.satfinite.e5m2x2.f32 {HALF}0, {a}, {a};"
-            ));
-            body.push(format!("mov.b32 {PAIR}0, {{{HALF}0, {HALF}0}};"));
-            body.push(format!("and.b32 {INDEX}3, {PAIR}0, 255;"));
+            emit_e5m2_nonsat_byte(body, a, &format!("{INDEX}3"));
             emit_e5m2_byte(body, &format!("{INDEX}3"), dst);
         }
     }
