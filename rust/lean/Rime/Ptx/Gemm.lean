@@ -3745,14 +3745,31 @@ private theorem blackwell_dc_max_tile_n_spec
     (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.blackwell_dc_max_tile_n req facts ⦃ mt => mt.val ≤ 512 ⦄ := by
   unfold codegen.gemm.plan.blackwell_dc_max_tile_n
-  cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;>
-    first
-    | decide
-    | (step as ⟨b, _⟩
-       cases b
-       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; decide
-       · simp only [↓reduceIte]
-         split_ifs <;> simp only [WP.spec_ok] <;> decide)
+  have hwide : ∀ (gsm : codegen.gemm.plan.GemmScaleMode),
+      (do
+        let b1 ← codegen.gemm.plan.blackwell_dense_wide_n_eligible { req with scale_mode := gsm } facts 1#u8
+        if b1 = true then
+          if req.requested_tile_n = 384#u32 then
+            if req.requested_tile_m = 0#u32 then ok 512#u32
+            else if req.requested_tile_m = 256#u32 then ok 512#u32 else ok 256#u32
+          else if req.requested_tile_n = 512#u32 then
+            if req.requested_tile_m = 0#u32 then ok 512#u32
+            else if req.requested_tile_m = 256#u32 then ok 512#u32 else ok 256#u32
+          else ok 256#u32
+        else ok 256#u32) ⦃ mt => mt.val ≤ 512 ⦄ := by
+    intro gsm
+    step as ⟨b1⟩
+    cases b1
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; decide
+    · simp only [↓reduceIte]
+      split_ifs <;> simp only [WP.spec_ok] <;> decide
+  cases req.scale_mode <;> simp only [bind_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
+  · simp only [↓reduceIte, WP.spec_ok]; decide
+  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
+  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
+  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
+  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
 
 @[step]
 private theorem blackwell_dc_tile_n_valid_spec
@@ -6333,7 +6350,7 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       · simp
       · simp only [↓reduceIte]
         refine WP.spec_mono (P₀ := fun (_ : Bool) => True) ?_ (fun _ _ h => by cases h)
-        step as ⟨box_n, _⟩
+        step as ⟨box_n⟩
         step as ⟨o⟩
         cases o with
         | none => simp only [WP.spec_ok]
@@ -12161,7 +12178,7 @@ private theorem swapped_ab_cta_group_spec
   by_cases h4 : requested_cluster = 4#u32
   · simp only [h4, ↓reduceIte]; rw [WP.spec_ok]
     have hv : (4#u32 : U32).val = 4 := rfl
-    rw [hv]; simp only [true_or, or_true, ↓reduceIte]; exact ⟨trivial, Or.inr trivial⟩
+    rw [hv]; simp only [true_or, or_true, ↓reduceIte]; exact ⟨rfl, Or.inr rfl⟩
   simp only [h4, ↓reduceIte]
   have hne4 : requested_cluster.val ≠ 4 := fun h => h4 (UScalar.eq_of_val_eq h)
   by_cases h0 : requested_cluster = 0#u32
@@ -12538,7 +12555,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
     · simp only [h4, ↓reduceIte]
       by_cases hc2 : cg = 2#u32
       · simp only [hc2, ↓reduceIte, WP.spec_ok]
-        exact ⟨fun h => by rw [hc2] at h; exact absurd h (by decide), fun _ => Or.inr rfl, by decide, by decide⟩
+        exact ⟨fun h => absurd h (by decide), fun _ => Or.inr rfl, by decide, by decide⟩
       · simp only [hc2, ↓reduceIte, WP.spec_ok]
         exact ⟨fun h => h, fun h => Or.inl h, by omega, by omega⟩
     · simp only [h4, ↓reduceIte, WP.spec_ok]
@@ -13511,7 +13528,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
               req.kind ≠ .GroupedTgmm →
               p.stages.val ≤ pinnedRingKCapNat req.k.val p.tile_k.val p.splits.val (isDenseKind req.kind)) ⦄ := by
     intro hhop_b
-    step as ⟨b_need, _⟩
+    step as ⟨b_need⟩
     cases b_need
     · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbody hhop_b
     · simp only [↓reduceIte]
