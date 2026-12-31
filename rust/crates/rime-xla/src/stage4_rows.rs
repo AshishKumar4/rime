@@ -20,7 +20,10 @@ use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms, plan_channel_scan_with_terms};
+use rime_ptx::codegen::rows::scan::{
+    ScanDType, ScanExtOp, ScanMode, ScanTerms, emit_channel_scan_with_mode,
+    plan_channel_scan_with_mode, validate_scan_mode,
+};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
@@ -31,7 +34,7 @@ use rime_ptx::codegen::rows::{
     RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
     RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormPriceOpts, RowNormSpec,
     RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
-    emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx_with_facts,
+    emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx_with_mode,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx_with_facts,
     emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx_with_options,
     emit_mixed_sources_ptx_with_options, emit_router_ptx_with_options,
@@ -39,7 +42,7 @@ use rime_ptx::codegen::rows::{
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
     emit_top_k_mask_ptx_with_facts, parse_row_chain_ops, plan_block_quantize_with_options,
-    plan_chunked_prefix_scan_with_facts, plan_gated_read_with_facts, plan_gather_row_with_facts,
+    plan_chunked_prefix_scan_with_mode, plan_gated_read_with_facts, plan_gather_row_with_facts,
     plan_mhc_collapsed_norm_with_options, plan_mhc_stream_mix_with_options,
     plan_mixed_sources_with_options, plan_router_with_options, plan_row_chain_with_facts,
     plan_row_map_with_facts, plan_row_norm_bwd_with_operands, plan_row_norm_fwd_with_operands,
@@ -407,6 +410,7 @@ pub enum Stage4RowsPlan {
     },
     ChunkedPrefixScan {
         spec: ChunkedPrefixScanSpec,
+        mode: ScanMode,
         channels: Option<ScanTerms>,
     },
     RowChain {
@@ -434,8 +438,8 @@ enum RowsDispatch<'a> {
     Router(RouterSpec, RouterOptions),
     GatherRow(GatherRowSpec),
     TopKMask(TopKMaskSpec),
-    ChannelScan(ChunkedPrefixScanSpec, ScanTerms),
-    ChunkedPrefixScan(ChunkedPrefixScanSpec),
+    ChannelScan(ChunkedPrefixScanSpec, ScanMode, ScanTerms),
+    ChunkedPrefixScan(ChunkedPrefixScanSpec, ScanMode),
     RowChain(RowChainSpec, &'a [RowChainOp], &'a [RowChainOp]),
     RowMap(RowMapSpec, &'a Program, &'a [RowMapOut]),
 }
@@ -701,7 +705,7 @@ impl Stage4RowsPlan {
             Self::TopKMask { spec } => {
                 Some((RowPriceSpec::TopKMask(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
             }
-            Self::ChunkedPrefixScan { spec, channels } => {
+            Self::ChunkedPrefixScan { spec, channels, .. } => {
                 let rows = dim_u32(op0, 0)?;
                 let cols = dim_u32(op0, 1)?;
                 match *channels {
@@ -829,8 +833,12 @@ impl Stage4RowsPlan {
             RowsDispatch::Router(spec, opts) => plan_router_with_options(spec, opts, facts),
             RowsDispatch::GatherRow(spec) => plan_gather_row_with_facts(spec, facts),
             RowsDispatch::TopKMask(spec) => plan_top_k_mask_with_facts(spec, facts),
-            RowsDispatch::ChannelScan(spec, terms) => plan_channel_scan_with_terms(spec, facts, terms),
-            RowsDispatch::ChunkedPrefixScan(spec) => plan_chunked_prefix_scan_with_facts(spec, facts),
+            RowsDispatch::ChannelScan(spec, mode, terms) => {
+                plan_channel_scan_with_mode(spec, mode, terms, facts)
+            }
+            RowsDispatch::ChunkedPrefixScan(spec, mode) => {
+                plan_chunked_prefix_scan_with_mode(spec, mode, facts)
+            }
             RowsDispatch::RowChain(spec, pre, post) => plan_row_chain_with_facts(spec, pre, post, facts),
             RowsDispatch::RowMap(spec, prog, outs) => plan_row_map_with_facts(spec, prog, outs, facts),
         }
@@ -861,8 +869,12 @@ impl Stage4RowsPlan {
             RowsDispatch::Router(spec, opts) => emit_router_ptx_with_options(spec, opts, facts),
             RowsDispatch::GatherRow(spec) => emit_gather_row_ptx_with_facts(spec, facts),
             RowsDispatch::TopKMask(spec) => emit_top_k_mask_ptx_with_facts(spec, facts),
-            RowsDispatch::ChannelScan(spec, terms) => emit_channel_scan_with_terms(spec, facts, terms),
-            RowsDispatch::ChunkedPrefixScan(spec) => emit_chunked_prefix_scan_ptx_with_facts(spec, facts),
+            RowsDispatch::ChannelScan(spec, mode, terms) => {
+                emit_channel_scan_with_mode(spec, mode, terms, facts)
+            }
+            RowsDispatch::ChunkedPrefixScan(spec, mode) => {
+                emit_chunked_prefix_scan_ptx_with_mode(spec, mode, facts)
+            }
             RowsDispatch::RowChain(spec, pre, post) => emit_row_chain_ptx_with_facts(spec, pre, post, facts),
             RowsDispatch::RowMap(spec, prog, outs) => emit_row_map_ptx_with_facts(spec, prog, outs, facts),
         }
@@ -920,9 +932,9 @@ impl Stage4RowsPlan {
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
             Self::GatherRow { spec } => RowsDispatch::GatherRow(*spec),
             Self::TopKMask { spec } => RowsDispatch::TopKMask(*spec),
-            Self::ChunkedPrefixScan { spec, channels } => match *channels {
-                Some(terms) => RowsDispatch::ChannelScan(*spec, terms),
-                None => RowsDispatch::ChunkedPrefixScan(*spec),
+            Self::ChunkedPrefixScan { spec, mode, channels } => match *channels {
+                Some(terms) => RowsDispatch::ChannelScan(*spec, *mode, terms),
+                None => RowsDispatch::ChunkedPrefixScan(*spec, *mode),
             },
             Self::RowChain { spec, pre_ops, post_ops } => RowsDispatch::RowChain(*spec, pre_ops, post_ops),
             Self::RowMap { spec, program, outputs } => RowsDispatch::RowMap(*spec, program, outputs),
@@ -1103,7 +1115,11 @@ impl Stage4RowsPlan {
                     return Err("MhcStreamMix emit_squares is valid on forward only".into());
                 }
             }
-            Self::Swiglu { .. } | Self::ChunkedPrefixScan { .. } => {}
+            Self::ChunkedPrefixScan { spec, mode, channels } => {
+                validate_scan_mode(spec.op, *mode, channels.unwrap_or_default())
+                    .map_err(|_| "invalid chunked_prefix_scan (op, dtype, terms) combination".to_owned())?;
+            }
+            Self::Swiglu { .. } => {}
         }
         Ok(())
     }
@@ -1471,7 +1487,7 @@ impl Stage4RowsPlan {
                 write_wire(&mut out, &spec.top_k)?;
                 write_wire(&mut out, &spec.threads_per_block)?;
             }
-            Self::ChunkedPrefixScan { spec, channels } => {
+            Self::ChunkedPrefixScan { spec, mode, channels } => {
                 let terms = channels.unwrap_or_default();
                 out.push(TAG_CHUNKED_PREFIX_SCAN);
                 write_wire(&mut out, &spec.op)?;
@@ -1487,12 +1503,19 @@ impl Stage4RowsPlan {
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
                 if let Some(terms) = channels {
-                    if terms.scale_bits() != 1.0f32.to_bits() {
-                        write_wire(&mut out, &terms.scale_bits())?;
-                    }
-                    if terms.vec_lanes() > 1 {
+                    if let Some(mode_byte) = mode.encode_byte() {
                         out.push(terms.vec_lanes());
+                        out.push(mode_byte);
+                    } else {
+                        if terms.scale_bits() != 1.0f32.to_bits() {
+                            write_wire(&mut out, &terms.scale_bits())?;
+                        }
+                        if terms.vec_lanes() > 1 {
+                            out.push(terms.vec_lanes());
+                        }
                     }
+                } else if let Some(mode_byte) = mode.encode_byte() {
+                    out.push(mode_byte);
                 }
             }
             Self::RowChain {
@@ -2114,12 +2137,13 @@ impl Stage4RowsPlan {
                 let op: PrefixScanOp = cur.read_wire()?;
                 let flags = cur.read_u8()?;
                 let threads_per_block = cur.read_u32()?;
-                let channels = if flags & (1 << 5) != 0 {
+                let (channels, mode) = if flags & (1 << 5) != 0 {
                     // Canonical trailer layout after `threads_per_block`:
-                    // - 0 bytes: unit scale, scalar (`vec_lanes = 1`, legacy RXS4 v6)
-                    // - 1 byte:  unit scale, specialized `vec_lanes` in `{2, 4}`
-                    // - 4 bytes: non-unit f32 scale, scalar (`vec_lanes = 1`, legacy RXS4 v6)
-                    // - 5 bytes: non-unit f32 scale + specialized `vec_lanes` in `{2, 4}`
+                    // - 0 bytes: unit scale, scalar (`vec_lanes = 1`), default F32/Spec (legacy RXS4 v6)
+                    // - 1 byte:  unit scale, specialized `vec_lanes` in `{2, 4}`, default F32/Spec
+                    // - 2 bytes: `[vec_lanes in {1, 2, 4}, mode_byte in 1..=8]` (non-default ScanMode)
+                    // - 4 bytes: non-unit f32 scale, scalar (`vec_lanes = 1`), default F32/Spec (legacy RXS4 v6)
+                    // - 5 bytes: non-unit f32 scale + specialized `vec_lanes` in `{2, 4}`, default F32/Spec
                     let read_wide_lanes = |cur: &mut PlanCursor<'_>| -> Result<u8, XlaError> {
                         let lanes = cur.read_u8()?;
                         if !matches!(lanes, 2 | 4) {
@@ -2129,9 +2153,21 @@ impl Stage4RowsPlan {
                         }
                         Ok(lanes)
                     };
-                    let (scale, vec_lanes) = match cur.remaining() {
-                        0 => (1.0f32, 1u8),
-                        1 => (1.0f32, read_wide_lanes(&mut cur)?),
+                    let (scale, vec_lanes, mode) = match cur.remaining() {
+                        0 => (1.0f32, 1u8, ScanMode::default()),
+                        1 => (1.0f32, read_wide_lanes(&mut cur)?, ScanMode::default()),
+                        2 => {
+                            let lanes = cur.read_u8()?;
+                            if !matches!(lanes, 1 | 2 | 4) {
+                                return Err(XlaError::Wire(format!(
+                                    "invalid channel scan vector width {lanes}"
+                                )));
+                            }
+                            let mode = ScanMode::decode_byte(cur.read_u8()?).ok_or_else(|| {
+                                XlaError::Wire("invalid channel scan mode byte".into())
+                            })?;
+                            (1.0f32, lanes, mode)
+                        }
                         4 | 5 => {
                             let scale = f32::from_bits(cur.read_u32()?);
                             if scale == 1.0 {
@@ -2144,7 +2180,7 @@ impl Stage4RowsPlan {
                             } else {
                                 1u8
                             };
-                            (scale, lanes)
+                            (scale, lanes, ScanMode::default())
                         }
                         n => {
                             return Err(XlaError::Wire(format!(
@@ -2152,18 +2188,33 @@ impl Stage4RowsPlan {
                             )));
                         }
                     };
-                    Some(
-                        ScanTerms::new(scale, flags & (1 << 6) != 0, flags & (1 << 7) != 0)
-                            .and_then(|t| t.with_vec_lanes(vec_lanes))
-                            .map_err(|e| XlaError::Wire(e.into()))?,
+                    (
+                        Some(
+                            ScanTerms::new(scale, flags & (1 << 6) != 0, flags & (1 << 7) != 0)
+                                .and_then(|t| t.with_vec_lanes(vec_lanes))
+                                .map_err(|e| XlaError::Wire(e.into()))?,
+                        ),
+                        mode,
                     )
                 } else if flags >> 6 != 0 {
                     return Err(XlaError::Wire("channel operands on a row scan".into()));
                 } else {
-                    None
+                    let mode = match cur.remaining() {
+                        0 => ScanMode::default(),
+                        1 => ScanMode::decode_byte(cur.read_u8()?).ok_or_else(|| {
+                            XlaError::Wire("invalid row scan mode byte".into())
+                        })?,
+                        n => {
+                            return Err(XlaError::Wire(format!(
+                                "unexpected row scan trailer length {n}"
+                            )));
+                        }
+                    };
+                    (None, mode)
                 };
                 Self::ChunkedPrefixScan {
                     channels,
+                    mode,
                     spec: ChunkedPrefixScanSpec {
                         target_sm,
                         op,
@@ -3406,13 +3457,22 @@ fn build_rows_plan(
             }
         }
         COMPOSITE_CHUNKED_PREFIX_SCAN => {
-            let op = match attrs.take_req_str("op")? {
-                "add" => PrefixScanOp::Add,
-                "mul" => PrefixScanOp::Mul,
-                "logsumexp" | "lse" => PrefixScanOp::LogSumExp,
-                "affine" => PrefixScanOp::Affine,
+            let (op, ext) = match attrs.take_req_str("op")? {
+                "add" => (PrefixScanOp::Add, ScanExtOp::Spec),
+                "mul" => (PrefixScanOp::Mul, ScanExtOp::Spec),
+                "max" => (PrefixScanOp::Add, ScanExtOp::Max),
+                "min" => (PrefixScanOp::Add, ScanExtOp::Min),
+                "logsumexp" | "lse" => (PrefixScanOp::LogSumExp, ScanExtOp::Spec),
+                "affine" => (PrefixScanOp::Affine, ScanExtOp::Spec),
                 other => return Ok(Err(format!("unsupported chunked_prefix_scan op {other:?}"))),
             };
+            let dtype = match req.operands.first().map(|t| t.dtype) {
+                Some(crate::wire::Dtype::F32) => ScanDType::F32,
+                Some(crate::wire::Dtype::S32) => ScanDType::S32,
+                Some(crate::wire::Dtype::U32) => ScanDType::U32,
+                _ => return Ok(Err("unsupported operand 0 dtype for chunked_prefix_scan".into())),
+            };
+            let mode = ScanMode { dtype, ext };
             let terms = ScanTerms::new(
                 attrs.take_f32("input_scale", 1.0)?,
                 attrs.take_bool("has_addend", false)?,
@@ -3426,8 +3486,12 @@ fn build_rows_plan(
             if channels.is_none() && terms.has_terms() {
                 return Ok(Err("channel scan terms require a trailing channel axis".into()));
             }
+            if validate_scan_mode(op, mode, terms).is_err() {
+                return Ok(Err("unsupported chunked_prefix_scan (op, dtype, terms) combination".into()));
+            }
             Stage4RowsPlan::ChunkedPrefixScan {
                 channels,
+                mode,
                 spec: ChunkedPrefixScanSpec {
                     target_sm,
                     op,
@@ -5673,6 +5737,7 @@ mod tests {
             },
             Stage4RowsPlan::ChunkedPrefixScan {
                 channels: Some(ScanTerms::new(0.5, true, true).unwrap().for_channels(512)),
+                mode: ScanMode::default(),
                 spec: ChunkedPrefixScanSpec {
                     target_sm: TargetSm::Sm103a,
                     op: PrefixScanOp::Affine,
@@ -5705,14 +5770,47 @@ mod tests {
                 post_ops: vec![RowChainOp::Silu],
             },
         ];
-        for plan in plans.into_iter().chain([511u64, 510].map(|ch| Stage4RowsPlan::ChunkedPrefixScan {
-            channels: Some(ScanTerms::default().for_channels(ch)),
+        let extra_scan_modes = [
+            (None, PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }),
+            (None, PrefixScanOp::Mul, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }),
+            (None, PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Max }),
+            (None, PrefixScanOp::Add, ScanMode { dtype: ScanDType::U32, ext: ScanExtOp::Min }),
+            (None, PrefixScanOp::Add, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Max }),
+            (Some(ScanTerms::default().for_channels(511)), PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }),
+            (Some(ScanTerms::default().for_channels(510)), PrefixScanOp::Add, ScanMode { dtype: ScanDType::U32, ext: ScanExtOp::Max }),
+            (Some(ScanTerms::default().for_channels(512)), PrefixScanOp::Add, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Min }),
+        ]
+        .into_iter()
+        .map(|(channels, op, mode)| Stage4RowsPlan::ChunkedPrefixScan {
+            channels,
+            mode,
             spec: ChunkedPrefixScanSpec {
-                target_sm: TargetSm::Sm103a, op: PrefixScanOp::Add,
-                exclusive: false, reverse: false, emit_chunk_totals: false,
-                has_carry_in: false, uses_pdl: false, threads_per_block: 128,
+                target_sm: TargetSm::Sm103a,
+                op,
+                exclusive: false,
+                reverse: false,
+                emit_chunk_totals: true,
+                has_carry_in: false,
+                uses_pdl: false,
+                threads_per_block: 128,
             },
-        })) {
+        });
+        for plan in plans
+            .into_iter()
+            .chain([511u64, 510].map(|ch| Stage4RowsPlan::ChunkedPrefixScan {
+                channels: Some(ScanTerms::default().for_channels(ch)),
+                mode: ScanMode::default(),
+                spec: ChunkedPrefixScanSpec {
+                    target_sm: TargetSm::Sm103a, op: PrefixScanOp::Add,
+                    exclusive: false, reverse: false, emit_chunk_totals: false,
+                    has_carry_in: false, uses_pdl: false, threads_per_block: 128,
+                },
+            }))
+            .chain(extra_scan_modes)
+        {
+            let encoded = plan.encode(facts.max_smem_bytes, facts.multiprocessors).unwrap();
+            let (decoded, _, _) = Stage4RowsPlan::decode(&encoded).unwrap();
+            assert_eq!(decoded.encode(facts.max_smem_bytes, facts.multiprocessors).unwrap(), encoded);
             let planned = plan.plan_kernel_with_facts(facts).unwrap();
             let emitted = plan.emit_kernel_with_facts(facts).unwrap();
             assert_eq!(planned.isa_plan.ptx_version, emitted.module.ptx_version);
@@ -5729,6 +5827,34 @@ mod tests {
             assert_eq!(planned.formal_abi.subbyte_fp4, emitted.formal_abi.subbyte_fp4);
             assert_eq!(planned.formal_abi.tma_expectations, emitted.formal_abi.tma_expectations);
         }
+        // Reject malformed ScanMode wire trailers (`mode_byte = 0` or `9`, or invalid `S32 + LogSumExp`).
+        let base_s32 = Stage4RowsPlan::ChunkedPrefixScan {
+            channels: None,
+            mode: ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec },
+            spec: ChunkedPrefixScanSpec {
+                target_sm: TargetSm::Sm103a,
+                op: PrefixScanOp::Add,
+                exclusive: false,
+                reverse: false,
+                emit_chunk_totals: false,
+                has_carry_in: false,
+                uses_pdl: false,
+                threads_per_block: 128,
+            },
+        }
+        .encode(facts.max_smem_bytes, facts.multiprocessors)
+        .unwrap();
+        for bad_byte in [0u8, 9u8] {
+            let mut mutated = base_s32.clone();
+            *mutated.last_mut().unwrap() = bad_byte;
+            assert!(Stage4RowsPlan::decode(&mutated).is_err(), "bad ScanMode byte {bad_byte} must fail");
+        }
+        let mut bad_lse = base_s32;
+        // 18-byte RXS4 header (`magic[4]+ver[4]+sm[2]+smem[4]+sms[4]`) + tag (18) + op (19).
+        assert_eq!(bad_lse[18], TAG_CHUNKED_PREFIX_SCAN);
+        assert_eq!(bad_lse[19], 0);
+        bad_lse[19] = 2; // LogSumExp
+        assert!(Stage4RowsPlan::decode(&bad_lse).is_err(), "S32 + LogSumExp must fail validate_self on decode");
     }
 
     #[test]
