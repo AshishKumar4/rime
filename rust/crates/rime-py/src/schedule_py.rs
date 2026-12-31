@@ -1092,6 +1092,7 @@ fn parse_op_attachments(
             "hook" => TileOpAttachment::Hook {
                 program_canonical: req(d, "program")?.extract()?,
             },
+            "zero_masked_rows" => TileOpAttachment::ZeroMaskedRows,
             other => return Err(val_err(format!("unknown TileOpAttachment kind {other:?}"))),
         };
         out.insert(op_idx, att);

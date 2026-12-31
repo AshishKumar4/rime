@@ -2058,6 +2058,18 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     attachments.get(&op_idx),
                     Some(crate::tile_graph::TileOpAttachment::Hook { .. })
                 );
+                let is_zero_masked_rows = matches!(
+                    attachments.get(&op_idx),
+                    Some(crate::tile_graph::TileOpAttachment::ZeroMaskedRows)
+                );
+                if is_zero_masked_rows
+                    && let Err(detail) = crate::tile_graph::validate_zero_masked_rows_views(inputs, *output, &schedule.views)
+                {
+                    return Err(ScheduleContractError::ShapeMismatch {
+                        op: "Elementwise",
+                        detail: detail.into(),
+                    });
+                }
                 let extra_row_outs: Vec<BufferId> = match attachments.get(&op_idx) {
                     Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. }) => {
                         outputs.iter().map(|&(oid, _)| oid).collect()
@@ -2072,7 +2084,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     let iv = find_view(inp)?;
                     check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;
                     hb.check_read(&consumer_active, iv, role, epoch)?;
-                    if !is_row_prog && (!is_hook || i == 0) && iv.elements() != ov.elements() {
+                    if !is_row_prog && ((!is_hook && !is_zero_masked_rows) || i == 0) && iv.elements() != ov.elements() {
                         return Err(ScheduleContractError::ShapeMismatch {
                             op: "Elementwise",
                             detail: format!("input({inp}) elements {} != output({output}) elements {}", iv.elements(), ov.elements()),
