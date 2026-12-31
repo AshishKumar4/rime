@@ -366,6 +366,7 @@ fn streaming_words_fold_only_the_columns_the_thread_owns() {
         f32_to_bf16(x).to_le_bytes()
     }).collect();
     let places = HashMap::from([("in0".to_owned(), 0), ("out0".to_owned(), 1)]);
+    let base_device = Parallelism::of(&facts).unwrap();
     for units in [4, 8, 16] {
         let stream = Some(Stream { l2: 0, latency: BLOCK as u32, units, cycles: 1, sms: 1 });
         let device = Parallelism {
@@ -373,8 +374,7 @@ fn streaming_words_fold_only_the_columns_the_thread_owns() {
             multiprocessors: 1,
             stream,
             sums: false,
-            max_smem_bytes: facts.max_smem_bytes,
-            max_threads_per_block: facts.max_threads_per_block,
+            ..base_device
         };
         let written = write::write(&loops, &facts, device).unwrap();
         assert_eq!(written.steps * u64::from(units), columns * 2);
@@ -6341,8 +6341,7 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
             multiprocessors: 1,
             stream: None,
             sums: false,
-            max_smem_bytes: facts.max_smem_bytes,
-            max_threads_per_block: facts.max_threads_per_block,
+            ..Parallelism::of(&facts).expect("sm90 parallelism")
         };
         let written = write::write(&col_var, &facts, device).expect("write col_var");
         assert_eq!(written.steps, rows * (cols / 4), "must vectorize 4 wide along outer columns");
@@ -7403,8 +7402,11 @@ fn small_bin_integer_scatter_add_aggregates_per_cta_with_arbitrary_values() {
         let mut found: Option<String> = None;
         for stmt in k3.module.kernels[0].body.stmts().expect("parse histogram PTX") {
             match stmt {
-                PtxStmt::Label(lbl) => cur_label = Some(lbl.clone()),
-                PtxStmt::Op { inst: PtxInst::RedGlobal { .. }, .. } => {
+                crate::codegen::inst::PtxStmt::Label(lbl) => cur_label = Some(lbl.clone()),
+                crate::codegen::inst::PtxStmt::Op {
+                    inst: crate::codegen::inst::PtxInst::RedGlobal { .. },
+                    ..
+                } => {
                     found = cur_label.clone();
                     break;
                 }

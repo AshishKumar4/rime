@@ -654,6 +654,7 @@ fn lift_replacement_to_base(
         VirtNodeOrigin::Original(id) => id,
         VirtNodeOrigin::Replacement(rep_idx) => committed[rep_idx].rep.anchor,
         VirtNodeOrigin::VirtualAdapter => *base_replaced.last()?,
+        VirtNodeOrigin::LockedTile => return None,
     };
     let (model_flops, hardware_flops) =
         if virt_rep.model_flops > 0.0 || virt_rep.hardware_flops > 0.0 {
@@ -1788,7 +1789,7 @@ fn compose_templates_to_fixed_point(
                     if dead_views.iter().any(|&vn| {
                         matches!(
                             mat.node_origins.get(vn.0 as usize),
-                            None | Some(VirtNodeOrigin::Replacement(_))
+                            None | Some(VirtNodeOrigin::Replacement(_) | VirtNodeOrigin::LockedTile)
                         )
                     }) {
                         return false;
