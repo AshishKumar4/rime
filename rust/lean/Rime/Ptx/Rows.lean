@@ -223,6 +223,28 @@ theorem derive_row_warps_spec
 /-- `derive_row_launch_plan` never panics and every accepted `RowLaunchPlan` satisfies `RowPlanOk`
 (128B-aligned SMEM within `facts.max_smem_bytes`, zero static width cap via `Streaming` fallback). -/
 @[step]
+@[step]
+private theorem cta_smem_cap_spec
+    (facts : codegen.legalize.NvidiaTargetFacts) (c : Std.U32) :
+    codegen.rows.plan.cta_smem_cap facts c ⦃ r =>
+      match r with
+      | none => True
+      | some cap => cap.val ≤ facts.max_smem_bytes.val ⦄ := by
+  unfold codegen.rows.plan.cta_smem_cap
+  by_cases hc : c = 0#u32
+  · simp only [hc, ↓reduceIte, WP.spec_ok]
+  · simp only [hc, ↓reduceIte]
+    have hc_pos : 0 < c.val := by scalar_tac
+    step as ⟨per_cta_sm, _⟩
+    by_cases hlt : per_cta_sm < facts.reserved_smem_per_cta
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+    · simp only [hlt, ↓reduceIte]
+      have hge : facts.reserved_smem_per_cta.val ≤ per_cta_sm.val := by scalar_tac
+      step as ⟨sm_usable, _⟩
+      by_cases hcap : sm_usable < facts.max_smem_bytes
+      · simp only [hcap, ↓reduceIte, WP.spec_ok]; scalar_tac
+      · simp only [hcap, ↓reduceIte, WP.spec_ok]; exact le_refl _
+
 theorem derive_row_launch_plan_spec
     (io_dtype : codegen.reduction.ReductionIoDType) (width_hint staged_rows_count : Std.U32)
     (gated : Bool) (requested_threads : Std.U32)
@@ -314,7 +336,6 @@ theorem derive_row_launch_plan_spec
         have : facts.max_smem_bytes.val ≤ U32.max := by scalar_tac
         omega
       step as ⟨total_smem, htot⟩
-      step as ⟨half_smem, _⟩
       have hplan_ok : ∀ (m : U32), (m.val = 1 ∨ m.val = 2) →
           RowPlanOk
             { threads_per_block := threads, warps_per_block := w, vec_elems := vec_elems,
@@ -324,17 +345,38 @@ theorem derive_row_launch_plan_spec
         dsimp only [RowPlanOk]
         exact ⟨by omega, by omega, by omega, by omega, by omega, hw_lo, hw_hi, hve_ok,
           hrs_mod, by omega, by omega, hst_mod, htot, by omega, by omega, hm⟩
-      by_cases ht512 : threads ≤ 512#u32
-      · simp only [ht512, ↓reduceIte]
-        have ht2_fit : threads.val * 2 ≤ U32.max := by scalar_tac
-        step as ⟨t2, _⟩
-        by_cases hres : t2 ≤ facts.resident_threads
-        · simp only [hres, ↓reduceIte]
-          by_cases hsm2 : total_smem ≤ half_smem
-          · simp only [hsm2, ↓reduceIte, WP.spec_ok]; exact hplan_ok 2#u32 (Or.inr rfl)
-          · simp only [hsm2, ↓reduceIte, WP.spec_ok]; exact hplan_ok 1#u32 (Or.inl rfl)
-        · simp only [hres, ↓reduceIte, WP.spec_ok]; exact hplan_ok 1#u32 (Or.inl rfl)
-      · simp only [ht512, ↓reduceIte, WP.spec_ok]; exact hplan_ok 1#u32 (Or.inl rfl)
+      step with cta_smem_cap_spec as ⟨ocap, _⟩
+      have hfits :
+          (match ocap with
+          | none => ok false
+          | some cap =>
+            if total_smem ≤ cap then
+              if facts.resident_blocks ≥ 2#u32 then
+                if threads ≤ 512#u32 then do
+                  let i1 ← threads * 2#u32
+                  ok (decide (i1 ≤ facts.resident_threads))
+                else ok false
+              else ok false
+            else ok false) ⦃ _ => True ⦄ := by
+        cases ocap with
+        | none => simp only [WP.spec_ok]
+        | some cap =>
+          by_cases hsm2 : total_smem ≤ cap
+          · simp only [hsm2, ↓reduceIte]
+            by_cases hrb : facts.resident_blocks ≥ 2#u32
+            · simp only [hrb, ↓reduceIte]
+              by_cases ht512 : threads ≤ 512#u32
+              · simp only [ht512, ↓reduceIte]
+                have ht2_fit : threads.val * 2 ≤ U32.max := by scalar_tac
+                step
+              · simp only [ht512, ↓reduceIte, WP.spec_ok]
+            · simp only [hrb, ↓reduceIte, WP.spec_ok]
+          · simp only [hsm2, ↓reduceIte, WP.spec_ok]
+      apply WP.spec_bind hfits
+      intro fits_two _
+      cases fits_two
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hplan_ok 1#u32 (Or.inl rfl)
+      · simp only [↓reduceIte, WP.spec_ok]; exact hplan_ok 2#u32 (Or.inr rfl)
 
 /-- `derive_persistent_ctas` never panics and every accepted CTA count is positive, divisible by
 `period`, and bounded by `ceil(rows / period) * period`. -/
@@ -500,28 +542,6 @@ private theorem bool_ite_true {α : Type} {b : Bool} {a c : α} (h : b = true) :
 
 private theorem bool_ite_false {α : Type} {b : Bool} {a c : α} (h : ¬ b = true) :
     (if b = true then a else c) = c := by cases b <;> simp_all
-
-@[step]
-private theorem cta_smem_cap_spec
-    (facts : codegen.legalize.NvidiaTargetFacts) (c : Std.U32) :
-    codegen.rows.plan.cta_smem_cap facts c ⦃ r =>
-      match r with
-      | none => True
-      | some cap => cap.val ≤ facts.max_smem_bytes.val ⦄ := by
-  unfold codegen.rows.plan.cta_smem_cap
-  by_cases hc : c = 0#u32
-  · simp only [hc, ↓reduceIte, WP.spec_ok]
-  · simp only [hc, ↓reduceIte]
-    have hc_pos : 0 < c.val := by scalar_tac
-    step as ⟨per_cta_sm, _⟩
-    by_cases hlt : per_cta_sm < facts.reserved_smem_per_cta
-    · simp only [hlt, ↓reduceIte, WP.spec_ok]
-    · simp only [hlt, ↓reduceIte]
-      have hge : facts.reserved_smem_per_cta.val ≤ per_cta_sm.val := by scalar_tac
-      step as ⟨sm_usable, _⟩
-      by_cases hcap : sm_usable < facts.max_smem_bytes
-      · simp only [hcap, ↓reduceIte, WP.spec_ok]; scalar_tac
-      · simp only [hcap, ↓reduceIte, WP.spec_ok]; exact le_refl _
 
 @[step]
 private theorem sinkhorn_checkpoint_schedule_spec

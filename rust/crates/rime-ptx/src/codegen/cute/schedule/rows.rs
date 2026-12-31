@@ -148,15 +148,15 @@ fn validate_row_min_cta(
     if min_cta_per_sm == 0 {
         return Err(RowSpecError::InvalidChainConfig);
     }
-    if u64::from(threads) * u64::from(min_cta_per_sm) > u64::from(facts.resident_threads) {
+    if min_cta_per_sm > facts.resident_blocks
+        || u64::from(threads) * u64::from(min_cta_per_sm) > u64::from(facts.resident_threads)
+    {
         return Err(RowSpecError::ThreadsExceedHardwareLimit);
     }
-    if min_cta_per_sm > 1
-        && u64::from(smem_bytes) * u64::from(min_cta_per_sm) > u64::from(facts.max_smem_bytes)
-    {
-        return Err(RowSpecError::SmemBudgetInsufficient);
+    match crate::codegen::rows::plan::cta_smem_cap(facts, min_cta_per_sm) {
+        Some(cap) if smem_bytes <= cap => Ok(min_cta_per_sm),
+        _ => Err(RowSpecError::SmemBudgetInsufficient),
     }
-    Ok(min_cta_per_sm)
 }
 
 fn count_gmem_views(prog: &TiledProgram) -> usize {
@@ -2175,21 +2175,56 @@ mod tests {
                 }
                 assert!(NvidiaPtxLowerer.lower_tiled(&bad_kind, &TargetSm::Sm103a).is_err());
 
-                // Reject 2-D block `[32, 2, 1]` instead of silently truncating to `block[0]`,
-                // and reject an explicit `min_cta_per_sm` that exceeds SMEM capacity.
+                // Reject 2-D block `[32, 2, 1]` instead of silently truncating to `block[0]`.
                 let mut bad_block = tiled.clone();
                 bad_block.schedule.block = [32, 2, 1];
                 assert!(NvidiaPtxLowerer.lower_tiled(&bad_block, &TargetSm::Sm103a).is_err());
 
-                let mut bad_cta = tiled;
+                // Exact B300 per-CTA SMEM reservation boundary (`smem_per_sm = 233,472`,
+                // `reserved_smem_per_cta = 1,024`, so 2-CTA cap is `115,712 B`):
+                // `115,712 B` passes `min_cta_per_sm = 2`, while `115,840 B` (`2*115,840 <= 232,448`
+                // without reservation, but `2*(115,840 + 1,024) > 233,472`) must fail `2` and pass `1`,
+                // and `derive_row_launch_plan` must auto-select `2` at `28,896` and `1` at `28,928`.
+                let sm103 = crate::codegen::legalize::NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+                let p_fit = crate::codegen::rows::plan::derive_row_launch_plan(
+                    crate::codegen::reduction::ReductionIoDType::F32, 28_896, 1, false, 64, sm103,
+                ).unwrap();
+                assert_eq!((p_fit.total_smem_bytes, p_fit.min_cta_per_sm), (115_712, 2));
+                let p_over = crate::codegen::rows::plan::derive_row_launch_plan(
+                    crate::codegen::reduction::ReductionIoDType::F32, 28_928, 1, false, 64, sm103,
+                ).unwrap();
+                assert_eq!((p_over.total_smem_bytes, p_over.min_cta_per_sm), (115_840, 1));
+
+                let mut at_cap = tiled.clone();
                 if let Some(TileOpAttachment::RowReduceProgram { stage_cap_elems, min_cta_per_sm, .. }) =
-                    bad_cta.op_attachments.get_mut(&0)
+                    at_cap.op_attachments.get_mut(&0)
                 {
-                    *stage_cap_elems = 32_768; // 131,072 B + 128 B > max_smem_bytes / 2
+                    *stage_cap_elems = 28_896; // 115,584 + 128 = 115,712 B == cta_smem_cap(sm103, 2)
                     *min_cta_per_sm = 2;
                 }
-                bad_cta.schedule.views.last_mut().unwrap().shape = vec![(131_072 + 128) / 4];
-                assert!(NvidiaPtxLowerer.lower_tiled(&bad_cta, &TargetSm::Sm103a).is_err());
+                at_cap.schedule.views.last_mut().unwrap().shape = vec![115_712 / 4];
+                assert!(NvidiaPtxLowerer.lower_tiled(&at_cap, &TargetSm::Sm103a).is_ok());
+
+                let mut over_cap = tiled.clone();
+                if let Some(TileOpAttachment::RowReduceProgram { stage_cap_elems, min_cta_per_sm, .. }) =
+                    over_cap.op_attachments.get_mut(&0)
+                {
+                    *stage_cap_elems = 28_928; // 115,712 + 128 = 115,840 B > cta_smem_cap(sm103, 2)
+                    *min_cta_per_sm = 2;
+                }
+                over_cap.schedule.views.last_mut().unwrap().shape = vec![115_840 / 4];
+                assert!(NvidiaPtxLowerer.lower_tiled(&over_cap, &TargetSm::Sm103a).is_err());
+
+                // Reject CTA count exceeding hardware `resident_blocks` (`33 * 32 <= 2048` threads,
+                // but `33 > 32` resident CTA slots on B300).
+                let mut over_slots = tiled;
+                over_slots.schedule.block = [32, 1, 1];
+                if let Some(TileOpAttachment::RowReduceProgram { min_cta_per_sm, .. }) =
+                    over_slots.op_attachments.get_mut(&0)
+                {
+                    *min_cta_per_sm = 33;
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&over_slots, &TargetSm::Sm103a).is_err());
             }
         }
     }
