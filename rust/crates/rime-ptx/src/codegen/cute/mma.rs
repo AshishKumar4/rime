@@ -133,8 +133,7 @@ pub fn emit_tcgen05_mma(body: &mut Vec<String>, tiled: TiledMma, ops: Tcgen05Ope
 pub fn emit_tmem_alloc(body: &mut Vec<String>, cta_group: u32, warp: &str, label: &str, slot: &str, columns: u32) {
     debug_assert!(matches!(cta_group, 1 | 2));
     if cta_group == 2 {
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
+        super::sync::emit_cluster_barrier(body);
     }
     body.extend([
         format!("@!{warp} bra {label};"),

@@ -583,6 +583,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rime-mosaic-tpu"
+version = "0.2.23-rc.17"
+dependencies = [
+ "blake3",
+ "rime-cute",
+ "rime-facts",
+ "rime-schedule",
+ "thiserror",
+]
+
+[[package]]
 name = "rime-pjrt"
 version = "0.2.23-rc.17"
 dependencies = [
@@ -645,6 +656,7 @@ dependencies = [
  "rime-facts",
  "rime-ffi",
  "rime-highs",
+ "rime-mosaic-tpu",
  "rime-pjrt",
  "rime-ptx",
  "rime-schedule",

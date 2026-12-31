@@ -8,6 +8,8 @@
 pub mod copy;
 pub mod layout;
 pub mod mma;
+pub mod schedule;
+pub mod sync;
 
 pub use copy::{
     CopyAtom, CopyScope, CopySpace, Tcgen05LdShape, TileRows, TiledCopy, TmaClusterMode, TmaCopy,
@@ -32,6 +34,17 @@ pub use mma::{
     emit_mma_sync_coords, emit_mma_sync_warp_tile, emit_tcgen05_commit, emit_tcgen05_mma,
     emit_tmem_alloc, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type,
     tcgen05_idesc, wgmma_accum_regs,
+};
+pub use schedule::{
+    LoweredSchedule, NvidiaPtxLowerer, ScheduleLowerError, lower_tiled_schedule,
+    lower_verified_schedule,
+};
+pub use sync::{
+    MemorySpace, Scope, emit_bar_sync, emit_cluster_barrier, emit_cluster_peer_mbar_arrive,
+    emit_elect_sync, emit_elected_region, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
+    emit_mbar_init, emit_mbar_inval, emit_mbar_try_wait_spin, emit_proxy_fence, emit_ring_advance,
+    emit_tmem_dealloc, emit_tmem_sync_barrier,
+    emit_warp_sync, mbarrier_scope_qualifiers,
 };
 
 #[cfg(test)]

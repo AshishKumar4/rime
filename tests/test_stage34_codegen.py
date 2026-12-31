@@ -1625,3 +1625,340 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         rime.packing_format(16, 2, [(4, 1, 0), (4, 1, 1)])
     with pytest.raises(ValueError):
         rime.packing_parse("g16 w2 p3.1.0")
+
+
+def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
+    """Lowers verified 2-slot VMEM ring GEMM + sync/reduce/scan/ew schedules through
+    `rime-mosaic-tpu` and parses + verifies every emitted module with the registered OpenXLA
+    Mosaic `tpu` MLIR dialect (`ir.Module.parse` + `operation.verify()`)."""
+    from jax._src.interpreters import mlir as jax_mlir
+    from jax._src.lib.mlir import ir
+    from jax.experimental.mosaic.dialects import tpu
+
+    def _view(
+        vid: int, dtype: str, shape: list[int], dims: list[str], space: str, is_output: bool = False
+    ) -> dict[str, object]:
+        return {
+            "id": vid,
+            "dtype": dtype,
+            "shape": shape,
+            "dim_names": dims,
+            "major_to_minor": list(range(len(shape))),
+            "space": space,
+            "is_output": is_output,
+        }
+
+    ring_gemm: dict[str, object] = {
+        "name": "tpu_vmem_2slot_gemm",
+        "family": "gemm",
+        "variant": "main",
+        "precision": "fast_default",
+        "grid": [1, 1, 1],
+        "block": [1, 1, 1],
+        "cluster": [1, 1, 1],
+        "cta_group": 1,
+        "roles": [{"id": 0, "kind": "uniform", "threads": 1}],
+        "views": [
+            _view(0, "bf16", [128, 128], ["m", "k"], "gmem"),
+            _view(1, "bf16", [128, 128], ["m", "k"], "gmem"),
+            _view(2, "bf16", [128, 128], ["k", "n"], "gmem"),
+            _view(3, "f32", [128, 128], ["m", "n"], "gmem", True),
+            _view(4, "f32", [128, 128], ["m", "n"], "gmem", True),
+            _view(5, "bf16", [128, 128], ["m", "k"], "vmem"),
+            _view(6, "bf16", [128, 128], ["k", "n"], "vmem"),
+            _view(7, "f32", [128, 128], ["m", "n"], "vmem"),
+        ],
+        "barriers": [
+            {"id": 0, "scope": "cta", "expected_arrivals": 1, "track_tx_bytes": True},
+            {"id": 1, "scope": "cta", "expected_arrivals": 1, "track_tx_bytes": False},
+        ],
+        "rings": [
+            {
+                "id": 0,
+                "space": "vmem",
+                "stages": 2,
+                "bytes_per_stage": 65536,
+                "full_barrier": 0,
+                "empty_barrier": 1,
+                "producer_role": 0,
+                "consumer_role": 0,
+            }
+        ],
+        "ops": [
+            {"op": "barrier_init", "barrier": 0, "role": 0},
+            {"op": "barrier_init", "barrier": 1, "role": 0},
+            {"op": "async_copy", "src": 2, "dst": 6, "bytes": 32768, "role": 0},
+            {"op": "ring_acquire", "ring": 0, "slot": 0, "phase": 0, "for_producer": True, "role": 0},
+            {"op": "barrier_arrive", "barrier": 0, "role": 0, "scope": "cta", "slot": 0, "tx_bytes": 32768},
+            {"op": "async_copy", "src": 0, "dst": 5, "ring": 0, "slot": 0, "bytes": 32768, "role": 0},
+            {"op": "ring_release", "ring": 0, "slot": 0, "for_producer": True, "role": 0},
+            {"op": "ring_acquire", "ring": 0, "slot": 1, "phase": 0, "for_producer": True, "role": 0},
+            {"op": "barrier_arrive", "barrier": 0, "role": 0, "scope": "cta", "slot": 1, "tx_bytes": 32768},
+            {"op": "async_copy", "src": 1, "dst": 5, "ring": 0, "slot": 1, "bytes": 32768, "role": 0},
+            {"op": "ring_release", "ring": 0, "slot": 1, "for_producer": True, "role": 0},
+            {"op": "barrier_wait", "barrier": 0, "role": 0, "scope": "cta", "slot": 0, "phase": 0},
+            {"op": "ring_acquire", "ring": 0, "slot": 0, "phase": 0, "for_producer": False, "role": 0},
+            {"op": "product", "lhs": 5, "rhs": 6, "acc": 7, "m": 128, "n": 128, "k": 128, "role": 0},
+            {"op": "ring_release", "ring": 0, "slot": 0, "for_producer": False, "role": 0},
+            {"op": "async_copy", "src": 7, "dst": 3, "bytes": 65536, "role": 0},
+            {"op": "barrier_wait", "barrier": 0, "role": 0, "scope": "cta", "slot": 1, "phase": 0},
+            {"op": "ring_acquire", "ring": 0, "slot": 1, "phase": 0, "for_producer": False, "role": 0},
+            {"op": "product", "lhs": 5, "rhs": 6, "acc": 7, "m": 128, "n": 128, "k": 128, "role": 0},
+            {"op": "ring_release", "ring": 0, "slot": 1, "for_producer": False, "role": 0},
+            {"op": "async_copy", "src": 7, "dst": 4, "bytes": 65536, "role": 0},
+        ],
+    }
+
+    sync_reduce_ew: dict[str, object] = {
+        "name": "tpu_vmem_sync_reduce_scan_ew",
+        "family": "reduction",
+        "variant": "main",
+        "precision": "fast_default",
+        "grid": [1, 1, 1],
+        "block": [1, 1, 1],
+        "cluster": [1, 1, 1],
+        "cta_group": 1,
+        "roles": [{"id": 0, "kind": "uniform", "threads": 1}],
+        "views": [
+            _view(0, "i32", [8, 128], ["r", "c"], "gmem"),
+            _view(1, "i32", [8, 1], ["r", "u"], "gmem"),
+            _view(2, "i32", [8], ["r"], "gmem", True),
+            _view(3, "i32", [8, 128], ["r", "c"], "vmem"),
+            _view(4, "i32", [8], ["r"], "vmem"),
+            _view(5, "i32", [8], ["r"], "vmem"),
+            _view(6, "i32", [8], ["r"], "vmem"),
+            _view(7, "i32", [8, 1], ["r", "u"], "vmem"),
+        ],
+        "barriers": [
+            {"id": 0, "scope": "cta", "expected_arrivals": 2, "track_tx_bytes": False},
+        ],
+        "rings": [],
+        "ops": [
+            {"op": "barrier_init", "barrier": 0, "role": 0},
+            {"op": "async_copy", "src": 0, "dst": 3, "bytes": 4096, "role": 0},
+            {"op": "barrier_arrive", "barrier": 0, "role": 0, "scope": "cta", "slot": 0},
+            {"op": "async_copy", "src": 1, "dst": 7, "bytes": 32, "role": 0},
+            {"op": "barrier_arrive", "barrier": 0, "role": 0, "scope": "cta", "slot": 0},
+            {"op": "barrier_wait", "barrier": 0, "role": 0, "scope": "cta", "slot": 0, "phase": 0},
+            {"op": "reduce", "src": 3, "dst": 4, "axis": 1, "role": 0},
+            {"op": "generic_store", "dst": 5, "space": "vmem", "role": 0},
+            {"op": "remat_barrier", "kind": "gradients_formed", "buffer": 4, "role": 0},
+            {"op": "scan_step", "state": 5, "input": 4, "output": 6, "role": 0},
+            {"op": "elementwise", "inputs": [6, 7], "output": 4, "role": 0},
+            {"op": "async_copy", "src": 4, "dst": 2, "bytes": 32, "role": 0},
+        ],
+        "requires_gradient_barrier": True,
+    }
+
+    tiled_gemm_splitk: dict[str, object] = {
+        "name": "tpu_tiled_swizzle_splitk_gemm",
+        "family": "gemm",
+        "variant": "main",
+        "precision": "fast_default",
+        "grid": [2, 2, 2],
+        "block": [1, 1, 1],
+        "cluster": [1, 1, 1],
+        "cta_group": 1,
+        "roles": [{"id": 0, "kind": "uniform", "threads": 1}],
+        "views": [
+            _view(0, "bf16", [128, 128], ["m", "k"], "gmem"),
+            _view(1, "bf16", [128, 128], ["k", "n"], "gmem"),
+            _view(2, "f32", [128, 128], ["m", "n"], "gmem", True),
+            _view(3, "bf16", [128, 128], ["m", "k"], "vmem"),
+            _view(4, "bf16", [128, 128], ["k", "n"], "vmem"),
+            _view(5, "f32", [128, 128], ["m", "n"], "vmem"),
+            _view(6, "f32", [128, 128], ["m", "n"], "vmem"),
+            _view(7, "f32", [128, 128], ["m", "n"], "vmem"),
+        ],
+        "barriers": [],
+        "rings": [],
+        "ops": [
+            {"op": "generic_store", "dst": 6, "space": "vmem", "role": 0},
+            {"op": "loop_start", "trip_count_hint": 2, "role": 0},
+            {"op": "async_copy", "src": 0, "dst": 3, "bytes": 32768, "role": 0},
+            {"op": "async_copy", "src": 1, "dst": 4, "bytes": 32768, "role": 0},
+            {"op": "product", "lhs": 3, "rhs": 4, "acc": 5, "m": 128, "n": 128, "k": 128, "role": 0},
+            {"op": "scan_step", "state": 6, "input": 5, "output": 7, "role": 0},
+            {"op": "loop_end", "role": 0},
+            {"op": "async_copy", "src": 6, "dst": 2, "bytes": 65536, "role": 0},
+        ],
+        "grid_remap": {"kind": "swizzle_group", "group_x": 2},
+        "tile_maps": [
+            {
+                "view_id": 0,
+                "global_shape": [256, 512],
+                "mappings": [
+                    {"axis": 0, "source": "grid_x", "step": 128},
+                    {"axis": 1, "source": "loop", "depth": 0, "step": 128},
+                    {"axis": 1, "source": "grid_z", "step": 256},
+                ],
+            },
+            {
+                "view_id": 1,
+                "global_shape": [512, 256],
+                "mappings": [
+                    {"axis": 0, "source": "loop", "depth": 0, "step": 128},
+                    {"axis": 0, "source": "grid_z", "step": 256},
+                    {"axis": 1, "source": "grid_y", "step": 128},
+                ],
+            },
+            {
+                "view_id": 2,
+                "global_shape": [256, 256],
+                "mappings": [
+                    {"axis": 0, "source": "grid_x", "step": 128},
+                    {"axis": 1, "source": "grid_y", "step": 128},
+                ],
+            },
+        ],
+        "op_attachments": {7: {"kind": "drain_reduce_add"}},
+    }
+
+    tiled_flash_attn: dict[str, object] = {
+        "name": "tpu_tiled_causal_online_softmax",
+        "family": "attention",
+        "variant": "main",
+        "precision": "fast_default",
+        "grid": [2, 1, 1],
+        "block": [1, 1, 1],
+        "cluster": [1, 1, 1],
+        "cta_group": 1,
+        "roles": [{"id": 0, "kind": "uniform", "threads": 1}],
+        "views": [
+            _view(0, "bf16", [128, 128], ["q", "d"], "gmem"),
+            _view(1, "bf16", [128, 128], ["d", "k"], "gmem"),
+            _view(2, "bf16", [128, 128], ["k", "v"], "gmem"),
+            _view(3, "f32", [128, 128], ["q", "v"], "gmem", True),
+            _view(4, "f32", [128], ["q"], "gmem", True),
+            _view(5, "f32", [128], ["q"], "gmem", True),
+            _view(6, "bf16", [128, 128], ["q", "d"], "vmem"),
+            _view(7, "bf16", [128, 128], ["d", "k"], "vmem"),
+            _view(8, "bf16", [128, 128], ["k", "v"], "vmem"),
+            _view(9, "f32", [128, 128], ["q", "k"], "vmem"),
+            _view(10, "f32", [128], ["q"], "vmem"),
+            _view(11, "bf16", [128, 128], ["q", "k"], "vmem"),
+            _view(12, "f32", [128], ["q"], "vmem"),
+            _view(13, "f32", [128, 128], ["q", "v"], "vmem"),
+            _view(14, "f32", [128, 128], ["q", "v"], "vmem"),
+            _view(15, "f32", [128, 128], ["q", "v"], "vmem"),
+        ],
+        "barriers": [],
+        "rings": [],
+        "ops": [
+            {"op": "async_copy", "src": 0, "dst": 6, "bytes": 32768, "role": 0},
+            {"op": "loop_start", "trip_count_hint": 2, "role": 0},
+            {"op": "async_copy", "src": 1, "dst": 7, "bytes": 32768, "role": 0},
+            {"op": "async_copy", "src": 2, "dst": 8, "bytes": 32768, "role": 0},
+            {"op": "product", "lhs": 6, "rhs": 7, "acc": 9, "m": 128, "n": 128, "k": 128, "role": 0},
+            {"op": "reduce", "src": 9, "dst": 10, "axis": 1, "role": 0},
+            {"op": "product", "lhs": 11, "rhs": 8, "acc": 14, "m": 128, "n": 128, "k": 128, "role": 0},
+            {"op": "scan_step", "state": 13, "input": 14, "output": 15, "role": 0},
+            {"op": "loop_end", "role": 0},
+            {"op": "async_copy", "src": 13, "dst": 3, "bytes": 65536, "role": 0},
+            {"op": "async_copy", "src": 10, "dst": 4, "bytes": 512, "role": 0},
+            {"op": "async_copy", "src": 12, "dst": 5, "bytes": 512, "role": 0},
+        ],
+        "grid_remap": {"kind": "causal_band_partition", "group_x": 2, "longest_first": True},
+        "tile_maps": [
+            {"view_id": 0, "global_shape": [256, 128], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+            {"view_id": 1, "global_shape": [128, 256], "mappings": [{"axis": 1, "source": "loop", "depth": 0, "step": 128}]},
+            {"view_id": 2, "global_shape": [256, 128], "mappings": [{"axis": 0, "source": "loop", "depth": 0, "step": 128}]},
+            {"view_id": 3, "global_shape": [256, 128], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+            {"view_id": 4, "global_shape": [256], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+            {"view_id": 5, "global_shape": [256], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+        ],
+        "op_attachments": {
+            5: {
+                "kind": "online_softmax",
+                "p_view": 11,
+                "sum_view": 12,
+                "acc_view": 13,
+                "scale": 0.5,
+            }
+        },
+    }
+
+    # Also verify squeezed 3D->2D HBM DrainMode::ReduceAdd (2D VMEM [128,128] -> 3D HBM [4,256,256])
+    # parses & verifies cleanly under OpenXLA Mosaic TPU MLIR!
+    tiled_3d_radd = {
+        **tiled_gemm_splitk,
+        "name": "tpu_tiled_3d_squeezed_radd",
+        "grid": [2, 2, 4],
+        "views": [
+            _view(0, "bf16", [1, 128, 128], ["e", "m", "k"], "gmem"),
+            _view(1, "bf16", [1, 128, 128], ["e", "k", "n"], "gmem"),
+            _view(2, "f32", [1, 128, 128], ["e", "m", "n"], "gmem", True),
+            _view(3, "bf16", [128, 128], ["m", "k"], "vmem"),
+            _view(4, "bf16", [128, 128], ["k", "n"], "vmem"),
+            _view(5, "f32", [128, 128], ["m", "n"], "vmem"),
+            _view(6, "f32", [128, 128], ["m", "n"], "vmem"),
+            _view(7, "f32", [128, 128], ["m", "n"], "vmem"),
+        ],
+        "tile_maps": [
+            {"view_id": 0, "global_shape": [4, 256, 256], "mappings": [{"axis": 0, "source": "grid_z", "step": 1}, {"axis": 1, "source": "grid_x", "step": 128}, {"axis": 2, "source": "loop", "depth": 0, "step": 128}]},
+            {"view_id": 1, "global_shape": [4, 256, 256], "mappings": [{"axis": 0, "source": "grid_z", "step": 1}, {"axis": 1, "source": "loop", "depth": 0, "step": 128}, {"axis": 2, "source": "grid_y", "step": 128}]},
+            {"view_id": 2, "global_shape": [4, 256, 256], "mappings": [{"axis": 0, "source": "grid_z", "step": 1}, {"axis": 1, "source": "grid_x", "step": 128}, {"axis": 2, "source": "grid_y", "step": 128}]},
+        ],
+    }
+
+    with jax_mlir.make_ir_context() as ctx:
+        tpu.register_dialect(ctx)
+        ctx.load_all_available_dialects()
+        for sku, want_mxu in [("v5e", (128, 128)), ("v5p", (128, 128)), ("v6e", (256, 256)), ("tpu7x", (256, 256))]:
+            for sched in (ring_gemm, sync_reduce_ew, tiled_gemm_splitk, tiled_flash_attn, tiled_3d_radd):
+                res = rime.schedule_lower_tpu_mlir(sched, sku)
+                assert res["mxu_tile"] == want_mxu
+                assert len(res["mlir_blake3_hex"]) == 64
+                mod = ir.Module.parse(res["mlir_text"], context=ctx)
+                assert mod.operation.verify() is True
+            res_fwd = rime.schedule_lower_tpu_flash_attention_fwd(
+                "tpu_fa_fwd_masked", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835, True, True, 2,
+            )
+            assert res_fwd["mxu_tile"] == want_mxu
+            assert ir.Module.parse(res_fwd["mlir_text"], context=ctx).operation.verify() is True
+            res_bwd = rime.schedule_lower_tpu_flash_attention_bwd(
+                "tpu_fa_bwd", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835, True, True, 2,
+            )
+            assert res_bwd["mxu_tile"] == want_mxu
+            assert ir.Module.parse(res_bwd["mlir_text"], context=ctx).operation.verify() is True
+            res_rn = rime.schedule_lower_tpu_row_norm(
+                "tpu_rmsnorm", 256, 128, 128, "bf16", sku, 1e-6, True, True, True,
+            )
+            assert res_rn["mxu_tile"] == want_mxu
+            assert ir.Module.parse(res_rn["mlir_text"], context=ctx).operation.verify() is True
+            res_rnb = rime.schedule_lower_tpu_row_norm_bwd(
+                "tpu_rmsnorm_bwd", 256, 128, 128, "bf16", sku, True,
+            )
+            assert res_rnb["mxu_tile"] == want_mxu
+            assert ir.Module.parse(res_rnb["mlir_text"], context=ctx).operation.verify() is True
+            for gated in (True, False):
+                res_rec = rime.schedule_lower_tpu_chunk_recurrence_fwd(
+                    f"tpu_chunk_rec_{int(gated)}", 256, 128, 128, 128, "bf16", sku, 0.08838835, gated, True, True,
+                )
+                assert res_rec["mxu_tile"] == want_mxu
+                assert ir.Module.parse(res_rec["mlir_text"], context=ctx).operation.verify() is True
+                res_rec_bwd = rime.schedule_lower_tpu_chunk_recurrence_bwd(
+                    f"tpu_chunk_rec_bwd_{int(gated)}", 256, 128, 128, 128, "bf16", sku, 0.08838835, gated,
+                )
+                assert res_rec_bwd["mxu_tile"] == want_mxu
+                assert ir.Module.parse(res_rec_bwd["mlir_text"], context=ctx).operation.verify() is True
+            res_gmm = rime.schedule_lower_tpu_grouped_gemm(
+                "tpu_grouped_gemm", 4, 256, 256, 256, 128, 128, 128, "bf16", sku, 2, True,
+            )
+            assert res_gmm["mxu_tile"] == want_mxu
+            assert ir.Module.parse(res_gmm["mlir_text"], context=ctx).operation.verify() is True
+
+    with pytest.raises(ValueError):
+        rime.schedule_lower_tpu_mlir(ring_gemm, "sm_103a")
+
+    # Python schedule_verify_and_plan must honor tiled metadata (backing shapes + ownership checks).
+    v6e_target = rime.facts_catalog_targets()["v6e"]
+    verified_tiled = rime.schedule_verify_and_plan(tiled_gemm_splitk, v6e_target)
+    assert verified_tiled["operand_shapes"] == [[256, 512], [512, 256]]
+    assert verified_tiled["output_shapes"] == [[256, 256]]
+    assert verified_tiled["operand_dims"] == [["m", "k"], ["k", "n"]]
+    assert verified_tiled["output_dims"] == [["m", "n"]]
+    bad_overlap = dict(tiled_gemm_splitk)
+    bad_overlap["op_attachments"] = {}
+    with pytest.raises(ValueError):
+        rime.schedule_verify_and_plan(bad_overlap, v6e_target)

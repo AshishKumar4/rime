@@ -2409,6 +2409,8 @@ class ScheduleVerifyPlanDict(TypedDict):
     wave_size: int
     operand_dims: list[list[str]]
     output_dims: list[list[str]]
+    operand_shapes: list[list[int]]
+    output_shapes: list[list[int]]
     launch_seconds: float | None
     quoted_seconds: float | None
     rank_key: float | None
@@ -2568,6 +2570,106 @@ def schedule_swizzle_for(elem_bits: int, contractions: Sequence[int]) -> int: ..
 def schedule_staged_address(row: int, column_bytes: int, row_bytes: int, swizzle: int) -> int: ...
 def schedule_wavefronts(addresses: Sequence[int], width: int) -> int: ...
 def schedule_fragment_swizzle(rows: int, columns: int, itemsize: int) -> int: ...
+
+class TpuLoweredScheduleDict(TypedDict):
+    mlir_text: str
+    mlir_blake3_hex: str
+    vmem_bytes: int
+    dma_semaphores: int
+    mxu_tile: tuple[int, int]
+    vreg_tile: tuple[int, int]
+
+def schedule_lower_tpu_mlir(
+    schedule: Mapping[str, object],
+    target: str,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_flash_attention_fwd(
+    name: str,
+    seq_q: int,
+    seq_kv: int,
+    head_dim: int,
+    tile_q: int,
+    tile_kv: int,
+    dtype: str,
+    target: str,
+    scale: float,
+    has_mask: bool = False,
+    has_bias: bool = False,
+    causal_group_x: int = 0,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_flash_attention_bwd(
+    name: str,
+    seq_q: int,
+    seq_kv: int,
+    head_dim: int,
+    tile_q: int,
+    tile_kv: int,
+    dtype: str,
+    target: str,
+    scale: float,
+    has_mask: bool = False,
+    has_bias: bool = False,
+    causal_group_x: int = 0,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_row_norm(
+    name: str,
+    rows: int,
+    cols: int,
+    tile_rows: int,
+    dtype: str,
+    target: str,
+    eps: float = 1e-6,
+    has_weight: bool = True,
+    has_residual: bool = False,
+    emit_inv_rms: bool = False,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_row_norm_bwd(
+    name: str,
+    rows: int,
+    cols: int,
+    tile_rows: int,
+    dtype: str,
+    target: str,
+    has_weight: bool = True,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_chunk_recurrence_fwd(
+    name: str,
+    seq_len: int,
+    dk: int,
+    dv: int,
+    chunk_size: int,
+    dtype: str,
+    target: str,
+    scale: float = 1.0,
+    gated: bool = True,
+    has_initial_state: bool = False,
+    emit_chunk_states: bool = False,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_chunk_recurrence_bwd(
+    name: str,
+    seq_len: int,
+    dk: int,
+    dv: int,
+    chunk_size: int,
+    dtype: str,
+    target: str,
+    scale: float = 1.0,
+    gated: bool = True,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_grouped_gemm(
+    name: str,
+    experts: int,
+    m: int,
+    n: int,
+    k: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    dtype: str,
+    target: str,
+    swizzle_group_x: int = 0,
+    transpose_b: bool = False,
+) -> TpuLoweredScheduleDict: ...
 
 # Stage 4 (`rime-ptx::codegen`) bindings
 class GeneratedKernelDict(TypedDict):
