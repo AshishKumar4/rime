@@ -1359,31 +1359,6 @@ fn run_single_round(
     let mut group_sizes: Vec<usize> = Vec::new();
     let mut seen_single_keys: HashSet<RepStateKey> = HashSet::new();
 
-    let mut push_single = |rep: Replacement, aux_real_vals: Vec<Option<ValueId>>| {
-        if !seen_single_keys.insert(rep_state_key(&rep)) {
-            return;
-        }
-        let (exact_s, fallback_s) =
-            region_saved_seconds(graph, index, target, &[&rep], &[], quote_rep, quote_baseline);
-        let id = candidates.len();
-        candidates.push(partition_milp::FusedRegionCandidate {
-            id,
-            kind: partition_milp::RegionKind::Template {
-                composite_name: rep.composite_name.clone(),
-            },
-            nodes: rep.replaced_nodes.clone(),
-            dead_views: Vec::new(),
-            saved_seconds: 0.0,
-            atomic_group: None,
-            external_operands: Some(rep.operands.iter().filter_map(|s| s.value).collect()),
-            replacement: None,
-        });
-        payloads.push(ProposalPayload::Single { rep, aux_real_vals });
-        exact_scores.push(exact_s);
-        fallback_scores.push(fallback_s);
-        group_sizes.push(1);
-    };
-
     let commit_split_group_in_dag = |dag: &mut ContractedDag,
                                      deps: &[Replacement],
                                      prod: &Replacement,
@@ -1508,6 +1483,30 @@ fn run_single_round(
     // Evaluate every competing proposal against the read-only `base_dag_snapshot` without
     // committing locally inside a pass, so overlapping alternatives within the same pass (such as
     // `GEMM_1 -> E -> GEMM_2` epilogue vs prologue) all enter the single global MILP together.
+    let mut push_single = |rep: Replacement, aux_real_vals: Vec<Option<ValueId>>| {
+        if !seen_single_keys.insert(rep_state_key(&rep)) {
+            return;
+        }
+        let (exact_s, fallback_s) =
+            region_saved_seconds(graph, index, target, &[&rep], &[], quote_rep, quote_baseline);
+        let id = candidates.len();
+        candidates.push(partition_milp::FusedRegionCandidate {
+            id,
+            kind: partition_milp::RegionKind::Template {
+                composite_name: rep.composite_name.clone(),
+            },
+            nodes: rep.replaced_nodes.clone(),
+            dead_views: Vec::new(),
+            saved_seconds: 0.0,
+            atomic_group: None,
+            external_operands: Some(rep.operands.iter().filter_map(|s| s.value).collect()),
+            replacement: None,
+        });
+        payloads.push(ProposalPayload::Single { rep, aux_real_vals });
+        exact_scores.push(exact_s);
+        fallback_scores.push(fallback_s);
+        group_sizes.push(1);
+    };
     type CollectPassFn<'a> =
         dyn Fn(&dyn Fn(&Replacement) -> bool, &mut HashSet<NodeId>) -> Vec<(Replacement, Vec<Option<ValueId>>)> + 'a;
     let mut collect_pass = |run: &CollectPassFn<'_>| {
@@ -6353,6 +6352,7 @@ mod tests {
                 &locked_nodes,
                 &locked_tiles,
                 &|_| AdmitOutcome::admitted(None),
+                &|_| None,
             )
             .is_none(),
             "cyclic locked tiles without surviving breaker must return None"
@@ -6367,6 +6367,7 @@ mod tests {
             &locked_nodes,
             &locked_tiles,
             &|_| AdmitOutcome::admitted(None),
+            &|_| None,
         )
         .expect("seeded cycle-breaker C must keep {A, B, C} valid");
         assert_eq!(recovered.len(), 1);

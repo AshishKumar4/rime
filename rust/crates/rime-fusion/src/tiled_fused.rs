@@ -76,7 +76,7 @@ pub fn decode_dag_hex(hex: &str) -> Result<TiledFusedDag, String> {
 pub fn target_capabilities_for(facts: NvidiaTargetFacts) -> Option<TargetCapabilities> {
     let spec = target_for_sm(facts.target_sm).ok()?;
     let mut caps = TargetCapabilities::from_target_spec(&spec);
-    caps.max_smem_bytes = caps.max_smem_bytes.min(facts.max_smem_bytes);
+    caps.max_smem_bytes = caps.max_smem_bytes.min(u64::from(facts.max_smem_bytes));
     Some(caps)
 }
 
@@ -222,6 +222,7 @@ fn two_stage_dag(
     stage0: FusedStage,
     stage1: FusedStage,
     handoff_dtype: ScalarDType,
+    placement: BridgePlacement,
     space: BridgeSpace,
     accurate: bool,
 ) -> TiledFusedDag {
@@ -230,7 +231,7 @@ fn two_stage_dag(
         inputs,
         outputs,
         stages: vec![stage0, stage1],
-        bridges: vec![fused_bridge(0, 1, handoff_dtype, BridgePlacement::OnChipOnly, space)],
+        bridges: vec![fused_bridge(0, 1, handoff_dtype, placement, space)],
         accurate,
     }
 }
@@ -595,6 +596,7 @@ fn try_fuse_rmsnorm_gemm(
             gemm.out_dtype,
         ),
         norm_dt,
+        BridgePlacement::OnChipOnly,
         BridgeSpace::Smem,
         ctx.options.accurate,
     );
@@ -630,13 +632,261 @@ fn match_row_bcast_reduce(
     Some(())
 }
 
-/// Pattern 3: `Attention(Q[Sq, D], K^T[D, Skv], V[Skv, D]) -> Gemm(O @ W_o)` keeping attention
-/// output strictly on-chip in SMEM (`FlashSoftmaxFinalize -> Product`).
+/// Matches a real production `rime.attention` (`direction="forward"|"fwd"`, rank-4 BHSD or BSHD,
+/// multi-head/GQA, `full`/`causal`/`sliding_window`, optional `softcap`, optional escaping `lse`)
+/// feeding `[Transpose(0,2,1,3)?] -> Reshape([B*Sq, Hq*Dv]) -> [Convert?] -> Gemm(W_o)`.
+fn try_fuse_production_attention_gemm(
+    ctx: &TiledFusedCtx<'_>,
+    claimed: &HashSet<NodeId>,
+    wo_gemm: &PlainGemm2d,
+) -> Option<Replacement> {
+    let (graph, index) = (ctx.graph, ctx.index);
+    let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
+    let mut cur = wo_gemm.lhs;
+    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(cur).dtype)?;
+
+    // Optional narrowing cast before `W_o`.
+    if let Some((cnid, _)) = index.producer_of(cur)
+        && !claimed.contains(&cnid)
+        && matches!(graph.node(cnid).op, Op::Convert)
+        && graph.node(cnid).operands.len() == 1
+    {
+        replaced.push(cnid);
+        cur = graph.node(cnid).operands[0];
+    }
+
+    // Required `Reshape` flattening `[B, Sq, Hq, Dv]` (or `[B, Hq, Sq, Dv]` when `Hq == 1`) -> `[B*Sq, Hq*Dv]`.
+    let (rsh_id, _) = index.producer_of(cur)?;
+    if claimed.contains(&rsh_id) || !matches!(graph.node(rsh_id).op, Op::Reshape) {
+        return None;
+    }
+    replaced.push(rsh_id);
+    cur = graph.node(rsh_id).operands[0];
+    let rsh_in_dims = graph.value_shape(cur).dims.clone();
+    if rsh_in_dims.len() != 4 {
+        return None;
+    }
+
+    // Optional `Transpose { perm: [0, 2, 1, 3] }` converting BHSD `[B, Hq, Sq, Dv]` -> BSHD `[B, Sq, Hq, Dv]`.
+    let mut had_bhsd_transpose = false;
+    if let Some((tid, _)) = index.producer_of(cur)
+        && !claimed.contains(&tid)
+        && matches!(&graph.node(tid).op, Op::Transpose { perm } if perm.as_slice() == [0, 2, 1, 3])
+    {
+        replaced.push(tid);
+        cur = graph.node(tid).operands[0];
+        had_bhsd_transpose = true;
+    }
+
+    // Producer must be `rime.attention` result slot 0 (`out`).
+    let (att_id, att_slot) = index.producer_of(cur)?;
+    if att_slot != 0 || claimed.contains(&att_id) {
+        return None;
+    }
+    let att = graph.node(att_id);
+    let Op::Composite { name, version: 1, attrs } = &att.op else {
+        return None;
+    };
+    if name != "rime.attention" || att.operands.len() != 3 || att.results.is_empty() {
+        return None;
+    }
+    if !matches!(attr_str(attrs, "direction"), Some("forward" | "fwd")) {
+        return None;
+    }
+    // Decline any extra attention edge feature not yet lowered into `TiledFusedDag`.
+    let has_unsupported_attr = attrs.iter().any(|(k, v)| match k.as_str() {
+        "gate" | "rope" | "bias" | "sinks" | "initial" => !matches!(v, AttrVal::Str(s) if s == "none" || s.is_empty()),
+        "values" => matches!(v, AttrVal::Str(s) if s != "value"),
+        "precision" => matches!(v, AttrVal::Str(s) if s != "default"),
+        "spans" | "ids" | "bits" | "dropout" | "drop_queries" | "drop_keys"
+        | "query_scales" | "key_scales" | "query_norm" | "key_norm"
+        | "keeps_ungated" | "keeps_prologued" => matches!(v, AttrVal::Bool(true)),
+        "output_scale" | "rounds" | "fill" => true,
+        _ => false,
+    });
+    if has_unsupported_attr {
+        return None;
+    }
+    let bshd = match attr_str(attrs, "layout") {
+        Some("bshd") => true,
+        None | Some("bhsd") => false,
+        _ => return None,
+    };
+    let (q_val, k_val, v_val) = (att.operands[0], att.operands[1], att.operands[2]);
+    let (q_sh, k_sh, v_sh) = (
+        graph.value_shape(q_val),
+        graph.value_shape(k_val),
+        graph.value_shape(v_val),
+    );
+    if q_sh.rank() != 4 || k_sh.rank() != 4 || v_sh.rank() != 4 {
+        return None;
+    }
+    if q_sh.dtype != k_sh.dtype
+        || q_sh.dtype != v_sh.dtype
+        || graph.value_shape(wo_gemm.rhs).dtype != graph.value_shape(wo_gemm.lhs).dtype
+    {
+        return None;
+    }
+    let (batch, heads_q, heads_kv, seq_q, seq_kv, head_dim, value_dim) = if bshd {
+        if had_bhsd_transpose {
+            return None;
+        }
+        (
+            q_sh.dims[0], q_sh.dims[2], k_sh.dims[2], q_sh.dims[1], k_sh.dims[1],
+            q_sh.dims[3], v_sh.dims[3],
+        )
+    } else {
+        let hq = q_sh.dims[1];
+        if hq > 1 && !had_bhsd_transpose {
+            return None;
+        }
+        (
+            q_sh.dims[0], hq, k_sh.dims[1], q_sh.dims[2], k_sh.dims[2],
+            q_sh.dims[3], v_sh.dims[3],
+        )
+    };
+    if k_sh.dims[0] != batch
+        || v_sh.dims[0] != batch
+        || heads_kv == 0
+        || !heads_q.is_multiple_of(heads_kv)
+        || (if bshd { v_sh.dims[1] != seq_kv || v_sh.dims[2] != heads_kv } else { v_sh.dims[1] != heads_kv || v_sh.dims[2] != seq_kv })
+        || k_sh.dims[3] != head_dim
+        || batch.checked_mul(seq_q) != Some(wo_gemm.m)
+        || heads_q.checked_mul(value_dim) != Some(wo_gemm.k)
+    {
+        return None;
+    }
+    let scale_f32 = match find_attr(attrs, "scale") {
+        Some(AttrVal::F64(f)) if f.is_finite() && *f > 0.0 => *f as f32,
+        _ => return None,
+    };
+    let (causal, window_left) = match attr_str(attrs, "mask") {
+        Some("full") => (false, None),
+        Some("causal") => (true, None),
+        Some("sliding_window") => {
+            let win = match find_attr(attrs, "window_size") {
+                Some(AttrVal::I64(w)) => u32::try_from(*w).ok().filter(|&w| w > 0)?,
+                _ => return None,
+            };
+            (true, Some(win))
+        }
+        _ => return None,
+    };
+    let softcap_bits = if attr_bool(attrs, "softcap", false) {
+        match find_attr(attrs, "softcap_val") {
+            Some(AttrVal::F64(v)) if v.is_finite() && *v > 0.0 => (*v as f32).to_bits(),
+            _ => return None,
+        }
+    } else {
+        0u32
+    };
+    replaced.push(att_id);
+    let rep_set: HashSet<NodeId> = replaced.iter().copied().collect();
+
+    // Export escaping `lse` (result slot 1 of `rime.attention`) when live for backward.
+    let mut att_res_dtypes = vec![handoff_dtype];
+    let out_shape_4d = if bshd {
+        vec![batch, seq_q, heads_q, value_dim]
+    } else {
+        vec![batch, heads_q, seq_q, value_dim]
+    };
+    let mut att_res_shapes = vec![out_shape_4d];
+    let mut outputs = vec![FusedOutputSlot {
+        source: FusedValueRef::StageOutput { stage: 1, output: 0 },
+        dtype: wo_gemm.out_dtype,
+        shape: vec![wo_gemm.m, wo_gemm.n],
+        escapes: true,
+    }];
+    let mut result_vals = vec![wo_gemm.out];
+    if let Some(&lse_val) = att.results.get(1) {
+        let lse_escapes = index.graph_outputs.contains(&lse_val)
+            || index.users[lse_val.0 as usize].iter().any(|u| !rep_set.contains(u));
+        if lse_escapes {
+            let lse_sh = graph.value_shape(lse_val);
+            let lse_dt = fusion_to_scalar_dtype(lse_sh.dtype)?;
+            att_res_dtypes.push(lse_dt);
+            att_res_shapes.push(lse_sh.dims.clone());
+            outputs.push(FusedOutputSlot {
+                source: FusedValueRef::StageOutput { stage: 0, output: 1 },
+                dtype: lse_dt,
+                shape: lse_sh.dims.clone(),
+                escapes: true,
+            });
+            result_vals.push(lse_val);
+        }
+    }
+    // Reject if a 3rd auxiliary result (e.g. `lse_tail`) escapes.
+    for &extra_res in att.results.iter().skip(2) {
+        if index.graph_outputs.contains(&extra_res)
+            || index.users[extra_res.0 as usize].iter().any(|u| !rep_set.contains(u))
+        {
+            return None;
+        }
+    }
+
+    let operand_vals = [q_val, k_val, v_val, wo_gemm.rhs];
+    let inputs: Vec<FusedTensorSlot> = operand_vals
+        .iter()
+        .map(|&v| slot_from_value(graph, v))
+        .collect::<Option<_>>()?;
+    let placement = if heads_q > 1 {
+        BridgePlacement::ReduceAcrossGrid
+    } else {
+        BridgePlacement::OnChipOnly
+    };
+    let dag = two_stage_dag(
+        inputs,
+        outputs,
+        FusedStage {
+            kind: FusedStageKind::Attention {
+                heads_q: u32::try_from(heads_q).ok()?,
+                heads_kv: u32::try_from(heads_kv).ok()?,
+                head_dim: u32::try_from(head_dim).ok()?,
+                value_dim: u32::try_from(value_dim).ok()?,
+                scale_bits: scale_f32.to_bits(),
+                causal,
+                softcap_bits,
+                window_left,
+                window_right: None,
+                has_bias: false,
+                has_mask: false,
+                has_sinks: false,
+                has_seg_ids: false,
+                bshd,
+            },
+            operands: vec![
+                FusedValueRef::ExternalInput(0),
+                FusedValueRef::ExternalInput(1),
+                FusedValueRef::ExternalInput(2),
+            ],
+            result_dtypes: att_res_dtypes,
+            result_shapes: att_res_shapes,
+        },
+        gemm_stage(
+            wo_gemm,
+            FusedValueRef::StageOutput { stage: 0, output: 0 },
+            FusedValueRef::ExternalInput(3),
+            wo_gemm.out_dtype,
+        ),
+        handoff_dtype,
+        placement,
+        BridgeSpace::Smem,
+        ctx.options.accurate,
+    );
+    finalize_tiled_fused_candidate(ctx, wo_gemm.node_id, replaced, &operand_vals, &result_vals, dag)
+}
+
+/// Pattern 3: `Attention -> Gemm` matching EITHER real production multi-head/GQA/causal
+/// `rime.attention -> [Transpose?] -> Reshape -> Gemm(W_o)` OR raw 2D single-head
+/// `Q @ K^T -> softmax -> @ V -> @ W_o`.
 fn try_fuse_attention_gemm(
     ctx: &TiledFusedCtx<'_>,
     claimed: &HashSet<NodeId>,
     wo_gemm: &PlainGemm2d,
 ) -> Option<Replacement> {
+    if let Some(rep) = try_fuse_production_attention_gemm(ctx, claimed, wo_gemm) {
+        return Some(rep);
+    }
     let (graph, index) = (ctx.graph, ctx.index);
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
     let mut o_val = wo_gemm.lhs;
@@ -812,6 +1062,7 @@ fn try_fuse_attention_gemm(
             wo_gemm.out_dtype,
         ),
         handoff_dtype,
+        BridgePlacement::OnChipOnly,
         BridgeSpace::Smem,
         ctx.options.accurate,
     );
@@ -921,6 +1172,7 @@ pub fn build_recurrence_gemm_dag(
             gemm.out_dtype,
         ),
         handoff_dtype,
+        BridgePlacement::OnChipOnly,
         BridgeSpace::Smem,
         accurate,
     );
