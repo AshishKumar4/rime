@@ -1226,10 +1226,7 @@ pub fn build_tiled_gemm_program(
     grid_remap: GridRemap,
     split_k: u32,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
-        Scope, TensorView,
-    };
+    use crate::ir::{BarrierSpec, KernelFamily, LaunchVariant, ScalarDType, Scope, TensorView};
     let split_k = split_k.max(1);
     let (tm64, tn64, tk64) = (u64::from(tile_m), u64::from(tile_n), u64::from(tile_k));
     if m == 0 || n == 0 || k == 0 || tm64 == 0 || tn64 == 0 || tk64 == 0 {
@@ -1747,9 +1744,7 @@ pub fn build_tiled_flash_attention_program(
     grid_remap: GridRemap,
     scale_log2: f32,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType, TensorView,
-    };
+    use crate::ir::{KernelFamily, LaunchVariant, ScalarDType, TensorView};
     let (tq64, tkv64) = (u64::from(tile_q), u64::from(tile_kv));
     let d32 = u32::try_from(head_dim).map_err(|_| TiledProgramError::InvalidGlobalShape {
         view: 0,
