@@ -14891,9 +14891,9 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
             tile_step.writes,
             c_mix.outputs[0]
         );
-        for inp_idx in 0..3 {
+        for (inp_idx, input) in c_mix.inputs.iter().enumerate().take(3) {
             assert!(
-                tile_step.reads.contains(&c_mix.inputs[inp_idx]),
+                tile_step.reads.contains(input),
                 "winning TileLoop launch must read Branch A input {inp_idx} directly: reads={:?}",
                 tile_step.reads
             );
