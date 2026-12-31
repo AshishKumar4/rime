@@ -17,19 +17,20 @@ The theorems:
 - `causal_fwd_covers_pair`, `causal_scores_ge_triangle`, `causal_le`, `plan_causal_forward_macs`: causal forward
   covers every lower-triangle pair `k ≤ q < seq`, bounds its total scores and MACs against `NV.Bounds.Specs.attention`
   (tensor-core MACs and MUFU `EX2`);
-- `backwardWidth`, `bwdMmaMults`, `bwdSplitCtas`, `backwardMacs`, `backward_macs_gap`, `backward_two_pass_vs_one_pass`,
-  `plan_backward_macs`: emitted backward MACs matching `cost.rs:6567-6631, 7292-7295` (excluding output-only delta,
-  with `Rime.Ptx.backwardWalksKeys` `dQ` gating, Blackwell `M < 128` multipliers, `splitCtas` from `prefillSplitsKeyTile`/
-  `hopperTwoWalk`, and Hopper wide-head emitted gradient widths) beside NV's floor, plus the exact `7/5` logical
-  2-pass vs 1-pass baseline ratio;
+- `backwardWidth`, `bwdMmaMults`, `bwdSplitCtas`, `tf32SplitMult`, `backwardMacs`, `backward_macs_gap`,
+  `backward_two_pass_vs_one_pass`, `plan_backward_macs`: emitted backward MACs matching `cost.rs:5918-5922, 6567-6632,
+  7292-7295` (excluding output-only delta, with `Rime.Ptx.backwardWalksKeys` `dQ` gating, Blackwell `M < 128`
+  multipliers, `splitCtas` from `prefillSplitsKeyTile`/`hopperTwoWalk`, Hopper wide-head emitted gradient widths, and
+  `SPLIT_PRODUCT_TERMS.len() = 6` split-TF32 expansion) beside NV's floor, plus the exact `7/5` logical 2-pass vs 1-pass
+  baseline ratio;
 - `causal_bwd_covers_pair`, `causal_bwd_ge_triangle`, `causal_bwd_le`, `causal_bwd_eq_fwd_square`: KV-stationary causal
   backward covers every lower-triangle pair `k ≤ q < seq`, bounds its total scores, and matches forward on square tiles;
 - `balancedBandCount`, `balancedBandCount_bounds`, `balanced_band_cta_wave_floor`, `band_partition_exact_sum`,
   `remapBandCpk_one_eq_noBand`, `remapBandCpk_bounds`, `unmapBandCpk_bounds`, `unmapBandCpk_remapBandCpk`,
-  `remapBandCpk_unmapBandCpk`, `remapGrid3D_bounds`, `unmapGrid3D_remapGrid3D`, `remapGrid3D_unmapGrid3D`:
-  exact band selection (`surface.rs:1064-1084`), wave-floor balance (`min_band_ctas > 0` with `cpk = 1`),
-  unbanded equivalence (`B = 1`), and full 3D `(x, y, z)` bijection with `group_x`, `inner_x`, clipped final band,
-  and `reverse_x` (`surface.rs:1127-1244`) over mathematical `ℕ` indices (distinct from wrapping `u32` PTX);
+  `remapBandCpk_unmapBandCpk`, `remapGrid3D_bounds`, `unmapGrid3D_bounds`, `unmapGrid3D_remapGrid3D`,
+  `remapGrid3D_unmapGrid3D`: exact band selection (`surface.rs:1064-1084`), wave-floor balance (`min_band_ctas > 0` with
+  `cpk = 1`), unbanded equivalence (`B = 1`), and full 3D `(x, y, z)` bijection with `group_x`, `inner_x`, clipped final
+  band, and `reverse_x` (`surface.rs:1127-1244`) over mathematical `ℕ` indices (distinct from wrapping `u32` PTX);
 - `attention_schedule_gap`: direct composition of `Rime.Optimality.kernel_gap` with `NV.Bounds.Specs.attention`.
 
 They count what the tiles multiply, not what an emitted kernel issues (a cut tile's masked scores are multiplied too).
@@ -464,68 +465,76 @@ def bwdSplitCtas (isBlackwell walksKeys usesCtaGroup2 keyGrads hopperTwoWalk : B
     Rime.Ptx.prefillSplitsKeyTile blockKv headCols valueCols keyGrads
   if blackwellSplit || hopperTwoWalk then 2 else 1
 
-/-- Effective emitted backward contraction width per `(block_q * block_kv)` score matching `cost.rs:6567-6631`:
-`qMmaMult * scoreWidths + dqMmaMult * dqWidths + kvMmaMult * keyWidths`, where
+/-- Split-TF32 contraction multiplier matching `cost.rs:5918-5922, 6628-6631`
+(`SPLIT_PRODUCT_TERMS.len() = 6` when `splitProducts && dtype == Tf32`, else `1`). -/
+def tf32SplitMult (splitProducts : Bool) (dtype : codegen.ir.MmaDType) : ℕ :=
+  match dtype with
+  | .Tf32 => if splitProducts then 6 else 1
+  | _ => 1
+
+/-- Effective emitted backward contraction width per `(block_q * block_kv)` score matching
+`cost.rs:5918-5922, 6567-6632`:
+`splitMult * (qMmaMult * scoreWidths + dqMmaMult * dqWidths + kvMmaMult * keyWidths)`, where
 `scoreWidths = splitCtas * dcols + dvcols * (if splitGrads then 2 else 1)`,
 `keyWidths = if makesKv then effDkCols + effDvCols * (if splitGrads then 2 else 1) else 0`, and
 `dqWidths = if makesDq then effDqCols else 0`.
-Logical baselines set `qMmaMult = kvMmaMult = dqMmaMult = 1` and `effDkCols = effDqCols = dcols`, `effDvCols = dvcols`;
-Blackwell `M < 128` schedules and Hopper wide-head emitted widths (`hopper_bwd_emitted_grad_widths`, e.g. `192 → 256`)
-enter via the multipliers and effective gradient widths. -/
-def backwardWidth (splitCtas qMmaMult kvMmaMult dqMmaMult : ℕ)
+Logical baselines set `splitMult = qMmaMult = kvMmaMult = dqMmaMult = 1` and `effDkCols = effDqCols = dcols`,
+`effDvCols = dvcols`; Blackwell `M < 128` schedules, Hopper wide-head emitted widths (`hopper_bwd_emitted_grad_widths`,
+e.g. `192 → 256`), and split-TF32 (`tf32SplitMult = 6`) enter via these parameters. -/
+def backwardWidth (splitMult splitCtas qMmaMult kvMmaMult dqMmaMult : ℕ)
     (splitGrads makesKv makesDq : Bool)
     (dcols dvcols effDkCols effDvCols effDqCols : ℕ) : ℕ :=
   let scoreWidths := splitCtas * dcols + dvcols * (if splitGrads then 2 else 1)
   let keyWidths := if makesKv then effDkCols + effDvCols * (if splitGrads then 2 else 1) else 0
   let dqWidths := if makesDq then effDqCols else 0
-  qMmaMult * scoreWidths + dqMmaMult * dqWidths + kvMmaMult * keyWidths
+  splitMult * (qMmaMult * scoreWidths + dqMmaMult * dqWidths + kvMmaMult * keyWidths)
 
-/-- Multiply-adds of one backward pass across all tiles (`cost.rs:6567-6632` contraction accounting). -/
+/-- Multiply-adds of one backward pass across all tiles (`cost.rs:5918-5922, 6567-6632` contraction accounting). -/
 def backwardMacs (heads sq skv bq bkv dcols dvcols effDkCols effDvCols effDqCols
-    splitCtas qMmaMult kvMmaMult dqMmaMult : ℕ) (splitGrads makesKv makesDq : Bool) : ℕ :=
+    splitMult splitCtas qMmaMult kvMmaMult dqMmaMult : ℕ) (splitGrads makesKv makesDq : Bool) : ℕ :=
   tiledScores heads sq skv bq bkv *
-    backwardWidth splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
+    backwardWidth splitMult splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
       dcols dvcols effDkCols effDvCols effDqCols
 
 /-- Logical multiply-adds of the 5-contraction unsplit 1-pass baseline (`S, dP, dV, dK, dQ`: `3·d + 2·dv`). -/
 def backwardOnePassMacs (heads sq skv bq bkv dcols dvcols : ℕ) : ℕ :=
-  backwardMacs heads sq skv bq bkv dcols dvcols dcols dvcols dcols 1 1 1 1 false true true
+  backwardMacs heads sq skv bq bkv dcols dvcols dcols dvcols dcols 1 1 1 1 1 false true true
 
 /-- Logical multiply-adds of an unsplit 2-pass backward (`BackwardDq`: `S, dP, dQ`; `Tcgen05PairedKeys64`/`dKV`:
 `S, dP, dV, dK`), trading `+2` recomputed contractions (`S, dP`) for zero `dQ` global atomics. -/
 def backwardTwoPassMacs (heads sq skv bq1 bkv1 bq2 bkv2 dcols dvcols : ℕ) : ℕ :=
-  backwardMacs heads sq skv bq1 bkv1 dcols dvcols dcols dvcols dcols 1 1 1 1 false false true +
-    backwardMacs heads sq skv bq2 bkv2 dcols dvcols dcols dvcols dcols 1 1 1 1 false true false
+  backwardMacs heads sq skv bq1 bkv1 dcols dvcols dcols dvcols dcols 1 1 1 1 1 false false true +
+    backwardMacs heads sq skv bq2 bkv2 dcols dvcols dcols dvcols dcols 1 1 1 1 1 false true false
 
 /-- **Parameterized backward MACs beside NV's forward floor**: ratio
 `((Sq+bq-1)/Sq)·((Skv+bkv-1)/Skv)·backwardWidth/(2·dim)` (`5/2` for unsplit logical 1-pass, `7/2` for `split_grads`). -/
 theorem backward_macs_gap (heads sq skv bq bkv dcols dvcols effDkCols effDvCols effDqCols
-    splitCtas qMmaMult kvMmaMult dqMmaMult : ℕ)
+    splitMult splitCtas qMmaMult kvMmaMult dqMmaMult : ℕ)
     (splitGrads makesKv makesDq : Bool) (dim : ℕ) :
     2 * dim * sq * skv *
         backwardMacs heads sq skv bq bkv dcols dvcols effDkCols effDvCols effDqCols
-          splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq ≤
+          splitMult splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq ≤
       (sq + bq - 1) * (skv + bkv - 1) *
-        backwardWidth splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
+        backwardWidth splitMult splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
           dcols dvcols effDkCols effDvCols effDqCols *
         (2 * (heads * (sq * skv)) * dim) := by
   unfold backwardMacs
   have h := tiled_le heads sq skv bq bkv
   calc 2 * dim * sq * skv *
         (tiledScores heads sq skv bq bkv *
-          backwardWidth splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
+          backwardWidth splitMult splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
             dcols dvcols effDkCols effDvCols effDqCols)
       = tiledScores heads sq skv bq bkv *
           (2 * dim * sq * skv *
-            backwardWidth splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
+            backwardWidth splitMult splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
               dcols dvcols effDkCols effDvCols effDqCols) := by ring
     _ ≤ heads * (sq + bq - 1) * (skv + bkv - 1) *
           (2 * dim * sq * skv *
-            backwardWidth splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
+            backwardWidth splitMult splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
               dcols dvcols effDkCols effDvCols effDqCols) :=
         Nat.mul_le_mul_right _ h
     _ = (sq + bq - 1) * (skv + bkv - 1) *
-          backwardWidth splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
+          backwardWidth splitMult splitCtas qMmaMult kvMmaMult dqMmaMult splitGrads makesKv makesDq
             dcols dvcols effDkCols effDvCols effDqCols * (2 * (heads * (sq * skv)) * dim) := by
         ring
 
@@ -540,15 +549,16 @@ theorem backward_two_pass_vs_one_pass (heads sq skv bq bkv d : ℕ) :
 /-- **Emitted backward plan MAC certification against `NV.Bounds.Specs.attention`** (`req.kind = .PrefillBackward`,
 excluding output-only delta via `Rime.Ptx.deltaOfOutput true req.makes = false`, matching `cost.rs:7292-7295`).
 Derives `walksKeys = Rime.Ptx.backwardWalksKeys true req.makes`, `makesKv = req.makes.key_grads`,
-`makesDq = req.makes.query_grads && (walksKeys || req.makes.adds_query_grads)`, `splitCtas` from `bwdSplitCtas`,
-and `(qMmaMult, kvMmaMult, dqMmaMult)` from `bwdMmaMults`, parameterized by the schedule's emitted gradient widths
-`(effDkCols, effDvCols, effDqCols)` (`hopper_bwd_emitted_grad_widths`) and Blackwell/Hopper dispatch flags. -/
+`makesDq = req.makes.query_grads && (walksKeys || req.makes.adds_query_grads)`, `splitMult` from `tf32SplitMult`,
+`splitCtas` from `bwdSplitCtas`, and `(qMmaMult, kvMmaMult, dqMmaMult)` from `bwdMmaMults`, parameterized by the
+schedule's emitted gradient widths `(effDkCols, effDvCols, effDqCols)` (`hopper_bwd_emitted_grad_widths`) and
+Blackwell/Hopper/split-TF32 dispatch flags. -/
 theorem plan_backward_macs (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) (p : codegen.attention.plan.AttentionLaunchPlan)
     (hplan : codegen.attention.plan.derive_attention_plan req facts = ok (.Ok p))
     (_hkind : req.kind = .PrefillBackward) (_hmask : req.mask = .Full)
     (_hnotdelta : Rime.Ptx.deltaOfOutput true req.makes = false)
-    (bwKeysFirst bwPairKeys64 hopperTwoWalk : Bool)
+    (splitProducts bwKeysFirst bwPairKeys64 hopperTwoWalk : Bool)
     (effDkCols effDvCols effDqCols : ℕ)
     (np : NV.Core.Params) (a : NV.Bounds.Specs.Attn) (hcausal : a.causal = false)
     (hheads : req.batch.val * req.num_q_heads.val = a.heads) (hq : req.seq_q.val = a.seq)
@@ -557,6 +567,7 @@ theorem plan_backward_macs (req : codegen.attention.plan.AttentionPlanRequest)
     let makesKv := req.makes.key_grads
     let makesDq := req.makes.query_grads && (walksKeys || req.makes.adds_query_grads)
     let isBw := isBlackwellFamily p.family
+    let splitMult := tf32SplitMult splitProducts req.dtype
     let splitCtas := bwdSplitCtas isBw walksKeys p.uses_cta_group_2 makesKv hopperTwoWalk
       p.block_kv.val p.head_dim.val p.value_dim.val
     let mults := bwdMmaMults isBw p.block_q.val p.block_kv.val p.head_dim.val bwKeysFirst bwPairKeys64
@@ -567,9 +578,9 @@ theorem plan_backward_macs (req : codegen.attention.plan.AttentionPlanRequest)
       2 * a.dim * a.seq * a.seq *
           backwardMacs (req.batch.val * req.num_q_heads.val) req.seq_q.val req.seq_kv.val
             p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val effDkCols effDvCols effDqCols
-            splitCtas mults.1 mults.2.1 mults.2.2 req.split_grads makesKv makesDq ≤
+            splitMult splitCtas mults.1 mults.2.1 mults.2.2 req.split_grads makesKv makesDq ≤
         (a.seq + p.block_q.val - 1) * (a.seq + p.block_kv.val - 1) *
-          backwardWidth splitCtas mults.1 mults.2.1 mults.2.2 req.split_grads makesKv makesDq
+          backwardWidth splitMult splitCtas mults.1 mults.2.1 mults.2.2 req.split_grads makesKv makesDq
             p.head_dim.val p.value_dim.val effDkCols effDvCols effDqCols *
           (2 * (a.heads * (a.seq * a.seq)) * a.dim) := by
   have hs := Rime.Ptx.derive_attention_plan_sound req facts
@@ -580,7 +591,7 @@ theorem plan_backward_macs (req : codegen.attention.plan.AttentionPlanRequest)
   refine ⟨hbq, hbkv, specs_attention_macs np a hcausal, ?_⟩
   rw [hheads, hq, hkv]
   exact backward_macs_gap a.heads a.seq a.seq p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
-    effDkCols effDvCols effDqCols _ _ _ _ req.split_grads _ _ a.dim
+    effDkCols effDvCols effDqCols _ _ _ _ _ req.split_grads _ _ a.dim
 
 /-- Query tiles walked by key tile `j` in KV-stationary causal backward (`cost::prefill_query_tiles`). -/
 def causalQueryTiles (seq bq bkv j : ℕ) : ℕ := tiles seq bq - (j * bkv) / bq
@@ -1355,6 +1366,41 @@ theorem remapGrid3D_bounds (groupX innerX T ny nz : ℕ) (reverseX : Bool)
   have hig : rc.2 % innerX < innerX := Nat.mod_lt rc.2 hinner
   have hyz : rc.2 / innerX < ny * nz := div_lt_of_lt_mul_right hrc.2
   exact ⟨pack_lt hrc.1 hig, div_lt_of_lt_mul_right hyz, Nat.mod_lt _ hnz, hsub⟩
+
+/-- Every valid logical coordinate `((outX < T * innerX, outY < ny, outZ < nz), sub < groupX)`
+reconstructs a valid 3D CUDA CTA coordinate `(x < groupX * T * innerX, y < ny, z < nz)`
+(certifying surjectivity of `remapGrid3D` inside the launch grid). -/
+theorem unmapGrid3D_bounds (groupX innerX T ny nz : ℕ) (reverseX : Bool)
+    (l2Band : Option (ℕ × ℕ × ℕ × ℕ)) (outX outY outZ sub : ℕ)
+    (hinner : 0 < innerX) (hT : 0 < T) (hny : 0 < ny)
+    (houtX : outX < T * innerX) (houtY : outY < ny) (houtZ : outZ < nz) (hsub : sub < groupX) :
+    let orig := unmapGrid3D groupX innerX T ny nz reverseX l2Band outX outY outZ sub
+    orig.1 < groupX * T * innerX ∧ orig.2.1 < ny ∧ orig.2.2 < nz := by
+  dsimp only [unmapGrid3D]
+  set gx := T * innerX
+  set totalCopies := ny * nz * innerX
+  have hgx : 0 < gx := Nat.mul_pos hT hinner
+  have htile : outX / innerX < T := div_lt_of_lt_mul_right houtX
+  have hig : outX % innerX < innerX := Nat.mod_lt outX hinner
+  have hyz : outY * nz + outZ < ny * nz := pack_lt houtY houtZ
+  set copy := (outY * nz + outZ) * innerX + outX % innerX
+  have hcopy : copy < totalCopies := pack_lt hyz hig
+  have htot : 0 < totalCopies := Nat.zero_lt_of_lt hcopy
+  have ⟨hcpk, hB, hB_le⟩ := gridBandParams_valid T totalCopies htot l2Band
+  set bp := gridBandParams T totalCopies l2Band
+  set lin := unmapBandCpk T totalCopies bp.1 bp.2 reverseX (outX / innerX) copy
+  have hlin : lin < totalCopies * T :=
+    unmapBandCpk_bounds T totalCopies bp.1 bp.2 reverseX (outX / innerX) copy hT hcpk hB hB_le htile hcopy
+  have hlin_grid : lin < (nz * ny) * gx := by
+    have heq : nz * ny * gx = totalCopies * T := by dsimp only [gx, totalCopies]; ring
+    omega
+  have hx' : lin % gx < gx := Nat.mod_lt lin hgx
+  have hzy : lin / gx < nz * ny := div_lt_of_lt_mul_right hlin_grid
+  have hx : lin % gx * groupX + sub < groupX * T * innerX := by
+    have h1 := pack_lt hx' hsub
+    have heq : gx * groupX = groupX * T * innerX := by dsimp only [gx]; ring
+    omega
+  exact ⟨hx, Nat.mod_lt _ hny, div_lt_of_lt_mul_right hzy⟩
 
 /-- Left inverse of full 3D grid remap: zero duplicate CTAs across `(group_x, inner_x, y, z, l2_band)`. -/
 theorem unmapGrid3D_remapGrid3D (groupX innerX T ny nz : ℕ) (reverseX : Bool)
