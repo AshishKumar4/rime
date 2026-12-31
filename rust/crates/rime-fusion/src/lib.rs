@@ -850,6 +850,7 @@ fn run_single_round(
             dead_views: Vec::new(),
             saved_seconds: saved,
             atomic_group: None,
+            external_operands: Some(rep.operands.iter().filter_map(|s| s.value).collect()),
             replacement: None,
         });
         payloads.push(ProposalPayload::Single { rep, aux_real_vals });
@@ -949,6 +950,7 @@ fn run_single_round(
                 dead_views: grp.dead_views.clone(),
                 saved_seconds: member_share,
                 atomic_group: Some(g_id),
+                external_operands: Some(grp.prod.operands.iter().filter_map(|s| s.value).collect()),
                 replacement: None,
             });
             payloads.push(ProposalPayload::GroupMember {
@@ -966,6 +968,7 @@ fn run_single_round(
                     dead_views: Vec::new(),
                     saved_seconds: member_share,
                     atomic_group: Some(g_id),
+                    external_operands: Some(dep.operands.iter().filter_map(|s| s.value).collect()),
                     replacement: None,
                 });
                 payloads.push(ProposalPayload::GroupMember {
@@ -977,7 +980,9 @@ fn run_single_round(
         }
     }
 
-    let mut collect_pass = |run: &dyn Fn(&dyn Fn(&Replacement) -> bool, &mut HashSet<NodeId>) -> Vec<(Replacement, Vec<Option<ValueId>>)>| {
+    type CollectPassFn<'a> =
+        dyn Fn(&dyn Fn(&Replacement) -> bool, &mut HashSet<NodeId>) -> Vec<(Replacement, Vec<Option<ValueId>>)> + 'a;
+    let mut collect_pass = |run: &CollectPassFn<'_>| {
         let mut local_claimed = claimed.clone();
         let local_dag = RefCell::new(base_dag_snapshot.clone());
         let local_admit = |rep: &Replacement| -> bool {
@@ -1202,20 +1207,21 @@ where
         &memo_admit,
     );
 
-    if !current_committed.is_empty() && (options.fuse_products || options.fuse_row_hooks) {
-        if let Some(mut current_base_dag) = verify_composed_plan(graph, &base_index, &current_committed) {
-            let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
-            seen_states.insert(plan_state_key(&current_committed));
-            while let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag) {
-                let virt_index = GraphIndex::build(&mat.graph);
-                let empty_binds: HashSet<ValueId> = HashSet::new();
-                let dep_internal_for_anchor: RefCell<HashMap<NodeId, usize>> =
-                    RefCell::new(HashMap::new());
-                let prod_binds_for_anchor: RefCell<HashMap<NodeId, HashSet<ValueId>>> =
-                    RefCell::new(HashMap::new());
-                let pending_group_meta: RefCell<
-                    HashMap<RepStateKey, (Option<usize>, HashSet<ValueId>)>,
-                > = RefCell::new(HashMap::new());
+    type PendingGroupMeta = HashMap<RepStateKey, (Option<usize>, HashSet<ValueId>)>;
+    if !current_committed.is_empty()
+        && (options.fuse_products || options.fuse_row_hooks)
+        && let Some(mut current_base_dag) = verify_composed_plan(graph, &base_index, &current_committed)
+    {
+        let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
+        seen_states.insert(plan_state_key(&current_committed));
+        while let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag) {
+            let virt_index = GraphIndex::build(&mat.graph);
+            let empty_binds: HashSet<ValueId> = HashSet::new();
+            let dep_internal_for_anchor: RefCell<HashMap<NodeId, usize>> =
+                RefCell::new(HashMap::new());
+            let prod_binds_for_anchor: RefCell<HashMap<NodeId, HashSet<ValueId>>> =
+                RefCell::new(HashMap::new());
+            let pending_group_meta: RefCell<PendingGroupMeta> = RefCell::new(HashMap::new());
 
                 let lift_ok = |virt_rep: &Replacement, policy: InternalOperandPolicy| -> bool {
                     lift_replacement_to_base(
@@ -1403,7 +1409,6 @@ where
                 current_committed = candidate_next;
                 current_base_dag = next_dag;
             }
-        }
     }
 
     let mut replacements: Vec<Replacement> =
@@ -4909,12 +4914,12 @@ mod tests {
     #[test]
     fn rewrite_graph_with_highs_oracle_resolves_competing_cross_template_fusions() {
         // Real competing cross-template graph:
-        //   `rime.row_norm_fwd(X: [4096, 1024] bf16, W: [1024] bf16)` -> `Convert(bf16 -> f32)` ->
+        //   `rime.row_norm_fwd(X: [4096, 1024] bf16, W: [1024] bf16) -> F32` ->
         //   `Convert(f32 -> bf16)` -> `Op::Dot(B: [1024, 1024] bf16)`.
-        // Competing passes BOTH propose valid fusions overlapping on the norm/convert chain:
+        // Competing passes ALL propose valid fusions overlapping on the norm/convert/dot chain:
         //   - `row_hook_fusion` proposes fusing `Convert` into `row_norm_fwd` epilogue,
         //   - `product_fusion` proposes fusing `Convert` into `rime.gemm` prologue_a,
-        //   - `rms_split_fusion` proposes atomic split `{row_norm_fwd(stats_only), rime.gemm(prologue_a=rms_inv)}`
+        //   - `rms_split_fusion` proposes atomic split `{row_norm_fwd(emit_msq=true), rime.gemm(prologue_a=rms_inv)}`
         //     eliminating the entire `[4096, 1024]` intermediate DRAM write+read!
         // Both `HighsOracle` and the exact B&B fallback (`oracle = None`) must pick the globally
         // optimal split-norm + GEMM prologue composition identically.
@@ -4923,31 +4928,19 @@ mod tests {
         let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
         let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1024])]);
         let (_, b) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+        let norm_attrs = vec![
+            ("kind".into(), AttrVal::Str("rmsnorm".into())),
+            ("has_weight".into(), AttrVal::Bool(true)),
+            ("eps".into(), AttrVal::F64(1e-6)),
+        ];
         let (_, norm) = g.push_node(
-            Op::Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                    ("has_weight".into(), AttrVal::Bool(true)),
-                    ("eps".into(), AttrVal::F64(1e-6)),
-                ],
-            },
+            Op::Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs: norm_attrs },
             vec![x[0], w[0]],
-            vec![
-                Shape::new(Dtype::Bf16, [4096, 1024]),
-                Shape::new(Dtype::F32, [4096]),
-            ],
+            vec![Shape::new(Dtype::F32, [4096, 1024]), Shape::new(Dtype::F32, [4096])],
         );
-        let (_, cvt_f32) = g.push_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::F32, [4096, 1024])]);
-        let (_, cvt_bf16) = g.push_node(Op::Convert, vec![cvt_f32[0]], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
+        let (_, cvt_bf16) = g.push_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
         let (_, dot) = g.push_node(
-            Op::Dot(DotDims {
-                lhs_batch: vec![],
-                rhs_batch: vec![],
-                lhs_contract: vec![1],
-                rhs_contract: vec![0],
-            }),
+            Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
             vec![cvt_bf16[0], b[0]],
             vec![Shape::new(Dtype::Bf16, [4096, 1024])],
         );

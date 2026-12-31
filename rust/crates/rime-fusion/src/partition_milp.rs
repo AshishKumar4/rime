@@ -50,6 +50,11 @@ pub struct FusedRegionCandidate {
     /// Optional atomic group ID: all candidates sharing a group ID must be chosen all-or-none
     /// (e.g. split-norm producer + dependent GEMM prologue consumers).
     pub atomic_group: Option<u32>,
+    /// Optional explicit external operand values actually consumed by this candidate's lowered
+    /// replacement (`rep.operands`), overriding raw HLO `node.operands` for quotient-DAG edge
+    /// construction so partial-escape hook fusions (e.g. `row_norm_bwd` + `Convert/Mul` bypassing
+    /// an escaping `Reshape`) do not trigger false raw-HLO cycles.
+    pub external_operands: Option<Vec<ValueId>>,
     /// Optional composite [`Replacement`] payload for [`RegionKind::Template`] candidates.
     pub replacement: Option<Replacement>,
 }
@@ -76,6 +81,8 @@ struct EffectiveVar {
     candidate_indices: Vec<usize>,
     /// Sorted, deduplicated union of all covered original nodes (`nodes ∪ dead_views`).
     covered_nodes: Vec<NodeId>,
+    /// Optional explicit external operand values (set for single-candidate `Template` regions).
+    external_operands: Option<Vec<ValueId>>,
     /// Exact Kulisch sum of underlying candidate weights across `candidate_indices`.
     exact_weight: ExactSum,
     /// Single-rounded `f64` weight for the external MILP objective (`exact_weight.finish()`).
@@ -140,6 +147,8 @@ fn candidate_node_cover(graph: &Graph, cand: &FusedRegionCandidate) -> Option<Ve
 /// Precomputed directed data-flow graph + topological ranks over `graph`.
 struct GraphEdges {
     n_nodes: usize,
+    /// Producer node index for each `ValueId` in `graph.values`.
+    val_producer: Vec<Option<usize>>,
     /// Unique directed edges `(u, v)` (`u != v`) where node `v` consumes a value produced by `u`.
     edges: Vec<(usize, usize)>,
     /// Out-adjacency list indexed by node ID for fast local convexity checks.
@@ -191,6 +200,7 @@ impl GraphEdges {
         }
         Self {
             n_nodes,
+            val_producer,
             edges,
             out_adj,
             topo_rank,
@@ -273,15 +283,34 @@ fn check_contraction_acyclic(
     let n_comp = next_comp;
 
     // Build deduplicated quotient adjacency list and indegrees.
+    // For any super-node carrying explicit `external_operands` (`rep.operands`), its true incoming
+    // edges are strictly from the producers of those external operands (ignoring bypassed raw-HLO
+    // inputs such as an escaping `Reshape` that `rep` no longer reads).
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_comp];
     let mut indeg: Vec<u32> = vec![0; n_comp];
     let mut seen_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     for &(u, v) in &ge.edges {
         let cu = node_comp[u];
         let cv = node_comp[v];
+        if cv < n_super && vars[chosen[cv]].external_operands.is_some() {
+            continue;
+        }
         if cu != cv && seen_edges.insert((cu, cv)) {
             adj[cu].push(cv);
             indeg[cv] += 1;
+        }
+    }
+    for (k, &v_idx) in chosen.iter().enumerate() {
+        if let Some(ext_ops) = &vars[v_idx].external_operands {
+            for &val in ext_ops {
+                if let Some(Some(u)) = ge.val_producer.get(val.0 as usize) {
+                    let cu = node_comp[*u];
+                    if cu != k && seen_edges.insert((cu, k)) {
+                        adj[cu].push(k);
+                        indeg[k] += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -389,12 +418,18 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         let ev = EffectiveVar {
             candidate_indices: vec![idx],
             covered_nodes: cover,
+            external_operands: candidates[idx].external_operands.clone(),
             exact_weight,
             saved_seconds: exact_weight.finish(),
         };
-        // Prune non-convex single-region candidates locally in O(|interval|) so every variable
-        // in the MILP is individually acyclic and every lazy cut has cardinality >= 2.
-        if ge.is_subset_convex(&ev.covered_nodes) {
+        // Prune cyclic single-region candidates locally so every variable in the MILP is
+        // individually acyclic and every lazy cut has cardinality >= 2.
+        let single_acyclic = if ev.external_operands.is_some() {
+            check_contraction_acyclic(ge, std::slice::from_ref(&ev), &[0]).is_ok()
+        } else {
+            ge.is_subset_convex(&ev.covered_nodes)
+        };
+        if single_acyclic {
             vars.push(ev);
         }
     }
@@ -425,6 +460,7 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
             member_vars.push(EffectiveVar {
                 candidate_indices: vec![idx],
                 covered_nodes: cover,
+                external_operands: candidates[idx].external_operands.clone(),
                 exact_weight: m_exact,
                 saved_seconds: m_exact.finish(),
             });
@@ -434,10 +470,13 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
             continue;
         }
         // Check each member locally first, then verify joint multi-member acyclicity.
-        if !member_vars
-            .iter()
-            .all(|mv| ge.is_subset_convex(&mv.covered_nodes))
-        {
+        if !member_vars.iter().all(|mv| {
+            if mv.external_operands.is_some() {
+                check_contraction_acyclic(ge, std::slice::from_ref(mv), &[0]).is_ok()
+            } else {
+                ge.is_subset_convex(&mv.covered_nodes)
+            }
+        }) {
             continue;
         }
         if member_vars.len() > 1 {
@@ -449,6 +488,7 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         vars.push(EffectiveVar {
             candidate_indices: members,
             covered_nodes: combined_nodes.into_iter().map(NodeId).collect(),
+            external_operands: None,
             exact_weight: total_exact,
             saved_seconds: total_saved,
         });
@@ -483,6 +523,7 @@ fn check_selected_candidates_acyclic(
             expanded.push(EffectiveVar {
                 candidate_indices: vec![c_idx],
                 covered_nodes: set.into_iter().map(NodeId).collect(),
+                external_operands: cand.external_operands.clone(),
                 exact_weight: m_exact,
                 saved_seconds: cand.saved_seconds,
             });
@@ -907,6 +948,15 @@ fn solve_exact_bnb(
     let (root_active, root_cuts) =
         propagate_assignment(&all_vars, &initial_cuts, None, &initial_forbidden, &conflict_adj);
 
+    struct PivotExcludeFrame {
+        pivot: usize,
+        seed_val: ExactSum,
+        seed_sel: Vec<usize>,
+        active_exc: Vec<usize>,
+        cuts_exc: Vec<ActiveCut>,
+        min_lb: ExactSum,
+    }
+
     enum Frame {
         Solve {
             active: Vec<usize>,
@@ -916,14 +966,7 @@ fn solve_exact_bnb(
         SumComponents {
             count: usize,
         },
-        AddPivotThenExclude {
-            pivot: usize,
-            seed_val: ExactSum,
-            seed_sel: Vec<usize>,
-            active_exc: Vec<usize>,
-            cuts_exc: Vec<ActiveCut>,
-            min_lb: ExactSum,
-        },
+        AddPivotThenExclude(Box<PivotExcludeFrame>),
         MaxTwo,
     }
 
@@ -995,14 +1038,14 @@ fn solve_exact_bnb(
                     propagate_assignment(&active, &cuts, None, &[pivot], &conflict_adj);
 
                 let inc_lb = exact_minus_var(&eff_lb, candidates, &vars[pivot]);
-                frames.push(Frame::AddPivotThenExclude {
+                frames.push(Frame::AddPivotThenExclude(Box::new(PivotExcludeFrame {
                     pivot,
                     seed_val: gb.val,
                     seed_sel: gb.sel,
                     active_exc,
                     cuts_exc,
                     min_lb: eff_lb,
-                });
+                })));
                 frames.push(Frame::Solve {
                     active: active_inc,
                     cuts: cuts_inc,
@@ -1019,14 +1062,15 @@ fn solve_exact_bnb(
                 }
                 results.push((total_val, total_sel));
             }
-            Frame::AddPivotThenExclude {
-                pivot,
-                seed_val,
-                seed_sel,
-                active_exc,
-                cuts_exc,
-                min_lb,
-            } => {
+            Frame::AddPivotThenExclude(frame) => {
+                let PivotExcludeFrame {
+                    pivot,
+                    seed_val,
+                    seed_sel,
+                    active_exc,
+                    cuts_exc,
+                    min_lb,
+                } = *frame;
                 let (mut inc_total, mut sub_sel) = results.pop().unwrap();
                 inc_total.merge(&vars[pivot].exact_weight);
                 sub_sel.push(pivot);
@@ -1286,6 +1330,7 @@ mod tests {
                 dead_views: vec![],
                 saved_seconds: 10.0e-6,
                 atomic_group: None,
+                external_operands: None,
                 replacement: None,
             },
             FusedRegionCandidate {
@@ -1295,6 +1340,7 @@ mod tests {
                 dead_views: vec![],
                 saved_seconds: 7.0e-6,
                 atomic_group: None,
+                external_operands: None,
                 replacement: None,
             },
             FusedRegionCandidate {
@@ -1304,6 +1350,7 @@ mod tests {
                 dead_views: vec![],
                 saved_seconds: 7.0e-6,
                 atomic_group: None,
+                external_operands: None,
                 replacement: None,
             },
         ];
@@ -1333,6 +1380,7 @@ mod tests {
             dead_views: vec![],
             saved_seconds: 15.0e-6,
             atomic_group: None,
+            external_operands: None,
             replacement: None,
         });
         let rep_atomic = select_unified_fusion_regions(&g, &grouped, Some(highs), &[]);
@@ -1392,6 +1440,7 @@ mod tests {
                 dead_views: vec![],
                 saved_seconds: 5.0e-6,
                 atomic_group: None,
+                external_operands: None,
                 replacement: None,
             },
             FusedRegionCandidate {
@@ -1401,6 +1450,7 @@ mod tests {
                 dead_views: vec![],
                 saved_seconds: 9.0e-6,
                 atomic_group: None,
+                external_operands: None,
                 replacement: None,
             },
         ];
@@ -1417,21 +1467,25 @@ mod tests {
         assert_eq!(rep_bnb.cycle_cuts_added, 1);
     }
 
+    fn test_oracle_identity(solver_name: &'static str) -> Result<MilpSolverIdentity, MilpError> {
+        Ok(MilpSolverIdentity {
+            solver_name,
+            major: 0,
+            minor: 0,
+            patch: 0,
+            options: vec![],
+            defaults: vec![],
+            feasible_slack: 0.0,
+            checker_version: 1,
+        })
+    }
+
     #[test]
     fn untrusted_corrupted_oracle_proposal_is_rejected_and_exact_fallback_recovers() {
         struct LyingOracle;
         impl MilpOracle for LyingOracle {
             fn identity(&self, _: &[(String, MilpOptionValue)]) -> Result<MilpSolverIdentity, MilpError> {
-                Ok(MilpSolverIdentity {
-                    solver_name: "lying",
-                    major: 0,
-                    minor: 0,
-                    patch: 0,
-                    options: vec![],
-                    defaults: vec![],
-                    feasible_slack: 0.0,
-                    checker_version: 1,
-                })
+                test_oracle_identity("lying")
             }
             fn solve(&self, p: &MilpProblem, _: &[(String, MilpOptionValue)]) -> Result<MilpProposal, MilpError> {
                 // Illegally selects ALL overlapping variables = 1.0!
@@ -1452,6 +1506,7 @@ mod tests {
                 dead_views: vec![],
                 saved_seconds: 8.0e-6,
                 atomic_group: None,
+                external_operands: None,
                 replacement: None,
             },
             FusedRegionCandidate {
@@ -1461,6 +1516,7 @@ mod tests {
                 dead_views: vec![],
                 saved_seconds: 11.0e-6,
                 atomic_group: None,
+                external_operands: None,
                 replacement: None,
             },
         ];
@@ -1474,16 +1530,7 @@ mod tests {
         struct SuboptimalZeroOracle;
         impl MilpOracle for SuboptimalZeroOracle {
             fn identity(&self, _: &[(String, MilpOptionValue)]) -> Result<MilpSolverIdentity, MilpError> {
-                Ok(MilpSolverIdentity {
-                    solver_name: "subopt",
-                    major: 0,
-                    minor: 0,
-                    patch: 0,
-                    options: vec![],
-                    defaults: vec![],
-                    feasible_slack: 0.0,
-                    checker_version: 1,
-                })
+                test_oracle_identity("subopt")
             }
             fn solve(&self, p: &MilpProblem, _: &[(String, MilpOptionValue)]) -> Result<MilpProposal, MilpError> {
                 Ok(MilpProposal {
@@ -1500,6 +1547,29 @@ mod tests {
         );
         assert_eq!(rep_subopt.selected, vec![1]);
         assert!((rep_subopt.total_saved_seconds - 11.0e-6).abs() < 1e-12);
+
+        // Partial-escape non-convex contraction witness (`n1 -> n2 -> n3`, `nodes = [n1, n3]`):
+        // when `external_operands` bypasses `n2` (e.g. `row_norm_bwd` absorbing `Convert/Mul` while
+        // `Reshape` escapes), contraction is acyclic and MUST be selected; when `external_operands`
+        // actually reads `n2`'s output (or is `None`), the cycle `S -> n2 -> S` MUST be rejected!
+        let p_val = g.node(NodeId(0)).results[0];
+        let n2_val = g.node(NodeId(2)).results[0];
+        let bypass_cand = vec![FusedRegionCandidate {
+            id: 0,
+            kind: RegionKind::Template { composite_name: "rime.row_norm_bwd".into() },
+            nodes: vec![NodeId(1), NodeId(3)],
+            dead_views: vec![],
+            saved_seconds: 5.0e-6,
+            atomic_group: None,
+            external_operands: Some(vec![p_val]),
+            replacement: None,
+        }];
+        let rep_ok = select_unified_fusion_regions(&g, &bypass_cand, None, &[]);
+        assert_eq!(rep_ok.selected, vec![0], "partial-escape bypass candidate must be acyclic");
+        let mut cyc_cand = bypass_cand;
+        cyc_cand[0].external_operands = Some(vec![p_val, n2_val]);
+        let rep_cyc = select_unified_fusion_regions(&g, &cyc_cand, None, &[]);
+        assert!(rep_cyc.selected.is_empty(), "true cycle reading bypassed intermediate must be rejected");
     }
 
     #[test]
@@ -1514,64 +1584,26 @@ mod tests {
         // the exact global optimum (12 + 40 + 2e-15) instantaneously with zero node cap.
         let g = make_chain_graph(42);
         let mut cands: Vec<FusedRegionCandidate> = Vec::with_capacity(84);
-        cands.push(FusedRegionCandidate {
-            id: 0,
-            kind: RegionKind::Template { composite_name: "rime.gemm".into() },
-            nodes: vec![NodeId(1), NodeId(2)],
+        let make_cand = |id: usize, kind: RegionKind, nodes: Vec<NodeId>, saved_seconds: f64| FusedRegionCandidate {
+            id,
+            kind,
+            nodes,
             dead_views: vec![],
-            saved_seconds: 10.0,
+            saved_seconds,
             atomic_group: None,
+            external_operands: None,
             replacement: None,
-        });
-        cands.push(FusedRegionCandidate {
-            id: 1,
-            kind: RegionKind::TileLoop,
-            nodes: vec![NodeId(1)],
-            dead_views: vec![],
-            saved_seconds: 6.0,
-            atomic_group: None,
-            replacement: None,
-        });
-        cands.push(FusedRegionCandidate {
-            id: 2,
-            kind: RegionKind::TileLoop,
-            nodes: vec![NodeId(2)],
-            dead_views: vec![],
-            saved_seconds: 6.0,
-            atomic_group: None,
-            replacement: None,
-        });
+        };
+        cands.push(make_cand(0, RegionKind::Template { composite_name: "rime.gemm".into() }, vec![NodeId(1), NodeId(2)], 10.0));
+        cands.push(make_cand(1, RegionKind::TileLoop, vec![NodeId(1)], 6.0));
+        cands.push(make_cand(2, RegionKind::TileLoop, vec![NodeId(2)], 6.0));
         for k in 0..40u32 {
             let nid = NodeId(3 + k);
             let bonus = if k == 0 { 2e-15 } else { 0.0 };
-            cands.push(FusedRegionCandidate {
-                id: cands.len(),
-                kind: RegionKind::Template { composite_name: "rime.row_map".into() },
-                nodes: vec![nid],
-                dead_views: vec![],
-                saved_seconds: 1.0,
-                atomic_group: None,
-                replacement: None,
-            });
-            cands.push(FusedRegionCandidate {
-                id: cands.len(),
-                kind: RegionKind::TileLoop,
-                nodes: vec![nid],
-                dead_views: vec![],
-                saved_seconds: 1.0 + bonus,
-                atomic_group: None,
-                replacement: None,
-            });
+            cands.push(make_cand(cands.len(), RegionKind::Template { composite_name: "rime.row_map".into() }, vec![nid], 1.0));
+            cands.push(make_cand(cands.len(), RegionKind::TileLoop, vec![nid], 1.0 + bonus));
         }
-        cands.push(FusedRegionCandidate {
-            id: cands.len(),
-            kind: RegionKind::TileLoop,
-            nodes: (1..=42).map(NodeId).collect(),
-            dead_views: vec![],
-            saved_seconds: 0.5,
-            atomic_group: None,
-            replacement: None,
-        });
+        cands.push(make_cand(cands.len(), RegionKind::TileLoop, (1..=42).map(NodeId).collect(), 0.5));
 
         let highs = HighsOracle::global();
         let rep_highs = select_unified_fusion_regions(&g, &cands, Some(highs), &[]);
@@ -1592,16 +1624,7 @@ mod tests {
         struct NearTieLyingOracle;
         impl MilpOracle for NearTieLyingOracle {
             fn identity(&self, _: &[(String, MilpOptionValue)]) -> Result<MilpSolverIdentity, MilpError> {
-                Ok(MilpSolverIdentity {
-                    solver_name: "neartie",
-                    major: 0,
-                    minor: 0,
-                    patch: 0,
-                    options: vec![],
-                    defaults: vec![],
-                    feasible_slack: 0.0,
-                    checker_version: 1,
-                })
+                test_oracle_identity("neartie")
             }
             fn solve(&self, p: &MilpProblem, _: &[(String, MilpOptionValue)]) -> Result<MilpProposal, MilpError> {
                 let mut cols = vec![0.0; p.width];
@@ -1629,33 +1652,9 @@ mod tests {
         // weight 4.000000000000001 (sum rounds to 10.0 in f64, yet strictly > 10.0 in ExactSum).
         let g2 = make_chain_graph(2);
         let round_cands = vec![
-            FusedRegionCandidate {
-                id: 0,
-                kind: RegionKind::Template { composite_name: "rime.gemm".into() },
-                nodes: vec![NodeId(1), NodeId(2)],
-                dead_views: vec![],
-                saved_seconds: 10.0,
-                atomic_group: None,
-                replacement: None,
-            },
-            FusedRegionCandidate {
-                id: 1,
-                kind: RegionKind::TileLoop,
-                nodes: vec![NodeId(1)],
-                dead_views: vec![],
-                saved_seconds: 6.0,
-                atomic_group: None,
-                replacement: None,
-            },
-            FusedRegionCandidate {
-                id: 2,
-                kind: RegionKind::TileLoop,
-                nodes: vec![NodeId(2)],
-                dead_views: vec![],
-                saved_seconds: 4.000_000_000_000_001,
-                atomic_group: None,
-                replacement: None,
-            },
+            make_cand(0, RegionKind::Template { composite_name: "rime.gemm".into() }, vec![NodeId(1), NodeId(2)], 10.0),
+            make_cand(1, RegionKind::TileLoop, vec![NodeId(1)], 6.0),
+            make_cand(2, RegionKind::TileLoop, vec![NodeId(2)], 4.000_000_000_000_001),
         ];
         let rep_round = select_unified_fusion_regions(&g2, &round_cands, None, &[]);
         assert_eq!(
