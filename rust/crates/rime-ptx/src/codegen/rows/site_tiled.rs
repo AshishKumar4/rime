@@ -6,8 +6,8 @@
 use rime_facts::TargetSm;
 use rime_schedule::ir::LaunchVariant;
 use rime_schedule::tile_graph::{
-    RowGridConfig, RowInputLayout, RowOutputKind, RowProgramExtConfig, RowReduceMode,
-    RowReduceProgramExtConfig, TiledProgram, build_tiled_row_program_ext,
+    RowGridConfig, RowInputLayout, RowKernelBase, RowOutputKind, RowProgramExtConfig,
+    RowReduceMode, RowReduceProgramExtConfig, TiledProgram, build_tiled_row_program_ext,
     build_tiled_row_reduce_program_ext,
 };
 
@@ -187,13 +187,22 @@ fn build_l2_clip_tiled_program(
     );
     let min_cta = row_target_min_cta_per_sm(layout.threads, 0, 48, 1, facts).min(2);
     build_tiled_row_reduce_program_ext(RowReduceProgramExtConfig {
-        name: kernel_symbol("rime_rows_l2_clip", &spec_key),
-        variant: LaunchVariant::Main,
-        block_threads: layout.threads,
-        min_cta_per_sm: min_cta,
-        row_width_hint: spec.row_width_hint,
-        accurate: true,
-        uses_pdl: spec.uses_pdl,
+        base: RowKernelBase {
+            name: kernel_symbol("rime_rows_l2_clip", &spec_key),
+            variant: LaunchVariant::Main,
+            block_threads: layout.threads,
+            min_cta_per_sm: min_cta,
+            row_width_hint: spec.row_width_hint,
+            accurate: true,
+            uses_pdl: spec.uses_pdl,
+            grid_cfg: RowGridConfig {
+                sites: None,
+                sub_lanes: layout.sub_lanes,
+                persist_ctas: layout.persist_ctas,
+                register_resident: layout.fast_vec,
+            },
+            smem_bytes: 0,
+        },
         reduce: RowReduceMode::L2ClipNorm,
         pre_program: pre_prog.canonical(),
         pre_side_indices,
@@ -202,14 +211,7 @@ fn build_l2_clip_tiled_program(
         inputs,
         outputs: vec![(io_s, RowOutputKind::Row)],
         aux_sources: Vec::new(),
-        grid_cfg: RowGridConfig {
-            sites: None,
-            sub_lanes: layout.sub_lanes,
-            persist_ctas: layout.persist_ctas,
-            register_resident: layout.fast_vec,
-        },
         stage_cap_elems: 0,
-        smem_bytes: 0,
     })
     .map_err(|_| RowSpecError::InvalidChainConfig)
 }
@@ -276,7 +278,7 @@ fn site_u_raw_layouts(
     (u_layout, raw_layout)
 }
 
-fn derive_site_layout_common(
+struct SiteLayoutArgs {
     target_sm: TargetSm,
     out_dtype: ReductionIoDType,
     sites: u32,
@@ -287,15 +289,21 @@ fn derive_site_layout_common(
     uses_pdl: bool,
     threads_per_block: u32,
     smem_per_warp: u32,
+}
+
+fn derive_site_layout_common(
+    args: SiteLayoutArgs,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, bool, u32), RowSpecError> {
-    check_row_facts(target_sm, facts)?;
-    validate_site_spec(sites, raw_total_sites, raw_site_offset, raw_site_inner, uses_pdl, facts)?;
+    check_row_facts(args.target_sm, facts)?;
+    validate_site_spec(
+        args.sites, args.raw_total_sites, args.raw_site_offset, args.raw_site_inner, args.uses_pdl, facts,
+    )?;
     let (threads, vlen, fast_reg) =
-        derive_site_fast_reg_threads(out_dtype, row_width_hint, threads_per_block, facts)?;
+        derive_site_fast_reg_threads(args.out_dtype, args.row_width_hint, args.threads_per_block, facts)?;
     let warps = threads / 32;
-    let smem_bytes = if smem_per_warp > 0 && warps > 1 {
-        align_up(warps * smem_per_warp, 128)
+    let smem_bytes = if args.smem_per_warp > 0 && warps > 1 {
+        align_up(warps * args.smem_per_warp, 128)
     } else {
         0
     };
@@ -311,8 +319,13 @@ pub fn pair_rms_norm_layout(
     facts: NvidiaTargetFacts,
 ) -> Result<PairRmsNormLayout, RowSpecError> {
     let (threads, warps, smem_bytes, persist_ctas, fast_reg, vlen) = derive_site_layout_common(
-        spec.target_sm, spec.out_dtype, spec.sites, spec.raw_total_sites, spec.raw_site_offset,
-        spec.raw_site_inner, spec.row_width_hint, spec.uses_pdl, spec.threads_per_block, 8, facts,
+        SiteLayoutArgs {
+            target_sm: spec.target_sm, out_dtype: spec.out_dtype, sites: spec.sites,
+            raw_total_sites: spec.raw_total_sites, raw_site_offset: spec.raw_site_offset,
+            raw_site_inner: spec.raw_site_inner, row_width_hint: spec.row_width_hint,
+            uses_pdl: spec.uses_pdl, threads_per_block: spec.threads_per_block, smem_per_warp: 8,
+        },
+        facts,
     )?;
     Ok(PairRmsNormLayout { threads, warps, smem_bytes, persist_ctas, fast_reg, vlen })
 }
@@ -371,13 +384,22 @@ fn build_pair_rms_norm_tiled_program(
     );
     let min_cta = row_target_min_cta_per_sm(layout.threads, layout.smem_bytes, 48, 1, facts).min(2);
     build_tiled_row_reduce_program_ext(RowReduceProgramExtConfig {
-        name: kernel_symbol("rime_rows_pair_rms_norm", &spec_key),
-        variant: LaunchVariant::Main,
-        block_threads: layout.threads,
-        min_cta_per_sm: min_cta,
-        row_width_hint: spec.row_width_hint,
-        accurate: true,
-        uses_pdl: spec.uses_pdl,
+        base: RowKernelBase {
+            name: kernel_symbol("rime_rows_pair_rms_norm", &spec_key),
+            variant: LaunchVariant::Main,
+            block_threads: layout.threads,
+            min_cta_per_sm: min_cta,
+            row_width_hint: spec.row_width_hint,
+            accurate: true,
+            uses_pdl: spec.uses_pdl,
+            grid_cfg: RowGridConfig {
+                sites: Some(spec.sites),
+                sub_lanes: 0,
+                persist_ctas: layout.persist_ctas,
+                register_resident: layout.fast_reg,
+            },
+            smem_bytes: layout.smem_bytes,
+        },
         reduce: RowReduceMode::MultiRmsNormRuntime {
             count: 2,
             emit_first_sigma: spec.emit_sigma,
@@ -392,14 +414,7 @@ fn build_pair_rms_norm_tiled_program(
         ],
         outputs,
         aux_sources: Vec::new(),
-        grid_cfg: RowGridConfig {
-            sites: Some(spec.sites),
-            sub_lanes: 0,
-            persist_ctas: layout.persist_ctas,
-            register_resident: layout.fast_reg,
-        },
         stage_cap_elems: 0,
-        smem_bytes: layout.smem_bytes,
     })
     .map_err(|_| RowSpecError::InvalidChainConfig)
 }
@@ -463,9 +478,14 @@ pub fn cross_pass_blend_layout(
     facts: NvidiaTargetFacts,
 ) -> Result<CrossPassBlendLayout, RowSpecError> {
     let (threads, warps, smem_bytes, persist_ctas, fast_reg, vlen) = derive_site_layout_common(
-        spec.target_sm, spec.out_dtype, spec.sites, spec.raw_total_sites, spec.raw_site_offset,
-        spec.raw_site_inner, spec.row_width_hint, spec.uses_pdl, spec.threads_per_block,
-        if spec.has_norm { 4 } else { 0 }, facts,
+        SiteLayoutArgs {
+            target_sm: spec.target_sm, out_dtype: spec.out_dtype, sites: spec.sites,
+            raw_total_sites: spec.raw_total_sites, raw_site_offset: spec.raw_site_offset,
+            raw_site_inner: spec.raw_site_inner, row_width_hint: spec.row_width_hint,
+            uses_pdl: spec.uses_pdl, threads_per_block: spec.threads_per_block,
+            smem_per_warp: if spec.has_norm { 4 } else { 0 },
+        },
+        facts,
     )?;
     Ok(CrossPassBlendLayout { threads, warps, smem_bytes, persist_ctas, fast_reg, vlen })
 }
@@ -564,21 +584,25 @@ fn build_cross_pass_blend_tiled_program(
         register_resident: layout.fast_reg,
     };
 
+    let base = RowKernelBase {
+        name: kernel_name,
+        variant: LaunchVariant::Main,
+        block_threads: layout.threads,
+        min_cta_per_sm: min_cta,
+        row_width_hint: spec.row_width_hint,
+        accurate: false,
+        uses_pdl: spec.uses_pdl,
+        grid_cfg,
+        smem_bytes: if spec.has_norm { layout.smem_bytes } else { 0 },
+    };
+
     if !spec.has_norm {
         return build_tiled_row_program_ext(RowProgramExtConfig {
-            name: kernel_name,
-            variant: LaunchVariant::Main,
-            block_threads: layout.threads,
-            min_cta_per_sm: min_cta,
-            row_width_hint: spec.row_width_hint,
-            accurate: false,
-            uses_pdl: spec.uses_pdl,
+            base,
             program_canonical: blend_prog.canonical(),
             inputs,
             outputs: vec![(hook_dtype_to_scalar(out_h), RowOutputKind::Row)],
-            grid_cfg,
             extra_f32_scalars: 1,
-            smem_bytes: 0,
         })
         .map_err(|_| RowSpecError::InvalidChainConfig);
     }
@@ -609,13 +633,7 @@ fn build_cross_pass_blend_tiled_program(
     };
 
     build_tiled_row_reduce_program_ext(RowReduceProgramExtConfig {
-        name: kernel_name,
-        variant: LaunchVariant::Main,
-        block_threads: layout.threads,
-        min_cta_per_sm: min_cta,
-        row_width_hint: spec.row_width_hint,
-        accurate: false,
-        uses_pdl: spec.uses_pdl,
+        base,
         reduce: RowReduceMode::RmsNormRuntime,
         pre_program: blend_prog.canonical(),
         pre_side_indices,
@@ -624,9 +642,7 @@ fn build_cross_pass_blend_tiled_program(
         inputs,
         outputs: vec![(hook_dtype_to_scalar(out_h), RowOutputKind::Row)],
         aux_sources: Vec::new(),
-        grid_cfg,
         stage_cap_elems: 0,
-        smem_bytes: layout.smem_bytes,
     })
     .map_err(|_| RowSpecError::InvalidChainConfig)
 }

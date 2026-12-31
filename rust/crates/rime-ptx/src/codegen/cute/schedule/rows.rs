@@ -754,46 +754,58 @@ fn row_program_anchors(program: &Program) -> Result<(RowAnchor, RowAnchor), RowS
     Ok((row_anchor, col_anchor))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_explicit_row_plan(
-    mut params: Vec<PtxParam>,
-    mut param_roles: Vec<FormalParamRole>,
-    mut scalar_rules: Vec<ScalarParamRule>,
+struct ExplicitRowPlanSpec<'a> {
+    params: Vec<PtxParam>,
+    param_roles: Vec<FormalParamRole>,
+    scalar_rules: Vec<ScalarParamRule>,
     arg_specs: Vec<FormalBufferSpec>,
     ret_specs: Vec<FormalBufferSpec>,
     row_dim: u8,
-    f32_scalar_names: &[String],
+    f32_scalar_names: &'a [String],
     grid_cfg: RowGridConfig,
     threads: u32,
     min_cta_per_sm: u32,
     smem_bytes: u32,
     uses_pdl: bool,
     leg_dtype: ReductionIoDType,
+}
+
+fn finish_explicit_row_plan(
+    mut spec: ExplicitRowPlanSpec<'_>,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
-        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim + 1 },
+    spec.params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    spec.params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    spec.param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
+    spec.scalar_rules.extend([
+        ScalarParamRule::EqArgDim { arg: 0, dim: spec.row_dim },
+        ScalarParamRule::EqArgDim { arg: 0, dim: spec.row_dim + 1 },
     ]);
-    for name in f32_scalar_names {
-        params.push(PtxParam { name: name.clone(), kind: PtxParamKind::Scalar(PtxType::F32) });
-        param_roles.push(FormalParamRole::ScalarF32);
-        scalar_rules.push(ScalarParamRule::Any);
+    for name in spec.f32_scalar_names {
+        spec.params.push(PtxParam { name: name.clone(), kind: PtxParamKind::Scalar(PtxType::F32) });
+        spec.param_roles.push(FormalParamRole::ScalarF32);
+        spec.scalar_rules.push(ScalarParamRule::Any);
     }
-    check_param_budget(params.len())?;
+    check_param_budget(spec.params.len())?;
     let formal_abi = plain_row_abi(PlainRowAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads_per_block: threads,
-        grid_rules: row_grid_rules(grid_cfg, threads),
-        smem_bytes,
+        param_roles: spec.param_roles,
+        scalar_rules: spec.scalar_rules,
+        arg_specs: spec.arg_specs,
+        ret_specs: spec.ret_specs,
+        threads_per_block: spec.threads,
+        grid_rules: row_grid_rules(spec.grid_cfg, spec.threads),
+        smem_bytes: spec.smem_bytes,
     });
-    plan_row_kernel(facts.target_sm, leg_dtype, threads, min_cta_per_sm, uses_pdl, facts, params, formal_abi)
+    plan_row_kernel(
+        facts.target_sm,
+        spec.leg_dtype,
+        spec.threads,
+        spec.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        spec.params,
+        formal_abi,
+    )
 }
 
 fn plan_decoded_row_program(
@@ -833,19 +845,12 @@ fn plan_decoded_row_program(
         }
         let f32_names: Vec<String> = (0..dec.extra_f32_scalars).map(|s| format!("p_sc{s}")).collect();
         return finish_explicit_row_plan(
-            params,
-            param_roles,
-            scalar_rules,
-            arg_specs,
-            ret_specs,
-            row_dim,
-            &f32_names,
-            dec.grid_cfg,
-            dec.threads,
-            dec.min_cta_per_sm,
-            0,
-            dec.uses_pdl,
-            row_program_legalize_dtype(program),
+            ExplicitRowPlanSpec {
+                params, param_roles, scalar_rules, arg_specs, ret_specs, row_dim,
+                f32_scalar_names: &f32_names, grid_cfg: dec.grid_cfg, threads: dec.threads,
+                min_cta_per_sm: dec.min_cta_per_sm, smem_bytes: 0, uses_pdl: dec.uses_pdl,
+                leg_dtype: row_program_legalize_dtype(program),
+            },
             facts,
         );
     }
@@ -1917,19 +1922,12 @@ fn plan_decoded_row_reduce_program(
         || dec.outputs.iter().any(|&(d, _)| matches!(d, ReductionIoDType::Bf16));
     let leg_dtype = if any_bf16 { ReductionIoDType::Bf16 } else { dec.input_specs[0].0 };
     finish_explicit_row_plan(
-        params,
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        row_dim,
-        &f32_names,
-        dec.grid_cfg,
-        dec.threads,
-        dec.min_cta_per_sm,
-        dec.total_smem_bytes,
-        dec.uses_pdl,
-        leg_dtype,
+        ExplicitRowPlanSpec {
+            params, param_roles, scalar_rules, arg_specs, ret_specs, row_dim,
+            f32_scalar_names: &f32_names, grid_cfg: dec.grid_cfg, threads: dec.threads,
+            min_cta_per_sm: dec.min_cta_per_sm, smem_bytes: dec.total_smem_bytes,
+            uses_pdl: dec.uses_pdl, leg_dtype,
+        },
         facts,
     )
 }
@@ -2262,6 +2260,16 @@ fn emit_verified_row_reduce_program_kernel(
             }
         }
     };
+    let emit_rsqrt_mean = |body: &mut Vec<String>, sum_reg: &str, eps_bits: u32, accurate: bool| {
+        body.push(format!("mul.f32 %f_nrm0, {sum_reg}, %f_inv_cols;"));
+        body.push(format!("add.f32 %f_nrm0, %f_nrm0, 0f{eps_bits:08x};"));
+        if accurate {
+            body.push("sqrt.rn.f32 %f_nrm0, %f_nrm0;".into());
+            body.push("div.rn.f32 %f_inv_std0, 0f3f800000, %f_nrm0;".into());
+        } else {
+            body.push("rsqrt.approx.ftz.f32 %f_inv_std0, %f_nrm0;".into());
+        }
+    };
     let emit_reduce_post_scalar = |body: &mut Vec<String>, reduce: RowReduceMode, accurate: bool| match reduce {
         RowReduceMode::L2ClipNorm => {
             body.push("sqrt.rn.f32 %f_nrm0, %f_red0;".into());
@@ -2284,16 +2292,7 @@ fn emit_verified_row_reduce_program_kernel(
                 body.push(format!("div.rn.f32 %f_inv_std{k}, 0f3f800000, %f_nrm{k};"));
             }
         }
-        RowReduceMode::RmsNorm { eps_bits } => {
-            body.push("mul.f32 %f_nrm0, %f_red0, %f_inv_cols;".into());
-            body.push(format!("add.f32 %f_nrm0, %f_nrm0, 0f{eps_bits:08x};"));
-            if accurate {
-                body.push("sqrt.rn.f32 %f_nrm0, %f_nrm0;".into());
-                body.push("div.rn.f32 %f_inv_std0, 0f3f800000, %f_nrm0;".into());
-            } else {
-                body.push("rsqrt.approx.ftz.f32 %f_inv_std0, %f_nrm0;".into());
-            }
-        }
+        RowReduceMode::RmsNorm { eps_bits } => emit_rsqrt_mean(body, "%f_red0", eps_bits, accurate),
         RowReduceMode::Mean => {
             body.push("mul.f32 %f_red0, %f_red0, %f_inv_cols;".into());
         }
@@ -2407,6 +2406,18 @@ fn emit_verified_row_reduce_program_kernel(
         emit_store_vec_outs(body, &post_outs);
     };
 
+    let emit_fast_row_setup_and_pre = |body: &mut Vec<String>, c2: &mut bool, c4: &mut bool| {
+        emit_row_input_bases(body, &dec.input_specs, sites);
+        emit_row_output_bases(body, &dec.outputs, sites, false, vlen, c2, c4);
+        emit_hoist_pre_post(body, false, c2, c4);
+        if *c2 { body.push("shl.b64 %rd_coff2, %rd_c, 1;".into()); }
+        if *c4 { body.push("shl.b64 %rd_coff4, %rd_c, 2;".into()); }
+        if has_pre_held {
+            run_prog(body, &dec.pre_prog, &pre_side_refs, &[], "0", &|i| pre_held[i], &[], 0);
+        }
+        emit_eval_pre(body, vlen as usize, true, true);
+    };
+
     if subwarp_fast {
         // Mode A: zero-SMEM, zero-barrier cooperative subwarp single-pass register-resident path.
         let rows_per_cta = threads / sub_lanes;
@@ -2446,15 +2457,7 @@ fn emit_verified_row_reduce_program_kernel(
             body.push(format!("mov.f32 {}, 0f00000000;", vreg_name(0, e)));
         }
         body.push(format!("@!{act_pred} bra L_skip_ld;"));
-        emit_row_input_bases(&mut body, &dec.input_specs, sites);
-        emit_row_output_bases(&mut body, &dec.outputs, sites, false, vlen, &mut uses_coff2, &mut uses_coff4);
-        emit_hoist_pre_post(&mut body, false, &mut uses_coff2, &mut uses_coff4);
-        if uses_coff2 { body.push("shl.b64 %rd_coff2, %rd_c, 1;".into()); }
-        if uses_coff4 { body.push("shl.b64 %rd_coff4, %rd_c, 2;".into()); }
-        if has_pre_held {
-            run_prog(&mut body, &dec.pre_prog, &pre_side_refs, &[], "0", &|i| pre_held[i], &[], 0);
-        }
-        emit_eval_pre(&mut body, vlen as usize, true, true);
+        emit_fast_row_setup_and_pre(&mut body, &mut uses_coff2, &mut uses_coff4);
         for e in 0..vlen as usize {
             let vr = vreg_name(0, e);
             body.push(format!("fma.rn.f32 %f_acc0, {vr}, {vr}, %f_acc0;"));
@@ -2485,15 +2488,7 @@ fn emit_verified_row_reduce_program_kernel(
             body.push("L_row_loop:".into());
         }
         body.push("setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
-        emit_row_input_bases(&mut body, &dec.input_specs, sites);
-        emit_row_output_bases(&mut body, &dec.outputs, sites, false, vlen, &mut uses_coff2, &mut uses_coff4);
-        emit_hoist_pre_post(&mut body, false, &mut uses_coff2, &mut uses_coff4);
-        if uses_coff2 { body.push("shl.b64 %rd_coff2, %rd_c, 1;".into()); }
-        if uses_coff4 { body.push("shl.b64 %rd_coff4, %rd_c, 2;".into()); }
-        if has_pre_held {
-            run_prog(&mut body, &dec.pre_prog, &pre_side_refs, &[], "0", &|i| pre_held[i], &[], 0);
-        }
-        emit_eval_pre(&mut body, vlen as usize, true, true);
+        emit_fast_row_setup_and_pre(&mut body, &mut uses_coff2, &mut uses_coff4);
         for k in 0..acc_count {
             let v0 = vreg_name(k, 0);
             body.push(format!("mul.f32 %f_acc{k}, {v0}, {v0};"));
@@ -2519,9 +2514,9 @@ fn emit_verified_row_reduce_program_kernel(
         // Mode C: general vectorized + scalar-tail streaming (CTA-per-row or warp-per-row `sub_lanes == 32`).
         let loop_rows = persistent || wpr_stream;
         if wpr_stream {
-            body.push(format!("mul.lo.u32 %r_row, %ctaid.x, {warps}; add.u32 %r_row, %r_row, %r_warp;"));
+            body.push(format!("mov.u32 %r_row, %ctaid.x; mad.lo.u32 %r_row, %r_row, {warps}, %r_warp;"));
             if persistent {
-                body.push(format!("mul.lo.u32 %r_stride, %nctaid.x, {warps};"));
+                body.push(format!("mov.u32 %r_stride, %nctaid.x; mul.lo.u32 %r_stride, %r_stride, {warps};"));
             }
         } else {
             body.push("mov.u32 %r_row, %ctaid.x;".into());
@@ -2647,8 +2642,8 @@ fn emit_verified_row_reduce_program_kernel(
                         body.push("fma.rn.f32 %f_acc0, %f_nrm0, %f_nrm0, %f_acc0;".into());
                     }
                 });
-                emit_block_reduce_f32_batch(&mut body, &[("%f_acc0", "%f_red0")], ReduceOp::Sum, warps, 0, "ch_v", persistent);
-                emit_reduce_post_scalar(&mut body, RowReduceMode::RmsNorm { eps_bits }, dec.accurate);
+                emit_block_reduce_f32_batch(&mut body, &[("%f_acc0", "%f_sum")], ReduceOp::Sum, warps, 0, "ch_v", persistent);
+                emit_rsqrt_mean(&mut body, "%f_sum", eps_bits, dec.accurate);
             }
             RowReduceMode::Softmax => {
                 body.push("mov.f32 %f_acc0, 0f00000000;".into());
