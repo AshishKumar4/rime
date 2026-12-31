@@ -370,7 +370,7 @@ fn build_gemm_formal_abi(
     let bw_a_peers = plan::blackwell_a_mcast_peers_of(plan.family, cta_div, spec.cluster_ctas);
     let local_m = spec.tile_m / cta_div;
     let a_box_m = local_m / bw_a_peers;
-    let local_n = spec.tile_n / cta_div;
+    let b_box_n = plan::gemm_b_box_n(plan.family, cta_div, spec.tile_m, spec.tile_n, GemmEpilogue::Plain);
     let (param_roles, tma_expectations) = if uses_tma {
         (
             vec![
@@ -382,7 +382,7 @@ fn build_gemm_formal_abi(
             ],
             vec![
                 derive_expected_tma_spec(0, 2, a_box_m, spec.tile_k, spec.dtype, spec.swizzle)?,
-                derive_expected_tma_spec(1, 2, local_n, spec.tile_k, spec.dtype, spec.swizzle)?,
+                derive_expected_tma_spec(1, 2, b_box_n, spec.tile_k, spec.dtype, spec.swizzle)?,
             ],
         )
     } else {
@@ -23468,6 +23468,76 @@ mod tests {
                 }
             }
         }
+
+        // Public `emit_gemm_ptx` wide-N ABI & legalizer witnesses:
+        // - `256x384` binds 64-row B box and executes bit-exact; `256x512` binds 128-row B box.
+        // - `256x320` BF16 and `256x384` NvFp4 are rejected by the shared legalizer.
+        let mk_legacy = |sym: &str, dtype: MmaDType, tn: u32| GemmCodegenSpec {
+            symbol: sym.into(),
+            target_sm: TargetSm::Sm103a,
+            dtype,
+            tile_m: 256,
+            tile_n: tn,
+            tile_k: 64,
+            stages: 2,
+            cluster_ctas: 2,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: true,
+            uses_pdl: false,
+            swizzle: SwizzleMode::B128,
+        };
+        for (tn, want_b_box) in [(384u32, 64u32), (512, 128)] {
+            let lk = emit_gemm_ptx(&mk_legacy(&format!("legacy_wide_n_{tn}"), MmaDType::Bf16, tn)).unwrap();
+            assert_eq!(
+                lk.formal_abi.tma_expectations[1].box_dim[1],
+                want_b_box,
+                "legacy emit_gemm_ptx 256x{tn} must derive shared B TMA box rows"
+            );
+            if tn == 384 {
+                let (m, n, k) = (256usize, 384usize, 64usize);
+                let a: Vec<f32> = (0..m * k)
+                    .map(|i| r_bf16((((i / k) % 7 + (i % k) % 5 + 1) as f32) * 0.0625))
+                    .collect();
+                let b: Vec<f32> = (0..n * k)
+                    .map(|i| r_bf16((((i / k) % 11 + (i % k) % 3 + 1) as f32) * 0.0625))
+                    .collect();
+                let res = run_ptx_grid(
+                    &lk.ptx_text,
+                    [2, 1],
+                    lk.threads_per_block,
+                    lk.smem_bytes,
+                    &[
+                        ("tmap_a", tma_in_bound(&lk, 0, 0, m as u32, k as u32, 2)),
+                        ("tmap_b", tma_in_bound(&lk, 1, 1, n as u32, k as u32, 2)),
+                        ("p_out", ParamVal::Buf(2)),
+                        ("p_ktiles", ParamVal::U32(1)),
+                        ("p_ldo", ParamVal::U32(n as u32)),
+                    ],
+                    vec![bf16_bytes(&a), bf16_bytes(&b), vec![0x55u8; m * n * 4]],
+                );
+                let got_f32 = crate::codegen::machine::launch::read_f32s(&res.buffers[2]);
+                for r in (0..m).step_by(17) {
+                    for c in (0..n).step_by(19) {
+                        let want: f32 = (0..k).map(|kk| a[r * k + kk] * b[c * k + kk]).sum();
+                        assert_eq!(got_f32[r * n + c], want, "legacy 256x384 mismatch at ({r},{c})");
+                    }
+                }
+            }
+        }
+        assert!(
+            matches!(
+                emit_gemm_ptx(&mk_legacy("legacy_bad_320", MmaDType::Bf16, 320)),
+                Err(EmitError::Plan(GemmPlanError::Legalize(_)))
+            ),
+            "256x320 must be rejected by shared Blackwell wide-N legalizer"
+        );
+        assert!(
+            matches!(
+                emit_gemm_ptx(&mk_legacy("legacy_bad_fp4_384", MmaDType::NvFp4, 384)),
+                Err(EmitError::Plan(GemmPlanError::Legalize(_)))
+            ),
+            "256x384 NvFp4 must be rejected by shared Blackwell wide-N legalizer"
+        );
     }
 }
 

@@ -1574,11 +1574,17 @@ fn blackwell_dc_max_tile_n(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> u3
     }
 }
 
-fn blackwell_dc_tile_n_valid(tm: u32, tn: u32, raw_cg: u32, max_tn: u32) -> bool {
+fn blackwell_dc_tile_n_valid(
+    tm: u32,
+    tn: u32,
+    raw_cg: u32,
+    max_tn: u32,
+    dtype: MmaDType,
+) -> bool {
     if tn == 0 || tn > max_tn {
         return false;
     }
-    tn <= 256 || (tm == 256 && raw_cg == 2 && (tn == 384 || tn == 512))
+    tn <= 256 || crate::codegen::legalize::blackwell_wide_n_tile_valid(raw_cg == 2, tm, tn, dtype)
 }
 
 fn derive_blackwell_dc_tile_cluster(
@@ -1592,7 +1598,7 @@ fn derive_blackwell_dc_tile_cluster(
     // MXFP8/NVFP4 accumulate in TMEM and stage up to 8 B-scale columns (`tile_n <= 256`).
     let max_tn = blackwell_dc_max_tile_n(req, facts);
     let (tm, tn, raw_cg) = blackwell_select_raw_tile(req, facts);
-    if !blackwell_dc_tile_n_valid(tm, tn, raw_cg, max_tn) {
+    if !blackwell_dc_tile_n_valid(tm, tn, raw_cg, max_tn, req.dtype) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let min_2cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, true);
@@ -2076,6 +2082,32 @@ pub const fn gemm_local_m(
     if div == 0 { tile_m } else { tile_m / div }
 }
 
+/// Single source of truth for B's 2D TMA box rows (`N` extent per TMA copy), shared between
+/// Stage 4 (`derive_gemm_box_mn`) and legacy `emit_gemm_ptx` (`gemm/mod.rs::build_gemm_formal_abi`).
+pub const fn gemm_b_box_n(
+    family: NvidiaIsaFamily,
+    cta_group: u32,
+    tile_m: u32,
+    tile_n: u32,
+    epilogue: GemmEpilogue,
+) -> u32 {
+    let local_n = tile_n / cta_group;
+    if epilogue.is_gated_packed() {
+        match family {
+            NvidiaIsaFamily::BlackwellConsumerMmaTma => tile_n / 4,
+            _ => local_n / 2,
+        }
+    } else if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && cta_group == 2
+        && tile_m == 256
+        && tile_n > 256
+    {
+        if tile_n == 384 { 64 } else { 128 }
+    } else {
+        local_n
+    }
+}
+
 pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) -> (u32, u32) {
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
     let box_m = if hopper_mcast_2x1(&plan) {
@@ -2083,21 +2115,7 @@ pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) ->
     } else {
         plan.tile_m / cta_group
     };
-    let local_n = plan.tile_n / cta_group;
-    let box_n = if epilogue.is_gated_packed() {
-        match plan.family {
-            NvidiaIsaFamily::BlackwellConsumerMmaTma => plan.tile_n / 4,
-            _ => local_n / 2,
-        }
-    } else if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && cta_group == 2
-        && plan.tile_m == 256
-        && plan.tile_n > 256
-    {
-        if plan.tile_n == 384 { 64 } else { 128 }
-    } else {
-        local_n
-    };
+    let box_n = gemm_b_box_n(plan.family, cta_group, plan.tile_m, plan.tile_n, epilogue);
     (box_m, box_n)
 }
 
@@ -4448,9 +4466,12 @@ pub const fn is_blackwell_wide_n_2subtile(req: GemmPlanRequest, plan: GemmLaunch
         && matches!(req.kind, GemmKernelKind::Dense)
         && matches!(req.scale_mode, GemmScaleMode::None)
         && matches!(req.epilogue, GemmEpilogue::Plain)
-        && plan.uses_cta_group_2
-        && plan.tile_m == 256
-        && (plan.tile_n == 384 || plan.tile_n == 512)
+        && crate::codegen::legalize::blackwell_wide_n_tile_valid(
+            plan.uses_cta_group_2,
+            plan.tile_m,
+            plan.tile_n,
+            req.dtype,
+        )
         && plan.uses_tma
         && plan.b_uses_tma
 }

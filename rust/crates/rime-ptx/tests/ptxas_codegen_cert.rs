@@ -5265,14 +5265,14 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     &mut report,
                 );
             }
-            for (tag, m, n, k, tm, tn, b_kn) in [
-                ("gemm_2cta_wide_n_384_nk", 8256u32, 12288u32, 4096u32, 256u32, 384u32, false),
-                ("gemm_2cta_wide_n_384_kn", 8256, 12288, 4096, 256, 384, true),
-                ("gemm_2cta_wide_n_512_nk", 8192, 8192, 8192, 256, 512, false),
-                ("gemm_2cta_wide_n_512_kn", 8192, 8192, 8192, 256, 512, true),
-                ("gemm_2cta_swab_64x256_kn", 64, 4096, 4096, 64, 256, true),
+            for (tag, m, n, k, tm, tn, tk, b_kn, expect_swab) in [
+                ("gemm_2cta_wide_n_384_nk", 8256u32, 12288u32, 4096u32, 256u32, 384u32, 64u32, false, false),
+                ("gemm_2cta_wide_n_384_kn", 8256, 12288, 4096, 256, 384, 64, true, false),
+                ("gemm_2cta_wide_n_512_nk", 8192, 8192, 8192, 256, 512, 64, false, false),
+                ("gemm_2cta_wide_n_512_kn", 8192, 8192, 8192, 256, 512, 64, true, false),
+                ("gemm_2cta_swab_64x256_kn", 64, 12288, 4096, 64, 256, 0, true, true),
             ] {
-                let wk = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                let spec = Stage4GemmSpec {
                     target_sm: sm,
                     req: GemmPlanRequest {
                         m,
@@ -5282,7 +5282,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         persistent: true,
                         requested_tile_m: tm,
                         requested_tile_n: tn,
-                        requested_tile_k: 64,
+                        requested_tile_k: tk,
                         ..base_req
                     },
                     b_kn,
@@ -5290,8 +5290,26 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     epilogue_scales: GemmEpilogueScales::default(),
                     input_tiled_scales: false,
                     round_pre_act: false,
-                })
-                .unwrap();
+                };
+                let planned = plan_stage4_gemm_with_facts(spec, facts).unwrap();
+                let lp = planned.launch_plan.unwrap();
+                assert!(
+                    lp.uses_cta_group_2 && lp.tile_m == tm && lp.tile_n == tn,
+                    "{tag}: expected 2-CTA {tm}x{tn}, got {lp:?}"
+                );
+                if expect_swab {
+                    assert!(
+                        lp.cluster_ctas == 4
+                            && rime_ptx::codegen::gemm::plan::is_blackwell_dense_swapped_ab(spec.req, lp),
+                        "{tag}: expected 4x1 2-CTA swapped-AB, got {lp:?}"
+                    );
+                } else {
+                    assert!(
+                        rime_ptx::codegen::gemm::plan::is_blackwell_wide_n_2subtile(spec.req, lp),
+                        "{tag}: expected 2-subtile wide-N, got {lp:?}"
+                    );
+                }
+                let wk = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
                 check_clean_cubin(
                     tag,
                     &wk,
