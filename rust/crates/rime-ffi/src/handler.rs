@@ -2663,69 +2663,26 @@ mod tests {
             rets: ret_ptrs_ptr,
         };
 
-        // Valid buffer tags accepted.
-        let ok = unsafe {
-            validate_callframe_buffer_tables(
-                &mk_args(ok_arg_types.as_mut_ptr(), 1),
-                &mk_rets(ok_ret_types.as_mut_ptr(), 1),
-                1,
-                1,
-                1,
-                1,
-            )
+        let check = |arg_types: *mut i32, a_sz: i64, ret_types: *mut i32, r_sz: i64, ea: usize, er: usize| {
+            // SAFETY: pointers in `mk_args`/`mk_rets` stay valid for this call and non-null tag arrays have length 1.
+            unsafe {
+                validate_callframe_buffer_tables(
+                    &mk_args(arg_types, a_sz),
+                    &mk_rets(ret_types, r_sz),
+                    ea,
+                    ea,
+                    er,
+                    er,
+                )
+            }
         };
-        assert_eq!(ok, Ok((1, 1)));
 
-        // Null args.types rejected before dereferencing.
-        assert!(unsafe {
-            validate_callframe_buffer_tables(
-                &mk_args(ptr::null_mut(), 1),
-                &mk_rets(ok_ret_types.as_mut_ptr(), 1),
-                1,
-                1,
-                1,
-                1,
-            )
-        }
-        .is_err());
-
-        // Non-BUFFER arg tag rejected before casting args.args[0] to *const XLA_FFI_Buffer.
-        assert!(unsafe {
-            validate_callframe_buffer_tables(
-                &mk_args(bad_arg_types.as_mut_ptr(), 1),
-                &mk_rets(ok_ret_types.as_mut_ptr(), 1),
-                1,
-                1,
-                1,
-                1,
-            )
-        }
-        .is_err());
-
-        // Non-BUFFER ret tag rejected before casting rets.rets[0] to *const XLA_FFI_Buffer.
-        assert!(unsafe {
-            validate_callframe_buffer_tables(
-                &mk_args(ok_arg_types.as_mut_ptr(), 1),
-                &mk_rets(bad_ret_types.as_mut_ptr(), 1),
-                1,
-                1,
-                1,
-                1,
-            )
-        }
-        .is_err());
-
-        // Negative size rejected even when expected == 0.
-        assert!(unsafe {
-            validate_callframe_buffer_tables(
-                &mk_args(ptr::null_mut(), -1),
-                &mk_rets(ptr::null_mut(), 0),
-                0,
-                0,
-                0,
-                0,
-            )
-        }
-        .is_err());
+        // Valid buffer tags accepted.
+        assert_eq!(check(ok_arg_types.as_mut_ptr(), 1, ok_ret_types.as_mut_ptr(), 1, 1, 1), Ok((1, 1)));
+        // Null args.types, non-BUFFER arg/ret tags, and negative sizes rejected before casting buffers.
+        assert!(check(ptr::null_mut(), 1, ok_ret_types.as_mut_ptr(), 1, 1, 1).is_err());
+        assert!(check(bad_arg_types.as_mut_ptr(), 1, ok_ret_types.as_mut_ptr(), 1, 1, 1).is_err());
+        assert!(check(ok_arg_types.as_mut_ptr(), 1, bad_ret_types.as_mut_ptr(), 1, 1, 1).is_err());
+        assert!(check(ptr::null_mut(), -1, ptr::null_mut(), 0, 0, 0).is_err());
     }
 }
