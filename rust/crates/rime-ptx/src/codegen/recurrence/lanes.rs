@@ -327,6 +327,23 @@ pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: Re
     emit_lanes_widen(body, &TRANSFER, dsts, dtype);
 }
 
+/// Issues a 16-bit packed transfer of `count` elements (1, 2, 4, or 8) at `[%rd_ptr]` directly
+/// into `words` (two elements per `.b32` word, zeroed where `pred` does not hold).
+pub(super) fn emit_packed_lanes_fetch(body: &mut Vec<String>, words: &[&str], count: usize, pred: &str) {
+    let held = &words[..count.div_ceil(2)];
+    for word in held {
+        body.push(format!("mov.b32 {word}, 0;"));
+    }
+    match held {
+        [word] if count == 1 => {
+            body.push(format!("@{pred} ld.global.b16 %h0, [%rd_ptr];"));
+            body.push(format!("@{pred} mov.b32 {word}, {{%h0, %h0}};"));
+        }
+        [word] => body.push(format!("@{pred} ld.global.b32 {word}, [%rd_ptr];")),
+        _ => body.push(format!("@{pred} ld.global.v{}.b32 {{{}}}, [%rd_ptr];", held.len(), held.join(", "))),
+    }
+}
+
 /// Issues `emit_lanes_load`'s transfer without waiting on it: fp32 elements straight into `dsts`, 16-bit ones into
 /// `words` (two a word, zero where `pred` does not hold), which `emit_lanes_widen` turns into `dsts` where they are
 /// first read. Work issued between the two hides the transfer's latency; the words stay untouched until then.
@@ -361,18 +378,7 @@ pub(super) fn emit_lanes_fetch(
         }
         return;
     }
-    let held = &words[..dsts.len().div_ceil(2)];
-    for word in held {
-        body.push(format!("mov.b32 {word}, 0;"));
-    }
-    match held {
-        [word] if dsts.len() == 1 => {
-            body.push(format!("@{pred} ld.global.b16 %h0, [%rd_ptr];"));
-            body.push(format!("@{pred} mov.b32 {word}, {{%h0, %h0}};"));
-        }
-        [word] => body.push(format!("@{pred} ld.global.b32 {word}, [%rd_ptr];")),
-        _ => body.push(format!("@{pred} ld.global.v{}.b32 {{{}}}, [%rd_ptr];", held.len(), held.join(", "))),
-    }
+    emit_packed_lanes_fetch(body, words, dsts.len(), pred);
 }
 
 /// `dsts`, the fp32 values of the elements `emit_lanes_fetch` moved into `words`: a 16-bit word's two widened, an
