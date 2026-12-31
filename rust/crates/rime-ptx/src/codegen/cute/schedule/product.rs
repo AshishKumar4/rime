@@ -73,9 +73,15 @@ impl Matrix {
         Self { rows, row_bytes, swizzle, atom_bytes }
     }
 
+    /// Hardware TMA/WGMMA/`tcgen05` swizzle period alignment (`8 * swizzle_bytes`) so
+    /// `base_offset = 0` descriptors match tile-relative `pack()` addresses bit-for-bit.
     pub(super) const fn required_align(self) -> u32 {
-        let b = self.swizzle.bytes();
-        if b > 16 { b } else { 16 }
+        match self.swizzle {
+            SwizzleMode::None => 16,
+            SwizzleMode::B32 => 256,
+            SwizzleMode::B64 => 512,
+            SwizzleMode::B128 => 1024,
+        }
     }
 
     fn descriptor(self, mn_major: bool, tensor_memory: bool) -> u64 {

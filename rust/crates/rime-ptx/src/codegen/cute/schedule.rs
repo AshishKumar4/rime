@@ -1252,6 +1252,20 @@ pub fn lower_tiled_schedule(
 
     let mut smem = SmemStorage::new(128)
         .map_err(|e| ScheduleLowerError::Emit(format!("SmemStorage init failed: {e:?}")))?;
+    let align_smem_to = |smem: &mut SmemStorage, align: u32| -> Result<(), ScheduleLowerError> {
+        if align > 128 {
+            let cur = smem.bytes();
+            let rem = cur % align;
+            if rem != 0 {
+                let pad = align - rem;
+                smem.tile(1, pad, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+                    needed: u64::from(cur).saturating_add(u64::from(pad)),
+                    limit: caps.max_smem_bytes,
+                })?;
+            }
+        }
+        Ok(())
+    };
     let mut view_storage: BTreeMap<BufferId, ViewStorage> = BTreeMap::new();
     let (mut params, mut param_roles, mut scalar_rules) = (Vec::new(), Vec::new(), Vec::new());
     let (mut arg_specs, mut ret_specs, mut arg_starts, mut ret_starts) =
@@ -1342,6 +1356,9 @@ pub fn lower_tiled_schedule(
                 if products.elided_smem_views.contains(&view.id) {
                     view_storage.insert(view.id, ViewStorage::Smem { offset: 0, matrix: None });
                 } else {
+                    if let Some(&v_align) = products.matrix_aligns.get(&view.id) {
+                        align_smem_to(&mut smem, v_align)?;
+                    }
                     let bytes = u32::try_from(view.bytes()).map_err(|_| ScheduleLowerError::SmemOverflow {
                         needed: view.bytes(),
                         limit: caps.max_smem_bytes,
@@ -1511,6 +1528,11 @@ pub fn lower_tiled_schedule(
             needed: phys_bps_u64,
             limit: caps.max_smem_bytes,
         })?;
+        let r_align = u32::try_from(
+            ring_stage_align.get(&ring.id).copied().unwrap_or(16),
+        )
+        .unwrap_or(128);
+        align_smem_to(&mut smem, r_align)?;
         let off = smem
             .tile(ring.stages, bps.max(16), 1)
             .map_err(|_| ScheduleLowerError::SmemOverflow {
@@ -7429,13 +7451,13 @@ mod tests {
         use rime_schedule::tile_graph::{TileDimMap, build_tiled_gemm_program};
 
         // 1. Swizzled B128/B64 + Fused in-place K-loop + vectorized x32 TMEM drain + v4 stores.
-        for (target, k_total, tile_k, expect_swz) in [
-            (TargetSm::Sm103a, 128u64, 64u32, "0x70"),
-            (TargetSm::Sm90a, 64u64, 32u32, "0x30"),
+        for (target, k_total, tile_k, threads, expect_swz) in [
+            (TargetSm::Sm103a, 128u64, 64u32, 128u32, "0x70"),
+            (TargetSm::Sm90a, 64u64, 32u32, 256u32, "0x30"),
         ] {
             let prog = build_tiled_gemm_program(
                 "fused_swiz_gemm", (128, 64, k_total), (128, 64, tile_k),
-                ScalarDType::Bf16, MemorySpace::Smem, 128, GridRemap::Identity, 1,
+                ScalarDType::Bf16, MemorySpace::Smem, threads, GridRemap::Identity, 1,
             ).unwrap();
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
@@ -7450,7 +7472,7 @@ mod tests {
             let a: Vec<f32> = (0..128 * kt).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let b: Vec<f32> = (0..kt * 64).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
-                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], threads,
                 lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
                 vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; 128 * 64 * 4]],
             ).unwrap();
