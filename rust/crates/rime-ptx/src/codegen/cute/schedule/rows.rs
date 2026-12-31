@@ -125,6 +125,8 @@ fn decode_single_elem_op(
     if prog.schedule.ops.len() != 1
         || prog.grid_remap != GridRemap::Identity
         || prog.schedule.grid != [1, 1, 1]
+        || prog.schedule.block[1] != 1
+        || prog.schedule.block[2] != 1
         || !prog.tile_maps.is_empty()
     {
         return Err(RowSpecError::InvalidChainConfig);
@@ -135,6 +137,26 @@ fn decode_single_elem_op(
         return Err(RowSpecError::InvalidChainConfig);
     };
     Ok((inputs.as_slice(), *output))
+}
+
+fn validate_row_min_cta(
+    threads: u32,
+    smem_bytes: u32,
+    min_cta_per_sm: u32,
+    facts: NvidiaTargetFacts,
+) -> Result<u32, RowSpecError> {
+    if min_cta_per_sm == 0 {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    if u64::from(threads) * u64::from(min_cta_per_sm) > u64::from(facts.resident_threads) {
+        return Err(RowSpecError::ThreadsExceedHardwareLimit);
+    }
+    if min_cta_per_sm > 1
+        && u64::from(smem_bytes) * u64::from(min_cta_per_sm) > u64::from(facts.max_smem_bytes)
+    {
+        return Err(RowSpecError::SmemBudgetInsufficient);
+    }
+    Ok(min_cta_per_sm)
 }
 
 fn count_gmem_views(prog: &TiledProgram) -> usize {
@@ -279,6 +301,7 @@ fn decode_row_program(
     let warps = threads / 32;
     let want_smem = row_map_smem_bytes(total_rowsums, warps, facts.max_smem_bytes)?;
     check_row_scratch_view(prog, want_smem)?;
+    let min_cta_per_sm = validate_row_min_cta(threads, want_smem, *min_cta_per_sm, facts)?;
     let live_regs = ROW_CONTROL_REGISTERS + 16 + u32::try_from(total_rowsums).unwrap_or(255);
     if live_regs > facts.thread_registers {
         return Err(RowSpecError::InvalidChainConfig);
@@ -289,7 +312,7 @@ fn decode_row_program(
         total_rowsums,
         threads,
         warps,
-        min_cta_per_sm: (*min_cta_per_sm).max(1),
+        min_cta_per_sm,
         accurate: *accurate,
         uses_pdl: *uses_pdl,
     })
@@ -462,11 +485,6 @@ fn plan_decoded_row_program(
         }
     };
     let smem_bytes = row_map_smem_bytes(dec.total_rowsums, dec.warps, facts.max_smem_bytes)?;
-    let min_cta_per_sm = if smem_bytes <= facts.max_smem_bytes / 2 {
-        dec.min_cta_per_sm
-    } else {
-        1
-    };
     let mut formal_abi = plain_row_abi(PlainRowAbi {
         param_roles,
         scalar_rules,
@@ -481,7 +499,7 @@ fn plan_decoded_row_program(
         facts.target_sm,
         row_program_legalize_dtype(program),
         dec.threads,
-        min_cta_per_sm,
+        dec.min_cta_per_sm,
         dec.uses_pdl,
         facts,
         params,
@@ -1159,6 +1177,7 @@ fn decode_row_reduce_program(
     }
     check_row_scratch_view(prog, total_smem_bytes)?;
     check_param_budget(op_inputs.len() + out_views.len() + 2)?;
+    let min_cta_per_sm = validate_row_min_cta(threads, total_smem_bytes, *min_cta_per_sm, facts)?;
 
     Ok(DecodedRowReduceProgram {
         pre_prog,
@@ -1171,7 +1190,7 @@ fn decode_row_reduce_program(
         aux_sources: aux_sources.clone(),
         threads,
         warps,
-        min_cta_per_sm: (*min_cta_per_sm).max(1),
+        min_cta_per_sm,
         reduce_scratch_bytes,
         stage_cap_elems: *stage_cap_elems,
         total_smem_bytes,
@@ -1232,11 +1251,6 @@ fn plan_decoded_row_reduce_program(
     ]);
     check_param_budget(params.len())?;
 
-    let min_cta_per_sm = if dec.total_smem_bytes <= facts.max_smem_bytes / 2 {
-        dec.min_cta_per_sm
-    } else {
-        1
-    };
     let formal_abi = plain_row_abi(PlainRowAbi {
         param_roles,
         scalar_rules,
@@ -1254,7 +1268,7 @@ fn plan_decoded_row_reduce_program(
         facts.target_sm,
         dec.input_specs[0].0,
         dec.threads,
-        min_cta_per_sm,
+        dec.min_cta_per_sm,
         dec.uses_pdl,
         facts,
         params,
@@ -2153,13 +2167,29 @@ mod tests {
                     b.output(h, Dtype::Bf16).unwrap();
                     b.finish().unwrap()
                 };
-                let mut bad_kind = tiled;
+                let mut bad_kind = tiled.clone();
                 if let Some(TileOpAttachment::RowReduceProgram { pre_program, .. }) =
                     bad_kind.op_attachments.get_mut(&0)
                 {
                     *pre_program = bad_kind_pre.canonical();
                 }
                 assert!(NvidiaPtxLowerer.lower_tiled(&bad_kind, &TargetSm::Sm103a).is_err());
+
+                // Reject 2-D block `[32, 2, 1]` instead of silently truncating to `block[0]`,
+                // and reject an explicit `min_cta_per_sm` that exceeds SMEM capacity.
+                let mut bad_block = tiled.clone();
+                bad_block.schedule.block = [32, 2, 1];
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_block, &TargetSm::Sm103a).is_err());
+
+                let mut bad_cta = tiled;
+                if let Some(TileOpAttachment::RowReduceProgram { stage_cap_elems, min_cta_per_sm, .. }) =
+                    bad_cta.op_attachments.get_mut(&0)
+                {
+                    *stage_cap_elems = 32_768; // 131,072 B + 128 B > max_smem_bytes / 2
+                    *min_cta_per_sm = 2;
+                }
+                bad_cta.schedule.views.last_mut().unwrap().shape = vec![(131_072 + 128) / 4];
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_cta, &TargetSm::Sm103a).is_err());
             }
         }
     }
