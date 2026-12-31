@@ -437,6 +437,49 @@ pub(crate) fn emit_gmm_tma_atoms(
     }
 }
 
+/// Shared local (non-cluster) `emit_gmm_tma_atoms` wrapper for Hopper (`build_gmm_hopper`) and
+/// Ampere/SM120 (`build_gmm_mma_sync`).
+#[allow(clippy::too_many_arguments)]
+fn emit_local_gmm_tma_atoms(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    swizzle: SwizzleMode,
+    tile: (u32, u32, u32),
+    loads: (bool, bool),
+    sbase: &str,
+    gw: &str,
+    b_parts: u8,
+    bar: &str,
+    a_bytes: u32,
+    swiglu_b_segments: u32,
+    b_kn_swz: Option<SwizzleMode>,
+) {
+    emit_gmm_tma_atoms(
+        body,
+        dtype,
+        swizzle,
+        tile.2,
+        tile.0,
+        tile.1,
+        loads,
+        sbase,
+        "%r_bbase",
+        "%r_kcoord",
+        "%r_arow",
+        "%r_bcol",
+        gw,
+        "%rd_tmap_a",
+        "%rd_tmap_w",
+        tma_up(b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
+        bar,
+        a_bytes,
+        swiglu_b_segments,
+        b_kn_swz,
+        TmaLoadCluster::Local,
+        None,
+    );
+}
+
 /// Builds common `.param` list and `FormalKernelAbi` for Stage 4 MoE `GroupedGmm`.
 fn build_gmm_abi_and_params(
     spec: GroupedGemmSpec,
@@ -1423,29 +1466,19 @@ fn build_gmm_hopper(
     // A stage's TMA loads of its K step into the slot at `sbase`, completing the transactions on the barrier in `bar`.
     let load_tma = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
         body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {tma_k_step};"));
-        emit_gmm_tma_atoms(
+        emit_local_gmm_tma_atoms(
             body,
             req.dtype,
             plan.swizzle,
-            tile_k,
-            tile_m,
-            tile_n,
+            (tile_m, tile_n, tile_k),
             (a_uses_tma, b_uses_tma),
             sbase,
-            "%r_bbase",
-            "%r_kcoord",
-            "%r_arow",
-            "%r_bcol",
             gw,
-            "%rd_tmap_a",
-            "%rd_tmap_w",
-            tma_up(spec.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
+            spec.b_parts,
             bar,
             a_bytes,
             if is_gated { 2 } else { 0 },
             b_kn_swz,
-            TmaLoadCluster::Local,
-            None,
         );
     };
     // A staged operand's rows come through raw slots beside the stages: the fetching lanes fill them (lane 0 having
@@ -2940,28 +2973,18 @@ fn build_gmm_mma_sync(
         };
         let load_tma = |body: &mut Vec<String>, kidx: &str, psbase: &str, pbar: &str| {
             body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {tma_k_step};"));
-            emit_gmm_tma_atoms(
+            emit_local_gmm_tma_atoms(
                 body,
                 req.dtype,
                 plan.swizzle,
-                tile_k,
-                tile_m,
-                tile_n,
+                (tile_m, tile_n, tile_k),
                 (a_uses_tma, w_uses_tma),
                 psbase,
-                "%r_bbase",
-                "%r_kcoord",
-                "%r_arow",
-                "%r_bcol",
                 gw,
-                "%rd_tmap_a",
-                "%rd_tmap_w",
-                tma_up(spec.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
+                spec.b_parts,
                 pbar,
                 a_region,
                 if is_gated { 4 } else { 0 },
-                None,
-                TmaLoadCluster::Local,
                 None,
             );
         };

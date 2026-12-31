@@ -5234,15 +5234,25 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 requested_tile_k: 64,
                 ..base_req
             };
-            for (tag, epilogue, n, b_kn, b_parts, hook, k_parted) in [
-                ("gmm_kn_plain_bf16_ep128", GemmEpilogue::Plain, 2048u32, true, 1u8, None, false),
-                ("gmm_swiglu_3out_kept_smem", GemmEpilogue::SwigluPacked, 1024u32, false, 2u8, Some(&swiglu_keep), false),
-                ("gmm_k_parted_bf16", GemmEpilogue::Plain, 2048u32, false, 1u8, None, true),
+            for (tag, epilogue, n, b_kn, b_parts, hook, k_parted, gather, req_tk) in [
+                ("gmm_kn_plain_bf16_ep128", GemmEpilogue::Plain, 2048u32, true, 1u8, None, false, GemmGatherMode::None, 64u32),
+                ("gmm_swiglu_3out_kept_smem", GemmEpilogue::SwigluPacked, 1024u32, false, 2u8, Some(&swiglu_keep), false, GemmGatherMode::None, 64),
+                ("gmm_k_parted_bf16", GemmEpilogue::Plain, 2048u32, false, 1u8, None, true, GemmGatherMode::None, 64),
+                ("gmm_gath_gather4_tk64", GemmEpilogue::Plain, 2048u32, true, 1u8, None, false, GemmGatherMode::GatheredRows, 64),
+                ("gmm_gath_b128_tk256", GemmEpilogue::Plain, 128u32, true, 1u8, None, false, GemmGatherMode::GatheredRows, 256),
             ] {
                 let gmm_k = emit_grouped_gmm_ptx_called(
                     GroupedGemmSpec {
                         target_sm: sm,
-                        req: GemmPlanRequest { epilogue, n, ..gmm_256_req },
+                        req: GemmPlanRequest {
+                            epilogue,
+                            n,
+                            gather_mode: gather,
+                            requested_tile_m: if req_tk == 256 { 128 } else { 256 },
+                            requested_tile_n: if req_tk == 256 { 128 } else { 256 },
+                            requested_tile_k: req_tk,
+                            ..gmm_256_req
+                        },
                         b_kn,
                         b_parts,
                         epilogue_scales: GemmEpilogueScales::default(),

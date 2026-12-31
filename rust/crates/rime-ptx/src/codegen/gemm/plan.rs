@@ -898,11 +898,33 @@ pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered
     tgmm_mn_rows(req) && gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128).is_some()
 }
 
-/// Whether Blackwell `GroupedGmm` (`GatheredRows`) loads A via hardware `TMA gather4`.
-/// Disabled on B200/B300 because single-lane `tile::gather4` serializes scattered loads 36-48%
-/// slower than 64-thread parallel `cp.async.cg` B128 staging.
-pub fn blackwell_gmm_a_gather4(_req: GemmPlanRequest, _plan: GemmLaunchPlan) -> bool {
-    false
+/// Whether Blackwell `GroupedGmm` (`GatheredRows`) loads A via hardware `TMA gather4`
+/// (`box_dim = [atom_elems, 1]`, eliminating `L_ROLE_AUX` + `fence.proxy.async` and unlocking
+/// `.cta_group::2` direct TMA arrival).
+///
+/// Enabled whenever `gather4` fits in `<= 2` TMA atoms per K-step (`row_bytes <= 2 * atom_bytes`,
+/// where overlapped 4-quartet issue hides SMEM index latency and beats software B128 `cp.async`
+/// staging on B300) or when `B128` parallel staging is ineligible. Above 2 atoms per quartet
+/// (e.g. `tile_k >= 192` BF16), parallel B128 `cp.async.cg` staging avoids serializing 3-4x as
+/// many single-lane `UTMALDG.GATHER4` instructions per quartet.
+pub fn blackwell_gmm_a_gather4(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
+    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let local_m = plan.tile_m / cta_div;
+    let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
+    let atom_bytes = crate::codegen::tma::tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
+    let b128_copy_eligible = matches!(plan.swizzle, SwizzleMode::B128)
+        && row_bytes > 0
+        && row_bytes.is_multiple_of(128)
+        && local_m.is_multiple_of(8);
+    let num_atoms = row_bytes.checked_div(atom_bytes.max(1)).unwrap_or(0);
+    matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && req.kind == GemmKernelKind::GroupedGmm
+        && matches!(req.gather_mode, GemmGatherMode::GatheredRows)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && local_m.is_multiple_of(4)
+        && atom_bytes >= 32
+        && (num_atoms <= 2 || !b128_copy_eligible)
 }
 
 /// Whether a 2-CTA Blackwell `tcgen05` Dense or `GroupedGmm` ring uses direct

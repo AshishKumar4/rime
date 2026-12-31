@@ -31,7 +31,7 @@ use crate::codegen::gemm::epilogue::{
     emit_slot_release, emit_stage_block_scales_to_smem, emit_stage_cached_gathered_rows,
     emit_stage_cached_gathered_rows_b128, emit_step_scale_column, emit_step_scale_row, emit_tgmm_smem_mask_k_bounds,
     emit_thread_block_quantize_store, emit_tma_gather4_atoms, emit_tma_kn_b_atoms,
-    emit_tmem_barrier, epilogue_side_elem_bytes, gather4_registers, step_scale_registers,
+    emit_tmem_barrier, epilogue_side_elem_bytes, gather4_registers, GatheredStageSpec, step_scale_registers,
     step_scale_row, tcgen05_kind_for, tcgen05_sfb_panel_chunks, tcgen05_tiled_mma,
 };
 use crate::codegen::gemm::grouped::{
@@ -5955,33 +5955,28 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if a_copied {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            if a_copied_b128 {
-                emit_stage_cached_gathered_rows_b128(
-                    &mut body,
-                    req.dtype,
-                    (local_m, plan.tile_k),
-                    aux_threads,
-                    "%r_sbase",
-                    "%rd_a",
-                    ("%r_kbytes", "%r_koff"),
-                    ("%r_gathered", "%r_a_bytes"),
-                    "%p_a_whole",
-                    "WSA",
-                );
+            let stage_fn = if a_copied_b128 {
+                emit_stage_cached_gathered_rows_b128
             } else {
-                emit_stage_cached_gathered_rows(
-                    &mut body,
-                    req.dtype,
-                    (local_m, plan.tile_k),
-                    aux_threads,
-                    "%r_sbase",
-                    "%rd_a",
-                    ("%r_kbytes", "%r_koff"),
-                    ("%r_gathered", "%r_a_bytes"),
-                    "%p_a_whole",
-                    "WSA",
-                );
-            }
+                emit_stage_cached_gathered_rows
+            };
+            stage_fn(
+                &mut body,
+                GatheredStageSpec {
+                    dtype: req.dtype,
+                    tile_rows: local_m,
+                    tile_k: plan.tile_k,
+                    threads: aux_threads,
+                    sbase: "%r_sbase",
+                    gptr: "%rd_a",
+                    k_bytes: "%r_kbytes",
+                    k_off: "%r_koff",
+                    rows: "%r_gathered",
+                    valid_bytes: "%r_a_bytes",
+                    aligned: "%p_a_whole",
+                    tag: "WSA",
+                },
+            );
         }
         if !staging.is_empty() {
             let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
