@@ -4481,6 +4481,44 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     &scratch,
                     &mut report,
                 );
+                let unaligned_k_tgmm = emit_grouped_tgmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedTgmm,
+                            dtype: MmaDType::Bf16,
+                            output_dtype: GemmOutputDType::F32,
+                            epilogue: GemmEpilogue::Plain,
+                            gather_mode: GemmGatherMode::None,
+                            m: 65536,
+                            n: 8192,
+                            k: 260,
+                            groups: 1,
+                            persistent: true,
+                            requested_tile_m: 256,
+                            requested_tile_n: 128,
+                            requested_tile_k: 64,
+                            ..base_req
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                    Hooks::default(),
+                )
+                .unwrap();
+                check_clean_cubin(
+                    "gemm_s4_tgmm_2cta_unaligned_k260_bf16",
+                    &unaligned_k_tgmm,
+                    sm,
+                    &unaligned_k_tgmm.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
             }
         }
 

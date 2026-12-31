@@ -1773,8 +1773,11 @@ mod tests {
             (TargetSm::Sm100a, 128usize, 12usize, GemmGatherMode::None, 1u32, "_mnb"),
             (TargetSm::Sm100a, 128, 10, GemmGatherMode::None, 1, "_mnb"),
             (TargetSm::Sm100a, 128, 260, GemmGatherMode::None, 2, "_mnb"),
+            (TargetSm::Sm103a, 256, 260, GemmGatherMode::None, 1, "_mnb"),
             (TargetSm::Sm100a, 100, 64, GemmGatherMode::None, 2, "_mna"),
             (TargetSm::Sm100a, 128, 64, GemmGatherMode::GatheredSteps, 1, "_mn"),
+            (TargetSm::Sm103a, 128, 68, GemmGatherMode::GatheredSteps, 1, "_mnb"),
+            (TargetSm::Sm103a, 128, 68, GemmGatherMode::GatheredRows, 1, "_mnb"),
             (TargetSm::Sm100a, 256, 128, GemmGatherMode::GatheredSteps, 2, "_mn"),
             (TargetSm::Sm100a, 128, 64, GemmGatherMode::GatheredBoth, 1, "_mn"),
             (TargetSm::Sm90a, 128, 12, GemmGatherMode::None, 1, "_mnb"),
@@ -1853,13 +1856,13 @@ mod tests {
             let out = read_f32s(&res.buffers[3]);
             for g in 0..groups {
                 let (t0, t1) = (offsets[g] as usize, offsets[g + 1] as usize);
-                for r in (0..n).step_by(3) {
+                for r in 0..n {
                     for c in 0..k {
-                        let want: f64 = (t0..t1)
-                            .filter_map(|t| Some(f64::from(dy[a_row(t)? * n + r]) * f64::from(x[x_row(t)? * k + c])))
+                        let want: f32 = (t0..t1)
+                            .filter_map(|t| Some(dy[a_row(t)? * n + r] * x[x_row(t)? * k + c]))
                             .sum();
-                        let got = f64::from(out[(g * n + r) * k + c]);
-                        assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{case} g={g} ({r},{c}): {got} != {want}");
+                        let got = out[(g * n + r) * k + c];
+                        assert!(!got.is_nan() && got == want, "{case} g={g} ({r},{c}): {got} != {want}");
                     }
                 }
             }
