@@ -321,3 +321,33 @@ pub fn emit_tcgen05_cp_32x128b(
         "tcgen05.cp.cta_group::{cta_group}.32x128b.warpx4 [{tmem_col_reg}], {smem_desc_reg};"
     ));
 }
+
+/// Swizzled intra-row byte offset for a 32-row warp-local FP32 staging tile (`row_bytes % 128 == 0`,
+/// `col_bytes % 16 == 0`). XORing bit 7 (`128B` chunk parity) into bit 4 (`16B` bank-group LSB)
+/// makes both 1-row/lane `st.shared.v4.f32` writes and 8-col/lane (`32B` stride) `ld.shared.v4.f32`
+/// reads strictly bank-conflict-free across `D ∈ {64, 128, 192, 256}` with zero padding bytes.
+#[inline]
+pub const fn warp_transpose_f32_col_swz(col_bytes: u32) -> u32 {
+    col_bytes ^ (((col_bytes >> 7) & 1) << 4)
+}
+
+/// Emits the relative SMEM byte offset `dst = row * row_bytes + (col_bytes ^ (((row & 7) ^ ((col_bytes >> 7) & 1)) << 4))`
+/// matching [`warp_transpose_f32_col_swz`] for dynamic `(row, col_bytes)` warp-coalesced reads.
+pub fn emit_warp_transpose_f32_smem_off(
+    body: &mut Vec<String>,
+    dst: &str,
+    (row, col_bytes): (&str, &str),
+    row_bytes: u32,
+    (tmp_a, tmp_b): (&str, &str),
+) {
+    debug_assert!(row_bytes >= 128 && row_bytes.is_multiple_of(128));
+    body.extend([
+        format!("and.b32 {tmp_a}, {row}, 7;"),
+        format!("shr.u32 {tmp_b}, {col_bytes}, 7;"),
+        format!("and.b32 {tmp_b}, {tmp_b}, 1;"),
+        format!("xor.b32 {tmp_a}, {tmp_a}, {tmp_b};"),
+        format!("shl.b32 {tmp_a}, {tmp_a}, 4;"),
+        format!("xor.b32 {tmp_a}, {col_bytes}, {tmp_a};"),
+        format!("mad.lo.u32 {dst}, {row}, {row_bytes}, {tmp_a};"),
+    ]);
+}

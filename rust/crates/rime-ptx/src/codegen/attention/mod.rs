@@ -8232,7 +8232,158 @@ fn build_blackwell_tcgen05_attn_kernel(
             emit_output_values(body, spec, "%rd_out", (None, chunk * 16), regs, "@%p_in_q ");
         }
     };
-    if double_buf_o {
+    // Stage FP32 `O` in two `value_dim/2` halves through dead `Q` SMEM (`q_off`, zero extra SMEM)
+    // so gated/narrow 1-row/thread epilogues issue warp-coalesced 16B `LDG.E.128`/`STG.E.128`
+    // (`ReleaseBeforeStore`: half 1 drains TMEM to SMEM before `tcgen05.dealloc` at `L_REJOIN`
+    // and flushes to GMEM only after `L_TMEM_FREED`).
+    let can_stage_coalesced_o = !persistent
+        && !pair
+        && !carried
+        && !spec.writes_partials()
+        && spec.value_parts() == 1
+        && !spec.value_parts_overlap()
+        && matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
+        && spec.value_dim == spec.value_cols()
+        && spec.value_dim >= 64
+        && spec.value_dim.is_multiple_of(64)
+        && spec.value_dim <= spec.head_cols()
+        && local_q.is_multiple_of(32)
+        && rows == 128
+        && spec.valid_q_rows() == local_q
+        && double_buf_o;
+    let half_cols = spec.value_dim / 2;
+    let half_chunks = o_chunks / 2;
+    let co_row_bytes = half_cols * 4;
+    let co_warp_bytes = 32 * co_row_bytes;
+    let emit_stage_o_half = |body: &mut Vec<String>, start_chunk: u32| {
+        body.extend([
+            format!("mad.lo.u32 %r_q_addr, %r_warp, {co_warp_bytes}, %r_smem32;"),
+            format!("add.u32 %r_q_addr, %r_q_addr, {q_off};"),
+            format!("mad.lo.u32 %r_k_addr, %r_lane, {co_row_bytes}, %r_q_addr;"),
+            "and.b32 %r_step_a, %r_lane, 7;".into(),
+            "shl.b32 %r_step_a, %r_step_a, 4;".into(),
+            format!("add.u32 %r_tmem_col, %r_tmem_o, {};", start_chunk * 16),
+        ]);
+        tmem_ld(body, 0, 16, "%f_o", "%r_tmem_col");
+        for i in 0..half_chunks {
+            let regs: &[String] = if (i & 1) == 0 { &o_regs } else { &s_ep_regs };
+            crate::codegen::cute::emit_tcgen05_wait_ld(body);
+            if i + 1 < half_chunks {
+                let next_bank = if ((i + 1) & 1) == 0 { "%f_o" } else { "%f_s" };
+                body.push(format!("add.u32 %r_tmem_col, %r_tmem_o, {};", (start_chunk + i + 1) * 16));
+                tmem_ld(body, 0, 16, next_bank, "%r_tmem_col");
+            }
+            for reg in regs {
+                body.push(format!("mul.f32 {reg}, {reg}, %f_inv_l;"));
+            }
+            for v in 0..4u32 {
+                let eff_col = crate::codegen::cute::warp_transpose_f32_col_swz(i * 64 + v * 16);
+                let b = (v * 4) as usize;
+                body.extend([
+                    format!("xor.b32 %r_step_b, %r_step_a, {eff_col};"),
+                    "add.u32 %r_step_b, %r_step_b, %r_k_addr;".into(),
+                    format!(
+                        "st.shared.v4.f32 [%r_step_b], {{{}, {}, {}, {}}};",
+                        regs[b], regs[b + 1], regs[b + 2], regs[b + 3],
+                    ),
+                ]);
+            }
+        }
+        body.push("bar.warp.sync 0xffffffff;".into());
+    };
+    let emit_flush_o_half = |body: &mut Vec<String>, col_start: u32, tag: &str| {
+        let lanes_per_row = (half_cols / 8).next_power_of_two();
+        let rows_per_step = 32 / lanes_per_row;
+        let lpr_shift = lanes_per_row.trailing_zeros();
+        let lpr_mask = lanes_per_row - 1;
+        let partial_lanes = lanes_per_row * 8 > half_cols;
+        let o_elem = if spec.narrow_output() { 2u32 } else { 4u32 };
+        body.extend([
+            "ld.param.u64 %rd_off, [ptr_o];".into(),
+            "cvta.to.global.u64 %rd_off, %rd_off;".into(),
+            format!("mad.lo.u32 %r_q_addr, %r_warp, {co_warp_bytes}, %r_smem32;"),
+            format!("add.u32 %r_q_addr, %r_q_addr, {q_off};"),
+            format!("and.b32 %r_v_addr, %r_lane, {lpr_mask};"),
+            "shl.b32 %r_v_addr, %r_v_addr, 3;".into(),
+        ]);
+        if partial_lanes {
+            body.extend([
+                format!("setp.lt.u32 %p_pad, %r_v_addr, {half_cols};"),
+                "selp.u32 %r_k_addr, %r_v_addr, 0, %p_pad;".into(),
+                "shl.b32 %r_k_addr, %r_k_addr, 2;".into(),
+            ]);
+        } else {
+            body.push("shl.b32 %r_k_addr, %r_v_addr, 2;".into());
+        }
+        body.extend([
+            format!("add.u32 %r_load_v, %r_v_addr, {col_start};"),
+            format!("shr.u32 %r_b, %r_lane, {lpr_shift};"),
+            format!("L_CO_LOOP_{tag}:"),
+            "setp.ge.u32 %p_done, %r_b, 32;".into(),
+            format!("@%p_done bra L_CO_DONE_{tag};"),
+        ]);
+        crate::codegen::cute::emit_warp_transpose_f32_smem_off(
+            body,
+            "%r_step_a",
+            ("%r_b", "%r_k_addr"),
+            co_row_bytes,
+            ("%r_step_b", "%r_load_bar"),
+        );
+        body.extend([
+            "add.u32 %r_step_b, %r_step_a, %r_q_addr;".into(),
+            "xor.b32 %r_step_a, %r_step_a, 16;".into(),
+            "add.u32 %r_step_a, %r_step_a, %r_q_addr;".into(),
+            "ld.shared.v4.f32 {%f_o0, %f_o1, %f_o2, %f_o3}, [%r_step_b];".into(),
+            "ld.shared.v4.f32 {%f_o4, %f_o5, %f_o6, %f_o7}, [%r_step_a];".into(),
+            "shl.b32 %r_step_a, %r_warp, 5;".into(),
+            "add.u32 %r_step_a, %r_step_a, %r_b;".into(),
+        ]);
+        let qrow = surface::emit_query_row(body, spec, "0", "%r_step_a");
+        body.push(format!("setp.lt.u32 %p_in_q, {}, %r_seq_q;", qrow.tok));
+        if partial_lanes {
+            body.push("and.pred %p_in_q, %p_in_q, %p_pad;".into());
+        }
+        emit_output_row_address(body, spec, &qrow, "%rd_out", "%rd_off");
+        body.extend([
+            format!("mul.wide.u32 %rd_tmp, %r_load_v, {o_elem};"),
+            "add.u64 %rd_out, %rd_out, %rd_tmp;".into(),
+        ]);
+        if let Some(gate) = spec.surface.gate {
+            if gate.keeps_ungated {
+                body.push("add.u64 %rd_ou_row, %rd_ou_row, %rd_tmp;".into());
+            }
+            if !gate.per_head {
+                body.extend([
+                    format!("mul.wide.u32 %rd_tmp, %r_load_v, {};", gate.dtype.element_bytes()),
+                    "add.u64 %rd_gate_row, %rd_gate_row, %rd_tmp;".into(),
+                ]);
+            }
+        }
+        emit_output_values(body, spec, "%rd_out", (None, 0), &o_regs[..8], "@%p_in_q ");
+        body.extend([
+            format!("add.u32 %r_b, %r_b, {rows_per_step};"),
+            format!("bra L_CO_LOOP_{tag};"),
+            format!("L_CO_DONE_{tag}:"),
+        ]);
+    };
+    if can_stage_coalesced_o {
+        body.push("@%p_first_kv bra L_SM_O_EMPTY;".into());
+        if skip_dead_warps {
+            body.push("@!%p_warp_active bra L_SM_O_EMPTY;".into());
+        }
+        emit_stage_o_half(&mut body, 0);
+        emit_flush_o_half(&mut body, 0, "H0");
+        body.push("bar.warp.sync 0xffffffff;".into());
+        emit_stage_o_half(&mut body, half_chunks);
+        body.extend(["bra L_REJOIN;".into(), "L_SM_O_EMPTY:".into()]);
+        let gate_mutates = spec.surface.gate.is_some();
+        for chunk in 0..o_chunks {
+            if chunk == 0 || gate_mutates {
+                body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
+            }
+            store_o(&mut body, chunk, &o_regs);
+        }
+    } else if double_buf_o {
         let has_empty_o = !carried || skip_dead_warps;
         if !carried {
             body.push("@%p_first_kv bra L_SM_O_EMPTY;".into());
@@ -8381,7 +8532,21 @@ fn build_blackwell_tcgen05_attn_kernel(
         "L_TMEM_FREED:".into(),
     ]);
     if !persistent {
-        if double_buf_o {
+        if can_stage_coalesced_o {
+            if registers.is_none() {
+                body.extend([
+                    "mov.u32 %r_bar, %tid.x;".into(),
+                    format!("setp.lt.u32 %p_role, %r_bar, {};", 32 * load_warp),
+                    "@!%p_role bra L_AFTER_FINAL_O;".into(),
+                ]);
+            }
+            body.push("@%p_first_kv bra L_AFTER_FINAL_O;".into());
+            if skip_dead_warps {
+                body.push("@!%p_warp_active bra L_AFTER_FINAL_O;".into());
+            }
+            emit_flush_o_half(&mut body, half_cols, "H1");
+            body.push("L_AFTER_FINAL_O:".into());
+        } else if double_buf_o {
             if registers.is_none() {
                 body.extend([
                     "mov.u32 %r_bar, %tid.x;".into(),
