@@ -20618,17 +20618,26 @@ mod tests {
         );
         // After role split (`setmaxnreg.dec`/`inc`), disjoint CTA exits must emit non-.aligned
         // `barrier.sync 0` (never `.aligned` `bar.sync 0`) and preserve spelling through `inst.rs`.
-        let post_init_bars: Vec<_> = gmm_stmts[init_bar + 1..]
+        let split_at = gmm_stmts
+            .iter()
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { .. }, .. }))
+            .expect("pure-TMA 256-thread Blackwell tcgen05 kernel must emit setmaxnreg");
+        assert!(
+            gmm_stmts[split_at..].iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: false, .. }, .. }))
+                && gmm_stmts[split_at..].iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: true, .. }, .. })),
+            "expected both producer setmaxnreg.dec and consumer setmaxnreg.inc roles",
+        );
+        let post_split_bars: Vec<_> = gmm_stmts[split_at..]
             .iter()
             .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { .. }, .. }))
             .collect();
         assert!(
-            post_init_bars.len() >= 2
-                && post_init_bars.iter().all(|s| matches!(
+            post_split_bars.len() >= 2
+                && post_split_bars.iter().all(|s| matches!(
                     s,
                     PtxStmt::Op { inst: PtxInst::BarSync { aligned: false, .. }, .. }
                 ) && s.to_string().starts_with("barrier.sync ")),
-            "post-split disjoint barriers must preserve non-.aligned `barrier.sync`: {post_init_bars:?}",
+            "post-split disjoint barriers must preserve non-.aligned `barrier.sync`: {post_split_bars:?}",
         );
 
         let scale_a = {
