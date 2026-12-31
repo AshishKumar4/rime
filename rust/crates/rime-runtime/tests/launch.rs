@@ -3997,14 +3997,14 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
     stream.replay_with(&mut graph4, &[&x1], None).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(k_calls.load(Ordering::SeqCst), 1);
-    let k1_syms: Vec<&str> = driver.launches()[before_k1..].iter().map(|l| l.symbol.as_str()).collect();
+    let k1_syms: Vec<String> = driver.launches()[before_k1..].iter().map(|l| l.symbol.clone()).collect();
     assert_eq!(k1_syms, vec!["rime_test_fn_a"], "first replay must capture and launch only rime_test_fn_a");
 
     let before_k2 = driver.launches().len();
     stream.replay_with(&mut graph4, &[&x2], None).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(k_calls.load(Ordering::SeqCst), 2);
-    let k2_syms: Vec<&str> = driver.launches()[before_k2..].iter().map(|l| l.symbol.as_str()).collect();
+    let k2_syms: Vec<String> = driver.launches()[before_k2..].iter().map(|l| l.symbol.clone()).collect();
     assert_eq!(k2_syms, vec!["rime_test_fn_b"], "CUfunction mismatch must rebuild and launch only rime_test_fn_b");
 
     // Third replay with unchanged `&x2` must launch `rime_test_fn_b` from the rebuilt graph with
@@ -4013,7 +4013,7 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
     stream.replay_with(&mut graph4, &[&x2], None).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(k_calls.load(Ordering::SeqCst), 2, "unchanged third replay must not recapture");
-    let k3_syms: Vec<&str> = driver.launches()[before_k3..].iter().map(|l| l.symbol.as_str()).collect();
+    let k3_syms: Vec<String> = driver.launches()[before_k3..].iter().map(|l| l.symbol.clone()).collect();
     assert_eq!(k3_syms, vec!["rime_test_fn_b"], "unchanged third replay must launch rebuilt rime_test_fn_b");
 
     drop(graph4);
