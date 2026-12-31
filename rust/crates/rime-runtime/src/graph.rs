@@ -1174,7 +1174,7 @@ impl Graph {
         let communicators = if !schedule.events.is_empty() {
             let mut raw = Vec::new();
             collect_communicators(&frame, &mut raw);
-            let distinct = Communicator::distinct(raw);
+            let distinct = Communicator::distinct(raw.into_iter());
             distinct.iter().try_for_each(Communicator::capture_status)?;
             distinct
         } else {
