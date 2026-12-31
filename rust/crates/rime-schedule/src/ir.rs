@@ -555,23 +555,10 @@ impl KernelSchedule {
         if !has_zero_loop {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
-        let mut live_ops = Vec::with_capacity(self.ops.len());
-        let mut dead_depth = 0usize;
-        for op in &self.ops {
-            if dead_depth > 0 {
-                match op {
-                    ScheduleOp::LoopStart { .. } => dead_depth += 1,
-                    ScheduleOp::LoopEnd { .. } => dead_depth -= 1,
-                    _ => {}
-                }
-                continue;
-            }
-            if matches!(op, ScheduleOp::LoopStart { trip_count_hint: 0, .. }) {
-                dead_depth = 1;
-                continue;
-            }
-            live_ops.push(op.clone());
-        }
+        let live_ops: Vec<ScheduleOp> = collect_live_op_indices(&self.ops)
+            .into_iter()
+            .map(|i| self.ops[i].clone())
+            .collect();
         Ok(std::borrow::Cow::Owned(Self {
             name: self.name.clone(),
             family: self.family,
@@ -589,6 +576,61 @@ impl KernelSchedule {
             requires_gradient_barrier: self.requires_gradient_barrier,
         }))
     }
+
+    /// Constructs a canonical single-CTA-cluster uniform single-role schedule.
+    pub fn uniform_single_role(
+        name: impl Into<String>,
+        family: KernelFamily,
+        variant: LaunchVariant,
+        grid: [u32; 3],
+        block_threads: u32,
+        views: Vec<TensorView>,
+        ops: Vec<ScheduleOp>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            family,
+            variant,
+            precision: PrecisionMode::FastDefault,
+            grid,
+            block: [block_threads, 1, 1],
+            cluster: [1, 1, 1],
+            cta_group: 1,
+            roles: vec![RoleSpec {
+                id: 0,
+                kind: RoleKind::Uniform,
+                threads: block_threads,
+                reg_target: None,
+            }],
+            views,
+            barriers: Vec::new(),
+            rings: Vec::new(),
+            ops,
+            requires_gradient_barrier: false,
+        }
+    }
+}
+
+/// Returns original indices of surviving operations after pruning statically dead zero-trip loops.
+pub(crate) fn collect_live_op_indices(ops: &[ScheduleOp]) -> Vec<usize> {
+    let mut live = Vec::with_capacity(ops.len());
+    let mut dead_depth = 0usize;
+    for (idx, op) in ops.iter().enumerate() {
+        if dead_depth > 0 {
+            match op {
+                ScheduleOp::LoopStart { .. } => dead_depth += 1,
+                ScheduleOp::LoopEnd { .. } => dead_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(op, ScheduleOp::LoopStart { trip_count_hint: 0, .. }) {
+            dead_depth = 1;
+            continue;
+        }
+        live.push(idx);
+    }
+    live
 }
 
 /// Structured contract error returned by [`validate_schedule_op_contracts`], shared across all
