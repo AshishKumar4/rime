@@ -86,39 +86,75 @@ impl HopperTmaEpilogue {
             (1, 1)
         }
     }
+
+    /// Number of emitted epilogue TMA batches (`ceil(subtiles / batch_sz)`), shared across
+    /// `persistent.rs` emission and `cost.rs` dense/split-K barrier & fence pricing.
+    pub(crate) const fn batch_count(self) -> u32 {
+        let (batch_sz, _) = self.batch_plan();
+        self.subtiles.div_ceil(batch_sz)
+    }
 }
 
-/// Expands Hopper dense TMA epilogue staging `bufs` into already-free occupancy-preserving
-/// `slack_smem` (single-shot all `subtiles` or largest even double-buffered batch `2 * batch`)
-/// without altering `plan.rs` stage reservation or resident CTA occupancy.
-pub(crate) fn hopper_epilogue_tma_box_expanded(
+/// Enumerates all nondominated Hopper dense TMA epilogue staging choices `(atom_bytes, bufs, bytes)`
+/// fitting inside occupancy-preserving `slack_smem`: each double-buffered `bufs = 2 * batch` that
+/// strictly reduces epilogue batch count `ceil(subtiles / batch)`, followed by single-shot
+/// `bufs = subtiles` (`1` batch, `0` waits) when `max_fit >= subtiles > 1`.
+pub(crate) fn hopper_epilogue_tma_box_candidates(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     slack_smem: u32,
-) -> (u32, u32, u32) {
+) -> Vec<(u32, u32, u32)> {
     let uses_tma = plan.uses_tma || plan.b_uses_tma;
     let (atom, base_bufs, base_bytes) = hopper_epilogue_tma_box(
         req, exec_family, plan.warpgroups, plan.tile_n, slack_smem, uses_tma, plan.persistent,
     );
     if atom == 0 || base_bufs == 0 || !req.kind.is_dense() || !uses_tma {
-        return (atom, base_bufs, base_bytes);
+        return vec![(atom, base_bufs, base_bytes)];
     }
     let one = plan.warpgroups.saturating_mul(64 * atom);
     let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
     let out_elem = req.output_dtype.element_bytes();
     let subtiles = ((u64::from(out_tile_n) * u64::from(out_elem)) / u64::from(atom)).max(1) as u32;
     let max_fit = slack_smem / one.max(1);
-    if subtiles > 1 {
-        if max_fit >= subtiles {
-            return (atom, subtiles, one.saturating_mul(subtiles));
+    if subtiles <= 1 || max_fit < 2 {
+        return vec![(atom, base_bufs, base_bytes)];
+    }
+    let mut out = Vec::new();
+    let mut best_batches = u32::MAX;
+    for batch in 1..=(max_fit / 2) {
+        let bufs = batch * 2;
+        if bufs >= subtiles {
+            break;
         }
-        if max_fit >= 2 {
-            let bufs = (max_fit / 2) * 2;
-            return (atom, bufs, one.saturating_mul(bufs));
+        let batches = subtiles.div_ceil(batch);
+        if batches < best_batches {
+            best_batches = batches;
+            out.push((atom, bufs, one.saturating_mul(bufs)));
         }
     }
-    (atom, base_bufs, base_bytes)
+    if max_fit >= subtiles {
+        out.push((atom, subtiles, one.saturating_mul(subtiles)));
+    }
+    if out.is_empty() {
+        out.push((atom, base_bufs, base_bytes));
+    }
+    out
+}
+
+/// Expands Hopper dense TMA epilogue staging `bufs` into already-free occupancy-preserving
+/// `slack_smem` (selecting the minimum-batch, smallest-SMEM choice from
+/// [`hopper_epilogue_tma_box_candidates`]) without altering `plan.rs` stage reservation or occupancy.
+pub(crate) fn hopper_epilogue_tma_box_expanded(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    slack_smem: u32,
+) -> (u32, u32, u32) {
+    hopper_epilogue_tma_box_candidates(req, plan, exec_family, slack_smem)
+        .last()
+        .copied()
+        .unwrap_or((0, 0, 0))
 }
 
 pub(crate) fn hopper_smem_epilogue(
@@ -2376,11 +2412,11 @@ fn build_stage4_hopper_wgmma(
         }
     };
     if ordered_planes {
-        body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_sp;".into());
-        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        body.push("add.u64 %rd_plane_out, %rd_out, %rd_ep_off;".into());
+        body.push("mul.wide.u32 %rd_out_off, %r_M, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_out_ptr, %r_sp;".into());
+        body.push("mul.lo.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+        body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+        body.push("add.u64 %rd_plane_out, %rd_out, %rd_out_off;".into());
     }
     if matches!(req.output_dtype, GemmOutputDType::MxFp8) {
         let blocks_32 = eff_groups / 4;
@@ -2480,7 +2516,7 @@ fn build_stage4_hopper_wgmma(
                     || spec.epilogue_scales.has_input_scales()));
         let (r0_smem_off, r1_smem_off) = emit_ep_row_setup(&mut body, ep);
         let (batch_sz, banks) = ep.batch_plan();
-        let n_batches = ep.subtiles.div_ceil(batch_sz);
+        let n_batches = ep.batch_count();
         let emit_wg_tma = |body: &mut Vec<String>, done_label: &str, issue: &dyn Fn(&mut Vec<String>)| {
             body.push("setp.lt.u32 %p_wg0, %r_twg, 32;".into());
             body.push(format!("@!%p_wg0 bra {done_label};"));
@@ -2615,6 +2651,8 @@ fn build_stage4_hopper_wgmma(
             tmp_u32: "%r_st0",
             pred_align: "%p_col_ok",
             packed_b32: "%b_stm0",
+            off_u64: "%rd_ep_off",
+            ptr_u64: "%rd_ep_ptr",
         };
         for g in 0..eff_groups {
             if spec.epilogue_scales.has_tensor_scale() {
@@ -2659,13 +2697,22 @@ fn build_stage4_hopper_wgmma(
                     )
                 };
                 if ordered_planes {
-                    emit_epilogue_store_f32(&mut body, &out, GemmOutputDType::F32, "%rd_plane_out", row_reg, "%r_gcol", "%r_ldo");
+                    crate::codegen::gemm::epilogue::emit_epilogue_store_f32_to(
+                        &mut body,
+                        &out,
+                        GemmOutputDType::F32,
+                        "%rd_plane_out",
+                        ("%rd_out_off", "%rd_out_ptr"),
+                        row_reg,
+                        "%r_gcol",
+                        "%r_ldo",
+                    );
                 } else if dense_split_k {
-                    body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, %r_ldo;"));
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                    body.push("add.u64 %rd_red_ptr, %rd_out, %rd_ep_off;".into());
+                    body.push(format!("mul.wide.u32 %rd_out_off, {row_reg}, %r_ldo;"));
+                    body.push("cvt.u64.u32 %rd_out_ptr, %r_gcol;".into());
+                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                    body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+                    body.push("add.u64 %rd_red_ptr, %rd_out, %rd_out_off;".into());
                     body.push(format!("red.global.add.f32 [%rd_red_ptr], {out};"));
                 } else {
                     emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", row_reg, "%r_gcol", "%r_ldo");
@@ -2752,7 +2799,7 @@ fn build_stage4_hopper_wgmma(
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_tmap_out", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
                 "%rd_res", "%rd_acc_in", "%rd_out", "%rd_plane_out", "%rd_os", "%rd_smem",
                 "%rd_da", "%rd_db",
-                "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr", "%rd_st_tmp",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_out_off", "%rd_out_ptr", "%rd_red_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -4029,11 +4076,11 @@ fn build_stage4_mma_sync(
         body.push("@%p_kdone bra L_NEXT_TILE;".into());
     }
     if ordered_planes {
-        body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_sp;".into());
-        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        body.push("add.u64 %rd_plane_out, %rd_out, %rd_ep_off;".into());
+        body.push("mul.wide.u32 %rd_out_off, %r_M, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_out_ptr, %r_sp;".into());
+        body.push("mul.lo.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+        body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+        body.push("add.u64 %rd_plane_out, %rd_out, %rd_out_off;".into());
     }
     let ep_out_ptr = if ordered_planes { "%rd_plane_out" } else { "%rd_out" };
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
@@ -4102,12 +4149,12 @@ fn build_stage4_mma_sync(
             ("%r_st0", "%r_st1", "%r_st2"),
             "DSR",
             |body, val, row, col, _tag| {
-                body.push(format!("mul.wide.u32 %rd_ep_off, {row}, %r_ldo;"));
-                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
-                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
-                body.push(format!("red.global.add.f32 [%rd_ep_ptr], {val};"));
+                body.push(format!("mul.wide.u32 %rd_out_off, {row}, %r_ldo;"));
+                body.push(format!("cvt.u64.u32 %rd_out_ptr, {col};"));
+                body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+                body.push("add.u64 %rd_out_ptr, %rd_out, %rd_out_off;".into());
+                body.push(format!("red.global.add.f32 [%rd_out_ptr], {val};"));
             },
         );
     } else {
@@ -4249,6 +4296,8 @@ fn build_stage4_mma_sync(
                 tmp_u32: "%r_tmp",
                 pred_align: "%p_v",
                 packed_b32: "%b_qpair",
+                off_u64: "%rd_out_off",
+                ptr_u64: "%rd_out_ptr",
             };
             if smem_v4_ep {
                 let eb_shift = ep_elem_bytes.trailing_zeros();
@@ -4313,15 +4362,15 @@ fn build_stage4_mma_sync(
                     body.push(format!("@!%p_store bra L_EPV4_SK_{mi}_{p};"));
                     body.push(format!("mad.lo.u32 %r_off, %r_tmp, {ep_row_stride}, %r_dst;"));
                     body.push("add.u32 %r_off, %r_off, %r_st0;".into());
-                    body.push("mul.wide.u32 %rd_ep_off, %r_gcol, %r_ldo;".into());
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_cbase_tile;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {eb_shift};"));
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_st0;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push(format!("add.u64 %rd_ep_ptr, {ep_out_ptr}, %rd_ep_off;"));
+                    body.push("mul.wide.u32 %rd_out_off, %r_gcol, %r_ldo;".into());
+                    body.push("cvt.u64.u32 %rd_out_ptr, %r_cbase_tile;".into());
+                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                    body.push(format!("shl.b64 %rd_out_off, %rd_out_off, {eb_shift};"));
+                    body.push("cvt.u64.u32 %rd_out_ptr, %r_st0;".into());
+                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                    body.push(format!("add.u64 %rd_out_ptr, {ep_out_ptr}, %rd_out_off;"));
                     body.push("ld.shared.v4.b32 {%r_fb0, %r_fb1, %r_fb2, %r_fb3}, [%r_off];".into());
-                    body.push("st.global.v4.b32 [%rd_ep_ptr], {%r_fb0, %r_fb1, %r_fb2, %r_fb3};".into());
+                    body.push("st.global.v4.b32 [%rd_out_ptr], {%r_fb0, %r_fb1, %r_fb2, %r_fb3};".into());
                     body.push(format!("L_EPV4_SK_{mi}_{p}:"));
                 }
                 body.push("bar.warp.sync 0xffffffff;".into());
@@ -4370,14 +4419,23 @@ fn build_stage4_mma_sync(
                     )
                 };
                 if atomic_split {
-                    body.push(format!("mul.wide.u32 %rd_ep_off, {rreg}, %r_ldo;"));
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                    body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
-                    body.push(format!("red.global.add.f32 [%rd_ep_ptr], {out};"));
+                    body.push(format!("mul.wide.u32 %rd_out_off, {rreg}, %r_ldo;"));
+                    body.push("cvt.u64.u32 %rd_out_ptr, %r_gcol;".into());
+                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                    body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+                    body.push("add.u64 %rd_out_ptr, %rd_out, %rd_out_off;".into());
+                    body.push(format!("red.global.add.f32 [%rd_out_ptr], {out};"));
                 } else {
-                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, ep_out_ptr, rreg, "%r_gcol", "%r_ldo");
+                    crate::codegen::gemm::epilogue::emit_epilogue_store_f32_to(
+                        &mut body,
+                        &out,
+                        req.output_dtype,
+                        ep_out_ptr,
+                        ("%rd_out_off", "%rd_out_ptr"),
+                        rreg,
+                        "%r_gcol",
+                        "%r_ldo",
+                    );
                 }
                 body.push(format!("{tag}:"));
             }
@@ -4519,7 +4577,7 @@ fn build_stage4_mma_sync(
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_a", "%rd_b", "%rd_b1", "%rd_sfa", "%rd_sfb", "%rd_bias",
                 "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_plane_out", "%rd_os", "%rd_smem",
-                "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_out_off", "%rd_out_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -4764,8 +4822,10 @@ fn plan_dense(
             }
         }
     };
+    let ep_tag = hopper_tma_epilogue(spec.req, plan, exec_family, launch)
+        .map_or_else(String::new, |ep| format!("_ep{}", ep.bufs));
     let geom_tag = format!(
-        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}{}",
+        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}{}{}",
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
@@ -4777,6 +4837,7 @@ fn plan_dense(
         if plan.uses_tma { "_ta" } else { "" },
         if plan.b_uses_tma { "_tb" } else { "" },
         if super::plan::is_blackwell_dense_swapped_ab(spec.req, plan) { "_swab" } else { "" },
+        ep_tag,
     );
     let narrow_ep = super::ring::blackwell_epilogue_narrow(spec.req, plan);
     let spec_key = format!(

@@ -216,6 +216,9 @@ pub struct Stage4GemmPlan {
     /// Whether `GroupedGmm` with `gather_mode=gathered_rows` and `prologue_a` indexes `prologue_a`
     /// side operands by routed slot `[0, M_out)` (`gather.dim[0]`) instead of source row `[0, M_src)`.
     pub routed_prologue_a: bool,
+    /// When `true` on Blackwell TMA `GroupedGmm`, multiplies two half-depth pairs `(A0, W0)` and
+    /// `(A1, W1)` into one accumulator (`A0 @ W0^T + A1 @ W1^T`).
+    pub k_parted: bool,
 }
 
 impl Stage4GemmPlan {
@@ -248,6 +251,7 @@ impl Stage4GemmPlan {
             scatter: false,
             deterministic: false,
             routed_prologue_a: false,
+            k_parted: false,
         }
     }
 }
@@ -495,6 +499,11 @@ impl Stage4GemmPlan {
         }
         if self.deterministic && !matches!(self.req.kind, GemmKernelKind::Dense) {
             return Err("Stage4GemmPlan deterministic flag is only valid for dense GEMM".into());
+        }
+        if self.k_parted
+            && (!matches!(self.req.kind, GemmKernelKind::GroupedGmm) || self.b_parts != 1)
+        {
+            return Err("Stage4GemmPlan k_parted is only valid for rime.grouped_gmm with b_parts=1".into());
         }
         let gemv_read = matches!(self.req.kind, GemmKernelKind::SplitKGemv)
             && self.hooks.epilogue.is_none()
@@ -800,6 +809,7 @@ impl Stage4GemmPlan {
                     shared_matrix: self.shared_matrix,
                     b_tiled_scales: self.b_tiled_scales,
                     routed_prologue_a: self.routed_prologue_a,
+                    k_parted: self.k_parted,
                 },
             ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
@@ -990,7 +1000,8 @@ impl Stage4GemmPlan {
             || self.b_parts != 1
             || self.deterministic
             || self.b_tiled_scales
-            || self.routed_prologue_a;
+            || self.routed_prologue_a
+            || self.k_parted;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             write_wire(&mut out, &self.b_kn)?;
             out.push(self.epilogue_scales.to_mask());
@@ -1018,13 +1029,14 @@ impl Stage4GemmPlan {
                     write_wire(&mut out, program)?;
                 }
                 // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`,
-                // bit 2: `shared_matrix`, bit 3: `b_tiled_scales`, bit 4: `routed_prologue_a`),
-                // omitted when all are default (`0`).
+                // bit 2: `shared_matrix`, bit 3: `b_tiled_scales`, bit 4: `routed_prologue_a`,
+                // bit 5: `k_parted`), omitted when all are default (`0`).
                 let tail_flags = u8::from(self.deterministic)
                     | if self.b_parts == 2 { 0x02 } else { 0 }
                     | if self.shared_matrix { 0x04 } else { 0 }
                     | if self.b_tiled_scales { 0x08 } else { 0 }
-                    | if self.routed_prologue_a { 0x10 } else { 0 };
+                    | if self.routed_prologue_a { 0x10 } else { 0 }
+                    | if self.k_parted { 0x20 } else { 0 };
                 if tail_flags != 0 {
                     out.push(tail_flags);
                 }
@@ -1087,6 +1099,7 @@ impl Stage4GemmPlan {
         let mut deterministic = false;
         let mut b_tiled_scales = false;
         let mut routed_prologue_a = false;
+        let mut k_parted = false;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -1148,7 +1161,7 @@ impl Stage4GemmPlan {
                 }
                 if cur.remaining() > 0 {
                     let tail_flags = cur.read_u8()?;
-                    if tail_flags == 0 || (tail_flags & !0x1F) != 0 {
+                    if tail_flags == 0 || (tail_flags & !0x3F) != 0 {
                         return Err(XlaError::Wire(format!(
                             "non-canonical Stage4GemmPlan tail flags {tail_flags:#x}"
                         )));
@@ -1160,6 +1173,7 @@ impl Stage4GemmPlan {
                     shared_matrix = (tail_flags & 0x04) != 0;
                     b_tiled_scales = (tail_flags & 0x08) != 0;
                     routed_prologue_a = (tail_flags & 0x10) != 0;
+                    k_parted = (tail_flags & 0x20) != 0;
                 }
                 (flags & 0x01) != 0
             } else {
@@ -1220,6 +1234,7 @@ impl Stage4GemmPlan {
             shared_matrix,
             scatter,
             routed_prologue_a,
+            k_parted,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -1524,6 +1539,42 @@ fn build_gemm_plan(
             {
                 return Ok(Err("B's second part lies as its first, of its shape and type".into()));
             }
+            let k_parts = if matches!(kind, GemmKernelKind::GroupedGmm) {
+                match u8::try_from(attrs.take_u32("k_parts", 1)?) {
+                    Ok(1) => 1u8,
+                    Ok(2) => 2u8,
+                    _ => return Ok(Err("k_parts on rime.grouped_gmm must be 1 or 2".into())),
+                }
+            } else {
+                1u8
+            };
+            let k_parted = k_parts == 2;
+            if k_parted {
+                if b_parts != 1
+                    || b_kn
+                    || !matches!(gather_mode, GemmGatherMode::None)
+                    || !matches!(epilogue, GemmEpilogue::Plain)
+                    || !matches!(scale_mode, GemmScaleMode::None)
+                    || accumulate
+                    || !hooks.is_empty()
+                {
+                    return Ok(Err(
+                        "k_parts=2 requires plain unscaled non-gathered nk rime.grouped_gmm with b_parts=1"
+                            .into(),
+                    ));
+                }
+                if req.operands.get(2).is_none_or(|a1| {
+                    a1.dims != req.operands[0].dims || a1.dtype != req.operands[0].dtype
+                }) || req.operands.get(3).is_none_or(|w1| {
+                    w1.dims != req.operands[1].dims || w1.dtype != req.operands[1].dtype
+                }) {
+                    return Ok(Err(
+                        "k_parts=2 requires operands[2]=a1 matching a and operands[3]=w1 matching w"
+                            .into(),
+                    ));
+                }
+            }
+            let k_past = 2 * usize::from(k_parted);
 
             let (m, n, k, groups) = match kind {
                 GemmKernelKind::Dense => {
@@ -1564,7 +1615,7 @@ fn build_gemm_plan(
                 GemmKernelKind::GroupedGmm => {
                     if req.operands[0].dims.len() != 2
                         || req.operands[1].dims.len() != 3
-                        || req.operands.get(2 + past).is_none_or(|offsets| offsets.dims.len() != 1)
+                        || req.operands.get(2 + past + k_past).is_none_or(|offsets| offsets.dims.len() != 1)
                     {
                         return Err(XlaError::InvalidContract {
                             composite: req.composite_name.clone(),
@@ -1621,14 +1672,19 @@ fn build_gemm_plan(
                             }
                         }
                     } else {
-                        req.operands[0].dims[1]
+                        match req.operands[0].dims[1].checked_mul(u64::from(k_parts)) {
+                            Some(v) => v,
+                            None => {
+                                return Ok(Err("rime.grouped_gmm k_parts K overflows u64".into()));
+                            }
+                        }
                     };
                     let w_n_raw = if b_kn {
                         req.operands[1].dims[2]
                     } else {
                         req.operands[1].dims[1]
                     } * u64::from(b_parts);
-                    let offsets_g = req.operands[2 + past].dims[0].saturating_sub(1);
+                    let offsets_g = req.operands[2 + past + k_past].dims[0].saturating_sub(1);
                     let shared_gmm = !first && req.operands[1].dims[0] == 1 && offsets_g > 1;
                     let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
                         positive_u32_dim(m_raw, "M"),
@@ -1842,6 +1898,7 @@ fn build_gemm_plan(
                 scatter,
                 deterministic,
                 routed_prologue_a,
+                k_parted,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -5348,5 +5405,51 @@ mod tests {
             ("routed_prologue_a".into(), AttrValue::Bool(true)),
         ];
         assert!(matches!(plan_region(&bad_no_pro).unwrap(), PlanOutcome::Declined(_)));
+    }
+    #[test]
+    fn grouped_gmm_k_parts_2_roundtrips_and_compiles() {
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+        // `k_parts=2` plain unscaled `nk` Blackwell `rime.grouped_gmm` `(a0, w0, a1, w1, offsets)`
+        // round-trips wire tail_flags bit `0x20` (disjoint from `routed_prologue_a` `0x10`) and
+        // compiles to a single 4-TMA kernel; invalid `k_parts=3` declines cleanly.
+        let kp_req = RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_GMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[256, 128], false),
+                tensor(Dtype::Bf16, &[4, 256, 128], false),
+                tensor(Dtype::Bf16, &[256, 128], false),
+                tensor(Dtype::Bf16, &[4, 256, 128], false),
+                tensor(Dtype::S32, &[5], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[256, 256], false)],
+            attrs: vec![
+                ("k_parts".into(), AttrValue::I64(2)),
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(kp_plan) = plan_region(&kp_req).unwrap() else {
+            panic!("expected k_parts=2 Blackwell grouped_gmm accepted");
+        };
+        let kp_dec = Stage4GemmPlan::decode(&kp_plan.backend_config).unwrap();
+        assert!(kp_dec.k_parted && !kp_dec.routed_prologue_a);
+        assert_eq!(kp_dec.encode().unwrap(), kp_plan.backend_config);
+        let kp_comp = compile_kernel(&CompileKernelRequest {
+            backend_config: kp_plan.backend_config,
+            target: b300,
+            operands: kp_req.operands.iter().map(|t| tensor(t.dtype, &t.dims, true)).collect(),
+            results: kp_req.results.iter().map(|t| tensor(t.dtype, &t.dims, true)).collect(),
+            output_aliases: kp_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("k_parts=2 grouped_gmm must compile");
+        assert_eq!(kp_comp.launches.len(), 1);
+        assert_eq!(kp_comp.launches[0].tma_descriptors.len(), 4);
+        let mut kp_bad = kp_req;
+        kp_bad.attrs[0] = ("k_parts".into(), AttrValue::I64(3));
+        assert!(matches!(plan_region(&kp_bad).unwrap(), PlanOutcome::Declined(_)));
     }
 }

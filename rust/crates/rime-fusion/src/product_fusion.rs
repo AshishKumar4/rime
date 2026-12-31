@@ -4637,6 +4637,7 @@ fn plan_gemm_launch_full(
                     shared_matrix: opts.shared_matrix,
                     b_tiled_scales: false,
                     routed_prologue_a: opts.routed_prologue_a,
+                    k_parted: false,
                 },
             )
             .ok()

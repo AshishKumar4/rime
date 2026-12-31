@@ -29,7 +29,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gather4_load_indices,
     emit_gmm_unrouted_tail_fill, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_slot_release, emit_stage_block_scales_to_smem, emit_stage_cached_gathered_rows,
-    emit_step_scale_column, emit_step_scale_row, emit_tgmm_smem_mask_k_bounds,
+    emit_stage_cached_gathered_rows_b128, emit_step_scale_column, emit_step_scale_row, emit_tgmm_smem_mask_k_bounds,
     emit_thread_block_quantize_store, emit_tma_gather4_atoms, emit_tma_kn_b_atoms,
     emit_tmem_barrier, epilogue_side_elem_bytes, gather4_registers, step_scale_registers,
     step_scale_row, tcgen05_kind_for, tcgen05_sfb_panel_chunks, tcgen05_tiled_mma,
@@ -4438,11 +4438,13 @@ fn emit_sm103_k96_triple_loop(
 }
 
 /// Issues pipelined `tcgen05.cp` for every 512 B block-scale panel staged in SMEM at `a_plus_b_bytes`
-/// into the shared scale-factor TMEM region at `[%r_tmem_base + sf_tmem_off ..)`.
+/// into the shared scale-factor TMEM region at `[sf_base_reg + sf_tmem_off ..)`.
+#[allow(clippy::too_many_arguments)]
 fn emit_mma_copy_block_scales(
     body: &mut Vec<String>,
     cta_group: u8,
     a_plus_b_bytes: u32,
+    sf_base_reg: &str,
     sf_tmem_off: u32,
     total_panels: u32,
     desc_sf_template: u64,
@@ -4451,7 +4453,11 @@ fn emit_mma_copy_block_scales(
     crate::codegen::ir::emit_smem_desc_base(
         body, "%rd_da", "%r_da", "%r_sbase", None, a_plus_b_bytes, desc_sf_template,
     );
-    body.push(format!("add.u32 %r_tcol, %r_tmem_base, {sf_tmem_off};"));
+    if sf_tmem_off == 0 {
+        body.push(format!("mov.u32 %r_tcol, {sf_base_reg};"));
+    } else {
+        body.push(format!("add.u32 %r_tcol, {sf_base_reg}, {sf_tmem_off};"));
+    }
     if total_panels > 1 {
         body.push("mov.u32 %r_sf_ch, 0;".into());
         body.push(format!("{loop_lbl}:"));
@@ -4463,6 +4469,51 @@ fn emit_mma_copy_block_scales(
         body.push("add.u32 %r_sf_ch, %r_sf_ch, 1;".into());
         body.push(format!("setp.lt.u32 %p_v, %r_sf_ch, {total_panels};"));
         body.push(format!("@%p_v bra {loop_lbl};"));
+    }
+}
+
+/// Power-of-2 rotating TMEM scale-factor slots (`1`, `2`, or `4`) fitting inside unused TMEM
+/// columns past the accumulators (`tmem_columns - sf_tmem_off`), eliminating `tcgen05.cp` <->
+/// `tcgen05.mma` WAR stalls across consecutive K-steps and persistent tiles with zero extra TMEM.
+const fn derive_sf_tmem_slots(
+    active: bool,
+    tmem_columns: u32,
+    sf_tmem_off: u32,
+    step_sf_cols: u32,
+) -> u32 {
+    if !active || step_sf_cols == 0 {
+        return 1;
+    }
+    let free = tmem_columns.saturating_sub(sf_tmem_off);
+    if free >= step_sf_cols.saturating_mul(4) {
+        4
+    } else if free >= step_sf_cols.saturating_mul(2) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Computes `(sf_base_reg, sf_base_off)` for the current rotating TMEM scale-factor slot.
+fn emit_sf_tmem_base(
+    body: &mut Vec<String>,
+    slots: u32,
+    sf_tmem_off: u32,
+    step_sf_cols: u32,
+) -> (&'static str, u32) {
+    if slots > 1 {
+        body.push(format!("mad.lo.u32 %r_tmem_sf, %r_sf_step, {step_sf_cols}, %r_tmem_base;"));
+        body.push(format!("add.u32 %r_tmem_sf, %r_tmem_sf, {sf_tmem_off};"));
+        ("%r_tmem_sf", 0u32)
+    } else {
+        ("%r_tmem_base", sf_tmem_off)
+    }
+}
+
+fn emit_sf_tmem_step(body: &mut Vec<String>, slots: u32) {
+    if slots > 1 {
+        body.push("add.u32 %r_sf_step, %r_sf_step, 1;".into());
+        body.push(format!("and.b32 %r_sf_step, %r_sf_step, {};", slots - 1));
     }
 }
 
@@ -4568,6 +4619,9 @@ struct WsTcgen05Config {
     b_kn: bool,
     /// The buffers B lies in side by side (`Stage4GemmSpec::b_parts`): a gated pair's values apart in `2`.
     b_parts: u8,
+    /// When `true` on Blackwell TMA `GroupedGmm`, loads `(tmap_a, tmap_w)` for `k < kt/2` and
+    /// `(tmap_a1, tmap_w1)` for `k >= kt/2` into one accumulator (`A0 @ W0^T + A1 @ W1^T`).
+    k_parted: bool,
     b_kn_swz: Option<SwizzleMode>,
     is_gmm: bool,
     dense_split_k: bool,
@@ -4611,7 +4665,7 @@ fn build_ws_tcgen05_kernel(
     let a_uses_tma = plan.uses_tma && (!has_gather || a_gather4);
     let b_uses_tma = plan.b_uses_tma;
     let has_tma_producer = a_uses_tma || b_uses_tma;
-    // Gathered rows that TMA gather4 does not load are copied right to their place when TMA loads B.
+    // Gathered rows not loaded via TMA gather4 are copied into SMEM by Role 2 while TMA loads B.
     let a_copied = has_gather && plan.uses_tma && !a_gather4;
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     // B's step scales one each 128 columns (`input_tiled_scales`, `step_scale_row`).
@@ -4636,8 +4690,10 @@ fn build_ws_tcgen05_kernel(
     let a_box_rows = if is_gmm || residual2 { local_m } else { dense_a_box_rows(&req, &plan) };
     let a_tx_bytes = req.dtype.checked_tile_bytes(a_box_rows * plan.tile_k).unwrap_or(0);
     let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
-    let tx_bytes = (if residual2 { 2 } else { 1 })
-        * (u32::from(a_uses_tma) * a_tx_bytes + u32::from(b_uses_tma) * b_bytes);
+    let a_copied_b128 = a_copied
+        && matches!(plan.swizzle, SwizzleMode::B128)
+        && row_bytes.is_multiple_of(128)
+        && local_m.is_multiple_of(8);
     let stage_stride = plan.stage_stride_bytes;
     let sf_stage_bytes =
         block_scale_smem_bytes_per_stage(req, plan.family, plan.uses_tma, plan.tile_n, plan.tile_k);
@@ -4746,13 +4802,35 @@ fn build_ws_tcgen05_kernel(
         (!a_copied && !a_gather4) || gathered_rows_off + 4 * local_m <= base_smem_off,
         "a gathered A's {local_m} rows past {gathered_rows_off} bytes of base shared memory, of {base_smem_off}"
     );
+    let sfb_chunks = tcgen05_sfb_panel_chunks(plan.tile_n);
+    let sf_slots = block_scale_sf_slots(req, plan.tile_k);
+    let tma_direct_block_scales = is_block_scaled_in
+        && !is_const_fp4
+        && !a_copied
+        && staging.is_empty()
+        && !cfg.k_parted
+        && !plain_parted_bs
+        && super::plan::blackwell_dense_tma_block_scales(
+            req, plan, cfg.input_tiled_scales, cfg.b_parts, cfg.residual_slices,
+        );
+    let sf_tx_bytes = u32::from(tma_direct_block_scales) * sf_slots * (1 + sfb_chunks) * 512;
+    let tx_bytes = (if residual2 { 2 } else { 1 })
+        * (u32::from(a_uses_tma) * a_tx_bytes + u32::from(b_uses_tma) * b_bytes)
+        + sf_tx_bytes;
     let has_loader = has_tma_producer || !staging.is_empty();
-    let has_aux_stager = a_copied || !staging.is_empty() || is_block_scaled_in;
-    // Pure-TMA 2-CTA pairs (`cta_group::2`, no aux/staged operand) complete both CTAs' TMA loads
-    // directly onto the leader CTA's `full_bars` via `.cta_group::2.shared::cluster.global` +
-    // `mapa.shared::cluster.u32`, eliminating the per-K-step peer `pfull_bars` relay.
+    let has_aux_stager =
+        a_copied || !staging.is_empty() || (is_block_scaled_in && !tma_direct_block_scales);
+    // Pure-TMA 2-CTA pairs (`cta_group::2`, no aux/staged operand, non-block-scaled) complete both
+    // CTAs' TMA loads directly onto the leader CTA's `full_bars` via `.cta_group::2.shared::cluster.global`.
+    // 1D `cp.async.bulk` (`tma_direct_block_scales`) has no `.cta_group::2` modifier and requires
+    // `dst` and `mbarrier` in the same CTA (PTX ISA §9.7.8.24.5), so 2-CTA block-scaled direct-TMA
+    // completes each CTA's 2D+1D bulk loads on its local `full_bars` (still eliminating `L_ROLE_AUX`
+    // and both `fence.proxy.async` per K-step) and signals leader via `L_MMA_PEER`.
     let direct_2cta_tma = super::plan::blackwell_direct_2cta_tma(req, plan);
-    debug_assert_eq!(direct_2cta_tma, cta_group == 2 && has_tma_producer && !has_aux_stager);
+    debug_assert_eq!(
+        direct_2cta_tma,
+        cta_group == 2 && has_tma_producer && !has_aux_stager && !tma_direct_block_scales
+    );
 
     let k_unit = req.dtype.tcgen05_k();
     let tc_kind = tcgen05_kind_for(req.dtype, is_block_scaled_tc);
@@ -4775,7 +4853,7 @@ fn build_ws_tcgen05_kernel(
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
     };
-    let desc_a_template = if a_copied {
+    let desc_a_template = if a_copied && !a_copied_b128 {
         let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
     } else {
@@ -4805,8 +4883,15 @@ fn build_ws_tcgen05_kernel(
         (5u32, 32u32, 1u32)
     };
     let fast_u32_scales = true;
-    let sfb_chunks = tcgen05_sfb_panel_chunks(plan.tile_n);
-    let sf_slots = block_scale_sf_slots(req, plan.tile_k);
+    let use_k96_triples = k96_triples(cfg.target_sm, req, plan, b_kn_atom_bytes.is_some());
+    let sub_sf_cols = 4 + 4 * sfb_chunks;
+    let step_sf_cols = sf_slots * sub_sf_cols * if residual2 { 2 } else { 1 };
+    let sf_tmem_slots = derive_sf_tmem_slots(
+        is_block_scaled_in && !is_const_fp4 && !use_k96_triples,
+        plan.tmem_columns,
+        sf_tmem_off,
+        step_sf_cols,
+    );
     let subtiles_per_slot = (4 / scale_vec).max(1);
     let tma_k_step = if req.dtype.is_block_scaled_fp4() {
         plan.tile_k / 2
@@ -4938,11 +5023,16 @@ fn build_ws_tcgen05_kernel(
     body.push(format!("add.u32 %r_bar, %r_smem, {taddr_off};"));
     emit_tcgen05_tmem_alloc_and_mbar_start(&mut body, cta_group, "%r_bar", plan.tmem_columns);
 
-    // Warps 6..7: a thread arrives once its own copies are there, and once for what it wrote itself. Where all they do
-    // is write scales, a lane of each arrives for its warp.
+    // Warps 6..7 (or 6..9 when `plan.threads_per_block == 320` on `a_copied` gathered MoE):
+    // each thread arrives once its own `cp.async` copies land, and once for its own stores.
     let aux_writes = !staging.is_empty() || a_copied;
+    let aux_threads = if a_copied && staging.is_empty() && !is_block_scaled_in {
+        plan.threads_per_block.saturating_sub(192).max(SETTLE_THREADS)
+    } else {
+        SETTLE_THREADS
+    };
     let aux_arrivals = if aux_writes {
-        SETTLE_THREADS * (1 + u32::from(a_copied))
+        aux_threads * (1 + u32::from(a_copied))
     } else if has_aux_stager {
         2
     } else {
@@ -5290,9 +5380,6 @@ fn build_ws_tcgen05_kernel(
 
     let emit_role_end = |body: &mut Vec<String>, role: &str, done_lbl: &str| {
         body.push(format!("L_{role}_NEXT:"));
-        if is_gmm && role == "TMA" && a_gather4 {
-            body.push("bar.warp.sync 0xffffffff;".into());
-        }
         if is_gmm {
             body.push(format!("add.u32 %r_my_tile, %r_my_tile, {tile_stride};"));
             if prefix_off.is_some() {
@@ -5533,6 +5620,32 @@ fn build_ws_tcgen05_kernel(
             body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
         }
         emit_load_b_part(&mut body, cfg.b_parts, b_uses_tma, if is_gmm { "w" } else { "b" });
+        if tma_direct_block_scales {
+            emit_load_sf_ptrs(&mut body);
+            body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
+            for (src, dst, add, sh) in [
+                ("%r_kblks", "%r_sf_ktiles", 3u32, 2u32),
+                ("%r_M", "%r_sf_mmax", 127, 7),
+                ("%r_N", "%r_sf_nmax", 127, 7),
+            ] {
+                body.push(format!("add.u32 %r_tmp, {src}, {add};"));
+                body.push(format!("shr.u32 %r_tmp, %r_tmp, {sh};"));
+                body.push("max.u32 %r_tmp, %r_tmp, 1;".into());
+                if dst == "%r_sf_ktiles" {
+                    body.push("mov.u32 %r_sf_ktiles, %r_tmp;".into());
+                    body.push("sub.u32 %r_sf_kmax, %r_sf_ktiles, 1;".into());
+                } else {
+                    body.push(format!("sub.u32 {dst}, %r_tmp, 1;"));
+                }
+            }
+        }
+        if cfg.k_parted {
+            body.push("mov.u64 %rd_tmap_a1, tmap_a1;".into());
+            body.push("cvta.param.u64 %rd_tmap_a1, %rd_tmap_a1;".into());
+            body.push("mov.u64 %rd_tmap_w1, tmap_w1;".into());
+            body.push("cvta.param.u64 %rd_tmap_w1, %rd_tmap_w1;".into());
+            body.push("shr.u32 %r_kt_half, %r_kt, 1;".into());
+        }
         if has_gather && !a_gather4 && !a_uses_tma && !a_copied {
             emit_load_gather(&mut body);
         }
@@ -5551,13 +5664,30 @@ fn build_ws_tcgen05_kernel(
                 ("%r_arow", "%r_gend"),
                 ("%rd_gath", "%r_M_src"),
                 "%r_g4_buf",
-                "gmm",
+                "gmma",
             );
-        }
-        if (plan.uses_clc || a_gather4) && staging.is_empty() {
+            body.push("elect.sync _|%p_role, 0xffffffff;".into());
+            body.push("@!%p_role bra L_TMA_NEXT;".into());
+        } else if plan.uses_clc && staging.is_empty() {
             body.push("bar.warp.sync 0xffffffff;".into());
             body.push("elect.sync _|%p_role, 0xffffffff;".into());
             body.push("@!%p_role bra L_TMA_NEXT;".into());
+        }
+        if tma_direct_block_scales {
+            let emit_sf_tile_ptr = |body: &mut Vec<String>, idx: &str, max: &str, base: &str, dst: &str| {
+                body.push(format!("min.u32 %r_tmp, {idx}, {max};"));
+                body.push(format!("mul.wide.u32 {dst}, %r_tmp, %r_sf_ktiles;"));
+                body.push(format!("shl.b64 {dst}, {dst}, 9;"));
+                body.push(format!("add.u64 {dst}, {base}, {dst};"));
+            };
+            body.push("shr.u32 %r_sf_row, %r_arow, 7;".into());
+            emit_sf_tile_ptr(&mut body, "%r_sf_row", "%r_sf_mmax", "%rd_sfa", "%rd_sfa_tile");
+            body.push("shr.u32 %r_sf_col, %r_dcol, 7;".into());
+            emit_sf_tile_ptr(&mut body, "%r_sf_col", "%r_sf_nmax", "%rd_sfb", "%rd_sfb_tile");
+            if sfb_chunks > 1 {
+                body.push("add.u32 %r_tmp, %r_sf_col, 1;".into());
+                emit_sf_tile_ptr(&mut body, "%r_tmp", "%r_sf_nmax", "%rd_sfb", "%rd_sfb_tile1");
+            }
         }
 
         emit_k_loop_begin(&mut body, "L_TMA_K");
@@ -5590,7 +5720,14 @@ fn build_ws_tcgen05_kernel(
             body.push("add.u32 %r_bar, %r_smem, %r_boff;".into());
             body.push(format!("add.u32 %r_bar, %r_bar, {full_bars_off};"));
             emit_tma_expect_tx_or_pair_map(&mut body, direct_2cta_tma, tx_bytes);
-            body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
+            if cfg.k_parted {
+                body.push("setp.ge.u32 %p_kp1, %r_kidx, %r_kt_half;".into());
+                body.push("sub.u32 %r_kidx_loc, %r_kidx, %r_kt_half;".into());
+                body.push("selp.u32 %r_kidx_loc, %r_kidx_loc, %r_kidx, %p_kp1;".into());
+                body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx_loc, {tma_k_step};"));
+            } else {
+                body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
+            }
         }
         let tma_cluster = if is_bw_mcast_a {
             TmaLoadCluster::Paired2CtaPeerSlicedA { a_mask: "%rh_amcast", npeer: "%r_npeer" }
@@ -5617,7 +5754,7 @@ fn build_ws_tcgen05_kernel(
                     "gmma",
                 );
             }
-            let emit_gmm_b_tma = |body: &mut Vec<String>, b_map: &str, bcol_reg: &str, tag: &str| {
+            let emit_gmm_b_tma = |body: &mut Vec<String>, a_map: &str, b_map: &str, bcol_reg: &str, tag: &str| {
                 emit_gmm_tma_atoms(
                     body,
                     req.dtype,
@@ -5632,6 +5769,7 @@ fn build_ws_tcgen05_kernel(
                     "%r_arow",
                     bcol_reg,
                     gw,
+                    a_map,
                     b_map,
                     tma_up(cfg.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
                     "%r_bar",
@@ -5642,15 +5780,22 @@ fn build_ws_tcgen05_kernel(
                     Some(tag),
                 );
             };
-            if plain_parted_bs {
+            if cfg.k_parted {
+                body.push("@%p_kp1 bra L_TMA_KP1;".into());
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w", "%r_bcol", "kp0");
+                body.push("bra L_TMA_KP_DONE;".into());
+                body.push("L_TMA_KP1:".into());
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a1", "%rd_tmap_w1", "%r_bcol", "kp1");
+                body.push("L_TMA_KP_DONE:".into());
+            } else if plain_parted_bs {
                 body.push("@%p_bpart1 bra L_TMA_BP1;".into());
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol_loc", "0");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w", "%r_bcol_loc", "0");
                 body.push("bra L_TMA_BP_DONE;".into());
                 body.push("L_TMA_BP1:".into());
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w1", "%r_bcol_loc", "1");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w1", "%r_bcol_loc", "1");
                 body.push("L_TMA_BP_DONE:".into());
             } else {
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol", "g");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w", "%r_bcol", "g");
             }
         } else if has_tma_producer {
             let emit_tma_plane = |body: &mut Vec<String>, sbase: &str, arow: &str, bcol: &str| {
@@ -5676,6 +5821,33 @@ fn build_ws_tcgen05_kernel(
                 );
             };
             emit_tma_plane(&mut body, "%r_sbase", "%r_arow", "%r_bcol");
+            if tma_direct_block_scales {
+                let slot_bytes = (1 + sfb_chunks) * 512;
+                let bulk_op = "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes";
+                let emit_sf_bulk = |body: &mut Vec<String>, tile_ptr: &str, smem_off: u32| {
+                    body.push(format!("add.u64 %rd_ep_ptr, {tile_ptr}, %rd_ep_off;"));
+                    body.push(format!("add.u32 %r_sf_dst, %r_sbase, {smem_off};"));
+                    body.push(format!("{bulk_op} [%r_sf_dst], [%rd_ep_ptr], 512, [%r_bar];"));
+                };
+                for slot in 0..sf_slots {
+                    let smem_slot = a_bytes + b_bytes + slot * slot_bytes;
+                    if sf_slots == 1 {
+                        body.push("min.u32 %r_sf_kt, %r_kidx, %r_sf_kmax;".into());
+                    } else if slot == 0 {
+                        body.push(format!("mul.lo.u32 %r_sf_kt, %r_kidx, {sf_slots};"));
+                        body.push("min.u32 %r_sf_kt, %r_sf_kt, %r_sf_kmax;".into());
+                    } else {
+                        body.push(format!("mad.lo.u32 %r_sf_kt, %r_kidx, {sf_slots}, {slot};"));
+                        body.push("min.u32 %r_sf_kt, %r_sf_kt, %r_sf_kmax;".into());
+                    }
+                    body.push("mul.wide.u32 %rd_ep_off, %r_sf_kt, 512;".into());
+                    emit_sf_bulk(&mut body, "%rd_sfa_tile", smem_slot);
+                    for ch in 0..sfb_chunks {
+                        let b_tile = if ch == 0 { "%rd_sfb_tile" } else { "%rd_sfb_tile1" };
+                        emit_sf_bulk(&mut body, b_tile, smem_slot + (1 + ch) * 512);
+                    }
+                }
+            }
             if residual2 {
                 body.push(format!("add.u32 %r_sbase1, %r_sbase, {half_stage};"));
                 body.push("add.u32 %r_arow1, %r_arow, %r_M;".into());
@@ -5755,7 +5927,7 @@ fn build_ws_tcgen05_kernel(
             emit_cache_gathered_rows(
                 &mut body,
                 (local_m, row_bytes),
-                AUX_STAGERS,
+                (AUX_STAGERS.0, aux_threads),
                 ("%r_arow", "%r_gend"),
                 ("%rd_gath", "%r_M_src"),
                 ("%r_gathered", "%r_a_bytes"),
@@ -5783,18 +5955,33 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if a_copied {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            emit_stage_cached_gathered_rows(
-                &mut body,
-                req.dtype,
-                (local_m, plan.tile_k),
-                SETTLE_THREADS,
-                "%r_sbase",
-                "%rd_a",
-                ("%r_kbytes", "%r_koff"),
-                ("%r_gathered", "%r_a_bytes"),
-                "%p_a_whole",
-                "WSA",
-            );
+            if a_copied_b128 {
+                emit_stage_cached_gathered_rows_b128(
+                    &mut body,
+                    req.dtype,
+                    (local_m, plan.tile_k),
+                    aux_threads,
+                    "%r_sbase",
+                    "%rd_a",
+                    ("%r_kbytes", "%r_koff"),
+                    ("%r_gathered", "%r_a_bytes"),
+                    "%p_a_whole",
+                    "WSA",
+                );
+            } else {
+                emit_stage_cached_gathered_rows(
+                    &mut body,
+                    req.dtype,
+                    (local_m, plan.tile_k),
+                    aux_threads,
+                    "%r_sbase",
+                    "%rd_a",
+                    ("%r_kbytes", "%r_koff"),
+                    ("%r_gathered", "%r_a_bytes"),
+                    "%p_a_whole",
+                    "WSA",
+                );
+            }
         }
         if !staging.is_empty() {
             let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
@@ -5927,6 +6114,9 @@ fn build_ws_tcgen05_kernel(
     body.push("mov.u32 %r_turn, 0;".into());
     body.push("mov.u32 %r_tpar, 0;".into());
     body.push("mov.u32 %r_tcnt, 0;".into());
+    if sf_tmem_slots > 1 {
+        body.push("mov.u32 %r_sf_step, 0;".into());
+    }
     emit_role_init(&mut body);
     emit_role_begin(&mut body, "MMA", "L_MMA_DRAIN", false, false, false);
     if plan.uses_clc {
@@ -5953,7 +6143,7 @@ fn build_ws_tcgen05_kernel(
     }
     body.push("mov.u32 %r_kidx, %r_kstart;".into());
     let arrivals = StageArrivals::new(plan, direct_2cta_tma, a_copied);
-    if k96_triples(cfg.target_sm, req, plan, b_kn_atom_bytes.is_some()) {
+    if use_k96_triples {
         emit_sm103_k96_triple_loop(
             &mut body,
             arrivals,
@@ -5984,13 +6174,13 @@ fn build_ws_tcgen05_kernel(
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
 
-    let sub_sf_cols = 4 + 4 * sfb_chunks;
-    // Issue pipelined `tcgen05.cp` for every 512 B block-scale panel staged by warps 6..7.
+    let (sf_base_reg, sf_base_off) = emit_sf_tmem_base(&mut body, sf_tmem_slots, sf_tmem_off, step_sf_cols);
+    // Issue pipelined `tcgen05.cp` for every 512 B block-scale panel staged in SMEM.
     if is_block_scaled_in {
         let total_panels = sf_slots * (1 + sfb_chunks);
-        emit_mma_copy_block_scales(&mut body, cta_group as u8, a_bytes + b_bytes, sf_tmem_off, total_panels, desc_sf_template, "L_MMA_CP");
+        emit_mma_copy_block_scales(&mut body, cta_group as u8, a_bytes + b_bytes, sf_base_reg, sf_base_off, total_panels, desc_sf_template, "L_MMA_CP");
         if residual2 {
-            emit_mma_copy_block_scales(&mut body, cta_group as u8, half_stage + a_bytes + b_bytes, sf_tmem_off + sf_slots * sub_sf_cols, total_panels, desc_sf_template, "L_MMA_CP1");
+            emit_mma_copy_block_scales(&mut body, cta_group as u8, half_stage + a_bytes + b_bytes, sf_base_reg, sf_base_off + sf_slots * sub_sf_cols, total_panels, desc_sf_template, "L_MMA_CP1");
         }
     }
 
@@ -5998,14 +6188,15 @@ fn build_ws_tcgen05_kernel(
         &mut body,
         Tcgen05KSubtiles {
             k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
-            subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, tiled: tc_tiled, tc_kind,
+            subtiles_per_slot, scale_vec, sf_tmem_base_reg: sf_base_reg, sf_tmem_off: sf_base_off,
+            sub_sf_cols, tiled: tc_tiled, tc_kind,
             k_loop_cmp: ("%r_kidx", "%r_kstart"),
             desc_a_template: if swapped_ab { desc_b_template } else { desc_a_template },
             desc_b_template: if swapped_ab { desc_a_template } else { desc_b_template },
             residual2_stage: residual2.then_some((half_stage, sf_slots * sub_sf_cols)),
         },
         |ks| {
-            let a_off = if a_copied {
+            let a_off = if a_copied && !a_copied_b128 {
                 ks * (k_sub_stride_bytes / 16) * 128
             } else {
                 tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
@@ -6019,6 +6210,7 @@ fn build_ws_tcgen05_kernel(
             if swapped_ab { (b_off, a_off) } else { (a_off, b_off) }
         },
     );
+    emit_sf_tmem_step(&mut body, sf_tmem_slots);
 
     emit_tcgen05_commit_mask(
         &mut body,
@@ -6599,10 +6791,28 @@ fn build_ws_tcgen05_kernel(
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", plan.tile_n));
         reg_decls.push(step_scale_registers());
     }
+    if cfg.k_parted {
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_kp1"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_kt_half", "%r_kidx_loc"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_tmap_a1"]));
+    }
     if plain_parted_bs {
         reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bpart1"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_dcol_sf", "%r_bcol_loc"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_sfb0", "%rd_sfb1", "%rd_sfb1_all"]));
+    }
+    if tma_direct_block_scales {
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::U32,
+            &["%r_sf_ktiles", "%r_sf_mmax", "%r_sf_nmax", "%r_sf_kmax", "%r_sf_kt"],
+        ));
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::U64,
+            &["%rd_sfa_tile", "%rd_sfb_tile", "%rd_sfb_tile1"],
+        ));
+    }
+    if sf_tmem_slots > 1 {
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_sf_step", "%r_tmem_sf"]));
     }
     if residual2 {
         reg_decls.push(PtxRegDecl::named(
@@ -6677,6 +6887,7 @@ fn dense_ws_config(
         round_pre_act: spec.round_pre_act,
         b_kn: spec.b_kn,
         b_parts: spec.b_parts,
+        k_parted: false,
         b_kn_swz,
         is_gmm: false,
         dense_split_k,
@@ -6738,6 +6949,7 @@ struct Tcgen05KSubtiles<'a> {
     has_step_scales: bool,
     subtiles_per_slot: u32,
     scale_vec: u32,
+    sf_tmem_base_reg: &'a str,
     sf_tmem_off: u32,
     sub_sf_cols: u32,
     tiled: TiledMma,
@@ -6755,7 +6967,7 @@ fn emit_tcgen05_k_subtiles(
 ) {
     let Tcgen05KSubtiles {
         k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
-        subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, tiled, tc_kind,
+        subtiles_per_slot, scale_vec, sf_tmem_base_reg, sf_tmem_off, sub_sf_cols, tiled, tc_kind,
         k_loop_cmp, desc_a_template, desc_b_template, residual2_stage,
     } = cfg;
     let constant_idesc = !is_block_scaled_tc || is_const_fp4;
@@ -6805,8 +7017,8 @@ fn emit_tcgen05_k_subtiles(
                 let slot = if is_const_fp4 { 0 } else { ks / subtiles_per_slot };
                 let sfa_off = sf_tmem_off + slot * sub_sf_cols;
                 let sfb_off = sfa_off + 4;
-                body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {sfa_off};"));
-                body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {sfb_off};"));
+                body.push(format!("add.u32 %r_tmem_sfa, {sf_tmem_base_reg}, {sfa_off};"));
+                body.push(format!("add.u32 %r_tmem_sfb, {sf_tmem_base_reg}, {sfb_off};"));
                 emit_mma(body, da, db, Some(("%r_tmem_sfa", "%r_tmem_sfb")));
                 if let Some((half_stage, slice_sf_cols)) = residual2_stage {
                     let plane_delta = u64::from(half_stage >> 4);
@@ -6846,6 +7058,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
             round_pre_act: spec.round_pre_act,
             b_kn: spec.b_kn,
             b_parts: spec.b_parts,
+            k_parted: call.k_parted,
             b_kn_swz,
             is_gmm: true,
             dense_split_k: false,
@@ -7704,6 +7917,16 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("mov.u32 %r_turn, 0;".into());
     body.push("mov.u32 %r_tpar, 0;".into());
     body.push("mov.u32 %r_tcnt, 0;".into());
+    let tgmm_step_sf_cols = sf_slots * sub_sf_cols;
+    let tgmm_sf_tmem_slots = derive_sf_tmem_slots(
+        is_block_scaled_in && !is_const_fp4,
+        plan.tmem_columns,
+        sf_tmem_off,
+        tgmm_step_sf_cols,
+    );
+    if tgmm_sf_tmem_slots > 1 {
+        body.push("mov.u32 %r_sf_step, 0;".into());
+    }
     emit_tgmm_init(&mut body);
 
     body.push("L_MMA_TILE:".into());
@@ -7738,12 +7961,15 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     arrivals.wait(&mut body, "", false);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+    let (tgmm_sf_base_reg, tgmm_sf_base_off) =
+        emit_sf_tmem_base(&mut body, tgmm_sf_tmem_slots, sf_tmem_off, tgmm_step_sf_cols);
     if is_block_scaled_in {
         emit_mma_copy_block_scales(
             &mut body,
             cta_group as u8,
             a_bytes + b_bytes,
-            sf_tmem_off,
+            tgmm_sf_base_reg,
+            tgmm_sf_base_off,
             sf_slots * (1 + sfb_chunks),
             desc_sf_template,
             "L_MMA_CP",
@@ -7754,7 +7980,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         &mut body,
         Tcgen05KSubtiles {
             k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
-            subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, tiled: tc_tiled, tc_kind,
+            subtiles_per_slot, scale_vec, sf_tmem_base_reg: tgmm_sf_base_reg,
+            sf_tmem_off: tgmm_sf_base_off, sub_sf_cols, tiled: tc_tiled, tc_kind,
             k_loop_cmp: ("%r_t", "%r_sstart"),
             desc_a_template: desc_a, desc_b_template: desc_b,
             residual2_stage: None,
@@ -7774,6 +8001,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             }
         },
     );
+    emit_sf_tmem_step(&mut body, tgmm_sf_tmem_slots);
 
     emit_tcgen05_commit(&mut body, cta_group, "%r_empty_bars", "%r_boff");
 
@@ -8288,6 +8516,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     ];
     reg_decls.extend(tgmm_stage_registers());
     reg_decls.extend(tgmm_copy_registers());
+    if tgmm_sf_tmem_slots > 1 {
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_sf_step", "%r_tmem_sf"]));
+    }
     if has_step_scales {
         reg_decls.extend([
             PtxRegDecl::named(PtxType::U32, &["%r_step"]),
