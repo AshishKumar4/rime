@@ -1176,13 +1176,14 @@ pub fn plan_syrk_with_facts(
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let spec_key = format!(
-        "rime_syrk_{}_{}{}{}{}{}_{}x{}_s{}_{}",
+        "rime_syrk_{}_{}{}{}{}{}{}_{}x{}_s{}_{}",
         spec.dtype.ptx_elem(),
         spec.output_dtype.tag(),
         if spec.batch.is_some() { "_b3d" } else { "" },
         if spec.a_km { "_akm" } else { "" },
         if spec.accumulate { "_acc" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
+        if plan.uses_tma { "" } else { "_st" },
         tile,
         tile_k,
         plan.stages,
@@ -2571,7 +2572,7 @@ pub fn plan_batched_gemm_with_facts(
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let spec_key = format!(
-        "rime_bgemm_{}_{}_{}{}{}{}{}{}{}{}_{}x{}x{}_s{}_{}",
+        "rime_bgemm_{}_{}_{}{}{}{}{}{}{}{}{}_{}x{}x{}_s{}_{}",
         spec.dtype.ptx_elem(),
         spec.output_dtype.tag(),
         spec.epilogue.tag(),
@@ -2582,6 +2583,7 @@ pub fn plan_batched_gemm_with_facts(
         if spec.accurate { "_ex" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         if plan.splits > 1 { format!("_sp{}", plan.splits) } else { String::new() },
+        if plan.uses_tma { "" } else { "_st" },
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,

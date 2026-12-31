@@ -1673,7 +1673,7 @@ pub fn plan_linear_ce_fwd_with_facts(
         legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let spec_key = format!(
-        "rime_lce_fwd_{}_{}{}{}{}{}{}_{}x{}x{}_s{}_{}",
+        "rime_lce_fwd_{}_{}{}{}{}{}{}{}_{}x{}x{}_s{}_{}",
         req.dtype.ptx_elem(),
         req.epilogue.tag(),
         if spec.round_logits { "_rnd" } else { "" },
@@ -1681,6 +1681,7 @@ pub fn plan_linear_ce_fwd_with_facts(
         if spec.store_logits { "_z" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+        if plan.uses_tma { "" } else { "_st" },
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,

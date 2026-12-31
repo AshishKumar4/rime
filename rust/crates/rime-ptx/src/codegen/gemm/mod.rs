@@ -22447,7 +22447,7 @@ mod tests {
         };
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let half_room = (b300.smem_per_sm / 2).saturating_sub(b300.reserved_smem_per_cta);
-        let mk_lce_req = |m, v, k, tn| GemmPlanRequest {
+        let mk_lce_req = |m, v, k, tm, tn| GemmPlanRequest {
             kind: GemmKernelKind::LinearCe,
             dtype: MmaDType::Bf16,
             output_dtype: GemmOutputDType::F32,
@@ -22456,13 +22456,13 @@ mod tests {
             gather_mode: GemmGatherMode::None,
             m, n: v, k, groups: 1, accumulate: false, tiled_scales: false,
             persistent: false, uses_pdl: false, uses_clc: false, accurate: false,
-            requested_tile_m: 0, requested_tile_n: tn, requested_tile_k: 0,
+            requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: 0,
             requested_stages: 0, requested_splits: 0,
         };
         // 1. Multi-wave Blackwell LinearCe caps stages to half-SMEM (2 CTAs/SM).
         let big_spec = LinearCeSpec {
             target_sm: TargetSm::Sm103a,
-            req: mk_lce_req(2048, 248_320, 2048, 128),
+            req: mk_lce_req(2048, 248_320, 2048, 0, 128),
             round_logits: false, emit_best: true, keep_oob_logsumexp: false, store_logits: true,
         };
         let big_plan = plan_linear_ce_fwd_with_facts(big_spec, b300).unwrap().launch_plan.unwrap();
@@ -22471,18 +22471,21 @@ mod tests {
         let big_k = emit_linear_ce_fwd_ptx_with_facts(big_spec, b300).unwrap();
         assert_eq!(big_k.module.kernels[0].directives.minnctapersm, Some(2));
 
-        // 2. Coalesced SMEM `store_logits` on partial-M (`M=113, V=136`: aligned full tile + partial-V edge)
-        //    and unaligned-V (`M=64, V=130`: exercises `L_BWS_FALL` fallback) — exact BF16 logits + FP64 summaries.
+        // 2. Coalesced SMEM `store_logits` on partial-M (`tile_m=64` auto & `tile_m=128` explicit,
+        //    `M=113, V=136`: aligned full tile + partial-V edge) and unaligned-V (`M=64, V=130`:
+        //    exercises `L_BWS_FALL` fallback) — exact BF16 logits + FP64 summaries across all rows/cols.
         let b300_1 = NvidiaTargetFacts { multiprocessors: 1, ..b300 };
         let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
-        for (m, v, k) in [(113usize, 136usize, 64usize), (64, 130, 64)] {
+        for (m, v, k, req_tm) in [(113usize, 136usize, 64usize, 0u32), (113, 136, 64, 128), (64, 130, 64, 0)] {
             let spec = LinearCeSpec {
                 target_sm: TargetSm::Sm103a,
-                req: mk_lce_req(m as u32, v as u32, k as u32, 128),
+                req: mk_lce_req(m as u32, v as u32, k as u32, req_tm, 128),
                 round_logits: false, emit_best: true, keep_oob_logsumexp: false, store_logits: true,
             };
+            let lp = plan_linear_ce_fwd_with_facts(spec, b300_1).unwrap().launch_plan.unwrap();
             let gk = emit_linear_ce_fwd_ptx_with_facts(spec, b300_1).unwrap();
-            let col_tiles = v.div_ceil(128);
+            let col_tiles = v.div_ceil(lp.tile_n as usize);
+            let row_tiles = m.div_ceil(lp.tile_m as usize);
             let x: Vec<f32> = (0..m * k).map(|i| r_bf16((((i * 7 + 3) % 9) as f32 - 4.0) * 0.125)).collect();
             let w: Vec<f32> = (0..v * k).map(|i| r_bf16((((i * 5 + 1) % 7) as f32 - 3.0) * 0.125)).collect();
             let targets: Vec<i32> = (0..m).map(|r| ((r * 17 + 5) % v) as i32).collect();
@@ -22490,7 +22493,7 @@ mod tests {
             let tb = &gk.formal_abi.tma_expectations[1];
             let res = run_ptx_grid_3d(
                 &gk.ptx_text,
-                [col_tiles as u32, m.div_ceil(128) as u32, 1],
+                [col_tiles as u32, row_tiles as u32, 1],
                 gk.threads_per_block,
                 gk.smem_bytes,
                 &[
