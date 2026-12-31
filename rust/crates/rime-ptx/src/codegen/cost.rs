@@ -6520,19 +6520,9 @@ fn attention_work_with_grid_waves(
     let eff_cut = if blackwell_not_in_regs { walked * part_ctas } else { cut };
     let not_in_regs_ops = if blackwell_not_in_regs { scores } else { 0.0 };
     let not_in_regs_tmem_bytes = if blackwell_not_in_regs { 8.0 * scores } else { 0.0 };
-    let fma_ex2 = crate::codegen::attention::blackwell_fma_ex2_cols_cfg(
-        facts.target_sm,
-        req.dtype,
-        req.accurate,
-        surface.has_rounds,
-        req.head_dim.max(req.value_dim),
-    );
-    let mufu_frac = f64::from(4 - fma_ex2) / 4.0;
-    let fma_ex2_ops = (f64::from(fma_ex2) / 4.0) * 9.0 * scores;
-    work.exponentials = scores * mufu_frac + part_ctas * walked * block_q * heads;
-    // Per-tile softmax + causal masking + `O` accumulator rescale + FMA-pipe cubic `exp2` offload.
+    work.exponentials = scores + part_ctas * walked * block_q * heads;
+    // Per-tile softmax + causal masking + `O` accumulator rescale.
     work.operations = 4.0 * scores
-        + fma_ex2_ops
         + 3.0 * eff_cut * block_q * block_kv * heads
         + parts * walked * block_q * part * heads
         + split_ops
@@ -7147,24 +7137,8 @@ fn backward_attention_work_with_grid_waves(
     } else {
         walked * stats_tile_l2 * active_heads
     };
-    let bwd_fma_ex2 = if is_bw
-        && !req.softcap
-        && (bw_keys_first || bw_pair_keys64 || blackwell_pair || walks_keys)
-    {
-        crate::codegen::attention::blackwell_fma_ex2_cols_cfg(
-            target_sm,
-            req.dtype,
-            req.accurate,
-            false,
-            req.head_dim.max(req.value_dim),
-        )
-    } else {
-        0
-    };
-    let bwd_mufu_frac = f64::from(4 - bwd_fma_ex2) / 4.0;
-    let bwd_fma_ex2_ops = (f64::from(bwd_fma_ex2) / 4.0) * 9.0 * scores * q_sfu_mult;
-    work.exponentials = scores * q_sfu_mult * bwd_mufu_frac;
-    work.operations = 7.0 * scores * q_sfu_mult + bwd_fma_ex2_ops + split_ops;
+    work.exponentials = scores * q_sfu_mult;
+    work.operations = 7.0 * scores * q_sfu_mult + split_ops;
     work.conversions = 2.0 * scores * q_sfu_mult;
     work.device_bytes = kv_bytes + q_bytes + dk_dv_dram + dq_dram_bytes + stats_dram_bytes;
     work.l2_bytes = split_ctas * pair_stage_l2_mult * walked * stage_bytes * active_heads

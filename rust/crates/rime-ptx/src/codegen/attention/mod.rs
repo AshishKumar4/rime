@@ -5357,7 +5357,7 @@ pub(crate) fn fwd_causal_l2_band_params(
     Some((max_kv_rows, copies_per_kv, min_band_ctas))
 }
 
-pub(crate) use surface::{CausalBandPartition, blackwell_fma_ex2_cols_cfg};
+pub(crate) use surface::CausalBandPartition;
 
 /// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
 /// for forward causal grids with width-derived L2-bounded KV-head banding and SM wave floor.
@@ -7986,7 +7986,6 @@ fn build_blackwell_tcgen05_attn_kernel(
     } else {
         body.push("selp.f32 %f_tmp, 0f00000000, %f_m, %p_all_masked;".into());
     }
-    let fma_ex2 = surface::blackwell_fma_ex2_cols(spec);
     let emit_p_chunk = |body: &mut Vec<String>, base: u32, p_word: u32, kv_base: &str, kv_off: u32, dst_col: &str| {
         for g4 in 0..4u32 {
             let c0 = g4 * 4;
@@ -7998,7 +7997,9 @@ fn build_blackwell_tcgen05_attn_kernel(
                     body.push(format!("sub.f32 {sr}, {sr}, %f_tmp;"));
                 }
             }
-            surface::emit_ex2_batch(body, ex2, &s4, fma_ex2);
+            for sr in &s4 {
+                body.push(format!("{ex2} {sr}, {sr};"));
+            }
             for (k, sr) in s4.iter().enumerate() {
                 let sacc = rsum_lanes[k];
                 body.push(format!("add.f32 {sacc}, {sacc}, {sr};"));
@@ -8577,7 +8578,6 @@ fn build_blackwell_tcgen05_attn_kernel(
     reg_decls.extend(packed_q_tail_registers(spec));
     reg_decls.extend(empty_fwd_registers(fast_empty));
     reg_decls.extend(surface::causal_grid_remap_registers(causal_remap));
-    reg_decls.extend(surface::fma_ex2_registers(fma_ex2));
     reg_decls.extend([
         PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]),
@@ -11294,12 +11294,15 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "V0");
     crate::codegen::cute::emit_cp_async_commit(&mut body);
     crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
+    let multi_kv_tile = mask_may_walk_multiple_tiles(true, spec.walk_mask(), spec.block_q, spec.block_kv, 1);
     body.extend([
         "bar.sync 0;".into(),
         // `%p_kdone` = true on tile 0 (specializes first tile to skip `alpha` ex2 & `O * 0` rescale), false after.
         "setp.eq.u32 %p_kdone, %r_zero, 0;".into(),
-        "L_FA2_LOOP:".into(),
     ]);
+    if multi_kv_tile {
+        body.push("L_FA2_LOOP:".into());
+    }
 
     // 2. S = Q @ K[t]^T (`m_frags` 16-row fragments sharing every `ldmatrix.x4` K load).
     let qk_double_b = s_regs < 64;
@@ -11401,15 +11404,17 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     }
 
     // 3. K[t] is consumed — launch K[t+1] asynchronously so it overlaps both softmax and P @ V[t].
-    body.extend([
-        "bar.sync 0;".into(),
-        format!("add.u32 %r_kv_next, %r_kv, {block_kv};"),
-        "setp.lt.u32 %p_more, %r_kv_next, %r_kv_end;".into(),
-        "@!%p_more bra L_FA2_NO_NEXT_K;".into(),
-    ]);
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes, threads_per_block), "%rd_k0", "%r_kv_next", "%r_seq_kv", "%r_k_addr", "KN");
-    crate::codegen::cute::emit_cp_async_commit(&mut body);
-    body.push("L_FA2_NO_NEXT_K:".into());
+    if multi_kv_tile {
+        body.extend([
+            "bar.sync 0;".into(),
+            format!("add.u32 %r_kv_next, %r_kv, {block_kv};"),
+            "setp.lt.u32 %p_more, %r_kv_next, %r_kv_end;".into(),
+            "@!%p_more bra L_FA2_NO_NEXT_K;".into(),
+        ]);
+        emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes, threads_per_block), "%rd_k0", "%r_kv_next", "%r_seq_kv", "%r_k_addr", "KN");
+        crate::codegen::cute::emit_cp_async_commit(&mut body);
+        body.push("L_FA2_NO_NEXT_K:".into());
+    }
 
     // 4. Online softmax + lazy rescale + register-packed P for each 16-row fragment sequentially,
     //    so `%f_s` dies into `%r_p` (`-32` regs) before `%f_t` runs its score-max/mask/pack pass.
@@ -11624,11 +11629,16 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     }
 
     // 5. Wait for V[t] only (leaving K[t+1] in flight while P @ V[t] executes).
-    body.push("@!%p_more bra L_FA2_WV0;".into());
-    crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
-    body.extend(["bra L_FA2_WV_DONE;".into(), "L_FA2_WV0:".into()]);
-    crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
-    body.extend(["L_FA2_WV_DONE:".into(), "bar.sync 0;".into()]);
+    if multi_kv_tile {
+        body.push("@!%p_more bra L_FA2_WV0;".into());
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
+        body.extend(["bra L_FA2_WV_DONE;".into(), "L_FA2_WV0:".into()]);
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
+        body.extend(["L_FA2_WV_DONE:".into(), "bar.sync 0;".into()]);
+    } else {
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
+        body.push("bar.sync 0;".into());
+    }
 
     // 6. O_m0 += P_m0 @ V[t] and O_m1 += P_m1 @ V[t] sharing every double-buffered `ldmatrix.x4.trans` V load.
     for step in 0..pv_steps {
@@ -11671,21 +11681,23 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     // 7. Release `V[t]` via `bar.sync 0`, launch `V[t+1]` BEFORE waiting on `K[t+1]` (`NeededWaits`:
     //    `V[t+1]` does not depend on `K[t+1]`), then wait only for `K[t+1]` (`wait_group 1`) while `V[t+1]`
     //    flies across `QK[t+1]`.
-    body.extend([
-        "@!%p_more bra L_FA2_EPILOGUE;".into(),
-        "bar.sync 0;".into(),
-        "mov.u32 %r_kv, %r_kv_next;".into(),
-    ]);
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "VN");
-    crate::codegen::cute::emit_cp_async_commit(&mut body);
-    crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
-    body.extend([
-        "bar.sync 0;".into(),
-        "setp.ne.u32 %p_kdone, %r_zero, 0;".into(),
-        "bra L_FA2_LOOP;".into(),
-        "L_FA2_EPILOGUE:".into(),
-        "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
-    ]);
+    if multi_kv_tile {
+        body.extend([
+            "@!%p_more bra L_FA2_EPILOGUE;".into(),
+            "bar.sync 0;".into(),
+            "mov.u32 %r_kv, %r_kv_next;".into(),
+        ]);
+        emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "VN");
+        crate::codegen::cute::emit_cp_async_commit(&mut body);
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
+        body.extend([
+            "bar.sync 0;".into(),
+            "setp.ne.u32 %p_kdone, %r_zero, 0;".into(),
+            "bra L_FA2_LOOP;".into(),
+            "L_FA2_EPILOGUE:".into(),
+        ]);
+    }
+    body.push("add.u32 %r_q_tok1, %r_q_tok, 8;".into());
     if two_frag {
         body.extend([
             "add.u32 %r_q_tok2, %r_q_tok, 16;".into(),
@@ -15565,53 +15577,6 @@ pub(crate) mod tests {
                 );
             }
 
-            // Blackwell `Rounds` crossing witness: identical base-2 offsets `-1.25` in columns 0..4 with
-            // `peak = 0` and `Rounds::of(1.18915)` (`2^-1.25 * 1.18915 ≈ 0.499976 < 0.5`, whereas the cubic
-            // FMA approximation yields `0.500033 -> 1`). Rounded probabilities must preserve uniform `MUFU.EX2`
-            // across all 4 columns (`blackwell_fma_ex2_cols == 0`), keeping `O[0, 0..4] == 0.0` and `O[0, 4] > 0`.
-            let sp_rnd = mk_c7(
-                "rime_c7_sm103_rounds_ex2_crossing".into(),
-                AttentionDirection::Forward,
-                (128, 64, 64, 2),
-                false,
-                AttentionMask::Full,
-                false,
-                AttentionSurface { rounds: Some(Rounds::of(1.18915)), ..surf7 },
-            );
-            assert_eq!(surface::blackwell_fma_ex2_cols(&sp_rnd), 0, "Rounds must disable FMA cubic exp2");
-            let k_rnd = emit_attention_ptx(&sp_rnd).unwrap();
-            let mut q_rnd = vec![0.0f32; 128 * 64];
-            let mut k_buf_rnd = vec![0.0f32; 64 * 64];
-            let mut v_buf_rnd = vec![0.0f32; 64 * 64];
-            q_rnd[0] = 1.0;
-            for c in 0..4 {
-                k_buf_rnd[c * 64] = -1.25;
-                v_buf_rnd[c * 64 + c] = 1.0;
-            }
-            k_buf_rnd[4 * 64] = 0.0;
-            v_buf_rnd[4 * 64 + 4] = 1.0;
-            for c in 5..64 {
-                k_buf_rnd[c * 64] = -64.0;
-            }
-            let res_rnd = run_ptx_grid_3d(
-                &k_rnd.ptx_text,
-                [1, 1, 1],
-                k_rnd.threads_per_block,
-                k_rnd.smem_bytes,
-                &[
-                    ("tmap_q", ParamVal::Tma4d { buf: 0, batches: 1, rows: 128, heads: 1, cols: 64, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
-                    ("tmap_k", ParamVal::Tma4d { buf: 1, batches: 1, rows: 64, heads: 1, cols: 64, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
-                    ("tmap_v", ParamVal::Tma4d { buf: 2, batches: 1, rows: 64, heads: 1, cols: 64, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
-                    ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
-                    ("seq_q", ParamVal::U32(128)), ("seq_kv", ParamVal::U32(64)), ("scale_log2e", ParamVal::F32(1.0)),
-                ],
-                vec![bf16_bytes(&q_rnd), bf16_bytes(&k_buf_rnd), bf16_bytes(&v_buf_rnd), nan_bytes(128 * 64), nan_bytes(128), nan_bytes(128)],
-            );
-            let got_o_rnd = read_f32s(&res_rnd.buffers[3]);
-            for c in 0..4 {
-                assert_eq!(got_o_rnd[c], 0.0, "Rounds crossing col {c} must round to 0 under uniform MUFU.EX2");
-            }
-            assert!(got_o_rnd[4] > 0.25, "Rounds crossing peak col 4 must stay nonzero, got {}", got_o_rnd[4]);
             let hd_a64 = 64usize;
             let (q_a64, k_a64, v_a64, do_a64) = (
                 hash_bf16(757, s_ab * hd_a64, 0.9), hash_bf16(761, s_ab * hd_a64, 0.9),

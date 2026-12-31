@@ -922,7 +922,7 @@ fn paired_keys64_smem_layout(
     let q_row_bytes = align_up(32u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
     let do_row_bytes = align_up(32u32.checked_mul(value_cols)?.checked_mul(2)?, 1024);
     let half_stage_bytes = q_row_bytes.checked_add(do_row_bytes)?;
-    let hdr = kf_smem_header_layout(64, true, if adds_dq { 128 } else { 96 }, stages)?;
+    let hdr = kf_smem_header_layout(if adds_dq { 96 } else { 64 }, true, if adds_dq { 128 } else { 96 }, stages)?;
     let mut sm = SmemStorage::new(1024).ok()?;
     let _ = sm.tile(1, hdr.hdr_bytes, 1).ok()?;
     let k_off = sm.tile(1, k_bytes, 1).ok()?;
@@ -5902,8 +5902,9 @@ fn emit_kf_8col_alu(
                 body.push(format!("sub.f32 %f_p{i}, %f_p{i}, %f_lt{i};"));
             }
         }
-        let p8: Vec<String> = (0..8u32).map(|i| format!("%f_p{i}")).collect();
-        surface::emit_ex2_batch(body, ex2, &p8, surface::blackwell_fma_ex2_cols(spec));
+        for i in 0..8u32 {
+            body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
+        }
         for i in 0..8u32 {
             let c = reg_off + i;
             body.push(format!("sub.f32 %f_dp{c}, %f_dp{c}, %f_d{i};"));
@@ -6009,7 +6010,7 @@ fn emit_kf_release_stats_empty(body: &mut Vec<String>, stages: u32, stats_empty_
 }
 
 /// Shared FP32 register banks for keys-first Compute WGs (`Tcgen05KeysFirst` & `Tcgen05PairedKeys64`).
-fn kf_compute_f32_regs(softcap: bool, keeps_tail: bool, fma_ex2: u32) -> Vec<PtxRegDecl> {
+fn kf_compute_f32_regs(softcap: bool, keeps_tail: bool) -> Vec<PtxRegDecl> {
     let mut decls = vec![
         PtxRegDecl::bank(PtxType::F32, "%f_s", 32),
         PtxRegDecl::bank(PtxType::F32, "%f_dp", 32),
@@ -6027,7 +6028,6 @@ fn kf_compute_f32_regs(softcap: bool, keeps_tail: bool, fma_ex2: u32) -> Vec<Ptx
     if softcap {
         decls.push(PtxRegDecl::bank(PtxType::F32, "%f_dcap", 8));
     }
-    decls.extend(surface::fma_ex2_registers(fma_ex2));
     decls
 }
 
@@ -6952,7 +6952,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         PtxRegDecl::named(PtxType::B64, &["%rd_desc_a", "%rd_desc_b"]),
         bwd_tma_u64_regs(&["%rd_tmap_dq", "%rd_dk_ptr", "%rd_dv_ptr", "%rd_vm"]),
     ]);
-    reg_decls.extend(kf_compute_f32_regs(spec.softcap, spec.keeps_tail(), surface::blackwell_fma_ex2_cols(spec)));
+    reg_decls.extend(kf_compute_f32_regs(spec.softcap, spec.keeps_tail()));
     blackwell_bwd_ptx_kernel(spec, threads_per_block, None, true, reg_decls, body)
 }
 
@@ -7817,7 +7817,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         PtxRegDecl::named(PtxType::B64, &["%rd_desc_a", "%rd_desc_b"]),
         bwd_tma_u64_regs(extra_u64s),
     ]);
-    reg_decls.extend(kf_compute_f32_regs(spec.softcap, spec.keeps_tail(), surface::blackwell_fma_ex2_cols(spec)));
+    reg_decls.extend(kf_compute_f32_regs(spec.softcap, spec.keeps_tail()));
     blackwell_bwd_ptx_kernel(spec, threads_per_block, Some([2, 1, 1]), adds_dq, reg_decls, body)
 }
 
@@ -8069,8 +8069,9 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             for i in 0..8u32 {
                 surface::emit_lse_tail(body, spec, "0", &format!("%f_p{i}"));
             }
-            let p8: Vec<String> = (0..8u32).map(|i| format!("%f_p{i}")).collect();
-            surface::emit_ex2_batch(body, ex2, &p8, surface::blackwell_fma_ex2_cols(spec));
+            for i in 0..8u32 {
+                body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
+            }
             for i in 0..8u32 {
                 let dp = format!("%f_dp{}", reg_off + i);
                 emit_centered(body, spec, "0", col8 + i, (&dp, &dp, "%f_drow"));
@@ -9025,7 +9026,6 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             ],
             tma_atom_loop_registers(),
             surface::causal_grid_remap_registers(causal_remap),
-            surface::fma_ex2_registers(surface::blackwell_fma_ex2_cols(spec)),
         ]
         .concat(),
         body,
@@ -9283,8 +9283,10 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
                 for i in 0..8u32 {
                     surface::emit_lse_tail(body, spec, "0", &format!("%f_s{}", reg_off + base8 + i));
                 }
-                let s8: Vec<String> = (0..8u32).map(|i| format!("%f_s{}", reg_off + base8 + i)).collect();
-                surface::emit_ex2_batch(body, ex2, &s8, surface::blackwell_fma_ex2_cols(spec));
+                for i in 0..8u32 {
+                    let s = format!("%f_s{}", reg_off + base8 + i);
+                    body.push(format!("{ex2} {s}, {s};"));
+                }
                 for i in 0..8u32 {
                     let dp = format!("%f_dp{}", reg_off + base8 + i);
                     emit_centered(body, spec, "0", col_base + base8 + i, (&dp, &dp, "%f_drow"));
@@ -9819,7 +9821,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             PtxRegDecl::bank(PtxType::F32, "%f_dp", 32),
             PtxRegDecl::bank(PtxType::F32, "%f_p", if f16_ds { 8 } else { 1 }),
             bwd_blackwell_f32_regs(),
-        ], surface::causal_grid_remap_registers(dq_causal_remap), surface::fma_ex2_registers(surface::blackwell_fma_ex2_cols(spec))]
+        ], surface::causal_grid_remap_registers(dq_causal_remap)]
         .concat()),
         body: body.into(),
     }
