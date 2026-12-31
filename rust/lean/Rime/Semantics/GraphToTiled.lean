@@ -150,7 +150,7 @@ theorem lowerElementwiseToTiled_wf {V : Type} (name : String) (primaryBuf : Buff
 theorem lowerRowReduceToTiled_wf {V : Type} (name : String) (srcBuf outBuf : BufferId)
     (hdisj : srcBuf ≠ outBuf) (rows cols tileM : Nat) (isMax : Bool) (remap : GridRemap) :
     DenseTileMapsWellFormed
-      (lowerRowReduceToTiled name srcBuf outBuf rows cols tileM isMax remap) := by
+      (@lowerRowReduceToTiled V name srcBuf outBuf rows cols tileM isMax remap) := by
   have hne : (srcBuf == outBuf) = false := beq_false_of_ne hdisj
   cases isMax <;>
     simp [DenseTileMapsWellFormed, lowerRowReduceToTiled, TiledProg.findTileMap, List.find?, hne]
@@ -167,7 +167,7 @@ theorem lowerGemmToTiled_wf {V : Type} (name : String) (aBuf bBuf outBuf : Buffe
     (hab : aBuf ≠ bBuf) (hao : aBuf ≠ outBuf) (hbo : bBuf ≠ outBuf)
     (m n k tileM tileN tileK : Nat) (remap : GridRemap) :
     DenseTileMapsWellFormed
-      (lowerGemmToTiled name aBuf bBuf outBuf m n k tileM tileN tileK remap) := by
+      (@lowerGemmToTiled V name aBuf bBuf outBuf m n k tileM tileN tileK remap) := by
   have h1 : (aBuf == bBuf) = false := beq_false_of_ne hab
   have h2 : (aBuf == outBuf) = false := beq_false_of_ne hao
   have h3 : (bBuf == outBuf) = false := beq_false_of_ne hbo
@@ -211,7 +211,7 @@ theorem lowerRowReduce_correct {V : Type} (ops : ValueOps V) (name : String)
     denoteTiledProg ops (lowerRowReduceToTiled name srcBuf outBuf rows cols tileM isMax remap)
       mem outBuf r =
     evalGraphOp ops mem (.reduceRow isMax srcBuf cols) r := by
-  rw [denoteTiledProg_eval_wf ops _ (lowerRowReduceToTiled_wf name srcBuf outBuf hdisj rows cols tileM isMax remap)]
+  rw [denoteTiledProg_eval_wf ops _ (lowerRowReduceToTiled_wf (V := V) name srcBuf outBuf hdisj rows cols tileM isMax remap)]
   have hrm := mul_div_le_and_lt (x := r) htm
   cases isMax with
   | false =>
@@ -285,7 +285,7 @@ theorem lowerGemm_correct {V : Type} {ops : ValueOps V} (hmon : AddMonoidOps ops
     denoteTiledProg ops (lowerGemmToTiled name aBuf bBuf outBuf m n k tileM tileN tileK remap)
       mem outBuf idx =
     evalGraphOp ops mem (.dot2d aBuf bBuf n k) idx := by
-  rw [denoteTiledProg_eval_wf ops _ (lowerGemmToTiled_wf name aBuf bBuf outBuf hab hao hbo m n k tileM tileN tileK remap)]
+  rw [denoteTiledProg_eval_wf ops _ (lowerGemmToTiled_wf (V := V) name aBuf bBuf outBuf hab hao hbo m n k tileM tileN tileK remap)]
   have hr : idx / n < m := (Nat.div_lt_iff_lt_mul hn).mpr hidx
   have hc : idx % n < n := Nat.mod_lt idx hn
   have hrm := mul_div_le_and_lt (x := idx / n) htm
@@ -319,24 +319,21 @@ def RefinesGraphToTiled {V : Type} (ops : ValueOps V) (g : RimeGraph V) (tp : Ti
 /-- Concrete Layer 1 witness: multi-CTA tiled hooked elementwise lowering satisfies
 `RefinesGraphToTiled` for its single-node `RimeGraph` on every `[rows, cols]` and `GridRemap`. -/
 theorem lowerElementwise_refines_graph {V : Type} (ops : ValueOps V) (name : String)
-    (primaryBuf outBuf : BufferId) (hdisj : primaryBuf ≠ outBuf)
-    (sideBufs : List BufferId) (rows cols tileM tileN : Nat)
-    (hook : HookExpr V) (drain : DrainMode) (remap : GridRemap)
+    (primaryBuf : BufferId) (sideBufs : List BufferId) (outBuf : BufferId)
+    (hdisj : primaryBuf ≠ outBuf)
+    (rows cols tileM tileN : Nat) (hook : HookExpr V) (remap : GridRemap)
     (hcols : 0 < cols) (htm : 0 < tileM) (htn : 0 < tileN) :
     RefinesGraphToTiled ops
       ⟨[⟨outBuf, .fusedCustom (primaryBuf :: sideBufs)
-          (fun env i => evalHook ops (env primaryBuf i) (fun s => env (sideBufs.getD s 0) i) hook)⟩],
+          (fun env i => evalHook ops env primaryBuf sideBufs cols (i / cols) (i % cols) hook)⟩],
         [outBuf]⟩
-      (lowerElementwiseToTiled name primaryBuf sideBufs outBuf rows cols tileM tileN hook drain remap)
+      (lowerElementwiseToTiled name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap)
       (fun _ => rows * cols) := by
   intro mem b idx hb hidx
-  have hbo : b = outBuf := by
-    simp only [List.mem_singleton] at hb
-    exact hb
-  subst hbo
+  rcases List.mem_singleton.mp hb with rfl
   simp only [denoteNodes, List.foldl_cons, List.foldl_nil, stepNode, ↓reduceIte, evalGraphOp]
-  exact lowerElementwise_correct ops name primaryBuf outBuf hdisj sideBufs rows cols tileM tileN
-    hook drain remap hcols htm htn mem idx hidx
+  exact lowerElementwise_correct ops name primaryBuf sideBufs outBuf hdisj rows cols tileM tileN
+    hook remap hcols htm htn mem idx hidx
 
 /-- Concrete Layer 1 witness: multi-CTA tiled `RmsNorm` lowering satisfies `RefinesGraphToTiled`
 for its single-node `RimeGraph` on every `[rows, cols]` and `GridRemap`. -/
@@ -350,10 +347,7 @@ theorem lowerRmsNorm_refines_graph {V : Type} (ops : ValueOps V) (name : String)
       (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap)
       (fun _ => rows * cols) := by
   intro mem b idx hb hidx
-  have hbo : b = outBuf := by
-    simp only [List.mem_singleton] at hb
-    exact hb
-  subst hbo
+  rcases List.mem_singleton.mp hb with rfl
   simp only [denoteNodes, List.foldl_cons, List.foldl_nil, stepNode, ↓reduceIte]
   exact lowerRmsNorm_correct ops name srcBuf outBuf hdisj weightView invView rows cols tileM eps
     remap hcols htm mem idx hidx
@@ -370,10 +364,7 @@ theorem lowerGemm_refines_graph {V : Type} {ops : ValueOps V} (hmon : AddMonoidO
       (lowerGemmToTiled name aBuf bBuf outBuf m n k tileM tileN tileK remap)
       (fun _ => m * n) := by
   intro mem b idx hb hidx
-  have hbo' : b = outBuf := by
-    simp only [List.mem_singleton] at hb
-    exact hb
-  subst hbo'
+  rcases List.mem_singleton.mp hb with rfl
   simp only [denoteNodes, List.foldl_cons, List.foldl_nil, stepNode, ↓reduceIte]
   exact lowerGemm_correct hmon name aBuf bBuf outBuf hab hao hbo m n k tileM tileN tileK remap
     hn htm htn htk mem idx hidx
