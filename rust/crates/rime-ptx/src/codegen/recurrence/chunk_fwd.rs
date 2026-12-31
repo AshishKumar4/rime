@@ -1765,7 +1765,7 @@ impl ChunkFwdVars {
             eb,
             eb_shift,
             core_matrix,
-            async_mma: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
+            async_mma: super::chunk_bwd::chunk_uses_async_mma(family, spec),
             c: CHUNK,
             dk: req.key_dim,
             dv: req.value_dim,

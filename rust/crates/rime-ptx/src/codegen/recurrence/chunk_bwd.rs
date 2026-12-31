@@ -728,6 +728,17 @@ pub(super) const fn chunk_uses_core_matrix(
         || uses_chunk_tma(family, spec)
 }
 
+/// Whether `spec`'s chunked contractions issue Hopper asynchronous-proxy `wgmma` instructions
+/// (16-bit BF16/F16 on `HopperWgmmaTma`, excluding TF32/F32 synchronous `mma.sync` / scalar FMA).
+pub(super) const fn chunk_uses_async_mma(
+    family: NvidiaIsaFamily,
+    spec: ChunkRecurrenceBwdSpec,
+) -> bool {
+    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && chunk_elem_bytes(spec.req.dtype) == 2
+        && spec.uses_tensor_cores()
+}
+
 /// A 64-byte-aligned 128-byte tensor-map `.param` declaration for 4D TMA operands.
 pub(super) fn tmap_param(name: &str) -> PtxParam {
     PtxParam { name: name.into(), kind: PtxParamKind::TensorMap }
@@ -2396,7 +2407,7 @@ fn emit_gated_adjoint(
     prep_done: bool,
 ) {
     let matrix = carry.core_matrix;
-    let async_mma = matches!(carry.family, NvidiaIsaFamily::HopperWgmmaTma);
+    let async_mma = chunk_uses_async_mma(carry.family, spec);
     let documents = documents_within(spec);
     let on_output = 2 * carry.values <= CHUNK;
     if split_tiles && on_output {
@@ -2791,13 +2802,15 @@ pub(super) fn derive_dq_dh_layout(
         let do_bytes = align_up(c * bv * 2, 1024);
         let new_smem = plan.smem_bytes + 2 * do_bytes;
         let blocks = u64::from(req.batch) * u64::from(req.num_heads) * u64::from(req.value_dim / bv);
-        let sms = u64::from(facts.multiprocessors).max(1);
-        let smem_ctas = |bytes: u32| -> u64 {
-            u64::from(facts.smem_per_sm / bytes.saturating_add(facts.reserved_smem_per_cta).max(1)).max(1)
-        };
-        let old_waves = blocks.div_ceil(sms * smem_ctas(plan.smem_bytes));
-        let new_waves = blocks.div_ceil(sms * smem_ctas(new_smem));
-        if new_smem <= facts.max_smem_bytes && new_waves <= old_waves {
+        let waves_ok = new_smem <= facts.max_smem_bytes
+            && matches!(
+                (
+                    super::state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, dk, bv),
+                    super::state_grid(facts, plan.threads_per_block, new_smem, plan.tmem_columns, blocks, dk, bv),
+                ),
+                (Some(old_grid), Some(new_grid)) if new_grid.waves <= old_grid.waves
+            );
+        if waves_ok {
             let hi_off = layout.total_bytes;
             let lo_off = hi_off + do_bytes;
             layout.total_bytes += 2 * do_bytes;
@@ -3102,7 +3115,7 @@ pub fn emit_scaled_query_adjoint(
     let (eb, eb_shift, mut core_matrix) = chunk_layout_elem(family, spec);
     let striped_dk = extra.striped;
     let g_in_header = extra.g_in_header;
-    let async_mma = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let async_mma = chunk_uses_async_mma(family, spec);
     let uses_tma = !striped_dk && uses_chunk_tma(family, spec);
     if striped_dk && family != NvidiaIsaFamily::HopperWgmmaTma {
         core_matrix = false;
@@ -4918,7 +4931,7 @@ fn emit_step_decay_intra(
         false, false,
     );
     if raw_f32 && dk < width {
-        let async_mma = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+        let async_mma = chunk_uses_async_mma(family, spec);
         let publish = |body: &mut Vec<String>| {
             if async_mma {
                 body.push("fence.proxy.async.shared::cta;".into());
@@ -5466,7 +5479,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
 
     // Operands turn over one at a time: dV and H, dO and H, dO and V,
     // V and dH. Keep V in place for the last two contractions.
-    let async_mma = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let async_mma = chunk_uses_async_mma(family, spec);
     let publish = |body: &mut Vec<String>| {
         if async_mma {
             body.push("fence.proxy.async.shared::cta;".into());
