@@ -5802,10 +5802,10 @@ fn emit_kf_stats_bases(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     }
 }
 
-/// Stages 64 query rows of normalized `LSE` (negated when `!softcap`), `D`, and (when
-/// `spec.keeps_tail()`) `lse_tail` into SMEM (`KF_STATS_STAGE_BYTES` at
-/// `stats_off + stage * KF_STATS_STAGE_BYTES`) cooperatively across a 32-lane loader warp and arrives
-/// `stats_full`. Issues both 32-row halves' independent global loads before normalizing and storing either.
+/// Stages 64 query rows of negated normalized `LSE`, negated `D`, and (when `spec.keeps_tail()`)
+/// negated `lse_tail` into SMEM (`KF_STATS_STAGE_BYTES` at `stats_off + stage * KF_STATS_STAGE_BYTES`)
+/// cooperatively across a 32-lane loader warp and arrives `stats_full`. Issues both 32-row halves'
+/// independent global loads before normalizing and storing either.
 fn emit_kf_stats_stage_load(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -5868,15 +5868,17 @@ fn emit_kf_stats_stage_load(
     }
     for &(h, f_lse, f_d, tail_slot) in &halves {
         emit_normalize_lse(body, f_lse, "%p_m2");
-        if !spec.softcap {
-            body.push(format!("neg.f32 {f_lse}, {f_lse};"));
-        }
         body.extend([
+            format!("neg.f32 {f_lse}, {f_lse};"),
+            format!("neg.f32 {f_d}, {f_d};"),
             format!("st.shared.f32 [%r_st_addr + {}], {f_lse};", h * 128),
             format!("st.shared.f32 [%r_st_addr + {}], {f_d};", 256 + h * 128),
         ]);
         if spec.keeps_tail() {
-            body.push(format!("st.shared.f32 [%r_st_addr + {}], %f_lse_tail{tail_slot};", 512 + h * 128));
+            body.extend([
+                format!("neg.f32 %f_lse_tail{tail_slot}, %f_lse_tail{tail_slot};"),
+                format!("st.shared.f32 [%r_st_addr + {}], %f_lse_tail{tail_slot};", 512 + h * 128),
+            ]);
         }
     }
     body.extend([
@@ -5954,8 +5956,69 @@ fn emit_kf_64col_vis_mask(body: &mut Vec<String>, spec: &AttentionCodegenSpec, q
     }
 }
 
+/// Preloads 8 columns of negated `LSE` (and negated `lse_tail` when `spec.keeps_tail()`) as packed
+/// `.b64` `f32x2` pairs outside `@!%p_vm` branching so SMEM loads overlap TMEM waits and BF16 packing.
+fn emit_kf_stats_preload(body: &mut Vec<String>, spec: &AttentionCodegenSpec, col8: u32) {
+    if spec.softcap {
+        return;
+    }
+    body.extend([
+        format!("ld.shared.v2.b64 {{%rd_l0, %rd_l1}}, [%r_st_addr + {}];", col8 * 4),
+        format!("ld.shared.v2.b64 {{%rd_l2, %rd_l3}}, [%r_st_addr + {}];", (col8 + 4) * 4),
+    ]);
+    if spec.keeps_tail() {
+        body.extend([
+            format!("ld.shared.v2.b64 {{%rd_lt0, %rd_lt1}}, [%r_st_addr + {}];", 512 + col8 * 4),
+            format!("ld.shared.v2.b64 {{%rd_lt2, %rd_lt3}}, [%r_st_addr + {}];", 512 + (col8 + 4) * 4),
+        ]);
+    }
+}
+
+/// Applies per-column visibility masking to `%f_p0..7` and (when `spec.surface.output_only`)
+/// single-key zeroing to `%f_dp{reg_off..reg_off+8}`.
+fn emit_kf_mask_8col(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    q_base_reg: &str,
+    reg_off: u32,
+    col8: u32,
+) {
+    for i in 0..8u32 {
+        let col = col8 + i;
+        let word = if col < 32 { "%r_vm0" } else { "%r_vm1" };
+        body.extend([
+            format!("and.b32 %r_vm_t, {word}, {};", 1u32 << (col & 31)),
+            "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
+            format!("selp.f32 %f_p{i}, %f_p{i}, 0f00000000, %p_mask;"),
+        ]);
+        if spec.surface.output_only {
+            let c = reg_off + i;
+            match spec.walk_mask() {
+                AttentionMask::Full => body.push(format!("@%p_any_sg mov.f32 %f_dp{c}, 0f00000000;")),
+                AttentionMask::Causal => {
+                    let pred = if col == 0 { "%p_any_sg" } else { "%p_kv_le1" };
+                    body.push(format!("@{pred} mov.f32 %f_dp{c}, 0f00000000;"));
+                }
+                AttentionMask::SlidingWindow { window_size: 1 } => {
+                    body.push(format!("mov.f32 %f_dp{c}, 0f00000000;"));
+                }
+                AttentionMask::SlidingWindow { .. } => body.extend([
+                    format!("add.u32 %r_vm_t, {q_base_reg}, {col};"),
+                    "setp.eq.u32 %p_m2, %r_vm_t, 0;".into(),
+                    "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
+                    "setp.ge.u32 %p_mask, %r_vm_t, %r_sg_cut;".into(),
+                    "or.pred %p_m2, %p_m2, %p_mask;".into(),
+                    format!("selp.f32 %f_dp{c}, 0f00000000, %f_dp{c}, %p_m2;"),
+                ]),
+            }
+        }
+    }
+}
+
 /// Evaluates 8 contiguous query columns (`col8..col8+8`) of keys-first `P` and `dS` from SMEM-staged
-/// `LSE`/`D`/`lse_tail` at `[%r_st_addr]` (`Tcgen05KeysFirst` & `Tcgen05PairedKeys64`).
+/// negated `LSE`/`D`/`lse_tail` at `[%r_st_addr]` (`Tcgen05KeysFirst` & `Tcgen05PairedKeys64`).
+/// Non-softcap paths execute native Blackwell dual-FP32 (`fma.rn.f32x2`/`add.rn.f32x2`/`mul.rn.f32x2`)
+/// using preloaded `%rd_l0..3` / `%rd_lt0..3` from [`emit_kf_stats_preload`].
 fn emit_kf_8col_alu(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -5965,6 +6028,75 @@ fn emit_kf_8col_alu(
     col8: u32,
     masked: bool,
 ) {
+    if !spec.softcap {
+        for p in 0..4u32 {
+            let c = reg_off + p * 2;
+            body.push(format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1));
+        }
+        for p in 0..4u32 {
+            body.push(format!("fma.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_scale2, %rd_l{p};"));
+        }
+        // `%rd_l0..3` are dead; issue negated `D` loads early to hide SMEM latency behind `lse_tail` + `ex2`.
+        body.extend([
+            format!("ld.shared.v2.b64 {{%rd_l0, %rd_l1}}, [%r_st_addr + {}];", 256 + col8 * 4),
+            format!("ld.shared.v2.b64 {{%rd_l2, %rd_l3}}, [%r_st_addr + {}];", 256 + (col8 + 4) * 4),
+        ]);
+        if spec.keeps_tail() {
+            for p in 0..4u32 {
+                body.push(format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_lt{p};"));
+            }
+        }
+        for p in 0..4u32 {
+            body.push(format!("mov.b64 {{%f_p{}, %f_p{}}}, %rd_v{p};", p * 2, p * 2 + 1));
+        }
+        for i in 0..8u32 {
+            body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
+        }
+        for p in 0..4u32 {
+            let c = reg_off + p * 2;
+            body.push(format!("mov.b64 %rd_v{p}, {{%f_dp{c}, %f_dp{}}};", c + 1));
+        }
+        for p in 0..4u32 {
+            body.push(format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_l{p};"));
+        }
+        if masked {
+            if spec.surface.output_only {
+                for p in 0..4u32 {
+                    let c = reg_off + p * 2;
+                    body.push(format!("mov.b64 {{%f_dp{c}, %f_dp{}}}, %rd_v{p};", c + 1));
+                }
+            }
+            emit_kf_mask_8col(body, spec, q_base_reg, reg_off, col8);
+            if spec.surface.output_only {
+                for p in 0..4u32 {
+                    let c = reg_off + p * 2;
+                    body.push(format!("mov.b64 %rd_v{p}, {{%f_dp{c}, %f_dp{}}};", c + 1));
+                }
+            }
+        }
+        for p in 0..4u32 {
+            body.push(format!("mov.b64 %rd_l{p}, {{%f_p{}, %f_p{}}};", p * 2, p * 2 + 1));
+        }
+        for p in 0..4u32 {
+            body.push(format!("mul.rn.f32x2 %rd_l{p}, %rd_l{p}, %rd_scale_ln2;"));
+        }
+        for p in 0..4u32 {
+            body.push(format!("mul.rn.f32x2 %rd_v{p}, %rd_l{p}, %rd_v{p};"));
+        }
+        for p in 0..4u32 {
+            let c0 = reg_off + p * 2;
+            let c1 = c0 + 1;
+            body.extend([
+                format!("mov.b64 {{%f_tmp, %f_t}}, %rd_l{p};"),
+                format!("mov.b64 {{%f_s{c0}, %f_s{c1}}}, %rd_v{p};"),
+                "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
+                format!("selp.f32 %f_s{c0}, 0f00000000, %f_s{c0}, %p_m2;"),
+                "setp.eq.f32 %p_m2, %f_t, 0f00000000;".into(),
+                format!("selp.f32 %f_s{c1}, 0f00000000, %f_s{c1}, %p_m2;"),
+            ]);
+        }
+        return;
+    }
     body.extend([
         format!("ld.shared.v4.f32 {{%f_l0, %f_l1, %f_l2, %f_l3}}, [%r_st_addr + {}];", col8 * 4),
         format!("ld.shared.v4.f32 {{%f_l4, %f_l5, %f_l6, %f_l7}}, [%r_st_addr + {}];", (col8 + 4) * 4),
@@ -5977,81 +6109,28 @@ fn emit_kf_8col_alu(
             format!("ld.shared.v4.f32 {{%f_lt4, %f_lt5, %f_lt6, %f_lt7}}, [%r_st_addr + {}];", 512 + (col8 + 4) * 4),
         ]);
     }
-    if !spec.softcap {
-        for i in 0..8u32 {
-            body.push(format!("fma.rn.f32 %f_p{i}, %f_s{}, %f_scale, %f_l{i};", reg_off + i));
-        }
+    for i in 0..8u32 {
+        let c = reg_off + i;
+        body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_scale;"));
+        super::emit_softcap_z(body, spec, &format!("%f_s{c}"), "%f_sc_z");
+        super::emit_softcap_from_z_f32(
+            body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some(&format!("%f_dcap{i}")), super::exact_softcap(spec),
+        );
+        body.push(format!("add.f32 %f_p{i}, %f_s{c}, %f_l{i};"));
         if spec.keeps_tail() {
-            for i in 0..8u32 {
-                body.push(format!("sub.f32 %f_p{i}, %f_p{i}, %f_lt{i};"));
-            }
+            body.push(format!("add.f32 %f_p{i}, %f_p{i}, %f_lt{i};"));
         }
-        for i in 0..8u32 {
-            body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
-        }
-        for i in 0..8u32 {
-            let c = reg_off + i;
-            body.push(format!("sub.f32 %f_dp{c}, %f_dp{c}, %f_d{i};"));
-        }
-    } else {
-        for i in 0..8u32 {
-            let c = reg_off + i;
-            body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_scale;"));
-            super::emit_softcap_z(body, spec, &format!("%f_s{c}"), "%f_sc_z");
-            super::emit_softcap_from_z_f32(
-                body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some(&format!("%f_dcap{i}")), super::exact_softcap(spec),
-            );
-            body.push(format!("sub.f32 %f_p{i}, %f_s{c}, %f_l{i};"));
-            if spec.keeps_tail() {
-                body.push(format!("sub.f32 %f_p{i}, %f_p{i}, %f_lt{i};"));
-            }
-            body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
-            body.push(format!("sub.f32 %f_dp{c}, %f_dp{c}, %f_d{i};"));
-        }
+        body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
+        body.push(format!("add.f32 %f_dp{c}, %f_dp{c}, %f_d{i};"));
     }
     if masked {
-        for i in 0..8u32 {
-            let col = col8 + i;
-            let word = if col < 32 { "%r_vm0" } else { "%r_vm1" };
-            body.extend([
-                format!("and.b32 %r_vm_t, {word}, {};", 1u32 << (col & 31)),
-                "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
-                format!("selp.f32 %f_p{i}, %f_p{i}, 0f00000000, %p_mask;"),
-            ]);
-            if spec.surface.output_only {
-                let c = reg_off + i;
-                match spec.walk_mask() {
-                    AttentionMask::Full => body.push(format!("@%p_any_sg mov.f32 %f_dp{c}, 0f00000000;")),
-                    AttentionMask::Causal => {
-                        let pred = if col == 0 { "%p_any_sg" } else { "%p_kv_le1" };
-                        body.push(format!("@{pred} mov.f32 %f_dp{c}, 0f00000000;"));
-                    }
-                    AttentionMask::SlidingWindow { window_size: 1 } => {
-                        body.push(format!("mov.f32 %f_dp{c}, 0f00000000;"));
-                    }
-                    AttentionMask::SlidingWindow { .. } => body.extend([
-                        format!("add.u32 %r_vm_t, {q_base_reg}, {col};"),
-                        "setp.eq.u32 %p_m2, %r_vm_t, 0;".into(),
-                        "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
-                        "setp.ge.u32 %p_mask, %r_vm_t, %r_sg_cut;".into(),
-                        "or.pred %p_m2, %p_m2, %p_mask;".into(),
-                        format!("selp.f32 %f_dp{c}, 0f00000000, %f_dp{c}, %p_m2;"),
-                    ]),
-                }
-            }
-        }
+        emit_kf_mask_8col(body, spec, q_base_reg, reg_off, col8);
     }
     for i in 0..8u32 {
         let c = reg_off + i;
-        if spec.softcap {
-            body.extend([
-                format!("mul.f32 %f_tmp, %f_p{i}, %f_dcap{i};"),
-                "mul.f32 %f_tmp, %f_tmp, %f_scale_ln;".into(),
-            ]);
-        } else {
-            body.push(format!("mul.f32 %f_tmp, %f_p{i}, %f_scale_ln;"));
-        }
         body.extend([
+            format!("mul.f32 %f_tmp, %f_p{i}, %f_dcap{i};"),
+            "mul.f32 %f_tmp, %f_tmp, %f_scale_ln;".into(),
             "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
             format!("mul.f32 %f_s{c}, %f_tmp, %f_dp{c};"),
             format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
@@ -6093,14 +6172,12 @@ fn emit_kf_release_stats_empty(body: &mut Vec<String>, stages: u32, stats_empty_
     ]);
 }
 
-/// Shared FP32 register banks for keys-first Compute WGs (`Tcgen05KeysFirst` & `Tcgen05PairedKeys64`).
+/// Shared compute register banks for keys-first Compute WGs (`Tcgen05KeysFirst` & `Tcgen05PairedKeys64`).
 fn kf_compute_f32_regs(softcap: bool, keeps_tail: bool) -> Vec<PtxRegDecl> {
     let mut decls = vec![
         PtxRegDecl::bank(PtxType::F32, "%f_s", 32),
         PtxRegDecl::bank(PtxType::F32, "%f_dp", 32),
         PtxRegDecl::bank(PtxType::F32, "%f_p", 8),
-        PtxRegDecl::bank(PtxType::F32, "%f_l", 8),
-        PtxRegDecl::bank(PtxType::F32, "%f_d", 8),
         PtxRegDecl::named(
             PtxType::F32,
             &[
@@ -6109,11 +6186,24 @@ fn kf_compute_f32_regs(softcap: bool, keeps_tail: bool) -> Vec<PtxRegDecl> {
             ],
         ),
     ];
-    if keeps_tail {
-        decls.push(PtxRegDecl::bank(PtxType::F32, "%f_lt", 8));
-    }
     if softcap {
-        decls.push(PtxRegDecl::bank(PtxType::F32, "%f_dcap", 8));
+        decls.extend([
+            PtxRegDecl::bank(PtxType::F32, "%f_l", 8),
+            PtxRegDecl::bank(PtxType::F32, "%f_d", 8),
+            PtxRegDecl::bank(PtxType::F32, "%f_dcap", 8),
+        ]);
+        if keeps_tail {
+            decls.push(PtxRegDecl::bank(PtxType::F32, "%f_lt", 8));
+        }
+    } else {
+        decls.extend([
+            PtxRegDecl::bank(PtxType::B64, "%rd_l", 4),
+            PtxRegDecl::bank(PtxType::B64, "%rd_v", 4),
+            PtxRegDecl::named(PtxType::B64, &["%rd_scale2", "%rd_scale_ln2"]),
+        ]);
+        if keeps_tail {
+            decls.push(PtxRegDecl::bank(PtxType::B64, "%rd_lt", 4));
+        }
     }
     decls
 }
@@ -6780,6 +6870,12 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "ld.param.f32 %f_scale, [scale_log2e];".into(),
         format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
     ]);
+    if !spec.softcap {
+        body.extend([
+            "mov.b64 %rd_scale2, {%f_scale, %f_scale};".into(),
+            "mov.b64 %rd_scale_ln2, {%f_scale_ln, %f_scale_ln};".into(),
+        ]);
+    }
     emit_softcap_constants(&mut body, spec);
     emit_smem_ld_addr(
         &mut body, "%r_row_swz", "0", "%r_sm_tid", "0", 128, 128, 128, 0, true, SwizzleMode::B128, "%r_swz",
@@ -6841,6 +6937,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     for ch in 0..4u32 {
         let col_base = ch * 16;
         let cur_off = (ch & 1) * 16;
+        emit_kf_stats_preload(&mut body, spec, col_base);
         cute::emit_tcgen05_wait_ld(&mut body);
         if ch + 1 < 4 {
             emit_kf_tmem_ld(&mut body, (ch + 1) * 16, ((ch + 1) & 1) * 16);
@@ -6854,6 +6951,9 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
             body.extend([format!("bra L_KF_PACK_{ch}_{half};"), format!("L_KF_MASK_{ch}_{half}:")]);
             emit_kf_8col_alu(&mut body, spec, ex2, "%r_q", reg_off, col8, true);
             body.push(format!("L_KF_PACK_{ch}_{half}:"));
+            if half == 0 {
+                emit_kf_stats_preload(&mut body, spec, col_base + 8);
+            }
             if ch > 0 && half == 0 {
                 cute::emit_tcgen05_wait_st(&mut body);
             }
@@ -7957,6 +8057,12 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         "ld.param.f32 %f_scale, [scale_log2e];".into(),
         format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
     ]);
+    if !spec.softcap {
+        body.extend([
+            "mov.b64 %rd_scale2, {%f_scale, %f_scale};".into(),
+            "mov.b64 %rd_scale_ln2, {%f_scale_ln, %f_scale_ln};".into(),
+        ]);
+    }
     emit_softcap_constants(&mut body, spec);
     body.extend([
         "mad.lo.u32 %r_kv_local_base, %r_rank, 64, %r_kv_base;".into(),
@@ -8099,6 +8205,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     for ch in 0..2u32 {
         let col_base = ch * 16;
         let cur_off = ch * 16;
+        emit_kf_stats_preload(&mut body, spec, col_base);
         cute::emit_tcgen05_wait_ld(&mut body);
         if ch == 0 {
             emit_tmem_ld_issue_at(&mut body, "%r_tmem_s_row", 16, 16, ("%f_s", 16));
@@ -8112,6 +8219,9 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             body.extend([format!("bra L_PK64_ST_{ch}_{half};"), format!("L_PK64_MASK_{ch}_{half}:")]);
             emit_kf_8col_alu(&mut body, spec, ex2, "%r_q_half", reg_off, col8, true);
             body.push(format!("L_PK64_ST_{ch}_{half}:"));
+            if half == 0 {
+                emit_kf_stats_preload(&mut body, spec, col_base + 8);
+            }
             for p in 0..4u32 {
                 body.push(format!("cvt.rn.bf16x2.f32 %r_p{p}, %f_p{}, %f_p{};", p * 2 + 1, p * 2));
                 body.push(format!("cvt.rn.bf16x2.f32 %r_ds{p}, %f_s{}, %f_s{};", reg_off + p * 2 + 1, reg_off + p * 2));

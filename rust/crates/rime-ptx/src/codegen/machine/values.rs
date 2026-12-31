@@ -234,12 +234,27 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::NegF32 => sem::neg(F32, x),
         ScalarOp::NegF64 => sem::neg(F64, a),
         ScalarOp::AddF32 => sem::add(F32, Nearest, x, y),
+        ScalarOp::AddF32x2 => {
+            let high = sem::add(F32, Nearest, sem::low(32, a >> 32), sem::low(32, b >> 32));
+            let low = sem::add(F32, Nearest, x, y);
+            sem::joined(32, high, low)
+        }
         ScalarOp::AddF64 => sem::add(F64, Nearest, a, b),
         ScalarOp::SubF32 => sem::sub(F32, Nearest, x, y),
         ScalarOp::SubF64 => sem::sub(F64, Nearest, a, b),
         ScalarOp::MulF32 | ScalarOp::MulRnF32 => sem::mul(F32, Nearest, x, y),
+        ScalarOp::MulRnF32x2 => {
+            let high = sem::mul(F32, Nearest, sem::low(32, a >> 32), sem::low(32, b >> 32));
+            let low = sem::mul(F32, Nearest, x, y);
+            sem::joined(32, high, low)
+        }
         ScalarOp::MulF64 => sem::mul(F64, Nearest, a, b),
         ScalarOp::FmaF32 => sem::fma(F32, Nearest, x, y, z),
+        ScalarOp::FmaF32x2 => {
+            let high = sem::fma(F32, Nearest, sem::low(32, a >> 32), sem::low(32, b >> 32), sem::low(32, c >> 32));
+            let low = sem::fma(F32, Nearest, x, y, z);
+            sem::joined(32, high, low)
+        }
         // Each half its own BF16 `a * b + c`, rounded once; PTX keeps a subnormal operand as it is.
         ScalarOp::FmaBf16x2 => {
             let high = sem::fma(BF16, Nearest, sem::low(16, x >> 16), sem::low(16, y >> 16), sem::low(16, z >> 16));
