@@ -581,14 +581,28 @@ noncomputable def denoteLoops {V : Type} (ops : ValueOps V) (lp : LoopsProg V)
         else
           mem buf idx
 
+/-- Canonical output buffer list of a `LoopsOp` matching `TiledProgram` output buffers. -/
+def LoopsOp.canonicalOutputs {V : Type} : LoopsOp V → List BufferId
+  | .elementwise2d _ _ outBuf _ _ _ => [outBuf]
+  | .rowReduce _ outBuf _ _ .sum => [outBuf]
+  | .rowReduce _ outBuf _ _ .max => [outBuf]
+  | .rowReduce _ outBuf _ _ (.rmsNorm _ none _) => [outBuf]
+  | .rowReduce _ outBuf _ _ (.rmsNorm _ (some ib) _) => [outBuf, ib]
+
 /-- Forward-lift eligibility matching Rust `loops/tiled.rs:638-674` (`loops_to_tiled_program`):
-lifts single-output elementwise and `Sum`/`Max` row reductions, while multi-output `RMSNorm`
-(including `inv` output) flows strictly in the lowering direction (`tiledToLoops`). -/
+lifts single-output elementwise and `Sum`/`Max` row reductions whose `outputBuffers` match
+`[outBuf]` exactly, while multi-output `RMSNorm` (including `inv` output) flows strictly in the
+lowering direction (`tiledToLoops`). -/
 def LoopsOp.Liftable {V : Type} : LoopsOp V → Prop
   | .elementwise2d _ _ _ _ _ _ => True
   | .rowReduce _ _ _ _ .sum => True
   | .rowReduce _ _ _ _ .max => True
   | .rowReduce _ _ _ _ (.rmsNorm _ _ _) => False
+
+/-- Program-level forward-lift eligibility requiring BOTH liftable op and exact canonical
+single-output buffer list (`lp.outputBuffers = lp.op.canonicalOutputs`, matching `loops/tiled.rs:653`). -/
+def LoopsProg.Liftable {V : Type} (lp : LoopsProg V) : Prop :=
+  lp.op.Liftable ∧ lp.outputBuffers = lp.op.canonicalOutputs
 
 /-- Lean 4 model of `rime-ptx/src/codegen/loops/tiled.rs::tiled_program_to_loops`: lowers
 eligible GMEM elementwise and row-reduction (including `RMSNorm` + optional `inv` output)
@@ -603,17 +617,23 @@ def tiledToLoops {V : Type} (tp : TiledProg V) : Option (LoopsProg V) :=
   | .gemm2d _ _ _ _ _ _ _ _ _ => none
 
 /-- Lean 4 model of `rime-ptx/src/codegen/loops/tiled.rs::loops_to_tiled_program`: lifts
-single-output elementwise and `Sum`/`Max` `LoopsProg`s into exact-grid multi-CTA `TiledProg`s,
-returning `none` for `RMSNorm` (which only lowers via `tiledToLoops`). -/
+single-output elementwise and `Sum`/`Max` `LoopsProg`s (requiring `lp.outputBuffers = [outBuf]`)
+into exact-grid multi-CTA `TiledProg`s, returning `none` for `RMSNorm` or extra outputs. -/
 def loopsToTiled {V : Type} (lp : LoopsProg V) (tileM tileN : Nat) (remap : GridRemap) :
     Option (TiledProg V) :=
   match lp.op with
   | .elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
-    some (lowerElementwiseToTiled lp.name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap)
+    if lp.outputBuffers == [outBuf] then
+      some (lowerElementwiseToTiled lp.name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap)
+    else none
   | .rowReduce srcBuf outBuf rows cols .sum =>
-    some (lowerRowReduceToTiled lp.name srcBuf outBuf rows cols tileM false remap)
+    if lp.outputBuffers == [outBuf] then
+      some (lowerRowReduceToTiled lp.name srcBuf outBuf rows cols tileM false remap)
+    else none
   | .rowReduce srcBuf outBuf rows cols .max =>
-    some (lowerRowReduceToTiled lp.name srcBuf outBuf rows cols tileM true remap)
+    if lp.outputBuffers == [outBuf] then
+      some (lowerRowReduceToTiled lp.name srcBuf outBuf rows cols tileM true remap)
+    else none
   | .rowReduce _ _ _ _ (.rmsNorm _ _ _) => none
 
 /-- Exact grid contract matching Rust `loops/tiled.rs:756-774`: positive tile sizes, exact
@@ -632,39 +652,66 @@ def GridCoversTiledOp {V : Type} (tp : TiledProg V) : Prop :=
     | .rmsNorm _ invView _ => 0 < cols ∧ invView ≠ some outBuf
   | .gemm2d _ _ _ _ _ _ _ _ _ => False
 
-/-- `loopsToTiled` succeeds iff `lp.op.Liftable` (matching `loops/tiled.rs:638-674`). -/
+/-- `loopsToTiled` succeeds iff `lp.Liftable` (both liftable op and exact canonical single-output
+buffer list `[outBuf]`, matching `loops/tiled.rs:638-674`). -/
 theorem loopsToTiled_isSome_iff {V : Type} (lp : LoopsProg V) (tileM tileN : Nat)
     (remap : GridRemap) :
-    (loopsToTiled lp tileM tileN remap).isSome = true ↔ lp.op.Liftable := by
+    (loopsToTiled lp tileM tileN remap).isSome = true ↔ lp.Liftable := by
   cases hop : lp.op with
-  | elementwise2d _ _ _ _ _ _ =>
-    simp [loopsToTiled, LoopsOp.Liftable, hop]
-  | rowReduce _ _ _ _ kind =>
-    cases kind <;> simp [loopsToTiled, LoopsOp.Liftable, hop]
+  | elementwise2d _ _ outBuf _ _ _ =>
+    simp only [loopsToTiled, LoopsProg.Liftable, LoopsOp.Liftable, LoopsOp.canonicalOutputs, hop]
+    by_cases h : lp.outputBuffers = [outBuf] <;> simp [h]
+  | rowReduce _ outBuf _ _ kind =>
+    cases kind with
+    | sum =>
+      simp only [loopsToTiled, LoopsProg.Liftable, LoopsOp.Liftable, LoopsOp.canonicalOutputs, hop]
+      by_cases h : lp.outputBuffers = [outBuf] <;> simp [h]
+    | max =>
+      simp only [loopsToTiled, LoopsProg.Liftable, LoopsOp.Liftable, LoopsOp.canonicalOutputs, hop]
+      by_cases h : lp.outputBuffers = [outBuf] <;> simp [h]
+    | rmsNorm _ _ _ =>
+      simp [loopsToTiled, LoopsProg.Liftable, LoopsOp.Liftable, hop]
 
-/-- **Syntactic Round-Trip Theorem**: lifting any eligible `LoopsProg` via `loopsToTiled` and
-re-lowering via `tiledToLoops` recovers the exact `LoopsOp`. -/
+/-- **Full Program Round-Trip Theorem**: lifting any eligible `LoopsProg` via `loopsToTiled` and
+re-lowering via `tiledToLoops` recovers the EXACT `LoopsProg` (`name`, `op`, and `outputBuffers`). -/
 theorem tiledToLoops_loopsToTiled {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
     {tileM tileN : Nat} {remap : GridRemap}
     (hlift : loopsToTiled lp tileM tileN remap = some tp) :
-    (tiledToLoops tp).map LoopsProg.op = some lp.op := by
-  cases hop : lp.op with
-  | elementwise2d _ _ _ _ _ _ =>
-    simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-    subst hlift
-    simp [lowerElementwiseToTiled, tiledToLoops, hop]
-  | rowReduce _ _ _ _ kind =>
-    cases kind with
-    | sum =>
-      simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-      subst hlift
-      simp [lowerRowReduceToTiled, tiledToLoops, hop]
-    | max =>
-      simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-      subst hlift
-      simp [lowerRowReduceToTiled, tiledToLoops, hop]
-    | rmsNorm _ _ _ =>
-      simp [loopsToTiled, hop] at hlift
+    tiledToLoops tp = some lp := by
+  cases lp with
+  | mk name op outBufs =>
+    cases op with
+    | elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
+      simp only [loopsToTiled] at hlift
+      split at hlift
+      · rename_i hout
+        simp only [beq_iff_eq] at hout
+        simp only [Option.some.injEq] at hlift
+        subst hlift; subst hout
+        simp [lowerElementwiseToTiled, tiledToLoops]
+      · cases hlift
+    | rowReduce srcBuf outBuf rows cols kind =>
+      cases kind with
+      | sum =>
+        simp only [loopsToTiled] at hlift
+        split at hlift
+        · rename_i hout
+          simp only [beq_iff_eq] at hout
+          simp only [Option.some.injEq] at hlift
+          subst hlift; subst hout
+          simp [lowerRowReduceToTiled, tiledToLoops]
+        · cases hlift
+      | max =>
+        simp only [loopsToTiled] at hlift
+        split at hlift
+        · rename_i hout
+          simp only [beq_iff_eq] at hout
+          simp only [Option.some.injEq] at hlift
+          subst hlift; subst hout
+          simp [lowerRowReduceToTiled, tiledToLoops]
+        · cases hlift
+      | rmsNorm _ _ _ =>
+        simp [loopsToTiled] at hlift
 
 /-- Lifting any buffer-disjoint eligible `LoopsProg` via `loopsToTiled` satisfies `DenseTileMapsWellFormed`. -/
 theorem loopsToTiled_wf {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
@@ -674,20 +721,29 @@ theorem loopsToTiled_wf {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
   cases hop : lp.op with
   | elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
     simp only [LoopsOp.Disjoint, hop] at hdisj
-    simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-    subst hlift
-    exact lowerElementwiseToTiled_wf lp.name primaryBuf sideBufs outBuf hdisj.1 rows cols tileM tileN hook remap
+    simp only [loopsToTiled, hop] at hlift
+    split at hlift
+    · simp only [Option.some.injEq] at hlift
+      subst hlift
+      exact lowerElementwiseToTiled_wf lp.name primaryBuf sideBufs outBuf hdisj.1 rows cols tileM tileN hook remap
+    · cases hlift
   | rowReduce srcBuf outBuf rows cols kind =>
     simp only [LoopsOp.Disjoint, hop] at hdisj
     cases kind with
     | sum =>
-      simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-      subst hlift
-      exact lowerRowReduceToTiled_wf (V := V) lp.name srcBuf outBuf hdisj.1 rows cols tileM false remap
+      simp only [loopsToTiled, hop] at hlift
+      split at hlift
+      · simp only [Option.some.injEq] at hlift
+        subst hlift
+        exact lowerRowReduceToTiled_wf (V := V) lp.name srcBuf outBuf hdisj.1 rows cols tileM false remap
+      · cases hlift
     | max =>
-      simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-      subst hlift
-      exact lowerRowReduceToTiled_wf (V := V) lp.name srcBuf outBuf hdisj.1 rows cols tileM true remap
+      simp only [loopsToTiled, hop] at hlift
+      split at hlift
+      · simp only [Option.some.injEq] at hlift
+        subst hlift
+        exact lowerRowReduceToTiled_wf (V := V) lp.name srcBuf outBuf hdisj.1 rows cols tileM true remap
+      · cases hlift
     | rmsNorm _ _ _ =>
       simp [loopsToTiled, hop] at hlift
 
@@ -700,23 +756,32 @@ theorem loopsToTiled_covers {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
   cases hop : lp.op with
   | elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
     simp only [LoopsOp.Disjoint, hop] at hdisj
-    simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-    subst hlift
-    simp only [GridCoversTiledOp, lowerElementwiseToTiled]
-    exact ⟨rfl, hdisj.1, hdisj.2, htm, htn, rfl, rfl⟩
+    simp only [loopsToTiled, hop] at hlift
+    split at hlift
+    · simp only [Option.some.injEq] at hlift
+      subst hlift
+      simp only [GridCoversTiledOp, lowerElementwiseToTiled]
+      exact ⟨rfl, hdisj.1, hdisj.2, htm, htn, rfl, rfl⟩
+    · cases hlift
   | rowReduce srcBuf outBuf rows cols kind =>
     simp only [LoopsOp.Disjoint, hop] at hdisj
     cases kind with
     | sum =>
-      simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-      subst hlift
-      simp only [GridCoversTiledOp, lowerRowReduceToTiled]
-      exact ⟨rfl, hdisj.1, htm, rfl, rfl, trivial⟩
+      simp only [loopsToTiled, hop] at hlift
+      split at hlift
+      · simp only [Option.some.injEq] at hlift
+        subst hlift
+        simp only [GridCoversTiledOp, lowerRowReduceToTiled]
+        exact ⟨rfl, hdisj.1, htm, rfl, rfl, trivial⟩
+      · cases hlift
     | max =>
-      simp only [loopsToTiled, hop, Option.some.injEq] at hlift
-      subst hlift
-      simp only [GridCoversTiledOp, lowerRowReduceToTiled]
-      exact ⟨rfl, hdisj.1, htm, rfl, rfl, trivial⟩
+      simp only [loopsToTiled, hop] at hlift
+      split at hlift
+      · simp only [Option.some.injEq] at hlift
+        subst hlift
+        simp only [GridCoversTiledOp, lowerRowReduceToTiled]
+        exact ⟨rfl, hdisj.1, htm, rfl, rfl, trivial⟩
+      · cases hlift
     | rmsNorm _ _ _ =>
       simp [loopsToTiled, hop] at hlift
 
@@ -863,16 +928,7 @@ theorem loopsToTiled_denote_eq {V : Type} (ops : ValueOps V) {lp : LoopsProg V} 
   have hwf := loopsToTiled_wf hdisj hlift
   have hcov := loopsToTiled_covers hdisj htm htn hlift
   have hrt := tiledToLoops_loopsToTiled hlift
-  cases htl : tiledToLoops tp with
-  | none =>
-    rw [htl] at hrt
-    cases hrt
-  | some lp' =>
-    rw [htl] at hrt
-    simp only [Option.map_some, Option.some.injEq] at hrt
-    have hsound := tiledToLoops_sound ops hwf hcov htl mem buf idx
-    rw [← hsound]
-    simp only [denoteLoops, hrt]
+  exact (tiledToLoops_sound ops hwf hcov hrt mem buf idx).symm
 
 /-- Stage 6 `RimeGraph -> Loops` front refinement contract. -/
 def RefinesGraphToLoops {V : Type} (ops : ValueOps V) (g : RimeGraph V) (lp : LoopsProg V)
