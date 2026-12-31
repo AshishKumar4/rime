@@ -20,7 +20,7 @@ use rime_ptx::codegen::tma::{
     TMA_MAX_GLOBAL_DIM, TMA_MAX_RANK, TMA_MAX_STRIDE_BYTES, TmaTiledSpec, validate_tma_tiled_spec,
 };
 
-const {
+const _: () = {
     assert!(TMA_MAX_RANK == 5);
     assert!(TMA_MAX_BOX_DIM == 256);
     assert!(TMA_MAX_ELEMENT_STRIDE == 8);
