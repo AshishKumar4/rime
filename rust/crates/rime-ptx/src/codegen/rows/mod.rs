@@ -83,9 +83,10 @@ pub use row_map::{
     row_map_price_opts,
 };
 pub use scan::{
-    SCAN_ITEMS_PER_THREAD, emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts,
+    SCAN_ITEMS_PER_THREAD, ScanDType, ScanExtOp, ScanMode, emit_chunked_prefix_scan_ptx,
+    emit_chunked_prefix_scan_ptx_with_facts, emit_chunked_prefix_scan_ptx_with_mode,
     emit_top_k_mask_ptx, emit_top_k_mask_ptx_with_facts, plan_chunked_prefix_scan_with_facts,
-    plan_top_k_mask_with_facts,
+    plan_chunked_prefix_scan_with_mode, plan_top_k_mask_with_facts, validate_scan_mode,
 };
 
 #[cfg(test)]

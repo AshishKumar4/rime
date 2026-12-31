@@ -36,9 +36,22 @@ const WARP_FOLD: u64 = 128;
 /// Threads of a warp, which can share a fold.
 const WARP: u64 = 32;
 
-/// Shared warp-shared fold eligibility and unsplit turn limit for `(count, steps)` on `parallel`,
-/// used by both `Pass::fold_plan`/`Pass::shared` and `frames::device_rewrite_targets`.
-pub(crate) fn warp_fold_unsplit_limit(parallel: Parallelism, count: u64, steps: u64) -> Option<u64> {
+/// Shared cooperative fold eligibility and unsplit turn limit for `(count, steps, shared_extent)`
+/// on `parallel`, used by `Pass::fold_plan`/`Pass::shared`, `Fuser::fuse_fold_into_consumers`,
+/// and `frames::device_rewrite_targets`.
+///
+/// A single warp (`32` threads) handles up to `alone.max(WARP_FOLD) * WARP` elements per row.
+/// Once `steps` fills at least one `BLOCK`-thread CTA per SM (`steps >= parallel.multiprocessors()`)
+/// and the longest `Part::simplify`-coalesced fold axis `shared_extent` is wide enough that
+/// `loops/write.rs::plan_block_fold` actually emits a CTA-wide block fold across every dtype
+/// (`>= BLOCK * 16 == 4096`), CTA-wide block-cooperative folds (`BLOCK = 256` threads = 8 warps)
+/// scale unsplit capacity 8× without starving SMs.
+pub(crate) fn warp_fold_unsplit_limit(
+    parallel: Parallelism,
+    count: u64,
+    steps: u64,
+    shared_extent: u64,
+) -> Option<u64> {
     let fits_grid = steps
         .checked_mul(WARP)
         .is_some_and(|threads| threads.div_ceil(BLOCK) <= u64::from(CUDA_MAX_GRID_X));
@@ -46,7 +59,11 @@ pub(crate) fn warp_fold_unsplit_limit(parallel: Parallelism, count: u64, steps: 
         return None;
     }
     let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
-    Some(alone.max(WARP_FOLD) * WARP)
+    let block_eligible = shared_extent >= BLOCK * 16
+        && steps <= u64::from(CUDA_MAX_GRID_X)
+        && steps >= u64::from(parallel.multiprocessors().max(1));
+    let group = if block_eligible { BLOCK } else { WARP };
+    Some(alone.max(WARP_FOLD) * group)
 }
 
 /// Byte identity is shared by fusion, placement and liveness. A view has a different shape
@@ -618,6 +635,44 @@ impl Open {
         self.stores.push(Put { result, at, of, inside: Vec::new(), by: None, unique: false });
     }
 
+    /// Longest `Part::simplify`-coalesced fold axis extent of this open part, matching
+    /// `Pass::fold_plan` and `loops/write.rs::plan_block_fold`.
+    fn fold_shared_extent(&self, shapes: &[Shape]) -> u64 {
+        let Some(ofold) = &self.fold else {
+            return 0;
+        };
+        if ofold.dims.len() == 1 {
+            return ofold.dims[0];
+        }
+        let mut addrs: Vec<Index> = Vec::new();
+        let mut seen: HashSet<&At> = HashSet::new();
+        let mut stack: Vec<&At> = ofold.next.iter().collect();
+        for (start, _) in &self.starts {
+            match start {
+                Start::Element(at) => stack.push(at),
+                Start::Padded(inside) => addrs.push(inside.at.clone()),
+            }
+        }
+        while let Some(at) = stack.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            match self.known.get(at) {
+                Some(Made::Same(inner)) => stack.push(inner),
+                Some(Made::Op(_, args)) => stack.extend(args.iter()),
+                Some(Made::Inside(insides, yes, no)) => {
+                    addrs.extend(insides.iter().map(|inside| inside.at.clone()));
+                    stack.push(yes);
+                    stack.push(no);
+                }
+                Some(Made::Count(idx)) => addrs.push(idx.clone()),
+                Some(Made::Held(_) | Made::Beside(_)) => {}
+                None => addrs.push(Index::ravel(&at.1, &shapes[at.0].dims)),
+            }
+        }
+        Index::shared_fold_extent(self.dims.len(), &ofold.dims, &addrs).map_or(0, |(_, w)| w)
+    }
+
     fn extents(&self) -> Vec<u64> {
         let fold = self.fold.iter().flat_map(|fold| fold.dims.iter().chain(&fold.then));
         self.dims.iter().chain(fold).copied().collect()
@@ -1071,7 +1126,7 @@ impl Fuser<'_> {
         splat_consts: &HashMap<Value, u64>,
     ) -> Vec<Work> {
         let small = |work: &Work| match &work.doing {
-            Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
+            Doing::Loops(loops) => loops.phase_steps(device).is_ok_and(|steps| steps <= BLOCK),
             Doing::Phases(_) => true,
             _ => false,
         };
@@ -1267,7 +1322,7 @@ impl Fuser<'_> {
                         in_place: Vec::new(),
                         scalars: Vec::new(),
                     };
-                    if !candidate_loops.steps(device).is_ok_and(|steps| steps <= BLOCK) {
+                    if !candidate_loops.phase_steps(device).is_ok_and(|steps| steps <= BLOCK) {
                         break;
                     }
                     best_fill = Some((
@@ -1944,7 +1999,8 @@ impl Fuser<'_> {
             let own_at = counters(rows);
             let fold_steps: u64 = fold_part.dims.iter().product();
             let fold_count: u64 = ofold.dims.iter().product();
-            let Some(limit) = warp_fold_unsplit_limit(self.parallel, fold_count, fold_steps)
+            let fold_shared = fold_part.fold_shared_extent(&self.program.values);
+            let Some(limit) = warp_fold_unsplit_limit(self.parallel, fold_count, fold_steps, fold_shared)
                 .filter(|&l| fold_count <= l)
             else {
                 continue;
@@ -2411,7 +2467,7 @@ fn alone(loops: &Loops, device: Parallelism) -> Option<Loops> {
     }
     let mut alone = loops.clone();
     alone.parts.iter_mut().filter_map(|part| part.fold.as_mut()).for_each(|fold| fold.joined.clear());
-    alone.steps(device).is_ok_and(|steps| steps <= BLOCK).then_some(alone)
+    alone.phase_steps(device).is_ok_and(|steps| steps <= BLOCK).then_some(alone)
 }
 
 /// The input positions at which `work` reads `value`, itself or an overlapping view.
@@ -5263,12 +5319,21 @@ impl Pass<'_, '_> {
             && largest
                 .and_then(|(_, at)| at.shared_fold_unit_width(own.len(), over, &addresses))
                 .is_some_and(|width| width >= WARP);
+        // When `over.len() > 1` and an input still holds an unvisited expression (`Light`/`Heavy`),
+        // downstream inlining (such as a per-axis broadcast bias) can prevent `Part::simplify`
+        // from collapsing `over`'s axes; bound `shared_extent` by the single widest axis in `over`.
+        let all_final = inputs.iter().all(|v| matches!(self.makes.get(v), None | Some(Making::Stored)));
+        let shared_extent = if over.len() <= 1 || all_final {
+            Index::shared_fold_extent(own.len(), over, &addresses).map_or(0, |(_, w)| w)
+        } else {
+            over.iter().copied().max().unwrap_or(0)
+        };
         let parallel = self.fuser.parallel;
         let shared = self.shared((count, steps), across, fold_coalesced);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
         let limit = if shared {
-            warp_fold_unsplit_limit(parallel, count, steps).expect("shared fold fits warp grid")
+            warp_fold_unsplit_limit(parallel, count, steps, shared_extent).expect("shared fold fits warp grid")
         } else {
             alone.max(FOLD)
         };
@@ -5291,7 +5356,7 @@ impl Pass<'_, '_> {
     /// coalesced and avoids warp-shuffle overhead.
     fn shared(&self, (count, steps): (u64, u64), across: bool, coalesced: bool) -> bool {
         !across
-            && warp_fold_unsplit_limit(self.fuser.parallel, count, steps).is_some()
+            && warp_fold_unsplit_limit(self.fuser.parallel, count, steps, 0).is_some()
             && (coalesced || steps.saturating_mul(WARP) <= self.fuser.parallel.resident)
     }
 

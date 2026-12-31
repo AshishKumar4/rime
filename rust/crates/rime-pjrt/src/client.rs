@@ -737,8 +737,12 @@ impl Client {
     /// Loads an already-compiled [`Executable`] (e.g. from offline [`Executable::compile_offline`])
     /// onto this client, reusing its compiled plan when target, memory budget, and options match.
     pub fn load_executable(&self, executable: &Executable, options: Option<&[u8]>) -> Result<Executable, Error> {
-        if executable.target_device != self.backend.target().device {
-            return Err(Error::invalid("executable was compiled for a different device target"));
+        if !serial::compatible_target(executable.target_device.as_ref(), self.backend.target().device.as_ref()) {
+            return Err(Error::invalid(format!(
+                "the executable was compiled for {:?}, and this plugin's devices are {:?}",
+                executable.target_device,
+                self.backend.target().device,
+            )));
         }
         self.load_compiled(
             Arc::clone(&executable.compiled),
