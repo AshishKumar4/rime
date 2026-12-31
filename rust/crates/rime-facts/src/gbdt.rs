@@ -1087,7 +1087,7 @@ fn fit_one_tree(
 }
 
 #[inline]
-fn sigmoid(x: f64) -> f64 {
+pub(crate) fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
         let e = (-x).exp();
         1.0 / (1.0 + e)

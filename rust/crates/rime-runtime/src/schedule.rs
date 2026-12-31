@@ -65,11 +65,17 @@ impl Writer<'_> {
                     }
                 }
                 // Its devices meet as in a collective, in the order of the others.
-                Action::Send { among: Some(among), pieces } => {
+                Action::Send { among: Some(among), pieces, from } => {
                     firsts[op] = Some(self.schedule.events.len());
                     let group = add(&mut self.schedule.groups, among.group());
                     for (index, piece) in pieces.iter().enumerate() {
-                        let (kind, count, element) = piece.route.description();
+                        let (raw_kind, count, element) = piece.route.description();
+                        let kind = match raw_kind {
+                            Kind::Permute(_) => {
+                                Kind::Permute(add(&mut self.schedule.permutations, from))
+                            }
+                            other => other,
+                        };
                         self.schedule.events.push(Event::Collective(Collective {
                             group, kind, element, count, joined: index != 0,
                         }));
@@ -174,8 +180,12 @@ impl Writer<'_> {
                 let pair = pairs.iter().position(|pair| is_flag(pair.to))?;
                 Some(firsts[op]? + pair)
             }
-            Action::Send { pieces, among: Some(_) } => {
-                let pair = pieces.iter().position(|p| matches!(p.route, Route::Maximum { result, .. } if is_flag(result)))?;
+            Action::Send { pieces, among: Some(_), .. } => {
+                let pair = pieces.iter().position(|p| match p.route {
+                    Route::Maximum { result, .. } => is_flag(result),
+                    Route::Reduce { kind: Kind::AllReduce(_), output, .. } => is_flag(output),
+                    _ => false,
+                })?;
                 Some(firsts[op]? + pair)
             }
             _ => None,

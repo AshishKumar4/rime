@@ -1,0 +1,5455 @@
+use super::*;
+use crate::codegen::pipeline::OverlapRule;
+use rime_facts::TargetSm;
+use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
+use crate::codegen::attention::{
+    AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind, AttentionSurface,
+    emit_attention_ptx,
+};
+use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
+use crate::codegen::inst::{Guard, Imm, Operand, PtxInst, PtxStmt, ScalarOp, parse_ptx_body};
+use crate::codegen::ir::{
+    GeneratedKernel, KernelDirectives, MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode,
+    encode_smem_matrix_desc, swizzle_lbo_sbo,
+};
+use crate::codegen::tma::TmaInterleave;
+
+fn facts(target: TargetSm) -> NvidiaTargetFacts {
+    NvidiaTargetFacts::for_sm(target).expect("a catalogued target")
+}
+
+fn gemm(target_sm: TargetSm, cluster_ctas: u32) -> GeneratedKernel {
+    gemm_of(target_sm, cluster_ctas, 64, SwizzleMode::B128)
+}
+
+fn gemm_of(target_sm: TargetSm, cluster_ctas: u32, tile_k: u32, swizzle: SwizzleMode) -> GeneratedKernel {
+    let paired = cluster_ctas == 2;
+    emit_gemm_ptx(&GemmCodegenSpec {
+        symbol: "audited".into(),
+        target_sm,
+        dtype: MmaDType::Bf16,
+        tile_m: if paired { 256 } else { 128 },
+        tile_n: if paired { 128 } else { 64 },
+        tile_k,
+        stages: 2,
+        cluster_ctas,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: paired,
+        uses_pdl: false,
+        swizzle,
+    })
+    .expect("legal GEMM")
+}
+
+type Edit = fn(&mut Vec<PtxStmt>);
+
+fn inst(stmt: &PtxStmt) -> Option<&PtxInst> {
+    match stmt {
+        PtxStmt::Op { inst, .. } => Some(inst),
+        PtxStmt::Label(_) => None,
+    }
+}
+
+fn inst_mut(stmt: &mut PtxStmt) -> Option<&mut PtxInst> {
+    match stmt {
+        PtxStmt::Op { inst, .. } => Some(inst),
+        PtxStmt::Label(_) => None,
+    }
+}
+
+fn all(stmts: &[PtxStmt], want: fn(&PtxInst) -> bool) -> Vec<usize> {
+    let found: Vec<usize> = (0..stmts.len())
+        .filter(|&i| inst(&stmts[i]).is_some_and(want))
+        .collect();
+    assert!(!found.is_empty(), "the kernel lacks the instruction this mutant edits");
+    found
+}
+
+fn drop_first(stmts: &mut Vec<PtxStmt>, want: fn(&PtxInst) -> bool) {
+    stmts.remove(all(stmts, want)[0]);
+}
+
+fn drop_last(stmts: &mut Vec<PtxStmt>, want: fn(&PtxInst) -> bool) {
+    let at = all(stmts, want);
+    stmts.remove(at[at.len() - 1]);
+}
+
+/// Lets every lane reach the first `want`: drops the guarded branch around it, or the guard of the branch
+/// into its block where only a branch leads there.
+fn let_every_lane_in(stmts: &mut Vec<PtxStmt>, want: fn(&PtxInst) -> bool) {
+    let end = all(stmts, want)[0];
+    let skips = |i: usize| match &stmts[i] {
+        PtxStmt::Op { guard: Some(guard), inst: PtxInst::Bra { target } } => {
+            let label = PtxStmt::Label(target.clone());
+            guard.negated && stmts[end..].contains(&label)
+        }
+        _ => false,
+    };
+    if let Some(branch) = (0..end).rev().find(|&i| skips(i)) {
+        stmts.remove(branch);
+        return;
+    }
+    let leaves =
+        |i: usize| matches!(&stmts[i], PtxStmt::Op { guard: None, inst: PtxInst::Bra { .. } });
+    let block = (1..end).rev().find_map(|i| match &stmts[i] {
+        PtxStmt::Label(label) if leaves(i - 1) => Some(label.clone()),
+        _ => None,
+    });
+    let block = block.expect("a branch around it or a block of its own");
+    let enters = stmts[..end].iter_mut().find_map(|stmt| match stmt {
+        PtxStmt::Op { guard, inst: PtxInst::Bra { target } } if *target == block => Some(guard),
+        _ => None,
+    });
+    *enters.expect("a branch into the block") = None;
+}
+
+fn audit(generated: &GeneratedKernel, target: TargetSm, edit: Edit) -> Result<Vec<Defect>, String> {
+    let mut kernel = generated.module.kernels[0].clone();
+    let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
+    edit(&mut stmts);
+    kernel.body = stmts.into();
+    audit_protocol(&kernel, &generated.formal_abi, facts(target), generated.turns).map(|audited| audited.defects)
+}
+
+fn rejects(target: TargetSm, cluster_ctas: u32, mutants: &[(&str, Edit)]) {
+    let generated = gemm(target, cluster_ctas);
+    assert_eq!(audit(&generated, target, |_| {}).map(|_| ()), Ok(()));
+    for (name, edit) in mutants {
+        assert!(
+            audit(&generated, target, *edit).is_err(),
+            "{target:?} x{cluster_ctas}: `{name}` passes the audit"
+        );
+    }
+}
+
+const IS_RELEASE: fn(&PtxInst) -> bool =
+    |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. });
+const IS_EXPECT: fn(&PtxInst) -> bool =
+    |i| matches!(i, PtxInst::MbarArrive { expect_tx: Some(_), .. });
+const IS_INIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::MbarInit { .. });
+const IS_TMA: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::TmaLoad { .. });
+const IS_POLL: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::MbarTryWait { .. });
+const IS_PROXY_FENCE: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ProxyFence { .. });
+const IS_BAR: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BarSync { .. });
+const IS_FLIP: fn(&PtxInst) -> bool =
+    |i| matches!(i, PtxInst::Scalar { op: ScalarOp::XorB32, .. });
+
+/// Drops a barrier wait together with the branch that repeats it.
+fn drop_poll(stmts: &mut Vec<PtxStmt>, pick: fn(&[usize]) -> Option<&usize>) {
+    let polls = all(stmts, IS_POLL);
+    let at = *pick(&polls).expect("a poll");
+    stmts.drain(at..at + 2);
+}
+
+/// Makes the last poll watch the barrier after the one its slot belongs to.
+fn watch_next_slot(stmts: &mut [PtxStmt]) {
+    let polls = all(stmts, IS_POLL);
+    if let Some(PtxInst::MbarTryWait { addr, .. }) = inst_mut(&mut stmts[polls[polls.len() - 1]])
+    {
+        addr.offset += 8;
+    }
+}
+
+fn set_first_count(stmts: &mut [PtxStmt], change: fn(u64) -> u64) {
+    let at = all(stmts, IS_INIT)[0];
+    if let Some(PtxInst::MbarInit { arrivals: Operand::Imm(imm), .. }) = inst_mut(&mut stmts[at])
+    {
+        *imm = Imm::Dec(change(imm.bits()));
+    }
+}
+
+fn expect_more_bytes(stmts: &mut [PtxStmt]) {
+    let at = all(stmts, IS_EXPECT)[0];
+    if let Some(PtxInst::MbarArrive { expect_tx: Some(Operand::Imm(tx)), .. }) =
+        inst_mut(&mut stmts[at])
+    {
+        *tx = Imm::Dec(tx.bits() + 64);
+    }
+}
+
+/// Sends the last copy of a stage where the first one lands.
+fn overlap_copies(stmts: &mut [PtxStmt]) {
+    let at = all(stmts, IS_TMA);
+    let Some(PtxInst::TmaLoad { dst: first, .. }) = inst(&stmts[at[0]]).cloned() else {
+        unreachable!()
+    };
+    if let Some(PtxInst::TmaLoad { dst, .. }) = inst_mut(&mut stmts[at[at.len() - 1]]) {
+        *dst = first;
+    }
+}
+
+const TMA_RING: &[(&str, Edit)] = &[
+    ("a barrier waits for one arrival too many", |s| set_first_count(s, |n| n + 1)),
+    ("a copy is never issued", |s| drop_first(s, IS_TMA)),
+    ("the barrier expects more bytes than the copies bring", |s| expect_more_bytes(s)),
+    ("copies are not announced", |s| drop_first(s, IS_EXPECT)),
+    ("two copies land on the same bytes", |s| overlap_copies(s)),
+    ("every lane issues the copies", |s| let_every_lane_in(s, IS_EXPECT)),
+    ("parity never flips", |s| {
+        while s.iter().filter_map(inst).any(IS_FLIP) {
+            drop_first(s, IS_FLIP);
+        }
+    }),
+    ("TMA uses barriers it cannot see initialized", |s| drop_first(s, IS_PROXY_FENCE)),
+    ("lanes use barriers before they are initialized", |s| drop_first(s, IS_BAR)),
+    ("the consumer does not wait for its data", |s| drop_poll(s, <[usize]>::last)),
+];
+
+/// The ring must turn over both for contiguous pages and for sparse
+/// gathers, where one entry in the page table names just one key.
+#[test]
+fn a_split_decode_within_spans_walks_its_ring_round() {
+    use crate::codegen::attention::{AttentionLayout, KeyCache, KeySpans, Pages, derive_attention_plan};
+    for (target_sm, splits, page_size) in [
+        (TargetSm::Sm100a, 3, 16), (TargetSm::Sm100a, 8, 16),
+        (TargetSm::Sm90a, 8, 16), (TargetSm::Sm103a, 22, 1),
+    ] {
+        let indexed = page_size == 1;
+        let width = if indexed { 256 } else { 128 };
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeSplitKv,
+            dtype: MmaDType::Bf16,
+            batch: 5,
+            seq_q: if indexed { 1 } else { 128 },
+            seq_kv: if indexed { 2051 } else { 1024 },
+            num_q_heads: if indexed { 24 } else { 16 },
+            num_kv_heads: if indexed { 2 } else { 4 },
+            head_dim: width,
+            value_dim: width,
+            page_size,
+            mask: AttentionMask::Full,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: splits,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+        let surface = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            heads: req.num_q_heads,
+            spans: (!indexed).then_some(KeySpans { runs: 1, ids: false, bits: false }),
+            cache: Some(KeyCache { pages: Some(Pages { size: page_size, head_major: true }), sources: false, partials: true, codes: None }),
+            ..AttentionSurface::default()
+        };
+        let spec = AttentionCodegenSpec::decoding("split_decode".into(), target_sm, &req, &plan, surface);
+        emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?} split {splits}: {e}"));
+        if indexed {
+            let window = AttentionMask::SlidingWindow { window_size: 2048 };
+            emit_attention_ptx(&AttentionCodegenSpec { mask: window, ..spec }).unwrap();
+        }
+    }
+}
+
+/// The work an attention forward does, counted as its clusters run, is that of its plan (nvgpu-lean's
+/// `NV.Bounds.Work` of the launch): the multiply-adds of every tile's scores and values (Lean `forwardMacs`), each
+/// operand byte read once and each result byte written once, whether `mma.sync`, `wgmma` or `tcgen05` multiplies;
+/// and no plain load's latency binds it.
+#[test]
+fn an_attention_forward_does_the_work_of_its_tiles() {
+    use crate::codegen::attention::derive_attention_plan;
+    let (heads, seq, dim) = (2u32, 256u32, 64u32);
+    for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: seq,
+            seq_kv: seq,
+            num_q_heads: heads,
+            num_kv_heads: heads,
+            head_dim: dim,
+            value_dim: dim,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+        let spec = AttentionCodegenSpec {
+            symbol: "work".into(),
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: dim,
+            value_dim: dim,
+            stages: plan.stages,
+            cluster_ctas: plan.cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: plan.uses_cta_group_2,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+        let contract = |dtype: BufferDType, dims: &[u64]| {
+            let mut all = [0; 5];
+            all[..dims.len()].copy_from_slice(dims);
+            BufferContract { dtype, rank: dims.len() as u8, dims: all }
+        };
+        let (heads, seq, dim) = (u64::from(heads), u64::from(seq), u64::from(dim));
+        let rows = contract(BufferDType::Bf16, &[heads, seq, dim]);
+        let stats = contract(BufferDType::F32, &[heads, seq]);
+        let args = [rows, rows, rows];
+        let rets = [contract(BufferDType::F32, &[heads, seq, dim]), stats, stats];
+        let scale = [KernelParamBinding::ScalarF32Bits(1f32.to_bits())];
+        let kernel = &generated.module.kernels[0];
+        let work = emitted_work((kernel, generated.turns), &generated.formal_abi, target_sm, (&args, &rets), &scale)
+            .unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+        let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
+        // Blackwell multiplies `P` by `V` a whole `tcgen05` step of 16 keys at a time.
+        let pv_k = if target_sm == TargetSm::Sm100a { bkv.next_multiple_of(16) } else { bkv };
+        let macs = heads * seq.div_ceil(bq) * seq.div_ceil(bkv) * bq * (bkv * dim + pv_k * dim);
+        assert_eq!(work.macs, BTreeMap::from([(16, macs)]), "{target_sm:?}");
+        assert_eq!(work.read_bytes, 3 * heads * seq * dim * 2, "{target_sm:?}");
+        assert_eq!(work.dram_candidates, work.read_bytes, "{target_sm:?}");
+        assert_eq!(work.write_bytes, heads * seq * (dim + 2) * 4, "{target_sm:?}");
+        // Bound by its work, not by waiting on its plain loads (`floor::work_binds`).
+        let ctas = seq.div_ceil(bq) * heads * u64::from(plan.cluster_ctas.max(1));
+        let shape = crate::codegen::floor::LaunchShape {
+            ctas,
+            threads: generated.threads_per_block,
+            smem_bytes: generated.smem_bytes,
+        };
+        let floor = crate::codegen::floor::emitted_floor(target_sm, &work, shape).unwrap();
+        assert_eq!(crate::codegen::floor::work_binds(&floor), Ok(()), "{target_sm:?}");
+    }
+}
+
+/// A GEMM's work, counted as its clusters run, is its product's: `M · N · K` multiply-adds of its tiles, each operand
+/// byte read once and each result byte written once, on Hopper and Blackwell, alone and as a pair of CTAs.
+#[test]
+fn a_gemm_does_the_work_of_its_product() {
+    for (target, cluster) in [(TargetSm::Sm90a, 1), (TargetSm::Sm100a, 1), (TargetSm::Sm100a, 2)] {
+        let generated = gemm_of(target, cluster, 64, SwizzleMode::B128);
+        // Every extent the caller chooses 512, whole tiles of every one.
+        let (work, args, rets) = work_of(&generated, target, |_| 512);
+        let bytes = |contract: &BufferContract| contract.checked_byte_len().unwrap();
+        assert_eq!(work.read_bytes, args.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
+        assert_eq!(work.write_bytes, rets.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
+        let (rows, product) = (rets[0].dims[0], rets[0].checked_numel().unwrap());
+        let depth = args[0].checked_numel().unwrap() / rows;
+        assert_eq!(work.macs, BTreeMap::from([(16, product * depth)]), "{target:?} x{cluster}");
+    }
+}
+
+/// The work of a launch of `generated` on `target` whose every extent the caller chooses is a multiple of its step, the
+/// least at least `extent` of where it lies (`DimRef`), its free scalars 1, with the operands and results it took.
+fn work_of(
+    generated: &GeneratedKernel,
+    target: TargetSm,
+    extent: impl Fn(DimRef) -> u64,
+) -> (EmittedWork, Vec<BufferContract>, Vec<BufferContract>) {
+    let abi = &generated.formal_abi;
+    let sizes: Vec<(DimRef, u64)> = free_dims(abi).iter().map(|dim| (dim.at, lcm(dim.step, extent(dim.at)))).collect();
+    let [args, rets] = solve(abi, &sizes).expect("extents");
+    let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 5]>| -> Vec<BufferContract> {
+        let contract = |(spec, dims)| BufferContract { dtype: dtype_of(abi, spec).unwrap(), rank: rank_of(spec) as u8, dims };
+        specs.iter().zip(dims).map(contract).collect()
+    };
+    let (args, rets) = (contracts(&abi.arg_specs, args), contracts(&abi.ret_specs, rets));
+    let any = abi.param_roles.iter().zip(&abi.scalar_rules).filter(|(_, rule)| matches!(rule, ScalarParamRule::Any));
+    let scalars: Vec<KernelParamBinding> = any
+        .filter_map(|(role, _)| match role {
+            FormalParamRole::ScalarU32 => Some(KernelParamBinding::ScalarU32(1)),
+            FormalParamRole::ScalarU64 => Some(KernelParamBinding::ScalarU64(1)),
+            FormalParamRole::ScalarF32 => Some(KernelParamBinding::ScalarF32Bits(1f32.to_bits())),
+            FormalParamRole::ScalarF64 => Some(KernelParamBinding::ScalarF64Bits(1f64.to_bits())),
+            _ => None,
+        })
+        .collect();
+    let work = emitted_work((&generated.module.kernels[0], generated.turns), abi, target, (&args, &rets), &scalars)
+        .unwrap_or_else(|e| panic!("{target:?}: {e}"));
+    (work, args, rets)
+}
+
+/// An attention backward of every gradient on `target_sm`, of 2 heads of 256 tokens 64 wide, as the planner tiles it.
+fn backward_of(target_sm: TargetSm) -> (crate::codegen::attention::AttentionLaunchPlan, GeneratedKernel) {
+    use crate::codegen::attention::derive_attention_plan;
+    let (heads, seq, dim) = (2u64, 256u64, 64u32);
+    let req = AttentionPlanRequest {
+        kind: AttentionScheduleKind::PrefillBackward,
+        dtype: MmaDType::Bf16,
+        batch: 1,
+        seq_q: seq as u32,
+        seq_kv: seq as u32,
+        num_q_heads: heads as u32,
+        num_kv_heads: heads as u32,
+        head_dim: dim,
+        value_dim: dim,
+        page_size: 0,
+        mask: AttentionMask::Full,
+        softcap: false,
+        has_sinks: false,
+        has_doc_ids: false,
+        accurate: false,
+        uses_pdl: false,
+        requested_block_q: 0,
+        requested_block_kv: 0,
+        requested_stages: 0,
+        requested_splits: 0,
+        keeps_probabilities: false,
+        staged_key_bytes: 0,
+        values_in_key: false,
+        makes: GRADIENTS_MADE,
+        split_grads: false,
+    };
+    let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+    let spec = AttentionCodegenSpec {
+        symbol: "work".into(),
+        target_sm,
+        direction: AttentionDirection::BackwardDkvDq,
+        dtype: MmaDType::Bf16,
+        block_q: plan.block_q,
+        block_kv: plan.block_kv,
+        head_dim: dim,
+        value_dim: dim,
+        stages: plan.stages,
+        cluster_ctas: plan.cluster_ctas,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: plan.uses_cta_group_2,
+        uses_pdl: false,
+        mask: AttentionMask::Full,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: plan.swizzle,
+        surface: AttentionSurface::default(),
+        kv_splits: 1,
+        packed_heads: 1,
+    };
+    let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+    (plan, generated)
+}
+
+/// An attention backward's work, counted as its clusters run, is that of its tiles: over every pair of a tile of
+/// queries and one of keys, `S = Q·Kᵀ`, `dP = dO·Vᵀ`, `dV += Pᵀ·dO`, `dK += dSᵀ·Q` and `dQ += dS·K`, three products over
+/// the heads' columns and two over the values', with no tile padded where the tiles divide the sequence; and no plain
+/// load's latency binds it, whether `mma.sync`, `wgmma` or `tcgen05` multiplies (`floor::work_binds`).
+#[test]
+fn an_attention_backward_does_the_work_of_its_tiles_bound_by_it() {
+    let (heads, seq, dim) = (2u64, 256u64, 64u32);
+    for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+        let (plan, generated) = backward_of(target_sm);
+        // Heads (the leading extent of every operand) 2, the sequence 256.
+        let (work, _, _) = work_of(&generated, target_sm, |at| if at.dim == 0 { heads } else { seq });
+        let macs = heads * seq * seq * u64::from(5 * dim);
+        assert_eq!(work.macs, BTreeMap::from([(16, macs)]), "{target_sm:?}");
+        let ctas = seq.div_ceil(u64::from(plan.block_kv)) * heads * u64::from(plan.cluster_ctas.max(1));
+        let shape = crate::codegen::floor::LaunchShape { ctas, threads: generated.threads_per_block, smem_bytes: generated.smem_bytes };
+        let floor = crate::codegen::floor::emitted_floor(target_sm, &work, shape).unwrap();
+        assert_eq!(crate::codegen::floor::work_binds(&floor), Ok(()), "{target_sm:?}");
+    }
+}
+
+/// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of its staging buffer until the elected lane waits for
+/// the reads, before the next tile overwrites the buffer (or the ring reloads its stage) and before the CTA ends.
+#[test]
+fn a_tile_of_dq_is_read_before_its_stage_is_loaded_again_or_the_cta_ends() {
+    const IS_READ: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BulkWait { read: true, .. });
+    let (_, generated) = backward_of(TargetSm::Sm90a);
+    assert_eq!(audit(&generated, TargetSm::Sm90a, |_| {}).map(|_| ()), Ok(()));
+    let overwritten = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("overwrote during a read");
+    assert!(overwritten.contains("cp.reduce.async.bulk.tensor") || overwritten.contains("bulk copies"), "{overwritten}");
+    let ended = audit(&generated, TargetSm::Sm90a, |s| drop_last(s, IS_READ)).expect_err("ended during a read");
+    assert!(ended.contains("bulk copies"), "{ended}");
+}
+
+/// A copy of `per` floats a thread through its registers over `ctas` CTAs of 128 threads, the loads of each thread
+/// all before its stores (`together`) or each just before the store of what it brings.
+fn copied(ctas: u32, per: u32, together: bool) -> EmittedWork {
+    let floats = FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::F32),
+        rank: Some(1),
+        dims: [
+            DimConstraint::Fixed(u64::from(128 * per * ctas)),
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ],
+        same_dtype_as_arg: None,
+    };
+    let mut abi = row_of_floats(ctas);
+    (abi.arg_specs, abi.ret_specs) = (vec![floats], vec![floats]);
+    let load = |i: u32| format!("ld.global.f32 %f{i}, [%rd3+{}];", 512 * i);
+    let store = |i: u32| format!("st.global.f32 [%rd4+{}], %f{i};", 512 * i);
+    let moves: Vec<String> = if together {
+        (0..per).map(load).chain((0..per).map(store)).collect()
+    } else {
+        (0..per).flat_map(|i| [load(i), store(i)]).collect()
+    };
+    let body = format!(
+        "ld.param.u64 %rd0, [in];
+             ld.param.u64 %rd1, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, %ctaid.x;
+             mad.lo.u32 %r2, %r1, {}, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             add.u64 %rd4, %rd1, %rd2;
+             {}
+             ret;",
+        128 * per,
+        moves.join("\n")
+    );
+    let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+    let kernel = PtxKernel {
+        name: "copied".into(),
+        params: vec![param("in"), param("out")],
+        directives: KernelDirectives::default(),
+        extern_shared_sym: None,
+        reg_decls: Vec::new(),
+        body: vec![body].into(),
+    };
+    let floats = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [u64::from(128 * per * ctas), 0, 0, 0, 0] };
+    emitted_work((&kernel, 0), &abi, TargetSm::Sm100a, (&[floats], &[floats]), &[]).expect("a launch")
+}
+
+/// A warp holds a plain load in flight until it reads what the load brings: loads issued before any of their
+/// results is read are in flight together, a load read at once is alone (Little's law's concurrency).
+#[test]
+fn loads_are_in_flight_until_their_warp_reads_them() {
+    for together in [false, true] {
+        let work = copied(2, 4, together);
+        // Each warp's load of a float a lane is 4 sectors; 4 warps a CTA.
+        assert_eq!(work.load_sectors, 2 * 4 * 16, "{together}");
+        assert_eq!(work.load_sectors_in_flight, if together { 4 * 16 } else { 16 }, "{together}");
+        assert_eq!((work.read_bytes, work.write_bytes), (2 * 4 * 512, 2 * 4 * 512), "{together}");
+    }
+}
+
+/// The same copy, as many bytes over as many CTAs: bound by the L2 where each thread's loads go out together, by its
+/// loads in flight where each waits for the last, as row 20063's stager did.
+#[test]
+fn a_launch_that_waits_on_each_load_is_refused() {
+    use crate::codegen::floor::{LaunchShape, emitted_floor, work_binds};
+    let shape = LaunchShape { ctas: 296, threads: 128, smem_bytes: 8192 };
+    let floor = |together: bool| emitted_floor(TargetSm::Sm100a, &copied(296, 8, together), shape).unwrap();
+    assert_eq!(work_binds(&floor(true)), Ok(()));
+    let refused = work_binds(&floor(false)).expect_err("its loads wait one at a time");
+    assert!(refused.contains("in flight"), "{refused}");
+}
+
+fn turning_backward(target_sm: TargetSm, mask: AttentionMask) -> GeneratedKernel {
+    emit_attention_ptx(&AttentionCodegenSpec {
+        symbol: "turns".into(),
+        target_sm,
+        direction: AttentionDirection::BackwardDkvDq,
+        dtype: MmaDType::Bf16,
+        block_q: 64,
+        block_kv: 64,
+        head_dim: 64,
+        value_dim: 64,
+        stages: 2,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: false,
+        mask,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: if target_sm == TargetSm::Sm80 { SwizzleMode::None } else { SwizzleMode::B128 },
+        // A deterministic delta call's partials of `D` add in their turns (`bwd::takes_turns`).
+        surface: AttentionSurface { deterministic: true, delta: true, delta_products: true, dq_only: true, ..AttentionSurface::default() },
+        kv_splits: 1,
+        packed_heads: 1,
+    })
+    .expect("a legal kernel")
+}
+
+/// The add that makes what a turn's release hands on, and the rank it adds 1 to.
+fn turn_add(stmts: &[PtxStmt]) -> (usize, crate::codegen::inst::Reg) {
+    let release = all(stmts, |i| matches!(i, PtxInst::StoreReleaseU32 { .. }))[0];
+    let Some(PtxInst::StoreReleaseU32 { src: Operand::Reg(next), .. }) = inst(&stmts[release]) else { unreachable!() };
+    let add = (0..stmts.len())
+        .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Scalar { op: ScalarOp::AddU32, dst, .. }) if dst == next))
+        .expect("the add of the rank and 1");
+    let Some(PtxInst::Scalar { srcs, .. }) = inst(&stmts[add]) else { unreachable!() };
+    let rank = srcs.iter().find_map(|src| match src {
+        Operand::Reg(reg) => Some(reg.clone()),
+        _ => None,
+    });
+    (add, rank.expect("the rank"))
+}
+
+#[test]
+fn turn_release_defects_are_rejected() {
+    for target in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+        let generated = turning_backward(target, AttentionMask::Causal);
+        assert_eq!(audit(&generated, target, |_| {}).map(|_| ()), Ok(()), "{target:?}");
+        let mutants: &[(&str, Edit)] = &[
+            ("the rank moves on between the spin and the release", |s| {
+                let release = all(s, |i| matches!(i, PtxInst::StoreReleaseU32 { .. }))[0];
+                let (_, rank) = turn_add(s);
+                let inst = PtxInst::Scalar { op: ScalarOp::AddU32, dst: rank.clone(), srcs: vec![Operand::Reg(rank), Operand::Imm(Imm::Dec(1))] };
+                s.insert(release, PtxStmt::Op { guard: None, inst });
+            }),
+            ("a guard can skip the add the release hands on", |s| {
+                let (add, _) = turn_add(s);
+                let spin = all(s, |i| matches!(i, PtxInst::LoadAcquireU32 { .. }))[0] + 2;
+                let Some(PtxStmt::Op { guard: Some(guard), .. }) = s.get(spin).cloned() else { unreachable!() };
+                if let PtxStmt::Op { guard: skipped, .. } = &mut s[add] {
+                    *skipped = Some(Guard { pred: guard.pred, negated: false });
+                }
+            }),
+        ];
+        for (name, edit) in mutants {
+            assert!(audit(&generated, target, *edit).is_err(), "{target:?}: `{name}` passes the audit");
+        }
+    }
+}
+
+/// A window wider than any sequence reaches every tile of keys, and each turn counts from the first: past `i32::MAX`
+/// and the widest a word holds.
+#[test]
+fn turns_count_from_the_first_tile_of_the_widest_windows() {
+    for target in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+        for window_size in [0x8000_0080, u32::MAX] {
+            let generated = turning_backward(target, AttentionMask::SlidingWindow { window_size });
+            assert_eq!(audit(&generated, target, |_| {}).map(|_| ()), Ok(()), "{target:?} window {window_size:#x}");
+        }
+    }
+}
+
+#[test]
+fn hopper_ring_defects_are_rejected() {
+    rejects(TargetSm::Sm90a, 1, TMA_RING);
+    rejects(
+        TargetSm::Sm90a,
+        1,
+        &[
+            ("the consumer never frees a slot", |s| drop_last(s, IS_RELEASE)),
+            ("the producer refills a slot without waiting for it", |s| {
+                drop_poll(s, <[usize]>::first);
+            }),
+            ("the consumer waits for another slot", |s| watch_next_slot(s)),
+            ("the slot is freed before the products read it", |s| {
+                let at = all(s, IS_RELEASE)[0];
+                let release = s.remove(at);
+                let wait = all(s, |i| matches!(i, PtxInst::WgmmaWait { .. }))[0];
+                s.insert(wait, release);
+            }),
+            ("one product group is still in flight at release", |s| {
+                let at = all(s, |i| matches!(i, PtxInst::WgmmaWait { .. }))[0];
+                if let Some(PtxInst::WgmmaWait { pending }) = inst_mut(&mut s[at]) {
+                    *pending = 1;
+                }
+            }),
+            ("accumulators are initialized without wgmma.fence", |s| {
+                drop_first(s, |i| matches!(i, PtxInst::WgmmaFence));
+            }),
+            ("warps that issue nothing poll the empty barrier", |s| {
+                // The branch that retires every producer lane but the issuer.
+                let lower = all(s, |i| matches!(i, PtxInst::SetMaxNReg { raise: false, .. }))[0];
+                let retire = (lower..s.len())
+                    .find(|&i| {
+                        matches!(&s[i], PtxStmt::Op { guard: Some(_), inst: PtxInst::Bra { .. } })
+                    })
+                    .expect("the branch retiring the other producer lanes");
+                let PtxStmt::Op { guard: Some(others), .. } = s.remove(retire) else {
+                    unreachable!()
+                };
+                for stmt in s.iter_mut() {
+                    if let PtxStmt::Op { guard, inst } = stmt
+                        && (IS_EXPECT(inst) || IS_TMA(inst))
+                    {
+                        let issuer = Guard { negated: !others.negated, ..others.clone() };
+                        *guard = Some(issuer);
+                    }
+                }
+            }),
+        ],
+    );
+}
+
+#[test]
+fn blackwell_tensor_memory_defects_are_rejected() {
+    rejects(TargetSm::Sm100a, 1, TMA_RING);
+    const IS_DEALLOC: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::Tcgen05Dealloc { .. });
+    const IS_BEFORE: fn(&PtxInst) -> bool =
+        |i| matches!(i, PtxInst::Tcgen05Fence { after_sync: false });
+    rejects(
+        TargetSm::Sm100a,
+        1,
+        &[
+            ("tensor memory is never freed", |s| drop_first(s, IS_DEALLOC)),
+            ("every warp frees tensor memory", |s| let_every_lane_in(s, IS_DEALLOC)),
+            ("part of the allocation is freed", |s| {
+                let at = all(s, IS_DEALLOC)[0];
+                if let Some(PtxInst::Tcgen05Dealloc { columns, .. }) = inst_mut(&mut s[at]) {
+                    *columns /= 2;
+                }
+            }),
+            ("tensor memory is freed under the other warps' loads", |s| drop_last(s, IS_BAR)),
+            ("loads are not ordered before the teardown barrier", |s| {
+                for at in all(s, IS_BEFORE).into_iter().skip(1).rev() {
+                    s.remove(at);
+                }
+            }),
+            ("the allocation permit is kept", |s| {
+                drop_first(s, |i| matches!(i, PtxInst::Tcgen05Relinquish { .. }));
+            }),
+            ("no load is waited for", |s| {
+                for at in all(s, |i| matches!(i, PtxInst::Tcgen05Wait { store: false })).into_iter().rev()
+                {
+                    s.remove(at);
+                }
+            }),
+            ("the last load is still in flight at teardown", |s| {
+                drop_last(s, |i| matches!(i, PtxInst::Tcgen05Wait { store: false }));
+            }),
+            ("products are never committed", |s| {
+                drop_first(s, |i| matches!(i, PtxInst::Tcgen05Commit { .. }));
+            }),
+            ("loads do not follow the products' fence", |s| {
+                let fences = all(s, |i| matches!(i, PtxInst::Tcgen05Fence { after_sync: true }));
+                s.remove(fences[1]);
+            }),
+        ],
+    );
+}
+
+#[test]
+fn aligned_cluster_barriers_require_one_site_per_warp() {
+    let split = |cut| handwritten(1, format!(
+        "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, {cut};
+             @!%p0 bra L_OTHER;
+             barrier.cluster.arrive.release.aligned;
+             barrier.cluster.wait.acquire.aligned;
+             bra L_WRITE;
+             L_OTHER: barrier.cluster.arrive.release.aligned;
+             barrier.cluster.wait.acquire.aligned;
+             L_WRITE: mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+    ));
+    assert_eq!(split(64), Ok(()));
+    assert!(split(63).is_err());
+}
+
+#[test]
+fn paired_cta_defects_are_rejected() {
+    fn commit_to(stmts: &mut [PtxStmt], mask: u64) {
+        let at = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
+        if let Some(PtxInst::Tcgen05Commit { peers, .. }) = inst_mut(&mut stmts[at]) {
+            *peers = Some(Operand::Imm(Imm::Dec(mask)));
+        }
+    }
+    const IS_CLUSTER_WAIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ClusterWait);
+    rejects(
+        TargetSm::Sm100a,
+        2,
+        &[
+            ("the peer's barriers are not published", |s| {
+                drop_first(s, |i| matches!(i, PtxInst::MbarInitFence));
+            }),
+            ("the commit names a CTA outside the cluster", |s| commit_to(s, 0b111)),
+            ("the commit leaves out the peer", |s| commit_to(s, 0b01)),
+            ("the peer's TMA load does not signal the leader's barrier", |s| {
+                drop_first(s, |i| matches!(i, PtxInst::MapaCluster { bits64: false, .. }));
+            }),
+            ("products do not wait for the cluster's loads", |s| {
+                let first_mma = all(s, |i| matches!(i, PtxInst::Tcgen05Mma { .. }))[0];
+                let full_wait = all(s, |i| {
+                    matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
+                })
+                .into_iter()
+                .rfind(|&i| i < first_mma)
+                .expect("expected cluster full-stage wait before first tcgen05.mma");
+                s.drain(full_wait..full_wait + 2);
+            }),
+            ("a cluster barrier waits with CTA acquire scope", |s| {
+                let at = all(s, |i| {
+                    matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
+                })[0];
+                if let Some(PtxInst::MbarTryWait { scope, .. }) = inst_mut(&mut s[at]) {
+                    *scope = crate::codegen::inst::Scope::Cta;
+                }
+            }),
+            ("tensor memory is freed under the peer", |s| {
+                // Register-specialized producers retire through a different
+                // block. Remove the wait that orders the actual deallocation.
+                let dealloc = all(s, |i| matches!(i, PtxInst::Tcgen05Dealloc { .. }))[0];
+                let wait = all(&s[..dealloc], IS_CLUSTER_WAIT).pop().unwrap();
+                s.remove(wait);
+            }),
+            ("the pair allocates before both its CTAs run", |s| drop_first(s, IS_CLUSTER_WAIT)),
+        ],
+    );
+}
+
+#[test]
+fn mma_sync_tma_ring_defects_are_rejected() {
+    rejects(TargetSm::Sm120a, 1, TMA_RING);
+    rejects(
+        TargetSm::Sm120a,
+        1,
+        &[("TMA refills a slot its readers never fenced", |s| drop_last(s, IS_PROXY_FENCE))],
+    );
+}
+
+#[test]
+fn cp_async_ring_defects_are_rejected() {
+    for target in [TargetSm::Sm80, TargetSm::Sm89] {
+        rejects(
+            target,
+            1,
+            &[
+                ("copies are read in flight", |s| {
+                    let waits = all(s, |i| matches!(i, PtxInst::CpAsyncWait { .. }));
+                    for at in waits.into_iter().rev() {
+                        s.remove(at);
+                    }
+                }),
+                ("other lanes read copies nobody published", |s| {
+                    let bars = all(s, IS_BAR);
+                    for at in bars.into_iter().rev() {
+                        s.remove(at);
+                    }
+                }),
+                ("a collective runs on some lanes only", |s| {
+                    let at = all(s, |i| matches!(i, PtxInst::LdMatrix { .. }))[0];
+                    let skipped = "%p_mutant";
+                    let op = |guard, inst| PtxStmt::Op { guard, inst };
+                    let first_lane = PtxInst::Scalar {
+                        op: ScalarOp::SetpEqU32,
+                        dst: skipped.into(),
+                        srcs: vec![
+                            Operand::Special(crate::codegen::inst::SpecialReg::LaneId),
+                            Operand::Imm(Imm::Dec(0)),
+                        ],
+                    };
+                    let guard = Guard { pred: skipped.into(), negated: false };
+                    let skip = PtxInst::Bra { target: "L_MUTANT".into() };
+                    s.insert(at + 1, PtxStmt::Label("L_MUTANT".into()));
+                    s.insert(at, op(Some(guard), skip));
+                    s.insert(at, op(None, first_lane));
+                }),
+            ],
+        );
+    }
+}
+
+/// One 64x8 WGMMA over a tile the block fills itself, `fill` storing the 16 bytes at `%r3`.
+fn wgmma_over(fill: &str, publish: &str) -> Result<(), String> {
+    handwritten(1, wgmma_body(fill, publish, "mov.u64 %rd5, %rd2;"))
+}
+
+/// The body of that block, which takes its second operand from the descriptor `second` puts in `%rd5`.
+fn wgmma_body(fill: &str, publish: &str, second: &str) -> String {
+    let tile = format!(
+        "mov.u32 %r2, 0;
+             L_FILL: add.u32 %r3, %r1, %r2;
+             {fill}
+             add.u32 %r2, %r2, 16;
+             setp.lt.u32 %p0, %r2, 64;
+             @%p0 bra L_FILL;"
+    );
+    wgmma_tiles("", &tile, publish, second, 1)
+}
+
+fn wgmma_tiles(setup: &str, tile: &str, publish: &str, second: &str, turns: u32) -> String {
+    let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
+    let desc = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::B128);
+    let repeat = if turns > 1 {
+        format!("bar.sync 0; add.u32 %r7, %r7, 1; setp.lt.u32 %p7, %r7, {turns}; @%p7 bra L_TURN;")
+    } else {
+        String::new()
+    };
+    format!(
+        "ld.param.u64 %rd0, [out];
+             ld.param.u64 %rd1, [in];
+             mov.u32 %r0, %tid.x;
+             mul.lo.u32 %r1, %r0, 64;
+             {setup}
+             mov.u32 %r7, 0;
+             L_TURN: {tile}
+             {publish}
+             mov.f32 %f0, 0f00000000; mov.f32 %f1, %f0; mov.f32 %f2, %f0; mov.f32 %f3, %f0;
+             mov.u64 %rd2, {desc};
+             {second}
+             wgmma.fence.sync.aligned;
+             wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd5, 1, 1, 1, 0, 0;
+             wgmma.commit_group.sync.aligned;
+             wgmma.wait_group.sync.aligned 0;
+             {repeat}
+             mov.u32 %r4, %ctaid.x;
+             mul.lo.u32 %r4, %r4, 128;
+             add.u32 %r4, %r4, %r0;
+             mul.wide.u32 %rd3, %r4, 4;
+             add.u64 %rd3, %rd0, %rd3;
+             st.global.f32 [%rd3], %f0;
+             ret;"
+    )
+}
+
+/// A row of `ctas` blocks of 128 threads that run `body`, which has each thread write its float of those at
+/// `[out]`, maybe from as many at `[in]`.
+fn handwritten(ctas: u32, body: String) -> Result<(), String> {
+    handwritten_for(TargetSm::Sm90a, ctas, body)
+}
+
+fn handwritten_for(target: TargetSm, ctas: u32, body: String) -> Result<(), String> {
+    audited(target, ctas, body).map(|_| ())
+}
+
+fn audited(target: TargetSm, ctas: u32, body: String) -> Result<Audited, String> {
+    audit_of(target, &[("in", PtxType::U64), ("out", PtxType::U64)], &row_of_floats(ctas), body)
+}
+
+fn audit_of(
+    target: TargetSm,
+    params: &[(&str, PtxType)],
+    abi: &FormalKernelAbi,
+    body: String,
+) -> Result<Audited, String> {
+    let param = |(name, ty): &(&str, PtxType)| PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(*ty) };
+    let kernel = PtxKernel {
+        name: "handwritten".into(),
+        params: params.iter().map(param).collect(),
+        directives: KernelDirectives::default(),
+        extern_shared_sym: None,
+        reg_decls: Vec::new(),
+        body: vec![body].into(),
+    };
+    audit_protocol(&kernel, abi, facts(target), 0)
+}
+
+fn row_of_floats(ctas: u32) -> FormalKernelAbi {
+    let floats = FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::F32),
+        rank: Some(1),
+        dims: [
+            DimConstraint::Fixed(u64::from(128 * ctas)),
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ],
+        same_dtype_as_arg: None,
+    };
+    FormalKernelAbi {
+        param_roles: vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)],
+        scalar_rules: vec![ScalarParamRule::Any; 2],
+        tma_expectations: Vec::new(),
+        arg_specs: vec![floats],
+        ret_specs: vec![floats],
+        scratch_specs: Vec::new(),
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [128, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [GridDimRule::Fixed(ctas), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: 8192,
+        subbyte_fp4: false,
+        starts: Default::default(),
+        ptx_blake3: [0; 32],
+    }
+}
+
+/// The final lane's clamp excludes lane 1 so it reads its own word. This
+/// is both an observable value and, used as an index, an out-of-bounds
+/// access the other lanes' clamps cannot justify.
+#[test]
+fn shuffled_indices_obey_the_receiving_lanes_clamp() {
+    use crate::codegen::machine::launch::{ParamVal, read_u32s, s32_bytes, try_run_ptx_stmts};
+
+    let body = |clamp: &str, source: &str| format!(
+        "ld.param.u64 %rd0, [in];
+             ld.param.u64 %rd1, [out];
+             mov.u32 %r0, %tid.x;
+             and.b32 %r1, %r0, 31;
+             mov.u32 %r2, 31;
+             mov.u32 %r5, 1;
+             {clamp}
+             shfl.sync.idx.b32 %r3, {source}, 1, %r2, 0xffffffff;
+             mul.wide.u32 %rd2, %r3, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.u32 %r4, [%rd3];
+             mul.wide.u32 %rd4, %r0, 4;
+             add.u64 %rd5, %rd1, %rd4;
+             st.global.u32 [%rd5], %r4;
+             ret;"
+    );
+    let varying = body("xor.b32 %r2, %r1, 31;", "%r1");
+    let result = try_run_ptx_stmts(
+        &parse_ptx_body(&[&varying]).unwrap(), None, [1; 3], [1; 3], 32, 0,
+        &[("in", ParamVal::Buf(0)), ("out", ParamVal::Buf(1))],
+        vec![s32_bytes(&(0..32).collect::<Vec<_>>()), vec![0; 128]],
+    ).unwrap();
+    let mut expected = [1; 32];
+    expected[31] = 31;
+    assert_eq!(read_u32s(&result.buffers[1]), expected);
+
+    let mut abi = row_of_floats(1);
+    abi.arg_specs[0].dims[0] = DimConstraint::Fixed(2);
+    let params = [("in", PtxType::U64), ("out", PtxType::U64)];
+    let audit = |body| audit_of(TargetSm::Sm90a, &params, &abi, body);
+    audit(body("", "%r1")).unwrap();
+    audit(varying).expect_err("lane 31 reads past the pair");
+    let unknown = "setp.eq.u32 %p0, %r1, 31; @%p0 ld.global.u32 %r2, [%rd0];";
+    audit(body(unknown, "%r5")).expect_err("even a uniform source needs a known clamp in every lane");
+
+    let half = |peer| body("mov.u32 %r3, 0; setp.lt.u32 %p0, %r1, 16;", "%r1")
+        .replace("shfl.sync.idx.b32 %r3, %r1, 1, %r2, 0xffffffff;",
+                 &format!("@%p0 shfl.sync.idx.b32 %r3, %r1, {peer}, %r2, 0xffff;"));
+    audit(half(1)).unwrap();
+    audit(half(16)).expect_err("a shuffle cannot read a nonparticipant");
+
+    let exchange = |setup: &str, members: &str| {
+        let code = format!(
+            "ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %laneid;
+                 mov.u32 %r2, 0;
+                 setp.lt.u32 %p0, %r0, 16;
+                 {setup}
+                 shfl.sync.bfly.b32 %r2, %r0, 1, 31, {members};
+                 mul.wide.u32 %rd2, %r0, 4;
+                 add.u64 %rd3, %rd1, %rd2;
+                 st.global.u32 [%rd3], %r2;
+                 L_END: ret;"
+        );
+        let result = try_run_ptx_stmts(
+            &parse_ptx_body(&[&code]).unwrap(), None, [1; 3], [1; 3], 32, 0,
+            &[("out", ParamVal::Buf(0))], vec![vec![0; 128]],
+        ).unwrap();
+        read_u32s(&result.buffers[0])
+    };
+    let nested = exchange("selp.u32 %r1, 0xffff, 0xffff0000, %p0;", "%r1");
+    assert_eq!(nested, (0..32).map(|lane| lane ^ 1).collect::<Vec<_>>());
+    let exited = exchange("@!%p0 bra L_END;", "0xffffffff");
+    assert_eq!(exited[..16], nested[..16]);
+    assert_eq!(exited[16..], [0; 16]);
+}
+
+/// An inner loop recomputes the row address from the enclosing loop's counter.
+/// Reentering it must see the next row even if a cached input is a vector of
+/// thread indices. A later row may overrun or change the membership of a
+/// shuffle. A missing barrier lets another warp see a producer too early.
+#[test]
+fn a_reentered_address_run_keeps_the_single_step_hazards() {
+    let mut abi = row_of_floats(1);
+    abi.arg_specs[0].dims[0] = DimConstraint::Fixed(256);
+    let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+    for (rows, wait, mask, clean) in [
+        (2, "bar.sync 0;", "0xffffffff", true),
+        (3, "bar.sync 0;", "0xffffffff", false),
+        (2, "", "0xffffffff", false),
+        (2, "bar.sync 0;", "%r7", false),
+    ] {
+        let body = format!(
+            "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 L_ROW:
+                 sub.u32 %r7, 0xffffffff, %r1;
+                 mov.u32 %r2, 0;
+                 L_TURN:
+                 shfl.sync.bfly.b32 %r6, %r0, 1, 31, {mask};
+                 mad.lo.u32 %r3, %r1, 128, %r6;
+                 mul.wide.u32 %rd2, %r3, 4;
+                 add.u64 %rd3, %rd0, %rd2;
+                 ld.global.f32 %f1, [%rd3];
+                 shl.b32 %r4, %r0, 2;
+                 xor.b32 %r5, %r4, 128;
+                 st.shared.f32 [%r4], %f1;
+                 {wait}
+                 ld.shared.f32 %f2, [%r5];
+                 bar.sync 0;
+                 add.u32 %r2, %r2, 1;
+                 setp.lt.u32 %p0, %r2, 5;
+                 @%p0 bra L_TURN;
+                 add.u32 %r1, %r1, 1;
+                 setp.lt.u32 %p1, %r1, {rows};
+                 @%p1 bra L_ROW;
+                 mul.wide.u32 %rd4, %r0, 4;
+                 add.u64 %rd5, %rd1, %rd4;
+                 st.global.f32 [%rd5], %f2;
+                 ret;"
+        );
+        let kernel = PtxKernel {
+            name: "reentered".into(), params: vec![param("in"), param("out")],
+            directives: KernelDirectives::default(), extern_shared_sym: None,
+            reg_decls: Vec::new(), body: vec![body].into(),
+        };
+        let mut program = Program::lower(kernel.body.stmts().unwrap()).unwrap();
+        let run = |p: &Program<'_>| audit_program(&kernel, &abi, facts(TargetSm::Sm90a), 0, p)
+            .map(|found| (found.starts, found.defects, found.alike_turns));
+        let accelerated = run(&program);
+        let reused = program.single_step();
+        if !wait.is_empty() {
+            assert!(reused);
+        }
+        let reference = run(&program);
+        assert_eq!(reference.is_ok(), clean, "{reference:?}");
+        assert_eq!(accelerated, reference);
+    }
+}
+
+/// Bytes a loop moves from global to shared memory through registers could come by `cp.async` where each row of
+/// them starts at a multiple of its smallest copy (row 20063), which the launch's work counts; rows of an odd number
+/// of halves have only registers. A value computed from loaded ones is no copy of them.
+#[test]
+fn bytes_cp_async_could_copy_through_registers_are_counted() {
+    let staged = |width: u32, carried: &str| {
+        let halves = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::Bf16),
+            rank: Some(2),
+            dims: [
+                DimConstraint::Fixed(2),
+                DimConstraint::Fixed(width.into()),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        };
+        let mut abi = row_of_floats(1);
+        (abi.arg_specs, abi.ret_specs) = (vec![halves], vec![halves]);
+        // Each turn, the threads move a row into shared memory and from there to the result.
+        let body = format!(
+            "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 shl.b32 %r3, %r0, 1;
+                 mov.u32 %r1, 0;
+                 setp.ge.u32 %p0, %r0, {width};
+                 L_TURN:
+                 mad.lo.u32 %r2, %r1, {width}, %r0;
+                 mul.wide.u32 %rd2, %r2, 2;
+                 add.u64 %rd3, %rd0, %rd2;
+                 add.u64 %rd4, %rd1, %rd2;
+                 @!%p0 ld.global.u16 %h0, [%rd3];
+                 {carried}
+                 @!%p0 st.shared.u16 [%r3], %h0;
+                 bar.sync 0;
+                 @!%p0 ld.shared.u16 %h1, [%r3];
+                 @!%p0 st.global.u16 [%rd4], %h1;
+                 bar.sync 0;
+                 add.u32 %r1, %r1, 1;
+                 setp.lt.u32 %p1, %r1, 2;
+                 @%p1 bra L_TURN;
+                 ret;"
+        );
+        let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+        let kernel = PtxKernel {
+            name: "staged".into(),
+            params: vec![param("in"), param("out")],
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![body].into(),
+        };
+        let halves = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [2, u64::from(width), 0, 0, 0] };
+        let work = emitted_work((&kernel, 0), &abi, TargetSm::Sm90a, (&[halves], &[halves]), &[]).expect("a launch");
+        work.staged_bytes
+    };
+    // Two turns of a row of 128 halves.
+    assert_eq!(staged(128, ""), 2 * 128 * 2);
+    assert_eq!(staged(127, ""), 0);
+    assert_eq!(staged(128, "@!%p0 cvt.u32.u16 %r4, %h0; @!%p0 add.u32 %r4, %r4, 1; @!%p0 cvt.u16.u32 %h0, %r4;"), 0);
+}
+
+/// The turns of a loop that do what the turn before did, at places moved by as much, are taken at once, whether it
+/// tests for its end at its last statement or leaves from before it, and whether it stores, by the CTAs of a grid
+/// that follow one another's turns too; a load or store past its buffer's end in the last of them is refused all the
+/// same.
+#[test]
+fn the_alike_turns_of_a_loop_are_taken_at_once_and_its_last_turn_still_checked() {
+    let turns = 512u64;
+    // Each thread sums its column of `turns` rows, in a loop that tests for its end last.
+    let last = format!(
+        "mov.u32 %r1, 0;
+             L_TURN:
+             mad.lo.u32 %r2, %r1, 128, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.f32 %f1, [%rd3];
+             add.f32 %f0, %f0, %f1;
+             add.u32 %r1, %r1, 1;
+             setp.lt.u32 %p0, %r1, {turns};
+             @%p0 bra L_TURN;
+             mul.wide.u32 %rd4, %r0, 4;
+             add.u64 %rd5, %rd1, %rd4;
+             st.global.f32 [%rd5], %f0;"
+    );
+    // Or in one that tests first and branches back unguarded, and then adds the sum of the other half-warp.
+    let first = format!(
+        "mov.u32 %r1, 0;
+             L_TURN:
+             setp.eq.u32 %p0, %r1, {turns};
+             @%p0 bra L_DONE;
+             mad.lo.u32 %r2, %r1, 128, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.f32 %f1, [%rd3];
+             add.f32 %f0, %f0, %f1;
+             add.u32 %r1, %r1, 1;
+             bra L_TURN;
+             L_DONE:
+             mov.b32 %r5, %f0;
+             shfl.sync.bfly.b32 %r6, %r5, 16, 31, 0xffffffff;
+             mov.b32 %f2, %r6;
+             add.f32 %f0, %f0, %f2;
+             mul.wide.u32 %rd4, %r0, 4;
+             add.u64 %rd5, %rd1, %rd4;
+             st.global.f32 [%rd5], %f0;"
+    );
+    // Each thread copies its column, a row each turn: the result is written whole only if every turn's store is.
+    let copy = format!(
+        "mov.u32 %r1, 0;
+             L_TURN:
+             mad.lo.u32 %r2, %r1, 128, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             add.u64 %rd4, %rd1, %rd2;
+             ld.global.f32 %f1, [%rd3];
+             st.global.f32 [%rd4], %f1;
+             add.u32 %r1, %r1, 1;
+             setp.lt.u32 %p0, %r1, {turns};
+             @%p0 bra L_TURN;"
+    );
+    // Each CTA of a grid copies its block of columns: the result is written whole only if what each follower stores
+    // in the turns taken at once is marked where it stores it.
+    let ctas = 16u32;
+    let grid = format!(
+        "mov.u32 %r1, 0;
+             mov.u32 %r7, %ctaid.x;
+             mad.lo.u32 %r8, %r7, 128, %r0;
+             L_TURN:
+             mad.lo.u32 %r2, %r1, {width}, %r8;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             add.u64 %rd4, %rd1, %rd2;
+             ld.global.f32 %f1, [%rd3];
+             st.global.f32 [%rd4], %f1;
+             add.u32 %r1, %r1, 1;
+             setp.lt.u32 %p0, %r1, {turns};
+             @%p0 bra L_TURN;",
+        width = 128 * ctas
+    );
+    let audit = |(rows, written, ctas): (u64, u64, u32), body: &str| {
+        let floats = |count: u64| FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::F32),
+            rank: Some(1),
+            dims: [DimConstraint::Fixed(count), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+            same_dtype_as_arg: None,
+        };
+        let mut abi = row_of_floats(ctas);
+        let columns = 128 * u64::from(ctas);
+        (abi.arg_specs, abi.ret_specs) = (vec![floats(columns * rows)], vec![floats(columns * written)]);
+        let body = format!(
+            "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.f32 %f0, 0f00000000;
+                 {body}
+                 ret;"
+        );
+        audit_of(TargetSm::Sm90a, &[("in", PtxType::U64), ("out", PtxType::U64)], &abi, body)
+    };
+    // Two rows short puts the first place past the end inside the turns taken at once, whichever turn ends them.
+    for (body, written, ctas) in [(&last, 1, 1), (&first, 1, 1), (&copy, turns, 1), (&grid, turns, ctas)] {
+        let audited = audit((turns, written, ctas), body).expect("a kernel that reads its rows and writes its result");
+        assert!(audited.alike_turns >= 4 * (turns - 8), "{} turns taken at once", audited.alike_turns);
+        assert!(audit((turns - 2, written, ctas), body).is_err());
+    }
+    for (body, ctas) in [(&copy, 1), (&grid, ctas)] {
+        assert!(audit((turns, turns - 2, ctas), body).is_err());
+    }
+}
+
+/// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first
+/// and asks for as much.
+#[test]
+fn a_kernel_that_looks_at_addresses_needs_no_more_than_its_elements() {
+    let starts = |looks: &str, mask: u32| {
+        let body = format!(
+            "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 {looks}
+                 and.b32 %r1, %r1, {mask};
+                 setp.ne.u32 %p0, %r1, 0;
+                 @%p0 bra L_ONE;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p1 bra L_END;
+                 mul.wide.u32 %rd2, %r0, 16;
+                 add.u64 %rd3, %rd0, %rd2;
+                 add.u64 %rd4, %rd1, %rd2;
+                 ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd3];
+                 st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+                 bra L_END;
+                 L_ONE: mul.wide.u32 %rd2, %r0, 4;
+                 add.u64 %rd3, %rd0, %rd2;
+                 add.u64 %rd4, %rd1, %rd2;
+                 ld.global.f32 %f0, [%rd3];
+                 st.global.f32 [%rd4], %f0;
+                 L_END: ret;"
+        );
+        let BufferStarts { args, rets, .. } = audited(TargetSm::Sm90a, 1, body).expect("a kernel without defects").starts;
+        (args[0], rets[0])
+    };
+    let look = |at: &str| format!("cvt.u32.u64 %r2, {at}; or.b32 %r1, %r1, %r2;");
+    let (reads, writes) = (look("%rd0"), look("%rd1"));
+    let both = format!("{reads} {writes}");
+    assert_eq!(starts("", 15), (16, 16));
+    assert_eq!(starts(&both, 15), (4, 4));
+    // It moves 16 bytes where both start 8 past a multiple of them.
+    assert_eq!(starts(&both, 7), (16, 16));
+    // Where it only looks at one, an odd place of that one hides what the other needs.
+    assert_eq!(starts(&reads, 15), (4, 16));
+    assert_eq!(starts(&writes, 15), (16, 4));
+    // What it looks at holds the address on one path to there, though it holds no address on another, never taken.
+    let either = format!(
+        "setp.eq.u32 %p3, %r0, 1000;
+             @%p3 bra L_NUMBER;
+             mov.u64 %rd5, %rd0;
+             bra L_EITHER;
+             L_NUMBER: cvt.u64.u32 %rd5, %r0;
+             L_EITHER: {}",
+        look("%rd5")
+    );
+    assert_eq!(starts(&either, 15), (4, 16));
+}
+
+/// A kernel that reaches its elements by a product added to a buffer's address goes some way from that address, as
+/// by a sum, and needs no launch run again with its buffers started elsewhere; so does one that looks at a register
+/// only once it holds an address no longer.
+#[test]
+fn a_kernel_that_only_goes_some_way_from_addresses_does_not_look_at_them() {
+    let audit = |reach: &str, after: &str| {
+        let body = format!(
+            "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p1 bra L_END;
+                 cvt.u64.u32 %rd2, %r0;
+                 {reach}
+                 ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd3];
+                 st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+                 {after}
+                 L_END: ret;"
+        );
+        let audited = audited(TargetSm::Sm90a, 1, body).expect("a kernel without defects");
+        (audited.starts.args[0], audited.starts.rets[0], audited.clusters)
+    };
+    let sums = "mul.lo.u64 %rd2, %rd2, 16; add.u64 %rd3, %rd0, %rd2; add.u64 %rd4, %rd1, %rd2;";
+    let summed = audit(sums, "");
+    assert_eq!((summed.0, summed.1), (16, 16));
+    assert_eq!(audit("mad.lo.u64 %rd3, %rd2, 16, %rd0; mad.lo.u64 %rd4, %rd2, 16, %rd1;", ""), summed);
+    assert_eq!(audit(sums, "cvt.u64.u32 %rd3, %r0; cvt.u32.u64 %r2, %rd3;"), summed);
+}
+
+/// What TMA reads starts where its tensor map needs it to.
+#[test]
+fn a_tensor_map_that_interleaves_32_bytes_needs_a_multiple_of_them() {
+    let GeneratedKernel { module, mut formal_abi, .. } = gemm_of(TargetSm::Sm100a, 1, 16, SwizzleMode::B32);
+    let starts = |abi: &FormalKernelAbi| {
+        audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a), 0).expect("a synchronized kernel").starts.args
+    };
+    assert_eq!(starts(&formal_abi), [16, 16]);
+    formal_abi.tma_expectations.iter_mut().for_each(|map| map.interleave = TmaInterleave::B32);
+    assert_eq!(starts(&formal_abi), [32, 32]);
+}
+
+/// A kernel may look at an address and still not heed it, for small operands or for large ones.
+#[test]
+fn a_kernel_that_heeds_addresses_only_at_some_sizes_needs_them_aligned() {
+    let mut abi = row_of_floats(1);
+    abi.param_roles.push(FormalParamRole::ScalarU32);
+    abi.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    abi.arg_specs[0].dims[0] = DimConstraint::AnyPos;
+    abi.ret_specs[0].dims[0] = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    abi.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 512, mul: 1 };
+    // Each thread copies 4 floats, read at once if the operand starts at a multiple of 16 bytes or `anyway`.
+    let starts = |anyway: &str| {
+        let each: String = (0..4)
+            .map(|i| {
+                format!(
+                    "add.u32 %r4, %r2, {i};
+                         setp.lt.u32 %p3, %r4, %r1;
+                         and.pred %p4, %p3, %p5;
+                         @%p4 ld.global.f32 %f{i}, [%rd6];
+                         @%p3 st.global.f32 [%rd7], %f{i};
+                         add.u64 %rd6, %rd6, 4;
+                         add.u64 %rd7, %rd7, 4;"
+                )
+            })
+            .collect();
+        let body = format!(
+            "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 ld.param.u32 %r1, [n];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r2, %ctaid.x;
+                 mad.lo.u32 %r2, %r2, 128, %r0;
+                 mul.lo.u32 %r2, %r2, 4;
+                 cvt.u32.u64 %r3, %rd0;
+                 and.b32 %r3, %r3, 15;
+                 setp.eq.u32 %p0, %r3, 0;
+                 {anyway}
+                 or.pred %p0, %p0, %p1;
+                 add.u32 %r4, %r2, 4;
+                 setp.le.u32 %p2, %r4, %r1;
+                 and.pred %p0, %p0, %p2;
+                 not.pred %p5, %p0;
+                 mul.wide.u32 %rd2, %r2, 4;
+                 add.u64 %rd6, %rd0, %rd2;
+                 add.u64 %rd7, %rd1, %rd2;
+                 @%p0 ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd6];
+                 {each}
+                 ret;"
+        );
+        let params = [("in", PtxType::U64), ("out", PtxType::U64), ("n", PtxType::U32)];
+        audit_of(TargetSm::Sm90a, &params, &abi, body).expect("a kernel without defects").starts
+    };
+    let needs = |arg: u8| BufferStarts { args: vec![arg], rets: vec![4], scratches: Vec::new() };
+    assert_eq!(starts("setp.eq.u32 %p1, %r1, 0;"), needs(4));
+    assert_eq!(starts("setp.le.u32 %p1, %r1, 512;"), needs(16));
+    assert_eq!(starts("setp.gt.u32 %p1, %r1, 512;"), needs(16));
+}
+
+/// A scratch of zeros a launch's clusters only add to (a split depth's sums) is an accumulator, checked as a result of
+/// zeros is however open its launch: clusters adding to the same bytes do not race. One cluster reading bytes another
+/// adds to does.
+#[test]
+fn clusters_adding_to_a_zeroed_scratch_do_not_race_and_one_reading_it_does() {
+    use crate::codegen::abi::ScratchFactor;
+    let mut abi = row_of_floats(2);
+    // A float for each of the operand's (`grows_with_operands`).
+    abi.scratch_specs = vec![FormalScratchSpec {
+        min_align: 16,
+        size_factors: [ScratchFactor::ArgDim { arg: 0, dim: 0 }, ScratchFactor::Fixed(4), ScratchFactor::One, ScratchFactor::One],
+        needs_initialized: true,
+        writes_output: true,
+        unique_writes: false,
+    }];
+    abi.param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
+    abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+    let mut open = abi.clone();
+    open.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
+    let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
+    let body = |scratch: &str| {
+        format!(
+            "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [scratch];
+                 ld.param.u64 %rd2, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, %ctaid.x;
+                 mad.lo.u32 %r2, %r1, 128, %r0;
+                 mul.wide.u32 %rd3, %r2, 4;
+                 add.u64 %rd4, %rd0, %rd3;
+                 add.u64 %rd5, %rd2, %rd3;
+                 ld.global.f32 %f0, [%rd4];
+                 st.global.f32 [%rd5], %f0;
+                 setp.ne.u32 %p0, %r0, 0;
+                 @%p0 bra L_DONE;
+                 setp.eq.u32 %p1, %r1, 0;
+                 {scratch}
+                 L_DONE: ret;"
+        )
+    };
+    let added = body("red.global.add.f32 [%rd1], %f0;");
+    for abi in [&abi, &open] {
+        assert!(audit_of(TargetSm::Sm90a, &params, abi, added.clone()).is_ok());
+    }
+    let read = body("@%p1 red.global.add.f32 [%rd1], %f0;\n @!%p1 ld.global.f32 %f1, [%rd1];");
+    let raced = audit_of(TargetSm::Sm90a, &params, &abi, read).expect_err("a read of bytes another cluster adds to");
+    assert!(raced.contains("cross-cluster data race"), "{raced}");
+}
+
+#[test]
+fn reduction_scratch_above_full_cluster_limit_checks_bounds_and_fixed_sub_arg_dim() {
+    use crate::codegen::abi::ScratchFactor;
+    use crate::codegen::ir::{KernelDirectives, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+    let make_sub_abi = |dim_constraint: DimConstraint| {
+        let mut abi = row_of_floats(2);
+        abi.arg_specs[0].dims[0] = dim_constraint;
+        abi.ret_specs[0].dims[0] = DimConstraint::AnyPos;
+        abi.grid_rules[0] = GridDimRule::Fixed(65);
+        abi.scratch_specs = vec![FormalScratchSpec::new(
+            16,
+            [
+                ScratchFactor::SubArgDim { arg: 0, dim: 0, sub: 1 },
+                ScratchFactor::Fixed(4),
+                ScratchFactor::One,
+                ScratchFactor::One,
+            ],
+            true,
+            true,
+        )];
+        abi.param_roles = vec![
+            FormalParamRole::DeviceArg(0),
+            FormalParamRole::Scratch(0),
+            FormalParamRole::DeviceRet(0),
+        ];
+        abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+        abi
+    };
+    let run_case = |dim_constraint: DimConstraint, scratch_op: &str| {
+        let abi = make_sub_abi(dim_constraint);
+        let kernel = PtxKernel {
+            name: "red_oob_above_64".into(),
+            params: vec![
+                PtxParam { name: "in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "scratch".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            ],
+            directives: KernelDirectives {
+                reqntid: Some([32, 1, 1]),
+                maxntid: None,
+                minnctapersm: Some(1),
+                reqnctapercluster: None,
+            },
+            extern_shared_sym: None,
+            reg_decls: vec![
+                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2"]),
+                PtxRegDecl::named(PtxType::F32, &["%f0"]),
+            ],
+            body: vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                scratch_op.to_string(),
+                "ret;".to_string(),
+            ]
+            .into(),
+        };
+        let args = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [2, 0, 0, 0, 0] }];
+        let rets = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [2, 0, 0, 0, 0] }];
+        (
+            grows_with_operands(&abi.scratch_specs[0], &abi),
+            verify_launch_scratch_coverage(&kernel, &abi, TargetSm::Sm90a, &args, &rets, &[]),
+        )
+    };
+
+    // 1. Fixed(2) with SubArgDim(sub=1) does NOT grow; >64 clusters with OOB +4 must fail and +0 must pass.
+    let (fixed_grows, fixed_oob) =
+        run_case(DimConstraint::Fixed(2), "red.global.add.f32 [%rd1 + 4], %f0;");
+    assert!(!fixed_grows, "SubArgDim over Fixed(2) must not count as operand growth");
+    assert!(fixed_oob.is_err(), "OOB reduction at scratch+4 on 4-byte scratch (>64 clusters) must fail");
+    let (_, fixed_ok) = run_case(DimConstraint::Fixed(2), "red.global.add.f32 [%rd1], %f0;");
+    assert!(fixed_ok.is_ok(), "in-bounds commuting reduction at scratch+0 (>64 clusters) must pass: {fixed_ok:?}");
+
+    // 2. Even with AnyPos (grows_with_operands == true), OOB reduction at scratch+4 on >64 clusters MUST fail.
+    let (any_grows, any_oob) =
+        run_case(DimConstraint::AnyPos, "red.global.add.f32 [%rd1 + 4], %f0;");
+    assert!(any_grows, "SubArgDim over AnyPos grows with operands");
+    assert!(any_oob.is_err(), "OOB reduction at scratch+4 must still fail when scratch grows");
+    let (_, any_ok) = run_case(DimConstraint::AnyPos, "red.global.add.f32 [%rd1], %f0;");
+    assert!(any_ok.is_ok(), "valid commuting reduction at scratch+0 must pass: {any_ok:?}");
+
+    // 3. Unsampled interior-CTA OOB (`ctaid.x == 17 ? 4 : 0` via `selp`) MUST fail in BOTH
+    //    `verify_launch_scratch_coverage` and `audit_protocol` (no sampling escape hatch!).
+    //    Use `AtLeast(2)` so `audit_protocol`'s minimum shape satisfies `SubArgDim(sub=1) >= 1`
+    //    and exercises `AbiWide` on real launches (verified by the in-bounds control below).
+    let abi_selp = make_sub_abi(DimConstraint::AtLeast(2));
+    let selp_kernel = PtxKernel {
+        name: "red_selp_cta17_oob".into(),
+        params: vec![
+            PtxParam { name: "in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "scratch".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+        ],
+        directives: KernelDirectives {
+            reqntid: Some([32, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(1),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: None,
+        reg_decls: vec![
+            PtxRegDecl::named(PtxType::Pred, &["%p0"]),
+            PtxRegDecl::named(PtxType::U32, &["%r0"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+            PtxRegDecl::named(PtxType::F32, &["%f0"]),
+        ],
+        body: vec![
+            "ld.param.u64 %rd0, [in];".to_string(),
+            "ld.param.u64 %rd1, [scratch];".to_string(),
+            "ld.param.u64 %rd2, [out];".to_string(),
+            "mov.f32 %f0, 0f3F800000;".to_string(),
+            "mov.u32 %r0, %ctaid.x;".to_string(),
+            "setp.eq.u32 %p0, %r0, 17;".to_string(),
+            "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+            "add.u64 %rd1, %rd1, %rd3;".to_string(),
+            "red.global.add.f32 [%rd1], %f0;".to_string(),
+            "ret;".to_string(),
+        ]
+        .into(),
+    };
+    let args = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [2, 0, 0, 0, 0] }];
+    let rets = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [2, 0, 0, 0, 0] }];
+    assert!(
+        verify_launch_scratch_coverage(&selp_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
+        "unsampled CTA 17 OOB via selp MUST be rejected by verify_launch_scratch_coverage"
+    );
+    assert!(
+        audit_protocol(&selp_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
+        "unsampled CTA 17 OOB via selp MUST be rejected by audit_protocol"
+    );
+
+    // 4. 32-bit negative-immediate compares (`setp.eq.u32`, `setp.le.u32`, plus derived
+    //    `SubFromConst` and `AddConst` guards from negative immediates): `Imm::Neg(-1)` /
+    //    `Imm::Neg(-2)` have raw 64-bit bits `u64::MAX` / `u64::MAX - 1`, which PTX operates on
+    //    modulo 2^32. Guarding the OOB reduction by `%p1` must stay reachable (never pruned by
+    //    truncated direct or inverse origin facts) and fail in both concrete and ABI-wide audits.
+    for (name, guard_insts) in [
+        (
+            "red_selp_neg1_eq_oob",
+            &["selp.u32 %r1, 0xffffffff, 0, %p0;", "setp.eq.u32 %p1, %r1, -1;"][..],
+        ),
+        (
+            "red_selp_neg1_le_oob",
+            &["selp.u32 %r1, 0xffffffff, 0, %p0;", "setp.le.u32 %p1, -1, %r1;"][..],
+        ),
+        (
+            "red_selp_neg_sub_from_const_oob",
+            &[
+                "mov.u32 %r1, -1;",
+                "sub.u32 %r1, %r1, -2;",
+                "setp.ge.u32 %p1, %r1, 1;",
+            ][..],
+        ),
+        (
+            "red_selp_neg_add_const_oob",
+            &[
+                "mov.u32 %r1, 1;",
+                "add.u32 %r1, -2, %r1;",
+                "setp.le.u32 %p1, %r1, -1;",
+            ][..],
+        ),
+    ] {
+        let mut body = vec![
+            "ld.param.u64 %rd0, [in];".to_string(),
+            "ld.param.u64 %rd1, [scratch];".to_string(),
+            "ld.param.u64 %rd2, [out];".to_string(),
+            "mov.f32 %f0, 0f3F800000;".to_string(),
+            "mov.u32 %r0, %ctaid.x;".to_string(),
+            "setp.eq.u32 %p0, %r0, 17;".to_string(),
+            "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+            "add.u64 %rd1, %rd1, %rd3;".to_string(),
+        ];
+        body.extend(guard_insts.iter().map(|s| (*s).to_string()));
+        body.push("@%p1 red.global.add.f32 [%rd1], %f0;".to_string());
+        body.push("ret;".to_string());
+        let neg1_kernel = PtxKernel {
+            name: name.into(),
+            reg_decls: vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                PtxRegDecl::named(PtxType::F32, &["%f0"]),
+            ],
+            body: body.into(),
+            ..selp_kernel.clone()
+        };
+        assert!(
+            verify_launch_scratch_coverage(&neg1_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
+            "{name}: 32-bit negative-immediate guard over OOB reduction MUST remain reachable in concrete check"
+        );
+        assert!(
+            audit_protocol(&neg1_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
+            "{name}: 32-bit negative-immediate guard over OOB reduction MUST remain reachable in audit_protocol"
+        );
+    }
+
+    // 5. Unconstrained `ScalarU32 Any k` (`k == 17 ? 4 : 0`): `audit_protocol` sweeps only
+    //    `k in {0, 1}`, so `AbiWide` MUST treat `ScalarParamRule::Any` as Top and reject OOB
+    //    while accepting the same non-affine selection shifted right by 3 (`>> 3 == 0`) in both
+    //    concrete and ABI-wide scopes.
+    let mut abi_free_k = abi_selp.clone();
+    abi_free_k.param_roles.push(FormalParamRole::ScalarU32);
+    abi_free_k.scalar_rules.push(ScalarParamRule::Any);
+    let mut free_k_params = selp_kernel.params.clone();
+    free_k_params.push(PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    let free_k_kernel = PtxKernel {
+        name: "red_free_scalar_k17_oob".into(),
+        params: free_k_params.clone(),
+        body: vec![
+            "ld.param.u64 %rd0, [in];".to_string(),
+            "ld.param.u64 %rd1, [scratch];".to_string(),
+            "ld.param.u64 %rd2, [out];".to_string(),
+            "ld.param.u32 %r0, [p_k];".to_string(),
+            "mov.f32 %f0, 0f3F800000;".to_string(),
+            "setp.eq.u32 %p0, %r0, 17;".to_string(),
+            "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+            "add.u64 %rd1, %rd1, %rd3;".to_string(),
+            "red.global.add.f32 [%rd1], %f0;".to_string(),
+            "ret;".to_string(),
+        ]
+        .into(),
+        ..selp_kernel.clone()
+    };
+    assert!(
+        audit_protocol(&free_k_kernel, &abi_free_k, facts(TargetSm::Sm90a), 0).is_err(),
+        "unconstrained ScalarU32 Any k==17 OOB MUST be rejected under AbiWide audit_protocol"
+    );
+    let free_k_ok_kernel = PtxKernel {
+        name: "red_free_scalar_k17_shr3_ok".into(),
+        params: free_k_params,
+        body: vec![
+            "ld.param.u64 %rd0, [in];".to_string(),
+            "ld.param.u64 %rd1, [scratch];".to_string(),
+            "ld.param.u64 %rd2, [out];".to_string(),
+            "ld.param.u32 %r0, [p_k];".to_string(),
+            "mov.f32 %f0, 0f3F800000;".to_string(),
+            "setp.eq.u32 %p0, %r0, 17;".to_string(),
+            "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+            "shr.u64 %rd3, %rd3, 3;".to_string(),
+            "add.u64 %rd1, %rd1, %rd3;".to_string(),
+            "red.global.add.f32 [%rd1], %f0;".to_string(),
+            "ret;".to_string(),
+        ]
+        .into(),
+        ..selp_kernel.clone()
+    };
+    assert!(
+        verify_launch_scratch_coverage(
+            &free_k_ok_kernel,
+            &abi_free_k,
+            TargetSm::Sm90a,
+            &args,
+            &rets,
+            &[KernelParamBinding::ScalarU32(17)],
+        )
+        .is_ok(),
+        "non-affine Any-k selection shifted to 0 must pass concrete scratch check"
+    );
+    assert!(
+        audit_protocol(&free_k_ok_kernel, &abi_free_k, facts(TargetSm::Sm90a), 0).is_ok(),
+        "non-affine Any-k selection shifted to 0 must pass AbiWide audit_protocol"
+    );
+
+    // 6. Narrow scalar (`ld.param.u8`) and vector (`ld.param.v4.u8`) loads of an `EqArgDim`
+    //    parameter tied to `Fixed(256)` (and dynamic `AnyPos`): byte 0 is `0`, byte 1 is `1`,
+    //    and vector loads must update every destination lane rather than leaving stale values.
+    for (name, dim1_rule, load_insts) in [
+        (
+            "red_selp_param_u8_fixed256_oob",
+            DimConstraint::Fixed(256),
+            &["ld.param.u8 %r1, [p_n];", "setp.eq.u32 %p1, %r1, 0;"][..],
+        ),
+        (
+            "red_selp_param_u8_anypos_oob",
+            DimConstraint::AnyPos,
+            &[
+                "ld.param.u32 %r2, [p_n];",
+                "mov.u32 %r3, 0;",
+                "setp.lt.u32 %p2, %r3, %r2;",
+                "@!%p2 bra L_U8_SKIP;",
+                "ld.param.u8 %r1, [p_n];",
+                "sub.u32 %r1, %r1, %r3;",
+                "setp.eq.u32 %p1, %r1, 0;",
+                "@%p1 red.global.add.f32 [%rd1], %f0;",
+                "L_U8_SKIP:",
+            ][..],
+        ),
+        (
+            "red_selp_param_v4_u8_fixed256_oob",
+            DimConstraint::Fixed(256),
+            &[
+                "mov.u32 %r1, 0;",
+                "ld.param.v4.u8 {%r2, %r1, %r3, %r4}, [p_n];",
+                "setp.eq.u32 %p1, %r1, 1;",
+            ][..],
+        ),
+        (
+            "red_selp_param_v4_u8_anypos_oob",
+            DimConstraint::AnyPos,
+            &[
+                "mov.u32 %r1, 0;",
+                "ld.param.v4.u8 {%r2, %r1, %r3, %r4}, [p_n];",
+                "setp.eq.u32 %p1, %r1, 1;",
+            ][..],
+        ),
+    ] {
+        let mut abi_u8 = abi_selp.clone();
+        abi_u8.arg_specs[0].rank = Some(2);
+        abi_u8.arg_specs[0].dims[1] = dim1_rule;
+        abi_u8.param_roles.push(FormalParamRole::ScalarU32);
+        abi_u8.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
+        let mut u8_params = selp_kernel.params.clone();
+        u8_params.push(PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        let mut body = vec![
+            "ld.param.u64 %rd0, [in];".to_string(),
+            "ld.param.u64 %rd1, [scratch];".to_string(),
+            "ld.param.u64 %rd2, [out];".to_string(),
+            "mov.f32 %f0, 0f3F800000;".to_string(),
+            "mov.u32 %r0, %ctaid.x;".to_string(),
+            "setp.eq.u32 %p0, %r0, 17;".to_string(),
+            "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+            "add.u64 %rd1, %rd1, %rd3;".to_string(),
+        ];
+        body.extend(load_insts.iter().map(|s| (*s).to_string()));
+        if !load_insts.iter().any(|s| s.contains("red.global")) {
+            body.push("@%p1 red.global.add.f32 [%rd1], %f0;".to_string());
+        }
+        body.push("ret;".to_string());
+        let u8_kernel = PtxKernel {
+            name: name.into(),
+            params: u8_params,
+            reg_decls: vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1", "%p2"]),
+                PtxRegDecl::named(PtxType::U32, &["%r0", "%r1", "%r2", "%r3", "%r4"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                PtxRegDecl::named(PtxType::F32, &["%f0"]),
+            ],
+            body: body.into(),
+            ..selp_kernel.clone()
+        };
+        let args_2d =
+            [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [2, 256, 0, 0, 0] }];
+        assert!(
+            verify_launch_scratch_coverage(&u8_kernel, &abi_u8, TargetSm::Sm90a, &args_2d, &rets, &[]).is_err(),
+            "{name}: narrow/vector ld.param guard over OOB reduction MUST remain reachable in concrete check"
+        );
+        assert!(
+            audit_protocol(&u8_kernel, &abi_u8, facts(TargetSm::Sm90a), 0).is_err(),
+            "{name}: narrow/vector ld.param guard over OOB reduction MUST remain reachable in audit_protocol"
+        );
+    }
+
+    // 7. Rank-polymorphic (`rank: None`) arg specs ignore `spec.dims` at `eval_launch` (every axis
+    //    is effectively `AnyPos`), so a dormant `LogicalFixed(64)` on dim 0 must NEVER price the
+    //    scratch at 64 elements or pin `EqArgDim(0, 0)` to 64.
+    {
+        let mut abi_poly = abi_selp.clone();
+        abi_poly.arg_specs[0].rank = None;
+        abi_poly.arg_specs[0].dims[0] = DimConstraint::LogicalFixed(64);
+        abi_poly.scratch_specs = vec![FormalScratchSpec {
+            min_align: 16,
+            size_factors: [
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::Fixed(4),
+                ScratchFactor::One,
+                ScratchFactor::One,
+            ],
+            needs_initialized: true,
+            writes_output: true,
+            unique_writes: false,
+        }];
+        abi_poly.param_roles.push(FormalParamRole::ScalarU32);
+        abi_poly.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+        let mut poly_params = selp_kernel.params.clone();
+        poly_params.push(PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        let poly_kernel = PtxKernel {
+            name: "red_poly_dormant_logical_fixed_oob".into(),
+            params: poly_params,
+            reg_decls: vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                PtxRegDecl::named(PtxType::F32, &["%f0"]),
+            ],
+            body: vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "mov.u32 %r0, %ctaid.x;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                "ld.param.u32 %r1, [p_n];".to_string(),
+                "setp.eq.u32 %p1, %r1, 1;".to_string(),
+                "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                "ret;".to_string(),
+            ]
+            .into(),
+            ..selp_kernel.clone()
+        };
+        let args_1 = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [1, 0, 0, 0, 0] }];
+        assert!(
+            verify_launch_scratch_coverage(&poly_kernel, &abi_poly, TargetSm::Sm90a, &args_1, &rets, &[]).is_err(),
+            "rank=None dormant LogicalFixed(64) OOB at extent=1 MUST fail concrete check"
+        );
+        assert!(
+            audit_protocol(&poly_kernel, &abi_poly, facts(TargetSm::Sm90a), 0).is_err(),
+            "rank=None dormant LogicalFixed(64) OOB MUST fail audit_protocol"
+        );
+    }
+
+    // 8. Refined `selp.u16` / `selp.u32` arms must normalize to instruction width before joining,
+    //    so e.g. `selp.u16 %h1, 0x1ffff, 0, %p0` yields `0xffff` and never prunes the reachable OOB.
+    {
+        let selp_u16_kernel = PtxKernel {
+            name: "red_selp_u16_trunc_oob".into(),
+            reg_decls: vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                PtxRegDecl::named(PtxType::U16, &["%h1"]),
+                PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                PtxRegDecl::named(PtxType::F32, &["%f0"]),
+            ],
+            body: vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "mov.u32 %r0, %ctaid.x;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                "selp.u16 %h1, 131071, 0, %p0;".to_string(),
+                "cvt.u32.u16 %r1, %h1;".to_string(),
+                "setp.eq.u32 %p1, %r1, 65535;".to_string(),
+                "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                "ret;".to_string(),
+            ]
+            .into(),
+            ..selp_kernel.clone()
+        };
+        assert!(
+            verify_launch_scratch_coverage(&selp_u16_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
+            "selp.u16 width-normalized branch over CTA-17 OOB MUST fail concrete check"
+        );
+        assert!(
+            audit_protocol(&selp_u16_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
+            "selp.u16 width-normalized branch over CTA-17 OOB MUST fail audit_protocol"
+        );
+        // Positive control: `selp.u32 %r1, -1, 0, %p0` normalizes `-1` to `u32::MAX` (never
+        // `u64::MAX`), so refining `%r1 < 1` proves the reduction at `scratch + %r1 * 4` safe.
+        let selp_u32_ok_kernel = PtxKernel {
+            name: "red_selp_u32_neg1_in_bounds".into(),
+            reg_decls: vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                PtxRegDecl::named(PtxType::F32, &["%f0"]),
+            ],
+            body: vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "mov.u32 %r0, %ctaid.x;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.u32 %r1, -1, 0, %p0;".to_string(),
+                "setp.lt.u32 %p1, %r1, 1;".to_string(),
+                "mul.wide.u32 %rd3, %r1, 4;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                "ret;".to_string(),
+            ]
+            .into(),
+            ..selp_kernel.clone()
+        };
+        assert!(
+            verify_launch_scratch_coverage(&selp_u32_ok_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_ok(),
+            "selp.u32 -1/0 refined by < 1 MUST pass concrete check"
+        );
+        assert!(
+            audit_protocol(&selp_u32_ok_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_ok(),
+            "selp.u32 -1/0 refined by < 1 MUST pass audit_protocol"
+        );
+    }
+}
+
+/// The CTAs of a grid that each write scratch of their own, which the audit showed none reads or writes another's
+/// of, run again at a moved start of what they look at only where they may differ: the first few and the last.
+#[test]
+fn ctas_shown_apart_in_scratch_run_again_at_moved_starts_only_where_they_differ() {
+    use crate::codegen::abi::ScratchFactor;
+    let ctas = 32u32;
+    let mut abi = row_of_floats(ctas);
+    abi.scratch_specs = vec![FormalScratchSpec {
+        min_align: 16,
+        size_factors: [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
+        needs_initialized: false,
+        writes_output: true,
+        unique_writes: false,
+    }];
+    abi.param_roles =
+        vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
+    abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+    // Each thread moves four floats, as a vector where its input starts at a multiple of 16 bytes.
+    let body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            cvt.u32.u64 %r3, %rd0;
+            and.b32 %r3, %r3, 15;
+            setp.eq.u32 %p1, %r3, 0;
+            @%p1 ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            @!%p1 ld.global.f32 %f0, [%rd0];
+            @!%p1 ld.global.f32 %f1, [%rd0+4];
+            @!%p1 ld.global.f32 %f2, [%rd0+8];
+            @!%p1 ld.global.f32 %f3, [%rd0+12];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
+    let audited = audit_of(TargetSm::Sm90a, &params, &abi, body.into()).expect("scratch of each CTA's own");
+    assert_eq!(audited.starts, BufferStarts { args: vec![4], rets: vec![16], scratches: vec![16] });
+    assert!(audited.clusters < 2 * ctas as usize, "{} clusters run, of a grid of {ctas}", audited.clusters);
+}
+
+#[test]
+fn scratch_buffer_starts_track_vector_alignment_and_roundtrip_abi_wire() {
+    use crate::codegen::abi::ScratchFactor;
+    let mut abi = row_of_floats(4);
+    // 4 CTAs * 32 threads * 16 B = 2048 B exact span.
+    abi.scratch_specs = vec![FormalScratchSpec::new(
+        16,
+        [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
+        false,
+        true,
+    )];
+    abi.param_roles =
+        vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
+    abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+    let scratch_ptx = |oob_lbl: &str, add_in: bool, ops: &str| {
+        let in_step = if add_in { "add.u64 %rd0, %rd0, %rd3;" } else { "" };
+        format!(
+            "ld.param.u64 %rd0, [in]; ld.param.u64 %rd1, [scratch]; ld.param.u64 %rd2, [out]; \
+                 mov.u32 %r0, %tid.x; setp.ge.u32 %p0, %r0, 32; @%p0 bra {oob_lbl}; \
+                 mov.u32 %r1, %ctaid.x; mul.lo.u32 %r1, %r1, 32; add.u32 %r1, %r1, %r0; \
+                 mul.wide.u32 %rd3, %r1, 16; {in_step} add.u64 %rd1, %rd1, %rd3; add.u64 %rd2, %rd2, %rd3; \
+                 {ops} L_DONE: ret;"
+        )
+    };
+    let write_body_buf = scratch_ptx(
+        "L_DONE",
+        true,
+        "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
+    );
+    let write_body = write_body_buf.as_str();
+    let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
+    let audited =
+        audit_of(TargetSm::Sm90a, &params, &abi, write_body.into()).expect("exact scratch write audits");
+    assert_eq!(audited.starts, BufferStarts { args: vec![16], rets: vec![16], scratches: vec![16] });
+    abi.starts = audited.starts;
+    abi.ptx_blake3 = [1; 32];
+    let wire = encode_formal_abi(&abi).unwrap();
+    assert_eq!(decode_formal_abi(&wire).unwrap(), abi);
+
+    // Out-of-bounds write past declared span (1024 B < 2048 B written) must be refused.
+    let mut short_abi = abi.clone();
+    short_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 1024, false, true);
+    assert!(audit_of(TargetSm::Sm90a, &params, &short_abi, write_body.into()).is_err());
+
+    // Under-written producer scratch (4096 B declared, 2048 B written) must be refused.
+    let mut oversized_abi = abi.clone();
+    oversized_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 4096, false, true);
+    let under = audit_of(TargetSm::Sm90a, &params, &oversized_abi, write_body.into())
+        .expect_err("under-written producer scratch must fail coverage");
+    assert!(under.contains("scratch 0"), "{under}");
+
+    // Write to a read-only scratch (`writes_output: false`) must be refused.
+    let mut ro_abi = abi.clone();
+    ro_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, false);
+    assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, write_body.into()).is_err());
+
+    // Reading uninitialized scratch (`needs_initialized: false`) BEFORE writing it must be
+    // refused even when a subsequent store covers every byte of scratch (so write coverage
+    // cannot mask an uninitialized read).
+    let read_then_write_body = scratch_ptx(
+        "L_DONE",
+        false,
+        "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
+    );
+    let mut uninit_rw_abi = abi.clone();
+    uninit_rw_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, false, true);
+    let uninit_err = audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, read_then_write_body.clone())
+        .expect_err("read-before-write on uninitialized scratch must fail even with full write coverage");
+    assert!(uninit_err.contains("reads uninitialized"), "{uninit_err}");
+    // Sequential overwrite by the same lane is legal on a generic uninitialized scratch
+    // (`unique_writes: false`), but refused when the producer contracts write-once planes
+    // (`unique_writes: true`), and a cross-lane intra-cluster overlap reports its exact byte.
+    let dup_write_body = scratch_ptx(
+        "L_DONE",
+        true,
+        "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
+    );
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, dup_write_body.clone()).is_ok(),
+        "sequential same-lane overwrite on generic !needs_initialized scratch must succeed"
+    );
+    let make_kernel = |body: &str| PtxKernel {
+        name: "handwritten".into(),
+        params: params
+            .iter()
+            .map(|&(name, ty)| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(ty) })
+            .collect(),
+        directives: KernelDirectives::default(),
+        extern_shared_sym: None,
+        reg_decls: Vec::new(),
+        body: vec![body.to_owned()].into(),
+    };
+    let scratch_race_of = |a: &FormalKernelAbi, body: &str| {
+        let k = make_kernel(body);
+        let buf = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [512, 1, 1, 1, 1] };
+        let cert = a.eval_launch(TargetSm::Sm90a, &[buf], &[buf], &[], None).unwrap();
+        let mut launch = build_launch(&k, a, TargetSm::Sm90a, &[buf], &[buf], &cert, None, 0).unwrap();
+        launch.track_scratch_races = true;
+        let prog = Program::lower(k.body.stmts().unwrap()).unwrap();
+        let mut cov = Coverage::new(&prog, launch.smem_bytes);
+        cov.begin(std::iter::once((&launch, vec![2])));
+        let runs: Vec<_> =
+            (0..launch.grid[0]).map(|x| Run { launch: &launch, index: 0, origin: [x, 0, 0] }).collect();
+        assert!(Queue::run(&prog, &runs, 0, &mut cov).is_none());
+        cov.end(0);
+        cov.scratch_race(0)
+    };
+    let mut unique_abi = abi.clone();
+    unique_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, false, true).unique_writes();
+    let unique_wire = encode_formal_abi(&unique_abi).unwrap();
+    assert_eq!(decode_formal_abi(&unique_wire).unwrap(), unique_abi);
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &unique_abi, dup_write_body.clone()).is_err(),
+        "duplicate write on unique_writes scratch must fail"
+    );
+    assert_eq!(
+        scratch_race_of(&unique_abi, &dup_write_body),
+        Some((2, ScratchRace::DuplicateWrite(0)))
+    );
+    let cross_lane_overlap_body = scratch_ptx(
+        "L_W1",
+        true,
+        "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3}; \
+             bra L_DONE; \
+             L_W1: setp.ne.u32 %p1, %r0, 32; @%p1 bra L_DONE; \
+             mov.u32 %r1, %ctaid.x; mul.lo.u32 %r1, %r1, 32; add.u32 %r1, %r1, 16; \
+             mul.wide.u32 %rd3, %r1, 16; add.u64 %rd0, %rd0, %rd3; add.u64 %rd1, %rd1, %rd3; \
+             ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};",
+    );
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &unique_abi, cross_lane_overlap_body.clone()).is_err(),
+        "cross-lane intra-cluster overlap on unique_writes scratch must fail"
+    );
+    assert_eq!(
+        scratch_race_of(&unique_abi, &cross_lane_overlap_body),
+        Some((2, ScratchRace::DuplicateWrite(256)))
+    );
+    // Open-ABI >64-cluster affine path enforces `unique_writes` without rejecting generic overwrites.
+    let mut open_abi = abi.clone();
+    open_abi.arg_specs[0].dims[0] = DimConstraint::MultipleOf(128);
+    open_abi.ret_specs[0].dims[0] = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    open_abi.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
+    let open_buf = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [128 * 128, 1, 1, 1, 1] };
+    assert!(
+        verify_launch_scratch_coverage(
+            &make_kernel(&dup_write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+        )
+        .is_ok(),
+        "open-ABI >64-cluster generic scratch allows sequential overwrite"
+    );
+    open_abi.scratch_specs[0].unique_writes = true;
+    assert!(
+        verify_launch_scratch_coverage(
+            &make_kernel(write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+        )
+        .is_ok(),
+        "open-ABI >64-cluster disjoint unique_writes scratch must pass affine verification"
+    );
+    assert!(
+        verify_launch_scratch_coverage(
+            &make_kernel(&dup_write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+        )
+        .is_err(),
+        "open-ABI >64-cluster unique_writes scratch must reject duplicate write"
+    );
+    assert!(
+        verify_launch_scratch_coverage(
+            &make_kernel(&cross_lane_overlap_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+        )
+        .is_err(),
+        "open-ABI >64-cluster unique_writes scratch must reject cross-lane overlap"
+    );
+    let mut init_rw_abi = abi.clone();
+    init_rw_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, true);
+    assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, read_then_write_body).is_ok());
+    // Read-only consumer scratch (`needs_initialized: true, writes_output: false`) passes reads.
+    let ro_read_body = scratch_ptx(
+        "L_DONE",
+        false,
+        "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1]; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
+    );
+    assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, ro_read_body).is_ok());
+
+    // The output always covers every CTA's rows. Vary only the
+    // scratch offsets. At CTA zero the three programs agree.
+    let readback = |store_stride: u32, load_stride: u32, extra: &str| format!("
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mad.lo.u32 %r2, %r1, 32, %r0;
+            mul.wide.u32 %rd3, %r2, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            mad.lo.u32 %r3, %r1, {store_stride}, %r0;
+            mad.lo.u32 %r4, %r1, {load_stride}, %r0;
+            mul.wide.u32 %rd4, %r3, 16;
+            mul.wide.u32 %rd5, %r4, 16;
+            add.u64 %rd4, %rd1, %rd4;
+            add.u64 %rd5, %rd1, %rd5;
+            ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd0];
+            st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+            {extra}
+            ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd5];
+            st.global.v4.f32 [%rd2], {{%f0, %f1, %f2, %f3}};
+            L_DONE: ret;");
+    for scratch in [&uninit_rw_abi, &init_rw_abi] {
+        assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 32, "")).is_ok());
+        // Only CTA zero reads its own write. Initialization cannot
+        // be borrowed from it. A zeroed buffer still races.
+        assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 0, "")).is_err());
+    }
+    // Each CTA owns four words per lane. Every CTA writes the
+    // first word, but only CTA zero writes the second. A later
+    // load must not inherit that write from the leader.
+    for offset in [0, 4] {
+        let mixed = format!("st.global.f32 [%rd2], %f0;
+                min.u32 %r5, %r1, 1;
+                mul.wide.u32 %rd6, %r5, 4;
+                add.u64 %rd6, %rd2, %rd6;
+                st.global.f32 [%rd6 + 4], %f1;
+                ld.global.f32 %f2, [%rd2 + {offset}];");
+        let result = audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, &mixed));
+        assert_eq!(result.is_ok(), offset == 0, "{:?}", result.err());
+    }
+    // A translation by zero leaves overlapping ordinary stores.
+    assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(0, 0, "")).is_err());
+    // A token-dependent branch can guard a second, cluster-specific
+    // write. CTA zero takes no such write, but the others overlap it.
+    let nested = "setp.ne.u32 %p1, %r1, 0;
+                      setp.gt.f32 %p2, %f0, 0f00000000;
+                      @%p2 bra L_SKIP;
+                      @%p1 st.global.f32 [%rd1], %f0;
+                      L_SKIP:";
+    assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, nested)).is_err());
+
+    // A predicated write in a loop can leave a cluster-dependent
+    // register intact. Its value still decides the trailing store.
+    let carried = "mov.u32 %r5, 0;
+                       setp.ne.u32 %p1, %r0, %r0;
+                       L_REPEAT:
+                       @%p1 mov.u32 %r1, 0;
+                       add.u32 %r5, %r5, 1;
+                       setp.lt.u32 %p2, %r5, 8;
+                       @%p2 bra L_REPEAT;
+                       setp.ne.u32 %p3, %r1, 0;
+                       @%p3 st.global.f32 [%rd1], %f0;";
+    assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, carried)).is_err());
+
+    // The leader keeps writing the same word. Other clusters start
+    // at a valid word but step outside the workspace later in the loop.
+    let shifted = |index: &str, different: bool| {
+        let compare = if different { "0" } else { "%r1" };
+        let code = format!("mov.u32 %r5, 0;
+                setp.ne.u32 %p1, %r1, {compare};
+                setp.ne.u32 %p2, %r0, %r0;
+                selp.u32 %r6, 30, 60, %p1;
+                L_MORE:
+                setp.ge.u32 %p3, %r5, 11;
+                @%p3 bra L_STOP;
+                {index}
+                cvt.u64.u32 %rd6, %r7;
+                add.u64 %rd6, %rd4, %rd6;
+                st.global.f32 [%rd6], %f0;
+                add.u32 %r5, %r5, 1;
+                bra L_MORE;
+                L_STOP:");
+        audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, &code))
+    };
+    for index in ["sub.u32 %r8, %r6, %r5;
+                       shl.b32 %r7, 4, %r8;",
+                  "@%p2 mov.pred %p1, %p2;
+                       selp.u32 %r8, %r5, 0, %p1;
+                       shl.b32 %r7, %r8, 10;"] {
+        assert!(shifted(index, false).is_ok());
+        assert!(shifted(index, true).is_err());
+    }
+
+    // Integer-steered operand (S32 mask) and conditional stores must NOT waive producer scratch
+    // coverage: a 4096 B producer that only writes 2048 B must still fail coverage.
+    let steered_params = [
+        ("in", PtxType::U64),
+        ("mask", PtxType::U64),
+        ("scratch", PtxType::U64),
+        ("out", PtxType::U64),
+    ];
+    let mut steered_abi = oversized_abi.clone();
+    steered_abi.param_roles = vec![
+        FormalParamRole::DeviceArg(0),
+        FormalParamRole::DeviceArg(1),
+        FormalParamRole::Scratch(0),
+        FormalParamRole::DeviceRet(0),
+    ];
+    steered_abi.scalar_rules = vec![ScalarParamRule::Any; 4];
+    steered_abi.arg_specs.push(FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::S32),
+        rank: Some(1),
+        dims: [DimConstraint::Fixed(128), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+        same_dtype_as_arg: None,
+    });
+    let steered_cond_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd4, [mask];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    let steered_err = audit_of(TargetSm::Sm90a, &steered_params, &steered_abi, steered_cond_body.into())
+        .expect_err("steered integer operand + conditional store must not waive scratch coverage");
+    assert!(steered_err.contains("nothing writes byte 2048 of scratch 0"), "{steered_err}");
+
+    // Valid larger fixed grids (`Fixed(8)` via Tier 1 exhaustive and `Fixed(128)` via Tier 2
+    // sound CTA-affine proof) must BOTH certify cleanly.
+    let mut fixed8_abi = abi.clone();
+    fixed8_abi.grid_rules = [GridDimRule::Fixed(8), GridDimRule::Fixed(1), GridDimRule::Fixed(1)];
+    fixed8_abi.arg_specs[0].dims[0] = DimConstraint::Fixed(1024);
+    fixed8_abi.ret_specs[0].dims[0] = DimConstraint::Fixed(1024);
+    fixed8_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 4096, false, true);
+    assert!(audit_of(TargetSm::Sm90a, &params, &fixed8_abi, write_body.into()).is_ok());
+
+    let mut fixed128_abi = abi.clone();
+    fixed128_abi.grid_rules = [GridDimRule::Fixed(128), GridDimRule::Fixed(1), GridDimRule::Fixed(1)];
+    fixed128_abi.arg_specs[0].dims[0] = DimConstraint::Fixed(16384);
+    fixed128_abi.ret_specs[0].dims[0] = DimConstraint::Fixed(16384);
+    fixed128_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 65536, false, true);
+    assert!(audit_of(TargetSm::Sm90a, &params, &fixed128_abi, write_body.into()).is_ok());
+
+    // Dynamic-grid producer (`grid.x = EqArgDim(batch)`, `GridDim(0) * 512 B`) whose scratch
+    // store is guarded by `ctaid.x < 4` (or `ctaid.x < 100`) must be REJECTED even though
+    // small grids pass.
+    let mut dyn_abi = abi.clone();
+    dyn_abi.grid_rules = [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ];
+    dyn_abi.arg_specs[0].rank = Some(2);
+    dyn_abi.arg_specs[0].dims = [
+        DimConstraint::AnyPos,
+        DimConstraint::Fixed(128),
+        DimConstraint::AnyPos,
+        DimConstraint::AnyPos,
+        DimConstraint::AnyPos,
+    ];
+    dyn_abi.ret_specs[0].rank = Some(2);
+    dyn_abi.ret_specs[0].dims = [
+        DimConstraint::EqArgDim { arg: 0, dim: 0 },
+        DimConstraint::Fixed(128),
+        DimConstraint::AnyPos,
+        DimConstraint::AnyPos,
+        DimConstraint::AnyPos,
+    ];
+    dyn_abi.scratch_specs[0] = FormalScratchSpec::new(
+        16,
+        [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
+        false,
+        true,
+    );
+    // 64-bit dynamic-grid addressing (`mul.wide.u32`) is wrap-free for all legal u32 grids,
+    // even alongside an unrelated data-predicated epilogue store on `out`.
+    let write_body_u64 = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(audit_of(TargetSm::Sm90a, &params, &dyn_abi, write_body_u64.into()).is_ok());
+
+    // 32-bit `mul.lo.u32(x, 32)` wraps at batch = 2^27, and `u32 offset = 512*x + 16*tid`
+    // wraps at batch = 8_388_609 (4 GiB): both must be rejected by ABI-wide certification,
+    // while concrete bound-launch verification accepts batch = 1024 and rejects batch = 8_388_609.
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &dyn_abi, write_body.into()).is_err(),
+        "u32 mul.lo.u32(x, 32) wraps past 2^27 under unbounded dynamic grid"
+    );
+    let u32_off_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r2, %r1, 512;
+            mul.lo.u32 %r3, %r0, 16;
+            add.u32 %r2, %r2, %r3;
+            cvt.u64.u32 %rd3, %r2;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &dyn_abi, u32_off_body.into()).is_err(),
+        "u32 byte offset 512*x + 16*tid must fail ABI-wide dynamic certification"
+    );
+    let u32_off_kernel = PtxKernel {
+        name: "u32_off".into(),
+        params: params
+            .iter()
+            .map(|(n, ty)| PtxParam { name: (*n).into(), kind: PtxParamKind::Scalar(*ty) })
+            .collect(),
+        directives: KernelDirectives::default(),
+        extern_shared_sym: None,
+        reg_decls: Vec::new(),
+        body: vec![u32_off_body.to_string()].into(),
+    };
+    let dyn_buf = |batch: u64| BufferContract {
+        dtype: BufferDType::F32,
+        rank: 2,
+        dims: [batch, 128, 1, 1, 1],
+    };
+    assert!(
+        verify_launch_scratch_coverage(
+            &u32_off_kernel,
+            &dyn_abi,
+            TargetSm::Sm90a,
+            &[dyn_buf(1024)],
+            &[dyn_buf(1024)],
+            &[],
+        )
+        .is_ok(),
+        "concrete batch=1024 does not wrap u32 byte offset"
+    );
+    assert!(
+        verify_launch_scratch_coverage(
+            &u32_off_kernel,
+            &dyn_abi,
+            TargetSm::Sm90a,
+            &[dyn_buf(8_388_609)],
+            &[dyn_buf(8_388_609)],
+            &[],
+        )
+        .is_err(),
+        "concrete batch=8_388_609 wraps u32 512*x + 16*tid and must be rejected"
+    );
+
+    // Guarding the scratch write with `%nctaid.x < 128` must be rejected under ABI-wide audit.
+    let nctaid_guard_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mov.u32 %r4, %nctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.lt.u32 %p1, %r4, 128;
+            @%p1 st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &dyn_abi, nctaid_guard_body.into()).is_err(),
+        "%nctaid.x < 128 guarded scratch store must be rejected"
+    );
+
+    // Guarding a scratch write on a `ScalarParamRule::Any` parameter (`p_k < 2`) must be
+    // rejected even on a small fixed grid (4 CTAs), while an unrelated free scalar passes.
+    let mut free_scalar_abi = abi.clone();
+    free_scalar_abi.param_roles.push(FormalParamRole::ScalarU32);
+    free_scalar_abi.scalar_rules.push(ScalarParamRule::Any);
+    let free_scalar_params = [
+        ("in", PtxType::U64),
+        ("scratch", PtxType::U64),
+        ("out", PtxType::U64),
+        ("k", PtxType::U32),
+    ];
+    let scalar_guarded_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            ld.param.u32 %r4, [k];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.lt.u32 %p1, %r4, 2;
+            @%p1 st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &free_scalar_params, &free_scalar_abi, scalar_guarded_body.into())
+            .is_err(),
+        "ScalarParamRule::Any guarded scratch write must be rejected"
+    );
+    assert!(
+        audit_of(TargetSm::Sm90a, &free_scalar_params, &free_scalar_abi, write_body_u64.into())
+            .is_ok(),
+        "unrelated ScalarParamRule::Any parameter must not block valid producer"
+    );
+
+    // Intermediate finite-width wrap counterexample on Fixed(128):
+    // delta = u64(u32(x - 3)) - u64(u32(x - 4)) - 1 is 0 at x=0,1,2,127, but -2^32 at x=3.
+    let wrap_trick_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            sub.u32 %r2, %r1, 3;
+            sub.u32 %r3, %r1, 4;
+            cvt.u64.u32 %rd5, %r2;
+            cvt.u64.u32 %rd6, %r3;
+            sub.u64 %rd5, %rd5, %rd6;
+            sub.u64 %rd5, %rd5, 1;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd1, %rd1, %rd5;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed128_abi, wrap_trick_body.into()).is_err(),
+        "u64(u32(x-3)) - u64(u32(x-4)) - 1 wrap trick must be rejected"
+    );
+
+    // Non-common-stride counterexample on Fixed(128): 256 words (1024 B) per CTA,
+    // threads 0..255 skip word 128 and thread 128 writes local words x+128, x+127, x+126, x+1
+    // (all strictly in bounds [0, 256) and affine for every x in 0..128; full coverage at
+    // sampled x=0,1,2,127, but word 128 missed at x=3).
+    let mut mixed_stride_abi = fixed128_abi.clone();
+    mixed_stride_abi.required_block = [256, 1, 1];
+    mixed_stride_abi.arg_specs[0].dims[0] = DimConstraint::Fixed(32768);
+    mixed_stride_abi.ret_specs[0].dims[0] = DimConstraint::Fixed(32768);
+    mixed_stride_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 131_072, false, true);
+    let mixed_stride_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 1024;
+            mul.wide.u32 %rd4, %r0, 4;
+            add.u64 %rd5, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd5;
+            add.u64 %rd2, %rd2, %rd5;
+            ld.global.f32 %f0, [%rd0];
+            st.global.f32 [%rd2], %f0;
+            setp.eq.u32 %p0, %r0, 128;
+            @%p0 bra L_PATCH;
+            add.u64 %rd6, %rd1, %rd5;
+            st.global.f32 [%rd6], %f0;
+            bra L_DONE;
+            L_PATCH:
+            add.u32 %r2, %r1, 128;
+            mul.wide.u32 %rd7, %r2, 4;
+            add.u64 %rd7, %rd7, %rd3;
+            add.u64 %rd7, %rd1, %rd7;
+            st.global.f32 [%rd7], %f0;
+            add.u32 %r3, %r1, 127;
+            mul.wide.u32 %rd7, %r3, 4;
+            add.u64 %rd7, %rd7, %rd3;
+            add.u64 %rd7, %rd1, %rd7;
+            st.global.f32 [%rd7], %f0;
+            add.u32 %r4, %r1, 126;
+            mul.wide.u32 %rd7, %r4, 4;
+            add.u64 %rd7, %rd7, %rd3;
+            add.u64 %rd7, %rd1, %rd7;
+            st.global.f32 [%rd7], %f0;
+            add.u32 %r5, %r1, 1;
+            mul.wide.u32 %rd7, %r5, 4;
+            add.u64 %rd7, %rd7, %rd3;
+            add.u64 %rd7, %rd1, %rd7;
+            st.global.f32 [%rd7], %f0;
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &mixed_stride_abi, mixed_stride_body.into()).is_err(),
+        "different-stride stores leaving hole at x=3 must be rejected"
+    );
+
+    // Unknown loop backedge counterexample on Fixed(128):
+    // i=0; L: if i>0 bra L_DONE; i+=1; if ctaid.x==3 bra L; st.global [scratch]
+    // Sampled x=0,1,2,127 all store, but CTA 3 loops and exits at L_DONE without writing.
+    let backedge_skip_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            mov.u32 %r5, 0;
+            L_SPIN:
+            setp.gt.u32 %p1, %r5, 0;
+            @%p1 bra L_DONE;
+            add.u32 %r5, %r5, 1;
+            setp.eq.u32 %p2, %r1, 3;
+            @%p2 bra L_SPIN;
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed128_abi, backedge_skip_body.into()).is_err(),
+        "unknown loop backedge letting CTA 3 skip scratch store must be rejected"
+    );
+
+    // Complete valid tile PLUS an extra `@ctaid.x == 3` OOB scratch store must be rejected.
+    let extra_oob_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd5], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.eq.u32 %p1, %r1, 3;
+            @%p1 st.global.f32 [%rd1 + 65536], %f0;
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed128_abi, extra_oob_body.into()).is_err(),
+        "extra @ctaid.x==3 OOB scratch store beside valid tile must be rejected"
+    );
+
+    // Complete valid tile PLUS an extra `@ctaid.x == 3` cross-CTA racing store to byte 0
+    // must be rejected on BOTH large (`Fixed(128)`) and small closed (`Fixed(4)`) grids.
+    let extra_race_body = extra_oob_body.replace("[%rd1 + 65536]", "[%rd1]");
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed128_abi, extra_race_body.clone()).is_err(),
+        "extra @ctaid.x==3 cross-CTA racing scratch store must be rejected on large grids"
+    );
+    let small_race_err = audit_of(TargetSm::Sm90a, &params, &abi, extra_race_body)
+        .expect_err("extra @ctaid.x==3 cross-CTA racing scratch store must fail on 4-CTA grid");
+    assert!(small_race_err.contains("cross-cluster data race"), "{small_race_err}");
+
+    // Revisited loop backedge OOB on `Fixed(128)`: first pass writes valid full tile, then
+    // advances `%rd5 += 65536` and CTA 3 loops a second time -> OOB on revisit must fail.
+    let revisit_oob_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            mov.u32 %r5, 0;
+            L_REV:
+            st.global.v4.f32 [%rd5], {%f0, %f1, %f2, %f3};
+            add.u64 %rd5, %rd5, 65536;
+            add.u32 %r5, %r5, 1;
+            setp.eq.u32 %p1, %r1, 3;
+            setp.lt.u32 %p2, %r5, 2;
+            and.pred %p3, %p1, %p2;
+            @%p3 bra L_REV;
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed128_abi, revisit_oob_body.into()).is_err(),
+        "loop revisit allowing CTA 3 to store OOB on turn 2 must be rejected"
+    );
+
+    // Unsampled CTA misaligned scratch store (`@ctaid.x == 3 st.global.v2.f32 [%rd5 + 4]`):
+    // in bounds inside thread's tile, yet misaligned by 4 bytes -> must be rejected.
+    let misaligned_cta3_body = extra_oob_body.replace(
+        "@%p1 st.global.f32 [%rd1 + 65536], %f0;",
+        "@%p1 st.global.v2.f32 [%rd5 + 4], {%f0, %f1};",
+    );
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed128_abi, misaligned_cta3_body).is_err(),
+        "misaligned store on unsampled CTA 3 must be rejected"
+    );
+
+    // Read-write cross-cluster race on initialized writable scratch (`needs_initialized=true,
+    // writes_output=true`): every CTA reads `scratch[0]` then writes its own 512B tile,
+    // racing with CTA 0's write on BOTH `Fixed(128)` (affine) and `Fixed(4)` (exhaustive).
+    let mut init_rw_fixed128_abi = fixed128_abi.clone();
+    init_rw_fixed128_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 65536, true, true);
+    let mut init_rw_small_abi = abi.clone();
+    init_rw_small_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, true);
+    let rw_race_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            ld.global.f32 %f4, [%rd1];
+            add.f32 %f0, %f0, %f4;
+            st.global.v4.f32 [%rd5], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &init_rw_fixed128_abi, rw_race_body.into()).is_err(),
+        "cross-cluster read-write race on Fixed(128) initialized writable scratch must fail"
+    );
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &init_rw_small_abi, rw_race_body.into()).is_err(),
+        "cross-cluster read-write race on 4-CTA initialized writable scratch must fail"
+    );
+
+    // Fixed-size scratch (`65536 B`) and slow-growing `CeilDivArgDim(batch, 256) * 65536` or
+    // unrelated dynamic `ArgDim(0, 1) * 65536` on clamped dynamic grid (`max = 256 > sweep 65`)
+    // all overrun by batch=129..256 and must be rejected, while `CeilDivArgDim(batch, 128) * 65536`
+    // holds for every batch >= 1 and must pass.
+    let mut fixed_clamped256_abi = dyn_abi.clone();
+    fixed_clamped256_abi.grid_rules[0] =
+        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 256 };
+    fixed_clamped256_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 65536, true, true);
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed_clamped256_abi, write_body_u64.into())
+            .is_err(),
+        "fixed 65536 B scratch under clamped grid max=256 overruns at batch=129 and must fail"
+    );
+    // Reductions into it overrun the same: a fixed size bounds no accumulator past the sweep.
+    let reduce_body_u64 = write_body_u64
+        .replace("st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};", "red.global.add.f32 [%rd1], %f0;");
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed_clamped256_abi, reduce_body_u64).is_err(),
+        "reductions into a fixed 65536 B scratch under clamped grid max=256 overrun at batch=129 and must fail"
+    );
+    let mut ceil256_clamped256_abi = fixed_clamped256_abi.clone();
+    ceil256_clamped256_abi.scratch_specs[0] = FormalScratchSpec {
+        min_align: 16,
+        size_factors: [
+            ScratchFactor::CeilDivArgDim { arg: 0, dim: 0, div: 256 },
+            ScratchFactor::Fixed(65536),
+            ScratchFactor::One,
+            ScratchFactor::One,
+        ],
+        needs_initialized: true,
+        writes_output: true,
+        unique_writes: false,
+    };
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &ceil256_clamped256_abi, write_body_u64.into())
+            .is_err(),
+        "CeilDivArgDim(batch, 256) * 65536 overruns at batch=129 (66048 > 65536) and must fail"
+    );
+    let mut ceil128_clamped256_abi = ceil256_clamped256_abi.clone();
+    ceil128_clamped256_abi.scratch_specs[0].size_factors[0] =
+        ScratchFactor::CeilDivArgDim { arg: 0, dim: 0, div: 128 };
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &ceil128_clamped256_abi, write_body_u64.into())
+            .is_ok(),
+        "CeilDivArgDim(batch, 128) * 65536 always holds >= 512*grid.x bytes and must pass"
+    );
+    // Ordinary tiled launch: `grid.x = ceil(batch/128)` (unclamped and clamped, AnyPos batch)
+    // with `scratch = CeilDivArgDim(batch, 128) * 512` (same ceiling count!) must pass cleanly.
+    let mut tiled_ceil128_abi = dyn_abi.clone();
+    tiled_ceil128_abi.grid_rules[0] =
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
+    tiled_ceil128_abi.zeroed_ret_indices = vec![0];
+    tiled_ceil128_abi.scratch_specs[0] = FormalScratchSpec {
+        min_align: 16,
+        size_factors: [
+            ScratchFactor::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
+            ScratchFactor::Fixed(512),
+            ScratchFactor::One,
+            ScratchFactor::One,
+        ],
+        needs_initialized: false,
+        writes_output: true,
+        unique_writes: false,
+    };
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &tiled_ceil128_abi, write_body_u64.into()).is_ok(),
+        "tiled grid.x=ceil(batch/128) with CeilDivArgDim(batch,128)*512 scratch must pass"
+    );
+    let mut tiled_ceil128_clamped_abi = tiled_ceil128_abi.clone();
+    tiled_ceil128_clamped_abi.grid_rules[0] =
+        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 128, mul: 1, max: 256 };
+    tiled_ceil128_clamped_abi.scratch_specs[0].needs_initialized = true;
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &tiled_ceil128_clamped_abi, write_body_u64.into())
+            .is_ok(),
+        "clamped tiled grid.x=min(ceil(batch/128),256) with CeilDivArgDim(batch,128)*512 must pass"
+    );
+    let mut unrelated_dim_abi = fixed_clamped256_abi.clone();
+    unrelated_dim_abi.arg_specs[0].rank = Some(3);
+    unrelated_dim_abi.arg_specs[0].dims = [
+        DimConstraint::AnyPos,
+        DimConstraint::Fixed(128),
+        DimConstraint::AnyPos,
+        DimConstraint::AnyPos,
+        DimConstraint::AnyPos,
+    ];
+    unrelated_dim_abi.ret_specs[0].rank = Some(3);
+    unrelated_dim_abi.ret_specs[0].dims = [
+        DimConstraint::EqArgDim { arg: 0, dim: 0 },
+        DimConstraint::Fixed(128),
+        DimConstraint::EqArgDim { arg: 0, dim: 2 },
+        DimConstraint::AnyPos,
+        DimConstraint::AnyPos,
+    ];
+    unrelated_dim_abi.zeroed_ret_indices = vec![0];
+    unrelated_dim_abi.scratch_specs[0].size_factors = [
+        ScratchFactor::ArgDim { arg: 0, dim: 2 },
+        ScratchFactor::Fixed(65536),
+        ScratchFactor::One,
+        ScratchFactor::One,
+    ];
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &unrelated_dim_abi, write_body_u64.into()).is_err(),
+        "unrelated dynamic ArgDim(0, 2) * 65536 does not grow with grid.x and must fail"
+    );
+
+    // Predicated double-ret fallthrough OOB on `Fixed(128)`: samples 0,1,2,127 return early
+    // via `@(ctaid.x < 3) ret` or `@(ctaid.x > 3) ret`, while CTA 3 falls through both and
+    // writes OOB -> CFG BFS must follow fallthrough past guarded `ret` and reject it.
+    let guarded_ret_oob_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd5, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd5], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.lt.u32 %p1, %r1, 3;
+            @%p1 ret;
+            setp.gt.u32 %p2, %r1, 3;
+            @%p2 ret;
+            st.global.f32 [%rd1 + 65536], %f0;
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &fixed128_abi, guarded_ret_oob_body.into()).is_err(),
+        "fallthrough past guarded ret allowing CTA 3 OOB store must be rejected"
+    );
+
+    // Sparse scratch race tracking: a 512 MiB initialized writable scratch on a 4-CTA closed
+    // grid must audit cleanly without dense bitmap allocation AND still catch a byte-0 race.
+    let mut big_512m_abi = abi.clone();
+    big_512m_abi.scratch_specs[0] =
+        FormalScratchSpec::fixed(16, 512 * 1024 * 1024, true, true);
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &big_512m_abi, write_body_u64.into()).is_ok(),
+        "512 MiB initialized writable scratch must audit cleanly with sparse spans"
+    );
+    let big_race_body = extra_oob_body.replace("[%rd1 + 65536]", "[%rd1]");
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &big_512m_abi, big_race_body).is_err(),
+        "512 MiB initialized writable scratch must still reject cross-CTA write race"
+    );
+
+    // `cp.async` tail copies (`src_bytes = 0` zero-fill and `src_bytes = 4` final 4 valid
+    // bytes at a 16-byte-aligned address) on a `Fixed(128)` initialized scratch must pass.
+    let mut cp_async_abi = fixed128_abi.clone();
+    cp_async_abi.smem_bytes = 256;
+    cp_async_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 65536 - 12, true, false);
+    let cp_async_tail_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 1;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            add.u64 %rd4, %rd1, %rd3;
+            add.u64 %rd5, %rd4, 496;
+            mov.u32 %r6, 0;
+            mov.u32 %r7, 16;
+            cp.async.cg.shared.global [%r6], [%rd5], 16, 4;
+            cp.async.cg.shared.global [%r7], [%rd5 + 16], 16, 0;
+            cp.async.commit_group;
+            cp.async.wait_group 0;
+            ld.shared.f32 %f4, [%r6];
+            L_DONE:
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p1, %r0, 32;
+            @%p1 bra L_END;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd6, %r0, 16;
+            add.u64 %rd3, %rd3, %rd6;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_END: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &cp_async_abi, cp_async_tail_body.into()).is_ok(),
+        "cp.async tail copy (src_bytes=4 at 65520 in 65524 B + src_bytes=0 zero-fill) must pass"
+    );
+
+    // Overlapping strides (each CTA writes 1024 B at stride 512 B into 66048 B -> adjacent
+    // CTAs race on every 512 B boundary) must be rejected.
+    let mut overlap_abi = fixed128_abi.clone();
+    overlap_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 66048, false, true);
+    let overlap_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 64;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd5, %rd3, %rd4;
+            add.u64 %rd1, %rd1, %rd5;
+            setp.ge.u32 %p1, %r0, 32;
+            @%p1 bra L_EXTRA;
+            add.u64 %rd0, %rd0, %rd5;
+            add.u64 %rd2, %rd2, %rd5;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            bra L_DONE;
+            L_EXTRA:
+            mov.f32 %f0, 0f00000000;
+            st.global.v4.f32 [%rd1], {%f0, %f0, %f0, %f0};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &overlap_abi, overlap_body.into()).is_err(),
+        "overlapping cluster strides causing cross-CTA write-write race must be rejected"
+    );
+
+    for limit in [4u32, 100u32] {
+        let guarded_body = format!(
+            "
+                ld.param.u64 %rd0, [in];
+                ld.param.u64 %rd1, [scratch];
+                ld.param.u64 %rd2, [out];
+                mov.u32 %r0, %tid.x;
+                setp.ge.u32 %p0, %r0, 32;
+                @%p0 bra L_DONE;
+                mov.u32 %r1, %ctaid.x;
+                mul.wide.u32 %rd3, %r1, 512;
+                mul.wide.u32 %rd4, %r0, 16;
+                add.u64 %rd3, %rd3, %rd4;
+                add.u64 %rd0, %rd0, %rd3;
+                add.u64 %rd1, %rd1, %rd3;
+                add.u64 %rd2, %rd2, %rd3;
+                ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd0];
+                st.global.v4.f32 [%rd2], {{%f0, %f1, %f2, %f3}};
+                setp.lt.u32 %p1, %r1, {limit};
+                @%p1 st.global.v4.f32 [%rd1], {{%f0, %f1, %f2, %f3}};
+                L_DONE: ret;"
+        );
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &dyn_abi, guarded_body).is_err(),
+            "dynamic producer guarded by ctaid.x < {limit} must be rejected"
+        );
+    }
+
+    // Clamped dynamic grid (`min(batch, 32)`) with initialized ret: every concrete sweep
+    // launch has <= 32 clusters (`every == true`), yet ABI-wide checking must still run and
+    // reject a scratch store guarded by `%nctaid.x != 16`, while accepting the unguarded one.
+    let mut clamped_abi = dyn_abi.clone();
+    clamped_abi.grid_rules[0] =
+        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 32 };
+    clamped_abi.zeroed_ret_indices = vec![0];
+    let clamped_guard_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mov.u32 %r4, %nctaid.x;
+            mul.wide.u32 %rd3, %r1, 512;
+            mul.wide.u32 %rd4, %r0, 16;
+            add.u64 %rd3, %rd3, %rd4;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.ne.u32 %p1, %r4, 16;
+            @%p1 st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &clamped_abi, clamped_guard_body.into()).is_err(),
+        "clamped dynamic grid guarded by nctaid.x != 16 must be rejected by ABI-wide check"
+    );
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &clamped_abi, write_body_u64.into()).is_ok(),
+        "unconditional clamped dynamic producer must be accepted"
+    );
+
+    // Dynamic Y grid (`CUDA_MAX_GRID_Y = 65_535`): `u32` byte offset `512*y + 16*tid` has
+    // maximum < 32 MiB and never wraps, so ABI-wide certification must accept it.
+    let mut dyn_y_abi = dyn_abi.clone();
+    dyn_y_abi.grid_rules = [
+        GridDimRule::Fixed(1),
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+    ];
+    dyn_y_abi.scratch_specs[0].size_factors[0] = ScratchFactor::GridDim(1);
+    let dyn_y_u32_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.y;
+            mul.lo.u32 %r2, %r1, 512;
+            mul.lo.u32 %r3, %r0, 16;
+            add.u32 %r2, %r2, %r3;
+            cvt.u64.u32 %rd3, %r2;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &dyn_y_abi, dyn_y_u32_body.into()).is_ok(),
+        "dynamic Y u32 offset 512*y + 16*tid fits under CUDA_MAX_GRID_Y=65535 and must pass"
+    );
+
+    // Data-predicated store to a read-only scratch must be refused (even when result store is
+    // unconditional).
+    let cond_ro_write_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    let cond_ro_err = audit_of(TargetSm::Sm90a, &params, &ro_abi, cond_ro_write_body.into())
+        .expect_err("data-predicated write to read-only scratch must fail");
+    assert!(cond_ro_err.contains("writes operand"), "{cond_ro_err}");
+
+    // Data-predicated atomic before a full unconditional write on uninitialized scratch must
+    // fail the read-before-write check.
+    let cond_atom_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 atom.global.cas.b32 %r2, [%rd1], 0, 1;
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    let cond_atom_err =
+        audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, cond_atom_body.into())
+            .expect_err("data-predicated atomic on uninitialized scratch before write must fail");
+    assert!(cond_atom_err.contains("nothing zeroed"), "{cond_atom_err}");
+
+    // Data-predicated OOB load (`@%p1 ld.global.f32 [%rd1 + 2048]`) and data-branched OOB store
+    // (`@!%p1 bra L_SKIP; st.global.f32 [%rd1 + 2048], %f0; L_SKIP:`) must BOTH fail bounds.
+    let cond_oob_load_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 ld.global.f32 %f4, [%rd1 + 2048];
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &ro_abi, cond_oob_load_body.into()).is_err(),
+        "data-predicated OOB global load must fail bounds check"
+    );
+    let branch_oob_store_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @!%p1 bra L_SKIP;
+            st.global.f32 [%rd1 + 2048], %f0;
+            L_SKIP:
+            add.u64 %rd1, %rd1, %rd3;
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    assert!(
+        audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, branch_oob_store_body.into()).is_err(),
+        "data-branched OOB global store must fail bounds check"
+    );
+
+    // Small-grid unresolved scratch address: duplicating `%rd1`, conditionally adding 2048
+    // under tensor predicate `%p1` (either predicated instruction or forward diamond), then
+    // `@%p1 ld.global.f32` must be rejected instead of silently skipping bounds/init checks.
+    let cond_ptr_pred_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            mov.u64 %rd9, %rd1;
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 add.u64 %rd9, %rd9, 2048;
+            @%p1 ld.global.f32 %f4, [%rd9];
+            add.u64 %rd1, %rd1, %rd3;
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    let cond_ptr_pred_err =
+        audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, cond_ptr_pred_body.into())
+            .expect_err("data-modified scratch pointer load must be rejected on small grids");
+    assert!(cond_ptr_pred_err.contains("unresolved scratch access"), "{cond_ptr_pred_err}");
+
+    let cond_ptr_branch_body = cond_ptr_pred_body.replace(
+        "@%p1 add.u64 %rd9, %rd9, 2048;",
+        "@!%p1 bra L_NO_ADD;\n            add.u64 %rd9, %rd9, 2048;\n            L_NO_ADD:",
+    );
+    let cond_ptr_branch_err =
+        audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, cond_ptr_branch_body)
+            .expect_err("diamond-modified scratch pointer load must be rejected on small grids");
+    assert!(
+        cond_ptr_branch_err.contains("unresolved scratch access"),
+        "{cond_ptr_branch_err}"
+    );
+
+    // Conditional vector IO must still record 16-byte alignment requirement in `starts`.
+    let mut align_abi = abi.clone();
+    align_abi.scratch_specs[0] = FormalScratchSpec::fixed(4, 2048, true, true);
+    let cond_vec_align_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            setp.gt.f32 %p1, %f0, 0f00000000;
+            @%p1 st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+    let cond_align_audited =
+        audit_of(TargetSm::Sm90a, &params, &align_abi, cond_vec_align_body.into())
+            .expect("conditional vector IO audits");
+    assert_eq!(cond_align_audited.starts.scratches, vec![16]);
+}
+
+/// CTAs that take every 8th tile are run until one has had three, the first that uses a buffer again.
+#[test]
+fn a_third_tile_races_with_the_reader_of_the_first() {
+    let mut abi = row_of_floats(8);
+    abi.param_roles.push(FormalParamRole::ScalarU32);
+    abi.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    abi.arg_specs[0].dims[0] = DimConstraint::AnyPos;
+    abi.ret_specs[0].dims[0] = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    // Lane 0 fills the tile's buffer, one of two, and lane 32 reads what the tile before left in the other.
+    let kernel = |read: &str| {
+        let body = format!(
+            "ld.param.u64 %rd1, [out];
+                 ld.param.u32 %r1, [n];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r2, %ctaid.x;
+                 mov.u32 %r7, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 setp.lt.u32 %p5, %r0, 8;
+                 L_TILE: mul.lo.u32 %r4, %r2, 8;
+                 setp.ge.u32 %p2, %r4, %r1;
+                 @%p2 bra L_END;
+                 and.b32 %r5, %r7, 1;
+                 shl.b32 %r5, %r5, 2;
+                 @%p0 st.shared.u32 [%r5], %r7;
+                 bar.sync 0;
+                 bar.sync 0;
+                 xor.b32 %r6, %r5, 4;
+                 setp.gt.u32 %p3, %r7, 0;
+                 and.pred %p3, %p3, %p1;
+                 @%p3 ld.shared.u32 %r8, [%r6];
+                 {read}
+                 add.u32 %r9, %r4, %r0;
+                 setp.lt.u32 %p4, %r9, %r1;
+                 and.pred %p4, %p4, %p5;
+                 mul.wide.u32 %rd2, %r9, 4;
+                 add.u64 %rd2, %rd1, %rd2;
+                 @%p4 st.global.f32 [%rd2], %f0;
+                 add.u32 %r2, %r2, 8;
+                 add.u32 %r7, %r7, 1;
+                 bra L_TILE;
+                 L_END: ret;"
+        );
+        let params = [("in", PtxType::U64), ("out", PtxType::U64), ("n", PtxType::U32)];
+        audit_of(TargetSm::Sm90a, &params, &abi, body).map(|_| ())
+    };
+    assert_eq!(kernel("bar.sync 0;"), Ok(()));
+    let race = kernel("").expect_err("nothing orders the read before the write of the tile after");
+    assert!(race.contains("has not observed a write"), "{race}");
+}
+
+/// A narrow read after a barrier is not forgotten for a wide one before it, whatever is stored next to it.
+#[test]
+fn a_store_races_with_the_last_read_of_its_bytes() {
+    let kernel = |before_store: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 @%p0 st.shared.f32 [%r1], %f0;
+                 @%p0 st.shared.f32 [%r1+4], %f0;
+                 @%p0 ld.shared.f32 %f1, [%r1];
+                 bar.sync 0;
+                 @%p0 ld.shared.u16 %h0, [%r1];
+                 @%p0 st.shared.u16 [%r1+2], %h0;
+                 @%p0 ld.shared.f32 %f2, [%r1+4];
+                 {before_store}
+                 mov.u16 %h1, 0;
+                 @%p1 st.shared.u16 [%r1], %h1;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel("bar.sync 0;"), Ok(()));
+    let race = kernel("").expect_err("the read is not ordered with the store");
+    assert!(race.contains("a read"), "{race}");
+}
+
+/// A narrow read that tensor data places needs what it may read to have been written, and not all of the last word.
+#[test]
+fn a_narrow_read_somewhere_needs_only_the_bytes_it_may_read() {
+    let kernel = |last: u32, read: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 ld.param.u64 %rd2, [in];
+                 mov.u32 %r0, %tid.x;
+                 setp.lt.u32 %p0, %r0, 5;
+                 @%p0 st.shared.u8 [%r0], %r0;
+                 bar.sync 0;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd2, %rd2, %rd1;
+                 add.u64 %rd1, %rd0, %rd1;
+                 ld.global.b32 %r1, [%rd2];
+                 min.u32 %r1, %r1, {last};
+                 {read};
+                 st.global.b32 [%rd1], %r2;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel(4, "ld.shared.u8 %r2, [%r1]"), Ok(()));
+    let early = kernel(5, "ld.shared.u8 %r2, [%r1]").expect_err("nothing wrote the sixth byte");
+    assert!(early.contains("before anything wrote it"), "{early}");
+    // Where that leaves one place, it has to be one that such a read can be from.
+    assert_eq!(kernel(0, "ld.shared.u16 %r2, [%r1+2]"), Ok(()));
+    let odd = kernel(0, "ld.shared.u16 %r2, [%r1+1]").expect_err("two bytes from the second on are not aligned");
+    assert!(odd.contains("shared byte 1 is not 2-byte aligned"), "{odd}");
+}
+
+/// What tensor data decides is not done again and again, but for an exchange with what an element was, until it is that.
+#[test]
+fn an_exchange_is_tried_again_only_with_what_is_there() {
+    // Whether all threads do it, or some that data picks.
+    let kernel = |guard: &str, first: &str, last: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 setp.eq.u32 %p1, %r0, 0;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 mov.f32 %f0, 0f00000000;
+                 st.global.f32 [%rd1], %f0;
+                 ld.global.b32 %r1, [%rd1];
+                 {guard}
+                 L_AGAIN: add.u32 %r2, %r1, 1;
+                 {first}
+                 atom.global.cas.b32 %r3, [%rd1], %r1, %r2;
+                 {last}
+                 @%p0 bra L_AGAIN;
+                 L_DONE: ret;"
+        ))
+    };
+    let guards = ["", "setp.eq.u32 %p2, %r1, 5; @%p2 bra L_DONE;"];
+    let (compared, moved) = ("setp.ne.u32 %p0, %r3, %r1;", "mov.b32 %r1, %r3;");
+    for guard in guards {
+        assert_eq!(kernel(guard, "", &format!("{compared} {moved}")), Ok(()));
+    }
+    let others = [
+        // What is compared with is left as it was, is something else, or is written for others to see too.
+        ("", compared.to_owned()),
+        ("", format!("{compared} mov.b32 %r1, %r2;")),
+        ("", format!("{compared} st.global.b32 [%rd1], %r3; {moved}")),
+        // It is what was there, but not any more when it is needed.
+        ("mov.b32 %r1, 1;", format!("{compared} {moved}")),
+        ("", format!("mov.b32 %r3, 7; {compared} {moved}")),
+        // It was there, but the next time it is somewhere else.
+        ("", format!("add.u64 %rd1, %rd1, 4; {compared} {moved}")),
+        // Only some threads see to it.
+        ("", format!("@%p1 {compared} {moved}")),
+        ("", format!("{compared} @%p1 {moved}")),
+        ("@%p1 atom.global.cas.b32 %r4, [%rd1], %r1, %r1;", format!("{compared} {moved}")),
+        // It is done again unless what is skipped then says otherwise, which nothing that was read is in.
+        (
+            "mov.b32 %r1, 1; setp.eq.u32 %p0, %r0, %r0;",
+            "setp.ne.u32 %p3, %r3, %r1; @%p3 bra L_BACK; setp.ne.u32 %p0, %r0, %r0; L_BACK:".to_owned(),
+        ),
+    ];
+    for ((first, last), guard) in others.iter().flat_map(|other| guards.map(|guard| (other, guard))) {
+        let endless = kernel(guard, first, last).expect_err("a thread may never be done");
+        assert!(endless.contains("a backward branch"), "{guard} {first} {last} {endless}");
+    }
+}
+
+/// Where data picks who looks for something in memory, that ends by how many places there are, wherever it may be found.
+#[test]
+fn a_search_is_over_after_the_last_place() {
+    let kernel = |step: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 shl.b32 %r1, %r0, 2;
+                 st.shared.u32 [%r1], %r0;
+                 bar.sync 0;
+                 ld.param.u64 %rd2, [in];
+                 ld.global.b32 %r2, [%rd2];
+                 mov.u32 %r3, 0;
+                 setp.eq.u32 %p2, %r2, 5;
+                 @%p2 bra L_DONE;
+                 L_NEXT: setp.ge.u32 %p0, %r3, 128;
+                 @%p0 bra L_DONE;
+                 min.u32 %r5, %r3, 124;
+                 ld.shared.u32 %r4, [%r5];
+                 setp.eq.u32 %p1, %r4, %r2;
+                 @%p1 bra L_DONE;
+                 {step}
+                 bra L_NEXT;
+                 L_DONE: st.global.u32 [%rd1], %r0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel("add.u32 %r3, %r3, 4;"), Ok(()));
+    let others = [
+        // It looks at one place forever, or goes on only from some.
+        "",
+        "setp.gt.u32 %p3, %r4, 7; @%p3 add.u32 %r3, %r3, 4;",
+        "setp.gt.u32 %p3, %r4, 7; @%p3 bra L_SAME; add.u32 %r3, %r3, 4; L_SAME:",
+        "setp.gt.u32 %p3, %r4, 7; @%p3 bra L_NEXT; add.u32 %r3, %r3, 4;",
+    ];
+    for step in others {
+        let endless = kernel(step).expect_err("a search may never be over");
+        assert!(endless.contains("a backward branch"), "{step} {endless}");
+    }
+}
+
+/// Clusters that differ in where they store are not taken for the same because lanes that do not store yet wait
+/// for the one that does, at an instruction that gives them all one address.
+#[test]
+fn a_waiting_lane_keeps_what_tells_its_cluster_apart() {
+    let kernel = |first: u32| {
+        handwritten(2, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, %ctaid.x;
+                 mov.u32 %r2, 0;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 setp.ne.u32 %p2, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 bar.sync 0;
+                 mul.lo.u32 %r3, %r1, 16;
+                 add.u32 %r3, %r3, {first};
+                 @%p1 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r2];
+                 @%p2 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r2], 0;
+                 @!%p3 bra L_POLL;
+                 st.shared.u32 [%r3], %r2;
+                 L_JOIN: shfl.sync.idx.b32 %r3, %r2, 0, 31, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 mul.lo.u32 %r4, %r1, 128;
+                 add.u32 %r4, %r4, %r0;
+                 mul.wide.u32 %rd1, %r4, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel(8), Ok(()));
+    // Of 8192 bytes, the last 8 for the first cluster, and what follows them for the second.
+    let outside = kernel(8184).expect_err("the second cluster stores outside of shared memory");
+    assert!(outside.contains("8200..8204"), "{outside}");
+}
+
+/// A thread that polls once and goes on whatever it finds reads what may not be there, although a warp that ran
+/// first would have put it there. The first warp of a group runs on from what the group does together.
+#[test]
+fn a_poll_that_may_fail_waits_for_nothing() {
+    let kernel = |sem: &str, again: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 96;
+                 setp.ne.u32 %p2, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 bar.sync 0;
+                 wgmma.fence.sync.aligned;
+                 @%p1 st.shared.u32 [%r1+8], %r1;
+                 @%p1 mbarrier.arrive.{sem}.cta.shared::cta.b64 _, [%r1];
+                 @%p2 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 {again}
+                 ld.shared.u32 %r2, [%r1+8];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel("release", "@!%p3 bra L_POLL;"), Ok(()));
+    assert!(kernel("release", "").is_err());
+    let relaxed_race = kernel("relaxed", "@!%p3 bra L_POLL;")
+        .expect_err("relaxed arrive must not release generic st.shared");
+    assert!(relaxed_race.contains("a write"), "{relaxed_race}");
+    // Transitive TMA barrier chain (`TMA -> bar A -> warp 1 waits A & arrives B -> warp 2
+    // waits B & ld.shared`): TMA writes are tagged with `barrier_comp(A)`, so `.relaxed`
+    // arrive on `bar B` must NOT export `barrier_comp(A)` visibility to `bar B`'s waiter.
+    let tma_transitive = |sem: &str| {
+        let mut abi = row_of_floats(1);
+        let mat = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::Bf16),
+            rank: Some(2),
+            dims: [
+                DimConstraint::Fixed(16),
+                DimConstraint::Fixed(16),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        };
+        abi.arg_specs = vec![mat];
+        abi.param_roles = vec![FormalParamRole::TmaInput(0), FormalParamRole::DeviceRet(0)];
+        abi.tma_expectations = vec![
+            crate::codegen::abi::derive_expected_tma_spec(0, 2, 16, 16, MmaDType::Bf16, SwizzleMode::None)
+                .unwrap(),
+        ];
+        let kernel = tma_test_kernel(
+            "tma_relaxed_chain",
+            format!(
+                "ld.param.u64 %rd0, [out];
+                     mov.u64 %rd2, tmap;
+                     cvta.param.u64 %rd2, %rd2;
+                     mov.u32 %r0, %tid.x;
+                     mov.u32 %r1, 0;
+                     mov.u32 %r3, 128;
+                     mov.f32 %f0, 0f00000000;
+                     setp.eq.u32 %p0, %r0, 0;
+                     setp.eq.u32 %p1, %r0, 32;
+                     setp.eq.u32 %p2, %r0, 64;
+                     @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                     @%p0 mbarrier.init.shared::cta.b64 [%r1+8], 1;
+                     fence.proxy.async.shared::cta;
+                     bar.sync 0;
+                     @!%p0 bra L_AFTER_TMA;
+                     mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r1], 512;
+                     cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r3], [%rd2, {{%r1, %r1}}], [%r1];
+                     L_AFTER_TMA: @!%p1 bra L_AFTER_MID;
+                     L_WAIT_A: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                     @!%p3 bra L_WAIT_A;
+                     mbarrier.arrive.{sem}.cta.shared::cta.b64 _, [%r1+8];
+                     L_AFTER_MID: @!%p2 bra L_DONE;
+                     L_WAIT_B: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1+8], 0;
+                     @!%p3 bra L_WAIT_B;
+                     ld.shared.u32 %r2, [%r3];
+                     L_DONE: mul.wide.u32 %rd1, %r0, 4;
+                     add.u64 %rd1, %rd0, %rd1;
+                     st.global.f32 [%rd1], %f0;
+                     ret;"
+            ),
+        );
+        audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a), 0).map(|_| ())
+    };
+    assert_eq!(tma_transitive("release"), Ok(()));
+    let trans_race = tma_transitive("relaxed")
+        .expect_err("relaxed arrive must not transitively export TMA barrier_comp(A) visibility");
+    assert!(trans_race.contains("a write"), "{trans_race}");
+}
+
+fn tma_test_kernel(name: &str, body: String) -> PtxKernel {
+    PtxKernel {
+        name: name.into(),
+        params: vec![
+            PtxParam { name: "tmap".into(), kind: PtxParamKind::TensorMap },
+            PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+        ],
+        directives: KernelDirectives::default(),
+        extern_shared_sym: None,
+        reg_decls: Vec::new(),
+        body: vec![body].into(),
+    }
+}
+
+/// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
+/// include. Otherwise it adds the arrival it makes, so others have to arrive after that, and it says nothing of what
+/// its thread stored by itself.
+#[test]
+fn copies_arrive_as_often_as_the_barrier_counts_them() {
+    const COPY: &str = "cp.async.cg.shared.global [%r2], [%rd2], 16;";
+    const NOINC: &str = "@!%p1 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
+    const ADDED: &str = "@!%p1 cp.async.mbarrier.arrive.shared::cta.b64 [%r1];";
+    const ARRIVE: &str = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+    // The first 32 threads fill 16 bytes each, and the others read them.
+    let kernel = |count: u32, fill: &str, arrive: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 ld.param.u64 %rd1, [in];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 4096;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+8], {count};
+                 bar.sync 0;
+                 mul.lo.u32 %r2, %r0, 16;
+                 mul.wide.u32 %rd2, %r0, 16;
+                 add.u64 %rd2, %rd1, %rd2;
+                 @!%p1 {fill}
+                 {arrive}
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 and.b32 %r3, %r2, 511;
+                 @%p1 ld.shared.f32 %f1, [%r3];
+                 mul.wide.u32 %rd3, %r0, 4;
+                 add.u64 %rd3, %rd0, %rd3;
+                 st.global.f32 [%rd3], %f0;
+                 ret;"
+        ))
+    };
+    let both = |first: &str| format!("{first} {ARRIVE}");
+    assert_eq!(kernel(32, COPY, NOINC), Ok(()));
+    assert_eq!(kernel(160, COPY, &both(NOINC)), Ok(()));
+    assert_eq!(kernel(128, COPY, &both(ADDED)), Ok(()));
+    // An arrival comes after all copies of its thread, whatever committed them or arrived for them before.
+    const COMMIT: &str = "@!%p1 cp.async.commit_group;";
+    const ELSEWHERE: &str = "@!%p1 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1+8];";
+    assert_eq!(kernel(32, COPY, &format!("{COMMIT} {NOINC}")), Ok(()));
+    assert_eq!(kernel(32, COPY, &format!("{ELSEWHERE} {NOINC}")), Ok(()));
+    // The group still takes in what was copied before an arrival.
+    let waited = format!("{NOINC} {COMMIT} @!%p1 cp.async.wait_group 0; @!%p1 ld.shared.f32 %f1, [%r2];");
+    assert_eq!(kernel(32, COPY, &waited), Ok(()));
+    // A waited `cp.async` group is published by `.release` arrive, never by `.relaxed` arrive.
+    let cp_wait = format!("{COMMIT} @!%p1 cp.async.wait_group 0;");
+    assert_eq!(kernel(32, COPY, &format!("{cp_wait} @!%p1 {ARRIVE}")), Ok(()));
+    let cp_relaxed = format!(
+        "{cp_wait} @!%p1 mbarrier.arrive.relaxed.cta.shared::cta.b64 _, [%r1];"
+    );
+    let relaxed_cp_race = kernel(32, COPY, &cp_relaxed)
+        .expect_err("relaxed arrive must not publish waited cp.async copies to another warp");
+    assert!(relaxed_cp_race.contains("a write"), "{relaxed_cp_race}");
+    let others = "setp.gt.u32 %p3, %r0, 30; @!%p3 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
+    let race = kernel(31, COPY, others).expect_err("no arrival is for what thread 31 copies");
+    assert!(race.contains("a write"), "{race}");
+
+    let stuck = kernel(32, COPY, ADDED).expect_err("no arrival is left over for the count");
+    assert!(stuck.contains("lacks 32 of 32 arrivals"), "{stuck}");
+    assert!(kernel(160, COPY, &both(ADDED)).is_err_and(|why| why.contains("lacks 32 of 160 arrivals")));
+    assert!(kernel(128, COPY, &both(NOINC)).is_err_and(|why| why.contains("before a wait has seen phase 1 end")));
+    // The 96 threads that copy nothing may arrive before the others have added theirs.
+    let early = kernel(96, COPY, &format!("{ADDED} @%p1 {ARRIVE}")).expect_err("the phase may end first");
+    assert!(early.contains("before a cp.async.mbarrier.arrive adds to it"), "{early}");
+    // What is stored rather than copied.
+    const STORE: &str = "st.shared.f32 [%r2], %f0;";
+    let race = kernel(32, STORE, NOINC).expect_err("nothing orders the stores before the loads");
+    assert!(race.contains("a write"), "{race}");
+    assert_eq!(kernel(160, STORE, &both(NOINC)), Ok(()));
+}
+
+/// The audit of a block whose first thread writes two words of its shared memory, and of which each thread then has
+/// `pick` make an address of the tensor data in `%r2`, runs `access`, and `after` past a barrier.
+fn picked(pick: &str, access: &str, after: &str) -> Result<(), String> {
+    handwritten(1, format!(
+        "ld.param.u64 %rd0, [in];
+             ld.param.u64 %rd1, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @%p0 st.shared.u32 [%r1], %r1;
+             @%p0 st.shared.u32 [%r1+4], %r1;
+             bar.sync 0;
+             mul.wide.u32 %rd2, %r0, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.u32 %r2, [%rd3];
+             {pick}
+             {access}
+             bar.sync 0;
+             {after}
+             add.u64 %rd4, %rd1, %rd2;
+             st.global.f32 [%rd4], %f0;
+             ret;"
+    ))
+}
+
+/// Which of two counters a thread adds to is the data's to say, so what either holds then is not known, the last one's
+/// count no more than the first's: a store at an address made of it is refused.
+#[test]
+fn a_counter_the_data_picks_holds_no_known_count() {
+    let kernel = |after: &str| picked("and.b32 %r2, %r2, 4;", "@%p0 atom.shared.add.u32 %r3, [%r2], 1;", after);
+    assert_eq!(kernel("ld.shared.u32 %r4, [%r1+4];"), Ok(()));
+    for counter in ["%r1", "%r1+4"] {
+        let stored = format!("ld.shared.u32 %r4, [{counter}]; shl.b32 %r5, %r4, 2; bar.sync 0; @%p0 st.shared.u32 [%r5], %r1;");
+        let unknown = kernel(&stored).expect_err("the data picks the counter");
+        assert!(unknown.contains("a shared-memory address depends on"), "{counter}: {unknown}");
+    }
+}
+
+/// Each address that data may pick has to be a whole word of the block's shared memory. A mask up to the last word of 32
+/// bits reaches past its end, as a multiple of 4 that nothing bounds does, an offset of -4 moves a range from 0 to before
+/// its start, and the least of a number and 4 may be 1.
+#[test]
+fn an_address_the_data_picks_is_a_word_of_shared_memory_wherever_it_falls() {
+    let words = "and.b32 %r2, %r2, 4;";
+    for access in ["@%p0 atom.shared.add.u32 %r3, [AT], 1;", "@%p0 st.shared.u32 [AT], %r1;", "ld.shared.u32 %r3, [AT];"] {
+        let kernel = |pick: &str, at: &str| picked(pick, &access.replace("AT", at), "");
+        for pick in [words, "and.b32 %r2, %r2, 1; shl.b32 %r2, %r2, 2;", "min.u32 %r2, %r2, 1; mad.lo.u32 %r2, %r2, 4, 0;"] {
+            assert_eq!(kernel(pick, "%r2"), Ok(()), "{access} of {pick}");
+        }
+        for (pick, at, why) in [
+            ("and.b32 %r2, %r2, 4294967292;", "%r2", "exceed the"),
+            (words, "%r2+-4", "a shared-memory address depends on"),
+            ("shl.b32 %r2, %r2, 2;", "%r2", "a shared-memory address depends on"),
+            ("min.u32 %r2, %r2, 4;", "%r2", "not 4-byte aligned"),
+            ("@%p0 and.b32 %r2, %r2, 4; min.u32 %r2, %r2, 4;", "%r2", "not 4-byte aligned"),
+        ] {
+            let refused = kernel(pick, at).expect_err(access);
+            assert!(refused.contains(why), "{access} at {at} of {pick}: {refused}");
+        }
+    }
+    // Whether data has a thread store does not change where.
+    let guarded = picked("setp.eq.u32 %p1, %r2, 0;", "@%p1 st.shared.u32 [%r1+1], %r1;", "");
+    assert!(guarded.is_err_and(|why| why.contains("shared byte 1 is not 4-byte aligned")));
+}
+
+/// An arrival that products bring about when they are done says nothing of what their thread stored by itself.
+#[test]
+fn a_commit_publishes_no_store() {
+    let kernel = |count: u32, arrive: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.ne.u32 %p1, %r0, 96;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @%p0 st.shared.u32 [%r1+8], %r1;
+                 @%p0 {arrive}
+                 @%p1 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 ld.shared.u32 %r2, [%r1+8];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    let release = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+    assert_eq!(kernel(1, release), Ok(()));
+    let commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];";
+    let race = kernel(1, commit).expect_err("nothing orders the store before the load");
+    assert!(race.contains("a write"), "{race}");
+    let many = kernel(1 << 20, release).expect_err("more arrivals than an mbarrier counts");
+    assert!(many.contains("counts at most"), "{many}");
+}
+
+#[test]
+fn tmem_store_requires_the_half_written_by_the_product() {
+    use crate::codegen::ir::{encode_tcgen05_idesc, encode_tcgen05_smem_desc};
+    let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B32);
+    let desc = encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::B32);
+    let idesc = encode_tcgen05_idesc(MmaDType::Bf16, 64, 8);
+    let copy = |written: u32, read: u32| handwritten_for(TargetSm::Sm100a, 1, format!(
+        "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 2048;
+             mov.u32 %r7, 2056;
+             shl.b32 %r6, %r0, 4;
+             st.shared.v4.b32 [%r6], {{%r0, %r0, %r0, %r0}};
+             setp.lt.u32 %p0, %r0, 32;
+             setp.eq.u32 %p1, %r0, 0;
+             @%p1 mbarrier.init.shared::cta.b64 [%r7], 1;
+             @!%p0 bra L_READY;
+             tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r1], 32;
+             tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+             L_READY: fence.proxy.async.shared::cta;
+             tcgen05.fence::before_thread_sync;
+             bar.sync 0;
+             tcgen05.fence::after_thread_sync;
+             ld.shared.u32 %r2, [%r1];
+             mov.b64 %rd2, {desc};
+             mov.b32 %r8, {idesc};
+             setp.ne.u32 %p2, %r0, %r0;
+             add.u32 %r9, %r2, {destination};
+             @%p1 tcgen05.mma.cta_group::1.kind::f16 [%r9], %rd2, %rd2, %r8, %p2;
+             @%p1 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r7];
+             L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r7], 0;
+             @!%p3 bra L_POLL;
+             tcgen05.fence::after_thread_sync;
+             add.u32 %r10, %r2, {source};
+             tcgen05.ld.sync.aligned.16x256b.x1.b32 {{%r3, %r4, %r5, %r6}}, [%r10];
+             tcgen05.wait::ld.sync.aligned;
+             tcgen05.st.sync.aligned.32x32b.x1.b32 [%r2 + 8], {{%r3}};
+             tcgen05.wait::st.sync.aligned;
+             tcgen05.ld.sync.aligned.32x32b.x1.b32 {{%r4}}, [%r2 + 8];
+             tcgen05.wait::ld.sync.aligned;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.u32 [%rd1], %r4;
+             tcgen05.fence::before_thread_sync;
+             bar.sync 0;
+             tcgen05.fence::after_thread_sync;
+             @!%p0 bra L_DONE;
+             tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r2, 32;
+             L_DONE: ret;",
+        destination = written << 16,
+        source = read << 16,
+    ));
+    for half in [0, 16] {
+        assert_eq!(copy(half, half), Ok(()));
+        assert!(copy(half, 16 - half).is_err());
+    }
+}
+
+/// `tcgen05.cp` scale-factor copies deduplicate 16-byte chunks through the decoded matrix
+/// descriptor (`512` B/CTA for SBO=128, `128` B/CTA for aliased SBO=0, × `cta_group`),
+/// TMA stores/reductions charge ONLY clipped in-bounds shared bytes (and `.red` is write-only),
+/// and multicast TMA loads charge `box_bytes * targets.count_ones()` even on OOB tiles,
+/// matching `NV.Async.{Tcgen05.Cp.op, Tma.{loadCopy, storeCopy}}` and `NV.Bounds.Count.add`.
+#[test]
+fn tcgen05_scale_copy_counts_512b_per_cta_in_work_and_floor() {
+    use crate::codegen::floor::{LaunchShape, emitted_floor};
+    use rime_cute::{SwizzleMode, encode_tcgen05_smem_desc};
+    use rime_facts::bounds::{Demand, L1_SHARED_RESOURCE};
+
+    let run_scale_copy = |group: u32, copies: usize, sbo: u32| -> (EmittedWork, u128) {
+        let mut abi = row_of_floats(group);
+        abi.required_cluster = [group, 1, 1];
+        abi.grid_rules[0] = GridDimRule::Fixed(group);
+        let cluster_sync = if group == 2 {
+            "barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;"
+        } else {
+            ""
+        };
+        let rank_check = if group == 2 {
+            "mov.u32 %r6, %cluster_ctarank; setp.eq.u32 %p4, %r6, 0; and.pred %p0, %p0, %p4;"
+        } else {
+            ""
+        };
+        let desc = encode_tcgen05_smem_desc(1024, 128, sbo, 0, SwizzleMode::None);
+        let cp_lines = format!(
+            "@%p0 tcgen05.cp.cta_group::{group}.32x128b.warpx4 [%r4], %rd2;\n"
+        )
+        .repeat(copies);
+        let wait_scope = if group == 2 { "cluster" } else { "cta" };
+        let commit_and_wait = if copies > 0 {
+            format!(
+                "@%p0 tcgen05.commit.cta_group::{group}.mbarrier::arrive::one.shared::cluster.b64 [%r1];
+                     @!%p0 bra L_AFTER_WAIT;
+                     L_POLL: mbarrier.try_wait.parity.acquire.{wait_scope}.shared::cta.b64 %p3, [%r1], 0;
+                     @!%p3 bra L_POLL;
+                     L_AFTER_WAIT:"
+            )
+        } else {
+            String::new()
+        };
+        let body = format!(
+            "ld.param.u64 %rd0, [out]; mov.u32 %r0, %tid.x; mov.u32 %r1, 0; mov.u32 %r2, 8;
+                 mov.u32 %r5, 0xffffffff; mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0; setp.lt.u32 %p2, %r0, 32;
+                 shl.b32 %r3, %r0, 2; st.shared.u32 [%r3 + 1024], %r0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 {cluster_sync}
+                 @!%p2 bra L_ALLOC_DONE;
+                 tcgen05.alloc.cta_group::{group}.sync.aligned.shared::cta.b32 [%r2], 32;
+                 tcgen05.relinquish_alloc_permit.cta_group::{group}.sync.aligned;
+                 L_ALLOC_DONE: fence.proxy.async.shared::cta; tcgen05.fence::before_thread_sync;
+                 bar.sync 0; tcgen05.fence::after_thread_sync; {cluster_sync}
+                 ld.shared.u32 %r4, [%r2]; mov.u64 %rd2, {desc}; {rank_check}
+                 @!%p2 bra L_AFTER_CP;
+                 {cp_lines}
+                 {commit_and_wait}
+                 L_AFTER_CP: {cluster_sync}
+                 @!%p2 bra L_OUT;
+                 tcgen05.fence::before_thread_sync; bar.warp.sync %r5; tcgen05.fence::after_thread_sync;
+                 tcgen05.dealloc.cta_group::{group}.sync.aligned.b32 %r4, 32;
+                 L_OUT: mov.u32 %r7, %ctaid.x; mad.lo.u32 %r7, %r7, 128, %r0;
+                 mul.wide.u32 %rd1, %r7, 4; add.u64 %rd1, %rd0, %rd1; st.global.f32 [%rd1], %f0; ret;"
+        );
+        let kernel = PtxKernel {
+            name: format!("tcgen05_cp_g{group}_n{copies}_sbo{sbo}"),
+            params: vec![
+                PtxParam { name: "in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            ],
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![body].into(),
+        };
+        let floats = BufferContract {
+            dtype: BufferDType::F32,
+            rank: 1,
+            dims: [u64::from(128 * group), 1, 1, 1, 1],
+        };
+        let work = emitted_work((&kernel, 0), &abi, TargetSm::Sm100a, (&[floats], &[floats]), &[])
+            .unwrap_or_else(|e| panic!("group={group} copies={copies} sbo={sbo}: {e}"));
+        let shape = LaunchShape { ctas: u64::from(group), threads: 128, smem_bytes: 8192 };
+        let bound = emitted_floor(TargetSm::Sm100a, &work, shape).unwrap();
+        let l1_demand = bound
+            .terms
+            .iter()
+            .find_map(|t| match t.demand {
+                Demand::Rate(_, bytes) if t.resource == L1_SHARED_RESOURCE => Some(bytes),
+                _ => None,
+            })
+            .expect("emitted_floor L1/shared demand term");
+        assert_eq!(l1_demand, u128::from(work.shared_bytes));
+        (work, l1_demand)
+    };
+
+    for group in [1u32, 2u32] {
+        let (base, base_l1) = run_scale_copy(group, 0, 128);
+        for (sbo, per_cta) in [(128u32, 512u64), (0u32, 128u64)] {
+            let (with2, with2_l1) = run_scale_copy(group, 2, sbo);
+            let expected_delta = 2 * per_cta * u64::from(group);
+            assert_eq!(
+                with2.shared_bytes - base.shared_bytes,
+                expected_delta,
+                "cta_group::{group} sbo={sbo}: 2 x tcgen05.cp must add {expected_delta} shared bytes"
+            );
+            assert_eq!(with2_l1 - base_l1, u128::from(expected_delta));
+        }
+    }
+
+    // Partial & fully-OOB TMA store and write-only TMA reduce (`NV.Async.storeCopy` + `NV.Bounds.Ptx`).
+    let run_tma_store_or_reduce = |is_reduce: bool, coord_y: i32| -> EmittedWork {
+        let mut abi = FormalKernelAbi {
+            arg_specs: Vec::new(),
+            param_roles: vec![FormalParamRole::TmaOutput(0), FormalParamRole::DeviceRet(0)],
+            zeroed_ret_indices: if is_reduce { vec![0] } else { Vec::new() },
+            tma_expectations: vec![
+                crate::codegen::abi::derive_expected_tma_spec_with_dtype(
+                    0, 2, 16, 16, crate::codegen::tma::TmaDataType::Float32, SwizzleMode::None,
+                )
+                .unwrap(),
+            ],
+            ..row_of_floats(1)
+        };
+        abi.ret_specs[0] = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::F32),
+            rank: Some(2),
+            dims: [DimConstraint::Fixed(16), DimConstraint::Fixed(16), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+            same_dtype_as_arg: None,
+        };
+        let op = if is_reduce {
+            "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group"
+        } else {
+            "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group"
+        };
+        let kernel = tma_test_kernel(
+            if is_reduce { "tma_reduce_clip" } else { "tma_store_clip" },
+            format!(
+                "mov.u64 %rd_map, tmap; cvta.param.u64 %rd_map, %rd_map;
+                     mov.u32 %r0, %tid.x; mov.u32 %r_x, 0; mov.u32 %r_y, {coord_y};
+                     mov.u32 %r_src, 128; shl.b32 %r_off, %r0, 3; add.u32 %r_at, %r_src, %r_off;
+                     mov.f32 %f0, 0f00000000;
+                     st.shared.f32 [%r_at], %f0; st.shared.f32 [%r_at + 4], %f0;
+                     fence.proxy.async.shared::cta; bar.sync 0;
+                     setp.eq.u32 %p0, %r0, 0; @!%p0 bra L_END;
+                     {op} [%rd_map, {{%r_x, %r_y}}], [%r_src];
+                     cp.async.bulk.commit_group; cp.async.bulk.wait_group.read 0;
+                     L_END: bar.sync 0; ret;"
+            ),
+        );
+        let mat = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [16, 16, 1, 1, 1] };
+        emitted_work((&kernel, 0), &abi, TargetSm::Sm90a, (&[], &[mat]), &[])
+            .unwrap_or_else(|e| panic!("is_reduce={is_reduce} coord_y={coord_y}: {e}"))
+    };
+    // Full 16x16 f32 box = 1024 B; coord_y=8 clips to 8x16 = 512 B; coord_y=16 is fully OOB = 0 B.
+    for is_reduce in [false, true] {
+        let full = run_tma_store_or_reduce(is_reduce, 0);
+        let half = run_tma_store_or_reduce(is_reduce, 8);
+        let oob = run_tma_store_or_reduce(is_reduce, 16);
+        assert_eq!(full.read_bytes, 0, "TMA store/reduce must be write-only");
+        assert_eq!(full.write_bytes, 1024);
+        assert_eq!(half.write_bytes, 512);
+        assert_eq!(oob.write_bytes, 0);
+        assert_eq!(full.shared_bytes - oob.shared_bytes, 1024);
+        assert_eq!(half.shared_bytes - oob.shared_bytes, 512);
+    }
+
+    // 2-CTA multicast TMA load charges full `2 * box_bytes` even when OOB (`NV.Async.loadCopy`).
+    let run_mcast_load = |coord_y: i32| -> EmittedWork {
+        let mut abi = FormalKernelAbi {
+            required_cluster: [2, 1, 1],
+            param_roles: vec![FormalParamRole::TmaInput(0), FormalParamRole::DeviceRet(0)],
+            tma_expectations: vec![
+                crate::codegen::abi::derive_expected_tma_spec(0, 2, 16, 16, MmaDType::Bf16, SwizzleMode::None)
+                    .unwrap(),
+            ],
+            ..row_of_floats(2)
+        };
+        abi.arg_specs[0] = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::Bf16),
+            rank: Some(2),
+            dims: [DimConstraint::Fixed(16), DimConstraint::Fixed(16), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+            same_dtype_as_arg: None,
+        };
+        let kernel = tma_test_kernel(
+            "tma_mcast_load_oob",
+            format!(
+                "ld.param.u64 %rd0, [out]; mov.u64 %rd_map, tmap; cvta.param.u64 %rd_map, %rd_map;
+                     mov.u32 %r0, %tid.x; mov.u32 %r_cta, %ctaid.x; mov.u32 %r_bar, 0;
+                     mov.u32 %r_dst, 128; mov.u32 %r_x, 0; mov.u32 %r_y, {coord_y};
+                     mov.f32 %f0, 0f00000000; setp.eq.u32 %p0, %r0, 0;
+                     @!%p0 bra L_INIT;
+                     mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                     fence.proxy.async.shared::cta; fence.mbarrier_init.release.cluster;
+                     L_INIT: barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;
+                     @!%p0 bra L_WAIT;
+                     mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], 512;
+                     setp.eq.u32 %p_ldr, %r_cta, 0; @!%p_ldr bra L_WAIT;
+                     mov.u16 %rh_mask, 3;
+                     cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster [%r_dst], [%rd_map, {{%r_x, %r_y}}], [%r_bar], %rh_mask;
+                     L_WAIT: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar], 0;
+                     @!%p1 bra L_WAIT;
+                     barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;
+                     mad.lo.u32 %r_idx, %r_cta, 128, %r0; mul.wide.u32 %rd1, %r_idx, 4;
+                     add.u64 %rd1, %rd0, %rd1; st.global.f32 [%rd1], %f0; ret;"
+            ),
+        );
+        let mat = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [16, 16, 1, 1, 1] };
+        let out = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [256, 1, 1, 1, 1] };
+        emitted_work((&kernel, 0), &abi, TargetSm::Sm90a, (&[mat], &[out]), &[])
+            .unwrap_or_else(|e| panic!("mcast coord_y={coord_y}: {e}"))
+    };
+    let mcast_full = run_mcast_load(0);
+    let mcast_oob = run_mcast_load(16);
+    assert_eq!(mcast_full.read_bytes, 512);
+    assert_eq!(mcast_oob.read_bytes, 0);
+    assert_eq!(mcast_full.shared_bytes, mcast_oob.shared_bytes, "OOB multicast TMA load still zero-fills both CTAs");
+    assert!(mcast_full.shared_bytes >= 1024, "2-CTA multicast of 512 B box must charge >= 1024 shared bytes");
+}
+
+/// A commit arrives once the products that its own thread issued are done, and says nothing of another lane's.
+#[test]
+fn a_commit_is_for_the_products_of_its_own_lane() {
+    let kernel = |issues: u32, commits: u32| {
+        handwritten_for(TargetSm::Sm100a, 1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 8;
+                 mov.u32 %r5, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, {issues};
+                 setp.eq.u32 %p1, %r0, {commits};
+                 setp.lt.u32 %p2, %r0, 32;
+                 shl.b32 %r3, %r0, 2;
+                 st.shared.u32 [%r3 + 1024], %r0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @!%p2 bra L_READY;
+                 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r2], 32;
+                 tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+                 L_READY: fence.proxy.async.shared::cta;
+                 tcgen05.fence::before_thread_sync;
+                 bar.sync 0;
+                 tcgen05.fence::after_thread_sync;
+                 ld.shared.u32 %r4, [%r2];
+                 mov.u64 %rd2, 64;
+                 @!%p2 bra L_DONE;
+                 @%p0 tcgen05.cp.cta_group::1.32x128b.warpx4 [%r4], %rd2;
+                 @%p1 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 @!%p3 bra L_POLL;
+                 tcgen05.fence::before_thread_sync;
+                 bar.warp.sync %r5;
+                 tcgen05.fence::after_thread_sync;
+                 tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r4, 32;
+                 L_DONE: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    for lane in [0, 5] {
+        assert_eq!(kernel(lane, lane), Ok(()));
+    }
+    for (issues, commits) in [(0, 1), (1, 0)] {
+        let why = kernel(issues, commits).expect_err("the commit is not of the lane that copied");
+        assert!(why.contains(&format!("lane {commits} commits")), "{why}");
+    }
+}
+
+/// Before an arrival in the next phase, a wait has to have seen this one end, by the arriving thread or by one that
+/// it has synchronized with since.
+#[test]
+fn a_wait_sees_each_phase_end_before_the_next_arrival() {
+    let kernel = |count: u32, arrive: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 bar.sync 0;
+                 {arrive}
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    const ARRIVE: &str = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+    const WAIT: &str = "L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 0;
+                            @!%p1 bra L_POLL;";
+    assert_eq!(kernel(128, &format!("{ARRIVE} {WAIT} {ARRIVE}")), Ok(()));
+    // One thread waits, and the others know of that.
+    let one_waits = format!("{ARRIVE} setp.ne.u32 %p2, %r0, 0; @%p2 bra L_ON; {WAIT} L_ON: bar.sync 0; {ARRIVE}");
+    assert_eq!(kernel(128, &one_waits), Ok(()));
+    for unseen in [
+        kernel(128, &format!("{ARRIVE} {ARRIVE}")),
+        kernel(128, &format!("{ARRIVE} bar.sync 0; {ARRIVE}")),
+        kernel(1, &format!("@%p0 {ARRIVE} @%p0 {ARRIVE}")),
+    ] {
+        let why = unseen.expect_err("nobody has seen the first phase end");
+        assert!(why.contains("before a wait has seen phase 1 end"), "{why}");
+    }
+}
+
+/// Bytes that come after one lane polled may come before another lane of its warp does, and then end the phase that
+/// one is still to see.
+#[test]
+fn bytes_come_after_the_polls_of_their_own_thread() {
+    let kernel = |late: u32| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, {late};
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @%p0 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @%p0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r1], 16;
+                 @%p1 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 @%p0 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r1+16], [%r1];
+                 @%p0 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p4, [%r1], 1;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel(0), Ok(()));
+    let missed = kernel(1).expect_err("thread 1 may poll after the phase ended");
+    assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
+}
+
+/// Lanes that read in turn fence in turn, and each its own reads.
+#[test]
+fn a_lane_with_nothing_to_fence_holds_no_other_back() {
+    let kernel = |fence: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 16;
+                 mov.u32 %r3, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.gt.u32 %p1, %r0, 31;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 @%p0 st.shared.u32 [%r1], %r0;
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @%p1 bra L_JOIN;
+                 @!%p0 bra L_OTHERS;
+                 ld.shared.u32 %r4, [%r1];
+                 fence.proxy.async.shared::cta;
+                 bra L_READ;
+                 L_OTHERS: ld.shared.u32 %r4, [%r1];
+                 {fence}
+                 L_READ: bar.warp.sync %r3;
+                 @!%p0 bra L_JOIN;
+                 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r1], [%r2];
+                 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r2], 16;
+                 L_BYTES: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r2], 0;
+                 @!%p2 bra L_BYTES;
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel("fence.proxy.async.shared::cta;"), Ok(()));
+    let race = kernel("").expect_err("31 lanes read without a fence");
+    assert!(race.contains("fence.proxy.async"), "{race}");
+}
+
+/// Whoever waits for bytes knows what came before they were asked for, and not what came after.
+#[test]
+fn bytes_tell_nothing_of_what_followed_their_request() {
+    const REQUEST: &str = "clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r3], [%r2];";
+    const POLL: &str = "L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0; @!%p2 bra L_POLL;";
+    let kernel = |first: &str, then: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 8;
+                 mov.u32 %r3, 16;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r2], 16;
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @!%p0 bra L_OTHER;
+                 {first}
+                 {then}
+                 bra L_JOIN;
+                 L_OTHER: @!%p1 bra L_JOIN;
+                 L_BYTES: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r2], 0;
+                 @!%p2 bra L_BYTES;
+                 L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_FIRST;
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel(POLL, REQUEST), Ok(()));
+    let missed = kernel(REQUEST, POLL).expect_err("thread 0 may poll after thread 32 ended the next phase");
+    assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
+}
+
+/// Whoever waits for one lane learns of no wait of the other lanes.
+#[test]
+fn a_lane_tells_nothing_of_what_others_wait_for() {
+    let kernel = |before: &str, between: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 8;
+                 mov.u32 %r3, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 setp.gt.u32 %p3, %r0, 31;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+16], 1;
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+16];
+                 bar.sync 0;
+                 @%p3 bra L_OTHER;
+                 {before}
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 L_POLLED: {between}
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r2];
+                 bra L_JOIN;
+                 L_OTHER: @!%p1 bra L_JOIN;
+                 L_SECOND: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r2], 0;
+                 @!%p2 bra L_SECOND;
+                 L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_FIRST;
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel("", "bar.warp.sync %r3;"), Ok(()));
+    // The others wait for something else, so what thread 0 tells of itself is all there is to know.
+    let elsewhere = "@%p0 bra L_POLL;
+                         L_ELSE: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1+16], 0;
+                         @!%p2 bra L_ELSE;
+                         bra L_POLLED;";
+    assert_eq!(kernel(elsewhere, ""), Ok(()));
+    let missed = kernel("", "").expect_err("31 lanes may poll after thread 32 ended the next phase");
+    assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
+}
+
+/// What a lane fenced is no news to another lane, or to whoever waits for that one, until the warp meets.
+#[test]
+fn a_fence_counts_for_others_once_the_warp_met() {
+    let kernel = |between: &str, arrives: u32, asks: u32| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 8;
+                 mov.u32 %r3, 16;
+                 mov.u32 %r4, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 1;
+                 setp.eq.u32 %p2, %r0, {asks};
+                 setp.eq.u32 %p4, %r0, {arrives};
+                 setp.eq.u32 %p5, %r0, 2;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @%p1 st.shared.u32 [%r3], %r0;
+                 @%p5 st.shared.u32 [%r3+16], %r0;
+                 {between}
+                 @%p4 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @!%p2 bra L_JOIN;
+                 L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 @!%p3 bra L_FIRST;
+                 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r3], [%r2];
+                 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r2], 16;
+                 L_BYTES: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r2], 0;
+                 @!%p3 bra L_BYTES;
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    let fence = "@%p1 fence.proxy.async.shared::cta;";
+    assert_eq!(kernel(&format!("{fence} bar.warp.sync %r4;"), 0, 32), Ok(()));
+    // Thread 1 can tell of its own fence, in its own warp too.
+    assert_eq!(kernel(fence, 1, 32), Ok(()));
+    assert_eq!(kernel(fence, 1, 0), Ok(()));
+    let late = format!("bar.warp.sync %r4; {fence}");
+    for (between, arrives, asks) in [(fence, 0, 32), (&late, 0, 32), (fence, 2, 32), (fence, 2, 0)] {
+        let race = kernel(between, arrives, asks).expect_err("nobody was told that thread 1 fenced");
+        assert!(race.contains("`@%p1 st.shared.u32 [%r3], %r0;`"), "{race}");
+    }
+}
+
+/// A lane that arrives does not speak for another lane of its warp that waits for the phase before.
+#[test]
+fn a_lane_that_arrives_may_leave_others_waiting() {
+    let kernel = |between: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.gt.u32 %p1, %r0, 31;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+8], 31;
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 bar.sync 0;
+                 @%p1 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 {between}
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel("bar.warp.sync %r2;"), Ok(()));
+    let told = "@!%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+8];
+                    @!%p0 bra L_JOIN;
+                    L_TOLD: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1+8], 0;
+                    @!%p2 bra L_TOLD;";
+    assert_eq!(kernel(told), Ok(()));
+    // That the others arrive somewhere is of no help while thread 0 does not wait for it.
+    for between in ["", "@!%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+8];"] {
+        let missed = kernel(between).expect_err("the other 31 may poll after the next phase ended");
+        assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
+    }
+}
+
+/// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
+/// of these adds to its descriptor.
+#[test]
+fn every_warp_of_a_group_is_compared_between_clusters() {
+    let kernel = |step: &str| {
+        let second = format!(
+            "mov.u32 %r5, %ctaid.x;
+                 {step}
+                 mul.lo.u32 %r6, %r6, %r5;
+                 cvt.u64.u32 %rd6, %r6;
+                 add.u64 %rd5, %rd2, %rd6;
+                 bar.sync 0;"
+        );
+        let fill = "mov.f32 %f9, 0f00000000; st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+        handwritten(2, wgmma_body(fill, "fence.proxy.async.shared::cta; bar.sync 0;", &second))
+    };
+    assert_eq!(kernel("mov.u32 %r6, 4;"), Ok(()));
+    assert!(kernel("shr.u32 %r6, %r0, 5;").is_err());
+}
+
+/// A sum into a result that nothing zeroed starts from what the cluster wrote there, all of it.
+#[test]
+fn a_reduction_starts_from_a_whole_float() {
+    let kernel = |before: &str| {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.f32 %f0, 0f3f800000;
+                 mov.f32 %f1, 0f00000000;
+                 mov.u16 %h0, 0;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 {before}
+                 red.global.add.f32 [%rd1], %f0;
+                 ret;"
+        ))
+    };
+    assert_eq!(kernel("st.global.f32 [%rd1], %f1;"), Ok(()));
+    assert_eq!(kernel("st.global.u16 [%rd1], %h0; st.global.u16 [%rd1+2], %h0;"), Ok(()));
+    for before in ["", "st.global.u16 [%rd1], %h0;", "st.global.u16 [%rd1+2], %h0;"] {
+        assert!(kernel(before).is_err_and(|why| why.contains("nothing zeroed")), "{before}");
+    }
+}
+
+#[test]
+fn generic_writes_reach_tensor_cores_only_through_a_proxy_fence() {
+    let store = "mov.f32 %f9, 0f00000000; st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+    let copy = "cp.async.cg.shared.global [%r3], [%rd1], 16;";
+    let (fence, bar) = ("fence.proxy.async.shared::cta;", "bar.sync 0;");
+    let finish = "cp.async.commit_group; cp.async.wait_group 0;";
+    assert_eq!(wgmma_over(store, &format!("{fence}{bar}")), Ok(()));
+    // The issuing warps fence only their own stores, and only after the barrier.
+    assert!(wgmma_over(store, &format!("{bar}{fence}")).is_err());
+    assert!(wgmma_over(store, bar).is_err());
+    assert!(wgmma_over(store, fence).is_err());
+    assert_eq!(wgmma_over(copy, &format!("{finish}{fence}{bar}")), Ok(()));
+    assert!(wgmma_over(copy, &format!("{finish}{bar}")).is_err());
+    assert!(wgmma_over(copy, &format!("{fence}{bar}")).is_err());
+    // The fence came before the copies it should publish had finished.
+    assert!(wgmma_over(copy, &format!("{fence}{finish}{bar}")).is_err());
+    // One elected lane fences for everyone.
+    let elected = format!("setp.ne.u32 %p1, %r0, 0; @%p1 bra L_SKIP; {fence} L_SKIP: {bar}");
+    assert!(wgmma_over(store, &elected).is_err());
+}
+
+/// The overlap rules `edit` makes the kernel break that it kept before.
+fn newly_broken(
+    generated: &GeneratedKernel,
+    target: TargetSm,
+    change: impl Fn(&mut Vec<PtxStmt>, &mut FormalKernelAbi),
+) -> Vec<OverlapRule> {
+    let rules = |edited: bool| -> Vec<OverlapRule> {
+        let mut kernel = generated.module.kernels[0].clone();
+        let mut abi = generated.formal_abi.clone();
+        let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
+        if edited {
+            change(&mut stmts, &mut abi);
+        }
+        kernel.body = stmts.into();
+        let audited = audit_protocol(&kernel, &abi, facts(target), generated.turns).expect("a synchronized kernel");
+        audited.defects.into_iter().map(|defect| defect.rule).collect()
+    };
+    let before = rules(false);
+    rules(true).into_iter().filter(|rule| !before.contains(rule)).collect()
+}
+
+fn insert(stmts: &mut Vec<PtxStmt>, at: usize, text: &str) {
+    let parsed = parse_ptx_body(&[text]).expect("a legal insertion");
+    stmts.splice(at..at, parsed);
+}
+
+fn label(stmts: &[PtxStmt], name: &str) -> usize {
+    let wanted = PtxStmt::Label(name.into());
+    stmts.iter().position(|stmt| *stmt == wanted).expect("the label")
+}
+
+#[test]
+fn a_ring_that_waits_for_each_load_is_serial() {
+    for target in [TargetSm::Sm80, TargetSm::Sm89] {
+        let broken = newly_broken(&gemm(target, 1), target, |stmts, _| {
+            for stmt in stmts.iter_mut() {
+                if let Some(PtxInst::CpAsyncWait { pending }) = inst_mut(stmt) {
+                    *pending = 0;
+                }
+            }
+        });
+        assert!(broken.contains(&OverlapRule::LoadsInFlight), "{target:?}: {broken:?}");
+    }
+
+    // A pair held over from outside the loop cannot supply overlap
+    // for the other two words, which arrive one at a time every turn.
+    for (together, hoisted, pad_from) in [
+        (true, false, None), (false, false, None), (false, true, None),
+        (false, false, Some(0)), (false, false, Some(1)),
+    ] {
+        let setup = if hoisted {
+            "ld.global.v2.f32 {%f4,%f5}, [%rd1];
+                 ld.global.v2.f32 {%f6,%f7}, [%rd1+8];
+                 cvt.rn.bf16x2.f32 %r8, %f5, %f4;
+                 cvt.rn.bf16x2.f32 %r9, %f7, %f6;"
+        } else { "" };
+        let mut tile = String::new();
+        for offset in [0, 16, 32, 48] {
+            let first = "ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd1];";
+            let next = "ld.global.v4.f32 {%f8,%f9,%f10,%f11}, [%rd1+16];";
+            let pack = "cvt.rn.bf16x2.f32 %r8, %f5, %f4;
+                            cvt.rn.bf16x2.f32 %r9, %f7, %f6;";
+            if hoisted {
+                tile += "ld.global.v2.f32 {%f8,%f9}, [%rd1+16];
+                             cvt.rn.bf16x2.f32 %r10, %f9, %f8;
+                             ld.global.v2.f32 {%f10,%f11}, [%rd1+24];";
+            } else {
+                let (a, b) = if together { (next, pack) } else { (pack, next) };
+                tile += &format!("{first} {a} {b} cvt.rn.bf16x2.f32 %r10, %f9, %f8;");
+            }
+            tile += "cvt.rn.bf16x2.f32 %r11, %f11, %f10;";
+            if let Some(turn) = pad_from {
+                tile += "mov.u32 %r6, %laneid; setp.eq.u32 %p6, %r6, 0;";
+                tile += &format!("setp.ge.u32 %p5, %r7, {turn}; and.pred %p6, %p6, %p5;");
+                for reg in 8..12 {
+                    tile += &format!("@%p6 mov.b32 %r{reg}, 0;");
+                }
+            }
+            tile += &format!("st.shared.v4.b32 [%r1+{offset}], {{%r8,%r9,%r10,%r11}};\n");
+        }
+        let code = wgmma_tiles(setup, &tile, "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2);
+        let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+        let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
+        assert_eq!(serial, !together);
+        assert!(!result.defects.iter().any(|d| d.rule == OverlapRule::LiveBuffers));
+    }
+}
+
+fn split_ring_gemm(target_sm: TargetSm) -> GeneratedKernel {
+    use crate::codegen::gemm::{BatchedGemmSpec, GemmEpilogue, GemmOutputDType, emit_batched_gemm_ptx};
+    emit_batched_gemm_ptx(BatchedGemmSpec {
+        target_sm,
+        dtype: MmaDType::Bf16,
+        output_dtype: GemmOutputDType::F32,
+        epilogue: GemmEpilogue::Plain,
+        batch: 1,
+        b_batch: 0,
+        m: 128,
+        n: 64,
+        k: 128,
+        a_km: false,
+        b_kn: false,
+        accumulate: false,
+        uses_pdl: false,
+        accurate: false,
+        deterministic: false,
+    })
+    .expect("legal split-ring Blackwell GEMM")
+}
+
+#[test]
+fn a_recurrent_sum_is_not_a_serial_tile_copy() {
+    // Read and pack the same vectors. Only moves and conversions
+    // transport the input payload. The sum stores its evolving state.
+    let mut cases = vec![
+        ("mov.f32 %f6, %f4; mov.f32 %f7, %f5;", true),
+        ("add.f32 %f6, %f6, %f4; add.f32 %f7, %f7, %f5;", false),
+        ("mov.f32 %f6, %f4; ex2.approx.f32 %f7, %f5;", true),
+    ];
+    let pair = "ex2.approx.f32 %f7, %f5; cvt.rn.bf16x2.f32 %r12, %f7, %f4;";
+    let raw = format!("{pair} shl.b32 %r6, %r12, 16; mov.b32 %f6, %r6; mov.f32 %f7, %f6;");
+    let computed = format!("{pair} and.b32 %r6, %r12, 0xffff0000; mov.b32 %f6, %r6; mov.f32 %f7, %f6;");
+    let low = format!("{pair} mov.b32 {{%h1,%h2}}, %r12; cvt.f32.bf16 %f6, %h1; mov.f32 %f7, %f6;");
+    let high = format!("{pair} mov.b32 {{%h1,%h2}}, %r12; cvt.f32.bf16 %f6, %h2; mov.f32 %f7, %f6;");
+    cases.extend([(&raw[..], true), (&computed[..], false), (&low[..], true), (&high[..], false)]);
+    for (operation, copies) in cases {
+        let mut tile = String::new();
+        for offset in [0, 16, 32, 48] {
+            for part in 0..4 {
+                tile += &format!("ld.global.v2.f32 {{%f4,%f5}}, [%rd1+{}];", 8 * part);
+                tile += operation;
+                tile += &format!("cvt.rn.bf16x2.f32 %r{}, %f7, %f6;", 8 + part);
+            }
+            tile += &format!("st.shared.v4.b32 [%r1+{offset}], {{%r8,%r9,%r10,%r11}};\n");
+        }
+        let code = wgmma_tiles(
+            "mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;", &tile,
+            "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2,
+        );
+        let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+        let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
+        assert_eq!(serial, copies, "{operation}");
+    }
+
+    let mut wide = String::new();
+    for offset in (0..64).step_by(8) {
+        wide += &format!(
+            "ld.global.u64 %rd6, [%rd1]; mov.u64 %rd7, %rd6;
+                 shl.b64 %rd8, %rd7, 32; and.b64 %rd9, %rd8, 0xffffffff00000000;
+                 shr.u64 %rd10, %rd9, 32; st.shared.u64 [%r1+{offset}], %rd10;"
+        );
+    }
+    let code = wgmma_tiles("", &wide, "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2);
+    let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+    assert!(result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight));
+}
+
+#[test]
+fn a_product_may_not_wait_for_products_it_does_not_need() {
+    let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
+        // Wait for each product right after issuing it.
+        let commit = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
+        insert(
+            stmts,
+            commit + 1,
+            "@%p_ring_last bra L_MUTANT_NEXT;
+                 L_MUTANT_WAIT:
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_mma_bar], %r_par;
+                 @!%p_wait bra L_MUTANT_WAIT;
+                 L_MUTANT_NEXT:",
+        );
+    });
+    assert_eq!(broken, [OverlapRule::NeededWaits]);
+}
+
+/// Copies, scores and values of key tiles in flight together (`emit_attention_ptx`).
+fn prefill_attention(target_sm: TargetSm) -> GeneratedKernel {
+    let is_blackwell = target_sm == TargetSm::Sm100a;
+    let spec = AttentionCodegenSpec {
+        symbol: format!("rime_protocol_attn_{target_sm:?}").to_lowercase(),
+        target_sm,
+        direction: AttentionDirection::Forward,
+        dtype: MmaDType::Bf16,
+        block_q: if is_blackwell { 128 } else { 64 },
+        block_kv: 64,
+        head_dim: 64,
+        value_dim: 64,
+        stages: if is_blackwell { 3 } else { 2 },
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: false,
+        mask: AttentionMask::Causal,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: if is_blackwell { SwizzleMode::B128 } else { SwizzleMode::None },
+        surface: AttentionSurface::default(),
+        kv_splits: 1,
+        packed_heads: 1,
+    };
+    emit_attention_ptx(&spec).expect("a legal attention kernel")
+}
+
+#[test]
+fn dependent_products_of_different_tiles_overlap() {
+    let ampere = prefill_attention(TargetSm::Sm80);
+    assert!(ampere.known_defects.is_empty());
+    let broken = newly_broken(&ampere, TargetSm::Sm80, |stmts, _| {
+        for stmt in stmts.iter_mut() {
+            if let Some(PtxInst::CpAsyncWait { pending }) = inst_mut(stmt) {
+                *pending = 0;
+            }
+        }
+    });
+    assert!(broken.contains(&OverlapRule::LoadsInFlight), "{broken:?}");
+
+    let target = TargetSm::Sm100a;
+    let clean = prefill_attention(target);
+    assert!(clean.known_defects.is_empty());
+    let broken = newly_broken(&clean, target, |stmts, _| {
+        // Wait for the values of a tile (`o_full`) before the scores of the next are multiplied.
+        let mma_loop = label(stmts, "L_MMA_LOOP");
+        let values = (mma_loop..stmts.len())
+            .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Tcgen05Commit { .. })))
+            .expect("PV commit in MMA loop");
+        insert(
+            stmts,
+            values + 1,
+            "L_MUTANT_WAIT:
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_b;
+                 @!%p_wait bra L_MUTANT_WAIT;",
+        );
+    });
+    assert_eq!(broken, [OverlapRule::NeededWaits]);
+}
+
+#[test]
+fn buffers_nothing_uses_are_reported() {
+    let hopper = gemm(TargetSm::Sm90a, 1);
+    let stage = 128 * 64 * 2 + 64 * 64 * 2;
+    let broken = newly_broken(&hopper, TargetSm::Sm90a, |_, abi| abi.smem_bytes += stage);
+    assert_eq!(broken, [OverlapRule::LiveBuffers]);
+    let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
+        for stmt in stmts.iter_mut() {
+            if let Some(
+                PtxInst::Tcgen05Alloc { columns, .. } | PtxInst::Tcgen05Dealloc { columns, .. },
+            ) = inst_mut(stmt)
+            {
+                *columns *= 2;
+            }
+        }
+    });
+    assert_eq!(broken, [OverlapRule::LiveBuffers]);
+}
+
+#[test]
+fn stores_that_hold_tensor_memory_are_reported() {
+    let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
+        // Free tensor memory at the very end instead of after the last load from it.
+        let freed = label(stmts, "L_TMEM_FREED");
+        let fence = |i: &usize| {
+            matches!(inst(&stmts[*i]), Some(PtxInst::Tcgen05Fence { after_sync: false }))
+        };
+        let start = (0..freed).rev().find(fence).expect("the fence before the release");
+        let free: Vec<PtxStmt> = stmts.drain(start..=freed).collect();
+        let end = stmts.len() - 1;
+        stmts.splice(end..end, free);
+    });
+    assert_eq!(broken, [OverlapRule::ReleaseBeforeStore]);
+}
+
+#[test]
+fn unknown_statements_never_reach_a_kernel() {
+    for stmt in [
+        "membar.cta;",
+        "mbarrier.try_wait.parity.relaxed.cta.shared::cta.b64 %p0, [%r0], 0;",
+        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r0], [%rd0, {0, 0}], [%r1];",
+        "add.u32 %r0, %r1;",
+        "ld.shared.v4.f32 {%f0, %f1}, [%r0];",
+        "bar.sync 0",
+    ] {
+        assert!(parse_ptx_body(&[stmt]).is_err(), "{stmt}");
+    }
+}
+
+#[test]
+fn tma_store_rejects_readonly_input_map_and_rank_mismatch() {
+    let facts = facts(TargetSm::Sm90a);
+    let spec = crate::codegen::gemm::Stage4GemmSpec {
+        target_sm: TargetSm::Sm90a,
+        req: crate::codegen::gemm::GemmPlanRequest {
+            kind: crate::codegen::gemm::GemmKernelKind::Dense,
+            dtype: MmaDType::Bf16,
+            output_dtype: crate::codegen::gemm::GemmOutputDType::Bf16,
+            epilogue: crate::codegen::gemm::GemmEpilogue::Plain,
+            scale_mode: crate::codegen::gemm::GemmScaleMode::None,
+            gather_mode: crate::codegen::gemm::GemmGatherMode::None,
+            m: 128,
+            n: 128,
+            k: 64,
+            groups: 1,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_stages: 0,
+            requested_splits: 0,
+        },
+        b_kn: false,
+        b_parts: 1,
+        epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+        input_tiled_scales: false,
+        round_pre_act: false,
+    };
+    let kernel = crate::codegen::gemm::emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+
+    // 1. Retargeting a TMA store to read-only input `tmap_a` MUST fail audit.
+    let base_stmts = kernel.module.kernels[0].body.stmts().expect("typed body");
+    let input_map = base_stmts
+        .iter()
+        .find_map(|stmt| match inst(stmt) {
+            Some(PtxInst::TmaLoad { map, .. }) => Some(map.clone()),
+            _ => None,
+        })
+        .expect("expected TmaLoad in Hopper dense kernel");
+    let mut stmts_in = base_stmts.to_vec();
+    let mut patched = false;
+    for stmt in &mut stmts_in {
+        if let Some(PtxInst::TmaStore { map, .. }) = inst_mut(stmt) {
+            *map = input_map.clone();
+            patched = true;
+        }
+    }
+    assert!(patched, "expected TmaStore in Hopper dense TMA-epilogue kernel");
+    let mut k_in = kernel.module.kernels[0].clone();
+    k_in.body = stmts_in.into();
+    let err_in = audit_protocol(&k_in, &kernel.formal_abi, facts, kernel.turns)
+        .expect_err("TMA store targeting ReadOnlyInput tmap_a must be rejected");
+    assert!(err_in.contains("read-only input"), "unexpected error: {err_in}");
+
+    // 2. Mismatched coordinate rank (3 coords on 2D TmaOutput) MUST fail audit.
+    let mut stmts_rank = base_stmts.to_vec();
+    for stmt in &mut stmts_rank {
+        if let Some(PtxInst::TmaStore { coords, .. }) = inst_mut(stmt) {
+            let extra = coords[0].clone();
+            coords.push(extra);
+        }
+    }
+    let mut k_rank = kernel.module.kernels[0].clone();
+    k_rank.body = stmts_rank.into();
+    let err_rank = audit_protocol(&k_rank, &kernel.formal_abi, facts, kernel.turns)
+        .expect_err("TMA store with mismatched coordinate rank must be rejected");
+    assert!(err_rank.contains("coordinate rank"), "unexpected error: {err_rank}");
+}
+
+#[test]
+fn tma_reduce_requires_writable_initialized_f32_output_map() {
+    use crate::codegen::attention::{
+        AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionSurface, emit_attention_ptx,
+    };
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+    let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+        symbol: "tma_reduce_check".into(),
+        target_sm: TargetSm::Sm90a,
+        direction: AttentionDirection::BackwardDkvDq,
+        dtype: MmaDType::Bf16,
+        block_q: 64,
+        block_kv: 64,
+        head_dim: 64,
+        value_dim: 64,
+        stages: 2,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: false,
+        mask: AttentionMask::Causal,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: SwizzleMode::B128,
+        surface: AttentionSurface::default(),
+        kv_splits: 1,
+        packed_heads: 1,
+    })
+    .expect("Hopper attention backward emits");
+    let ptx_kernel = &kernel.module.kernels[0];
+    let dq_idx = kernel
+        .formal_abi
+        .param_roles
+        .iter()
+        .position(|role| matches!(role, FormalParamRole::TmaOutput(0)))
+        .expect("tmap_dq output binding");
+    // 1. Swapping tmap_dq to a read-only TmaInput (arg 7 = donated F32 dQ) must fail audit_protocol.
+    let mut wrong_dir = kernel.formal_abi.clone();
+    let donated_arg = wrong_dir.allowed_aliases.iter().find(|a| a.ret_index == 0).unwrap().arg_index;
+    wrong_dir.param_roles[dq_idx] = FormalParamRole::TmaInput(donated_arg);
+    assert!(
+        audit_protocol(ptx_kernel, &wrong_dir, facts, kernel.turns).is_err(),
+        "read-only TmaInput must be refused for TMA reduce"
+    );
+    // 2. Dropping the alias / zeroing so output 0 is uninitialized must fail audit_protocol.
+    let mut uninit = kernel.formal_abi.clone();
+    uninit.allowed_aliases.clear();
+    uninit.zeroed_ret_indices.clear();
+    assert!(
+        audit_protocol(ptx_kernel, &uninit, facts, kernel.turns).is_err(),
+        "uninitialized TmaOutput must be refused for TMA reduce"
+    );
+    // 3. Changing tmap_dq's expected TMA data_type from Float32 to Uint32 must fail audit_protocol.
+    let mut wrong_dtype = kernel.formal_abi.clone();
+    let dq_exp = wrong_dtype
+        .tma_expectations
+        .iter_mut()
+        .find(|exp| usize::from(exp.param_index) == dq_idx)
+        .expect("tmap_dq expectation");
+    dq_exp.data_type = crate::codegen::tma::TmaDataType::Uint32;
+    assert!(
+        audit_protocol(ptx_kernel, &wrong_dtype, facts, kernel.turns).is_err(),
+        "non-Float32 TmaOutput must be refused for FP32 TMA reduce"
+    );
+}
+
+#[test]
+fn gathered_band_scratch_rejects_wrong_width_and_divisor() {
+    use crate::codegen::abi::dtype_bit;
+    use crate::codegen::attention::{
+        AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias,
+        emit_attention_ptx,
+    };
+    use crate::codegen::tma::BufferDType;
+
+    let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+        symbol: "band_scratch_guard".into(),
+        target_sm: TargetSm::Sm90a,
+        direction: AttentionDirection::BackwardDkvDq,
+        dtype: MmaDType::Bf16,
+        block_q: 64,
+        block_kv: 64,
+        head_dim: 64,
+        value_dim: 64,
+        stages: 2,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: false,
+        mask: AttentionMask::Full,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: SwizzleMode::B128,
+        surface: AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            heads: 4,
+            bias: Some(Bias::Band { width: 48, rows: false, heads: true, queries: false, origin_rows: false, bf16: false }),
+            bias_grads: true,
+            deterministic: true,
+            ..AttentionSurface::default()
+        },
+        kv_splits: 1,
+        packed_heads: 1,
+    })
+    .expect("deterministic query-shared band backward emits");
+    let abi = &kernel.formal_abi;
+    let scratch = &abi.scratch_specs[0];
+    assert!(grows_with_operands(scratch, abi), "valid gathered band scratch must qualify");
+
+    // 1. Wrong Fixed width matching an unrelated non-F32 dim (head_dim = 64 -> 256 B) must be rejected.
+    let mut bad_width = *scratch;
+    bad_width.size_factors[0] = ScratchFactor::Fixed(4 * 64);
+    assert!(!grows_with_operands(&bad_width, abi), "unrelated Fixed(4 * head_dim) must not qualify");
+
+    // 2. Wrong CeilDivArgDim divisor mismatching grid_rules[0] (div = 32 vs block_kv = 64) must be rejected.
+    let mut bad_div = *scratch;
+    bad_div.size_factors[3] = ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div: 32 };
+    assert!(!grows_with_operands(&bad_div, abi), "mismatched CeilDivArgDim divisor must not qualify");
+
+    // 3. Non-F32 band operand or non-query-shared (dims[2] != Fixed(1)) must be rejected.
+    let band_arg = abi
+        .arg_specs
+        .iter()
+        .position(|a| {
+            a.dtype_mask == dtype_bit(BufferDType::F32)
+                && a.rank == Some(4)
+                && a.dims[2] == DimConstraint::Fixed(1)
+                && a.dims[3] == DimConstraint::Fixed(48)
+        })
+        .expect("band operand");
+    let mut non_f32 = abi.clone();
+    non_f32.arg_specs[band_arg].dtype_mask = dtype_bit(BufferDType::Bf16);
+    assert!(!grows_with_operands(scratch, &non_f32), "non-F32 band operand must not qualify");
+
+    let mut per_query = abi.clone();
+    per_query.arg_specs[band_arg].dims[2] = DimConstraint::AnyPos;
+    assert!(!grows_with_operands(scratch, &per_query), "per-query band operand must not qualify");
+
+    // 4. Dropping Hq (`size_factors[2] = One`) on rank-4 BSHD or replacing Q's batch with the band's singleton axis must be rejected.
+    let mut dropped_hq = *scratch;
+    dropped_hq.size_factors[2] = ScratchFactor::One;
+    assert!(!grows_with_operands(&dropped_hq, abi), "dropping Hq on rank-4 BSHD must not qualify");
+
+    let mut singleton_batch = *scratch;
+    singleton_batch.size_factors[1] = ScratchFactor::ArgDim { arg: band_arg as u8, dim: 0 };
+    assert!(!grows_with_operands(&singleton_batch, abi), "band singleton batch axis must not replace Q[0]");
+}
+
+#[test]
+fn predicated_tma_copy_is_refused() {
+    let broken = handwritten(
+        1,
+        "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @%p0 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r1], [%rd0, {0, 0}], [%r1];
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+            .into(),
+    )
+    .expect_err("per-instruction predicated TMA copy must be refused");
+    assert!(broken.contains("per-instruction predicate"), "{broken}");
+}
+
+#[test]
+fn elect_sync_requires_converged_warp() {
+    let ok = handwritten(
+        1,
+        "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, 32;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             @!%p0 bra L_SKIP;
+             st.shared.u32 [%r1], %r0;
+             L_SKIP: bar.sync 0;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+            .into(),
+    );
+    assert_eq!(ok, Ok(()));
+    let diverged = handwritten(
+        1,
+        "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             L_SKIP: mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+            .into(),
+    );
+    assert!(diverged.is_err(), "diverged warp reaching elect.sync must fail");
+    let varying_mask = handwritten(
+        1,
+        "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             selp.u32 %r1, 0xffffffff, 0, %p0;
+             elect.sync _|%p0, %r1;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+            .into(),
+    );
+    assert!(
+        varying_mask.is_err(),
+        "elect.sync with lane-varying member mask must fail"
+    );
+    // PTX ISA §9.7.15.15: `elect.sync` itself waits until all threads in `membermask` execute
+    // it, so a half-warp branch rejoining at an unpredicated full-mask `elect.sync` is legal.
+    let half_warp_rejoin = handwritten(
+        1,
+        "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, 16;
+             @!%p0 bra L_JOIN;
+             shl.b32 %r2, %r0, 2;
+             st.shared.u32 [%r2], %r0;
+             L_JOIN: setp.lt.u32 %p0, %r0, 32;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             @!%p0 bra L_SKIP;
+             st.shared.u32 [%r1 + 256], %r0;
+             L_SKIP: bar.sync 0;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+            .into(),
+    );
+    assert_eq!(half_warp_rejoin, Ok(()));
+    // Control: Hopper backward (`backward_of(Sm90a)`) passes `audit_protocol` cleanly with unpredicated
+    // `TmaReduceAdd`, `BulkCommit`, and `BulkWait` inside the elected `%p_done` block.
+    // Adding the already-true elected predicate `@%p_done` to any of those three instructions alone leaves
+    // runtime semantics unchanged, so rejection isolates `Program::lower`'s predicate ban.
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+    let (_, bwd) = backward_of(TargetSm::Sm90a);
+    let control = &bwd.module.kernels[0];
+    assert!(
+        audit_protocol(control, &bwd.formal_abi, facts, bwd.turns).is_ok(),
+        "Hopper backward control must pass audit_protocol"
+    );
+    let base_stmts = control.body.stmts().unwrap();
+    for (label, matches_op) in [
+        ("TmaReduceAdd", (|i: &PtxInst| matches!(i, PtxInst::TmaReduceAdd { .. })) as fn(&PtxInst) -> bool),
+        ("BulkCommit", |i| matches!(i, PtxInst::BulkCommit)),
+        ("BulkWait", |i| matches!(i, PtxInst::BulkWait { .. })),
+    ] {
+        let mut stmts = base_stmts.to_vec();
+        let pos = stmts
+            .iter()
+            .position(|s| matches!(s, PtxStmt::Op { guard: None, inst } if matches_op(inst)))
+            .unwrap_or_else(|| panic!("expected unpredicated {label} in Hopper backward"));
+        if let PtxStmt::Op { guard, .. } = &mut stmts[pos] {
+            *guard = Some(crate::codegen::inst::Guard {
+                pred: crate::codegen::inst::Reg::from("%p_done"),
+                negated: false,
+            });
+        }
+        let mut mutated = control.clone();
+        mutated.body = crate::codegen::inst::PtxBody::from(stmts);
+        let err = audit_protocol(&mutated, &bwd.formal_abi, facts, bwd.turns)
+            .unwrap_err();
+        assert!(
+            err.contains("per-instruction predicate"),
+            "per-instruction predicated {label} must be refused by Program::lower: {err}"
+        );
+    }
+}
+
+#[test]
+fn cluster_mbarrier_wait_scope_is_tracked_per_phase_and_tma_peers_splits_followers() {
+    let cluster_abi = FormalKernelAbi { required_cluster: [2, 1, 1], ..row_of_floats(2) };
+    let run_cluster = |body: String| {
+        audit_of(
+            TargetSm::Sm90a,
+            &[("in", PtxType::U64), ("out", PtxType::U64)],
+            &cluster_abi,
+            format!(
+                "ld.param.u64 %rd0, [out];
+                     mov.u32 %r0, %tid.x;
+                     mov.u32 %r_cta, %ctaid.x;
+                     mov.u32 %r_bar, 0;
+                     cvt.u64.u32 %rd_bar, %r_bar;
+                     xor.b32 %r_peer, %r_cta, 1;
+                     mov.f32 %f0, 0f00000000;
+                     setp.eq.u32 %p0, %r0, 0;
+                     {body}
+                     barrier.cluster.arrive.release.aligned;
+                     barrier.cluster.wait.acquire.aligned;
+                     mad.lo.u32 %r_idx, %r_cta, 128, %r0;
+                     mul.wide.u32 %rd1, %r_idx, 4;
+                     add.u64 %rd1, %rd0, %rd1;
+                     st.global.f32 [%rd1], %f0;
+                     ret;"
+            ),
+        )
+        .map(|_| ())
+    };
+    let two_phase = |p0_arr: &str, p0_scope: &str, p1_arr: &str, p1_scope: &str| {
+        run_cluster(format!(
+            "@!%p0 bra L_INIT;
+                 mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                 fence.mbarrier_init.release.cluster;
+                 L_INIT: barrier.cluster.arrive.release.aligned;
+                 barrier.cluster.wait.acquire.aligned;
+                 @!%p0 bra L_W0;
+                 {p0_arr}
+                 L_W0: mbarrier.try_wait.parity.acquire.{p0_scope}.shared::cta.b64 %p1, [%r_bar], 0;
+                 @!%p1 bra L_W0;
+                 barrier.cluster.arrive.release.aligned;
+                 barrier.cluster.wait.acquire.aligned;
+                 @!%p0 bra L_W1;
+                 {p1_arr}
+                 L_W1: mbarrier.try_wait.parity.acquire.{p1_scope}.shared::cta.b64 %p1, [%r_bar], 1;
+                 @!%p1 bra L_W1;"
+        ))
+    };
+    let local_cta = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];";
+    let local_cluster = "mapa.shared::cluster.u64 %rd_pbar, %rd_bar, %r_cta;\n\
+                             mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];";
+    let remote_cluster = "mapa.shared::cluster.u64 %rd_pbar, %rd_bar, %r_peer;\n\
+                              mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];";
+
+    // 1. Phase 0 local (.acquire.cta) -> Phase 1 remote (.acquire.cluster OK, .acquire.cta ERR).
+    assert_eq!(two_phase(local_cta, "cta", remote_cluster, "cluster"), Ok(()));
+    let bad_p1 = two_phase(local_cta, "cta", remote_cluster, "cta").unwrap_err();
+    assert!(bad_p1.contains(".acquire.cluster"), "remote phase 1 waited .cta must fail: {bad_p1}");
+
+    // 2. Phase 0 remote (.acquire.cluster) -> Phase 1 local arrival with stronger .release.cluster
+    //    onto own CTA (`cta == c`) waited .acquire.cta must pass (no cross-phase or local-release leak).
+    assert_eq!(two_phase(remote_cluster, "cluster", local_cluster, "cta"), Ok(()));
+
+    // 3. Late Phase-0 .acquire.cta wait by warp 1 AFTER Phase 1 already received an incomplete
+    //    remote arrival (`count = 2` on `bar2`), followed by Phase 1 completion & wait.
+    let late_phase0 = |p1_scope: &str| {
+        run_cluster(format!(
+            "mov.u32 %r_bar2, 8;
+                 mov.u32 %r_bar3, 16;
+                 cvt.u64.u32 %rd_bar2, %r_bar2;
+                 cvt.u64.u32 %rd_bar3, %r_bar3;
+                 @!%p0 bra L_INIT;
+                 mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                 mbarrier.init.shared::cta.b64 [%r_bar2], 2;
+                 mbarrier.init.shared::cta.b64 [%r_bar3], 1;
+                 fence.mbarrier_init.release.cluster;
+                 L_INIT: barrier.cluster.arrive.release.aligned;
+                 barrier.cluster.wait.acquire.aligned;
+                 setp.lt.u32 %p_a0, %r0, 2;
+                 @!%p_a0 bra L_A0;
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar2];
+                 L_A0: setp.lt.u32 %p_w0, %r0, 32;
+                 @!%p_w0 bra L_W1_GATE;
+                 L_W0_B2: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r_bar2], 0;
+                 @!%p1 bra L_W0_B2;
+                 @!%p0 bra L_JOIN;
+                 mapa.shared::cluster.u64 %rd_pbar, %rd_bar, %r_peer;
+                 mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];
+                 L_B0: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar], 0;
+                 @!%p1 bra L_B0;
+                 mapa.shared::cluster.u64 %rd_pbar, %rd_bar2, %r_peer;
+                 mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];
+                 mapa.shared::cluster.u64 %rd_pbar, %rd_bar3, %r_peer;
+                 mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];
+                 bra L_JOIN;
+                 L_W1_GATE: setp.lt.u32 %p_w1, %r0, 64;
+                 @!%p_w1 bra L_JOIN;
+                 L_B3: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar3], 0;
+                 @!%p1 bra L_B3;
+                 L_W1_B2: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r_bar2], 0;
+                 @!%p1 bra L_W1_B2;
+                 L_JOIN: bar.sync 0;
+                 @!%p0 bra L_P1_W;
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar2];
+                 L_P1_W: mbarrier.try_wait.parity.acquire.{p1_scope}.shared::cta.b64 %p1, [%r_bar2], 1;
+                 @!%p1 bra L_P1_W;"
+        ))
+    };
+    assert_eq!(late_phase0("cluster"), Ok(()));
+    let late_bad = late_phase0("cta").unwrap_err();
+    assert!(late_bad.contains(".acquire.cluster"), "completed remote phase 1 waited .cta must fail: {late_bad}");
+
+    // 4. `deciding(TmaLoad)` must include `peers` so a `%ctaid`-derived multicast mask that is
+    //    valid on cluster 0 (`0b11`) but drops a peer (`0b01`) or targets an invalid rank
+    //    (`0b100`) on follower cluster 1 splits followers and fails audit_protocol.
+    let tma_peers_case = |cluster1_mask: u32| {
+        let mut abi = FormalKernelAbi {
+            required_cluster: [2, 1, 1],
+            param_roles: vec![FormalParamRole::TmaInput(0), FormalParamRole::DeviceRet(0)],
+            tma_expectations: vec![
+                crate::codegen::abi::derive_expected_tma_spec(0, 2, 16, 16, MmaDType::Bf16, SwizzleMode::None)
+                    .unwrap(),
+            ],
+            ..row_of_floats(4)
+        };
+        abi.arg_specs[0] = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::Bf16),
+            rank: Some(2),
+            dims: [DimConstraint::Fixed(16), DimConstraint::Fixed(16), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+            same_dtype_as_arg: None,
+        };
+        let kernel = tma_test_kernel(
+            "tma_peers_followers",
+            format!(
+                "ld.param.u64 %rd0, [out];
+                     mov.u64 %rd_map, tmap;
+                     cvta.param.u64 %rd_map, %rd_map;
+                     mov.u32 %r0, %tid.x;
+                     mov.u32 %r_cta, %ctaid.x;
+                     mov.u32 %r_bar, 0;
+                     mov.u32 %r_dst, 128;
+                     mov.f32 %f0, 0f00000000;
+                     setp.eq.u32 %p0, %r0, 0;
+                     @!%p0 bra L_INIT;
+                     mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                     fence.proxy.async.shared::cta;
+                     fence.mbarrier_init.release.cluster;
+                     L_INIT: barrier.cluster.arrive.release.aligned;
+                     barrier.cluster.wait.acquire.aligned;
+                     @!%p0 bra L_WAIT;
+                     mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], 512;
+                     and.b32 %r_rank, %r_cta, 1;
+                     setp.eq.u32 %p_ldr, %r_rank, 0;
+                     @!%p_ldr bra L_WAIT;
+                     setp.lt.u32 %p_c0, %r_cta, 2;
+                     selp.u16 %rh_mask, 3, {cluster1_mask}, %p_c0;
+                     cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster [%r_dst], [%rd_map, {{%r_bar, %r_bar}}], [%r_bar], %rh_mask;
+                     L_WAIT: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar], 0;
+                     @!%p1 bra L_WAIT;
+                     barrier.cluster.arrive.release.aligned;
+                     barrier.cluster.wait.acquire.aligned;
+                     mad.lo.u32 %r_idx, %r_cta, 128, %r0;
+                     mul.wide.u32 %rd1, %r_idx, 4;
+                     add.u64 %rd1, %rd0, %rd1;
+                     st.global.f32 [%rd1], %f0;
+                     ret;"
+            ),
+        );
+        audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a), 0).map(|_| ())
+    };
+    assert_eq!(tma_peers_case(3), Ok(()));
+    assert!(tma_peers_case(1).is_err(), "follower cluster omitting peer CTA in TmaLoad peers must fail");
+    assert!(tma_peers_case(4).is_err(), "follower cluster targeting out-of-cluster CTA in TmaLoad peers must fail");
+}
+
+#[test]
+fn sm103a_chunk_tma_and_single_stage_protocol_audit_matrix() {
+    use crate::codegen::ir::MmaDType;
+    use crate::codegen::recurrence::chunk_fwd::{
+        emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
+        emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
+    };
+    use crate::codegen::recurrence::{
+        ChunkRecurrenceBwdSpec, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
+        emit_recurrence_chunk_bwd_dq_dh_ptx,
+    };
+    use crate::codegen::reduction::ReductionIoDType;
+
+    let mk = |kind, decay, delta_rule, (batch, seq_len, hv, hk), (dk, dv), uses_pdl| {
+        let req = RecurrencePlanRequest {
+            kind,
+            dtype: MmaDType::Bf16,
+            decay,
+            delta_rule,
+            batch,
+            seq_len,
+            num_heads: hv,
+            key_dim: dk,
+            value_dim: dv,
+            conv_width: 0,
+            has_skip: false,
+            has_state_in: false,
+            has_state_out: false,
+            has_silu: false,
+            has_bias: false,
+            accurate: false,
+            uses_pdl,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        };
+        ChunkRecurrenceBwdSpec {
+            requested_key_heads: hk,
+            ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, req)
+        }
+    };
+
+    // 1–2. Dense `lm-hybrid 4x1024` GDN (`PerHead`, `delta=true`, `uses_pdl={false,true}`),
+    //      both cumulative and `step_exponents=true`, including `ChunkBwdDqDh` single-stage
+    //      `score_tape=true` promotion + 4D TMA across all 5 TMA chunked kernels.
+    for (pdl, step_exponents) in [(false, false), (true, false), (true, true)] {
+        let mut wu = mk(RecurrenceKernelKind::ChunkIntra, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+        wu.step_exponents = step_exponents;
+        assert!(!emit_recurrence_chunk_fwd_wu_ptx(wu).unwrap().formal_abi.tma_expectations.is_empty());
+        let mut wub = wu;
+        wub.step_decay = step_exponents;
+        assert!(!emit_recurrence_chunk_wu_bwd_ptx(wub).unwrap().formal_abi.tma_expectations.is_empty());
+        let mut h = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+        h.req.has_state_in = true;
+        h.req.has_state_out = true;
+        h.step_exponents = step_exponents;
+        assert!(!emit_recurrence_chunk_fwd_h_ptx(h).unwrap().formal_abi.tma_expectations.is_empty());
+        for score_tape in [false, true] {
+            let mut o = mk(RecurrenceKernelKind::ChunkOutput, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+            o.score_tape = score_tape;
+            o.step_exponents = step_exponents;
+            assert!(!emit_recurrence_chunk_fwd_o_ptx(o).unwrap().formal_abi.tma_expectations.is_empty());
+            let mut dq = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+            dq.req.has_state_out = true;
+            dq.score_tape = score_tape;
+            dq.step_exponents = step_exponents;
+            assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq).unwrap().formal_abi.tma_expectations.is_empty());
+        }
+    }
+
+    // 3. Dense `Sm103a` `PerKeyDim` `terminal_g=true` at `Dk=64` (half-warp `dk/4=16` load before `elect.sync`) & `Dk=128`.
+    for dk in [64u32, 128] {
+        let mut h_tg = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerKeyDim, true, (2, 256, 8, 8), (dk, 128), true);
+        h_tg.key_tape = true;
+        h_tg.req.has_state_in = true;
+        h_tg.req.has_state_out = true;
+        assert!(!emit_recurrence_chunk_fwd_h_ptx(h_tg).unwrap().formal_abi.tma_expectations.is_empty());
+        let mut dq_tg = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerKeyDim, true, (2, 256, 8, 8), (dk, 128), true);
+        dq_tg.score_tape = true;
+        dq_tg.key_tape = true;
+        dq_tg.query_tape = true;
+        dq_tg.req.has_state_out = true;
+        assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq_tg).unwrap().formal_abi.tma_expectations.is_empty());
+    }
+
+    // 4. Dense `Sm103a` single-stage `Copies::Sync` (`mixed_whole`, `Bf16` IO + `Tf32` MMA).
+    let mut h_sync = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, false, (2, 256, 8, 8), (128, 128), false);
+    h_sync.req.dtype = MmaDType::Tf32;
+    h_sync.gated = true;
+    h_sync.req.has_state_in = true;
+    h_sync.req.has_state_out = true;
+    assert!(emit_recurrence_chunk_fwd_h_ptx(h_sync).unwrap().formal_abi.tma_expectations.is_empty());
+    let mut dq_sync = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, false, (2, 256, 8, 8), (128, 128), false);
+    dq_sync.req.dtype = MmaDType::Tf32;
+    dq_sync.score_tape = true;
+    dq_sync.req.has_state_out = true;
+    assert!(emit_recurrence_chunk_bwd_dq_dh_ptx(dq_sync).unwrap().formal_abi.tma_expectations.is_empty());
+}
