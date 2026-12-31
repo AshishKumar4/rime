@@ -1066,7 +1066,7 @@ fn check_kernel(kernel: &PtxKernel) -> Result<(), String> {
                 return Err(format!("`{stmt}` uses a special register outside `mov`"));
             }
             PtxInst::Scalar { op, srcs, .. }
-                if op.is_comparison() && srcs.iter().all(|s| matches!(s, Operand::Imm(_))) =>
+                if op.typing().compare.is_some() && srcs.iter().all(|s| matches!(s, Operand::Imm(_))) =>
             {
                 return Err(format!("`{stmt}` compares two immediates"));
             }

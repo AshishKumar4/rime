@@ -259,7 +259,7 @@ pub(super) struct Product {
 }
 
 /// Typed direct-operand read/write check for a [`ScheduleOp`].
-fn op_touches_view(op: &ScheduleOp, vid: BufferId) -> (bool, bool) {
+pub(super) fn op_touches_view(op: &ScheduleOp, vid: BufferId) -> (bool, bool) {
     match op {
         ScheduleOp::AsyncCopy { src, dst, .. } => (*src == vid, *dst == vid),
         ScheduleOp::GenericStore { dst, .. } => (false, *dst == vid),
@@ -451,7 +451,8 @@ impl Products {
                     .unwrap();
                 MmaAtom::wgmma(operand, width, dtype.wgmma_k())
             } else if supports_tmem_ops(target)
-                && !ctx.is_partial()
+                && (!ctx.is_partial() || (cta_group == 1 && ctx.span.start.is_multiple_of(128)))
+                && (!result.uses_tcgen || result.tcgen_issuer_tid == ctx.span.start)
                 && ctx.span.threads == 128
                 && (m == 128 || (cta_group == 2 && m == 64))
                 && cta_group == schedule.cta_group

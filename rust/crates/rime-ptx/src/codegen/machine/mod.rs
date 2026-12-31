@@ -5371,14 +5371,23 @@ impl<'a> Machine<'a> {
     // --- block and cluster synchronization ----------------------------------------------------
 
     /// Releases every `bar.sync` whose participants have all arrived.
+    ///
+    /// An `.aligned` one (`bar.sync`, which PTX makes `barrier.sync.aligned`) is one instruction that every thread of the
+    /// block runs (PTX ISA, `barrier`), whatever count it has; `barrier.sync` is the one for some of them.
     fn release_bars(&mut self, c: usize) -> Step<bool> {
-        let mut waiting = BTreeMap::<u32, (u32, Vec<(usize, u32)>)>::new();
+        let program = self.program;
+        let aligned = |pc: u32| matches!(program.ops[pc as usize].inst, PtxInst::BarSync { aligned: true, .. });
+        let mut waiting = BTreeMap::<u32, (u32, u32, Vec<(usize, u32)>)>::new();
         for (w, warp) in self.ctas[c].warps.iter().enumerate() {
             for lane in lanes(warp.live & warp.parked) {
                 if let Park::Bar { id, need } = warp.park[lane] {
-                    let (count, warps) = waiting.entry(id).or_insert((need, Vec::new()));
+                    let at = warp.pc[lane];
+                    let (count, first, warps) = waiting.entry(id).or_insert((need, at, Vec::new()));
                     if *count != need {
                         return Err(format!("bar.sync {id} is used with {count} and {need} threads"));
+                    }
+                    if *first != at && (aligned(*first) || aligned(at)) {
+                        return Err(format!("the .aligned bar.sync {id} is one instruction, but threads wait at two"));
                     }
                     match warps.last_mut() {
                         Some((last, mask)) if *last == w => *mask |= 1 << lane,
@@ -5387,8 +5396,9 @@ impl<'a> Machine<'a> {
                 }
             }
         }
+        let block: u32 = self.launch.block.iter().product();
         let mut released = false;
-        for (id, (need, warps)) in waiting {
+        for (id, (need, at, warps)) in waiting {
             let arrived: u32 = warps.iter().map(|(_, m)| m.count_ones()).sum();
             if arrived < need {
                 continue;
@@ -5397,6 +5407,9 @@ impl<'a> Machine<'a> {
                 return Err(format!(
                     "bar.sync {id} expects {need} threads in whole warps but {arrived} wait"
                 ));
+            }
+            if aligned(at) && arrived != block {
+                return Err(format!("the .aligned bar.sync {id} is run by {arrived} of the block's {block} threads, not all"));
             }
             let mut joined = Clock::default();
             for &(w, _) in &warps {
@@ -8108,5 +8121,35 @@ mod tests {
         // Another warp learns what whoever waited knew.
         assert_eq!(ticket.shown(0b01, 4), [((3, 8), true), ((5, 2), true)]);
         assert_eq!(ticket.shown(0b11, 3), [((40, 1), false), ((40, 2), false), ((5, 2), true)]);
+    }
+
+    /// An `.aligned` barrier is one instruction that every thread of the block runs, a count or not: two of a block's
+    /// four warps meeting at `bar.sync 1, 64`, or its threads meeting at two `bar.sync 1`, is refused, where the same
+    /// with `barrier.sync` runs.
+    #[test]
+    fn an_aligned_barrier_is_one_instruction_of_the_whole_block() {
+        const SPLIT: [&str; 2] = ["mov.u32 %r_tid, %tid.x;", "setp.lt.u32 %p_low, %r_tid, 64;"];
+        fn run(lines: &[&str]) -> Result<(), String> {
+            let body = crate::codegen::inst::parse_ptx_body(lines).unwrap();
+            let shape = numbers::Shape { grid: [1, 1, 1], block: [128, 1, 1], cluster: [1, 1, 1], shared_bytes: 0, turns: 0 };
+            numbers::run(&body, None, shape, &[], Vec::new()).map(|_| ())
+        }
+        // The low two warps run `bar`; the others go past it.
+        let some = |bar: &'static str| {
+            let mut lines = SPLIT.to_vec();
+            lines.extend(["@!%p_low bra L_DONE;", bar, "L_DONE:", "ret;"]);
+            lines
+        };
+        // The low two warps run one `bar`, the others another.
+        let apart = |bar: &'static str| {
+            let mut lines = SPLIT.to_vec();
+            lines.extend(["@%p_low bra L_LOW;", bar, "bra L_DONE;", "L_LOW:", bar, "L_DONE:", "ret;"]);
+            lines
+        };
+        run(&["bar.sync 0;", "bar.sync 1, 128;", "ret;"]).unwrap();
+        run(&some("barrier.sync 1, 64;")).unwrap();
+        assert!(run(&some("bar.sync 1, 64;")).is_err(), "two of four warps met at an aligned bar.sync");
+        run(&apart("barrier.sync 1;")).unwrap();
+        assert!(run(&apart("bar.sync 1;")).is_err(), "the block met at two aligned bar.sync");
     }
 }

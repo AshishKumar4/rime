@@ -2436,12 +2436,7 @@ fn build_family_plan(
                             }
                             Ok(best_p)
                         };
-                        let pair128_res = rank_bw_pair("rime_attn_pair_bwd_admit", surface, makes, 128, &[2, 1], 1)?;
-                        let pk64_fused_res = rank_bw_pair("rime_attn_pk64_fused_bwd_admit", surface, makes, 64, &[3, 2], 1)?;
-                        let pair_res = match (pair128_res, pk64_fused_res) {
-                            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
-                            (a, b) => a.or(b),
-                        };
+                        let pair_res = rank_bw_pair("rime_attn_pair_bwd_admit", surface, makes, 128, &[2, 1], 1)?;
                         let pk64_res = if needs_key_walk {
                             rank_bw_pair(
                                 "rime_attn_pk64_bwd_admit",
@@ -3018,9 +3013,25 @@ pub(crate) fn prefers_vector_decode(req: &RegionPlanRequest) -> bool {
         .attrs
         .iter()
         .any(|(k, v)| k == "kv_head_major_pages" && matches!(v, AttrValue::Bool(true)));
+    let batch = q.dims[0];
     let h_q = q.dims[2];
     let h_kv = if head_major { k.dims[0] } else { k.dims[2] };
     let seq_q = q.dims[1];
+    // Multi-wave Blackwell Datacenter (`sm_100a`/`sm_103a`) direct decode (`batch * h_kv >= sms`)
+    // saturates HBM bandwidth via hardware 3D TMA on the TC forward route (`RXF4`) faster than
+    // vector `LDG.E.128`. Resolve missing `sm_count == 0` through `stage4_bridge::device_facts`.
+    if req.composite_name == crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT
+        && let Some(target_sm) = req.target.to_target_sm()
+        && matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a)
+        && let Ok(facts) = crate::stage4_bridge::device_facts(
+            target_sm,
+            req.target.smem_per_block_optin,
+            req.target.sm_count,
+        )
+        && batch.saturating_mul(h_kv) >= u64::from(facts.multiprocessors.max(1))
+    {
+        return false;
+    }
     h_kv > 0 && h_q.is_multiple_of(h_kv) && seq_q.saturating_mul(h_q / h_kv) < 4
 }
 
@@ -7183,9 +7194,9 @@ mod tests {
                     }
                     if gpu == "B300" && d == 128 {
                         let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.cluster_dims, [0, 0, 0], "B300 {b}x{s} d128 bwd must select 1-CTA Tcgen05KeysFirst");
                         assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t 4-WG kernel");
-                        let expected_smem = if bl.cluster_dims == [2, 1, 1] { 216_064 } else { 232_448 };
-                        assert_eq!(bl.shared_memory_bytes, expected_smem, "B300 {b}x{s} d128 bwd must emit st=3 4-WG ring");
+                        assert_eq!(bl.shared_memory_bytes, 232_448, "B300 {b}x{s} d128 bwd must emit st=3 1-CTA 4-WG ring");
                     }
                     if gpu == "B300" && d == 256 {
                         let bl = comp.launches.last().unwrap();

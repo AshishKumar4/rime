@@ -1878,8 +1878,6 @@ ptxas: &Path, version: Version) -> Report {
                     ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, false, 0, 384),
                     ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, false, 0, 384),
                     ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, true, false, 0, 384),
-                    ("bwd_pk64_fused_d128_st3", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), true, false, false, 0, 512),
-                    ("bwd_pk64_fused_d128_st2", AttentionDirection::BackwardDkvDq, (64, 128, 128, 2), true, false, false, 0, 512),
                 ] {
                     let lbl = format!("attn_{tag}_sm100a");
                     let sp = AttentionCodegenSpec {

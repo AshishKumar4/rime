@@ -48977,7 +48977,8 @@ def codegen.semantics.min_max
           else ok b
 
 /-- [rime_ptx::codegen::semantics::holds]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
 def codegen.semantics.holds
   («by» : codegen.semantics.Comparison) (a : Std.I128) (b : Std.I128) :
   Result Bool

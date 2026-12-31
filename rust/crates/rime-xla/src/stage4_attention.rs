@@ -1907,9 +1907,10 @@ mod tests {
     }
 
     /// Blackwell BF16 underfilled GQA=3 (`Hq=24, Hkv=8, Sq=1, D=128`, head-major `page_size=64`)
-    /// routes un-biased decode with 1-run `spans` and `sinks="query"` to striped `RXA4` vector
-    /// FlashDecoding (zero TMA descriptors) for both direct (`B=64`) and split-KV (`B=1, splits=8`),
-    /// while `bias="band"` routes to TC `RXF4` (streaming aligned 64-bit convergent bias chunks).
+    /// Blackwell BF16 underfilled GQA=3 (`Hq=24, Hkv=8, Sq=1, D=128`, head-major `page_size=64`):
+    /// low-batch un-biased decode (`B=1, splits=8` or `B=8` direct) routes to striped `RXA4` vector
+    /// FlashDecoding (zero TMA descriptors), while multi-wave direct (`B=64`, `512 >= 148` SMs)
+    /// and `bias="band"` (even at low batch `B=8`) route to TMA-pipelined TC `RXF4`.
     #[test]
     fn blackwell_bf16_band_bias_query_sinks_decode_routes_to_vector_rxa4() {
         let b300 = target(10, 3, true, 232_448, 148);
@@ -1932,18 +1933,18 @@ mod tests {
             composite_version: 1,
             target: b300,
             operands: vec![
-                tensor(Dtype::Bf16, &[64, 1, 24, 128], false),
+                tensor(Dtype::Bf16, &[8, 1, 24, 128], false),
                 tensor(Dtype::Bf16, &[8, 512, 64, 128], false),
                 tensor(Dtype::Bf16, &[8, 512, 64, 128], false),
-                tensor(Dtype::S32, &[64, 1], false),
-                tensor(Dtype::S32, &[64, 1], false),
-                tensor(Dtype::S32, &[64], false),
-                tensor(Dtype::S32, &[64, 512], false),
-                tensor(Dtype::F32, &[64, 1, 24], false),
+                tensor(Dtype::S32, &[8, 1], false),
+                tensor(Dtype::S32, &[8, 1], false),
+                tensor(Dtype::S32, &[8], false),
+                tensor(Dtype::S32, &[8, 512], false),
+                tensor(Dtype::F32, &[8, 1, 24], false),
             ],
             results: vec![
-                tensor(Dtype::Bf16, &[64, 1, 24, 128], false),
-                tensor(Dtype::F32, &[64, 24, 1], false),
+                tensor(Dtype::Bf16, &[8, 1, 24, 128], false),
+                tensor(Dtype::F32, &[8, 24, 1], false),
             ],
             attrs: vec![
                 ("mask".into(), AttrValue::Str("full".into())),
@@ -1957,7 +1958,7 @@ mod tests {
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(direct_plan) = plan_region(&direct_req).unwrap() else {
-            panic!("expected direct B=64 BF16 query_sinks decode accepted on RXA4");
+            panic!("expected direct B=8 BF16 query_sinks decode accepted on RXA4");
         };
         assert_eq!(&direct_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
         let dec = Stage4AttentionPlan::decode(&direct_plan.backend_config).unwrap();
@@ -1967,6 +1968,54 @@ mod tests {
         let compiled_direct = compile_one(direct_plan.backend_config, direct_plan.output_aliases, &direct_req);
         assert_eq!(compiled_direct.launches.len(), 1);
         assert!(compiled_direct.launches[0].tma_descriptors.is_empty());
+
+        // Unreported `sm_count == 0` resolves via `device_facts` (148 SMs on B300) and matches explicit `sm_count = 148`.
+        let unreported_sm_req = RegionPlanRequest {
+            target: DeviceTarget { sm_count: 0, ..b300 },
+            ..direct_req.clone()
+        };
+        let PlanOutcome::Accepted(unreported_plan) = plan_region(&unreported_sm_req).unwrap() else {
+            panic!("expected unreported-SM B=8 BF16 decode accepted on RXA4");
+        };
+        assert_eq!(&unreported_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
+
+        // Multi-wave Blackwell Datacenter direct decode (`B=64, Hkv=8 -> 512 >= 148 SMs`) routes to TC `RXF4`,
+        // while `sm_120a` stays on vector `RXA4` (promotion scoped to measured `sm_100a`/`sm_103a`).
+        let multi_wave_req = RegionPlanRequest {
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 1, 24, 128], false),
+                tensor(Dtype::Bf16, &[8, 512, 64, 128], false),
+                tensor(Dtype::Bf16, &[8, 512, 64, 128], false),
+                tensor(Dtype::S32, &[64, 1], false),
+                tensor(Dtype::S32, &[64, 1], false),
+                tensor(Dtype::S32, &[64], false),
+                tensor(Dtype::S32, &[64, 512], false),
+                tensor(Dtype::F32, &[64, 1, 24], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 1, 24, 128], false),
+                tensor(Dtype::F32, &[64, 24, 1], false),
+            ],
+            ..direct_req.clone()
+        };
+        let PlanOutcome::Accepted(mw_plan) = plan_region(&multi_wave_req).unwrap() else {
+            panic!("expected multi-wave B=64 BF16 decode accepted on RXF4");
+        };
+        assert_eq!(&mw_plan.backend_config[..4], crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN);
+        let sm120_mw_req = RegionPlanRequest {
+            target: DeviceTarget {
+                sm_major: 12,
+                sm_minor: 0,
+                sm_count: 170,
+                smem_per_block_optin: 101_376,
+                ..b300
+            },
+            ..multi_wave_req
+        };
+        let PlanOutcome::Accepted(sm120_mw_plan) = plan_region(&sm120_mw_req).unwrap() else {
+            panic!("expected SM120 B=64 BF16 decode accepted on RXA4");
+        };
+        assert_eq!(&sm120_mw_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
 
         let split_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_SPLIT_KV.into(),
@@ -2007,18 +2056,19 @@ mod tests {
         assert_eq!(compiled_split.launches.len(), 1);
         assert!(compiled_split.launches[0].tma_descriptors.is_empty());
 
-        // Band-biased BF16 decode routes to TC `RXF4` (streaming aligned 64-bit convergent bias chunks).
+        // Band-biased BF16 decode routes to TC `RXF4` even at low batch (`B=8`, `8 * 8 = 64 < 148 SMs`),
+        // independently of the multi-wave threshold.
         let mut band_operands = direct_req.operands[..7].to_vec();
         band_operands.extend([
-            tensor(Dtype::Bf16, &[64, 24, 1, 1024], false),
-            tensor(Dtype::S32, &[64, 1], false),
-            tensor(Dtype::F32, &[64, 1, 24], false),
+            tensor(Dtype::Bf16, &[8, 24, 1, 1024], false),
+            tensor(Dtype::S32, &[8, 1], false),
+            tensor(Dtype::F32, &[8, 1, 24], false),
         ]);
         let mut band_attrs = direct_req.attrs.clone();
         band_attrs.push(("bias".into(), AttrValue::Str("band".into())));
         let band_req = RegionPlanRequest { operands: band_operands, attrs: band_attrs, ..direct_req };
         let PlanOutcome::Accepted(band_plan) = plan_region(&band_req).unwrap() else {
-            panic!("expected band-biased B=64 BF16 decode accepted on RXF4");
+            panic!("expected band-biased B=8 BF16 decode accepted on RXF4");
         };
         assert_eq!(&band_plan.backend_config[..4], crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN);
         let compiled_band = compile_one(band_plan.backend_config, band_plan.output_aliases, &band_req);

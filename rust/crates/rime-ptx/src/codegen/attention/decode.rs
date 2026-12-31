@@ -1228,6 +1228,37 @@ fn build_vec_gqa_decode_kernel(
         ]);
     }
 
+    // Shared online softmax update used by both striped (`kval_pred = Some("%p_kval")`) and
+    // non-striped (`kval_pred = None`) loops; guards `-inf - (-inf)` so all-masked `-inf` keys
+    // keep `(alpha = 1, p = 0)` without producing NaN.
+    let emit_online_softmax_step = |body: &mut Vec<String>, g: u32, kval_pred: Option<&str>| {
+        body.extend([
+            format!("max.f32 %f_mnew, %f_m{g}, %f_score;"),
+            "setp.gt.f32 %p_pos, %f_mnew, 0fff800000;".into(),
+            format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"),
+            "selp.f32 %f_tmp, %f_tmp, 0fff800000, %p_pos;".into(),
+            format!("{ex2} %f_al{g}, %f_tmp;"),
+            "sub.f32 %f_tmp, %f_score, %f_mnew;".into(),
+            "selp.f32 %f_tmp, %f_tmp, 0fff800000, %p_pos;".into(),
+            format!("{ex2} %f_p{g}, %f_tmp;"),
+            format!("selp.f32 %f_al{g}, %f_al{g}, 0f3f800000, %p_pos;"),
+            format!("selp.f32 %f_p{g}, %f_p{g}, 0f00000000, %p_pos;"),
+        ]);
+        if let Some(p_kval) = kval_pred {
+            body.extend([
+                format!("selp.f32 %f_al{g}, %f_al{g}, 0f3f800000, {p_kval};"),
+                format!("selp.f32 %f_p{g}, %f_p{g}, 0f00000000, {p_kval};"),
+                format!("fma.rn.f32 %f_l{g}, %f_l{g}, %f_al{g}, %f_p{g};"),
+                format!("selp.f32 %f_m{g}, %f_mnew, %f_m{g}, {p_kval};"),
+            ]);
+        } else {
+            body.extend([
+                format!("fma.rn.f32 %f_l{g}, %f_l{g}, %f_al{g}, %f_p{g};"),
+                format!("mov.f32 %f_m{g}, %f_mnew;"),
+            ]);
+        }
+    };
+
     // Shared epilogue helpers used by both the striped and non-striped paths:
     // 1. Compute `%f_invl`, store `%f_lse` from thread 0, and compute `%rd_orow` for head `g`.
     let emit_head_lse_and_orow = |body: &mut Vec<String>, g: u32| {
@@ -1465,17 +1496,7 @@ fn build_vec_gqa_decode_kernel(
                     body.push(format!("fma.rn.f32 %f_score, %f_bb{g}, 0f3fb8aa3b, %f_score;"));
                 }
             }
-            body.extend([
-                format!("max.f32 %f_mnew, %f_m{g}, %f_score;"),
-                format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"),
-                format!("{ex2} %f_al{g}, %f_tmp;"),
-                "sub.f32 %f_tmp, %f_score, %f_mnew;".into(),
-                format!("{ex2} %f_p{g}, %f_tmp;"),
-                format!("selp.f32 %f_al{g}, %f_al{g}, 0f3f800000, %p_kval;"),
-                format!("selp.f32 %f_p{g}, %f_p{g}, 0f00000000, %p_kval;"),
-                format!("fma.rn.f32 %f_l{g}, %f_l{g}, %f_al{g}, %f_p{g};"),
-                format!("selp.f32 %f_m{g}, %f_mnew, %f_m{g}, %p_kval;"),
-            ]);
+            emit_online_softmax_step(&mut body, g, Some("%p_kval"));
         }
 
         // 2c. Consume prefetched V[k] (`%r_vv0..3`) and update register-resident `%f_ro` directly (ZERO SMEM O traffic!).
@@ -1511,6 +1532,8 @@ fn build_vec_gqa_decode_kernel(
             emit_warp_reduce_f32(body, "%f_tmp", "%f_mnew", ReduceOp::Max);
             body.extend([
                 "setp.gt.f32 %p_pos, %f_ov, 0f00000000;".into(),
+                "setp.gt.f32 %p_tmp, %f_mnew, 0fff800000;".into(),
+                "and.pred %p_pos, %p_pos, %p_tmp;".into(),
                 "sub.f32 %f_tmp, %f_tmp, %f_mnew;".into(),
                 "selp.f32 %f_tmp, %f_tmp, 0fff800000, %p_pos;".into(),
                 format!("{ex2} %f_tmp, %f_tmp;"),
@@ -1520,6 +1543,8 @@ fn build_vec_gqa_decode_kernel(
             emit_warp_reduce_f32(body, "%f_ov", "%f_den", ReduceOp::Sum);
             body.extend([
                 format!("setp.gt.f32 %p_pos, %f_l{g}, 0f00000000;"),
+                "setp.gt.f32 %p_tmp, %f_mnew, 0fff800000;".into(),
+                "and.pred %p_pos, %p_pos, %p_tmp;".into(),
                 format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"),
                 "selp.f32 %f_tmp, %f_tmp, 0fff800000, %p_pos;".into(),
                 format!("{ex2} %f_tmp, %f_tmp;"),
@@ -1835,13 +1860,7 @@ fn build_vec_gqa_decode_kernel(
         if let Some(bb) = opts.band_bias {
             emit_decode_band_bias(&mut body, bb, g);
         }
-        body.push(format!("max.f32 %f_mnew, %f_m{g}, %f_score;"));
-        body.push(format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"));
-        body.push(format!("{ex2} %f_al{g}, %f_tmp;"));
-        body.push("sub.f32 %f_tmp, %f_score, %f_mnew;".into());
-        body.push(format!("{ex2} %f_p{g}, %f_tmp;"));
-        body.push(format!("fma.rn.f32 %f_l{g}, %f_l{g}, %f_al{g}, %f_p{g};"));
-        body.push(format!("mov.f32 %f_m{g}, %f_mnew;"));
+        emit_online_softmax_step(&mut body, g, None);
     }
 
     // 2c. Read V[k, 0..dv] ONCE via LDG.E.128 (or scalar) and update all `g_blk` O rows!
@@ -3172,6 +3191,137 @@ mod plan_only_tests {
                 .unwrap_or_else(|e| panic!("emit decode split band bf16={bf16_band}: {e}"));
             assert_eq!(split_emitted.formal_abi.arg_specs.len(), 9);
             assert_eq!(split_emitted.formal_abi.ret_specs.len(), 2);
+        }
+
+        // Exact sink-free `-inf` band-bias witnesses across both striped (`D=128, GQA=3`) and
+        // non-striped (`Dqk=576, Dv=512, GQA=1`) decode paths so lanes start at `(m = -inf, l = 0)`
+        // and actually hit `-inf - (-inf)` on the first key:
+        // - `[-inf, 0.0]` -> `out = 1.0`, `lse = 0.0` (first key masked, second key live)
+        // - `[-inf, -inf]` -> `out = 0.0`, `lse = -inf` (all-masked row)
+        for (lbl, dqk_inf, dv_inf, gqa_inf) in [
+            ("striped_d128_gqa3", 128usize, 128usize, 3usize),
+            ("non_striped_mla_576_512", 576usize, 512usize, 1usize),
+        ] {
+            let inf_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: page_size as u32,
+                num_q_heads: gqa_inf as u32,
+                num_kv_heads: 1,
+                head_dim: dqk_inf as u32,
+                value_dim: dv_inf as u32,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                page_size: page_size as u32,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: crate::codegen::attention::GRADIENTS_MADE,
+                split_grads: false,
+            };
+            let inf_bb = BandBias {
+                width: 2,
+                rows: true,
+                heads: true,
+                queries: true,
+                origin_rows: true,
+                bf16: true,
+            };
+            let inf_spec = FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: inf_req,
+                kv_head_major_pages: true,
+                has_spans: true,
+            };
+            let inf_emitted = emit_flash_decode_direct_ptx_with_options(
+                inf_spec,
+                FlashDecodeOptions { query_sinks: false, band_bias: Some(inf_bb), gate: None },
+                facts,
+            )
+            .unwrap();
+            for (case_lbl, band_pair, want_out, want_lse) in [
+                ("first_neg_inf", [f32::NEG_INFINITY, 0.0f32], 1.0f32, 0.0f32),
+                ("all_masked", [f32::NEG_INFINITY, f32::NEG_INFINITY], 0.0f32, f32::NEG_INFINITY),
+            ] {
+                let mut bias_vals = Vec::with_capacity(gqa_inf * 2);
+                for _ in 0..gqa_inf {
+                    bias_vals.extend_from_slice(&band_pair);
+                }
+                let inf_res = run_ptx_grid_3d(
+                    &inf_emitted.ptx_text,
+                    [1, 1, 1],
+                    inf_emitted.threads_per_block,
+                    inf_emitted.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)),
+                        ("p_k", ParamVal::Buf(1)),
+                        ("p_v", ParamVal::Buf(2)),
+                        ("p_span_start", ParamVal::Buf(3)),
+                        ("p_span_end", ParamVal::Buf(4)),
+                        ("p_kv_lens", ParamVal::Buf(5)),
+                        ("p_page_table", ParamVal::Buf(6)),
+                        ("p_bias", ParamVal::Buf(7)),
+                        ("p_band_origins", ParamVal::Buf(8)),
+                        ("p_po", ParamVal::Buf(9)),
+                        ("p_plse", ParamVal::Buf(10)),
+                        ("p_batch", ParamVal::U32(1)),
+                        ("p_seq_q", ParamVal::U32(1)),
+                        ("p_kv_stride", ParamVal::U32(page_size as u32)),
+                        ("p_max_pages", ParamVal::U32(1)),
+                        ("p_num_pages", ParamVal::U32(1)),
+                        ("p_scale_log2e", ParamVal::F32((dqk_inf as f32).powf(-0.5) * std::f32::consts::LOG2_E)),
+                        ("p_softcap", ParamVal::F32(0.0)),
+                    ],
+                    vec![
+                        bf16_bytes(&vec![0.0f32; gqa_inf * dqk_inf]),
+                        bf16_bytes(&vec![0.0f32; page_size * dqk_inf]),
+                        bf16_bytes(&vec![1.0f32; page_size * dv_inf]),
+                        s32_bytes(&[0]),
+                        s32_bytes(&[2]),
+                        s32_bytes(&[2]),
+                        s32_bytes(&[0]),
+                        bf16_bytes(&bias_vals),
+                        s32_bytes(&[0]),
+                        vec![0u8; gqa_inf * dv_inf * 2],
+                        vec![0u8; gqa_inf * 4],
+                    ],
+                );
+                let inf_o = read_bf16s(&inf_res.buffers[9]);
+                let inf_lse = read_f32s(&inf_res.buffers[10]);
+                for h in 0..gqa_inf {
+                    if want_lse.is_infinite() {
+                        assert!(
+                            inf_lse[h] == f32::NEG_INFINITY,
+                            "{lbl}/{case_lbl} neg-inf band decode lse h={h}: got={} want=-inf",
+                            inf_lse[h]
+                        );
+                    } else {
+                        assert!(
+                            (inf_lse[h] - want_lse).abs() < 1e-3,
+                            "{lbl}/{case_lbl} neg-inf band decode lse h={h}: got={} want={want_lse}",
+                            inf_lse[h]
+                        );
+                    }
+                    for dd in 0..dv_inf {
+                        let g = inf_o[h * dv_inf + dd];
+                        assert!(
+                            (g - want_out).abs() < 1e-2,
+                            "{lbl}/{case_lbl} neg-inf band decode out h={h} d={dd}: got={g} want={want_out}"
+                        );
+                    }
+                }
+            }
         }
     }
 

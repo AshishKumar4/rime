@@ -864,6 +864,7 @@ fn build_gemm_chain_program(
         ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: cols_need, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: None, slot: 0, bytes: w1_bytes, role: 0, multicast_mask: 0 });
+        ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::Product { lhs: 4, rhs: 5, acc: h_f32_tmem, m: tm as u32, n: tn1 as u32, k: tk1 as u32, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: h_f32_tmem, dst: h_f32_s, ring: None, slot: 0, bytes: h_f32_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::Elementwise { inputs: vec![h_f32_s], output: h_cast_s, role: 0, accurate_subnormal_lift: false, fast_flush_approx: false });
@@ -872,7 +873,6 @@ fn build_gemm_chain_program(
             ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: mg, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
         }
         ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: h_tmem, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
-        ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::Product { lhs: h_tmem, rhs: w2_s, acc: o_tmem, m: tm as u32, n: tn2 as u32, k: tn1 as u32, cta_group: 1, role: 0 });
         let drain_op = ops.len();
         ops.push(ScheduleOp::AsyncCopy { src: o_tmem, dst: 3, ring: None, slot: 0, bytes: out_f32_bytes, role: 0, multicast_mask: 0 });
@@ -899,6 +899,7 @@ fn build_gemm_chain_program(
         let k1_tiles = k1.div_ceil(tk1);
         ops.push(ScheduleOp::GenericStore { dst: h_state, space: MemorySpace::Smem, role: 0 });
         ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+        ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::LoopStart { trip_count_hint: k1_tiles, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: None, slot: 0, bytes: w1_bytes, role: 0, multicast_mask: 0 });
@@ -919,7 +920,6 @@ fn build_gemm_chain_program(
         if let Some(mg) = mid_g_id {
             ops.push(ScheduleOp::AsyncCopy { src: h_mid, dst: mg, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
         }
-        ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
         let p2_op = ops.len();
         ops.push(ScheduleOp::Product { lhs: h_mid, rhs: w2_s, acc: o_s, m: tm as u32, n: tn2 as u32, k: tn1 as u32, cta_group: 1, role: 0 });
         if tb2 {
@@ -1067,6 +1067,7 @@ fn build_row_reduce_gemm_program(
     if let (Some(gg), Some(gs)) = (gamma_g, gamma_s) {
         ops.push(ScheduleOp::AsyncCopy { src: gg, dst: gs, ring: None, slot: 0, bytes: x_dt.byte_size_of(k), role: 0, multicast_mask: 0 });
     }
+    ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: norm_dt.byte_size_of(k * tn), role: 0, multicast_mask: 0 });
     let mut atts = BTreeMap::new();
     let red_op = ops.len();
     ops.push(ScheduleOp::Reduce { src: x_s, dst: xn_s, axis: 1, role: 0 });
@@ -1076,7 +1077,6 @@ fn build_row_reduce_gemm_program(
         inv_view: None,
     }));
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-    ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: norm_dt.byte_size_of(k * tn), role: 0, multicast_mask: 0 });
     push_proj_product_and_drain(
         &mut ops, &mut atts, (xn_s, w_s, o_s, out_g), (tm as u32, tn as u32, k as u32), tb, bridge.placement,
     );
@@ -1231,6 +1231,7 @@ fn push_head_proj_n_loop(
     w_bytes: u64,
     transpose_b: bool,
     reduce_heads: bool,
+    w_preloaded: bool,
 ) {
     let placement = if reduce_heads {
         BridgePlacement::ReduceAcrossGrid
@@ -1240,15 +1241,9 @@ fn push_head_proj_n_loop(
     if n_tiles > 1 {
         ops.push(ScheduleOp::LoopStart { trip_count_hint: n_tiles, role: 0 });
     }
-    ops.push(ScheduleOp::AsyncCopy {
-        src: w_g,
-        dst: w_s,
-        ring: None,
-        slot: 0,
-        bytes: w_bytes,
-        role: 0,
-        multicast_mask: 0,
-    });
+    if !w_preloaded {
+        ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: w_bytes, role: 0, multicast_mask: 0 });
+    }
     push_proj_product_and_drain(ops, atts, (o_cast_s, w_s, y_s, y_g), (m_tile, tn, k_dim), transpose_b, placement);
     if n_tiles > 1 {
         ops.push(ScheduleOp::LoopEnd { role: 0 });
@@ -1511,6 +1506,8 @@ fn build_attention_gemm_program(
 
     let old_ops = std::mem::take(&mut prog.schedule.ops);
     let old_atts = std::mem::take(&mut prog.op_attachments);
+    let w_bytes = h_dt.byte_size_of(d64 * tn64);
+    let mut w_preloaded = false;
     let mut o_s_id = None;
     for (idx, op) in old_ops.into_iter().enumerate() {
         if let ScheduleOp::AsyncCopy { src, dst, .. } = op
@@ -1522,10 +1519,15 @@ fn build_attention_gemm_program(
         if !export_lse && matches!(op, ScheduleOp::AsyncCopy { dst, .. } if dst == lse_g) {
             continue;
         }
+        let is_first_copy = !w_preloaded && n_tiles == 1 && matches!(op, ScheduleOp::AsyncCopy { .. });
         let new_idx = prog.schedule.ops.len();
         prog.schedule.ops.push(op);
         if let Some(att) = old_atts.get(&idx) {
             prog.op_attachments.insert(new_idx, att.clone());
+        }
+        if is_first_copy {
+            prog.schedule.ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: w_bytes, role: 0, multicast_mask: 0 });
+            w_preloaded = true;
         }
     }
     let o_s = o_s_id.ok_or_else(|| bad_dag("missing FlashSoftmaxFinalize O drain copy"))?;
@@ -1536,9 +1538,10 @@ fn build_attention_gemm_program(
         (w_g, w_s, o_s, y_s, o_g),
         (tq, tn, head_dim),
         n_tiles,
-        h_dt.byte_size_of(d64 * tn64),
+        w_bytes,
         tb,
         heads_q > 1 || bridge.placement == BridgePlacement::ReduceAcrossGrid,
+        w_preloaded,
     );
     Ok(prog)
 }
@@ -1734,6 +1737,8 @@ fn build_recurrence_gemm_program(
     let y_s = push_view(&mut views, ScalarDType::F32, vec![c64, tn64], &["c", "n"], MemorySpace::Smem, false);
 
     let one_bits = 1.0f32.to_bits();
+    let w_bytes = h_dt.byte_size_of(dv64 * tn64);
+    let w_preloaded = n_tiles == 1;
     let mut ops = vec![
         ScheduleOp::AsyncCopy { src: q_g, dst: q_s, ring: None, slot: 0, bytes: io_dt.byte_size_of(c64 * dk64), role: 0, multicast_mask: 0 },
         ScheduleOp::AsyncCopy { src: k_g, dst: k_s, ring: None, slot: 0, bytes: io_dt.byte_size_of(c64 * dk64), role: 0, multicast_mask: 0 },
@@ -1741,13 +1746,18 @@ fn build_recurrence_gemm_program(
     ];
     if let Some(hr) = h_raw_s {
         ops.push(ScheduleOp::AsyncCopy { src: h_g, dst: hr, ring: None, slot: 0, bytes: h_in_dt.byte_size_of(dk64 * dv64), role: 0, multicast_mask: 0 });
-        ops.push(ScheduleOp::elementwise(vec![hr], h_s, 0));
-        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     } else {
         ops.push(ScheduleOp::AsyncCopy { src: h_g, dst: h_s, ring: None, slot: 0, bytes: io_dt.byte_size_of(dk64 * dv64), role: 0, multicast_mask: 0 });
     }
     if let (Some(gg), Some(gs)) = (g_g, g_s) {
         ops.push(ScheduleOp::AsyncCopy { src: gg, dst: gs, ring: None, slot: 0, bytes: ScalarDType::F32.byte_size_of(c64), role: 0, multicast_mask: 0 });
+    }
+    if w_preloaded {
+        ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: w_bytes, role: 0, multicast_mask: 0 });
+    }
+    if let Some(hr) = h_raw_s {
+        ops.push(ScheduleOp::elementwise(vec![hr], h_s, 0));
+        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     }
     let mut atts = BTreeMap::new();
     if let (Some(qgs), Some(qgg)) = (qg_s, qg_g) {
@@ -1785,9 +1795,10 @@ fn build_recurrence_gemm_program(
         (w_g, w_s, o_cast_s, y_s, y_g),
         (chunk_size, tn, value_dim),
         n_tiles,
-        h_dt.byte_size_of(dv64 * tn64),
+        w_bytes,
         tb,
         heads_v > 1 || bridge.placement == BridgePlacement::ReduceAcrossGrid,
+        w_preloaded,
     );
 
     let sched = KernelSchedule::uniform_single_role(

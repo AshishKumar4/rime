@@ -71,18 +71,6 @@ impl ExactRate {
         })
     }
 
-    /// Converts `units` per cycle at `ref_mhz` into an exact rate per SM cycle at `clock_mhz`
-    /// (`NV.Core.Rate.atClock`).
-    pub fn at_clock(units: u128, ref_mhz: u128, clock_mhz: u128) -> Result<Self, FactsError> {
-        if clock_mhz == 0 {
-            return Err(FactsError::InvalidRate { rate: "clock_mhz" });
-        }
-        let num = units
-            .checked_mul(ref_mhz)
-            .ok_or(FactsError::UnrepresentableRate { rate: "at_clock" })?;
-        Self::new(num, clock_mhz)
-    }
-
     /// Converts a per-second rate and SM clock (MHz) into an exact reduced per-cycle rate
     /// (`NV.Core.Rate.perSecond`). Preserves `rate.units * (clock_mhz * 1_000_000) == units_per_sec * rate.cycles`.
     pub fn per_second(units_per_sec: u128, clock_mhz: u128) -> Result<Self, FactsError> {
@@ -1216,33 +1204,6 @@ impl ResidualCalibrator {
         } else {
             Err(refused())
         }
-    }
-
-    /// Constructs a validated Layer 1 hierarchical calibrator from explicit fitted cells.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_cells(
-        global_bias: f64,
-        global_var: f64,
-        global_count: u64,
-        min_log_residual: f64,
-        max_log_residual: f64,
-        sku_cells: BTreeMap<String, ResidualCell>,
-        family_cells: BTreeMap<String, ResidualCell>,
-        pair_cells: BTreeMap<(String, String), ResidualCell>,
-    ) -> Result<Self, BoundsError> {
-        Self::from_cells_with_gbdt(
-            global_bias,
-            global_var,
-            global_count,
-            min_log_residual,
-            max_log_residual,
-            sku_cells,
-            family_cells,
-            pair_cells,
-            BTreeMap::new(),
-            GbdtConfig::default().min_cell_rows,
-            None,
-        )
     }
 
     /// Fits Layer 1's shrunk per-`(sku, family)` log-bias and spread and, where a cell holds at least
