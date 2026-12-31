@@ -7216,3 +7216,251 @@ fn gathered_topk_weighted_combine_bursts_index_loads_and_elides_dead_tail_loop()
         }
     }
 }
+
+/// MoE sentinel-masked weighted combine (`loop_reduce_fusion.35` pattern: `Select(idx < rows,
+/// Convert(Load(bf16[clamped_idx, col]), f32), 0.0) * weight` folded over `k = 8`):
+/// 1. `masked_load_guards` emits predicated 16-byte `@%p ld.global.v4.b32` (with zero-init before
+///    predicated load and `load_levels` keeping level-0 index/weight loads ahead of guarded expert loads).
+/// 2. With 7/8 entries equal to the sentinel (`idx == rows`), executed `buffer_read_bytes` on the
+///    expert table (`in0`) drops to exactly 1/8 of full traffic while BF16 output stays bit-exact.
+/// 3. Shared unmasked consumer safety: a load consumed by BOTH a `Select` and an unmasked store
+///    stays unpredicated and produces exact outputs for both consumers.
+#[test]
+fn predicated_gathered_fold_suppresses_sentinel_loads_and_preserves_shared_unmasked_uses() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+    use crate::codegen::ir::PtxType;
+
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).expect("sm100a facts");
+    let mut small_parallel = Parallelism::of(&facts).expect("sm100a parallelism");
+    small_parallel.resident = 1;
+
+    let (rows, tokens, cols, k) = (12u64, 4u64, 64u64, 8u64);
+    let at_tk = Index::ravel(&[Index::dim(0), Index::dim(2)], &[tokens, k]);
+    let at_out = Index::ravel(&[Index::dim(0), Index::dim(1)], &[tokens, cols]);
+    let at_exp = Index::start(3, rows - 1).times(cols as i64).plus(&Index::dim(1));
+    let part = Part {
+        dims: vec![tokens, cols],
+        nodes: vec![
+            Node::Const(Ty::F32, 0.0f32.to_bits() as u64), // 0: 0.0f32
+            Node::Held(0),                                 // 1: acc
+            Node::Load { input: 1, at: at_tk.clone() },    // 2: idx (s32)
+            Node::Start { of: 2, most: rows - 1 },         // 3: clamped idx
+            Node::Load { input: 0, at: at_exp },           // 4: expert bf16 (masked!)
+            Node::Convert(Ty::F32, 4),                     // 5: widen bf16->f32 (single-use)
+            Node::Const(Ty::S32, rows),                    // 6: limit = rows
+            Node::Compare(Compare::Lt, 2, 6),              // 7: idx < rows (uniform over cols)
+            Node::Select(7, 5, 0),                         // 8: select(in_bounds, expert_f32, 0.0)
+            Node::Load { input: 2, at: at_tk },            // 9: weight f32
+            Node::Binary(Binary::Multiply, 8, 9),          // 10: masked_val * weight
+            Node::Binary(Binary::Add, 1, 10),              // 11: acc + term
+            Node::Convert(Ty::Bf16, 1),                    // 12: narrow f32->bf16
+        ],
+        fold: Some(Fold {
+            dims: vec![k],
+            inits: vec![0],
+            next: vec![11],
+            joined: Vec::new(),
+            then: Vec::new(),
+            stages: Vec::new(),
+        }),
+        stores: vec![Store::new(0, at_out, 12)],
+    };
+    let loops = Loops {
+        inputs: vec![
+            buffer(Ty::Bf16, rows * cols),
+            buffer(Ty::S32, tokens * k),
+            buffer(Ty::F32, tokens * k),
+        ],
+        outputs: vec![buffer(Ty::Bf16, tokens * cols)],
+        parts: vec![part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let kernel = emit_planned(&loops, facts, small_parallel).expect("emit predicated gathered combine");
+    let mut predicated_v4 = 0usize;
+    let mut unpredicated_v4 = 0usize;
+    for stmt in kernel.module.kernels[0].body.stmts().expect("parsed PTX statements") {
+        if let PtxStmt::Op {
+            pred,
+            inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. },
+        } = stmt
+            && dst.len() == 4
+        {
+            if pred.is_some() {
+                predicated_v4 += 1;
+            } else {
+                unpredicated_v4 += 1;
+            }
+        }
+    }
+    assert!(predicated_v4 >= 4, "sentinel-masked gather must emit predicated @%p ld.global.v4.b32, got {predicated_v4}");
+    assert_eq!(unpredicated_v4, 0, "sentinel-masked gather must not emit unpredicated v4 expert loads");
+
+    // 7/8 entries are sentinels (`rows` = 12 or `99`), 1/8 are real (including negative -> clamped to row 0).
+    let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);
+    let experts_u16: Vec<u16> = (0..(rows * cols) as usize)
+        .map(|i| f32_to_bf16((((i * 7 + 3) % 19) as f32 - 9.0) * 0.25))
+        .collect();
+    let experts_f32: Vec<f32> = experts_u16.iter().copied().map(from_bf16).collect();
+    let experts_bytes: Vec<u8> = experts_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut idx_vals = vec![rows as i32; (tokens * k) as usize];
+    idx_vals[0] = 3;      // token 0: 1 real slot
+    idx_vals[8 + 2] = -2; // token 1: negative clamps to row 0 (< rows -> real)
+    idx_vals[16 + 5] = 11;// token 2: last valid row
+    idx_vals[24 + 7] = 99;// token 3: all-sentinel token (0 real loads!)
+    let w_vals: Vec<f32> = (0..(tokens * k) as usize).map(|i| ((i % 4) as f32 + 1.0) * 0.25).collect();
+    let idx_bytes: Vec<u8> = idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let args = vec![
+        ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+        ("in1", Argument::Buffer { buffer: 1, first: 0 }),
+        ("in2", Argument::Buffer { buffer: 2, first: 0 }),
+        ("out0", Argument::Buffer { buffer: 3, first: 0 }),
+    ];
+    let out = numbers::launch(
+        &kernel,
+        &args,
+        vec![experts_bytes, idx_bytes, w_bytes, vec![0u8; (tokens * cols * 2) as usize]],
+    )
+    .expect("emulate predicated gathered fold");
+
+    // Only 3 of 32 slots are real (3 * 64 * 2 = 384 B vs 32 * 64 * 2 = 4096 B unmasked).
+    let read_exp = out.buffer_read_bytes.get(&0).copied().unwrap_or(0);
+    assert_eq!(
+        read_exp,
+        3 * cols * 2,
+        "predicated gather must read exactly 3 real rows ({} B), not sentinel rows (got {read_exp} B)",
+        3 * cols * 2
+    );
+    let got_u16: Vec<u16> = out.buffers[3].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    for t in 0..tokens as usize {
+        for d in 0..cols as usize {
+            let mut acc = 0.0f32;
+            for e in 0..k as usize {
+                let raw_i = idx_vals[t * k as usize + e];
+                if raw_i < rows as i32 {
+                    let row = raw_i.clamp(0, rows as i32 - 1) as usize;
+                    acc += experts_f32[row * cols as usize + d] * w_vals[t * k as usize + e];
+                }
+            }
+            assert_eq!(got_u16[t * cols as usize + d], f32_to_bf16(acc), "token={t} col={d}");
+        }
+    }
+
+    // Shared unmasked consumer check: load 0 feeds both `Select` (out0) and direct store (out1).
+    let shared_loops = Loops {
+        inputs: vec![buffer(Ty::F32, 32), buffer(Ty::Pred, 32)],
+        outputs: vec![buffer(Ty::F32, 32), buffer(Ty::F32, 32)],
+        parts: vec![Part {
+            dims: vec![32],
+            nodes: vec![
+                Node::Load { input: 0, at: Index::dim(0) },
+                Node::Load { input: 1, at: Index::dim(0) },
+                Node::Const(Ty::F32, 0.0f32.to_bits() as u64),
+                Node::Select(1, 0, 2),
+            ],
+            fold: None,
+            stores: vec![
+                Store::new(0, Index::dim(0), 3),
+                Store::new(1, Index::dim(0), 0),
+            ],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let shared_k = emit_planned(&shared_loops, facts, small_parallel).expect("emit shared unmasked load");
+    let x_vals: Vec<f32> = (0..32).map(|i| i as f32 + 1.5).collect();
+    let p_vals: Vec<u8> = (0..32).map(|i| u8::from(i % 2 == 0)).collect();
+    let s_args = vec![
+        ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+        ("in1", Argument::Buffer { buffer: 1, first: 0 }),
+        ("out0", Argument::Buffer { buffer: 2, first: 0 }),
+        ("out1", Argument::Buffer { buffer: 3, first: 0 }),
+    ];
+    let s_out = numbers::launch(
+        &shared_k,
+        &s_args,
+        vec![floats(&x_vals), p_vals.clone(), vec![0u8; 32 * 4], vec![0u8; 32 * 4]],
+    )
+    .expect("emulate shared unmasked load");
+    let want_masked: Vec<f32> = x_vals.iter().zip(&p_vals).map(|(&v, &p)| if p != 0 { v } else { 0.0 }).collect();
+    assert_eq!(read(&s_out.buffers[2]), want_masked);
+    assert_eq!(read(&s_out.buffers[3]), x_vals, "unmasked consumer must receive full unpredicated load");
+}
+
+/// Small-bin integer `Scatter(Add)` (`input_scatter_fusion.149` `s32[3]` peer bincount pattern):
+/// accumulates arbitrary signed integers (positive, negative, zero) with an active `when` guard
+/// in per-thread registers, warp-reduces via `shfl.sync.bfly.b32`, merges 8 warps in SMEM, and
+/// emits per-CTA global `red.global.add.u32` matching the exact sequential reference.
+#[test]
+fn small_bin_integer_scatter_add_aggregates_per_cta_with_arbitrary_values() {
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).expect("sm100a facts");
+    let parallel = Parallelism::of(&facts).expect("sm100a parallelism");
+    let n = 1536u64; // >= MIN_HISTOGRAM_ITEMS (1024), 6 CTAs
+    let bins = 3u64;
+
+    let part = Part {
+        dims: vec![n],
+        nodes: vec![
+            Node::Load { input: 1, at: Index::dim(0) }, // 0: raw bin index (s32)
+            Node::Load { input: 2, at: Index::dim(0) }, // 1: arbitrary update value (s32)
+            Node::Const(Ty::S32, 0),                    // 2: 0
+            Node::Const(Ty::S32, bins),                 // 3: bins
+            Node::Compare(Compare::Ge, 0, 2),           // 4: idx >= 0
+            Node::Compare(Compare::Lt, 0, 3),           // 5: idx < bins
+            Node::Binary(Binary::And, 4, 5),            // 6: in_bounds
+            Node::Start { of: 0, most: bins - 1 },      // 7: clamped bin
+        ],
+        fold: None,
+        stores: vec![Store {
+            output: 0,
+            at: Index::start(7, bins - 1),
+            of: 1,
+            when: Some(6),
+            by: Some(Binary::Add),
+            unique: false,
+        }],
+    };
+    let loops = Loops {
+        inputs: vec![buffer(Ty::S32, bins), buffer(Ty::S32, n), buffer(Ty::S32, n)],
+        outputs: vec![buffer(Ty::S32, bins)],
+        parts: vec![part],
+        in_place: vec![(0, 0)],
+        scalars: Vec::new(),
+    };
+    let kernel = emit_planned(&loops, facts, parallel).expect("emit small-bin histogram scatter-add");
+    assert!(kernel.formal_abi.smem_bytes >= 96, "3-bin CTA histogram must allocate 8*3*4=96 B SMEM");
+    assert!(kernel.ptx_text.contains("shfl.sync.bfly.b32"), "histogram must warp-reduce via shfl.sync");
+    assert!(kernel.ptx_text.contains("bar.sync 0;"), "histogram must merge warps across CTA");
+    assert!(kernel.ptx_text.contains("red.global.add.u32"), "histogram must commit per-CTA global update");
+
+    let idx_vals: Vec<i32> = (0..n as usize)
+        .map(|i| if i % 7 == 0 { 3 } else if i % 11 == 0 { -1 } else { (i % 3) as i32 })
+        .collect();
+    let upd_vals: Vec<i32> = (0..n as usize)
+        .map(|i| ((i as i32 * 13) % 29) - 14) // arbitrary positive, negative, and zero ints
+        .collect();
+    let init_bins = [10i32, -5, 100];
+    let mut want = init_bins;
+    for (&bin, &val) in idx_vals.iter().zip(&upd_vals) {
+        if (0..bins as i32).contains(&bin) {
+            want[bin as usize] = want[bin as usize].wrapping_add(val);
+        }
+    }
+    let to_bytes = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let args = vec![
+        ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+        ("in1", Argument::Buffer { buffer: 1, first: 0 }),
+        ("in2", Argument::Buffer { buffer: 2, first: 0 }),
+        ("out0", Argument::Buffer { buffer: 0, first: 0 }),
+    ];
+    let out = numbers::launch(&kernel, &args, vec![to_bytes(&init_bins), to_bytes(&idx_vals), to_bytes(&upd_vals)])
+        .expect("emulate small-bin CTA histogram");
+    let got: Vec<i32> = out.buffers[0]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(got, want, "CTA-aggregated small-bin S32 Scatter(Add) must match exact reference");
+}

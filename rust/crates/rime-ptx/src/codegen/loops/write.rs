@@ -32,6 +32,16 @@ pub(super) struct Written {
     pub(super) shared_bytes: u64,
 }
 
+/// CTA-aggregated register + SMEM histogram plan for small-bin integer `Scatter(Add)`
+/// (`1 <= bins <= MAX_HISTOGRAM_BINS`, e.g. MoE `s32[3]` peer bincounts), replacing `N`
+/// contended global atomics with `<= bins * blocks` per-CTA global updates while preserving
+/// arbitrary `S32`/`U32` update values and predicates.
+struct HistogramPlan {
+    bins: u64,
+    total_items: u64,
+    smem_bytes: u64,
+}
+
 /// How the steps of a part are shared out.
 struct Shares {
     /// The counter that vectors go along, and whether it is of the fold.
@@ -52,6 +62,8 @@ struct Shares {
     streaming: Option<StreamGrid>,
     /// Coalesced 2D tiled shared-memory transpose plan when active for this part.
     tiled: Option<TransposePlan>,
+    /// CTA-aggregated small-bin integer histogram plan when active for this part.
+    histogram: Option<HistogramPlan>,
 }
 
 impl Shares {
@@ -429,6 +441,57 @@ pub(super) fn part_vector_profile(part: &Part, inputs: &[Buffer], outputs: &[Buf
     }
 }
 
+/// Maximum destination bin count for thread-register + CTA-SMEM histogram aggregation.
+const MAX_HISTOGRAM_BINS: u64 = 8;
+
+/// Minimum element count before switching a small-bin integer `Scatter(Add)` from direct
+/// per-element `red.global.add` to persistent grid-stride CTA histogram aggregation.
+const MIN_HISTOGRAM_ITEMS: u64 = super::BLOCK * 4;
+
+fn plan_small_histogram(
+    part: &Part,
+    loops: &Loops,
+    device: Parallelism,
+    allow_cta: bool,
+) -> Option<HistogramPlan> {
+    if !allow_cta
+        || loops.parts.len() != 1
+        || part.fold.is_some()
+        || u64::from(device.max_threads_per_block()) < super::BLOCK
+    {
+        return None;
+    }
+    let [store] = part.stores.as_slice() else {
+        return None;
+    };
+    if store.unique || store.by != Some(Binary::Add) {
+        return None;
+    }
+    let out_buf = &loops.outputs[store.output];
+    if !matches!(out_buf.ty, Ty::S32 | Ty::U32) || !(1..=MAX_HISTOGRAM_BINS).contains(&out_buf.count) {
+        return None;
+    }
+    if part.nodes.iter().any(|node| {
+        matches!(
+            node,
+            Node::Load { input, .. }
+                if loops.in_place.iter().any(|&(out, inp)| out == store.output && inp == *input)
+        )
+    }) {
+        return None;
+    }
+    let total_items = part.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    if total_items < MIN_HISTOGRAM_ITEMS {
+        return None;
+    }
+    let warps = super::BLOCK / WARP;
+    let smem_bytes = warps.checked_mul(out_buf.count)?.checked_mul(4)?.checked_next_multiple_of(16)?;
+    if smem_bytes > u64::from(device.max_smem_bytes()) / 2 {
+        return None;
+    }
+    Some(HistogramPlan { bins: out_buf.count, total_items, smem_bytes })
+}
+
 /// How the steps of one part are shared out. A split fold's long pieces and
 /// remainder share a grid, whose total number of active vectors is checked below.
 /// When `vectorize_non_folding` is false (the whole `Loops` already fits in one
@@ -447,6 +510,28 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
             block_bcast_base: 0,
             streaming: None,
             tiled: Some(plan),
+            histogram: None,
+        };
+    }
+    if let Some(plan) = plan_small_histogram(part, loops, device, allow_cta) {
+        let max_blocks = u64::from(device.multiprocessors).saturating_mul(4).max(1);
+        let blocks = plan
+            .total_items
+            .div_ceil(super::BLOCK)
+            .min(max_blocks)
+            .min(u64::from(super::CUDA_MAX_GRID_X))
+            .max(1);
+        return Shares {
+            axis: None,
+            folds: false,
+            lanes: 1,
+            threads: blocks * super::BLOCK,
+            group: 1,
+            block_smem: 0,
+            block_bcast_base: 0,
+            streaming: None,
+            tiled: None,
+            histogram: Some(plan),
         };
     }
     let kept = part.dims.len();
@@ -540,6 +625,7 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
         block_bcast_base,
         streaming,
         tiled: None,
+        histogram: None,
     };
     found.threads = outer.saturating_mul(found.along(part)).saturating_mul(group);
     found
@@ -688,8 +774,14 @@ fn depends_on_held_from(part: &Part, min_held: usize) -> Vec<bool> {
 }
 
 /// Live fold loads for `roots` eligible for pre-issue ahead of `fold_once` (excluding active-stage
-/// `Node::Held`-dependent loads whose addresses depend on an accumulator updated by earlier turns).
-fn fold_preissue_loads_for(part: &Part, roots: &[usize], held_dep: &[bool]) -> Vec<usize> {
+/// `Node::Held`-dependent loads and loads whose predicate guard depends on an active `Node::Held`
+/// accumulator updated by earlier turns).
+fn fold_preissue_loads_for(
+    part: &Part,
+    roots: &[usize],
+    held_dep: &[bool],
+    masked_loads: &HashMap<usize, (usize, bool)>,
+) -> Vec<usize> {
     let reached = part.reached(roots);
     let fold_counter_dep = part.turned_by(&|dim| part.zone(dim) == super::Zone::Fold);
     (0..part.nodes.len())
@@ -698,6 +790,7 @@ fn fold_preissue_loads_for(part: &Part, roots: &[usize], held_dep: &[bool]) -> V
                 && fold_counter_dep[nth]
                 && !held_dep[nth]
                 && matches!(part.nodes[nth], Node::Load { .. })
+                && masked_loads.get(&nth).is_none_or(|&(pred, _)| !held_dep[pred])
         })
         .collect()
 }
@@ -710,29 +803,127 @@ fn then_preissue_loads(part: &Part, roots: &[usize], needs: &[Needs]) -> Vec<usi
         .collect()
 }
 
+/// Returns whether `target` is reachable through operands of `from` in `part.nodes`.
+fn node_depends_on(part: &Part, from: usize, target: usize) -> bool {
+    let mut seen = vec![false; part.nodes.len()];
+    let mut stack = vec![from];
+    while let Some(cur) = stack.pop() {
+        if cur == target {
+            return true;
+        }
+        if seen[cur] {
+            continue;
+        }
+        seen[cur] = true;
+        for op in operands(&part.nodes[cur]) {
+            stack.push(op);
+        }
+    }
+    false
+}
+
+/// Maps every `Node::Load` consumed exclusively through one branch of a `Node::Select(pred, a, b)`
+/// (directly or through single-use `Convert`/`Bitcast`/`Unary` chains) to `(pred, invert)`, where
+/// `pred` does not depend on the load, on any `Node::Held` accumulator, or on a narrower loop zone
+/// (`Fold`/`Then`) than the load itself. Enables `@%p ld.global` predicated loads before pre-issue
+/// so sentinel/padded entries suppress global loads while preserving all unmasked shared uses.
+fn masked_load_guards(part: &Part, use_counts: &[u32]) -> HashMap<usize, (usize, bool)> {
+    let fold_dep = part.turned_by(&|dim| part.zone(dim) == super::Zone::Fold);
+    let then_dep = part.turned_by(&|dim| part.zone(dim) == super::Zone::Then);
+    let held_dep = depends_on_held_from(part, 0);
+    let trace_load = |mut cur: usize| -> Option<usize> {
+        for _ in 0..part.nodes.len() {
+            if use_counts[cur] != 1 {
+                return None;
+            }
+            match &part.nodes[cur] {
+                Node::Load { .. } => return Some(cur),
+                Node::Convert(_, inner) | Node::Bitcast(_, inner) | Node::Unary(_, inner) => {
+                    cur = *inner;
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut guards = HashMap::new();
+    for node in &part.nodes {
+        let Node::Select(pred, yes, no) = *node else {
+            continue;
+        };
+        if held_dep[pred] {
+            continue;
+        }
+        for (branch, invert) in [(yes, false), (no, true)] {
+            if let Some(load_id) = trace_load(branch)
+                && (!fold_dep[pred] || fold_dep[load_id])
+                && (!then_dep[pred] || then_dep[load_id])
+                && !node_depends_on(part, pred, load_id)
+            {
+                guards.entry(load_id).or_insert((pred, invert));
+            }
+        }
+    }
+    guards
+}
+
 /// Groups `loads` into topological dependency levels (`level 0` = direct loads independent of
-/// other pre-issued loads, `level 1` = indirect/gathered loads depending on a level-0 load, etc.)
-/// so `unrolled_turns` bursts all direct index/weight loads across every unrolled turn before
-/// issuing the dependent gathered data loads.
-fn load_levels(part: &Part, loads: &[usize]) -> Vec<Vec<usize>> {
+/// other pre-issued loads, `level 1` = indirect/gathered or predicate-guarded loads depending on
+/// a level-0 load, etc.) so `unrolled_turns` bursts all direct index/weight/predicate loads across
+/// every unrolled turn before issuing dependent gathered or predicated data loads.
+fn load_levels(
+    part: &Part,
+    loads: &[usize],
+    masked_loads: &HashMap<usize, (usize, bool)>,
+) -> Vec<Vec<usize>> {
     let mut in_loads = vec![false; part.nodes.len()];
     for &nth in loads {
         in_loads[nth] = true;
     }
+    let mut state: Vec<u8> = vec![0; part.nodes.len()]; // 0=unvisited, 1=visiting, 2=done
     let mut depth: Vec<Option<usize>> = vec![None; part.nodes.len()];
-    let mut levels: Vec<Vec<usize>> = Vec::new();
-    for (nth, node) in part.nodes.iter().enumerate() {
-        let pred_max = operands(node).into_iter().filter_map(|op| depth[op]).max();
-        if in_loads[nth] {
-            let lvl = pred_max.map_or(0, |d| d + 1);
-            depth[nth] = Some(lvl);
-            if levels.len() <= lvl {
-                levels.resize_with(lvl + 1, Vec::new);
-            }
-            levels[lvl].push(nth);
-        } else {
-            depth[nth] = pred_max;
+    fn compute_depth(
+        nth: usize,
+        part: &Part,
+        in_loads: &[bool],
+        masked_loads: &HashMap<usize, (usize, bool)>,
+        state: &mut [u8],
+        depth: &mut [Option<usize>],
+    ) -> Option<usize> {
+        if state[nth] == 2 {
+            return depth[nth];
         }
+        if state[nth] == 1 {
+            return None;
+        }
+        state[nth] = 1;
+        let mut pred_max = None;
+        for op in operands(&part.nodes[nth]) {
+            if let Some(d) = compute_depth(op, part, in_loads, masked_loads, state, depth) {
+                pred_max = Some(pred_max.map_or(d, |cur: usize| cur.max(d)));
+            }
+        }
+        if let Some(&(guard_pred, _)) = masked_loads.get(&nth)
+            && let Some(d) = compute_depth(guard_pred, part, in_loads, masked_loads, state, depth)
+        {
+            pred_max = Some(pred_max.map_or(d, |cur: usize| cur.max(d)));
+        }
+        let res = if in_loads[nth] {
+            Some(pred_max.map_or(0, |d| d + 1))
+        } else {
+            pred_max
+        };
+        depth[nth] = res;
+        state[nth] = 2;
+        res
+    }
+    let mut levels: Vec<Vec<usize>> = Vec::new();
+    for &nth in loads {
+        let lvl = compute_depth(nth, part, &in_loads, masked_loads, &mut state, &mut depth).unwrap_or(0);
+        if levels.len() <= lvl {
+            levels.resize_with(lvl + 1, Vec::new);
+        }
+        levels[lvl].push(nth);
     }
     levels
 }
@@ -890,6 +1081,7 @@ pub(super) struct Body<'a> {
     types: Vec<Ty>,
     node_uses: Vec<u32>,
     sincos_paired: Vec<bool>,
+    masked_loads: HashMap<usize, (usize, bool)>,
     needs: Vec<Needs>,
     axis: Option<usize>,
     lanes: u64,
@@ -925,7 +1117,7 @@ fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     let mut starts = Vec::with_capacity(shares.len());
     let mut steps = Some(0u64);
     for part in shares {
-        let align = if part.tiled.is_some() { super::BLOCK } else { part.group };
+        let align = if part.tiled.is_some() || part.histogram.is_some() { super::BLOCK } else { part.group };
         let start = steps.and_then(|end| if align > 1 { end.checked_next_multiple_of(align) } else { Some(end) });
         starts.push(start.unwrap_or(0));
         steps = start.and_then(|start| start.checked_add(part.threads));
@@ -957,7 +1149,7 @@ fn distribution(loops: &Loops, device: Parallelism, allow_cta: bool) -> Vec<Shar
     // If whole-CTA tiled transposes or block folds would exceed the CUDA X-grid ceiling, fall back
     // to non-CTA scheduling so CTA expansion never refuses a launch that standard loops can emit.
     if allow_cta
-        && all.iter().any(|part| part.tiled.is_some() || part.block_smem > 0)
+        && all.iter().any(|part| part.tiled.is_some() || part.histogram.is_some() || part.block_smem > 0)
         && !laid_out(&all)
             .is_ok_and(|(_, steps)| steps.div_ceil(super::BLOCK) <= u64::from(super::CUDA_MAX_GRID_X))
     {
@@ -1051,6 +1243,9 @@ fn part_counters_exceed_u32(part: &Part) -> bool {
 /// Upper bound on loop/combine iterations executed by one thread of `part` in a kernel of `steps`
 /// threads (accounting for every fold stage, post-fold `then`, and non-unique atomic retries).
 fn part_turns(part: &Part, shares: &Shares, steps: u64) -> u64 {
+    if let Some(hist) = &shares.histogram {
+        return hist.total_items.div_ceil(shares.threads.max(1)).saturating_add(1);
+    }
     let product = |dims: &[u64]| dims.iter().fold(1u64, |all, dim| all.saturating_mul(*dim));
     let folds = part.fold.as_ref().map_or(0, |fold| {
         let then = if fold.then.is_empty() { 0 } else { product(&fold.then) };
@@ -1066,14 +1261,25 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     let shares = distribution(loops, device, true);
     let shared_bytes = shares
         .iter()
-        .map(|s| s.tiled.as_ref().map_or(0, |plan| plan.smem_bytes).max(s.block_smem))
+        .map(|s| {
+            s.tiled
+                .as_ref()
+                .map_or(0, |plan| plan.smem_bytes)
+                .max(s.block_smem)
+                .max(s.histogram.as_ref().map_or(0, |plan| plan.smem_bytes))
+        })
         .max()
         .unwrap_or(0);
     let (starts, steps) = laid_out(&shares)?;
     let threads = super::threads(steps);
     let max_step = steps.checked_next_multiple_of(threads);
     let wide = max_step.is_none_or(|m| m > u64::from(u32::MAX))
-        || loops.parts.iter().any(part_counters_exceed_u32);
+        || loops.parts.iter().any(part_counters_exceed_u32)
+        || shares.iter().any(|s| {
+            s.histogram
+                .as_ref()
+                .is_some_and(|h| h.total_items.checked_add(s.threads).is_none_or(|m| m > u64::from(u32::MAX)))
+        });
     let (mut body, params) = Body::new(
         loops,
         (loops.inputs.len(), loops.outputs.len()),
@@ -1097,7 +1303,7 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     let mut done = 0;
     let mut fold_edges = Vec::new();
     for ((part, shares), first) in loops.parts.iter().zip(&shares).zip(starts) {
-        if (shares.group > 1 || shares.tiled.is_some()) && shares.threads != 0 {
+        if (shares.group > 1 || shares.tiled.is_some() || shares.histogram.is_some()) && shares.threads != 0 {
             fold_edges.extend([first, first + shares.threads - 1]);
         }
         let next = body.out.label();
@@ -1267,6 +1473,7 @@ impl<'a> Body<'a> {
             types: Vec::new(),
             node_uses: Vec::new(),
             sincos_paired: Vec::new(),
+            masked_loads: HashMap::new(),
             needs: Vec::new(),
             axis: None,
             lanes: 1,
@@ -1293,6 +1500,7 @@ impl<'a> Body<'a> {
         self.extents = part.extents();
         self.types = part.types(&loops.inputs, &loops.scalars)?;
         self.node_uses = node_use_counts(part);
+        self.masked_loads.clear();
         self.sincos_paired = paired_sincos(part, &self.node_uses);
         self.lanes = 1;
         self.needs = needs_of(part, None, Some(0), 1);
@@ -1379,6 +1587,116 @@ impl<'a> Body<'a> {
         Ok(())
     }
 
+    /// Persistent grid-stride CTA-aggregated histogram for small-bin `S32`/`U32` `Scatter(Add)`
+    /// (`1 <= bins <= MAX_HISTOGRAM_BINS`): accumulates arbitrary integer updates per thread in
+    /// registers, warp-reduces via butterfly shuffles, merges 8 warps through dynamic SMEM, and
+    /// issues at most `bins` global `red.global.add.u32` operations per CTA.
+    fn emit_small_histogram(
+        &mut self,
+        part: &'a Part,
+        plan: &HistogramPlan,
+        stride: u64,
+        step: &str,
+        end: &str,
+    ) -> Result<(), LoopsError> {
+        let kept = part.dims.len();
+        self.part = part;
+        self.extents = part.extents();
+        self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
+        self.node_uses = node_use_counts(part);
+        self.sincos_paired = paired_sincos(part, &self.node_uses);
+        self.masked_loads = masked_load_guards(part, &self.node_uses);
+        (self.axis, self.folds, self.lanes, self.vectors) = (None, false, 1, false);
+        self.stream_lanes = None;
+        self.needs = needs_of(part, None, None, 1);
+        self.counters = vec![String::new(); self.extents.len()];
+        self.known = vec![HashMap::new()];
+        self.fold_cache = None;
+        self.unroll = None;
+        self.warp = None;
+
+        let store = &part.stores[0];
+        let mut accs = Vec::with_capacity(plan.bins as usize);
+        for _ in 0..plan.bins {
+            let reg = self.out.reg(Bank::B32);
+            self.out.put(format!("mov.u32 {reg}, 0;"));
+            accs.push(reg);
+        }
+
+        let idx = self.copy(self.bank(), step);
+        let again = self.out.label();
+        let done_loop = self.out.label();
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.put(format!("{again}:"));
+        self.leave_unless_below(&idx, plan.total_items, &done_loop);
+        let mut left = idx.clone();
+        for dim in (0..kept).rev() {
+            let extent = part.dims[dim].to_string();
+            self.counters[dim] = if dim == 0 { left.clone() } else { self.index_op("rem", &[&left, &extent]) };
+            if dim > 0 {
+                left = self.index_op("div", &[&left, &extent]);
+            }
+        }
+        self.known.push(HashMap::new());
+        let val = self.node(store.of, 0);
+        let bin_wide = self.index_is_wide(&store.at);
+        let bin = self.index_in(&store.at, 0, bin_wide);
+        let guard = store.when.map(|when| self.node(when, 0));
+        let cmp_op = if bin_wide { "setp.eq.u64" } else { "setp.eq.u32" };
+        for (b, acc) in accs.iter().enumerate() {
+            let b_lit = b.to_string();
+            let mut hit = self.out.op(Bank::Pred, cmp_op, &[&bin, &b_lit]);
+            if let Some(g) = &guard {
+                hit = self.out.op(Bank::Pred, "and.pred", &[&hit, g]);
+            }
+            self.out.put(format!("@{hit} add.u32 {acc}, {acc}, {val};"));
+        }
+        self.known.pop();
+        self.out.put(format!("add.u{bits} {idx}, {idx}, {stride};"));
+        self.out.put(format!("bra {again};"));
+        self.out.put(format!("{done_loop}:"));
+
+        // Every CTA thread participates in warp butterfly reductions and SMEM merge.
+        for acc in &accs {
+            for apart in [16u32, 8, 4, 2, 1] {
+                let peer = self.shuffled(Bank::B32, acc, apart);
+                self.out.put(format!("add.u32 {acc}, {acc}, {peer};"));
+            }
+        }
+        let tid = self.out.reg(Bank::B32);
+        self.out.put(format!("mov.u32 {tid}, %tid.x;"));
+        let wlane = self.out.op(Bank::B32, "and.b32", &[&tid, "31"]);
+        let wid = self.out.op(Bank::B32, "shr.u32", &[&tid, "5"]);
+        let smem_base = self.out.op(Bank::B32, "mov.u32", &[super::sort::SHARED]);
+        let warp_stride = (plan.bins * 4).to_string();
+        let w_slot = self.out.op(Bank::B32, "mad.lo.u32", &[&wid, &warp_stride, &smem_base]);
+        let is_wlane0 = self.out.op(Bank::Pred, "setp.eq.u32", &[&wlane, "0"]);
+        let skip_st = self.out.label();
+        self.out.put(format!("@!{is_wlane0} bra {skip_st};"));
+        for (b, acc) in accs.iter().enumerate() {
+            self.store_smem(Bank::B32, &w_slot, (b as i64) * 4, acc);
+        }
+        self.out.put(format!("{skip_st}:"));
+        self.out.put("bar.sync 0;".into());
+
+        let in_bins = self.out.op(Bank::Pred, "setp.lt.u32", &[&tid, &plan.bins.to_string()]);
+        self.out.put(format!("@!{in_bins} bra {end};"));
+        let bin_off = self.out.op(Bank::B32, "shl.b32", &[&tid, "2"]);
+        let bin_smem = self.out.op(Bank::B32, "add.u32", &[&smem_base, &bin_off]);
+        let total = self.load_smem(Bank::B32, &bin_smem, 0);
+        for w in 1..(super::BLOCK / WARP) {
+            let partial = self.load_smem(Bank::B32, &bin_smem, (w * plan.bins * 4) as i64);
+            self.out.put(format!("add.u32 {total}, {total}, {partial};"));
+        }
+        let nz = self.out.op(Bank::Pred, "setp.ne.u32", &[&total, "0"]);
+        self.out.put(format!("@!{nz} bra {end};"));
+        let out_off = self.out.op(Bank::B64, "mul.wide.u32", &[&tid, "4"]);
+        let out_ptr = self.out.op(Bank::B64, "add.u64", &[&self.outputs[store.output], &out_off]);
+        self.out.put(format!("red.global.add.u32 [{out_ptr}], {total};"));
+        self.out.put(format!("bra {end};"));
+        Ok(())
+    }
+
     /// Writes what thread number `step` of a part does, which goes on at `end`.
     fn part_code(
         &mut self,
@@ -1391,12 +1709,17 @@ impl<'a> Body<'a> {
             self.emit_transpose(part, plan, step, end)?;
             return Ok(());
         }
+        if let Some(plan) = &shares.histogram {
+            self.emit_small_histogram(part, plan, shares.threads, step, end)?;
+            return Ok(());
+        }
         let kept = part.dims.len();
         self.part = part;
         self.extents = part.extents();
         self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
         self.node_uses = node_use_counts(part);
         self.sincos_paired = paired_sincos(part, &self.node_uses);
+        self.masked_loads = masked_load_guards(part, &self.node_uses);
         (self.axis, self.folds) = (shares.axis, shares.folds);
         self.stream_lanes = shares.streaming.map(|grid| grid.lanes);
         self.lanes = shares.lanes;
@@ -1648,7 +1971,7 @@ impl<'a> Body<'a> {
             .map(|stage| {
                 let needs = needs_of(part, Some(fold_axis), Some(stage.start), cache_lanes);
                 let held_dep = depends_on_held_from(part, stage.start);
-                let loads = fold_preissue_loads_for(part, &fold.next[stage.clone()], &held_dep);
+                let loads = fold_preissue_loads_for(part, &fold.next[stage.clone()], &held_dep, &self.masked_loads);
                 (needs, loads)
             })
             .collect();
@@ -1666,6 +1989,7 @@ impl<'a> Body<'a> {
         for (s, (stage_needs, stage_loads)) in stage_plans.iter().enumerate() {
             for &nth in stage_loads {
                 if let Node::Load { input, at } = &part.nodes[nth]
+                    && !self.masked_loads.contains_key(&nth)
                     && !mutated_in_place[*input]
                     && !at.depends(&|atom| matches!(atom, Atom::Start(..)))
                     && at.depends(&|atom| matches!(atom, Atom::Dim(d) if *d >= fold_first && *d < fold_first + fold_len))
@@ -2456,7 +2780,7 @@ impl<'a> Body<'a> {
         self.unroll = unroll_stride.map(|(dim, _)| UnrollBatch { dim, turn_offset: 0, addrs: HashMap::new() });
         let stride = unroll_stride.map_or(0, |(_, s)| s);
         if let Some((loads, count)) = loads {
-            let levels = load_levels(self.part, loads);
+            let levels = load_levels(self.part, loads, &self.masked_loads);
             let mut loaded: Vec<HashMap<Known, String>> = vec![HashMap::new(); ats.len()];
             for level in &levels {
                 for (t, (turn_at, turn_known)) in ats.iter().zip(&mut loaded).enumerate() {
@@ -2772,7 +3096,7 @@ impl<'a> Body<'a> {
         let part = self.part;
         let loads = preissue.then(|| {
             let held_dep = depends_on_held_from(part, stage.start);
-            fold_preissue_loads_for(part, &fold.next[stage.clone()], &held_dep)
+            fold_preissue_loads_for(part, &fold.next[stage.clone()], &held_dep, &self.masked_loads)
         });
         let flatten = self.fold_cache.is_some() && fold.dims.len() > 1;
         let unroll_stride = (!flatten).then_some((axis_or_first, stride));
@@ -2803,7 +3127,7 @@ impl<'a> Body<'a> {
         steps: u64,
     ) {
         let held_dep = depends_on_held_from(self.part, stage.start);
-        let loads = fold_preissue_loads_for(self.part, &fold.next[stage.clone()], &held_dep);
+        let loads = fold_preissue_loads_for(self.part, &fold.next[stage.clone()], &held_dep, &self.masked_loads);
         let preissue_half_regs = loads
             .iter()
             .map(|&nth| self.load_half_regs(nth, &self.needs, steps))
@@ -3145,9 +3469,26 @@ impl<'a> Body<'a> {
         } else {
             None
         };
+        let fold_cached = self
+            .fold_cache
+            .as_ref()
+            .is_some_and(|cache| Self::fold_cache_entry(cache, input, at, step).is_some());
+        let mask_guard = |this: &mut Self, is_vec: bool| -> Option<String> {
+            if fold_cached {
+                return None;
+            }
+            let &(pred_node, invert) = this.masked_loads.get(&node)?;
+            if (is_vec || !this.needs[node].axis) && this.needs[pred_node].axis {
+                return None;
+            }
+            let pred_step = if this.needs[pred_node].axis { step } else { 0 };
+            let pred_reg = this.node(pred_node, pred_step);
+            Some(if invert { format!("@!{pred_reg}") } else { format!("@{pred_reg}") })
+        };
         let Some(per) = vec_per else {
+            let guard = mask_guard(self, false);
             let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), step);
-            let reg = self.load_element(ty, &place(&address, offset));
+            let reg = self.load_element_masked(ty, &place(&address, offset), guard.as_deref());
             if let Some(cache) = &mut self.fold_cache
                 && let Some((key, first_s)) = Self::fold_cache_entry(cache, input, at, step)
                 && cache.stage_idx == Some(first_s)
@@ -3157,10 +3498,11 @@ impl<'a> Body<'a> {
             return reg;
         };
         let first = step / per * per;
+        let guard = mask_guard(self, true);
         let known = |step: u64| if is_half(ty) { Known::Raw(node, step) } else { Known::Node(node, step) };
         let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), first);
         self.require_alignment(&base, per * ty.bytes());
-        let elements = self.load_vector(ty, &place(&address, offset), per);
+        let elements = self.load_vector_masked(ty, &place(&address, offset), per, guard.as_deref());
         let found = elements[(step - first) as usize].clone();
         for (at_step, element) in (first..).zip(elements) {
             self.know(known(at_step), &element);
@@ -3175,16 +3517,46 @@ impl<'a> Body<'a> {
     }
 
     fn load_element(&mut self, ty: Ty, from: &str) -> String {
-        let bits = self.out.op(moved_in(ty), &format!("ld.global.{}", moved_as(ty)), &[from]);
+        self.load_element_masked(ty, from, None)
+    }
+
+    fn load_element_masked(&mut self, ty: Ty, from: &str, guard: Option<&str>) -> String {
+        let bank = moved_in(ty);
+        let bits = if let Some(guard) = guard {
+            let reg = self.out.reg(bank);
+            let init = match bank {
+                Bank::B64 => "mov.b64",
+                Bank::B16 => "mov.b16",
+                Bank::B32 | Bank::Pred => "mov.b32",
+            };
+            self.out.put(format!("{init} {reg}, 0;"));
+            self.out.put(format!("{guard} ld.global.{} {reg}, {from};", moved_as(ty)));
+            reg
+        } else {
+            self.out.op(bank, &format!("ld.global.{}", moved_as(ty)), &[from])
+        };
         if is_half(ty) { bits } else { self.element(ty, &bits, 0) }
     }
 
     fn load_vector(&mut self, ty: Ty, from: &str, per: u64) -> Vec<String> {
+        self.load_vector_masked(ty, from, per, None)
+    }
+
+    fn load_vector_masked(&mut self, ty: Ty, from: &str, per: u64, guard: Option<&str>) -> Vec<String> {
         let bank = if ty.bytes() == 8 { Bank::B64 } else { Bank::B32 };
         let bits = if ty.bytes() == 8 { 64 } else { 32 };
         let count = per * ty.bytes() * 8 / bits;
         let words: Vec<_> = (0..count).map(|_| self.out.reg(bank)).collect();
-        if count == 1 {
+        if let Some(guard) = guard {
+            for word in &words {
+                self.out.put(format!("mov.b{bits} {word}, 0;"));
+            }
+            if count == 1 {
+                self.out.put(format!("{guard} ld.global.b{bits} {}, {from};", words[0]));
+            } else {
+                self.out.put(format!("{guard} ld.global.v{count}.b{bits} {{{}}}, {from};", words.join(", ")));
+            }
+        } else if count == 1 {
             self.out.put(format!("ld.global.b{bits} {}, {from};", words[0]));
         } else {
             self.out.put(format!("ld.global.v{count}.b{bits} {{{}}}, {from};", words.join(", ")));

@@ -808,7 +808,10 @@ fn gather_reads_starts(gather: &Gather, source: &Shape) -> bool {
 
 /// Pulls a shrinking `Op::Gather(src, starts) -> dst` back through same-region pointwise ops,
 /// `Broadcast`, and splat constants when the projected gather frontier reads at most half as many
-/// bytes as `src`, preserving exact operand order, element types, and non-elidable `starts` edges.
+/// bytes as `src`, OR pulls a non-shrinking `Op::Gather` back through a pure widening `Op::Convert`
+/// chain (`inner.element.bytes() < src.element.bytes()`, strictly cutting gather read bytes and
+/// avoiding a widened intermediate buffer), preserving exact operand order, element types, and
+/// non-elidable `starts` edges.
 #[allow(clippy::too_many_arguments)]
 fn pull_back_gather(
     program: &mut Program,
@@ -829,16 +832,22 @@ fn pull_back_gather(
     let src_shape = &program.values[src];
     let dst_shape = program.values[dst].clone();
     let (src_count, dst_count) = (src_shape.count(), dst_shape.count());
-    if src_count == 0 || dst_count == 0 || dst_count >= src_count {
+    if src_count == 0 || dst_count == 0 {
         return None;
     }
     let src_bytes = src_shape.bytes();
+    let src_elem_bytes = src_shape.element.bytes();
     let dst_dims = dst_shape.dims.clone();
+    let shrinking = dst_count < src_count;
 
     // Pass 1: iterative frontier walk to measure projected gather bytes and `starts` retention.
+    // For non-shrinking gathers (`dst_count >= src_count`), only pure widening `Op::Convert`
+    // chains (strictly reducing element byte width with zero multi-operand arithmetic duplication)
+    // are pulled through.
     let mut visited: HashSet<(Value, Gather)> = HashSet::new();
     let mut stack: Vec<(Value, Gather)> = vec![(src, gather.clone())];
     let mut frontier_bytes = 0usize;
+    let mut leaf_count = 0usize;
     let mut uses_starts = false;
     let mut pulled_any = false;
     while let Some((val, g)) = stack.pop() {
@@ -846,32 +855,58 @@ fn pull_back_gather(
             continue;
         }
         if let Some(&(_, used)) = memo.get(&(val, g.clone(), starts, dst_dims.clone())) {
+            if !shrinking {
+                return None;
+            }
             uses_starts |= used;
             pulled_any = true;
             continue;
         }
         match gather_pullback_step(val, &g, &dst_shape, &program.values, defs, hosted) {
             PullStep::Constant(_) | PullStep::Project(_, _) => {
+                if !shrinking {
+                    return None;
+                }
                 pulled_any = true;
             }
             PullStep::Broadcast(inner, next_g) => {
+                if !shrinking {
+                    return None;
+                }
                 pulled_any = true;
                 stack.push((inner, next_g));
             }
             PullStep::Pointwise(def) => {
+                if !shrinking {
+                    if !matches!(def.op, Op::Convert) || def.operands.len() != 1 {
+                        return None;
+                    }
+                    let inner = def.operands[0];
+                    if program.values[inner].element.bytes() >= program.values[val].element.bytes() {
+                        return None;
+                    }
+                }
                 pulled_any = true;
                 for &op in &def.operands {
                     stack.push((op, g.clone()));
                 }
             }
             PullStep::Leaf => {
+                leaf_count += 1;
                 uses_starts |= gather_reads_starts(&g, &program.values[val]);
                 frontier_bytes =
                     frontier_bytes.saturating_add(dst_count.saturating_mul(program.values[val].element.bytes()));
             }
         }
     }
-    if !pulled_any || frontier_bytes.saturating_mul(2) > src_bytes {
+    if !pulled_any {
+        return None;
+    }
+    if shrinking {
+        if frontier_bytes.saturating_mul(2) > src_bytes {
+            return None;
+        }
+    } else if leaf_count != 1 || frontier_bytes >= dst_count.saturating_mul(src_elem_bytes) {
         return None;
     }
     if !uses_starts && order_dependent.contains(&starts) {
@@ -955,6 +990,209 @@ fn pull_back_gather(
         order_dependent.insert(pulled);
     }
     Some(pulled)
+}
+
+/// Rewrites `Op::Gather(Op::Concatenate { dim: d, operands: [data, splat] }, starts)` (such as
+/// sentinel-padded MoE gather tables `concat([X, zeros])[idx]`) into
+/// `Select(idx_coord < data.dims[d], Gather(data, starts), splat)` when gathering a single slice
+/// (`size == 1`) along `d`, preserving exact StableHLO clamping for negative and out-of-bounds
+/// indices while eliminating the `[N + pad, ...]` concatenate copy and enabling downstream
+/// widening-`Convert` pullback and predicated `@%p ld.global` loads.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_gather_concat_splat(
+    program: &mut Program,
+    gather: &Gather,
+    src: Value,
+    starts: Value,
+    dst: Value,
+    concat_splats: &HashMap<Value, (usize, Value, Literal)>,
+    gather_defs: &HashMap<Value, Node>,
+    hosted: &HashSet<Value>,
+    order_dependent: &mut HashSet<Value>,
+    known: &mut HashMap<Value, Literal>,
+    gather_memo: &mut GatherMemo,
+    kept: &mut Vec<Node>,
+) -> Option<Value> {
+    if hosted.contains(&dst) || hosted.contains(&src) || hosted.contains(&starts) {
+        return None;
+    }
+    let &(concat_dim, data_val, ref fill_lit) = concat_splats.get(&src)?;
+    if hosted.contains(&data_val) {
+        return None;
+    }
+    let part = gather.from.get(concat_dim)?;
+    let coord_k = part.start?;
+    if part.size != 1 {
+        return None;
+    }
+    let data_dims = &program.values[data_val].dims;
+    let a_ext = *data_dims.get(concat_dim)?;
+    if a_ext == 0 {
+        return None;
+    }
+    let starts_shape = program.values[starts].clone();
+    let dst_shape = program.values[dst].clone();
+    if starts_shape.count() == 0 || dst_shape.count() == 0 {
+        return None;
+    }
+    let starts_el = starts_shape.element;
+    let max_int = starts_el.most()?;
+    let limit_i64 = i64::try_from(a_ext).ok()?;
+    let fill_lit = fill_lit.clone();
+
+    let mut iv_dim: Option<usize> = None;
+    let mut mapped_dims: Vec<usize> = Vec::new();
+    let mut seen_out: HashSet<usize> = HashSet::new();
+    for (s_dim, mapped) in gather.starts.iter().enumerate() {
+        match *mapped {
+            None => {
+                if iv_dim.is_some() || coord_k >= starts_shape.dims[s_dim] as usize {
+                    return None;
+                }
+                iv_dim = Some(s_dim);
+            }
+            Some(out_dim) => {
+                if !seen_out.insert(out_dim)
+                    || dst_shape.dims.get(out_dim).copied() != Some(starts_shape.dims[s_dim])
+                {
+                    return None;
+                }
+                mapped_dims.push(out_dim);
+            }
+        }
+    }
+    if iv_dim.is_none() && coord_k != 0 {
+        return None;
+    }
+
+    let emitted_start = kept.len();
+    // If every representable value of `starts_el` is strictly `< a_ext`, the trailing splat slice
+    // is unreachable and `Gather(Concat([data, splat]), starts)` reduces to `Gather(data, starts)`.
+    if i128::from(a_ext) > max_int {
+        if !gather_reads_starts(gather, &program.values[data_val]) && order_dependent.contains(&starts) {
+            return None;
+        }
+        if let Some(pulled) = pull_back_gather(
+            program, gather, data_val, starts, dst, gather_defs, hosted, order_dependent, known, gather_memo, kept,
+        ) {
+            return Some(pulled);
+        }
+        program.values.push(dst_shape);
+        let g_val = program.values.len() - 1;
+        kept.push(Node {
+            op: Op::Gather(gather.clone()),
+            operands: vec![data_val, starts],
+            results: vec![g_val],
+            captures: Vec::new(),
+        });
+        for node in &kept[emitted_start..] {
+            mark_order_dependent(node, order_dependent);
+        }
+        if order_dependent.contains(&dst) {
+            order_dependent.insert(g_val);
+        }
+        return Some(g_val);
+    }
+
+    // 1. Extract the index coordinate `coord_k` from `starts` and broadcast to `dst`.
+    let mut idx_val = starts;
+    if let Some(iv) = iv_dim {
+        if starts_shape.dims[iv] > 1 {
+            let mut slice_start = vec![0u64; starts_shape.dims.len()];
+            slice_start[iv] = coord_k as u64;
+            let mut slice_dims = starts_shape.dims.clone();
+            slice_dims[iv] = 1;
+            program.values.push(Shape { element: starts_el, dims: slice_dims });
+            let sl = program.values.len() - 1;
+            kept.push(Node {
+                op: Op::Slice { start: slice_start, stride: vec![1; starts_shape.dims.len()] },
+                operands: vec![idx_val],
+                results: vec![sl],
+                captures: Vec::new(),
+            });
+            idx_val = sl;
+        }
+        let reshaped_dims: Vec<u64> = starts_shape
+            .dims
+            .iter()
+            .enumerate()
+            .filter_map(|(d, &ext)| (d != iv).then_some(ext))
+            .collect();
+        program.values.push(Shape { element: starts_el, dims: reshaped_dims });
+        let rs = program.values.len() - 1;
+        kept.push(Node { op: Op::Reshape, operands: vec![idx_val], results: vec![rs], captures: Vec::new() });
+        idx_val = rs;
+    }
+    let needs_bcast = program.values[idx_val].dims != dst_shape.dims
+        || !mapped_dims.iter().copied().eq(0..dst_shape.dims.len());
+    let idx_bcast = if needs_bcast {
+        program.values.push(Shape { element: starts_el, dims: dst_shape.dims.clone() });
+        let bc = program.values.len() - 1;
+        kept.push(Node {
+            op: Op::Broadcast { dims: mapped_dims },
+            operands: vec![idx_val],
+            results: vec![bc],
+            captures: Vec::new(),
+        });
+        bc
+    } else {
+        idx_val
+    };
+
+    // 2. Compare `idx_bcast < a_ext` (signed `<` keeps negative indices clamped to `data[0]`).
+    let lim_lit = splat_lit(starts_el, limit_i64);
+    program.values.push(Shape { element: starts_el, dims: dst_shape.dims.clone() });
+    let lim_val = program.values.len() - 1;
+    known.insert(lim_val, lim_lit.clone());
+    kept.push(constant(lim_val, lim_lit));
+
+    program.values.push(Shape { element: Element::Pred, dims: dst_shape.dims.clone() });
+    let in_bounds = program.values.len() - 1;
+    kept.push(Node {
+        op: Op::Compare(Compare::Lt),
+        operands: vec![idx_bcast, lim_val],
+        results: vec![in_bounds],
+        captures: Vec::new(),
+    });
+
+    // 3. Gather directly from `data_val` (immediately pulling through any widening `Convert`),
+    //    then select `fill_lit` where `!(idx < a_ext)`.
+    let gathered_a = if let Some(pulled) = pull_back_gather(
+        program, gather, data_val, starts, dst, gather_defs, hosted, order_dependent, known, gather_memo, kept,
+    ) {
+        pulled
+    } else {
+        program.values.push(dst_shape.clone());
+        let g_val = program.values.len() - 1;
+        kept.push(Node {
+            op: Op::Gather(gather.clone()),
+            operands: vec![data_val, starts],
+            results: vec![g_val],
+            captures: Vec::new(),
+        });
+        g_val
+    };
+
+    program.values.push(dst_shape.clone());
+    let fill_val = program.values.len() - 1;
+    known.insert(fill_val, fill_lit.clone());
+    kept.push(constant(fill_val, fill_lit));
+
+    program.values.push(dst_shape);
+    let out_val = program.values.len() - 1;
+    kept.push(Node {
+        op: Op::Select,
+        operands: vec![in_bounds, gathered_a, fill_val],
+        results: vec![out_val],
+        captures: Vec::new(),
+    });
+    for node in &kept[emitted_start..] {
+        mark_order_dependent(node, order_dependent);
+    }
+    if order_dependent.contains(&dst) {
+        order_dependent.insert(out_val);
+    }
+    Some(out_val)
 }
 
 /// Values in `body` whose raw float NaN payload bits can be observed (through `Bitcast`,
@@ -1366,6 +1604,7 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
         let mut prefix_reshapes: HashMap<Value, (Value, usize)> = HashMap::new();
         let mut fenced_banks: HashMap<Value, Vec<(Value, Vec<u64>)>> = HashMap::new();
         let mut gather_defs: HashMap<Value, Node> = HashMap::new();
+        let mut concat_splats: HashMap<Value, (usize, Value, Literal)> = HashMap::new();
         let mut gather_memo: GatherMemo = HashMap::new();
         for mut node in nodes {
             for value in node.operands.iter_mut().chain(&mut node.captures) {
@@ -1386,6 +1625,7 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                 pads.clear();
                 rev_defs.clear();
                 gather_defs.clear();
+                concat_splats.clear();
                 gather_memo.clear();
                 // Decompose any pure disjoint full-coverage dim-0 DUS or `Concatenate` bank fenced
                 // by this `Op::Barrier` into its individual slices inside the exact same barrier
@@ -2441,9 +2681,32 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                     }
                 }
             }
+            // Rewrite `Gather(Concatenate([data, splat]), starts)` -> `Select(idx < N, Gather(data), splat)`
+            // before general gather pullback so padded MoE gather tables drop their `[N + 1, D]` copy
+            // and immediately compose with widening `Convert` pullback and predicated `@%p ld.global`.
+            if let (Op::Gather(gather), [src, starts], [dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && let Some(rewritten) = rewrite_gather_concat_splat(
+                    program,
+                    gather,
+                    *src,
+                    *starts,
+                    *dst,
+                    &concat_splats,
+                    &gather_defs,
+                    &hosted,
+                    &mut order_dependent,
+                    &mut known,
+                    &mut gather_memo,
+                    &mut kept,
+                )
+            {
+                record_same(*dst, rewritten, &mut same, &mut order_dependent);
+                continue;
+            }
             // Pull a shrinking `Op::Gather` back through same-region elementwise ops, `Broadcast`,
             // and splat constants when the projected frontier reads <= half of `src`'s bytes
-            // (eliminating giant materialized intermediates such as softmax `exp` in `lce` bwd).
+            // (or pull any `Op::Gather` back through a pure widening `Op::Convert` chain).
             if let (Op::Gather(gather), [src, starts], [dst]) =
                 (&node.op, &node.operands[..], &node.results[..])
                 && let Some(pulled) = pull_back_gather(
@@ -2579,6 +2842,56 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                 }
                 if is_gather_pullback_def(program, &node, &hosted) {
                     gather_defs.insert(node.results[0], node.clone());
+                }
+                if let (Op::Concatenate { dim }, &[data_op, pad_op], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(&dst)
+                    && !hosted.contains(&data_op)
+                    && program.values[data_op].count() > 0
+                    && program.values[pad_op].count() > 0
+                    && let Some(lit) = known.get(&pad_op).and_then(|l| {
+                        if l.splat {
+                            Some(l.clone())
+                        } else if program.values[pad_op].count() == 1 {
+                            Some(Literal { bytes: l.bytes.clone(), splat: true })
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    concat_splats.insert(dst, (*dim, data_op, lit));
+                }
+                if let (Op::Pad { low, interior }, &[data_op, pad_op], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(&dst)
+                    && !hosted.contains(&data_op)
+                    && program.values[data_op].count() > 0
+                    && low.iter().all(|&x| x == 0)
+                    && interior.iter().all(|&x| x == 0)
+                    && let Some(lit) = known.get(&pad_op).filter(|l| l.splat || program.values[pad_op].count() == 1)
+                {
+                    let data_dims = &program.values[data_op].dims;
+                    let dst_dims = &program.values[dst].dims;
+                    let mut pad_dim: Option<usize> = None;
+                    let mut single_tail = true;
+                    for (d, (&a, &b)) in data_dims.iter().zip(dst_dims).enumerate() {
+                        if b > a {
+                            if pad_dim.is_some() {
+                                single_tail = false;
+                                break;
+                            }
+                            pad_dim = Some(d);
+                        } else if b != a {
+                            single_tail = false;
+                            break;
+                        }
+                    }
+                    if single_tail && let Some(dim) = pad_dim {
+                        concat_splats.insert(
+                            dst,
+                            (dim, data_op, Literal { bytes: lit.bytes.clone(), splat: true }),
+                        );
+                    }
                 }
                 kept.push(node);
             }
@@ -4051,6 +4364,120 @@ mod tests {
             simp,
             inputs,
             "reduce/select/bool/extrema simplifications must match raw eval bit-for-bit",
+        );
+    }
+
+    /// Rewriting `Gather(Concatenate([Convert(data_bf16, f32), zeros_1_row]), starts)` eliminates
+    /// both the `[N + 1, D]` `Concatenate` copy and the `[N, D]` widening `Convert` (even when
+    /// `dst_count > src_count`), emitting `Select(starts < N, Convert(Gather(data_bf16), f32), 0)`
+    /// while preserving exact StableHLO clamping for negative, in-bounds, sentinel, and OOB indices.
+    #[test]
+    fn gather_concat_splat_and_widening_convert_pullback_preserve_clamping() {
+        let mut m = Make::new();
+        let data = m.param(0, Element::Bf16, &[4, 8]);
+        let starts = m.param(0, Element::S32, &[16]);
+        let wide = m.op(0, Op::Convert, &[data], (Element::F32, &[4, 8]));
+        let zeros = m.op(
+            0,
+            Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[1, 8]),
+        );
+        let padded = m.op(0, Op::Concatenate { dim: 0 }, &[wide, zeros], (Element::F32, &[5, 8]));
+        let gather = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 8 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let out = m.op(0, Op::Gather(gather), &[padded, starts], (Element::F32, &[16, 8]));
+        let orig = m.returns(&[out]);
+
+        let mut simp = orig.clone();
+        simplify(&mut simp).expect("simplify gather(concat([convert, zeros]))");
+        let ops: Vec<&Op> = simp.bodies[0].nodes.iter().map(|n| &n.op).collect();
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::Concatenate { .. })),
+            "Concatenate([Convert, zeros]) must be eliminated by gather_concat_splat: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(op, Op::Select)),
+            "rewritten gather must guard the sentinel branch via Select: {ops:?}"
+        );
+        // The remaining `Op::Gather` must read directly from the narrow `Bf16` parameter `data`!
+        let gather_node = simp.bodies[0]
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Gather(_)))
+            .expect("narrow gather on data");
+        assert_eq!(simp.values[gather_node.operands[0]].element, Element::Bf16);
+
+        let bf16_bytes: Vec<u8> = (0..32u16)
+            .flat_map(|i| {
+                let f = ((i as i32 % 13) - 6) as f32 * 0.5;
+                let bits = (f.to_bits() >> 16) as u16;
+                bits.to_le_bytes()
+            })
+            .collect();
+        // Covers negative (-3, -1 -> clamp to row 0), in-bounds (0..4), sentinel (4), and OOB (99).
+        let idx: [i32; 16] = [-3, -1, 0, 1, 2, 3, 4, 5, 99, 0, 4, 2, -10, 3, 4, 1];
+        let idx_bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            vec![vec![bf16_bytes.clone(), idx_bytes.clone()]],
+            "gather(concat([convert, zeros])) must match raw eval bit-for-bit across negative/sentinel/OOB indices",
+        );
+
+        // Equivalent tail-padding via `Op::Pad { low: [0, 0], interior: [0, 0] }` (`jnp.pad` pattern)
+        // must also eliminate the padded copy and pull through widening `Convert`.
+        let mut mp = Make::new();
+        let p_data = mp.param(0, Element::Bf16, &[4, 8]);
+        let p_starts = mp.param(0, Element::S32, &[16]);
+        let p_wide = mp.op(0, Op::Convert, &[p_data], (Element::F32, &[4, 8]));
+        let p_zero = mp.op(
+            0,
+            Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[]),
+        );
+        let p_padded = mp.op(
+            0,
+            Op::Pad { low: vec![0, 0], interior: vec![0, 0] },
+            &[p_wide, p_zero],
+            (Element::F32, &[5, 8]),
+        );
+        let p_out = mp.op(
+            0,
+            Op::Gather(Gather {
+                from: vec![
+                    Along { start: Some(0), at: None, size: 1 },
+                    Along { start: None, at: Some(1), size: 8 },
+                ],
+                starts: vec![Some(0)],
+            }),
+            &[p_padded, p_starts],
+            (Element::F32, &[16, 8]),
+        );
+        let p_orig = mp.returns(&[p_out]);
+        let mut p_simp = p_orig.clone();
+        simplify(&mut p_simp).expect("simplify gather(pad(convert, 0))");
+        assert!(
+            !p_simp.bodies[0].nodes.iter().any(|n| matches!(n.op, Op::Pad { .. })),
+            "tail Pad([Convert, 0]) must be eliminated by gather_concat_splat"
+        );
+        let p_g = p_simp.bodies[0]
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Gather(_)))
+            .expect("narrow gather after pad rewrite");
+        assert_eq!(p_simp.values[p_g.operands[0]].element, Element::Bf16);
+        assert_simplified_matches_raw(
+            &p_orig,
+            p_simp,
+            vec![vec![bf16_bytes, idx_bytes]],
+            "gather(pad(convert, 0)) must match raw eval bit-for-bit",
         );
     }
 }
