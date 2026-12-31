@@ -1581,9 +1581,9 @@ fn try_fuse_prologued_gemm_quant(
     let det = options.deterministic || controls.deterministic;
 
     let req_splits = if det {
-        crate::deterministic_splits(controls.splits)?
+        crate::deterministic_splits(controls.requested_splits)?
     } else {
-        controls.splits
+        controls.requested_splits
     };
     let dims = [u32::try_from(m).ok()?, u32::try_from(n).ok()?, u32::try_from(k).ok()?, 1];
     let base_opts = GemmLaunchOptions {
