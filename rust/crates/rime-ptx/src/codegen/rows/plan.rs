@@ -364,7 +364,7 @@ pub const BLOCK_QUANT_DUAL_SMEM_BYTES: u32 = 4352;
 /// candidate keys = `16,544` B, 128B-aligned = `16,640` B).
 pub const TOPK_RADIX_WORKSPACE_BYTES: u32 = 16640;
 /// Minimum per-thread register budget for the 3-pass SMEM radix-select Top-K kernel (`scan.rs`).
-pub const TOPK_RADIX_REGISTERS: u32 = 80;
+pub const TOPK_RADIX_REGISTERS: u32 = 64;
 
 /// Complete specification for warp-native block-scaled quantization (row-major, transposed,
 /// dual-orientation single-read MXFP8, 3D `[B, R, D]` batching, `live` row masking, in-register

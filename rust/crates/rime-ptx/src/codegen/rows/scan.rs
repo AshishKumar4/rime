@@ -12,8 +12,9 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, Pt
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
-    ChunkedPrefixScanSpec, PrefixScanOp, RowCacheTier, RowLaunchPlan, RowSpecError, TopKMaskSpec,
-    derive_row_warps, validate_chunked_prefix_scan_spec, validate_top_k_mask_spec,
+    ChunkedPrefixScanSpec, PrefixScanOp, RowCacheTier, RowLaunchPlan, RowSpecError,
+    TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_row_warps, validate_chunked_prefix_scan_spec,
+    validate_top_k_mask_spec,
 };
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
@@ -40,14 +41,28 @@ pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, EmitEr
 /// Hardware-derived `(min_cta_per_sm, live_regs)` for `O(V)` SMEM radix Top-K, shared by
 /// `plan_top_k_mask_inner` and `codegen::cost::row_launch_work`.
 pub(crate) fn topk_radix_launch_config(plan: RowLaunchPlan, facts: NvidiaTargetFacts) -> (u32, u32) {
-    const TARGET_REGS: u32 = 64;
     let threads = plan.threads_per_block;
     let by_threads = (facts.resident_threads / 2 / threads).max(1);
     let by_smem = (facts.max_smem_bytes / plan.total_smem_bytes.max(1)).max(1);
-    let by_regs = (facts.block_registers / (threads * TARGET_REGS)).max(1);
+    let by_regs = (facts.block_registers / (threads * TOPK_RADIX_REGISTERS)).max(1);
     let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).clamp(plan.min_cta_per_sm, 4);
-    let live_regs = (facts.block_registers / (threads * min_cta_per_sm)).min(TARGET_REGS);
+    let live_regs = (facts.block_registers / (threads * min_cta_per_sm)).min(TOPK_RADIX_REGISTERS);
     (min_cta_per_sm, live_regs)
+}
+
+fn emit_warp_inclusive_scan_u32(body: &mut Vec<String>, src: &str, dst: &str) {
+    body.push(format!("mov.u32 {dst}, {src};"));
+    for delta in [1u32, 2, 4, 8, 16] {
+        body.push(format!("mov.b32 %b_shfl_in, {dst};"));
+        body.push(format!(
+            "shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"
+        ));
+        body.push("mov.b32 %r_peer, %b_shfl_out;".into());
+        body.push(format!("setp.ge.u32 %p_up, %r_lane, {delta};"));
+        body.push(format!(
+            "add.u32 %r_tmp, {dst}, %r_peer; selp.u32 {dst}, %r_tmp, {dst}, %p_up;"
+        ));
+    }
 }
 
 fn plan_top_k_mask_inner(
@@ -887,14 +902,7 @@ fn emit_top_k_mask_radix_ptx(
         body.push(format!("add.u32 %r_j, %r_j, 1; bra L_SC{p}; L_SCE{p}:"));
 
         // Warp inclusive prefix sum of `%r_cnt` via `shfl.sync.up.b32`.
-        body.push("mov.u32 %r_incl, %r_cnt;".into());
-        for delta in [1u32, 2, 4, 8, 16] {
-            body.push("mov.b32 %b_shfl_in, %r_incl;".into());
-            body.push(format!("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"));
-            body.push("mov.b32 %r_peer, %b_shfl_out;".into());
-            body.push(format!("setp.ge.u32 %p_up, %r_lane, {delta};"));
-            body.push("add.u32 %r_tmp, %r_incl, %r_peer; selp.u32 %r_incl, %r_tmp, %r_incl, %p_up;".into());
-        }
+        emit_warp_inclusive_scan_u32(&mut body, "%r_cnt", "%r_incl");
         body.push("sub.u32 %r_excl, %r_incl, %r_cnt;".into());
         // Unique winning lane satisfies `excl < rem_k && rem_k <= incl` (suppressed when already exact).
         body.push("setp.lt.u32 %p_lo, %r_excl, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_incl;".into());
@@ -902,14 +910,33 @@ fn emit_top_k_mask_radix_ptx(
         if p > 0 {
             body.push("not.pred %p_hit, %p_exact; and.pred %p_win, %p_win, %p_hit;".into());
         }
+        // Warp-parallel refinement across all 32 lanes of warp 0 (zero serial loop):
+        // broadcast winning `(seg_hi, excl)` via ballot + `clz.b32` + `shfl.sync.idx.b32`,
+        // then load 2 bins/lane via `ld.shared.v2.u32` (Passes 0/1) or 1 bin/lane (Pass 2).
+        body.push("vote.sync.ballot.b32 %b_shfl_in, %p_win, 0xffffffff;".into());
+        body.push("mov.b32 %r_tmp, %b_shfl_in; setp.eq.u32 %p_done, %r_tmp, 0;".into());
+        body.push(format!("@%p_done bra L_S{p}_DONE;"));
+        body.push("clz.b32 %r_tmp, %b_shfl_in; sub.u32 %r_win_lane, 31, %r_tmp;".into());
+        body.push("mov.b32 %b_shfl_in, %r_seg_hi; shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, %r_win_lane, 31, 0xffffffff; mov.b32 %r_seg_hi, %b_shfl_out;".into());
+        body.push("mov.b32 %b_shfl_in, %r_excl; shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, %r_win_lane, 31, 0xffffffff; mov.b32 %r_excl, %b_shfl_out;".into());
+        if per_lane == 64 {
+            body.push("shl.b32 %r_tmp, %r_lane, 1; sub.u32 %r_b, %r_seg_hi, %r_tmp; sub.u32 %r_b, %r_b, 1;".into());
+            body.push("shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+            body.push("ld.shared.v2.u32 {%r_hv_lo, %r_hv}, [%r_saddr]; add.u32 %r_cnt, %r_hv, %r_hv_lo;".into());
+        } else {
+            body.push("sub.u32 %r_b, %r_seg_hi, %r_lane; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+            body.push("ld.shared.u32 %r_hv, [%r_saddr]; mov.u32 %r_cnt, %r_hv;".into());
+        }
+        emit_warp_inclusive_scan_u32(&mut body, "%r_cnt", "%r_incl");
+        body.push("sub.u32 %r_acc, %r_incl, %r_cnt; add.u32 %r_acc, %r_acc, %r_excl; add.u32 %r_next_acc, %r_acc, %r_cnt;".into());
+        body.push("setp.lt.u32 %p_lo, %r_acc, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_next_acc; and.pred %p_win, %p_lo, %p_hi;".into());
         body.push(format!("@!%p_win bra L_S{p}_DONE;"));
-        body.push("mov.u32 %r_acc, %r_excl; mov.u32 %r_j, 0;".into());
-        body.push(format!("L_SW{p}:"));
-        body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_S{p}_DONE;"));
-        body.push("sub.u32 %r_b, %r_seg_hi, %r_j; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
-        body.push("ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_next_acc, %r_acc, %r_hv;".into());
-        body.push(format!("setp.ge.u32 %p_hit, %r_next_acc, %r_rem_k; @!%p_hit bra L_SWN{p};"));
+        if per_lane == 64 {
+            // Descending pair `(b_hi = %r_b + 1, b_lo = %r_b)`: pick `b_hi` iff `acc + hv_hi >= rem_k`.
+            body.push("add.u32 %r_tmp, %r_acc, %r_hv; setp.ge.u32 %p_hi, %r_tmp, %r_rem_k;".into());
+            body.push("add.u32 %r_win_lane, %r_b, 1; selp.u32 %r_b, %r_win_lane, %r_b, %p_hi;".into());
+            body.push("selp.u32 %r_acc, %r_acc, %r_tmp, %p_hi; selp.u32 %r_hv, %r_hv, %r_hv_lo, %p_hi;".into());
+        }
         body.push("sub.u32 %r_new_rem, %r_rem_k, %r_acc;".into());
         if shift > 0 {
             body.push(format!("shl.b32 %r_b, %r_b, {shift};"));
@@ -924,8 +951,6 @@ fn emit_top_k_mask_radix_ptx(
             body.push(format!("st.shared.u32 [%r_smem_base + {}], %r_hv;", state_off + 16));
             body.push(format!("mov.u32 %r_tmp, 0; st.shared.u32 [%r_smem_base + {}], %r_tmp;", state_off + 20));
         }
-        body.push(format!("bra L_S{p}_DONE;"));
-        body.push(format!("L_SWN{p}: mov.u32 %r_acc, %r_next_acc; add.u32 %r_j, %r_j, 1; bra L_SW{p};"));
         body.push(format!("L_S{p}_DONE: bar.sync 0;"));
         body.push(format!("ld.shared.u32 %r_prefix, [%r_smem_base + {state_off}]; ld.shared.u32 %r_rem_k, [%r_smem_base + {}];", state_off + 4));
         if p == 0 {
@@ -1135,7 +1160,8 @@ fn emit_top_k_mask_radix_ptx(
                 "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_hist_base",
                 "%r_prefix", "%r_rem_k", "%r_i", "%r_c",
                 "%r_soff", "%r_saddr", "%r_kv", "%r_k4", "%r_zcnt", "%r_key", "%r_tmp", "%r_bin",
-                "%r_seg_hi", "%r_cnt", "%r_j", "%r_b", "%r_hv", "%r_incl", "%r_peer", "%r_excl",
+                "%r_seg_hi", "%r_cnt", "%r_j", "%r_b", "%r_hv", "%r_hv_lo", "%r_win_lane",
+                "%r_incl", "%r_peer", "%r_excl",
                 "%r_acc", "%r_next_acc", "%r_new_rem", "%r_new_pre", "%r_run_ties", "%r_cbase",
                 "%r_lrank", "%r_wpre", "%r_cties", "%r_trank", "%r_mbyte", "%r_cvt", "%r_ok_pos",
                 "%r_ok_neg", "%r_tcnt", "%r_amask", "%r_tmask", "%r_flip", "%r_max_q",

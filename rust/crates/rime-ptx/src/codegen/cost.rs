@@ -9633,7 +9633,7 @@ fn row_launch_work(
             // Selection caches `in`/`keep` in registers when `cols <= 8 * threads` (`scan.rs:212-216`),
             // reading once; wider rows scan global memory across all `k` rounds plus Pass 2 (`k + 1` reads).
             let extra_l2_reads = if radix {
-                3.0 * elems * elem
+                3.0 * in_read
             } else if cols <= 8 * plan.threads_per_block {
                 0.0
             } else {
@@ -11627,9 +11627,14 @@ mod tests {
             uses_pdl: false,
             threads_per_block: 256,
         });
-        let (_, _, tk_threads, tk_smem, tk_regs) = row_launch_work(topk_radix, 64, 8192, &sm103).unwrap();
+        let (tk_work, _, tk_threads, tk_smem, tk_regs) = row_launch_work(topk_radix, 64, 8192, &sm103).unwrap();
         assert_eq!(tk_regs, 64);
         assert_eq!(rows_resident(&sm103, tk_threads, tk_smem, tk_regs).unwrap(), 4);
+        assert_eq!(
+            tk_work.l2_bytes - tk_work.device_bytes,
+            3.0 * (64.0 * 8192.0 * (4.0 + 1.0)),
+            "radix TopK L2 reread must include p_keep bytes when has_keep=true"
+        );
         let mk_gdot = |routes: u32, tpb: u32| {
             RowPriceSpec::GatherRow(GatherRowSpec {
                 target_sm: TargetSm::Sm103a,
