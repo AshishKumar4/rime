@@ -3111,63 +3111,106 @@ mod tests {
         assert_eq!(uninit.shape().bytes(), 32);
 
         // Distinct FFI custom calls on both arms of a 2-branch `stablehlo.case` (`Until::Select`
-        // -> `Step::if_else`): verify pre-order custom-call binding never swaps arm 0 and arm 1.
+        // -> `Step::if_else`): verify pre-order custom-call binding never swaps arm 0 and arm 1,
+        // driving an explicit `U32` selector via `Action::Copy` (no PTX or poison-byte reliance).
         static ARM_A_CALLS: AtomicUsize = AtomicUsize::new(0);
         static ARM_B_CALLS: AtomicUsize = AtomicUsize::new(0);
-        unsafe fn write_arm_word(frame: *mut CallFrame, word: u32, counter: &AtomicUsize) -> *mut c_void {
-            // SAFETY: stand-in driver passes live host-backed device pointer for the 4-byte result.
+        unsafe fn fill_arm_byte(frame: *mut CallFrame, byte: u8, counter: &AtomicUsize) -> *mut c_void {
+            // SAFETY: `frame`, `f.api`, and `f.rets.ptrs[0]` are valid XLA FFI structs; writing
+            // via `cuMemsetD8Async` on the call's stream is valid on both stand-in and real CUDA.
             unsafe {
                 let f = &*frame;
+                let api = &*f.api;
+                let mut sa = StreamArgs {
+                    struct_size: size_of::<StreamArgs>(),
+                    ext: std::ptr::null_mut(),
+                    ctx: f.ctx,
+                    stream: std::ptr::null_mut(),
+                };
+                assert!(api.stream_get.unwrap()(&raw mut sa).is_null() && !sa.stream.is_null());
                 assert_eq!(f.rets.size, 1);
-                let dst = (&*(*f.rets.items).cast::<Buf>()).data.cast::<u32>();
-                *dst = word;
+                let dst = &*(*f.rets.ptrs).cast::<FfiBuf>();
+                let stream = sa.stream as sys::CUstream;
+                assert_eq!(
+                    sys::cuMemsetD8Async(dst.data as u64, byte, 4, stream),
+                    sys::cudaError_enum_CUDA_SUCCESS
+                );
             }
             counter.fetch_add(1, Ordering::AcqRel);
             std::ptr::null_mut()
         }
         unsafe extern "C" fn fill_arm_a(frame: *mut CallFrame) -> *mut c_void {
             // SAFETY: forwards valid XLA FFI `CallFrame` from PJRT dispatch.
-            unsafe { write_arm_word(frame, 0x1111_1111, &ARM_A_CALLS) }
+            unsafe { fill_arm_byte(frame, 0x11, &ARM_A_CALLS) }
         }
         unsafe extern "C" fn fill_arm_b(frame: *mut CallFrame) -> *mut c_void {
             // SAFETY: forwards valid XLA FFI `CallFrame` from PJRT dispatch.
-            unsafe { write_arm_word(frame, 0x2222_2222, &ARM_B_CALLS) }
+            unsafe { fill_arm_byte(frame, 0x22, &ARM_B_CALLS) }
         }
         register_ffi("rime_cuda_test_cond_arm_a", fill_arm_a as *mut c_void);
         register_ffi("rime_cuda_test_cond_arm_b", fill_arm_b as *mut c_void);
-        let cond_case = |arm0: &str, arm1: &str| {
-            format!(
-                r#""builtin.module"() ({{
-                  "func.func"() <{{sym_name = "main", function_type = (tensor<i32>, tensor<1xui32>) -> tensor<1xui32>}}> ({{
-                  ^bb0(%k: tensor<i32>, %x: tensor<1xui32>):
-                    %r = "stablehlo.case"(%k) ({{
-                      %a = "stablehlo.custom_call"(%x) <{{api_version = 4 : i32, call_target_name = "{arm0}"}}> : (tensor<1xui32>) -> tensor<1xui32>
-                      "stablehlo.return"(%a) : (tensor<1xui32>) -> ()
-                    }}, {{
-                      %b = "stablehlo.custom_call"(%x) <{{api_version = 4 : i32, call_target_name = "{arm1}"}}> : (tensor<1xui32>) -> tensor<1xui32>
-                      "stablehlo.return"(%b) : (tensor<1xui32>) -> ()
-                    }}) : (tensor<i32>) -> tensor<1xui32>
-                    "func.return"(%r) : (tensor<1xui32>) -> ()
-                  }}) : () -> ()
-                }}) : () -> ()"#
-            )
-        };
-        let k_buf = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &1i32.to_le_bytes()).unwrap();
-        let x1 = client.buffer(0, Space::Device, Shape { element: Element::U32, dims: vec![1] }, &0u32.to_le_bytes()).unwrap();
-        // Stand-in driver leaves the scalar selector buffer zero, taking `when_zero` = arm 1.
-        // Running `(arm_a, arm_b)` then `(arm_b, arm_a)` proves arm 1 binds the second FFI handler
-        // in both cases rather than swapping with arm 0.
-        for (arm0, arm1, want_word, want_counts) in [
-            ("rime_cuda_test_cond_arm_a", "rime_cuda_test_cond_arm_b", 0x2222_2222u32, (0, 1)),
-            ("rime_cuda_test_cond_arm_b", "rime_cuda_test_cond_arm_a", 0x1111_1111u32, (1, 1)),
+        let cond_mlir = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<i32>, tensor<1xui32>) -> tensor<1xui32>}> ({
+          ^bb0(%k: tensor<i32>, %x: tensor<1xui32>):
+            %r = "stablehlo.case"(%k) ({
+              %a = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cond_arm_a"}> : (tensor<1xui32>) -> tensor<1xui32>
+              "stablehlo.return"(%a) : (tensor<1xui32>) -> ()
+            }, {
+              %b = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cond_arm_b"}> : (tensor<1xui32>) -> tensor<1xui32>
+              "stablehlo.return"(%b) : (tensor<1xui32>) -> ()
+            }) : (tensor<i32>) -> tensor<1xui32>
+            "func.return"(%r) : (tensor<1xui32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let compiled_case = client.compile(cond_mlir, &[]).unwrap();
+        let mut direct = compiled_case.compiled().clone();
+        let sel_tensor = direct
+            .steps
+            .iter()
+            .find_map(|s| match s.action {
+                Action::Loop { until: Until::Select(sel), .. } => Some(sel),
+                _ => None,
+            })
+            .expect("2-arm case must emit Until::Select");
+        let sel_writer = direct
+            .steps
+            .iter_mut()
+            .find(|s| s.writes.contains(&sel_tensor))
+            .expect("selector writer step");
+        // Stand-in driver does not execute PTX loops; copy the 4-byte input selector directly so
+        // `1u32` deterministically selects `arm0` (`when_nonzero`) and `0u32` selects `arm1` (`when_zero`).
+        sel_writer.action = Action::Copy;
+        sel_writer.reads = vec![direct.inputs[0]];
+        sel_writer.writes = vec![sel_tensor];
+        let cuda = Cuda::open().expect("open cuda");
+        let team = Team::new(&[0], &cuda.target().topology, None, &direct.fingerprint).unwrap();
+        let loaded = cuda.load(Arc::new(direct), team).expect("load 2-arm custom-call executable");
+        let (x_mem, x_ev) = cuda.allocate_from_host(0, Space::Device, &0u32.to_le_bytes()).unwrap();
+        for (sel_word, want_word, want_counts) in [
+            (1u32, 0x1111_1111u32, (1, 0)),
+            (0u32, 0x2222_2222u32, (1, 1)),
         ] {
-            let p = client.compile(cond_case(arm0, arm1).as_bytes(), &[]).unwrap();
-            let (out, done) = p.execute(&[&k_buf, &x1], &[], &[]).unwrap().remove(0);
-            done.wait().unwrap();
-            let mut word = [0u8; 4];
-            out[0].read(0, &mut word).unwrap();
-            assert_eq!(u32::from_le_bytes(word), want_word);
-            assert_eq!((ARM_A_CALLS.load(Ordering::Acquire), ARM_B_CALLS.load(Ordering::Acquire)), want_counts);
+            let (sel_mem, sel_ev) = cuda.allocate_from_host(0, Space::Device, &sel_word.to_le_bytes()).unwrap();
+            let out_mem = cuda.allocate(0, Space::Device, 4).unwrap();
+            let run = Run {
+                inputs: vec![sel_mem, x_mem.clone()],
+                outputs: vec![out_mem.clone()],
+                after: vec![sel_ev, x_ev.clone()],
+                transfers: None,
+                context: None,
+                run_id: 0,
+            };
+            let events = loaded.run(vec![run], Invocation::default()).unwrap();
+            for ev in events {
+                ev.wait().unwrap();
+            }
+            let mut got = [0u8; 4];
+            out_mem.read(0, &mut got).unwrap();
+            assert_eq!(u32::from_le_bytes(got), want_word, "sel={sel_word} bound wrong arm FFI handler");
+            assert_eq!(
+                (ARM_A_CALLS.load(Ordering::Acquire), ARM_B_CALLS.load(Ordering::Acquire)),
+                want_counts
+            );
         }
     }
 
@@ -3269,7 +3312,7 @@ mod tests {
         let cond_2 = r#""builtin.module"() ({
           "func.func"() <{function_type = (tensor<i1>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>, sym_name = "main"}> ({
           ^bb0(%p: tensor<i1>, %a: tensor<4xf32>, %b: tensor<4xf32>):
-            %r = "stablehlo.case"(%p) ({
+            %r = "stablehlo.if"(%p) ({
               %t = "stablehlo.add"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
               "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
             }, {
@@ -3289,7 +3332,7 @@ mod tests {
               %t = "stablehlo.subtract"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
               "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
             }, {
-              %n = "stablehlo.case"(%p) ({
+              %n = "stablehlo.if"(%p) ({
                 %u = "stablehlo.negate"(%a) : (tensor<4xf32>) -> tensor<4xf32>
                 "stablehlo.return"(%u) : (tensor<4xf32>) -> ()
               }, {
