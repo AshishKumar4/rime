@@ -1208,13 +1208,23 @@ pub fn emit_elected_tma_issue(
     );
 }
 
-/// Registers reserved by [`emit_tma_tile_atoms_rolled`] when rolling multi-atom (`num_atoms >= 5`) TMA copies.
+// A rolled copy keeps one destination, one column and one counter.
+const ATOM_LOOP_STATE: &[&str] = &["%r_tma_a_dst", "%r_tma_a_col", "%r_tma_a_cnt"];
+
+/// Base registers kept simultaneously by a swizzle-atom transfer.
+/// Each unrolled atom needs its own address. Reuse the loop state once
+/// it occupies fewer registers than those live addresses.
+pub(crate) fn tma_atom_registers(atoms: u32) -> u32 {
+    atoms.min(ATOM_LOOP_STATE.len() as u32)
+}
+
+/// Registers reserved for a loop over TMA atoms.
 #[cfg(not(rime_auditor))]
 pub(crate) fn tma_atom_loop_registers() -> Vec<crate::codegen::ir::PtxRegDecl> {
     use crate::codegen::ir::{PtxRegDecl, PtxType};
     vec![
         PtxRegDecl::named(PtxType::Pred, &["%p_tma_a"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_tma_a_dst", "%r_tma_a_col", "%r_tma_a_cnt"]),
+        PtxRegDecl::named(PtxType::U32, ATOM_LOOP_STATE),
     ]
 }
 
@@ -1271,7 +1281,7 @@ fn emit_tma_tile_atoms_inner(
             });
         }
     };
-    if roll_many && num_atoms >= 5 {
+    if roll_many && num_atoms > tma_atom_registers(num_atoms) {
         let tag = body.len();
         body.push(format!("mov.u32 %r_tma_a_dst, {dst_reg};"));
         match col_offset {
@@ -1332,7 +1342,7 @@ pub fn emit_tma_tile_atoms_offset(
     );
 }
 
-/// Like [`emit_tma_tile_atoms_offset`], rolling `num_atoms >= 5` into a `.pragma "nounroll"` loop
+/// Like [`emit_tma_tile_atoms_offset`], rolling a copy into a `.pragma "nounroll"` loop when it saves registers
 /// (using [`tma_atom_loop_registers`]) so wide narrow-swizzle tiles (`B32`/`MLA`) stay free of uniform spills.
 #[cfg(not(rime_auditor))]
 pub(crate) fn emit_tma_tile_atoms_rolled(

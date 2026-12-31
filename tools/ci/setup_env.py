@@ -30,7 +30,7 @@ CUDA_HEADER_PKGS = (
 # Deterministic timestamp for pinned immutable CUDA headers so restored rolling Cargo targets
 # do not rerun bindgen on every fresh runner checkout.
 CUDA_HEADER_MTIME_NS = 1_735_689_600_000_000_000
-PTXAS_PKGS = ("nvidia-cuda-nvcc==13.4.92",)
+PTXAS_PKGS = ("nvidia-cuda-nvcc==13.4.92", "nvidia-cuda-nvdisasm==13.4.92")
 
 
 def stage_cuda_headers(site: Path, dest: Path) -> Path:
@@ -65,6 +65,7 @@ def build_env_and_path(
     venv_python: Path,
     rust_home: Path,
     ptxas: Path | None = None,
+    nvdisasm: Path | None = None,
     zig_dir: Path | None = None,
     cuda_toolkit: Path | None = None,
     libclang_dir: Path | None = None,
@@ -85,6 +86,9 @@ def build_env_and_path(
             raise ValueError(f"mode={mode!r} requires ptxas")
         env_lines.append(f"DEW_PTXAS={ptxas}")
         env_lines.append("DEW_REQUIRE_PTXAS=1")
+        if nvdisasm is not None:
+            env_lines.append(f"DEW_NVDISASM={nvdisasm}")
+            env_lines.append("DEW_REQUIRE_NVDISASM=1")
     if mode == "packages":
         if zig_dir is None:
             raise ValueError("mode='packages' requires zig_dir")
@@ -127,8 +131,9 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     ptxas: Path | None = None
+    nvdisasm: Path | None = None
     if args.mode == "test-run":
-        ptxas_str = _run(
+        tool_paths = _run(
             [
                 str(py),
                 "-c",
@@ -136,16 +141,20 @@ def main(argv: list[str] | None = None) -> int:
                     "import importlib.util, os, pathlib; "
                     "spec = importlib.util.find_spec('nvidia.cu13'); "
                     "assert spec and spec.submodule_search_locations, 'nvidia.cu13 missing'; "
-                    "p = next((pathlib.Path(os.path.abspath(loc)) / 'bin' / 'ptxas' "
-                    "for loc in spec.submodule_search_locations "
-                    "if (pathlib.Path(os.path.abspath(loc)) / 'bin' / 'ptxas').is_file()), None); "
+                    "locs = [pathlib.Path(os.path.abspath(loc)) / 'bin' for loc in spec.submodule_search_locations]; "
+                    "find = lambda name: next((d / name for d in locs if (d / name).is_file()), None); "
+                    "p, d = find('ptxas'), find('nvdisasm'); "
                     "assert p is not None, 'ptxas binary missing'; "
-                    "print(p)"
+                    "assert d is not None, 'nvdisasm binary missing'; "
+                    "print(p); print(d)"
                 ),
             ]
-        )
+        ).splitlines()
+        ptxas_str, nvdisasm_str = tool_paths[0], tool_paths[1]
         subprocess.run([ptxas_str, "--version"], check=True)
+        subprocess.run([nvdisasm_str, "--version"], check=True)
         ptxas = Path(ptxas_str)
+        nvdisasm = Path(nvdisasm_str)
 
     zig_dir: Path | None = None
     cuda_toolkit: Path | None = None
@@ -171,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         venv_python=py,
         rust_home=Path.home() / ".cache" / "dew" / "rust",
         ptxas=ptxas,
+        nvdisasm=nvdisasm,
         zig_dir=zig_dir,
         cuda_toolkit=cuda_toolkit,
         libclang_dir=libclang_dir,

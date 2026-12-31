@@ -117,6 +117,16 @@ class SassAuditDict(TypedDict):
     uses_tmem: bool
     setmaxnreg_ops: int
     wgmma_ops: int
+    wgmma_mma_ops: int
+    warpgroup_depbars: int
+    warpgroup_depbar_zero: int
+    wgmma_single_drains: int
+    max_serialized_wgmma_run: int
+    is_wgmma_serialized: bool
+    uniform_spills: int
+    uniform_fills: int
+    r2ur_ops: int
+    has_uniform_spills: bool
     tcgen05_ops: int
 
 class AssembledCubinDict(TypedDict):
@@ -1276,6 +1286,7 @@ class PlanDescription(TypedDict):
     family: str
     arithmetic: str | None
     fused: bool | None
+    parts: list[str]
 
 def describe_plan_b64(plan_b64: str) -> PlanDescription | None: ...
 def describe_custom_call_attributes(attrs: str) -> PlanDescription | None: ...

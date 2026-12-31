@@ -341,7 +341,7 @@ pub fn plan_bilinear_gemm(
         &facts,
         false,
         Hooks::default(),
-        false,
+        GemmEpilogueScales::default(),
         false,
     )?
     .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
@@ -456,7 +456,7 @@ pub fn plan_bilinear_gemm(
             &facts,
             false,
             hooks,
-            false,
+            GemmEpilogueScales::default(),
             false,
         )?
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
