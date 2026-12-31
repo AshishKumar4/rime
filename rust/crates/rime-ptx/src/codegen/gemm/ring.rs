@@ -4216,6 +4216,16 @@ fn build_ws_tcgen05_kernel(
         }
     };
 
+    let aux_needs_bg = is_block_scaled_in || hooks.b.is_some_and(|r| r.program.reads_group());
+    let ep_needs_bg =
+        req.epilogue.has_bias() || cfg.epilogue_scales.has_b_column_scales || has_step_scales;
+    let role_needs_bg = |role: &str| match role {
+        "TMA" => true,
+        "AUX" => aux_needs_bg,
+        "EP" => ep_needs_bg,
+        _ => false,
+    };
+
     // Emits the start of a role's tile loop (including outer group loop for GroupedGmm).
     let emit_role_begin = |body: &mut Vec<String>,
                            role: &str,
@@ -4225,7 +4235,9 @@ fn build_ws_tcgen05_kernel(
                            setup_sfb_ptr: bool| {
         if is_gmm {
             let emit_gmm_group_ptrs = |body: &mut Vec<String>| {
-                emit_bank_group(body, bg);
+                if role_needs_bg(role) {
+                    emit_bank_group(body, bg);
+                }
                 if setup_ep_ptrs && req.epilogue.has_bias() {
                     body.push(format!("mul.wide.u32 %rd_ep_off, {gw}, %r_N;"));
                     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
@@ -4609,7 +4621,9 @@ fn build_ws_tcgen05_kernel(
         staging.emit_bars(&mut body, "%r_smem", raw_bars_off);
         if is_gmm {
             emit_role_gmm_common(&mut body, (!a_uses_tma && !a_copied) || !staging.is_empty());
-            emit_load_first(&mut body, bg);
+            if role_needs_bg("TMA") {
+                emit_load_first(&mut body, bg);
+            }
             if !a_uses_tma || !b_uses_tma {
                 emit_kbytes(&mut body);
                 if !b_uses_tma {
@@ -4832,8 +4846,10 @@ fn build_ws_tcgen05_kernel(
         staging.emit_bars(&mut body, "%r_smem", raw_bars_off);
         if is_gmm {
             emit_role_gmm_common(&mut body, has_gather || a_copied || !staging.is_empty());
-            if is_block_scaled_in {
+            if role_needs_bg("AUX") {
                 emit_load_first(&mut body, bg);
+            }
+            if is_block_scaled_in {
                 body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
             }
             if a_copied {
@@ -5211,7 +5227,7 @@ fn build_ws_tcgen05_kernel(
         if plain_parted_bs {
             body.push("shr.u32 %r_part_n, %r_N, 1;".into());
         }
-        if req.epilogue.has_bias() || cfg.epilogue_scales.has_b_column_scales || has_step_scales {
+        if role_needs_bg("EP") {
             emit_load_first(&mut body, bg);
         }
         if has_step_scales {

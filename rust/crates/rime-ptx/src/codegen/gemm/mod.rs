@@ -20393,6 +20393,38 @@ mod tests {
             .map(|i| 0.5 + ((i * 3 + 1) % 7) as f32 * 0.25)
             .collect();
 
+        let run_and_check = |kern: &GeneratedKernel,
+                             params: &[(&str, ParamVal)],
+                             bufs: Vec<Vec<u8>>,
+                             label: &str,
+                             expected: &dyn Fn(usize, usize, usize) -> f64| {
+            let grid_x = match kern.formal_abi.grid_rules[0] {
+                GridDimRule::Fixed(count) => count,
+                _ => 1,
+            };
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [grid_x, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                params,
+                bufs,
+            );
+            let got = read_bf16s(&res.buffers[3]);
+            for r in [0usize, 10, 11, 24, 25, 35, 36, 47] {
+                let grp = (0..groups as usize)
+                    .find(|&g| r >= offsets[g] as usize && r < offsets[g + 1] as usize);
+                for c in [0usize, 13, 31, 63] {
+                    let want = grp.map_or(0.0, |g| expected(r, c, g));
+                    let gv = got[r * n as usize + c] as f64;
+                    assert!(
+                        (gv - want).abs() <= 1e-2 * want.abs().max(1.0),
+                        "{label} ({r},{c}) grp={grp:?}: got {gv} want {want}",
+                    );
+                }
+            }
+        };
+
         for target_sm in [TargetSm::Sm86, TargetSm::Sm90a, TargetSm::Sm103a] {
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             let capped = NvidiaTargetFacts { multiprocessors: facts.multiprocessors.min(4), ..facts };
@@ -20419,10 +20451,6 @@ mod tests {
                     b_tiled_scales: false,
                 };
                 let kern = emit_grouped_gmm_ptx_called(spec, capped, call).unwrap();
-                let grid_x = match kern.formal_abi.grid_rules[0] {
-                    GridDimRule::Fixed(count) => count,
-                    _ => 1,
-                };
                 let w_buf = if b_kn {
                     let mut kn = vec![0.0f32; (k * n) as usize];
                     for c in 0..n as usize {
@@ -20452,11 +20480,9 @@ mod tests {
                     };
                     params.push((name, ParamVal::Swizzled(Box::new(base), expected.swizzle)));
                 }
-                let res = run_ptx_grid(
-                    &kern.ptx_text,
-                    [grid_x, 1],
-                    kern.threads_per_block,
-                    kern.smem_bytes,
+                let label = format!("shared_matrix {target_sm:?} b_kn={b_kn}");
+                run_and_check(
+                    &kern,
                     &params,
                     vec![
                         bf16_bytes(&a),
@@ -20465,27 +20491,110 @@ mod tests {
                         vec![0xABu8; (m_out * n * 2) as usize],
                         f32_bytes(&g_scales),
                     ],
+                    &label,
+                    &|r, c, g| {
+                        let dot: f64 = (0..k as usize)
+                            .map(|kk| a[r * k as usize + kk] as f64 * w[c * k as usize + kk] as f64)
+                            .sum();
+                        bf16_to_f32(f32_to_bf16((dot as f32) * g_scales[g * n as usize + c])) as f64
+                    },
                 );
-                let got = read_bf16s(&res.buffers[3]);
-                for r in [0usize, 10, 11, 24, 25, 35, 36, 47] {
-                    let grp = (0..groups as usize).find(|&g| r >= offsets[g] as usize && r < offsets[g + 1] as usize);
-                    for c in [0usize, 13, 31, 63] {
-                        let want = if let Some(g) = grp {
-                            let dot: f64 = (0..k as usize)
-                                .map(|kk| a[r * k as usize + kk] as f64 * w[c * k as usize + kk] as f64)
-                                .sum();
-                            bf16_to_f32(f32_to_bf16((dot as f32) * g_scales[g * n as usize + c])) as f64
-                        } else {
-                            0.0
-                        };
-                        let gv = got[r * n as usize + c] as f64;
-                        assert!(
-                            (gv - want).abs() <= 1e-2 * want.abs().max(1.0),
-                            "shared_matrix {target_sm:?} b_kn={b_kn} ({r},{c}) grp={grp:?}: got {gv} want {want}",
-                        );
-                    }
-                }
             }
+        }
+
+        // Non-block-scaled Blackwell offset-bank (`first = true`) and `shared_matrix = true` staged
+        // B-hook with distinct per-bank group sides: proves AUX loads `%r_first` / initializes `%r_gw`
+        // for grouped B hooks while non-consuming roles (EP/MMA) never read uninitialized `%r_first`.
+        let mut bb = Builder::new(1);
+        let b_elem = bb.lane(0).unwrap();
+        let b_gscale = bb.side(HookDtype::F32, Index { group: true, row: Axis::EACH, col: Axis::Broadcast }).unwrap();
+        let b_out = bb.binary(Binary::Mul, b_elem, b_gscale).unwrap();
+        bb.output(b_out, HookDtype::Bf16).unwrap();
+        let b_prog = bb.finish().unwrap();
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let sm103_cap = NvidiaTargetFacts { multiprocessors: sm103.multiprocessors.min(4), ..sm103 };
+        let b_read = crate::codegen::gemm::hooked::Read {
+            stored: crate::codegen::gemm::hooked::Stored::Elements(MmaDType::Bf16),
+            program: &b_prog,
+        };
+        for &(first, shared_matrix, first_off) in &[(true, false, 1u32), (false, true, 0u32)] {
+            let bank_groups = if shared_matrix { 1usize } else { (groups + first_off) as usize };
+            let w_bank: Vec<f32> = (0..bank_groups * (n * k) as usize)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 3) % 9) as f32 - 4.0) * 0.125)))
+                .collect();
+            let b_scales: Vec<f32> = (0..bank_groups * n as usize)
+                .map(|i| {
+                    let bank = i / n as usize;
+                    if first && bank == 0 {
+                        99.0 // poison sentinel for bank 0: must never be read when first_off == 1
+                    } else {
+                        0.5 + ((bank * 3 + (i % n as usize) % 5) as f32) * 0.25
+                    }
+                })
+                .collect();
+            let spec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                    m: m_out, n, k, groups, persistent: true,
+                    uses_pdl: false, uses_clc: false, accumulate: false, accurate: false,
+                    tiled_scales: false, requested_tile_m: 64, requested_tile_n: 64,
+                    requested_tile_k: 64, requested_stages: 0, requested_splits: 0,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let call = GroupedCall {
+                hooks: Hooks { b: Some(b_read), ..Hooks::default() },
+                first,
+                scatter: false,
+                shared_matrix,
+                b_tiled_scales: false,
+            };
+            let kern = emit_grouped_gmm_ptx_called(spec, sm103_cap, call).unwrap();
+            let mut params = vec![
+                ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)), ("p_out", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups)), ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)), ("p_m_src", ParamVal::U32(m_out)),
+                ("p_m_out", ParamVal::U32(m_out)), ("p_hook_b0", ParamVal::Buf(4)),
+            ];
+            if first {
+                params.push(("p_first", ParamVal::U32(first_off)));
+            }
+            for expected in &kern.formal_abi.tma_expectations {
+                let (cols, rows) = (expected.box_dim[0], expected.box_dim[1]);
+                let base = ParamVal::Tma2d { buf: 0, rows: m_out, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 2 };
+                params.push(("tmap_a", ParamVal::Swizzled(Box::new(base), expected.swizzle)));
+            }
+            let label = format!("banked b_hook first={first} shared={shared_matrix}");
+            run_and_check(
+                &kern,
+                &params,
+                vec![
+                    bf16_bytes(&a),
+                    bf16_bytes(&w_bank),
+                    offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![0xABu8; (m_out * n * 2) as usize],
+                    f32_bytes(&b_scales),
+                ],
+                &label,
+                &|r, c, g| {
+                    let bank = if shared_matrix { 0 } else { g + first_off as usize };
+                    let sc = b_scales[bank * n as usize + c];
+                    let dot: f64 = (0..k as usize)
+                        .map(|kk| {
+                            let bv = bf16_to_f32(f32_to_bf16(
+                                w_bank[(bank * n as usize + c) * k as usize + kk] * sc,
+                            ));
+                            a[r * k as usize + kk] as f64 * bv as f64
+                        })
+                        .sum();
+                    bf16_to_f32(f32_to_bf16(dot as f32)) as f64
+                },
+            );
         }
     }
 
