@@ -16645,20 +16645,28 @@ mod tests {
                 DrainMode::default(), DrainMode::default(), no_scales,
             ));
             let gmm_d_elem = DrainMode::from_epilogue(no_scales, elem_hooks, PairMode::Whole);
+            let gmm_res = GemmPlanRequest { epilogue: GemmEpilogue::ResidualAdd, ..gmm_base };
             assert!(matches!(
                 (
                     blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, DrainMode::default()),
                     blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, gmm_d_elem),
+                    blackwell_drain_kind(&gmm_res, &b300_bf16, b300.family, DrainMode::default()),
                 ),
                 (
-                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 2, vec_bytes: 16 }),
                     Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 }),
+                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 }),
+                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 4, vec_bytes: 16 }),
                 )
             ));
-            assert!(!gemm_delta_shares_residual(
+            assert!(gemm_delta_shares_residual(
                 GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },
                 GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: elem_hooks, mode: PairMode::Whole },
                 DrainMode::default(), gmm_d_elem, no_scales,
+            ));
+            assert!(!gemm_delta_shares_residual(
+                GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &gmm_res, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },
+                DrainMode::default(), DrainMode::default(), no_scales,
             ));
             let hop_bf16 = GemmPlanRequest {
                 output_dtype: GemmOutputDType::Bf16, persistent: true,
@@ -16668,6 +16676,10 @@ mod tests {
             let hop_f32 = GemmPlanRequest { output_dtype: GemmOutputDType::F32, ..hop_bf16 };
             let hop_lp = crate::codegen::gemm::plan::derive_gemm_plan(hop_bf16, h100).unwrap();
             assert_eq!(crate::codegen::gemm::plan::derive_gemm_plan(hop_f32, h100).unwrap(), hop_lp);
+            let hop_ep_f32 = crate::codegen::gemm::persistent::hopper_smem_epilogue(hop_f32, hop_lp, h100.family).unwrap();
+            let hop_ep_bf16 = crate::codegen::gemm::persistent::hopper_smem_epilogue(hop_bf16, hop_lp, h100.family).unwrap();
+            assert_eq!((hop_ep_f32.cols, hop_ep_f32.subtiles), (32, 4));
+            assert_eq!((hop_ep_bf16.cols, hop_ep_bf16.subtiles), (64, 2));
             assert!(!gemm_delta_shares_residual(
                 GemmQuotedLaunch { req: &hop_f32, plan: &hop_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
                 GemmQuotedLaunch { req: &hop_bf16, plan: &hop_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
