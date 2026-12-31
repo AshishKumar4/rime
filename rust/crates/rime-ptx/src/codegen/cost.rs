@@ -13414,10 +13414,11 @@ mod tests {
         let ch_mc_k = gemm_chains(&h_mc, &p_mc, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
         assert_eq!((ch_st2_k.barriers - ch_st3_k.barriers).round(), 64.0);
         assert!(ch_mc_k.barriers - ch_st3_k.barriers >= 64.0);
-        // With `store_priced = true`, single-buffered multi-subtile Hopper TMA epilogues (`bufs == 1`:
-        // `h_st2` 11 KiB slack -> `atom=64, subtiles=4` = 64+8 barriers / 4 fences; `h_st3` 17 KiB
-        // slack -> `atom=128, subtiles=2` = 4 barriers / 2 fences) serialize per subtile, whereas
-        // `h_st4` (99 KiB slack -> `atom=128, bufs=2`) overlaps double-buffered (1 barrier / 1 fence).
+        // With `store_priced = true`, each emitted Hopper TMA epilogue batch (`batch_count()`)
+        // charges 2 WG barriers (PRE+POST) and 1 `fence.proxy.async`: `h_st2` (`atom=64, subtiles=4,
+        // bufs=1` -> 4 batches = 64+8 barriers / 4 fences), `h_st3` (`atom=128, subtiles=2, bufs=1`
+        // -> 2 batches = 4 barriers / 2 fences), and `h_st4` (`atom=128, subtiles=2, bufs=2`
+        // single-shot -> 1 batch = 2 barriers / 1 fence).
         let h_st4 = GemmPlanRequest { requested_stages: 4, ..h_st3 };
         let p_st4 = crate::codegen::gemm::plan::derive_gemm_plan(h_st4, h100).unwrap();
         let ch_st2 = gemm_chains(&h_st2, &p_st2, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
@@ -13425,7 +13426,7 @@ mod tests {
         let ch_st4 = gemm_chains(&h_st4, &p_st4, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
         assert_eq!((ch_st2.barriers.round(), ch_st2.fences.round()), (72.0, 4.0));
         assert_eq!((ch_st3.barriers.round(), ch_st3.fences.round()), (4.0, 2.0));
-        assert_eq!((ch_st4.barriers.round(), ch_st4.fences.round()), (1.0, 1.0));
+        assert_eq!((ch_st4.barriers.round(), ch_st4.fences.round()), (2.0, 1.0));
         let fp8_plain = GemmPlanRequest {
             dtype: MmaDType::F8E4M3, persistent: true, uses_pdl: false,
             requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 128, requested_stages: 3,
@@ -18060,10 +18061,32 @@ mod tests {
                 );
             }
             if (m, n, k) == (4096, 4096, 4096) {
+                let (p224, _) = derive_gemm_plan_for_destination(
+                    GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 224, requested_tile_k: 64, ..req },
+                    h100,
+                    (true, 1),
+                    GemmReads::NONE,
+                    DenseDestination::WHOLE,
+                    2,
+                )
+                .unwrap();
+                let base_smem = p224.stage_stride_bytes * p224.stages + gemm_stage_trailer_bytes(p224.stages);
+                let slack = crate::codegen::gemm::plan::hopper_epilogue_slack_smem(
+                    h100, base_smem, p224.threads_per_block, 0,
+                );
+                let (_, _, ep4_bytes) = crate::codegen::gemm::persistent::hopper_epilogue_tma_box_candidates(
+                    req, p224, NvidiaIsaFamily::HopperWgmmaTma, slack,
+                )
+                .into_iter()
+                .find(|&(_, b, _)| b == 4)
+                .expect("H100 256x224 must offer 4-buffer epilogue candidate");
+                let p224_b4 = GemmLaunchPlan { smem_bytes: base_smem + ep4_bytes, ..p224 };
+                let q224_b4 = gemm_product_seconds(&req, &p224_b4, &h100, true, Hooks::default(), false)
+                    .unwrap()
+                    .unwrap();
                 assert!(
-                    chosen_plan.tile_n >= 224,
-                    "H100 4096^3 kn must not regress onto narrow tile_n={} (got {}x{}x{} smem={} qt={qt:.6e}s)",
-                    chosen_plan.tile_n,
+                    qt <= q224_b4 * (1.0 + 1e-12),
+                    "H100 4096^3 kn chosen {}x{}x{} smem={} ({qt:.6e}s) must beat or match 256x224 4-buf ({q224_b4:.6e}s)",
                     chosen_plan.tile_m,
                     chosen_plan.tile_n,
                     chosen_plan.tile_k,
