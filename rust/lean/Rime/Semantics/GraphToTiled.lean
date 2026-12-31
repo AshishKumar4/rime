@@ -26,6 +26,8 @@ by the `run_cmd` axiom audit at the bottom of this file):
 
 namespace Rime.Semantics
 
+open scoped Classical
+
 /-- Ceiling division `ceil(a / b)` for positive tile size `b`. -/
 def ceilDiv (a b : Nat) : Nat := (a + b - 1) / b
 

@@ -262,6 +262,8 @@ def denoteTiledProg {V : Type} (ops : ValueOps V) (prog : TiledProg V)
       execCta ops prog.op initMem logical cur)
     initMem
 
+open scoped Classical
+
 private theorem foldl_execCta_value {V : Type} (ops : ValueOps V) (op : TiledOp V)
     (initMem : TypedMem V) (ctas : List (Nat × Nat × Nat)) (startMem : TypedMem V)
     (buf : BufferId) (idx : Nat) :
@@ -371,8 +373,8 @@ theorem denoteTiledProg_remap_invariant {V : Type} (ops : ValueOps V) (prog : Ti
 
 /-- Disjointness of CTA writes for `elementwise2d` and `gemm2d` when `tileM > 0, tileN > 0`:
 distinct logical CTAs never write the same `(buf, idx)`. -/
-theorem elementwise2d_disjoint_writes {V : Type} {p s o rows cols tileM tileN : Nat}
-    {h : HookExpr V} {d : DrainMode} {lx1 ly1 lz1 lx2 ly2 lz2 buf idx : Nat}
+theorem elementwise2d_disjoint_writes {V : Type} {p o rows cols tileM tileN : Nat}
+    {s : List BufferId} {h : HookExpr V} {d : DrainMode} {lx1 ly1 lz1 lx2 ly2 lz2 buf idx : Nat}
     (h1 : ctaOwns (.elementwise2d p s o rows cols tileM tileN h d) (lx1, ly1, lz1) buf idx)
     (h2 : ctaOwns (.elementwise2d p s o rows cols tileM tileN h d) (lx2, ly2, lz2) buf idx) :
     lx1 = lx2 ∧ ly1 = ly2 := by
