@@ -5,7 +5,7 @@ OUT_DIR="$REPO_PWD/.scratch/out"
 mkdir -p "$OUT_DIR"
 
 PARENT_SHA="2c430a6f8"
-HEAD_SHA="25ab145060d6945b1cb4f62b77a966e6111eb08f"
+HEAD_SHA="9ce270811b2e03881cb11f244b2352be360f0014"
 CORES="${NVGPU_LEAN_WORKERS:-16}"
 WORKERS_PER_JOB=4
 MAX_JOBS=$(( CORES / WORKERS_PER_JOB ))
@@ -172,11 +172,11 @@ run_case_pool() {
 # --- Step 1: HEAD (s4cert + ptxas_codegen_cert + hash dump) ---
 sync_tree "$SRC_HEAD" "$WORK"
 run_s4cert "head" "head" "0"
-echo "=== ptxas_codegen_cert on HEAD ==="
+echo "=== ptxas_accepts_cute on HEAD ==="
 (cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
-  --release --locked --test ptxas_codegen_cert -- --nocapture) \
-  > "$OUT_DIR/ptxas_codegen_cert_head.txt" 2>&1
-tail -n 20 "$OUT_DIR/ptxas_codegen_cert_head.txt"
+  --release --locked --test ptxas_codegen_cert ptxas_accepts_cute -- --nocapture) \
+  > "$OUT_DIR/ptxas_accepts_cute_head.txt" 2>&1
+tail -n 30 "$OUT_DIR/ptxas_accepts_cute_head.txt"
 dump_probe_hashes "head"
 
 # Also dump mhc_ext case list on HEAD
