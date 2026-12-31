@@ -3071,6 +3071,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             ("rows_mhcmix_bwd_pg_tm", StreamMixKind::MhcResidualMix, 4u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 256u32),
             ("rows_memblend_bwd_pg_f32br", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::F32, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: false, emit_param_grads: true }, 256u32),
             ("rows_mhcmix_bwd_pg_s6", StreamMixKind::MhcResidualMix, 6u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 128u32),
+            ("rows_memblend_bwd_pg_s6", StreamMixKind::MemoryBlend, 6u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 128u32),
         ] {
             let g = emit_mhc_stream_mix_ptx_with_options(
                 MhcStreamMixSpec {

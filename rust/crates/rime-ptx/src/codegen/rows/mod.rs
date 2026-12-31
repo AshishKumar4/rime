@@ -10875,7 +10875,8 @@ mod tests {
             (StreamMixKind::MhcResidualMix, 4usize, 16usize, ReductionIoDType::Bf16, ReductionIoDType::Bf16, true),
             (StreamMixKind::MhcResidualMix, 4usize, 13usize, ReductionIoDType::Bf16, ReductionIoDType::F32, true),
             (StreamMixKind::MemoryBlend, 4usize, 16usize, ReductionIoDType::Bf16, ReductionIoDType::F32, false),
-            (StreamMixKind::MhcResidualMix, 6usize, 13usize, ReductionIoDType::Bf16, ReductionIoDType::Bf16, true),
+            (StreamMixKind::MhcResidualMix, 6usize, 77usize, ReductionIoDType::Bf16, ReductionIoDType::Bf16, true),
+            (StreamMixKind::MemoryBlend, 6usize, 77usize, ReductionIoDType::F32, ReductionIoDType::F32, true),
             (StreamMixKind::MemoryBlend, 6usize, 13usize, ReductionIoDType::F32, ReductionIoDType::F32, false),
         ] {
             let r_cnt = 2usize;
@@ -11109,6 +11110,40 @@ mod tests {
                     }
                 }
             }
+        }
+
+        // Full-layout occupancy & unpinned warp selection on Sm89 tight SMEM (S=64 & S=80).
+        let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
+        let pg_opts = MhcStreamMixOptions {
+            emit_squares: false,
+            transpose_mix: false,
+            emit_param_grads: true,
+        };
+        for (s_cnt, req_t) in [(64u32, 128u32), (80u32, 0u32)] {
+            let sp = MhcStreamMixSpec {
+                target_sm: TargetSm::Sm89,
+                io_dtype: ReductionIoDType::Bf16,
+                branch_dtype: ReductionIoDType::Bf16,
+                kind: StreamMixKind::MhcResidualMix,
+                streams: s_cnt,
+                backward: true,
+                uses_pdl: false,
+                threads_per_block: req_t,
+                row_width_hint: 512,
+            };
+            let k = emit_mhc_stream_mix_ptx_with_options(sp, pg_opts, sm89).unwrap();
+            assert!(k.smem_bytes <= sm89.max_smem_bytes);
+            let max_smem_ctas = sm89.smem_per_sm / (k.smem_bytes + sm89.reserved_smem_per_cta);
+            let min_cta = k
+                .module
+                .kernels[0]
+                .min_cta_per_sm
+                .expect("min_cta_per_sm emitted");
+            assert!(
+                min_cta <= max_smem_ctas,
+                "Sm89 S={s_cnt} emitted min_cta={min_cta} exceeds SMEM residency {max_smem_ctas} (smem={})",
+                k.smem_bytes
+            );
         }
     }
 

@@ -1608,6 +1608,134 @@ mod tests {
             assert_eq!(pg_rep.results.len(), 4);
         }
 
+        // 2d-iii. Negative & positive graph witnesses for `mhc_stream_mix` backward:
+        // (a) existing `emit_param_grads=true` + upstream `p_mix` transpose WITHOUT downstream
+        //     `dmix` transpose must NOT toggle `transpose_mix` (would return dM^T);
+        // (b) WITH matching downstream `dmix` transpose, absorbs both and flips `transpose_mix`;
+        // (c) `dpost` broadcast swapping batch/stream (`bc_dims=[1,2]`) or size-1 batch broadcast
+        //     (`[1,4,64] -> [4,4,64]` with `bc_dims=[0,1,2]`) must NOT fuse `emit_param_grads`;
+        // (d) valid size-1 stream broadcast (`[4,1,64] -> [4,4,64]` with `bc_dims=[0,1,2]`) and
+        //     composed `dout -> reshape [R,S*D] -> reshape [R,S,D]` + `streams -> convert -> reshape`
+        //     must fuse cleanly and prune all private views/converts.
+        for with_dmix_tr in [false, true] {
+            let mut g = Graph::default();
+            let (_, dout) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16, 4 * 64])]);
+            let (_, comb) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [16, 4, 4])]);
+            let (_, rate) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [16, 4])]);
+            let (_, lanes) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [16, 4 * 64])]);
+            let (_, branch) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [16, 64])]);
+            let (_, comb_t) = g.push_node(Op::Transpose { perm: vec![0, 2, 1] }, vec![comb[0]], vec![Shape::new(FusionDtype::F32, [16, 4, 4])]);
+            let (_, mix2) = g.push_node(Op::Reshape, vec![comb_t[0]], vec![Shape::new(FusionDtype::F32, [16, 16])]);
+            let (_, bwd) = g.push_node(
+                Op::Composite {
+                    name: "rime.mhc_stream_mix".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
+                        ("streams".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(true)),
+                        ("emit_param_grads".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![dout[0], mix2[0], rate[0], lanes[0], branch[0]],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [16, 4 * 64]),
+                    Shape::new(FusionDtype::Bf16, [16, 64]),
+                    Shape::new(FusionDtype::F32, [16, 16]),
+                    Shape::new(FusionDtype::F32, [16, 4]),
+                ],
+            );
+            let dmix_out = if with_dmix_tr {
+                let (_, dm3) = g.push_node(Op::Reshape, vec![bwd[2]], vec![Shape::new(FusionDtype::F32, [16, 4, 4])]);
+                g.push_node(Op::Transpose { perm: vec![0, 2, 1] }, vec![dm3[0]], vec![Shape::new(FusionDtype::F32, [16, 4, 4])]).1[0]
+            } else {
+                bwd[2]
+            };
+            g.outputs = vec![bwd[0], bwd[1], dmix_out, bwd[3]];
+            let plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
+            if with_dmix_tr {
+                assert_eq!(plan.replacements.len(), 1, "expected paired p_mix+dmix transpose fusion");
+                let rep = &plan.replacements[0];
+                assert!(rep.attrs.iter().any(|(k, v)| k == "transpose_mix" && *v == AttrVal::Bool(true)));
+                assert_eq!(rep.operands[1].value, Some(comb[0]));
+                assert_eq!(rep.results[2].value, Some(dmix_out));
+                assert_plans_and_compiles(&g, "rime.mhc_stream_mix");
+            } else {
+                assert!(
+                    plan.replacements.is_empty(),
+                    "must NOT toggle transpose_mix when emit_param_grads=true without downstream dmix transpose: {plan:?}"
+                );
+            }
+        }
+
+        // `dpost` broadcast alignment witnesses (R=4, S=4, D=64 so R==S exposes axis-swap bugs).
+        for (tag, bc_src_dims, bc_dims, should_fuse) in [
+            ("swap_stream_batch", vec![4u64, 64], vec![1usize, 2], false),
+            ("size1_batch_broadcast", vec![1u64, 4, 64], vec![0usize, 1, 2], false),
+            ("size1_stream_broadcast", vec![4u64, 1, 64], vec![0usize, 1, 2], true),
+        ] {
+            let mut g = Graph::default();
+            let (_, dout3) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 4, 64])]);
+            let (_, mix2) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [4, 16])]);
+            let (_, post) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [4, 4])]);
+            let (_, streams) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 4, 64])]);
+            let (_, out) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 64])]);
+            // Composed view: `dout3 -> dout2 [4, 256]` (anchor) -> `dout_back [4, 4, 64]` (dots).
+            let (r1_id, dout2) = g.push_node(Op::Reshape, vec![dout3[0]], vec![Shape::new(FusionDtype::Bf16, [4, 4 * 64])]);
+            let (r2_id, dout_back) = g.push_node(Op::Reshape, vec![dout2[0]], vec![Shape::new(FusionDtype::Bf16, [4, 4, 64])]);
+            let (_, bwd) = g.push_node(
+                Op::Composite {
+                    name: "rime.mhc_stream_mix".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
+                        ("streams".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![dout2[0], mix2[0], post[0]],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [4, 4 * 64]),
+                    Shape::new(FusionDtype::Bf16, [4, 64]),
+                ],
+            );
+            let (_, dout_f32) = g.push_node(Op::Convert, vec![dout_back[0]], vec![Shape::new(FusionDtype::F32, [4, 4, 64])]);
+            // `streams -> convert F32 -> reshape [4, 4, 64]` exercises upstream convert pruning.
+            let (sc_id, str_f32) = g.push_node(Op::Convert, vec![streams[0]], vec![Shape::new(FusionDtype::F32, [4, 4, 64])]);
+            let (sr_id, str_r) = g.push_node(Op::Reshape, vec![str_f32[0]], vec![Shape::new(FusionDtype::F32, [4, 4, 64])]);
+            let (_, dcomb) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0],
+                    rhs_batch: vec![0],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![dout_f32[0], str_r[0]],
+                vec![Shape::new(FusionDtype::F32, [4, 4, 4])],
+            );
+            let (_, out_f32) = g.push_node(Op::Convert, vec![out[0]], vec![Shape::new(FusionDtype::F32, [4, 64])]);
+            let (_, out_src) = g.push_node(Op::Reshape, vec![out_f32[0]], vec![Shape::new(FusionDtype::F32, bc_src_dims)]);
+            let (_, out_bc) = g.push_node(Op::Broadcast { dims: bc_dims }, vec![out_src[0]], vec![Shape::new(FusionDtype::F32, [4, 4, 64])]);
+            let (_, mul) = g.push_node(Op::Binary(BinaryOp::Mul), vec![out_bc[0], dout_f32[0]], vec![Shape::new(FusionDtype::F32, [4, 4, 64])]);
+            let (_, dpost) = g.push_node(Op::Reduce { kind: ReduceKind::Sum, dims: vec![2] }, vec![mul[0]], vec![Shape::new(FusionDtype::F32, [4, 4])]);
+            g.outputs = vec![bwd[0], bwd[1], dcomb[0], dpost[0]];
+            let plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
+            if should_fuse {
+                assert_eq!(plan.replacements.len(), 1, "{tag}: expected fused mhc_stream_mix");
+                let rep = &plan.replacements[0];
+                assert!(rep.attrs.iter().any(|(k, v)| k == "emit_param_grads" && *v == AttrVal::Bool(true)), "{tag}");
+                assert_eq!(rep.operands[0].value, Some(dout3[0]), "{tag}: must bind stripped dout root");
+                assert!(rep.replaced_nodes.contains(&r1_id) && rep.replaced_nodes.contains(&r2_id), "{tag}: must prune composed dout reshapes");
+                assert!(rep.replaced_nodes.contains(&sc_id) && rep.replaced_nodes.contains(&sr_id), "{tag}: must prune upstream streams convert+reshape");
+                assert_plans_and_compiles(&g, "rime.mhc_stream_mix");
+            } else {
+                assert!(
+                    plan.replacements.is_empty(),
+                    "{tag}: must reject mis-aligned dpost broadcast: {plan:?}"
+                );
+            }
+        }
+
         // 2e. plain rime.gemm (b_layout="kn") with f32-master B cast absorbed into prologue_b.
         let mut bkn = Graph::default();
         let (_, bkn_a) = bkn.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 2048])]);

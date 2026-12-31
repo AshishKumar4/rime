@@ -2524,10 +2524,11 @@ fn try_fuse_sinkhorn(
     let estimated_saved_seconds = if eliminated_launch {
         crate::kernel_launch_seconds(target) + saved_bytes as f64 / bw
     } else {
-        // Bypassing a shared transpose still removes a read dependency on the transposed copy.
-        1e-9
+        // Still-live shared transpose: zero direct saving; central neutral admission (`lib.rs`)
+        // breaks ties below any real DRAM/launch fusion.
+        0.0
     };
-    if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
+    if options.use_cost_gate && estimated_saved_seconds < 0.0 {
         return None;
     }
 
@@ -2544,16 +2545,22 @@ fn try_fuse_sinkhorn(
     ))
 }
 
-/// Walks upstream from `v` through pure `Op::Reshape`s (preserving element count and dtype) and
-/// returns the root tensor value.
-fn strip_reshapes(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId {
+/// Walks upstream from `v` through unclaimed pure `Op::Reshape`s (preserving element count and
+/// dtype) and returns `(root, reshape_nodes_downstream_to_upstream)`.
+fn strip_reshapes_with_path(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    mut v: ValueId,
+) -> (ValueId, Vec<NodeId>) {
     let expected_dt = graph.value_shape(v).dtype;
     let Some(expected_elems) = graph.value_shape(v).num_elements() else {
-        return v;
+        return (v, Vec::new());
     };
+    let mut path = Vec::new();
     let mut visited = HashSet::new();
     while let Some((def_id, _)) = index.producer_of(v) {
-        if !visited.insert(def_id) {
+        if claimed.contains(&def_id) || !visited.insert(def_id) {
             break;
         }
         let node = graph.node(def_id);
@@ -2561,13 +2568,14 @@ fn strip_reshapes(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId 
             let src = node.operands[0];
             let sh = graph.value_shape(src);
             if sh.dtype == expected_dt && sh.num_elements() == Some(expected_elems) {
+                path.push(def_id);
                 v = src;
                 continue;
             }
         }
         break;
     }
-    v
+    (v, path)
 }
 
 /// Strips upstream `Op::Reshape` and optional `target_dt -> F32` widening `Op::Convert` nodes from
@@ -2671,20 +2679,110 @@ fn match_batched_contract_dot(
     Some((lhs_free, rhs_free))
 }
 
+/// Proves that `reduce_sum(mul(broadcast(bc_src, bc_dims), dv), red_dims)` evaluates
+/// `dpost[r, s] = sum_{c=0..cols} raw_output[r, c] * dout[r, s, c]` for flat `[rows, streams, cols]`
+/// `dv` and flat `[rows, cols]` `bc_src`, rejecting stream/batch swaps and size-1 batch broadcasts.
+#[allow(clippy::too_many_arguments)]
+fn match_dpost_broadcast_reduce(
+    mul_sh: &crate::ir::Shape,
+    bc_src_sh: &crate::ir::Shape,
+    bc_dims: &[usize],
+    red_dims: &[usize],
+    red_sh: &crate::ir::Shape,
+    rows: u64,
+    streams: u64,
+    cols: u64,
+) -> bool {
+    let k = mul_sh.rank();
+    if bc_dims.len() != bc_src_sh.rank()
+        || !bc_dims.windows(2).all(|w| w[0] < w[1])
+        || bc_dims.last().is_some_and(|&a| a >= k)
+    {
+        return false;
+    }
+    let mut axis_read = vec![false; k];
+    for (src_idx, &dst_axis) in bc_dims.iter().enumerate() {
+        let sd = bc_src_sh.dims[src_idx];
+        let md = mul_sh.dims[dst_axis];
+        if sd != md && sd != 1 {
+            return false;
+        }
+        if sd > 1 {
+            axis_read[dst_axis] = true;
+        }
+    }
+    if !red_dims.windows(2).all(|w| w[0] < w[1]) || red_dims.last().is_some_and(|&a| a >= k) {
+        return false;
+    }
+    let mut axis_reduced = vec![false; k];
+    for &a in red_dims {
+        axis_reduced[a] = true;
+    }
+    let expected_red_dims: Vec<u64> = mul_sh
+        .dims
+        .iter()
+        .enumerate()
+        .filter_map(|(a, &d)| (!axis_reduced[a]).then_some(d))
+        .collect();
+    if red_sh.dims != expected_red_dims {
+        return false;
+    }
+    for b_end in 0..=k {
+        let Some(b_prod) = mul_sh.dims[..b_end]
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        else {
+            continue;
+        };
+        if b_prod != rows {
+            continue;
+        }
+        if !(0..b_end).all(|a| mul_sh.dims[a] == 1 || (axis_read[a] && !axis_reduced[a])) {
+            continue;
+        }
+        for c_start in b_end..=k {
+            let Some(s_prod) = mul_sh.dims[b_end..c_start]
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            else {
+                continue;
+            };
+            let Some(c_prod) = mul_sh.dims[c_start..]
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            else {
+                continue;
+            };
+            if s_prod != streams || c_prod != cols {
+                continue;
+            }
+            let stream_ok = (b_end..c_start)
+                .all(|a| mul_sh.dims[a] == 1 || (!axis_read[a] && !axis_reduced[a]));
+            let contract_ok = (c_start..k)
+                .all(|a| mul_sh.dims[a] == 1 || (axis_read[a] && axis_reduced[a]));
+            if stream_ok && contract_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Collects all `ValueId`s reachable downstream from `root` through `Op::Reshape` and optional
-/// `io_dt -> F32` `Op::Convert` nodes (preserving total element count).
+/// `io_dt -> F32` `Op::Convert` nodes (preserving total element count) in deterministic BFS order.
 fn collect_dout_views(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     root: ValueId,
     expected_elems: u64,
-) -> HashMap<ValueId, Vec<NodeId>> {
-    let mut views: HashMap<ValueId, Vec<NodeId>> = HashMap::new();
-    views.insert(root, Vec::new());
-    let mut stack = vec![root];
-    while let Some(v) = stack.pop() {
-        let path = views[&v].clone();
+) -> Vec<(ValueId, Vec<NodeId>)> {
+    let mut views: Vec<(ValueId, Vec<NodeId>)> = vec![(root, Vec::new())];
+    let mut seen: HashSet<ValueId> = [root].into_iter().collect();
+    let mut head = 0usize;
+    while head < views.len() {
+        let (v, path) = views[head].clone();
+        head += 1;
         let v_dt = graph.value_shape(v).dtype;
         for &uid in index.users_of(v) {
             if claimed.contains(&uid) {
@@ -2704,11 +2802,10 @@ fn collect_dout_views(
                 Op::Convert => ures_sh.dtype == Dtype::F32,
                 _ => false,
             };
-            if ok && !views.contains_key(&ures) {
+            if ok && seen.insert(ures) {
                 let mut next = path.clone();
                 next.push(uid);
-                views.insert(ures, next);
-                stack.push(ures);
+                views.push((ures, next));
             }
         }
     }
@@ -2808,16 +2905,37 @@ fn try_fuse_mhc_stream_mix(
     let orig_opts = MhcStreamMixOptions { emit_squares, transpose_mix, emit_param_grads };
 
     // 1. Optional upstream `[..., S, S]` transpose unwrap on `p_mix` (operand 1).
+    // When backward already emits `dmix` (`emit_param_grads = true`), toggling `transpose_mix`
+    // also transposes `p_dmix`, so only unwrap `p_mix` when a matching downstream `[..., S, S]`
+    // transpose on `result[2]` (`dmix`) is absorbed in the same rewrite.
     let mix_val = anchor.operands[1];
-    let unwrapped_mix = match_upstream_square_transpose(
-        graph,
-        index,
-        claimed,
-        anchor_id,
-        mix_val,
-        rows,
-        s_u64,
-    );
+    let mut dmix_tr_out: Option<ValueId> = None;
+    let mut dmix_tr_nodes: Vec<NodeId> = Vec::new();
+    let mut dmix_tr_bytes = 0u64;
+    let unwrapped_mix = if backward && emit_param_grads {
+        if let Some(up) = match_upstream_square_transpose(
+            graph, index, claimed, anchor_id, mix_val, rows, s_u64,
+        ) && let Some((tr_out, tr_path, tr_bytes)) = match_downstream_square_transpose(
+            graph,
+            index,
+            claimed,
+            anchor_id,
+            anchor.results[2],
+            rows,
+            s_u64,
+        ) {
+            dmix_tr_out = Some(tr_out);
+            dmix_tr_nodes = tr_path;
+            dmix_tr_bytes = tr_bytes;
+            Some(up)
+        } else {
+            None
+        }
+    } else {
+        match_upstream_square_transpose(
+            graph, index, claimed, anchor_id, mix_val, rows, s_u64,
+        )
+    };
     let (new_mix_val, new_transpose_mix, mix_priv_nodes, mix_tr_dead, mix_tr_bytes) =
         if let Some((raw_mix, tr_id, priv_nodes, bytes)) = unwrapped_mix {
             let dead = priv_nodes.contains(&tr_id);
@@ -2828,13 +2946,21 @@ fn try_fuse_mhc_stream_mix(
 
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&mix_priv_nodes);
+    replaced_nodes.extend(&dmix_tr_nodes);
     let mut saved_seconds = if new_transpose_mix != transpose_mix {
-        if mix_tr_dead {
+        let up_saved = if mix_tr_dead {
             crate::kernel_launch_seconds(target)
                 + (mix_tr_bytes.saturating_mul(2) as f64) / crate::dram_bytes_per_sec(target)
         } else {
-            1e-9
-        }
+            0.0
+        };
+        let dn_saved = if dmix_tr_out.is_some() {
+            crate::kernel_launch_seconds(target)
+                + (dmix_tr_bytes.saturating_mul(2) as f64) / crate::dram_bytes_per_sec(target)
+        } else {
+            0.0
+        };
+        up_saved + dn_saved
     } else {
         0.0
     };
@@ -2883,7 +3009,7 @@ fn try_fuse_mhc_stream_mix(
         if !validate_abi_slots(&fused_planned.formal_abi, &operands, &results, target) {
             return None;
         }
-        if options.use_cost_gate && saved_seconds <= 0.0 {
+        if options.use_cost_gate && saved_seconds < 0.0 {
             return None;
         }
         let mut attrs = orig_attrs.to_vec();
@@ -2921,14 +3047,18 @@ fn try_fuse_mhc_stream_mix(
         SlotShape::bound(anchor.results[1], br_dt, vec![rows, cols]),
     ];
     if emit_param_grads {
-        results.push(SlotShape::bound(anchor.results[2], Dtype::F32, vec![rows, ss_u64]));
+        results.push(SlotShape::bound(
+            dmix_tr_out.unwrap_or(anchor.results[2]),
+            Dtype::F32,
+            vec![rows, ss_u64],
+        ));
         results.push(SlotShape::bound(anchor.results[3], Dtype::F32, vec![rows, s_u64]));
     }
 
     if !emit_param_grads && matches!(kind, StreamMixKind::MhcResidualMix) {
         let total_sd = rows.checked_mul(grid.cols)?;
         let total_d = rows.checked_mul(cols)?;
-        let dout_root = strip_reshapes(graph, index, io_val);
+        let (dout_root, io_reshape_path) = strip_reshapes_with_path(graph, index, claimed, io_val);
         let dout_views = collect_dout_views(graph, index, claimed, dout_root, total_sd);
 
         struct ParamGradMatch {
@@ -2941,7 +3071,8 @@ fn try_fuse_mhc_stream_mix(
         let mut dcomb_match: Option<ParamGradMatch> = None;
         let mut dpost_match: Option<ParamGradMatch> = None;
 
-        for (&dv, dv_path) in &dout_views {
+        for (dv, dv_path) in &dout_views {
+            let dv = *dv;
             for &uid in index.users_of(dv) {
                 if claimed.contains(&uid) || uid == anchor_id {
                     continue;
@@ -2951,7 +3082,7 @@ fn try_fuse_mhc_stream_mix(
                     continue;
                 }
                 if let Op::Binary(BinaryOp::Mul) = &u.op {
-                    // `dpost` lowered as `reduce_sum(mul(broadcast(output), dout), dims=[last])`.
+                    // `dpost` lowered as `reduce_sum(mul(broadcast(output), dout), dims=contract)`.
                     if dpost_match.is_some() {
                         continue;
                     }
@@ -2967,6 +3098,11 @@ fn try_fuse_mhc_stream_mix(
                     } else {
                         continue;
                     };
+                    if graph.value_shape(dv).dims != mul_sh.dims
+                        || graph.value_shape(other_op).dims != mul_sh.dims
+                    {
+                        continue;
+                    }
                     let Some((bc_id, _)) = index.producer_of(other_op) else { continue };
                     if claimed.contains(&bc_id) {
                         continue;
@@ -2978,17 +3114,7 @@ fn try_fuse_mhc_stream_mix(
                     }
                     let bc_src = bc_node.operands[0];
                     let bc_src_sh = graph.value_shape(bc_src);
-                    // Broadcast must preserve leading batch axes (`rows`) and trailing `cols` while
-                    // broadcasting across the stream axis `S` (no axis permutation).
-                    if bc_src_sh.num_elements() != Some(total_d)
-                        || !bc_dims.windows(2).all(|w| w[0] < w[1])
-                    {
-                        continue;
-                    }
-                    let Some(last_axis) = mul_sh.rank().checked_sub(1) else { continue };
-                    if bc_dims.last().copied() != Some(last_axis)
-                        || mul_sh.dims[last_axis] != cols
-                    {
+                    if bc_src_sh.num_elements() != Some(total_d) {
                         continue;
                     }
                     let Some((raw_output, mut out_path)) =
@@ -3006,12 +3132,16 @@ fn try_fuse_mhc_stream_mix(
                         let Op::Reduce { kind: ReduceKind::Sum, dims } = &rnode.op else {
                             continue;
                         };
-                        if rnode.results.len() != 1 || dims.as_slice() != [last_axis] {
+                        if rnode.results.len() != 1 {
                             continue;
                         }
                         let red_val = rnode.results[0];
                         let red_sh = graph.value_shape(red_val);
-                        if red_sh.dtype != Dtype::F32 || red_sh.num_elements() != Some(rows * s_u64)
+                        if red_sh.dtype != Dtype::F32
+                            || red_sh.num_elements() != Some(rows * s_u64)
+                            || !match_dpost_broadcast_reduce(
+                                mul_sh, bc_src_sh, bc_dims, dims, red_sh, rows, s_u64, cols,
+                            )
                         {
                             continue;
                         }
@@ -3049,7 +3179,10 @@ fn try_fuse_mhc_stream_mix(
                 ) else {
                     continue;
                 };
-                if lhs_free == s_u64 && rhs_free == s_u64 && res_sh.num_elements() == Some(rows * ss_u64)
+                if dcomb_match.is_none()
+                    && lhs_free == s_u64
+                    && rhs_free == s_u64
+                    && res_sh.num_elements() == Some(rows * ss_u64)
                 {
                     // `dcomb`: `dot(streams, dout)` => `[from, to]` (`transpose_mix == true`),
                     // `dot(dout, streams)` => `[to, from]` (`transpose_mix == false`).
@@ -3063,16 +3196,14 @@ fn try_fuse_mhc_stream_mix(
                     if dot_is_transposed != new_transpose_mix {
                         continue;
                     }
-                    if dcomb_match.is_none()
-                        && let Some((raw_streams, other_path)) = strip_reshape_and_widen(
-                            graph,
-                            index,
-                            claimed,
-                            other_val,
-                            io_dt,
-                            total_sd,
-                        )
-                    {
+                    if let Some((raw_streams, other_path)) = strip_reshape_and_widen(
+                        graph,
+                        index,
+                        claimed,
+                        other_val,
+                        io_dt,
+                        total_sd,
+                    ) {
                         dcomb_match = Some(ParamGradMatch {
                             node: uid,
                             res: res_val,
@@ -3081,27 +3212,27 @@ fn try_fuse_mhc_stream_mix(
                             other_path,
                         });
                     }
-                } else if ((lhs_free == 1 && rhs_free == s_u64) || (lhs_free == s_u64 && rhs_free == 1))
+                } else if dpost_match.is_none()
+                    && Some(uid) != dcomb_match.as_ref().map(|m| m.node)
+                    && ((lhs_free == 1 && rhs_free == s_u64) || (lhs_free == s_u64 && rhs_free == 1))
                     && res_sh.num_elements() == Some(rows * s_u64)
                 {
                     // `dpost`: `dot(output, dout)` or `dot(dout, output)` -> `[..., S]`.
-                    let other_val = if rhs == dv && rhs_free == s_u64 {
+                    let other_val = if rhs == dv && rhs_free == s_u64 && lhs != dv {
                         lhs
-                    } else if lhs == dv && lhs_free == s_u64 {
+                    } else if lhs == dv && lhs_free == s_u64 && rhs != dv {
                         rhs
                     } else {
                         continue;
                     };
-                    if dpost_match.is_none()
-                        && let Some((raw_output, other_path)) = strip_reshape_and_widen(
-                            graph,
-                            index,
-                            claimed,
-                            other_val,
-                            br_dt,
-                            total_d,
-                        )
-                    {
+                    if let Some((raw_output, other_path)) = strip_reshape_and_widen(
+                        graph,
+                        index,
+                        claimed,
+                        other_val,
+                        br_dt,
+                        total_d,
+                    ) {
                         dpost_match = Some(ParamGradMatch {
                             node: uid,
                             res: res_val,
@@ -3119,17 +3250,43 @@ fn try_fuse_mhc_stream_mix(
             cand_replaced.push(dc.node);
             cand_replaced.push(dp.node);
             let mut cand_set: HashSet<NodeId> = cand_replaced.iter().copied().collect();
-            for path in [&dc.dv_path, &dp.dv_path, &dc.other_path, &dp.other_path] {
-                for &nid in path.iter().rev() {
-                    if !cand_set.contains(&nid) && !index.escapes(graph.node(nid).results[0], &cand_set) {
-                        cand_set.insert(nid);
-                        cand_replaced.push(nid);
+            let mut cand_ops = operands.clone();
+            // Bind the stripped `dout_root` directly so private anchor-side reshapes on `dout`
+            // (e.g. `dout [R,S,D] -> reshape [R,S*D] -> reshape [R,S,D]`) prune cleanly without
+            // dangling operand producers.
+            cand_ops[0] = SlotShape::bound(dout_root, io_dt, vec![rows, grid.cols]);
+            cand_ops.push(SlotShape::bound(dc.raw_input, io_dt, vec![rows, grid.cols]));
+            cand_ops.push(SlotShape::bound(dp.raw_input, br_dt, vec![rows, cols]));
+            let bound_inputs: HashSet<ValueId> =
+                cand_ops.iter().filter_map(|s| s.value).collect();
+            let mut aux_candidates: Vec<NodeId> = Vec::new();
+            for path in [&io_reshape_path, &dc.dv_path, &dp.dv_path, &dc.other_path, &dp.other_path]
+            {
+                for &nid in path {
+                    if !cand_set.contains(&nid) && !aux_candidates.contains(&nid) {
+                        aux_candidates.push(nid);
                     }
                 }
             }
-            let mut cand_ops = operands.clone();
-            cand_ops.push(SlotShape::bound(dc.raw_input, io_dt, vec![rows, grid.cols]));
-            cand_ops.push(SlotShape::bound(dp.raw_input, br_dt, vec![rows, cols]));
+            // Fixed-point dead-view prune: removes dead reshapes/widens in reverse dependency
+            // order regardless of path direction while preserving any bound region operand.
+            loop {
+                let mut added = false;
+                for &nid in &aux_candidates {
+                    if cand_set.contains(&nid) {
+                        continue;
+                    }
+                    let rval = graph.node(nid).results[0];
+                    if !bound_inputs.contains(&rval) && !index.escapes(rval, &cand_set) {
+                        cand_set.insert(nid);
+                        cand_replaced.push(nid);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
             if is_region_cycle_free(
                 graph,
                 index,
@@ -3211,7 +3368,7 @@ fn try_fuse_mhc_stream_mix(
     if !validate_abi_slots(&fused_planned.formal_abi, &operands, &results, target) {
         return None;
     }
-    if options.use_cost_gate && saved_seconds <= 0.0 {
+    if options.use_cost_gate && saved_seconds < 0.0 {
         return None;
     }
     let mut attrs = orig_attrs.to_vec();
