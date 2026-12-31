@@ -22,9 +22,10 @@ use rime_ptx::codegen::abi::{PdlRoles, target_supports_pdl};
 
 use crate::FfiError;
 
-/// Provisional bundle wire schema version (bumped to 4 to authenticate Stage 4 `FormalKernelAbi`
-/// metadata inside `LaunchRecord`, `RIMEREC1`, and `KernelBundle`).
-pub const BUNDLE_SCHEMA_VERSION: u32 = 4;
+/// Provisional bundle wire schema version (bumped to 5 to authenticate separate verified
+/// producer/consumer `PdlRoles` bits alongside Stage 4 `FormalKernelAbi` metadata inside
+/// `LaunchRecord`, `RIMEREC1`, and `KernelBundle`).
+pub const BUNDLE_SCHEMA_VERSION: u32 = 5;
 /// Provisional launch descriptor ABI version (bumped to 2 for 64-byte `GemmLeafMeta` + grid-stride
 /// leaf ABI; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
 pub const LAUNCH_ABI_VERSION: u32 = 2;
@@ -116,12 +117,12 @@ fn encode_record_metadata_into(
 #[allow(clippy::too_many_arguments)]
 pub fn compute_record_digest(
     cubin_digest: &[u8; 32], recipe_key: &[u8; 32], target_sm: TargetSm,
-    pdl_roles: impl Into<PdlRoles>, smem_bytes: u32, required_features: u32,
+    pdl_roles: PdlRoles, smem_bytes: u32, required_features: u32,
     reg_count: u32, frame_bytes: u32, entry_symbol: &str, abi_spec: &[u8],
 ) -> [u8; 32] {
     let mut buf = Vec::with_capacity(100 + entry_symbol.len() + abi_spec.len());
     encode_record_metadata_into(
-        &mut buf, cubin_digest, recipe_key, target_sm, pdl_roles.into(),
+        &mut buf, cubin_digest, recipe_key, target_sm, pdl_roles,
         smem_bytes, required_features, reg_count, frame_bytes, entry_symbol, abi_spec,
     );
     blake3_domain(LAUNCH_RECORD_DOMAIN, &buf)
@@ -333,7 +334,7 @@ impl LaunchRecord {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cubin_digest: [u8; 32], recipe_key: [u8; 32], target_sm: TargetSm, entry_symbol: String,
-        smem_bytes: u32, pdl_roles: impl Into<PdlRoles>, required_features: u32,
+        smem_bytes: u32, pdl_roles: PdlRoles, required_features: u32,
         reg_count: u32, frame_bytes: u32,
     ) -> Self {
         Self::new_with_abi(
@@ -342,15 +343,14 @@ impl LaunchRecord {
         )
     }
 
-    /// Constructs a `LaunchRecord` with verified producer/consumer [`PdlRoles`] (or `bool`)
-    /// authenticated into `image_digest` alongside `abi_spec`.
+    /// Constructs a `LaunchRecord` with verified producer/consumer [`PdlRoles`] authenticated
+    /// into `image_digest` alongside `abi_spec`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_abi(
         cubin_digest: [u8; 32], recipe_key: [u8; 32], target_sm: TargetSm, entry_symbol: String,
-        smem_bytes: u32, pdl_roles: impl Into<PdlRoles>, required_features: u32,
+        smem_bytes: u32, pdl_roles: PdlRoles, required_features: u32,
         reg_count: u32, frame_bytes: u32, abi_spec: Vec<u8>,
     ) -> Self {
-        let pdl_roles = pdl_roles.into();
         let uses_pdl = pdl_roles.any();
         let image_digest = compute_record_digest(
             &cubin_digest, &recipe_key, target_sm, pdl_roles, smem_bytes,
@@ -463,7 +463,7 @@ impl ImageEntry {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cubin: impl Into<Arc<[u8]>>, recipe_key: [u8; 32], target_sm: TargetSm,
-        entry_symbol: String, smem_bytes: u32, pdl_roles: impl Into<PdlRoles>,
+        entry_symbol: String, smem_bytes: u32, pdl_roles: PdlRoles,
         required_features: u32, reg_count: u32, frame_bytes: u32,
     ) -> Self {
         Self::new_with_abi(
@@ -472,12 +472,12 @@ impl ImageEntry {
         )
     }
 
-    /// Constructs an `ImageEntry` binding verified [`PdlRoles`] (or `bool`) and an authenticated
+    /// Constructs an `ImageEntry` binding verified [`PdlRoles`] and an authenticated
     /// Stage 4 `FormalKernelAbi` byte payload into `record.abi_spec` and `record.image_digest`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_abi(
         cubin: impl Into<Arc<[u8]>>, recipe_key: [u8; 32], target_sm: TargetSm,
-        entry_symbol: String, smem_bytes: u32, pdl_roles: impl Into<PdlRoles>,
+        entry_symbol: String, smem_bytes: u32, pdl_roles: PdlRoles,
         required_features: u32, reg_count: u32, frame_bytes: u32, abi_spec: Vec<u8>,
     ) -> Self {
         let cubin: Arc<[u8]> = cubin.into();
@@ -1537,8 +1537,8 @@ pub(crate) mod tests {
             [0, 0, 0]
         );
 
-        // Legacy v1 & v2 KernelBundles must be rejected on restore.
-        for legacy_ver in [1u32, 2u32] {
+        // Legacy v1..v4 KernelBundles must be rejected on restore.
+        for legacy_ver in [1u32, 2, 3, 4] {
             let mut legacy_bundle = KernelBundle::new();
             legacy_bundle.schema_version = legacy_ver;
             assert!(matches!(
@@ -1563,7 +1563,7 @@ pub(crate) mod tests {
                 TargetSm::Sm90a,
                 sym.to_string(),
                 0,
-                false,
+                PdlRoles::NONE,
                 0,
                 32,
                 0,
@@ -1606,7 +1606,7 @@ pub(crate) mod tests {
             TargetSm::Sm90a,
             "rime_entry_only".into(),
             0,
-            false,
+            PdlRoles::NONE,
             0,
             32,
             0,
@@ -1623,7 +1623,7 @@ pub(crate) mod tests {
             TargetSm::Sm90a,
             "rime_k_a".into(),
             0,
-            false,
+            PdlRoles::NONE,
             0,
             32,
             0,
@@ -1634,7 +1634,7 @@ pub(crate) mod tests {
             TargetSm::Sm90a,
             "rime_k_b".into(),
             0,
-            false,
+            PdlRoles::NONE,
             0,
             32,
             0,
@@ -1699,7 +1699,7 @@ pub(crate) mod tests {
             TargetSm::Sm90a,
             "rime_k_other".into(),
             0,
-            false,
+            PdlRoles::NONE,
             0,
             32,
             0,
@@ -1737,7 +1737,7 @@ pub(crate) mod tests {
                 TargetSm::Sm90a,
                 "rime_expected".into(),
                 0,
-                false,
+                PdlRoles::NONE,
                 0,
                 32,
                 0,
@@ -1948,58 +1948,58 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(18)]
     fn verify_kernel_bundle_frames_arbitrary_header_no_panic() {
-        // Exercises exact production `KernelBundle::decode_header` + `CubinFrame::decode_from` +
-        // `LaunchRecordFrame::decode_from` across symbolic counts, `target_sm`, `cubin_len`, and
-        // `sym_len` with zero heap allocations.
-        let mut buf = [0u8; 192];
-        buf[0] = BUNDLE_MAGIC[0];
-        buf[1] = BUNDLE_MAGIC[1];
-        buf[2] = BUNDLE_MAGIC[2];
-        buf[3] = BUNDLE_MAGIC[3];
-        buf[4] = BUNDLE_MAGIC[4];
-        buf[5] = BUNDLE_MAGIC[5];
-        buf[6] = BUNDLE_MAGIC[6];
-        buf[7] = BUNDLE_MAGIC[7];
+        // 1. Exercise `KernelBundle::decode_header` + `CubinFrame::decode_from` across symbolic
+        //    schema version, cubin count, and cubin payload length.
+        let mut hdr = [0u8; 64];
+        hdr[..8].copy_from_slice(BUNDLE_MAGIC);
         let ver: u32 = kani::any();
-        write_u32_le(&mut buf, 8, ver);
+        write_u32_le(&mut hdr, 8, ver);
         let cubin_count: u32 = kani::any();
-        write_u32_le(&mut buf, 12, cubin_count);
-        // CubinFrame at offset 16: 32B digest + 8B cubin_len + 4B payload = 44B (ends at 60)
+        write_u32_le(&mut hdr, 12, cubin_count);
         let cubin_len: u64 = kani::any();
-        let cb = cubin_len.to_le_bytes();
-        buf[48] = cb[0];
-        buf[49] = cb[1];
-        buf[50] = cb[2];
-        buf[51] = cb[3];
-        buf[52] = cb[4];
-        buf[53] = cb[5];
-        buf[54] = cb[6];
-        buf[55] = cb[7];
-        // LaunchRecordFrame at offset 60: 3x32B digests + 2B sm + 2B flags + 16B u32s + 8B sym_len + 4B sym
-        let sm_code: u16 = kani::any();
-        write_u16_le(&mut buf, 156, sm_code);
-        buf[158] = kani::any();
-        buf[159] = kani::any();
-        let sym_len: u64 = kani::any();
-        let sb = sym_len.to_le_bytes();
-        buf[176] = sb[0];
-        buf[177] = sb[1];
-        buf[178] = sb[2];
-        buf[179] = sb[3];
-        buf[180] = sb[4];
-        buf[181] = sb[5];
-        buf[182] = sb[6];
-        buf[183] = sb[7];
-        buf[184] = kani::any();
-        buf[185] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        let mut cur = Cursor::new(&buf[..len]);
-        if let Ok((_schema, count)) = KernelBundle::decode_header(&mut cur)
+        hdr[48..56].copy_from_slice(&cubin_len.to_le_bytes());
+        let hlen: usize = kani::any();
+        kani::assume(hlen <= hdr.len());
+        let mut hcur = Cursor::new(&hdr[..hlen]);
+        if let Ok((_schema, count)) = KernelBundle::decode_header(&mut hcur)
             && count > 0
-            && CubinFrame::decode_from(&mut cur).is_ok()
         {
-            let _ = LaunchRecordFrame::decode_from(&mut cur);
+            let _ = CubinFrame::decode_from(&mut hcur);
         }
+
+        // 2. Exercise `LaunchRecordFrame::decode_from` on its own complete 144-byte slice
+        //    (3×32B digests + 2B target_sm + 2B PDL flags + 16B u32s + 8B sym_len + 4B sym +
+        //    8B abi_len + 8B abi) across symbolic SM, PDL flag/role bytes, symbol, and lengths.
+        let mut rec = [0u8; 144];
+        let sm_code: u16 = kani::any();
+        write_u16_le(&mut rec, 96, sm_code);
+        rec[98] = kani::any();
+        rec[99] = kani::any();
+        let sym_len: u64 = kani::any();
+        rec[116..124].copy_from_slice(&sym_len.to_le_bytes());
+        rec[124] = kani::any();
+        rec[125] = kani::any();
+        let abi_len: u64 = kani::any();
+        rec[128..136].copy_from_slice(&abi_len.to_le_bytes());
+        let rlen: usize = kani::any();
+        kani::assume(rlen <= rec.len());
+        let mut rcur = Cursor::new(&rec[..rlen]);
+        let decoded = LaunchRecordFrame::decode_from(&mut rcur);
+        if let Ok(frame) = decoded {
+            assert_eq!(frame.uses_pdl, frame.pdl_roles.any());
+        }
+
+        // 3. Cover a concrete valid Sm103a producer-only decode through the exact same parser.
+        let mut ok_rec = [0u8; 134];
+        write_u16_le(&mut ok_rec, 96, TargetSm::Sm103a.as_u16());
+        ok_rec[98] = 1;
+        ok_rec[99] = PdlRoles { producer: true, consumer: false }.to_bits();
+        ok_rec[116..124].copy_from_slice(&2u64.to_le_bytes());
+        ok_rec[124] = b'k';
+        ok_rec[125] = b'0';
+        ok_rec[126..134].copy_from_slice(&0u64.to_le_bytes());
+        let mut ok_cur = Cursor::new(&ok_rec);
+        let ok_frame = LaunchRecordFrame::decode_from(&mut ok_cur).expect("valid v5 frame");
+        assert!(ok_frame.uses_pdl && ok_frame.pdl_roles.producer && !ok_frame.pdl_roles.consumer);
     }
 }

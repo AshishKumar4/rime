@@ -379,7 +379,7 @@ fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py
 /// multiple exported kernels or recipes sharing one CUBIN deduplicate cleanly without collision).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0, abi_spec=None, pdl_producer=None, pdl_consumer=None))]
+#[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=None, required_features=0, abi_spec=None, pdl_producer=None, pdl_consumer=None))]
 fn install_verified_image(
     cubin: &[u8],
     recipe_key_hex: &str,
@@ -388,7 +388,7 @@ fn install_verified_image(
     smem_bytes: u32,
     reg_count: u32,
     frame_bytes: u32,
-    uses_pdl: bool,
+    uses_pdl: Option<bool>,
     required_features: u32,
     abi_spec: Option<&[u8]>,
     pdl_producer: Option<bool>,
@@ -397,21 +397,29 @@ fn install_verified_image(
     let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
     let pdl_roles = match (pdl_producer, pdl_consumer) {
         (None, None) => {
-            if uses_pdl {
-                rime_ptx::codegen::abi::PdlRoles::BOTH
-            } else {
-                rime_ptx::codegen::abi::PdlRoles::NONE
+            if uses_pdl == Some(true) {
+                return Err(val_err(
+                    "uses_pdl=True requires explicit verified pdl_producer and/or pdl_consumer roles",
+                ));
             }
+            rime_ptx::codegen::abi::PdlRoles::NONE
         }
         (p, c) => {
             let roles = rime_ptx::codegen::abi::PdlRoles {
                 producer: p.unwrap_or(false),
                 consumer: c.unwrap_or(false),
             };
-            if uses_pdl && !roles.any() {
-                return Err(val_err("uses_pdl=True requires pdl_producer or pdl_consumer"));
+            match uses_pdl {
+                Some(false) if roles.any() => {
+                    return Err(val_err(
+                        "uses_pdl=False contradicts explicit pdl_producer/pdl_consumer=True",
+                    ));
+                }
+                Some(true) if !roles.any() => {
+                    return Err(val_err("uses_pdl=True requires pdl_producer or pdl_consumer"));
+                }
+                _ => roles,
             }
-            roles
         }
     };
     let entry = ImageEntry::new_with_abi(
