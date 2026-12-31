@@ -1289,7 +1289,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
               simp only [List.filter_cons, List.filter_nil, hst_w, ↓reduceIte, List.map_cons,
                 List.map_nil, List.cons_append, List.nil_append]
               simp only [stEv, Ev.key]
-              congr 1
+              congr 2
               exact ihl _ (fun x hx => hsub x (List.mem_cons_of_mem t hx))
           exact hgen ts ctr (fun _ h => h)
         have hflat_keys : (evs.filter (fun v => v.e.isWrite)).map Ev.key =
@@ -1364,7 +1364,13 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
             induction l with
             | nil => rfl
             | cons x xs ihx =>
-              cases hx : x.e.isWrite <;> simp [hx, ihx]
+              cases hx : x.e.isWrite with
+              | false =>
+                simp only [List.filter_cons, List.countP_cons, hx, Bool.false_and,
+                  Bool.false_eq_true, ↓reduceIte, ihx]
+                omega
+              | true =>
+                simp only [List.filter_cons, List.countP_cons, hx, Bool.true_and, ↓reduceIte, ihx]
           rw [h1 evs evs[a].key]
           have hge : ∀ (l : List Ev) (p : Ev → Bool) (i j : Fin l.length),
               i ≠ j → p l[i] = true → p l[j] = true → 2 ≤ l.countP p := by
@@ -1383,7 +1389,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
                   simp only [Fin.getElem_fin, List.getElem_cons_succ] at hj
                   have hj_lt : jv' < xs.length := Nat.lt_of_succ_lt_succ jlt
                   have h1 : 1 ≤ xs.countP p := List.countP_pos_iff.mpr ⟨xs[jv']'hj_lt, List.getElem_mem hj_lt, hj⟩
-                  rw [List.countP_cons, hi]; omega
+                  rw [List.countP_cons, hi]; simp only [↓reduceIte]; omega
               | succ iv' =>
                 cases jv with
                 | zero =>
@@ -1391,7 +1397,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
                   simp only [Fin.getElem_fin, List.getElem_cons_zero] at hj
                   have hi_lt : iv' < xs.length := Nat.lt_of_succ_lt_succ ilt
                   have h1 : 1 ≤ xs.countP p := List.countP_pos_iff.mpr ⟨xs[iv']'hi_lt, List.getElem_mem hi_lt, hi⟩
-                  rw [List.countP_cons, hj]; omega
+                  rw [List.countP_cons, hj]; simp only [↓reduceIte]; omega
                 | succ jv' =>
                   have hi_lt : iv' < xs.length := Nat.lt_of_succ_lt_succ ilt
                   have hj_lt : jv' < xs.length := Nat.lt_of_succ_lt_succ jlt
@@ -1652,7 +1658,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
         have hv_mem : v ∈ evs := List.mem_of_find?_eq_some hfind
         have hv_cov : v.covers l = true := List.find?_some (p := fun (v : Ev) => v.covers l) hfind
         rcases List.mem_iff_getElem.mp hv_mem with ⟨i, hi, rfl⟩
-        exact ⟨⟨i, hi⟩, hv_cov, fun _ => by simp [c, Rel.empty], by simp [m', hfind]⟩
+        exact ⟨⟨i, hi⟩, hv_cov, fun _ => by simp [c, Rel.empty], by simp [m', hfind, c]⟩
 
 /-- **Master Refinement Theorem (`buildPtx_done_exact`)**:
 In EVERY consistent `.done m'` outcome of `buildPtxProgram ctaTasks initG`, for every task `t` in
@@ -2019,16 +2025,36 @@ theorem nodup_tileCoords2d (rows cols r0 s0 c0 s1 : Nat) :
     apply pairwise_filterMap_of_inj List.nodup_range
     intro dc1 dc2 b1 b2 hne h1 h2
     dsimp only at h1 h2
-    split at h1 <;> split at h2 <;> simp_all; omega
+    split at h1
+    · split at h2
+      · simp only [Option.some.injEq] at h1 h2
+        subst h1 h2
+        intro heq
+        have := (Prod.mk.inj heq).2
+        omega
+      · cases h2
+    · cases h1
   · apply pairwise_filterMap_of_inj List.nodup_range
     intro dr1 dr2 r1 r2 hne h1 h2
     dsimp only at h1 h2
-    split at h1 <;> split at h2 <;> simp_all
-    intro p hp q hq heq
-    simp only [List.mem_filterMap, List.mem_range] at hp hq
-    rcases hp with ⟨dc1, _, hp1⟩; rcases hq with ⟨dc2, _, hq1⟩
-    dsimp only at hp1 hq1
-    split at hp1 <;> split at hq1 <;> simp_all; omega
+    split at h1
+    · split at h2
+      · simp only [Option.some.injEq] at h1 h2
+        subst h1 h2
+        intro p hp q hq heq
+        subst heq
+        simp only [List.mem_filterMap, List.mem_range] at hp hq
+        rcases hp with ⟨dc1, _, hp1⟩; rcases hq with ⟨dc2, _, hq1⟩
+        dsimp only at hp1 hq1
+        split at hp1
+        · split at hq1
+          · simp only [Option.some.injEq] at hp1 hq1
+            have := (Prod.mk.inj (hp1.trans hq1.symm)).1
+            omega
+          · cases hq1
+        · cases hp1
+      · cases h2
+    · cases h1
 
 /-- Lowering helper: all valid 1D row indices `r ∈ [r0, r0+s0) ∩ [0, rows)`. -/
 def tileCoords1d (rows r0 s0 : Nat) : List Nat :=
@@ -2345,6 +2371,7 @@ private theorem nodup_tiled_2d_addrs {layout : BufferLayout} {bufSize : BufferId
     rcases mem_gridCoords.mp hraw2 with ⟨hx2, hy2, hz2⟩
     rcases gridRemap_bounds remap hx1 hy1 hz1 with ⟨_, _, hz1'⟩
     rcases gridRemap_bounds remap hx2 hy2 hz2 with ⟨_, _, hz2'⟩
+    change lg1.2.2 < 1 at hz1'; change lg2.2.2 < 1 at hz2'
     have hlx_eq : lg1.1 = lg2.1 := by
       by_contra hneq
       rcases lt_or_gt_of_ne hneq with hlt | hgt
@@ -2392,6 +2419,8 @@ private theorem nodup_tiled_1d_addrs {layout : BufferLayout} {bufSize : BufferId
     rcases mem_gridCoords.mp hraw2 with ⟨hx2, hy2, hz2⟩
     rcases gridRemap_bounds remap hx1 hy1 hz1 with ⟨_, hy1', hz1'⟩
     rcases gridRemap_bounds remap hx2 hy2 hz2 with ⟨_, hy2', hz2'⟩
+    change lg1.2.1 < 1 at hy1'; change lg2.2.1 < 1 at hy2'
+    change lg1.2.2 < 1 at hz1'; change lg2.2.2 < 1 at hz2'
     have hlx_eq : lg1.1 = lg2.1 := by
       by_contra hneq
       rcases lt_or_gt_of_ne hneq with hlt | hgt
@@ -2442,6 +2471,7 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
         show tp.op = TiledOp.elementwise2d primaryBuf sideBufs outBuf rows cols tileM tileN hook .store from rfl]
     apply List.map_congr_left
     intro raw _
+    dsimp only
     rw [htm_out]
     simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
       beq_self_eq_true, h01, GridAxis.coord]
@@ -2512,7 +2542,7 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
-  simp only [hex, ↓reduceIte, ctaCompute]
+  simp only [hex, ↓reduceIte, ctaCompute, tp, lowerElementwiseToTiled]
   have hbij := (gridRemap_bijective remap (ceilDiv rows tileM) (ceilDiv cols tileN) 1).2
     (r / tileM) (c / tileN) 0 hlx hly Nat.zero_lt_one
   let raw := remap.inv (ceilDiv rows tileM) (ceilDiv cols tileN) 1 (r / tileM) (c / tileN) 0
@@ -2528,7 +2558,7 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
           writeAddr := elemAddr layout outBuf (ravel2 cols r' c') : LoweredTask }) ∈
       lowerTiledToTasks ops layout tp := by
     rw [htasks_eq, List.mem_map]
-    exact ⟨raw, hraw_in, by simp only [hbij]⟩
+    exact ⟨raw, hraw_in, by dsimp only; rw [hbij]⟩
   have ht_in : t ∈ _ := by
     rw [List.mem_map]
     refine ⟨(r, c), mem_tileCoords2d.mpr ?_, rfl⟩
@@ -2562,7 +2592,7 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
         mappings := [{ axis := 0, source := .grid .x, step := tileM }] } := by
     cases isMax <;> exact hwf_tm.2
   have htasks_eq : lowerTiledToTasks ops layout tp =
-      (gridCoords (ceilDiv rows tileM) 1 1).map fun raw =>
+      (gridCoords (ceilDiv rows tileM) 1 1).map fun (raw : Nat × Nat × Nat) =>
         let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
         (tileCoords1d rows (lg.1 * tileM) tileM).map fun r =>
           { reads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
@@ -2573,9 +2603,10 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
         show tp.gridY = 1 from rfl,
         show tp.gridZ = 1 from rfl,
         show tp.gridRemap = remap from rfl,
-        show tp.op = TiledOp.rowReduce srcBuf outBuf rows cols tileM (if isMax then .max else .sum) .store from rfl]
+        show tp.op = TiledOp.rowReduce srcBuf outBuf rows cols tileM (if isMax then .max else .sum) from rfl]
     apply List.map_congr_left
     intro raw _
+    dsimp only
     rw [htm_out]
     cases isMax <;> simp only [↓reduceIte, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
       List.find?, beq_self_eq_true, GridAxis.coord]
@@ -2661,7 +2692,7 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
                      compute := fun xs => foldRowReduceU64 ops false xs
                      writeAddr := elemAddr layout outBuf r' : LoweredTask }) ∈ lowerTiledToTasks ops layout tp := by
       rw [htasks_eq, List.mem_map]
-      exact ⟨raw, hraw_in, by simp only [hbij]⟩
+      exact ⟨raw, hraw_in, by dsimp only; rw [hbij]⟩
     have ht_in : t ∈ _ := List.mem_map.mpr ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
     have hdone := buildPtx_done_exact htasks_wf initG hout _ hts_in t ht_in
     change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
@@ -2676,7 +2707,7 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
                      compute := fun xs => foldRowReduceU64 ops true xs
                      writeAddr := elemAddr layout outBuf r' : LoweredTask }) ∈ lowerTiledToTasks ops layout tp := by
       rw [htasks_eq, List.mem_map]
-      exact ⟨raw, hraw_in, by simp only [hbij]⟩
+      exact ⟨raw, hraw_in, by dsimp only; rw [hbij]⟩
     have ht_in : t ∈ _ := List.mem_map.mpr ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
     have hdone := buildPtx_done_exact htasks_wf initG hout _ hts_in t ht_in
     change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
@@ -2730,7 +2761,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       { viewId := outBuf, globalShape := [rows, cols],
         mappings := [{ axis := 0, source := .grid .x, step := tileM }] } := hwf_tm.2
   have htasks_eq : lowerTiledToTasks ops layout tp =
-      (gridCoords (ceilDiv rows tileM) 1 1).map fun raw =>
+      (gridCoords (ceilDiv rows tileM) 1 1).map fun (raw : Nat × Nat × Nat) =>
         let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
         (tileCoords1d rows (lg.1 * tileM) tileM).flatMap fun r =>
           let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
@@ -2769,9 +2800,10 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         show tp.gridY = 1 from rfl,
         show tp.gridZ = 1 from rfl,
         show tp.gridRemap = remap from rfl,
-        show tp.op = TiledOp.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView invView eps) .store from rfl]
+        show tp.op = TiledOp.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView invView eps) from rfl]
     apply List.map_congr_left
     intro raw _
+    dsimp only
     rw [htm_out]
     simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
       beq_self_eq_true, GridAxis.coord]
@@ -2994,6 +3026,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
           rcases mem_gridCoords.mp hraw2 with ⟨hx2, hy2, hz2⟩
           rcases gridRemap_bounds remap hx1 hy1 hz1 with ⟨_, hy1', hz1'⟩
           rcases gridRemap_bounds remap hx2 hy2 hz2 with ⟨_, hy2', hz2'⟩
+          change lg1.2.1 < 1 at hy1'; change lg2.2.1 < 1 at hy2'
+          change lg1.2.2 < 1 at hz1'; change lg2.2.2 < 1 at hz2'
           have hlx_eq : lg1.1 = lg2.1 := by
             by_contra hneq
             rcases lt_or_gt_of_ne hneq with hlt | hgt
@@ -3048,7 +3082,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
         rw [htasks_eq]
         refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
-        simp only [hbij, List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
+        dsimp only; rw [hbij]
+        simp only [List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
         exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩,
           .inl ⟨c, hclt, rfl⟩⟩
       rcases hts_in with ⟨ts, hts, ht⟩
@@ -3079,7 +3114,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
         rw [htasks_eq]
         refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
-        simp only [hbij, List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
+        dsimp only; rw [hbij]
+        simp only [List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
         exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩,
           .inl ⟨c, hclt, rfl⟩⟩
       rcases hts_in with ⟨ts, hts, ht⟩
@@ -3140,7 +3176,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
           rw [htasks_eq]
           refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
-          simp only [hbij, List.mem_flatMap, List.mem_append, hib, List.mem_singleton]
+          dsimp only; rw [hbij]
+          simp only [List.mem_flatMap, List.mem_append, hib, List.mem_singleton]
           exact ⟨idx, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, .inr rfl⟩
         rcases hts_in with ⟨ts, hts, ht⟩
         have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
@@ -3196,9 +3233,10 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         show tp.gridY = ceilDiv n tileN from rfl,
         show tp.gridZ = 1 from rfl,
         show tp.gridRemap = remap from rfl,
-        show tp.op = TiledOp.gemm2d aBuf bBuf outBuf m n k tileM tileN tileK .store from rfl]
+        show tp.op = TiledOp.gemm2d aBuf bBuf outBuf m n k tileM tileN tileK from rfl]
     apply List.map_congr_left
     intro raw _
+    dsimp only
     rw [htm_out]
     simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
       beq_self_eq_true, h01, GridAxis.coord]
@@ -3284,7 +3322,7 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
-  simp only [hex, ↓reduceIte, ctaCompute]
+  simp only [hex, ↓reduceIte, ctaCompute, tp, lowerGemmToTiled]
   have hbij := (gridRemap_bijective remap (ceilDiv m tileM) (ceilDiv n tileN) 1).2
     (r / tileM) (c / tileN) 0 hlx hly Nat.zero_lt_one
   let raw := remap.inv (ceilDiv m tileM) (ceilDiv n tileN) 1 (r / tileM) (c / tileN) 0
@@ -3306,7 +3344,8 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
   have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
     rw [htasks_eq]
     refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
-    simp only [hbij, List.mem_map]
+    dsimp only; rw [hbij]
+    simp only [List.mem_map]
     refine ⟨(r, c), mem_tileCoords2d.mpr ?_, rfl⟩
     exact ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega,
            hclt, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩
