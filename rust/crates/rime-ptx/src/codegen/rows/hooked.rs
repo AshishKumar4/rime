@@ -470,6 +470,10 @@ pub(crate) fn emit_vec_store_b32(
     dt: ReductionIoDType,
 ) {
     match (vec_elems * dt.element_bytes()) / 4 {
+        8 => {
+            body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};"));
+            body.push(format!("st.global.v4.b32 [{ptr} + 16], {{{pfx}4, {pfx}5, {pfx}6, {pfx}7}};"));
+        }
         4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
         2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
         other => unreachable!("unsupported row vector store word count: {other}"),

@@ -420,6 +420,17 @@ pub enum RowOutputKind {
     RowSums { count: u16 },
 }
 
+/// Reduction / normalization kernel mode for [`TileOpAttachment::RowReduceProgram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowReduceMode {
+    Sum,
+    Max,
+    Mean,
+    RmsNorm { eps_bits: u32 },
+    LayerNorm { eps_bits: u32 },
+    Softmax,
+}
+
 /// Typed per-op semantic enrichment layered onto `KernelSchedule.ops[op_idx]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TileOpAttachment {
@@ -437,6 +448,27 @@ pub enum TileOpAttachment {
     RowProgram {
         program_canonical: String,
         outputs: Vec<(BufferId, RowOutputKind)>,
+        accurate: bool,
+        uses_pdl: bool,
+        min_cta_per_sm: u32,
+        row_width_hint: u32,
+    },
+    /// Unified multi-pass row-wise `[R, C]` pre-program -> row reduction/normalization ->
+    /// post-program attached to `ScheduleOp::Elementwise` (`rime.row_chain` reduction modes).
+    RowReduceProgram {
+        pre_program: String,
+        /// Maps each side of `pre_program` to an input view in `ScheduleOp::Elementwise::inputs`.
+        pre_side_views: Vec<BufferId>,
+        post_program: String,
+        /// Maps each side of `post_program` to an input view in `ScheduleOp::Elementwise::inputs`.
+        post_side_views: Vec<BufferId>,
+        reduce: RowReduceMode,
+        /// Maps each auxiliary output view (`outputs[1..]`) to `(is_post, prog_out_idx)`.
+        aux_sources: Vec<(bool, u16)>,
+        /// Optional SMEM single-load staging capacity in FP32 elements (`0` = stream only).
+        stage_cap_elems: u32,
+        /// All output GMEM views (`[primary_out, aux0, ...]`).
+        outputs: Vec<BufferId>,
         accurate: bool,
         uses_pdl: bool,
         min_cta_per_sm: u32,
@@ -477,15 +509,19 @@ impl TiledProgram {
         match self.schedule.ops[idx] {
             ScheduleOp::GenericStore { dst, .. } | ScheduleOp::AsyncCopy { dst, .. } => write(dst, mode),
             ScheduleOp::Product { acc, .. } => write(acc, mode),
-            ScheduleOp::Elementwise { output, .. } => {
-                if let Some(TileOpAttachment::RowProgram { outputs, .. }) = attachment {
+            ScheduleOp::Elementwise { output, .. } => match attachment {
+                Some(TileOpAttachment::RowProgram { outputs, .. }) => {
                     for &(oid, _) in outputs {
                         write(oid, mode);
                     }
-                } else {
-                    write(output, mode);
                 }
-            }
+                Some(TileOpAttachment::RowReduceProgram { outputs, .. }) => {
+                    for &oid in outputs {
+                        write(oid, mode);
+                    }
+                }
+                _ => write(output, mode),
+            },
             ScheduleOp::ScanStep { state, output, .. } => {
                 write(state, DrainMode::Store);
                 write(output, mode);
@@ -1485,6 +1521,74 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 }
             }
+            TileOpAttachment::RowReduceProgram {
+                pre_program,
+                pre_side_views,
+                post_program,
+                post_side_views,
+                aux_sources,
+                outputs,
+                min_cta_per_sm,
+                ..
+            } => {
+                let ScheduleOp::Elementwise { inputs, output, .. } = op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowReduceProgram attachment requires ScheduleOp::Elementwise".into(),
+                    });
+                };
+                if pre_program.trim().is_empty()
+                    || post_program.trim().is_empty()
+                    || outputs.is_empty()
+                    || *min_cta_per_sm == 0
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowReduceProgram requires non-empty pre/post programs, outputs, and min_cta_per_sm >= 1".into(),
+                    });
+                }
+                for &sv in pre_side_views.iter().chain(post_side_views.iter()) {
+                    if !inputs.contains(&sv) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowReduceProgram side view {sv} not in Elementwise inputs"),
+                        });
+                    }
+                }
+                if outputs[0] != *output {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!("RowReduceProgram outputs[0] ({}) must match Elementwise output ({output})", outputs[0]),
+                    });
+                }
+                if aux_sources.len() + 1 != outputs.len() {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowReduceProgram aux_sources length must equal outputs.len() - 1".into(),
+                    });
+                }
+                let mut seen_outs = BTreeSet::new();
+                for &oid in outputs {
+                    if !seen_outs.insert(oid) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowReduceProgram duplicates output view {oid}"),
+                        });
+                    }
+                    let Some(ov) = sched.views.iter().find(|v| v.id == oid) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowReduceProgram unknown output view {oid}"),
+                        });
+                    };
+                    if ov.space != MemorySpace::Gmem || !ov.is_output {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowReduceProgram output view {oid} must be a GMEM output"),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1631,14 +1735,22 @@ pub fn validate_tiled_program_with_access_plan(
                 refs.extend(inputs.iter().copied());
                 reads.extend(inputs.iter().copied());
                 refs.push(*output);
-                if let Some(TileOpAttachment::RowProgram { outputs, .. }) =
-                    prog.op_attachments.get(&op_idx)
-                {
-                    for &(oid, _) in outputs {
-                        if oid != *output {
-                            refs.push(oid);
+                match prog.op_attachments.get(&op_idx) {
+                    Some(TileOpAttachment::RowProgram { outputs, .. }) => {
+                        for &(oid, _) in outputs {
+                            if oid != *output {
+                                refs.push(oid);
+                            }
                         }
                     }
+                    Some(TileOpAttachment::RowReduceProgram { outputs, .. }) => {
+                        for &oid in outputs {
+                            if oid != *output {
+                                refs.push(oid);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -4395,6 +4507,114 @@ pub fn build_tiled_row_program(
         (KernelFamily::Reduction, variant),
         [1, 1, 1],
         block_threads,
+        views.0,
+        ops,
+        GridRemap::Identity,
+        Vec::new(),
+        op_attachments,
+    )
+}
+
+/// Configuration for [`build_tiled_row_reduce_program`].
+#[derive(Debug, Clone)]
+pub struct RowReduceProgramConfig {
+    pub name: String,
+    pub variant: LaunchVariant,
+    pub block_threads: u32,
+    pub min_cta_per_sm: u32,
+    pub row_width_hint: u32,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub reduce: RowReduceMode,
+    pub pre_program: String,
+    pub pre_side_indices: Vec<usize>,
+    pub post_program: String,
+    pub post_side_indices: Vec<usize>,
+    /// `(dtype, is_1d_col_broadcast)` per kernel GMEM input view in exact ABI order.
+    pub inputs: Vec<(ScalarDType, bool)>,
+    /// Output GMEM view dtypes in exact ABI order (`[primary_out, aux0, ...]`).
+    pub output_dtypes: Vec<ScalarDType>,
+    /// Maps each auxiliary output (`output_dtypes[1..]`) to `(is_post, prog_out_idx)`.
+    pub aux_sources: Vec<(bool, u16)>,
+    pub stage_cap_elems: u32,
+    pub smem_bytes: u32,
+}
+
+/// Builds a device-agnostic multi-pass row-reduction [`TiledProgram`] (`pre_program` ->
+/// `RowReduceMode` -> `post_program`, e.g. `rime.row_chain`) lowered through `cute/schedule/rows.rs`.
+pub fn build_tiled_row_reduce_program(
+    cfg: RowReduceProgramConfig,
+) -> Result<TiledProgram, TiledProgramError> {
+    if cfg.inputs.is_empty()
+        || cfg.output_dtypes.is_empty()
+        || cfg.aux_sources.len() + 1 != cfg.output_dtypes.len()
+        || cfg.block_threads == 0
+        || cfg.min_cta_per_sm == 0
+    {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "RowReduceProgram requires non-empty inputs/outputs, matching aux_sources, and positive threads/min_cta".into(),
+        });
+    }
+    let cols = u64::from(cfg.row_width_hint.max(1));
+    let mut views = TileViews::default();
+    let mut input_ids = Vec::with_capacity(cfg.inputs.len());
+    for &(dt, is_1d) in &cfg.inputs {
+        let id = if is_1d {
+            views.add(dt, vec![cols], &["c"], MemorySpace::Gmem, false)
+        } else {
+            views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, false)
+        };
+        input_ids.push(id);
+    }
+    let resolve_sides = |indices: &[usize]| -> Result<Vec<BufferId>, TiledProgramError> {
+        indices
+            .iter()
+            .map(|&idx| {
+                input_ids
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| TiledProgramError::InvalidGlobalShape {
+                        view: 0,
+                        detail: format!("RowReduceProgram side index {idx} out of range"),
+                    })
+            })
+            .collect()
+    };
+    let pre_side_views = resolve_sides(&cfg.pre_side_indices)?;
+    let post_side_views = resolve_sides(&cfg.post_side_indices)?;
+    let mut out_ids = Vec::with_capacity(cfg.output_dtypes.len());
+    for &dt in &cfg.output_dtypes {
+        out_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, true));
+    }
+    if cfg.smem_bytes > 0 {
+        let words = u64::from(cfg.smem_bytes.div_ceil(4));
+        views.add(ScalarDType::U32, vec![words], &["s"], MemorySpace::Smem, false);
+    }
+    let ops = vec![ScheduleOp::elementwise(input_ids, out_ids[0], 0)];
+    let mut op_attachments = BTreeMap::new();
+    op_attachments.insert(
+        0,
+        TileOpAttachment::RowReduceProgram {
+            pre_program: cfg.pre_program,
+            pre_side_views,
+            post_program: cfg.post_program,
+            post_side_views,
+            reduce: cfg.reduce,
+            aux_sources: cfg.aux_sources,
+            stage_cap_elems: cfg.stage_cap_elems,
+            outputs: out_ids,
+            accurate: cfg.accurate,
+            uses_pdl: cfg.uses_pdl,
+            min_cta_per_sm: cfg.min_cta_per_sm,
+            row_width_hint: cfg.row_width_hint,
+        },
+    );
+    tiled_program(
+        cfg.name,
+        (KernelFamily::Reduction, cfg.variant),
+        [1, 1, 1],
+        cfg.block_threads,
         views.0,
         ops,
         GridRemap::Identity,
