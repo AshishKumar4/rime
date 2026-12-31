@@ -1322,6 +1322,12 @@ def unmapGrid3D (groupX innerX T ny nz : ℕ) (reverseX : Bool)
   let x := x' * groupX + sub
   (x, y, z)
 
+private theorem div_lt_gx {groupX innerX T x : ℕ} (hx : x < groupX * T * innerX) :
+    x / groupX < T * innerX := by
+  refine div_lt_of_lt_mul_right ?_
+  have heq : groupX * T * innerX = T * innerX * groupX := by ring
+  omega
+
 /-- Every valid 3D CTA coordinate `(x < groupX * T * innerX, y < ny, z < nz)` maps into valid
 `((outX < T * innerX, outY < ny, outZ < nz), sub < groupX)`. -/
 theorem remapGrid3D_bounds (groupX innerX T ny nz : ℕ) (reverseX : Bool)
@@ -1335,8 +1341,7 @@ theorem remapGrid3D_bounds (groupX innerX T ny nz : ℕ) (reverseX : Bool)
   set totalCopies := ny * nz * innerX
   have htot : 0 < totalCopies := Nat.mul_pos (Nat.mul_pos hny hnz) hinner
   have hsub : x % groupX < groupX := Nat.mod_lt x hgroup
-  have hx' : x / groupX < gx :=
-    div_lt_of_lt_mul_right (by have : groupX * T * innerX = gx * groupX := by dsimp only [gx]; ring; omega)
+  have hx' : x / groupX < gx := div_lt_gx hx
   have hzy : z * ny + y < nz * ny := pack_lt hz hy
   have hlin : (z * ny + y) * gx + x / groupX < totalCopies * T := by
     have h1 := pack_lt hzy hx'
@@ -1362,8 +1367,7 @@ theorem unmapGrid3D_remapGrid3D (groupX innerX T ny nz : ℕ) (reverseX : Bool)
   set gx := T * innerX
   set totalCopies := ny * nz * innerX
   have htot : 0 < totalCopies := Nat.mul_pos (Nat.mul_pos hny hnz) hinner
-  have hx' : x / groupX < gx :=
-    div_lt_of_lt_mul_right (by have : groupX * T * innerX = gx * groupX := by dsimp only [gx]; ring; omega)
+  have hx' : x / groupX < gx := div_lt_gx hx
   have hzy : z * ny + y < nz * ny := pack_lt hz hy
   set lin := (z * ny + y) * gx + x / groupX
   have hlin : lin < totalCopies * T := by
