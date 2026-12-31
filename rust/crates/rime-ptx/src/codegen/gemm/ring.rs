@@ -1605,6 +1605,342 @@ fn emit_blackwell_smem_epilogue_phase_a(
     }
 }
 
+/// Counts 2D `Index::ELEMENT` epilogue sides (`(f32_count, f16_or_bf16_count)`) eligible for
+/// coalesced warp-cooperative SMEM staging inside Blackwell `tcgen05` epilogues.
+pub(crate) fn blackwell_hooked_2d_side_counts(
+    program: Option<&crate::codegen::hooks::Program>,
+) -> (u8, u8) {
+    let Some(program) = program else {
+        return (0, 0);
+    };
+    let mut f32_cnt = 0u8;
+    let mut f16_cnt = 0u8;
+    for (idx, laid) in program.sides().iter().enumerate() {
+        let side = idx as u8;
+        if laid.index != crate::codegen::hooks::Index::ELEMENT {
+            continue;
+        }
+        if !program
+            .nodes()
+            .iter()
+            .any(|n| matches!(*n, crate::codegen::hooks::Node::Side(s) if s == side))
+        {
+            continue;
+        }
+        match laid.dtype {
+            crate::codegen::hooks::Dtype::F32 => f32_cnt = f32_cnt.saturating_add(1),
+            crate::codegen::hooks::Dtype::Bf16 | crate::codegen::hooks::Dtype::F16 => {
+                f16_cnt = f16_cnt.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    (f32_cnt, f16_cnt)
+}
+
+/// Computes dense Blackwell TMA epilogue SMEM bytes (`>= ep.bufs * ep.sub_bytes`), expanding only
+/// within already-free occupancy-preserving `free_slack` when ALL 2D `Index::ELEMENT` epilogue
+/// sides fit cooperatively in SMEM so `live-buffers` sees zero unreferenced trailing bytes.
+pub(crate) fn blackwell_2d_side_epilogue_smem(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    ep: BlackwellTmaEpilogue,
+    f32_cnt: u8,
+    f16_cnt: u8,
+    free_slack: u32,
+) -> u32 {
+    let tma_bytes = ep.bufs.saturating_mul(ep.sub_bytes);
+    if (f32_cnt == 0 && f16_cnt == 0)
+        || req.epilogue.is_gated_packed()
+        || req.output_dtype.is_block_quant()
+        || req.scale_mode.is_per_step()
+        || super::plan::is_blackwell_dense_swapped_ab(req, plan)
+    {
+        return tma_bytes;
+    }
+    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let local_m = plan.tile_m / cta_group;
+    if local_m != 64 && local_m != 128 {
+        return tma_bytes;
+    }
+    let layout_b = super::plan::blackwell_is_layout_b(plan.exec_family(), plan.tile_m, cta_group);
+    let ep_rows = if layout_b { 128 } else { local_m };
+    let (stage_cols, row_bytes) = if f16_cnt > 0 {
+        (16u32, u32::from(f32_cnt) * 64 + u32::from(f16_cnt) * 32)
+    } else {
+        (8u32, u32::from(f32_cnt) * 32)
+    };
+    if ep.cols < stage_cols || !ep.cols.is_multiple_of(stage_cols) {
+        return tma_bytes;
+    }
+    let side_need = ep_rows.saturating_mul(row_bytes);
+    if side_need > tma_bytes && side_need <= free_slack {
+        side_need
+    } else {
+        tma_bytes
+    }
+}
+
+/// Coalesced warp-cooperative SMEM staging plan for 2D `Index::ELEMENT` (`F32`/`Bf16`/`F16`)
+/// epilogue side operands inside Blackwell `tcgen05` Layout D epilogue warps.
+struct Blackwell2DSidePlan {
+    stage_cols: u32,
+    warp_stride: u32,
+    uses_full_tma_pool: bool,
+    /// `(side_idx, base_hkv_slot, dtype, row_bytes, smem_off_in_warp)`
+    sides: Vec<(u8, u32, crate::codegen::hooks::Dtype, u32, u32)>,
+}
+
+fn plan_blackwell_2d_side_staging(
+    program: &crate::codegen::hooks::Program,
+    vec_sides: &[(u8, u32)],
+    chunk: u32,
+    vlen: u32,
+    rows_per_warp: u32,
+    avail_smem: u32,
+    tma_sub_bytes: Option<u32>,
+) -> Option<Blackwell2DSidePlan> {
+    use crate::codegen::hooks::{Dtype, Index};
+    let candidates: Vec<(u8, u32, Dtype)> = vec_sides
+        .iter()
+        .copied()
+        .filter_map(|(side, base)| {
+            let laid = program.sides()[usize::from(side)];
+            (laid.index == Index::ELEMENT && matches!(laid.dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16))
+                .then_some((side, base, laid.dtype))
+        })
+        .collect();
+    if candidates.is_empty() || avail_smem < 4 * rows_per_warp * 32 {
+        return None;
+    }
+    let warp_avail = avail_smem / 4;
+    let mut best: Option<(u32, Vec<(u8, u32, Dtype, u32, u32)>, u32)> = None;
+    for stage_cols in [32u32, 16, 8] {
+        if stage_cols > chunk || !chunk.is_multiple_of(stage_cols) || !stage_cols.is_multiple_of(vlen) {
+            continue;
+        }
+        let mut off = 0u32;
+        let mut staged = Vec::new();
+        for &(side, base, dtype) in &candidates {
+            let rb = stage_cols * dtype.bytes();
+            if !matches!(rb, 32 | 64 | 128) {
+                continue;
+            }
+            let need = rows_per_warp * rb;
+            if off + need <= warp_avail {
+                staged.push((side, base, dtype, rb, off));
+                off += need;
+            }
+        }
+        if staged.is_empty() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| staged.len() > b.1.len()) {
+            best = Some((stage_cols, staged, off));
+        }
+    }
+    let (stage_cols, sides, used_per_warp) = best?;
+    let (uses_full_tma_pool, warp_stride) = if let Some(sub_bytes) = tma_sub_bytes {
+        if used_per_warp * 4 <= sub_bytes {
+            (false, sub_bytes / 4)
+        } else {
+            (true, used_per_warp)
+        }
+    } else {
+        (false, used_per_warp)
+    };
+    Some(Blackwell2DSidePlan { stage_cols, warp_stride, uses_full_tma_pool, sides })
+}
+
+/// Cooperatively loads all staged 2D `Index::ELEMENT` epilogue sides for one `stage_cols`-column
+/// window starting at `%r_gcol + win` via 100% 32/64/128 B coalesced batched `ld.global.v4.b32`
+/// into zero-bank-conflict CuTe-swizzled SMEM (`%r_sbase`), setting `%p_k_in` on fast-path success.
+#[allow(clippy::too_many_arguments)]
+fn emit_blackwell_2d_side_stage_window(
+    body: &mut Vec<String>,
+    side_plan: &Blackwell2DSidePlan,
+    rows_per_warp: u32,
+    layout_b: bool,
+    row_lim_reg: &str,
+    win: u32,
+) {
+    let stage_cols = side_plan.stage_cols;
+    let fall_lbl = format!("L_S2D_FALL_{win}");
+    if win == 0 {
+        body.push("mov.u32 %r_dst, %r_gcol;".into());
+    } else {
+        body.push(format!("add.u32 %r_dst, %r_gcol, {win};"));
+    }
+    body.push("setp.ne.u32 %p_k_in, %r_tid, %r_tid;".into());
+    // Keep bounds and alignment checks separate so `protocol.rs` retains exact pointer/stride facts.
+    body.push("setp.lt.u32 %p_col_ok, %r_dst, %r_ldo;".into());
+    body.push(format!("@!%p_col_ok bra {fall_lbl};"));
+    body.push("sub.u32 %r_tmp, %r_ldo, %r_dst;".into());
+    body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {stage_cols};"));
+    body.push(format!("@!%p_col_ok bra {fall_lbl};"));
+    let mut checked_eb = [false; 5];
+    for &(_, _, dtype, _, _) in &side_plan.sides {
+        let eb = dtype.bytes() as usize;
+        if !checked_eb[eb] {
+            checked_eb[eb] = true;
+            body.push(format!("mul.lo.u32 %r_tmp, %r_ldo, {eb};"));
+            body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+            body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+            body.push(format!("@!%p_col_ok bra {fall_lbl};"));
+            body.push(format!("mul.lo.u32 %r_tmp, %r_dst, {eb};"));
+            body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+            body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+            body.push(format!("@!%p_col_ok bra {fall_lbl};"));
+        }
+    }
+    for &(side, _, _, _, _) in &side_plan.sides {
+        body.push(format!("cvt.u32.u64 %r_ep_al, %hks{side};"));
+        body.push("and.b32 %r_ep_al, %r_ep_al, 15;".into());
+        body.push("setp.eq.u32 %p_col_ok, %r_ep_al, 0;".into());
+        body.push(format!("@!%p_col_ok bra {fall_lbl};"));
+    }
+    body.push("setp.eq.u32 %p_k_in, %r_tid, %r_tid;".into());
+    if layout_b {
+        body.push("and.b32 %r_tmp, %r_warp, 1;".into());
+        body.push("mad.lo.u32 %r_ep_rb, %r_tmp, 32, %r_arow;".into());
+    } else {
+        body.push(format!("mad.lo.u32 %r_ep_rb, %r_warp, {rows_per_warp}, %r_arow;"));
+    }
+    for &(side, _, dtype, rb, smem_off) in &side_plan.sides {
+        let eb_shift = dtype.bytes().trailing_zeros();
+        let swz = blackwell_epilogue_swizzle(rb);
+        let row_shift = swz.bytes().trailing_zeros();
+        let vecs = rb / 16;
+        let v_shift = vecs.trailing_zeros();
+        let rows_per_pass = 32 / vecs;
+        let passes = rows_per_warp / rows_per_pass;
+        let batch: u32 = if passes >= 4 && passes.is_multiple_of(4) {
+            4
+        } else if passes >= 2 && passes.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+        body.push(format!("and.b32 %r_off, %r_lane, {};", vecs - 1));
+        body.push(format!("shr.u32 %r_ep_r, %r_lane, {v_shift};"));
+        body.push("shl.b32 %r_ep_gv, %r_off, 4;".into());
+        if smem_off == 0 {
+            body.push("mov.u32 %r_ep_src, %r_sbase;".into());
+        } else {
+            body.push(format!("add.u32 %r_ep_src, %r_sbase, {smem_off};"));
+        }
+        for grp in (0..passes).step_by(batch as usize) {
+            for k in 0..batch {
+                let r_add = (grp + k) * rows_per_pass;
+                if r_add == 0 {
+                    body.push("mov.u32 %r_lr, %r_ep_r;".into());
+                } else {
+                    body.push(format!("add.u32 %r_lr, %r_ep_r, {r_add};"));
+                }
+                body.push("add.u32 %r_c1, %r_ep_rb, %r_lr;".into());
+                body.push(format!("setp.lt.u32 %p_ep_ok{k}, %r_c1, {row_lim_reg};"));
+                emit_blackwell_epilogue_row_xor(body, swz, "%r_lr", "%r_tmp");
+                body.push("xor.b32 %r_tmp, %r_tmp, %r_off;".into());
+                body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+                body.push(format!("shl.b32 %r_ep_s{k}, %r_lr, {row_shift};"));
+                body.push(format!("add.u32 %r_ep_s{k}, %r_ep_s{k}, %r_tmp;"));
+                body.push(format!("add.u32 %r_ep_s{k}, %r_ep_s{k}, %r_ep_src;"));
+                body.push("mul.wide.u32 %rd_ep_off, %r_c1, %r_ldo;".into());
+                body.push("cvt.u64.u32 %rd_ep_ptr, %r_dst;".into());
+                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {eb_shift};"));
+                body.push("cvt.u64.u32 %rd_ep_ptr, %r_ep_gv;".into());
+                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                body.push(format!("add.u64 %rd_ep_ptr{k}, %hks{side}, %rd_ep_off;"));
+            }
+            for k in 0..batch as usize {
+                let p0 = k * 4;
+                body.push(format!(
+                    "@%p_ep_ok{k} ld.global.v4.b32 {{%r_pk{p0},%r_pk{},%r_pk{},%r_pk{}}}, [%rd_ep_ptr{k}];",
+                    p0 + 1, p0 + 2, p0 + 3
+                ));
+            }
+            for k in 0..batch as usize {
+                let p0 = k * 4;
+                body.push(format!(
+                    "@%p_ep_ok{k} st.shared.v4.b32 [%r_ep_s{k}], {{%r_pk{p0},%r_pk{},%r_pk{},%r_pk{}}};",
+                    p0 + 1, p0 + 2, p0 + 3
+                ));
+            }
+        }
+    }
+    body.push("bar.warp.sync 0xffffffff;".into());
+    body.push(format!("{fall_lbl}:"));
+}
+
+/// Loads due staged 2D sides for column `sub + e` directly from swizzled SMEM (`%r_sbase`) into
+/// `%hkv` / `%hkvp` when `%p_k_in` holds, falling back to `hooked.load_col_vector_sides` on tail
+/// or unaligned columns.
+#[allow(clippy::too_many_arguments)]
+fn emit_blackwell_2d_side_load_from_smem(
+    body: &mut Vec<String>,
+    hooked: &Hooked<'_>,
+    element: Element<'_>,
+    side_plan: &Blackwell2DSidePlan,
+    rows_per_warp: u32,
+    win: u32,
+    sub: u32,
+    e: u32,
+) {
+    use crate::codegen::hooks::Dtype;
+    let due: Vec<(u8, u32, Dtype, u32, u32)> = side_plan
+        .sides
+        .iter()
+        .copied()
+        .filter(|&(_, _, dtype, _, _)| e.is_multiple_of(16 / dtype.bytes()))
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let fb_lbl = format!("L_S2D_LFB_{sub}_{e}");
+    let ok_lbl = format!("L_S2D_LOK_{sub}_{e}");
+    body.push(format!("@!%p_k_in bra {fb_lbl};"));
+    let lr_reg = if rows_per_warp == 16 {
+        body.push("and.b32 %r_lr, %r_lane, 15;".into());
+        "%r_lr"
+    } else {
+        "%r_lane"
+    };
+    for &(_, base, dtype, rb, smem_off) in &due {
+        let side_len = 16 / dtype.bytes();
+        let vec_idx = ((sub - win) + e) / side_len;
+        let swz = blackwell_epilogue_swizzle(rb);
+        let row_shift = swz.bytes().trailing_zeros();
+        emit_blackwell_epilogue_row_xor(body, swz, lr_reg, "%r_tmp");
+        if vec_idx > 0 {
+            body.push(format!("xor.b32 %r_tmp, %r_tmp, {vec_idx};"));
+        }
+        body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+        body.push(format!("shl.b32 %r_ep_s, {lr_reg}, {row_shift};"));
+        body.push("add.u32 %r_ep_s, %r_ep_s, %r_tmp;".into());
+        body.push("add.u32 %r_ep_s, %r_ep_s, %r_sbase;".into());
+        if smem_off > 0 {
+            body.push(format!("add.u32 %r_ep_s, %r_ep_s, {smem_off};"));
+        }
+        match dtype {
+            Dtype::F32 => body.push(format!(
+                "ld.shared.v4.f32 {{%hkv{base}, %hkv{}, %hkv{}, %hkv{}}}, [%r_ep_s];",
+                base + 1, base + 2, base + 3
+            )),
+            Dtype::Bf16 | Dtype::F16 => body.push(format!(
+                "ld.shared.v4.b32 {{%hkvp{base}, %hkvp{}, %hkvp{}, %hkvp{}}}, [%r_ep_s];",
+                base + 1, base + 2, base + 3
+            )),
+            _ => unreachable!(),
+        }
+    }
+    body.push(format!("bra {ok_lbl};"));
+    body.push(format!("{fb_lbl}:"));
+    let fallback_sides: Vec<(u8, u32)> = due.iter().map(|&(s, b, _, _, _)| (s, b)).collect();
+    hooked.load_col_vector_sides(body, element, &fallback_sides, e, &format!("EPF{sub}"));
+    body.push(format!("{ok_lbl}:"));
+}
+
 /// Asynchronous double-buffered 2D `TmaStore` / `TmaReduceAdd` epilogue for Blackwell `tcgen05`
 /// dense GEMMs (warps 0..3): stages each thread's `ep.cols` columns into TMA-swizzled SMEM,
 /// bridges to async proxy, and fires 2D TMA bulk store (or Split-K F32 bulk add) with zero LSU stores.
@@ -1618,12 +1954,15 @@ fn emit_blackwell_tma_epilogue_store(
     layout_b_half_cols: Option<u32>,
     arow_reg: &str,
     col_base_reg: &str,
+    pre_waited: bool,
     tag: &str,
 ) {
-    emit_elected_tma_issue(body, "%p_ep_ok", &format!("L_BTMA_W_{tag}"), false, |body| {
-        body.push(format!("cp.async.bulk.wait_group.read {};", ep.bufs - 1));
-    });
-    body.push("barrier.sync 1, 128;".into());
+    if !pre_waited {
+        emit_elected_tma_issue(body, "%p_ep_ok", &format!("L_BTMA_W_{tag}"), false, |body| {
+            body.push(format!("cp.async.bulk.wait_group.read {};", ep.bufs - 1));
+        });
+        body.push("barrier.sync 1, 128;".into());
+    }
     if ep.bufs > 1 {
         body.push(format!("mad.lo.u32 %r_ep_src, %r_ep_buf, {}, %r_smem;", ep.sub_bytes));
         body.push(format!("add.u32 %r_ep_src, %r_ep_src, {};", ep.base_offset));
@@ -2682,11 +3021,12 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                             regs: &[String],
                             add_in: Option<CoalescedAdd<'_>>,
                             allow_tma: bool,
+                            tma_pre_waited: bool,
                             tag: &str| {
         if let Some(ep) = tma_ep.filter(|_| allow_tma) {
             emit_blackwell_tma_epilogue_store(
                 body, ep, regs, req.output_dtype, dense_split_k,
-                layout_b.then_some(out_tile_n / 2), "%r_arow", "%r_gcol", tag,
+                layout_b.then_some(out_tile_n / 2), "%r_arow", "%r_gcol", tma_pre_waited, tag,
             );
         } else {
             emit_blackwell_smem_coalesced_stores(
@@ -2922,7 +3262,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body, seg, pair_chunk, total_out, dynamic, &mut on_tmem_released,
             );
             emit_gated_chunk(body, "%r_gcol", 0, pair_chunk, "EPSW");
-            emit_store_chunk(body, &gate_regs, None, true, "SW");
+            emit_store_chunk(body, &gate_regs, None, true, false, "SW");
             if dynamic {
                 body.push(format!("add.u32 %r_ch_off, %r_ch_off, {pair_chunk};"));
                 body.push(format!("setp.lt.u32 %p_v, %r_ch_off, {total_out};"));
@@ -2954,7 +3294,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     emit_gated_chunk(body, "%r_dcol", out_seg + seg_off, w, &format!("EPSW_{p}_{seg_off}"));
                     body.push(format!("add.u32 %r_gcol, %r_dcol, {};", out_seg + seg_off));
                     let regs: Vec<String> = (0..w).map(|c| format!("%f{c}")).collect();
-                    emit_store_chunk(body, &regs, None, true, &format!("SW_{p}_{seg_off}"));
+                    emit_store_chunk(body, &regs, None, true, false, &format!("SW_{p}_{seg_off}"));
                     seg_off += w;
                 }
             }
@@ -3000,6 +3340,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             on_tmem_released(body);
             body.push("mov.u32 %r_gcol, %r_dcol;".into());
         }
+        let mut tma_pre_waited = false;
         if !needs_elem_ops {
             if epilogue_scales.has_tensor_scale() {
                 for i in 0..chunk {
@@ -3017,7 +3358,30 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     length: vlen as u16,
                 });
                 let vec_sides = hooked.col_vector_sides(vlen);
-                for sub in (0..chunk).step_by(vlen as usize) {
+                let rows_per_warp = if layout_b { 32 } else { local_m / 4 };
+                let avail_side_smem = if let Some(ep) = tma_ep {
+                    plan.smem_bytes.saturating_sub(ep.base_offset)
+                } else if let Some(ep) = smem_ep {
+                    4 * rows_per_warp * ep.row_bytes
+                } else {
+                    0
+                };
+                let side_plan = if local_m == 64 || local_m == 128 {
+                    plan_blackwell_2d_side_staging(
+                        hooked.program,
+                        &vec_sides,
+                        chunk,
+                        vlen,
+                        rows_per_warp,
+                        avail_side_smem,
+                        tma_ep.map(|ep| ep.sub_bytes),
+                    )
+                } else {
+                    None
+                };
+                let emit_sub_block = |body: &mut Vec<String>,
+                                      sub: u32,
+                                      load_sides: &mut dyn FnMut(&mut Vec<String>, u32)| {
                     if sub == 0 {
                         body.push("mov.u32 %r_c1, %r_gcol;".into());
                     } else {
@@ -3033,7 +3397,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                         body.push(format!("add.u32 %r_c1, %r_gcol, {i};"));
                         body.push("setp.lt.u32 %p_col_ok, %r_c1, %r_ldo;".into());
                         body.push(format!("@!%p_col_ok bra L_EPM_{i};"));
-                        hooked.load_col_vector_sides(body, element, &vec_sides, e, &format!("EP{sub}"));
+                        load_sides(body, e);
                         let kept = Some(Kept { column: i, width: chunk });
                         let out = hooked.element_held_preloaded(
                             body,
@@ -3062,6 +3426,74 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                         body.push(format!("L_EPM_{i}:"));
                     }
                     body.push(format!("L_EPSUB_{sub}:"));
+                };
+                if let Some(side_plan) = side_plan {
+                    let unstaged_vec_sides: Vec<(u8, u32)> = vec_sides
+                        .iter()
+                        .copied()
+                        .filter(|&(s, _)| !side_plan.sides.iter().any(|&(ss, _, _, _, _)| ss == s))
+                        .collect();
+                    if let Some(ep) = tma_ep {
+                        let wait_n = if side_plan.uses_full_tma_pool { 0 } else { ep.bufs - 1 };
+                        emit_elected_tma_issue(body, "%p_ep_ok", "L_S2D_TW", false, |b| {
+                            b.push(format!("cp.async.bulk.wait_group.read {wait_n};"));
+                        });
+                        body.push("barrier.sync 1, 128;".into());
+                        if side_plan.uses_full_tma_pool || ep.bufs == 1 {
+                            body.push(format!("add.u32 %r_sbase, %r_smem, {};", ep.base_offset));
+                        } else {
+                            body.push(format!("mad.lo.u32 %r_sbase, %r_ep_buf, {}, %r_smem;", ep.sub_bytes));
+                            body.push(format!("add.u32 %r_sbase, %r_sbase, {};", ep.base_offset));
+                        }
+                        body.push(format!("mad.lo.u32 %r_sbase, %r_warp, {}, %r_sbase;", side_plan.warp_stride));
+                    } else if let Some(ep) = smem_ep {
+                        body.push(format!("mad.lo.u32 %r_sbase, %r_warp, {}, %r_smem;", side_plan.warp_stride));
+                        body.push(format!("add.u32 %r_sbase, %r_sbase, {};", ep.off));
+                    }
+                    let stage_cols = side_plan.stage_cols;
+                    for win in (0..chunk).step_by(stage_cols as usize) {
+                        if win > 0 {
+                            body.push("bar.warp.sync 0xffffffff;".into());
+                        }
+                        emit_blackwell_2d_side_stage_window(
+                            body, &side_plan, rows_per_warp, layout_b, row_lim_reg, win,
+                        );
+                        for sub in (win..win + stage_cols).step_by(vlen as usize) {
+                            let sp = &side_plan;
+                            let unstaged = &unstaged_vec_sides;
+                            emit_sub_block(
+                                body,
+                                sub,
+                                &mut |b, e| {
+                                    if !unstaged.is_empty() {
+                                        hooked.load_col_vector_sides(
+                                            b, element, unstaged, e, &format!("EP{sub}"),
+                                        );
+                                    }
+                                    emit_blackwell_2d_side_load_from_smem(
+                                        b, hooked, element, sp, rows_per_warp, win, sub, e,
+                                    );
+                                },
+                            );
+                        }
+                    }
+                    if tma_ep.is_some() {
+                        body.push("barrier.sync 1, 128;".into());
+                        tma_pre_waited = true;
+                    } else {
+                        body.push("bar.warp.sync 0xffffffff;".into());
+                    }
+                } else {
+                    for sub in (0..chunk).step_by(vlen as usize) {
+                        let vs = &vec_sides;
+                        emit_sub_block(
+                            body,
+                            sub,
+                            &mut |b, e| {
+                                hooked.load_col_vector_sides(b, element, vs, e, &format!("EP{sub}"));
+                            },
+                        );
+                    }
                 }
             } else {
                 for i in 0..chunk {
@@ -3085,7 +3517,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 }
             }
         }
-        emit_store_chunk(body, &regs, phase_b_add, true, "EL");
+        emit_store_chunk(body, &regs, phase_b_add, true, tma_pre_waited, "EL");
         if n_chunks > 1 {
             body.push(format!("add.u32 %r_ch_off, %r_ch_off, {chunk};"));
             body.push(format!("setp.lt.u32 %p_v, %r_ch_off, {ep_tile_n};"));
@@ -3135,7 +3567,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             }
             body.push(format!("add.u32 %r_gcol, %r_dcol, {off};"));
             let regs: Vec<String> = (0..chunk).map(|c| format!("%f{c}")).collect();
-            emit_store_chunk(body, &regs, None, false, &format!("EL_{ch}"));
+            emit_store_chunk(body, &regs, None, false, false, &format!("EL_{ch}"));
         }
     }
 }

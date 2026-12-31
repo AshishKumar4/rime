@@ -412,6 +412,8 @@ pub(crate) struct DrainMode {
     pub(crate) has_input_scales: bool,
     pub(crate) blocks_was_a_vec16: bool,
     pub(crate) b_tiled_scales: bool,
+    pub(crate) side_f32_count: u8,
+    pub(crate) side_f16_count: u8,
 }
 
 impl DrainMode {
@@ -425,6 +427,11 @@ impl DrainMode {
         pair: PairMode,
     ) -> Self {
         let whole = !pair.is_pair();
+        let (side_f32_count, side_f16_count) = if whole && !scales.has_input_scales() {
+            crate::codegen::gemm::ring::blackwell_hooked_2d_side_counts(hooks.epilogue)
+        } else {
+            (0, 0)
+        };
         Self {
             elem_ops: whole && (scales.has_b_column_scales || hooks.epilogue.is_some()),
             pair,
@@ -434,6 +441,8 @@ impl DrainMode {
             blocks_was_a_vec16: whole
                 && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
             b_tiled_scales: false,
+            side_f32_count,
+            side_f16_count,
         }
     }
 
@@ -446,6 +455,8 @@ impl DrainMode {
             scratch: self.is_pair(),
             elem_ops: self.elem_ops,
             inline_stores: self.inline_stores,
+            side_f32_count: self.side_f32_count,
+            side_f16_count: self.side_f16_count,
         }
     }
 }
@@ -4111,11 +4122,6 @@ fn product_price_slices<E>(
         let launch = spec.launch_seconds().unwrap_or(pinned_gap);
         let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
-        let step_launch = spec
-            .fixed_seconds()
-            .and_then(|_| spec.step_seconds())
-            .unwrap_or(fixed)
-            .max(launch);
         let family = plan.exec_family();
         let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
         let tile_ctas = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
@@ -4192,7 +4198,7 @@ fn product_price_slices<E>(
                 }
                 _ => updates / rate,
             };
-            auxiliary += step_launch + handoff + finish_read + (output + extra) / rate;
+            auxiliary += fixed.max(launch) + handoff + finish_read + (output + extra) / rate;
         } else {
             let bw_drain = blackwell_drain_kind(&product, plan, family, drain);
             let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
@@ -4321,7 +4327,12 @@ fn product_price_slices<E>(
                 chain.fence_bytes += extra_fence_bytes * drain_share;
             }
             if !product.accumulate {
-                auxiliary += step_launch + handoff + scratch / rate;
+                let zero = spec
+                    .fixed_seconds()
+                    .and_then(|_| spec.step_seconds())
+                    .unwrap_or(fixed)
+                    .max(launch);
+                auxiliary += zero + handoff + scratch / rate;
             }
             if pair {
                 auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;

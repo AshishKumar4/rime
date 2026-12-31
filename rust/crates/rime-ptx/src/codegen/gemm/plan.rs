@@ -3081,7 +3081,7 @@ fn gemm_ring(
             if avail == 0 {
                 0
             } else {
-                let (atom, _, bytes) = hopper_epilogue_tma_box_with_slack(
+                let (atom, _, bytes) = hopper_epilogue_tma_box(
                     req,
                     exec_family,
                     warpgroups,
@@ -3089,7 +3089,6 @@ fn gemm_ring(
                     avail,
                     loaded.a_tma || loaded.b_tma,
                     persistent,
-                    false,
                 );
                 if atom > 0 { bytes } else { 0 }
             }
@@ -3529,9 +3528,8 @@ fn plan_linear_ce_merge(
 }
 
 /// Tries one Hopper epilogue swizzle atom width (`atom` bytes, 64 rows per consumer warpgroup)
-/// inside `slack_smem`: returns `(atom, bufs, smem_bytes)`. When `expand_slack` is true (post-stage
-/// slack allocation), expands `bufs` into already-free SMEM up to `subtiles` (single-shot) or the
-/// largest even double-buffered batch `2 * batch` without reducing mainloop stages or occupancy.
+/// inside `slack_smem`: returns `(atom, bufs, smem_bytes)` with `bufs = 2` if double-buffered fits
+/// and `allow_double` is true (for TMA store), `1` if single-buffered fits, or `(0, 0, 0)` otherwise.
 fn hopper_ep_try_atom(
     out_tile_bytes: u64,
     warpgroups: u32,
@@ -3539,7 +3537,6 @@ fn hopper_ep_try_atom(
     atom: u32,
     allow_double: bool,
     persistent: bool,
-    expand_slack: bool,
 ) -> (u32, u32, u32) {
     if atom == 0 || atom > 128 || warpgroups == 0 || warpgroups > 2 || out_tile_bytes == 0 {
         return (0, 0, 0);
@@ -3552,19 +3549,14 @@ fn hopper_ep_try_atom(
         return (0, 0, 0);
     }
     if allow_double {
-        let max_fit = slack_smem / one;
-        let subtiles = (out_tile_bytes / (atom as u64)).max(1) as u32;
-        if expand_slack && subtiles > 1 {
-            if max_fit >= subtiles {
-                return (atom, subtiles, one * subtiles);
+        let two = one * 2;
+        if two <= slack_smem {
+            if persistent {
+                return (atom, 2, two);
             }
-            if max_fit >= 2 {
-                let bufs = (max_fit / 2) * 2;
-                return (atom, bufs, one * bufs);
+            if out_tile_bytes > (atom as u64) {
+                return (atom, 2, two);
             }
-        }
-        if max_fit >= 2 && (persistent || subtiles > 1) {
-            return (atom, 2, one * 2);
         }
     }
     (atom, 1, one)
@@ -3572,10 +3564,9 @@ fn hopper_ep_try_atom(
 
 /// Derives the Hopper epilogue SMEM staging geometry `(atom_bytes, bufs, smem_bytes)` that fits in
 /// `slack_smem` without reducing mainloop stages or resident CTA occupancy (`(0, 0, 0)` when SMEM
-/// staging is not used): batched/double-buffered TMA store for dense TMA GEMM, and single-buffered
+/// staging is not used): double-buffered TMA store for dense TMA GEMM, and single-buffered
 /// `stmatrix -> SMEM -> st.global.v4.b32` coalesced staging for grouped `gmm` (`Bf16`/`F16`/`F32`).
-#[allow(clippy::too_many_arguments)]
-pub fn hopper_epilogue_tma_box_with_slack(
+pub fn hopper_epilogue_tma_box(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     warpgroups: u32,
@@ -3583,7 +3574,6 @@ pub fn hopper_epilogue_tma_box_with_slack(
     slack_smem: u32,
     uses_tma: bool,
     persistent: bool,
-    expand_slack: bool,
 ) -> (u32, u32, u32) {
     if !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
         || req.output_dtype.is_block_quant()
@@ -3625,15 +3615,15 @@ pub fn hopper_epilogue_tma_box_with_slack(
     if out_tile_bytes == 0 {
         return (0, 0, 0);
     }
-    let r128 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 128, is_dense, persistent, expand_slack);
+    let r128 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 128, is_dense, persistent);
     if r128.0 > 0 {
         return r128;
     }
-    let r64 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 64, is_dense, persistent, expand_slack);
+    let r64 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 64, is_dense, persistent);
     if r64.0 > 0 {
         return r64;
     }
-    let r32 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 32, is_dense, persistent, expand_slack);
+    let r32 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 32, is_dense, persistent);
     if r32.0 > 0 {
         return r32;
     }
@@ -3642,19 +3632,7 @@ pub fn hopper_epilogue_tma_box_with_slack(
     if is_gmm || is_tgmm || out_elem > 2 {
         return (0, 0, 0);
     }
-    hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 16, is_dense, persistent, expand_slack)
-}
-
-pub fn hopper_epilogue_tma_box(
-    req: GemmPlanRequest,
-    exec_family: NvidiaIsaFamily,
-    warpgroups: u32,
-    tile_n: u32,
-    slack_smem: u32,
-    uses_tma: bool,
-    persistent: bool,
-) -> (u32, u32, u32) {
-    hopper_epilogue_tma_box_with_slack(req, exec_family, warpgroups, tile_n, slack_smem, uses_tma, persistent, true)
+    hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 16, is_dense, persistent)
 }
 
 /// Single owner predicate for whether a Blackwell `tcgen05` dense GEMM may use the double-buffered

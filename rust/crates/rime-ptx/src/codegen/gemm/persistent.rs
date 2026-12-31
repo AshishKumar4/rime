@@ -88,6 +88,39 @@ impl HopperTmaEpilogue {
     }
 }
 
+/// Expands Hopper dense TMA epilogue staging `bufs` into already-free occupancy-preserving
+/// `slack_smem` (single-shot all `subtiles` or largest even double-buffered batch `2 * batch`)
+/// without altering `plan.rs` stage reservation or resident CTA occupancy.
+pub(crate) fn hopper_epilogue_tma_box_expanded(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    slack_smem: u32,
+) -> (u32, u32, u32) {
+    let uses_tma = plan.uses_tma || plan.b_uses_tma;
+    let (atom, base_bufs, base_bytes) = hopper_epilogue_tma_box(
+        req, exec_family, plan.warpgroups, plan.tile_n, slack_smem, uses_tma, plan.persistent,
+    );
+    if atom == 0 || base_bufs == 0 || !req.kind.is_dense() || !uses_tma {
+        return (atom, base_bufs, base_bytes);
+    }
+    let one = plan.warpgroups.saturating_mul(64 * atom);
+    let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+    let out_elem = req.output_dtype.element_bytes();
+    let subtiles = ((u64::from(out_tile_n) * u64::from(out_elem)) / u64::from(atom)).max(1) as u32;
+    let max_fit = slack_smem / one.max(1);
+    if subtiles > 1 {
+        if max_fit >= subtiles {
+            return (atom, subtiles, one.saturating_mul(subtiles));
+        }
+        if max_fit >= 2 {
+            let bufs = (max_fit / 2) * 2;
+            return (atom, bufs, one.saturating_mul(bufs));
+        }
+    }
+    (atom, base_bufs, base_bytes)
+}
+
 pub(crate) fn hopper_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
@@ -104,15 +137,8 @@ pub(crate) fn hopper_smem_epilogue(
     if ep_smem == 0 {
         return None;
     }
-    let (atom_bytes, bufs, got_smem) = hopper_epilogue_tma_box(
-        req,
-        exec_family,
-        plan.warpgroups,
-        plan.tile_n,
-        ep_smem,
-        plan.uses_tma || plan.b_uses_tma,
-        plan.persistent,
-    );
+    let (atom_bytes, bufs, got_smem) =
+        hopper_epilogue_tma_box_expanded(req, plan, exec_family, ep_smem);
     if atom_bytes == 0 || bufs == 0 || got_smem > ep_smem {
         return None;
     }
@@ -2980,17 +3006,7 @@ fn build_stage4_mma_sync(
     body.push(format!("and.b32 %r_wni, %r_w, {};", warps_n - 1));
     body.push(format!("mul.lo.u32 %r_wm, %r_wmi, {warp_m_bytes};"));
     body.push(format!("mul.lo.u32 %r_wn, %r_wni, {warp_n_bytes};"));
-    body.push("and.b32 %r_l0, %r_tid, 15;".into());
-    body.push("and.b32 %r_l1, %r_tid, 16;".into());
-    body.push(format!("mad.lo.u32 %r_la, %r_l0, {atom_bytes}, %r_l1;"));
-    body.push("and.b32 %r_l0, %r_tid, 7;".into());
-    body.push("and.b32 %r_l1, %r_tid, 8;".into());
-    body.push("shl.b32 %r_l1, %r_l1, 1;".into());
-    body.push(format!("mad.lo.u32 %r_lb, %r_l0, {atom_bytes}, %r_l1;"));
-    body.push("and.b32 %r_ln, %r_tid, 31;".into());
-    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    super::epilogue::emit_mma_sync_lane_offsets(&mut body, atom_bytes);
     body.push("and.b32 %r_a_lane_hi, %r_lquad, 1;".into());
     body.push("shl.b32 %r_a_lane_hi, %r_a_lane_hi, 3;".into());
 
@@ -5648,7 +5664,14 @@ fn plan_stage4_gemm_residual2_inner(
             let ep_bytes = if let Some(tma_ep) =
                 blackwell_tma_epilogue(spec, plan, family, hooks, Launch::Whole)
             {
-                tma_ep.bufs.saturating_mul(tma_ep.sub_bytes)
+                let (f32_cnt, f16_cnt) = if spec.epilogue_scales.has_input_scales() {
+                    (0, 0)
+                } else {
+                    super::ring::blackwell_hooked_2d_side_counts(hooks.epilogue)
+                };
+                super::ring::blackwell_2d_side_epilogue_smem(
+                    req, plan, tma_ep, f32_cnt, f16_cnt, ep_slack,
+                )
             } else {
                 blackwell_epilogue_smem_box(req, family, tile_m, tile_n, cta_group, 1, ep_slack, false).2
             };
