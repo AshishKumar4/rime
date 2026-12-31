@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Command;
 
 use rime_facts::TargetSm;
@@ -119,7 +120,8 @@ fn diag_all_four_gpus() {
             let pair = plan_stage4_gemm_pair(spec, facts, Hooks::default()).unwrap();
             let pair_str = if let Some(p) = pair {
                 let pl = p.sums.launch_plan.unwrap();
-                let mode = if p.ordered { PairMode::Ordered } else { PairMode::Atomic };
+                let ordered = !p.zero_scratch;
+                let mode = if ordered { PairMode::Ordered } else { PairMode::Atomic };
                 let p_us = gemm_product_seconds_mode(
                     &spec.req,
                     &pl,
@@ -134,7 +136,7 @@ fn diag_all_four_gpus() {
                     * 1e6;
                 format!(
                     "{} {}x{}x{} c={} sp={} st={} {:.2}us",
-                    if p.ordered { "Ord" } else { "Atm" },
+                    if ordered { "Ord" } else { "Atm" },
                     pl.tile_m,
                     pl.tile_n,
                     pl.tile_k,
@@ -168,12 +170,12 @@ fn diag_all_four_gpus() {
         }
     }
 
-    let Some(ptxas) = resolve_ptxas_from_env() else {
+    let Ok(Some(ptxas)) = resolve_ptxas_from_env() else {
         println!("NO PTXAS FOUND");
         return;
     };
     let nvdisasm = resolve_nvdisasm_beside(&ptxas);
-    let scratch = ptxas_scratch_dir().unwrap();
+    let scratch = ptxas_scratch_dir(Path::new(".")).unwrap();
     let ptxas_cases: &[(&str, TargetSm, u32, u32, u32, bool)] = &[
         ("H100_4096kn", TargetSm::Sm90a, 4096, 4096, 4096, true),
         ("H100_8192x4096x2048kn", TargetSm::Sm90a, 8192, 4096, 2048, true),
@@ -194,11 +196,11 @@ fn diag_all_four_gpus() {
     for &(name, sm, m, k, n, b_kn) in ptxas_cases {
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let spec = make_spec(sm, m, k, n, b_kn);
-        let gen = emit_stage4_gemm_ptx_hooked(spec, facts, Hooks::default()).unwrap();
-        let asm = assemble_ptx(&gen.ptx_text, sm, &ptxas, &scratch, &[]).unwrap();
+        let kern = emit_stage4_gemm_ptx_hooked(spec, facts, Hooks::default()).unwrap();
+        let asm = assemble_ptx(&kern.ptx_text, sm, &ptxas, &scratch, &[]).unwrap();
         let ki = &asm.info.kernels[0];
         let mut sass_summary = String::new();
-        if let Some(ref dis) = nvdisasm {
+        if let Ok(Some(ref dis)) = nvdisasm {
             let aud = audit_sass(&asm.cubin, dis, &scratch).unwrap();
             let tmp = scratch.join(format!("{name}.cubin"));
             std::fs::write(&tmp, &asm.cubin).unwrap();
