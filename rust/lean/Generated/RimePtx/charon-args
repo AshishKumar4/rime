@@ -88,6 +88,8 @@
 --start-from=rime_ptx::codegen::semantics::column_scale
 --start-from=rime_ptx::codegen::semantics::tmem_lane
 --start-from=rime_ptx::codegen::semantics::tmem_column
+--start-from=rime_ptx::codegen::semantics::transfer_first
+--start-from=rime_ptx::codegen::semantics::transfer_offset
 --start-from=rime_ptx::codegen::semantics::arrive
 --start-from=rime_ptx::codegen::semantics::has_ended
 --start-from=rime_ptx::codegen::semantics::shuffle_source

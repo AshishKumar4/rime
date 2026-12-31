@@ -1007,14 +1007,6 @@ pub(crate) const fn tcgen05_tile_spec(
     (k_unit, tc_kind, tc_tiled, idesc)
 }
 
-/// Derives `(tma_bars, mma_bars, tmem_addr_off)` trailer byte offsets for single-tile Blackwell rings.
-pub(crate) const fn spec_ring_bar_offsets(plan: GemmLaunchPlan) -> (u32, u32, u32) {
-    let tma_bars = plan.stage_stride_bytes * plan.stages;
-    let mma_bars = tma_bars + plan.stages * 8;
-    let tmem_addr_off = mma_bars + plan.stages * 8;
-    (tma_bars, mma_bars, tmem_addr_off)
-}
-
 impl<'a> TmaLoadCluster<'a> {
     pub const fn to_cute(self) -> TmaClusterMode<'a> {
         match self {

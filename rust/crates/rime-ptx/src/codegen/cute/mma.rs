@@ -124,6 +124,25 @@ pub fn emit_tcgen05_mma(body: &mut Vec<String>, tiled: TiledMma, ops: Tcgen05Ope
     }
 }
 
+/// Emits the allocation of a CTA's `columns` of tensor memory by the warp whose lanes hold `warp`, the first column's
+/// address stored at `slot`, and the permit given back; the other warps go on at `label`.
+///
+/// The two CTAs of a pair (`cta_group` 2) tell each other of their halves inside `tcgen05.alloc`. What is told to one
+/// that does not run yet is lost, and it then waits for it for good, so every thread of the pair meets at the
+/// cluster's barrier first.
+pub fn emit_tmem_alloc(body: &mut Vec<String>, cta_group: u32, warp: &str, label: &str, slot: &str, columns: u32) {
+    debug_assert!(matches!(cta_group, 1 | 2));
+    if cta_group == 2 {
+        super::sync::emit_cluster_barrier(body);
+    }
+    body.extend([
+        format!("@!{warp} bra {label};"),
+        format!("tcgen05.alloc.cta_group::{cta_group}.sync.aligned.shared::cta.b32 [{slot}], {columns};"),
+        format!("tcgen05.relinquish_alloc_permit.cta_group::{cta_group}.sync.aligned;"),
+        format!("{label}:"),
+    ]);
+}
+
 /// Emits one Blackwell `tcgen05.commit` arrival onto `mbar_addr` (1-CTA or 2-CTA, with optional
 /// cluster multicast mask register such as `%rh_mcast`).
 pub fn emit_tcgen05_commit(

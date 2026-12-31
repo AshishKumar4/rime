@@ -2009,7 +2009,7 @@ fn dim_rule_holds(
     }
 }
 
-fn buffer_violation(
+pub(crate) fn buffer_violation(
     at: BufferRef,
     buffer: BufferContract,
     spec: FormalBufferSpec,

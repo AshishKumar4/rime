@@ -655,11 +655,13 @@ impl WsRing<'_> {
                 body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
                 body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
                 body.push(format!("@!%p_wrap bra L_{role}_ISSUED;"));
+                body.push("bar.warp.sync 0xffffffff;".into());
                 body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
                 body.push(format!("@!%p_wrap bra L_{role}_ISSUED;"));
                 body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
                 load(body, "%r_kidx", "%r_psbase", "%r_pbar");
                 body.push(format!("L_{role}_ISSUED:"));
+                body.push("bar.warp.sync 0xffffffff;".into());
                 Some(bytes)
             }
         };
@@ -3391,13 +3393,7 @@ fn build_ws_tcgen05_kernel(
 
     // 1. Allocate TMEM once (warp 0 of each CTA) and initialize all ring mbarriers (thread 0).
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
-    body.push(format!(
-        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        plan.tmem_columns
-    ));
-    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
-    body.push("L_AFTER_ALLOC:".into());
+    cute::emit_tmem_alloc(&mut body, cta_group, "%p_w0", "L_AFTER_ALLOC", "%r_taddr", plan.tmem_columns);
 
     // Warps 6..7: a thread arrives once its own copies are there, and once for what it wrote itself. Where all they do
     // is write scales, a lane of each arrives for its warp.
@@ -3772,20 +3768,18 @@ fn build_ws_tcgen05_kernel(
                     );
                 }
                 body.push("L_TMA_CLC_SPINF:".into());
-                body.push(
-                    "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_clc_full], %r_cpar;"
-                        .into(),
-                );
+                body.push(format!(
+                    "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_clc_full], %r_cpar;"
+                ));
                 body.push("@!%p_wait bra L_TMA_CLC_SPINF;".into());
                 body.push("ld.shared.b128 %q_clc, [%r_clc_buf];".into());
                 body.push("fence.proxy.async.shared::cta;".into());
                 body.push("bar.warp.sync 0xffffffff;".into());
             } else {
                 body.push(format!("L_{role}_CLC_SPINF:"));
-                body.push(
-                    "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_clc_full], %r_cpar;"
-                        .into(),
-                );
+                body.push(format!(
+                    "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_clc_full], %r_cpar;"
+                ));
                 body.push(format!("@!%p_wait bra L_{role}_CLC_SPINF;"));
                 body.push("ld.shared.b128 %q_clc, [%r_clc_buf];".into());
                 body.push("fence.proxy.async.shared::cta;".into());
@@ -3903,6 +3897,7 @@ fn build_ws_tcgen05_kernel(
             );
         }
         if (plan.uses_clc || a_gather4) && staging.is_empty() {
+            body.push("bar.warp.sync 0xffffffff;".into());
             body.push("elect.sync _|%p_role, 0xffffffff;".into());
             body.push("@!%p_role bra L_TMA_NEXT;".into());
         }
@@ -3931,6 +3926,7 @@ fn build_ws_tcgen05_kernel(
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         if has_tma_producer {
             if !staging.is_empty() {
+                body.push("bar.warp.sync 0xffffffff;".into());
                 body.push("elect.sync _|%p_role, 0xffffffff;".into());
                 body.push("@!%p_role bra L_TMA_ISSUED;".into());
             }
@@ -4030,6 +4026,7 @@ fn build_ws_tcgen05_kernel(
         if !staging.is_empty() {
             if has_tma_producer {
                 body.push("L_TMA_ISSUED:".into());
+                body.push("bar.warp.sync 0xffffffff;".into());
             }
             staging.emit_fetch(&mut body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_lane");
         }
@@ -5406,13 +5403,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
 
     // 1. Allocate TMEM & initialize mbarriers (`full_bars` arrived by warps 6 & 7: `full_arrivals`).
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
-    body.push(format!(
-        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        plan.tmem_columns
-    ));
-    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
-    body.push("L_AFTER_ALLOC:".into());
+    cute::emit_tmem_alloc(&mut body, cta_group, "%p_w0", "L_AFTER_ALLOC", "%r_taddr", plan.tmem_columns);
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_AFTER_MBAR;".into());

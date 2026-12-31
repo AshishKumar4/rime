@@ -493,7 +493,7 @@ pub(super) fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Va
         | ScalarOp::RcpFtzF32
         | ScalarOp::RsqrtFtzF32
         | ScalarOp::SqrtApproxF32
-        | ScalarOp::SqrtF32 => Val::unknown(pc),
+        | ScalarOp::SqrtF32 => if by == NOTHING { Val::NEVER_WRITTEN } else { Val::unknown(pc) },
         _ => Val { bits: ANYTHING, by, payload },
     }
 }

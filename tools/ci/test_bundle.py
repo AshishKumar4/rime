@@ -235,24 +235,23 @@ def shard_index(
 def partition_manifest(
     binaries: list[dict[str, Any]], share_index: int, share_total: int
 ) -> list[tuple[dict[str, Any], list[str]]]:
-    """Partition enumerated tests by stable test identity across all binaries."""
+    """Partition enumerated tests by stable test identity across all binaries, none of a binary's shares past an even
+    part of it: a test whose own is full goes to the next with room. By the identity alone three of the eight dearest
+    certificates came to one share, whose job took nine minutes beside others of one (2026-12-30)."""
     if share_total < 1 or not (1 <= share_index <= share_total):
         raise ValueError(f"invalid share {share_index}/{share_total}")
     plan: list[tuple[dict[str, Any], list[str]]] = []
     for entry in binaries:
-        selected = [
-            test_name
-            for test_name in entry["tests"]
-            if shard_index(
-                entry["package"],
-                entry.get("target_kind", []),
-                entry["target"],
-                test_name,
-                share_total,
+        most = -(-len(entry["tests"]) // share_total)
+        held: dict[int, set[str]] = {share: set() for share in range(1, share_total + 1)}
+        for test_name in sorted(entry["tests"]):
+            share = shard_index(
+                entry["package"], entry.get("target_kind", []), entry["target"], test_name, share_total
             )
-            == share_index
-        ]
-        if selected:
+            while len(held[share]) == most:
+                share = share % share_total + 1
+            held[share].add(test_name)
+        if selected := [test_name for test_name in entry["tests"] if test_name in held[share_index]]:
             plan.append((entry, selected))
     return plan
 
