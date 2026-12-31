@@ -362,6 +362,43 @@ impl TiledProgram {
         }
     }
 
+    /// Move a pointwise epilogue onto a staged output's final store. Side operands
+    /// refer to existing input views in program order. A collective reduction must
+    /// finish across CTAs before any nonlinear epilogue can be applied.
+    pub fn with_output_hook(
+        mut self,
+        output: BufferId,
+        sides: &[BufferId],
+        program_canonical: String,
+    ) -> Result<Self, TiledProgramError> {
+        let mut stores = self.schedule.ops.iter().enumerate().filter_map(|(idx, op)| {
+            if let ScheduleOp::AsyncCopy { src, dst, role, ring: None, multicast_mask: 0, .. } = *op
+                && dst == output
+            {
+                Some((idx, src, role))
+            } else {
+                None
+            }
+        });
+        let Some((op_idx, src, role)) = stores.next() else {
+            return Err(TiledProgramError::InvalidTileMapView(output));
+        };
+        if stores.next().is_some() || !matches!(self.op_attachments.get(&op_idx),
+            None | Some(TileOpAttachment::Drain(DrainMode::Store))
+        ) {
+            return Err(TiledProgramError::InvalidAttachment {
+                op_idx,
+                detail: "output hook needs one disjoint final store".into(),
+            });
+        }
+        let mut inputs = vec![src];
+        inputs.extend_from_slice(sides);
+        self.schedule.ops[op_idx] = ScheduleOp::elementwise(inputs, output, role);
+        self.op_attachments.insert(op_idx, TileOpAttachment::Hook { program_canonical });
+        validate_tiled_program(&self)?;
+        Ok(self)
+    }
+
     /// Validates loop/mask structural balance and prunes statically dead zero-trip loop bodies
     /// while remapping `op_attachments` to the surviving op indices.
     pub fn normalize_zero_trip_loops(

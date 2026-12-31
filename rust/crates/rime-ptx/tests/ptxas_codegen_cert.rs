@@ -7055,6 +7055,10 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         };
         let tiled_progs = vec![
             build_tiled_gemm_program(
+                "cert_tiled_async_gemm", (256, 32, 64), (128, 32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::Identity, 1,
+            ).expect("staged warpgroup and tensor memory GEMM"),
+            build_tiled_gemm_program(
                 "cert_tiled_tc_gemm_bf16", (64, 64, 64), (32, 32, 16), ScalarDType::Bf16,
                 MemorySpace::Smem, 128, GridRemap::SwizzleGroup { group_x: 2 }, 1,
             ).expect("cert tiled gemm"),
