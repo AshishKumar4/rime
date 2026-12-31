@@ -32,6 +32,7 @@ use crate::codegen::hooks::{
 };
 use crate::codegen::ir::GeneratedKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::semantics::{self, BF16, F16, F32, Rounding};
 
 use super::{
     BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, Node, Parallelism, Part,
@@ -167,27 +168,6 @@ fn is_primary_hook_index(rank: usize, idx: HookIndex) -> bool {
     }
 }
 
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from((bits >> 15) & 1) << 31;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let frac = u32::from(bits & 0x3ff);
-    let f32_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let shift = frac.leading_zeros() - 21;
-            let e = 127 - 14 - shift;
-            let m = (frac << (shift + 1)) & 0x3ff;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 0x1f {
-        sign | (0xff << 23) | (frac << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
-    };
-    f32::from_bits(f32_bits)
-}
-
 fn choose_elementwise_tiling(dims: &[u64]) -> Option<(Vec<u64>, [u32; 3])> {
     let mut tile = Vec::with_capacity(dims.len());
     let mut grid = [1u32; 3];
@@ -321,8 +301,14 @@ fn try_lift_elementwise_to_tiled(
             Node::Load { input: 0, .. } => lane0,
             Node::Load { input, .. } => side_vals[input - 1],
             Node::Const(Ty::F32, bits) => hb.constant_bits(bits as u32).ok()?,
-            Node::Const(Ty::Bf16, bits) => hb.constant_bits((bits as u32) << 16).ok()?,
-            Node::Const(Ty::F16, bits) => hb.constant_bits(f16_bits_to_f32(bits as u16).to_bits()).ok()?,
+            Node::Const(Ty::Bf16, bits) => {
+                let f32_bits = semantics::convert(BF16, F32, Rounding::Nearest, false, bits & 0xffff) as u32;
+                hb.constant_bits(f32_bits).ok()?
+            }
+            Node::Const(Ty::F16, bits) => {
+                let f32_bits = semantics::convert(F16, F32, Rounding::Nearest, false, bits & 0xffff) as u32;
+                hb.constant_bits(f32_bits).ok()?
+            }
             Node::Const(Ty::U32, bits) => hb.integer(bits as u32).ok()?,
             Node::Unary(op, a) => {
                 let av = hvals[a]?;
@@ -532,7 +518,8 @@ fn try_lift_row_reduce_to_tiled(
         || !fold.then.is_empty()
         || !fold.stages.is_empty()
         || fold.inits.len() != 1
-        || fold.joined.is_empty()
+        || fold.next.len() != 1
+        || fold.joined.len() != 1
         || store.at != Index::dim(0)
     {
         return Ok(None);
@@ -580,6 +567,21 @@ fn try_lift_row_reduce_to_tiled(
         }
         _ => return Ok(None),
     };
+    let expected_bin = match red_kind {
+        ReduceKind::Sum => Binary::Add,
+        ReduceKind::Max => Binary::Maximum,
+        _ => unreachable!(),
+    };
+    let join_matches = matches!(
+        part.nodes[fold.joined[0]],
+        Node::Binary(op, a, b)
+            if op == expected_bin
+                && ((matches!(part.nodes[a], Node::Held(0)) && matches!(part.nodes[b], Node::Beside(0)))
+                    || (matches!(part.nodes[b], Node::Held(0)) && matches!(part.nodes[a], Node::Beside(0))))
+    );
+    if !join_matches {
+        return Ok(None);
+    }
     let store_matches = match &part.nodes[store.of] {
         Node::Held(0) => out_ty == Ty::F32,
         Node::Convert(ty, inner) if *ty == out_ty => matches!(part.nodes[*inner], Node::Held(0)),
@@ -641,6 +643,9 @@ pub fn loops_to_tiled_program(
     loops: &Loops,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<TiledProgram>, TiledProgramError> {
+    if super::check(loops).is_err() {
+        return Ok(None);
+    }
     if loops.parts.len() != 1
         || !loops.in_place.is_empty()
         || !loops.scalars.is_empty()
@@ -672,22 +677,25 @@ pub fn loops_to_tiled_program(
 fn hook_side_load_index(global_dims: &[u64], side_idx: HookIndex, side_shape: &[u64]) -> Option<Index> {
     let rank = global_dims.len();
     let mut coords = Vec::with_capacity(3);
+    let mut expected_shape = Vec::with_capacity(3);
     if side_idx.group {
         if rank != 3 {
             return None;
         }
         coords.push(Index::dim(0));
+        expected_shape.push(global_dims[0]);
     }
-    let (row_dim, col_dim) = match rank {
-        1 => (None, 0usize),
-        2 => (Some(0usize), 1usize),
-        3 => (Some(1usize), 2usize),
+    let (row_dim, row_ext, col_dim, col_ext) = match rank {
+        1 => (None, 1u64, 0usize, global_dims[0]),
+        2 => (Some(0usize), global_dims[0], 1usize, global_dims[1]),
+        3 => (Some(1usize), global_dims[1], 2usize, global_dims[2]),
         _ => return None,
     };
     match side_idx.row {
         HookAxis::Broadcast => {}
         HookAxis::Block(1) => {
             coords.push(row_dim.map_or_else(|| Index::constant(0), Index::dim));
+            expected_shape.push(row_ext);
         }
         _ => return None,
     }
@@ -695,16 +703,65 @@ fn hook_side_load_index(global_dims: &[u64], side_idx: HookIndex, side_shape: &[
         HookAxis::Broadcast => {}
         HookAxis::Block(1) => {
             coords.push(Index::dim(col_dim));
+            expected_shape.push(col_ext);
         }
         _ => return None,
     }
     if coords.is_empty() {
         return (side_shape == [1]).then(|| Index::constant(0));
     }
-    if coords.len() != side_shape.len() {
+    if side_shape != expected_shape.as_slice() {
         return None;
     }
     Some(Index::ravel(&coords, side_shape))
+}
+
+/// Verifies that `view` (with optional `ViewTileMap`) densely partitions its global tensor across
+/// `sched.grid` using distinct grid axes with exact `step == view.shape[axis]` and no loop terms,
+/// returning `(global_shape, per_axis_grid_axis)`. Returns `None` for transposed/non-dense/aliased
+/// tile maps so callers delegate those to `lower_tiled_schedule`.
+fn dense_tile_signature(
+    sched: &KernelSchedule,
+    view: &TensorView,
+    tm: Option<&ViewTileMap>,
+) -> Option<(Vec<u64>, Vec<Option<GridAxis>>)> {
+    let rank = view.shape.len();
+    let Some(tm) = tm else {
+        return (sched.grid == [1, 1, 1]).then(|| (view.shape.clone(), vec![None; rank]));
+    };
+    if tm.global_shape.len() != rank {
+        return None;
+    }
+    let mut axes: Vec<Option<GridAxis>> = vec![None; rank];
+    let mut used_grid = [false; 3];
+    for m in &tm.mappings {
+        if m.axis >= rank || axes[m.axis].is_some() {
+            return None;
+        }
+        let TileIndexSource::Grid(ga) = m.source else {
+            return None;
+        };
+        let gi = ga.index();
+        if used_grid[gi] || m.step == 0 || m.step != view.shape[m.axis] {
+            return None;
+        }
+        if u64::from(sched.grid[gi]) != tm.global_shape[m.axis].div_ceil(m.step) {
+            return None;
+        }
+        used_grid[gi] = true;
+        axes[m.axis] = Some(ga);
+    }
+    for (axis, &ga) in axes.iter().enumerate() {
+        if ga.is_none() && view.shape[axis] != tm.global_shape[axis] {
+            return None;
+        }
+    }
+    for (gi, &used) in used_grid.iter().enumerate() {
+        if !used && sched.grid[gi] != 1 {
+            return None;
+        }
+    }
+    Some((tm.global_shape.clone(), axes))
 }
 
 fn lower_hook_program_to_loops(
@@ -931,7 +988,7 @@ fn lower_hook_program_to_loops(
 /// vectorized Stage 6 [`Loops`], preserving exact global tensor contracts while unlocking 16B
 /// vector loads/stores, warp/block-cooperative reductions, and `FoldCache`.
 pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, TiledProgramError> {
-    let report = validate_tiled_program(program)?;
+    let _report = validate_tiled_program(program)?;
     let sched = &program.schedule;
     if sched.roles.len() > 1
         || !sched.rings.is_empty()
@@ -949,22 +1006,29 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
         return Ok(None);
     }
     let view_map: BTreeMap<BufferId, &TensorView> = sched.views.iter().map(|v| (v.id, v)).collect();
-    let global_shape = |id: BufferId| -> Vec<u64> {
-        report
-            .global_shapes
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| view_map[&id].shape.clone())
-    };
+    let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
+        program.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
     let expected_inputs: Vec<BufferId> = sched.views.iter().filter(|v| !v.is_output).map(|v| v.id).collect();
     let expected_outputs: Vec<BufferId> = sched.views.iter().filter(|v| v.is_output).map(|v| v.id).collect();
 
     match &sched.ops[0] {
         ScheduleOp::Elementwise { inputs, output, .. } => {
-            if *inputs != expected_inputs || expected_outputs != [*output] {
+            if inputs.is_empty() || *inputs != expected_inputs || expected_outputs != [*output] {
                 return Ok(None);
             }
-            let out_shape = global_shape(*output);
+            let Some((out_shape, out_axes)) =
+                dense_tile_signature(sched, view_map[output], tile_map_by_id.get(output).copied())
+            else {
+                return Ok(None);
+            };
+            let Some((prim_shape, prim_axes)) =
+                dense_tile_signature(sched, view_map[&inputs[0]], tile_map_by_id.get(&inputs[0]).copied())
+            else {
+                return Ok(None);
+            };
+            if prim_shape != out_shape || prim_axes != out_axes {
+                return Ok(None);
+            }
             let Some(out_ty) = scalar_dtype_to_ty(view_map[output].dtype) else {
                 return Ok(None);
             };
@@ -975,22 +1039,35 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
             else {
                 return Ok(None);
             };
-            let in_shapes: Vec<Vec<u64>> = inputs.iter().map(|&id| global_shape(id)).collect();
             if let Some(TileOpAttachment::Hook { program_canonical }) = program.op_attachments.get(&0) {
+                // Hook sides in `cute/schedule.rs` are unmapped global tensors indexed by `(group, row, col)`.
+                if inputs[1..].iter().any(|id| tile_map_by_id.contains_key(id)) {
+                    return Ok(None);
+                }
                 let Ok(hprog) = HookProgram::parse(program_canonical) else {
                     return Ok(None);
                 };
+                let mut in_shapes = Vec::with_capacity(inputs.len());
+                in_shapes.push(prim_shape);
+                for id in &inputs[1..] {
+                    in_shapes.push(view_map[id].shape.clone());
+                }
                 return Ok(lower_hook_program_to_loops(&hprog, &out_shape, &in_tys, &in_shapes, out_ty));
             }
             if program.op_attachments.contains_key(&0) {
                 return Ok(None);
             }
-            // Plain Elementwise without Hook attachment sums all same-shape float inputs in FP32.
-            if inputs.is_empty()
-                || !is_tiled_float(out_ty)
-                || !in_tys.iter().all(|&t| is_tiled_float(t))
-                || !in_shapes.iter().all(|s| *s == out_shape)
-            {
+            // Plain Elementwise without Hook attachment sums all inputs sharing the exact same
+            // dense placement signature (`(out_shape, out_axes)`).
+            for id in &inputs[1..] {
+                let Some(sig) = dense_tile_signature(sched, view_map[id], tile_map_by_id.get(id).copied()) else {
+                    return Ok(None);
+                };
+                if sig != (out_shape.clone(), out_axes.clone()) {
+                    return Ok(None);
+                }
+            }
+            if !is_tiled_float(out_ty) || !in_tys.iter().all(|&t| is_tiled_float(t)) {
                 return Ok(None);
             }
             let Some(out_elems) = out_shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) else {
@@ -1042,10 +1119,19 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
                 None => ReduceKind::Sum,
                 _ => return Ok(None),
             };
-            let src_shape = global_shape(*src);
-            if src_shape.len() != 2 {
+            let Some((src_shape, src_axes)) =
+                dense_tile_signature(sched, view_map[src], tile_map_by_id.get(src).copied())
+            else {
+                return Ok(None);
+            };
+            if src_shape.len() != 2 || src_axes[1].is_some() {
                 return Ok(None);
             }
+            let Some((dst_shape, dst_axes)) =
+                dense_tile_signature(sched, view_map[dst], tile_map_by_id.get(dst).copied())
+            else {
+                return Ok(None);
+            };
             let (rows, cols) = (src_shape[0], src_shape[1]);
             let (Some(in_ty), Some(out_ty)) = (
                 scalar_dtype_to_ty(view_map[src].dtype),
@@ -1058,7 +1144,11 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
             }
             match red_kind {
                 ReduceKind::Sum | ReduceKind::Max => {
-                    if expected_inputs != [*src] || expected_outputs != [*dst] {
+                    if expected_inputs != [*src]
+                        || expected_outputs != [*dst]
+                        || dst_shape != [rows]
+                        || dst_axes != [src_axes[0]]
+                    {
                         return Ok(None);
                     }
                     let (init_bits, bin_op) = match red_kind {
@@ -1119,7 +1209,22 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
                     if let Some(inv) = inv_view {
                         want_out.push(inv);
                     }
-                    if expected_inputs != want_in || expected_outputs != want_out {
+                    if expected_inputs != want_in
+                        || expected_outputs != want_out
+                        || dst_shape != src_shape
+                        || dst_axes != src_axes
+                    {
+                        return Ok(None);
+                    }
+                    if let Some(w) = weight_view
+                        && (tile_map_by_id.contains_key(&w) || view_map[&w].shape != [cols])
+                    {
+                        return Ok(None);
+                    }
+                    if let Some(inv) = inv_view
+                        && dense_tile_signature(sched, view_map[&inv], tile_map_by_id.get(&inv).copied())
+                            != Some((vec![rows], vec![src_axes[0]]))
+                    {
                         return Ok(None);
                     }
                     let w_ty = match weight_view {
@@ -1378,9 +1483,10 @@ mod tests {
         let sm = TargetSm::Sm103a;
         let facts = NvidiaTargetFacts::for_sm(sm).expect("sm103a facts");
 
-        // 1. 2D hooked elementwise (`sigmoid(x) * x + col_bias[c]`, odd tail `[7, 6]`):
-        //    Loops -> TiledProgram -> BOTH `LoopsTiledLowerer` AND `NvidiaPtxLowerer` agree.
-        let (rows, cols) = (7u64, 6u64);
+        // 1. Multi-tile odd-tail 2D hooked elementwise (`sigmoid(x) * x + col_bias[c]`, `[23, 21]`
+        //    over `16×16` tiles -> `grid = [2, 2, 1]`): assert BOTH `tiled_program_to_loops` returns
+        //    `Some` (no silent fallback) AND `LoopsTiledLowerer` == `NvidiaPtxLowerer` on asymmetric data.
+        let (rows, cols) = (23u64, 21u64);
         let at_rc = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
         let ew_loops = Loops {
             inputs: vec![
@@ -1406,11 +1512,18 @@ mod tests {
         let tp = loops_to_tiled_program(&ew_loops, &facts)
             .expect("lift elementwise loops")
             .expect("eligible elementwise TiledProgram");
+        assert_eq!(tp.schedule.grid, [2, 2, 1], "23x21 over 16x16 must exercise multi-tile odd tail");
+        assert!(
+            tiled_program_to_loops(&tp).expect("fast-path check ew").is_some(),
+            "23x21 hooked elementwise TiledProgram must take vectorized Loops fast path"
+        );
         let lowered_loops = LoopsTiledLowerer.lower_tiled(&tp, &sm).expect("LoopsTiledLowerer ew");
         let lowered_cute = NvidiaPtxLowerer.lower_tiled(&tp, &sm).expect("NvidiaPtxLowerer ew");
 
-        let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| (i as f32) * 0.125 - 2.0).collect();
-        let b: Vec<f32> = (0..cols as usize).map(|c| (c as f32) * 0.3 - 0.5).collect();
+        let x: Vec<f32> = (0..(rows * cols) as usize)
+            .map(|i| ((i / cols as usize) as f32) * 0.17 - ((i % cols as usize) as f32) * 0.11 + 0.25)
+            .collect();
+        let b: Vec<f32> = (0..cols as usize).map(|c| (c as f32) * 0.13 - 0.5).collect();
         let out_loops = from_f32_bytes(&run_lowered(&lowered_loops, vec![to_f32_bytes(&x), to_f32_bytes(&b), vec![0u8; x.len() * 4]])[2]);
         let out_cute = from_f32_bytes(&run_lowered(&lowered_cute, vec![to_f32_bytes(&x), to_f32_bytes(&b), vec![0u8; x.len() * 4]])[2]);
         for i in 0..x.len() {
@@ -1419,8 +1532,9 @@ mod tests {
             assert!((out_loops[i] - out_cute[i]).abs() < 1e-5, "loops vs cute ew[{i}]: {} vs {}", out_loops[i], out_cute[i]);
         }
 
-        // 2. 2D row `Sum` and `Max` reductions (`[3, 64] -> [3]`): Loops -> TiledProgram -> BOTH lowerers agree.
-        let (r_rows, r_cols) = (3u64, 64u64);
+        // 2. Multi-tile odd-tail 2D row `Sum` and `Max` reductions (`[35, 64] -> [35]`, `grid = [2, 1, 1]`):
+        //    Loops -> TiledProgram -> BOTH fast-path `LoopsTiledLowerer` AND `NvidiaPtxLowerer` agree.
+        let (r_rows, r_cols) = (35u64, 64u64);
         let at_red = Index::ravel(&[Index::dim(0), Index::dim(1)], &[r_rows, r_cols]);
         for (bin, init) in [(Binary::Add, 0.0f32), (Binary::Maximum, f32::NEG_INFINITY)] {
             let red_loops = Loops {
@@ -1452,10 +1566,15 @@ mod tests {
             let tp_red = loops_to_tiled_program(&red_loops, &facts)
                 .expect("lift row reduce")
                 .expect("eligible row reduce TiledProgram");
+            assert_eq!(tp_red.schedule.grid, [2, 1, 1], "35 rows over tile_rows=32 must span 2 CTAs");
+            assert!(
+                tiled_program_to_loops(&tp_red).expect("fast-path check red").is_some(),
+                "35x64 row reduce TiledProgram must take vectorized Loops fast path"
+            );
             let l_loops = LoopsTiledLowerer.lower_tiled(&tp_red, &sm).expect("LoopsTiledLowerer red");
             let l_cute = NvidiaPtxLowerer.lower_tiled(&tp_red, &sm).expect("NvidiaPtxLowerer red");
             let rx: Vec<f32> = (0..(r_rows * r_cols) as usize)
-                .map(|i| ((i * 7) % 19) as f32 * 0.25 - 2.0)
+                .map(|i| ((i * 7 + (i / r_cols as usize) * 3) % 23) as f32 * 0.25 - 2.5)
                 .collect();
             let o_loops = from_f32_bytes(&run_lowered(&l_loops, vec![to_f32_bytes(&rx), vec![0u8; r_rows as usize * 4]])[1]);
             let o_cute = from_f32_bytes(&run_lowered(&l_cute, vec![to_f32_bytes(&rx), vec![0u8; r_rows as usize * 4]])[1]);
@@ -1501,6 +1620,10 @@ mod tests {
             tile_maps: Vec::new(),
             op_attachments: rn_att,
         };
+        assert!(
+            tiled_program_to_loops(&rn_prog).expect("fast-path check rmsnorm").is_some(),
+            "GMEM RmsNorm TiledProgram must take vectorized Loops fast path"
+        );
         let rn_loops = LoopsTiledLowerer.lower_tiled(&rn_prog, &sm).expect("LoopsTiledLowerer rmsnorm");
         let rn_cute = NvidiaPtxLowerer.lower_tiled(&rn_prog, &sm).expect("NvidiaPtxLowerer rmsnorm");
         let nx: Vec<f32> = (0..(n_rows * n_cols) as usize).map(|i| (i as f32) * 0.05 - 1.5).collect();
@@ -1516,9 +1639,123 @@ mod tests {
             assert!((il[r] - ic[r]).abs() < 1e-4, "rmsnorm inv[{r}]: {} vs {}", il[r], ic[r]);
         }
 
-        // 4. Non-eligible Loops (`in_place` update) cleanly returns `Ok(None)`.
-        let mut ip_loops = ew_loops;
+        // 4. Non-eligible Loops (`in_place` update, mismatched fold join, malformed index) cleanly
+        //    return `Ok(None)` without panicking.
+        let mut ip_loops = ew_loops.clone();
         ip_loops.in_place.push((0, 0));
         assert!(loops_to_tiled_program(&ip_loops, &facts).expect("in_place check").is_none());
+
+        let mut malformed_loops = ew_loops;
+        malformed_loops.parts[0].stores[0].of = 999;
+        assert!(loops_to_tiled_program(&malformed_loops, &facts).expect("malformed check").is_none());
+
+        let bad_join_loops = Loops {
+            inputs: vec![Buffer { ty: Ty::F32, count: r_rows * r_cols }],
+            outputs: vec![Buffer { ty: Ty::F32, count: r_rows }],
+            parts: vec![Part {
+                dims: vec![r_rows],
+                nodes: vec![
+                    Node::Const(Ty::F32, 0.0f32.to_bits() as u64),
+                    Node::Held(0),
+                    Node::Load { input: 0, at: at_red },
+                    Node::Binary(Binary::Add, 1, 2),
+                    Node::Beside(0),
+                    Node::Binary(Binary::Maximum, 1, 4),
+                ],
+                fold: Some(Fold {
+                    dims: vec![r_cols],
+                    inits: vec![0],
+                    next: vec![3],
+                    joined: vec![5],
+                    then: Vec::new(),
+                    stages: Vec::new(),
+                }),
+                stores: vec![Store::new(0, Index::dim(0), 1)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        assert!(
+            loops_to_tiled_program(&bad_join_loops, &facts).expect("mismatched join").is_none(),
+            "Add fold joined by Maximum must decline TiledProgram lifting"
+        );
+
+        // 5. Subnormal FP16 constant (`0x0003` = `3 * 2^-24`) lifts bit-exact via `semantics::convert`
+        //    and executes identically through `LoopsTiledLowerer` and `NvidiaPtxLowerer`.
+        let sub_loops = Loops {
+            inputs: vec![Buffer { ty: Ty::F32, count: 4 }],
+            outputs: vec![Buffer { ty: Ty::F32, count: 4 }],
+            parts: vec![Part {
+                dims: vec![4],
+                nodes: vec![
+                    Node::Load { input: 0, at: Index::dim(0) },
+                    Node::Const(Ty::F16, 0x0003),
+                    Node::Convert(Ty::F32, 1),
+                    Node::Binary(Binary::Add, 0, 2),
+                ],
+                fold: None,
+                stores: vec![Store::new(0, Index::dim(0), 3)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let tp_sub = loops_to_tiled_program(&sub_loops, &facts)
+            .expect("lift subnormal FP16 const")
+            .expect("eligible FP16 subnormal TiledProgram");
+        let sub_l = LoopsTiledLowerer.lower_tiled(&tp_sub, &sm).expect("LoopsTiledLowerer subnormal");
+        let sub_c = NvidiaPtxLowerer.lower_tiled(&tp_sub, &sm).expect("NvidiaPtxLowerer subnormal");
+        let zeros = to_f32_bytes(&[0.0, 1.0, -1.0, 2.0]);
+        let want_sub = 3.0f32 * (-24.0f32).exp2();
+        let got_sl = from_f32_bytes(&run_lowered(&sub_l, vec![zeros.clone(), vec![0u8; 16]])[1]);
+        let got_sc = from_f32_bytes(&run_lowered(&sub_c, vec![zeros, vec![0u8; 16]])[1]);
+        assert_eq!(got_sl[0].to_bits(), want_sub.to_bits(), "subnormal 0x0003 must equal exact 3*2^-24");
+        assert_eq!(got_sl, got_sc);
+
+        // 6. Asymmetric transposed `ViewTileMap`s (`input` driven `(Y, X)` vs `output` `(X, Y)` on
+        //    2×2 grid, 1×1 tile, 2×2 global): `tiled_program_to_loops` declines and `LoopsTiledLowerer`
+        //    delegates cleanly to `NvidiaPtxLowerer`, producing exact transpose `[[1,3],[2,4]]`.
+        let transpose_prog = TiledProgram {
+            schedule: KernelSchedule::uniform_single_role(
+                "tiled_transposed_2x2",
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [2, 2, 1],
+                32,
+                vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![1, 1], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![1, 1], &["r", "c"], MemorySpace::Gmem, true),
+                ],
+                vec![ScheduleOp::elementwise(vec![0], 1, 0)],
+            ),
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap {
+                    view_id: 0,
+                    global_shape: vec![2, 2],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: 1 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: 1 },
+                    ],
+                },
+                ViewTileMap {
+                    view_id: 1,
+                    global_shape: vec![2, 2],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 1 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: 1 },
+                    ],
+                },
+            ],
+            op_attachments: BTreeMap::new(),
+        };
+        assert!(
+            tiled_program_to_loops(&transpose_prog).expect("transpose check").is_none(),
+            "transposed ViewTileMaps must not take the identity loops fast path"
+        );
+        let tr_l = LoopsTiledLowerer.lower_tiled(&transpose_prog, &sm).expect("delegate transpose");
+        let tr_out = from_f32_bytes(
+            &run_lowered(&tr_l, vec![to_f32_bytes(&[1.0, 2.0, 3.0, 4.0]), vec![0u8; 16]])[1],
+        );
+        assert_eq!(tr_out, vec![1.0, 3.0, 2.0, 4.0]);
     }
 }

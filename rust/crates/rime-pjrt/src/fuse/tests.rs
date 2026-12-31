@@ -14678,7 +14678,8 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
         let rc = [r, c];
         let s_rc = (Element::F32, &rc[..]);
         let s_r = (Element::F32, &[r][..]);
-        let inv = m.op(0, Op::Broadcast { dims: Vec::new() }, &[f32_const(m, 1.0 / c as f32)], s_r);
+        let c_inv = f32_const(m, 1.0 / c as f32);
+        let inv = m.op(0, Op::Broadcast { dims: Vec::new() }, &[c_inv], s_r);
         let s0 = m.reduce(0, inp, &[1], Binary::Add, 0);
         let mu = m.op(0, Op::Binary(Binary::Multiply), &[s0, inv], s_r);
         let mu_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[mu], s_rc);
@@ -14686,8 +14687,10 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
         let cen2 = m.op(0, Op::Binary(Binary::Multiply), &[cen, cen], s_rc);
         let s1 = m.reduce(0, cen2, &[1], Binary::Add, 0);
         let v0 = m.op(0, Op::Binary(Binary::Multiply), &[s1, inv], s_r);
-        let ep = m.op(0, Op::Broadcast { dims: Vec::new() }, &[f32_const(m, 1e-5)], s_r);
-        let den = m.op(0, Op::Unary(Unary::Rsqrt), &[m.op(0, Op::Binary(Binary::Add), &[v0, ep], s_r)], s_r);
+        let c_ep = f32_const(m, 1e-5);
+        let ep = m.op(0, Op::Broadcast { dims: Vec::new() }, &[c_ep], s_r);
+        let v_ep = m.op(0, Op::Binary(Binary::Add), &[v0, ep], s_r);
+        let den = m.op(0, Op::Unary(Unary::Rsqrt), &[v_ep], s_r);
         let den_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[den], s_rc);
         m.op(0, Op::Binary(Binary::Multiply), &[cen, den_b], s_rc)
     };
@@ -14772,6 +14775,37 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
             "deterministic mode must not reorder floating batch sum into Dot contraction: {:?}",
             launch_names(&c_det)
         );
+
+        // Negative witness: F16 batch-summed Dot (`[256, -256] × [256, 256]`, K=1, 2 batches) has
+        // an intermediate F16 overflow rounding boundary (`[+inf, -inf] -> NaN`) and must NOT fold
+        // into an FP32-accumulating contraction that would produce `0.0`.
+        let mut mf16 = Maker::new(207512);
+        let fa = mf16.param(Element::F16, &[2, 1, 1]);
+        let fb = mf16.param(Element::F16, &[2, 1, 1]);
+        let fdot = Dot {
+            batch: vec![(0, 0)],
+            contract: vec![(1, 1)],
+            accumulator: None,
+            tf32: false,
+        };
+        let fprod = mf16.op(0, Op::Dot(fdot), &[fa, fb], (Element::F16, &[2, 1, 1]));
+        let fsum = mf16.reduce(0, fprod, &[0], Binary::Add, 0);
+        let fprog = mf16.returns(&[fsum]);
+        let f16_256 = rime_ptx::codegen::semantics::convert(
+            rime_ptx::codegen::semantics::F32,
+            rime_ptx::codegen::semantics::F16,
+            rime_ptx::codegen::semantics::Rounding::Nearest,
+            false,
+            256.0f32.to_bits() as u64,
+        ) as u16;
+        let f16_neg256 = f16_256 ^ 0x8000;
+        let fa_bytes: Vec<u8> = [f16_256, f16_neg256].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fb_bytes: Vec<u8> = [f16_256, f16_256].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let c_f16 = compile(fprog, &Options::default(), &b200_target).expect("compile F16 batch dot");
+        let got_f16 = run(&c_f16, &[fa_bytes, fb_bytes]);
+        let got_bits = u16::from_le_bytes([got_f16[0][0], got_f16[0][1]]);
+        assert_eq!(got_bits & 0x7c00, 0x7c00, "F16 [+inf, -inf] batch sum must overflow to NaN, got {got_bits:#06x}");
+        assert_ne!(got_bits & 0x03ff, 0, "F16 [+inf, -inf] batch sum must be NaN (not inf), got {got_bits:#06x}");
     }
 
     // 4. End-to-end Stage 6 `TiledProgram` lowering via `LoopTarget::loops` -> `LoopsTiledLowerer`:

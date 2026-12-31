@@ -2283,7 +2283,17 @@ pub(crate) fn fold_batch_summed_dots(program: &mut Program, deterministic: bool)
                 && red_idx > nth
             {
                 let el = program.values[dot_out].element;
-                let allowed_order = !deterministic || matches!(el.class(), Class::Signed | Class::Unsigned);
+                // Only fold when the dot's result dtype equals its accumulation precision (no
+                // intermediate narrowing/overflow rounding boundary between batch slices).
+                let allowed_order = match el.class() {
+                    Class::Signed | Class::Unsigned => true,
+                    Class::Float => {
+                        !deterministic
+                            && ((el == Element::F32 && matches!(dot.accumulator, None | Some(Element::F32)))
+                                || (el == Element::F64 && matches!(dot.accumulator, None | Some(Element::F64))))
+                    }
+                    _ => false,
+                };
                 let Op::Reduce { dims, .. } = &old[red_idx].op else {
                     unreachable!();
                 };

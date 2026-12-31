@@ -1616,7 +1616,7 @@ impl Fuser<'_> {
         work: Vec<Work>,
         results: &[Value],
         aliases: &[(Value, Value)],
-        splats: &HashMap<Value, Vec<u8>>,
+        splats: &mut HashMap<Value, Vec<u8>>,
     ) -> (Vec<Result<Work, usize>>, Vec<Option<Group>>) {
         let frame_args: HashSet<Value> = args.iter().map(|&v| self.views.viewed(v).0).collect();
         let frame_results: HashSet<Value> = results.iter().copied().collect();
@@ -1889,16 +1889,18 @@ pub(crate) struct ProposedTileLoop {
     pub(crate) writes: Vec<Value>,
 }
 
-/// Dry-runs Stage 6 producer-consumer loop fusion (`Pass` + `fuse_fold_into_consumers`, before
-/// unrelated `beside()` packing) on raw `program.bodies[body]` without mutating `program`,
-/// returning connected tile-loop clusters (`>= 2` nodes) so templates and tile-loops compete
-/// jointly in `partition_milp` before either is committed.
+/// Dry-runs Stage 6 producer-consumer loop fusion (`initial_zeros` + `Pass` + `fuse_fold_into_consumers`,
+/// before unrelated `beside()` packing) on raw `program.bodies[body]` without mutating `program` or
+/// cloning dense constant literals, returning connected tile-loop clusters (`>= 2` nodes) so templates
+/// and tile-loops compete jointly in `rime_fusion::rewrite_graph_with_tile_loops` before either commits.
 pub(crate) fn propose_tile_loops(
     program: &mut Program,
     body: usize,
     parallel: Parallelism,
     viewable: &HashSet<Value>,
     hosted: &HashSet<Value>,
+    aliases: &[(Value, Value)],
+    fresh_stacks: &HashMap<Value, Value>,
 ) -> Vec<ProposedTileLoop> {
     let body_nodes_len = program.bodies[body].nodes.len();
     if body_nodes_len < 2 {
@@ -1924,25 +1926,23 @@ pub(crate) fn propose_tile_loops(
         }
     }
 
-    // Build dry-run work list using the exact same fusibility criteria as `Fuser::frame_in`.
-    let mut fresh = HashMap::new();
+    // Build dry-run frame without cloning dense non-splat `Op::Constant` payloads, sharing exact
+    // fusibility, alias, and `initial_zeros` fresh-stack semantics with `Fuser::frame_in`.
     let orig_values_len = program.values.len();
-    let nodes_snapshot: Vec<Node> = program.bodies[body].nodes.clone();
-    let mut fuser = Fuser {
-        program,
-        parallel,
-        views: Views::default(),
-        constants,
-        viewable,
-        updated: HashMap::new(),
-        refused: BTreeSet::new(),
-        hosted,
-        fresh: &mut fresh,
-    };
-    for node in nodes_snapshot {
+    for nth in 0..body_nodes_len {
+        let node = &program.bodies[body].nodes[nth];
+        let reads: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
+        let writes = node.results.clone();
+        // Dense (non-splat) constants are always `is_tensor` (opaque to loop fusion); skip cloning their bytes.
+        if let Op::Constant(literal) = &node.op
+            && !literal.splat
+        {
+            work.push(Work::new(reads, writes, Doing::Kernel(Arc::clone(&opaque))));
+            continue;
+        }
         if let (Op::Constant(literal), &[value]) = (&node.op, &node.results[..])
             && literal.splat
-            && fuser.shape(value).dims.is_empty()
+            && program.values[value].dims.is_empty()
         {
             splats.insert(value, literal.bytes.clone());
         }
@@ -1961,10 +1961,10 @@ pub(crate) fn propose_tile_loops(
         let is_tensor_core_dot = matches!(
             (&node.op, &node.operands[..], &node.results[..]),
             (Op::Dot(dot), &[a, b], &[to])
-                if on_tensor_cores(dot, fuser.shape(a), fuser.shape(b), fuser.shape(to))
+                if on_tensor_cores(dot, &program.values[a], &program.values[b], &program.values[to])
         );
         let is_opaque_op = is_tensor_core_dot
-            || fuser.program.is_no_fusion(&node)
+            || program.is_no_fusion(node)
             || matches!(
                 node.op,
                 Op::Grouped(_)
@@ -1973,20 +1973,32 @@ pub(crate) fn propose_tile_loops(
                     | Op::PropagationBarrier { .. }
                     | Op::Unknown(_)
             )
-            || (!matches!(node.op, Op::Barrier) && !fuser.fits(&node));
-        let reads: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
-        let writes = node.results.clone();
+            || (!matches!(node.op, Op::Barrier) && !node_fits(&program.values, &program.bodies, node));
         let doing = if is_fence_op {
             Doing::Transfer { channel: 0, to_host: false }
         } else if is_opaque_op {
             Doing::Kernel(Arc::clone(&opaque))
         } else {
-            Doing::Node(node)
+            Doing::Node(node.clone())
         };
         work.push(Work::new(reads, writes, doing));
     }
 
-    let (_, groups) = fuser.fuse_work_to_groups(&args, work, &results, &[], &splats);
+    let mut fresh = fresh_stacks.clone();
+    let mut fuser = Fuser {
+        program,
+        parallel,
+        views: Views::default(),
+        constants,
+        viewable,
+        updated: HashMap::new(),
+        refused: BTreeSet::new(),
+        hosted,
+        fresh: &mut fresh,
+    };
+    let mut frame = Frame { args, work, results };
+    fuser.initial_zeros(&mut frame);
+    let (_, groups) = fuser.fuse_work_to_groups(&frame.args, frame.work, &frame.results, aliases, &mut splats);
     // Restore `program.values` and `program.origins` to exact pre-proposal state.
     for v in orig_values_len..fuser.program.values.len() {
         fuser.program.origins.remove(&v);

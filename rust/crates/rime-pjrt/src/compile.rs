@@ -665,6 +665,23 @@ fn viewable(program: &Program) -> HashSet<Value> {
     args.zip(&program.main().params).filter(on_device).map(|(arg, _)| *arg).collect()
 }
 
+fn main_aliases_of(program: &Program, args: &[Value], results: &[Value]) -> Vec<(Value, Value)> {
+    program
+        .main()
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(param_idx, param)| {
+            let res_idx = param.alias?;
+            let arg = args[param_idx];
+            let res = results[res_idx];
+            (program.values[arg].bytes() == program.values[res].bytes()
+                && param.space == program.main().spaces[res_idx])
+                .then_some((res, arg))
+        })
+        .collect()
+}
+
 /// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
 /// to the bit (`deterministic`).
 pub(crate) fn finish(
@@ -685,11 +702,16 @@ pub(crate) fn finish(
         if crate::composed::prepare_dots_for_fusion(&mut local.program, device, deterministic)? {
             crate::simplify::simplify(&mut local.program)?;
         }
-        crate::fusion::partition_unified(
+        let main_body = &local.program.bodies[local.program.main().body];
+        let pre_aliases = main_aliases_of(&local.program, &main_body.args, &main_body.results);
+        let pre_stacks = stacks::analyze(&local.program);
+        let _winning_tile_values = crate::fusion::partition_unified(
             &mut local.program,
             device,
             loop_target.parallelism(),
             &viewable,
+            &pre_aliases,
+            &pre_stacks.fresh,
             deterministic,
         )?;
         for_kernels(&mut local.program, device, deterministic)?;
@@ -728,21 +750,7 @@ pub(crate) fn finish(
         let parallel = device.parallelism();
         let viewable = &viewable;
         let updated = HashMap::new();
-        let main_aliases: Vec<(Value, Value)> = local
-            .program
-            .main()
-            .params
-            .iter()
-            .enumerate()
-            .filter_map(|(param_idx, param)| {
-                let res_idx = param.alias?;
-                let arg = main.args[param_idx];
-                let res = main.results[res_idx];
-                (local.program.values[arg].bytes() == local.program.values[res].bytes()
-                    && param.space == local.program.main().spaces[res_idx])
-                    .then_some((res, arg))
-            })
-            .collect();
+        let main_aliases = main_aliases_of(&local.program, &main.args, &main.results);
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
         let mut fuser = Fuser {
