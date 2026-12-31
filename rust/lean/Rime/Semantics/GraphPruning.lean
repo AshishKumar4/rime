@@ -3,27 +3,29 @@ import Rime.Graph.Order
 import Rime.Semantics.GraphToTiled
 
 /-!
-# Formal Soundness of Monolithic Pruned & PDL CUDA Graphs (Row 21578 + Row 21536)
+# Formal Soundness Model for Monolithic Pruned & PDL CUDA Graphs (Row 21578 + Row 21536)
 
-Proves unbounded semantic equivalence, wait-order preservation, and race-freedom for every
-monolithic CUDA graph optimization in `rime-runtime` + `rime-graph`:
+Proves unbounded semantic equivalence, wait-order preservation, and race-freedom over a flat
+`AtomicOp` operational model (`fill`, `copy`, `kernel` with explicit `Reads`/`Writes`/`WellBehaved`
+locality) mirroring `rime-runtime` + `rime-graph`, plus a compositional interface into
+`Rime.Semantics.end_to_end_pipeline_equivalence`:
 1. **Wait-Frontier Splicing (`splice_preserves_before`)**: removing any pruned node `v` by
    forwarding every predecessor of `v` directly to every successor of `v` preserves exact
    `Rime.Graph.Before` reachability between all surviving nodes under `Forward n W`.
-2. **Post-Placement Graph Pruning (`prune_zero_fill_sound`, `prune_zero_copy_sound`,
+2. **Atomic Post-Placement Pruning (`prune_zero_fill_sound`, `prune_zero_copy_sound`,
    `prune_identity_copy_sound`, `prune_overwritten_fill_sound`, `prune_dead_private_write_sound`)**:
-   eliminating zero-byte fills/copies, identity copies, overwritten fills, and dead private
-   workspace writes preserves exact `GlobalMem` on every observable byte.
-3. **PDL Programmatic Edge Soundness (`atomic_commute`, `pdl_split_preserves_mem`)**:
-   relaxing a producer->consumer graph edge to `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` when the
-   consumer's prologue (before `griddepcontrol.wait`) is data-independent of the producer yields
-   bit-exact final `GlobalMem` on every byte with zero data race.
-4. **Native Device-Side `IF`/`SWITCH` Equivalence (`if_else_eq_guarded_arms`,
-   `switch_eq_disjoint_flags`)**: single `CU_GRAPH_COND_TYPE_IF` (`size = 2`) and
-   `CU_GRAPH_COND_TYPE_SWITCH` (`size = N`) nodes match sequential mutually-exclusive flag-guarded
-   branches identically.
-5. **End-to-End Composition (`pruned_monolithic_graph_preserves_e2e`)**: composes directly with
-   `Rime.Semantics.end_to_end_pipeline_equivalence` over pinned `NV.Formal.Outcome`.
+   eliminating zero-byte fills/copies, identity copies, overwritten fills, and dead private writes
+   in `execGraph` preserves exact `GlobalMem` on every observable byte.
+3. **PDL Split-Phase Commutation (`atomic_commute`, `pdl_split_preserves_mem`)**:
+   when a consumer's prologue (before `griddepcontrol.wait`) is data-independent of the producer,
+   executing `prologue` ahead of `prod` yields bit-exact final `GlobalMem` on every byte.
+4. **Native `IF`/`SWITCH` Conditional Model (`if_else_eq_guarded_arms`,
+   `switch_eq_disjoint_flags`)**: single `size = 2` `IF` and `size = N` `SWITCH` dispatches over
+   `AtomicOp` lists match sequential mutually-exclusive flag-guarded dispatches identically.
+5. **Compositional End-to-End Interface (`pruned_monolithic_graph_preserves_e2e`)**: composes
+   any `RefinesPrunedGraph` refinement hypothesis over pinned `NV.Formal.Outcome` with
+   `Rime.Semantics.end_to_end_pipeline_equivalence` (discharging `RefinesPrunedGraph` for the
+   concrete Rust pruner remains an explicit obligation).
 
 Zero `sorry`, zero custom axioms (mechanically checked at build time by the `run_cmd` audit).
 -/
@@ -52,8 +54,8 @@ private theorem splice_forward {W : Nat → Nat → Prop} {v a b : Nat}
   induction h with
   | single hs =>
     rcases hs.2.2 with h1 | ⟨h1, h2⟩
-    · exact .single h1
-    · exact (.single h1).tail h2
+    · exact Relation.TransGen.single h1
+    · exact Relation.TransGen.tail (Relation.TransGen.single h1) h2
   | tail _ hs ih =>
     rcases hs.2.2 with h1 | ⟨h1, h2⟩
     · exact ih.tail h1
@@ -64,30 +66,30 @@ private theorem splice_backward_aux {n : Nat} {W : Nat → Nat → Prop} (hW : F
     (a ≠ v → b ≠ v → Before (spliceWait W v) a b) ∧
     (a ≠ v → b = v → ∃ u, u ≠ v ∧ (a = u ∨ Before (spliceWait W v) a u) ∧ W u v) := by
   induction h with
-  | @single x y hxy =>
+  | @single y hay =>
     refine ⟨?_, ?_⟩
-    · intro hxv hyv
-      exact .single ⟨hxv, hyv, Or.inl hxy⟩
-    · intro hxv hyv
+    · intro hav hyv
+      exact Relation.TransGen.single ⟨hav, hyv, Or.inl hay⟩
+    · intro hav hyv
       subst hyv
-      exact ⟨x, hxv, Or.inl rfl, hxy⟩
-  | @tail x y z _ hyz ih =>
+      exact ⟨a, hav, Or.inl rfl, hay⟩
+  | @tail y z _ hyz ih =>
     refine ⟨?_, ?_⟩
-    · intro hxv hzv
+    · intro hav hzv
       by_cases hyv : y = v
-      · rcases ih.2 hxv hyv with ⟨u, huv, hxu, huvW⟩
+      · rcases ih.2 hav hyv with ⟨u, huv, hau, huvW⟩
         have hs : spliceWait W v u z := ⟨huv, hzv, Or.inr ⟨huvW, hyv ▸ hyz⟩⟩
-        rcases hxu with rfl | hbef
-        · exact .single hs
+        rcases hau with rfl | hbef
+        · exact Relation.TransGen.single hs
         · exact hbef.tail hs
-      · exact (ih.1 hxv hyv).tail ⟨hyv, hzv, Or.inl hyz⟩
-    · intro hxv hzv
+      · exact (ih.1 hav hyv).tail ⟨hyv, hzv, Or.inl hyz⟩
+    · intro hav hzv
       subst hzv
       by_cases hyv : y = v
       · subst hyv
         have hlt := (hW y y hyz).1
         omega
-      · exact ⟨y, hyv, Or.inr (ih.1 hxv hyv), hyz⟩
+      · exact ⟨y, hyv, Or.inr (ih.1 hav hyv), hyz⟩
 
 /-- **Wait-Frontier Splicing Theorem**: Under `Forward n W` (satisfied by every valid `rime-graph`
 plan via `Valid.forward`), splicing out any pruned node `v` by forwarding predecessors to
@@ -474,16 +476,29 @@ def RefinesPrunedGraph (Observable : Nat → Prop) (validInit : GlobalMem → Pr
   (∀ initG msg, optOutcomes initG (.fault msg) → sassOutcomes initG (.fault msg)) ∧
   (∀ initG msg, optOutcomes initG (.unsupported msg) → sassOutcomes initG (.unsupported msg))
 
+private theorem readLeNat_congr_on {m1 m2 : GlobalMem} {Observable : Nat → Prop}
+    (h : ∀ a, Observable a → m1 a = m2 a) :
+    ∀ addr n, (∀ k < n, Observable (addr + k)) → readLeNat m1 addr n = readLeNat m2 addr n
+  | _, 0, _ => rfl
+  | addr, k + 1, hcov => by
+    have h0 : m1 addr = m2 addr :=
+      h addr (by simpa only [Nat.add_zero] using hcov 0 (Nat.zero_lt_succ k))
+    have hrest : readLeNat m1 (addr + 1) k = readLeNat m2 (addr + 1) k :=
+      readLeNat_congr_on h (addr + 1) k (fun j hj => by
+        have h1 := hcov (j + 1) (Nat.succ_lt_succ hj)
+        have heq : addr + 1 + j = addr + (j + 1) := by omega
+        rw [heq]
+        exact h1)
+    simp only [readLeNat, h0, hrest]
+
 private theorem projectWordMem_congr_on (layout : BufferLayout) {m1 m2 : GlobalMem}
     {Observable : Nat → Prop} (h : ∀ a, Observable a → m1 a = m2 a)
     {b idx : Nat}
-    (hcov : ∀ k, k < 8 → Observable (layout.baseAddr b + idx * 8 + k)) :
+    (hcov : ∀ k < layout.elemBytes b, Observable (layout.base b + idx * layout.elemBytes b + k)) :
     projectWordMem layout m1 b idx = projectWordMem layout m2 b idx := by
-  unfold projectWordMem readU64LE
-  have hk : ∀ k < 8, m1 (layout.baseAddr b + idx * 8 + k) = m2 (layout.baseAddr b + idx * 8 + k) :=
-    fun k hlt => h _ (hcov k hlt)
-  simp only [hk 0 (by omega), hk 1 (by omega), hk 2 (by omega), hk 3 (by omega),
-    hk 4 (by omega), hk 5 (by omega), hk 6 (by omega), hk 7 (by omega)]
+  simp only [projectWordMem]
+  congr 1
+  exact readLeNat_congr_on h (layout.base b + idx * layout.elemBytes b) (layout.elemBytes b) hcov
 
 /-- **End-to-End Pruned + PDL Monolithic CUDA Graph Equivalence**:
 Composes `RefinesPrunedGraph` with `Rime.Semantics.end_to_end_pipeline_equivalence`: on every
@@ -495,8 +510,8 @@ theorem pruned_monolithic_graph_preserves_e2e
     (outSize : BufferId → Nat) (Observable : Nat → Prop) (validInit : GlobalMem → Prop)
     (ptxOutcomes sassOutcomes optOutcomes : GlobalMem → NV.Formal.Outcome → Prop)
     (houts : ∀ b, b ∈ g.outputs → b ∈ tp.outputBuffers)
-    (hobs : ∀ b idx k, b ∈ g.outputs → idx < outSize b → k < 8 →
-      Observable (layout.baseAddr b + idx * 8 + k))
+    (hobs : ∀ b idx k, b ∈ g.outputs → idx < outSize b → k < layout.elemBytes b →
+      Observable (layout.base b + idx * layout.elemBytes b + k))
     (h1 : RefinesGraphToTiled ops g tp outSize)
     (h2 : RefinesTiledToPtx ops layout tp outSize validInit ptxOutcomes)
     (h3 : RefinesPtxToSass validInit ptxOutcomes sassOutcomes)
