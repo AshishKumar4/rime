@@ -21991,11 +21991,23 @@ mod tests {
 
     #[test]
     fn blackwell_tcgen05_coalesced_2d_epilogue_sides_match_fp64() {
+        use crate::codegen::abi::GridDimRule;
         use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index as HookIdx};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid,
+        };
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut b300_1 = b300;
         b300_1.multiprocessors = 1;
         let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let mk_req = |kind, m, n, k, groups, (tm, tn, st)| GemmPlanRequest {
+            kind, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None, m, n, k, groups, accumulate: false,
+            tiled_scales: false, persistent: true, uses_pdl: false, uses_clc: false,
+            accurate: false, requested_tile_m: tm, requested_tile_n: tn,
+            requested_tile_k: 64, requested_stages: st, requested_splits: 1,
+        };
 
         // 1. Blackwell GroupedGmm (`smem_ep`) with 1x F32 2D `Index::ELEMENT` side (`add`),
         //    covering both aligned 16B coalesced staging (`N=128`) and partial-tail fallback (`N=120`)
@@ -22009,39 +22021,15 @@ mod tests {
             b.finish().unwrap()
         };
         for (n_cols, m_rows) in [(128usize, 113usize), (120usize, 113usize)] {
-            let k_dim = 64usize;
-            let groups = 2usize;
-            let g0 = 57usize;
+            let (k_dim, groups, g0) = (64usize, 2usize, 57usize);
             let spec = GroupedGemmSpec {
                 target_sm: TargetSm::Sm103a,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    dtype: MmaDType::Bf16,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: GemmScaleMode::None,
-                    gather_mode: GemmGatherMode::None,
-                    m: m_rows as u32,
-                    n: n_cols as u32,
-                    k: k_dim as u32,
-                    groups: groups as u32,
-                    accumulate: false,
-                    tiled_scales: false,
-                    persistent: true,
-                    uses_pdl: false,
-                    uses_clc: false,
-                    accurate: false,
-                    requested_tile_m: 128,
-                    requested_tile_n: 128,
-                    requested_tile_k: 64,
-                    requested_stages: 2,
-                    requested_splits: 1,
-                },
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
+                req: mk_req(
+                    GemmKernelKind::GroupedGmm, m_rows as u32, n_cols as u32, k_dim as u32,
+                    groups as u32, (128, 128, 2),
+                ),
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
             };
             let kern = emit_grouped_gmm_ptx_called(
                 spec,
@@ -22164,39 +22152,14 @@ mod tests {
             b.output(acc, HookDtype::Bf16).unwrap();
             b.finish().unwrap()
         };
-        let dense_m = 115usize;
-        let dense_n = 128usize;
-        let dense_k = 64usize;
+        let (dense_m, dense_n, dense_k) = (115usize, 128usize, 64usize);
         let dense_spec = Stage4GemmSpec {
             target_sm: TargetSm::Sm103a,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
-                gather_mode: GemmGatherMode::None,
-                m: dense_m as u32,
-                n: dense_n as u32,
-                k: dense_k as u32,
-                groups: 1,
-                accumulate: false,
-                tiled_scales: false,
-                persistent: true,
-                uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
-                requested_tile_m: 128,
-                requested_tile_n: 128,
-                requested_tile_k: 64,
-                requested_stages: 3,
-                requested_splits: 1,
-            },
-            b_kn: true,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
+            req: mk_req(
+                GemmKernelKind::Dense, dense_m as u32, dense_n as u32, dense_k as u32, 1, (128, 128, 3),
+            ),
+            b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false, round_pre_act: false,
         };
         let dense_hooks = Hooks { epilogue: Some(&five_bf16_sides), ..Hooks::default() };
         let dense_planned = persistent::plan_stage4_gemm_hooked(dense_spec, b300_1, dense_hooks).unwrap();
