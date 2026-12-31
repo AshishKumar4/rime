@@ -85,12 +85,13 @@ fn cert_one(
     {
         let digest = compute_ptx_blake3(&em.kernel.ptx_text);
         assert_eq!(digest, em.kernel.formal_abi.ptx_blake3, "{label} ({gpu}) L{idx}: blake3 mismatch");
-        assert_eq!(launch.metrics.frame_bytes, 0, "{label} ({gpu}) L{idx}: local spill {}B", launch.metrics.frame_bytes);
+        let m = launch.metrics.expect("assembled CUBIN metrics");
+        assert_eq!(m.frame_bytes, 0, "{label} ({gpu}) L{idx}: local spill {}B", m.frame_bytes);
         eprintln!(
             "S4CERT {label} {gpu} L{idx} blake3={} regs={} frame={} smem={} tpb={} grid={}x{}x{} tma={}",
             hex64(&digest),
-            launch.metrics.registers,
-            launch.metrics.frame_bytes,
+            m.registers,
+            m.frame_bytes,
             launch.shared_memory_bytes,
             launch.block_dims[0],
             launch.grid_dims[0],
@@ -103,7 +104,7 @@ fn cert_one(
 
 #[test]
 fn stage4_canonical_and_affected_ptx_cert() {
-    let ptxas = resolve_ptxas_from_env().expect("DEW_PTXAS must resolve");
+    let ptxas = resolve_ptxas_from_env().expect("resolve ptxas").expect("DEW_PTXAS must resolve");
     let scratch = ptxas_scratch_dir(Path::new(env!("CARGO_TARGET_TMPDIR"))).expect("scratch dir");
     let b300 = target(10, 3, true, 232_448, 148);
     let b200 = target(10, 0, true, 232_448, 148);
