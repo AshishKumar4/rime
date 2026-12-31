@@ -5855,6 +5855,35 @@ mod tests {
         assert_eq!(bad_lse[19], 0);
         bad_lse[19] = 2; // LogSumExp
         assert!(Stage4RowsPlan::decode(&bad_lse).is_err(), "S32 + LogSumExp must fail validate_self on decode");
+        // Reject malformed 2-byte channel ScanMode trailers (bad lanes, mode 0, or terms flags set).
+        let base_ch_s32 = Stage4RowsPlan::ChunkedPrefixScan {
+            channels: Some(ScanTerms::default().for_channels(512)),
+            mode: ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec },
+            spec: ChunkedPrefixScanSpec {
+                target_sm: TargetSm::Sm103a,
+                op: PrefixScanOp::Add,
+                exclusive: false,
+                reverse: false,
+                emit_chunk_totals: false,
+                has_carry_in: false,
+                uses_pdl: false,
+                threads_per_block: 128,
+            },
+        }
+        .encode(facts.max_smem_bytes, facts.multiprocessors)
+        .unwrap();
+        let len_ch = base_ch_s32.len();
+        assert_eq!(base_ch_s32[len_ch - 2], 4);
+        assert_eq!(base_ch_s32[len_ch - 1], 3);
+        let mut bad_ch_lanes = base_ch_s32.clone();
+        bad_ch_lanes[len_ch - 2] = 3;
+        assert!(Stage4RowsPlan::decode(&bad_ch_lanes).is_err(), "bad channel ScanMode vec_lanes must fail");
+        let mut bad_ch_mode = base_ch_s32.clone();
+        bad_ch_mode[len_ch - 1] = 0;
+        assert!(Stage4RowsPlan::decode(&bad_ch_mode).is_err(), "channel ScanMode byte 0 must fail");
+        let mut bad_ch_terms = base_ch_s32;
+        bad_ch_terms[20] |= 1 << 6; // addend flag bit on non-default S32 ScanMode
+        assert!(Stage4RowsPlan::decode(&bad_ch_terms).is_err(), "S32 channel scan with addend flag must fail");
     }
 
     #[test]
