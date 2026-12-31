@@ -11311,8 +11311,15 @@ mod tests {
         assert_eq!(s6_work.whole_reductions, 0.0);
         let s6_launch = plan_mhc_stream_mix_launch(mix_s6_pg, pg_opts, sm103).unwrap();
         assert_eq!((s6_t, s6_smem, s6_regs), (s6_launch.plan.threads_per_block, s6_launch.plan.total_smem_bytes, s6_launch.live_regs));
+        assert_eq!(s6_launch.mix_stride, 7);
+        assert_eq!(s6_launch.live_regs, 72);
         assert!(s6_launch.k_tile >= 32);
         assert_eq!(s6_launch.k_stride, s6_launch.k_tile | 1);
+        let s32_256 = MhcStreamMixSpec { streams: 32, threads_per_block: 256, ..mix_s6_pg };
+        let s32_launch = plan_mhc_stream_mix_launch(s32_256, pg_opts, sm103).unwrap();
+        assert_eq!(s32_launch.mix_stride, 33);
+        assert_eq!(s32_launch.live_regs, 72);
+        assert_eq!(rows_resident(&sm103, 256, s32_launch.plan.total_smem_bytes, 72).unwrap(), 3);
         let blend_s6_pg = MhcStreamMixSpec { kind: StreamMixKind::MemoryBlend, ..mix_s6_pg };
         let (blend_s6_work, ..) =
             row_launch_work(RowPriceSpec::MhcStreamMix(blend_s6_pg, pg_opts), 64, 4096, &sm103)
