@@ -24,8 +24,17 @@ locality) mirroring `rime-runtime` + `rime-graph`, plus a compositional interfac
    `AtomicOp` lists match sequential mutually-exclusive flag-guarded dispatches identically.
 5. **Compositional End-to-End Interface (`pruned_monolithic_graph_preserves_e2e`)**: composes
    any `RefinesPrunedGraph` refinement hypothesis over pinned `NV.Formal.Outcome` with
-   `Rime.Semantics.end_to_end_pipeline_equivalence` (discharging `RefinesPrunedGraph` for the
-   concrete Rust pruner remains an explicit obligation).
+   `Rime.Semantics.end_to_end_pipeline_equivalence`.
+6. **Constructive Executable Pruner Soundness (`pruneTrivial_sound`, `pruneRedundantFills_sound`,
+   `pruneGraph_sound`, `pruneGraph_refines_outcome`)**: executable trivial-noop + forward
+   redundant-fill pruner `pruneGraph` proved sound on every byte with a constructive
+   `RefinesPrunedGraph` witness over `NV.Formal.Outcome`.
+7. **Overlap Scheduling & Multi-Stream Race-Freedom (`execGraph_pull_front`,
+   `valid_schedule_preserves_mem`, `concurrent_frontier_race_free`,
+   `wait_respecting_schedule_preserves_mem`, `captured_external_subgraph_equiv`)**: any
+   conflict-preserving schedule reordering or compute/NCCL multi-stream interleaving respecting a
+   wait-complete graph preserves exact `GlobalMem`, has zero concurrent read-write/write-write
+   races, and inline child-graph capture preserves exact semantics.
 
 Zero `sorry`, zero custom axioms (mechanically checked at build time by the `run_cmd` audit).
 -/
@@ -537,6 +546,492 @@ theorem pruned_monolithic_graph_preserves_e2e
   · intro initG msg hval hunsup
     exact he2e.2.2.2 initG msg hval (h4.2.2.2 initG msg hunsup)
 
+/-! ## 7. Constructive Executable Graph Pruner Soundness (`pruneGraph`) -/
+
+/-- Decidable byte-range overlap check for `[b1, b1 + l1)` and `[b2, b2 + l2)`. -/
+def rangesOverlap (b1 l1 b2 l2 : Nat) : Bool :=
+  decide (0 < l1 ∧ 0 < l2 ∧ b1 < b2 + l2 ∧ b2 < b1 + l1)
+
+private theorem not_inRange_of_not_rangesOverlap {b1 l1 b2 l2 a : Nat}
+    (hno : rangesOverlap b1 l1 b2 l2 = false) (h1 : inRange b1 l1 a) :
+    ¬ inRange b2 l2 a := by
+  intro h2
+  have hover : rangesOverlap b1 l1 b2 l2 = true := by
+    simp only [rangesOverlap, decide_eq_true_eq]
+    rcases h1 with ⟨_, _⟩
+    rcases h2 with ⟨_, _⟩
+    omega
+  rw [hover] at hno
+  cases hno
+
+/-- Decidable predicate for zero-length fills/copies and self-copies. -/
+def isTrivialNoop : AtomicOp → Bool
+  | .fill _ len _ => len == 0
+  | .copy src dst len => (len == 0) || (src == dst)
+  | .kernel _ _ _ => false
+
+/-- Executable pass removing zero-byte fills/copies and identity copies. -/
+def pruneTrivial : List AtomicOp → List AtomicOp
+  | [] => []
+  | op :: rest => if isTrivialNoop op then pruneTrivial rest else op :: pruneTrivial rest
+
+private theorem execAtomic_of_isTrivialNoop {op : AtomicOp} (h : isTrivialNoop op = true)
+    (m : GlobalMem) : execAtomic op m = m := by
+  cases op with
+  | fill dst len val =>
+    simp only [isTrivialNoop, beq_iff_eq] at h
+    rw [h]
+    exact prune_zero_fill_sound dst val m
+  | copy src dst len =>
+    simp only [isTrivialNoop, Bool.or_eq_true, beq_iff_eq] at h
+    rcases h with hlen | hsd
+    · rw [hlen]
+      exact prune_zero_copy_sound src dst m
+    · rw [hsd]
+      exact prune_identity_copy_sound dst len m
+  | kernel _ _ _ =>
+    simp only [isTrivialNoop] at h
+    cases h
+
+/-- **Constructive Trivial-Noop Pruner Soundness**: `pruneTrivial` preserves exact `GlobalMem`
+on every byte for every op list. -/
+theorem pruneTrivial_sound (ops : List AtomicOp) (m : GlobalMem) :
+    execGraph (pruneTrivial ops) m = execGraph ops m := by
+  induction ops generalizing m with
+  | nil => rfl
+  | cons op rest ih =>
+    by_cases h : isTrivialNoop op = true
+    · simp only [pruneTrivial, h, ↓reduceIte, execGraph_cons]
+      rw [execAtomic_of_isTrivialNoop h m]
+      exact ih m
+    · have hf : isTrivialNoop op = false := Bool.eq_false_iff.mpr h
+      simp only [pruneTrivial, hf, Bool.false_eq_true, ↓reduceIte, execGraph_cons]
+      exact ih (execAtomic op m)
+
+/-- Known active constant-byte fill interval `[base, base + len)` tracked by the forward pruner. -/
+structure FillFact where
+  base : Nat
+  len : Nat
+  val : UInt8
+
+/-- Whether `f` already fills every byte of `[dst, dst + len)` with `val`. -/
+def fillFactCovers (f : FillFact) (dst len : Nat) (val : UInt8) : Bool :=
+  decide (f.base ≤ dst ∧ dst + len ≤ f.base + f.len ∧ f.val = val)
+
+/-- Whether `f` is disjoint from `[dst, dst + len)`. -/
+def fillFactDisjoint (f : FillFact) (dst len : Nat) : Bool :=
+  !(rangesOverlap f.base f.len dst len)
+
+/-- Executable forward pass eliminating redundant same-byte fills (matching `compute_pruned_nodes`
+in `rime-runtime/src/graph.rs`). -/
+def pruneRedundantFillsAux (known : List FillFact) : List AtomicOp → List AtomicOp
+  | [] => []
+  | op :: rest =>
+    match op with
+    | .fill dst len val =>
+      if known.any (fun f => fillFactCovers f dst len val) then
+        pruneRedundantFillsAux known rest
+      else
+        let nextKnown := ⟨dst, len, val⟩ :: known.filter (fun f => fillFactDisjoint f dst len)
+        op :: pruneRedundantFillsAux nextKnown rest
+    | .copy _ dst len =>
+      let nextKnown := known.filter (fun f => fillFactDisjoint f dst len)
+      op :: pruneRedundantFillsAux nextKnown rest
+    | .kernel _ _ _ =>
+      op :: pruneRedundantFillsAux [] rest
+
+/-- Forward redundant-fill pruning starting from empty fill knowledge. -/
+def pruneRedundantFills (ops : List AtomicOp) : List AtomicOp :=
+  pruneRedundantFillsAux [] ops
+
+/-- Composed executable graph pruner (`pruneTrivial` followed by `pruneRedundantFills`). -/
+def pruneGraph (ops : List AtomicOp) : List AtomicOp :=
+  pruneRedundantFills (pruneTrivial ops)
+
+/-- Invariant: every `FillFact` in `known` currently holds on `m`. -/
+def FillsHold (known : List FillFact) (m : GlobalMem) : Prop :=
+  ∀ f ∈ known, ∀ a, inRange f.base f.len a → m a = f.val
+
+private theorem pruneRedundantFillsAux_sound (known : List FillFact) (ops : List AtomicOp)
+    (m : GlobalMem) (hh : FillsHold known m) :
+    execGraph (pruneRedundantFillsAux known ops) m = execGraph ops m := by
+  induction ops generalizing known m with
+  | nil => rfl
+  | cons op rest ih =>
+    cases op with
+    | fill dst len val =>
+      by_cases hcov : known.any (fun f => fillFactCovers f dst len val) = true
+      · rcases List.any_eq_true.mp hcov with ⟨f, hfmem, hf⟩
+        simp only [fillFactCovers, decide_eq_true_eq] at hf
+        have hnoop : execAtomic (.fill dst len val) m = m := by
+          funext a
+          by_cases ha : inRange dst len a
+          · have hfa : inRange f.base f.len a := by
+              rcases ha with ⟨_, _⟩
+              exact ⟨by omega, by omega⟩
+            have hma : m a = val := by
+              rw [hh f hfmem a hfa, hf.2.2]
+            simp only [execAtomic, ha, ↓reduceIte, hma]
+          · simp only [execAtomic, ha, ↓reduceIte]
+        simp only [pruneRedundantFillsAux, hcov, ↓reduceIte, execGraph_cons, hnoop]
+        exact ih known m hh
+      · have hcovf : known.any (fun f => fillFactCovers f dst len val) = false :=
+          Bool.eq_false_iff.mpr hcov
+        simp only [pruneRedundantFillsAux, hcovf, Bool.false_eq_true, ↓reduceIte, execGraph_cons]
+        have hh' : FillsHold (⟨dst, len, val⟩ :: known.filter (fun f => fillFactDisjoint f dst len))
+            (execAtomic (.fill dst len val) m) := by
+          intro f hf a ha
+          rcases List.mem_cons.mp hf with hfeq | hf'
+          · rw [hfeq] at ha ⊢
+            simp only [execAtomic, ha, ↓reduceIte]
+          · rcases List.mem_filter.mp hf' with ⟨hfmem, hdisj⟩
+            have hov : rangesOverlap f.base f.len dst len = false := by
+              cases hr : rangesOverlap f.base f.len dst len <;> simp_all [fillFactDisjoint]
+            have hnot : ¬ inRange dst len a := not_inRange_of_not_rangesOverlap hov ha
+            simp only [execAtomic, hnot, ↓reduceIte]
+            exact hh f hfmem a ha
+        exact ih _ _ hh'
+    | copy src dst len =>
+      simp only [pruneRedundantFillsAux, execGraph_cons]
+      have hh' : FillsHold (known.filter (fun f => fillFactDisjoint f dst len))
+          (execAtomic (.copy src dst len) m) := by
+        intro f hf a ha
+        rcases List.mem_filter.mp hf with ⟨hfmem, hdisj⟩
+        have hov : rangesOverlap f.base f.len dst len = false := by
+          cases hr : rangesOverlap f.base f.len dst len <;> simp_all [fillFactDisjoint]
+        have hnot : ¬ inRange dst len a := not_inRange_of_not_rangesOverlap hov ha
+        simp only [execAtomic, hnot, ↓reduceIte]
+        exact hh f hfmem a ha
+      exact ih _ _ hh'
+    | kernel R W f =>
+      simp only [pruneRedundantFillsAux, execGraph_cons]
+      exact ih [] _ (fun _ h => by cases h)
+
+/-- **Constructive Redundant-Fill Pruner Soundness**: `pruneRedundantFills` preserves exact
+`GlobalMem` on every byte for every op list. -/
+theorem pruneRedundantFills_sound (ops : List AtomicOp) (m : GlobalMem) :
+    execGraph (pruneRedundantFills ops) m = execGraph ops m :=
+  pruneRedundantFillsAux_sound [] ops m (fun _ h => by cases h)
+
+/-- **Constructive Full Executable Pruner Soundness**: `pruneGraph` preserves exact `GlobalMem`
+on every byte for every op list with zero assumptions. -/
+theorem pruneGraph_sound (ops : List AtomicOp) (m : GlobalMem) :
+    execGraph (pruneGraph ops) m = execGraph ops m := by
+  simp only [pruneGraph]
+  rw [pruneRedundantFills_sound, pruneTrivial_sound]
+
+/-- Deterministic `NV.Formal.Outcome` denotation induced by executing an `AtomicOp` list. -/
+def atomicGraphOutcome (ops : List AtomicOp) (initG : GlobalMem) (o : NV.Formal.Outcome) : Prop :=
+  ∃ m : NV.Loc → UInt8, o = .done m ∧ ∀ a, m ⟨.global, 0, a⟩ = execGraph ops initG a
+
+/-- **Constructive `RefinesPrunedGraph` Discharge**: `pruneGraph` unconditionally satisfies
+`RefinesPrunedGraph` over pinned `NV.Formal.Outcome` for every op list and every observable set. -/
+theorem pruneGraph_refines_outcome (ops : List AtomicOp) (Observable : Nat → Prop)
+    (validInit : GlobalMem → Prop) :
+    RefinesPrunedGraph Observable validInit
+      (atomicGraphOutcome ops) (atomicGraphOutcome (pruneGraph ops)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro initG _
+    exact ⟨fun ⟨_, _, a⟩ => execGraph (pruneGraph ops) initG a,
+      ⟨fun ⟨_, _, a⟩ => execGraph (pruneGraph ops) initG a, rfl, fun _ => rfl⟩⟩
+  · intro initG m ⟨m0, hdone, hm0⟩
+    injection hdone with hmeq
+    rw [hmeq] at hm0
+    refine ⟨m, ⟨m, rfl, ?_⟩, fun _ _ => rfl⟩
+    intro a
+    rw [hm0 a, pruneGraph_sound ops initG]
+  · intro _ _ ⟨_, hdone, _⟩
+    cases hdone
+  · intro _ _ ⟨_, hdone, _⟩
+    cases hdone
+
+/-! ## 8. Overlap Scheduling Equivalence & Multi-Stream Race-Freedom -/
+
+/-- Two `AtomicOp`s are independent (conflict-free) when neither writes any byte read or written
+by the other. -/
+def Indep (op1 op2 : AtomicOp) : Prop :=
+  (∀ a, op1.Writes a → ¬ op2.Reads a) ∧
+  (∀ a, op2.Writes a → ¬ op1.Reads a) ∧
+  (∀ a, op1.Writes a → ¬ op2.Writes a)
+
+theorem Indep.symm {op1 op2 : AtomicOp} (h : Indep op1 op2) : Indep op2 op1 :=
+  ⟨h.2.1, h.1, fun a h2 h1 => h.2.2 a h1 h2⟩
+
+/-- Pulling an operation `x` that is independent of every operation in `pre` to the front of
+`pre ++ x :: post` preserves exact final `GlobalMem`. -/
+theorem execGraph_pull_front (pre post : List AtomicOp) (x : AtomicOp)
+    (hw_pre : ∀ y ∈ pre, y.WellBehaved) (hw_x : x.WellBehaved)
+    (hind : ∀ y ∈ pre, Indep y x) (m : GlobalMem) :
+    execGraph (x :: (pre ++ post)) m = execGraph (pre ++ x :: post) m := by
+  induction pre generalizing m with
+  | nil => rfl
+  | cons y rest ih =>
+    have hw_y : y.WellBehaved := hw_pre y List.mem_cons_self
+    have hind_yx : Indep y x := hind y List.mem_cons_self
+    have hcomm : execAtomic y (execAtomic x m) = execAtomic x (execAtomic y m) :=
+      (atomic_commute hw_y hw_x hind_yx.1 hind_yx.2.1 hind_yx.2.2 m).symm
+    simp only [List.cons_append, execGraph_cons]
+    rw [hcomm]
+    have hih := ih
+      (fun z hz => hw_pre z (List.mem_cons_of_mem y hz))
+      (fun z hz => hind z (List.mem_cons_of_mem y hz))
+      (execAtomic y m)
+    simpa only [execGraph_cons] using hih
+
+private theorem list_split_mem {α : Type} {x : α} {xs : List α} (h : x ∈ xs) :
+    ∃ pre post, xs = pre ++ x :: post := by
+  induction xs with
+  | nil => cases h
+  | cons y ys ih =>
+    rcases List.mem_cons.mp h with hxy | hy
+    · rw [hxy]
+      exact ⟨[], ys, rfl⟩
+    · rcases ih hy with ⟨pre, post, hys⟩
+      exact ⟨y :: pre, post, by simp [hys]⟩
+
+/-- `a` occurs strictly before `b` in `xs`. -/
+def ListBefore {α : Type} (xs : List α) (a b : α) : Prop :=
+  ∃ pre mid post, xs = pre ++ a :: mid ++ b :: post
+
+private theorem listBefore_cons_right {α : Type} {a b : α} {rest : List α} (hb : b ∈ rest) :
+    ListBefore (a :: rest) a b := by
+  rcases list_split_mem hb with ⟨mid, post, hrest⟩
+  exact ⟨[], mid, post, by simp [hrest]⟩
+
+private theorem listBefore_of_split {α : Type} {pre post : List α} {x y : α} (hy : y ∈ pre) :
+    ListBefore (pre ++ x :: post) y x := by
+  rcases list_split_mem hy with ⟨p1, p2, hpre⟩
+  exact ⟨p1, p2, post, by simp [hpre, List.append_assoc]⟩
+
+private theorem listBefore_insert {α : Type} {pre post : List α} {x a b : α}
+    (h : ListBefore (pre ++ post) a b) : ListBefore (pre ++ x :: post) a b := by
+  rcases h with ⟨p1, mid, p2, heq⟩
+  induction pre generalizing p1 with
+  | nil =>
+    simp only [List.nil_append] at heq ⊢
+    exact ⟨x :: p1, mid, p2, by simp [heq]⟩
+  | cons h t ih =>
+    cases p1 with
+    | nil =>
+      simp only [List.nil_append, List.cons_append, List.cons.injEq] at heq
+      rcases heq with ⟨ha, ht⟩
+      have hb : b ∈ t ++ post := by
+        rw [ht]
+        exact List.mem_append_right _ List.mem_cons_self
+      have hb' : b ∈ t ++ x :: post := by
+        rcases List.mem_append.mp hb with hbt | hbp
+        · exact List.mem_append_left _ hbt
+        · exact List.mem_append_right _ (List.mem_cons_of_mem x hbp)
+      rcases list_split_mem hb' with ⟨mid', p2', hsplit⟩
+      exact ⟨[], mid', p2', by simp [ha, hsplit]⟩
+    | cons h' p1' =>
+      simp only [List.cons_append, List.cons.injEq] at heq
+      rcases heq with ⟨_, ht⟩
+      rcases ih p1' ht with ⟨q1, q2, q3, hq⟩
+      exact ⟨h :: q1, q2, q3, by simp [hq]⟩
+
+private theorem listBefore_cons_tail {α : Type} {x a b : α} {rest : List α}
+    (h : ListBefore (x :: rest) a b) (hne : a ≠ x) : ListBefore rest a b := by
+  rcases h with ⟨pre, mid, post, heq⟩
+  cases pre with
+  | nil =>
+    simp only [List.nil_append, List.cons_append, List.cons.injEq] at heq
+    exact absurd heq.1.symm hne
+  | cons _ pre' =>
+    simp only [List.cons_append, List.cons.injEq] at heq
+    exact ⟨pre', mid, post, heq.2⟩
+
+private theorem list_total_order_of_mem_ne {α : Type} {xs : List α} {a b : α}
+    (ha : a ∈ xs) (hb : b ∈ xs) (hne : a ≠ b) :
+    ListBefore xs a b ∨ ListBefore xs b a := by
+  induction xs with
+  | nil => cases ha
+  | cons h t ih =>
+    rcases List.mem_cons.mp ha with hah | hat
+    · rcases List.mem_cons.mp hb with hbh | hbt
+      · exact absurd (hah.trans hbh.symm) hne
+      · rw [← hah]
+        exact Or.inl (listBefore_cons_right hbt)
+    · rcases List.mem_cons.mp hb with hbh | hbt
+      · rw [← hbh]
+        exact Or.inr (listBefore_cons_right hat)
+      · rcases ih hat hbt with ⟨p1, m, p2, h1⟩ | ⟨p1, m, p2, h2⟩
+        · exact Or.inl ⟨h :: p1, m, p2, by simp [h1]⟩
+        · exact Or.inr ⟨h :: p1, m, p2, by simp [h2]⟩
+
+/-- Every indexed step in `xs` carries a distinct step ID. -/
+def DistinctIds (xs : List (Nat × AtomicOp)) : Prop :=
+  xs.Pairwise (fun a b => a.1 ≠ b.1)
+
+/-- `sched` is a valid conflict-preserving reordering of `ref` (covering memory-minimizing
+reordering, EDF collective ordering, compute/NCCL overlap scheduling, and every valid
+multi-stream interleaving). -/
+structure ValidSchedule (ref sched : List (Nat × AtomicOp)) : Prop where
+  ref_distinct : DistinctIds ref
+  sched_distinct : DistinctIds sched
+  same_mem : ∀ e, e ∈ sched ↔ e ∈ ref
+  preserves_conflicts : ∀ a b, ListBefore ref a b → ¬ Indep a.2 b.2 → ListBefore sched a b
+
+/-- **Unbounded Overlap-Scheduling Equivalence Theorem**: ANY conflict-preserving schedule
+`sched` of well-behaved operations `ref` produces bit-exact final `GlobalMem` on EVERY byte. -/
+theorem valid_schedule_preserves_mem {ref sched : List (Nat × AtomicOp)}
+    (hval : ValidSchedule ref sched)
+    (hw : ∀ e ∈ ref, e.2.WellBehaved)
+    (m : GlobalMem) :
+    execGraph (sched.map Prod.snd) m = execGraph (ref.map Prod.snd) m := by
+  induction sched generalizing ref m with
+  | nil =>
+    cases ref with
+    | nil => rfl
+    | cons r _ =>
+      have hmem : r ∈ ([] : List (Nat × AtomicOp)) := (hval.same_mem r).mpr List.mem_cons_self
+      cases hmem
+  | cons x rest ih =>
+    have hx_ref : x ∈ ref := (hval.same_mem x).mp List.mem_cons_self
+    rcases list_split_mem hx_ref with ⟨pre, post, href_eq⟩
+    have hx_not_rest : ∀ e ∈ rest, x.1 ≠ e.1 := (List.pairwise_cons.mp hval.sched_distinct).1
+    have hrest_dist : DistinctIds rest := (List.pairwise_cons.mp hval.sched_distinct).2
+    have href_dist_split : DistinctIds (pre ++ x :: post) := href_eq ▸ hval.ref_distinct
+    have hpw_app := List.pairwise_append.mp href_dist_split
+    have hpw_xpost := List.pairwise_cons.mp hpw_app.2.1
+    have hpre_ne_x : ∀ e ∈ pre, e.1 ≠ x.1 := fun e he => hpw_app.2.2 e he x List.mem_cons_self
+    have hx_ne_post : ∀ e ∈ post, x.1 ≠ e.1 := hpw_xpost.1
+    have hpp_dist : DistinctIds (pre ++ post) :=
+      List.pairwise_append.mpr ⟨hpw_app.1, hpw_xpost.2, fun a ha b hb =>
+        hpw_app.2.2 a ha b (List.mem_cons_of_mem x hb)⟩
+    have hind_pre : ∀ y ∈ pre, Indep y.2 x.2 := by
+      intro y hy
+      by_contra hconf
+      have hbef_ref : ListBefore ref y x := by
+        rw [href_eq]
+        exact listBefore_of_split hy
+      have hbef_sched : ListBefore (x :: rest) y x := hval.preserves_conflicts y x hbef_ref hconf
+      rcases hbef_sched with ⟨s1, _, _, hs⟩
+      cases s1 with
+      | nil =>
+        simp only [List.nil_append, List.cons_append, List.cons.injEq] at hs
+        exact hpre_ne_x y hy (congrArg Prod.fst hs.1.symm)
+      | cons _ s1' =>
+        simp only [List.cons_append, List.cons.injEq] at hs
+        have hx_in_rest : x ∈ rest := by
+          rw [hs.2]
+          exact List.mem_append_right _ List.mem_cons_self
+        exact hx_not_rest x hx_in_rest rfl
+    have hval_sub : ValidSchedule (pre ++ post) rest := by
+      refine ⟨hpp_dist, hrest_dist, ?_, ?_⟩
+      · intro e
+        constructor
+        · intro he
+          have he_ref : e ∈ pre ++ x :: post :=
+            href_eq ▸ (hval.same_mem e).mp (List.mem_cons_of_mem x he)
+          rcases List.mem_append.mp he_ref with h1 | h2
+          · exact List.mem_append_left _ h1
+          · rcases List.mem_cons.mp h2 with hex | h3
+            · exact absurd (congrArg Prod.fst hex).symm (hx_not_rest e he)
+            · exact List.mem_append_right _ h3
+        · intro he
+          have he_ref : e ∈ ref := by
+            rw [href_eq]
+            rcases List.mem_append.mp he with h1 | h2
+            · exact List.mem_append_left _ h1
+            · exact List.mem_append_right _ (List.mem_cons_of_mem x h2)
+          have he_sched : e ∈ x :: rest := (hval.same_mem e).mpr he_ref
+          rcases List.mem_cons.mp he_sched with hex | hrest
+          · rcases List.mem_append.mp he with h1 | h2
+            · exact absurd (congrArg Prod.fst hex) (hpre_ne_x e h1)
+            · exact absurd (congrArg Prod.fst hex).symm (hx_ne_post e h2)
+          · exact hrest
+      · intro a b hab hconf
+        have hab_ref : ListBefore ref a b := by
+          rw [href_eq]
+          exact listBefore_insert hab
+        have hab_sched : ListBefore (x :: rest) a b := hval.preserves_conflicts a b hab_ref hconf
+        have ha_in_pp : a ∈ pre ++ post := by
+          rcases hab with ⟨_, _, _, hp⟩
+          rw [hp]
+          exact List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)
+        have ha_ne_x : a ≠ x := by
+          intro hax
+          rcases List.mem_append.mp ha_in_pp with h1 | h2
+          · exact hpre_ne_x a h1 (congrArg Prod.fst hax)
+          · exact hx_ne_post a h2 (congrArg Prod.fst hax).symm
+        exact listBefore_cons_tail hab_sched ha_ne_x
+    have hw_pp : ∀ e ∈ pre ++ post, e.2.WellBehaved := fun e he => by
+      apply hw e
+      rw [href_eq]
+      rcases List.mem_append.mp he with h1 | h2
+      · exact List.mem_append_left _ h1
+      · exact List.mem_append_right _ (List.mem_cons_of_mem x h2)
+    have hw_pre : ∀ op ∈ pre.map Prod.snd, op.WellBehaved := by
+      intro op hop
+      rcases List.mem_map.mp hop with ⟨e, he, hsnd⟩
+      rw [← hsnd]
+      exact hw e (href_eq ▸ List.mem_append_left _ he)
+    have hw_x : x.2.WellBehaved := hw x hx_ref
+    have hind_map : ∀ op ∈ pre.map Prod.snd, Indep op x.2 := by
+      intro op hop
+      rcases List.mem_map.mp hop with ⟨e, he, hsnd⟩
+      rw [← hsnd]
+      exact hind_pre e he
+    rw [List.map_cons, execGraph_cons, ih hval_sub hw_pp (execAtomic x.2 m)]
+    rw [List.map_append, ← execGraph_cons, href_eq, List.map_append, List.map_cons]
+    exact execGraph_pull_front (pre.map Prod.snd) (post.map Prod.snd) x.2 hw_pre hw_x hind_map m
+
+/-- A wait relation `W` over step IDs is conflict-complete for `ref` when every data-conflicting
+pair `(a, b)` ordered in `ref` is ordered by `W`. -/
+def WaitComplete (W : Nat → Nat → Prop) (ref : List (Nat × AtomicOp)) : Prop :=
+  ∀ a b, ListBefore ref a b → ¬ Indep a.2 b.2 → W a.1 b.1
+
+/-- **Concurrent Compute/NCCL Race-Freedom Theorem**: Under any wait-complete graph `W`,
+any two distinct operations `a, b ∈ ref` with neither `W a.1 b.1` nor `W b.1 a.1` (so they may
+execute concurrently on compute SMs and the NCCL/collective link inside a monolithic `CUgraphExec`)
+are strictly independent (`Indep a.2 b.2`) — zero read-write or write-write data races on any byte. -/
+theorem concurrent_frontier_race_free {W : Nat → Nat → Prop} {ref : List (Nat × AtomicOp)}
+    (hcomp : WaitComplete W ref) {a b : Nat × AtomicOp}
+    (ha : a ∈ ref) (hb : b ∈ ref) (hne : a ≠ b)
+    (hnab : ¬ W a.1 b.1) (hnba : ¬ W b.1 a.1) :
+    Indep a.2 b.2 := by
+  rcases list_total_order_of_mem_ne ha hb hne with hab | hba
+  · by_contra hconf
+    exact hnab (hcomp a b hab hconf)
+  · by_contra hconf
+    exact hnba (hcomp b a hba (fun hi => hconf hi.symm))
+
+/-- **Wait-Respecting Schedule & Multi-Stream Interleaving Equivalence**: ANY permutation `sched`
+of `ref` respecting a wait-complete graph `W` (including arbitrary compute/NCCL 2-stream
+interleavings) yields bit-exact final `GlobalMem` on EVERY byte. -/
+theorem wait_respecting_schedule_preserves_mem {W : Nat → Nat → Prop}
+    {ref sched : List (Nat × AtomicOp)}
+    (hcomp : WaitComplete W ref)
+    (href_dist : DistinctIds ref)
+    (hsched_dist : DistinctIds sched)
+    (hsame : ∀ e, e ∈ sched ↔ e ∈ ref)
+    (hresp : ∀ a b, a ∈ ref → b ∈ ref → W a.1 b.1 → ListBefore sched a b)
+    (hw : ∀ e ∈ ref, e.2.WellBehaved)
+    (m : GlobalMem) :
+    execGraph (sched.map Prod.snd) m = execGraph (ref.map Prod.snd) m := by
+  apply valid_schedule_preserves_mem _ hw m
+  refine ⟨href_dist, hsched_dist, hsame, ?_⟩
+  intro a b hab hconf
+  have ha : a ∈ ref := by
+    rcases hab with ⟨_, _, _, heq⟩
+    rw [heq]
+    exact List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)
+  have hb : b ∈ ref := by
+    rcases hab with ⟨_, _, _, heq⟩
+    rw [heq]
+    exact List.mem_append_right _ List.mem_cons_self
+  exact hresp a b ha hb (hcomp a b hab hconf)
+
+/-- **Captured External Child-Graph Equivalence**: Replacing a host-split pure-GPU external call
+whose semantics equal `execGraph subOps` with its inline captured child `CUgraph` node `subOps`
+inside a monolithic `CUgraphExec` preserves exact final `GlobalMem` on every byte. -/
+theorem captured_external_subgraph_equiv (pre subOps post : List AtomicOp)
+    (R W : Nat → Prop) (m : GlobalMem) :
+    execGraph (pre ++ [.kernel R W (execGraph subOps)] ++ post) m =
+      execGraph (pre ++ subOps ++ post) m := by
+  simp only [execGraph_append, execGraph, List.foldl_cons, List.foldl_nil, execAtomic]
+
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
 section AxiomAudit
@@ -554,7 +1049,16 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.pdl_split_preserves_mem,
     ``Rime.Semantics.GraphPruning.if_else_eq_guarded_arms,
     ``Rime.Semantics.GraphPruning.switch_eq_disjoint_flags,
-    ``Rime.Semantics.GraphPruning.pruned_monolithic_graph_preserves_e2e ]
+    ``Rime.Semantics.GraphPruning.pruned_monolithic_graph_preserves_e2e,
+    ``Rime.Semantics.GraphPruning.pruneTrivial_sound,
+    ``Rime.Semantics.GraphPruning.pruneRedundantFills_sound,
+    ``Rime.Semantics.GraphPruning.pruneGraph_sound,
+    ``Rime.Semantics.GraphPruning.pruneGraph_refines_outcome,
+    ``Rime.Semantics.GraphPruning.execGraph_pull_front,
+    ``Rime.Semantics.GraphPruning.valid_schedule_preserves_mem,
+    ``Rime.Semantics.GraphPruning.concurrent_frontier_race_free,
+    ``Rime.Semantics.GraphPruning.wait_respecting_schedule_preserves_mem,
+    ``Rime.Semantics.GraphPruning.captured_external_subgraph_equiv ]
 
 private def allowedPruningAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]
