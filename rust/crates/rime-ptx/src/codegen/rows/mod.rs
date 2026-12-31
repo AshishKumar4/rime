@@ -11352,6 +11352,24 @@ mod tests {
             ..seam_base
         })
         .unwrap();
+        let k_stream_64_2048 = emit_row_norm_bwd_ptx(seam_base).unwrap();
+        assert_ne!(
+            k_sreg.module.kernels[0].name,
+            k_stream_64_2048.module.kernels[0].name,
+            "64t hint=512 (single_reg) vs 64t hint=2048 (streaming) must have distinct entry symbols"
+        );
+        let k_fwd_64_512 = emit_row_norm_fwd_ptx(RowNormSpec {
+            threads_per_block: 64,
+            row_width_hint: 512,
+            ..seam_base
+        })
+        .unwrap();
+        let k_fwd_64_2048 = emit_row_norm_fwd_ptx(seam_base).unwrap();
+        assert_ne!(
+            k_fwd_64_512.module.kernels[0].name,
+            k_fwd_64_2048.module.kernels[0].name,
+            "64t fwd hint=512 (single_reg) vs 64t fwd hint=2048 (staged) must have distinct entry symbols"
+        );
         let x: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.07 - 0.5).sin()).collect();
         let dy: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.11 + 0.2).cos()).collect();
         let ds: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.05).sin() * 0.3).collect();

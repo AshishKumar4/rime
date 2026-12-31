@@ -603,6 +603,8 @@ fn norm_kernel_name(
     spec: RowNormSpec,
     ops: RowNormOperands<'_>,
     backward: bool,
+    plan: RowLaunchPlan,
+    single_reg_eligible: bool,
     warp_per_row_warps: Option<u32>,
 ) -> String {
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -642,8 +644,15 @@ fn norm_kernel_name(
         ext.push_str("_nodx");
     }
     if let Some(warps) = warp_per_row_warps {
-        ext.push_str(&format!("_wpr{warps}"));
+        ext.push_str(&format!("_wpr{warps}c{}", spec.row_width_hint));
     }
+    ext.push_str(&format!(
+        "_t{}_m{}_sm{}_sr{}",
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        plan.total_smem_bytes,
+        u8::from(single_reg_eligible),
+    ));
     ext.push_str(&hooks_symbol_tag(ops.epilogue_hook, ops.cotangent_hook, &[]));
     let spec_key = format!(
         "rime_rows_{}_{}_{}_{}_{}_{}_{}_{}_w{}_b{}_p{}_ig{}_off{}_ac{}_ir{}_wf{}_ds{}{}{}_{}",
@@ -880,6 +889,8 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         spec,
         ops,
         false,
+        plan,
+        fwd.single_reg_eligible,
         warp_per_row.then_some(plan.warps_per_block),
     );
     let io_bytes = spec.io_dtype.element_bytes();
@@ -2133,6 +2144,8 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         spec,
         ops,
         true,
+        bwd_plan,
+        can_single_reg,
         wpr_bwd_multi.then_some(bwd_plan.warps_per_block),
     );
     let io_bytes = spec.io_dtype.element_bytes();
