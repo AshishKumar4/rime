@@ -93,6 +93,22 @@ impl HopperTmaEpilogue {
         let (batch_sz, _) = self.batch_plan();
         self.subtiles.div_ceil(batch_sz)
     }
+
+    /// Strictly smaller buffer counts legally realizable by [`hopper_epilogue_tma_box`] /
+    /// [`hopper_epilogue_tma_box_expanded`] for a multi-subtile epilogue: `1` only for
+    /// double-buffered (`banks == 2`, `bufs < subtiles`) epilogues, followed by even
+    /// double-buffered counts `2, 4, ... < bufs`. Single-shot 2-subtile (`subtiles == 2, bufs == 2`)
+    /// and 1-subtile (`subtiles <= 1`) boxes yield empty so mandatory single-shot/cross-tile boxes
+    /// retain exact `smem_bytes`.
+    pub(crate) fn smaller_legal_bufs(self) -> impl Iterator<Item = u32> {
+        let (_, banks) = self.batch_plan();
+        let include_one = self.subtiles > 1 && banks == 2;
+        let even_end = if self.subtiles > 1 { self.bufs } else { 0 };
+        include_one
+            .then_some(1u32)
+            .into_iter()
+            .chain((2..even_end).step_by(2))
+    }
 }
 
 /// Expands Hopper dense TMA epilogue staging `bufs` into already-free occupancy-preserving

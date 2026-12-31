@@ -7823,7 +7823,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             debug_assert!(uses_tma, "block-scaled TGMM requires TMA");
             emit_tgmm_smem_mask_k_bounds(
                 &mut body,
-                Some(&mut aux_cold_mask),
+                &mut aux_cold_mask,
                 req.dtype,
                 plan.swizzle,
                 tile_k,
@@ -7831,8 +7831,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 local_n,
                 a_bytes,
                 64,
-                cta_group,
-                false,
                 "%r_sbase",
                 "%r_t",
                 "%r_gstart",

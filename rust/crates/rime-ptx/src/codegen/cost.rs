@@ -4218,13 +4218,13 @@ fn gemm_launch_geometry_slices(
         req, plan, facts, (reads, read_hooks), (b_kn, residual_slices), drain, [programs, resident],
     )?;
     // On Hopper dense `Whole` TMA launches at `resident == 1`, `hopper_epilogue_tma_box_expanded`
-    // (`epilogue.rs:848-861`) expands multi-subtile (`ep.subtiles > 1`) epilogue staging beyond
-    // smaller legal buffer counts `b < ep.bufs`. When a smaller legal buffer count `b ∈ 1..ep.bufs`
+    // (`epilogue.rs:848-861`) expands multi-subtile epilogue staging across legal buffer counts
+    // (`HopperTmaEpilogue::smaller_legal_bufs`). When a strictly smaller realizable buffer count
     // and `plan.smem_bytes` (each plus `reserved_smem_per_cta`) land in the exact same hardware
     // SMEM carveout (`sm_allocated_smem_bytes`), those extra buffers cost zero occupancy and zero
-    // L1 SRAM — score the smallest same-carveout buffer baseline as `shared_bytes_cta`, while
-    // retaining exact `plan.smem_bytes` for `ep.subtiles == 1`, cross-carveout expansion, and
-    // `drain.is_pair()` (`Launch::Sums` scratch).
+    // L1 SRAM — score that smallest same-carveout legal baseline as `shared_bytes_cta`, while
+    // retaining exact `plan.smem_bytes` for single-subtile, 2-subtile single-shot, cross-carveout
+    // expansion, and `drain.is_pair()` (`Launch::Sums` scratch).
     let feature_smem = if !drain.is_pair()
         && req.kind.is_dense()
         && resident == 1
@@ -4232,7 +4232,6 @@ fn gemm_launch_geometry_slices(
         && (plan.uses_tma || plan.b_uses_tma)
         && let Some(ep) =
             crate::codegen::gemm::persistent::hopper_smem_epilogue(*req, *plan, plan.exec_family())
-        && ep.subtiles > 1
         && let Some(unified_sram) = sm_unified_sram_bytes(facts.target_sm)
     {
         let reserved = u64::from(facts.reserved_smem_per_cta);
@@ -4242,7 +4241,7 @@ fn gemm_launch_geometry_slices(
             unified_sram,
         );
         let bank_bytes = plan.warpgroups.saturating_mul(ep.sub_bytes);
-        (1..ep.bufs)
+        ep.smaller_legal_bufs()
             .map(|b| ep.base_offset.saturating_add(bank_bytes.saturating_mul(b)))
             .find(|&smem| {
                 smem < plan.smem_bytes
@@ -18919,28 +18918,44 @@ mod tests {
                 );
             }
         }
-        // When extra Hopper TMA epilogue buffers cross a hardware SMEM carveout boundary
-        // (e.g. `128x192x64 st=4` 2-WG: 177 KiB one-bank in 196 KiB carveout vs 209 KiB 3-buf
-        // in 228 KiB carveout), staging is NOT free and `shared_bytes_cta` retains `smem_bytes`.
-        let req_192 = GemmPlanRequest {
-            persistent: true,
-            requested_tile_m: 128,
-            requested_tile_n: 192,
-            requested_tile_k: 64,
-            requested_stages: 4,
-            ..request(4096, 4096, 4096)
+        // Verify exact carveout-boundary and realizable-buffer-count rules on 1-CTA Hopper tiles:
+        // - `128x192x64 st=4` (`b=1,2` in 196 KiB vs `b=3` = 209 KiB in 228 KiB): retains `smem_bytes`.
+        // - `128x160x64 st=4` (145 KiB ring, 8 KiB/buf, full `b=5` = 185 KiB in 196 KiB): skips
+        //   unrealizable odd `b=3` (169 KiB) and scores legal `b=4` (177 KiB).
+        let plan_h100_1cta = |tn: u32| {
+            let r = GemmPlanRequest {
+                persistent: true,
+                requested_tile_m: 128,
+                requested_tile_n: tn,
+                requested_tile_k: 64,
+                requested_stages: 4,
+                ..request(4096, 4096, 4096)
+            };
+            let (p, _) = derive_gemm_plan_for_destination(
+                r, h100, (true, 1), GemmReads::NONE, DenseDestination::WHOLE, 1,
+            )
+            .unwrap();
+            (r, p)
         };
-        let (p192, _) = derive_gemm_plan_for_destination(
-            req_192, h100, (true, 1), GemmReads::NONE, DenseDestination::WHOLE, 1,
-        )
-        .unwrap();
+        let (req_192, p192) = plan_h100_1cta(192);
         assert_eq!(
             capture_whole_smem(&req_192, &p192),
             Some(u64::from(p192.smem_bytes)),
             "128x192x64 st=4 stepping up hardware carveout (196->228 KiB) must retain exact smem_bytes",
         );
+        let (req_160, p160) = plan_h100_1cta(160);
+        let ep160 = crate::codegen::gemm::persistent::hopper_smem_epilogue(
+            req_160, p160, NvidiaIsaFamily::HopperWgmmaTma,
+        )
+        .unwrap();
+        assert_eq!(
+            capture_whole_smem(&req_160, &p160),
+            Some(u64::from(ep160.base_offset + 4 * p160.warpgroups * ep160.sub_bytes)),
+            "128x160x64 st=4 must score legal b=4 (177 KiB), skipping unrealizable odd b=3",
+        );
         // On 1-wave H100 `1024x2048x512 nk`, `256x160 st=5` (104 CTAs; b=2 already in 228 KiB
-        // carveout, expanded to b=5 inside 228 KiB) must retain its lead over 64-CTA `256x256`.
+        // carveout, expanded to b=5 inside 228 KiB) must retain its lead over `256x128x128 st=3`
+        // (single-shot 2-subtile box) and 64-CTA `256x256`.
         let req_1k_nk = GemmPlanRequest {
             output_dtype: GemmOutputDType::Bf16,
             persistent: true,
@@ -18953,7 +18968,7 @@ mod tests {
         assert_eq!(
             (p_1k_nk.tile_m, p_1k_nk.tile_n, p_1k_nk.stages),
             (256, 160, 5),
-            "H100 1024x2048x512 nk must retain 104-CTA 256x160 st=5 over 64-CTA 256x256: {p_1k_nk:?}",
+            "H100 1024x2048x512 nk must retain 104-CTA 256x160 st=5 over 256x128x128 st=3: {p_1k_nk:?}",
         );
     }
 }

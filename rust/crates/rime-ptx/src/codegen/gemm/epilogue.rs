@@ -948,18 +948,15 @@ pub fn derive_gemm_plan_for_destination(
     Ok((plan, b_kn_swz))
 }
 
-/// Masks out-of-group token elements (`t < gstart || t >= gend`) to zero in SMEM for BOTH A and B
-/// operands of a straddling block-scaled `tgmm` tile, using exact CuTe `Swizzle<B,4,3>` addressing
-/// on TMA tiles or core-matrix `(LBO=128, SBO=8*row_bytes)` addressing on non-TMA tiles.
-///
-/// Fast-path skips interior tiles (`t >= gstart && t + tile_k <= gend`) in 5 instructions with
-/// zero SMEM traffic. On straddling tiles, ends with `fence.proxy.async.shared::cta` + CTA/cluster
-/// barrier so `tcgen05.mma` observes the masked zeros before multiplying (preventing neighbor
-/// Inf/NaN × 0 -> NaN).
+/// Zeroes out-of-group token elements `[t, t + tile_k) \ [gstart, gend)` inside a staged TMA TGMM
+/// tile (`A` + `B`, preventing neighbor Inf/NaN × 0 -> NaN) using an outlined cold block
+/// (`cold_body`), leaving only the 5-instruction fast-path guard inline inside `L_AUX_K` and
+/// unifying 16B-aligned (`st.shared.u64 0 × 2`) and unaligned byte/nibble masking into one loop
+/// per plane so tight 64-reg kernels avoid duplicate-loop code bloat.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body: &mut Vec<String>,
-    mut cold_body: Option<&mut Vec<String>>,
+    cold_body: &mut Vec<String>,
     dtype: MmaDType,
     swizzle: SwizzleMode,
     tile_k: u32,
@@ -967,8 +964,6 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     local_n: u32,
     a_bytes: u32,
     threads: u32,
-    cta_group: u32,
-    emit_sync: bool,
     sbase: &str,
     t_reg: &str,
     gstart_reg: &str,
@@ -983,171 +978,129 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push(format!("add.u32 %r_tmp, {t_reg}, {tile_k};"));
     body.push(format!("setp.gt.u32 %p_r_in, %r_tmp, {gend_reg};"));
     body.push("or.pred %p_k_in, %p_k_in, %p_r_in;".into());
-    let outlined = cold_body.is_some();
-    if outlined {
-        body.push(format!("@%p_k_in bra L_KMASK_COLD_{tag};"));
-        body.push(format!("L_KMASK_DONE_{tag}:"));
-    } else {
-        body.push(format!("@!%p_k_in bra L_KMASK_DONE_{tag};"));
+    body.push(format!("@%p_k_in bra L_KMASK_COLD_{tag};"));
+    body.push(format!("L_KMASK_DONE_{tag}:"));
+
+    cold_body.push(format!("L_KMASK_COLD_{tag}:"));
+
+    let row_pow2 = row_bytes >= 16 && row_bytes.is_power_of_two();
+    let atom_pow2 = atom_bytes >= 16 && atom_bytes.is_power_of_two();
+    let vec_ok = row_pow2 && atom_pow2;
+    if vec_ok {
+        let align_mask: u32 = if is_fp4 { 31 } else { 15 };
+        cold_body.push(format!("or.b32 %r_tmp, {t_reg}, {gstart_reg};"));
+        cold_body.push(format!("or.b32 %r_tmp, %r_tmp, {gend_reg};"));
+        cold_body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
+        cold_body.push("setp.eq.u32 %p_mz, %r_tmp, 0;".into());
+        cold_body.push("selp.u32 %r_mza, 16, 1, %p_mz;".into());
+        cold_body.push(format!("selp.u32 %r_mzero, {}, {threads}, %p_mz;", threads * 16));
     }
-    let out: &mut Vec<String> = match cold_body.as_deref_mut() {
-        Some(cold) => {
-            cold.push(format!("L_KMASK_COLD_{tag}:"));
-            cold
-        }
-        None => body,
-    };
 
-    let emit_masked_dst_addr = |body: &mut Vec<String>, rows: u32, base_off: u32, pow2_atom: bool| {
-        if atom_bytes < row_bytes {
-            if pow2_atom {
-                let atom_sh = atom_bytes.trailing_zeros();
-                let atom_mk = atom_bytes - 1;
-                body.push(format!("shr.u32 %r_soff, %r_lc, {atom_sh};"));
-                body.push(format!("and.b32 %r_tmp, %r_lc, {atom_mk};"));
-            } else {
-                body.push(format!("div.u32 %r_soff, %r_lc, {atom_bytes};"));
-                body.push(format!("rem.u32 %r_tmp, %r_lc, {atom_bytes};"));
-            }
-            body.push(format!("mul.lo.u32 %r_dst, %r_soff, {};", rows * atom_bytes));
-            body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_dst;"));
-            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
-        } else {
-            body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_lc;"));
-        }
-        if base_off > 0 {
-            body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
-        }
-        body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
-        emit_tma_swizzle(body, "%r_dst", "%r_tmp", swizzle);
-    };
-
-    // Fast 16B-vectorized shift path when `t`, `gstart`, and `gend` are 16B-element aligned
-    // (16 elements for FP8, 32 elements for FP4 — all standard MXFP8/NVFP4 block boundaries).
-    // When `atom_bytes == row_bytes` and B directly follows A (`a_bytes == local_m * row_bytes`),
-    // A and B form one contiguous `(local_m + local_n)`-row plane so one loop handles both.
     let contiguous_ab = atom_bytes == row_bytes && a_bytes == local_m.saturating_mul(row_bytes);
     let planes: &[(&str, u32, u32)] = if contiguous_ab {
         &[("AB", local_m + local_n, 0u32)]
     } else {
         &[("A", local_m, 0u32), ("B", local_n, a_bytes)]
     };
-    let vec_ok = row_bytes >= 16
-        && row_bytes.is_power_of_two()
-        && atom_bytes >= 16
-        && atom_bytes.is_power_of_two();
-    if vec_ok {
-        let align_mask: u32 = if is_fp4 { 31 } else { 15 };
-        out.push(format!("or.b32 %r_tmp, {t_reg}, {gstart_reg};"));
-        out.push(format!("or.b32 %r_tmp, %r_tmp, {gend_reg};"));
-        out.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
-        out.push("setp.ne.u32 %p_v, %r_tmp, 0;".into());
-        out.push(format!("@%p_v bra L_KM_SCALAR_{tag};"));
-        let cpr = row_bytes / 16;
-        let cpr_sh = cpr.trailing_zeros();
-        let cpr_mk = cpr - 1;
-        for &(pfx, rows, base_off) in planes {
-            let total_chunks = rows * cpr;
-            out.push("mov.u32 %r_el, %r_tid;".into());
-            out.push(format!("L_KMV_{tag}_{pfx}:"));
-            out.push(".pragma \"nounroll\";".into());
-            out.push(format!("setp.ge.u32 %p_v, %r_el, {total_chunks};"));
-            out.push(format!("@%p_v bra L_KMVE_{tag}_{pfx};"));
-            out.push(format!("shr.u32 %r_lr, %r_el, {cpr_sh};"));
-            out.push(format!("and.b32 %r_lc, %r_el, {cpr_mk};"));
-            out.push("shl.b32 %r_lc, %r_lc, 4;".into());
-            if is_fp4 {
-                out.push("shl.b32 %r_gt, %r_lc, 1;".into());
-                out.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
-            } else {
-                out.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
-            }
-            out.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
-            out.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
-            out.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            out.push(format!("@%p_r_in bra L_KMVN_{tag}_{pfx};"));
-            emit_masked_dst_addr(out, rows, base_off, true);
-            // Pair two 8B immediate-zero stores instead of `st.shared.v4.u32` so the cold boundary
-            // loop avoids pinning a 4-register aligned GPR quad inside tight 64-reg kernels.
-            out.push("st.shared.u64 [%r_dst], 0;".into());
-            out.push("st.shared.u64 [%r_dst + 8], 0;".into());
-            out.push(format!("L_KMVN_{tag}_{pfx}:"));
-            out.push(format!("add.u32 %r_el, %r_el, {threads};"));
-            out.push(format!("bra L_KMV_{tag}_{pfx};"));
-            out.push(format!("L_KMVE_{tag}_{pfx}:"));
-        }
-        out.push(format!("bra L_KM_SYNC_{tag};"));
-        out.push(format!("L_KM_SCALAR_{tag}:"));
-    }
 
     for &(pfx, rows, base_off) in planes {
         let total_bytes = rows * row_bytes;
-        out.push("mov.u32 %r_el, %r_tid;".into());
-        out.push(format!("L_KM_{tag}_{pfx}:"));
-        out.push(".pragma \"nounroll\";".into());
-        out.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
-        out.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
-        out.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));
-        out.push(format!("rem.u32 %r_lc, %r_el, {row_bytes};"));
+        if vec_ok {
+            cold_body.push("mul.lo.u32 %r_el, %r_tid, %r_mza;".into());
+        } else {
+            cold_body.push("mov.u32 %r_el, %r_tid;".into());
+        }
+        cold_body.push(format!("L_KM_{tag}_{pfx}:"));
+        cold_body.push(".pragma \"nounroll\";".into());
+        cold_body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
+        cold_body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
+        if row_pow2 {
+            cold_body.push(format!("shr.u32 %r_lr, %r_el, {};", row_bytes.trailing_zeros()));
+            cold_body.push(format!("and.b32 %r_lc, %r_el, {};", row_bytes - 1));
+        } else {
+            cold_body.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));
+            cold_body.push(format!("rem.u32 %r_lc, %r_el, {row_bytes};"));
+        }
         if is_fp4 {
-            out.push("shl.b32 %r_gt, %r_lc, 1;".into());
-            out.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
+            cold_body.push("shl.b32 %r_gt, %r_lc, 1;".into());
+            cold_body.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
             // `even_ok` in `%p_r_in`, `odd_ok` in `%p_k_in`.
-            out.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
-            out.push(format!("setp.lt.u32 %p_v, %r_gt, {gend_reg};"));
-            out.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
-            out.push("add.u32 %r_tmp, %r_gt, 1;".into());
-            out.push(format!("setp.ge.u32 %p_k_in, %r_tmp, {gstart_reg};"));
-            out.push(format!("setp.lt.u32 %p_v, %r_tmp, {gend_reg};"));
-            out.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
-            out.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
-            out.push(format!("@%p_v bra L_KMN_{tag}_{pfx};"));
+            cold_body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            cold_body.push(format!("setp.lt.u32 %p_v, %r_gt, {gend_reg};"));
+            cold_body.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
+            if vec_ok {
+                cold_body.push(format!("@%p_mz bra L_KM_F4V_{tag}_{pfx};"));
+            }
+            cold_body.push("add.u32 %r_tmp, %r_gt, 1;".into());
+            cold_body.push(format!("setp.ge.u32 %p_k_in, %r_tmp, {gstart_reg};"));
+            cold_body.push(format!("setp.lt.u32 %p_v, %r_tmp, {gend_reg};"));
+            cold_body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
+            cold_body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
+            cold_body.push(format!("@%p_v bra L_KMN_{tag}_{pfx};"));
+            if vec_ok {
+                cold_body.push(format!("bra L_KM_ADR_{tag}_{pfx};"));
+                cold_body.push(format!("L_KM_F4V_{tag}_{pfx}:"));
+                cold_body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
+                cold_body.push(format!("L_KM_ADR_{tag}_{pfx}:"));
+            }
         } else {
-            out.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
-            out.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
-            out.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
-            out.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            out.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
+            cold_body.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
+            cold_body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            cold_body.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
+            cold_body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            cold_body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
         }
 
-        emit_masked_dst_addr(out, rows, base_off, false);
+        if atom_bytes < row_bytes {
+            if atom_pow2 {
+                cold_body.push(format!("shr.u32 %r_soff, %r_lc, {};", atom_bytes.trailing_zeros()));
+                cold_body.push(format!("and.b32 %r_tmp, %r_lc, {};", atom_bytes - 1));
+            } else {
+                cold_body.push(format!("div.u32 %r_soff, %r_lc, {atom_bytes};"));
+                cold_body.push(format!("rem.u32 %r_tmp, %r_lc, {atom_bytes};"));
+            }
+            cold_body.push(format!("mul.lo.u32 %r_dst, %r_soff, {};", rows * atom_bytes));
+            cold_body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_dst;"));
+            cold_body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+        } else {
+            cold_body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_lc;"));
+        }
+        if base_off > 0 {
+            cold_body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
+        }
+        cold_body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+        emit_tma_swizzle(cold_body, "%r_dst", "%r_tmp", swizzle);
 
+        if vec_ok {
+            cold_body.push(format!("@!%p_mz bra L_KM_SC_{tag}_{pfx};"));
+            cold_body.push("st.shared.u64 [%r_dst], 0;".into());
+            cold_body.push("st.shared.u64 [%r_dst + 8], 0;".into());
+            cold_body.push(format!("bra L_KMN_{tag}_{pfx};"));
+            cold_body.push(format!("L_KM_SC_{tag}_{pfx}:"));
+        }
         if is_fp4 {
-            out.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
-            out.push("mov.u32 %r_val, 0;".into());
-            out.push(format!("@!%p_v bra L_KMS_{tag}_{pfx};"));
-            out.push("ld.shared.u8 %r_val, [%r_dst];".into());
-            out.push("selp.u32 %r_tmp, 0x0F, 0xF0, %p_r_in;".into());
-            out.push("and.b32 %r_val, %r_val, %r_tmp;".into());
-            out.push(format!("L_KMS_{tag}_{pfx}:"));
-            out.push("st.shared.u8 [%r_dst], %r_val;".into());
+            cold_body.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
+            cold_body.push("mov.u32 %r_val, 0;".into());
+            cold_body.push(format!("@!%p_v bra L_KMS_{tag}_{pfx};"));
+            cold_body.push("ld.shared.u8 %r_val, [%r_dst];".into());
+            cold_body.push("selp.u32 %r_tmp, 0x0F, 0xF0, %p_r_in;".into());
+            cold_body.push("and.b32 %r_val, %r_val, %r_tmp;".into());
+            cold_body.push(format!("L_KMS_{tag}_{pfx}:"));
+            cold_body.push("st.shared.u8 [%r_dst], %r_val;".into());
         } else {
-            out.push("st.shared.u8 [%r_dst], 0;".into());
+            cold_body.push("st.shared.u8 [%r_dst], 0;".into());
         }
-        out.push(format!("L_KMN_{tag}_{pfx}:"));
-        out.push(format!("add.u32 %r_el, %r_el, {threads};"));
-        out.push(format!("bra L_KM_{tag}_{pfx};"));
-        out.push(format!("L_KME_{tag}_{pfx}:"));
+        cold_body.push(format!("L_KMN_{tag}_{pfx}:"));
+        if vec_ok {
+            cold_body.push("add.u32 %r_el, %r_el, %r_mzero;".into());
+        } else {
+            cold_body.push(format!("add.u32 %r_el, %r_el, {threads};"));
+        }
+        cold_body.push(format!("bra L_KM_{tag}_{pfx};"));
+        cold_body.push(format!("L_KME_{tag}_{pfx}:"));
     }
 
-    if vec_ok {
-        out.push(format!("L_KM_SYNC_{tag}:"));
-    }
-
-    if emit_sync {
-        out.push("fence.proxy.async.shared::cta;".into());
-        if cta_group == 2 {
-            out.push("barrier.cluster.arrive.release.aligned;".into());
-            out.push("barrier.cluster.wait.acquire.aligned;".into());
-        } else {
-            out.push("bar.sync 0;".into());
-        }
-    }
-    if outlined {
-        out.push(format!("bra L_KMASK_DONE_{tag};"));
-    } else {
-        out.push(format!("L_KMASK_DONE_{tag}:"));
-    }
+    cold_body.push(format!("bra L_KMASK_DONE_{tag};"));
 }
 
 /// Cluster delivery mode for TMA bulk tensor loads (`cp.async.bulk.tensor`).
