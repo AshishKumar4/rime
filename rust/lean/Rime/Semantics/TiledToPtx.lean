@@ -2045,7 +2045,6 @@ theorem nodup_tileCoords2d (rows cols r0 s0 c0 s1 : Nat) :
         subst heq
         simp only [List.mem_filterMap, List.mem_range] at hp hq
         rcases hp with ⟨dc1, _, hp1⟩; rcases hq with ⟨dc2, _, hq1⟩
-        dsimp only at hp1 hq1
         split at hp1
         · split at hq1
           · simp only [Option.some.injEq] at hp1 hq1
@@ -2080,6 +2079,10 @@ theorem nodup_tileCoords1d (rows r0 s0 : Nat) : (tileCoords1d rows r0 s0).Nodup 
   dsimp only at h1 h2
   split at h1 <;> split at h2 <;> simp_all; omega
 
+private theorem getD_eq_getElem_local {α : Type _} (l : List α) (i : Nat) (d : α) (h : i < l.length) :
+    l.getD i d = l[i] := by
+  simp only [List.getD, List.getElem?_eq_getElem h, Option.getD_some]
+
 /-- Fold a list of `UInt64` values matching `sumRange ops (fun j => xs.getD j ops.zero) xs.length`. -/
 def foldSumU64 (ops : ValueOps UInt64) (xs : List UInt64) : UInt64 :=
   sumRange ops (fun j => xs.getD j ops.zero) xs.length
@@ -2093,6 +2096,42 @@ def foldRowReduceU64 (ops : ValueOps UInt64) (isMax : Bool) (xs : List UInt64) :
       (List.range n).foldl (fun acc j => ops.binary .max acc (xs.getD (j + 1) ops.zero)) (xs.getD 0 ops.zero)
   else
     foldSumU64 ops xs
+
+/-- Single-row task generator for 2D RMSNorm, shared by `lowerTiledToTasks` and `lowerRmsNorm_refines_ptx`. -/
+private def rmsNormRowTasks (ops : ValueOps UInt64) (layout : BufferLayout)
+    (srcBuf outBuf : BufferId) (weightView invView : Option BufferId)
+    (cols : Nat) (eps : UInt64) (r : Nat) : List LoweredTask :=
+  let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
+  let outTasks : List LoweredTask := (List.range cols).map fun c =>
+    match weightView with
+    | none =>
+      { reads := rowReads
+        compute := fun ws =>
+          let meanSq := ops.binary .div (sumRange ops (fun j =>
+            let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+          let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
+          ops.binary .mul (ws.getD c ops.zero) inv
+        writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
+    | some wb =>
+      { reads := elemAddr layout wb c :: rowReads
+        compute := fun ws =>
+          let w := ws.getD 0 ops.zero
+          let rowWs := ws.drop 1
+          let meanSq := ops.binary .div (sumRange ops (fun j =>
+            let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+          let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
+          ops.binary .mul (ops.binary .mul (rowWs.getD c ops.zero) inv) w
+        writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
+  let invTasks : List LoweredTask := match invView with
+    | none => []
+    | some ib =>
+      [{ reads := rowReads
+         compute := fun ws =>
+           let meanSq := ops.binary .div (sumRange ops (fun j =>
+             let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+           ops.unary .rsqrt (ops.binary .add meanSq eps)
+         writeAddr := elemAddr layout ib r }]
+  outTasks ++ invTasks
 
 /-- Concrete `TiledProg UInt64 -> List (List LoweredTask)` lowering for all 4 families
 (`elementwise2d`, `rowReduce`, `rmsNorm`, `gemm2d`), driven directly by `tp.gridRemap` and `tp.tileMaps`. -/
@@ -2126,38 +2165,7 @@ def lowerTiledToTasks (ops : ValueOps UInt64) (layout : BufferLayout) (tp : Tile
               compute := fun ws => foldRowReduceU64 ops true ws
               writeAddr := elemAddr layout outBuf r }
         | .rmsNorm weightView invView eps =>
-          rs.flatMap fun r =>
-            let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
-            let outTasks := (List.range cols).map fun c =>
-              match weightView with
-              | none =>
-                { reads := rowReads
-                  compute := fun ws =>
-                    let meanSq := ops.binary .div (sumRange ops (fun j =>
-                      let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                    let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
-                    ops.binary .mul (ws.getD c ops.zero) inv
-                  writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-              | some wb =>
-                { reads := elemAddr layout wb c :: rowReads
-                  compute := fun ws =>
-                    let w := ws.getD 0 ops.zero
-                    let rowWs := ws.drop 1
-                    let meanSq := ops.binary .div (sumRange ops (fun j =>
-                      let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                    let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
-                    ops.binary .mul (ops.binary .mul (rowWs.getD c ops.zero) inv) w
-                  writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-            let invTasks := match invView with
-              | none => []
-              | some ib =>
-                [{ reads := rowReads
-                   compute := fun ws =>
-                     let meanSq := ops.binary .div (sumRange ops (fun j =>
-                       let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                     ops.unary .rsqrt (ops.binary .add meanSq eps)
-                   writeAddr := elemAddr layout ib r }]
-            outTasks ++ invTasks
+          rs.flatMap (rmsNormRowTasks ops layout srcBuf outBuf weightView invView cols eps)
       | none => []
     | .gemm2d aBuf bBuf outBuf m n k _ _ tileK =>
       match tp.findTileMap outBuf with
@@ -2542,7 +2550,8 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
-  simp only [hex, ↓reduceIte, ctaCompute, tp, lowerElementwiseToTiled]
+  rw [if_pos hex]
+  simp only [ctaCompute, tp, lowerElementwiseToTiled]
   have hbij := (gridRemap_bijective remap (ceilDiv rows tileM) (ceilDiv cols tileN) 1).2
     (r / tileM) (c / tileN) 0 hlx hly Nat.zero_lt_one
   let raw := remap.inv (ceilDiv rows tileM) (ceilDiv cols tileN) 1 (r / tileM) (c / tileN) 0
@@ -2551,24 +2560,18 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
     { reads := collectHookReads layout primaryBuf sideBufs cols r c hook
       compute := fun ws => (evalHookStream ops hook ws).1
       writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-  have hts_in : (tileCoords2d rows cols ((r / tileM) * tileM) tileM ((c / tileN) * tileN) tileN).map
-      (fun (r', c') =>
-        { reads := collectHookReads layout primaryBuf sideBufs cols r' c' hook
-          compute := fun ws => (evalHookStream ops hook ws).1
-          writeAddr := elemAddr layout outBuf (ravel2 cols r' c') : LoweredTask }) ∈
-      lowerTiledToTasks ops layout tp := by
-    rw [htasks_eq, List.mem_map]
-    exact ⟨raw, hraw_in, by dsimp only; rw [hbij]⟩
-  have ht_in : t ∈ _ := by
-    rw [List.mem_map]
+  have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
+    rw [htasks_eq]
+    refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
+    dsimp only; rw [hbij, List.mem_map]
     refine ⟨(r, c), mem_tileCoords2d.mpr ?_, rfl⟩
     exact ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega,
            hclt, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩
-  have hdone := buildPtx_done_exact htasks_wf initG hout _ hts_in t ht_in
+  rcases hts_in with ⟨ts, hts, ht⟩
+  have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
   have hrav : ravel2 cols r c = idx := ravel2_unravel2
-  rw [← hrav]
-  change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
-  rw [hdone]
+  change UInt64.ofNat (readLeNat (globalMemOf m') (elemAddr layout outBuf idx) 8) = _
+  rw [show elemAddr layout outBuf idx = t.writeAddr from congrArg (elemAddr layout outBuf) hrav.symm, hdone]
   have hev_s := evalHookStream_eq_evalHook hlay ops initG primaryBuf sideBufs cols r c hook []
   simp only [List.append_nil] at hev_s
   exact congrArg Prod.fst hev_s
@@ -2608,7 +2611,7 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
     intro raw _
     dsimp only
     rw [htm_out]
-    cases isMax <;> simp only [↓reduceIte, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
+    cases isMax <;> simp only [Bool.false_eq_true, ↓reduceIte, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
       List.find?, beq_self_eq_true, GridAxis.coord]
   have htasks_wf : TasksWellFormed (lowerTiledToTasks ops layout tp) := by
     rw [htasks_eq]
@@ -2682,19 +2685,18 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
   have hws_get : ∀ j < cols, ws.getD j ops.zero = projectWordMem layout initG srcBuf (ravel2 cols r j) := by
     intro j hj
     have hj' : j < ws.length := by rw [hws_len]; exact hj
-    rw [List.getD_eq_getElem _ _ hj']
+    rw [getD_eq_getElem_local _ _ _ hj']
     simp [ws, rowReads, projectWordMem_eq_readU64 hlay]
   cases isMax with
   | false =>
     let t : LoweredTask := { reads := rowReads, compute := fun xs => foldRowReduceU64 ops false xs, writeAddr := elemAddr layout outBuf r }
-    have hts_in : (tileCoords1d rows ((r / tileM) * tileM) tileM).map
-        (fun r' => { reads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r' c)
-                     compute := fun xs => foldRowReduceU64 ops false xs
-                     writeAddr := elemAddr layout outBuf r' : LoweredTask }) ∈ lowerTiledToTasks ops layout tp := by
-      rw [htasks_eq, List.mem_map]
-      exact ⟨raw, hraw_in, by dsimp only; rw [hbij]⟩
-    have ht_in : t ∈ _ := List.mem_map.mpr ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
-    have hdone := buildPtx_done_exact htasks_wf initG hout _ hts_in t ht_in
+    have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
+      rw [htasks_eq]
+      refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
+      dsimp only; rw [hbij, List.mem_map]
+      exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
+    rcases hts_in with ⟨ts, hts, ht⟩
+    have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
     change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
     rw [hdone]
     simp only [t, tp, lowerRowReduceToTiled, ctaCompute, foldRowReduceU64, foldSumU64, rowReduce,
@@ -2702,14 +2704,13 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
     exact sumRange_congr_u64 ops fun j hj => by simpa [ravel2] using hws_get j hj
   | true =>
     let t : LoweredTask := { reads := rowReads, compute := fun xs => foldRowReduceU64 ops true xs, writeAddr := elemAddr layout outBuf r }
-    have hts_in : (tileCoords1d rows ((r / tileM) * tileM) tileM).map
-        (fun r' => { reads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r' c)
-                     compute := fun xs => foldRowReduceU64 ops true xs
-                     writeAddr := elemAddr layout outBuf r' : LoweredTask }) ∈ lowerTiledToTasks ops layout tp := by
-      rw [htasks_eq, List.mem_map]
-      exact ⟨raw, hraw_in, by dsimp only; rw [hbij]⟩
-    have ht_in : t ∈ _ := List.mem_map.mpr ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
-    have hdone := buildPtx_done_exact htasks_wf initG hout _ hts_in t ht_in
+    have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
+      rw [htasks_eq]
+      refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
+      dsimp only; rw [hbij, List.mem_map]
+      exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
+    rcases hts_in with ⟨ts, hts, ht⟩
+    have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
     change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
     rw [hdone]
     simp only [t, tp, lowerRowReduceToTiled, ctaCompute, foldRowReduceU64, rowReduce, ↓reduceIte, hws_len]
@@ -2763,38 +2764,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
   have htasks_eq : lowerTiledToTasks ops layout tp =
       (gridCoords (ceilDiv rows tileM) 1 1).map fun (raw : Nat × Nat × Nat) =>
         let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
-        (tileCoords1d rows (lg.1 * tileM) tileM).flatMap fun r =>
-          let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
-          let outTasks : List LoweredTask := (List.range cols).map fun c =>
-            match weightView with
-            | none =>
-              { reads := rowReads
-                compute := fun ws =>
-                  let meanSq := ops.binary .div (sumRange ops (fun j =>
-                    let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                  let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
-                  ops.binary .mul (ws.getD c ops.zero) inv
-                writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-            | some wb =>
-              { reads := elemAddr layout wb c :: rowReads
-                compute := fun ws =>
-                  let w := ws.getD 0 ops.zero
-                  let rowWs := ws.drop 1
-                  let meanSq := ops.binary .div (sumRange ops (fun j =>
-                    let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                  let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
-                  ops.binary .mul (ops.binary .mul (rowWs.getD c ops.zero) inv) w
-                writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-          let invTasks : List LoweredTask := match invView with
-            | none => []
-            | some ib =>
-              [{ reads := rowReads
-                 compute := fun ws =>
-                   let meanSq := ops.binary .div (sumRange ops (fun j =>
-                     let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                   ops.unary .rsqrt (ops.binary .add meanSq eps)
-                 writeAddr := elemAddr layout ib r }]
-          outTasks ++ invTasks := by
+        (tileCoords1d rows (lg.1 * tileM) tileM).flatMap
+          (rmsNormRowTasks ops layout srcBuf outBuf weightView invView cols eps) := by
     unfold lowerTiledToTasks
     rw [show tp.gridX = ceilDiv rows tileM from rfl,
         show tp.gridY = 1 from rfl,
@@ -2808,65 +2779,36 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
     simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
       beq_self_eq_true, GridAxis.coord]
   have hrow_tasks_info : ∀ (r : Nat) (hr : r < rows),
-      let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
-      let outTasks : List LoweredTask := (List.range cols).map fun c =>
-        match weightView with
-        | none =>
-          { reads := rowReads
-            compute := fun ws =>
-              let meanSq := ops.binary .div (sumRange ops (fun j =>
-                let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-              let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
-              ops.binary .mul (ws.getD c ops.zero) inv
-            writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-        | some wb =>
-          { reads := elemAddr layout wb c :: rowReads
-            compute := fun ws =>
-              let w := ws.getD 0 ops.zero
-              let rowWs := ws.drop 1
-              let meanSq := ops.binary .div (sumRange ops (fun j =>
-                let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-              let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
-              ops.binary .mul (ops.binary .mul (rowWs.getD c ops.zero) inv) w
-            writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-      let invTasks : List LoweredTask := match invView with
-        | none => []
-        | some ib =>
-          [{ reads := rowReads
-             compute := fun ws =>
-               let meanSq := ops.binary .div (sumRange ops (fun j =>
-                 let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-               ops.unary .rsqrt (ops.binary .add meanSq eps)
-             writeAddr := elemAddr layout ib r }]
-      (∀ t ∈ outTasks ++ invTasks,
+      (∀ t ∈ rmsNormRowTasks ops layout srcBuf outBuf weightView invView cols eps r,
         (∀ a ∈ t.reads,
           (∃ c < cols, a = elemAddr layout srcBuf (ravel2 cols r c)) ∨
           (∃ wb, weightView = some wb ∧ ∃ c < cols, a = elemAddr layout wb c)) ∧
         ((∃ c < cols, t.writeAddr = elemAddr layout outBuf (ravel2 cols r c)) ∨
          (∃ ib, invView = some ib ∧ t.writeAddr = elemAddr layout ib r))) := by
-    intro r _ rowReads outTasks invTasks t ht
+    intro r _ t ht
+    unfold rmsNormRowTasks at ht
     rcases List.mem_append.mp ht with h_out | h_inv
-    · simp only [outTasks, List.mem_map, List.mem_range] at h_out
+    · simp only [List.mem_map, List.mem_range] at h_out
       rcases h_out with ⟨c, hc_lt, rfl⟩
       cases hwb : weightView with
       | none =>
         refine ⟨fun a ha => ?_, .inl ⟨c, hc_lt, rfl⟩⟩
-        simp only [rowReads, List.mem_map, List.mem_range] at ha
+        simp only [List.mem_map, List.mem_range] at ha
         rcases ha with ⟨j, hj, rfl⟩
         exact .inl ⟨j, hj, rfl⟩
       | some wb =>
         refine ⟨fun a ha => ?_, .inl ⟨c, hc_lt, rfl⟩⟩
         rcases List.mem_cons.mp ha with rfl | ha'
         · exact .inr ⟨wb, rfl, c, hc_lt, rfl⟩
-        · simp only [rowReads, List.mem_map, List.mem_range] at ha'
+        · simp only [List.mem_map, List.mem_range] at ha'
           rcases ha' with ⟨j, hj, rfl⟩
           exact .inl ⟨j, hj, rfl⟩
     · cases invView with
-      | none => simp [invTasks] at h_inv
+      | none => cases h_inv
       | some ib =>
-        simp only [invTasks, List.mem_singleton] at h_inv; subst h_inv
+        simp only [List.mem_singleton] at h_inv; subst h_inv
         refine ⟨fun a ha => ?_, .inr ⟨ib, rfl, rfl⟩⟩
-        simp only [rowReads, List.mem_map, List.mem_range] at ha
+        simp only [List.mem_map, List.mem_range] at ha
         rcases ha with ⟨j, hj, rfl⟩
         exact .inl ⟨j, hj, rfl⟩
   have htasks_wf : TasksWellFormed (lowerTiledToTasks ops layout tp) := by
@@ -2909,40 +2851,11 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         ((List.range cols).map fun c => elemAddr layout outBuf (ravel2 cols r c)) ++
         (match invView with | none => [] | some ib => [elemAddr layout ib r])
       have hflat_eq :
-          ((gridCoords (ceilDiv rows tileM) 1 1).map fun raw =>
+          ((gridCoords (ceilDiv rows tileM) 1 1).map fun (raw : Nat × Nat × Nat) =>
             let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
-            (tileCoords1d rows (lg.1 * tileM) tileM).flatMap fun r =>
-              let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
-              let outTasks : List LoweredTask := (List.range cols).map fun c =>
-                match weightView with
-                | none =>
-                  { reads := rowReads
-                    compute := fun ws =>
-                      let meanSq := ops.binary .div (sumRange ops (fun j =>
-                        let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                      let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
-                      ops.binary .mul (ws.getD c ops.zero) inv
-                    writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-                | some wb =>
-                  { reads := elemAddr layout wb c :: rowReads
-                    compute := fun ws =>
-                      let w := ws.getD 0 ops.zero
-                      let rowWs := ws.drop 1
-                      let meanSq := ops.binary .div (sumRange ops (fun j =>
-                        let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                      let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
-                      ops.binary .mul (ops.binary .mul (rowWs.getD c ops.zero) inv) w
-                    writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
-              let invTasks : List LoweredTask := match invView with
-                | none => []
-                | some ib =>
-                  [{ reads := rowReads
-                     compute := fun ws =>
-                       let meanSq := ops.binary .div (sumRange ops (fun j =>
-                         let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
-                       ops.unary .rsqrt (ops.binary .add meanSq eps)
-                     writeAddr := elemAddr layout ib r }]
-              outTasks ++ invTasks).flatMap (fun ts => ts.map LoweredTask.writeAddr) =
+            (tileCoords1d rows (lg.1 * tileM) tileM).flatMap
+              (rmsNormRowTasks ops layout srcBuf outBuf weightView invView cols eps)).flatMap
+            (fun ts => ts.map LoweredTask.writeAddr) =
           (gridCoords (ceilDiv rows tileM) 1 1).flatMap fun raw =>
             let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
             (tileCoords1d rows (lg.1 * tileM) tileM).flatMap rowAddrs := by
@@ -2952,7 +2865,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         rw [List.map_flatMap]
         apply List.flatMap_congr
         intro r _
-        simp only [rowAddrs, List.map_append, List.map_map]
+        simp only [rmsNormRowTasks, rowAddrs, List.map_append, List.map_map]
         congr 1
         · cases weightView <;> rfl
         · cases invView <;> rfl
@@ -3065,10 +2978,9 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
     have hws_get : ∀ j < cols, rowWs.getD j ops.zero = projectWordMem layout initG srcBuf (ravel2 cols r j) := by
       intro j hj
       have hj' : j < rowWs.length := by simp [rowWs, rowReads, hj]
-      rw [List.getD_eq_getElem _ _ hj']
+      rw [getD_eq_getElem_local _ _ _ hj']
       simp [rowWs, rowReads, projectWordMem_eq_readU64 hlay]
     have hrav : ravel2 cols r c = idx := ravel2_unravel2
-    rw [← hrav]
     cases hwb : weightView with
     | none =>
       let t : LoweredTask :=
@@ -3083,13 +2995,13 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         rw [htasks_eq]
         refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
         dsimp only; rw [hbij]
-        simp only [List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
+        simp only [List.mem_flatMap, rmsNormRowTasks, List.mem_append, hwb, List.mem_map, List.mem_range]
         exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩,
           .inl ⟨c, hclt, rfl⟩⟩
       rcases hts_in with ⟨ts, hts, ht⟩
       have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
-      change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
-      rw [hdone]
+      change UInt64.ofNat (readLeNat (globalMemOf m') (elemAddr layout outBuf idx) 8) = _
+      rw [show elemAddr layout outBuf idx = t.writeAddr from congrArg (elemAddr layout outBuf) hrav.symm, hdone]
       simp only [t, tp, lowerRmsNormToTiled, rmsNormElem, rmsInvElem, hwb, Option.map_none]
       have hsum : sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols =
           sumRange ops (fun j => let x := projectWordMem layout initG srcBuf (r * cols + j); ops.binary .mul x x) cols :=
@@ -3115,13 +3027,13 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         rw [htasks_eq]
         refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
         dsimp only; rw [hbij]
-        simp only [List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
+        simp only [List.mem_flatMap, rmsNormRowTasks, List.mem_append, hwb, List.mem_map, List.mem_range]
         exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩,
           .inl ⟨c, hclt, rfl⟩⟩
       rcases hts_in with ⟨ts, hts, ht⟩
       have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
-      change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
-      rw [hdone]
+      change UInt64.ofNat (readLeNat (globalMemOf m') (elemAddr layout outBuf idx) 8) = _
+      rw [show elemAddr layout outBuf idx = t.writeAddr from congrArg (elemAddr layout outBuf) hrav.symm, hdone]
       simp only [t, tp, lowerRmsNormToTiled, rmsNormElem, rmsInvElem, hwb, Option.map_some, List.map_cons,
         List.getD_cons_zero, List.drop_succ_cons, List.drop_zero]
       have hsum : sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols =
@@ -3140,14 +3052,13 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
     simp only [hbo, ↓reduceIte] at hidx
     cases hib : invView with
     | none =>
-      simp only [tp, lowerRmsNormToTiled, hib, Option.toList, List.mem_singleton] at hb
+      simp only [tp, lowerRmsNormToTiled, hib, List.mem_singleton] at hb
       exact absurd hb hbo
     | some ib =>
-      simp only [tp, lowerRmsNormToTiled, hib, Option.toList, List.mem_cons, List.mem_singleton] at hb
-      rcases hb with h1 | h2
+      simp only [tp, lowerRmsNormToTiled, hib, List.mem_cons, List.not_mem_nil, or_false] at hb
+      rcases hb with h1 | rfl
       · exact absurd h1 hbo
-      · subst h2
-        have hr : idx < rows := hidx
+      · have hr : idx < rows := hidx
         have hlx : idx / tileM < ceilDiv rows tileM := div_lt_ceilDiv' hr htm
         have hrm := Nat.div_add_mod idx tileM; have hrm' := Nat.mod_lt idx htm
         have hown : ctaOwns tp.op (idx / tileM, 0, 0) ib idx := by
@@ -3164,7 +3075,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         have hws_get : ∀ j < cols, rowWs.getD j ops.zero = projectWordMem layout initG srcBuf (ravel2 cols idx j) := by
           intro j hj
           have hj' : j < rowWs.length := by simp [rowWs, rowReads, hj]
-          rw [List.getD_eq_getElem _ _ hj']
+          rw [getD_eq_getElem_local _ _ _ hj']
           simp [rowWs, rowReads, projectWordMem_eq_readU64 hlay]
         let t : LoweredTask :=
           { reads := rowReads
@@ -3177,7 +3088,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
           rw [htasks_eq]
           refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
           dsimp only; rw [hbij]
-          simp only [List.mem_flatMap, List.mem_append, hib, List.mem_singleton]
+          simp only [List.mem_flatMap, rmsNormRowTasks, List.mem_append, hib, List.mem_singleton]
           exact ⟨idx, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, .inr rfl⟩
         rcases hts_in with ⟨ts, hts, ht⟩
         have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
@@ -3322,7 +3233,8 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
-  simp only [hex, ↓reduceIte, ctaCompute, tp, lowerGemmToTiled]
+  rw [if_pos hex]
+  simp only [ctaCompute, tp, lowerGemmToTiled]
   have hbij := (gridRemap_bijective remap (ceilDiv m tileM) (ceilDiv n tileN) 1).2
     (r / tileM) (c / tileN) 0 hlx hly Nat.zero_lt_one
   let raw := remap.inv (ceilDiv m tileM) (ceilDiv n tileN) 1 (r / tileM) (c / tileN) 0
@@ -3352,14 +3264,13 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
   rcases hts_in with ⟨ts, hts, ht⟩
   have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
   have hrav : ravel2 n r c = idx := ravel2_unravel2
-  rw [← hrav]
-  change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
-  rw [hdone]
+  change UInt64.ofNat (readLeNat (globalMemOf m') (elemAddr layout outBuf idx) 8) = _
+  rw [show elemAddr layout outBuf idx = t.writeAddr from congrArg (elemAddr layout outBuf) hrav.symm, hdone]
   let ws := abReads.map (readU64 initG)
   have ha_get : ∀ kk < k, ws.getD kk ops.zero = projectWordMem layout initG aBuf (ravel2 k r kk) := by
     intro kk hkk
     have hlt : kk < ws.length := by simp [ws, abReads]; omega
-    rw [List.getD_eq_getElem _ _ hlt]
+    rw [getD_eq_getElem_local _ _ _ hlt]
     simp only [ws, abReads, List.map_append]
     rw [List.getElem_append_left (by simp [hkk])]
     simp only [List.getElem_map, List.getElem_range]
@@ -3367,7 +3278,7 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
   have hb_get : ∀ kk < k, ws.getD (k + kk) ops.zero = projectWordMem layout initG bBuf (ravel2 n kk c) := by
     intro kk hkk
     have hlt : k + kk < ws.length := by simp [ws, abReads]; omega
-    rw [List.getD_eq_getElem _ _ hlt]
+    rw [getD_eq_getElem_local _ _ _ hlt]
     simp only [ws, abReads, List.map_append]
     rw [List.getElem_append_right (by simp)]
     simp only [List.length_map, List.length_range, Nat.add_sub_cancel_left, List.getElem_map, List.getElem_range]
