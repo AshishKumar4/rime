@@ -94,32 +94,29 @@ pub(crate) fn share(
     }
     uses.add_link_edges();
     let mut overlap_pinned = Vec::new();
-    let mut overlap_applied = false;
     if let Some((order, pinned)) =
         overlap_compute_with_exchanges(steps, &is_own, &uses, &takes, workspace_budget)
     {
         apply_order(steps, &mut takes, &mut uses, &order);
         overlap_pinned = pinned;
-        overlap_applied = true;
     }
     let pre_ws = WorkspaceTracks::build(steps.len(), &is_own, &uses);
     let pre_times_peak = pre_ws.peak_live(0..steps.len(), &pre_ws.freed_static);
     let allowed_final_peak = workspace_budget.map_or(u64::MAX, |limit| pre_times_peak.max(limit));
-    let mut candidate_times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, false);
-    let mut candidate_order = candidate_times.order(&uses.waits);
     let fits_peak = |order: &[usize]| {
-        !overlap_applied
-            || workspace_budget.is_none()
+        workspace_budget.is_none()
             || peak_for_order(steps.len(), &is_own, &uses, order) <= allowed_final_peak
     };
+    let mut candidate_times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, false);
+    let mut candidate_order = candidate_times.order(&uses.waits);
     if !fits_peak(&candidate_order) {
-        // Keep non-early exchanges at their budget-checked compute slot so `Times::of` cannot
-        // pull an exchange back ahead of a workspace-releasing step while still preserving
-        // `early` buffer sharing for just-in-time prefetches.
+        // Anchor non-early exchanges at their budget-checked compute slot so `Times::of` cannot
+        // pull an exchange back ahead of a workspace-releasing step (whether or not overlap
+        // reordered compute), while preserving `early` buffer sharing for just-in-time prefetches.
         candidate_times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, true);
         candidate_order = candidate_times.order(&uses.waits);
     }
-    let (mut order, times) = if fits_peak(&candidate_order) {
+    let (mut order, times) = if fits_peak(&candidate_order) || candidate_times.early.iter().any(|&e| e) {
         (candidate_order, candidate_times)
     } else {
         ((0..steps.len()).collect(), Times::in_order(steps, &uses, &takes))
@@ -1882,10 +1879,44 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         "final workspace peak must remain 4 KiB under workspace_budget = Some(0)"
     );
 
-    // 7. Mixed FSDP registration-copy prefetch chain (`Copy_k -> AllGather_k -> L_k`) +
-    //    trailing data-dependent AllReduce (`Grad -> AR -> Out`) with sibling `dW`:
-    //    `Copy_1..7` and `AG_1..7` stay just-in-time (not hoisted or pinned by overlap) so the
-    //    8 gathered weight buffers share into <= 4 workspace tensors while `dW` still overlaps `AR`.
+    // 6b. Same peak guard without independent `D` (`overlap_compute_with_exchanges` returns `None`):
+    //     non-early exchange anchoring still keeps `C` after `A3` at 4 KiB peak under `Some(0)`.
+    let mut nt2 = nt[..7].to_vec();
+    let mut nm2 = nm[..7].to_vec();
+    let mut nsteps2 = vec![
+        mk_launch("A", comm_s * 0.2, vec![0], vec![1, 2]),
+        mk_launch("A2", comm_s * 0.2, vec![1], vec![3]),
+        mk_launch("A3", comm_s * 0.1, vec![1], vec![4]),
+        mk_allreduce(2, 5),
+        mk_launch("B", comm_s * 0.1, vec![5], vec![6]),
+    ];
+    share(&mut nsteps2, None, &mut nt2, &mut nm2, &speeds, Some(0));
+    let nnames2: Vec<&str> = nsteps2
+        .iter()
+        .map(|s| match &s.action {
+            Action::Launch(k) => k.name.as_str(),
+            Action::Exchange(..) => "C",
+            _ => "?",
+        })
+        .collect();
+    assert_eq!(
+        nnames2,
+        vec!["A", "A2", "A3", "C", "B"],
+        "anchored non-early exchanges must keep C after A3 even when overlap returns None"
+    );
+    let nuses2 = Uses::of(&nsteps2, &nt2);
+    let is_own_n2 = |t: &usize| matches!(nm2[*t], Memory::Workspace { .. });
+    let nws2 = WorkspaceTracks::build(nsteps2.len(), &is_own_n2, &nuses2);
+    assert_eq!(
+        nws2.peak_live(0..nsteps2.len(), &nws2.freed_static),
+        4096,
+        "workspace peak without D must remain 4 KiB under workspace_budget = Some(0)"
+    );
+
+    // 7. Mixed FSDP registration-copy prefetch chain (`Copy_k -> AllGather_k -> L_k`, 2-rank
+    //    32 KiB -> 64 KiB) + trailing data-dependent AllReduce (`Grad -> AR -> Out`) with sibling
+    //    `dW`: `Copy_1..7` and `AG_1..7` stay just-in-time (not hoisted or pinned by overlap) so
+    //    the 8 gathered weight buffers share into <= 4 workspace tensors while `dW` overlaps `AR`.
     let gather_shape = Shape { element: Element::U8, dims: vec![64 * 1024] };
     let mut pt = vec![mk_sized(4096, false)]; // 0: initial activation x_0
     let mut psteps = Vec::new();
@@ -1893,9 +1924,9 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     let ag_comm_s = speeds.start + (64.0 * 1024.0) / speeds.link_rate(&[vec![0, 1]]);
     for layer in 0..8usize {
         let shard = pt.len();
-        pt.push(mk_sized(16 * 1024, false));
+        pt.push(mk_sized(32 * 1024, false));
         let reg = pt.len();
-        pt.push(mk_sized(16 * 1024, true));
+        pt.push(mk_sized(32 * 1024, true));
         let full_w = pt.len();
         pt.push(mk_sized(64 * 1024, true));
         let next_x = pt.len();
