@@ -105,10 +105,20 @@ impl Matrix {
     }
 
     /// Maps a tile-local byte offset in `reg` onto its final shared-memory address
-    /// (`%r_smem + base + packed_offset`, then XOR-swizzled on the full SMEM address so
+    /// (`%r_smem + base [+ dyn_reg] + packed_offset`, then XOR-swizzled on the full SMEM address so
     /// `base_offset = 0` descriptors match hardware swizzling at any 128B-aligned `%r_smem`
-    /// or `base`, including nonzero bases).
+    /// or `base`, including nonzero bases and dynamic `RingCycle` stage offsets).
     pub(super) fn pack_addr(self, body: &mut Vec<String>, reg: &str, base: u32) {
+        self.pack_addr_with_reg(body, reg, base, None);
+    }
+
+    pub(super) fn pack_addr_with_reg(
+        self,
+        body: &mut Vec<String>,
+        reg: &str,
+        base: u32,
+        dyn_reg: Option<&str>,
+    ) {
         if self.row_bytes != self.atom_bytes {
             if self.row_bytes.is_power_of_two() {
                 let rsh = self.row_bytes.trailing_zeros();
@@ -127,6 +137,9 @@ impl Matrix {
         if base != 0 {
             body.push(format!("add.u32 {reg}, {reg}, {base};"));
         }
+        if let Some(dr) = dyn_reg {
+            body.push(format!("add.u32 {reg}, {reg}, {dr};"));
+        }
         body.push(format!("add.u32 {reg}, {reg}, %r_smem;"));
         let xor_mask = self.swizzle.tma_xor_mask();
         if xor_mask != 0 {
@@ -143,16 +156,20 @@ pub(super) fn emit_pair(
     body: &mut Vec<String>,
     storage: ViewStorage,
     base: u32,
+    dyn_reg: Option<&str>,
     packed: bool,
     row_bytes: u32,
     dst: &str,
 ) {
     body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
     if let Some(matrix) = storage.matrix() {
-        matrix.pack_addr(body, "%r_saddr", base);
+        matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
     } else {
         if base != 0 {
             body.push(format!("add.u32 %r_saddr, %r_saddr, {base};"));
+        }
+        if let Some(dr) = dyn_reg {
+            body.push(format!("add.u32 %r_saddr, %r_saddr, {dr};"));
         }
         body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
     }
@@ -163,7 +180,7 @@ pub(super) fn emit_pair(
         match storage.matrix() {
             Some(matrix) if matrix.swizzle != SwizzleMode::None => {
                 body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 2, {row_bytes};"));
-                matrix.pack_addr(body, "%r_saddr", base);
+                matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
             }
             Some(_) => body.push("add.u32 %r_saddr, %r_saddr, 16;".into()),
             None => body.push(format!("add.u32 %r_saddr, %r_saddr, {row_bytes};")),
@@ -184,12 +201,22 @@ impl ViewStorage {
     /// An unmapped AsyncCopy is a physical byte interval, even when its two
     /// views have different major orders. A split fill's offset lies inside
     /// that interval, before panel/swizzle packing, while the slot base lies outside.
-    pub(super) fn copy_address(self, body: &mut Vec<String>, base: u32, offset: u32, index: &str) {
+    pub(super) fn copy_address(
+        self,
+        body: &mut Vec<String>,
+        base: u32,
+        offset: u32,
+        index: &str,
+        dyn_reg: Option<&str>,
+    ) {
         if let Some(matrix) = self.matrix() {
             body.push(format!("add.u32 %r_saddr, {index}, {offset};"));
-            matrix.pack_addr(body, "%r_saddr", base);
+            matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
         } else {
             body.push(format!("add.u32 %r_saddr, %r_smem, {};", base + offset));
+            if let Some(dr) = dyn_reg {
+                body.push(format!("add.u32 %r_saddr, %r_saddr, {dr};"));
+            }
             body.push(format!("add.u32 %r_saddr, %r_saddr, {index};"));
         }
     }

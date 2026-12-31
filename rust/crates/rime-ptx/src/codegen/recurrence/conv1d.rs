@@ -314,47 +314,66 @@ pub fn derive_conv1d_layout(
     let fitting = |limit| candidates.iter().copied().filter(move |&vec| {
         holds(vec) && thread_registers(spec, per_channel, vec, scalars, backward, streamed) <= u64::from(limit)
     });
-    let best_threads_for_vec = |vec: u32| -> Option<(u32, u32, u64)> {
-        let regs = thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1);
+    let head_sums_for = |vec: u32| -> Vec<Option<HeadSum>> {
+        spec.pieces
+            .iter()
+            .map(|piece| {
+                (piece.head != 0).then(|| {
+                    let group = piece.head / vec;
+                    let lanes = (1 << group.trailing_zeros()).min(32);
+                    HeadSum { group, lanes }
+                })
+            })
+            .collect()
+    };
+    let group_multiple_for = |sums: &[Option<HeadSum>]| -> Option<u32> {
         let mut mult = 32u32;
-        for piece in &spec.pieces {
-            if piece.head != 0 {
-                mult = lcm(mult, piece.head / vec)?;
-            }
+        for sum in sums.iter().flatten() {
+            mult = lcm(mult, sum.group)?;
         }
-        if mult > facts.max_threads_per_block {
-            return None;
-        }
+        (mult <= facts.max_threads_per_block).then_some(mult)
+    };
+    let smem_bytes_for = |sums: &[Option<HeadSum>], threads: u32| -> Option<u32> {
+        let partials = sums.iter().flatten().map(|sum| sum.shared_slots(threads)).max().unwrap_or(0);
+        let mut scratch = SmemStorage::new(4).ok()?;
+        scratch.tile(2, partials, 4).ok()?;
+        Some(scratch.bytes())
+    };
+    let best_threads_for_vec = |vec: u32| -> Option<(Vec<Option<HeadSum>>, u32, u32, u32, u64)> {
+        let regs = u32::try_from(thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1)).ok()?;
+        let alloc_regs = crate::codegen::rows::quantize::row_alloc_regs_per_thread(regs).max(8);
+        let sums = head_sums_for(vec);
+        let mult = group_multiple_for(&sums)?;
         let max_t = mult * (base_threads / mult).max(1);
-        let occ_t = |t: u32| -> u64 {
-            let most = (facts.resident_threads / t).max(1);
-            let held = (u64::from(facts.block_registers) / (u64::from(t) * regs))
-                .min(u64::from(most))
-                .max(1);
-            held * u64::from(t)
+        let occ_t = |t: u32| -> Option<(u32, u32, u64)> {
+            let smem = smem_bytes_for(&sums, t)?;
+            let ctas = crate::codegen::rows::primitives::row_target_min_cta_per_sm(t, smem, alloc_regs, 1, facts);
+            Some((smem, ctas, u64::from(ctas) * u64::from(t)))
         };
+        let (mut best_smem, mut best_ctas, mut best_active) = occ_t(max_t)?;
         let mut best_t = max_t;
-        let mut best_active = occ_t(max_t);
         if !streamed && max_t > mult {
             let mut cand = max_t / 2;
             while cand >= mult.max(128) {
-                if cand.is_multiple_of(mult) {
-                    let active = occ_t(cand);
-                    if active > best_active || (!backward && active == best_active && cand < best_t) {
-                        best_t = cand;
-                        best_active = active;
-                    }
+                if cand.is_multiple_of(mult)
+                    && let Some((smem, ctas, active)) = occ_t(cand)
+                    && (active > best_active || (!backward && active == best_active && cand < best_t))
+                {
+                    best_t = cand;
+                    best_smem = smem;
+                    best_ctas = ctas;
+                    best_active = active;
                 }
                 cand /= 2;
             }
         }
-        Some((mult, best_t, best_active))
+        Some((sums, best_t, best_smem, best_ctas, best_active))
     };
     let target_active = u64::from((facts.resident_threads / 2).max(1));
     let vec = if can_vec8 {
         let best_wl = fitting(warp_budget)
             .filter(|&v| v >= 4 && warp_local(v))
-            .max_by_key(|&v| (best_threads_for_vec(v).map_or(0, |(_, _, a)| a).min(target_active), v));
+            .max_by_key(|&v| (best_threads_for_vec(v).map_or(0, |(_, _, _, _, a)| a).min(target_active), v));
         best_wl
             .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
             .or_else(|| fitting(budget).next())
@@ -365,30 +384,10 @@ pub fn derive_conv1d_layout(
             .or_else(|| fitting(budget).next())
             .unwrap_or(1)
     };
-    let sums: Vec<Option<HeadSum>> = spec
-        .pieces
-        .iter()
-        .map(|piece| {
-            (piece.head != 0).then(|| {
-                let group = piece.head / vec;
-                let lanes = (1 << group.trailing_zeros()).min(32);
-                HeadSum { group, lanes }
-            })
-        })
-        .collect();
     // A program whole warps and, where a head sums through shared memory, whole groups of its threads: the
     // most of that multiple the planned threads hold, at least one.
-    let mut multiple = 32u32;
-    for sum in sums.iter().flatten() {
-        multiple = lcm(multiple, sum.group).ok_or(RecurrencePlanError::InvalidDimensions)?;
-    }
-    if multiple > facts.max_threads_per_block {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
-    }
-    let registers = thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1);
-    let threads = best_threads_for_vec(vec)
-        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?
-        .1;
+    let (sums, threads, smem_bytes, resident, _) =
+        best_threads_for_vec(vec).ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
     let block_channels = threads * vec;
     let mut starts = Vec::with_capacity(spec.pieces.len());
     let mut first_blocks = Vec::with_capacity(spec.pieces.len() + 1);
@@ -400,9 +399,6 @@ pub fn derive_conv1d_layout(
         blocks += piece.width.div_ceil(block_channels);
     }
     first_blocks.push(blocks);
-    let most = (facts.resident_threads / threads).max(1);
-    let held = (u64::from(facts.block_registers) / (u64::from(threads) * registers)).min(u64::from(most));
-    let resident = u32::try_from(held).map_err(|_| RecurrencePlanError::InvalidDimensions)?.max(1);
     let wanted = facts.multiprocessors.max(1) * resident;
     let spans_wanted = wanted.div_ceil(blocks.saturating_mul(req.batch).max(1)).max(1);
     // The rows lie along the grid's first axis; a row's programs, the forward's spans' channel blocks along its
@@ -430,21 +426,9 @@ pub fn derive_conv1d_layout(
     if furthest > u64::from(u32::MAX) {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
-    let partials = sums.iter().flatten().map(|sum| sum.shared_slots(threads)).max().unwrap_or(0);
-    let mut scratch = SmemStorage::new(4)?;
-    scratch.tile(2, partials, 4)?;
-    let smem_bytes = scratch.bytes();
-    let min_cta = if streamed {
-        1
-    } else {
-        let safe_regs = registers.saturating_add(24);
-        let by_regs = u64::from(facts.block_registers) / (u64::from(threads) * safe_regs);
-        let by_smem = u64::from(facts.smem_per_sm)
-            / u64::from(smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1));
-        u32::try_from(by_regs.min(by_smem).min(u64::from(resident)))
-            .unwrap_or(1)
-            .clamp(1, 4)
-    };
+    // Derive `.minnctapersm` from the exact register/SMEM/thread residency owner (capped by
+    // `resident` already computed with 8-register warp allocation granularity).
+    let min_cta = if streamed { 1 } else { resident.max(1) };
     Ok(ConvLayout { threads, vec, tokens, spans, blocks, streamed, starts, first_blocks, sums, smem_bytes, min_cta })
 }
 
