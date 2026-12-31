@@ -327,6 +327,17 @@ pub enum DrainMode {
     ReleaseBeforeStore,
 }
 
+/// Logical per-output layout & reduction mode for [`TileOpAttachment::RowProgram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowOutputKind {
+    /// `[R, C]` elementwise output (consumes 1 program output).
+    Row,
+    /// `[R, parts * C]` packed elementwise output (`parts >= 1`, consumes `parts` program outputs).
+    Parted { parts: u16 },
+    /// `[R, count]` per-row FP32 CTA-reduced output (`count >= 1`, consumes `count` program outputs).
+    RowSums { count: u16 },
+}
+
 /// Typed per-op semantic enrichment layered onto `KernelSchedule.ops[op_idx]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TileOpAttachment {
@@ -338,6 +349,17 @@ pub enum TileOpAttachment {
     Drain(DrainMode),
     /// Attach a canonical `rime_ptx::codegen::hooks::Program` expression to `ScheduleOp::Elementwise`.
     Hook { program_canonical: String },
+    /// Unified row-wise `[R, C]` element program attached to `ScheduleOp::Elementwise`, carrying
+    /// a canonical `hooks::Program`, typed per-output layout/reduction kinds, `accurate` / `uses_pdl`
+    /// flags, target `min_cta_per_sm` occupancy hint, and symbolic `row_width_hint`.
+    RowProgram {
+        program_canonical: String,
+        outputs: Vec<(BufferId, RowOutputKind)>,
+        accurate: bool,
+        uses_pdl: bool,
+        min_cta_per_sm: u32,
+        row_width_hint: u32,
+    },
 }
 
 /// Complete device-agnostic tiled kernel program consumed by BOTH [`NvidiaPtxLowerer`] and
@@ -373,7 +395,15 @@ impl TiledProgram {
         match self.schedule.ops[idx] {
             ScheduleOp::GenericStore { dst, .. } | ScheduleOp::AsyncCopy { dst, .. } => write(dst, mode),
             ScheduleOp::Product { acc, .. } => write(acc, mode),
-            ScheduleOp::Elementwise { output, .. } => write(output, mode),
+            ScheduleOp::Elementwise { output, .. } => {
+                if let Some(TileOpAttachment::RowProgram { outputs, .. }) = attachment {
+                    for &(oid, _) in outputs {
+                        write(oid, mode);
+                    }
+                } else {
+                    write(output, mode);
+                }
+            }
             ScheduleOp::ScanStep { state, output, .. } => {
                 write(state, DrainMode::Store);
                 write(output, mode);
@@ -539,6 +569,11 @@ pub enum TiledProgramError {
         view: BufferId,
         grid_axis: GridAxis,
     },
+    IncompleteOutputCoverage {
+        view: BufferId,
+        axis: usize,
+        detail: String,
+    },
     InvalidAttachment { op_idx: usize, detail: String },
     InvalidAlias { output: BufferId, input: BufferId, detail: String },
     InvalidRoleRegTarget { role: u32, regs: u32 },
@@ -568,6 +603,12 @@ impl std::fmt::Display for TiledProgramError {
                 write!(
                     f,
                     "output view {view} overlaps across grid axis {grid_axis:?} without DrainMode::ReduceAdd"
+                )
+            }
+            Self::IncompleteOutputCoverage { view, axis, detail } => {
+                write!(
+                    f,
+                    "fresh output view {view} axis {axis} has incomplete write coverage: {detail}"
                 )
             }
             Self::InvalidAttachment { op_idx, detail } => {
@@ -1068,6 +1109,58 @@ pub fn validate_tiled_program_with_access_plan(
                     });
                 }
             }
+            TileOpAttachment::RowProgram {
+                program_canonical,
+                outputs,
+                min_cta_per_sm,
+                ..
+            } => {
+                let ScheduleOp::Elementwise { output, .. } = *op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowProgram attachment requires ScheduleOp::Elementwise".into(),
+                    });
+                };
+                if program_canonical.trim().is_empty() || outputs.is_empty() || *min_cta_per_sm == 0 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowProgram requires non-empty program, outputs, and min_cta_per_sm >= 1".into(),
+                    });
+                }
+                if outputs[0].0 != output {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!("RowProgram outputs[0] ({}) must match Elementwise output ({output})", outputs[0].0),
+                    });
+                }
+                let mut seen_outs = BTreeSet::new();
+                for &(oid, kind) in outputs {
+                    if !seen_outs.insert(oid) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowProgram duplicates output view {oid}"),
+                        });
+                    }
+                    let Some(ov) = sched.views.iter().find(|v| v.id == oid) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowProgram unknown output view {oid}"),
+                        });
+                    };
+                    if ov.space != MemorySpace::Gmem || !ov.is_output {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowProgram output view {oid} must be a GMEM output"),
+                        });
+                    }
+                    if matches!(kind, RowOutputKind::Parted { parts: 0 } | RowOutputKind::RowSums { count: 0 }) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowProgram output view {oid} requires positive parts/count"),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1128,10 +1221,13 @@ pub fn validate_tiled_program_with_access_plan(
     }
 
     // Verify every op referencing a loop-indexed `ViewTileMap` executes inside loops covering all
-    // referenced depths, and record the exact enclosing trip-count tuple per accessed view so
-    // sibling loops with different trip counts are never collapsed to one max-trip tuple.
+    // referenced depths, and record enclosing trip-count tuples for ALL accesses, ALL non-ReduceAdd
+    // writes (for disjointness), and UNCONDITIONAL non-ReduceAdd writes (for fresh-output coverage).
     let mut loop_stack: Vec<u64> = Vec::new();
+    let mut masked_depth: usize = 0;
     let mut view_access_trips: BTreeMap<BufferId, BTreeSet<Vec<u64>>> = BTreeMap::new();
+    let mut view_all_write_trips: BTreeMap<BufferId, BTreeSet<Vec<u64>>> = BTreeMap::new();
+    let mut view_uncond_write_trips: BTreeMap<BufferId, BTreeSet<Vec<u64>>> = BTreeMap::new();
     let mut read_gmem_views: BTreeSet<BufferId> = BTreeSet::new();
     for (op_idx, op) in sched.ops.iter().enumerate() {
         match op {
@@ -1141,6 +1237,14 @@ pub fn validate_tiled_program_with_access_plan(
             }
             ScheduleOp::LoopEnd { .. } => {
                 loop_stack.pop();
+                continue;
+            }
+            ScheduleOp::MaskedStart { .. } => {
+                masked_depth += 1;
+                continue;
+            }
+            ScheduleOp::MaskedEnd { .. } => {
+                masked_depth = masked_depth.saturating_sub(1);
                 continue;
             }
             _ => {}
@@ -1187,9 +1291,32 @@ pub fn validate_tiled_program_with_access_plan(
                 refs.extend(inputs.iter().copied());
                 reads.extend(inputs.iter().copied());
                 refs.push(*output);
+                if let Some(TileOpAttachment::RowProgram { outputs, .. }) =
+                    prog.op_attachments.get(&op_idx)
+                {
+                    for &(oid, _) in outputs {
+                        if oid != *output {
+                            refs.push(oid);
+                        }
+                    }
+                }
             }
             _ => {}
         }
+        prog.visit_writes(op_idx, |vid, mode| {
+            if mode != DrainMode::ReduceAdd && !loop_stack.contains(&0) {
+                view_all_write_trips
+                    .entry(vid)
+                    .or_default()
+                    .insert(loop_stack.clone());
+                if masked_depth == 0 {
+                    view_uncond_write_trips
+                        .entry(vid)
+                        .or_default()
+                        .insert(loop_stack.clone());
+                }
+            }
+        });
         read_gmem_views.extend(reads);
         for vid in refs {
             if let Some(tm) = map_by_view.get(&vid) {
@@ -1361,34 +1488,121 @@ pub fn validate_tiled_program_with_access_plan(
         access_plan.map(|p| &p.consumer_ring_bindings),
     )?;
 
-    // Prove multi-CTA / multi-program output write disjointness over the UNION of all enclosing
-    // loop trip tuples accessing each output view: every GMEM output written via normal
-    // `DrainMode::Store` MUST partition across EVERY grid axis with `grid[ga] > 1`.
+    // Prove BOTH multi-CTA / multi-program output write disjointness AND fresh-output full domain
+    // coverage (`[0..global_shape[axis])` with zero leading offset, zero stride gaps, and zero
+    // unwritten tail) from ONE normalized write map per GMEM output view.
     let active_grid_axes: Vec<GridAxis> = GridAxis::ALL
         .into_iter()
         .filter(|&ga| sched.grid[ga.index()] > 1)
         .collect();
-    if !active_grid_axes.is_empty() {
-        for v in sched
-            .views
-            .iter()
-            .filter(|v| v.space == MemorySpace::Gmem && v.is_output)
-        {
-            if reduce_add_outputs.contains(&v.id)
-                && !non_reduce_add_outputs.contains(&v.id)
-                && !read_gmem_views.contains(&v.id)
-            {
-                continue;
+    let normalize_trips_set = |tm: &ViewTileMap,
+                               trips_set: &BTreeSet<Vec<u64>>|
+     -> Result<BTreeSet<Vec<NormAxisTerms>>, TiledProgramError> {
+        let mut out = BTreeSet::new();
+        for trips in trips_set {
+            let mut axes_norm = Vec::with_capacity(tm.global_shape.len());
+            for axis in 0..tm.global_shape.len() {
+                axes_norm.push(normalize_axis(tm, axis, trips)?);
             }
-            let Some(tuple_set) = norm_view_tuples.get(&v.id) else {
+            out.insert(axes_norm);
+        }
+        Ok(out)
+    };
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum AxisSourceKey {
+        Grid(GridAxis),
+        Loop(u32),
+    }
+    let check_axis_single_tuple_coverage = |view_id: BufferId,
+                                            axis: usize,
+                                            tile_w: u64,
+                                            gdim: u64,
+                                            (const_off, terms): &NormAxisTerms|
+     -> Result<(), TiledProgramError> {
+        if *const_off > 0 {
+            return Err(TiledProgramError::IncompleteOutputCoverage {
+                view: view_id,
+                axis,
+                detail: format!("leading region [0..{const_off}) unwritten"),
+            });
+        }
+        let mut sorted = terms.clone();
+        sorted.sort_by_key(|&(_, _, step)| step);
+        let mut span = tile_w;
+        for (_, extent, step) in sorted {
+            if step > span {
+                return Err(TiledProgramError::IncompleteOutputCoverage {
+                    view: view_id,
+                    axis,
+                    detail: format!("gap [{span}..{step}) unwritten (stride {step} > span {span})"),
+                });
+            }
+            span = (extent - 1).saturating_mul(step).saturating_add(span);
+        }
+        if span < gdim {
+            return Err(TiledProgramError::IncompleteOutputCoverage {
+                view: view_id,
+                axis,
+                detail: format!("trailing region [{span}..{gdim}) unwritten"),
+            });
+        }
+        Ok(())
+    };
+
+    for v in sched
+        .views
+        .iter()
+        .filter(|v| v.space == MemorySpace::Gmem && v.is_output)
+    {
+        if reduce_add_outputs.contains(&v.id)
+            && !non_reduce_add_outputs.contains(&v.id)
+            && !read_gmem_views.contains(&v.id)
+        {
+            continue;
+        }
+        let is_fresh = v.aliased_input.is_none();
+        let Some(tm) = map_by_view.get(&v.id).copied() else {
+            if !active_grid_axes.is_empty() {
                 return Err(TiledProgramError::OverlappingOutputTiles {
                     view: v.id,
                     grid_axis: active_grid_axes[0],
                 });
-            };
+            }
+            if is_fresh
+                && view_uncond_write_trips
+                    .get(&v.id)
+                    .is_none_or(|s| s.is_empty())
+            {
+                return Err(TiledProgramError::IncompleteOutputCoverage {
+                    view: v.id,
+                    axis: 0,
+                    detail: "fresh output has no unconditional write".into(),
+                });
+            }
+            continue;
+        };
+
+        // Build normalized write tuple sets from ONE write-side source of truth.
+        let all_write_tuples = match view_all_write_trips.get(&v.id) {
+            Some(ts) if !ts.is_empty() => normalize_trips_set(tm, ts)?,
+            _ => norm_view_tuples.get(&v.id).cloned().unwrap_or_default(),
+        };
+        let uncond_write_tuples = match view_uncond_write_trips.get(&v.id) {
+            Some(ts) if !ts.is_empty() => normalize_trips_set(tm, ts)?,
+            _ => BTreeSet::new(),
+        };
+
+        // 1. Multi-CTA disjointness over ALL writes (including masked writes).
+        if !active_grid_axes.is_empty() {
+            if all_write_tuples.is_empty() {
+                return Err(TiledProgramError::OverlappingOutputTiles {
+                    view: v.id,
+                    grid_axis: active_grid_axes[0],
+                });
+            }
             let mut covered_axes = BTreeSet::new();
             for tensor_axis in 0..v.shape.len() {
-                let first_tuple = tuple_set.iter().next().expect("non-empty tuple_set");
+                let first_tuple = all_write_tuples.iter().next().expect("non-empty write tuples");
                 let grid_terms: Vec<(GridAxis, u64, u64)> = first_tuple[tensor_axis]
                     .1
                     .iter()
@@ -1400,17 +1614,12 @@ pub fn validate_tiled_program_with_access_plan(
                 let Some(&(first_grid_axis, _, _)) = grid_terms.first() else {
                     continue;
                 };
-                // Check whether every access tuple shares the exact same constant offset AND
-                // consistent per-depth loop direction; if so, the union is bounded cleanly by
-                // max-extent mixed-radix terms (preserving interleaved Grid + Loop hierarchies).
-                // Otherwise (e.g. sibling loops with differing `const_off`), bound the CTA-local
-                // union interval `[min_const_off, max_end)` and require grid strides >= union span.
-                let min_const = tuple_set
+                let min_const = all_write_tuples
                     .iter()
                     .map(|t| t[tensor_axis].0)
                     .min()
                     .unwrap_or(0);
-                let max_const = tuple_set
+                let max_const = all_write_tuples
                     .iter()
                     .map(|t| t[tensor_axis].0)
                     .max()
@@ -1418,7 +1627,7 @@ pub fn validate_tiled_program_with_access_plan(
                 let mut loop_dir: BTreeMap<u32, bool> = BTreeMap::new();
                 let mut loop_consistent = min_const == max_const;
                 let mut max_loop_ext: BTreeMap<(NormIndexSource, u64), u64> = BTreeMap::new();
-                for t in tuple_set {
+                for t in &all_write_tuples {
                     for &(src, ext, step) in &t[tensor_axis].1 {
                         match src {
                             NormIndexSource::Grid(_) => {}
@@ -1487,7 +1696,7 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 } else {
                     let mut max_end = min_const.saturating_add(v.shape[tensor_axis]);
-                    for t in tuple_set {
+                    for t in &all_write_tuples {
                         let mut end = t[tensor_axis].0.saturating_add(v.shape[tensor_axis]);
                         for &(src, ext, step) in &t[tensor_axis].1 {
                             if matches!(src, NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_)) {
@@ -1518,6 +1727,179 @@ pub fn validate_tiled_program_with_access_plan(
                     return Err(TiledProgramError::OverlappingOutputTiles {
                         view: v.id,
                         grid_axis: ga,
+                    });
+                }
+            }
+        }
+
+        // 2. Fresh-output full coverage over UNCONDITIONAL writes (even on 1-CTA grids).
+        if is_fresh {
+            if uncond_write_tuples.is_empty() {
+                return Err(TiledProgramError::IncompleteOutputCoverage {
+                    view: v.id,
+                    axis: 0,
+                    detail: "fresh output has no unconditional write".into(),
+                });
+            }
+            // Reject coupled index sources shared across any two translated axes (even when an
+            // axis has `tile >= global`, because a non-zero step shifts its covered window across
+            // iterations — e.g. tile `[1, 2]` into `[2, 2]` with `Loop(0)` step 1 on both axes
+            // leaves `(1, 0)` unwritten).
+            let mut tiled_sources: BTreeMap<AxisSourceKey, usize> = BTreeMap::new();
+            for tensor_axis in 0..v.shape.len() {
+                let any_translated = uncond_write_tuples
+                    .iter()
+                    .any(|t| t[tensor_axis].0 > 0 || !t[tensor_axis].1.is_empty());
+                if !any_translated && v.shape[tensor_axis] >= tm.global_shape[tensor_axis] {
+                    continue;
+                }
+                let mut axis_keys = BTreeSet::new();
+                for t in &uncond_write_tuples {
+                    for &(src, _, _) in &t[tensor_axis].1 {
+                        let key = match src {
+                            NormIndexSource::Grid(ga) => AxisSourceKey::Grid(ga),
+                            NormIndexSource::LoopFwd(d) | NormIndexSource::LoopRev(d) => {
+                                AxisSourceKey::Loop(d)
+                            }
+                        };
+                        axis_keys.insert(key);
+                    }
+                }
+                for key in axis_keys {
+                    if let Some(&prev_axis) = tiled_sources.get(&key)
+                        && prev_axis != tensor_axis
+                    {
+                        return Err(TiledProgramError::IncompleteOutputCoverage {
+                            view: v.id,
+                            axis: tensor_axis,
+                            detail: format!(
+                                "index source {key:?} coupled across translated axes {prev_axis} and {tensor_axis}"
+                            ),
+                        });
+                    }
+                    tiled_sources.insert(key, tensor_axis);
+                }
+            }
+
+            // If multiple write tuples vary on >=2 axes simultaneously, Cartesian projection is
+            // unsound unless at least one single write tuple covers all axes on its own.
+            let varying_axes = (0..v.shape.len())
+                .filter(|&a| {
+                    uncond_write_tuples
+                        .iter()
+                        .map(|t| &t[a])
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        > 1
+                })
+                .count();
+            if varying_axes >= 2 {
+                let any_full_tuple = uncond_write_tuples.iter().any(|t| {
+                    (0..v.shape.len()).all(|a| {
+                        check_axis_single_tuple_coverage(
+                            v.id,
+                            a,
+                            v.shape[a],
+                            tm.global_shape[a],
+                            &t[a],
+                        )
+                        .is_ok()
+                    })
+                });
+                if !any_full_tuple {
+                    return Err(TiledProgramError::IncompleteOutputCoverage {
+                        view: v.id,
+                        axis: 0,
+                        detail: "multi-loop writes vary across multiple axes without full box coverage".into(),
+                    });
+                }
+                continue;
+            }
+
+            for tensor_axis in 0..v.shape.len() {
+                let tile_w = v.shape[tensor_axis];
+                let gdim = tm.global_shape[tensor_axis];
+                if uncond_write_tuples.len() == 1 {
+                    let only = uncond_write_tuples.iter().next().expect("single write tuple");
+                    check_axis_single_tuple_coverage(v.id, tensor_axis, tile_w, gdim, &only[tensor_axis])?;
+                    continue;
+                }
+                // Multiple sibling-loop write tuples varying on at most this one axis: compute
+                // exact per-tuple CTA-local interval `[lo_t, hi_t)`, merge to one contiguous
+                // `[0, cta_hi)`, then apply the shared grid terms with zero stride gap.
+                let first_tuple = uncond_write_tuples.iter().next().expect("non-empty write tuples");
+                let mut grid_terms: Vec<(u64, u64)> = first_tuple[tensor_axis]
+                    .1
+                    .iter()
+                    .filter_map(|&(src, ext, step)| match src {
+                        NormIndexSource::Grid(_) => Some((ext, step)),
+                        NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => None,
+                    })
+                    .collect();
+                grid_terms.sort_by_key(|&(_, step)| step);
+                let mut local_intervals: Vec<(u64, u64)> = Vec::with_capacity(uncond_write_tuples.len());
+                for t in &uncond_write_tuples {
+                    let lo = t[tensor_axis].0;
+                    let mut lterms: Vec<(u64, u64)> = t[tensor_axis]
+                        .1
+                        .iter()
+                        .filter_map(|&(src, ext, step)| match src {
+                            NormIndexSource::Grid(_) => None,
+                            NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => Some((ext, step)),
+                        })
+                        .collect();
+                    lterms.sort_by_key(|&(_, step)| step);
+                    let mut lspan = tile_w;
+                    for (ext, step) in lterms {
+                        if step > lspan {
+                            return Err(TiledProgramError::IncompleteOutputCoverage {
+                                view: v.id,
+                                axis: tensor_axis,
+                                detail: format!(
+                                    "loop gap [{}..{}) unwritten inside sibling write",
+                                    lo.saturating_add(lspan),
+                                    lo.saturating_add(step)
+                                ),
+                            });
+                        }
+                        lspan = (ext - 1).saturating_mul(step).saturating_add(lspan);
+                    }
+                    local_intervals.push((lo, lo.saturating_add(lspan)));
+                }
+                local_intervals.sort_unstable();
+                let mut merged: Vec<(u64, u64)> = Vec::new();
+                for (lo, hi) in local_intervals {
+                    if let Some(last) = merged.last_mut()
+                        && lo <= last.1
+                    {
+                        last.1 = last.1.max(hi);
+                    } else {
+                        merged.push((lo, hi));
+                    }
+                }
+                if merged.len() != 1 || merged[0].0 > 0 {
+                    return Err(TiledProgramError::IncompleteOutputCoverage {
+                        view: v.id,
+                        axis: tensor_axis,
+                        detail: format!("CTA-local write union {merged:?} does not contiguously start at 0"),
+                    });
+                }
+                let mut span = merged[0].1;
+                for (ext, step) in grid_terms {
+                    if step > span {
+                        return Err(TiledProgramError::IncompleteOutputCoverage {
+                            view: v.id,
+                            axis: tensor_axis,
+                            detail: format!("gap [{span}..{step}) unwritten (grid stride {step} > span {span})"),
+                        });
+                    }
+                    span = (ext - 1).saturating_mul(step).saturating_add(span);
+                }
+                if span < gdim {
+                    return Err(TiledProgramError::IncompleteOutputCoverage {
+                        view: v.id,
+                        axis: tensor_axis,
+                        detail: format!("trailing region [{span}..{gdim}) unwritten"),
                     });
                 }
             }
@@ -2878,6 +3260,78 @@ pub fn build_tiled_grouped_gemm_program(
     )
 }
 
+/// Builds a device-agnostic row-wise `[R, C]` element-program [`TiledProgram`] (`rime.row_map`,
+/// `SwiGLU`, pointwise `rime.row_chain`) lowered through `cute/schedule/rows.rs`.
+///
+/// The emitted kernel is shape-polymorphic in `(p_rows, p_cols)` at launch; `row_width_hint`
+/// guides vector/register budgeting, and `smem_bytes` reserves batched `RowSums` CTA scratch in
+/// `MemorySpace::Smem` so `verify_schedule` enforces exact SMEM bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tiled_row_program(
+    name: impl Into<String>,
+    variant: LaunchVariant,
+    block_threads: u32,
+    min_cta_per_sm: u32,
+    row_width_hint: u32,
+    accurate: bool,
+    uses_pdl: bool,
+    program_canonical: String,
+    input_dtypes: &[ScalarDType],
+    outputs: &[(ScalarDType, RowOutputKind)],
+    smem_bytes: u32,
+) -> Result<TiledProgram, TiledProgramError> {
+    if input_dtypes.is_empty() || outputs.is_empty() || block_threads == 0 || min_cta_per_sm == 0 {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "RowProgram requires non-empty inputs/outputs and positive threads/min_cta".into(),
+        });
+    }
+    let cols = u64::from(row_width_hint.max(1));
+    let mut views = TileViews::default();
+    let mut input_ids = Vec::with_capacity(input_dtypes.len());
+    for &dt in input_dtypes {
+        input_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, false));
+    }
+    let mut out_bindings = Vec::with_capacity(outputs.len());
+    for &(dt, kind) in outputs {
+        let shape = match kind {
+            RowOutputKind::Row => vec![1, cols],
+            RowOutputKind::Parted { parts } => vec![1, cols.saturating_mul(u64::from(parts.max(1)))],
+            RowOutputKind::RowSums { count } => vec![1, u64::from(count.max(1))],
+        };
+        let oid = views.add(dt, shape, &["r", "c"], MemorySpace::Gmem, true);
+        out_bindings.push((oid, kind));
+    }
+    if smem_bytes > 0 {
+        let words = u64::from(smem_bytes.div_ceil(4));
+        views.add(ScalarDType::U32, vec![words], &["s"], MemorySpace::Smem, false);
+    }
+    let ops = vec![ScheduleOp::elementwise(input_ids, out_bindings[0].0, 0)];
+    let mut op_attachments = BTreeMap::new();
+    op_attachments.insert(
+        0,
+        TileOpAttachment::RowProgram {
+            program_canonical,
+            outputs: out_bindings,
+            accurate,
+            uses_pdl,
+            min_cta_per_sm,
+            row_width_hint,
+        },
+    );
+    tiled_program(
+        name,
+        (KernelFamily::Reduction, variant),
+        [1, 1, 1],
+        block_threads,
+        views.0,
+        ops,
+        GridRemap::Identity,
+        Vec::new(),
+        op_attachments,
+    )
+}
+
 /// Unified device-agnostic tiled pipeline lowering contract implemented by BOTH `rime-ptx`
 /// (NVIDIA PTX) and `rime-mosaic-tpu` (OpenXLA Mosaic TPU MLIR).
 pub trait TiledScheduleLowerer {
@@ -4019,11 +4473,150 @@ mod tests {
                 op_attachments: BTreeMap::new(),
             }
         };
-        // Non-colliding unequal steps (8 fwd + 4 rev, 2 trips -> origins 4, 8; CTA1 -> 12, 16)
-        // must pass with exact `max_origin = 16` (no false tail overhang on global_dim=20).
-        let mixed_ok = validate_tiled_program(&make_mixed_loop_prog(8, 4, 20, false))
-            .expect("non-colliding mixed 8/4 loop steps must pass");
+        // Non-colliding unequal steps (8 fwd + 4 rev, 2 trips -> origins 4, 8; CTA1 -> 12, 16):
+        // - Fresh output (`alias_in=false`) leaves leading `[0..4)` unwritten -> MUST fail `IncompleteOutputCoverage`.
+        // - Aliased output (`alias_in=true`) with matching input map keeps `[0..4)` defined and
+        //   passes with exact `max_origin = 16` (no false tail overhang on global_dim=20).
+        assert!(matches!(
+            validate_tiled_program(&make_mixed_loop_prog(8, 4, 20, false)),
+            Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 0, .. })
+        ));
+        let mut mixed_aliased_ok = make_mixed_loop_prog(8, 4, 20, true);
+        mixed_aliased_ok.tile_maps[0].mappings = mixed_aliased_ok.tile_maps[1].mappings.clone();
+        let mixed_ok = validate_tiled_program(&mixed_aliased_ok)
+            .expect("non-colliding aliased mixed 8/4 loop steps must pass");
         assert!(!mixed_ok.views_needing_tail_bounds.contains(&1));
+
+        // Fresh-output full-coverage rejection witnesses:
+        // 1. Two 128-row stores at stride 256 into a fresh 384-row output leave rows 128..255 undefined.
+        // 2. Single-CTA 128-row store into a fresh 384-row output leaves rows 128..383 undefined.
+        // 3. Coupled diagonal `Grid(X)*8` on both axes of fresh `[16, 16]` leaves off-diagonals undefined.
+        // 4. Multi-axis sibling loops covering `[0,16)x[0,8)` and `[0,8)x[0,16)` leave `[8,16)x[8,16)` undefined.
+        // 5. Masked-only write to a fresh output is rejected by BOTH `ir.rs` and `tile_graph.rs`.
+        {
+            let make_rn = |name: &str, rows: u64| {
+                build_tiled_row_norm_program(
+                    name, (rows, 64), 128, ScalarDType::Bf16, MemorySpace::Smem, 128, 1e-5, false, false, false,
+                )
+            };
+            let mut gap_prog = make_rn("fresh_output_gap_256_in_384", 384).expect("valid 3x128 row norm");
+            // Drop grid from 3 -> 2 and widen Y store stride to 256 (writes [0..128) and [256..384)).
+            gap_prog.schedule.grid = [2, 1, 1];
+            gap_prog.tile_maps[0].mappings[0].step = 256;
+            gap_prog.tile_maps[1].mappings[0].step = 256;
+            assert!(matches!(
+                validate_tiled_program(&gap_prog),
+                Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 0, .. })
+            ));
+            // 1-CTA partial store (writes only [0..128) of 384 rows).
+            let mut single_cta_partial = gap_prog.clone();
+            single_cta_partial.schedule.grid = [1, 1, 1];
+            single_cta_partial.tile_maps[0].mappings.clear();
+            single_cta_partial.tile_maps[1].mappings.clear();
+            assert!(matches!(
+                validate_tiled_program(&single_cta_partial),
+                Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 0, .. })
+            ));
+            // Valid ragged 192 rows in two 128-row tiles at stride 128 MUST pass.
+            let ragged_ok = make_rn("fresh_output_ragged_192_in_128s", 192)
+                .expect("192 rows in 128-row tiles covers [0..192)");
+            assert!(
+                validate_tiled_program(&ragged_ok)
+                    .expect("ragged full coverage validates")
+                    .views_needing_tail_bounds
+                    .contains(&1)
+            );
+            // Coupled diagonal source on fresh `[16, 16]`.
+            let diag_prog = TiledProgram {
+                schedule: KernelSchedule::uniform_single_role(
+                    "coupled_diag_output",
+                    KernelFamily::Reduction,
+                    LaunchVariant::Main,
+                    [2, 1, 1],
+                    32,
+                    vec![TensorView::row_major(0, ScalarDType::F32, vec![8, 8], &["r", "c"], MemorySpace::Gmem, true)],
+                    vec![ScheduleOp::GenericStore { dst: 0, space: MemorySpace::Gmem, role: 0 }],
+                ),
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![ViewTileMap {
+                    view_id: 0,
+                    global_shape: vec![16, 16],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 8 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: 8 },
+                    ],
+                }],
+                op_attachments: BTreeMap::new(),
+            };
+            assert!(matches!(
+                validate_tiled_program(&diag_prog),
+                Err(TiledProgramError::IncompleteOutputCoverage { view: 0, axis: 1, .. })
+            ));
+            // 2D quadrant hole: sibling loops `(2,1)` and `(1,2)` leave `[8,16)x[8,16)` unwritten.
+            let hole_2d = TiledProgram {
+                schedule: KernelSchedule::uniform_single_role(
+                    "quadrant_hole_2d",
+                    KernelFamily::Reduction,
+                    LaunchVariant::Main,
+                    [1, 1, 1],
+                    32,
+                    vec![TensorView::row_major(0, ScalarDType::F32, vec![8, 8], &["r", "c"], MemorySpace::Gmem, true)],
+                    vec![
+                        ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                        ScheduleOp::LoopStart { trip_count_hint: 1, role: 0 },
+                        ScheduleOp::GenericStore { dst: 0, space: MemorySpace::Gmem, role: 0 },
+                        ScheduleOp::LoopEnd { role: 0 },
+                        ScheduleOp::LoopEnd { role: 0 },
+                        ScheduleOp::LoopStart { trip_count_hint: 1, role: 0 },
+                        ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                        ScheduleOp::GenericStore { dst: 0, space: MemorySpace::Gmem, role: 0 },
+                        ScheduleOp::LoopEnd { role: 0 },
+                        ScheduleOp::LoopEnd { role: 0 },
+                    ],
+                ),
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![ViewTileMap {
+                    view_id: 0,
+                    global_shape: vec![16, 16],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 8 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Loop(1), step: 8 },
+                    ],
+                }],
+                op_attachments: BTreeMap::new(),
+            };
+            assert!(matches!(
+                validate_tiled_program(&hole_2d),
+                Err(TiledProgramError::IncompleteOutputCoverage { view: 0, .. })
+            ));
+            // Masked-only write to a fresh output fails BOTH `ir.rs` and `tile_graph.rs`.
+            let masked_only = TiledProgram {
+                schedule: KernelSchedule::uniform_single_role(
+                    "masked_only_fresh_output",
+                    KernelFamily::Reduction,
+                    LaunchVariant::Main,
+                    [1, 1, 1],
+                    32,
+                    vec![TensorView::row_major(0, ScalarDType::F32, vec![8], &["n"], MemorySpace::Gmem, true)],
+                    vec![
+                        ScheduleOp::MaskedStart { role: 0 },
+                        ScheduleOp::GenericStore { dst: 0, space: MemorySpace::Gmem, role: 0 },
+                        ScheduleOp::MaskedEnd { role: 0 },
+                    ],
+                ),
+                grid_remap: GridRemap::Identity,
+                tile_maps: Vec::new(),
+                op_attachments: BTreeMap::new(),
+            };
+            assert_eq!(
+                crate::ir::validate_schedule_op_contracts(&masked_only.schedule),
+                Err(crate::ir::ScheduleContractError::UnwrittenOutput { view: 0 })
+            );
+            assert!(matches!(
+                validate_tiled_program(&masked_only),
+                Err(TiledProgramError::IncompleteOutputCoverage { view: 0, .. })
+            ));
+        }
         // Colliding grid step 4 with net loop step 4 (CTA0 writes 4,8; CTA1 writes 8,12) fails.
         assert!(matches!(
             validate_tiled_program(&make_mixed_loop_prog(4, 4, 20, false)),
@@ -4128,5 +4721,50 @@ mod tests {
         )
         .expect("ChunkRecurrenceBwd valid");
         assert_eq!(rec_bwd.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count(), 4);
+
+        // Coupled translated axis where `tile >= global` on axis 1 (`tile=[1,2]`, `global=[2,2]`,
+        // `Loop(0)` step 1 on both axes -> origins `(0,0),(1,1)` leave `(1,0)` unwritten) MUST fail.
+        let coupled_full_tile = TiledProgram {
+            schedule: KernelSchedule::uniform_single_role(
+                "coupled_translated_full_axis",
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [1, 1, 1],
+                32,
+                vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![1, 2], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![1, 2], &["r", "c"], MemorySpace::Gmem, true),
+                ],
+                vec![
+                    ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                    ScheduleOp::elementwise(vec![0], 1, 0),
+                    ScheduleOp::LoopEnd { role: 0 },
+                ],
+            ),
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap {
+                    view_id: 0,
+                    global_shape: vec![2, 2],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 1 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: 1 },
+                    ],
+                },
+                ViewTileMap {
+                    view_id: 1,
+                    global_shape: vec![2, 2],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 1 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: 1 },
+                    ],
+                },
+            ],
+            op_attachments: BTreeMap::new(),
+        };
+        assert!(matches!(
+            validate_tiled_program(&coupled_full_tile),
+            Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 1, .. })
+        ));
     }
 }

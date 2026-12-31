@@ -306,6 +306,9 @@ pub struct Stage4RecurrencePlan {
     /// Pre-scaled keywise tapes (`kg = K * 2^(g_last - g)`, `qg = Q * 2^g_q`) carried between
     /// `ChunkFwdWu`/`ChunkFwdO` and `ChunkFwdH`/`ChunkBwdDqDh`.
     pub prescaled: PrescaledTapes,
+    /// Emit only score/query tapes from `ChunkFwdO`, omitting `v_new`, `h_chunks`, `out`, and
+    /// both readout contractions (`ChunkRecurrenceBwdSpec::tapes_only`).
+    pub tapes_only: bool,
     /// The output launch's weight of each token's own write (`has_own`, its operand after the decays;
     /// `ChunkRecurrenceBwdSpec::own`); false elsewhere.
     pub own: bool,
@@ -452,6 +455,7 @@ impl Stage4RecurrencePlan {
             token_tape: false,
             score_tape: false,
             prescaled: PrescaledTapes::NONE,
+            tapes_only: false,
             wide: false,
             own: false,
             step_decay: false,
@@ -498,6 +502,7 @@ impl Stage4RecurrencePlan {
             score_tape: self.score_tape,
             key_tape: self.prescaled.key,
             query_tape: self.prescaled.query,
+            tapes_only: self.tapes_only,
             own: self.own,
             step_decay: self.step_decay,
             step_exponents: self.step_exponents,
@@ -977,7 +982,9 @@ impl Stage4RecurrencePlan {
             write_wire(&mut out, &ranks)?;
             write_wire(&mut out, &self.wide)?;
             write_wire(&mut out, &self.own)?;
-            let extra = u8::from(self.whole) | (u8::from(self.step_exponents) << 1);
+            let extra = u8::from(self.whole)
+                | (u8::from(self.step_exponents) << 1)
+                | (u8::from(self.tapes_only) << 2);
             if extra != 0 {
                 out.push(extra);
             }
@@ -1126,12 +1133,13 @@ impl Stage4RecurrencePlan {
             plan.wide = cur.read_bool()?;
             plan.own = cur.read_bool()?;
             let read_extra = |cur: &mut PlanCursor<'_>, plan: &mut Self| -> Result<(), XlaError> {
-                let extra = cur.read_flags_u8(2, "chunk extra")?;
+                let extra = cur.read_flags_u8(3, "chunk extra")?;
                 if extra == 0 {
                     return Err(XlaError::Wire("non-canonical zero chunk extra trailer in RXR4 plan".into()));
                 }
                 plan.whole = extra & 1 != 0;
                 plan.step_exponents = extra & 2 != 0;
+                plan.tapes_only = extra & 4 != 0;
                 Ok(())
             };
             let read_qscale = |cur: &mut PlanCursor<'_>, plan: &mut Self| -> Result<(), XlaError> {
@@ -1758,14 +1766,27 @@ fn build_recurrence_plan(
             // The states' launch of the delta rule (its WY form's `W` beside its keys) or the linear rule's (its
             // values as they come, `delta_rule` false); every other chunked launch the delta rule's.
             let delta_rule = !attrs.declares("delta_rule") || attrs.take_bool("delta_rule", true)?;
+            let tapes_only = matches!(kind, Stage4RecurrenceKind::ChunkFwdO)
+                && attrs.declares("tapes_only")
+                && attrs.take_bool("tapes_only", false)?;
             // The operand whose last dimension is the values': `V` (the WY form's and its backward's), `U` (the
-            // states', after `W` under the delta rule) or `V_new` (the output's).
+            // states', after `W` under the delta rule) or `V_new` (the output's, absent when `tapes_only=true`).
             let values = match kind {
                 Stage4RecurrenceKind::ChunkFwdH => 1 + usize::from(delta_rule),
                 Stage4RecurrenceKind::ChunkFwdO => 2,
                 _ => 1,
             };
-            if req.operands.len() <= values
+            if tapes_only {
+                if req.operands.len() < 2 || req.operands[0].dims.len() != 4 || req.operands[1].dims.len() != 4 {
+                    return Err(XlaError::InvalidContract {
+                        composite: req.composite_name.clone(),
+                        detail: format!(
+                            "{} with tapes_only=true requires rank-4 [B, T, Hk, Dk] Q and K operands",
+                            req.composite_name
+                        ),
+                    });
+                }
+            } else if req.operands.len() <= values
                 || req.operands[0].dims.len() != 4
                 || req.operands[values].dims.len() != 4
             {
@@ -1791,7 +1812,7 @@ fn build_recurrence_plan(
             let slots = slots_of(&mut attrs)?;
             // The linear rule's states launch's write gate, its operand after `U`.
             let gated = attrs.declares("has_write_gate") && attrs.take_bool("has_write_gate", false)?;
-            let token_tape = token_tape(kind, req);
+            let token_tape = !tapes_only && token_tape(kind, req);
             let score_tape = attrs.declares("score_tape") && attrs.take_bool("score_tape", false)?;
             let key_tape = matches!(kind, Stage4RecurrenceKind::ChunkFwdWu | Stage4RecurrenceKind::ChunkFwdH)
                 && attrs.declares("key_tape")
@@ -1822,14 +1843,30 @@ fn build_recurrence_plan(
                 Ok(chunks) => chunks,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let (keys, held) = (&req.operands[0].dims, &req.operands[values].dims);
+            let keys = &req.operands[0].dims;
+            let (hv_dim, dv_dim) = if tapes_only {
+                let hv = req
+                    .results
+                    .first()
+                    .and_then(|r| r.dims.get(2).copied())
+                    .or_else(|| {
+                        (!matches!(decay, DecayKind::None))
+                            .then(|| req.operands.get(2).and_then(|g| g.dims.get(2).copied()))
+                            .flatten()
+                    })
+                    .unwrap_or(keys[2]);
+                (hv, keys[3])
+            } else {
+                let held = &req.operands[values].dims;
+                (held[2], held[3])
+            };
             let (Ok(batch), Ok(seq_len), Ok(key_heads), Ok(key_dim), Ok(num_heads), Ok(value_dim)) = (
                 positive_u32_dim(keys[0], "batch"),
                 positive_u32_dim(keys[1], "seq_len"),
                 positive_u32_dim(keys[2], "key_heads"),
                 positive_u32_dim(keys[3], "key_dim"),
-                positive_u32_dim(held[2], "value_heads"),
-                positive_u32_dim(held[3], "value_dim"),
+                positive_u32_dim(hv_dim, "value_heads"),
+                positive_u32_dim(dv_dim, "value_dim"),
             ) else {
                 return Ok(Err(format!("{} dimensions exceed u32 or are zero", req.composite_name)));
             };
@@ -1850,6 +1887,7 @@ fn build_recurrence_plan(
                 token_tape,
                 score_tape,
                 prescaled: PrescaledTapes { key: key_tape, query: query_tape },
+                tapes_only,
                 own,
                 step_decay,
                 whole,
@@ -3807,9 +3845,9 @@ mod tests {
                 assert_eq!(decoded.encode().unwrap(), plan.backend_config);
                 let compiled = compile_planned(&req, &plan);
                 assert!(compiled.tma_descriptors.is_empty(), "{name} whole uses mma.sync/fp32 without TMA");
-                // Non-canonical extra trailer bytes (`0u8`, `4u8`, extra trailing byte) must fail decode.
+                // Non-canonical extra trailer bytes (`0u8`, unused bit `8u8`, extra trailing byte) must fail decode.
                 let base_len = plan.backend_config.len() - 1;
-                for bad_tail in [&[0u8][..], &[4u8][..], &[1u8, 0u8][..]] {
+                for bad_tail in [&[0u8][..], &[8u8][..], &[1u8, 0u8][..]] {
                     let mut bad = plan.backend_config[..base_len].to_vec();
                     bad.extend_from_slice(bad_tail);
                     assert!(Stage4RecurrencePlan::decode(&bad).is_err(), "{name} tail {bad_tail:?} must fail");
@@ -4068,5 +4106,47 @@ mod tests {
             };
             assert_ne!(sym_gated, compile_planned(&wy_plain, &wy_pplan).entry_symbol, "gated wy_key symbol must differ");
         }
+
+        // P0 21586: `tapes_only=true` on `rime.recurrence_chunk_o` (KDA `per_key_dim` `(scores, qg)`
+        // and `per_head` `scores` only): omits `v_new`, `h_chunks`, `out`, round-trips RXR4 bit 2,
+        // and declines invalid flag combinations.
+        let o_tapes_kda = pkd_req(
+            COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![keys(), keys(), g_pkd()],
+            vec![tokens(64), tokens(d)],
+            false,
+            &[
+                ("score_tape", AttrValue::Bool(true)),
+                ("query_tape", AttrValue::Bool(true)),
+                ("tapes_only", AttrValue::Bool(true)),
+            ],
+        );
+        let PlanOutcome::Accepted(tk_plan) = plan_region(&o_tapes_kda).unwrap() else {
+            panic!("tapes_only KDA ChunkFwdO must be accepted");
+        };
+        let tk_dec = Stage4RecurrencePlan::decode(&tk_plan.backend_config).unwrap();
+        assert!(tk_dec.tapes_only && tk_dec.score_tape && tk_dec.prescaled.query && !tk_dec.token_tape);
+        assert_eq!(tk_dec.encode().unwrap(), tk_plan.backend_config);
+        let tk_comp = compile_planned(&o_tapes_kda, &tk_plan);
+        assert_eq!(tk_comp.grid_dims[2], 1, "tapes_only must never split value stripes");
+
+        let mut o_tapes_ph = request(
+            COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![keys(), keys(), gates()],
+            vec![tokens(64)],
+            false,
+        );
+        o_tapes_ph.attrs.extend([
+            ("score_tape".into(), AttrValue::Bool(true)),
+            ("tapes_only".into(), AttrValue::Bool(true)),
+        ]);
+        let PlanOutcome::Accepted(tph_plan) = plan_region(&o_tapes_ph).unwrap() else {
+            panic!("tapes_only PerHead ChunkFwdO must be accepted");
+        };
+        compile_planned(&o_tapes_ph, &tph_plan);
+
+        let mut bad_tapes = o_tapes_ph.clone();
+        bad_tapes.attrs.retain(|(k, _)| k != "score_tape");
+        assert!(!matches!(plan_region(&bad_tapes), Ok(PlanOutcome::Accepted(_))), "tapes_only requires score_tape");
     }
 }
