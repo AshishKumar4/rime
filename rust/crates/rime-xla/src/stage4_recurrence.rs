@@ -607,11 +607,9 @@ impl Stage4RecurrencePlan {
             | Stage4RecurrenceKind::ChunkFwdO
             | Stage4RecurrenceKind::ChunkWuBwd => {
                 // The linear rule (`delta_rule` false) and its write gate (`gated`) belong to the states and
-                // output launches; the WY launches (`ChunkFwdWu`/`ChunkWuBwd`) always run the delta rule.
-                let allows_linear = matches!(
-                    self.kind,
-                    Stage4RecurrenceKind::ChunkFwdH | Stage4RecurrenceKind::ChunkFwdO
-                );
+                // output launches; only `ChunkFwdH` takes external state in/out.
+                let states = matches!(self.kind, Stage4RecurrenceKind::ChunkFwdH);
+                let allows_linear = states || matches!(self.kind, Stage4RecurrenceKind::ChunkFwdO);
                 if self.num_heads == 0
                     || self.key_heads == 0
                     || !self.num_heads.is_multiple_of(self.key_heads)

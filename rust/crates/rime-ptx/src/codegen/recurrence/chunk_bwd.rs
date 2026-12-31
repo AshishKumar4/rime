@@ -4122,7 +4122,7 @@ fn plan_chunk_bwd_wy_key_internal(
         max_smem_bytes: facts.max_smem_bytes.saturating_sub(beta_bytes),
         ..facts
     };
-    let plan = select_recurrence_tile(spec.req, tile_facts)?;
+    let mut plan = select_recurrence_tile(spec.req, tile_facts)?;
     let stripe = plan.key_dim;
     let req = spec.req;
     let c = plan.chunk_size; // 64
@@ -4133,6 +4133,7 @@ fn plan_chunk_bwd_wy_key_internal(
     let layout = resident_backward_tiles_mode(super::wy_tile(req, stripe, vq), tile_facts, true, c, vq, stripe < dk)?;
     let beta_off = plan.smem_bytes;
     let smem_bytes = plan.smem_bytes + beta_bytes;
+    plan.smem_bytes = smem_bytes;
 
     let spec_key = format!(
         "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}{}{}{}{}{}{}{}{}_{}",
