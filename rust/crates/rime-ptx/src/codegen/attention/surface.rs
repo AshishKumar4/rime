@@ -1054,10 +1054,10 @@ impl CausalBandPartition {
 }
 
 /// Exact balanced head-band partition matching [`emit_causal_tile_outer_remap_banded`]:
-/// caps `num_bands <= floor(kv_groups / min_k)` when `min_band_ctas > 0` and divides `kv_groups`
-/// across `num_bands` into `rem = kv_groups % num_bands` bands of `(q + 1) * cpk` copies and
-/// `num_bands - rem` bands of `q * cpk` copies (`q = kv_groups / num_bands >= min_k`), so every
-/// band satisfies the wave floor without an undersized trailing band.
+/// caps `num_bands <= floor(kv_groups / min_k)` when `min_band_ctas > 0` (`min_k = ceil(min_band_ctas / (cpk * T))`)
+/// and divides `kv_groups` across `num_bands` into `rem = kv_groups % num_bands` bands of `(q + 1) * cpk` copies and
+/// `num_bands - rem` bands of `q * cpk` copies (`q = kv_groups / num_bands >= min_k`), so every band satisfies the
+/// wave floor without an undersized trailing band.
 pub(crate) fn balanced_l2_band_partition(
     params: Option<(u32, u32, u32)>,
     seq: u32,
@@ -1072,7 +1072,9 @@ pub(crate) fn balanced_l2_band_partition(
     let kv_groups = total.div_ceil(cpk).max(1);
     let l2_k = u64::from((max_rows / seq.max(1)).max(1));
     let min_k = if min_band_ctas > 0 {
-        u64::from(min_band_ctas).div_ceil(total_tiles.max(1)).clamp(1, kv_groups)
+        u64::from(min_band_ctas)
+            .div_ceil(cpk.saturating_mul(total_tiles.max(1)))
+            .clamp(1, kv_groups)
     } else {
         1
     };
@@ -1165,10 +1167,19 @@ pub(super) fn emit_causal_tile_outer_remap_banded(
             "max.u32 %r_cg_t2, %r_cg_t2, 1;".into(),
         ]);
         if min_band_ctas > 0 {
-            debug_assert_eq!(cpk, 1, "min_band_ctas expects per-copy banding (cpk == 1)");
+            if cpk == 1 {
+                body.extend([
+                    format!("add.u32 %r_cg_t4, %r_cg_t0, {};", min_band_ctas - 1),
+                    "div.u32 %r_cg_t4, %r_cg_t4, %r_cg_t0;".into(),
+                ]);
+            } else {
+                body.extend([
+                    format!("mul.lo.u32 %r_cg_t3, %r_cg_t0, {cpk};"),
+                    format!("add.u32 %r_cg_t4, %r_cg_t3, {};", min_band_ctas - 1),
+                    "div.u32 %r_cg_t4, %r_cg_t4, %r_cg_t3;".into(),
+                ]);
+            }
             body.extend([
-                format!("add.u32 %r_cg_t4, %r_cg_t0, {};", min_band_ctas - 1),
-                "div.u32 %r_cg_t4, %r_cg_t4, %r_cg_t0;".into(),
                 "min.u32 %r_cg_t4, %r_cg_t4, %r_cg_y;".into(),
                 "max.u32 %r_cg_t2, %r_cg_t2, %r_cg_t4;".into(),
             ]);
@@ -3703,6 +3714,122 @@ pub(super) fn emit_part_columns(body: &mut Vec<String>, spec: &AttentionCodegenS
 /// The register a row's carried values weigh in once its sink joins them (`emit_initial_row`), `None` where they weigh 1.
 pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<String> {
     (spec.surface.sinks.is_some() && spec.surface.starts_with_values()).then(|| format!("%f_sf_al{slot}"))
+}
+
+/// Number of columns per 4-element group offloaded from `MUFU.EX2` onto the concurrent FP32 FMA pipe
+/// via zero-`F2I` magic-add range reduction + centered `[-0.5, 0.5]` minimax cubic (`max rel err 1.56e-4`,
+/// `2^0 = 1.0` exact, `<= -127 -> 0.0`). Active only on Blackwell fast defaults (`!accurate`, `Bf16|F16`).
+pub(crate) const fn blackwell_fma_ex2_cols_cfg(
+    target_sm: rime_facts::TargetSm,
+    dtype: crate::codegen::ir::MmaDType,
+    accurate: bool,
+    max_dim: u32,
+) -> u32 {
+    if accurate
+        || !matches!(dtype, crate::codegen::ir::MmaDType::Bf16 | crate::codegen::ir::MmaDType::F16)
+        || !matches!(target_sm, rime_facts::TargetSm::Sm100a | rime_facts::TargetSm::Sm103a)
+    {
+        return 0;
+    }
+    if max_dim <= 64 {
+        2
+    } else if max_dim <= 256 {
+        1
+    } else {
+        0
+    }
+}
+
+pub(super) fn blackwell_fma_ex2_cols(spec: &AttentionCodegenSpec) -> u32 {
+    blackwell_fma_ex2_cols_cfg(
+        spec.target_sm,
+        spec.dtype,
+        spec.surface.accurate,
+        spec.head_dim.max(spec.value_dim),
+    )
+}
+
+/// Scratch registers required by [`emit_ex2_batch`] for `fma_cols ∈ {0, 1, 2}` FMA-emulated columns per 4.
+pub(super) fn fma_ex2_registers(fma_cols: u32) -> Vec<PtxRegDecl> {
+    match fma_cols {
+        0 => Vec::new(),
+        1 => vec![
+            PtxRegDecl::named(PtxType::F32, &["%f_ex_n0", "%f_ex_p0"]),
+            PtxRegDecl::named(PtxType::B32, &["%r_ex_s0"]),
+        ],
+        _ => vec![
+            PtxRegDecl::named(PtxType::F32, &["%f_ex_n0", "%f_ex_n1", "%f_ex_p0", "%f_ex_p1"]),
+            PtxRegDecl::named(PtxType::B32, &["%r_ex_s0", "%r_ex_s1"]),
+        ],
+    }
+}
+
+/// Evaluates `2^x` in-place across `regs` using a hybrid `MUFU.EX2` + zero-`F2I` FMA-pipe cubic schedule:
+/// per 4-column group, `4 - fma_cols` columns execute on `MUFU.EX2` interleaved with `fma_cols` columns
+/// executing on the concurrent FP32 FMA pipe (`fma.rn.f32` magic-add `12583039.0` (`0f4B40007F`), `shl 23`,
+/// centered `[-0.5, 0.5]` minimax cubic `c3=0.05550411, c2=0.24235, c1=ln(2), c0=1.0`, clamped at `-127.0`).
+pub(super) fn emit_ex2_batch(body: &mut Vec<String>, ex2: &str, regs: &[String], fma_cols: u32) {
+    if fma_cols == 0 {
+        for r in regs {
+            body.push(format!("{ex2} {r}, {r};"));
+        }
+        return;
+    }
+    for chunk in regs.chunks(4) {
+        if chunk.len() < 4 {
+            for r in chunk {
+                body.push(format!("{ex2} {r}, {r};"));
+            }
+            continue;
+        }
+        if fma_cols == 1 {
+            let (m0, m1, m2, f0) = (&chunk[0], &chunk[1], &chunk[2], &chunk[3]);
+            body.extend([
+                format!("{ex2} {m0}, {m0};"),
+                format!("max.f32 {f0}, {f0}, 0fC2FE0000;"),
+                format!("fma.rn.f32 %f_ex_n0, {f0}, 0f3F800000, 0f4B40007F;"),
+                "mov.b32 %r_ex_s0, %f_ex_n0;".into(),
+                format!("{ex2} {m1}, {m1};"),
+                "fma.rn.f32 %f_ex_n0, %f_ex_n0, 0f3F800000, 0fCB40007F;".into(),
+                "shl.b32 %r_ex_s0, %r_ex_s0, 23;".into(),
+                format!("sub.f32 {f0}, {f0}, %f_ex_n0;"),
+                format!("fma.rn.f32 %f_ex_p0, {f0}, 0f3D635847, 0f3E782A99;"),
+                format!("{ex2} {m2}, {m2};"),
+                format!("fma.rn.f32 %f_ex_p0, %f_ex_p0, {f0}, 0f3F317218;"),
+                format!("fma.rn.f32 %f_ex_p0, %f_ex_p0, {f0}, 0f3F800000;"),
+                "mov.b32 %f_ex_n0, %r_ex_s0;".into(),
+                format!("mul.f32 {f0}, %f_ex_p0, %f_ex_n0;"),
+            ]);
+        } else {
+            let (m0, m1, f0, f1) = (&chunk[0], &chunk[1], &chunk[2], &chunk[3]);
+            body.extend([
+                format!("{ex2} {m0}, {m0};"),
+                format!("max.f32 {f0}, {f0}, 0fC2FE0000;"),
+                format!("max.f32 {f1}, {f1}, 0fC2FE0000;"),
+                format!("fma.rn.f32 %f_ex_n0, {f0}, 0f3F800000, 0f4B40007F;"),
+                format!("fma.rn.f32 %f_ex_n1, {f1}, 0f3F800000, 0f4B40007F;"),
+                "mov.b32 %r_ex_s0, %f_ex_n0;".into(),
+                "mov.b32 %r_ex_s1, %f_ex_n1;".into(),
+                "fma.rn.f32 %f_ex_n0, %f_ex_n0, 0f3F800000, 0fCB40007F;".into(),
+                "fma.rn.f32 %f_ex_n1, %f_ex_n1, 0f3F800000, 0fCB40007F;".into(),
+                "shl.b32 %r_ex_s0, %r_ex_s0, 23;".into(),
+                "shl.b32 %r_ex_s1, %r_ex_s1, 23;".into(),
+                format!("{ex2} {m1}, {m1};"),
+                format!("sub.f32 {f0}, {f0}, %f_ex_n0;"),
+                format!("sub.f32 {f1}, {f1}, %f_ex_n1;"),
+                format!("fma.rn.f32 %f_ex_p0, {f0}, 0f3D635847, 0f3E782A99;"),
+                format!("fma.rn.f32 %f_ex_p1, {f1}, 0f3D635847, 0f3E782A99;"),
+                format!("fma.rn.f32 %f_ex_p0, %f_ex_p0, {f0}, 0f3F317218;"),
+                format!("fma.rn.f32 %f_ex_p1, %f_ex_p1, {f1}, 0f3F317218;"),
+                format!("fma.rn.f32 %f_ex_p0, %f_ex_p0, {f0}, 0f3F800000;"),
+                format!("fma.rn.f32 %f_ex_p1, %f_ex_p1, {f1}, 0f3F800000;"),
+                "mov.b32 %f_ex_n0, %r_ex_s0;".into(),
+                "mov.b32 %f_ex_n1, %r_ex_s1;".into(),
+                format!("mul.f32 {f0}, %f_ex_p0, %f_ex_n0;"),
+                format!("mul.f32 {f1}, %f_ex_p1, %f_ex_n1;"),
+            ]);
+        }
+    }
 }
 
 /// The gate's registers `emit_gate_act` takes, with those its callers add.

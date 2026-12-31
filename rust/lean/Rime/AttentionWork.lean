@@ -1187,13 +1187,13 @@ private theorem tiles_le_self {n b : ℕ} (hb : 0 < b) : tiles n b ≤ n := by
 
 /-- Exact band count `num_bands` selected by `surface::balanced_l2_band_partition` (`surface.rs:1064-1080`)
 and `emit_causal_tile_outer_remap_banded` (`surface.rs:1150-1180`) from `(seq, maxRows, cpk, minBandCtas, T, totalCopies)`.
-Per `surface.rs:1165`, positive `minBandCtas` is restricted to per-copy banding (`cpk = 1`). -/
+Supports arbitrary `cpk ≥ 1`: each KV group holds `cpk * T` logical tiles, so `minK = ceil(minBandCtas / (cpk * T))`. -/
 def balancedBandCount (seq maxRows cpk minBandCtas T totalCopies : ℕ) : ℕ :=
   let cpk' := max cpk 1
   let total := max totalCopies 1
   let kvGroups := max (tiles total cpk') 1
   let l2K := max (maxRows / max seq 1) 1
-  let minK := if 0 < minBandCtas then min (max (tiles minBandCtas (max T 1)) 1) kvGroups else 1
+  let minK := if 0 < minBandCtas then min (max (tiles minBandCtas (cpk' * max T 1)) 1) kvGroups else 1
   let bandK := min (max l2K minK) kvGroups
   let l2Bands := max (tiles kvGroups bandK) 1
   let maxBands := max (kvGroups / minK) 1
@@ -1213,7 +1213,7 @@ theorem balancedBandCount_bounds (seq maxRows cpk minBandCtas T totalCopies : �
   rw [hcpk_eq, htot_eq, hG_eq]
   set G := tiles totalCopies cpk
   set l2K := max (maxRows / max seq 1) 1
-  set minK := if 0 < minBandCtas then min (max (tiles minBandCtas (max T 1)) 1) G else 1
+  set minK := if 0 < minBandCtas then min (max (tiles minBandCtas (cpk * max T 1)) 1) G else 1
   set bandK := min (max l2K minK) G
   have hminK_pos : 0 < minK := by
     dsimp only [minK]
@@ -1231,23 +1231,28 @@ theorem balancedBandCount_bounds (seq maxRows cpk minBandCtas T totalCopies : �
     omega
   omega
 
-/-- Specializes `band_cta_wave_floor` to `balancedBandCount` with `cpk = 1` (`surface.rs:1165`):
-every band launches at least `minBandCtas` logical CTAs whenever `tiles minBandCtas T ≤ totalCopies`. -/
-theorem balanced_band_cta_wave_floor (seq maxRows minBandCtas T totalCopies : ℕ)
-    (hT : 0 < T) (hmin : 0 < minBandCtas) (htot : 0 < totalCopies)
-    (hle : tiles minBandCtas T ≤ totalCopies) :
-    minBandCtas ≤ (totalCopies / balancedBandCount seq maxRows 1 minBandCtas T totalCopies) * T := by
+/-- Specializes `band_cta_wave_floor` to `balancedBandCount` for arbitrary `cpk > 0`:
+every band launches at least `minBandCtas` logical CTAs (`q * cpk * T`) whenever
+`tiles minBandCtas (cpk * T) ≤ tiles totalCopies cpk`. -/
+theorem balanced_band_cta_wave_floor (seq maxRows cpk minBandCtas T totalCopies : ℕ)
+    (hcpk : 0 < cpk) (hT : 0 < T) (hmin : 0 < minBandCtas) (htot : 0 < totalCopies)
+    (hle : tiles minBandCtas (cpk * T) ≤ tiles totalCopies cpk) :
+    minBandCtas ≤
+      (tiles totalCopies cpk / balancedBandCount seq maxRows cpk minBandCtas T totalCopies) * (cpk * T) := by
   unfold balancedBandCount
   dsimp only
-  have hG : tiles totalCopies 1 = totalCopies := by
-    simpa using tiles_mul_exact totalCopies 1 (by omega)
+  have hcpk_eq : max cpk 1 = cpk := max_eq_left hcpk
   have hT_eq : max T 1 = T := max_eq_left hT
   have htot_eq : max totalCopies 1 = totalCopies := max_eq_left htot
-  have hmin_pos : 0 < tiles minBandCtas T := tiles_pos hmin hT
-  have hmin_eq : max (tiles minBandCtas T) 1 = tiles minBandCtas T := max_eq_left hmin_pos
-  have hmin_clamp : min (tiles minBandCtas T) totalCopies = tiles minBandCtas T := min_eq_left hle
-  simp only [max_self, htot_eq, hG, hT_eq, hmin, ↓reduceIte, hmin_eq, hmin_clamp]
-  exact band_cta_wave_floor totalCopies minBandCtas T _ hT hmin_pos hle
+  have hG_pos : 0 < tiles totalCopies cpk := tiles_pos htot hcpk
+  have hG_eq : max (tiles totalCopies cpk) 1 = tiles totalCopies cpk := max_eq_left hG_pos
+  have hcpkT_pos : 0 < cpk * T := Nat.mul_pos hcpk hT
+  have hmin_pos : 0 < tiles minBandCtas (cpk * T) := tiles_pos hmin hcpkT_pos
+  have hmin_eq : max (tiles minBandCtas (cpk * T)) 1 = tiles minBandCtas (cpk * T) := max_eq_left hmin_pos
+  have hmin_clamp : min (tiles minBandCtas (cpk * T)) (tiles totalCopies cpk) = tiles minBandCtas (cpk * T) :=
+    min_eq_left hle
+  simp only [hcpk_eq, htot_eq, hG_eq, hT_eq, hmin, ↓reduceIte, hmin_eq, hmin_clamp]
+  exact band_cta_wave_floor (tiles totalCopies cpk) minBandCtas (cpk * T) _ hcpkT_pos hmin_pos hle
 
 /-- Unbanded causal tile-outer remap (`l2_band = None` in `surface.rs:1221-1226`), matching `B = 1`. -/
 def remapNoBand (T totalCopies : ℕ) (reverseX : Bool) (lin : ℕ) : ℕ × ℕ :=

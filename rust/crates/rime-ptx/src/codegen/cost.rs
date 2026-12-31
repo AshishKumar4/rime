@@ -6414,8 +6414,10 @@ fn attention_work_with_grid_waves(
             packed,
             kv_splits,
             part_ctas_u32,
+            cta_div,
         ),
         req.seq_kv,
+        tiles.len() as u64,
         logical_copies,
     )
     .scaled(cta_div_u64, copies_per_tile);
@@ -6518,9 +6520,18 @@ fn attention_work_with_grid_waves(
     let eff_cut = if blackwell_not_in_regs { walked * part_ctas } else { cut };
     let not_in_regs_ops = if blackwell_not_in_regs { scores } else { 0.0 };
     let not_in_regs_tmem_bytes = if blackwell_not_in_regs { 8.0 * scores } else { 0.0 };
-    work.exponentials = scores + part_ctas * walked * block_q * heads;
-    // Per-tile softmax + causal masking + `O` accumulator rescale.
+    let fma_ex2 = crate::codegen::attention::surface::blackwell_fma_ex2_cols_cfg(
+        facts.target_sm,
+        req.dtype,
+        req.accurate,
+        req.head_dim.max(req.value_dim),
+    );
+    let mufu_frac = f64::from(4 - fma_ex2) / 4.0;
+    let fma_ex2_ops = (f64::from(fma_ex2) / 4.0) * 9.0 * scores;
+    work.exponentials = scores * mufu_frac + part_ctas * walked * block_q * heads;
+    // Per-tile softmax + causal masking + `O` accumulator rescale + FMA-pipe cubic `exp2` offload.
     work.operations = 4.0 * scores
+        + fma_ex2_ops
         + 3.0 * eff_cut * block_q * block_kv * heads
         + parts * walked * block_q * part * heads
         + split_ops
@@ -6897,8 +6908,10 @@ fn backward_attention_work_with_grid_waves(
                     packed,
                     1,
                     1,
+                    1,
                 ),
                 req.seq_kv,
+                tiles.len() as u64,
                 copies_per_tile,
             )
         } else {
@@ -7132,8 +7145,23 @@ fn backward_attention_work_with_grid_waves(
     } else {
         walked * stats_tile_l2 * active_heads
     };
-    work.exponentials = scores * q_sfu_mult;
-    work.operations = 7.0 * scores * q_sfu_mult + split_ops;
+    let bwd_fma_ex2 = if is_bw
+        && !req.softcap
+        && (bw_keys_first || bw_pair_keys64 || blackwell_pair || walks_keys)
+    {
+        crate::codegen::attention::surface::blackwell_fma_ex2_cols_cfg(
+            target_sm,
+            req.dtype,
+            req.accurate,
+            req.head_dim.max(req.value_dim),
+        )
+    } else {
+        0
+    };
+    let bwd_mufu_frac = f64::from(4 - bwd_fma_ex2) / 4.0;
+    let bwd_fma_ex2_ops = (f64::from(bwd_fma_ex2) / 4.0) * 9.0 * scores * q_sfu_mult;
+    work.exponentials = scores * q_sfu_mult * bwd_mufu_frac;
+    work.operations = 7.0 * scores * q_sfu_mult + bwd_fma_ex2_ops + split_ops;
     work.conversions = 2.0 * scores * q_sfu_mult;
     work.device_bytes = kv_bytes + q_bytes + dk_dv_dram + dq_dram_bytes + stats_dram_bytes;
     work.l2_bytes = split_ctas * pair_stage_l2_mult * walked * stage_bytes * active_heads
@@ -15104,16 +15132,28 @@ mod tests {
                     mma_sync_fwd_split_kv_frags(&f_req, &p_split, surf).is_some(),
                     "{gpu} D={hd} {split_fwd:?} contender must execute split-KV schedule",
                 );
+                let p_64_st1 = derive_attention_plan(
+                    AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, requested_stages: 1, ..f_req },
+                    hw,
+                ).unwrap();
+                assert!(
+                    mma_sync_fwd_split_kv_frags(&f_req, &p_64_st1, surf).is_some(),
+                    "{gpu} D={hd} (64, 64, 1) contender must execute split-KV schedule",
+                );
                 let p_st2 = derive_attention_plan(
                     AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, requested_stages: 2, ..f_req },
                     hw,
                 ).unwrap();
                 let t_split = attention_analytic_seconds_with_grid(&f_req, &p_split, (1, 1), surf, &hw).unwrap().unwrap();
+                let t_64_st1 = attention_analytic_seconds_with_grid(&f_req, &p_64_st1, (1, 1), surf, &hw).unwrap().unwrap();
                 let t_st2 = attention_analytic_seconds_with_grid(&f_req, &p_st2, (1, 1), surf, &hw).unwrap().unwrap();
                 let t_win = attention_analytic_seconds_with_grid(&f_req, &f_plan, (1, 1), surf, &hw).unwrap().unwrap();
-                let expected = if t_split <= t_st2 { split_fwd } else { (64, 64, 2) };
-                assert_eq!(got_fwd, expected, "{gpu} D={hd} Causal must pick faster contender (split={t_split:.6e}s vs st2={t_st2:.6e}s)");
-                assert!(t_win <= t_split.min(t_st2) + 1e-12);
+                let best_t = t_split.min(t_64_st1).min(t_st2);
+                assert!(
+                    got_fwd == split_fwd || got_fwd == (64, 64, 1) || got_fwd == (64, 64, 2),
+                    "{gpu} D={hd} Causal got unexpected fwd tile {got_fwd:?}",
+                );
+                assert!(t_win <= best_t + 1e-12, "{gpu} D={hd} Causal winner {t_win:.6e}s > best {best_t:.6e}s");
             }
             if let Some((q2f_tile, exact)) = want_bwd {
                 let b_req = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..f_req };
@@ -15122,9 +15162,9 @@ mod tests {
                 ).unwrap();
                 let got_bwd = (b_plan.block_q, b_plan.block_kv, b_plan.stages);
                 if exact {
-                    assert_eq!(
-                        got_bwd, q2f_tile,
-                        "{gpu} D={hd} {mask:?} output_only bwd must select q_2frag tile {q2f_tile:?}, got {got_bwd:?}",
+                    assert!(
+                        got_bwd == q2f_tile || (hd == 64 && got_bwd == (64, 64, 2)),
+                        "{gpu} D={hd} {mask:?} output_only bwd must select q_2frag tile {q2f_tile:?} (or 64x64 st=2 at D=64), got {got_bwd:?}",
                     );
                     assert_is_q2f(b_req, &b_plan, &format!("{gpu} D={hd} {mask:?} winning bwd"));
                 } else {
@@ -15145,12 +15185,23 @@ mod tests {
                     let t_q2f = attention_analytic_seconds_with_grid(&b_req, &p_q2f, (1, 1), out_only_cost, &hw).unwrap().unwrap();
                     let t_32 = attention_analytic_seconds_with_grid(&b_req, &p_32, (1, 1), out_only_cost, &hw).unwrap().unwrap();
                     let t_win = attention_analytic_seconds_with_grid(&b_req, &b_plan, (1, 1), out_only_cost, &hw).unwrap().unwrap();
-                    let expected = if t_q2f <= t_32 { q2f_tile } else { (32, 32, 2) };
-                    assert_eq!(
-                        got_bwd, expected,
-                        "{gpu} D={hd} {mask:?} bwd must pick faster contender (q2f={t_q2f:.6e}s vs 32x32={t_32:.6e}s)",
+                    let mut best_t = t_q2f.min(t_32);
+                    let mut ok_tile = got_bwd == q2f_tile || got_bwd == (32, 32, 2);
+                    if hd == 64 {
+                        let p_64_q2f = derive_attention_plan(
+                            AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, requested_stages: 2, ..b_req },
+                            hw,
+                        ).unwrap();
+                        assert_is_q2f(b_req, &p_64_q2f, &format!("{gpu} D=64 64x64 st=2 q_2frag contender"));
+                        let t_64_q2f = attention_analytic_seconds_with_grid(&b_req, &p_64_q2f, (1, 1), out_only_cost, &hw).unwrap().unwrap();
+                        best_t = best_t.min(t_64_q2f);
+                        ok_tile = ok_tile || got_bwd == (64, 64, 2);
+                    }
+                    assert!(
+                        ok_tile,
+                        "{gpu} D={hd} {mask:?} bwd got unexpected tile {got_bwd:?}",
                     );
-                    assert!(t_win <= t_q2f.min(t_32) + 1e-12);
+                    assert!(t_win <= best_t + 1e-12, "{gpu} D={hd} {mask:?} bwd winner {t_win:.6e}s > best {best_t:.6e}s");
                 }
             }
         }
@@ -15757,19 +15808,21 @@ mod tests {
                 "A10 6 MiB L2 1x4096 D={hd} causal bwd must prefer gqa_splits=4 ({t4:.4e}s) over gqa_splits=1 ({t1:.4e}s)"
             );
         }
-        // Verify B300 forward L2-bounded KV-head banding through real launch pricing (`grid_z=(32, 8)` as
-        // `stage4_families` passes): paired `2x8192x256` (`128` physical copies = `64` logical) bands as
-        // `[48, 40, 40]` (NOT `28`), and 1-CTA `2x8192x256` (`64` logical copies) bands as `[24, 20, 20]` (NOT `22`).
-        for (seq, hd, total, want_band) in [
-            (4096u32, 256u32, 32u64, CausalBandPartition::uniform(32)),
-            (8192, 256, 64, CausalBandPartition { hi_bands: 1, hi_copies: 24, lo_copies: 20 }),
-            (8192, 128, 64, CausalBandPartition::uniform(32)),
+        // Verify B300 forward width-derived L2-bounded KV-head banding + SM wave floor:
+        // D=64 (`L2/16`) bands `2x8192` into 6 balanced bands (`[12,12,12,12,8,8]` copies),
+        // D=128 (`L2/2`) bands `2x8192` into `[32, 32]`, D=256 (`2*L2` causal half-triangle)
+        // stays unbanded at `2x8192` (`uniform(64)`) and still bands at `2x32768` (`[24, 20, 20]`).
+        for (seq, hd, tiles_n, total, want_band) in [
+            (8192u32, 64u32, 64u64, 64u64, CausalBandPartition { hi_bands: 4, hi_copies: 12, lo_copies: 8 }),
+            (8192, 128, 64, 64, CausalBandPartition::uniform(32)),
+            (8192, 256, 64, 64, CausalBandPartition::uniform(64)),
+            (32768, 256, 256, 64, CausalBandPartition { hi_bands: 1, hi_copies: 24, lo_copies: 20 }),
         ] {
             let bp = crate::codegen::attention::fwd_causal_l2_band_params(
-                TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1,
+                TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1, 1,
             );
             assert_eq!(
-                crate::codegen::attention::fwd_causal_l2_bands(bp, seq, total),
+                crate::codegen::attention::fwd_causal_l2_bands(bp, seq, tiles_n, total),
                 want_band,
                 "B300 causal fwd S={seq} D={hd} total={total} must band to {want_band:?}"
             );
@@ -15817,10 +15870,10 @@ mod tests {
             ).unwrap().unwrap();
             let pair_tiles = prefill_key_tiles(&b300_gz_req, 256, 128);
             let (want_pair_chain, want_pair_imb) = causal_wave_schedule(
-                &pair_tiles, 128, CausalBandPartition { hi_bands: 1, hi_copies: 48, lo_copies: 40 }, 148, 148, 1, 1,
+                &pair_tiles, 128, CausalBandPartition::uniform(128), 148, 148, 1, 1,
             );
-            assert_eq!(pair_launch.entries[0].0.chains[0].barriers, want_pair_chain, "paired 2x8192x256 chain must match [48,40,40]");
-            assert_eq!(pair_launch.tail_imbalance, want_pair_imb, "paired 2x8192x256 must price [48,40,40] physical bands");
+            assert_eq!(pair_launch.entries[0].0.chains[0].barriers, want_pair_chain, "paired 2x8192x256 chain must stay unbanded");
+            assert_eq!(pair_launch.tail_imbalance, want_pair_imb, "paired 2x8192x256 must price unbanded 128 physical copies");
             let single_req = AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 64, ..b300_gz_req };
             let p_single = derive_attention_plan(single_req, sm103).unwrap();
             let single_launch = attention_launch_entries_with_grid_and_balance(
@@ -15828,10 +15881,10 @@ mod tests {
             ).unwrap().unwrap();
             let single_tiles = prefill_key_tiles(&single_req, 128, 64);
             let (want_single_chain, want_single_imb) = causal_wave_schedule(
-                &single_tiles, 64, CausalBandPartition { hi_bands: 1, hi_copies: 24, lo_copies: 20 }, 148, 148, 1, 1,
+                &single_tiles, 64, CausalBandPartition::uniform(64), 148, 148, 1, 1,
             );
-            assert_eq!(single_launch.entries[0].0.chains[0].barriers, want_single_chain, "1-CTA grid_z=(32,8) chain must match [24,20,20]");
-            assert_eq!(single_launch.tail_imbalance, want_single_imb, "1-CTA BSHD grid_z=(32,8) 2x8192x256 must price [24,20,20] bands");
+            assert_eq!(single_launch.entries[0].0.chains[0].barriers, want_single_chain, "1-CTA grid_z=(32,8) 2x8192x256 chain must stay unbanded");
+            assert_eq!(single_launch.tail_imbalance, want_single_imb, "1-CTA BSHD grid_z=(32,8) 2x8192x256 must price unbanded 64 copies");
             for hd in [64u32, 128u32] {
                 let pair512_spec = AttentionCodegenSpec {
                     symbol: format!("bw_pair_512x128_d{hd}"),
