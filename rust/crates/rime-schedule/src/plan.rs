@@ -4,15 +4,16 @@
 //! Note: Register liveness here is an **estimate** for pre-emission budgeting and tile derivation;
 //! compiled CUBIN ELF64 `.nv.info` (`EIATTR_REGCOUNT`/`EIATTR_FRAME_SIZE`) remains authoritative.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rime_facts::catalog::{Multiprocessor, TargetSpec};
 use rime_facts::bounds::BoundsError;
 use rime_facts::gbdt::LaunchFeatureInput;
+use rime_facts::neural_ranker::ScheduleGraph;
 use rime_facts::quote::sku_of_spec;
 use rime_facts::work::{PricedTarget, Serial, Work, launch_seconds, wave};
 
-use crate::ir::{KernelSchedule, MemorySpace, ScheduleOp, TargetCapabilities};
+use crate::ir::{KernelFamily, KernelSchedule, MemorySpace, PrecisionMode, ScheduleOp, TargetCapabilities};
 
 pub const WARPGROUP_THREADS: u32 = 128;
 pub const COPIED_REGISTERS: u32 = 32;
@@ -1247,6 +1248,300 @@ fn schedule_launch_geometry(schedule: &KernelSchedule, budget: &ResourceBudget) 
     (programs, budget.resident_blocks_per_sm.max(1) as i64, f64::from(budget.threads_per_block) / 32.0)
 }
 
+/// Node feature width produced by [`schedule_to_ranker_graph`] (20 one-hot `ScheduleOp` kinds
+/// + 7 dimensionless structural/concurrency/size features).
+pub const SCHEDULE_IR_NODE_DIM: usize = 27;
+
+/// Global feature width produced by [`schedule_to_ranker_graph`] (4 one-hot `KernelFamily` +
+/// precision flag + 7 hardware-normalized schedule resource ratios).
+pub const SCHEDULE_IR_GLOBAL_DIM: usize = 12;
+
+/// Encodes a typed [`KernelSchedule`] into a dependency-attributed [`ScheduleGraph`] ready for
+/// [`rime_facts::neural_ranker::GraphScheduleRanker`].
+///
+/// Nodes correspond 1:1 to `schedule.ops` with dimensionless hardware-normalized features; edges
+/// capture same-role program order, buffer def-use flow, barrier/ring/TMEM synchronization, and
+/// proxy-fence ordering.
+pub fn schedule_to_ranker_graph(
+    schedule: &KernelSchedule,
+    caps: TargetCapabilities,
+) -> Result<ScheduleGraph, &'static str> {
+    if schedule.ops.is_empty() {
+        return Err("schedule has no operations to encode");
+    }
+    let max_threads = caps.max_threads_per_block.max(1) as f64;
+    let max_regs = caps.max_regs_per_thread.max(1) as f64;
+    let block_threads = (schedule.block[0] as u64)
+        .saturating_mul(schedule.block[1] as u64)
+        .saturating_mul(schedule.block[2] as u64)
+        .max(1);
+
+    let mut role_map: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
+    for r in &schedule.roles {
+        let tf = (r.threads as f64) / max_threads;
+        let rf = (r.reg_target.unwrap_or(0) as f64) / max_regs;
+        role_map.insert(r.id, (tf, rf));
+    }
+    let ring_full_barrier: BTreeMap<u32, u32> = schedule
+        .rings
+        .iter()
+        .map(|ring| (ring.id, ring.full_barrier))
+        .collect();
+    let default_role = ((block_threads as f64) / max_threads, 0.0);
+
+    let mut node_features = Vec::with_capacity(schedule.ops.len());
+    let mut edge_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut last_role_op: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut last_writer: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut barrier_init: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut barrier_arrivals: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    let mut last_ring_rel: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    let mut last_tmem_alloc: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut last_tmem_peer_release: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut last_proxy_fence: BTreeMap<u32, usize> = BTreeMap::new();
+
+    let mut loop_depth = 0u32;
+    let mut masked_depth = 0u32;
+    let mut live_tmem = 0u32;
+    let mut peak_tmem = 0u32;
+
+    for (idx, op) in schedule.ops.iter().enumerate() {
+        if matches!(op, ScheduleOp::LoopEnd { .. }) {
+            loop_depth = loop_depth.saturating_sub(1);
+        }
+        if matches!(op, ScheduleOp::MaskedEnd { .. }) {
+            masked_depth = masked_depth.saturating_sub(1);
+        }
+
+        let role = op.role();
+        if let Some(prev) = last_role_op.insert(role, idx) {
+            edge_set.insert((prev, idx));
+        }
+
+        let (kind_idx, log_bytes, log_flops, cta_norm) = match op {
+            ScheduleOp::BarrierInit { barrier, .. } => {
+                barrier_init.insert(*barrier, idx);
+                (0usize, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::BarrierArrive {
+                barrier,
+                slot,
+                tx_bytes,
+                ..
+            } => {
+                if let Some(&init_op) = barrier_init.get(barrier) {
+                    edge_set.insert((init_op, idx));
+                }
+                barrier_arrivals
+                    .entry((*barrier, *slot))
+                    .or_default()
+                    .push(idx);
+                (1, ((*tx_bytes as f64) + 1.0).ln(), 0.0, 0.0)
+            }
+            ScheduleOp::BarrierWait { barrier, slot, .. } => {
+                if let Some(arrs) = barrier_arrivals.remove(&(*barrier, *slot)) {
+                    for prev in arrs {
+                        edge_set.insert((prev, idx));
+                    }
+                } else if let Some(&init_op) = barrier_init.get(barrier) {
+                    edge_set.insert((init_op, idx));
+                }
+                (2, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::AsyncCopy {
+                src,
+                dst,
+                ring,
+                slot,
+                bytes,
+                ..
+            } => {
+                if let Some(&prev) = last_writer.get(src) {
+                    edge_set.insert((prev, idx));
+                }
+                if let Some(&prev) = last_proxy_fence.get(&role) {
+                    edge_set.insert((prev, idx));
+                }
+                if let Some(ring_id) = ring
+                    && let Some(&fb) = ring_full_barrier.get(ring_id)
+                {
+                    barrier_arrivals
+                        .entry((fb, *slot))
+                        .or_default()
+                        .push(idx);
+                }
+                last_writer.insert(*dst, idx);
+                (3, ((*bytes as f64) + 1.0).ln(), 0.0, 0.0)
+            }
+            ScheduleOp::GenericStore { dst, .. } => {
+                last_writer.insert(*dst, idx);
+                (4, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::ProxyFence { .. } => {
+                last_proxy_fence.insert(role, idx);
+                (5, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::RingAcquire { ring, slot, .. } => {
+                if let Some(&prev) = last_ring_rel.get(&(*ring, *slot)) {
+                    edge_set.insert((prev, idx));
+                }
+                (6, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::RingRelease { ring, slot, .. } => {
+                last_ring_rel.insert((*ring, *slot), idx);
+                (7, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::TmemAlloc {
+                alloc_id,
+                columns,
+                cta_group,
+                ..
+            } => {
+                last_tmem_alloc.insert(*alloc_id, idx);
+                live_tmem = live_tmem.saturating_add(tmem_alloc_ncols(*columns));
+                peak_tmem = peak_tmem.max(live_tmem);
+                (8, 0.0, 0.0, (*cta_group as f64) * 0.5)
+            }
+            ScheduleOp::ClusterPeerRelease { alloc_id, .. } => {
+                if let Some(&prev) = last_tmem_alloc.get(alloc_id) {
+                    edge_set.insert((prev, idx));
+                }
+                last_tmem_peer_release.insert(*alloc_id, idx);
+                (9, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::TmemDealloc {
+                alloc_id,
+                columns,
+                cta_group,
+                ..
+            } => {
+                if let Some(&prev) = last_tmem_alloc.get(alloc_id) {
+                    edge_set.insert((prev, idx));
+                }
+                if let Some(prev) = last_tmem_peer_release.remove(alloc_id) {
+                    edge_set.insert((prev, idx));
+                }
+                live_tmem = live_tmem.saturating_sub(tmem_alloc_ncols(*columns));
+                (10, 0.0, 0.0, (*cta_group as f64) * 0.5)
+            }
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, cta_group, .. } => {
+                for buf in [lhs, rhs] {
+                    if let Some(&prev) = last_writer.get(buf) {
+                        edge_set.insert((prev, idx));
+                    }
+                }
+                if let Some(&prev) = last_proxy_fence.get(&role) {
+                    edge_set.insert((prev, idx));
+                }
+                last_writer.insert(*acc, idx);
+                let flops = 2.0 * (*m as f64) * (*n as f64) * (*k as f64);
+                (11, 0.0, (flops + 1.0).ln(), (*cta_group as f64) * 0.5)
+            }
+            ScheduleOp::Reduce { src, dst, .. } => {
+                if let Some(&prev) = last_writer.get(src) {
+                    edge_set.insert((prev, idx));
+                }
+                last_writer.insert(*dst, idx);
+                (12, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::ScanStep {
+                state,
+                input,
+                output,
+                ..
+            } => {
+                for buf in [state, input] {
+                    if let Some(&prev) = last_writer.get(buf) {
+                        edge_set.insert((prev, idx));
+                    }
+                }
+                last_writer.insert(*state, idx);
+                last_writer.insert(*output, idx);
+                (13, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::Elementwise { inputs, output, .. } => {
+                for buf in inputs {
+                    if let Some(&prev) = last_writer.get(buf) {
+                        edge_set.insert((prev, idx));
+                    }
+                }
+                last_writer.insert(*output, idx);
+                (14, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::RematBarrier { buffer, .. } => {
+                if let Some(&prev) = last_writer.get(buffer) {
+                    edge_set.insert((prev, idx));
+                }
+                (15, 0.0, 0.0, 0.0)
+            }
+            ScheduleOp::MaskedStart { .. } => (16, 0.0, 0.0, 0.0),
+            ScheduleOp::MaskedEnd { .. } => (17, 0.0, 0.0, 0.0),
+            ScheduleOp::LoopStart { .. } => (18, 0.0, 0.0, 0.0),
+            ScheduleOp::LoopEnd { .. } => (19, 0.0, 0.0, 0.0),
+        };
+
+        let (role_threads_frac, role_reg_frac) = role_map.get(&role).copied().unwrap_or(default_role);
+        let mut feat = vec![0.0f64; SCHEDULE_IR_NODE_DIM];
+        feat[kind_idx] = 1.0;
+        feat[20] = role_threads_frac;
+        feat[21] = role_reg_frac;
+        feat[22] = log_bytes;
+        feat[23] = log_flops;
+        feat[24] = cta_norm;
+        feat[25] = ((loop_depth as f64) + 1.0).ln();
+        feat[26] = if masked_depth > 0 { 1.0 } else { 0.0 };
+        node_features.push(feat);
+
+        if matches!(op, ScheduleOp::LoopStart { .. }) {
+            loop_depth = loop_depth.saturating_add(1);
+        }
+        if matches!(op, ScheduleOp::MaskedStart { .. }) {
+            masked_depth = masked_depth.saturating_add(1);
+        }
+    }
+
+    let grid_ctas = (schedule.grid[0] as u128)
+        * (schedule.grid[1] as u128)
+        * (schedule.grid[2] as u128);
+    let cluster_ctas = (schedule.cluster[0] as u64)
+        .saturating_mul(schedule.cluster[1] as u64)
+        .saturating_mul(schedule.cluster[2] as u64)
+        .max(1);
+    let smem_frac = (schedule.total_smem_bytes() as f64) / (caps.max_smem_bytes.max(1) as f64);
+    let tmem_frac = if caps.max_tmem_columns > 0 {
+        (peak_tmem as f64) / (caps.max_tmem_columns as f64)
+    } else {
+        0.0
+    };
+    let reg_frac = (estimate_register_pressure(schedule) as f64) / max_regs;
+    let fam_idx = match schedule.family {
+        KernelFamily::Gemm => 0,
+        KernelFamily::Attention => 1,
+        KernelFamily::Recurrence => 2,
+        KernelFamily::Reduction => 3,
+    };
+    let mut global_features = vec![0.0f64; SCHEDULE_IR_GLOBAL_DIM];
+    global_features[fam_idx] = 1.0;
+    global_features[4] = if matches!(schedule.precision, PrecisionMode::Accurate) {
+        1.0
+    } else {
+        0.0
+    };
+    global_features[5] = ((grid_ctas as f64) + 1.0).ln();
+    global_features[6] = (block_threads as f64) / max_threads;
+    global_features[7] = (cluster_ctas as f64) / (caps.max_cluster_ctas.max(1) as f64);
+    global_features[8] = (schedule.cta_group as f64) * 0.5;
+    global_features[9] = smem_frac;
+    global_features[10] = tmem_frac;
+    global_features[11] = reg_frac;
+
+    Ok(ScheduleGraph {
+        node_features,
+        edges: edge_set.into_iter().collect(),
+        global_features,
+    })
+}
+
 /// Elements of an `elem_bits`-wide dtype spanned by one row of a `swizzle`-byte swizzle
 /// (`swizzling.swizzle_columns`).
 #[inline]
@@ -1597,6 +1892,244 @@ mod tests {
         // 64x64 bf16/f32 accumulator fragments eliminate 8-way/4-way plain conflicts via swizzling.
         assert_ne!(fragment_swizzle(64, 64, 2).unwrap(), 0);
         assert_eq!(fragment_swizzle(64, 64, 4).unwrap(), 32);
+    }
+
+    #[test]
+    fn schedule_to_ranker_graph_extracts_dependencies_and_feeds_neural_ranker() {
+        use crate::ir::{
+            BarrierSpec, LaunchVariant, RoleKind, RoleSpec, ScalarDType, Scope, SwizzleMode,
+            TensorView,
+        };
+        use rime_facts::neural_ranker::{
+            GraphScheduleRanker, NeuralRankerConfig, RankedGraphExample,
+        };
+
+        let spec = rime_facts::catalog::target_by_sku("b300", "sm_103a").unwrap();
+        let caps = TargetCapabilities::from_target_spec(&spec);
+
+        let mk_sched = |name: &str, tmem_cols: u32, extra_product: bool| {
+            let prod_op = ScheduleOp::Product { lhs: 1, rhs: 1, acc: 2, m: 128, n: 128, k: 64, cta_group: 1, role: 1 };
+            let mut ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 },
+                ScheduleOp::LoopStart { trip_count_hint: 8, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: None, slot: 0, bytes: 16_384, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16_384, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                prod_op.clone(),
+                ScheduleOp::LoopEnd { role: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 },
+            ];
+            if extra_product {
+                ops.insert(7, prod_op);
+            }
+            KernelSchedule {
+                name: name.into(),
+                family: KernelFamily::Gemm,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [128, 1, 1],
+                block: [256, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![
+                    RoleSpec {
+                        id: 0,
+                        kind: RoleKind::Producer,
+                        threads: 128,
+                        reg_target: Some(40),
+                    },
+                    RoleSpec {
+                        id: 1,
+                        kind: RoleKind::Consumer,
+                        threads: 128,
+                        reg_target: Some(168),
+                    },
+                ],
+                views: vec![
+                    TensorView {
+                        id: 0,
+                        dtype: ScalarDType::Bf16,
+                        shape: vec![128, 64],
+                        dim_names: vec!["m".into(), "k".into()],
+                        major_to_minor: vec![0, 1],
+                        space: MemorySpace::Gmem,
+                        swizzle: SwizzleMode::None,
+                        is_output: false,
+                        aliased_input: None,
+                    },
+                    TensorView {
+                        id: 1,
+                        dtype: ScalarDType::Bf16,
+                        shape: vec![128, 64],
+                        dim_names: vec!["m".into(), "k".into()],
+                        major_to_minor: vec![0, 1],
+                        space: MemorySpace::Smem,
+                        swizzle: SwizzleMode::B128,
+                        is_output: false,
+                        aliased_input: None,
+                    },
+                    TensorView {
+                        id: 2,
+                        dtype: ScalarDType::F32,
+                        shape: vec![128, 128],
+                        dim_names: vec!["m".into(), "n".into()],
+                        major_to_minor: vec![0, 1],
+                        space: MemorySpace::Tmem,
+                        swizzle: SwizzleMode::None,
+                        is_output: false,
+                        aliased_input: None,
+                    },
+                    TensorView {
+                        id: 3,
+                        dtype: ScalarDType::F32,
+                        shape: vec![128, 128],
+                        dim_names: vec!["m".into(), "n".into()],
+                        major_to_minor: vec![0, 1],
+                        space: MemorySpace::Gmem,
+                        swizzle: SwizzleMode::None,
+                        is_output: true,
+                        aliased_input: None,
+                    },
+                ],
+                barriers: vec![BarrierSpec {
+                    id: 0,
+                    scope: Scope::Cta,
+                    expected_arrivals: 1,
+                    track_tx_bytes: true,
+                }],
+                rings: vec![],
+                ops,
+                requires_gradient_barrier: false,
+            }
+        };
+
+        let mut empty = mk_sched("empty", 128, false);
+        empty.ops.clear();
+        assert!(schedule_to_ranker_graph(&empty, caps).is_err());
+
+        let g_fast = schedule_to_ranker_graph(&mk_sched("fast", 128, false), caps).unwrap();
+        let g_slow = schedule_to_ranker_graph(&mk_sched("slow", 256, true), caps).unwrap();
+        assert_eq!(g_fast.node_features.len(), 9);
+        assert_eq!(g_fast.node_features[0].len(), SCHEDULE_IR_NODE_DIM);
+        assert_eq!(g_fast.global_features.len(), SCHEDULE_IR_GLOBAL_DIM);
+        // Buffer def-use (AsyncCopy 3 -> Product 6), barrier sync (Arrive 4 -> Wait 5), and TMEM
+        // lifecycle (TmemAlloc 1 -> TmemDealloc 8) must all appear as directed edges.
+        assert!(g_fast.edges.contains(&(3, 6)));
+        assert!(g_fast.edges.contains(&(4, 5)));
+        assert!(g_fast.edges.contains(&(1, 8)));
+        // Ops inside LoopStart..LoopEnd carry strictly positive loop-depth feature; outer ops carry 0.
+        assert_eq!(g_fast.node_features[0][25], 0.0);
+        assert!(g_fast.node_features[3][25] > 0.0);
+        assert_eq!(g_fast.node_features[8][25], 0.0);
+        // Global TMEM fraction reflects peak live allocation (128 vs 256 columns on 512-col B300).
+        assert!(g_slow.global_features[10] > g_fast.global_features[10]);
+
+        let rk = GraphScheduleRanker::fit_listwise(
+            &[
+                RankedGraphExample {
+                    graph: g_fast.clone(),
+                    base_log_seconds: -9.0,
+                    target_log_residual: -0.25,
+                    group_id: Some("ir0".into()),
+                },
+                RankedGraphExample {
+                    graph: g_slow.clone(),
+                    base_log_seconds: -9.02,
+                    target_log_residual: 0.35,
+                    group_id: Some("ir0".into()),
+                },
+            ],
+            &NeuralRankerConfig {
+                hidden_dim: 12,
+                num_mp_layers: 1,
+                epochs: 30,
+                learning_rate: 1e-2,
+                seed: 7,
+                ..NeuralRankerConfig::default()
+            },
+        )
+        .unwrap();
+        let ranked = rk.rank_candidates(&[(g_slow, -9.02), (g_fast, -9.0)]).unwrap();
+        assert_eq!(ranked[0].0, 1, "IR ranker must rank g_fast ahead of g_slow");
+
+        // Legal verified 2-CTA witness with 3 distinct roles so cross-role barrier arrivals
+        // (roles 0 & 1 -> role 2 wait) and cross-role ClusterPeerRelease (role 1) -> TmemDealloc
+        // (role 0) cannot be satisfied by `last_role_op`.
+        let mut multi_role_2cta = mk_sched("sync_2cta_3role", 128, false);
+        multi_role_2cta.block = [384, 1, 1];
+        multi_role_2cta.cluster = [2, 1, 1];
+        multi_role_2cta.cta_group = 2;
+        multi_role_2cta.roles = vec![
+            RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+            RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(128) },
+            RoleSpec { id: 2, kind: RoleKind::Epilogue, threads: 128, reg_target: Some(80) },
+        ];
+        multi_role_2cta.barriers = vec![BarrierSpec {
+            id: 0,
+            scope: Scope::Cta,
+            expected_arrivals: 2,
+            track_tx_bytes: false,
+        }];
+        multi_role_2cta.ops = vec![
+            ScheduleOp::BarrierInit { barrier: 0, role: 0 },                                                // 0
+            ScheduleOp::TmemAlloc { alloc_id: 7, columns: 128, cta_group: 2, role: 0 },                     // 1
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false }, // 2
+            ScheduleOp::BarrierArrive { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false }, // 3
+            ScheduleOp::BarrierWait { barrier: 0, role: 2, scope: Scope::Cta, slot: 0, phase: 0 },          // 4
+            ScheduleOp::ClusterPeerRelease { alloc_id: 7, scope: Scope::Cluster, role: 1 },                 // 5
+            ScheduleOp::TmemDealloc { alloc_id: 7, columns: 128, cta_group: 2, role: 0 },                   // 6
+        ];
+        crate::verify::verify_schedule(&multi_role_2cta, caps).expect("valid 2-CTA 3-role witness");
+        let g_2cta = schedule_to_ranker_graph(&multi_role_2cta, caps).unwrap();
+        assert!(g_2cta.edges.contains(&(2, 4)), "role-0 arrive must link to role-2 wait");
+        assert!(g_2cta.edges.contains(&(3, 4)), "role-1 arrive must link to role-2 wait");
+        assert!(g_2cta.edges.contains(&(1, 5)), "TmemAlloc(role 0) must link to ClusterPeerRelease(role 1)");
+        assert!(g_2cta.edges.contains(&(5, 6)), "ClusterPeerRelease(role 1) must link to TmemDealloc(role 0)");
+
+        // Legal verified 2-stage ring witness proving per-slot barrier isolation: Arrive(slot 0),
+        // Arrive(slot 1), Wait(slot 0) links ONLY to slot 0 (not slot 1).
+        let mut ring_sched = mk_sched("ring_2slot_iso", 128, false);
+        ring_sched.barriers = vec![
+            BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+            BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+        ];
+        ring_sched.rings = vec![crate::ir::RingSpec {
+            id: 0,
+            space: MemorySpace::Smem,
+            stages: 2,
+            bytes_per_stage: 16_384,
+            full_barrier: 0,
+            empty_barrier: 1,
+            producer_role: 0,
+            consumer_role: 1,
+        }];
+        ring_sched.ops = vec![
+            ScheduleOp::BarrierInit { barrier: 0, role: 0 },                                                // 0
+            ScheduleOp::BarrierInit { barrier: 1, role: 0 },                                                // 1
+            ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },            // 2
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16_384, masked_drain: false }, // 3
+            ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 0, bytes: 16_384, role: 0, multicast_mask: 0 }, // 4
+            ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },                      // 5
+            ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: true, role: 0 },            // 6
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 16_384, masked_drain: false }, // 7
+            ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 1, bytes: 16_384, role: 0, multicast_mask: 0 }, // 8
+            ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },                      // 9
+            ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },          // 10
+            ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },           // 11
+            ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },                     // 12
+            ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 1, phase: 0 },          // 13
+            ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 1 },           // 14
+            ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 1 },                     // 15
+        ];
+        crate::verify::verify_schedule(&ring_sched, caps).expect("valid 2-slot ring witness");
+        let g_ring = schedule_to_ranker_graph(&ring_sched, caps).unwrap();
+        assert!(g_ring.edges.contains(&(3, 10)), "slot-0 arrive must link to slot-0 wait");
+        assert!(g_ring.edges.contains(&(4, 10)), "slot-0 async copy must link to slot-0 wait");
+        assert!(!g_ring.edges.contains(&(7, 10)), "slot-1 arrive must NOT link to slot-0 wait");
+        assert!(!g_ring.edges.contains(&(8, 10)), "slot-1 async copy must NOT link to slot-0 wait");
+        assert!(g_ring.edges.contains(&(7, 13)), "slot-1 arrive must link to slot-1 wait");
+        assert!(g_ring.edges.contains(&(8, 13)), "slot-1 async copy must link to slot-1 wait");
     }
 }
 

@@ -3557,6 +3557,17 @@ pub fn gemm_product_seconds_for(
     gemm_product_seconds_mode(req, plan, facts, b_kn, hooks, has_b_column_scales, mode)
 }
 
+fn gemm_drain_mode(hooks: Hooks<'_>, has_b_column_scales: bool, mode: PairMode) -> DrainMode {
+    DrainMode {
+        elem_ops: !mode.is_pair() && (has_b_column_scales || hooks.epilogue.is_some()),
+        pair: mode,
+        inline_stores: !mode.is_pair() && hooks.epilogue_has_inline_stores(),
+        has_b_col_scales: !mode.is_pair() && has_b_column_scales,
+        blocks_was_a_vec16: !mode.is_pair()
+            && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
+    }
+}
+
 /// [`gemm_product_seconds_for`] with an explicit split-K [`PairMode`] (`Whole`, `Atomic`, or `Ordered`).
 pub fn gemm_product_seconds_mode(
     req: &GemmPlanRequest,
@@ -3567,14 +3578,7 @@ pub fn gemm_product_seconds_mode(
     has_b_column_scales: bool,
     mode: PairMode,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let drain = DrainMode {
-        elem_ops: !mode.is_pair() && (has_b_column_scales || hooks.epilogue.is_some()),
-        pair: mode,
-        inline_stores: !mode.is_pair() && hooks.epilogue_has_inline_stores(),
-        has_b_col_scales: !mode.is_pair() && has_b_column_scales,
-        blocks_was_a_vec16: !mode.is_pair()
-            && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
-    };
+    let drain = gemm_drain_mode(hooks, has_b_column_scales, mode);
     product_price_inner(
         req,
         plan,
@@ -3587,6 +3591,143 @@ pub fn gemm_product_seconds_mode(
     )
 }
 
+/// One planned GEMM launch to compare in [`gemm_product_delta_seconds`].
+#[derive(Clone, Copy)]
+pub struct GemmQuotedLaunch<'a> {
+    pub req: &'a GemmPlanRequest,
+    pub plan: &'a GemmLaunchPlan,
+    pub b_kn: bool,
+    pub hooks: Hooks<'a>,
+    pub mode: PairMode,
+}
+
+/// Calibrated time delta (`fused - bare`, seconds) between two GEMM launches compared by fusion.
+/// When both launches execute the exact same product request (differing only in `output_dtype` and
+/// epilogue hooks), hardware schedule (`plan`, `b_kn`, `mode`, operand `Read`s including
+/// `Packing.planes`), and epilogue drain route (`BlackwellDrainKind` / Hopper SMEM epilogue), scales
+/// the launch analytic delta by the bare launch's calibrated residual multiplier
+/// (`bare_launch_q / bare_launch_a`) plus exact auxiliary delta so discrete GBDT tree-boundary
+/// jumps never invert a monotone epilogue reduction (such as narrowing `F32 -> Bf16`).
+/// Otherwise compares independent calibrated quotes `quote(fused) - quote(bare)`.
+pub fn gemm_product_delta_seconds(
+    bare: GemmQuotedLaunch<'_>,
+    fused: GemmQuotedLaunch<'_>,
+    facts: &NvidiaTargetFacts,
+    has_b_column_scales: bool,
+) -> Result<Option<f64>, GemmPlanError> {
+    let bare_drain = gemm_drain_mode(bare.hooks, has_b_column_scales, bare.mode);
+    let fused_drain = gemm_drain_mode(fused.hooks, has_b_column_scales, fused.mode);
+    let same_read = |a: Option<Read<'_>>, b: Option<Read<'_>>| {
+        a.map(|r| (r.stored, r.program)) == b.map(|r| (r.stored, r.program))
+    };
+    let same_product =
+        *bare.req == GemmPlanRequest { output_dtype: bare.req.output_dtype, ..*fused.req };
+    let same_drain_route = |bare_d: DrainMode, fused_d: DrainMode| -> bool {
+        let fam = bare.plan.exec_family();
+        match fam {
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                let bk = blackwell_drain_kind(bare.req, bare.plan, fam, bare_d);
+                let fk = blackwell_drain_kind(fused.req, fused.plan, fam, fused_d);
+                match (bk, fk) {
+                    (
+                        Some(BlackwellDrainKind::TmaStore(_)),
+                        Some(BlackwellDrainKind::TmaStore(_)),
+                    )
+                    | (
+                        Some(BlackwellDrainKind::DirectScalar),
+                        Some(BlackwellDrainKind::DirectScalar),
+                    )
+                    | (None, None) => true,
+                    (
+                        Some(BlackwellDrainKind::SmemCoalesced { vec_bytes: bv, .. }),
+                        Some(BlackwellDrainKind::SmemCoalesced { vec_bytes: fv, .. }),
+                    )
+                    | (
+                        Some(BlackwellDrainKind::WasATranspose { vec_bytes: bv, .. }),
+                        Some(BlackwellDrainKind::WasATranspose { vec_bytes: fv, .. }),
+                    )
+                    | (
+                        Some(BlackwellDrainKind::DirectVector(bv)),
+                        Some(BlackwellDrainKind::DirectVector(fv)),
+                    ) => bv == fv,
+                    _ => false,
+                }
+            }
+            NvidiaIsaFamily::HopperWgmmaTma => {
+                let b_ep =
+                    crate::codegen::gemm::persistent::hopper_smem_epilogue(*bare.req, *bare.plan, fam);
+                let f_ep =
+                    crate::codegen::gemm::persistent::hopper_smem_epilogue(*fused.req, *fused.plan, fam);
+                let no_scales = crate::codegen::gemm::epilogue::GemmEpilogueScales::default();
+                b_ep.is_some() == f_ep.is_some()
+                    && (b_ep.is_some()
+                        || crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                            *bare.req,
+                            bare.req.epilogue.is_gated_packed(),
+                            bare_d.elem_ops,
+                            no_scales,
+                        ) == crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                            *fused.req,
+                            fused.req.epilogue.is_gated_packed(),
+                            fused_d.elem_ops,
+                            no_scales,
+                        ))
+            }
+            _ => true,
+        }
+    };
+    let same_schedule = same_product
+        && bare.plan == fused.plan
+        && bare.b_kn == fused.b_kn
+        && bare.mode == fused.mode
+        && same_read(bare.hooks.a, fused.hooks.a)
+        && same_read(bare.hooks.b, fused.hooks.b)
+        && same_drain_route(bare_drain, fused_drain);
+    if same_schedule {
+        let (mut bare_launch_a, mut bare_launch_q) = (0.0, 0.0);
+        let Some(bare_total_q) = product_price_inner(
+            bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
+            bare_drain, false, |sku, fam, launches, analytic| {
+                bare_launch_a = analytic;
+                quote(sku, fam, launches, analytic).inspect(|&q| bare_launch_q = q)
+            },
+        )? else {
+            return Ok(None);
+        };
+        let mut fused_launch_a = 0.0;
+        let Some(fused_total_a) = product_price_inner(
+            fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
+            fused_drain, false, |_: &str, _: &str, _: &[LaunchFeatureInput], analytic: f64| {
+                fused_launch_a = analytic;
+                Ok::<f64, ()>(analytic)
+            },
+        )? else {
+            return Ok(None);
+        };
+        let bare_aux = bare_total_q - bare_launch_q;
+        let fused_aux = fused_total_a - fused_launch_a;
+        let scale = if bare_launch_a > 0.0 && bare_launch_q.is_finite() {
+            bare_launch_q / bare_launch_a
+        } else {
+            1.0
+        };
+        return Ok(Some(scale * (fused_launch_a - bare_launch_a) + (fused_aux - bare_aux)));
+    }
+    let Some(fused_q) = product_price_inner(
+        fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
+        fused_drain, false, quote,
+    )? else {
+        return Ok(None);
+    };
+    let Some(bare_q) = product_price_inner(
+        bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
+        bare_drain, false, quote,
+    )? else {
+        return Ok(None);
+    };
+    Ok(Some(fused_q - bare_q))
+}
+
 /// Prices a single-kernel fused 2-slice residual NVFP4 Blackwell launch (`A0@B0 + A0@B1 + A1@B0`,
 /// `2×` operand+scale reads, `3×` NVFP4 K=64/K=96 tensor ops, `1×` output drain) through CM02.
 pub fn gemm_residual2_seconds(
@@ -3596,13 +3737,7 @@ pub fn gemm_residual2_seconds(
     hooks: Hooks<'_>,
     has_b_column_scales: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let drain = DrainMode {
-        elem_ops: has_b_column_scales || hooks.epilogue.is_some(),
-        pair: PairMode::Whole,
-        inline_stores: hooks.epilogue_has_inline_stores(),
-        has_b_col_scales: has_b_column_scales,
-        blocks_was_a_vec16: crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
-    };
+    let drain = gemm_drain_mode(hooks, has_b_column_scales, PairMode::Whole);
     product_price_slices(
         req,
         plan,
@@ -4446,7 +4581,17 @@ fn rank_dense_gemm_tiles_pass(
                     && req.k >= 64
                     && !crate::codegen::gemm::plan::is_weight_only_tcgen05(req, *plan)
                     && plan.tile_k < 64;
-                return narrow_n || dead_m || underfilled_wide_n || shallow_k;
+                // Weight-only legal tile widths are `{32, 64, 128}` (`plan.rs:3884`): defer wider
+                // unpinned tiles only when they strictly increase padded column extent over `32`
+                // (`N <= 32` keeps exact-fit `32` over 2x-padded `64`, `N = 48` lets both `2x32`
+                // and `1x64` = 64 padded columns compete on merit, and `N = 16` keeps `32` in pass 1).
+                let wo_min_padded_n = req.n.div_ceil(32).saturating_mul(32).max(32);
+                let wo_over_padded_n = req.requested_tile_n == 0
+                    && !req.epilogue.is_gated_packed()
+                    && req.n > 0
+                    && req.n < 64
+                    && req.n.div_ceil(plan.tile_n).saturating_mul(plan.tile_n) > wo_min_padded_n;
+                return narrow_n || dead_m || underfilled_wide_n || shallow_k || wo_over_padded_n;
             }
             if ampere_clean && !plan.uses_tma {
                 let row_b = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
@@ -4570,11 +4715,10 @@ fn rank_dense_gemm_tiles_pass(
         let eff_stages = ring_eff_stages(&req, plan, k_steps);
         let wave_ctas = u64::try_from(gemm_wave_ctas(plan, facts, res)).unwrap_or(1).max(1);
         let active_clusters = (wave_ctas / u64::from(plan.cluster_ctas.max(1))).max(1);
-        // `GroupedGmm` software-gathers A per tile only when A does not use TMA (or Blackwell `gather4`).
-        let a_sw_gathered = req.kind == GemmKernelKind::GroupedGmm
-            && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
-            && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(req, *plan);
-        let sw_staged_tile = !plan.uses_tma || !plan.b_uses_tma || a_sw_gathered;
+        // `GroupedGmm` pays per-tile group-prefix walk, gather/index cache, and TMEM/SMEM drain
+        // overhead even with Blackwell `gather4`, so keep tile count as the tie-break key.
+        let sw_staged_tile =
+            !plan.uses_tma || !plan.b_uses_tma || req.kind == GemmKernelKind::GroupedGmm;
         let sw_tile_key = if sw_staged_tile {
             if clusters < active_clusters {
                 u64::MAX - clusters
@@ -15494,8 +15638,8 @@ mod tests {
             assert_eq!(swz_sparse, Some(p_sparse.swizzle), "{tag} full-wave b_kn bank must keep full stage swizzle: {p_sparse:?}");
             if tag == "B300" {
                 assert!(
-                    p_sparse.tile_n >= 128 && p_sparse.tile_k == 64 && p_sparse.stages >= 5,
-                    "B300 sparse G=128 must keep wide pipelined tile_n>=128, tile_k=64, st>=5: {p_sparse:?}",
+                    p_sparse.tile_n == 256 && p_sparse.tile_k == 64 && p_sparse.stages >= 5,
+                    "B300 sparse G=128 must keep wide 3-wave tile_n=256, tile_k=64, st>=5: {p_sparse:?}",
                 );
             }
             let (p_wide, _) = gmm_plan(facts, 32, 768, 2048, 16384, GemmScaleMode::None, true, Hooks::default());
@@ -16232,8 +16376,10 @@ mod tests {
         let _ = cheapest_gemm_request_for_layout(near_max_n, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()));
 
         // 8. Grouped bank tile selection on skinny M/G=4 (`128` experts, `512` gathered rows):
-        //    - B300 BF16 KN (`gather4` + TMA W) keeps deep 9-stage `(64, 128, 64)` over shallow
-        //      5-stage `(64, 256, 64)` since `gather4` is hardware-pipelined, not software-staged;
+        //    - B300 BF16 KN (`gather4` + TMA W) keeps wide 3-wave `(64, 256, 64, s5)` over 6-wave
+        //      `(64, 128, 64, s9)` to halve per-tile gather4/index/group-walk/epilogue overhead;
+        //    - B300 narrow `N=32` weight-only (`4x256x32`, `M=24`) stays on `tile_n=32` (`mma.sync`)
+        //      instead of padding 2x into `tcgen05` `tile_n=64`;
         //    - H100 WeightOnlyMxFp8 defers wide `N=128` at `tile_m=16`, keeping high-occupancy
         //      `(16, 64, 64)` (128 threads, 528 active CTAs);
         //    - H100 NVFP4 `4x1024x512` (`M=24, F32`) keeps `_weight_only` ahead of `_read_bank`.
@@ -16249,27 +16395,111 @@ mod tests {
                 groups: 128,
                 ..request(512, 768, 2048)
             };
-            let b300_bf16 = plan_grouped_gmm_called(
-                GroupedGemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req: gmm_base,
-                    b_kn: true,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                b300,
-                GroupedCall::default(),
-            )
-            .unwrap()
-            .launch_plan
-            .unwrap();
+            let plan_gmm = |facts: NvidiaTargetFacts, req: GemmPlanRequest, b_kn: bool| {
+                plan_grouped_gmm_called(
+                    GroupedGemmSpec {
+                        target_sm: facts.target_sm, req, b_kn, b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false, round_pre_act: false,
+                    },
+                    facts,
+                    GroupedCall::default(),
+                )
+                .unwrap()
+                .launch_plan
+                .unwrap()
+            };
+            let b300_bf16 = plan_gmm(b300, gmm_base, true);
             assert_eq!(
                 (b300_bf16.tile_m, b300_bf16.tile_n, b300_bf16.tile_k, b300_bf16.stages),
-                (64, 128, 64, 9),
-                "B300 gathered BF16 128-expert bank must keep deep 9-stage (64,128,64) ring"
+                (64, 256, 64, 5),
+                "B300 gathered BF16 128-expert bank must keep wide 3-wave (64,256,64,s5) ring"
             );
+            for (tag, sm_mode) in [
+                ("mxfp8_w", GemmScaleMode::WeightOnlyMxFp8),
+                ("nvfp4_w", GemmScaleMode::WeightOnlyNvFp4),
+            ] {
+                let pass1_tile_ns = |n_val: u32| -> Vec<u32> {
+                    let req = GemmPlanRequest {
+                        scale_mode: sm_mode, groups: 4, ..GemmPlanRequest { m: 24, n: n_val, k: 256, ..gmm_base }
+                    };
+                    let (_, choices, _) = rank_dense_gemm_tiles_pass(
+                        req, &b300, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE),
+                        DrainMode::default(), None, false,
+                    ).unwrap();
+                    choices.into_iter().filter_map(|c| match c {
+                        Some((_, tn, _, _, _)) => Some(tn),
+                        None => derive_gemm_tile_for_mode(
+                            req, &b300, (false, 1), GemmReads::NONE, DrainMode::default(), 0,
+                        ).ok().map(|(_, p, _)| p.tile_n),
+                    }).collect()
+                };
+                for n_narrow in [16u32, 32] {
+                    let ns = pass1_tile_ns(n_narrow);
+                    assert!(ns.contains(&32) && !ns.contains(&64), "N={n_narrow} {tag} pass 1 must admit 32 and defer 64: {ns:?}");
+                    let b300_narrow = plan_gmm(
+                        b300,
+                        GemmPlanRequest {
+                            scale_mode: sm_mode, groups: 4, ..GemmPlanRequest { m: 24, n: n_narrow, k: 256, ..gmm_base }
+                        },
+                        false,
+                    );
+                    assert_eq!(
+                        (b300_narrow.tile_m, b300_narrow.tile_n, b300_narrow.tile_k, b300_narrow.tmem_columns),
+                        (16, 32, 64, 0),
+                        "B300 narrow N={n_narrow} {tag} must stay on mma.sync (16,32,64): {b300_narrow:?}"
+                    );
+                }
+                let n48_pass1 = pass1_tile_ns(48);
+                assert!(
+                    n48_pass1.contains(&32) && n48_pass1.contains(&64),
+                    "B300 N=48 {tag} pass 1 must admit BOTH 2x32 and 1x64 (=64 padded cols): {n48_pass1:?}"
+                );
+                let b300_pinned64 = plan_gmm(
+                    b300,
+                    GemmPlanRequest {
+                        scale_mode: sm_mode, groups: 4, requested_tile_n: 64,
+                        ..GemmPlanRequest { m: 24, n: 32, k: 256, ..gmm_base }
+                    },
+                    false,
+                );
+                assert_eq!(b300_pinned64.tile_n, 64, "explicit requested_tile_n=64 must be preserved");
+            }
+            // Paired `gemm_product_delta_seconds`: same-schedule/same-drain F32->Bf16 narrowing
+            // stays non-positive on B300 nvfp4_w 32x2048x768 (avoiding raw GBDT tree-jump
+            // inversion), while a drain-route downgrade (WasATranspose vec16 -> scalar via
+            // `output_summed` hook) falls back to independent quotes.
+            let wo_bare_req = GemmPlanRequest {
+                scale_mode: GemmScaleMode::WeightOnlyNvFp4, output_dtype: GemmOutputDType::F32,
+                groups: 32, uses_pdl: false, ..gmm_base
+            };
+            let wo_lp = plan_gmm(b300, wo_bare_req, false);
+            let wo_fused_req = GemmPlanRequest { output_dtype: GemmOutputDType::Bf16, ..wo_bare_req };
+            let narrow_delta = gemm_product_delta_seconds(
+                GemmQuotedLaunch { req: &wo_bare_req, plan: &wo_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &wo_fused_req, plan: &wo_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                &b300, false,
+            ).unwrap().unwrap();
+            let bare_ind = gemm_product_seconds_mode(&wo_bare_req, &wo_lp, &b300, false, Hooks::default(), false, PairMode::Whole).unwrap().unwrap();
+            let narrow_ind = gemm_product_seconds_mode(&wo_fused_req, &wo_lp, &b300, false, Hooks::default(), false, PairMode::Whole).unwrap().unwrap();
+            assert!(
+                narrow_delta <= 0.0 && narrow_delta < narrow_ind - bare_ind,
+                "same-schedule F32->Bf16 narrowing must stay non-positive and beat raw GBDT inversion: delta={narrow_delta} raw={}",
+                narrow_ind - bare_ind,
+            );
+            let mut hb = crate::codegen::hooks::Builder::new(1);
+            let x = hb.lane(0).unwrap();
+            hb.output(x, HookDtype::Bf16).unwrap();
+            hb.output_summed(x, 32).unwrap();
+            let sum_hook = hb.finish().unwrap();
+            let sum_hooks = Hooks { epilogue: Some(&sum_hook), a: None, b: None };
+            let degraded_delta = gemm_product_delta_seconds(
+                GemmQuotedLaunch { req: &wo_bare_req, plan: &wo_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &wo_fused_req, plan: &wo_lp, b_kn: false, hooks: sum_hooks, mode: PairMode::Whole },
+                &b300, false,
+            ).unwrap().unwrap();
+            let fused_ind = gemm_product_seconds_mode(&wo_fused_req, &wo_lp, &b300, false, sum_hooks, false, PairMode::Whole).unwrap().unwrap();
+            assert!((degraded_delta - (fused_ind - bare_ind)).abs() <= 1e-12, "degraded drain must use independent quotes");
             let h100_mx = plan_grouped_gmm_called(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm90a,

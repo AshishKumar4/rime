@@ -2388,22 +2388,22 @@ impl DeferredJob {
             memory.push(Arc::clone(shared.memory()));
             arg_meta.push((arg.space, arg.ready.clone()));
         }
-        let (outputs, runs) = match prepare_runs(
-            &backend,
-            &compiled,
-            &local,
-            memory,
-            &arg_meta,
-            &kept,
-            &transfers,
-            context,
-            run_id,
-        ) {
+        let (outputs, ends) = match with_suspended_dispatch(|| {
+            let (outputs, runs) = prepare_runs(
+                &backend,
+                &compiled,
+                &local,
+                memory,
+                &arg_meta,
+                &kept,
+                &transfers,
+                context,
+                run_id,
+            )?;
+            let ends = loaded.run(runs, invocation)?;
+            Ok((outputs, ends))
+        }) {
             Ok(pair) => pair,
-            Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
-        };
-        let ends = match with_suspended_dispatch(|| loaded.run(runs, invocation)) {
-            Ok(ends) => ends,
             Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
         };
         drop(captured);
