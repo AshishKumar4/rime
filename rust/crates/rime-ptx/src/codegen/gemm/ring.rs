@@ -655,11 +655,13 @@ impl WsRing<'_> {
                 body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
                 body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
                 body.push(format!("@!%p_wrap bra L_{role}_ISSUED;"));
+                body.push("bar.warp.sync 0xffffffff;".into());
                 body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
                 body.push(format!("@!%p_wrap bra L_{role}_ISSUED;"));
                 body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
                 load(body, "%r_kidx", "%r_psbase", "%r_pbar");
                 body.push(format!("L_{role}_ISSUED:"));
+                body.push("bar.warp.sync 0xffffffff;".into());
                 Some(bytes)
             }
         };
@@ -3903,6 +3905,7 @@ fn build_ws_tcgen05_kernel(
             );
         }
         if (plan.uses_clc || a_gather4) && staging.is_empty() {
+            body.push("bar.warp.sync 0xffffffff;".into());
             body.push("elect.sync _|%p_role, 0xffffffff;".into());
             body.push("@!%p_role bra L_TMA_NEXT;".into());
         }
@@ -3931,6 +3934,7 @@ fn build_ws_tcgen05_kernel(
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         if has_tma_producer {
             if !staging.is_empty() {
+                body.push("bar.warp.sync 0xffffffff;".into());
                 body.push("elect.sync _|%p_role, 0xffffffff;".into());
                 body.push("@!%p_role bra L_TMA_ISSUED;".into());
             }
@@ -4030,6 +4034,7 @@ fn build_ws_tcgen05_kernel(
         if !staging.is_empty() {
             if has_tma_producer {
                 body.push("L_TMA_ISSUED:".into());
+                body.push("bar.warp.sync 0xffffffff;".into());
             }
             staging.emit_fetch(&mut body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_lane");
         }
