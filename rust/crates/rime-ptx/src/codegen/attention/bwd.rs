@@ -3214,7 +3214,7 @@ fn emit_tcgen05_ss_k_steps(
                 }
             }
             let acc = if j == 0 { "%p_mma_acc" } else { "%p_acc_one" };
-            emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
+            emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
         }
         let tail_da = (a_offs[p] - a_offs[p - 1]) / 16;
         let tail_db = (b_offs[p] - b_offs[p - 1]) / 16;
@@ -3239,7 +3239,7 @@ fn emit_tcgen05_ss_k_steps(
         super::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
         prev_a = Some(a_off);
         prev_b = Some(b_off);
-        emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
+        emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
     }
 }
 
@@ -3306,7 +3306,7 @@ fn emit_tcgen05_gemm_issue_bar(
             pair_acc,
         );
     }
-    cute::emit_tcgen05_commit(body, 1, Some("%p_mma"), bar_addr, None);
+    cute::emit_tcgen05_commit(body, 1, None, bar_addr, None);
     body.push(format!("L_TC_SKIP_{skip_uid}:"));
 }
 
@@ -3389,7 +3389,7 @@ fn emit_tcgen05_tmem_a_gemm_issue(
             format!("L_TC_K_{uid}:"),
             ".pragma \"nounroll\";".into(),
         ]);
-        emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), "%p_mma_acc", kind);
+        emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), "%p_mma_acc", kind);
         body.extend([
             format!("add.u32 %r_tmem_a, %r_tmem_a, {a_step_cols};"),
             format!("add.u64 %rd_desc_b, %rd_desc_b, {};", b_step / 16),
@@ -3409,10 +3409,10 @@ fn emit_tcgen05_tmem_a_gemm_issue(
                 super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base.0, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
                 prev_b = Some(b_off);
             }
-            emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), acc, kind);
+            emit_tcgen05_mma_op(body, tiled, None, tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), acc, kind);
         }
     }
-    cute::emit_tcgen05_commit(body, 1, Some("%p_mma"), &format!("%r_smem32 + {bar_off}"), None);
+    cute::emit_tcgen05_commit(body, 1, None, &format!("%r_smem32 + {bar_off}"), None);
     body.push(format!("L_TC_SKIP_{skip_uid}:"));
 }
 
@@ -5633,8 +5633,6 @@ fn emit_tcgen05_pair_gemm_mma_only(
     let idesc = cute::tcgen05_idesc(atom, MmaDType::Bf16, a_mn_major, b_mn_major, None);
     let b_block_bytes = (n_cols / 128) * 8192;
 
-    let skip_uid = body.len();
-    body.push(format!("@!%p_mma bra L_TC_SKIP_{skip_uid};"));
     let (tmem_dst_reg, a_desc_expr, b_desc_expr) =
         emit_tcgen05_issue_setup(body, idesc, tmem_dst, (a_desc_base, b_desc_base));
     let a_offs: Vec<u32> = (0..steps)
@@ -5666,7 +5664,6 @@ fn emit_tcgen05_pair_gemm_mma_only(
         (b_base_reg, &b_desc_expr, &b_offs),
         acc_pred,
     );
-    body.push(format!("L_TC_SKIP_{skip_uid}:"));
 }
 
 /// Emits one Blackwell `tcgen05.mma.cta_group::2` Layout B (`M=128`) contraction loop + multicast
@@ -5686,7 +5683,7 @@ fn emit_tcgen05_pair_gemm_issue(
 ) {
     emit_tcgen05_pair_gemm_mma_only(body, n_cols, k_dim, a_mn_major, b_mn_major, a_base, b_base, tmem_dst, acc_pred);
     body.push(format!("add.u32 %r_bar_a, %r_smem32, {bar_off};"));
-    cute::emit_tcgen05_commit(body, 2, Some("%p_mma"), "%r_bar_a", Some("%rh_mcast"));
+    cute::emit_tcgen05_commit(body, 2, None, "%r_bar_a", Some("%rh_mcast"));
 }
 
 /// Emits Layout B (`cta_group::2`, `M=128`) double-buffered TMEM gradient drain across `%f_s` and
@@ -6563,7 +6560,9 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     // ============================================================================================
     body.extend([
         "L_KF_MMA:".into(),
-        "@!%p_l0 bra L_KF_ROLE_EXIT;".into(),
+        "bar.warp.sync 0xffffffff;".into(),
+        "elect.sync _|%p_role, 0xffffffff;".into(),
+        "@!%p_role bra L_KF_ROLE_EXIT;".into(),
     ]);
     wait_off(&mut body, kv_bar, "0", "MMA_KV");
     body.extend([
@@ -7363,7 +7362,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
                          (qe_stage, refill_k_plus, qe_tag): (Option<&str>, u32, &str)| {
         emit_tcgen05_pair_gemm_mma_only(body, 64, head_cols, false, false, ("%r_smem32", k_off), (q_reg, 0), (s_tmem, 0), "%p_acc_zero");
         emit_tcgen05_pair_gemm_mma_only(body, 64, value_cols, false, false, ("%r_smem32", v_off), (do_reg, 0), (s_tmem, 32), "%p_acc_zero");
-        cute::emit_tcgen05_commit(body, 2, Some("%p_mma"), s_bar, Some("%rh_mcast"));
+        cute::emit_tcgen05_commit(body, 2, None, s_bar, Some("%rh_mcast"));
         if pk_sparse_bits {
             if let Some(st_reg) = qe_stage {
                 body.extend([
@@ -7373,7 +7372,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             } else {
                 body.push(format!("add.u32 %r_bar, %r_smem32, {q_empty_off};"));
             }
-            cute::emit_tcgen05_commit(body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mcast"));
+            cute::emit_tcgen05_commit(body, 2, None, "%r_bar", Some("%rh_mcast"));
         } else {
             if let Some(st_reg) = qe_stage {
                 body.extend([
@@ -7390,7 +7389,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
                     format!("add.u32 %r_bar, %r_smem32, {q_empty_off};"),
                 ]);
             }
-            cute::emit_tcgen05_commit(body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mcast"));
+            cute::emit_tcgen05_commit(body, 2, None, "%r_bar", Some("%rh_mcast"));
             body.push(format!("L_PK64_MMA_{qe_tag}_SKIP:"));
         }
     };
@@ -7524,8 +7523,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         "@%p_role bra L_PK64_LOAD_COL;".into(),
         "setp.eq.u32 %p_role, %r_warp, 11;".into(),
         "@%p_role bra L_PK64_LOAD_STATS;".into(),
-        "@%p_mma bra L_PK64_MMA;".into(),
-        "bra L_PK64_ROLE_EXIT;".into(),
+        "bra L_PK64_MMA;".into(),
     ]);
 
     // ---- Producer Load Warp (K/V + Q_row/dO_row TMA Loader, BOTH CTAs, 40 regs) ----
@@ -7991,6 +7989,10 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     // ---- Warp 9 (CTA 0 Leader MMA Issuer, 40 regs): 2-turn lookahead S^T/dP^T + dV/dK ----
     body.extend([
         "L_PK64_MMA:".into(),
+        "@!%p_leader bra L_PK64_ROLE_EXIT;".into(),
+        "bar.warp.sync 0xffffffff;".into(),
+        "elect.sync _|%p_role, 0xffffffff;".into(),
+        "@!%p_role bra L_PK64_ROLE_EXIT;".into(),
         "setp.eq.u32 %p_done, %r_tiles, 0;".into(),
         "@%p_done bra L_PK64_ROLE_EXIT;".into(),
         format!("add.u32 %r_bar, %r_smem32, {kv_bar};"),
@@ -8106,12 +8108,12 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {q_col_empty_off};"),
         ]);
-        cute::emit_tcgen05_commit(&mut body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mcast"));
+        cute::emit_tcgen05_commit(&mut body, 2, None, "%r_bar", Some("%rh_mcast"));
         body.extend([
             "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {p_empty_off};"),
         ]);
-        cute::emit_tcgen05_commit(&mut body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mcast"));
+        cute::emit_tcgen05_commit(&mut body, 2, None, "%r_bar", Some("%rh_mcast"));
         body.extend([
             "xor.b32 %r_turn, %r_turn, 1;".into(),
             "setp.eq.u32 %p_wrap, %r_turn, 0;".into(),
@@ -8131,7 +8133,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {q_col_empty_off};"),
         ]);
-        cute::emit_tcgen05_commit(&mut body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mcast"));
+        cute::emit_tcgen05_commit(&mut body, 2, None, "%r_bar", Some("%rh_mcast"));
         body.push("L_PK64_MMA_QE_SKIP:".into());
         body.extend([
             "add.u32 %r_step_a, %r_kidx, 2;".into(),
@@ -8140,7 +8142,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {p_empty_off};"),
         ]);
-        cute::emit_tcgen05_commit(&mut body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mcast"));
+        cute::emit_tcgen05_commit(&mut body, 2, None, "%r_bar", Some("%rh_mcast"));
         body.extend([
             "L_PK64_MMA_PE_SKIP:".into(),
             "add.u32 %r_kidx, %r_kidx, 1;".into(),
@@ -8155,7 +8157,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             format!("add.u32 %r_bar, %r_smem32, {dk_done_bar};"),
         ]);
     }
-    cute::emit_tcgen05_commit(&mut body, 2, Some("%p_mma"), "%r_bar", Some("%rh_mcast"));
+    cute::emit_tcgen05_commit(&mut body, 2, None, "%r_bar", Some("%rh_mcast"));
     body.extend([
         "L_PK64_ROLE_EXIT:".into(),
         "tcgen05.fence::before_thread_sync;".into(),
@@ -8975,13 +8977,15 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         "setmaxnreg.dec.sync.aligned.u32 40;".into(),
         "setp.eq.u32 %p_role, %r_warp, 8;".into(),
         "@%p_role bra L_P2_LOAD;".into(),
-        "@%p_mma bra L_P2_MMA;".into(),
+        "setp.eq.u32 %p_role, %r_warp, 9;".into(),
+        "@%p_role bra L_P2_MMA;".into(),
         "bra L_P2_ROLE_EXIT;".into(),
     ]);
 
     // ---- Warp 8 (Load Warp, BOTH CTAs, 40 regs) ----
     body.extend([
         "L_P2_LOAD:".into(),
+        "bar.warp.sync 0xffffffff;".into(),
         "elect.sync _|%p_done, 0xffffffff;".into(),
         "@!%p_done bra L_P2_ROLE_EXIT;".into(),
         "mad.lo.u32 %r_kv_local_base, %r_rank, 64, %r_kv_base;".into(),
@@ -9086,7 +9090,13 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     }
 
     // ---- Warp 9 (MMA Warp, CTA 0 leader lane 0 ONLY, 40 regs) ----
-    body.push("L_P2_MMA:".into());
+    body.extend([
+        "L_P2_MMA:".into(),
+        "@!%p_leader bra L_P2_ROLE_EXIT;".into(),
+        "bar.warp.sync 0xffffffff;".into(),
+        "elect.sync _|%p_role, 0xffffffff;".into(),
+        "@!%p_role bra L_P2_ROLE_EXIT;".into(),
+    ]);
     emit_wait(&mut body, kv_bar_off, "0", true, "MMA_KV");
     body.extend([
         "setp.eq.u32 %p_q_end, %r_tiles, 0;".into(),
