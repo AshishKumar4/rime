@@ -3152,13 +3152,12 @@ fn emit_tcgen05_issue_setup<'a>(
     (tmem_dst_reg, format!("{a_desc_base:#018x}"), format!("{b_desc_base:#018x}"))
 }
 
-/// Finds the largest period `p <= 4` dividing `n` (`n > 4`, `n / p >= 2`) where both offset
-/// sequences advance by constant 16-byte-aligned non-negative steps across outer iterations.
-/// Leaves `<= 4`-step contractions (`D=64`) unrolled for zero branch overhead while rolling `>= 8`
-/// steps (`D=128/256`) at up to 4 MMAs per iteration so SM100 stays free of UR LICM spills.
+/// Finds the smallest period `p` dividing `n` (`1 <= p < n`) where both offset sequences advance by
+/// constant 16-byte-aligned non-negative steps across `n / p >= 2` outer iterations, letting a rolled
+/// `.pragma "nounroll"` K-step loop replace `n` unrolled descriptors (eliminating SM100 UR LICM spills).
 fn periodic_step_plan(a: &[u32], b: &[u32]) -> Option<(usize, usize)> {
     let n = a.len();
-    if n <= 4 || b.len() != n {
+    if n < 2 || b.len() != n {
         return None;
     }
     let aligned_inc = |xs: &[u32]| {
@@ -3167,8 +3166,7 @@ fn periodic_step_plan(a: &[u32], b: &[u32]) -> Option<(usize, usize)> {
     if !aligned_inc(a) || !aligned_inc(b) {
         return None;
     }
-    let max_p = (n / 2).min(4);
-    for p in (1..=max_p).rev() {
+    for p in 1..n {
         if !n.is_multiple_of(p) {
             continue;
         }
