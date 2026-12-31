@@ -284,13 +284,13 @@ mod tests {
 
         // Warp-relative stores alias explicit rows of the issuing warp.
         // An offset store must initialize only the rows it actually covers.
-        let run_move = |store_row: u32, read_row: u32, full: bool, read: &str| {
+        let run_move = |store_row: u32, read_row: u32, full: bool, copy: bool, read: &str| {
             let store = if full {
                 "tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_base], {%r0, %r0, %r0, %r0, %r0, %r0, %r0, %r0};"
             } else {
                 "tcgen05.st.sync.aligned.16x256b.x1.b32 [%r_dst], {%r0, %r1, %r2, %r3};"
             };
-            let lines: Vec<String> = vec![
+            let mut lines: Vec<String> = vec![
                 "ld.param.u64 %rd_out, [p_out];".into(),
                 "cvta.to.global.u64 %rd_out, %rd_out;".into(),
                 "mov.u64 %rd_s, smem_half;".into(),
@@ -313,6 +313,23 @@ mod tests {
                 "tcgen05.wait::st.sync.aligned;".into(),
                 "tcgen05.ld.sync.aligned.16x256b.x1.b32 {%r0, %r1, %r2, %r3}, [%r_hi];".into(),
                 "tcgen05.wait::ld.sync.aligned;".into(),
+            ];
+            if copy {
+                // Overwrite a previously defined column with a fragment
+                // whose last four lanes have no source row.
+                lines.extend([
+                    "tcgen05.st.sync.aligned.32x32b.x1.b32 [%r_base + 8], {%r0};".into(),
+                    "tcgen05.wait::st.sync.aligned;".into(),
+                    "tcgen05.st.sync.aligned.32x32b.x1.b32 [%r_base + 8], {%r2};".into(),
+                    "tcgen05.wait::st.sync.aligned;".into(),
+                    "tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r2}, [%r_base + 8];".into(),
+                    "tcgen05.wait::ld.sync.aligned;".into(),
+                    "mov.u32 %r_lane, %laneid;".into(),
+                    "setp.lt.u32 %p_valid, %r_lane, 28;".into(),
+                    "selp.u32 %r_valid, %r2, %r0, %p_valid;".into(),
+                ]);
+            }
+            lines.extend([
                 "mul.wide.u32 %rd_offset, %tid.x, 4;".into(),
                 "add.u64 %rd_out, %rd_out, %rd_offset;".into(),
                 format!("st.global.u32 [%rd_out], {read};"),
@@ -321,7 +338,7 @@ mod tests {
                 "tcgen05.fence::after_thread_sync;".into(),
                 "@%p_w0 tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_base, 32;".into(),
                 "ret;".into(),
-            ];
+            ]);
             let stmts = parse_ptx_body(&lines).unwrap();
             crate::codegen::machine::launch::try_run_ptx_stmts(
                 &stmts,
@@ -336,21 +353,24 @@ mod tests {
         };
         let lanes: Vec<_> = (0..128u32).collect();
         for first in [0, 8, 16] {
-            let got = run_move(first, first, false, "%r0").unwrap();
+            let got = run_move(first, first, false, false, "%r0").unwrap();
             assert_eq!(read_u32s(&got.buffers[0]), lanes);
         }
         // A full store followed by an offset half transfer splits the shadow
         // bands. Every thread still sees the word of the original row.
-        let full = run_move(0, 8, true, "%r0").unwrap();
+        let full = run_move(0, 8, true, false, "%r0").unwrap();
         let expected: Vec<_> = lanes.iter().map(|&t| (t / 32) * 32 + 8 + (t % 32) / 4).collect();
         assert_eq!(read_u32s(&full.buffers[0]), expected);
-        assert!(run_move(0, 16, false, "%r0").is_err());
+        assert!(run_move(0, 16, false, false, "%r0").is_err());
         // At row 9 only lanes 28..31 of the second register pair
         // consume the unwritten row 24. The first pair is still valid.
-        let shifted = run_move(8, 9, false, "%r0").unwrap();
+        let shifted = run_move(8, 9, false, false, "%r0").unwrap();
         let expected: Vec<_> = lanes.iter().map(|&t| if t % 32 >= 28 { 44 } else { t + 4 }).collect();
         assert_eq!(read_u32s(&shifted.buffers[0]), expected);
-        assert!(run_move(8, 9, false, "%r2").is_err());
-        assert!(run_move(17, 17, false, "%r0").is_err());
+        assert!(run_move(8, 9, false, false, "%r2").is_err());
+        let masked = run_move(8, 9, false, true, "%r_valid").unwrap();
+        assert_eq!(read_u32s(&masked.buffers[0]), vec![44; 128]);
+        assert!(run_move(8, 9, false, true, "%r2").is_err());
+        assert!(run_move(17, 17, false, false, "%r0").is_err());
     }
 }

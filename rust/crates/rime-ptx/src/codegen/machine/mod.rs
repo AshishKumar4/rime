@@ -2846,6 +2846,30 @@ impl Transfer {
         LANES as u32 * shape.regs_per_rep() as u32 / shape.cols_per_rep()
     }
 
+    fn columns(self, regs: usize) -> u32 {
+        (regs / self.shape.regs_per_rep()) as u32 * self.shape.cols_per_rep()
+    }
+
+    /// A store overwrites every physical word, including inactive
+    /// tensor-core rows. Track the undefined rows by column only
+    /// when not all the source fragments are initialized.
+    fn undefined_rows(self, regs: &Regs, src: &[u32]) -> Vec<u32> {
+        let mut columns = Vec::new();
+        for (nth, &reg) in (0..).zip(src) {
+            if regs.all_written(reg, ALL_LANES) {
+                continue;
+            }
+            columns.resize(self.columns(src.len()) as usize, 0);
+            for lane in 0..LANES {
+                if regs.get(reg, lane).by == NOTHING {
+                    let (row, col) = self.position(lane, nth);
+                    columns[(col - self.column) as usize] |= 1 << (row - self.row);
+                }
+            }
+        }
+        columns
+    }
+
     fn position(self, lane: usize, nth: u32) -> (u32, u32) {
         let half = matches!(self.shape, Tcgen05LdShape::S16x256b);
         let (r, c) = semantics::transfer_offset(half, lane as u32, nth);
@@ -4708,11 +4732,11 @@ impl<'a> Machine<'a> {
 
     // --- tensor memory ------------------------------------------------------------------------
 
-    fn transfer_cells(&mut self, c: usize, transfer: Transfer, regs: usize) -> Step<Cells> {
-        let shape = transfer.shape;
-        let columns = (regs / shape.regs_per_rep()) as u32 * shape.cols_per_rep();
+    fn transfer_cells(&mut self, c: usize, transfer: Transfer, regs: usize, undefined: &[u32]) -> Step<Cells> {
+        let columns = transfer.columns(regs);
         let start = transfer.row as usize;
-        self.cells(c, transfer.column, columns, start..start + Transfer::rows(shape) as usize)
+        let cuts = undefined.iter().fold(0, |all, &rows| all | (rows ^ (rows << 1)));
+        self.cells(c, transfer.column, columns, start..start + Transfer::rows(transfer.shape) as usize, cuts)
     }
 
     fn product_cells(&mut self, c: usize, at: u32, columns: u32, half: bool) -> Step<Cells> {
@@ -4723,17 +4747,17 @@ impl<'a> Machine<'a> {
             if first != 0 && first != LANES / 2 {
                 return Err("64-row tensor operand must start at row 0 or 16".into());
             }
-            let mut cells = self.cells(c, semantics::tmem_column(at), columns, first..first + LANES / 2)?;
+            let mut cells = self.cells(c, semantics::tmem_column(at), columns, first..first + LANES / 2, 0)?;
             cells.repeat_per_warp = true;
             return Ok(cells);
         }
         if semantics::tmem_lane(at) != 0 {
             return Err("full tensor-memory operand must start at row zero".into());
         }
-        self.cells(c, semantics::tmem_column(at), columns, 0..GROUP_WARPS * LANES)
+        self.cells(c, semantics::tmem_column(at), columns, 0..GROUP_WARPS * LANES, 0)
     }
 
-    fn cells(&mut self, c: usize, at: u32, columns: u32, rows: Range<usize>) -> Step<Cells> {
+    fn cells(&mut self, c: usize, at: u32, columns: u32, rows: Range<usize>, cuts: u32) -> Step<Cells> {
         let cta = &mut self.ctas[c];
         let Some(tmem) = cta.tmem.as_mut().filter(|t| !t.freed) else {
             return Err("tensor memory is not allocated".into());
@@ -4749,7 +4773,8 @@ impl<'a> Machine<'a> {
         // Preserve the history of earlier stores when a narrower move
         // first distinguishes rows in a previously uniform band.
         let previous = tmem.rows_per_band;
-        let band = 1usize << (previous | rows.start | rows.end).trailing_zeros();
+        let boundaries = lanes(cuts).fold(rows.start | rows.end, |all, row| all | (rows.start + row));
+        let band = 1usize << (previous | boundaries).trailing_zeros();
         if band < previous {
             let pages = &mut cta.cells.pages;
             *pages = pages.as_chunks::<{ TMEM_COLUMNS as usize / PAGE }>().0.iter()
@@ -6182,7 +6207,7 @@ impl<'a> Machine<'a> {
         ) {
             return self.exec_group(c, w, pc);
         }
-        if let PtxInst::StMatrix { src, .. } | PtxInst::Tcgen05St { src, .. } = inst {
+        if let PtxInst::StMatrix { src, .. } = inst {
             let regs = &self.ctas[c].warps[w].regs;
             if !src.iter().all(|&reg| regs.all_written(reg, ALL_LANES)) {
                 return Err("warp store takes a register that some lanes never initialized".into());
@@ -6325,7 +6350,7 @@ impl<'a> Machine<'a> {
                     None => self.open_ticket(Some(Queue::TensorMemory(self.warp_comp(c, w)))),
                 };
                 let transfer = Transfer::new(*shape, w, at)?;
-                let cells = self.transfer_cells(c, transfer, dst.len())?;
+                let cells = self.transfer_cells(c, transfer, dst.len(), &[])?;
                 let by = Agent {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
@@ -6360,14 +6385,22 @@ impl<'a> Machine<'a> {
                     None => self.open_ticket(Some(Queue::TensorMemory(self.warp_comp(c, w)))),
                 };
                 let transfer = Transfer::new(*shape, w, at)?;
-                let cells = self.transfer_cells(c, transfer, src.len())?;
+                let undefined = transfer.undefined_rows(&self.ctas[c].warps[w].regs, src);
+                let cells = self.transfer_cells(c, transfer, src.len(), &undefined)?;
                 let by = Agent {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
                 };
                 let access = self.ticket_access(ticket, Proxy::Async);
                 self.tmem_write(c, by, &cells, access)?;
-                let warp = &mut self.ctas[c].warps[w];
+                let cta = &mut self.ctas[c];
+                for (col, rows) in cells.columns.clone().zip(undefined) {
+                    for row in lanes(rows).filter(|r| r.is_multiple_of(cells.rows_per_band)) {
+                        let band = cells.bands.start + row / cells.rows_per_band;
+                        cta.cells.undefine(band * TMEM_COLUMNS as usize + col);
+                    }
+                }
+                let warp = &mut cta.warps[w];
                 warp.tmem_writes = Some(ticket);
                 for &reg in src {
                     warp.occupy(reg, Busy { ticket, unreadable: false });

@@ -360,7 +360,12 @@ impl Numbers {
                 let vals = row(&mut |lane| {
                     let mut args = [0.0; 2];
                     for (arg, src) in args.iter_mut().zip(srcs) {
-                        *arg = f32::from_bits(known(lane, src)? as u32);
+                        let value = machine.operand((c, w, lane), src);
+                        if value.by == NOTHING {
+                            // put_results leaves this lane undefined.
+                            return Ok(0);
+                        }
+                        *arg = f32::from_bits(machine.known(value, "a number")? as u32);
                     }
                     Ok(of(args).to_bits().into())
                 })?;
@@ -624,7 +629,10 @@ impl Numbers {
                 let transfer = Transfer::new(*shape, w, machine.warp_uniform(c, w, addr)?)?;
                 for (nth, reg) in (0..).zip(src) {
                     for lane in lanes(mask) {
-                        *self.cell(c, transfer.position(lane, nth))? = held(lane, *reg)? as u32;
+                        let value = machine.ctas[c].warps[w].regs.get(*reg, lane);
+                        if value.by != NOTHING {
+                            *self.cell(c, transfer.position(lane, nth))? = machine.known(value, "a number")? as u32;
+                        }
                     }
                 }
             }
