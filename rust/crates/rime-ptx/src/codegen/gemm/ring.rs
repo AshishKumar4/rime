@@ -3774,20 +3774,18 @@ fn build_ws_tcgen05_kernel(
                     );
                 }
                 body.push("L_TMA_CLC_SPINF:".into());
-                body.push(
-                    "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_clc_full], %r_cpar;"
-                        .into(),
-                );
+                body.push(format!(
+                    "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_clc_full], %r_cpar;"
+                ));
                 body.push("@!%p_wait bra L_TMA_CLC_SPINF;".into());
                 body.push("ld.shared.b128 %q_clc, [%r_clc_buf];".into());
                 body.push("fence.proxy.async.shared::cta;".into());
                 body.push("bar.warp.sync 0xffffffff;".into());
             } else {
                 body.push(format!("L_{role}_CLC_SPINF:"));
-                body.push(
-                    "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_clc_full], %r_cpar;"
-                        .into(),
-                );
+                body.push(format!(
+                    "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_clc_full], %r_cpar;"
+                ));
                 body.push(format!("@!%p_wait bra L_{role}_CLC_SPINF;"));
                 body.push("ld.shared.b128 %q_clc, [%r_clc_buf];".into());
                 body.push("fence.proxy.async.shared::cta;".into());
