@@ -23547,6 +23547,251 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn blackwell_dense_mxfp8_direct_tma_and_rotating_tmem_matches_fp64() {
+        use crate::codegen::abi::FormalParamRole;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, read_f32s,
+            run_ptx_grid_3d, swizzled_tma2d_param,
+        };
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::rows::{BlockQuantFormat, BlockQuantizeSpec, emit_block_quantize_ptx};
+        use crate::codegen::tma::{BufferContract, BufferDType};
+
+        let sm = TargetSm::Sm103a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let quantize_mx = |vals: &[f32], rows: usize, k: usize, tiled: bool| -> (Vec<u8>, Vec<u8>) {
+            let kq = emit_block_quantize_ptx(BlockQuantizeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::MxFp8,
+                transpose: false,
+                tiled_scales: tiled,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
+                fused_gated_swiglu: false,
+                keep_activation: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 128,
+            })
+            .unwrap();
+            let q_args = [BufferContract {
+                dtype: BufferDType::Bf16,
+                rank: 2,
+                dims: [rows as u64, k as u64, 1, 1, 1],
+            }];
+            let q_rets = [
+                BufferContract {
+                    dtype: BufferDType::F8E4M3Fn,
+                    rank: 2,
+                    dims: [rows as u64, k as u64, 1, 1, 1],
+                },
+                if tiled {
+                    BufferContract {
+                        dtype: BufferDType::U8,
+                        rank: 4,
+                        dims: [(rows / 128) as u64, (k / 128) as u64, 32, 16, 1],
+                    }
+                } else {
+                    BufferContract {
+                        dtype: BufferDType::U8,
+                        rank: 2,
+                        dims: [rows as u64, (k / 32) as u64, 1, 1, 1],
+                    }
+                },
+            ];
+            let grid = kq.formal_abi.eval_launch(sm, &q_args, &q_rets, &[], None).unwrap().grid();
+            let res = run_ptx_grid_3d(
+                &kq.ptx_text,
+                grid,
+                kq.threads_per_block,
+                kq.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_codes", ParamVal::Buf(1)),
+                    ("p_scales", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(vals), vec![0u8; rows * k], vec![0u8; rows * (k / 32)]],
+            );
+            (res.buffers[1].clone(), res.buffers[2].clone())
+        };
+        let decode_mx = |codes: &[u8], scales: &[u8], rows: usize, k: usize| -> Vec<f64> {
+            let k_blks = k / 32;
+            let mut out = vec![0.0f64; rows * k];
+            for r in 0..rows {
+                for blk in 0..k_blks {
+                    let sb = scales[r * k_blks + blk];
+                    let s = if sb == 0 { 0.0f64 } else { 2.0f64.powi(i32::from(sb) - 127) };
+                    for j in 0..32 {
+                        out[r * k + blk * 32 + j] =
+                            f64::from(e4m3fn_to_f32(codes[r * k + blk * 32 + j])) * s;
+                    }
+                }
+            }
+            out
+        };
+
+        // Cover both 1-CTA (`128x128x128`) and 2-CTA (`256x256x128`) direct-TMA MXFP8 Dense
+        // with varying exponents across rows & K, 5 K-steps wrapping past 4 rotating TMEM scale
+        // slots, and persistent multi-tile transition (2 M-tiles each).
+        for (label, m, n, k, tm, tn, tk, want_cluster) in [
+            ("1cta_128x128x128_direct_tma", 256usize, 128usize, 640usize, 128u32, 128u32, 128u32, 1u32),
+            ("2cta_256x256x128_direct_tma", 512usize, 256usize, 640usize, 256u32, 256u32, 128u32, 2u32),
+        ] {
+            let a_vals: Vec<f32> = (0..m * k)
+                .map(|i| {
+                    let r = i / k;
+                    let kk = i % k;
+                    let exp = 2.0f32.powi((((r / 32) * 3 + (kk / 32) * 5) % 7) as i32 - 3);
+                    let base = ((((i * 13 + 7) % 41) as f32) - 20.0) * 0.05;
+                    bf16_to_f32(f32_to_bf16(base * exp))
+                })
+                .collect();
+            let b_vals: Vec<f32> = (0..n * k)
+                .map(|i| {
+                    let c = i / k;
+                    let kk = i % k;
+                    let exp = 2.0f32.powi((((c / 32) * 5 + (kk / 32) * 3 + 1) % 7) as i32 - 3);
+                    let base = ((((i * 17 + 11) % 37) as f32) - 18.0) * 0.05;
+                    bf16_to_f32(f32_to_bf16(base * exp))
+                })
+                .collect();
+            let (a_codes, a_scales) = quantize_mx(&a_vals, m, k, true);
+            let (b_codes, b_scales) = quantize_mx(&b_vals, n, k, true);
+            let (_, a_sc_lin) = quantize_mx(&a_vals, m, k, false);
+            let (_, b_sc_lin) = quantize_mx(&b_vals, n, k, false);
+            let a_ref = decode_mx(&a_codes, &a_sc_lin, m, k);
+            let b_ref = decode_mx(&b_codes, &b_sc_lin, n, k);
+
+            let spec = Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::F8E4M3,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: tm,
+                    requested_tile_n: tn,
+                    requested_tile_k: tk,
+                    requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: true,
+                round_pre_act: false,
+            };
+            let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            let has_bulk = kern.module.kernels[0].stmts().iter().any(|s| {
+                matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::BulkLoad { cluster, .. },
+                        ..
+                    } if *cluster == (want_cluster == 2)
+                )
+            });
+            assert!(has_bulk, "{label}: expected BulkLoad(cluster={})", want_cluster == 2);
+
+            let args = [
+                BufferContract { dtype: BufferDType::F8E4M3Fn, rank: 2, dims: [m as u64, k as u64, 1, 1, 1] },
+                BufferContract { dtype: BufferDType::F8E4M3Fn, rank: 2, dims: [n as u64, k as u64, 1, 1, 1] },
+                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [(m / 128) as u64, (k / 128) as u64, 32, 16, 1] },
+                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [(n / 128) as u64, (k / 128) as u64, 32, 16, 1] },
+            ];
+            let ret = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
+            let grid = kern.formal_abi.eval_launch(sm, &args, &ret, &[], None).unwrap().grid();
+            let buffers = vec![a_codes, b_codes, a_scales, b_scales, vec![0u8; m * n * 4]];
+            let mut params: Vec<(&str, ParamVal)> = Vec::with_capacity(kern.formal_abi.param_roles.len());
+            for (pidx, (p, role)) in kern.module.kernels[0].params.iter().zip(&kern.formal_abi.param_roles).enumerate() {
+                let name = p.name.as_str();
+                let val = match *role {
+                    FormalParamRole::TmaInput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 0, (m as u32, k as u32), 1),
+                    FormalParamRole::TmaInput(1) => swizzled_tma2d_param(&kern.formal_abi, pidx, 1, (n as u32, k as u32), 1),
+                    FormalParamRole::TmaOutput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 4, (m as u32, n as u32), 4),
+                    FormalParamRole::DeviceArg(i) => ParamVal::Buf(usize::from(i)),
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(4),
+                    FormalParamRole::ScalarU32 if name == "p_m" => ParamVal::U32(m as u32),
+                    FormalParamRole::ScalarU32 if name == "p_n" => ParamVal::U32(n as u32),
+                    FormalParamRole::ScalarU32 if name == "p_k" => ParamVal::U32(k as u32),
+                    other => panic!("{label}: unexpected role {other:?} ({name})"),
+                };
+                params.push((name, val));
+            }
+            let res = run_ptx_grid_3d(&kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes, &params, buffers);
+            let got = read_f32s(&res.buffers[4]);
+            assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite output");
+            let mut max_err = 0.0f64;
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = 0.0f64;
+                    for kk in 0..k {
+                        acc += a_ref[r * k + kk] * b_ref[c * k + kk];
+                    }
+                    let err = (f64::from(got[r * n + c]) - acc).abs();
+                    if err > max_err {
+                        max_err = err;
+                    }
+                }
+            }
+            assert!(max_err < 1e-3, "{label}: max_err={max_err:.3e} vs exact fp64 dequantized MXFP8");
+        }
+        // Verify NVFP4 2-CTA K96 triple loop + direct TMA passes formal cluster verification.
+        let nv_k96 = emit_stage4_gemm_ptx_with_facts(
+            Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::NvFp4,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                    m: 256,
+                    n: 256,
+                    k: 768,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: 256,
+                    requested_tile_n: 256,
+                    requested_tile_k: 256,
+                    requested_stages: 3,
+                    requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: true,
+                round_pre_act: false,
+            },
+            facts,
+        )
+        .unwrap();
+        assert!(nv_k96.module.kernels[0].stmts().iter().any(|s| {
+            matches!(
+                s,
+                crate::codegen::inst::PtxStmt::Op {
+                    inst: crate::codegen::inst::PtxInst::BulkLoad { cluster: true, .. },
+                    ..
+                }
+            )
+        }));
+    }
 }
 
 #[cfg(kani)]

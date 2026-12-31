@@ -5830,9 +5830,9 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::BulkLoad { dst, src, bytes, bar } => {
+            PtxInst::BulkLoad { dst, src, bytes, bar, cluster } => {
                 for lane in lanes(mask) {
-                    self.bulk_load((c, w, lane), pc, (dst, src, bytes, bar))?;
+                    self.bulk_load((c, w, lane), pc, (dst, src, bytes, bar), *cluster)?;
                 }
                 Ok(Next::Advance)
             }
@@ -7396,14 +7396,15 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// 1D TMA bulk copy (`cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes`):
-    /// copies `bytes` (positive multiple of 16) from global `src` into CTA shared `dst` and delivers
-    /// `bytes` of `complete_tx` onto `bar`.
+    /// 1D TMA bulk copy (`cp.async.bulk.shared::{cta,cluster}.global.mbarrier::complete_tx::bytes`):
+    /// copies `bytes` (positive multiple of 16) from global `src` into CTA/cluster shared `dst`
+    /// and delivers `bytes` of `complete_tx` onto `bar`.
     fn bulk_load(
         &mut self,
         place: (usize, usize, usize),
         pc: usize,
         (dst, src, bytes, bar): (&Addr<u32>, &Addr<u32>, &Operand<u32>, &Addr<u32>),
+        cluster: bool,
     ) -> Step<()> {
         let (c, w, lane) = place;
         let nbytes_u64 = self.known_operand(place, bytes, "a bulk copy byte count")?;
@@ -7423,16 +7424,27 @@ impl<'a> Machine<'a> {
             }
             tally.record_shared(SharedRequest::BulkCopy { bytes: u64::from(nbytes), ctas: 1 });
         }
-        let at = self.shared_addr(place, dst)?;
+        let (dst_cta, at) = if cluster {
+            self.cluster_addr(place, dst)?
+        } else {
+            (c, self.shared_addr(place, dst)?)
+        };
         self.check_aligned(at, 16)?;
-        let bar_off = self.shared_addr(place, bar)?;
+        let (bar_cta, bar_off) = if cluster {
+            self.cluster_addr(place, bar)?
+        } else {
+            (c, self.shared_addr(place, bar)?)
+        };
+        if dst_cta != c || bar_cta != c {
+            self.ctas[c].warps[w].touch_cluster(1 << lane);
+        }
         let by = self.agent(c, w, lane, Proxy::Async);
-        let index = self.visible_barrier(c, by, bar_off)?;
+        let index = self.visible_barrier(bar_cta, by, bar_off)?;
         let pieces = [(at, nbytes)];
-        self.note_load(place, pc, index, &pieces, (nbytes, 1 << c))?;
+        self.note_load(place, pc, index, &pieces, (nbytes, 1 << dst_cta))?;
         let access = self.phase_access(index);
-        self.shared_write(c, by, (at, nbytes), access, None, Val::unknown(pc))?;
-        self.deliver(c, by, bar_off, nbytes, false)?;
+        self.shared_write(dst_cta, by, (at, nbytes), access, None, Val::unknown(pc))?;
+        self.deliver(bar_cta, by, bar_off, nbytes, false)?;
         Ok(())
     }
 

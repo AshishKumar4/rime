@@ -490,7 +490,7 @@ impl Numbers {
                     results.shared.push((c, machine.shared_addr((c, w, lane), dst)?, moved));
                 }
             }
-            PtxInst::BulkLoad { dst, src, bytes, .. } => {
+            PtxInst::BulkLoad { dst, src, bytes, cluster, .. } => {
                 for lane in lanes(mask) {
                     let nbytes = known(lane, bytes)? as usize;
                     let mut moved = vec![0u8; nbytes];
@@ -499,7 +499,12 @@ impl Numbers {
                     {
                         moved.copy_from_slice(from);
                     }
-                    results.shared.push((c, machine.shared_addr((c, w, lane), dst)?, moved));
+                    let (dst_cta, at) = if *cluster {
+                        machine.cluster_addr((c, w, lane), dst)?
+                    } else {
+                        (c, machine.shared_addr((c, w, lane), dst)?)
+                    };
+                    results.shared.push((dst_cta, at, moved));
                 }
             }
             PtxInst::TmaLoad { dst, map, coords, peers, gather4, .. } => {

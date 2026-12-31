@@ -5327,10 +5327,14 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             );
             // v0.1.6: rank-4/5 tiled input scales + block-scaled MXFP8/NVFP4 GroupedGmm & GroupedTgmm.
             if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
-                for (tag, dt, scale_mode, tiled_in) in [
-                    ("dense_mxfp8_tiled_in", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true),
-                    ("dense_nvfp4_tiled_in", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, true),
+                for (tag, dt, scale_mode, tiled_in, req_tm, req_tn, req_tk) in [
+                    ("dense_mxfp8_tiled_in", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true, 0u32, 0u32, 0u32),
+                    ("dense_mxfp8_256x256x128_direct_tma", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true, 256, 256, 128),
+                    ("dense_nvfp4_tiled_in", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, true, 0, 0, 0),
                 ] {
+                    if req_tm == 256 && !matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                        continue;
+                    }
                     let k_dt = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
                     req: GemmPlanRequest {
                         dtype: dt,
@@ -5339,6 +5343,9 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         m: 256,
                         n: 256,
                         k: 256,
+                        requested_tile_m: req_tm,
+                        requested_tile_n: req_tn,
+                        requested_tile_k: req_tk,
                         ..base_req
                     },
                     b_kn: false,

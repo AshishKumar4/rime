@@ -923,6 +923,43 @@ pub fn blackwell_direct_2cta_tma(req: GemmPlanRequest, plan: GemmLaunchPlan) -> 
         && !a_copied
 }
 
+/// Whether a Blackwell `tcgen05` Dense block-scaled kernel with pre-tiled 512 B input scale panels
+/// (`input_tiled_scales`) streams its scale panels directly from `L_ROLE_TMA` via 1D `cp.async.bulk`
+/// onto `full_bars`, eliminating `L_ROLE_AUX`, both `fence.proxy.async` per K-step, and the 2-CTA
+/// `L_MMA_PEER` `pfull_bars` relay.
+pub fn blackwell_dense_tma_block_scales(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    input_tiled_scales: bool,
+    b_parts: u8,
+    residual_slices: u8,
+) -> bool {
+    let is_bs = matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    let blk_size = if matches!(req.dtype, MmaDType::NvFp4) { 16 } else { 32 };
+    let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let local_m = plan.tile_m / cta_group;
+    is_bs
+        && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && input_tiled_scales
+        && !req.epilogue.is_gated_packed()
+        && residual_slices <= 1
+        && b_parts == 1
+        && matches!(req.gather_mode, GemmGatherMode::None)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && plan.blackwell_a_mcast_peers() <= 1
+        && local_m == 128
+        && plan.tile_n.is_multiple_of(128)
+        && plan.tile_k.is_multiple_of(4 * blk_size)
+        && req.m > 0
+        && req.n > 0
+        && req.k > 0
+}
+
 /// Whether a kernel gradient's rows lie MN-major in its stages on Blackwell (`tgmm_mn_rows`, of a type `tcgen05` reads so,
 /// `mn_major_reads_dtype`), by TMA or copied, whatever table gathers them.
 pub fn blackwell_tgmm_rows_mn(req: GemmPlanRequest) -> bool {

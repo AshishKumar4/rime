@@ -5740,7 +5740,20 @@ fn rank_dense_gemm_tiles_pass(
                 vec![128, 256]
             }
         } else {
-            sides(req.requested_tile_n, n_step, max_n).collect()
+            let mut ns: Vec<u32> = sides(req.requested_tile_n, n_step, max_n).collect();
+            // Block-scaled `tcgen05` tiled scales pack 128-column panels (`emit_fast_tiled_512b`
+            // requires `base_col & 127 == 0`); drop non-128-multiple widths above 128 (`192`/`208`/
+            // `224`/`232`) when `out_n` is a multiple of 128 so wide tiles hit the 512 B fast path.
+            if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && req.scale_mode.is_block_scaled()
+                && req.requested_tile_n == 0
+                && !req.epilogue.is_gated_packed()
+                && out_n >= 128
+                && out_n.is_multiple_of(128)
+            {
+                ns.retain(|&tn| tn <= 128 || tn.is_multiple_of(128));
+            }
+            ns
         };
         for tile_n in n_iter {
             for &cl in clusters {
