@@ -3821,6 +3821,7 @@ pub fn build_tiled_pipelined_gemm_program(
             consumer_role: 1,
         }],
         ops,
+        requires_gradient_barrier: false,
     };
     let tile_maps = vec![
         ViewTileMap {

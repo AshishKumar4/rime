@@ -3518,13 +3518,98 @@ pub fn lower_tiled_schedule(
                     Some(TileOpAttachment::Drain(m)) => *m,
                     _ => DrainMode::Store,
                 };
-                if matches!(
-                    red_kind,
-                    ReduceKind::FlashSoftmaxFinalize { .. } | ReduceKind::FlashSoftmaxSinkBwd { .. }
-                ) {
+                if matches!(red_kind, ReduceKind::FlashSoftmaxSinkBwd { .. }) {
                     return Err(ScheduleLowerError::UnsupportedFeature(
-                        "FlashSoftmaxFinalize/FlashSoftmaxSinkBwd not yet wired in NVIDIA cute::schedule lowerer".into(),
+                        "FlashSoftmaxSinkBwd not yet wired in NVIDIA cute::schedule lowerer".into(),
                     ));
+                }
+                if let ReduceKind::FlashSoftmaxFinalize {
+                    max_view, sum_view, lse_view, sinks_view, q_bounds_from,
+                } = red_kind
+                {
+                    if sinks_view.is_some() || q_bounds_from.is_some() {
+                        return Err(ScheduleLowerError::UnsupportedFeature(
+                            "FlashSoftmaxFinalize sinks/q_bounds not yet wired in NVIDIA cute::schedule lowerer".into(),
+                        ));
+                    }
+                    used_softmax = true;
+                    let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("FlashSoftmaxFinalize M exceeds u32".into())
+                    })?;
+                    let n_cols = u32::try_from(src_v.shape[1]).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("FlashSoftmaxFinalize Dv exceeds u32".into())
+                    })?;
+                    let (m_v, m_st) = (view_by_id[&max_view], view_storage[&max_view]);
+                    let (l_v, l_st) = (view_by_id[&sum_view], view_storage[&sum_view]);
+                    let (lse_v, lse_st) = (view_by_id[&lse_view], view_storage[&lse_view]);
+                    let smem_reads = filter_mutable_views(&view_storage, &[*src, max_view, sum_view]);
+                    let smem_writes = filter_mutable_views(&view_storage, &[*dst, lse_view]);
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
+                    emit_role_local_tid(&mut body, span, "%r_row");
+                    let (l_r, l_re, l_c, l_ce) = (
+                        format!("L_FSF_R_{op_idx}"),
+                        format!("L_FSF_RE_{op_idx}"),
+                        format!("L_FSF_C_{op_idx}"),
+                        format!("L_FSF_CE_{op_idx}"),
+                    );
+                    let ln2_bits = std::f32::consts::LN_2.to_bits();
+                    body.push(format!("{l_r}:"));
+                    body.push(format!("setp.ge.u32 %p_done, %r_row, {m_rows};"));
+                    body.push(format!("@%p_done bra {l_re};"));
+                    let (mg, mp) = emit_view_elem_addr(
+                        &mut body, m_v, m_st, consumer_ring_view_off.get(&max_view).map(|v| v.2),
+                        &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, m_v.dtype, "%f_m")?;
+                    let (lg, lp) = emit_view_elem_addr(
+                        &mut body, l_v, l_st, consumer_ring_view_off.get(&sum_view).map(|v| v.2),
+                        &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, l_v.dtype, "%f_l")?;
+                    body.push("setp.gt.f32 %p_vld, %f_l, 0f00000000;".into());
+                    body.push("div.rn.f32 %f_alpha, 0f3F800000, %f_l;".into());
+                    body.push("@!%p_vld mov.f32 %f_alpha, 0f00000000;".into());
+                    body.push("lg2.approx.f32 %f_b, %f_l;".into());
+                    body.push(format!("fma.rn.f32 %f_b, %f_b, 0f{ln2_bits:08X}, %f_m;"));
+                    body.push("@!%p_vld mov.f32 %f_b, 0fFF800000;".into());
+                    let (lseg, lsep) = emit_view_elem_addr(
+                        &mut body, lse_v, lse_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_store_elem_f32(
+                        &mut body, lseg, lsep, DrainMode::Store,
+                        if lseg { "%rd_a" } else { "%r_saddr" }, lse_v.dtype, "%f_b",
+                    )?;
+                    body.push(format!("mul.lo.u32 %r_col, %r_row, {n_cols};"));
+                    body.push("mov.u32 %r_k, 0;".into());
+                    body.push(format!("{l_c}:"));
+                    body.push(format!("setp.ge.u32 %p_kdone, %r_k, {n_cols};"));
+                    body.push(format!("@%p_kdone bra {l_ce};"));
+                    body.push("add.u32 %r_i, %r_col, %r_k;".into());
+                    let (sg, sp) = emit_view_elem_addr(
+                        &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                    body.push("mul.f32 %f_a, %f_a, %f_alpha;".into());
+                    let (dg, dp) = emit_view_elem_addr(
+                        &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_store_elem_f32(
+                        &mut body, dg, dp, drain_mode, if dg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_a",
+                    )?;
+                    body.push("add.u32 %r_k, %r_k, 1;".into());
+                    body.push(format!("bra {l_c};"));
+                    body.push(format!("{l_ce}:"));
+                    body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
+                    body.push(format!("bra {l_r};"));
+                    body.push(format!("{l_re}:"));
+                    consumer_ring_view_off.remove(dst);
+                    consumer_ring_view_off.remove(&lse_view);
+                    hazards.record_writes(&smem_writes);
+                    if guarded {
+                        body.push(format!("{skip}:"));
+                    }
+                    continue;
                 }
                 if let ReduceKind::OnlineSoftmax {
                     p_view, sum_view, acc_view, mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg,
@@ -8830,50 +8915,47 @@ mod tests {
         //    (b) `RowReduce(RmsNorm) -> Gemm`
         //    (c) `Attention -> Gemm`
         {
-            let gemm2_dag = TiledFusedDag {
+            let mk_gemm = |m, n, k, lhs, rhs, out_dt| FusedStage {
+                kind: FusedStageKind::Gemm {
+                    m, n, k, batch: 1, transpose_a: false, transpose_b: false,
+                    accum_dtype: ScalarDType::F32, cta_group: 1,
+                },
+                operands: vec![lhs, rhs],
+                result_dtypes: vec![out_dt],
+                result_shapes: vec![vec![m, n]],
+            };
+            let mk_dag = |inputs, out_shape, stages, space| TiledFusedDag {
                 version: TILED_FUSED_DAG_VERSION,
-                inputs: vec![
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![128, 32] },
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
-                ],
+                inputs,
                 outputs: vec![FusedOutputSlot {
                     source: FusedValueRef::StageOutput { stage: 1, output: 0 },
                     dtype: ScalarDType::F32,
-                    shape: vec![128, 32],
+                    shape: out_shape,
                     escapes: true,
                 }],
-                stages: vec![
-                    FusedStage {
-                        kind: FusedStageKind::Gemm {
-                            m: 128, n: 32, k: 32, batch: 1,
-                            transpose_a: false, transpose_b: false,
-                            accum_dtype: ScalarDType::F32, cta_group: 1,
-                        },
-                        operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1)],
-                        result_dtypes: vec![ScalarDType::Bf16],
-                        result_shapes: vec![vec![128, 32]],
-                    },
-                    FusedStage {
-                        kind: FusedStageKind::Gemm {
-                            m: 128, n: 32, k: 32, batch: 1,
-                            transpose_a: false, transpose_b: false,
-                            accum_dtype: ScalarDType::F32, cta_group: 1,
-                        },
-                        operands: vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2)],
-                        result_dtypes: vec![ScalarDType::F32],
-                        result_shapes: vec![vec![128, 32]],
-                    },
-                ],
+                stages,
                 bridges: vec![FusedBridge {
                     producer_stage: 0, producer_output: 0,
                     consumer_stage: 1, consumer_operand: 0,
                     handoff_dtype: ScalarDType::Bf16,
                     placement: BridgePlacement::OnChipOnly,
-                    space: BridgeSpace::Auto,
+                    space,
                 }],
                 accurate: false,
             };
+            let gemm2_dag = mk_dag(
+                vec![
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![128, 32] },
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
+                ],
+                vec![128, 32],
+                vec![
+                    mk_gemm(128, 32, 32, FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), ScalarDType::Bf16),
+                    mk_gemm(128, 32, 32, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2), ScalarDType::F32),
+                ],
+                BridgeSpace::Auto,
+            );
             let a: Vec<f32> = (0..128 * 32).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
             let w1: Vec<f32> = (0..32 * 32).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let w2: Vec<f32> = (0..32 * 32).map(|i| ((i % 3) as f32 - 1.0) * 0.5).collect();
@@ -8902,19 +8984,13 @@ mod tests {
             }
 
             // (b) `RowReduce(RmsNorm) -> Gemm`
-            let rms_dag = TiledFusedDag {
-                version: TILED_FUSED_DAG_VERSION,
-                inputs: vec![
+            let rms_dag = mk_dag(
+                vec![
                     FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 32] },
                     FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
                 ],
-                outputs: vec![FusedOutputSlot {
-                    source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-                    dtype: ScalarDType::F32,
-                    shape: vec![64, 32],
-                    escapes: true,
-                }],
-                stages: vec![
+                vec![64, 32],
+                vec![
                     FusedStage {
                         kind: FusedStageKind::RowReduce {
                             mode: RowReduceMode::RmsNorm { eps_bits: 1e-6f32.to_bits() },
@@ -8924,26 +9000,10 @@ mod tests {
                         result_dtypes: vec![ScalarDType::Bf16],
                         result_shapes: vec![vec![64, 32]],
                     },
-                    FusedStage {
-                        kind: FusedStageKind::Gemm {
-                            m: 64, n: 32, k: 32, batch: 1,
-                            transpose_a: false, transpose_b: false,
-                            accum_dtype: ScalarDType::F32, cta_group: 1,
-                        },
-                        operands: vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(1)],
-                        result_dtypes: vec![ScalarDType::F32],
-                        result_shapes: vec![vec![64, 32]],
-                    },
+                    mk_gemm(64, 32, 32, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(1), ScalarDType::F32),
                 ],
-                bridges: vec![FusedBridge {
-                    producer_stage: 0, producer_output: 0,
-                    consumer_stage: 1, consumer_operand: 0,
-                    handoff_dtype: ScalarDType::Bf16,
-                    placement: BridgePlacement::OnChipOnly,
-                    space: BridgeSpace::Smem,
-                }],
-                accurate: false,
-            };
+                BridgeSpace::Smem,
+            );
             let caps_h = rime_schedule::ir::TargetCapabilities::from_target_spec(
                 rime_facts::catalog::target_for_sm(TargetSm::Sm90a).unwrap(),
             );
@@ -8963,22 +9023,16 @@ mod tests {
                 assert!((rms_got[c] - want).abs() < 2e-2, "TiledFusedDag RmsNorm->Gemm col {c}: got {}, want {want}", rms_got[c]);
             }
 
-            // (c) `Attention -> Gemm`
-            let attn_dag = TiledFusedDag {
-                version: TILED_FUSED_DAG_VERSION,
-                inputs: vec![
+            // (c) `Attention -> Gemm`: exact normalized `softmax(Q K^T * scale) V @ W_o` (4 inputs -> 1 output)
+            let attn_dag = mk_dag(
+                vec![
                     FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 32] }, // Q
                     FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 64] }, // K^T
                     FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 32] }, // V
                     FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] }, // W_o
                 ],
-                outputs: vec![FusedOutputSlot {
-                    source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-                    dtype: ScalarDType::F32,
-                    shape: vec![64, 32],
-                    escapes: true,
-                }],
-                stages: vec![
+                vec![64, 32],
+                vec![
                     FusedStage {
                         kind: FusedStageKind::Attention {
                             heads_q: 1, heads_kv: 1, head_dim: 32, value_dim: 32,
@@ -8990,47 +9044,41 @@ mod tests {
                         result_dtypes: vec![ScalarDType::Bf16],
                         result_shapes: vec![vec![64, 32]],
                     },
-                    FusedStage {
-                        kind: FusedStageKind::Gemm {
-                            m: 64, n: 32, k: 32, batch: 1,
-                            transpose_a: false, transpose_b: false,
-                            accum_dtype: ScalarDType::F32, cta_group: 1,
-                        },
-                        operands: vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(3)],
-                        result_dtypes: vec![ScalarDType::F32],
-                        result_shapes: vec![vec![64, 32]],
-                    },
+                    mk_gemm(64, 32, 32, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(3), ScalarDType::F32),
                 ],
-                bridges: vec![FusedBridge {
-                    producer_stage: 0, producer_output: 0,
-                    consumer_stage: 1, consumer_operand: 0,
-                    handoff_dtype: ScalarDType::Bf16,
-                    placement: BridgePlacement::OnChipOnly,
-                    space: BridgeSpace::Smem,
-                }],
-                accurate: false,
-            };
+                BridgeSpace::Smem,
+            );
             let ag_prog = build_tiled_fused_program("fused_attn_gemm", &attn_dag, &caps_h).unwrap();
             let ag_low = NvidiaPtxLowerer.lower_tiled(&ag_prog, &TargetSm::Sm90a).unwrap();
             audit_protocol(&ag_low.kernel, &ag_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
-            let q0 = vec![0.0f32; 64 * 32];
-            let kt0 = vec![0.0f32; 32 * 64];
-            let v1 = vec![0.25f32; 64 * 32];
-            // Unnorm O = 64 * 0.25 = 16.0 everywhere -> (O @ W_o)[r, c] = 16 * sum_k W_o[k, c].
+            let q_in: Vec<f32> = (0..64 * 32).map(|i| ((i % 5) as f32 - 2.0) * 0.125).collect();
+            let kt_in: Vec<f32> = (0..32 * 64).map(|i| ((i % 7) as f32 - 3.0) * 0.125).collect();
+            let v_in: Vec<f32> = (0..64 * 32).map(|i| ((i % 9) as f32 - 4.0) * 0.125).collect();
             let ag_run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 ag_low.kernel.body.stmts().unwrap(), Some("smem_sched"),
                 ag_prog.schedule.grid, [1; 3], ag_prog.schedule.block[0],
                 ag_low.smem_bytes,
-                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0", "p_ret_1", "p_ret_2"]),
-                vec![
-                    bf16_bytes(&q0), bf16_bytes(&kt0), bf16_bytes(&v1), bf16_bytes(&w2),
-                    vec![0u8; 64 * 32 * 4], vec![0u8; 64 * 4], vec![0u8; 64 * 4],
-                ],
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0"]),
+                vec![bf16_bytes(&q_in), bf16_bytes(&kt_in), bf16_bytes(&v_in), bf16_bytes(&w2), vec![0u8; 64 * 32 * 4]],
             ).unwrap();
             let ag_got = read_f32s(&ag_run.buffers[4]);
-            for c in [0usize, 15, 31] {
-                let want: f32 = 16.0 * (0..32).map(|k| w2[k * 32 + c]).sum::<f32>();
-                assert!((ag_got[c] - want).abs() < 1e-2, "TiledFusedDag Attn->Gemm col {c}: got {}, want {want}", ag_got[c]);
+            for r in [0usize, 17, 63] {
+                let mut scores = [0.0f32; 64];
+                let mut m_max = f32::NEG_INFINITY;
+                for kv in 0..64 {
+                    let dot: f32 = (0..32).map(|d| q_in[r * 32 + d] * kt_in[d * 64 + kv]).sum();
+                    scores[kv] = dot * 0.125;
+                    m_max = m_max.max(scores[kv]);
+                }
+                let exps: Vec<f32> = scores.iter().map(|&s| (s - m_max).exp()).collect();
+                let l_sum: f32 = exps.iter().sum();
+                let o_row: Vec<f32> = (0..32)
+                    .map(|d| bf16_to_f32(f32_to_bf16((0..64).map(|kv| exps[kv] * v_in[kv * 32 + d]).sum::<f32>() / l_sum)))
+                    .collect();
+                for c in [0usize, 15, 31] {
+                    let want: f32 = (0..32).map(|d| o_row[d] * w2[d * 32 + c]).sum();
+                    assert!((ag_got[r * 32 + c] - want).abs() < 2e-2, "TiledFusedDag Attn->Gemm ({r},{c}): got {}, want {want}", ag_got[r * 32 + c]);
+                }
             }
         }
     }

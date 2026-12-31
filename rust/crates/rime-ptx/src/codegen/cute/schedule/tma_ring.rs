@@ -98,9 +98,7 @@ fn scalar_dtype_to_tma(dt: ScalarDType) -> Result<TmaDataType, ScheduleLowerErro
         ScalarDType::F32 => Ok(TmaDataType::Float32),
         ScalarDType::Bf16 => Ok(TmaDataType::BFloat16),
         ScalarDType::F16 => Ok(TmaDataType::Float16),
-        ScalarDType::F8E4M3 | ScalarDType::F8E5M2 | ScalarDType::I8 | ScalarDType::U8 => {
-            Ok(TmaDataType::Uint8)
-        }
+        ScalarDType::F8E4M3 | ScalarDType::F8E5M2 | ScalarDType::I8 => Ok(TmaDataType::Uint8),
         ScalarDType::I32 => Ok(TmaDataType::Int32),
         ScalarDType::U32 => Ok(TmaDataType::Uint32),
         ScalarDType::F64 => Ok(TmaDataType::Float64),
@@ -460,6 +458,61 @@ fn emit_tma_axis_coord(
     Ok(())
 }
 
+/// Computes role-local elected-thread selector `(single_warp, tid_reg)` for TMA issue blocks.
+fn emit_tma_role_tid(body: &mut Vec<String>, role_ctx: RoleCtx) -> (bool, &'static str) {
+    let single_warp = role_ctx.span.threads == 32;
+    if !single_warp && role_ctx.span.start != 0 {
+        body.push(format!("sub.u32 %r_i, %r_tid, {};", role_ctx.span.start));
+    } else if !single_warp {
+        body.push("mov.u32 %r_i, %r_tid;".into());
+    }
+    (single_warp, if single_warp { "%r_tid" } else { "%r_i" })
+}
+
+/// Computes innermost-first TMA coordinates into `%r_tmac0..` matching `vp.rank`.
+fn emit_tma_coords(
+    body: &mut Vec<String>,
+    rank: u8,
+    tile_map: Option<&ViewTileMap>,
+    active_loop_trips: &[u64],
+) -> Result<(), ScheduleLowerError> {
+    let regs = ["%r_tmac0", "%r_tmac1", "%r_tmac2", "%r_tmac3"];
+    for (ci, &reg) in regs[..usize::from(rank)].iter().enumerate() {
+        emit_tma_axis_coord(body, tile_map, usize::from(rank) - 1 - ci, reg, active_loop_trips)?;
+    }
+    Ok(())
+}
+
+/// Iterates over TMA swizzle atoms, yielding `(smem_operand, coords_csv)` for each atom issue.
+fn emit_tma_atoms(
+    b: &mut Vec<String>,
+    vp: &TmaViewPlan,
+    mut emit_inst: impl FnMut(&mut Vec<String>, &str, &str),
+) {
+    let atom_tile_bytes = vp.outer_rows * vp.atom_bytes;
+    for atom in 0..vp.num_atoms {
+        let smem_off = atom * atom_tile_bytes;
+        let smem_expr = if smem_off == 0 {
+            "[%r_tma_dst]".to_owned()
+        } else {
+            format!("[%r_tma_dst + {smem_off}]")
+        };
+        let c0_expr = if atom == 0 {
+            "%r_tmac0".to_owned()
+        } else {
+            b.push(format!("add.u32 %r_tmp, %r_tmac0, {};", atom * vp.atom_elems));
+            "%r_tmp".to_owned()
+        };
+        let coords = match vp.rank {
+            2 => format!("{c0_expr}, %r_tmac1"),
+            3 => format!("{c0_expr}, %r_tmac1, %r_tmac2"),
+            4 => format!("{c0_expr}, %r_tmac1, %r_tmac2, %r_tmac3"),
+            _ => unreachable!(),
+        };
+        emit_inst(b, &smem_expr, &coords);
+    }
+}
+
 /// Emits single-lane elected `mbarrier.arrive.expect_tx` for a TMA ring's `full_barrier`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tma_expect_tx_arrive(
@@ -485,13 +538,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     } else {
         body.push(format!("add.u32 %r_bar, %r_smem, {};", bar_base_off + static_slot * 8));
     }
-    let single_warp = role_ctx.span.threads == 32;
-    if !single_warp && role_ctx.span.start != 0 {
-        body.push(format!("sub.u32 %r_i, %r_tid, {};", role_ctx.span.start));
-    } else if !single_warp {
-        body.push("mov.u32 %r_i, %r_tid;".into());
-    }
-    let tid_reg = if single_warp { "%r_tid" } else { "%r_i" };
+    let (single_warp, tid_reg) = emit_tma_role_tid(body, role_ctx);
     let total_tx = if paired { tx_bytes * 2 } else { tx_bytes };
     emit_elected_region(body, "%p_tma", &done, single_warp, tid_reg, |b| {
         if paired {
@@ -539,59 +586,15 @@ pub(super) fn emit_tma_ring_load(
         ));
         body.push(format!("add.u32 %r_bar, %r_smem, {};", bar_base_off + static_slot * 8));
     }
-    // Compute innermost-first TMA coordinates matching `ViewTileMap`.
-    match vp.rank {
-        2 => {
-            emit_tma_axis_coord(body, tile_map, 1, "%r_tmac0", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 0, "%r_tmac1", active_loop_trips)?;
-        }
-        3 => {
-            emit_tma_axis_coord(body, tile_map, 2, "%r_tmac0", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 1, "%r_tmac1", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 0, "%r_tmac2", active_loop_trips)?;
-        }
-        4 => {
-            emit_tma_axis_coord(body, tile_map, 3, "%r_tmac0", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 2, "%r_tmac1", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 1, "%r_tmac2", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 0, "%r_tmac3", active_loop_trips)?;
-        }
-        _ => unreachable!(),
-    }
-
-    let single_warp = role_ctx.span.threads == 32;
-    if !single_warp && role_ctx.span.start != 0 {
-        body.push(format!("sub.u32 %r_i, %r_tid, {};", role_ctx.span.start));
-    } else if !single_warp {
-        body.push("mov.u32 %r_i, %r_tid;".into());
-    }
-    let tid_reg = if single_warp { "%r_tid" } else { "%r_i" };
+    emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
+    let (single_warp, tid_reg) = emit_tma_role_tid(body, role_ctx);
     let done = format!("L_TMA_LD_DONE_{op_idx}");
     let paired = cta_group == 2;
-    let atom_tile_bytes = vp.outer_rows * vp.atom_bytes;
     emit_elected_region(body, "%p_tma", &done, single_warp, tid_reg, |b| {
         if paired {
             b.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, 0;".into());
         }
-        for atom in 0..vp.num_atoms {
-            let smem_off = atom * atom_tile_bytes;
-            let dst_expr = if smem_off == 0 {
-                "[%r_tma_dst]".to_owned()
-            } else {
-                format!("[%r_tma_dst + {smem_off}]")
-            };
-            let c0_expr = if atom == 0 {
-                "%r_tmac0".to_owned()
-            } else {
-                b.push(format!("add.u32 %r_tmp, %r_tmac0, {};", atom * vp.atom_elems));
-                "%r_tmp".to_owned()
-            };
-            let coords = match vp.rank {
-                2 => format!("{c0_expr}, %r_tmac1"),
-                3 => format!("{c0_expr}, %r_tmac1, %r_tmac2"),
-                4 => format!("{c0_expr}, %r_tmac1, %r_tmac2, %r_tmac3"),
-                _ => unreachable!(),
-            };
+        emit_tma_atoms(b, vp, |b, dst_expr, coords| {
             if paired {
                 b.push(format!(
                     "cp.async.bulk.tensor.{}d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes {dst_expr}, [{tma_reg}, {{{coords}}}], [%r_bar];",
@@ -608,7 +611,7 @@ pub(super) fn emit_tma_ring_load(
                     vp.rank
                 ));
             }
-        }
+        });
     });
     Ok(())
 }
@@ -636,46 +639,11 @@ pub(super) fn emit_tma_store(
         .map_err(ScheduleLowerError::UnsupportedFeature)?;
     emit_role_sync(body, role_ctx)?;
     body.push(format!("add.u32 %r_tma_dst, %r_smem, {smem_base_off};"));
-    match vp.rank {
-        2 => {
-            emit_tma_axis_coord(body, tile_map, 1, "%r_tmac0", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 0, "%r_tmac1", active_loop_trips)?;
-        }
-        3 => {
-            emit_tma_axis_coord(body, tile_map, 2, "%r_tmac0", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 1, "%r_tmac1", active_loop_trips)?;
-            emit_tma_axis_coord(body, tile_map, 0, "%r_tmac2", active_loop_trips)?;
-        }
-        _ => unreachable!(),
-    }
-    let single_warp = role_ctx.span.threads == 32;
-    if !single_warp && role_ctx.span.start != 0 {
-        body.push(format!("sub.u32 %r_i, %r_tid, {};", role_ctx.span.start));
-    } else if !single_warp {
-        body.push("mov.u32 %r_i, %r_tid;".into());
-    }
-    let tid_reg = if single_warp { "%r_tid" } else { "%r_i" };
+    emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
+    let (single_warp, tid_reg) = emit_tma_role_tid(body, role_ctx);
     let done = format!("L_TMA_ST_DONE_{op_idx}");
-    let atom_tile_bytes = vp.outer_rows * vp.atom_bytes;
     emit_elected_region(body, "%p_tma", &done, single_warp, tid_reg, |b| {
-        for atom in 0..vp.num_atoms {
-            let smem_off = atom * atom_tile_bytes;
-            let src_expr = if smem_off == 0 {
-                "[%r_tma_dst]".to_owned()
-            } else {
-                format!("[%r_tma_dst + {smem_off}]")
-            };
-            let c0_expr = if atom == 0 {
-                "%r_tmac0".to_owned()
-            } else {
-                b.push(format!("add.u32 %r_tmp, %r_tmac0, {};", atom * vp.atom_elems));
-                "%r_tmp".to_owned()
-            };
-            let coords = match vp.rank {
-                2 => format!("{c0_expr}, %r_tmac1"),
-                3 => format!("{c0_expr}, %r_tmac1, %r_tmac2"),
-                _ => unreachable!(),
-            };
+        emit_tma_atoms(b, vp, |b, src_expr, coords| {
             if drain_mode == DrainMode::ReduceAdd {
                 b.push(format!(
                     "cp.reduce.async.bulk.tensor.{}d.global.shared::cta.add.tile.bulk_group [{tma_reg}, {{{coords}}}], {src_expr};",
@@ -687,7 +655,7 @@ pub(super) fn emit_tma_store(
                     vp.rank
                 ));
             }
-        }
+        });
         b.push("cp.async.bulk.commit_group;".into());
         b.push("cp.async.bulk.wait_group.read 0;".into());
     });

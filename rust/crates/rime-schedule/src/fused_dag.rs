@@ -202,7 +202,7 @@ fn dtype_tag(dt: ScalarDType) -> u8 {
         ScalarDType::I32 => 6,
         ScalarDType::U32 => 7,
         ScalarDType::I8 => 8,
-        ScalarDType::U8 => 9,
+        ScalarDType::F64 => 9,
         ScalarDType::Bool => 10,
     }
 }
@@ -217,7 +217,7 @@ fn tag_dtype(tag: u8) -> Result<ScalarDType, String> {
         6 => Ok(ScalarDType::I32),
         7 => Ok(ScalarDType::U32),
         8 => Ok(ScalarDType::I8),
-        9 => Ok(ScalarDType::U8),
+        9 => Ok(ScalarDType::F64),
         10 => Ok(ScalarDType::Bool),
         other => Err(format!("unknown ScalarDType tag {other}")),
     }
@@ -817,6 +817,7 @@ fn build_gemm_chain_program(
         ops.push(ScheduleOp::Product { lhs: 4, rhs: 5, acc: h_f32_tmem, m: tm as u32, n: tn1 as u32, k: tk1 as u32, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: h_f32_tmem, dst: h_f32_s, ring: None, slot: 0, bytes: h_f32_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::Elementwise { inputs: vec![h_f32_s], output: h_cast_s, role: 0, accurate_subnormal_lift: false, fast_flush_approx: false });
+        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
         if let Some(mg) = mid_g_id {
             ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: mg, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
         }
@@ -1049,7 +1050,7 @@ fn build_gemm_epilogue_program(
         name, (m, n, k), (tm, tn, tk), a_dt, MemorySpace::Smem, 128, GridRemap::Identity, 1,
     )?;
     if tb {
-        if let Some(v) = prog.schedule.views.iter_mut().find(|v| v.id == 1 || v.id == 4) {
+        for v in prog.schedule.views.iter_mut().filter(|v| v.id == 1 || v.id == 4) {
             v.shape.swap(0, 1);
         }
         if let Some(tm_b) = prog.tile_maps.iter_mut().find(|t| t.view_id == 1) {
@@ -1065,7 +1066,7 @@ fn build_gemm_epilogue_program(
     if let Some(v) = prog.schedule.views.iter_mut().find(|v| v.id == 2) {
         v.dtype = out_dt;
     }
-    if let Some(ScheduleOp::AsyncCopy { src, dst, .. }) = prog.schedule.ops.last().copied() {
+    if let Some(&ScheduleOp::AsyncCopy { src, dst, .. }) = prog.schedule.ops.last() {
         let last_idx = prog.schedule.ops.len() - 1;
         prog.schedule.ops[last_idx] = ScheduleOp::Elementwise {
             inputs: vec![src],
@@ -1128,10 +1129,10 @@ fn build_attention_post_program(
     )?;
     // Rewrite final `O` GMEM copy into an on-chip hooked `Elementwise` drain.
     if let Some((copy_idx, src, dst)) = prog.schedule.ops.iter().enumerate().rev().find_map(|(i, o)| {
-        if let ScheduleOp::AsyncCopy { src, dst, .. } = *o
-            && prog.schedule.views.iter().any(|v| v.id == dst && v.is_output && v.rank() == 4)
+        if let ScheduleOp::AsyncCopy { src, dst, .. } = o
+            && prog.schedule.views.iter().any(|v| v.id == *dst && v.is_output && v.rank() == 4)
         {
-            Some((i, src, dst))
+            Some((i, *src, *dst))
         } else {
             None
         }
@@ -1192,8 +1193,9 @@ fn build_attention_gemm_program(
         name, (seq_q, seq_kv, d64), (tq, tkv), io_dt, MemorySpace::Smem, 128,
         GridRemap::Identity, f32::from_bits(scale_bits), false, false,
     )?;
-    // Replace the trailing `O_unnorm -> GMEM(3)` copy with on-chip cast -> `O @ W_o -> Y`,
-    // reusing view 3 as `Y[tq, tn]` (`out_dt`) and appending `W_o` GMEM/SMEM + `O_cast`/`Y_s`.
+    // Replace the trailing `O_unnorm -> GMEM(3)` / `m -> GMEM(4)` / `l -> GMEM(5)` copies with
+    // exact on-chip `FlashSoftmaxFinalize(acc_s / l_s) -> o_cast_s -> @ W_o -> Y_s -> GMEM(3)`,
+    // giving exact 4-input `[Q, K^T, V, W_o]`, 1-output `[Y]` ABI.
     let (tq64, tn64) = (u64::from(tq), u64::from(tn));
     let w_shape = if tb { vec![tn64, d64] } else { vec![d64, tn64] };
     let w_gshape = if tb { vec![n, d64] } else { vec![d64, n] };
@@ -1210,29 +1212,50 @@ fn build_attention_gemm_program(
             TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
         ];
     }
-    let w_g = prog.schedule.views.len() as u32;
+    // Drop unexported GMEM `m_g` (4) and `l_g` (5) views, tile maps, and drain copies.
+    prog.schedule.views.retain(|v| v.id != 4 && v.id != 5);
+    prog.tile_maps.retain(|t| t.view_id != 4 && t.view_id != 5);
+    let next_id = prog.schedule.views.iter().map(|v| v.id).max().unwrap_or(0) + 1;
+    let w_g = next_id;
+    let lse_s = next_id + 1;
+    let o_cast_s = next_id + 2;
+    let w_s = next_id + 3;
+    let y_s = next_id + 4;
     prog.schedule.views.push(TensorView::row_major(w_g, h_dt, w_shape.clone(), &["d", "n"], MemorySpace::Gmem, false));
     prog.tile_maps.push(ViewTileMap {
         view_id: w_g,
         global_shape: w_gshape,
         mappings: vec![TileDimMap { axis: usize::from(!tb), source: TileIndexSource::Grid(GridAxis::Y), step: tn64 }],
     });
-    let o_cast_s = prog.schedule.views.len() as u32;
+    prog.schedule.views.push(TensorView::row_major(lse_s, ScalarDType::F32, vec![tq64], &["q"], MemorySpace::Smem, false));
     prog.schedule.views.push(TensorView::row_major(o_cast_s, h_dt, vec![tq64, d64], &["q", "d"], MemorySpace::Smem, false));
-    let w_s = prog.schedule.views.len() as u32;
     prog.schedule.views.push(TensorView::row_major(w_s, h_dt, w_shape, &["d", "n"], MemorySpace::Smem, false));
-    let y_s = prog.schedule.views.len() as u32;
     prog.schedule.views.push(TensorView::row_major(y_s, ScalarDType::F32, vec![tq64, tn64], &["q", "n"], MemorySpace::Smem, false));
 
-    // Remove the last 3 copies (`acc_s -> 3`, `m_s -> 4`, `l_s -> 5`), keep `m_s -> 4` & `l_s -> 5`
-    // only if exported, otherwise keep all 3 slots matching `build_tiled_flash_attention_masked_program`.
-    let copy_o_idx = prog.schedule.ops.iter().position(|o| matches!(o, ScheduleOp::AsyncCopy { src: 13, dst: 3, .. }))
-        .ok_or_else(|| bad_dag("missing attention O drain op"))?;
-    prog.schedule.ops.remove(copy_o_idx);
-    prog.op_attachments = prog.op_attachments.into_iter()
-        .map(|(k, v)| (if k > copy_o_idx { k - 1 } else { k }, v))
-        .collect();
-    prog.schedule.ops.push(ScheduleOp::elementwise(vec![13], o_cast_s, 0));
+    let old_ops = std::mem::take(&mut prog.schedule.ops);
+    let old_atts = std::mem::take(&mut prog.op_attachments);
+    for (idx, op) in old_ops.into_iter().enumerate() {
+        if matches!(op, ScheduleOp::AsyncCopy { dst: 3 | 4 | 5, .. }) {
+            continue;
+        }
+        let new_idx = prog.schedule.ops.len();
+        prog.schedule.ops.push(op);
+        if let Some(att) = old_atts.get(&idx) {
+            prog.op_attachments.insert(new_idx, att.clone());
+        }
+    }
+    let fin_idx = prog.schedule.ops.len();
+    prog.schedule.ops.push(ScheduleOp::Reduce { src: 13, dst: o_cast_s, axis: 1, role: 0 });
+    prog.op_attachments.insert(
+        fin_idx,
+        TileOpAttachment::Reduce(ReduceKind::FlashSoftmaxFinalize {
+            max_view: 14,
+            sum_view: 15,
+            lse_view: lse_s,
+            sinks_view: None,
+            q_bounds_from: None,
+        }),
+    );
     prog.schedule.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     prog.schedule.ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: h_dt.byte_size_of(d64 * tn64), role: 0, multicast_mask: 0 });
     let p_idx = prog.schedule.ops.len();
