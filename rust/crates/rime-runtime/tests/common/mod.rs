@@ -27,6 +27,17 @@ pub const CLUSTERED: [u64; 3] = [256, 128, 64];
 
 /// `y, mean_square = rmsnorm(x)` over rows of `dtype`, `mean_square` including the epsilon.
 pub fn rmsnorm(target_sm: TargetSm, io_dtype: ReductionIoDType, cols: u32) -> GeneratedKernel {
+    rmsnorm_with_pdl(target_sm, io_dtype, cols, false)
+}
+
+/// As [`rmsnorm`], toggling Hopper/Blackwell Programmatic Dependent Launch (`griddepcontrol`).
+#[allow(dead_code, reason = "only launch tests use it")]
+pub fn rmsnorm_with_pdl(
+    target_sm: TargetSm,
+    io_dtype: ReductionIoDType,
+    cols: u32,
+    uses_pdl: bool,
+) -> GeneratedKernel {
     emit_row_norm_fwd_ptx(RowNormSpec {
         target_sm,
         kind: RowNormKind::RmsNorm,
@@ -45,7 +56,7 @@ pub fn rmsnorm(target_sm: TargetSm, io_dtype: ReductionIoDType, cols: u32) -> Ge
         inject_group_size: 1,
         has_stream_cotangent: false,
         accurate: false,
-        uses_pdl: false,
+        uses_pdl,
         threads_per_block: 0,
         row_width_hint: cols,
     })
