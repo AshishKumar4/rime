@@ -553,6 +553,15 @@ raise SystemExit(1 if failed else 0)
                 if entry["package"] != "rime-000-new"
             }
             self.assertEqual(before_shards, after_shards)
+            for entry in shifted_bins:
+                shares = [
+                    len(selected)
+                    for idx in range(1, RUST_SHARD_COUNT + 1)
+                    for each, selected in partition_manifest(shifted_bins, idx, RUST_SHARD_COUNT)
+                    if each["package"] == entry["package"]
+                ]
+                self.assertEqual(sum(shares), len(entry["tests"]))
+                self.assertLessEqual(max(shares, default=0), -(-len(entry["tests"]) // RUST_SHARD_COUNT))
             self.assertGreaterEqual(
                 len(set(before_shards.values())),
                 3,
