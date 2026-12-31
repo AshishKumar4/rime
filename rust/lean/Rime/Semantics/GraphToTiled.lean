@@ -430,6 +430,549 @@ theorem end_to_end_pipeline_equivalence
   · intro initG msg hval hunsup
     exact h2.2.2.2 initG msg hval (h3.2.2.2 initG msg hunsup)
 
+/-! ## Stage 6 `LoopsTiledLowerer` Bidirectional Semantics (`rime-ptx/src/codegen/loops/tiled.rs`) -/
+
+/-- Lowers a 1D hooked elementwise graph (`[cols]`) into a multi-CTA `TiledProg`
+(matching `rime-ptx/src/codegen/loops/tiled.rs::try_lift_elementwise_to_tiled` rank 1). -/
+def lowerElementwise1dToTiled {V : Type} (name : String) (primaryBuf : BufferId)
+    (sideBufs : List BufferId) (outBuf : BufferId)
+    (cols tileN : Nat) (hook : HookExpr V) (remap : GridRemap) : TiledProg V :=
+  lowerElementwiseToTiled name primaryBuf sideBufs outBuf 1 cols 1 tileN hook remap
+
+/-- **1D Elementwise Lowering Equivalence**: `lowerElementwise1dToTiled` matches `evalHook` on
+every `idx < cols` for all tile widths `tileN > 0` and all `GridRemap`s. -/
+theorem lowerElementwise1d_correct {V : Type} (ops : ValueOps V) (name : String)
+    (primaryBuf : BufferId) (sideBufs : List BufferId) (outBuf : BufferId)
+    (hdisj : primaryBuf ≠ outBuf)
+    (cols tileN : Nat) (hook : HookExpr V) (remap : GridRemap)
+    (htn : 0 < tileN) (mem : TypedMem V) (idx : Nat) (hidx : idx < cols) :
+    denoteTiledProg ops
+      (lowerElementwise1dToTiled name primaryBuf sideBufs outBuf cols tileN hook remap)
+      mem outBuf idx =
+    evalHook ops mem primaryBuf sideBufs cols 0 idx hook := by
+  have hcols : 0 < cols := Nat.lt_of_le_of_lt (Nat.zero_le idx) hidx
+  have h1 : idx < 1 * cols := by simpa using hidx
+  have hdiv : idx / cols = 0 := Nat.div_eq_of_lt hidx
+  have hmod : idx % cols = idx := Nat.mod_eq_of_lt hidx
+  have hmain := lowerElementwise_correct ops name primaryBuf sideBufs outBuf hdisj
+    1 cols 1 tileN hook remap hcols Nat.zero_lt_one htn mem idx h1
+  simpa only [lowerElementwise1dToTiled, hdiv, hmod] using hmain
+
+/-- 3D row-major linearization `(g, r, c) ↦ (g * rows + r) * cols + c`. -/
+def ravel3 (rows cols g r c : Nat) : Nat := ravel2 cols (ravel2 rows g r) c
+
+theorem ravel3_lt {groups rows cols g r c : Nat}
+    (hg : g < groups) (hr : r < rows) (hc : c < cols) :
+    ravel3 rows cols g r c < (groups * rows) * cols :=
+  ravel2_lt (ravel2_lt hg hr) hc
+
+theorem unravel2_ravel3 {rows cols g r c : Nat} (hc : c < cols) :
+    unravel2 cols (ravel3 rows cols g r c) = (ravel2 rows g r, c) :=
+  unravel2_ravel2 hc
+
+/-- Rank-3 side-load indexing modes in Rust `rime-ptx/src/codegen/loops/tiled.rs`:
+distinguishes grouped `[groups, rows]` / `[groups, cols]` side loads from shared
+ungrouped `[rows]` / `[cols]` side loads at coordinates `(g, r, c)`. -/
+inductive SideBroadcast3d where
+  | full
+  | groupedRow
+  | sharedRow
+  | groupedCol
+  | sharedCol
+  | scalar
+  deriving DecidableEq, Repr
+
+/-- Exact linear slot read for each rank-3 side-load mode at `(g, r, c)` in `[groups, rows, cols]`. -/
+def sideIndex3d (rows cols g r c : Nat) : SideBroadcast3d → Nat
+  | .full       => ravel3 rows cols g r c
+  | .groupedRow => ravel2 rows g r
+  | .sharedRow  => r
+  | .groupedCol => ravel2 cols g c
+  | .sharedCol  => c
+  | .scalar     => 0
+
+/-- Flattening `[groups, rows]` into 2D axis 0 agrees with rank-3 side indexing strictly for
+`full`, `groupedRow`, `sharedCol`, and `scalar` modes (and differs from `sharedRow` when `g > 0`,
+e.g. at `(g, r, c) = (1, 0, 0)`, `rows = 2`: `sharedRow` reads `0` while `groupedRow` reads `2`). -/
+theorem sideIndex3d_flat_subset (rows cols g r c : Nat) :
+    sideIndex3d rows cols g r c .full = ravel2 cols (ravel2 rows g r) c ∧
+    sideIndex3d rows cols g r c .groupedRow = ravel2 rows g r ∧
+    sideIndex3d rows cols g r c .sharedCol = c ∧
+    sideIndex3d rows cols g r c .scalar = 0 := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Lowers a flat batched 3D hooked elementwise graph (`[groups, rows, cols]` whose side loads
+belong to the flat-2D-compatible subset: `full`, `groupedRow` `[groups, rows]`, `sharedCol` `[cols]`,
+or `scalar` — excluding ungrouped `sharedRow` `[rows]` and `groupedCol` `[groups, cols]`) into a
+multi-CTA 2D `TiledProg` by flattening `[groups, rows]` along axis 0. -/
+def lowerElementwise3dToTiled {V : Type} (name : String) (primaryBuf : BufferId)
+    (sideBufs : List BufferId) (outBuf : BufferId)
+    (groups rows cols tileM tileN : Nat) (hook : HookExpr V) (remap : GridRemap) : TiledProg V :=
+  lowerElementwiseToTiled name primaryBuf sideBufs outBuf (groups * rows) cols tileM tileN hook remap
+
+/-- **Flat-Subset 3D Batched Elementwise Lowering Equivalence**: `lowerElementwise3dToTiled`
+matches `evalHook` over flattened row index `ravel2 rows g r` and column `c` at every
+`(g, r, c) ∈ [0, groups) × [0, rows) × [0, cols)` for ALL tile sizes and ALL `GridRemap`s
+(covering grouped-row / shared-col / full / scalar side loads; ungrouped `[rows]` / `[groups, cols]`
+rank-3 sides require separate `(g, r, c)` indexing as captured by `sideIndex3d`). -/
+theorem lowerElementwise3d_correct {V : Type} (ops : ValueOps V) (name : String)
+    (primaryBuf : BufferId) (sideBufs : List BufferId) (outBuf : BufferId)
+    (hdisj : primaryBuf ≠ outBuf)
+    (groups rows cols tileM tileN : Nat) (hook : HookExpr V) (remap : GridRemap)
+    (htm : 0 < tileM) (htn : 0 < tileN) (mem : TypedMem V)
+    (g r c : Nat) (hg : g < groups) (hr : r < rows) (hc : c < cols) :
+    denoteTiledProg ops
+      (lowerElementwise3dToTiled name primaryBuf sideBufs outBuf groups rows cols tileM tileN hook remap)
+      mem outBuf (ravel3 rows cols g r c) =
+    evalHook ops mem primaryBuf sideBufs cols (ravel2 rows g r) c hook := by
+  have hcols : 0 < cols := Nat.lt_of_le_of_lt (Nat.zero_le c) hc
+  have hlt := ravel3_lt hg hr hc
+  have hun := unravel2_ravel3 (rows := rows) (g := g) (r := r) hc
+  have hdiv : ravel3 rows cols g r c / cols = ravel2 rows g r := congrArg Prod.fst hun
+  have hmod : ravel3 rows cols g r c % cols = c := congrArg Prod.snd hun
+  have hmain := lowerElementwise_correct ops name primaryBuf sideBufs outBuf hdisj
+    (groups * rows) cols tileM tileN hook remap hcols htm htn mem (ravel3 rows cols g r c) hlt
+  simpa only [lowerElementwise3dToTiled, hdiv, hmod] using hmain
+
+/-- Stage 6 `rime_ptx::codegen::loops::Loops` op lowered bidirectionally through
+`LoopsTiledLowerer` (`rime-ptx/src/codegen/loops/tiled.rs`). -/
+inductive LoopsOp (V : Type) where
+  | elementwise2d (primaryBuf : BufferId) (sideBufs : List BufferId) (outBuf : BufferId)
+      (rows cols : Nat) (hook : HookExpr V)
+  | rowReduce (srcBuf outBuf : BufferId) (rows cols : Nat) (kind : TiledReduceKind V)
+
+/-- Complete Stage 6 `Loops` program lifted from / lowered into `TiledProg`. -/
+structure LoopsProg (V : Type) where
+  name : String
+  op : LoopsOp V
+  outputBuffers : List BufferId
+
+/-- Buffer-disjointness and positive-column contract matching `loops/tiled.rs` validation. -/
+def LoopsOp.Disjoint {V : Type} : LoopsOp V → Prop
+  | .elementwise2d primaryBuf _ outBuf _ cols _ => primaryBuf ≠ outBuf ∧ 0 < cols
+  | .rowReduce srcBuf outBuf _ cols kind =>
+    srcBuf ≠ outBuf ∧
+    match kind with
+    | .sum | .max => True
+    | .rmsNorm _ invView _ => 0 < cols ∧ invView ≠ some outBuf
+
+/-- Denotational memory semantics of Stage 6 `LoopsProg`: computes every in-bounds output element
+via `evalHook`/`rowReduce`/`rmsNormElem`/`rmsInvElem` and leaves all non-output locations untouched. -/
+noncomputable def denoteLoops {V : Type} (ops : ValueOps V) (lp : LoopsProg V)
+    (mem : TypedMem V) : TypedMem V :=
+  fun buf idx =>
+    match lp.op with
+    | .elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
+      if buf = outBuf ∧ idx < rows * cols then
+        evalHook ops mem primaryBuf sideBufs cols (idx / cols) (idx % cols) hook
+      else
+        mem buf idx
+    | .rowReduce srcBuf outBuf rows cols kind =>
+      match kind with
+      | .sum =>
+        if buf = outBuf ∧ idx < rows then rowReduce ops false (mem srcBuf) cols idx else mem buf idx
+      | .max =>
+        if buf = outBuf ∧ idx < rows then rowReduce ops true (mem srcBuf) cols idx else mem buf idx
+      | .rmsNorm weightView invView eps =>
+        if buf = outBuf ∧ idx < rows * cols then
+          rmsNormElem ops (mem srcBuf) (weightView.map mem) cols eps (idx / cols) (idx % cols)
+        else if match invView with | some ib => buf = ib ∧ idx < rows | none => False then
+          rmsInvElem ops (mem srcBuf) cols eps idx
+        else
+          mem buf idx
+
+/-- Canonical output buffer list of a `LoopsOp` matching `TiledProgram` output buffers. -/
+def LoopsOp.canonicalOutputs {V : Type} : LoopsOp V → List BufferId
+  | .elementwise2d _ _ outBuf _ _ _ => [outBuf]
+  | .rowReduce _ outBuf _ _ .sum => [outBuf]
+  | .rowReduce _ outBuf _ _ .max => [outBuf]
+  | .rowReduce _ outBuf _ _ (.rmsNorm _ none _) => [outBuf]
+  | .rowReduce _ outBuf _ _ (.rmsNorm _ (some ib) _) => [outBuf, ib]
+
+/-- Forward-lift eligibility matching Rust `loops/tiled.rs:638-674` (`loops_to_tiled_program`):
+lifts single-output elementwise and `Sum`/`Max` row reductions whose `outputBuffers` match
+`[outBuf]` exactly, while multi-output `RMSNorm` (including `inv` output) flows strictly in the
+lowering direction (`tiledToLoops`). -/
+def LoopsOp.Liftable {V : Type} : LoopsOp V → Prop
+  | .elementwise2d _ _ _ _ _ _ => True
+  | .rowReduce _ _ _ _ .sum => True
+  | .rowReduce _ _ _ _ .max => True
+  | .rowReduce _ _ _ _ (.rmsNorm _ _ _) => False
+
+/-- Program-level forward-lift eligibility requiring BOTH liftable op and exact canonical
+single-output buffer list (`lp.outputBuffers = lp.op.canonicalOutputs`, matching `loops/tiled.rs:653`). -/
+def LoopsProg.Liftable {V : Type} (lp : LoopsProg V) : Prop :=
+  lp.op.Liftable ∧ lp.outputBuffers = lp.op.canonicalOutputs
+
+/-- Lean 4 model of `rime-ptx/src/codegen/loops/tiled.rs::tiled_program_to_loops`: lowers
+eligible GMEM elementwise and row-reduction (including `RMSNorm` + optional `inv` output)
+`TiledProg`s onto `LoopsProg`, returning `none` for MMA/staged schedules (`.gemm2d`) delegated
+to `lower_tiled_schedule`. -/
+def tiledToLoops {V : Type} (tp : TiledProg V) : Option (LoopsProg V) :=
+  match tp.op with
+  | .elementwise2d primaryBuf sideBufs outBuf rows cols _ _ hook _ =>
+    some ⟨tp.name, .elementwise2d primaryBuf sideBufs outBuf rows cols hook, tp.outputBuffers⟩
+  | .rowReduce srcBuf outBuf rows cols _ kind =>
+    some ⟨tp.name, .rowReduce srcBuf outBuf rows cols kind, tp.outputBuffers⟩
+  | .gemm2d _ _ _ _ _ _ _ _ _ => none
+
+/-- Lean 4 model of `rime-ptx/src/codegen/loops/tiled.rs::loops_to_tiled_program`: lifts
+single-output elementwise and `Sum`/`Max` `LoopsProg`s (requiring `lp.outputBuffers = [outBuf]`)
+into exact-grid multi-CTA `TiledProg`s, returning `none` for `RMSNorm` or extra outputs. -/
+def loopsToTiled {V : Type} (lp : LoopsProg V) (tileM tileN : Nat) (remap : GridRemap) :
+    Option (TiledProg V) :=
+  match lp.op with
+  | .elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
+    if lp.outputBuffers == [outBuf] then
+      some (lowerElementwiseToTiled lp.name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap)
+    else none
+  | .rowReduce srcBuf outBuf rows cols .sum =>
+    if lp.outputBuffers == [outBuf] then
+      some (lowerRowReduceToTiled lp.name srcBuf outBuf rows cols tileM false remap)
+    else none
+  | .rowReduce srcBuf outBuf rows cols .max =>
+    if lp.outputBuffers == [outBuf] then
+      some (lowerRowReduceToTiled lp.name srcBuf outBuf rows cols tileM true remap)
+    else none
+  | .rowReduce _ _ _ _ (.rmsNorm _ _ _) => none
+
+/-- Exact grid contract matching Rust `loops/tiled.rs:756-774`: positive tile sizes, exact
+`ceilDiv` launch extents on active grid axes, `= 1` on unused axes (`gridZ = 1`, and `gridY = 1`
+for row reductions), and distinct source/output buffers. -/
+def GridCoversTiledOp {V : Type} (tp : TiledProg V) : Prop :=
+  tp.gridZ = 1 ∧
+  match tp.op with
+  | .elementwise2d primaryBuf _ outBuf rows cols tileM tileN _ _ =>
+    primaryBuf ≠ outBuf ∧ 0 < cols ∧ 0 < tileM ∧ 0 < tileN ∧
+    tp.gridX = ceilDiv rows tileM ∧ tp.gridY = ceilDiv cols tileN
+  | .rowReduce srcBuf outBuf rows cols tileM kind =>
+    srcBuf ≠ outBuf ∧ 0 < tileM ∧ tp.gridY = 1 ∧ tp.gridX = ceilDiv rows tileM ∧
+    match kind with
+    | .sum | .max => True
+    | .rmsNorm _ invView _ => 0 < cols ∧ invView ≠ some outBuf
+  | .gemm2d _ _ _ _ _ _ _ _ _ => False
+
+/-- `loopsToTiled` succeeds iff `lp.Liftable` (both liftable op and exact canonical single-output
+buffer list `[outBuf]`, matching `loops/tiled.rs:638-674`). -/
+theorem loopsToTiled_isSome_iff {V : Type} (lp : LoopsProg V) (tileM tileN : Nat)
+    (remap : GridRemap) :
+    (loopsToTiled lp tileM tileN remap).isSome = true ↔ lp.Liftable := by
+  cases hop : lp.op with
+  | elementwise2d _ _ outBuf _ _ _ =>
+    simp only [loopsToTiled, LoopsProg.Liftable, LoopsOp.Liftable, LoopsOp.canonicalOutputs, hop]
+    by_cases h : lp.outputBuffers = [outBuf] <;> simp [h]
+  | rowReduce _ outBuf _ _ kind =>
+    cases kind with
+    | sum =>
+      simp only [loopsToTiled, LoopsProg.Liftable, LoopsOp.Liftable, LoopsOp.canonicalOutputs, hop]
+      by_cases h : lp.outputBuffers = [outBuf] <;> simp [h]
+    | max =>
+      simp only [loopsToTiled, LoopsProg.Liftable, LoopsOp.Liftable, LoopsOp.canonicalOutputs, hop]
+      by_cases h : lp.outputBuffers = [outBuf] <;> simp [h]
+    | rmsNorm _ _ _ =>
+      simp [loopsToTiled, LoopsProg.Liftable, LoopsOp.Liftable, hop]
+
+/-- **Full Program Round-Trip Theorem**: lifting any eligible `LoopsProg` via `loopsToTiled` and
+re-lowering via `tiledToLoops` recovers the EXACT `LoopsProg` (`name`, `op`, and `outputBuffers`). -/
+theorem tiledToLoops_loopsToTiled {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
+    {tileM tileN : Nat} {remap : GridRemap}
+    (hlift : loopsToTiled lp tileM tileN remap = some tp) :
+    tiledToLoops tp = some lp := by
+  cases lp with
+  | mk name op outBufs =>
+    cases op with
+    | elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
+      simp only [loopsToTiled] at hlift
+      split at hlift
+      · rename_i hout
+        simp only [beq_iff_eq] at hout
+        simp only [Option.some.injEq] at hlift
+        subst hlift; subst hout
+        simp [lowerElementwiseToTiled, tiledToLoops]
+      · cases hlift
+    | rowReduce srcBuf outBuf rows cols kind =>
+      cases kind with
+      | sum =>
+        simp only [loopsToTiled] at hlift
+        split at hlift
+        · rename_i hout
+          simp only [beq_iff_eq] at hout
+          simp only [Option.some.injEq] at hlift
+          subst hlift; subst hout
+          simp [lowerRowReduceToTiled, tiledToLoops]
+        · cases hlift
+      | max =>
+        simp only [loopsToTiled] at hlift
+        split at hlift
+        · rename_i hout
+          simp only [beq_iff_eq] at hout
+          simp only [Option.some.injEq] at hlift
+          subst hlift; subst hout
+          simp [lowerRowReduceToTiled, tiledToLoops]
+        · cases hlift
+      | rmsNorm _ _ _ =>
+        simp [loopsToTiled] at hlift
+
+/-- Lifting any buffer-disjoint eligible `LoopsProg` via `loopsToTiled` satisfies `DenseTileMapsWellFormed`. -/
+theorem loopsToTiled_wf {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
+    (hdisj : lp.op.Disjoint) {tileM tileN : Nat} {remap : GridRemap}
+    (hlift : loopsToTiled lp tileM tileN remap = some tp) :
+    DenseTileMapsWellFormed tp := by
+  cases hop : lp.op with
+  | elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
+    simp only [LoopsOp.Disjoint, hop] at hdisj
+    simp only [loopsToTiled, hop] at hlift
+    split at hlift
+    · simp only [Option.some.injEq] at hlift
+      subst hlift
+      exact lowerElementwiseToTiled_wf lp.name primaryBuf sideBufs outBuf hdisj.1 rows cols tileM tileN hook remap
+    · cases hlift
+  | rowReduce srcBuf outBuf rows cols kind =>
+    simp only [LoopsOp.Disjoint, hop] at hdisj
+    cases kind with
+    | sum =>
+      simp only [loopsToTiled, hop] at hlift
+      split at hlift
+      · simp only [Option.some.injEq] at hlift
+        subst hlift
+        exact lowerRowReduceToTiled_wf (V := V) lp.name srcBuf outBuf hdisj.1 rows cols tileM false remap
+      · cases hlift
+    | max =>
+      simp only [loopsToTiled, hop] at hlift
+      split at hlift
+      · simp only [Option.some.injEq] at hlift
+        subst hlift
+        exact lowerRowReduceToTiled_wf (V := V) lp.name srcBuf outBuf hdisj.1 rows cols tileM true remap
+      · cases hlift
+    | rmsNorm _ _ _ =>
+      simp [loopsToTiled, hop] at hlift
+
+/-- Lifting any buffer-disjoint eligible `LoopsProg` with positive tile sizes satisfies the exact
+`ceilDiv` `GridCoversTiledOp` contract. -/
+theorem loopsToTiled_covers {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
+    (hdisj : lp.op.Disjoint) {tileM tileN : Nat} (htm : 0 < tileM) (htn : 0 < tileN)
+    {remap : GridRemap} (hlift : loopsToTiled lp tileM tileN remap = some tp) :
+    GridCoversTiledOp tp := by
+  cases hop : lp.op with
+  | elementwise2d primaryBuf sideBufs outBuf rows cols hook =>
+    simp only [LoopsOp.Disjoint, hop] at hdisj
+    simp only [loopsToTiled, hop] at hlift
+    split at hlift
+    · simp only [Option.some.injEq] at hlift
+      subst hlift
+      simp [GridCoversTiledOp, lowerElementwiseToTiled, hdisj.1, hdisj.2, htm, htn]
+    · cases hlift
+  | rowReduce srcBuf outBuf rows cols kind =>
+    simp only [LoopsOp.Disjoint, hop] at hdisj
+    cases kind with
+    | sum =>
+      simp only [loopsToTiled, hop] at hlift
+      split at hlift
+      · simp only [Option.some.injEq] at hlift
+        subst hlift
+        simp [GridCoversTiledOp, lowerRowReduceToTiled, hdisj.1, htm]
+      · cases hlift
+    | max =>
+      simp only [loopsToTiled, hop] at hlift
+      split at hlift
+      · simp only [Option.some.injEq] at hlift
+        subst hlift
+        simp [GridCoversTiledOp, lowerRowReduceToTiled, hdisj.1, htm]
+      · cases hlift
+    | rmsNorm _ _ _ =>
+      simp [loopsToTiled, hop] at hlift
+
+/-- **Unbounded `LoopsTiledLowerer` Lowering Equivalence (`tiledToLoops_sound`)**:
+Whenever `tiledToLoops tp = some lp` on a well-formed exact-grid `TiledProg tp` (including
+elementwise, `Sum`/`Max`, and `RMSNorm` with optional `inv` output), the lowered Stage 6
+`LoopsProg` produces the EXACT SAME `TypedMem V` on EVERY `(buf, idx)` for ALL shapes and `GridRemap`s. -/
+theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp : LoopsProg V}
+    (hwf : DenseTileMapsWellFormed tp) (hcov : GridCoversTiledOp tp)
+    (hlp : tiledToLoops tp = some lp) (mem : TypedMem V) (buf : BufferId) (idx : Nat) :
+    denoteLoops ops lp mem buf idx = denoteTiledProg ops tp mem buf idx := by
+  rw [denoteTiledProg_eval_wf ops tp hwf mem buf idx]
+  rcases hcov with ⟨hgz_eq, hcov_op⟩
+  have hgz : 0 < tp.gridZ := by omega
+  cases hop : tp.op with
+  | elementwise2d primaryBuf sideBufs outBuf rows cols tileM tileN hook drain =>
+    simp only [tiledToLoops, hop, Option.some.injEq] at hlp
+    subst hlp
+    simp only [hop] at hcov_op
+    rcases hcov_op with ⟨_, hcols, htm, htn, hgx_eq, hgy_eq⟩
+    by_cases h : buf = outBuf ∧ idx < rows * cols
+    · rcases h with ⟨rfl, hidx⟩
+      have hr : idx / cols < rows := (Nat.div_lt_iff_lt_mul hcols).mpr hidx
+      have hc : idx % cols < cols := Nat.mod_lt idx hcols
+      have hrm := mul_div_le_and_lt (x := idx / cols) htm
+      have hcn := mul_div_le_and_lt (x := idx % cols) htn
+      have hex : ∃ lx ly lz,
+          lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+          ctaOwns (.elementwise2d primaryBuf sideBufs buf rows cols tileM tileN hook drain)
+            (lx, ly, lz) buf idx :=
+        ⟨(idx / cols) / tileM, (idx % cols) / tileN, 0,
+          hgx_eq ▸ div_lt_ceilDiv hr htm,
+          hgy_eq ▸ div_lt_ceilDiv hc htn, hgz,
+          ⟨rfl, hidx, hrm.1, hrm.2, hcn.1, hcn.2⟩⟩
+      simp only [denoteLoops, hidx, and_self, hex, ↓reduceIte, ctaCompute]
+    · have hnex : ¬ ∃ lx ly lz,
+          lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+          ctaOwns (.elementwise2d primaryBuf sideBufs outBuf rows cols tileM tileN hook drain)
+            (lx, ly, lz) buf idx := by
+        rintro ⟨_, _, _, _, _, _, hbuf, hidx, _⟩
+        exact h ⟨hbuf, hidx⟩
+      simp only [denoteLoops, h, hnex, ↓reduceIte]
+  | rowReduce srcBuf outBuf rows cols tileM kind =>
+    simp only [tiledToLoops, hop, Option.some.injEq] at hlp
+    subst hlp
+    simp only [hop] at hcov_op
+    rcases hcov_op with ⟨_, htm, hgy_eq, hgx_eq, hkind⟩
+    have hgy : 0 < tp.gridY := by omega
+    cases kind with
+    | sum =>
+      by_cases h : buf = outBuf ∧ idx < rows
+      · rcases h with ⟨rfl, hr⟩
+        have hrm := mul_div_le_and_lt (x := idx) htm
+        have hex : ∃ lx ly lz,
+            lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+            ctaOwns (.rowReduce srcBuf buf rows cols tileM (.sum : TiledReduceKind V))
+              (lx, ly, lz) buf idx :=
+          ⟨idx / tileM, 0, 0, hgx_eq ▸ div_lt_ceilDiv hr htm, hgy, hgz,
+            ⟨rfl, hr, hrm.1, hrm.2⟩⟩
+        simp only [denoteLoops, hr, and_self, hex, ↓reduceIte, ctaCompute]
+      · have hnex : ¬ ∃ lx ly lz,
+            lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+            ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.sum : TiledReduceKind V))
+              (lx, ly, lz) buf idx := by
+          rintro ⟨_, _, _, _, _, _, hbuf, hr, _⟩
+          exact h ⟨hbuf, hr⟩
+        simp only [denoteLoops, h, hnex, ↓reduceIte]
+    | max =>
+      by_cases h : buf = outBuf ∧ idx < rows
+      · rcases h with ⟨rfl, hr⟩
+        have hrm := mul_div_le_and_lt (x := idx) htm
+        have hex : ∃ lx ly lz,
+            lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+            ctaOwns (.rowReduce srcBuf buf rows cols tileM (.max : TiledReduceKind V))
+              (lx, ly, lz) buf idx :=
+          ⟨idx / tileM, 0, 0, hgx_eq ▸ div_lt_ceilDiv hr htm, hgy, hgz,
+            ⟨rfl, hr, hrm.1, hrm.2⟩⟩
+        simp only [denoteLoops, hr, and_self, hex, ↓reduceIte, ctaCompute]
+      · have hnex : ¬ ∃ lx ly lz,
+            lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+            ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.max : TiledReduceKind V))
+              (lx, ly, lz) buf idx := by
+          rintro ⟨_, _, _, _, _, _, hbuf, hr, _⟩
+          exact h ⟨hbuf, hr⟩
+        simp only [denoteLoops, h, hnex, ↓reduceIte]
+    | rmsNorm weightView invView eps =>
+      rcases hkind with ⟨hcols, hinv_ne⟩
+      by_cases h1 : buf = outBuf ∧ idx < rows * cols
+      · rcases h1 with ⟨rfl, hidx⟩
+        have hr : idx / cols < rows := (Nat.div_lt_iff_lt_mul hcols).mpr hidx
+        have hrm := mul_div_le_and_lt (x := idx / cols) htm
+        have hex : ∃ lx ly lz,
+            lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+            ctaOwns (.rowReduce srcBuf buf rows cols tileM (.rmsNorm weightView invView eps))
+              (lx, ly, lz) buf idx :=
+          ⟨(idx / cols) / tileM, 0, 0, hgx_eq ▸ div_lt_ceilDiv hr htm, hgy, hgz,
+            Or.inl ⟨rfl, hidx, hrm.1, hrm.2⟩⟩
+        simp only [denoteLoops, hidx, and_self, hex, ↓reduceIte, ctaCompute]
+      · cases invView with
+        | none =>
+          have hnex : ¬ ∃ lx ly lz,
+              lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+              ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView none eps))
+                (lx, ly, lz) buf idx := by
+            rintro ⟨_, _, _, _, _, _, ho⟩
+            rcases ho with ⟨hbuf, hidx, _⟩ | hfalse
+            · exact h1 ⟨hbuf, hidx⟩
+            · exact hfalse
+          simp only [denoteLoops, h1, hnex, ↓reduceIte]
+        | some ib =>
+          have hib_ne : ib ≠ outBuf := fun heq => hinv_ne (congrArg some heq)
+          by_cases h2 : buf = ib ∧ idx < rows
+          · rcases h2 with ⟨hbuf_eq, hr⟩
+            subst hbuf_eq
+            have hrm := mul_div_le_and_lt (x := idx) htm
+            have hex : ∃ lx ly lz,
+                lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+                ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView (some buf) eps))
+                  (lx, ly, lz) buf idx :=
+              ⟨idx / tileM, 0, 0, hgx_eq ▸ div_lt_ceilDiv hr htm, hgy, hgz,
+                Or.inr ⟨rfl, hr, hrm.1, hrm.2⟩⟩
+            simp only [denoteLoops, hr, and_self, hex, hib_ne, false_and, ↓reduceIte, ctaCompute]
+          · have hnex : ¬ ∃ lx ly lz,
+                lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
+                ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView (some ib) eps))
+                  (lx, ly, lz) buf idx := by
+              rintro ⟨_, _, _, _, _, _, ho⟩
+              rcases ho with ⟨hbuf, hidx, _⟩ | ⟨hbuf, hr, _⟩
+              · exact h1 ⟨hbuf, hidx⟩
+              · exact h2 ⟨hbuf, hr⟩
+            simp only [denoteLoops, h1, h2, hnex, ↓reduceIte]
+  | gemm2d _ _ _ _ _ _ _ _ _ =>
+    simp only [tiledToLoops, hop] at hlp
+    cases hlp
+
+/-- **Forward Lift Full-Memory Equivalence**: whenever an eligible buffer-disjoint `LoopsProg`
+lifts via `loopsToTiled lp tileM tileN remap = some tp`, `tp` preserves `denoteLoops` identically
+on EVERY `(buf, idx)` for ALL positive tile sizes and ALL `GridRemap`s. -/
+theorem loopsToTiled_denote_eq {V : Type} (ops : ValueOps V) {lp : LoopsProg V} {tp : TiledProg V}
+    (hdisj : lp.op.Disjoint) {tileM tileN : Nat} (htm : 0 < tileM) (htn : 0 < tileN)
+    {remap : GridRemap} (hlift : loopsToTiled lp tileM tileN remap = some tp)
+    (mem : TypedMem V) (buf : BufferId) (idx : Nat) :
+    denoteTiledProg ops tp mem buf idx = denoteLoops ops lp mem buf idx := by
+  have hwf := loopsToTiled_wf hdisj hlift
+  have hcov := loopsToTiled_covers hdisj htm htn hlift
+  have hrt := tiledToLoops_loopsToTiled hlift
+  exact (tiledToLoops_sound ops hwf hcov hrt mem buf idx).symm
+
+/-- Stage 6 `RimeGraph -> Loops` front refinement contract. -/
+def RefinesGraphToLoops {V : Type} (ops : ValueOps V) (g : RimeGraph V) (lp : LoopsProg V)
+    (outSize : BufferId → Nat) : Prop :=
+  ∀ (mem : TypedMem V) (b : BufferId) (idx : Nat),
+    b ∈ g.outputs → idx < outSize b →
+    denoteLoops ops lp mem b idx = denoteNodes ops g.nodes mem b idx
+
+/-- Any `RimeGraph -> LoopsProg` lowering lifted via `loopsToTiled` satisfies `RefinesGraphToTiled`. -/
+theorem loopsTiledLowerer_refines_graph {V : Type} (ops : ValueOps V)
+    (g : RimeGraph V) {lp : LoopsProg V} {tp : TiledProg V} (outSize : BufferId → Nat)
+    (hdisj : lp.op.Disjoint) {tileM tileN : Nat} (htm : 0 < tileM) (htn : 0 < tileN)
+    {remap : GridRemap} (hlift : loopsToTiled lp tileM tileN remap = some tp)
+    (hl : RefinesGraphToLoops ops g lp outSize) :
+    RefinesGraphToTiled ops g tp outSize := by
+  intro mem b idx hb hidx
+  rw [loopsToTiled_denote_eq ops hdisj htm htn hlift mem b idx]
+  exact hl mem b idx hb hidx
+
+/-- **Parametric Pipeline Composition (`LoopsTiledLowerer`)**: composes three layer-refinement
+hypotheses — `h1 : RefinesGraphToLoops` (front `RimeGraph -> Loops`), `h2 : RefinesTiledToPtx`
+(`TiledToPtx.lean`), and `h3 : RefinesPtxToSass` (`NV.Formal.Outcome`) — across a lifted
+`loopsToTiled lp tileM tileN remap = some tp` into end-to-end `RimeGraph -> NV.SASS` equivalence.
+Concrete Rust-lowering witnesses (`h1`/`h2`/`h3`) are discharged separately per emitted kernel. -/
+theorem loopsTiledLowerer_end_to_end_equivalence
+    (ops : ValueOps UInt64) (layout : BufferLayout)
+    (g : RimeGraph UInt64) {lp : LoopsProg UInt64} {tp : TiledProg UInt64}
+    (outSize : BufferId → Nat) (validInit : GlobalMem → Prop)
+    {tileM tileN : Nat} (htm : 0 < tileM) (htn : 0 < tileN) {remap : GridRemap}
+    (hdisj : lp.op.Disjoint)
+    (hlift : loopsToTiled lp tileM tileN remap = some tp)
+    (ptxOutcomes sassOutcomes : GlobalMem → NV.Formal.Outcome → Prop)
+    (houts : ∀ b, b ∈ g.outputs → b ∈ tp.outputBuffers)
+    (h1 : RefinesGraphToLoops ops g lp outSize)
+    (h2 : RefinesTiledToPtx ops layout tp outSize validInit ptxOutcomes)
+    (h3 : RefinesPtxToSass validInit ptxOutcomes sassOutcomes) :
+    (∀ initG, validInit initG → ∃ m, sassOutcomes initG (.done m)) ∧
+    (∀ initG m, validInit initG → sassOutcomes initG (.done m) →
+      ∀ b idx, b ∈ g.outputs → idx < outSize b →
+        projectWordMem layout (globalMemOf m) b idx =
+          denoteNodes ops g.nodes (projectWordMem layout initG) b idx) ∧
+    (∀ initG msg, validInit initG → ¬ sassOutcomes initG (.fault msg)) ∧
+    (∀ initG msg, validInit initG → ¬ sassOutcomes initG (.unsupported msg)) :=
+  end_to_end_pipeline_equivalence ops layout g tp outSize
+    validInit ptxOutcomes sassOutcomes houts
+    (loopsTiledLowerer_refines_graph ops g outSize hdisj htm htn hlift h1) h2 h3
+
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
 section AxiomAudit
@@ -454,7 +997,20 @@ private def semanticsAuditTheorems : List Name :=
     ``Rime.Semantics.lowerElementwise_refines_graph,
     ``Rime.Semantics.lowerRmsNorm_refines_graph,
     ``Rime.Semantics.lowerGemm_refines_graph,
-    ``Rime.Semantics.end_to_end_pipeline_equivalence ]
+    ``Rime.Semantics.end_to_end_pipeline_equivalence,
+    ``Rime.Semantics.lowerElementwise1d_correct,
+    ``Rime.Semantics.ravel3_lt,
+    ``Rime.Semantics.unravel2_ravel3,
+    ``Rime.Semantics.sideIndex3d_flat_subset,
+    ``Rime.Semantics.lowerElementwise3d_correct,
+    ``Rime.Semantics.loopsToTiled_isSome_iff,
+    ``Rime.Semantics.tiledToLoops_loopsToTiled,
+    ``Rime.Semantics.loopsToTiled_wf,
+    ``Rime.Semantics.loopsToTiled_covers,
+    ``Rime.Semantics.tiledToLoops_sound,
+    ``Rime.Semantics.loopsToTiled_denote_eq,
+    ``Rime.Semantics.loopsTiledLowerer_refines_graph,
+    ``Rime.Semantics.loopsTiledLowerer_end_to_end_equivalence ]
 
 private def allowedLeanAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]

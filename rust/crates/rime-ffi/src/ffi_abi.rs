@@ -1071,3 +1071,182 @@ pub fn check_extension_version(
         Err(ExtensionVersionMismatch)
     }
 }
+
+#[cfg(verus_keep_ghost)]
+vstd::prelude::verus! {
+    pub open spec fn valid_ffi_buffer_tags_spec(tags: Seq<i32>, expected_tag: i32) -> bool {
+        forall|i: int| 0 <= i < tags.len() ==> tags[i] == expected_tag
+    }
+
+    pub open spec fn valid_ffi_buffer_dims_spec(
+        actual_rank: i64,
+        expected_rank: u8,
+        actual_dims: Seq<i64>,
+        expected_dims: Seq<u64>,
+    ) -> bool {
+        actual_rank == expected_rank as i64
+            && actual_dims.len() == expected_rank as nat
+            && expected_dims.len() >= expected_rank as nat
+            && (forall|d: int| 0 <= d < expected_rank as int ==> (
+                actual_dims[d] >= 0 && (actual_dims[d] as int) == (expected_dims[d] as int)
+            ))
+    }
+}
+
+/// Validates XLA FFI `CallFrame` arg/ret counts (rejecting negative `i64` counts rather than
+/// clamping), contract slice lengths, non-null pointer & type-tag tables for non-empty arrays,
+/// and `isize::MAX` byte extents for both tables before dereferencing `args`/`rets` slices.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some((na, nr)) => {
+                args_size >= 0 && rets_size >= 0
+                    && na == expected_args && nr == expected_rets
+                    && na as i64 == args_size && nr as i64 == rets_size
+                    && na == arg_contracts_len && nr == ret_contracts_len
+                    && (na == 0 || (args_ptr_nonnull && args_types_nonnull))
+                    && (nr == 0 || (rets_ptr_nonnull && rets_types_nonnull))
+                    && ptr_size > 0 && tag_size > 0
+                    && (na as int) * (ptr_size as int) <= isize::MAX as int
+                    && (nr as int) * (ptr_size as int) <= isize::MAX as int
+                    && (na as int) * (tag_size as int) <= isize::MAX as int
+                    && (nr as int) * (tag_size as int) <= isize::MAX as int
+            }
+            None => true,
+        },
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn validate_ffi_callframe_arity_and_tables(
+    args_size: i64,
+    rets_size: i64,
+    expected_args: usize,
+    expected_rets: usize,
+    arg_contracts_len: usize,
+    ret_contracts_len: usize,
+    args_ptr_nonnull: bool,
+    args_types_nonnull: bool,
+    rets_ptr_nonnull: bool,
+    rets_types_nonnull: bool,
+    ptr_size: usize,
+    tag_size: usize,
+) -> Option<(usize, usize)> {
+    if args_size < 0 || rets_size < 0 || ptr_size == 0 || tag_size == 0 {
+        return None;
+    }
+    if expected_args > i64::MAX as usize || expected_rets > i64::MAX as usize {
+        return None;
+    }
+    if args_size != expected_args as i64 || rets_size != expected_rets as i64 {
+        return None;
+    }
+    if arg_contracts_len != expected_args || ret_contracts_len != expected_rets {
+        return None;
+    }
+    if (expected_args > 0 && (!args_ptr_nonnull || !args_types_nonnull))
+        || (expected_rets > 0 && (!rets_ptr_nonnull || !rets_types_nonnull))
+    {
+        return None;
+    }
+    let max_ptr_entries = (isize::MAX as usize) / ptr_size;
+    let max_tag_entries = (isize::MAX as usize) / tag_size;
+    if expected_args > max_ptr_entries
+        || expected_rets > max_ptr_entries
+        || expected_args > max_tag_entries
+        || expected_rets > max_tag_entries
+    {
+        return None;
+    }
+    proof! {
+        assert((expected_args as int) * (ptr_size as int) <= isize::MAX as int) by (nonlinear_arith)
+            requires
+                ptr_size > 0,
+                max_ptr_entries == (isize::MAX as usize) / ptr_size,
+                expected_args <= max_ptr_entries;
+        assert((expected_rets as int) * (ptr_size as int) <= isize::MAX as int) by (nonlinear_arith)
+            requires
+                ptr_size > 0,
+                max_ptr_entries == (isize::MAX as usize) / ptr_size,
+                expected_rets <= max_ptr_entries;
+        assert((expected_args as int) * (tag_size as int) <= isize::MAX as int) by (nonlinear_arith)
+            requires
+                tag_size > 0,
+                max_tag_entries == (isize::MAX as usize) / tag_size,
+                expected_args <= max_tag_entries;
+        assert((expected_rets as int) * (tag_size as int) <= isize::MAX as int) by (nonlinear_arith)
+            requires
+                tag_size > 0,
+                max_tag_entries == (isize::MAX as usize) / tag_size,
+                expected_rets <= max_tag_entries;
+    }
+    Some((expected_args, expected_rets))
+}
+
+/// Validates that every entry in a validated `XLA_FFI_Args.types` / `XLA_FFI_Rets.types` slice
+/// carries `expected_tag` (`XLA_FFI_ARG_BUFFER` / `XLA_FFI_RET_BUFFER`) before casting pointers
+/// to `*const XLA_FFI_Buffer`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret <==> valid_ffi_buffer_tags_spec(tags@, expected_tag),
+))]
+pub fn validate_ffi_buffer_tags(tags: &[i32], expected_tag: i32) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            i <= tags@.len(),
+            forall|k: int| 0 <= k < i as int ==> tags@[k] == expected_tag,
+        decreases tags@.len() - i,
+    ))]
+    while i < tags.len() {
+        if tags[i] != expected_tag {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates runtime `XLA_FFI_Buffer` rank and non-negative dimensions against a `BufferContract`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret <==> valid_ffi_buffer_dims_spec(actual_rank, expected_rank, actual_dims@, expected_dims@),
+))]
+pub fn validate_ffi_buffer_contract_dims(
+    actual_rank: i64,
+    expected_rank: u8,
+    actual_dims: &[i64],
+    expected_dims: &[u64],
+) -> bool {
+    let rank = expected_rank as usize;
+    if actual_rank != expected_rank as i64 || actual_dims.len() != rank || expected_dims.len() < rank {
+        return false;
+    }
+    let mut d: usize = 0;
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            d <= rank,
+            rank == expected_rank as usize,
+            actual_dims@.len() == rank,
+            expected_dims@.len() >= rank,
+            forall|k: int| 0 <= k < d as int ==> (
+                actual_dims@[k] >= 0 && (actual_dims@[k] as int) == (expected_dims@[k] as int)
+            ),
+        decreases rank - d,
+    ))]
+    while d < rank {
+        let actual = actual_dims[d];
+        let expected = expected_dims[d];
+        if actual < 0 || (actual as u64) != expected {
+            proof! {
+                assert(0 <= d as int && (d as int) < expected_rank as int);
+                assert(!(actual_dims@[d as int] >= 0 && (actual_dims@[d as int] as int) == (expected_dims@[d as int] as int)));
+            }
+            return false;
+        }
+        proof! {
+            assert((actual as u64) as int == actual as int);
+            assert((actual_dims@[d as int] as int) == (expected_dims@[d as int] as int));
+        }
+        d += 1;
+    }
+    true
+}

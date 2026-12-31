@@ -262,6 +262,9 @@ run_cargo_build() {
   set -- -q --release --locked --manifest-path rust/Cargo.toml
   for c in $crates_to_build; do
     set -- "$@" -p "$c"
+    if [ "$c" = rime-xla ]; then
+      set -- "$@" --features rime-xla/highs
+    fi
   done
   if [ -n "${DEW_RUST_GLIBC:-}" ]; then
     triple=$(uname -m)-unknown-linux-gnu
