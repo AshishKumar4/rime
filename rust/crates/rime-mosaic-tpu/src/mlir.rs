@@ -1819,31 +1819,24 @@ mod tests {
         // 5. Direct mapped HBM compute op (bypassing AsyncCopy -> VMEM) and unsupported
         //    ReleaseBeforeStore must be refused explicitly on TPU.
         let direct_hbm_ew = TiledProgram {
-            schedule: KernelSchedule {
-                name: "tpu_bad_direct_hbm_ew".into(),
-                family: KernelFamily::Reduction,
-                variant: LaunchVariant::Main,
-                precision: PrecisionMode::FastDefault,
-                grid: [2, 1, 1],
-                block: [1, 1, 1],
-                cluster: [1, 1, 1],
-                cta_group: 1,
-                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 1, reg_target: None }],
-                views: vec![
+            schedule: KernelSchedule::uniform_single_role(
+                "tpu_bad_direct_hbm_ew",
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [2, 1, 1],
+                1,
+                vec![
                     TensorView::row_major(0, ScalarDType::F32, vec![128], &["n"], MemorySpace::Gmem, false),
                     TensorView::row_major(1, ScalarDType::F32, vec![128], &["n"], MemorySpace::Gmem, true),
                 ],
-                barriers: vec![],
-                rings: vec![],
-                ops: vec![ScheduleOp::Elementwise {
+                vec![ScheduleOp::Elementwise {
                     inputs: vec![0],
                     output: 1,
                     role: 0,
                     accurate_subnormal_lift: false,
                     fast_flush_approx: false,
                 }],
-                requires_gradient_barrier: false,
-            },
+            ),
             grid_remap: GridRemap::Identity,
             tile_maps: vec![
                 ViewTileMap { view_id: 0, global_shape: vec![256], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },

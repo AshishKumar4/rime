@@ -71,7 +71,8 @@ pub fn verify_tpu_schedule(
             cta_group: schedule.cta_group,
         });
     }
-    let verified = verify_tiled_tpu_program(&TiledProgram::single_tile(schedule.clone()), target)?;
+    let single = TiledProgram::single_tile(schedule.clone());
+    let verified = verify_tiled_tpu_program(&single, target)?;
     Ok(VerifiedTpuSchedule {
         caps: verified.caps,
         report: verified.report,
