@@ -93,10 +93,10 @@ pub(crate) fn with_ring_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDec
     kernels
 }
 
-fn emit_spin(body: &mut Vec<String>, label: &str, bar: &str, parity: &str) {
+fn emit_spin(body: &mut Vec<String>, label: &str, bar: &str, parity: &str, scope: &str) {
     body.push(format!("{label}:"));
     body.push(format!(
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [{bar}], {parity};"
+        "mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_wait, [{bar}], {parity};"
     ));
     body.push(format!("@!%p_wait bra {label};"));
 }
@@ -187,6 +187,7 @@ fn emit_settler(
     ring: StepRing<'_>,
     staging: &Staging<'_>,
     (loaded, freed): (&str, &str),
+    scope: &str,
     exit: &str,
 ) {
     body.push("mov.u32 %r_stage, 0;".into());
@@ -197,7 +198,7 @@ fn emit_settler(
     body.push(format!("@%p_kdone bra {exit};"));
     ring.emit_stage_address(body);
     body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    staging.emit_await(body, "%r_sg_par", freed, "cta");
+    staging.emit_await(body, "%r_sg_par", freed, scope);
     staging.emit_settle(body, "%r_sbase", "%r_sg_tid", None);
     body.push(format!("add.u32 %r_sg_bar, {loaded}, %r_boff;"));
     body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
@@ -243,6 +244,7 @@ pub(crate) fn emit_split_ring(
         body.push(format!("mov.u32 %r_par, {parity};"));
         body.push("mov.u32 %r_kidx, 0;".into());
     };
+    let scope = if bars.pair.is_some() { "cluster" } else { "cta" };
     body.push("setp.eq.u32 %p_ring_mma, %r_tid, 32;".into());
     if staging.is_empty() {
         body.push("setp.lt.u32 %p_ring_skip, %r_tid, 32;".into());
@@ -256,7 +258,7 @@ pub(crate) fn emit_split_ring(
         body.push("setp.lt.u32 %p_ring_skip, %r_tid, 64;".into());
         body.push("@%p_ring_skip bra L_RING_JOIN;".into());
         body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
-        emit_settler(body, ring, staging, (bars.loaded, bars.freed), "L_RING_JOIN");
+        emit_settler(body, ring, staging, (bars.loaded, bars.freed), scope, "L_RING_JOIN");
     }
 
     body.push("L_LOADER:".into());
@@ -273,7 +275,8 @@ pub(crate) fn emit_split_ring(
     body.push(format!("setp.lt.u32 %p_ring_skip, %r_kidx, {};", ring.stages));
     body.push("@%p_ring_skip bra L_STAGE_FREE;".into());
     let free_bar = emit_free_bar(body, staging, "%r_mma_bar");
-    emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par");
+    let free_scope = if staging.waits_for_slots() { "cta" } else { scope };
+    emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par", free_scope);
     body.push("L_STAGE_FREE:".into());
     if staging.is_empty() {
         load(body, "%r_kidx", "");
@@ -289,7 +292,7 @@ pub(crate) fn emit_split_ring(
     body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
     body.push("@%p_kdone bra L_RING_JOIN;".into());
     emit_stage(body);
-    emit_spin(body, "L_SPIN_LOADED", "%r_tma_bar", "%r_par");
+    emit_spin(body, "L_SPIN_LOADED", "%r_tma_bar", "%r_par", scope);
     if let Some(pair) = bars.pair {
         body.push(format!("@{} bra L_MULTIPLY;", pair.leads));
         body.push("cvt.u64.u32 %rd_ring_peer, %r_tma_bar;".into());
@@ -319,7 +322,7 @@ pub(crate) fn emit_split_ring(
 
     body.push("L_RING_JOIN:".into());
     body.push("bar.warp.sync 0xffffffff;".into());
-    emit_spin(body, "L_SPIN_DONE", bars.done, "0");
+    emit_spin(body, "L_SPIN_DONE", bars.done, "0", scope);
 }
 
 /// Emits what the producer warpgroup of a Hopper kernel that runs one tile does, walking the ring `ws` (the engine's):
@@ -404,9 +407,9 @@ fn emit_ring_walk(
     body.push(format!("@%p_kdone bra {exit};"));
     ring.emit_stage(body, copies);
     match copies {
-        Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par"),
+        Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par", "cta"),
         Copies::TmaWithScalar { bar, .. } => {
-            emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par");
+            emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par", "cta");
             body.push("bar.sync 0;".into());
         }
         Copies::CpAsync { tensor_cores } => {
