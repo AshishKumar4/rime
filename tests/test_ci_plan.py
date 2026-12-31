@@ -15,6 +15,7 @@ from unittest import TestCase
 from tools.ci.plan import (
     JOB_NAME_TO_CELL,
     KANI_CELLS,
+    LANES,
     MIRI_CELLS,
     RUST_SHARD_COUNT,
     compute_ci_plan,
@@ -26,10 +27,12 @@ from tools.ci.plan import (
 from tools.ci import kani_share, source_times
 from tools.ci.setup_env import CUDA_HEADER_MTIME_NS, build_env_and_path, stage_cuda_headers
 from tools.ci.test_bundle import (
+    SECONDS,
     pack_bundle,
     parse_cargo_messages,
     partition_manifest,
     run_bundle,
+    test_key,
 )
 
 
@@ -161,8 +164,10 @@ class MergeCreditTests(TestCase):
             return {name for name, given in plan.items() if given and given is not plan["lane"] and name != "jobs"}
 
         merged = pushed(set(), set())
+        # Kani's harnesses too, which no branch runs unasked.
         self.assertEqual(runs(merged), {"run_clippy", "run_rust_build", "run_packages", "packages_matrix", "run_proofs",
-                                        "run_runtime", "runtime_tests", "emulated_shares"})
+                                        "run_runtime", "runtime_tests", "emulated_shares", "run_kani", "kani_matrix"})
+        self.assertEqual(len(merged["kani_matrix"]), len(KANI_CELLS))
         self.assertEqual(merged["emulated_shares"], ["1/2"])
         # What its branch passed on the same sources it leaves too, but the toolchain that a moved key makes again.
         self.assertEqual(runs(pushed(set(self.CELLS), set())), set())
@@ -289,7 +294,9 @@ class CiMatrixDerivationTests(TestCase):
         ]
         candidate, branch = plans
         self.assertEqual([e["name"] for e in candidate["packages_matrix"]], ["linux-x86_64", "linux-aarch64"])
-        self.assertEqual({key for key in candidate if candidate[key] != branch[key]}, {"packages_matrix", "lane"})
+        self.assertEqual({key for key in candidate if candidate[key] != branch[key]},
+                         {"packages_matrix", "lane", "run_kani", "kani_matrix"})
+        self.assertEqual((len(candidate["kani_matrix"]), branch["kani_matrix"]), (len(KANI_CELLS), []))
 
     def test_branch_dispatch_modes_and_full_credit_skip(self):
         rust_only = compute_ci_plan(
@@ -301,7 +308,15 @@ class CiMatrixDerivationTests(TestCase):
             run_number=4,
             passed_cells=set(),
         )
-        self.assertEqual(rust_only["lane"], "1")
+        # Branch runs take the lanes in turn, and Kani's harnesses run only where asked.
+        self.assertEqual({compute_ci_plan(ref="refs/heads/work/example", job_input="all", upload_artifacts=False,
+                                          packages_only=False, candidate=False, run_number=number,
+                                          passed_cells=set())["lane"] for number in range(2 * LANES)},
+                         {str(lane) for lane in range(1, LANES + 1)})
+        branch = {job: compute_ci_plan(ref="refs/heads/work/example", job_input=job, upload_artifacts=False,
+                                       packages_only=False, candidate=False, run_number=4, passed_cells=set())
+                  for job in ("all", "kani")}
+        self.assertEqual((branch["all"]["run_kani"], len(branch["kani"]["kani_matrix"])), (False, len(KANI_CELLS)))
         self.assertTrue(rust_only["run_clippy"])
         self.assertTrue(rust_only["run_rust_build"])
         self.assertFalse(rust_only["run_packages"])
@@ -461,10 +476,13 @@ if helper_rel is not None:
     helper = pathlib.Path(os.environ["RIME_HIGHS_BUILD_SCRIPT"])
     assert helper == pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / helper_rel, helper
     assert os.access(helper, os.X_OK), helper
+assert "--report-time" in args and os.environ["RUSTC_BOOTSTRAP"] == "1", args
 with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
     for t in selected:
         fh.write(json.dumps({{"pkg": os.environ["CARGO_PKG_NAME"], "test": t}}) + "\\n")
 failed = [t for t in selected if t in {sorted(fail_tests or set())!r}]
+for t in selected:
+    print(f"test {{t}} ... {{'FAILED' if t in failed else 'ok'}} <0.25{{len(t)}}s>")
 raise SystemExit(1 if failed else 0)
 """
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -545,7 +563,7 @@ raise SystemExit(1 if failed else 0)
             before_shards = {
                 (entry["package"], t): idx
                 for idx in range(1, RUST_SHARD_COUNT + 1)
-                for entry, selected in partition_manifest(manifest["binaries"], idx, RUST_SHARD_COUNT)
+                for entry, selected in partition_manifest(manifest["binaries"], idx, RUST_SHARD_COUNT, {})
                 for t in selected
             }
             shifted_bins = [
@@ -563,7 +581,7 @@ raise SystemExit(1 if failed else 0)
             after_shards = {
                 (entry["package"], t): idx
                 for idx in range(1, RUST_SHARD_COUNT + 1)
-                for entry, selected in partition_manifest(shifted_bins, idx, RUST_SHARD_COUNT)
+                for entry, selected in partition_manifest(shifted_bins, idx, RUST_SHARD_COUNT, {})
                 for t in selected
                 if entry["package"] != "rime-000-new"
             }
@@ -572,7 +590,7 @@ raise SystemExit(1 if failed else 0)
                 shares = [
                     len(selected)
                     for idx in range(1, RUST_SHARD_COUNT + 1)
-                    for each, selected in partition_manifest(shifted_bins, idx, RUST_SHARD_COUNT)
+                    for each, selected in partition_manifest(shifted_bins, idx, RUST_SHARD_COUNT, {})
                     if each["package"] == entry["package"]
                 ]
                 self.assertEqual(sum(shares), len(entry["tests"]))
@@ -583,7 +601,10 @@ raise SystemExit(1 if failed else 0)
                 f"expected tests to spread across multiple shards, got {before_shards}",
             )
 
-            # Run every shard into a clean target dir without any Cargo build state.
+            # Run every shard into a clean target dir without any Cargo build state, each test's seconds kept.
+            (ws / SECONDS).parent.mkdir(parents=True)
+            (ws / SECONDS).write_text("{}")
+            kept: dict[str, float] = {}
             for idx in range(1, RUST_SHARD_COUNT + 1):
                 rc = run_bundle(
                     bundle_path=bundle,
@@ -591,8 +612,12 @@ raise SystemExit(1 if failed else 0)
                     target_dir=run_target,
                     share=f"{idx}/{RUST_SHARD_COUNT}",
                     extra_args=["--nocapture"],
+                    seconds_out=root / "seconds.json",
                 )
                 self.assertEqual(rc, 0)
+                kept.update(json.loads((root / "seconds.json").read_text()))
+            self.assertEqual(kept, {test_key(entry, test): float(f"0.25{len(test)}")
+                                    for entry in manifest["binaries"] for test in entry["tests"]})
 
             executed = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
             got_pairs = [(row["pkg"], row["test"]) for row in executed]
@@ -672,6 +697,8 @@ raise SystemExit(1 if failed else 0)
                 helpers={},
                 out_path=bundle,
             )
+            (ws / SECONDS).parent.mkdir(parents=True)
+            (ws / SECONDS).write_text("{}")
             rc = run_bundle(
                 bundle_path=bundle,
                 workspace_root=ws,
@@ -682,6 +709,31 @@ raise SystemExit(1 if failed else 0)
             self.assertEqual(rc, 1)
             executed = [json.loads(line)["test"] for line in log_path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(sorted(executed), ["boom", "still_runs"])
+
+    def test_shares_are_evened_by_measured_seconds_and_an_unmeasured_test_stays_where_its_identity_put_it(self):
+        """Two certificates of 281 s each held one share 335 s while the others took 48 to 184 (2026-12-31)."""
+        certificates = {"package": "rime-ptx", "target": "ptxas_codegen_cert", "target_kind": ["test"],
+                        "tests": [f"cert_{i}" for i in range(2 * RUST_SHARD_COUNT)]}
+        light = {"package": "rime-ptx", "target": "rime_ptx", "target_kind": ["lib"],
+                 "tests": [f"case_{i}" for i in range(60)]}
+        binaries = [certificates, light]
+
+        def shares(seconds: dict[str, float]) -> dict[str, int]:
+            return {test_key(entry, test): idx for idx in range(1, RUST_SHARD_COUNT + 1)
+                    for entry, selected in partition_manifest(binaries, idx, RUST_SHARD_COUNT, seconds) for test in selected}
+
+        unmeasured = shares({})
+        # The two certificates that their identity puts in one share are the dear ones.
+        [dear] = [pair for share in range(1, RUST_SHARD_COUNT + 1)
+                  if len(pair := [key for key in unmeasured if "cert_" in key and unmeasured[key] == share]) == 2][:1]
+        seconds = {test_key(certificates, test): 1.0 for test in certificates["tests"]} | dict.fromkeys(dear, 281.0)
+        seconds |= {test_key(light, test): 1.0 for test in light["tests"][:30]}
+        evened = shares(seconds)
+        self.assertEqual(evened.keys(), unmeasured.keys())
+        self.assertNotEqual(evened[dear[0]], evened[dear[1]])
+        self.assertEqual({key: evened[key] for key in unmeasured if key not in seconds},
+                         {key: unmeasured[key] for key in unmeasured if key not in seconds})
+        self.assertEqual(evened, shares(dict(reversed(seconds.items()))))
 
     def test_rejects_malformed_cargo_json_unrecognized_list_and_empty_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
