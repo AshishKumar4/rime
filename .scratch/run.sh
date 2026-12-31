@@ -52,7 +52,7 @@ run_parallel_gpus() {
   done
   for gpu in b300 b200 h100; do
     echo "================ $label GPU=$gpu ================"
-    grep -E "=== CASE|tsim|cycles|FAILED|panicked|error" ".scratch/out/${label}_${gpu}.txt" || true
+    grep -E "=== CASE|tsim|cycles|FAILED|panicked|called|error" ".scratch/out/${label}_${gpu}.txt" || true
   done
   return "$fail"
 }

@@ -164,8 +164,8 @@ fn rows_and_tile128_base_tsim_probe() {
         let x_bf16 = gpu.zeros(&mut stream, BufferDType::Bf16, &[512, 512]).unwrap();
         let x_swiglu = gpu.zeros(&mut stream, BufferDType::Bf16, &[512, 1024]).unwrap();
         let x_f32 = gpu.zeros(&mut stream, BufferDType::F32, &[512, 512]).unwrap();
-        let codes = gpu.zeros(&mut stream, BufferDType::U8, &[512, 512]).unwrap();
-        let codes2 = gpu.zeros(&mut stream, BufferDType::U8, &[512, 512]).unwrap();
+        let codes = gpu.zeros(&mut stream, BufferDType::F8E4M3, &[512, 512]).unwrap();
+        let codes2 = gpu.zeros(&mut stream, BufferDType::F8E4M3, &[512, 512]).unwrap();
         let scales = gpu.zeros(&mut stream, BufferDType::U8, &[4, 4, 32, 16]).unwrap();
         let scales2 = gpu.zeros(&mut stream, BufferDType::U8, &[4, 4, 32, 16]).unwrap();
         let fp4_codes = gpu.zeros(&mut stream, BufferDType::U8, &[512, 256]).unwrap();
