@@ -143,6 +143,10 @@ pub struct GroupedCall<'a> {
     /// independently of activation scales (`p_sfa`), which stay flat `[M, K_blks]` unless
     /// `spec.input_tiled_scales` is also `true`.
     pub b_tiled_scales: bool,
+    /// When `true` on `GroupedGmm` with `GemmGatherMode::GatheredRows` and `hooks.a.is_some()`,
+    /// `prologue_a` side operands span routed slots `[0, M_out)` (`gather.dim[0]`) and index by
+    /// routed slot `slot` instead of source row `gather[slot]`.
+    pub routed_prologue_a: bool,
 }
 
 /// How a grouped GEMM indexes its matrix bank (`W`, its block scales, bias, and column scales):
@@ -156,7 +160,7 @@ pub(crate) enum BankGroup {
     Shared,
 }
 
-impl GroupedCall<'_> {
+impl<'a> GroupedCall<'a> {
     pub(crate) const fn bank_group(self) -> BankGroup {
         if self.first {
             BankGroup::Offset
@@ -170,6 +174,24 @@ impl GroupedCall<'_> {
     pub(crate) const fn bank_group_reg(self) -> (BankGroup, &'static str) {
         let bg = self.bank_group();
         (bg, bank_group(bg))
+    }
+
+    /// Resolves staged prologue reads for `GroupedGmm`, indexing `prologue_a` by routed slot
+    /// (`%r_M_out`) when `routed_prologue_a` is set under `GatheredRows`.
+    fn gmm_staged_reads(
+        self,
+        req: GemmPlanRequest,
+        gw: &'static str,
+    ) -> (Option<StagedRead<'a>>, Option<StagedRead<'a>>) {
+        let a_routed =
+            matches!(req.gather_mode, GemmGatherMode::GatheredRows) && self.routed_prologue_a;
+        let (a_read, b_read) = staged_reads(
+            self.hooks,
+            (if a_routed { "%r_M_out" } else { "%r_M_src" }, "%r_N"),
+            Some(("%r_g", gw)),
+            req.accurate,
+        );
+        (a_read.map(|r| r.with_routed_rows(a_routed)), b_read)
     }
 }
 
@@ -420,6 +442,11 @@ fn build_gmm_abi_and_params(
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let (hooks, first, shared_matrix) = (call.hooks, call.first, call.shared_matrix);
     if shared_matrix && (first || spec.req.groups <= 1) {
+        return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
+    }
+    if call.routed_prologue_a
+        && (!matches!(spec.req.gather_mode, GemmGatherMode::GatheredRows) || hooks.a.is_none())
+    {
         return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
     }
     let req = spec.req;
@@ -898,10 +925,12 @@ fn build_gmm_abi_and_params(
             call.scatter,
         )?;
     }
-    // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]`, W's `[N, K]` (`hooked::Read`), K
-    // A's, however W lies (packed words, or as [K, N]).
+    // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]` (or `[M_out, K]`
+    // when `routed_prologue_a` indexes routed slots), W's `[N, K]` (`hooked::Read`), K A's,
+    // however W lies (packed words, or as [K, N]).
     if let Some(read) = hooks.a {
-        let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
+        let rows = Extent::of(if has_gather && call.routed_prologue_a { gather_arg_idx } else { 0 }, 0);
+        let extents = Extents { rows, cols: Extent::of(0, 1), groups };
         Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
     if let Some(read) = hooks.b {
@@ -1029,8 +1058,7 @@ fn build_gmm_hopper(
     call: GroupedCall<'_>,
 ) -> PtxKernel {
     let (bg, gw) = call.bank_group_reg();
-    let (hooks, req) = (call.hooks, spec.req);
-    let hooked = hooks.epilogue();
+    let (req, hooks, hooked) = (spec.req, call.hooks, call.hooks.epilogue());
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
     // Blockwise FP8 (`StepScales1x128`): each 128-deep step's products summed apart, then scaled by its rows' and
@@ -1062,8 +1090,7 @@ fn build_gmm_hopper(
         a_bytes + b_bytes,
     )
     .with_settle_threads(HOPPER_SETTLE_THREADS);
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, each by its group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
+    let (a_read, b_read) = call.gmm_staged_reads(req, gw);
     if !plan.uses_tma {
         let rows = if has_gather {
             TileRowSource::Gathered {
@@ -1967,11 +1994,9 @@ fn build_gmm_mma_sync(
     call: GroupedCall<'_>,
 ) -> PtxKernel {
     let (bg, gw) = call.bank_group_reg();
-    let (hooks, req) = (call.hooks, spec.req);
-    let hooked = hooks.epilogue();
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
+    let (req, hooks, hooked) = (spec.req, call.hooks, call.hooks.epilogue());
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let (a_read, b_read) = call.gmm_staged_reads(req, gw);
     let is_gated = req.epilogue.is_gated_packed();
     let is_block_scaled_in = matches!(
         req.scale_mode,
@@ -4158,6 +4183,8 @@ pub fn plan_grouped_gmm_called(
         // Input scales in tiles: block-scaled inputs', or each matrix's step scales one each 128 columns.
         || (spec.input_tiled_scales && !is_block_scaled_in && !spec.req.scale_mode.is_per_step())
         || (call.b_tiled_scales && !is_block_scaled_in)
+        || (call.routed_prologue_a
+            && (!matches!(spec.req.gather_mode, GemmGatherMode::GatheredRows) || hooks.a.is_none()))
         || !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act)
         || !parts_taken(spec.b_parts, spec.req, hooks.b.is_some())
     {
@@ -4223,7 +4250,7 @@ pub fn plan_grouped_gmm_called(
         legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
         Ok(())
     };
-    let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
+    let (_, mut plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         req,
         &facts,
         (spec.b_kn, spec.b_parts),
@@ -4238,6 +4265,12 @@ pub fn plan_grouped_gmm_called(
         None,
         admit_plan,
     )?;
+    let expanded_ep128 = super::ring::blackwell_gmm_expand_epilogue_smem(
+        &mut plan,
+        req,
+        spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+        facts,
+    );
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {
@@ -4256,8 +4289,9 @@ pub fn plan_grouped_gmm_called(
         String::new()
     };
     let hook_tag = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         hooks.tag(),
+        if call.routed_prologue_a { "_rpro" } else { "" },
         if call.first { "_bank" } else { "" },
         if call.shared_matrix { "_sm" } else { "" },
         if call.scatter { "_sct" } else { "" }
@@ -4306,8 +4340,9 @@ pub fn plan_grouped_gmm_called(
         String::new()
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let narrow_ep = super::ring::blackwell_epilogue_narrow(req, plan);
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4329,6 +4364,8 @@ pub fn plan_grouped_gmm_called(
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+        if expanded_ep128 { "_ep128" } else { "" },
+        if narrow_ep { "_nrw" } else { "" },
         hook_tag,
         grp_tag,
         plan.tile_m,
@@ -4947,21 +4984,138 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     });
     let load_bytes = stored.map_or(elem_bytes, |dt| dt.bytes());
     let per_piece = 16 / elem_bytes;
-    let pieces = op.columns / per_piece;
-    let items = tile_k * pieces;
     let atom = stage_atom_bytes(dtype, op.swizzle, op.columns);
     let cp_bytes = asynchronous.then(|| op.cp_async_bytes()).flatten();
+    if let Some(copy_bytes) = cp_bytes {
+        let copy_elems = copy_bytes / elem_bytes;
+        let row_pieces = op.columns / copy_elems;
+        let copy_shift = copy_bytes.trailing_zeros();
+        let atom_op = CopyAtom::CpAsync { bytes: copy_bytes as u8, cache_global: copy_bytes == 16 };
+        // Contiguous `copy_bytes`-wide lane mapping (`row_pieces` lanes per row): eliminates strided
+        // half-width cache-line gaps for 4B/8B-aligned rows (e.g. K=260 BF16 -> 16 contiguous 8B lanes
+        // = one 128B cache line per half-warp) and hoists invariant columns, strides, and swizzles.
+        if op.gathered.is_none()
+            && threads.is_multiple_of(row_pieces)
+            && tile_k.is_multiple_of(threads / row_pieces)
+        {
+            let rows_per_iter = threads / row_pieces;
+            let gcd8 = 1u32 << rows_per_iter.trailing_zeros().min(3);
+            let unroll = 8 / gcd8;
+            let unroll_swz = unroll <= 4 && tile_k.is_multiple_of(rows_per_iter * unroll);
+            if row_pieces.is_power_of_two() {
+                body.push(format!("shr.u32 %r_mc_row, %r_tid, {};", row_pieces.trailing_zeros()));
+                body.push(format!("and.b32 %r_mc_ck, %r_tid, {};", row_pieces - 1));
+            } else {
+                body.push(format!("div.u32 %r_mc_row, %r_tid, {row_pieces};"));
+                body.push(format!("rem.u32 %r_mc_ck, %r_tid, {row_pieces};"));
+            }
+            body.push(format!("mad.lo.u32 %r_mc_col, %r_mc_ck, {copy_elems}, {};", op.first));
+            body.push(format!("setp.lt.u32 %p_mc_v, %r_mc_col, {};", op.extent));
+            body.push(format!("sub.u32 %r_mc_e, {}, %r_mc_col;", op.extent));
+            body.push(format!("min.u32 %r_mc_e, %r_mc_e, {copy_elems};"));
+            if elem_bytes > 1 {
+                body.push(format!("mul.lo.u32 %r_mc_e, %r_mc_e, {elem_bytes};"));
+            }
+            body.push("selp.u32 %r_mc_e, %r_mc_e, 0, %p_mc_v;".into());
+            body.push(format!("add.u32 %r_mc_tok, {step}, %r_mc_row;"));
+            body.push("selp.u32 %r_mc_col, %r_mc_col, 0, %p_mc_v;".into());
+            body.push(format!("mul.wide.u32 %rd_mc_off, %r_mc_tok, {};", op.extent));
+            body.push("cvt.u64.u32 %rd_mc_src, %r_mc_col;".into());
+            body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
+            if elem_bytes > 1 {
+                body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
+            }
+            body.push(format!("add.u64 %rd_mc_src, {}, %rd_mc_off;", op.src));
+            body.push(format!("selp.b64 %rd_mc_src, %rd_mc_src, {}, %p_mc_v;", op.src));
+            body.push(format!(
+                "mul.wide.u32 %rd_mc_ep, {}, {};",
+                op.extent,
+                rows_per_iter * elem_bytes
+            ));
+            body.push("selp.b64 %rd_mc_ep, %rd_mc_ep, 0, %p_mc_v;".into());
+            body.push(format!("shl.b32 %r_mc_n, %r_mc_ck, {copy_shift};"));
+            body.push(format!("shr.u32 %r_mc_at, %r_mc_n, {};", atom.trailing_zeros()));
+            body.push(format!("and.b32 %r_mc_n, %r_mc_n, {};", atom - 1));
+            body.push(format!("mad.lo.u32 %r_mc_at, %r_mc_at, {}, {stage};", tile_k * atom));
+            if op.at > 0 {
+                body.push(format!("add.u32 %r_mc_at, %r_mc_at, {};", op.at));
+            }
+            body.push("mov.u32 %r_mc_i, 0;".into());
+            if unroll_swz {
+                for u in 0..unroll {
+                    let dst_reg = format!("%r_mc_w{u}");
+                    if u == 0 {
+                        body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_row, {atom}, %r_mc_n;"));
+                    } else {
+                        body.push(format!("add.u32 %r_mc_dst, %r_mc_row, {};", u * rows_per_iter));
+                        body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_dst, {atom}, %r_mc_n;"));
+                    }
+                    emit_tma_swizzle(body, &dst_reg, "%r_mc_dst", op.swizzle);
+                    body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_mc_at;"));
+                }
+                let step_rows = unroll * rows_per_iter;
+                let step_bytes = step_rows * atom;
+                if tile_k > step_rows {
+                    body.push(format!("L_MC_{tag}:"));
+                }
+                for u in 0..unroll {
+                    let dst_reg = format!("%r_mc_w{u}");
+                    body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
+                    body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
+                    body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
+                    cute::emit_cp_async(body, atom_op, &dst_reg, "%rd_mc_off", Some("%r_mc_n"));
+                    if tile_k > step_rows || u + 1 < unroll {
+                        body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
+                        body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());
+                    }
+                    if tile_k > step_rows {
+                        body.push(format!("add.u32 {dst_reg}, {dst_reg}, {step_bytes};"));
+                    }
+                }
+                if tile_k > step_rows {
+                    body.push(format!("add.u32 %r_mc_i, %r_mc_i, {step_rows};"));
+                    body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
+                    body.push(format!("@%p_mc bra L_MC_{tag};"));
+                }
+            } else {
+                body.push(format!("mad.lo.u32 %r_mc_w0, %r_mc_row, {atom}, %r_mc_n;"));
+                if tile_k > rows_per_iter {
+                    body.push(format!("L_MC_{tag}:"));
+                }
+                body.push("mov.u32 %r_mc_dst, %r_mc_w0;".into());
+                emit_tma_swizzle(body, "%r_mc_dst", "%r_mc_col", op.swizzle);
+                body.push("add.u32 %r_mc_dst, %r_mc_dst, %r_mc_at;".into());
+                body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
+                body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
+                body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
+                cute::emit_cp_async(body, atom_op, "%r_mc_dst", "%rd_mc_off", Some("%r_mc_n"));
+                if tile_k > rows_per_iter {
+                    body.push(format!("add.u32 %r_mc_w0, %r_mc_w0, {};", rows_per_iter * atom));
+                    body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
+                    body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());
+                    body.push(format!("add.u32 %r_mc_i, %r_mc_i, {rows_per_iter};"));
+                    body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
+                    body.push(format!("@%p_mc bra L_MC_{tag};"));
+                }
+            }
+            return;
+        }
+    }
+    let chunk_bytes = cp_bytes.unwrap_or(16);
+    let chunk_elems = chunk_bytes / elem_bytes;
+    let chunk_pieces = op.columns / chunk_elems;
+    let chunk_items = tile_k * chunk_pieces;
     body.push("mov.u32 %r_mc_i, %r_tid;".into());
     body.push(format!("L_MC_{tag}:"));
-    body.push(format!("setp.ge.u32 %p_mc, %r_mc_i, {items};"));
+    body.push(format!("setp.ge.u32 %p_mc, %r_mc_i, {chunk_items};"));
     body.push(format!("@%p_mc bra L_MC_{tag}_DONE;"));
     // Neighbouring threads copy neighbouring pieces of a row.
-    if pieces.is_power_of_two() {
-        body.push(format!("shr.u32 %r_mc_row, %r_mc_i, {};", pieces.trailing_zeros()));
-        body.push(format!("and.b32 %r_mc_ck, %r_mc_i, {};", pieces - 1));
+    if chunk_pieces.is_power_of_two() {
+        body.push(format!("shr.u32 %r_mc_row, %r_mc_i, {};", chunk_pieces.trailing_zeros()));
+        body.push(format!("and.b32 %r_mc_ck, %r_mc_i, {};", chunk_pieces - 1));
     } else {
-        body.push(format!("div.u32 %r_mc_row, %r_mc_i, {pieces};"));
-        body.push(format!("rem.u32 %r_mc_ck, %r_mc_i, {pieces};"));
+        body.push(format!("div.u32 %r_mc_row, %r_mc_i, {chunk_pieces};"));
+        body.push(format!("rem.u32 %r_mc_ck, %r_mc_i, {chunk_pieces};"));
     }
     body.push(format!("add.u32 %r_mc_tok, {step}, %r_mc_row;"));
     body.push("setp.lt.u32 %p_mc_v, %r_mc_tok, %r_send;".into());
@@ -4976,9 +5130,9 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
         body.push("and.pred %p_mc_v, %p_mc_v, %p_mc;".into());
         body.push(format!("L_MC_{tag}_ROW:"));
     }
-    body.push(format!("mad.lo.u32 %r_mc_col, %r_mc_ck, {per_piece}, {};", op.first));
-    // The piece's place: its atom's, then its row's and its 16 bytes' within the atom, swizzled as TMA swizzles them.
-    body.push("shl.b32 %r_mc_dst, %r_mc_ck, 4;".into());
+    body.push(format!("mad.lo.u32 %r_mc_col, %r_mc_ck, {chunk_elems}, {};", op.first));
+    // The piece's place: its atom's, then its row's and its chunk's bytes within the atom, swizzled as TMA swizzles them.
+    body.push(format!("shl.b32 %r_mc_dst, %r_mc_ck, {};", chunk_bytes.trailing_zeros()));
     body.push(format!("shr.u32 %r_mc_at, %r_mc_dst, {};", atom.trailing_zeros()));
     body.push(format!("and.b32 %r_mc_dst, %r_mc_dst, {};", atom - 1));
     body.push(format!("mad.lo.u32 %r_mc_dst, %r_mc_row, {atom}, %r_mc_dst;"));
@@ -4991,12 +5145,12 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     // A row off the part reads the operand's first row, and copies nothing of it.
     body.push("selp.u32 %r_mc_tok, %r_mc_tok, 0, %p_mc_v;".into());
     body.push(format!("mul.wide.u32 %rd_mc_off, %r_mc_tok, {};", op.extent));
-    if cp_bytes == Some(16) {
-        // The piece's bytes that lie in the operand: 16, fewer at its last columns, none past them or off the part.
+    if let Some(copy_bytes) = cp_bytes {
+        // Contiguous `copy_bytes`-wide `cp.async` (`4`/`8`/`16` B) for gathered or non-divisible tiles.
         body.push(format!("setp.lt.u32 %p_mc, %r_mc_col, {};", op.extent));
         body.push("and.pred %p_mc_v, %p_mc_v, %p_mc;".into());
         body.push(format!("sub.u32 %r_mc_n, {}, %r_mc_col;", op.extent));
-        body.push(format!("min.u32 %r_mc_n, %r_mc_n, {per_piece};"));
+        body.push(format!("min.u32 %r_mc_n, %r_mc_n, {chunk_elems};"));
         if elem_bytes > 1 {
             body.push(format!("mul.lo.u32 %r_mc_n, %r_mc_n, {elem_bytes};"));
         }
@@ -5008,37 +5162,8 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
         }
         body.push(format!("add.u64 %rd_mc_src, {}, %rd_mc_off;", op.src));
-        cute::emit_cp_async(body, CopyAtom::CpAsync { bytes: 16, cache_global: true }, "%r_mc_dst", "%rd_mc_src", Some("%r_mc_n"));
-    } else if let Some(sub_bytes) = cp_bytes {
-        // 8-byte or 4-byte aligned rows: each 16-byte swizzled SMEM chunk stays contiguous, so split it into
-        // `16 / sub_bytes` pipelined `cp.async.ca` copies without stalling the warp on synchronous global loads.
-        let sub_elems = sub_bytes / elem_bytes;
-        let parts = 16 / sub_bytes;
-        body.push(format!("setp.lt.u32 %p_mc, %r_mc_col, {};", op.extent));
-        body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
-        body.push("selp.u32 %r_mc_e, %r_mc_col, 0, %p_mc;".into());
-        body.push(format!("selp.u32 %r_mc_n, {sub_bytes}, 0, %p_mc;"));
-        body.push("cvt.u64.u32 %rd_mc_src, %r_mc_e;".into());
-        body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
-        if elem_bytes > 1 {
-            body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
-        }
-        body.push(format!("add.u64 %rd_mc_off, {}, %rd_mc_off;", op.src));
-        let sub_atom = CopyAtom::CpAsync { bytes: sub_bytes as u8, cache_global: false };
-        cute::emit_cp_async(body, sub_atom, "%r_mc_dst", "%rd_mc_off", Some("%r_mc_n"));
-        for p in 1..parts {
-            let byte_off = p * sub_bytes;
-            let elem_off = p * sub_elems;
-            body.push(format!("add.u32 %r_mc_e, %r_mc_col, {elem_off};"));
-            body.push(format!("setp.lt.u32 %p_mc, %r_mc_e, {};", op.extent));
-            body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
-            body.push(format!("selp.u32 %r_mc_n, {sub_bytes}, 0, %p_mc;"));
-            body.push(format!("selp.u32 %r_mc_e, {byte_off}, 0, %p_mc;"));
-            body.push("cvt.u64.u32 %rd_mc_src, %r_mc_e;".into());
-            body.push("add.u64 %rd_mc_src, %rd_mc_off, %rd_mc_src;".into());
-            let dst = format!("%r_mc_dst+{byte_off}");
-            cute::emit_cp_async(body, sub_atom, &dst, "%rd_mc_src", Some("%r_mc_n"));
-        }
+        let atom_op = CopyAtom::CpAsync { bytes: copy_bytes as u8, cache_global: copy_bytes == 16 };
+        cute::emit_cp_async(body, atom_op, "%r_mc_dst", "%rd_mc_src", Some("%r_mc_n"));
     } else {
         body.push("cvt.u64.u32 %rd_mc_src, %r_mc_col;".into());
         body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
@@ -6672,8 +6797,9 @@ fn plan_grouped_tgmm_internal(
         _ => String::new(),
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let narrow_ep = super::ring::blackwell_epilogue_narrow(req, plan);
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6693,6 +6819,7 @@ fn plan_grouped_tgmm_internal(
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+        if narrow_ep { "_nrw" } else { "" },
         hooks.tag(),
         plan.tile_m,
         plan.tile_n,

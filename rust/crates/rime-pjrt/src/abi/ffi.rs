@@ -118,10 +118,12 @@ impl FfiPlatform {
     }
 }
 
+/// XLA FFI trait bit declaring a pure stream-ordered GPU handler safe for CUDA graph capture.
+pub const COMMAND_BUFFER_COMPATIBLE: u32 = PJRT_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE as u32;
+
 #[derive(Clone, Copy)]
 struct RegisteredTyped {
     bundle: XLA_FFI_Handler_Bundle,
-    #[allow(dead_code)]
     traits: u32,
 }
 
@@ -1223,6 +1225,7 @@ impl BufferMeta {
 
 struct TypedHandler {
     bundle: XLA_FFI_Handler_Bundle,
+    traits: u32,
     attrs: EncodedAttrs,
     instantiate_state: StageState,
 }
@@ -1402,6 +1405,7 @@ pub(crate) fn instantiate(
             results,
             handler: ResolvedHandler::Typed(Box::new(TypedHandler {
                 bundle: registered.bundle,
+                traits: registered.traits,
                 attrs,
                 instantiate_state,
             })),
@@ -1486,6 +1490,20 @@ fn invoke_stage(
 }
 
 impl FfiInstance {
+    /// Whether this instantiated handler declared `COMMAND_BUFFER_COMPATIBLE` and runs purely via
+    /// its stream-ordered `execute` stage (no per-execution host `prepare`, `initialize`, or
+    /// custom `record` stages), so GPU backends may capture it directly into a CUDA child graph.
+    pub fn command_buffer_compatible(&self) -> bool {
+        matches!(
+            &self.handler,
+            ResolvedHandler::Typed(typed)
+                if (typed.traits & COMMAND_BUFFER_COMPATIBLE) != 0
+                    && typed.bundle.prepare.is_none()
+                    && typed.bundle.initialize.is_none()
+                    && typed.bundle.record.is_none()
+        )
+    }
+
     fn build_buffers(metas: &[BufferMeta], ptrs: &[*mut c_void]) -> Vec<XLA_FFI_Buffer> {
         metas
             .iter()
@@ -1519,7 +1537,7 @@ impl FfiInstance {
         }
         match &self.handler {
             ResolvedHandler::Typed(typed) => {
-                let TypedHandler { bundle, attrs, instantiate_state } = typed.as_ref();
+                let TypedHandler { bundle, traits: _, attrs, instantiate_state } = typed.as_ref();
                 let mut arg_bufs = Self::build_buffers(&self.operands, input_ptrs);
                 let mut ret_bufs = Self::build_buffers(&self.results, output_ptrs);
                 let prepare_state = StageState::default();

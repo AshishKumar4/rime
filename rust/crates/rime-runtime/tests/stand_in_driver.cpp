@@ -175,6 +175,22 @@ CUresult submit(CUstream handle, F work) {
     return CUDA_SUCCESS;
 }
 
+// Records `work` as a captured graph node while `handle` is under stream capture, or submits it directly.
+template <class F>
+CUresult record_or_submit(CUstream handle, CUgraphNodeType type, F work) {
+    Stream* stream = of(handle);
+    if (stream->capture) {
+        auto* node = new Node;
+        node->type = type;
+        node->waits = stream->last;
+        node->run = [work]() mutable { work(); };
+        stream->capture->nodes.push_back(node);
+        stream->last = {node};
+        return CUDA_SUCCESS;
+    }
+    return submit(handle, std::move(work));
+}
+
 // Waits for what is on a stream up to `position`, held or not. Other threads may have to do their part.
 CUresult wait(Stream* stream, uint64_t position) {
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -700,6 +716,16 @@ CUresult CUDAAPI cuEventRecord(CUevent event, CUstream stream) {
     *reinterpret_cast<Event*>(event) = {of(stream), of(stream)->submitted};
     return CUDA_SUCCESS;
 }
+CUresult CUDAAPI cuEventRecordWithFlags(CUevent event, CUstream stream, unsigned int flags) {
+    Guard guard(lock);
+    Stream* target = of(stream);
+    if (flags & CU_EVENT_RECORD_EXTERNAL) {
+        if (!target->capture) return CUDA_ERROR_INVALID_VALUE;
+        return record_or_submit(stream, CU_GRAPH_NODE_TYPE_EVENT_RECORD, [] {});
+    }
+    *reinterpret_cast<Event*>(event) = {target, target->submitted};
+    return CUDA_SUCCESS;
+}
 CUresult CUDAAPI cuEventQuery(CUevent handle) {
     Guard guard(lock);
     run_streams();
@@ -787,7 +813,7 @@ CUresult CUDAAPI cuMemFreeAsync(CUdeviceptr address, CUstream stream) {
 CUresult CUDAAPI cuMemsetD8Async(CUdeviceptr address, unsigned char value, size_t bytes, CUstream stream) {
     Guard guard(lock);
     name("memset", address);
-    return submit(stream, [=] {
+    return record_or_submit(stream, CU_GRAPH_NODE_TYPE_MEMSET, [=] {
         touch("memset", address);
         std::memset(reinterpret_cast<void*>(address), value, bytes);
         note("memset ", address, " ", int(value), " ", bytes, " ", id(stream));
@@ -796,7 +822,7 @@ CUresult CUDAAPI cuMemsetD8Async(CUdeviceptr address, unsigned char value, size_
 CUresult CUDAAPI cuMemcpyHtoDAsync(CUdeviceptr to, const void* from, size_t bytes, CUstream stream) {
     Guard guard(lock);
     name("upload", to);
-    return submit(stream, [=] {
+    return record_or_submit(stream, CU_GRAPH_NODE_TYPE_MEMCPY, [=] {
         touch("upload", to);
         std::memcpy(reinterpret_cast<void*>(to), from, bytes);
         note("upload ", to, " ", bytes, " ", id(stream));
@@ -805,7 +831,7 @@ CUresult CUDAAPI cuMemcpyHtoDAsync(CUdeviceptr to, const void* from, size_t byte
 CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUstream stream) {
     Guard guard(lock);
     name("download", from);
-    return submit(stream, [=] {
+    return record_or_submit(stream, CU_GRAPH_NODE_TYPE_MEMCPY, [=] {
         touch("download", from);
         std::memcpy(to, reinterpret_cast<const void*>(from), bytes);
         note("download ", from, " ", bytes, " ", id(stream));
@@ -829,7 +855,7 @@ CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr to, CUdeviceptr from, size_t byte
     Guard guard(lock);
     name("copy", from);
     name("copy", to);
-    return submit(stream, [=] {
+    return record_or_submit(stream, CU_GRAPH_NODE_TYPE_MEMCPY, [=] {
         touch("copy", from);
         touch("copy", to);
         std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(from), bytes);

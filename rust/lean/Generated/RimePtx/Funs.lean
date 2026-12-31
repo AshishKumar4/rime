@@ -44554,6 +44554,24 @@ def codegen.rows.plan.derive_row_warps
       then ok (core.result.Result.Ok desired_warps)
       else ok (core.result.Result.Ok max_warps)
 
+/-- [rime_ptx::codegen::rows::plan::cta_smem_cap]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs' -/
+def codegen.rows.plan.cta_smem_cap
+  (facts : codegen.legalize.NvidiaTargetFacts) (c : Std.U32) :
+  Result (Option Std.U32)
+  := do
+  if c = 0#u32
+  then ok none
+  else
+    let per_cta_sm ← facts.smem_per_sm / c
+    if per_cta_sm < facts.reserved_smem_per_cta
+    then ok none
+    else
+      let sm_usable ← per_cta_sm - facts.reserved_smem_per_cta
+      if sm_usable < facts.max_smem_bytes
+      then ok (some sm_usable)
+      else ok (some facts.max_smem_bytes)
+
 /-- [rime_ptx::codegen::rows::plan::derive_row_launch_plan]:
     Source: 'crates/rime-ptx/src/codegen/rows/plan.rs'
     Visibility: public -/
@@ -44611,49 +44629,36 @@ def codegen.rows.plan.derive_row_launch_plan
                   else ok (0#u32, codegen.rows.plan.RowCacheTier.Streaming)
               else ok (0#u32, codegen.rows.plan.RowCacheTier.Streaming)
       let total_smem_bytes ← reduce_scratch + stage_smem_bytes
-      let i1 ← facts.max_smem_bytes / 2#u32
-      if threads <= 512#u32
-      then
-        let i2 ← threads * 2#u32
-        if i2 <= facts.resident_threads
-        then
-          if total_smem_bytes <= i1
+      let o ← codegen.rows.plan.cta_smem_cap facts 2#u32
+      let fits_two ←
+        match o with
+        | none => ok false
+        | some cap =>
+          if total_smem_bytes <= cap
           then
-            ok (core.result.Result.Ok
-              {
-                threads_per_block := threads,
-                warps_per_block := w,
-                vec_elems,
-                reduce_scratch_bytes := reduce_scratch,
-                stage_smem_bytes,
-                total_smem_bytes,
-                min_cta_per_sm := 2#u32,
-                cache_tier
-              })
-          else
-            ok (core.result.Result.Ok
-              {
-                threads_per_block := threads,
-                warps_per_block := w,
-                vec_elems,
-                reduce_scratch_bytes := reduce_scratch,
-                stage_smem_bytes,
-                total_smem_bytes,
-                min_cta_per_sm := 1#u32,
-                cache_tier
-              })
-        else
-          ok (core.result.Result.Ok
-            {
-              threads_per_block := threads,
-              warps_per_block := w,
-              vec_elems,
-              reduce_scratch_bytes := reduce_scratch,
-              stage_smem_bytes,
-              total_smem_bytes,
-              min_cta_per_sm := 1#u32,
-              cache_tier
-            })
+            if facts.resident_blocks >= 2#u32
+            then
+              if threads <= 512#u32
+              then
+                do
+                let i1 ← threads * 2#u32
+                ok (i1 <= facts.resident_threads)
+              else ok false
+            else ok false
+          else ok false
+      if fits_two
+      then
+        ok (core.result.Result.Ok
+          {
+            threads_per_block := threads,
+            warps_per_block := w,
+            vec_elems,
+            reduce_scratch_bytes := reduce_scratch,
+            stage_smem_bytes,
+            total_smem_bytes,
+            min_cta_per_sm := 2#u32,
+            cache_tier
+          })
       else
         ok (core.result.Result.Ok
           {
@@ -44805,24 +44810,6 @@ def codegen.rows.plan.sinkhorn_checkpoint_schedule
     let i1 ← i / stride
     let actual_kept ← i1 + 1#u32
     ok (actual_kept, stride)
-
-/-- [rime_ptx::codegen::rows::plan::cta_smem_cap]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs' -/
-def codegen.rows.plan.cta_smem_cap
-  (facts : codegen.legalize.NvidiaTargetFacts) (c : Std.U32) :
-  Result (Option Std.U32)
-  := do
-  if c = 0#u32
-  then ok none
-  else
-    let per_cta_sm ← facts.smem_per_sm / c
-    if per_cta_sm < facts.reserved_smem_per_cta
-    then ok none
-    else
-      let sm_usable ← per_cta_sm - facts.reserved_smem_per_cta
-      if sm_usable < facts.max_smem_bytes
-      then ok (some sm_usable)
-      else ok (some facts.max_smem_bytes)
 
 /-- [rime_ptx::codegen::rows::plan::sinkhorn_work]:
     Source: 'crates/rime-ptx/src/codegen/rows/plan.rs' -/
