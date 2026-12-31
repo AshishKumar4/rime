@@ -3637,31 +3637,56 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
 
     // 2. Pre-prologued `(x * scale) @ Convert(W_f32 -> bf16) -> block_quantize(mxfp8 | nvfp4)`
     //    composes `prologue_a` + `prologue_b` onto 2-result block-quantized `rime.gemm`.
-    for (fmt, out_dt, sc_dt, sc_cols, extra_attrs) in [
+    // 2. Multi-round prologue + block-quantize composition (both static scale & dynamic NVFP4
+    //    `out_tscale_buf`, including F32-stored A/B -> BF16 prologues where prologue wins round 0
+    //    and `try_fuse_prologued_gemm_quant` absorbs `block_quantize` in round 1 with
+    //    `out_tscale_buf` ordered strictly before prologue sides).
+    for (fmt, out_dt, sc_dt, sc_cols, a_dt, extra_attrs, has_dyn_scale) in [
         (
             "mxfp8",
             FusionDtype::F8E4M3Fn,
             FusionDtype::F8E8M0Fnu,
             256u64 / 32,
+            FusionDtype::Bf16,
             vec![("format".into(), AttrVal::Str("mxfp8".into()))],
+            false,
         ),
         (
             "nvfp4",
             FusionDtype::U8,
             FusionDtype::F8E4M3Fn,
             256u64 / 16,
+            FusionDtype::Bf16,
             vec![
                 ("format".into(), AttrVal::Str("nvfp4".into())),
                 ("tensor_scale".into(), AttrVal::F64(1.0)),
             ],
+            false,
+        ),
+        (
+            "nvfp4",
+            FusionDtype::U8,
+            FusionDtype::F8E4M3Fn,
+            256u64 / 16,
+            FusionDtype::F32,
+            vec![
+                ("format".into(), AttrVal::Str("nvfp4".into())),
+                ("dynamic_tensor_scale".into(), AttrVal::Bool(true)),
+            ],
+            true,
         ),
     ] {
         let (m, k, n) = (256u64, 256u64, 256u64);
         let mut g = Graph::default();
-        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [m, k]));
+        let x = add_param(&mut g, 0, Shape::new(a_dt, [m, k]));
         let scale = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [m]));
         let w_f32 = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [n, k]));
-        let x_f32 = add_node(&mut g, Op::Convert, vec![x], vec![Shape::new(FusionDtype::F32, [m, k])])[0];
+        let dyn_ts = has_dyn_scale.then(|| add_param(&mut g, 3, Shape::new(FusionDtype::F32, [1])));
+        let x_f32 = if a_dt == FusionDtype::F32 {
+            x
+        } else {
+            add_node(&mut g, Op::Convert, vec![x], vec![Shape::new(FusionDtype::F32, [m, k])])[0]
+        };
         let s_b = add_node(&mut g, Op::Broadcast { dims: vec![0] }, vec![scale], vec![Shape::new(FusionDtype::F32, [m, k])])[0];
         let xs = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![x_f32, s_b], vec![Shape::new(FusionDtype::F32, [m, k])])[0];
         let a_bf16 = add_node(&mut g, Op::Convert, vec![xs], vec![Shape::new(FusionDtype::Bf16, [m, k])])[0];
@@ -3669,10 +3694,14 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
         let ddims = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] };
         let dot = add_node(&mut g, Op::Dot(ddims), vec![a_bf16, b_bf16], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
         let out_cols = if fmt == "nvfp4" { n / 2 } else { n };
+        let mut bq_ops = vec![dot];
+        if let Some(ts) = dyn_ts {
+            bq_ops.push(ts);
+        }
         let bq = add_node(
             &mut g,
             Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs: extra_attrs },
-            vec![dot],
+            bq_ops,
             vec![Shape::new(out_dt, [m, out_cols]), Shape::new(sc_dt, [m, sc_cols])],
         );
         g.outputs = bq;
@@ -3682,6 +3711,10 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
         assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str(fmt.into())));
         assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{fmt} missing prologue_a");
         assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_b"), "{fmt} missing prologue_b");
+        if let Some(ts) = dyn_ts {
+            assert_eq!(rep.operands[2].value, Some(ts), "dynamic out_tscale_buf must precede prologue sides");
+            assert_eq!(rep.operands[3].value, Some(scale));
+        }
         assert_eq!(rep.results.len(), 2);
         compile_admitted_replacement(target, rep);
     }

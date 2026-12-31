@@ -561,7 +561,9 @@ dependencies = [
 name = "rime-fusion"
 version = "0.2.23-rc.17"
 dependencies = [
+ "rime-algebra",
  "rime-facts",
+ "rime-highs",
  "rime-ptx",
 ]
 
