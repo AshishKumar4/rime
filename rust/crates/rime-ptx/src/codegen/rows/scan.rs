@@ -910,15 +910,21 @@ fn emit_top_k_mask_radix_ptx(
         if p > 0 {
             body.push("not.pred %p_hit, %p_exact; and.pred %p_win, %p_win, %p_hit;".into());
         }
-        // Warp-parallel refinement across all 32 lanes of warp 0 (zero serial loop, zero divergent
-        // branch before `shfl.sync`): recover unique winning lane via `vote.sync.ballot` + `clz.b32`,
-        // compute exact descending bin indices via `(win_lane ^ 31, lane ^ 31)` bit-packing (proving
-        // 8B alignment and `[0..nbins)` SMEM bounds), load 2 bins/lane via `ld.shared.v2.u32`
-        // (Passes 0/1) or 1 bin/lane (Pass 2), and select the exact cutoff bin in one warp scan.
+        // Warp-parallel refinement across all 32 lanes of warp 0 (zero serial loop, zero dynamic
+        // shuffle index): recover unique winning lane via `vote.sync.ballot` + `clz.b32`, broadcast
+        // winning `excl` via 5-step static `shfl.sync.bfly.b32` OR-reduce, compute exact descending
+        // bin indices via `(win_lane ^ 31, lane ^ 31)` bit-packing (proving 8B alignment and
+        // `[0..nbins)` SMEM bounds), load 2 bins/lane via `ld.shared.v2.u32` (Passes 0/1) or
+        // 1 bin/lane (Pass 2), and select the exact cutoff bin in one warp scan.
         body.push("vote.sync.ballot.b32 %b_shfl_in, %p_win, 0xffffffff;".into());
         body.push("mov.b32 %r_tmp, %b_shfl_in; setp.ne.u32 %p_hit, %r_tmp, 0;".into());
         body.push("clz.b32 %r_tmp, %b_shfl_in; sub.u32 %r_win_lane, 31, %r_tmp; and.b32 %r_win_lane, %r_win_lane, 31;".into());
-        body.push("mov.b32 %b_shfl_in, %r_excl; shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, %r_win_lane, 31, 0xffffffff; mov.b32 %r_excl, %b_shfl_out;".into());
+        body.push("selp.u32 %r_excl, %r_excl, 0, %p_win;".into());
+        for delta in [16u32, 8, 4, 2, 1] {
+            body.push("mov.b32 %b_shfl_in, %r_excl;".into());
+            body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+            body.push("mov.b32 %r_peer, %b_shfl_out; or.b32 %r_excl, %r_excl, %r_peer;".into());
+        }
         body.push("xor.b32 %r_tmp, %r_win_lane, 31; shl.b32 %r_tmp, %r_tmp, 5; xor.b32 %r_b, %r_lane, 31; or.b32 %r_tmp, %r_tmp, %r_b;".into());
         if per_lane == 64 {
             body.push("shl.b32 %r_b, %r_tmp, 1; shl.b32 %r_soff, %r_tmp, 3; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
