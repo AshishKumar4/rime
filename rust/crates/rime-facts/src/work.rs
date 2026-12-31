@@ -1707,11 +1707,11 @@ const fn at_least_one(count: i64) -> NonZeroU64 {
 /// The programs one wave of a launch holds: `resident` programs (at least one) on each of the
 /// target's multiprocessors (one where it states none), saturating at `u64::MAX`.
 pub fn wave(multiprocessors: Option<NonZeroU32>, resident: i64) -> NonZeroU64 {
-    wave_geometry(
-        multiprocessors.unwrap_or(NonZeroU32::MIN),
-        at_least_one(resident).get(),
-        None,
-    ).1
+    let held = at_least_one(resident);
+    match multiprocessors {
+        Some(sms) => held.saturating_mul(NonZeroU64::from(sms)),
+        None => held,
+    }
 }
 
 /// `⌈programs / over⌉`, exact for every `programs`: the quotient never exceeds `programs`'s
