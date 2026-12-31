@@ -3264,15 +3264,13 @@ fn gemm_work_slices(
     ) {
         chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
     }
-    let device_bytes = operands + result + aggregate_side_bytes as f64;
-    let l2_bytes = a_lying + b_lying + result + extra_l2_bytes;
     Some(Work {
-        device_bytes,
-        l2_bytes,
-        // Retain full multicast-adjusted CTA L2 traffic in `l2_bytes` for analytic pricing and
-        // GBDT features, while capping the physical compulsory-L2 floor at `device_bytes` so
-        // 1-CTA tiles (e.g. H100 `128x256`) are not artificially floored above their real demand.
-        compulsory_l2_bytes: l2_bytes.min(device_bytes),
+        device_bytes: operands + result + aggregate_side_bytes as f64,
+        l2_bytes: a_lying + b_lying + result + extra_l2_bytes,
+        // Concrete tiled GEMM launches physically fetch every CTA's tiles across L2 (multicast
+        // reuse is already divided out of `a_lying`/`b_lying`), so keep `compulsory_l2_bytes`
+        // unset (`0.0` -> `compulsory_l2() == l2_bytes`) uniformly for both `quote` and `rank_key`.
+        compulsory_l2_bytes: 0.0,
         // `mem.l1BytesPerCycle` (128 B/clk/SM) is the unidirectional LSU SMEM port rate
         // that the shipped GBDT and `staged` counts were calibrated against; raw-slot
         // settle (`moved`) pays two extra LSU transfers (`ld` + `st`), and direct
@@ -4476,8 +4474,6 @@ fn product_price_slices<E>(
         let overflow_frac = (1.0 - l2_cap / work.device_bytes).clamp(0.0, 1.0);
         work.device_bytes += (work.l2_bytes - work.device_bytes) * overflow_frac;
     }
-    // Re-sync compulsory L2 floor after split-K / atomic / unpinned overflow updates to `device_bytes` and `l2_bytes`.
-    work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
     let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
     let seconds = score_launches_with_slots(
         facts,
@@ -18083,9 +18079,9 @@ mod tests {
             gemm_launch_geometry(&gemm_req, &gemm_plan, &b300, GemmReads::NONE).unwrap();
         assert!(
             gemm_w.l2_bytes > gemm_w.device_bytes
-                && gemm_w.compulsory_l2_bytes == gemm_w.device_bytes
-                && gemm_w.compulsory_l2() == gemm_w.device_bytes,
-            "Tiled GEMM caps compulsory L2 floor at device_bytes while retaining full CTA L2 traffic in l2_bytes: l2={} dev={} comp={}",
+                && gemm_w.compulsory_l2_bytes == 0.0
+                && gemm_w.compulsory_l2() == gemm_w.l2_bytes,
+            "Concrete tiled GEMM retains full CTA L2 fetch demand uniformly across quote and rank_key: l2={} dev={} comp={}",
             gemm_w.l2_bytes,
             gemm_w.device_bytes,
             gemm_w.compulsory_l2()
