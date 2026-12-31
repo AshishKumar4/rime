@@ -138,6 +138,8 @@ pub struct ConvLayout {
     sums: Vec<Option<HeadSum>>,
     /// Two buffers of one partial per subgroup where more than one subgroup holds a head.
     pub smem_bytes: u32,
+    /// Conservative `.minnctapersm` occupancy hint derived from register/thread residency.
+    pub min_cta: u32,
 }
 
 /// A streamed walk's registers a channel (`ConvLayout::streamed`): the forward's pre-activation, an input, a
@@ -312,10 +314,57 @@ pub fn derive_conv1d_layout(
     let fitting = |limit| candidates.iter().copied().filter(move |&vec| {
         holds(vec) && thread_registers(spec, per_channel, vec, scalars, backward, streamed) <= u64::from(limit)
     });
-    let vec = fitting(warp_budget).find(|&vec| can_vec8 && vec == 8 && warp_local(vec))
-        .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
-        .or_else(|| fitting(budget).next())
-        .unwrap_or(1);
+    let best_threads_for_vec = |vec: u32| -> Option<(u32, u32, u64)> {
+        let regs = thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1);
+        let mut mult = 32u32;
+        for piece in &spec.pieces {
+            if piece.head != 0 {
+                mult = lcm(mult, piece.head / vec)?;
+            }
+        }
+        if mult > facts.max_threads_per_block {
+            return None;
+        }
+        let max_t = mult * (base_threads / mult).max(1);
+        let occ_t = |t: u32| -> u64 {
+            let most = (facts.resident_threads / t).max(1);
+            let held = (u64::from(facts.block_registers) / (u64::from(t) * regs))
+                .min(u64::from(most))
+                .max(1);
+            held * u64::from(t)
+        };
+        let mut best_t = max_t;
+        let mut best_active = occ_t(max_t);
+        if !streamed && max_t > mult {
+            let mut cand = max_t / 2;
+            while cand >= mult.max(128) {
+                if cand.is_multiple_of(mult) {
+                    let active = occ_t(cand);
+                    if active > best_active || (!backward && active == best_active && cand < best_t) {
+                        best_t = cand;
+                        best_active = active;
+                    }
+                }
+                cand /= 2;
+            }
+        }
+        Some((mult, best_t, best_active))
+    };
+    let target_active = u64::from((facts.resident_threads / 2).max(1));
+    let vec = if can_vec8 {
+        let best_wl = fitting(warp_budget)
+            .filter(|&v| v >= 4 && warp_local(v))
+            .max_by_key(|&v| (best_threads_for_vec(v).map_or(0, |(_, _, a)| a).min(target_active), v));
+        best_wl
+            .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))
+            .or_else(|| fitting(budget).next())
+            .unwrap_or(1)
+    } else {
+        fitting(warp_budget)
+            .find(|&vec| warp_local(vec))
+            .or_else(|| fitting(budget).next())
+            .unwrap_or(1)
+    };
     let sums: Vec<Option<HeadSum>> = spec
         .pieces
         .iter()
@@ -336,7 +385,10 @@ pub fn derive_conv1d_layout(
     if multiple > facts.max_threads_per_block {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    let threads = multiple * (base_threads / multiple).max(1);
+    let registers = thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1);
+    let threads = best_threads_for_vec(vec)
+        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?
+        .1;
     let block_channels = threads * vec;
     let mut starts = Vec::with_capacity(spec.pieces.len());
     let mut first_blocks = Vec::with_capacity(spec.pieces.len() + 1);
@@ -348,7 +400,6 @@ pub fn derive_conv1d_layout(
         blocks += piece.width.div_ceil(block_channels);
     }
     first_blocks.push(blocks);
-    let registers = thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1);
     let most = (facts.resident_threads / threads).max(1);
     let held = (u64::from(facts.block_registers) / (u64::from(threads) * registers)).min(u64::from(most));
     let resident = u32::try_from(held).map_err(|_| RecurrencePlanError::InvalidDimensions)?.max(1);
@@ -383,7 +434,18 @@ pub fn derive_conv1d_layout(
     let mut scratch = SmemStorage::new(4)?;
     scratch.tile(2, partials, 4)?;
     let smem_bytes = scratch.bytes();
-    Ok(ConvLayout { threads, vec, tokens, spans, blocks, streamed, starts, first_blocks, sums, smem_bytes })
+    let min_cta = if streamed {
+        1
+    } else {
+        let safe_regs = registers.saturating_add(24);
+        let by_regs = u64::from(facts.block_registers) / (u64::from(threads) * safe_regs);
+        let by_smem = u64::from(facts.smem_per_sm)
+            / u64::from(smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1));
+        u32::try_from(by_regs.min(by_smem).min(u64::from(resident)))
+            .unwrap_or(1)
+            .clamp(1, 4)
+    };
+    Ok(ConvLayout { threads, vec, tokens, spans, blocks, streamed, starts, first_blocks, sums, smem_bytes, min_cta })
 }
 
 fn lcm(a: u32, b: u32) -> Option<u32> {
@@ -1220,7 +1282,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         b32_extra.extend(window_words.concat());
         reg_decls.push(PtxRegDecl::Named { ty: PtxType::B32, names: b32_extra });
     }
-    finalize_planned_recurrence_kernel(Emitter::Conv1d, facts, planned, 1,
+    finalize_planned_recurrence_kernel(Emitter::Conv1d, facts, planned, layout.min_cta,
                                        (layout.smem_bytes != 0).then(|| "smem_conv".into()), reg_decls, body)
 }
 
@@ -2340,7 +2402,7 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     let mut b32_extra: Vec<String> = [DY_WORDS, NEXT_WORDS].concat().into_iter().map(String::from).collect();
     b32_extra.extend(window_words.concat());
     reg_decls.push(PtxRegDecl::Named { ty: PtxType::B32, names: b32_extra });
-    finalize_planned_recurrence_kernel(Emitter::Conv1dBackward, facts, planned, 1,
+    finalize_planned_recurrence_kernel(Emitter::Conv1dBackward, facts, planned, layout.min_cta,
                                        (layout.smem_bytes != 0).then(|| "smem_conv".into()), reg_decls, body)
 }
 

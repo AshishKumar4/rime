@@ -22,8 +22,12 @@ use rime_ptx::codegen::recurrence::chunk_fwd::{
     plan_recurrence_chunk_fwd_wu_with_facts, plan_recurrence_chunk_wu_bwd_with_facts,
 };
 use rime_ptx::codegen::recurrence::conv1d::{
-    ConvPiece, ConvScratch, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
-    plan_depthwise_conv1d_bwd_sums_with_facts,
+    ConvPiece, ConvScratch, conv1d_scratch, derive_conv1d_layout,
+    emit_depthwise_conv1d_bwd_sums_ptx_with_facts, plan_depthwise_conv1d_bwd_sums_with_facts,
+};
+use rime_ptx::codegen::recurrence::ring_step::{
+    ShortConvRingStepSpec, emit_short_conv_ring_step_ptx_with_facts,
+    plan_short_conv_ring_step_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
     CHUNK_TABLE_WORDS, ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
@@ -60,6 +64,7 @@ pub use crate::schema::{
     COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH, COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY, COMPOSITE_RECURRENCE_CHUNK_H,
     COMPOSITE_RECURRENCE_CHUNK_O, COMPOSITE_RECURRENCE_CHUNK_WU, COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
     COMPOSITE_RECURRENCE_STEP, COMPOSITE_RECURRENCE_STEP_POOL, COMPOSITE_RECURRENCE_STEP_STAGED,
+    COMPOSITE_SHORT_CONV_RING_STEP,
 };
 
 /// Returns whether `composite_name` belongs to the Stage 4 recurrence step/backward/conv1d family.
@@ -87,6 +92,8 @@ pub enum Stage4RecurrenceKind {
     ChunkFwdO,
     /// The chunked WY form's backward (`rime.recurrence_chunk_wu_bwd`).
     ChunkWuBwd,
+    /// Fused decode short-conv ring step (`rime.short_conv_ring_step`).
+    ShortConvRingStep,
 }
 
 impl Stage4RecurrenceKind {
@@ -94,7 +101,7 @@ impl Stage4RecurrenceKind {
         match self {
             Self::RecurrentStep => RecurrenceKernelKind::RecurrentStep,
             Self::RecurrentBackward => RecurrenceKernelKind::RecurrentBackward,
-            Self::DepthwiseConv1dFwd => RecurrenceKernelKind::DepthwiseConv1dFwd,
+            Self::DepthwiseConv1dFwd | Self::ShortConvRingStep => RecurrenceKernelKind::DepthwiseConv1dFwd,
             Self::DepthwiseConv1dBwd => RecurrenceKernelKind::DepthwiseConv1dBwd,
             Self::RecurrentStepPool => RecurrenceKernelKind::RecurrentStepPool,
             Self::ChunkBwdDqDh => RecurrenceKernelKind::ChunkBwdDqDh,
@@ -120,6 +127,7 @@ impl Stage4RecurrenceKind {
             Self::ChunkFwdH => COMPOSITE_RECURRENCE_CHUNK_H,
             Self::ChunkFwdO => COMPOSITE_RECURRENCE_CHUNK_O,
             Self::ChunkWuBwd => COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
+            Self::ShortConvRingStep => COMPOSITE_SHORT_CONV_RING_STEP,
         }
     }
 
@@ -148,7 +156,20 @@ wire_enum!(Stage4RecurrenceKind, "Stage4RecurrenceKind" => {
     9 => Stage4RecurrenceKind::ChunkFwdH,
     10 => Stage4RecurrenceKind::ChunkFwdO,
     11 => Stage4RecurrenceKind::ChunkWuBwd,
+    12 => Stage4RecurrenceKind::ShortConvRingStep,
 });
+
+/// Extra fields carried exclusively by `Stage4RecurrenceKind::ShortConvRingStep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingStepExtra {
+    pub slots: u32,
+    pub dynamic_heads: u32,
+    pub has_places: bool,
+    pub has_valid: bool,
+    pub scale_bits: u32,
+    pub taps_dtype: ReductionIoDType,
+    pub own_dtype: ReductionIoDType,
+}
 
 /// Extra fields carried exclusively by `Stage4RecurrenceKind::RecurrentStepStaged`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +349,8 @@ pub struct Stage4RecurrencePlan {
     pub staged: Option<StagedStepExtra>,
     /// A conv's pieces, masks and norm, None for one plain piece of every channel.
     pub conv: Option<ConvExtra>,
+    /// Fused decode short-conv ring step metadata (`ShortConvRingStep`).
+    pub ring_step: Option<RingStepExtra>,
 }
 
 /// Optional pre-scaled keywise (`PerKeyDim`) tapes carried across chunked recurrence stages.
@@ -466,6 +489,7 @@ impl Stage4RecurrencePlan {
             sm_count,
             staged: None,
             conv: None,
+            ring_step: None,
         }
     }
 
@@ -679,6 +703,22 @@ impl Stage4RecurrencePlan {
                     return Err("DepthwiseConv1d W=1 cannot carry state_in or state_out".into());
                 }
             }
+            Stage4RecurrenceKind::ShortConvRingStep => {
+                let Some(rs) = self.ring_step else {
+                    return Err("ShortConvRingStep plan missing ring_step metadata".into());
+                };
+                let scale = f32::from_bits(rs.scale_bits);
+                if self.conv_width < 2
+                    || self.conv_width > 8
+                    || rs.slots < self.conv_width
+                    || self.value_dim == 0
+                    || (rs.dynamic_heads > 0 && !self.value_dim.is_multiple_of(rs.dynamic_heads))
+                    || !scale.is_finite()
+                    || scale <= 0.0
+                {
+                    return Err("invalid ShortConvRingStep plan invariants".into());
+                }
+            }
         }
         Ok(())
     }
@@ -869,6 +909,25 @@ impl Stage4RecurrencePlan {
             | Stage4RecurrenceKind::ChunkFwdO
             | Stage4RecurrenceKind::ChunkWuBwd => Stage4RecurrenceSpec::ChunkFwd(self.kind, self.chunk_spec()),
             Stage4RecurrenceKind::DepthwiseConv1dFwd => Stage4RecurrenceSpec::Conv1dFwd(self.conv_spec()),
+            Stage4RecurrenceKind::ShortConvRingStep => {
+                let rs = self.ring_step.ok_or_else(|| {
+                    EmitError::Internal("ShortConvRingStep plan missing ring_step metadata".into())
+                })?;
+                Stage4RecurrenceSpec::ShortConvRing(ShortConvRingStepSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    taps_dtype: rs.taps_dtype,
+                    own_dtype: rs.own_dtype,
+                    kernel_size: self.conv_width,
+                    slots: rs.slots,
+                    channels: self.value_dim,
+                    dynamic_heads: rs.dynamic_heads,
+                    has_places: rs.has_places,
+                    has_valid: rs.has_valid,
+                    scale_bits: rs.scale_bits,
+                    uses_pdl: self.uses_pdl,
+                })
+            }
             Stage4RecurrenceKind::DepthwiseConv1dBwd => {
                 return Err(EmitError::Internal("a conv backward is two launches (`plan_conv_backward`)".into()));
             }
@@ -896,6 +955,7 @@ impl Stage4RecurrencePlan {
                 _ => plan_recurrence_chunk_fwd_wu_with_facts(s, facts),
             },
             Stage4RecurrenceSpec::Conv1dFwd(s) => plan_depthwise_conv1d_fwd_with_facts(s, facts),
+            Stage4RecurrenceSpec::ShortConvRing(s) => plan_short_conv_ring_step_with_facts(s, facts),
         };
         res.map_err(|reason| EmitError::Plan(format!("{reason:?}")))
     }
@@ -922,6 +982,7 @@ impl Stage4RecurrencePlan {
                 _ => emit_recurrence_chunk_fwd_wu_ptx_with_facts(s, facts),
             },
             Stage4RecurrenceSpec::Conv1dFwd(s) => emit_depthwise_conv1d_fwd_ptx_with_facts(s, facts),
+            Stage4RecurrenceSpec::ShortConvRing(s) => emit_short_conv_ring_step_ptx_with_facts(s, facts),
         };
         res.map_err(emit_reason)
     }
@@ -1021,6 +1082,16 @@ impl Stage4RecurrencePlan {
                 write_wire(&mut out, &st.out_dtype)?;
                 st.encode_gates(&mut out);
             }
+        } else if matches!(self.kind, Stage4RecurrenceKind::ShortConvRingStep) {
+            let rs = self.ring_step.ok_or_else(|| {
+                XlaError::Wire("ShortConvRingStep missing ring_step metadata".into())
+            })?;
+            write_wire(&mut out, &rs.slots)?;
+            write_wire(&mut out, &rs.dynamic_heads)?;
+            out.push(pack_flags_u8(&[rs.has_places, rs.has_valid]));
+            write_wire(&mut out, &rs.scale_bits)?;
+            write_wire(&mut out, &rs.taps_dtype)?;
+            write_wire(&mut out, &rs.own_dtype)?;
         } else if let Some(conv) = &self.conv {
             // A conv's options, a trailer where it has any (a plain conv's plan ends as before): its taps' and
             // bias's dtypes after its eps where either is not fp32 (bit 2).
@@ -1226,6 +1297,22 @@ impl Stage4RecurrencePlan {
                 norm_rounded: (options & 8) != 0,
                 gates,
             });
+        } else if matches!(kind, Stage4RecurrenceKind::ShortConvRingStep) {
+            let slots = cur.read_u32()?;
+            let dynamic_heads = cur.read_u32()?;
+            let flags = cur.read_flags_u8(2, "ShortConvRingStep option")?;
+            let scale_bits = cur.read_u32()?;
+            let taps_dtype = cur.read_wire()?;
+            let own_dtype = cur.read_wire()?;
+            plan.ring_step = Some(RingStepExtra {
+                slots,
+                dynamic_heads,
+                has_places: (flags & 1) != 0,
+                has_valid: (flags & 2) != 0,
+                scale_bits,
+                taps_dtype,
+                own_dtype,
+            });
         } else if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1346,6 +1433,7 @@ fn build_recurrence_plan(
         COMPOSITE_RECURRENCE_CHUNK_WU_BWD => Stage4RecurrenceKind::ChunkWuBwd,
         COMPOSITE_DEPTHWISE_CONV1D_FWD => Stage4RecurrenceKind::DepthwiseConv1dFwd,
         COMPOSITE_DEPTHWISE_CONV1D_BWD => Stage4RecurrenceKind::DepthwiseConv1dBwd,
+        COMPOSITE_SHORT_CONV_RING_STEP => Stage4RecurrenceKind::ShortConvRingStep,
         other => {
             return Ok(Err(format!(
                 "unsupported Stage 4 recurrence composite {other:?}"
@@ -2085,6 +2173,75 @@ fn build_recurrence_plan(
             }
             plan
         }
+        Stage4RecurrenceKind::ShortConvRingStep => {
+            if req.operands.len() < 5
+                || req.operands[0].dims.len() != 3
+                || req.operands[1].dims.len() != 4
+                || req.operands[2].dims.len() != 2
+                || req.operands[3].dims.len() != 1
+                || req.operands[4].dims.len() != 1
+            {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: "rime.short_conv_ring_step requires x[B,S,D], ring[L,B,slots,D], taps[D,K], before[B], layer[1]".into(),
+                });
+            }
+            let has_places = attrs.take_bool("has_places", false)?;
+            let has_valid = attrs.take_bool("has_valid", false)?;
+            let has_own = attrs.take_bool("has_own", false)?;
+            let dynamic_heads = attrs.take_u32("dynamic_heads", 0)?;
+            let scale = attrs.take_req_f32("scale")?;
+            if let Err(reason) = attrs.ensure_empty() {
+                return Ok(Err(reason));
+            }
+            if has_own != (dynamic_heads > 0) {
+                return Ok(Err("rime.short_conv_ring_step has_own must match dynamic_heads > 0".into()));
+            }
+            let expected_ops = 5 + usize::from(has_places) + usize::from(has_valid) + usize::from(has_own);
+            if req.operands.len() != expected_ops {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: format!("rime.short_conv_ring_step expected {expected_ops} operands, got {}", req.operands.len()),
+                });
+            }
+            let (Ok(batch), Ok(seq_len), Ok(channels), Ok(slots), Ok(kernel_size)) = (
+                positive_u32_dim(req.operands[0].dims[0], "batch"),
+                positive_u32_dim(req.operands[0].dims[1], "seq_len"),
+                positive_u32_dim(req.operands[0].dims[2], "channels"),
+                positive_u32_dim(req.operands[1].dims[2], "slots"),
+                positive_u32_dim(req.operands[2].dims[1], "kernel_size"),
+            ) else {
+                return Ok(Err("rime.short_conv_ring_step dimensions invalid".into()));
+            };
+            let Some(taps_dtype) = wire_dtype_to_io_dtype(req.operands[2].dtype) else {
+                return Ok(Err("rime.short_conv_ring_step unsupported taps dtype".into()));
+            };
+            let own_idx = 5 + usize::from(has_places) + usize::from(has_valid);
+            let own_dtype = if has_own {
+                let Some(dt) = req.operands.get(own_idx).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) else {
+                    return Ok(Err("rime.short_conv_ring_step unsupported own dtype".into()));
+                };
+                dt
+            } else {
+                io_dtype
+            };
+            Stage4RecurrencePlan {
+                conv_width: kernel_size,
+                ring_step: Some(RingStepExtra {
+                    slots,
+                    dynamic_heads,
+                    has_places,
+                    has_valid,
+                    scale_bits: scale.to_bits(),
+                    taps_dtype,
+                    own_dtype,
+                }),
+                ..Stage4RecurrencePlan::base(
+                    target_sm, kind, io_dtype, [batch, seq_len, 1, 1, channels],
+                    accurate, uses_pdl, req.target,
+                )
+            }
+        }
     };
     if let Err(reason) = plan.validate_self() {
         return Ok(Err(reason));
@@ -2102,6 +2259,7 @@ enum Stage4RecurrenceSpec {
     /// A delta rule's chunked forward launch or its WY form's backward, by its kind.
     ChunkFwd(Stage4RecurrenceKind, ChunkRecurrenceBwdSpec),
     Conv1dFwd(DepthwiseConv1dSpec),
+    ShortConvRing(ShortConvRingStepSpec),
 }
 
 /// Plans one Stage 4 recurrence step, reverse backward, or causal depthwise conv1d composite

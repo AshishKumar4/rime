@@ -237,12 +237,10 @@ pub(super) fn emit_query_exponent(
 
 /// Byte offsets inside the 1 KiB `PerHead` `g_off` SMEM region when `step_exponents == true`:
 /// `[0..256)` raw base-2 steps `s[0..64]`, `[256..512)` inclusive prefix sums `P[0..64]` (`total`
-/// at `STEP_TOTAL_OFF = 508`), `[512..768)` exclusive reverse suffix sums `S[0..64]`, `[768..776)`
-/// scan carry scratch.
+/// at `STEP_TOTAL_OFF = 508`), `[512..768)` exclusive reverse suffix sums `S[0..64]`.
 pub(super) const STEP_PREFIX_OFF: u32 = CHUNK * 4;
 pub(super) const STEP_TOTAL_OFF: u32 = STEP_PREFIX_OFF + (CHUNK - 1) * 4;
 pub(super) const STEP_SUFFIX_OFF: u32 = CHUNK * 8;
-const STEP_CARRY_OFF: u32 = CHUNK * 12;
 
 /// Reads a single head-wide query exponent for `row` under `spec.readout`, pulling from the
 /// scanned prefix table (`%r_g_addr + STEP_PREFIX_OFF`) when `spec.step_exponents` is enabled.
@@ -268,7 +266,8 @@ pub(super) fn emit_head_query_exponent(
 
 /// Zeroes mid-chunk document-start steps (`r > 0`) and computes the requested 64-element prefix
 /// (`P` at `+STEP_PREFIX_OFF`, `total` at `+STEP_TOTAL_OFF`) and/or suffix (`S` at `+STEP_SUFFIX_OFF`)
-/// tables inside the 1 KiB `%r_g_addr` region from the base-2 steps `s[0..64]` at `%r_g_addr + 0`.
+/// tables inside the 1 KiB `%r_g_addr` region from the base-2 steps `s[0..64]` at `%r_g_addr + 0`
+/// using warp 0 in registers with a single CTA `bar.sync 0`.
 pub(super) fn emit_prepare_step_exponents(
     body: &mut Vec<String>,
     spec: ChunkRecurrenceBwdSpec,
@@ -278,38 +277,41 @@ pub(super) fn emit_prepare_step_exponents(
     if !spec.step_exponents {
         return;
     }
-    if documents_within(spec) {
-        super::heads::emit_zero_mid_chunk_resets(body, "%r_g_addr");
-        body.push("bar.sync 0;".into());
-    }
+    let done_lbl = format!("L_PSE_DONE_{}", body.len());
+    body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
+    body.push(format!("@!%p_in bra {done_lbl};"));
+    super::lanes::emit_warp_load_steps_64_f32(
+        body,
+        ("%r_g_addr", 0),
+        documents_within(spec),
+        "%f_dg",
+        "%f_old",
+    );
     if need_prefix {
-        super::lanes::emit_scan_64_f32(
+        super::lanes::emit_warp_scan_64_f32(
             body,
             super::lanes::ScanDir::ForwardIncl,
-            ("%r_g_addr", 0),
-            ("%r_g_addr", STEP_CARRY_OFF),
             "%f_dg",
+            "%f_old",
+            "%f_gi",
         );
-        body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
-        body.push("shl.b32 %r_soff, %r_tid, 2;".into());
-        body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-        body.push(format!("@%p_in st.shared.f32 [%r_saddr + {STEP_PREFIX_OFF}], %f_dg;"));
+        body.push(format!("st.shared.f32 [%r_saddr + {STEP_PREFIX_OFF}], %f_dg;"));
+        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_old;", STEP_PREFIX_OFF + 128));
     }
     if need_suffix {
         if need_prefix {
-            body.push("bar.sync 0;".into());
+            body.push("ld.shared.f32 %f_dg, [%r_saddr];".into());
+            body.push("ld.shared.f32 %f_old, [%r_saddr + 128];".into());
         }
-        super::lanes::emit_scan_64_f32(
+        super::lanes::emit_warp_scan_64_f32(
             body,
             super::lanes::ScanDir::ReverseExcl,
-            ("%r_g_addr", 0),
-            ("%r_g_addr", STEP_CARRY_OFF + 4),
             "%f_dg",
+            "%f_old",
+            "%f_gi",
         );
-        body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
-        body.push("shl.b32 %r_soff, %r_tid, 2;".into());
-        body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-        body.push(format!("@%p_in st.shared.f32 [%r_saddr + {STEP_SUFFIX_OFF}], %f_dg;"));
+        body.push(format!("st.shared.f32 [%r_saddr + {STEP_SUFFIX_OFF}], %f_dg;"));
+        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_old;", STEP_SUFFIX_OFF + 128));
         if !need_prefix {
             // `total = s[0] + S[0]`, stored at `STEP_TOTAL_OFF` so `Carry::publish` reads one slot.
             body.push("@%p_t0 ld.shared.f32 %f_old, [%r_g_addr];".into());
@@ -317,6 +319,7 @@ pub(super) fn emit_prepare_step_exponents(
             body.push(format!("@%p_t0 st.shared.f32 [%r_g_addr + {STEP_TOTAL_OFF}], %f_dg;"));
         }
     }
+    body.push(format!("{done_lbl}:"));
     body.push("bar.sync 0;".into());
 }
 
@@ -726,6 +729,17 @@ pub(super) const fn chunk_uses_core_matrix(
     let eb = chunk_elem_bytes(spec.req.dtype);
     (matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2)
         || uses_chunk_tma(family, spec)
+}
+
+/// Whether `spec`'s chunked contractions issue Hopper asynchronous-proxy `wgmma` instructions
+/// (16-bit BF16/F16 on `HopperWgmmaTma`, excluding TF32/F32 synchronous `mma.sync` / scalar FMA).
+pub(super) const fn chunk_uses_async_mma(
+    family: NvidiaIsaFamily,
+    spec: ChunkRecurrenceBwdSpec,
+) -> bool {
+    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && chunk_elem_bytes(spec.req.dtype) == 2
+        && spec.uses_tensor_cores()
 }
 
 /// A 64-byte-aligned 128-byte tensor-map `.param` declaration for 4D TMA operands.
@@ -1463,6 +1477,20 @@ pub(super) fn emit_ring_scalar_row(
     } else {
         body.push(format!("add.u32 %r_load_dst, %r_sbase, {stage_off};"));
     }
+    emit_ring_scalar_row_dst(body, c, src, stride_bytes, tag, suffix, step_scale, async_copy);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ring_scalar_row_dst(
+    body: &mut Vec<String>,
+    c: u32,
+    src: &str,
+    stride_bytes: u64,
+    tag: &str,
+    suffix: &str,
+    step_scale: bool,
+    async_copy: bool,
+) {
     body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
     body.push(format!("@!%p_in bra L_{tag}_{suffix};"));
     body.push("shl.b32 %r_idx, %r_tid, 2;".into());
@@ -2382,12 +2410,13 @@ fn emit_gated_adjoint(
     prep_done: bool,
 ) {
     let matrix = carry.core_matrix;
+    let async_mma = chunk_uses_async_mma(carry.family, spec);
     let documents = documents_within(spec);
     let on_output = 2 * carry.values <= CHUNK;
     if split_tiles && on_output {
         if !prep_done {
             emit_gated_adjoint_split_prep(body, carry, spec, scale);
-            if matrix {
+            if async_mma {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
@@ -2448,7 +2477,7 @@ fn emit_gated_adjoint(
                 }
                 body.push("st.shared.v4.b32 [%r_saddr], {%r_pk0,%r_pk1,%r_pk2,%r_pk3};".into());
             }
-            if matrix {
+            if async_mma {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
@@ -2652,6 +2681,7 @@ pub(super) struct DqDhExtra {
     staged_w: bool,
     staged_s: bool,
     split_tiles: Option<(u32, u32)>,
+    g_in_header: bool,
     v_fastest: bool,
     striped: bool,
 }
@@ -2745,21 +2775,78 @@ pub(super) fn derive_dq_dh_layout(
             plan.smem_bytes = layout.total_bytes;
         }
     }
+    // Compact unused header / per-head `g` padding once so TF32 starts at byte 0 (`Q` at byte 256
+    // for 256 B `PerHead` `g`, preserving 2 CTAs/SM on tight `sm_89` shapes with zero idle gap)
+    // and 16-bit packs 1–2 stages of `PerHead` `g` at `[256 + 256*s ..]` inside the 1024 B header
+    // (fitting 2-stage `bv=32` in `115,712 B` == 2 CTAs/SM on B300/B200/H100).
+    let compact_per_head_g = !terminal_g
+        && !striped
+        && matches!(req.decay, DecayKind::PerHead)
+        && spec.is_none_or(|s| !s.step_exponents)
+        && layout.do_off != layout.w_off
+        && layout.q_off == layout.g_off + 1024;
+    let is_tf32 = matches!(req.dtype, MmaDType::Tf32);
+    let header_drop = if is_tf32 && layout.g_off == 1024 { 1024 } else { 0 };
+    let g_in_header = !is_tf32
+        && compact_per_head_g
+        && plan.stages <= 2
+        && {
+            let saved = 1024 * plan.stages;
+            let new_smem = plan.smem_bytes.saturating_sub(saved);
+            let old_res = facts.smem_per_sm
+                / plan.smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
+            let new_res = facts.smem_per_sm
+                / new_smem.saturating_add(facts.reserved_smem_per_cta).max(1);
+            plan.smem_bytes > facts.max_smem_bytes || new_res > old_res
+        };
+    let per_stage_drop = if g_in_header {
+        1024
+    } else if is_tf32 && header_drop > 0 && compact_per_head_g {
+        768
+    } else {
+        0
+    };
+    let tail_drop = header_drop + per_stage_drop;
+    if header_drop > 0 {
+        layout.g_off -= header_drop;
+    }
+    if tail_drop > 0 {
+        layout.q_off -= tail_drop;
+        layout.k_off -= tail_drop;
+        layout.do_off -= tail_drop;
+        layout.w_off -= tail_drop;
+        layout.s_off -= tail_drop;
+        layout.dh_f32_off -= tail_drop;
+        layout.dh_16_off -= tail_drop;
+        layout.total_bytes -= tail_drop;
+        plan.smem_bytes -= header_drop + per_stage_drop * plan.stages;
+    }
     // Head-wide BF16 split query (`split_head_gate`): allocate dedicated `do_hi`/`do_lo` tiles once
-    // outside the ring when `2 * bv <= C` so original `dO` stays untouched and Pass 2 + 2 barriers disappear.
+    // outside the ring when `2 * bv <= C` and doing so does not increase CTA waves (preserving
+    // 2 CTAs/SM occupancy whenever `blocks` exceeds one SM-wave).
     let mut split_tiles = None;
     if split_head_gate && !striped && 2 * bv <= c {
         let do_bytes = align_up(c * bv * 2, 1024);
-        if plan.smem_bytes + 2 * do_bytes <= facts.max_smem_bytes {
+        let new_smem = plan.smem_bytes + 2 * do_bytes;
+        let blocks = u64::from(req.batch) * u64::from(req.num_heads) * u64::from(req.value_dim / bv);
+        let waves_ok = new_smem <= facts.max_smem_bytes
+            && matches!(
+                (
+                    super::state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, (req.key_dim, bv, 32)),
+                    super::state_grid(facts, plan.threads_per_block, new_smem, plan.tmem_columns, blocks, (req.key_dim, bv, 32)),
+                ),
+                (Some(old_grid), Some(new_grid)) if new_grid.waves <= old_grid.waves
+            );
+        if waves_ok {
             let hi_off = layout.total_bytes;
             let lo_off = hi_off + do_bytes;
             layout.total_bytes += 2 * do_bytes;
-            plan.smem_bytes += 2 * do_bytes;
+            plan.smem_bytes = new_smem;
             split_tiles = Some((hi_off, lo_off));
         }
     }
     let v_fastest = ChunkRecurrenceBwdSpec::dq_dh_v_fastest_req(req);
-    Ok((layout, DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped }))
+    Ok((layout, DqDhExtra { staged_w, staged_s, split_tiles, g_in_header, v_fastest, striped }))
 }
 
 /// Selects the optimal `ChunkBwdDqDh` value block and layout using the exact promoted SMEM footprint
@@ -2792,7 +2879,7 @@ pub(super) fn select_dq_dh_tile(
                 let bv = plan.value_block;
                 let blocks = heads * u64::from(req.value_dim / bv);
                 let grid = super::state_grid(
-                    facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv,
+                    facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, (req.key_dim, bv, 32),
                 )?;
                 Some((grid.work, plan, layout, extra))
             })
@@ -2841,10 +2928,10 @@ fn plan_chunk_bwd_dq_dh_internal(
     let bv = plan.value_block;
     let threads = plan.threads_per_block; // 128
     let smem_bytes = plan.smem_bytes;
-    let DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped } = extra;
+    let DqDhExtra { staged_w, staged_s, split_tiles, g_in_header, v_fastest, striped } = extra;
 
     let spec_key = format!(
-        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -2853,6 +2940,10 @@ fn plan_chunk_bwd_dq_dh_internal(
         dv,
         bv,
         if striped { "_sk" } else { "" },
+        if layout.g_off == 0 { "_nh" } else { "" },
+        if !g_in_header && layout.q_off == layout.g_off + 256 { "_cg" } else { "" },
+        if g_in_header { "_gh" } else { "" },
+        if split_tiles.is_some() { "_st" } else { "" },
         table_tag(spec),
         spec.readout.tag(),
         spec.tape_tag(),
@@ -2975,7 +3066,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         (bv.min(64), plan.stages, smem_bytes, plan.tmem_columns, threads, uses_tma),
         (kernel_name, params, formal_abi),
     )?;
-    Ok((planned, layout, DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped }))
+    Ok((planned, layout, DqDhExtra { staged_w, staged_s, split_tiles, g_in_header, v_fastest, striped }))
 }
 
 pub(super) fn finalize_chunk_plan(
@@ -3052,6 +3143,8 @@ pub fn emit_scaled_query_adjoint(
     let (hv, hk) = (req.num_heads, spec.key_heads());
     let (eb, eb_shift, mut core_matrix) = chunk_layout_elem(family, spec);
     let striped_dk = extra.striped;
+    let g_in_header = extra.g_in_header;
+    let async_mma = chunk_uses_async_mma(family, spec);
     let uses_tma = !striped_dk && uses_chunk_tma(family, spec);
     if striped_dk && family != NvidiaIsaFamily::HopperWgmmaTma {
         core_matrix = false;
@@ -3259,9 +3352,18 @@ pub fn emit_scaled_query_adjoint(
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
         reversed(body, step, "%r_load");
         let load_per_head_g = |body: &mut Vec<String>, async_copy: bool| {
-            emit_ring_scalar_row(
-                body, c, "%rd_g", 0, token_stride(hv, 1) * 4, "GPH", suffix, spec.step_exponents, async_copy,
-            );
+            if g_in_header {
+                body.push("shl.b32 %r_load_dst, %r_stage, 8;".into());
+                body.push("add.u32 %r_load_dst, %r_load_dst, 256;".into());
+                body.push("add.u32 %r_load_dst, %r_smem_base, %r_load_dst;".into());
+                emit_ring_scalar_row_dst(
+                    body, c, "%rd_g", token_stride(hv, 1) * 4, "GPH", suffix, spec.step_exponents, async_copy,
+                );
+            } else {
+                emit_ring_scalar_row(
+                    body, c, "%rd_g", 0, token_stride(hv, 1) * 4, "GPH", suffix, spec.step_exponents, async_copy,
+                );
+            }
         };
         let scalar_g = matches!(req.decay, DecayKind::PerHead) || terminal_g;
         if uses_tma {
@@ -3387,7 +3489,13 @@ pub fn emit_scaled_query_adjoint(
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_tmp;".into());
     };
     let step = |body: &mut Vec<String>| {
-        body.push("mov.u32 %r_g_addr, %r_sbase;".into());
+        if g_in_header {
+            body.push("shl.b32 %r_g_addr, %r_stage, 8;".into());
+            body.push("add.u32 %r_g_addr, %r_g_addr, 256;".into());
+            body.push("add.u32 %r_g_addr, %r_smem_base, %r_g_addr;".into());
+        } else {
+            body.push("mov.u32 %r_g_addr, %r_sbase;".into());
+        }
         body.push(format!(
             "add.u32 %r_do_addr, %r_sbase, {};",
             if late_do { 0 } else { layout.do_off - layout.g_off }
@@ -3489,7 +3597,7 @@ pub fn emit_scaled_query_adjoint(
                 body, staged, "%rd_load_src", dest, (c, "%r_valid"), columns,
                 token_stride(heads_cnt, width), core_matrix, threads, tag,
             );
-            if core_matrix {
+            if async_mma {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
@@ -3543,7 +3651,7 @@ pub fn emit_scaled_query_adjoint(
                     }
                 }
             }
-            if is_last && core_matrix && req.delta_rule {
+            if is_last && async_mma && req.delta_rule {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
@@ -3563,7 +3671,7 @@ pub fn emit_scaled_query_adjoint(
                     }
                 }
             }
-            if core_matrix {
+            if async_mma {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
@@ -3664,7 +3772,7 @@ pub fn emit_scaled_query_adjoint(
                 emit_gated_adjoint_split_prep(body, &carry, spec, query_scale);
             }
             // From here `dH` accumulates and decays scale `K_c` and `Q_c` in place.
-            if core_matrix {
+            if async_mma {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
@@ -3747,7 +3855,7 @@ pub fn emit_scaled_query_adjoint(
                         }
                     });
                 }
-                if core_matrix {
+                if async_mma {
                     body.push("fence.proxy.async.shared::cta;".into());
                 }
                 body.push("bar.sync 0;".into());
@@ -4852,8 +4960,9 @@ fn emit_step_decay_intra(
         false, false,
     );
     if raw_f32 && dk < width {
+        let async_mma = chunk_uses_async_mma(family, spec);
         let publish = |body: &mut Vec<String>| {
-            if core_matrix {
+            if async_mma {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
@@ -5082,13 +5191,29 @@ fn emit_step_decay_finish(
     body.push("@%p_t0 st.shared.f32 [%r_dq_addr + 520], %f_dtotal;".into());
     body.push("bar.sync 0;".into());
 
-    super::lanes::emit_scan_64_f32(
-        body, super::lanes::ScanDir::ForwardExcl, ("%r_dq_addr", 256), ("%r_dq_addr", 512), "%f_qv",
-    );
     let rev_dir = if before { super::lanes::ScanDir::ReverseExcl } else { super::lanes::ScanDir::ReverseIncl };
-    super::lanes::emit_scan_64_f32(
-        body, rev_dir, ("%r_dq_addr", 0), ("%r_dq_addr", 516), "%f_kv",
-    );
+    body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
+    body.push("@!%p_in bra L_SD_SCAN_DONE;".into());
+    body.push("shl.b32 %r_soff, %r_lane, 2;".into());
+    body.push("add.u32 %r_saddr, %r_dq_addr, %r_soff;".into());
+    body.push("ld.shared.f32 %f_qv, [%r_saddr + 256];".into());
+    body.push("ld.shared.f32 %f_kv, [%r_saddr + 384];".into());
+    super::lanes::emit_warp_scan_64_f32(body, super::lanes::ScanDir::ForwardExcl, "%f_qv", "%f_kv", "%f_sum");
+    body.push("st.shared.f32 [%r_saddr + 256], %f_qv;".into());
+    body.push("st.shared.f32 [%r_saddr + 384], %f_kv;".into());
+    body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
+    body.push("ld.shared.f32 %f_gj, [%r_saddr + 128];".into());
+    super::lanes::emit_warp_scan_64_f32(body, rev_dir, "%f_gi", "%f_gj", "%f_sum");
+    body.push("st.shared.f32 [%r_saddr], %f_gi;".into());
+    body.push("st.shared.f32 [%r_saddr + 128], %f_gj;".into());
+    body.push("L_SD_SCAN_DONE:".into());
+    body.push("bar.sync 0;".into());
+
+    body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
+    body.push("mov.f32 %f_kv, 0f00000000; mov.f32 %f_qv, 0f00000000;".into());
+    body.push("shl.b32 %r_soff, %r_tid, 2; add.u32 %r_saddr, %r_dq_addr, %r_soff;".into());
+    body.push("@%p_in ld.shared.f32 %f_kv, [%r_saddr];".into());
+    body.push("@%p_in ld.shared.f32 %f_qv, [%r_saddr + 256];".into());
     body.push("ld.shared.f32 %f_gend, [%r_dq_addr + 520];".into());
     body.push("add.f32 %f_kv, %f_kv, %f_gend;".into());
     body.push("add.f32 %f_qv, %f_qv, %f_dintra;".into());
@@ -5399,8 +5524,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
 
     // Operands turn over one at a time: dV and H, dO and H, dO and V,
     // V and dH. Keep V in place for the last two contractions.
+    let async_mma = chunk_uses_async_mma(family, spec);
     let publish = |body: &mut Vec<String>| {
-        if core_matrix {
+        if async_mma {
             body.push("fence.proxy.async.shared::cta;".into());
         }
         body.push("bar.sync 0;".into());

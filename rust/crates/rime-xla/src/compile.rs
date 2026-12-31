@@ -311,7 +311,8 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             | Stage4RecurrenceKind::DepthwiseConv1dFwd
             | Stage4RecurrenceKind::DepthwiseConv1dBwd
             | Stage4RecurrenceKind::RecurrentStepPool
-            | Stage4RecurrenceKind::RecurrentStepStaged => "f32",
+            | Stage4RecurrenceKind::RecurrentStepStaged
+            | Stage4RecurrenceKind::ShortConvRingStep => "f32",
         };
         Some(PlanDescription {
             family: "recurrence",
