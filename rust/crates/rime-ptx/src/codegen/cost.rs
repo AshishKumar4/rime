@@ -4111,6 +4111,11 @@ fn product_price_slices<E>(
         let launch = spec.launch_seconds().unwrap_or(pinned_gap);
         let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
+        let step_launch = spec
+            .fixed_seconds()
+            .and_then(|_| spec.step_seconds())
+            .unwrap_or(fixed)
+            .max(launch);
         let family = plan.exec_family();
         let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
         let tile_ctas = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
@@ -4187,7 +4192,7 @@ fn product_price_slices<E>(
                 }
                 _ => updates / rate,
             };
-            auxiliary += fixed.max(launch) + handoff + finish_read + (output + extra) / rate;
+            auxiliary += step_launch + handoff + finish_read + (output + extra) / rate;
         } else {
             let bw_drain = blackwell_drain_kind(&product, plan, family, drain);
             let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
@@ -4316,12 +4321,7 @@ fn product_price_slices<E>(
                 chain.fence_bytes += extra_fence_bytes * drain_share;
             }
             if !product.accumulate {
-                let zero = spec
-                    .fixed_seconds()
-                    .and_then(|_| spec.step_seconds())
-                    .unwrap_or(fixed)
-                    .max(launch);
-                auxiliary += zero + handoff + scratch / rate;
+                auxiliary += step_launch + handoff + scratch / rate;
             }
             if pair {
                 auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
@@ -4857,9 +4857,12 @@ fn rank_dense_gemm_tiles_pass(
     let wo_prefer_n64 = req.scale_mode.is_weight_only()
         && req.requested_tile_n == 0
         && (req.n >= 64 || req.epilogue.is_gated_packed());
-    // On clean unhooked/unscaled/ungated dense Blackwell products with wide 64-aligned N,
+    // On clean unhooked/unscaled/ungated dense Hopper/Blackwell products with wide 64-aligned N,
     // search 64-col tiles in pass 1 while preserving skipped 8-col tiles in pass 2.
-    let clean_dense_n64 = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let clean_dense_n64 = matches!(
+        facts.family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+    )
         && matches!(req.kind, GemmKernelKind::Dense)
         && req.requested_tile_n == 0
         && reads.a.is_none()
@@ -5210,7 +5213,13 @@ fn rank_dense_gemm_tiles_pass(
                     has_part_rows = true;
                 }
             }
-            (ms, 8, 256, 256 * 256, 8)
+            let n_step = if !part_rows_only && clean_dense_n64 {
+                has_part_rows = true;
+                64
+            } else {
+                8
+            };
+            (ms, n_step, 256, 256 * 256, 8)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             let dense_wg2 = ampere_dense_clean;
