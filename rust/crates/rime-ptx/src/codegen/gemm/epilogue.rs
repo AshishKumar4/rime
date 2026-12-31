@@ -3141,15 +3141,37 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
 pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    (m_atoms, n_atoms, k_subtiles, dbl_a): (u32, u32, u32, bool),
-    mut load_a: FLoadA,
-    mut load_b_x4: FLoadB,
+    dims: (u32, u32, u32, bool),
+    load_a: FLoadA,
+    load_b_x4: FLoadB,
 ) where
     FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
     FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 4]),
 {
+    emit_mma_sync_dbl_k_subtiles_x4_with_step(body, dtype, dims, load_a, load_b_x4, |_, _| {});
+}
+
+/// Like [`emit_mma_sync_dbl_k_subtiles_x4`], invoking `on_step(body, step)` for every
+/// `step in 0..(k_subtiles * (n_atoms / 2))`: `step = 0` runs after the first A `ldmatrix` and
+/// before the first B `ldmatrix` (so zero B words of the current stage are consumed when the first
+/// interleaved `cp.async.cg` opens its batch), and `step = ks * n_pairs + p + 1` runs after each
+/// HMMA pair except the final one so every `cp.async.cg` is followed by Tensor Core compute before
+/// `cp.async.commit_group`.
+pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4_with_step<FLoadA, FLoadB, FStep>(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (m_atoms, n_atoms, k_subtiles, dbl_a): (u32, u32, u32, bool),
+    mut load_a: FLoadA,
+    mut load_b_x4: FLoadB,
+    mut on_step: FStep,
+) where
+    FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
+    FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 4]),
+    FStep: FnMut(&mut Vec<String>, u32),
+{
     debug_assert!(n_atoms >= 2 && n_atoms.is_multiple_of(2));
     let n_pairs = n_atoms / 2;
+    let total_steps = k_subtiles * n_pairs;
     if dbl_a {
         for mi in 0..m_atoms {
             load_a(body, 0, mi, mi);
@@ -3161,6 +3183,9 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
             for mi in 0..m_atoms {
                 load_a(body, ks, mi, mi);
             }
+        }
+        if ks == 0 {
+            on_step(body, 0);
         }
         load_b_x4(body, ks, 0, mma_sync_fb_quad(0));
         for p in 0..n_pairs {
@@ -3180,6 +3205,10 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
             }
             for mi in 0..m_atoms {
                 emit_mma_sync_quad(body, dtype, "%f", (mi * n_atoms + ni1) * 4, a_base + mi, [fb[1], fb[3]], false);
+            }
+            let next_step = ks * n_pairs + p + 1;
+            if next_step < total_steps {
+                on_step(body, next_step);
             }
         }
     }

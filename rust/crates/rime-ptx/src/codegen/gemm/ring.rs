@@ -157,6 +157,90 @@ pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
 /// Scratch registers used beyond `(%r_stage, %r_par, %r_pstage, %r_kidx, %r_sbase)`: `%r_pk`, `%r_psbase`,
 /// `%p_pref`, `%p_kdone`, `%p_wrap`. `emit_issue_stage` is given the step, the slot's base, the barrier register
 /// (`%r_pbar`, which a `cp.async` ring never sets) and its tag.
+fn emit_ring_wrap_inc(body: &mut Vec<String>, reg: &str, stages: u32) {
+    body.extend([
+        format!("add.u32 {reg}, {reg}, 1;"),
+        format!("setp.eq.u32 %p_wrap, {reg}, {stages};"),
+        format!("@%p_wrap mov.u32 {reg}, 0;"),
+    ]);
+}
+
+fn emit_single_loop_ring_init(body: &mut Vec<String>, kt_reg: &str, tag: &str, prefill: u32) {
+    body.extend([
+        "mov.u32 %r_stage, 0;".into(),
+        "mov.u32 %r_pstage, 0;".into(),
+        "mov.u32 %r_pk, 0;".into(),
+        "mov.u32 %r_kidx, 0;".into(),
+        format!("setp.eq.u32 %p_kdone, {kt_reg}, 0;"),
+        format!("@%p_kdone bra L_K_DONE_{tag};"),
+        format!("L_K_LOOP_{tag}:"),
+        format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"),
+    ]);
+}
+
+/// Single-loop `S - 1` overlapped Ampere `cp.async` ring where steady-state `cp.async.cg` issues
+/// are interleaved inside `emit_compute_interleaved` while keeping one `cp.async.commit_group` and
+/// one loop back-edge (`stages >= 3 && refills`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_pipelined_mma_sync_k_loop_interleaved<FWarm, FPrep, FCompute>(
+    body: &mut Vec<String>,
+    stages: u32,
+    stage_stride: u32,
+    kt_reg: &str,
+    tag: &str,
+    mut emit_warm_stage: FWarm,
+    mut emit_steady_prep: FPrep,
+    mut emit_compute_interleaved: FCompute,
+) -> RingSkeleton
+where
+    FWarm: FnMut(&mut Vec<String>, &str, &str, &str),
+    FPrep: FnMut(&mut Vec<String>, &str, &str, &str),
+    FCompute: FnMut(&mut Vec<String>, &str, &str),
+{
+    debug_assert!(stages >= 3);
+    let prefill = stages - 1;
+    let ring = RingSkeleton {
+        tag: tag.into(),
+        stages,
+        stride: stage_stride,
+        kt: kt_reg.into(),
+        refills: true,
+        interleaved: true,
+    };
+    emit_single_loop_ring_init(body, kt_reg, tag, prefill);
+    body.push(format!("@%p_kdone bra L_WARM_{tag};"));
+    cute::emit_cp_async_wait(body, stages - 2);
+    body.extend([
+        "bar.sync 0;".into(),
+        format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"),
+        format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"),
+    ]);
+    emit_steady_prep(body, "%r_pk", "%r_psbase", &format!("{tag}_S"));
+    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+    emit_compute_interleaved(body, "%r_kidx", "%r_sbase");
+    emit_ring_wrap_inc(body, "%r_stage", stages);
+    body.extend([
+        "add.u32 %r_kidx, %r_kidx, 1;".into(),
+        format!("bra L_REF_COM_{tag};"),
+        format!("L_WARM_{tag}:"),
+        format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"),
+        format!("@!%p_pref bra L_REF_COM_{tag};"),
+        format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"),
+    ]);
+    emit_warm_stage(body, "%r_pk", "%r_psbase", &format!("{tag}_W"));
+    body.push(format!("L_REF_COM_{tag}:"));
+    cute::emit_cp_async_commit(body);
+    emit_ring_wrap_inc(body, "%r_pstage", stages);
+    body.extend([
+        "add.u32 %r_pk, %r_pk, 1;".into(),
+        format!("setp.lt.u32 %p_kdone, %r_kidx, {kt_reg};"),
+        format!("@%p_kdone bra L_K_LOOP_{tag};"),
+        format!("L_K_DONE_{tag}:"),
+        "bar.sync 0;".into(),
+    ]);
+    ring
+}
+
 pub(crate) fn emit_pipelined_mma_sync_k_loop<FIssue, FCompute>(
     body: &mut Vec<String>,
     stages: u32,
@@ -175,21 +259,21 @@ where
     let stages = steps.map_or(stages, |kt| stages.min(kt.max(1)));
     // Whether the loop issues the steps past those its prologue issued: never where its prologue's reach them all.
     let refills = steps.is_none_or(|kt| kt > stages);
-    let ring = RingSkeleton { tag: tag.into(), stages, stride: stage_stride, kt: kt_reg.into(), refills };
+    let ring = RingSkeleton {
+        tag: tag.into(),
+        stages,
+        stride: stage_stride,
+        kt: kt_reg.into(),
+        refills,
+        interleaved: false,
+    };
     if stages >= 3 && refills {
         // Single-loop CUTLASS `S - 1` overlapped ring: warms up `stages - 1` slots without waiting, then
         // runs one `bar.sync 0` per K-step (`wait_group (stages - 2); bar.sync 0; issue(k + S - 1); compute(k)`).
         // Keeping one `cp.async.commit_group` and one back-edge ensures all `stages` slots form one ring
         // across every runtime K depth (`kt >= 1`), with `>= 2` loads in flight and all `stages` live.
         let prefill = stages - 1;
-        body.push("mov.u32 %r_stage, 0;".into());
-        body.push("mov.u32 %r_pstage, 0;".into());
-        body.push("mov.u32 %r_pk, 0;".into());
-        body.push("mov.u32 %r_kidx, 0;".into());
-        body.push(format!("setp.eq.u32 %p_kdone, {kt_reg}, 0;"));
-        body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
-        body.push(format!("L_K_LOOP_{tag}:"));
-        body.push(format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"));
+        emit_single_loop_ring_init(body, kt_reg, tag, prefill);
         body.push(format!("@%p_kdone bra L_ISSUE_{tag};"));
         cute::emit_cp_async_wait(body, stages - 2);
         body.push("bar.sync 0;".into());
@@ -200,16 +284,12 @@ where
         emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
         body.push(format!("L_REF_COM_{tag}:"));
         cute::emit_cp_async_commit(body);
-        body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
+        emit_ring_wrap_inc(body, "%r_pstage", stages);
         body.push("add.u32 %r_pk, %r_pk, 1;".into());
         body.push(format!("@%p_kdone bra L_K_NEXT_{tag};"));
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         emit_compute_stage(body, "%r_kidx", "%r_sbase");
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        emit_ring_wrap_inc(body, "%r_stage", stages);
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push(format!("L_K_NEXT_{tag}:"));
         body.push(format!("setp.lt.u32 %p_kdone, %r_kidx, {kt_reg};"));

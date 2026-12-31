@@ -39,6 +39,7 @@ pub(crate) struct RingSkeleton {
     pub stride: u32,
     pub kt: String,
     pub refills: bool,
+    pub interleaved: bool,
 }
 
 /// The consumers of a warp-specialized ring: the multiplying warpgroup's 128 threads, which meet at named barrier 1
@@ -398,8 +399,48 @@ fn template(
 
 /// A pipelined `cp.async` ring's template (`emit_pipelined_mma_sync_k_loop`).
 fn pipelined(ring: &RingSkeleton) -> Template {
-    let RingSkeleton { tag, stages, stride, kt, refills } = ring;
-    let lines: Vec<String> = if *stages >= 3 && *refills {
+    let RingSkeleton { tag, stages, stride, kt, refills, interleaved } = ring;
+    let lines: Vec<String> = if *stages >= 3 && *refills && *interleaved {
+        let prefill = stages - 1;
+        vec![
+            "mov.u32 %r_stage, 0;".into(),
+            "mov.u32 %r_pstage, 0;".into(),
+            "mov.u32 %r_pk, 0;".into(),
+            "mov.u32 %r_kidx, 0;".into(),
+            format!("setp.eq.u32 %p_kdone, {kt}, 0;"),
+            format!("@%p_kdone bra L_K_DONE_{tag};"),
+            format!("L_K_LOOP_{tag}:"),
+            format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"),
+            format!("@%p_kdone bra L_WARM_{tag};"),
+            format!("cp.async.wait_group {};", stages - 2),
+            "bar.sync 0;".into(),
+            format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+            format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
+            "<issue>".into(),
+            format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
+            "<issue>".into(),
+            "add.u32 %r_stage, %r_stage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
+            "@%p_wrap mov.u32 %r_stage, 0;".into(),
+            "add.u32 %r_kidx, %r_kidx, 1;".into(),
+            format!("bra L_REF_COM_{tag};"),
+            format!("L_WARM_{tag}:"),
+            format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+            format!("@!%p_pref bra L_REF_COM_{tag};"),
+            format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
+            "<issue>".into(),
+            format!("L_REF_COM_{tag}:"),
+            "cp.async.commit_group;".into(),
+            "add.u32 %r_pstage, %r_pstage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"),
+            "@%p_wrap mov.u32 %r_pstage, 0;".into(),
+            "add.u32 %r_pk, %r_pk, 1;".into(),
+            format!("setp.lt.u32 %p_kdone, %r_kidx, {kt};"),
+            format!("@%p_kdone bra L_K_LOOP_{tag};"),
+            format!("L_K_DONE_{tag}:"),
+            "bar.sync 0;".into(),
+        ]
+    } else if *stages >= 3 && *refills {
         let prefill = stages - 1;
         vec![
             "mov.u32 %r_stage, 0;".into(),
@@ -1873,5 +1914,41 @@ mod tests {
             (4096, 4096),
             "unreachable multicast B load must not contribute bytes to either rank"
         );
+    }
+
+    #[test]
+    fn interleaved_pipelined_ring_checks_and_rejects_protocol_breaches() {
+        use crate::codegen::gemm::ring::emit_pipelined_mma_sync_k_loop_interleaved;
+
+        let make = |extra_bar: bool| {
+            let mut body = vec!["L_TILE:".to_owned()];
+            let ring = emit_pipelined_mma_sync_k_loop_interleaved(
+                &mut body,
+                3,
+                4096,
+                "%r_kt",
+                "TI",
+                |body, _pk, psbase, _itag| {
+                    body.push(format!("cp.async.cg.shared.global [{psbase}], [%rd_a], 16;"));
+                },
+                |body, _pk, psbase, _itag| {
+                    body.push(format!("mov.u32 %r_cp_da, {psbase};"));
+                },
+                |body, _kidx, _sbase| {
+                    body.push("add.u32 %r_acc, %r_acc, 1;".to_owned());
+                    body.push("cp.async.cg.shared.global [%r_cp_da], [%rd_a], 16;".to_owned());
+                    if extra_bar {
+                        body.push("bar.sync 0;".to_owned());
+                    }
+                    body.push("add.u32 %r_acc, %r_acc, 1;".to_owned());
+                },
+            );
+            body.extend(["setp.lt.u32 %p_tile, %r_acc, %r_tiles;".to_owned(), "@%p_tile bra L_TILE;".to_owned()]);
+            (parsed(&body), vec![Ring::Pipelined(ring)])
+        };
+        let (good, rings) = make(false);
+        check_rings(&good, &rings).expect("valid interleaved pipelined ring passes");
+        let (bad, bad_rings) = make(true);
+        refused(&bad, &bad_rings, "interleaved compute must reject unauthorized bar.sync");
     }
 }

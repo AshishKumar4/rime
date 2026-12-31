@@ -20648,17 +20648,20 @@ mod tests {
         //    paired `ldmatrix.x4{.trans}` B + hoisted XOR-swizzle + hoisted `cp.async.cg` across both
         //    K-major (`b_kn=false`) and N-minor (`b_kn=true`) B including non-pow2 tiles (`128x192`,
         //    `128x208`, `192x160`), and coalesced `st.global.v4.b32` SMEM epilogue for pow2 & non-pow2 `vecs`.
-        for &(sm, out_dt, b_kn, m, n, k, tm, tn, tk) in &[
-            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 192usize, 192usize, 128usize, 128u32, 128u32, 64u32),
-            (TargetSm::Sm86, GemmOutputDType::F32, false, 192, 192, 128, 128, 128, 32),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 132, 260, 96, 128, 256, 32),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 64, 16, 96, 64, 16, 32),
-            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 135, 96, 128, 128, 32),
-            (TargetSm::Sm80, GemmOutputDType::Bf16, true, 132, 264, 136, 128, 256, 64),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 264, 99, 128, 256, 32),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 200, 104, 128, 192, 32),
-            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 216, 104, 128, 208, 32),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 195, 168, 104, 192, 160, 32),
+        for &(sm, out_dt, b_kn, m, n, k, tm, tn, tk, st) in &[
+            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 192usize, 192usize, 128usize, 128u32, 128u32, 64u32, 3u32),
+            (TargetSm::Sm86, GemmOutputDType::F32, false, 192, 192, 128, 128, 128, 32, 3),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 132, 260, 96, 128, 256, 32, 3),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 64, 16, 96, 64, 16, 32, 3),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 135, 96, 128, 128, 32, 3),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, true, 132, 264, 64, 128, 256, 64, 3),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, true, 132, 264, 136, 128, 256, 64, 3),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, true, 132, 264, 256, 128, 256, 64, 3),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 264, 99, 128, 256, 32, 4),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 264, 160, 128, 256, 32, 4),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 200, 104, 128, 192, 32, 3),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 216, 104, 128, 208, 32, 3),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 195, 168, 104, 192, 160, 32, 3),
         ] {
             let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             facts.multiprocessors = 2;
@@ -20672,7 +20675,7 @@ mod tests {
                     accumulate: false, tiled_scales: false, persistent: true,
                     uses_pdl: false, uses_clc: false, accurate: false,
                     requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: tk,
-                    requested_stages: 3, requested_splits: 1,
+                    requested_stages: st, requested_splits: 1,
                 },
                 b_kn, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false, round_pre_act: false,
@@ -20697,6 +20700,31 @@ mod tests {
                     "{sm:?} b_kn={b_kn} {tm}x{tn}x{tk}: even-n_atoms ({n_atoms}) Ampere tile must use ldmatrix.x4 for B (zero x2)",
                 );
             }
+            if tn == 256 && (!b_kn || n.is_multiple_of(8)) && lp.stages >= 3 {
+                let loop_at = stmts
+                    .iter()
+                    .position(|s| matches!(s, PtxStmt::Label(l) if l == "L_K_LOOP_DM"))
+                    .expect("K loop label");
+                let warm_at = stmts
+                    .iter()
+                    .position(|s| matches!(s, PtxStmt::Label(l) if l == "L_WARM_DM"))
+                    .expect("interleaved ring L_WARM_DM label");
+                let steady = &stmts[loop_at..warm_at];
+                let first_mma = steady
+                    .iter()
+                    .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MmaSync { .. }, .. }))
+                    .expect("steady-state mma.sync");
+                let last_mma = steady
+                    .iter()
+                    .rposition(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MmaSync { .. }, .. }))
+                    .expect("steady-state mma.sync");
+                assert!(
+                    steady[first_mma..last_mma]
+                        .iter()
+                        .any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::CpAsync { .. }, .. })),
+                    "{sm:?} b_kn={b_kn} {tm}x{tn}x{tk} st={st}: cp.async.cg must interleave between mma.sync ops",
+                );
+            }
             assert!(
                 stmts.iter().any(|s| matches!(
                     s,
@@ -20717,18 +20745,28 @@ mod tests {
                 kern.threads_per_block, kern.smem_bytes, &params,
                 vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; out_bytes]],
             );
-            for r in [0usize, 7, 15, m / 2, m - 1] {
-                for c in [0usize, 1, 7, n / 2, n - 1] {
-                    let exp: f64 = (0..k)
-                        .map(|kk| f64::from(a[r * k + kk]) * f64::from(if b_kn { b[kk * n + c] } else { b[c * k + kk] }))
-                        .sum();
-                    let got = if matches!(out_dt, GemmOutputDType::Bf16) {
-                        f64::from(read_bf16s(&res.buffers[2])[r * n + c])
+            let out_vals: Vec<f32> = if matches!(out_dt, GemmOutputDType::Bf16) {
+                read_bf16s(&res.buffers[2])
+            } else {
+                read_f32s(&res.buffers[2])
+            };
+            for r in 0..m {
+                for c in 0..n {
+                    let mut exp = 0.0f32;
+                    for kk in 0..k {
+                        let bv = if b_kn { b[kk * n + c] } else { b[c * k + kk] };
+                        exp += a[r * k + kk] * bv;
+                    }
+                    let exp_rounded = if matches!(out_dt, GemmOutputDType::Bf16) {
+                        bf16_to_f32(f32_to_bf16(exp))
                     } else {
-                        f64::from(read_f32s(&res.buffers[2])[r * n + c])
+                        exp
                     };
-                    let tol = if matches!(out_dt, GemmOutputDType::Bf16) { 2e-2 } else { 2e-3 };
-                    assert!((got - exp).abs() <= tol * exp.abs().max(1.0), "{sm:?} {out_dt:?} b_kn={b_kn} ({m}x{n}) ({r},{c}): {got} vs {exp}");
+                    let got = out_vals[r * n + c];
+                    assert!(
+                        !got.is_nan() && got == exp_rounded,
+                        "{sm:?} {out_dt:?} b_kn={b_kn} ({m}x{n}x{k}) ({r},{c}): {got} vs {exp_rounded}",
+                    );
                 }
             }
         }

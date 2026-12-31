@@ -42,7 +42,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::ring::{
     Arrival, BlackwellTmaEpilogue, Fetched, Turns, WsRing, blackwell_tcgen05_drain_chunk,
     build_ws_tcgen05_dense_kernel, build_ws_tcgen05_dense_residual2_kernel,
-    emit_pipelined_mma_sync_k_loop,
+    emit_pipelined_mma_sync_k_loop, emit_pipelined_mma_sync_k_loop_interleaved,
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
@@ -3294,6 +3294,137 @@ fn build_stage4_mma_sync(
     } else {
         TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }
     };
+    let ring_steps_opt = if uses_tma {
+        None
+    } else if dense_split_k {
+        ordered_planes.then(|| req.k.div_ceil(plan.tile_k).div_ceil(splits))
+    } else {
+        hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k))
+    };
+    let eff_ring_stages = ring_steps_opt.map_or(stages, |kt| stages.min(kt.max(1)));
+    let ring_refills = ring_steps_opt.is_none_or(|kt| kt > eff_ring_stages);
+    let total_cp_vecs = cp_n_vecs_a.saturating_add(cp_n_vecs_b);
+    let total_x4_steps = k_subtiles.saturating_mul(n_atoms / 2);
+    let interleave_cp = hoist_cp_async
+        && use_x4_loop
+        && !is_block_scaled_in
+        && !has_step_scales
+        && !uses_tma
+        && eff_ring_stages >= 3
+        && ring_refills
+        && total_cp_vecs > 0
+        && total_x4_steps > 0
+        && swz_hoist_regs.saturating_add(cp_hoist_regs.saturating_add(4)) <= hoist_reg_budget;
+    let emit_cp_fast_setup = |body: &mut Vec<String>, k_step: &str, psbase: &str, da_reg: &str, db_reg: &str| {
+        body.push(format!("mul.lo.u32 %r_koff, {k_step}, {row_bytes};"));
+        body.push("add.u32 %r_lc, %r_koff, %r_cp_lc0;".into());
+        body.push("setp.lt.u32 %p_k_in, %r_lc, %r_kbytes;".into());
+        body.push("sub.u32 %r_remk, %r_kbytes, %r_lc;".into());
+        body.push("min.u32 %r_remk, %r_remk, 16;".into());
+        body.push("selp.u32 %r_remk, %r_remk, 0, %p_k_in;".into());
+        body.push(format!("add.u32 {da_reg}, {psbase}, %r_sw_cp0;"));
+        if n_minor.is_some() {
+            body.push(format!("mul.lo.u32 %r_nb_krow, {k_step}, {};", plan.tile_k));
+            body.push("add.u32 %r_nb_krow, %r_nb_krow, %r_cp_b_lr0;".into());
+            body.push(format!("add.u32 {db_reg}, {psbase}, %r_sw_bcp0;"));
+            body.push(format!("add.u32 {db_reg}, {db_reg}, {a_region};"));
+        } else {
+            body.push(format!("add.u32 {db_reg}, {da_reg}, {a_region};"));
+        }
+    };
+    let emit_cp_fast_vec = |body: &mut Vec<String>, idx: u32, da_reg: &str, db_reg: &str, tag: &str| {
+        if idx < cp_n_vecs_a {
+            let v = idx;
+            let off = v * cp_vec_stride;
+            let dst = if off == 0 { da_reg.to_string() } else { format!("{da_reg} + {off}") };
+            let partial = a_cp_rem > 0 && v + 1 == cp_n_vecs_a;
+            if partial {
+                body.push(format!("@!%p_a_last bra L_CPA_SK_{tag}_{v};"));
+            }
+            body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_ain{v};"));
+            cute::emit_cp_async(
+                body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
+                &dst, &format!("%rd_acp{v}"), Some("%r_tmp"),
+            );
+            body.push(format!("add.u64 %rd_acp{v}, %rd_acp{v}, {row_bytes};"));
+            if partial {
+                body.push(format!("L_CPA_SK_{tag}_{v}:"));
+            }
+        } else {
+            let v = idx - cp_n_vecs_a;
+            let off = v * cp_vec_stride;
+            let dst = if off == 0 { db_reg.to_string() } else { format!("{db_reg} + {off}") };
+            let partial = b_cp_rem > 0 && v + 1 == cp_n_vecs_b;
+            if partial {
+                body.push(format!("@!%p_b_last bra L_CPB_SK_{tag}_{v};"));
+            }
+            if n_minor.is_some() {
+                if v == 0 {
+                    body.push("setp.lt.u32 %p_k_in, %r_nb_krow, %r_K;".into());
+                } else {
+                    body.push(format!("add.u32 %r_lr, %r_nb_krow, {};", v * cp_b_rows_per_vec));
+                    body.push("setp.lt.u32 %p_k_in, %r_lr, %r_K;".into());
+                }
+                body.push("and.pred %p_k_in, %p_k_in, %p_bcol_in;".into());
+                body.push("selp.u32 %r_tmp, 16, 0, %p_k_in;".into());
+                cute::emit_cp_async(
+                    body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
+                    &dst, &format!("%rd_bcp{v}"), Some("%r_tmp"),
+                );
+                body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_b_kstep;"));
+            } else {
+                body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_bin{v};"));
+                cute::emit_cp_async(
+                    body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
+                    &dst, &format!("%rd_bcp{v}"), Some("%r_tmp"),
+                );
+                body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, {row_bytes};"));
+            }
+            if partial {
+                body.push(format!("L_CPB_SK_{tag}_{v}:"));
+            }
+        }
+    };
+    let emit_cp_slow_stage = |body: &mut Vec<String>, k_step: &str, psbase: &str, itag: &str| {
+        body.push(format!("mul.lo.u32 %r_koff, {k_step}, {row_bytes};"));
+        crate::codegen::gemm::epilogue::emit_stage_rows(
+            body, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block,
+            (psbase, 0), "%rd_a", ("%r_kbytes", "%r_koff"), a_row_src, a_row_swz.0,
+            crate::codegen::gemm::epilogue::Copies::Elements, &format!("MA_{itag}"),
+        );
+        if let Some(nm) = n_minor {
+            body.push(format!("mul.lo.u32 %r_kcoord, {k_step}, {};", plan.tile_k));
+            nm.emit_copy(
+                body, req.dtype, plan.tile_k, plan.threads_per_block, (psbase, a_region), "%rd_b",
+                ("%r_N", "%r_bcol"), ("%r_K", "%r_kcoord"), &format!("MB_{itag}"),
+            );
+        } else {
+            crate::codegen::gemm::epilogue::emit_stage_rows(
+                body, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
+                (psbase, a_region), "%rd_b", ("%r_kbytes", "%r_koff"), b_row_src, b_row_swz.0,
+                crate::codegen::gemm::epilogue::Copies::Elements, &format!("MB_{itag}"),
+            );
+        }
+    };
+    let emit_cp_hoisted_stage = |body: &mut Vec<String>, k_step: &str, psbase: &str, da_reg: &str, itag: &str| {
+        body.push(format!("@!%p_cp_fast bra L_CP_SLOW_{itag};"));
+        emit_cp_fast_setup(body, k_step, psbase, da_reg, "%r_cp_db");
+        for v in 0..total_cp_vecs {
+            emit_cp_fast_vec(body, v, da_reg, "%r_cp_db", itag);
+        }
+        body.push(format!("bra L_CP_DONE_{itag};"));
+        body.push(format!("L_CP_SLOW_{itag}:"));
+        emit_cp_slow_stage(body, k_step, psbase, itag);
+        body.push(format!("L_CP_DONE_{itag}:"));
+    };
+    let resolve_k_step = |body: &mut Vec<String>, pk: &'static str| -> &'static str {
+        if dense_split_k {
+            body.push(format!("add.u32 %r_kabs, %r_kstart, {pk};"));
+            "%r_kabs"
+        } else {
+            pk
+        }
+    };
     let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
         // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
         // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
@@ -3498,12 +3629,24 @@ fn build_stage4_mma_sync(
                             );
                         }
                     };
-                    crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles_x4(
+                    crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles_x4_with_step(
                         body,
                         req.dtype,
                         (m_atoms, n_atoms, k_subtiles, dbl_a),
                         emit_load_a_plain,
                         emit_load_b_x4,
+                        |body, step| {
+                            if !interleave_cp {
+                                return;
+                            }
+                            for v in 0..total_cp_vecs {
+                                if (v * total_x4_steps) / total_cp_vecs == step {
+                                    body.push(format!("@!%p_cp_int bra L_CPI_SK_{v};"));
+                                    emit_cp_fast_vec(body, v, "%r_cp_da", "%r_cp_db", "INT");
+                                    body.push(format!("L_CPI_SK_{v}:"));
+                                }
+                            }
+                        },
                     );
                 } else if dbl_a {
                     crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles(
@@ -3663,125 +3806,45 @@ fn build_stage4_mma_sync(
     let ws_ring = WsRing::acquiring(stages, stage_stride, "%r_bars", "%r_ebars");
     if uses_tma {
         rings.push(ws_ring.consume(&mut body, true, emit_compute_stage));
+    } else if interleave_cp {
+        rings.push(Ring::Pipelined(emit_pipelined_mma_sync_k_loop_interleaved(
+            &mut body,
+            eff_ring_stages,
+            stage_stride,
+            "%r_kt",
+            "DM",
+            |body, _pk, psbase, itag| {
+                let k_step = resolve_k_step(body, "%r_pk");
+                emit_cp_hoisted_stage(body, k_step, psbase, "%r_cp_da", itag);
+            },
+            |body, _pk, psbase, itag| {
+                let k_step = resolve_k_step(body, "%r_pk");
+                body.push("and.pred %p_cp_int, %p_pref, %p_cp_fast;".into());
+                body.push(format!("@!%p_pref bra L_CP_PREP_DONE_{itag};"));
+                body.push(format!("@!%p_cp_fast bra L_CP_SLOW_{itag};"));
+                emit_cp_fast_setup(body, k_step, psbase, "%r_cp_da", "%r_cp_db");
+                body.push(format!("bra L_CP_PREP_DONE_{itag};"));
+                body.push(format!("L_CP_SLOW_{itag}:"));
+                emit_cp_slow_stage(body, k_step, psbase, itag);
+                body.push(format!("L_CP_PREP_DONE_{itag}:"));
+            },
+            emit_compute_stage,
+        )));
     } else {
-        let ring_steps = if dense_split_k {
-            ordered_planes.then(|| req.k.div_ceil(plan.tile_k).div_ceil(splits))
-        } else {
-            hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k))
-        };
         rings.push(Ring::Pipelined(emit_pipelined_mma_sync_k_loop(
             &mut body,
             stages,
             stage_stride,
-            ("%r_kt", ring_steps),
+            ("%r_kt", ring_steps_opt),
             "DM",
-            |body, pk, psbase, _pbar, itag| {
-                let k_step = if dense_split_k {
-                    body.push(format!("add.u32 %r_kabs, %r_kstart, {pk};"));
-                    "%r_kabs"
-                } else {
-                    pk
-                };
+            |body, _pk, psbase, _pbar, itag| {
+                let k_step = resolve_k_step(body, "%r_pk");
                 // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).
-                body.push(format!("mul.lo.u32 %r_koff, {k_step}, {row_bytes};"));
                 if hoist_cp_async {
-                    body.push(format!("@!%p_cp_fast bra L_CP_SLOW_{itag};"));
-                    body.push("add.u32 %r_lc, %r_koff, %r_cp_lc0;".into());
-                    body.push("setp.lt.u32 %p_k_in, %r_lc, %r_kbytes;".into());
-                    body.push("sub.u32 %r_remk, %r_kbytes, %r_lc;".into());
-                    body.push("min.u32 %r_remk, %r_remk, 16;".into());
-                    body.push("selp.u32 %r_remk, %r_remk, 0, %p_k_in;".into());
-                    body.push(format!("add.u32 %r_dst, {psbase}, %r_sw_cp0;"));
-                    for v in 0..cp_n_vecs_a {
-                        let off = v * cp_vec_stride;
-                        let dst = if off == 0 { "%r_dst".to_string() } else { format!("%r_dst + {off}") };
-                        let partial = a_cp_rem > 0 && v + 1 == cp_n_vecs_a;
-                        if partial {
-                            body.push(format!("@!%p_a_last bra L_CPA_SK_{itag};"));
-                        }
-                        body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_ain{v};"));
-                        cute::emit_cp_async(
-                            body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
-                            &dst, &format!("%rd_acp{v}"), Some("%r_tmp"),
-                        );
-                        body.push(format!("add.u64 %rd_acp{v}, %rd_acp{v}, {row_bytes};"));
-                        if partial {
-                            body.push(format!("L_CPA_SK_{itag}:"));
-                        }
-                    }
-                    if n_minor.is_some() {
-                        body.push(format!("mul.lo.u32 %r_nb_krow, {k_step}, {};", plan.tile_k));
-                        body.push("add.u32 %r_nb_krow, %r_nb_krow, %r_cp_b_lr0;".into());
-                        body.push(format!("add.u32 %r_dst, {psbase}, %r_sw_bcp0;"));
-                        body.push(format!("add.u32 %r_dst, %r_dst, {a_region};"));
-                        for v in 0..cp_n_vecs_b {
-                            let off = v * cp_vec_stride;
-                            let dst = if off == 0 { "%r_dst".to_string() } else { format!("%r_dst + {off}") };
-                            let partial = b_cp_rem > 0 && v + 1 == cp_n_vecs_b;
-                            if partial {
-                                body.push(format!("@!%p_b_last bra L_CPB_SK_{itag};"));
-                            }
-                            if v == 0 {
-                                body.push("setp.lt.u32 %p_k_in, %r_nb_krow, %r_K;".into());
-                            } else {
-                                body.push(format!("add.u32 %r_lr, %r_nb_krow, {};", v * cp_b_rows_per_vec));
-                                body.push("setp.lt.u32 %p_k_in, %r_lr, %r_K;".into());
-                            }
-                            body.push("and.pred %p_k_in, %p_k_in, %p_bcol_in;".into());
-                            body.push("selp.u32 %r_tmp, 16, 0, %p_k_in;".into());
-                            cute::emit_cp_async(
-                                body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
-                                &dst, &format!("%rd_bcp{v}"), Some("%r_tmp"),
-                            );
-                            body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_b_kstep;"));
-                            if partial {
-                                body.push(format!("L_CPB_SK_{itag}:"));
-                            }
-                        }
-                        body.push(format!("bra L_CP_DONE_{itag};"));
-                    } else {
-                        body.push(format!("add.u32 %r_dst, %r_dst, {a_region};"));
-                        for v in 0..cp_n_vecs_b {
-                            let off = v * cp_vec_stride;
-                            let dst = if off == 0 { "%r_dst".to_string() } else { format!("%r_dst + {off}") };
-                            let partial = b_cp_rem > 0 && v + 1 == cp_n_vecs_b;
-                            if partial {
-                                body.push(format!("@!%p_b_last bra L_CPB_SK_{itag};"));
-                            }
-                            body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_bin{v};"));
-                            cute::emit_cp_async(
-                                body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
-                                &dst, &format!("%rd_bcp{v}"), Some("%r_tmp"),
-                            );
-                            body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, {row_bytes};"));
-                            if partial {
-                                body.push(format!("L_CPB_SK_{itag}:"));
-                            }
-                        }
-                        body.push(format!("bra L_CP_DONE_{itag};"));
-                    }
-                    body.push(format!("L_CP_SLOW_{itag}:"));
-                    crate::codegen::gemm::epilogue::emit_stage_rows(
-                        body, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block,
-                        (psbase, 0), "%rd_a", ("%r_kbytes", "%r_koff"), a_row_src, a_row_swz.0,
-                        crate::codegen::gemm::epilogue::Copies::Elements, &format!("MA_{itag}"),
-                    );
-                    if let Some(nm) = n_minor {
-                        body.push(format!("mul.lo.u32 %r_kcoord, {k_step}, {};", plan.tile_k));
-                        nm.emit_copy(
-                            body, req.dtype, plan.tile_k, plan.threads_per_block, (psbase, a_region), "%rd_b",
-                            ("%r_N", "%r_bcol"), ("%r_K", "%r_kcoord"), &format!("MB_{itag}"),
-                        );
-                    } else {
-                        crate::codegen::gemm::epilogue::emit_stage_rows(
-                            body, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
-                            (psbase, a_region), "%rd_b", ("%r_kbytes", "%r_koff"), b_row_src, b_row_swz.0,
-                            crate::codegen::gemm::epilogue::Copies::Elements, &format!("MB_{itag}"),
-                        );
-                    }
-                    body.push(format!("L_CP_DONE_{itag}:"));
+                    emit_cp_hoisted_stage(body, k_step, psbase, "%r_dst", itag);
                     return;
                 }
+                body.push(format!("mul.lo.u32 %r_koff, {k_step}, {row_bytes};"));
                 // An operand read through its program is copied as stored (`staging::emit_issue_read_tile`).
                 if let (Some(read), Some(tile)) = (a_read, a_tile) {
                     body.push(format!("mul.lo.u32 %r_kcoord, {k_step}, {};", plan.tile_k));
@@ -4398,7 +4461,11 @@ fn build_stage4_mma_sync(
         } else {
             reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_bin", cp_n_vecs_b));
         }
-        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_cp_lr0", "%r_cp_lc0", "%r_sw_cp0"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_cp_lr0", "%r_cp_lc0", "%r_sw_cp0", "%r_cp_db"]));
+        if interleave_cp {
+            reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_cp_int"]));
+            reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_cp_da"]));
+        }
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_acp", cp_n_vecs_a));
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_bcp", cp_n_vecs_b));
     }
