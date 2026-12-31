@@ -8161,8 +8161,10 @@ mod tests {
     setp.eq.u32 %p0, %r_tid, 0;
     @%p0 mbarrier.init.shared::cta.b64 [%r_bar], 1;
     bar.sync 0;
-    @%p0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], 16;
-    @%p0 cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r_smem], [%rd_src], 16, [%r_bar];
+    @!%p0 bra L_LOCAL_SKIP;
+    mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], 16;
+    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r_smem], [%rd_src], 16, [%r_bar];
+L_LOCAL_SKIP:
 L_WAIT:
     mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], 0;
     @!%p_wait bra L_WAIT;
@@ -8211,7 +8213,9 @@ L_WAIT:
     barrier.cluster.arrive;
     barrier.cluster.wait;
     mapa.shared::cluster.u32 %r_peer_bar, %r_bar, %r_peer;
-    @%p0 cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r_smem], [%rd_src], 16, [%r_peer_bar];
+    @!%p0 bra L_CROSS_SKIP;
+    cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r_smem], [%rd_src], 16, [%r_peer_bar];
+L_CROSS_SKIP:
     ret;
 }
 "#;
