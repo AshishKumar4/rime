@@ -2170,25 +2170,38 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             #[derive(Clone, Copy)]
             enum RowSumStoreDt {
                 Io(ReductionIoDType),
-                Fp8(&'static str),
+                Fp8E4m3,
+                Fp8E5m2,
             }
             impl RowSumStoreDt {
                 const fn element_bytes(self) -> u32 {
                     match self {
                         Self::Io(dt) => dt.element_bytes(),
-                        Self::Fp8(_) => 1,
+                        Self::Fp8E4m3 | Self::Fp8E5m2 => 1,
                     }
                 }
             }
-            let emit_fp8_scalar = |body: &mut Vec<String>, ptr: &str, reg: &str, pair: &str| {
-                body.push(format!("cvt.rn.satfinite.{pair}.f32 %h0, {reg}, {reg};"));
-                body.push("mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0; and.b32 %r_cvt, %r_cvt, 255;".into());
+            let emit_fp8_scalar = |body: &mut Vec<String>, ptr: &str, reg: &str, is_e5m2: bool| {
+                if is_e5m2 {
+                    crate::codegen::hooks::emit::emit_e5m2_nonsat_byte(body, reg, "%r_cvt");
+                } else {
+                    body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {reg}, {reg};"));
+                    body.push("mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0; and.b32 %r_cvt, %r_cvt, 255;".into());
+                }
                 body.push(format!("st.global.u8 [{ptr}], %r_cvt;"));
             };
-            let emit_fp8_pack_word = |body: &mut Vec<String>, dst_b32: &str, chunk: &[&str], pair: &str| {
-                body.push(format!("cvt.rn.satfinite.{pair}.f32 %h0, {}, {};", chunk[1], chunk[0]));
-                body.push(format!("cvt.rn.satfinite.{pair}.f32 %h1, {}, {};", chunk[3], chunk[2]));
-                body.push(format!("mov.b32 {dst_b32}, {{%h0, %h1}};"));
+            let emit_fp8_pack_word = |body: &mut Vec<String>, dst_b32: &str, chunk: &[&str], is_e5m2: bool| {
+                if is_e5m2 {
+                    crate::codegen::hooks::emit::emit_e5m2_nonsat_word(
+                        body,
+                        [chunk[0], chunk[1], chunk[2], chunk[3]],
+                        dst_b32,
+                    );
+                } else {
+                    body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {}, {};", chunk[1], chunk[0]));
+                    body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h1, {}, {};", chunk[3], chunk[2]));
+                    body.push(format!("mov.b32 {dst_b32}, {{%h0, %h1}};"));
+                }
             };
             let emit_coalesced_row_stores = |body: &mut Vec<String>, regs: &[String], dt: RowSumStoreDt, tag: &str| {
                 let eb = dt.element_bytes();
@@ -2206,7 +2219,8 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 };
                 let emit_one_scalar = |body: &mut Vec<String>, ptr: &str, r: &str| match dt {
                     RowSumStoreDt::Io(io_dt) => emit_scalar_store_from_f32(body, ptr, r, io_dt),
-                    RowSumStoreDt::Fp8(pair) => emit_fp8_scalar(body, ptr, r, pair),
+                    RowSumStoreDt::Fp8E4m3 => emit_fp8_scalar(body, ptr, r, false),
+                    RowSumStoreDt::Fp8E5m2 => emit_fp8_scalar(body, ptr, r, true),
                 };
                 if req_align <= 1 {
                     if let Some(r0) = regs.first() {
@@ -2251,33 +2265,38 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                                 off += eb;
                             }
                         }
-                        RowSumStoreDt::Fp8(pair) => {
+                        RowSumStoreDt::Fp8E4m3 | RowSumStoreDt::Fp8E5m2 => {
+                            let is_e5m2 = matches!(dt, RowSumStoreDt::Fp8E5m2);
                             if rem_bytes >= 16 {
                                 for w in 0..4usize {
-                                    emit_fp8_pack_word(body, &format!("%b_vp{w}"), &refs[idx + w * 4..idx + w * 4 + 4], pair);
+                                    emit_fp8_pack_word(body, &format!("%b_vp{w}"), &refs[idx + w * 4..idx + w * 4 + 4], is_e5m2);
                                 }
                                 body.push(format!("st.global.v4.b32 [{ptr}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"));
                                 idx += 16;
                                 off += 16;
                             } else if rem_bytes >= 8 {
                                 for w in 0..2usize {
-                                    emit_fp8_pack_word(body, &format!("%b_vp{w}"), &refs[idx + w * 4..idx + w * 4 + 4], pair);
+                                    emit_fp8_pack_word(body, &format!("%b_vp{w}"), &refs[idx + w * 4..idx + w * 4 + 4], is_e5m2);
                                 }
                                 body.push(format!("st.global.v2.b32 [{ptr}], {{%b_vp0, %b_vp1}};"));
                                 idx += 8;
                                 off += 8;
                             } else if rem_bytes >= 4 {
-                                emit_fp8_pack_word(body, "%b_vp0", &refs[idx..idx + 4], pair);
+                                emit_fp8_pack_word(body, "%b_vp0", &refs[idx..idx + 4], is_e5m2);
                                 body.push(format!("st.global.b32 [{ptr}], %b_vp0;"));
                                 idx += 4;
                                 off += 4;
                             } else if rem_bytes >= 2 {
-                                body.push(format!("cvt.rn.satfinite.{pair}.f32 %h0, {}, {};", refs[idx + 1], refs[idx]));
+                                if is_e5m2 {
+                                    crate::codegen::hooks::emit::emit_e5m2_nonsat_half(body, refs[idx], refs[idx + 1], "%h0");
+                                } else {
+                                    body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {}, {};", refs[idx + 1], refs[idx]));
+                                }
                                 body.push(format!("st.global.b16 [{ptr}], %h0;"));
                                 idx += 2;
                                 off += 2;
                             } else {
-                                emit_fp8_scalar(body, ptr, refs[idx], pair);
+                                emit_fp8_scalar(body, ptr, refs[idx], is_e5m2);
                                 idx += 1;
                                 off += 1;
                             }
@@ -2305,9 +2324,9 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     let store_dt = if let Some(io_dt) = hook_out_io_dtype(dt) {
                         Some(RowSumStoreDt::Io(io_dt))
                     } else if dt == crate::codegen::hooks::Dtype::F8E4M3 {
-                        Some(RowSumStoreDt::Fp8("e4m3x2"))
+                        Some(RowSumStoreDt::Fp8E4m3)
                     } else if dt == crate::codegen::hooks::Dtype::F8E5M2 {
-                        Some(RowSumStoreDt::Fp8("e5m2x2"))
+                        Some(RowSumStoreDt::Fp8E5m2)
                     } else {
                         None
                     };

@@ -137,6 +137,7 @@ enum ConsumerKind {
 
 struct NormConsumer {
     node_id: NodeId,
+    consumed_dtype: Dtype,
     kind: ConsumerKind,
 }
 
@@ -406,40 +407,55 @@ fn try_split_row_norm(
     claimed: &HashSet<NodeId>,
     norm: &SplittableRowNorm,
 ) -> Option<(Vec<Replacement>, Replacement, Vec<NodeId>)> {
-    // 1. Collect the entire view tree hanging off `val_y` and verify every leaf consumer is
-    //    absorbable (no external/non-fusible users, no escaping view).
+    // 1. Collect the entire view (+ at most one non-identity float Convert) tree hanging off
+    //    `val_y` and verify every leaf consumer is absorbable (no external/non-fusible users, no
+    //    escaping intermediate view or cast).
     let mut view_nodes: Vec<NodeId> = Vec::new();
     let mut view_set: HashSet<NodeId> = HashSet::new();
-    let mut queue: VecDeque<ValueId> = VecDeque::new();
+    let mut cast_nodes: Vec<NodeId> = Vec::new();
+    let mut queue: VecDeque<(ValueId, bool)> = VecDeque::new();
     let mut terminal_pairs: Vec<(NodeId, ValueId)> = Vec::new();
     let mut seen_terminals: HashMap<NodeId, ValueId> = HashMap::new();
-    queue.push_back(norm.val_y);
+    queue.push_back((norm.val_y, false));
 
-    while let Some(v) = queue.pop_front() {
+    while let Some((v, cast_seen)) = queue.pop_front() {
         let users = index.users_of(v);
         if users.is_empty() {
             return None;
         }
+        let src_dt = graph.value_shape(v).dtype;
         for &uid in users {
             if claimed.contains(&uid) || uid == norm.node_id {
                 return None;
             }
             let u = graph.node(uid);
-            let is_view = u.results.len() == 1
+            let is_identity_view = u.results.len() == 1
                 && (matches!(u.op, Op::Reshape)
                     || (matches!(u.op, Op::Bitcast)
-                        && graph.value_shape(u.results[0]).dtype == graph.value_shape(v).dtype)
+                        && graph.value_shape(u.results[0]).dtype == src_dt)
                     || (matches!(u.op, Op::Convert)
                         && u.operands.len() == 1
-                        && graph.value_shape(u.results[0]).dtype == graph.value_shape(v).dtype));
-            if is_view {
+                        && graph.value_shape(u.results[0]).dtype == src_dt));
+            let is_float_cast = !is_identity_view
+                && !cast_seen
+                && matches!(u.op, Op::Convert)
+                && u.operands.len() == 1
+                && u.results.len() == 1
+                && matches!(
+                    graph.value_shape(u.results[0]).dtype,
+                    Dtype::F32 | Dtype::Bf16 | Dtype::F16 | Dtype::F8E4M3Fn | Dtype::F8E5M2
+                );
+            if is_identity_view || is_float_cast {
                 let res = u.results[0];
                 if index.is_graph_output(res) {
                     return None;
                 }
                 if view_set.insert(uid) {
                     view_nodes.push(uid);
-                    queue.push_back(res);
+                    if is_float_cast {
+                        cast_nodes.push(uid);
+                    }
+                    queue.push_back((res, cast_seen || is_float_cast));
                 }
             } else {
                 // Decline if one consumer reads `y` (or its views) on multiple operand slots.
@@ -462,6 +478,7 @@ fn try_split_row_norm(
         if u.operands.iter().filter(|&&op| op == consumed_val).count() != 1 {
             return None;
         }
+        let consumed_dtype = graph.value_shape(consumed_val).dtype;
         let kind = match &u.op {
             Op::Dot(dims) => {
                 let mm = match_dense_matmul(graph, uid, dims)?;
@@ -508,7 +525,7 @@ fn try_split_row_norm(
             }
             _ => return None,
         };
-        consumers.push(NormConsumer { node_id: uid, kind });
+        consumers.push(NormConsumer { node_id: uid, consumed_dtype, kind });
     }
 
     // 2. Keep `val_msq`'s exact original `msq = mean(x^2) + eps` semantics via
@@ -543,9 +560,9 @@ fn try_split_row_norm(
     };
 
     // 3. Price the full split group ONCE:
-    //    `net_saved_s = norm_saved_s - sum_i(consumer_delta_s_i)`.
+    //    `net_saved_s = norm_saved_s + cast_saved_s - sum_i(consumer_delta_s_i)`.
     let bw = crate::dram_bytes_per_sec(target);
-    let (norm_saved_s, stats_threads_per_block) = match upstream_add.as_ref().and_then(|add| {
+    let (mut norm_saved_s, stats_threads_per_block) = match upstream_add.as_ref().and_then(|add| {
         estimate_row_norm_split_saved_seconds(graph, norm, Some(add), target, options)
     }) {
         Some(res) => res,
@@ -554,6 +571,23 @@ fn try_split_row_norm(
             estimate_row_norm_split_saved_seconds(graph, norm, None, target, options)?
         }
     };
+    // Credit eliminated non-identity casts honestly: when `fuse_row_hooks` is active, a single
+    // cast could have fused into the plain norm's epilogue hook, so only credit casts beyond that
+    // baseline (or all casts when `fuse_row_hooks` is disabled).
+    let credited_casts = if options.fuse_row_hooks && cast_nodes.len() == 1 {
+        0usize
+    } else {
+        cast_nodes.len()
+    };
+    if credited_casts > 0 {
+        let cast_bytes: u64 = cast_nodes.iter().fold(0u64, |acc, &cid| {
+            let cn = graph.node(cid);
+            let src_b = graph.value_shape(cn.operands[0]).byte_size().unwrap_or(0);
+            let dst_b = graph.value_shape(cn.results[0]).byte_size().unwrap_or(0);
+            acc.saturating_add(src_b).saturating_add(dst_b)
+        });
+        norm_saved_s += crate::saved_kernel_dram_seconds(target, cast_bytes, credited_casts as u32);
+    }
     let source_val = upstream_add
         .as_ref()
         .map(|add| add.sum_val)
@@ -589,10 +623,11 @@ fn try_split_row_norm(
         .map(|c| c.node_id)
         .collect();
     let mut handled: HashSet<NodeId> = HashSet::new();
-    let make_synth = |m: u64, k: u64| -> Option<PrologueCapture> {
+    let make_synth = |m: u64, k: u64, cons_dtype: Dtype| -> Option<PrologueCapture> {
         let root_mma = source_dtype.to_stored_mma_dtype()?;
+        let cons_hdt = cons_dtype.to_hook_dtype()?;
         let hook = build_norm_prologue_hook(
-            norm, m, k, out_dtype, out_hdt, weight_dtype, weight_hdt,
+            norm, m, k, out_dtype, out_hdt, cons_dtype, cons_hdt, weight_dtype, weight_hdt,
         )?;
         Some(PrologueCapture {
             root_val: source_val,
@@ -611,7 +646,7 @@ fn try_split_row_norm(
                 continue;
             }
             let ConsumerKind::Matmul(mm) = &consumer.kind else { continue };
-            let Some(synth) = make_synth(mm.a_rows(graph), mm.k) else { continue };
+            let Some(synth) = make_synth(mm.a_rows(graph), mm.k, consumer.consumed_dtype) else { continue };
             let mut pair_claimed = local_claimed.clone();
             for &mid in &allowed_matmuls {
                 if !handled.contains(&mid) {
@@ -648,9 +683,11 @@ fn try_split_row_norm(
             continue;
         }
         local_claimed.remove(&consumer.node_id);
+        let cons_dtype = consumer.consumed_dtype;
+        let cons_hdt = cons_dtype.to_hook_dtype()?;
         let (mut rep, consumer_delta_s) = match &consumer.kind {
             ConsumerKind::Matmul(mm) => {
-                let synth = make_synth(mm.a_rows(graph), mm.k)?;
+                let synth = make_synth(mm.a_rows(graph), mm.k, cons_dtype)?;
                 // First try packed SwiGLU / post-GEMM block_quantize + `prologue_a` so packed
                 // MLP projections absorb both the norm prologue and SwiGLU/quant epilogue at once.
                 if let Some(fusion) = try_fuse_norm_packed_swiglu_or_quant(
@@ -672,10 +709,10 @@ fn try_split_row_norm(
             }
             ConsumerKind::ExistingProduct(prod) => {
                 let source_mma = source_dtype.to_stored_mma_dtype()?;
-                let out_mma = out_dtype.to_mma_dtype()?;
+                let out_mma = cons_dtype.to_mma_dtype()?;
                 let hook = build_norm_prologue_hook(
                     norm, prod.cons_rows, prod.cons_cols,
-                    out_dtype, out_hdt, weight_dtype, weight_hdt,
+                    out_dtype, out_hdt, cons_dtype, cons_hdt, weight_dtype, weight_hdt,
                 )?;
                 let fused_accurate = options.accurate || norm.accurate || prod.controls.accurate;
                 // Under determinism, clamp `GroupedTgmm` (which has only atomic split-K) while
@@ -910,7 +947,7 @@ fn try_split_row_norm(
                 cols,
             } => {
                 // Backward `GatedReadSpec` ties `other` and `d_streams` storage dtype to `streams` (`arg 1`).
-                if *backward && source_dtype != out_dtype {
+                if *backward && source_dtype != cons_dtype {
                     return None;
                 }
                 let wcols = cols.checked_mul(u64::from(*ways))?;
@@ -920,6 +957,8 @@ fn try_split_row_norm(
                     wcols,
                     out_dtype,
                     out_hdt,
+                    cons_dtype,
+                    cons_hdt,
                     weight_dtype,
                     weight_hdt,
                 )?;
@@ -985,7 +1024,7 @@ fn try_split_row_norm(
                 if !admit_single(&rep) {
                     return None;
                 }
-                let bare_io_dt = out_dtype.to_row_io_dtype()?;
+                let bare_io_dt = cons_dtype.to_row_io_dtype()?;
                 let bare_spec = GatedReadSpec {
                     io_dtype: bare_io_dt,
                     accurate: options.accurate || *accurate,
@@ -1017,11 +1056,13 @@ fn try_split_row_norm(
                     *cols,
                     out_dtype,
                     out_hdt,
+                    cons_dtype,
+                    cons_hdt,
                     weight_dtype,
                     weight_hdt,
                 )?;
                 let src_io = source_dtype.to_row_io_dtype()?;
-                let bare_io = out_dtype.to_row_io_dtype()?;
+                let bare_io = cons_dtype.to_row_io_dtype()?;
                 let fused_accurate = options.accurate || norm.accurate || parsed.accurate;
                 let base_spec = BlockQuantizeSpec {
                     target_sm: target.target_sm,
@@ -1758,6 +1799,8 @@ fn build_norm_prologue_hook(
     cons_cols: u64,
     out_dtype: Dtype,
     out_hdt: HookDtype,
+    target_dtype: Dtype,
+    target_hdt: HookDtype,
     weight_dtype: Option<Dtype>,
     weight_hdt: Option<HookDtype>,
 ) -> Option<CompiledHook> {
@@ -1850,12 +1893,20 @@ fn build_norm_prologue_hook(
         b.binary(Binary::Mul, x, mult).ok()?
     };
 
-    b.output(y, out_hdt).ok()?;
+    let mut y = if target_dtype != out_dtype && out_dtype != Dtype::F32 {
+        b.round(out_hdt, y).ok()?
+    } else {
+        y
+    };
+    if target_dtype == Dtype::F8E4M3Fn && out_dtype != Dtype::F8E4M3Fn {
+        y = crate::hook_build::emit_non_saturating_e4m3_round(&mut b, y)?;
+    }
+    b.output(y, target_hdt).ok()?;
     let program = b.finish().ok()?;
     Some(CompiledHook {
         program,
         sides,
-        outputs: vec![SlotShape::auxiliary(out_dtype, vec![cons_rows, cons_cols])],
+        outputs: vec![SlotShape::auxiliary(target_dtype, vec![cons_rows, cons_cols])],
     })
 }
 
