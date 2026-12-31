@@ -3515,11 +3515,81 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     let err = bad.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())));
     assert!(matches!(err, Err(RuntimeError::Buffers(_))));
 
+    // 4. Captured external call recording a CUDA event inside `if_else` promotes to
+    //    `Control::Host` (`waits_for_host() == true`) and must own exclusive private workspace
+    //    so concurrent `Stream::replay_hosted` invocations on the same GPU never overwrite each
+    //    other's intermediates (while straight-line captured externals still share workspace).
+    let make_hosted_cond = |ws_addr: Arc<std::sync::atomic::AtomicU64>| {
+        let mut s = Step::new();
+        let a_flag = s.argument(BufferDType::U32, &[1]).unwrap();
+        let a_in = s.argument(BufferDType::U8, &[16]).unwrap();
+        let a_out = s.argument(BufferDType::U8, &[16]).unwrap();
+        let ws = s.workspace(BufferDType::U8, &[16]).unwrap();
+        let ws_out = s.workspace(BufferDType::U8, &[16]).unwrap();
+        s.copy(a_in, ws).unwrap();
+        let ev = gpu.context().new_event_with_flags(None).unwrap();
+        let cb: rime_runtime::ExternalCall = Arc::new(move |ctx| {
+            ws_addr.store(ctx.inputs[0], Ordering::SeqCst);
+            let err = unsafe { sys::cuEventRecord(ev.cu_event(), ctx.stream) };
+            assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
+            let err = unsafe { sys::cuMemcpyDtoDAsync_v2(ctx.outputs[0], ctx.inputs[0], 16, ctx.stream) };
+            assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
+            Ok(())
+        });
+        s.if_else(
+            a_flag,
+            |arm| arm.captured_external_call(&[Some(ws)], &[Some(ws_out)], &[], cb),
+            |arm| arm.copy(ws, ws_out),
+        )
+        .unwrap();
+        s.copy(ws_out, a_out).unwrap();
+        gpu.compile(&mut stream, s).unwrap()
+    };
+    let ws_a = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ws_b = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut hosted_a = make_hosted_cond(Arc::clone(&ws_a));
+    let mut hosted_b = make_hosted_cond(Arc::clone(&ws_b));
+    assert!(hosted_a.waits_for_host() && hosted_b.waits_for_host());
+    assert_ne!(
+        ws_a.load(Ordering::SeqCst),
+        ws_b.load(Ordering::SeqCst),
+        "potential-cut conditional graphs must own disjoint private workspaces"
+    );
+    let queue_a = std::sync::Mutex::new(gpu.stream().unwrap());
+    let queue_b = std::sync::Mutex::new(gpu.stream().unwrap());
+    let flag_one = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[1u32]).unwrap();
+    let in_a = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0xAAu8; 16]).unwrap();
+    let in_b = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x55u8; 16]).unwrap();
+    let out_a = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let out_b = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    stream.synchronize().unwrap();
+    std::thread::scope(|scope| {
+        let ha = scope.spawn(|| {
+            let mut s = unsafe {
+                rime_runtime::Stream::replay_hosted(&queue_a, &mut hosted_a, &[&flag_one, &in_a, &out_a], None, None)
+                    .unwrap()
+            };
+            s.synchronize().unwrap();
+        });
+        let hb = scope.spawn(|| {
+            let mut s = unsafe {
+                rime_runtime::Stream::replay_hosted(&queue_b, &mut hosted_b, &[&flag_one, &in_b, &out_b], None, None)
+                    .unwrap()
+            };
+            s.synchronize().unwrap();
+        });
+        ha.join().unwrap();
+        hb.join().unwrap();
+    });
+    assert_eq!(out_a.to_host::<u8>(&mut stream).unwrap(), [0xAAu8; 16]);
+    assert_eq!(out_b.to_host::<u8>(&mut stream).unwrap(), [0x55u8; 16]);
+
     drop(graph);
     assert!(
         resource_dropped.load(Ordering::SeqCst),
         "captured callback resources must drop once Graph is destroyed"
     );
+    drop((hosted_a, hosted_b, queue_a, queue_b, flag_one, in_a, in_b, out_a, out_b));
     drop((cgraph, cond_out, flag, dst, src, stream, gpu));
     driver.assert_no_misuse();
 }

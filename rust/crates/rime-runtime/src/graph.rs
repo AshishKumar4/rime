@@ -1211,10 +1211,12 @@ impl Graph {
             .collect();
         let size = |plan: &Plan| usize::try_from(plan.bytes).map_err(|_| PlanError::TooLarge);
         let shared = gpu.shared_workspace();
-        // A transfer or external call can synchronously enter another executable while
-        // its caller's intermediates are live. Such a graph owns its
-        // buffers independently of the ordinary serial workspace.
-        let private = frame.has_host_work();
+        // A transfer, non-captured external call, or a conditional/data-dependent loop containing
+        // a collective or captured external call can promote to `Control::Host` and run under
+        // `Stream::replay_hosted` (releasing the device submission queue between segments).
+        // Allocate exclusive private ordinary and collective workspace before capture so concurrent
+        // hosted invocations can never overwrite each other's intermediates.
+        let private = may_run_on_host(&frame);
         let mut bases = (0, 0);
         let mut deferred_shared: Option<(Arc<crate::workspace::Workspace>, usize)> = None;
         if plan.plan.bytes > 0 {
@@ -1345,7 +1347,7 @@ impl Graph {
             }
             self.waits_for_host = prepared.resolve_controls() == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
-            if needs_cut_sync(&prepared.frame) { return Ok(()); }
+            if may_run_on_host(&prepared.frame) { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => {
@@ -1441,7 +1443,7 @@ impl Graph {
         let mut slots = Vec::new();
         if built.is_ok() {
             cuts.extend_from_slice(BUILT);
-            if let State::Unbuilt(plan) = &graph.state && needs_cut_sync(&plan.frame) {
+            if let State::Unbuilt(plan) = &graph.state && may_run_on_host(&plan.frame) {
                 loop_slots(&plan.frame, &mut slots);
                 cuts.extend(slots.iter().map(|&slot| u8::from(plan.control[slot] == Control::Host)));
             }
@@ -3039,12 +3041,33 @@ enum Control {
     Host,
 }
 
-/// Whether `frame` must defer eager build and synchronize `Control::Host` cuts across SPMD ranks
-/// (explicit host work, or captured external calls inside loops/conditionals that may capture a host node).
-fn needs_cut_sync(frame: &Frame) -> bool {
-    frame.has_host_work()
-        || (frame.has_captured_externals()
-            && frame.nodes.iter().any(|n| matches!(n.action, Action::Loop { .. } | Action::Conditional { .. })))
+/// Worst-case [`Control`] before stream capture (assuming any collective or captured external
+/// call may capture a host or event node, i.e. `Control::Written`). Single source of truth for
+/// private workspace allocation, deferred graph build, and SPMD cut synchronization so every
+/// graph that can promote to `Control::Host` after capture already owns exclusive storage.
+fn max_possible_control(frame: &Frame) -> Control {
+    let mut needed = Control::Device;
+    for node in &frame.nodes {
+        let mode = match &node.action {
+            Action::Collective { .. } | Action::External { capture: true, .. } => Control::Written,
+            Action::Transfer { .. } | Action::External { capture: false, .. } => Control::Host,
+            Action::Loop { until, body, .. } => match (max_possible_control(body), until) {
+                (Control::Written, Until::Zero(_) | Until::OnceIf(_)) => Control::Host,
+                (within, _) => within,
+            },
+            Action::Conditional { bodies, .. } => {
+                let within = bodies.iter().map(max_possible_control).max().unwrap_or(Control::Device);
+                if within == Control::Written { Control::Host } else { within }
+            }
+            _ => Control::Device,
+        };
+        needed = needed.max(mode);
+    }
+    needed
+}
+
+fn may_run_on_host(frame: &Frame) -> bool {
+    max_possible_control(frame) == Control::Host
 }
 
 /// Visit each capture once in execution order. The strongest constraint in a body also applies

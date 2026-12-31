@@ -750,6 +750,101 @@ impl Host for Through<'_> {
 }
 
 /// Stream-ordered CUDA pool scratch allocator passed into `XLA_FFI_DeviceMemory_Allocate`/`Free`.
+fn validate_scratch_align(alignment: usize) -> Result<usize, Error> {
+    let align = alignment.max(1);
+    if !align.is_power_of_two() {
+        return Err(Error::invalid(format!("unsupported scratch alignment {align}")));
+    }
+    Ok(align)
+}
+
+fn align_scratch_ptr(raw: u64, align: usize) -> Result<u64, Error> {
+    let mask = (align as u64) - 1;
+    raw.checked_add(mask)
+        .map(|sum| sum & !mask)
+        .ok_or_else(|| Error::internal("FFI scratch pointer alignment overflows"))
+}
+
+/// Graph-owned fixed scratch allocator for stream-captured (`COMMAND_BUFFER_COMPATIBLE`) GPU FFI
+/// calls. Allocates off the capture stream via `Gpu::uninitialized` + `Stream::synchronize()` so
+/// captured child graphs contain zero `CU_GRAPH_NODE_TYPE_MEM_ALLOC`/`MEM_FREE` nodes (remaining
+/// cloneable on CUDA 12.8+ and across unrolled turns) and retains every backing `Tensor` with the
+/// callback until `Run` drops after `cuGraphExecDestroy`.
+struct CapturedScratch {
+    state: Mutex<CapturedScratchState>,
+    gpu: Gpu,
+}
+
+#[derive(Default)]
+struct CapturedScratchState {
+    retained: Vec<Tensor>,
+    stream: Option<Stream>,
+    active: HashSet<u64>,
+}
+
+impl CapturedScratch {
+    fn new(gpu: Gpu) -> Self {
+        Self { state: Mutex::default(), gpu }
+    }
+
+    fn alloc_synced(gpu: &Gpu, stream: &mut Stream, bytes: usize) -> Result<Tensor, Error> {
+        let len = u64::try_from(bytes).map_err(|_| Error::invalid("FFI scratch allocation size overflows"))?;
+        let tensor = gpu.uninitialized(stream, BufferDType::U8, &[len]).map_err(failed)?;
+        stream.synchronize().map_err(failed)?;
+        Ok(tensor)
+    }
+}
+
+impl rime_pjrt::ffi::ScratchAllocator for CapturedScratch {
+    fn allocate(&self, size: usize, alignment: usize) -> Result<u64, Error> {
+        if size == 0 {
+            return Ok(0);
+        }
+        let align = validate_scratch_align(alignment)?;
+        let mask = (align as u64) - 1;
+        let mut state = lock(&self.state);
+        if state.stream.is_none() {
+            state.stream = Some(self.gpu.stream().map_err(failed)?);
+        }
+        let stream = state.stream.as_mut().expect("initialized scratch stream");
+        let alloc_over = |stream: &mut Stream| -> Result<(Tensor, u64), Error> {
+            let over = size
+                .checked_add(align - 1)
+                .ok_or_else(|| Error::invalid("FFI scratch allocation size overflows"))?;
+            let tensor = Self::alloc_synced(&self.gpu, stream, over)?;
+            let aligned = align_scratch_ptr(tensor.storage().cu_deviceptr(), align)?;
+            Ok((tensor, aligned))
+        };
+        let (tensor, aligned) = if align <= 256 {
+            let tensor = Self::alloc_synced(&self.gpu, stream, size)?;
+            let raw = tensor.storage().cu_deviceptr();
+            if raw & mask == 0 {
+                (tensor, raw)
+            } else {
+                drop(tensor);
+                alloc_over(stream)?
+            }
+        } else {
+            alloc_over(stream)?
+        };
+        state.active.insert(aligned);
+        state.retained.push(tensor);
+        Ok(aligned)
+    }
+
+    fn free(&self, ptr: u64, _size: usize) -> Result<(), Error> {
+        if ptr == 0 {
+            return Ok(());
+        }
+        let mut state = lock(&self.state);
+        if !state.active.remove(&ptr) {
+            return Err(Error::invalid("FFI scratch free of untracked device pointer"));
+        }
+        // Keep the backing `Tensor` alive in `state.retained` until `Run` drops after `cuGraphExecDestroy`.
+        Ok(())
+    }
+}
+
 struct CudaScratch {
     context: Arc<Context>,
     device: i32,
@@ -791,17 +886,16 @@ impl CudaScratch {
     }
     #[allow(unsafe_code)]
     fn alloc_over_aligned(&self, size: usize, align: usize) -> Result<(u64, u64), Error> {
-        let mask = (align as u64) - 1;
         let alloc_size = size
             .checked_add(align - 1)
             .ok_or_else(|| Error::invalid("FFI scratch allocation size overflows"))?;
         let raw = self.alloc_raw(alloc_size)?;
-        let Some(sum) = raw.checked_add(mask) else {
+        let Ok(aligned) = align_scratch_ptr(raw, align) else {
             // SAFETY: `raw` was just allocated from `self.pool` on `self.stream`.
             let _ = unsafe { sys::cuMemFreeAsync(raw, self.stream) };
             return Err(Error::internal("FFI scratch pointer alignment overflows"));
         };
-        Ok((raw, sum & !mask))
+        Ok((raw, aligned))
     }
 }
 
@@ -811,10 +905,7 @@ impl rime_pjrt::ffi::ScratchAllocator for CudaScratch {
         if size == 0 {
             return Ok(0);
         }
-        let align = alignment.max(1);
-        if !align.is_power_of_two() {
-            return Err(Error::invalid(format!("unsupported scratch alignment {align}")));
-        }
+        let align = validate_scratch_align(alignment)?;
         let mask = (align as u64) - 1;
         self.bind_context()?;
         // CUDA memory pools natively guarantee >= 256-byte alignment; over-allocate only when a
@@ -942,7 +1033,7 @@ impl Part {
         let mut custom_iter = ffi.steps().iter();
         let mut writer = Writer {
             kernel: &|launch| &loaded[&launch.code.abi],
-            context: Arc::clone(device.gpu.context()),
+            gpu: device.gpu.clone(),
             own: peer.own(),
             joined: &joined,
             tensors: &compiled.tensors,
@@ -1086,7 +1177,7 @@ fn dtype(element: Element) -> Result<BufferDType, RuntimeError> {
 /// Writes steps down for the runtime.
 struct Writer<'c> {
     kernel: &'c dyn Fn(&Launch) -> &'c LoadedKernel,
-    context: Arc<Context>,
+    gpu: Gpu,
     /// The number of the device, and its communicators by the groups they are of.
     own: u32,
     joined: &'c HashMap<Vec<u32>, Communicator>,
@@ -1268,7 +1359,6 @@ impl Writer<'_> {
                 }
                 Action::CustomCall(call) => {
                     let instance = Arc::clone(self.custom_calls.next().expect("instantiated custom call"));
-                    let context = Arc::clone(&self.context);
                     let read_vals: Vec<Option<Value>> = operation.reads.iter().map(|&t| values[t]).collect();
                     let write_vals: Vec<Option<Value>> = operation.writes.iter().map(|&t| values[t]).collect();
                     let all_fixed = read_vals
@@ -1278,13 +1368,20 @@ impl Writer<'_> {
                         .try_fold(true, |ok, &v| Ok::<_, RuntimeError>(ok && step.is_fixed(v)?))?;
                     let can_capture =
                         !call.has_side_effect && instance.command_buffer_compatible() && all_fixed;
+                    let captured_scratch = can_capture.then(|| Arc::new(CapturedScratch::new(self.gpu.clone())));
+                    let context = Arc::clone(self.gpu.context());
                     let callback: rime_runtime::ExternalCall = Arc::new(move |ctx| {
-                        let scratch = CudaScratch {
+                        let dynamic_scratch = captured_scratch.is_none().then(|| CudaScratch {
                             context: Arc::clone(&context),
                             device: ctx.device,
                             stream: ctx.stream,
                             pool: ctx.pool,
                             live: Mutex::default(),
+                        });
+                        let scratch: &dyn rime_pjrt::ffi::ScratchAllocator = match (&captured_scratch, &dynamic_scratch) {
+                            (Some(fixed), _) => fixed.as_ref(),
+                            (None, Some(dyn_s)) => dyn_s,
+                            (None, None) => unreachable!(),
                         };
                         let env = ctx.user_context.and_then(|u| u.downcast_ref::<RunEnv>());
                         let (run_id, exec_ctx) = match env {
@@ -1301,7 +1398,7 @@ impl Writer<'_> {
                                     device_ordinal: ctx.device,
                                     run_id,
                                     stream: ctx.stream.cast(),
-                                    scratch: &scratch,
+                                    scratch,
                                     exec_ctx,
                                 },
                                 ctx.inputs,
@@ -3126,7 +3223,11 @@ mod tests {
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         static LAST_RUN_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-        unsafe extern "C" fn gpu_scratch_copy(frame: *mut CallFrame) -> *mut c_void {
+        unsafe fn copy_via_aligned_scratch(
+            frame: *mut CallFrame,
+            check_run_id: bool,
+            counter: &AtomicUsize,
+        ) -> *mut c_void {
             // SAFETY: `frame`, `f.api`, `f.args`, and `f.rets` are live XLA FFI structs for this call.
             unsafe {
                 let f = &*frame;
@@ -3134,9 +3235,11 @@ mod tests {
                 let api = &*f.api;
                 let mut sa = StreamArgs { struct_size: size_of::<StreamArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, stream: std::ptr::null_mut() };
                 assert!(api.stream_get.unwrap()(&raw mut sa).is_null() && !sa.stream.is_null());
-                let mut ra = RunIdArgs { struct_size: size_of::<RunIdArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, run_id: 0 };
-                assert!(api.run_id.unwrap()(&raw mut ra).is_null() && ra.run_id > 0);
-                LAST_RUN_ID.store(ra.run_id, Ordering::Release);
+                if check_run_id {
+                    let mut ra = RunIdArgs { struct_size: size_of::<RunIdArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, run_id: 0 };
+                    assert!(api.run_id.unwrap()(&raw mut ra).is_null() && ra.run_id > 0);
+                    LAST_RUN_ID.store(ra.run_id, Ordering::Release);
+                }
                 let mut oa = OrdArgs { struct_size: std::mem::offset_of!(OrdArgs, ordinal) + size_of::<c_int>(), ext: std::ptr::null_mut(), ctx: f.ctx, ordinal: -1 };
                 assert!(api.dev_ord.unwrap()(&raw mut oa).is_null() && oa.ordinal == 0);
                 let mut aa = AllocArgs { struct_size: size_of::<AllocArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, align: 4096, data: std::ptr::null_mut() };
@@ -3154,9 +3257,13 @@ mod tests {
                 api.err_destroy.unwrap()(&raw mut ed);
                 let mut fa = FreeArgs { struct_size: size_of::<FreeArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, data: aa.data };
                 assert!(api.mem_free.unwrap()(&raw mut fa).is_null());
-                CALLS.fetch_add(1, Ordering::AcqRel);
+                counter.fetch_add(1, Ordering::AcqRel);
                 std::ptr::null_mut()
             }
+        }
+        unsafe extern "C" fn gpu_scratch_copy(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: forwards valid XLA FFI `CallFrame` from PJRT dispatch.
+            unsafe { copy_via_aligned_scratch(frame, true, &CALLS) }
         }
 
         // SAFETY: `GetPjrtApi` returns a static PJRT API table whose extension list holds valid structs.
@@ -3332,7 +3439,7 @@ mod tests {
             let mut custom_iter = ffi.steps().iter();
             let mut writer = Writer {
                 kernel: &|_| unreachable!("test fixture replaces PTX launches with Copy"),
-                context: Arc::clone(dev.gpu.context()),
+                gpu: dev.gpu.clone(),
                 own: 0,
                 joined: &joined,
                 tensors: &compiled.tensors,
@@ -3368,27 +3475,8 @@ mod tests {
         static CAP_CALLS: AtomicUsize = AtomicUsize::new(0);
         static NOOP_PREP_CALLS: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn gpu_captured_copy(frame: *mut CallFrame) -> *mut c_void {
-            // SAFETY: `frame`, `f.api`, `f.args.ptrs[0]`, and `f.rets.ptrs[0]` are valid XLA FFI structs.
-            unsafe {
-                let f = &*frame;
-                let api = &*f.api;
-                let mut sa = StreamArgs {
-                    struct_size: size_of::<StreamArgs>(),
-                    ext: std::ptr::null_mut(),
-                    ctx: f.ctx,
-                    stream: std::ptr::null_mut(),
-                };
-                assert!(api.stream_get.unwrap()(&raw mut sa).is_null() && !sa.stream.is_null());
-                let src = &*(*f.args.ptrs).cast::<FfiBuf>();
-                let dst = &*(*f.rets.ptrs).cast::<FfiBuf>();
-                let stream = sa.stream as sys::CUstream;
-                assert_eq!(
-                    sys::cuMemcpyDtoDAsync_v2(dst.data as u64, src.data as u64, 16, stream),
-                    sys::cudaError_enum_CUDA_SUCCESS
-                );
-            }
-            CAP_CALLS.fetch_add(1, Ordering::AcqRel);
-            std::ptr::null_mut()
+            // SAFETY: forwards valid XLA FFI `CallFrame` from stream-capture dispatch.
+            unsafe { copy_via_aligned_scratch(frame, false, &CAP_CALLS) }
         }
         unsafe extern "C" fn gpu_noop_prepare(_frame: *mut CallFrame) -> *mut c_void {
             NOOP_PREP_CALLS.fetch_add(1, Ordering::AcqRel);

@@ -713,7 +713,11 @@ CUresult CUDAAPI cuEventCreate(CUevent* event, unsigned int) {
 }
 CUresult CUDAAPI cuEventRecord(CUevent event, CUstream stream) {
     Guard guard(lock);
-    *reinterpret_cast<Event*>(event) = {of(stream), of(stream)->submitted};
+    Stream* target = of(stream);
+    if (target->capture) {
+        return record_or_submit(stream, CU_GRAPH_NODE_TYPE_EVENT_RECORD, [] {});
+    }
+    *reinterpret_cast<Event*>(event) = {target, target->submitted};
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuEventQuery(CUevent handle) {
