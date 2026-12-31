@@ -13702,13 +13702,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         "L_H_CONSUMER:".into(),
         format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"),
         format!("add.u32 {held_first}, %r_smem32, {held_off};"),
-        format!("add.u32 {held_second}, %r_smem32, {};", held_off + held_a),
     ]);
+    if !(kv_split && raw_k_half == raw_v_half) {
+        body.push(format!("add.u32 {held_second}, %r_smem32, {};", held_off + held_a));
+    }
     if kv_split {
-        body.extend([
-            format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
-            format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
-        ]);
+        body.push(format!("add.u32 %r_p_addr, %r_smem32, {p_off};"));
     }
     if dedicated_dq {
         body.push(format!("add.u32 %r_dq_buf, %r_smem32, {dq_buf_off};"));
@@ -13731,19 +13730,17 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         body.push("shr.u32 %r_wg_idx, %r_warp, 2;".into());
     }
     body.push("mad.lo.u32 %r_local_q, %r_wrow, 16, %r_group;".into());
-    let kv_base_reg = if kv_split {
+    let kv_base_reg = "%r_kv_base";
+    if kv_split {
         body.extend([
-            "mad.lo.u32 %r_wg_kv_base, %r_wcol, 64, %r_kv_base;".into(),
+            "mad.lo.u32 %r_kv_base, %r_wcol, 64, %r_kv_base;".into(),
             format!("mad.lo.u32 %r_k_addr, %r_wcol, {raw_k_half}, %r_k_addr;"),
-            format!("mad.lo.u32 %r_v_addr, %r_wcol, {raw_v_half}, %r_v_addr;"),
             format!("mad.lo.u32 %r_p_addr, %r_wcol, {p_half}, %r_p_addr;"),
-            format!("mad.lo.u32 %r_ds_addr, %r_wcol, {p_half}, %r_ds_addr;"),
-            "and.b32 %r_wg_tid, %r_tid, 127;".into(),
         ]);
-        "%r_wg_kv_base"
-    } else {
-        "%r_kv_base"
-    };
+        if raw_k_half != raw_v_half {
+            body.push(format!("mad.lo.u32 %r_v_addr, %r_wcol, {raw_v_half}, %r_v_addr;"));
+        }
+    }
     let zero = |body: &mut Vec<String>, bank: &str, regs: u32| {
         body.extend((0..regs).map(|i| format!("mov.f32 {bank}{i}, 0f00000000;")));
     };
@@ -13820,7 +13817,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             "shl.b32 %r_boff, %r_stage, 3;".into(),
             format!("add.u32 %r_q_bar, %r_smem32, {full_bars_off};"),
             "add.u32 %r_q_bar, %r_q_bar, %r_boff;".into(),
-            format!("add.u32 %r_empty_bar, %r_q_bar, {};", empty_bars_off - full_bars_off),
+        ]);
+        if overlapped_next {
+            body.push(format!("add.u32 %r_empty_bar, %r_q_bar, {};", empty_bars_off - full_bars_off));
+        }
+        body.extend([
             format!("L_H_WAIT_{tag}:"),
             "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_q_bar], %r_par;".into(),
             format!("@!%p_wait bra L_H_WAIT_{tag};"),
@@ -13892,13 +13893,15 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     };
     let wgmma_v_base: (&str, u32) = if !kv_split && !keys_walk {
         ("%r_smem32", held_off + held_a)
+    } else if kv_split && raw_k_half == raw_v_half {
+        ("%r_k_addr", held_a)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a)
     } else {
         ("%r_v_addr", 0)
     };
     let wgmma_p_base: (&str, u32) = if !kv_split { ("%r_smem32", p_off) } else { ("%r_p_addr", 0) };
-    let wgmma_ds_base: (&str, u32) = if !kv_split { ("%r_smem32", ds_off) } else { ("%r_ds_addr", 0) };
+    let wgmma_ds_base: (&str, u32) = if !kv_split { ("%r_smem32", ds_off) } else { ("%r_p_addr", ds_off - p_off) };
     let emit_issue_s_dp = |body: &mut Vec<String>, tag: &str, with_dp: bool| {
         cute::emit_wgmma_fence(body);
         emit_hopper_wgmma_ss_parts(
@@ -14404,7 +14407,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             }
             emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids, !keys_walk);
             cute::emit_wgmma_wait(body, 0);
-            if !kv_split {
+            if kv_split {
+                body.push(format!("add.u32 %r_ds_addr, %r_p_addr, {};", ds_off - p_off));
+            } else {
                 body.push(format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"));
             }
             emit_hopper_bwd_phase2_ds(body, spec, p_swizzle, wg_grid, wg_kv, use_rs_dq, |b, n| emit_hopper_f16_ds(b, n, tag));
@@ -14423,7 +14428,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             if !cache_key_ids {
                 surface::emit_key_ids_pointer(body, spec);
             }
-            if !kv_split {
+            if kv_split {
+                body.push(format!("add.u32 %r_ds_addr, %r_p_addr, {};", ds_off - p_off));
+            } else {
                 body.extend([
                     format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
                     format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
@@ -14534,6 +14541,15 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into());
         }
     } else {
+        // Recompute `%r_empty_bar` from `%r_stage` at stage release so it stays dead across WGMMA+softmax.
+        let emit_arrive_empty_stage = |body: &mut Vec<String>| {
+            body.extend([
+                "shl.b32 %r_boff, %r_stage, 3;".into(),
+                format!("add.u32 %r_empty_bar, %r_smem32, {empty_bars_off};"),
+                "add.u32 %r_empty_bar, %r_empty_bar, %r_boff;".into(),
+                "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into(),
+            ]);
+        };
         if two_walk_wide {
             // Pass 0 (`dV` only, accumulating into disjoint `%f_dv*` whose live range ends before Pass 1 zeroes `%f_dk*`).
             body.push("L_H_BWD_VAL_LOOP:".into());
@@ -14551,7 +14567,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             cute::emit_wgmma_wait(&mut body, 0);
             body.push("fence.proxy.async.shared::cta;".into());
             emit_wg_bar(&mut body, "VAL_REUSE");
-            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
+            emit_arrive_empty_stage(&mut body);
             emit_stage_step(&mut body);
             body.extend([
                 "bra L_H_BWD_VAL_LOOP;".into(),
@@ -14559,7 +14575,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             ]);
             if skip_bits {
                 // Release Pass 0's sentinel stage and advance to Pass 1's starting stage/parity.
-                body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
+                emit_arrive_empty_stage(&mut body);
                 emit_stage_step(&mut body);
             }
             body.extend([
@@ -14606,6 +14622,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             }
             if !keys_walk {
                 if kv_split {
+                    if spec.surface.deterministic && surface::bias_sums_columns(spec) {
+                        body.extend([
+                            format!("add.u32 %r_ds_addr, %r_p_addr, {};", ds_off - p_off),
+                            "and.b32 %r_wg_tid, %r_tid, 127;".into(),
+                        ]);
+                    }
                     emit_ordered_columns_bar(
                         &mut body,
                         spec,
@@ -14641,7 +14663,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         } else {
             body.push("fence.proxy.async.shared::cta;".into());
         }
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
+        emit_arrive_empty_stage(&mut body);
         emit_stage_step(&mut body);
         body.push("bra L_H_BWD_LOOP;".into());
     }
@@ -14729,7 +14751,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                         "%r_bid_kv",
                         "%r_bid_bh",
                         "%r_kv_base",
-                        "%r_wg_kv_base",
                         "%r_wg_tid",
                         "%r_kv_hi",
                         "%r_k_hi",
