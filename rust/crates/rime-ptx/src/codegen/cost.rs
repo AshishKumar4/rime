@@ -783,18 +783,23 @@ fn gemm_chains_with_decode(
                 } else {
                     let subtiles = f64::from(ep.subtiles.max(1));
                     if req.kind.is_dense() {
-                        // Each emitted Hopper dense TMA epilogue batch (`HopperTmaEpilogue::batch_count`)
-                        // executes one PRE/POST WG barrier pair and one `fence.proxy.async`,
-                        // amortized by ping-pong.
+                        // Wide double-buffered swizzled Hopper TMA epilogues (`atom >= 64 B` and
+                        // `bufs >= 2`) overlap across subtiles, leaving one exposed drain amortized
+                        // by ping-pong; narrow unswizzled boxes (`atom < 64 B`) and single-buffered
+                        // multi-subtile epilogues (`bufs == 1 && subtiles > 1`) serialize per batch.
                         let drain_share = hopper_pingpong_drain_share(req, plan)?;
-                        let batches = f64::from(ep.batch_count());
-                        (
-                            0.0,
-                            0.0,
-                            drain_share * batches,
-                            out_bytes * drain_share,
-                            2.0 * drain_share * batches,
-                        )
+                        if ep.atom_bytes < 64 || (ep.bufs == 1 && ep.subtiles > 1) {
+                            let batches = f64::from(ep.batch_count());
+                            (
+                                0.0,
+                                0.0,
+                                drain_share * batches,
+                                out_bytes * drain_share,
+                                2.0 * drain_share * batches,
+                            )
+                        } else {
+                            (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
+                        }
                     } else {
                         // Grouped SMEM-coalesced epilogue (`grouped.rs:967,1028,1066`): POST + NEXT
                         // WG barriers and 16 B vectorized global LSU stores per subtile (no proxy fence).
@@ -14020,11 +14025,11 @@ mod tests {
         let ch_mc_k = gemm_chains(&h_mc, &p_mc, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
         assert_eq!((ch_st2_k.barriers - ch_st3_k.barriers).round(), 64.0);
         assert!(ch_mc_k.barriers - ch_st3_k.barriers >= 64.0);
-        // With `store_priced = true`, each emitted Hopper TMA epilogue batch (`batch_count()`)
-        // charges 2 WG barriers (PRE+POST) and 1 `fence.proxy.async`: `h_st2` (`atom=64, subtiles=4,
-        // bufs=1` -> 4 batches = 64+8 barriers / 4 fences), `h_st3` (`atom=128, subtiles=2, bufs=1`
-        // -> 2 batches = 4 barriers / 2 fences), and `h_st4` (`atom=128, subtiles=2, bufs=2`
-        // single-shot -> 1 batch = 2 barriers / 1 fence).
+        // With `store_priced = true`, narrow/single-buffered Hopper TMA epilogues serialize per
+        // batch (`h_st2`: `atom=64, subtiles=4, bufs=1` -> 4 batches = 64+8 barriers / 4 fences;
+        // `h_st3`: `atom=128, subtiles=2, bufs=1` -> 2 batches = 4 barriers / 2 fences), while
+        // wide double-buffered epilogues (`h_st4`: `atom=128, subtiles=2, bufs=2`) overlap to
+        // 1 exposed barrier / 1 fence.
         let h_st4 = GemmPlanRequest { requested_stages: 4, ..h_st3 };
         let p_st4 = crate::codegen::gemm::plan::derive_gemm_plan(h_st4, h100).unwrap();
         let ch_st2 = gemm_chains(&h_st2, &p_st2, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
@@ -14032,7 +14037,7 @@ mod tests {
         let ch_st4 = gemm_chains(&h_st4, &p_st4, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
         assert_eq!((ch_st2.barriers.round(), ch_st2.fences.round()), (72.0, 4.0));
         assert_eq!((ch_st3.barriers.round(), ch_st3.fences.round()), (4.0, 2.0));
-        assert_eq!((ch_st4.barriers.round(), ch_st4.fences.round()), (2.0, 1.0));
+        assert_eq!((ch_st4.barriers.round(), ch_st4.fences.round()), (1.0, 1.0));
         let fp8_plain = GemmPlanRequest {
             dtype: MmaDType::F8E4M3, persistent: true, uses_pdl: false,
             requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 128, requested_stages: 3,

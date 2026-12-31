@@ -7914,16 +7914,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("mov.u32 %r_turn, 0;".into());
     body.push("mov.u32 %r_tpar, 0;".into());
     body.push("mov.u32 %r_tcnt, 0;".into());
-    let tgmm_step_sf_cols = sf_slots * sub_sf_cols;
-    let tgmm_sf_tmem_slots = derive_sf_tmem_slots(
-        is_block_scaled_in && !is_const_fp4,
-        plan.tmem_columns,
-        sf_tmem_off,
-        tgmm_step_sf_cols,
-    );
-    if tgmm_sf_tmem_slots > 1 {
-        body.push("mov.u32 %r_sf_step, 0;".into());
-    }
     emit_tgmm_init(&mut body);
 
     body.push("L_MMA_TILE:".into());
@@ -7958,15 +7948,13 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     arrivals.wait(&mut body, "", false);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-    let (tgmm_sf_base_reg, tgmm_sf_base_off) =
-        emit_sf_tmem_base(&mut body, tgmm_sf_tmem_slots, sf_tmem_off, tgmm_step_sf_cols);
     if is_block_scaled_in {
         emit_mma_copy_block_scales(
             &mut body,
             cta_group as u8,
             a_bytes + b_bytes,
-            tgmm_sf_base_reg,
-            tgmm_sf_base_off,
+            "%r_tmem_base",
+            sf_tmem_off,
             sf_slots * (1 + sfb_chunks),
             desc_sf_template,
             "L_MMA_CP",
@@ -7977,8 +7965,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         &mut body,
         Tcgen05KSubtiles {
             k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
-            subtiles_per_slot, scale_vec, sf_tmem_base_reg: tgmm_sf_base_reg,
-            sf_tmem_off: tgmm_sf_base_off, sub_sf_cols, tiled: tc_tiled, tc_kind,
+            subtiles_per_slot, scale_vec, sf_tmem_base_reg: "%r_tmem_base",
+            sf_tmem_off, sub_sf_cols, tiled: tc_tiled, tc_kind,
             k_loop_cmp: ("%r_t", "%r_sstart"),
             desc_a_template: desc_a, desc_b_template: desc_b,
             residual2_stage: None,
@@ -7998,7 +7986,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             }
         },
     );
-    emit_sf_tmem_step(&mut body, tgmm_sf_tmem_slots);
 
     emit_tcgen05_commit(&mut body, cta_group, "%r_empty_bars", "%r_boff");
 
@@ -8513,9 +8500,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     ];
     reg_decls.extend(tgmm_stage_registers());
     reg_decls.extend(tgmm_copy_registers());
-    if tgmm_sf_tmem_slots > 1 {
-        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_sf_step", "%r_tmem_sf"]));
-    }
     if has_step_scales {
         reg_decls.extend([
             PtxRegDecl::named(PtxType::U32, &["%r_step"]),
