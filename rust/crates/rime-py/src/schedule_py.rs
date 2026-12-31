@@ -12,8 +12,12 @@ use rime_facts::work::Serial;
 use rime_mosaic_tpu::MosaicTpuLowerer;
 use rime_schedule::ir::{
     BarrierSpec, GradientBarrierKind, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
-    PrecisionMode, RingSpec, RoleKind, RoleSpec, ScalarDType, ScheduleLowerer, ScheduleOp, Scope,
-    SwizzleMode, TargetCapabilities, TensorView,
+    PrecisionMode, RingSpec, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope, SwizzleMode,
+    TargetCapabilities, TensorView,
+};
+use rime_schedule::tile_graph::{
+    DrainMode, GridAxis, GridRemap, ReduceKind, TileDimMap, TileIndexSource, TileOpAttachment,
+    TiledProgram, TiledScheduleLowerer, ViewTileMap,
 };
 use rime_schedule::plan::{
     address_registers, allocated_smem, checked_tmem_alloc_ncols, copied_rows, derive_fitting_tile,
@@ -837,6 +841,95 @@ fn schedule_fragment_swizzle(rows: u32, columns: u32, itemsize: u32) -> PyResult
     fragment_swizzle(rows, columns, itemsize).map_err(val_err)
 }
 
+fn parse_grid_remap(obj: &Bound<'_, PyAny>) -> PyResult<GridRemap> {
+    if obj.is_none() {
+        return Ok(GridRemap::Identity);
+    }
+    let d = obj.downcast::<PyDict>()?;
+    let kind: String = req(d, "kind")?.extract()?;
+    match kind.as_str() {
+        "identity" => Ok(GridRemap::Identity),
+        "swizzle_group" => Ok(GridRemap::SwizzleGroup {
+            group_x: opt_or(d, "group_x", 1u32)?,
+        }),
+        "causal_band_partition" => Ok(GridRemap::CausalBandPartition {
+            group_x: opt_or(d, "group_x", 1u32)?,
+            longest_first: opt_or(d, "longest_first", true)?,
+        }),
+        other => Err(val_err(format!("unknown GridRemap kind {other:?}"))),
+    }
+}
+
+fn parse_tile_maps(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ViewTileMap>> {
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in obj.downcast::<PyList>()?.iter() {
+        let d = item.downcast::<PyDict>()?;
+        let mut mappings = Vec::new();
+        for m_item in req(d, "mappings")?.downcast::<PyList>()?.iter() {
+            let md = m_item.downcast::<PyDict>()?;
+            let src_kind: String = req(md, "source")?.extract()?;
+            let source = match src_kind.as_str() {
+                "grid_x" => TileIndexSource::Grid(GridAxis::X),
+                "grid_y" => TileIndexSource::Grid(GridAxis::Y),
+                "grid_z" => TileIndexSource::Grid(GridAxis::Z),
+                "loop" => TileIndexSource::Loop(req(md, "depth")?.extract()?),
+                other => return Err(val_err(format!("unknown TileIndexSource {other:?}"))),
+            };
+            mappings.push(TileDimMap {
+                axis: req(md, "axis")?.extract()?,
+                source,
+                step: req(md, "step")?.extract()?,
+            });
+        }
+        out.push(ViewTileMap {
+            view_id: req(d, "view_id")?.extract()?,
+            global_shape: req(d, "global_shape")?.extract()?,
+            mappings,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_op_attachments(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<std::collections::BTreeMap<usize, TileOpAttachment>> {
+    let mut out = std::collections::BTreeMap::new();
+    if obj.is_none() {
+        return Ok(out);
+    }
+    for (k, v) in obj.downcast::<PyDict>()?.iter() {
+        let op_idx: usize = k.extract()?;
+        let d = v.downcast::<PyDict>()?;
+        let kind: String = req(d, "kind")?.extract()?;
+        let att = match kind.as_str() {
+            "reduce_sum" => TileOpAttachment::Reduce(ReduceKind::Sum),
+            "reduce_max" => TileOpAttachment::Reduce(ReduceKind::Max),
+            "online_softmax" => {
+                let scale_log2: f32 = req(d, "scale_log2")?.extract()?;
+                let acc_view: Option<u32> = opt_or(d, "acc_view", None)?;
+                TileOpAttachment::Reduce(ReduceKind::OnlineSoftmax {
+                    p_view: req(d, "p_view")?.extract()?,
+                    sum_view: req(d, "sum_view")?.extract()?,
+                    acc_view,
+                    scale_log2_bits: scale_log2.to_bits(),
+                })
+            }
+            "drain_store" => TileOpAttachment::Drain(DrainMode::Store),
+            "drain_reduce_add" => TileOpAttachment::Drain(DrainMode::ReduceAdd),
+            "drain_release_before_store" => TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore),
+            "hook" => TileOpAttachment::Hook {
+                program_canonical: req(d, "program")?.extract()?,
+            },
+            other => return Err(val_err(format!("unknown TileOpAttachment kind {other:?}"))),
+        };
+        out.insert(op_idx, att);
+    }
+    Ok(out)
+}
+
 #[pyfunction]
 fn schedule_lower_tpu_mlir<'py>(
     py: Python<'py>,
@@ -844,9 +937,27 @@ fn schedule_lower_tpu_mlir<'py>(
     target: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sched = parse_schedule(schedule)?;
+    let grid_remap = match schedule.get_item("grid_remap")? {
+        Some(v) => parse_grid_remap(&v)?,
+        None => GridRemap::Identity,
+    };
+    let tile_maps = match schedule.get_item("tile_maps")? {
+        Some(v) => parse_tile_maps(&v)?,
+        None => Vec::new(),
+    };
+    let op_attachments = match schedule.get_item("op_attachments")? {
+        Some(v) => parse_op_attachments(&v)?,
+        None => std::collections::BTreeMap::new(),
+    };
+    let prog = TiledProgram {
+        schedule: sched,
+        grid_remap,
+        tile_maps,
+        op_attachments,
+    };
     let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
     let lowered = MosaicTpuLowerer
-        .lower(&sched, &sm)
+        .lower_tiled(&prog, &sm)
         .map_err(|e| val_err(e.to_string()))?;
     let out = PyDict::new(py);
     out.set_item("mlir_text", lowered.mlir_text)?;

@@ -1750,11 +1750,139 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
         "requires_gradient_barrier": True,
     }
 
+    tiled_gemm_splitk: dict[str, object] = {
+        "name": "tpu_tiled_swizzle_splitk_gemm",
+        "family": "gemm",
+        "variant": "main",
+        "precision": "fast_default",
+        "grid": [2, 2, 2],
+        "block": [1, 1, 1],
+        "cluster": [1, 1, 1],
+        "cta_group": 1,
+        "roles": [{"id": 0, "kind": "uniform", "threads": 1}],
+        "views": [
+            _view(0, "bf16", [128, 128], ["m", "k"], "gmem"),
+            _view(1, "bf16", [128, 128], ["k", "n"], "gmem"),
+            _view(2, "f32", [128, 128], ["m", "n"], "gmem", True),
+            _view(3, "bf16", [128, 128], ["m", "k"], "vmem"),
+            _view(4, "bf16", [128, 128], ["k", "n"], "vmem"),
+            _view(5, "f32", [128, 128], ["m", "n"], "vmem"),
+            _view(6, "f32", [128, 128], ["m", "n"], "vmem"),
+            _view(7, "f32", [128, 128], ["m", "n"], "vmem"),
+        ],
+        "barriers": [],
+        "rings": [],
+        "ops": [
+            {"op": "generic_store", "dst": 6, "space": "vmem", "role": 0},
+            {"op": "loop_start", "trip_count_hint": 2, "role": 0},
+            {"op": "async_copy", "src": 0, "dst": 3, "bytes": 32768, "role": 0},
+            {"op": "async_copy", "src": 1, "dst": 4, "bytes": 32768, "role": 0},
+            {"op": "product", "lhs": 3, "rhs": 4, "acc": 5, "m": 128, "n": 128, "k": 128, "role": 0},
+            {"op": "scan_step", "state": 6, "input": 5, "output": 7, "role": 0},
+            {"op": "loop_end", "role": 0},
+            {"op": "async_copy", "src": 6, "dst": 2, "bytes": 65536, "role": 0},
+        ],
+        "grid_remap": {"kind": "swizzle_group", "group_x": 2},
+        "tile_maps": [
+            {
+                "view_id": 0,
+                "global_shape": [256, 512],
+                "mappings": [
+                    {"axis": 0, "source": "grid_x", "step": 128},
+                    {"axis": 1, "source": "loop", "depth": 0, "step": 128},
+                    {"axis": 1, "source": "grid_z", "step": 256},
+                ],
+            },
+            {
+                "view_id": 1,
+                "global_shape": [512, 256],
+                "mappings": [
+                    {"axis": 0, "source": "loop", "depth": 0, "step": 128},
+                    {"axis": 0, "source": "grid_z", "step": 256},
+                    {"axis": 1, "source": "grid_y", "step": 128},
+                ],
+            },
+            {
+                "view_id": 2,
+                "global_shape": [256, 256],
+                "mappings": [
+                    {"axis": 0, "source": "grid_x", "step": 128},
+                    {"axis": 1, "source": "grid_y", "step": 128},
+                ],
+            },
+        ],
+        "op_attachments": {7: {"kind": "drain_reduce_add"}},
+    }
+
+    tiled_flash_attn: dict[str, object] = {
+        "name": "tpu_tiled_causal_online_softmax",
+        "family": "attention",
+        "variant": "main",
+        "precision": "fast_default",
+        "grid": [2, 1, 1],
+        "block": [1, 1, 1],
+        "cluster": [1, 1, 1],
+        "cta_group": 1,
+        "roles": [{"id": 0, "kind": "uniform", "threads": 1}],
+        "views": [
+            _view(0, "bf16", [128, 128], ["q", "d"], "gmem"),
+            _view(1, "bf16", [128, 128], ["d", "k"], "gmem"),
+            _view(2, "bf16", [128, 128], ["k", "v"], "gmem"),
+            _view(3, "f32", [128, 128], ["q", "v"], "gmem", True),
+            _view(4, "f32", [128], ["q"], "gmem", True),
+            _view(5, "f32", [128], ["q"], "gmem", True),
+            _view(6, "bf16", [128, 128], ["q", "d"], "vmem"),
+            _view(7, "bf16", [128, 128], ["d", "k"], "vmem"),
+            _view(8, "bf16", [128, 128], ["k", "v"], "vmem"),
+            _view(9, "f32", [128, 128], ["q", "k"], "vmem"),
+            _view(10, "f32", [128], ["q"], "vmem"),
+            _view(11, "bf16", [128, 128], ["q", "k"], "vmem"),
+            _view(12, "f32", [128], ["q"], "vmem"),
+            _view(13, "f32", [128, 128], ["q", "v"], "vmem"),
+            _view(14, "f32", [128, 128], ["q", "v"], "vmem"),
+            _view(15, "f32", [128, 128], ["q", "v"], "vmem"),
+        ],
+        "barriers": [],
+        "rings": [],
+        "ops": [
+            {"op": "async_copy", "src": 0, "dst": 6, "bytes": 32768, "role": 0},
+            {"op": "loop_start", "trip_count_hint": 2, "role": 0},
+            {"op": "async_copy", "src": 1, "dst": 7, "bytes": 32768, "role": 0},
+            {"op": "async_copy", "src": 2, "dst": 8, "bytes": 32768, "role": 0},
+            {"op": "product", "lhs": 6, "rhs": 7, "acc": 9, "m": 128, "n": 128, "k": 128, "role": 0},
+            {"op": "reduce", "src": 9, "dst": 10, "axis": 1, "role": 0},
+            {"op": "product", "lhs": 11, "rhs": 8, "acc": 14, "m": 128, "n": 128, "k": 128, "role": 0},
+            {"op": "scan_step", "state": 13, "input": 14, "output": 15, "role": 0},
+            {"op": "loop_end", "role": 0},
+            {"op": "async_copy", "src": 13, "dst": 3, "bytes": 65536, "role": 0},
+            {"op": "async_copy", "src": 10, "dst": 4, "bytes": 512, "role": 0},
+            {"op": "async_copy", "src": 12, "dst": 5, "bytes": 512, "role": 0},
+        ],
+        "grid_remap": {"kind": "causal_band_partition", "group_x": 2, "longest_first": True},
+        "tile_maps": [
+            {"view_id": 0, "global_shape": [256, 128], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+            {"view_id": 1, "global_shape": [128, 256], "mappings": [{"axis": 1, "source": "loop", "depth": 0, "step": 128}]},
+            {"view_id": 2, "global_shape": [256, 128], "mappings": [{"axis": 0, "source": "loop", "depth": 0, "step": 128}]},
+            {"view_id": 3, "global_shape": [256, 128], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+            {"view_id": 4, "global_shape": [256], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+            {"view_id": 5, "global_shape": [256], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+        ],
+        "op_attachments": {
+            5: {
+                "kind": "online_softmax",
+                "p_view": 11,
+                "sum_view": 12,
+                "acc_view": 13,
+                "scale_log2": 0.7213475,
+            }
+        },
+    }
+
     with jax_mlir.make_ir_context() as ctx:
         tpu.register_dialect(ctx)
         ctx.load_all_available_dialects()
         for sku, want_mxu in [("v5e", (128, 128)), ("v5p", (128, 128)), ("v6e", (256, 256)), ("tpu7x", (256, 256))]:
-            for sched in (ring_gemm, sync_reduce_ew):
+            for sched in (ring_gemm, sync_reduce_ew, tiled_gemm_splitk, tiled_flash_attn):
                 res = rime.schedule_lower_tpu_mlir(sched, sku)
                 assert res["mxu_tile"] == want_mxu
                 assert len(res["mlir_blake3_hex"]) == 64

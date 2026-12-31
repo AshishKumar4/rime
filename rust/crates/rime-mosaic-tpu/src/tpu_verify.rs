@@ -17,7 +17,10 @@
 use rime_facts::TargetSm;
 use rime_schedule::ir::{
     KernelSchedule, MemorySpace, ScalarDType, ScheduleAccessPlan, ScheduleContractError,
-    ScheduleOp, TpuCapabilities, validate_schedule_op_contracts,
+    ScheduleOp, TpuCapabilities, validate_schedule_op_contracts_with_attachments,
+};
+use rime_schedule::tile_graph::{
+    TileOpAttachment, TiledProgram, TiledProgramError, TiledProgramReport, validate_tiled_program,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
 
@@ -30,6 +33,8 @@ pub enum TpuVerifyError {
     ScheduleVerify(VerifyFailure),
     #[error("schedule op contract invalid: {0}")]
     OpContract(ScheduleContractError),
+    #[error("tiled program invalid: {0}")]
+    Tiled(#[from] TiledProgramError),
     #[error("unsupported TPU memory space {space:?} on view {view_id}")]
     UnsupportedMemorySpace { view_id: u32, space: MemorySpace },
     #[error("unsupported schedule operation `{op}` on TPU Mosaic backend")]
@@ -44,19 +49,44 @@ pub enum TpuVerifyError {
     InvalidRingSpace { ring_id: u32, space: MemorySpace },
 }
 
-/// Certified TPU schedule bundle returned by [`verify_tpu_schedule`].
+/// Certified TPU schedule bundle returned by [`verify_tiled_tpu_program`] / [`verify_tpu_schedule`].
 #[derive(Debug, Clone)]
 pub struct VerifiedTpuSchedule<'a> {
     pub caps: TpuCapabilities,
     pub report: VerifiedReport,
     pub access_plan: ScheduleAccessPlan,
-    pub active: std::borrow::Cow<'a, KernelSchedule>,
+    pub tiled_report: TiledProgramReport,
+    pub active: std::borrow::Cow<'a, TiledProgram>,
 }
 
-/// Validates `schedule` against `target`'s pinned `rime-facts` [`TpuCapabilities`], the shared
-/// Aeneas-verified `verify_schedule` core, and [`validate_schedule_op_contracts`].
+/// Validates a plain single-tile `schedule` by wrapping it into [`TiledProgram::single_tile`].
 pub fn verify_tpu_schedule(
     schedule: &KernelSchedule,
+    target: TargetSm,
+) -> Result<VerifiedTpuSchedule<'static>, TpuVerifyError> {
+    if schedule.grid != [1, 1, 1] {
+        return Err(TpuVerifyError::InvalidTpuGeometry {
+            grid: schedule.grid,
+            cluster: schedule.cluster,
+            cta_group: schedule.cta_group,
+        });
+    }
+    let verified = verify_tiled_tpu_program(&TiledProgram::single_tile(schedule.clone()), target)?;
+    Ok(VerifiedTpuSchedule {
+        caps: verified.caps,
+        report: verified.report,
+        access_plan: verified.access_plan,
+        tiled_report: verified.tiled_report,
+        active: std::borrow::Cow::Owned(verified.active.into_owned()),
+    })
+}
+
+/// Validates `program` (`KernelSchedule` + `GridRemap` + `ViewTileMap`s + `TileOpAttachment`s)
+/// against `target`'s pinned `rime-facts` [`TpuCapabilities`], the shared Aeneas-verified
+/// `verify_schedule` core, [`validate_schedule_op_contracts_with_attachments`], and
+/// [`validate_tiled_program`].
+pub fn verify_tiled_tpu_program(
+    program: &TiledProgram,
     target: TargetSm,
 ) -> Result<VerifiedTpuSchedule<'_>, TpuVerifyError> {
     let spec = rime_facts::catalog::target_for_sm(target)
@@ -64,14 +94,13 @@ pub fn verify_tpu_schedule(
     let caps = TpuCapabilities::from_target_spec(target, &spec)
         .map_err(|e| TpuVerifyError::TargetLookup(e.into()))?;
 
-    let active = schedule
+    let active = program
         .normalize_zero_trip_loops()
         .map_err(TpuVerifyError::ScheduleVerify)?;
-    let sched = active.as_ref();
+    let prog = active.as_ref();
+    let sched = &prog.schedule;
 
-    // Unindexed HBM views cannot safely run across multiple grid programs without explicit
-    // per-program block-spec window indexing.
-    if sched.grid != [1, 1, 1] || sched.cluster != [1, 1, 1] || sched.cta_group != 1 {
+    if sched.grid.contains(&0) || sched.cluster != [1, 1, 1] || sched.cta_group != 1 {
         return Err(TpuVerifyError::InvalidTpuGeometry {
             grid: sched.grid,
             cluster: sched.cluster,
@@ -114,6 +143,21 @@ pub fn verify_tpu_schedule(
         }
     }
 
+    for (&op_idx, att) in &prog.op_attachments {
+        if matches!(att, TileOpAttachment::Hook { .. }) {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "TileOpAttachment::Hook",
+            });
+        }
+        if *att == TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::ReduceAdd)
+            && !matches!(sched.ops.get(op_idx), Some(ScheduleOp::AsyncCopy { .. }))
+        {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "DrainMode::ReduceAdd on non-AsyncCopy op on TPU",
+            });
+        }
+    }
+
     for op in &sched.ops {
         match op {
             ScheduleOp::TmemAlloc { .. } => {
@@ -130,11 +174,6 @@ pub fn verify_tpu_schedule(
             }
             ScheduleOp::MaskedStart { .. } | ScheduleOp::MaskedEnd { .. } => {
                 return Err(TpuVerifyError::UnsupportedOp { op: "MaskedRegion" });
-            }
-            ScheduleOp::LoopStart { trip_count_hint, .. } if *trip_count_hint > 1 => {
-                return Err(TpuVerifyError::UnsupportedOp {
-                    op: "LoopStart(trip_count_hint > 1) without explicit loop-indexed tile map",
-                });
             }
             ScheduleOp::Product { acc, .. } => {
                 if let Some(av) = sched.views.iter().find(|v| v.id == *acc)
@@ -168,11 +207,19 @@ pub fn verify_tpu_schedule(
 
     let report = verify_schedule(sched, caps.to_schedule_capabilities())
         .map_err(TpuVerifyError::ScheduleVerify)?;
-    let access_plan = validate_schedule_op_contracts(sched).map_err(TpuVerifyError::OpContract)?;
+    let access_plan = validate_schedule_op_contracts_with_attachments(sched, &prog.op_attachments)
+        .map_err(TpuVerifyError::OpContract)?;
+    let tiled_report = validate_tiled_program(prog)?;
+    if !tiled_report.views_needing_tail_bounds.is_empty() {
+        return Err(TpuVerifyError::UnsupportedOp {
+            op: "tail-overhang HBM slice (global_shape must cover tile windows on TPU)",
+        });
+    }
     Ok(VerifiedTpuSchedule {
         caps,
         report,
         access_plan,
+        tiled_report,
         active,
     })
 }

@@ -35,7 +35,10 @@ pub use mma::{
     emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type,
     tcgen05_idesc, wgmma_accum_regs,
 };
-pub use schedule::{LoweredSchedule, NvidiaPtxLowerer, ScheduleLowerError, lower_verified_schedule};
+pub use schedule::{
+    LoweredSchedule, NvidiaPtxLowerer, ScheduleLowerError, lower_tiled_schedule,
+    lower_verified_schedule,
+};
 pub use sync::{
     MemorySpace, Scope, emit_bar_sync, emit_cluster_barrier, emit_cluster_peer_mbar_arrive,
     emit_elect_sync, emit_elected_region, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
