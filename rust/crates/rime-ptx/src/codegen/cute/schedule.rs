@@ -9765,11 +9765,11 @@ mod tests {
             let (b_rows, b_cols, b_box_r, b_box_c) = if tr_b { (n as u32, k as u32, n as u32, 64) } else { (k as u32, n as u32, 64, n as u32) };
             let raw_a = ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: m as u32, box_cols: 64, elem_bytes: 2 };
             let raw_b = ParamVal::Tma2d { buf: 1, rows: b_rows, cols: b_cols, box_rows: b_box_r, box_cols: b_box_c, elem_bytes: 2 };
-            let (tma_a, tma_b) = if expect_swz {
-                (ParamVal::Swizzled(Box::new(raw_a), TmaSwizzle::B128), ParamVal::Swizzled(Box::new(raw_b), TmaSwizzle::B128))
-            } else {
-                (raw_a, raw_b)
-            };
+            let swz = if expect_swz { TmaSwizzle::B128 } else { TmaSwizzle::None };
+            let (tma_a, tma_b) = (
+                ParamVal::Swizzled(Box::new(raw_a), swz),
+                ParamVal::Swizzled(Box::new(raw_b), swz),
+            );
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 stmts, Some("smem_sched"), [1; 3], [1; 3], 256,
                 lowered.smem_bytes,
@@ -9929,7 +9929,10 @@ mod tests {
             }
             let inp: Vec<f32> = (0..(8 * cols) as usize).map(|i| (i as f32) * 0.5 - 8.0).collect();
             let (box_r, box_c) = if cols > 256 { (1u32, 256u32) } else { (8u32, cols as u32) };
-            let tma_out = ParamVal::Tma2d { buf: 1, rows: 8, cols: cols as u32, box_rows: box_r, box_cols: box_c, elem_bytes: 4 };
+            let tma_out = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 1, rows: 8, cols: cols as u32, box_rows: box_r, box_cols: box_c, elem_bytes: 4 }),
+                TmaSwizzle::None,
+            );
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 stmts, Some("smem_sched"), [gx, 1, 1], [1; 3], 32,
                 lowered.smem_bytes,
