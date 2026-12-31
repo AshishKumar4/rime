@@ -324,7 +324,7 @@ fn verify_peer_graph_pdl_and_control_lattice(
     // Unbounded monotonicity of `Control` lattice: proving `max_possible_control` (where every
     // collective/captured external is bounded above by `Written = 1`) soundly upper-bounds actual
     // post-capture `controls` (`Device = 0` or `Written = 1`).
-    if a1 <= a2 && a2 <= SPEC_CONTROL_HOST && b1 <= b2 && b2 <= SPEC_CONTROL_HOST {
+    if a1 <= a2 && a2 <= 2u8 && b1 <= b2 && b2 <= 2u8 {
         let j1 = control_join(a1, b1);
         let j2 = control_join(a2, b2);
         assert(j1 <= j2 && j2 <= SPEC_CONTROL_HOST);
