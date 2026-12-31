@@ -4584,6 +4584,11 @@ fn plan_dense(
         if super::plan::is_blackwell_dense_swapped_ab(spec.req, *plan) && hooks.epilogue.is_some() {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
+        if super::plan::is_blackwell_wide_n_2subtile(spec.req, *plan)
+            && (spec.b_parts != 1 || hooks.a.is_some() || hooks.b.is_some())
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         let ef = plan.exec_family();
         hooks.sums_on(ef, plan, spec.req)?;
         if matches!(

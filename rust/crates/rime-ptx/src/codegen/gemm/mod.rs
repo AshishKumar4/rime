@@ -23336,6 +23336,121 @@ mod tests {
             assert_ne!(src_out, rtd_out, "{tag} top_k==1 routed vs source indexing must differ");
         }
     }
+
+    #[test]
+    fn blackwell_wide_n_2subtile_and_swapped_ab_4x1_exact() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid,
+        };
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let r_bf16 = |v: f32| bf16_to_f32(f32_to_bf16(v));
+
+        for (label, m, n, k, tm, tn, tk, b_kn, cl) in [
+            ("wide_n_384_nk", 260usize, 384usize, 64usize, 256u32, 384u32, 64u32, false, 2u32),
+            ("wide_n_384_kn", 260, 384, 64, 256, 384, 64, true, 2),
+            ("wide_n_384_k128_nk", 256, 384, 128, 256, 384, 128, false, 2),
+            ("wide_n_512_nk", 256, 512, 64, 256, 512, 64, false, 2),
+            ("wide_n_512_kn", 256, 512, 64, 256, 512, 64, true, 2),
+            ("wide_n_512_cl4_nk", 256, 1024, 64, 256, 512, 64, false, 4),
+            ("swab_64x256_cl4_nk", 64, 512, 64, 64, 256, 64, false, 4),
+            ("swab_64x256_cl4_kn", 64, 512, 64, 64, 256, 64, true, 4),
+        ] {
+            let facts = NvidiaTargetFacts { multiprocessors: cl, ..sm103 };
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                requested_stages: 2,
+                requested_splits: 1,
+                ..base_stage4_req()
+            };
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req,
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let (lp, kern) = persistent::emit_stage4_gemm_with_cluster_for_test(spec, facts, cl)
+                .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
+            assert_eq!((lp.tile_m, lp.tile_n, lp.cluster_ctas), (tm, tn, cl), "{label}");
+            assert!(lp.uses_cta_group_2, "{label}");
+            if tn > 256 {
+                assert!(super::plan::is_blackwell_wide_n_2subtile(req, lp), "{label}");
+                assert_eq!((lp.tmem_turns, lp.tmem_columns), (1, 512), "{label}");
+            } else {
+                assert!(super::plan::is_blackwell_dense_swapped_ab(req, lp), "{label}");
+            }
+
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| {
+                    let (r, kk) = (i / k, i % k);
+                    (4 + (r % 9) + (kk % 5)) as f32 / 64.0
+                })
+                .collect();
+            let b_nk: Vec<f32> = (0..n * k)
+                .map(|i| {
+                    let (c, kk) = (i / k, i % k);
+                    (1 + (c % 11) + (kk % 7)) as f32 / 32.0
+                })
+                .collect();
+            let b_buf = if b_kn {
+                let mut kn = vec![0.0f32; k * n];
+                for c in 0..n {
+                    for kk in 0..k {
+                        kn[kk * n + c] = b_nk[c * k + kk];
+                    }
+                }
+                bf16_bytes(&kn)
+            } else {
+                bf16_bytes(&b_nk)
+            };
+            let mut params = vec![
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ];
+            for exp in &kern.formal_abi.tma_expectations {
+                let idx = usize::from(exp.param_index);
+                let name = kern.module.kernels[0].params[idx].name.as_str();
+                if name == "tmap_a" {
+                    params.push(("tmap_a", tma_in_bound(&kern, idx, 0, m as u32, k as u32, 2)));
+                } else if name == "tmap_b" {
+                    let (rows, cols) = if b_kn { (k as u32, n as u32) } else { (n as u32, k as u32) };
+                    params.push(("tmap_b", tma_in_bound(&kern, idx, 1, rows, cols, 2)));
+                }
+            }
+            params.push(out_bound(&kern, 2, m as u32, n as u32, 2));
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [lp.active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                vec![bf16_bytes(&a), b_buf, vec![0x55u8; m * n * 2]],
+            );
+            let got = read_bf16s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let dot: f32 = (0..k).map(|kk| a[r * k + kk] * b_nk[c * k + kk]).sum();
+                    let want = r_bf16(dot);
+                    assert_eq!(got[r * n + c], want, "{label} mismatch at ({r},{c})");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -23375,7 +23490,8 @@ mod kani_proofs {
             assert!(threads >= 32 && threads <= 1024 && threads % 32 == 0);
             if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                 assert!(tmem >= 32 && tmem.is_power_of_two());
-                assert!(spec.tile_n <= 256);
+                let max_n = if spec.uses_cta_group_2 && spec.tile_m == 256 { 512 } else { 256 };
+                assert!(spec.tile_n <= max_n);
                 if spec.dtype.is_block_scaled_fp4() {
                     assert!(tmem >= spec.tile_n + 8);
                 } else {

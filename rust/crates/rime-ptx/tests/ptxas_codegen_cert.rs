@@ -5174,6 +5174,46 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     &mut report,
                 );
             }
+            for (tag, m, n, k, tm, tn, b_kn) in [
+                ("gemm_2cta_wide_n_384_nk", 8256u32, 12288u32, 4096u32, 256u32, 384u32, false),
+                ("gemm_2cta_wide_n_384_kn", 8256, 12288, 4096, 256, 384, true),
+                ("gemm_2cta_wide_n_512_nk", 8192, 8192, 8192, 256, 512, false),
+                ("gemm_2cta_wide_n_512_kn", 8192, 8192, 8192, 256, 512, true),
+                ("gemm_2cta_swab_64x256_kn", 64, 4096, 4096, 64, 256, true),
+            ] {
+                let wk = emit_stage4_gemm_ptx_with_facts(
+                    Stage4GemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            m,
+                            n,
+                            k,
+                            output_dtype: GemmOutputDType::Bf16,
+                            persistent: true,
+                            requested_tile_m: tm,
+                            requested_tile_n: tn,
+                            requested_tile_k: 64,
+                            ..base_req
+                        },
+                        b_kn,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                )
+                .unwrap();
+                check_clean_cubin(
+                    tag,
+                    &wk,
+                    sm,
+                    &wk.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
             // Traced device-buffer tensor/column scales (+ NVFP4 output tensor scale buffer on Blackwell).
             let dev_scales = GemmEpilogueScales {
                 has_a_tensor_scale: true,

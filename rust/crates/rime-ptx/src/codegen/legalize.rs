@@ -422,7 +422,8 @@ const fn mma_tiles_invalid(
     match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             let max_m = if req.uses_cta_group_2 { 256 } else { 128 };
-            req.tile_m > max_m || req.tile_n > 256
+            let max_n = if req.uses_cta_group_2 && req.tile_m == 256 { 512 } else { 256 };
+            req.tile_m > max_m || req.tile_n > max_n
         }
         NvidiaIsaFamily::HopperWgmmaTma => req.tile_n > 256,
         _ => false,
@@ -939,7 +940,8 @@ mod kani_proofs {
             if req.uses_mma && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                 assert!(req.tmem_columns >= 32 && req.tmem_columns.is_power_of_two());
                 assert!(req.tile_m <= 128 * plan.cta_group_size);
-                assert!(req.tile_n <= 256);
+                let max_n = if req.uses_cta_group_2 && req.tile_m == 256 { 512 } else { 256 };
+                assert!(req.tile_n <= max_n);
             }
             // Portable cluster limit always holds unless nonportable explicitly requested.
             if !req.allow_nonportable_cluster {
