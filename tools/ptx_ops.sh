@@ -4,8 +4,8 @@
 # width, signedness and comparison from. Run it where the bundle runs (Linux x86_64: a lane's scratch workflow) after
 # adding a ScalarOp or moving BUNDLE, whose SHA256 moves with it.
 set -euo pipefail
-BUNDLE=bundle-a3c3bfd40c50
-SHA256=1b99e65a4a54070438772c6418600dba3643ccc4b4fe01fefce4dcd12515303b
+BUNDLE=bundle-eb6e90ad4d3e
+SHA256=c565753dcd1f707789eb494cd1a17c1e2dadbcfed2636710e284ae6036a2c54a
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
