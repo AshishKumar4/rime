@@ -48,9 +48,15 @@ fn repeatable(action: &Action) -> bool {
 }
 
 /// Has `steps` hold what they make ahead only as long as it takes. What they share is of the `memory` that the program
-/// alone sees, and where they are the turn of a loop, of its `own`.
+/// alone sees, and where they are the turn of a loop, of its `own`. `workspace_budget` bounds peak workspace growth
+/// permitted while overlapping independent compute with collectives (`None` when memory is unbounded).
 pub(crate) fn share(
-    steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, speeds: &Speeds,
+    steps: &mut Vec<Step>,
+    own: Option<&mut Vec<usize>>,
+    tensors: &mut Vec<Tensor>,
+    memory: &mut Vec<Memory>,
+    speeds: &Speeds,
+    workspace_budget: Option<u64>,
 ) {
     for step in steps.iter_mut() {
         match &mut step.action {
@@ -59,12 +65,12 @@ pub(crate) fn share(
                 // `abi/ffi.rs` walks custom calls in pre-order); schedule inside each arm body.
                 for arm in arms {
                     if let Action::Loop { own, steps, .. } = &mut arm.action {
-                        share(steps, Some(own), tensors, memory, speeds);
+                        share(steps, Some(own), tensors, memory, speeds, workspace_budget);
                     }
                 }
             }
             Action::Loop { own, steps, .. } => {
-                share(steps, Some(own), tensors, memory, speeds);
+                share(steps, Some(own), tensors, memory, speeds, workspace_budget);
             }
             _ => {}
         }
@@ -82,7 +88,14 @@ pub(crate) fn share(
         apply_order(steps, &mut takes, &mut uses, &order);
     }
     uses.add_link_edges();
-    let times = Times::of(steps, &is_own, &uses, &takes);
+    let mut overlap_pinned = Vec::new();
+    if let Some((order, pinned)) =
+        overlap_compute_with_exchanges(steps, &is_own, &uses, &takes, workspace_budget)
+    {
+        apply_order(steps, &mut takes, &mut uses, &order);
+        overlap_pinned = pinned;
+    }
+    let times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned);
     let mut order = times.order();
     let mut places = vec![0; order.len()];
     order.iter().enumerate().for_each(|(place, nth)| places[*nth] = place);
@@ -167,7 +180,7 @@ pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds
     let is_own = |tensor: &usize| matches!(memory[*tensor], Memory::Workspace { .. });
     let accesses = Uses::of(steps, tensors);
     let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
-    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, &takes);
+    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, &takes, &[]);
     let wrote = |tensor: &usize| accesses.wrote(*tensor);
     let mut all = Vec::new();
     for made in (0..steps.len()).filter(|nth| early[*nth]) {
@@ -441,6 +454,108 @@ fn apply_order(steps: &mut Vec<Step>, takes: &mut Vec<f64>, accesses: &mut Uses<
     accesses.reorder(order);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct OrdF64(f64);
+impl Eq for OrdF64 {}
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+struct RootTrack {
+    bytes: u64,
+    remaining: usize,
+    xor_users: usize,
+}
+
+/// Shared aligned workspace lifetime tracker used by both [`order_for_memory`] and
+/// [`overlap_compute_with_exchanges`] so peak memory accounting has one source of truth.
+struct WorkspaceTracks {
+    tracks: Vec<RootTrack>,
+    step_roots: Vec<Vec<usize>>,
+    alloc: Vec<u64>,
+    freed_static: Vec<u64>,
+    freed: Vec<u64>,
+}
+
+impl WorkspaceTracks {
+    fn build(n: usize, is_own: &dyn Fn(&usize) -> bool, accesses: &Uses<'_>) -> Self {
+        let tensors = accesses.tensors;
+        let mut tracks = Vec::new();
+        let mut step_roots = vec![Vec::new(); n];
+        let mut alloc = vec![0u64; n];
+        let mut freed_static = vec![0u64; n];
+        let mut freed = vec![0u64; n];
+        for (&r, writers) in &accesses.writers {
+            if !is_own(&r) {
+                continue;
+            }
+            let raw_bytes = tensors[r].shape.bytes() as u64;
+            if raw_bytes == 0 || writers.is_empty() {
+                continue;
+            }
+            let bytes = raw_bytes.next_multiple_of(rime_graph::ALIGN);
+            let mut users: Vec<usize> = writers.clone();
+            users.extend_from_slice(accesses.read(r));
+            users.sort_unstable();
+            users.dedup();
+            let first = writers[0];
+            let last_static = *users.last().expect("non-empty users");
+            alloc[first] = alloc[first].saturating_add(bytes);
+            freed_static[last_static] = freed_static[last_static].saturating_add(bytes);
+            if users.len() == 1 {
+                freed[first] = freed[first].saturating_add(bytes);
+                continue;
+            }
+            let track_id = tracks.len();
+            let xor_users = users.iter().fold(0usize, |acc, &u| acc ^ u);
+            tracks.push(RootTrack { bytes, remaining: users.len(), xor_users });
+            for u in users {
+                step_roots[u].push(track_id);
+            }
+        }
+        Self { tracks, step_roots, alloc, freed_static, freed }
+    }
+
+    /// Marks `nth` scheduled and invokes `on_last(last)` for every tensor whose final remaining
+    /// user becomes `last`.
+    fn advance(&mut self, nth: usize, mut on_last: impl FnMut(usize)) {
+        for &tid in &self.step_roots[nth] {
+            let track = &mut self.tracks[tid];
+            track.remaining -= 1;
+            track.xor_users ^= nth;
+            if track.remaining == 1 {
+                let last = track.xor_users;
+                self.freed[last] = self.freed[last].saturating_add(track.bytes);
+                on_last(last);
+            }
+        }
+    }
+
+    fn peak_live(&self, seq: impl Iterator<Item = usize>, releases: &[u64]) -> u64 {
+        let (mut live, mut peak) = (0u64, 0u64);
+        for i in seq {
+            live = live.saturating_add(self.alloc[i]);
+            peak = peak.max(live);
+            live = live.saturating_sub(releases[i]);
+        }
+        peak
+    }
+}
+
+fn is_schedule_fence(step: &Step) -> bool {
+    matches!(
+        step.action,
+        Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) | Action::Barrier
+    )
+}
+
 /// Orders independent steps in one frame to minimize peak live workspace memory:
 /// - Ready steps that strictly release workspace (`alloc < freed`) run immediately (largest release first).
 /// - Memory-expanding producers (`alloc > freed`) inherit the earliest consumer demand so premature
@@ -463,47 +578,8 @@ fn order_for_memory(
         }
     }
 
-    // Track every frame-owned workspace root's allocation step, user set, and static last use.
-    struct RootTrack {
-        bytes: u64,
-        remaining: usize,
-        xor_users: usize,
-    }
-    let mut tracks: Vec<RootTrack> = Vec::new();
-    let mut step_roots: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut alloc: Vec<u64> = vec![0; n];
-    let mut freed_static: Vec<u64> = vec![0; n];
-    let mut freed: Vec<u64> = vec![0; n];
-
-    for (&r, writers) in &accesses.writers {
-        if !is_own(&r) {
-            continue;
-        }
-        let raw_bytes = tensors[r].shape.bytes() as u64;
-        if raw_bytes == 0 || writers.is_empty() {
-            continue;
-        }
-        let bytes = raw_bytes.next_multiple_of(rime_graph::ALIGN);
-        let mut users: Vec<usize> = writers.clone();
-        users.extend_from_slice(accesses.read(r));
-        users.sort_unstable();
-        users.dedup();
-        let first = writers[0];
-        let last_static = *users.last().expect("non-empty users");
-        alloc[first] = alloc[first].saturating_add(bytes);
-        freed_static[last_static] = freed_static[last_static].saturating_add(bytes);
-        if users.len() == 1 {
-            freed[first] = freed[first].saturating_add(bytes);
-            continue;
-        }
-        let track_id = tracks.len();
-        let xor_users = users.iter().fold(0usize, |acc, &u| acc ^ u);
-        tracks.push(RootTrack { bytes, remaining: users.len(), xor_users });
-        for u in users {
-            step_roots[u].push(track_id);
-        }
-    }
-    if tracks.is_empty() {
+    let mut ws = WorkspaceTracks::build(n, is_own, accesses);
+    if ws.tracks.is_empty() {
         return None;
     }
 
@@ -511,12 +587,9 @@ fn order_for_memory(
     let mut demand: Vec<usize> = (0..n).collect();
     for nth in (0..n).rev() {
         let is_exchange = !accesses.links[nth].is_empty();
-        let expanding = alloc[nth] > freed_static[nth]
+        let expanding = ws.alloc[nth] > ws.freed_static[nth]
             && !is_exchange
-            && !matches!(
-                steps[nth].action,
-                Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) | Action::Barrier
-            )
+            && !is_schedule_fence(&steps[nth])
             && steps[nth].writes.iter().all(|&t| is_own(&root(t)));
         if expanding
             && let Some(earliest) = succs[nth].iter().map(|&s| demand[s]).min()
@@ -534,7 +607,7 @@ fn order_for_memory(
     // - bucket 1 (`delta >= 0`): ordered by earliest consumer `demand`, then smallest `delta`,
     //   then smallest transient `alloc` spike, then `nth`.
     type MemKey = (u8, usize, i128, i128, usize);
-    let key_of = |nth: usize, freed: &[u64]| -> MemKey {
+    let key_of = |nth: usize, alloc: &[u64], freed: &[u64]| -> MemKey {
         let delta = i128::from(alloc[nth]) - i128::from(freed[nth]);
         if delta < 0 {
             (0, 0, i128::from(alloc[nth]), delta, nth)
@@ -545,7 +618,7 @@ fn order_for_memory(
     let mut ready: BinaryHeap<Reverse<(MemKey, usize)>> = BinaryHeap::new();
     for (nth, &deg) in indeg.iter().enumerate() {
         if deg == 0 {
-            ready.push(Reverse((key_of(nth, &freed), nth)));
+            ready.push(Reverse((key_of(nth, &ws.alloc, &ws.freed), nth)));
         }
     }
 
@@ -556,22 +629,19 @@ fn order_for_memory(
         }
         scheduled[nth] = true;
         order.push(nth);
-        for &tid in &step_roots[nth] {
-            let track = &mut tracks[tid];
-            track.remaining -= 1;
-            track.xor_users ^= nth;
-            if track.remaining == 1 {
-                let last = track.xor_users;
-                freed[last] = freed[last].saturating_add(track.bytes);
-                if indeg[last] == 0 && !scheduled[last] {
-                    ready.push(Reverse((key_of(last, &freed), last)));
-                }
+        let mut newly_freed = Vec::new();
+        ws.advance(nth, |last| {
+            if indeg[last] == 0 && !scheduled[last] {
+                newly_freed.push(last);
             }
+        });
+        for last in newly_freed {
+            ready.push(Reverse((key_of(last, &ws.alloc, &ws.freed), last)));
         }
         for &s in &succs[nth] {
             indeg[s] -= 1;
             if indeg[s] == 0 {
-                ready.push(Reverse((key_of(s, &freed), s)));
+                ready.push(Reverse((key_of(s, &ws.alloc, &ws.freed), s)));
             }
         }
     }
@@ -579,16 +649,7 @@ fn order_for_memory(
     if order.len() != n || order.iter().enumerate().all(|(i, &o)| i == o) {
         return None;
     }
-    let peak_live = |seq: &mut dyn Iterator<Item = usize>, releases: &[u64]| -> u64 {
-        let (mut live, mut peak) = (0u64, 0u64);
-        for i in seq {
-            live = live.saturating_add(alloc[i]);
-            peak = peak.max(live);
-            live = live.saturating_sub(releases[i]);
-        }
-        peak
-    };
-    (peak_live(&mut order.iter().copied(), &freed) < peak_live(&mut (0..n), &freed_static)).then_some(order)
+    (ws.peak_live(order.iter().copied(), &ws.freed) < ws.peak_live(0..n, &ws.freed_static)).then_some(order)
 }
 
 fn has_transfer(step: &Step) -> bool {
@@ -788,19 +849,6 @@ fn order_exchanges(
     }
 
     // Topological list schedule over `accesses.waits` (true data + transfer order only).
-    #[derive(Clone, Copy, PartialEq)]
-    struct OrdF64(f64);
-    impl Eq for OrdF64 {}
-    impl PartialOrd for OrdF64 {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-    impl Ord for OrdF64 {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            self.0.total_cmp(&other.0)
-        }
-    }
     // Preserve non-prefetch compute order so independent future-layer work never jumps ahead of
     // an earlier compute step waiting on a collective and bloats live activation memory.
     let mut indeg: Vec<usize> = accesses.waits.iter().map(Vec::len).collect();
@@ -849,8 +897,255 @@ fn order_exchanges(
     (order.len() == n && order.iter().enumerate().any(|(i, &o)| i != o)).then_some(order)
 }
 
+/// Exposed communication time under `Step::serial_compute()` (compute steps serialize in `order`,
+/// while multi-rank collectives overlap concurrently on per-rank links subject to `waits`).
+fn serial_exposed(waits: &[Vec<usize>], links: &[Vec<u32>], takes: &[f64], order: &[usize]) -> f64 {
+    let n = order.len();
+    let mut end = vec![0.0f64; n];
+    let mut compute = 0.0f64;
+    let mut link_end: HashMap<u32, f64> = HashMap::new();
+    let mut compute_total = 0.0f64;
+    let mut makespan = 0.0f64;
+    for &nth in order {
+        let dep_ready = waits[nth].iter().map(|&b| end[b]).fold(0.0f64, f64::max);
+        let start = if links[nth].is_empty() {
+            compute.max(dep_ready)
+        } else {
+            let link_ready = links[nth]
+                .iter()
+                .filter_map(|r| link_end.get(r).copied())
+                .fold(0.0f64, f64::max);
+            link_ready.max(dep_ready)
+        };
+        let finish = start + takes[nth];
+        end[nth] = finish;
+        makespan = makespan.max(finish);
+        if links[nth].is_empty() {
+            compute = finish;
+            compute_total += takes[nth];
+        } else {
+            for &r in &links[nth] {
+                link_end.insert(r, finish);
+            }
+        }
+    }
+    (makespan - compute_total).max(0.0)
+}
+
+/// Overlaps independent compute steps with in-flight collectives inside a monolithic `CUgraphExec`
+/// under `Step::serial_compute()`:
+/// 1. Pulls ready collective producer chains ahead of unrelated compute so collectives launch early.
+/// 2. Whenever the earliest ready compute step is stalled waiting on an in-flight collective,
+///    fills that stall shadow with ready independent compute (e.g., backward `dW` or MoE shared
+///    experts while `AllReduce`/`RaggedAllToAll` runs).
+///
+/// Global collective link order (`uses.add_link_edges()`) and control/host/barrier epoch fences
+/// remain strictly unchanged across all ranks (zero deadlock risk), and peak workspace memory
+/// never exceeds `baseline_peak.max(workspace_budget)`.
+fn overlap_compute_with_exchanges(
+    steps: &[Step],
+    is_own: &dyn Fn(&usize) -> bool,
+    accesses: &Uses<'_>,
+    takes: &[f64],
+    workspace_budget: Option<u64>,
+) -> Option<(Vec<usize>, Vec<bool>)> {
+    let n = steps.len();
+    if n < 2 {
+        return None;
+    }
+    let is_exchange: Vec<bool> = accesses.links.iter().map(|ranks| !ranks.is_empty()).collect();
+    if !is_exchange.iter().any(|&e| e) {
+        return None;
+    }
+    let identity: Vec<usize> = (0..n).collect();
+    let baseline_exposed = serial_exposed(&accesses.waits, &accesses.links, takes, &identity);
+    if baseline_exposed <= 1e-12 {
+        return None;
+    }
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (nth, before) in accesses.waits.iter().enumerate() {
+        for &b in before {
+            succs[b].push(nth);
+        }
+    }
+    // Keep every step inside its original control-flow / transfer / custom-call / barrier epoch.
+    let mut last_fence: Option<usize> = None;
+    for (nth, step) in steps.iter().enumerate() {
+        if let Some(f) = last_fence {
+            succs[f].push(nth);
+        }
+        if is_schedule_fence(step) {
+            last_fence = Some(nth);
+        }
+    }
+    let mut next_fence: Option<usize> = None;
+    for (nth, step) in steps.iter().enumerate().rev() {
+        if let Some(f) = next_fence {
+            succs[nth].push(f);
+        }
+        if is_schedule_fence(step) {
+            next_fence = Some(nth);
+        }
+    }
+    let mut indeg = vec![0usize; n];
+    for s in &mut succs {
+        s.sort_unstable();
+        s.dedup();
+        for &dst in s.iter() {
+            indeg[dst] += 1;
+        }
+    }
+
+    // Earliest collective reachable within the same fence-free epoch.
+    let mut feeds_exchange: Vec<Option<usize>> = vec![None; n];
+    for nth in (0..n).rev() {
+        if is_schedule_fence(&steps[nth]) {
+            continue;
+        }
+        let mut best: Option<usize> = None;
+        for &s in &succs[nth] {
+            if is_schedule_fence(&steps[s]) {
+                continue;
+            }
+            let cand = if is_exchange[s] { Some(s) } else { feeds_exchange[s] };
+            best = match (best, cand) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        feeds_exchange[nth] = best;
+    }
+
+    let mut ws = WorkspaceTracks::build(n, is_own, accesses);
+    let baseline_peak = ws.peak_live(0..n, &ws.freed_static);
+    let allowed_peak = workspace_budget.map_or(u64::MAX, |limit| baseline_peak.max(limit));
+
+    let mut ready_exchanges = BTreeSet::new();
+    let mut ready_compute = BTreeSet::new();
+    for (nth, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            if is_exchange[nth] {
+                ready_exchanges.insert(nth);
+            } else {
+                ready_compute.insert(nth);
+            }
+        }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    let mut overlapped = vec![false; n];
+    let mut end_time = vec![0.0f64; n];
+    let mut compute_clock = 0.0f64;
+    let mut link_clock: HashMap<u32, f64> = HashMap::new();
+    let mut max_comm_end = 0.0f64;
+    let mut live = 0u64;
+    let mut new_peak = 0u64;
+
+    while order.len() < n {
+        let nth = if let Some(ex) = ready_exchanges.pop_first() {
+            let dep_ready = accesses.waits[ex].iter().map(|&b| end_time[b]).fold(0.0f64, f64::max);
+            let link_ready = accesses.links[ex]
+                .iter()
+                .filter_map(|r| link_clock.get(r).copied())
+                .fold(0.0f64, f64::max);
+            let finish = dep_ready.max(link_ready) + takes[ex];
+            end_time[ex] = finish;
+            max_comm_end = max_comm_end.max(finish);
+            for &r in &accesses.links[ex] {
+                link_clock.insert(r, finish);
+            }
+            ex
+        } else {
+            let data_ready = |i: usize| {
+                accesses.waits[i].iter().map(|&b| end_time[b]).fold(0.0f64, f64::max)
+            };
+            let head = *ready_compute.first().expect("DAG has a ready compute step");
+            let head_ready = data_ready(head);
+            let fits_peak = |i: usize| live.saturating_add(ws.alloc[i]) <= allowed_peak;
+            let chosen = if let Some(prod) = ready_compute
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    feeds_exchange[i].is_some()
+                        && data_ready(i) <= compute_clock + 1e-12
+                        && fits_peak(i)
+                })
+                .min_by_key(|&i| {
+                    (
+                        feeds_exchange[i].unwrap_or(usize::MAX),
+                        live.saturating_add(ws.alloc[i]) > baseline_peak,
+                        i,
+                    )
+                })
+            {
+                prod
+            } else if head_ready > compute_clock + 1e-12
+                && let Some(fill) = ready_compute
+                    .iter()
+                    .copied()
+                    .filter(|&i| data_ready(i) <= compute_clock + 1e-12 && fits_peak(i))
+                    .min_by_key(|&i| {
+                        (
+                            live.saturating_add(ws.alloc[i]) > baseline_peak,
+                            i128::from(ws.alloc[i]) - i128::from(ws.freed[i]),
+                            i,
+                        )
+                    })
+            {
+                fill
+            } else if head_ready <= compute_clock + 1e-12 {
+                head
+            } else {
+                ready_compute
+                    .iter()
+                    .copied()
+                    .min_by_key(|&i| (OrdF64(data_ready(i)), feeds_exchange[i].unwrap_or(usize::MAX), i))
+                    .expect("non-empty ready_compute")
+            };
+            ready_compute.remove(&chosen);
+            let start = compute_clock.max(data_ready(chosen));
+            let finish = start + takes[chosen];
+            end_time[chosen] = finish;
+            compute_clock = finish;
+            if start < max_comm_end - 1e-12 {
+                overlapped[order.len()] = true;
+            }
+            chosen
+        };
+
+        live = live.saturating_add(ws.alloc[nth]);
+        new_peak = new_peak.max(live);
+        ws.advance(nth, |_| {});
+        live = live.saturating_sub(ws.freed[nth]);
+        order.push(nth);
+        for &s in &succs[nth] {
+            indeg[s] -= 1;
+            if indeg[s] == 0 {
+                if is_exchange[s] {
+                    ready_exchanges.insert(s);
+                } else {
+                    ready_compute.insert(s);
+                }
+            }
+        }
+    }
+
+    if order.len() != n || order.iter().enumerate().all(|(i, &o)| i == o) {
+        return None;
+    }
+    let new_exposed = serial_exposed(&accesses.waits, &accesses.links, takes, &order);
+    (new_exposed < baseline_exposed - 1e-12 && new_peak <= allowed_peak).then_some((order, overlapped))
+}
+
 impl Times {
-    fn of(steps: &[Step], is_own: &dyn Fn(&usize) -> bool, accesses: &Uses<'_>, takes: &[f64]) -> Self {
+    fn of(
+        steps: &[Step],
+        is_own: &dyn Fn(&usize) -> bool,
+        accesses: &Uses<'_>,
+        takes: &[f64],
+        overlap_pinned: &[bool],
+    ) -> Self {
         let waits = &accesses.waits;
         let wrote = |tensor: &usize| accesses.wrote(*tensor);
         // How much later each could begin than what it waits for lets it, if all that waits for nothing went on at once, and
@@ -869,10 +1164,8 @@ impl Times {
             let made = |tensor: &usize| is_own(tensor) && wrote(tensor).len() == 1 && !accesses.read(*tensor).contains(&nth);
             // A receive consumes the next message even if its value is used
             // twice. Its send and every step that depends on it stay ordered.
-            early[nth] = !matches!(
-                step.action,
-                Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) | Action::Barrier
-            )
+            early[nth] = !overlap_pinned.get(nth).copied().unwrap_or(false)
+                && !is_schedule_fence(step)
                 && latest[nth] - soonest[nth] > 2.0 * takes[nth]
                 && step.writes.iter().all(made)
                 && step.reads.iter().all(|tensor| wrote(tensor).iter().filter(|by| **by < nth).all(|by| early[*by]));
@@ -970,6 +1263,9 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
             turn * trips
         }
         Action::Launch(kernel) => {
+            if let Some(secs) = kernel.estimated_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+                return secs;
+            }
             let data_read = if kernel.fill_inputs.is_empty() {
                 read
             } else {
@@ -1036,7 +1332,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
     let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
     let uses = Uses::of(&steps, &tensors);
     let takes: Vec<f64> = steps.iter().map(|step| seconds(step, &tensors, &speeds)).collect();
-    let times = Times::of(&steps, &|_| false, &uses, &takes);
+    let times = Times::of(&steps, &|_| false, &uses, &takes, &[]);
     assert_eq!(times.begins[0], times.begins[1]);
     assert!(times.begins[2] >= times.ends[0] && times.begins[2] >= times.ends[1]);
     assert_eq!(exposed(&steps, &tensors, &speeds).0, times.ends[2]);
@@ -1068,6 +1364,7 @@ fn order_for_memory_prefers_smaller_alloc_spike_and_seconds_excludes_fill_inputs
             updates: if fill_inputs.is_empty() { Vec::new() } else { vec![(0, 0)] },
             optional_updates: Vec::new(),
             fill_inputs,
+            estimated_seconds: None,
         })
     };
     let step = |reads: Vec<usize>, writes: Vec<usize>, fill_inputs: Vec<usize>| Step {
@@ -1116,4 +1413,221 @@ fn order_for_memory_prefers_smaller_alloc_spike_and_seconds_excludes_fill_inputs
     assert!((t_fill - expected_fill).abs() <= 1e-12, "got {t_fill}, want {expected_fill}");
     assert!((t_plain - expected_plain).abs() <= 1e-12, "got {t_plain}, want {expected_plain}");
     assert!(t_fill < t_plain);
+}
+
+#[test]
+fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_cm02_seconds() {
+    use std::sync::Arc;
+    use crate::exchange::{Exchange, Kind};
+    use crate::kernel::{Found, Kernel, KernelCost};
+    use crate::number::Element;
+    use crate::program::{Program, Shape, Space};
+    use rime_xla::wire::{ArchSuffix, DeviceTarget};
+
+    let shape = Shape { element: Element::U8, dims: vec![4096] };
+    let mk_tensor = |in_workspace: bool| Tensor {
+        shape: shape.clone(),
+        constant: None,
+        space: Space::Device,
+        in_workspace,
+        origin: None,
+        within: None,
+    };
+    let mk_launch = |name: &str, est_s: f64, reads: Vec<usize>, writes: Vec<usize>| Step {
+        action: Action::Launch(Arc::new(Kernel {
+            name: name.into(),
+            launches: Vec::new(),
+            scratch: Vec::new(),
+            products: 0.0,
+            turns: 0.0,
+            cost: KernelCost::default(),
+            updates: Vec::new(),
+            optional_updates: Vec::new(),
+            fill_inputs: Vec::new(),
+            estimated_seconds: Some(est_s),
+        })),
+        reads,
+        writes,
+        definitions: Vec::new(),
+        assembling: Vec::new(),
+        recomputed: false,
+    };
+    let mk_allreduce = |read: usize, write: usize| Step {
+        action: Action::Exchange(
+            Exchange { kind: Kind::AllReduce(crate::program::Binary::Add), groups: vec![vec![0, 1]] },
+            vec![shape.clone()],
+        ),
+        reads: vec![read],
+        writes: vec![write],
+        definitions: Vec::new(),
+        assembling: Vec::new(),
+        recomputed: false,
+    };
+    let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
+    let comm_s = speeds.start + 4096.0 / speeds.link_rate(&[vec![0, 1]]);
+    let small_s = comm_s * 0.2;
+    let shadow_s = comm_s * 0.8;
+
+    // 1. Post-collective stall shadow: `[A, C, B, D]` where `A -> C -> B` and independent `D`
+    //    (e.g., backward `dW` / MoE shared expert writing a non-workspace result) must reorder to
+    //    `[A, C, D, B]`, cutting exposed communication under `serial_compute` even with `budget = Some(0)`.
+    let mut tensors = vec![
+        mk_tensor(false), // 0: input x
+        mk_tensor(true),  // 1: A -> C
+        mk_tensor(true),  // 2: C -> B
+        mk_tensor(false), // 3: B output
+        mk_tensor(false), // 4: D output (zero extra workspace)
+    ];
+    let mut memory: Vec<Memory> = tensors
+        .iter()
+        .map(|t| {
+            if t.in_workspace {
+                Memory::Workspace { bytes: 4096, least: 4096 }
+            } else {
+                Memory::Elsewhere
+            }
+        })
+        .collect();
+    let mut steps = vec![
+        mk_launch("A", small_s, vec![0], vec![1]),
+        mk_allreduce(1, 2),
+        mk_launch("B", small_s, vec![2], vec![3]),
+        mk_launch("D", shadow_s, vec![0], vec![4]),
+    ];
+    // `seconds` honors calibrated `Kernel.estimated_seconds` directly.
+    assert_eq!(seconds(&steps[0], &tensors, &speeds), small_s);
+    let uses_before = Uses::of(&steps, &tensors);
+    let takes_before: Vec<f64> = steps.iter().map(|s| seconds(s, &tensors, &speeds)).collect();
+    let exp_before = serial_exposed(&uses_before.waits, &uses_before.links, &takes_before, &[0, 1, 2, 3]);
+    assert!((exp_before - comm_s).abs() <= 1e-12);
+
+    share(&mut steps, None, &mut tensors, &mut memory, &speeds, Some(0));
+    let names: Vec<&str> = steps
+        .iter()
+        .map(|s| match &s.action {
+            Action::Launch(k) => k.name.as_str(),
+            Action::Exchange(..) => "C",
+            _ => "?",
+        })
+        .collect();
+    assert_eq!(names, vec!["A", "C", "D", "B"], "independent D must fill C's stall shadow");
+    let uses_after = Uses::of(&steps, &tensors);
+    let takes_after: Vec<f64> = steps.iter().map(|s| seconds(s, &tensors, &speeds)).collect();
+    let exp_after = serial_exposed(&uses_after.waits, &uses_after.links, &takes_after, &[0, 1, 2, 3]);
+    assert!(
+        exp_after < exp_before * 0.25,
+        "overlap schedule must cut exposed comm from {exp_before} to ~20%, got {exp_after}"
+    );
+
+    // 2. Pre-collective producer pull-up: `[X, A, C, B]` -> `[A, C, X, B]`.
+    let mut t2 = tensors.clone();
+    let mut m2 = memory.clone();
+    let mut steps2 = vec![
+        mk_launch("X", shadow_s, vec![0], vec![4]),
+        mk_launch("A", small_s, vec![0], vec![1]),
+        mk_allreduce(1, 2),
+        mk_launch("B", small_s, vec![2], vec![3]),
+    ];
+    share(&mut steps2, None, &mut t2, &mut m2, &speeds, Some(0));
+    let names2: Vec<&str> = steps2
+        .iter()
+        .map(|s| match &s.action {
+            Action::Launch(k) => k.name.as_str(),
+            Action::Exchange(..) => "C",
+            _ => "?",
+        })
+        .collect();
+    assert_eq!(names2, vec!["A", "C", "X", "B"], "collective producer A must pull ahead of X");
+
+    // 3. Tight `workspace_budget = Some(0)` prevents workspace-peak-expanding `D_ws` (8 KiB) from
+    //    growing peak workspace above baseline (8 KiB -> 12 KiB), while unbounded `None` overlaps it.
+    let mk_sized = |bytes: u64, in_workspace: bool| Tensor {
+        shape: Shape { element: Element::U8, dims: vec![bytes] },
+        constant: None,
+        space: Space::Device,
+        in_workspace,
+        origin: None,
+        within: None,
+    };
+    let ws_tensors = vec![
+        mk_sized(4096, false), // 0: input
+        mk_sized(4096, true),  // 1: A -> C (4 KiB)
+        mk_sized(4096, true),  // 2: C -> B (4 KiB)
+        mk_sized(4096, false), // 3: B output
+        mk_sized(8192, true),  // 4: D_ws workspace (8 KiB, consumed by E after B)
+        mk_sized(4096, false), // 5: E output
+    ];
+    let ws_memory: Vec<Memory> = ws_tensors
+        .iter()
+        .map(|t| {
+            if t.in_workspace {
+                let bytes = t.shape.bytes() as u64;
+                Memory::Workspace { bytes, least: bytes }
+            } else {
+                Memory::Elsewhere
+            }
+        })
+        .collect();
+    let mk_ws_steps = || {
+        vec![
+            mk_launch("A", small_s, vec![0], vec![1]),
+            mk_allreduce(1, 2),
+            mk_launch("B", small_s, vec![2], vec![3]),
+            mk_launch("D_ws", shadow_s, vec![0], vec![4]),
+            mk_launch("E", small_s, vec![3, 4], vec![5]),
+        ]
+    };
+    let mut s_tight = mk_ws_steps();
+    let (mut tt, mut mt) = (ws_tensors.clone(), ws_memory.clone());
+    share(&mut s_tight, None, &mut tt, &mut mt, &speeds, Some(0));
+    let names_tight: Vec<&str> = s_tight
+        .iter()
+        .map(|s| match &s.action {
+            Action::Launch(k) => k.name.as_str(),
+            Action::Exchange(..) => "C",
+            _ => "?",
+        })
+        .collect();
+    assert_eq!(names_tight, vec!["A", "C", "B", "D_ws", "E"], "tight budget must not grow peak workspace");
+
+    let mut s_open = mk_ws_steps();
+    let (mut to, mut mo) = (ws_tensors, ws_memory);
+    share(&mut s_open, None, &mut to, &mut mo, &speeds, None);
+    let names_open: Vec<&str> = s_open
+        .iter()
+        .map(|s| match &s.action {
+            Action::Launch(k) => k.name.as_str(),
+            Action::Exchange(..) => "C",
+            _ => "?",
+        })
+        .collect();
+    assert_eq!(names_open, vec!["A", "C", "D_ws", "B", "E"], "unbounded budget overlaps D_ws behind C");
+
+    // 4. Real Stage 4 GEMM kernel carries CM02 / `nvgpu-lean` calibrated `estimated_seconds`.
+    let b200 = DeviceTarget {
+        sm_major: 10,
+        sm_minor: 0,
+        arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148,
+        clock_mhz: 1965,
+        smem_per_block_optin: 227 * 1024,
+        l2_bytes: 132_644_864,
+        driver_ptx_major: 9,
+        driver_ptx_minor: 0,
+    };
+    let prog = Program::read(
+        b"module { func.func @main(%a: tensor<512x512xbf16>, %b: tensor<512x512xbf16>) -> tensor<512x512xbf16> { %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<512x512xbf16>, tensor<512x512xbf16>) -> tensor<512x512xbf16> return %0 : tensor<512x512xbf16> } }",
+    )
+    .expect("parse bf16 dot program");
+    let dot = &prog.bodies[prog.main().body].nodes[0];
+    let found = Kernel::for_node(&prog, dot, (&b200, false), &crate::kernel::Kernels::default())
+        .expect("plan B200 bf16 GEMM");
+    let Found::Kernel(gemm_k) = found else {
+        panic!("expected admitted Stage 4 GEMM kernel, got {found:?}");
+    };
+    assert!(
+        gemm_k.estimated_seconds.is_some_and(|s| s.is_finite() && s > 0.0),
+        "Stage 4 GEMM kernel must retain calibrated plan_seconds(), got {:?}",
+        gemm_k.estimated_seconds
+    );
 }

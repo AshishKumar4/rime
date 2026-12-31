@@ -1279,6 +1279,7 @@ impl Graph {
             sends,
             capture: None,
             captured: Vec::new(),
+            captured_externals: Vec::new(),
             registrations: Vec::new(),
             windows: Vec::new(),
             control: vec![Control::Device; layout.slots.len()],
@@ -1316,16 +1317,26 @@ impl Graph {
         Ok((graph, schedule))
     }
 
-    /// Has NCCL make its part, and CUDA all of the graph unless it has to wait for arguments.
+    /// Has NCCL and any captured external calls make their parts, and CUDA all of the graph
+    /// unless it has to wait for arguments.
     fn complete(&mut self) -> Result<(), RuntimeError> {
+        let mut _ws_lease = None;
+        if let State::Unbuilt(prepared) = &self.state
+            && prepared.frame.has_captured_externals()
+        {
+            // Keep shared VMM workspace pages mapped while stream-capturing external GPU calls.
+            _ws_lease = self.lease_workspace()?;
+        }
         if let State::Unbuilt(prepared) = &mut self.state {
-            self.waits_for_host = prepared.capture_all()? == Control::Host;
+            self.waits_for_host = prepared.capture_all(&self.gpu, &self.layout)? == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
             if prepared.frame.has_host_work() { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => {
-                let _ws_lease = self.lease_workspace()?;
+                if _ws_lease.is_none() {
+                    _ws_lease = self.lease_workspace()?;
+                }
                 self.build()
             }
             false => Ok(()),
@@ -1598,6 +1609,8 @@ struct Prepared {
     capture: Option<Capture>,
     /// Its collectives, once they are.
     captured: Vec<Captured>,
+    /// Its stream-captured pure-GPU external calls, in execution order.
+    captured_externals: Vec<Captured>,
     registrations: Vec<Registration>,
     windows: Vec<Window>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
@@ -1633,7 +1646,7 @@ fn contacts(plan: &Prepared) -> Vec<Vec<usize>> {
     fn visit(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
         for node in &frame.nodes {
             match &node.action {
-                Action::Transfer { .. } | Action::External { .. } => groups.push(Vec::new()),
+                Action::Transfer { .. } | Action::External { capture: false, .. } => groups.push(Vec::new()),
                 Action::Loop { condition, body, .. } => {
                     let cut = control[*condition] == Control::Host;
                     if cut { groups.push(Vec::new()); }
@@ -1741,15 +1754,23 @@ impl Prepared {
         bind_all(layout, &self.frame, true, &mut self.works, &mut cursor)
     }
 
-    /// Has NCCL make its part of the graph. Nothing that could fail comes before it, which would leave other ranks
-    /// waiting for this one in NCCL.
-    fn capture_all(&mut self) -> Result<Control, RuntimeError> {
+    /// Has NCCL and any stream-captured external calls make their parts of the graph. Nothing
+    /// that could fail comes before NCCL capture, which would leave other ranks waiting in NCCL.
+    fn capture_all(&mut self, gpu: &Gpu, layout: &Layout) -> Result<Control, RuntimeError> {
         if let Some(capture) = self.capture.take() {
             // SAFETY: the slots are as long as `exchange` in step.rs found them, and the `Graph` this is part of holds
             // them.
             self.captured = unsafe { capture.go() }?;
         }
-        Ok(controls(&self.frame, &mut self.captured.iter(), &mut self.control))
+        let mut capture_stream: Option<Stream> = None;
+        self.captured_externals.clear();
+        capture_externals(gpu, layout, &self.frame, &mut capture_stream, &mut self.captured_externals)?;
+        Ok(controls(
+            &self.frame,
+            &mut self.captured.iter(),
+            &mut self.captured_externals.iter(),
+            &mut self.control,
+        ))
     }
 
     fn build(self, gpu: &Gpu, layout: &Layout, plan: &StepPlan, cancel: Option<Cancellation>) -> Result<State, RuntimeError> {
@@ -1760,6 +1781,7 @@ impl Prepared {
             conditions,
             sends,
             captured,
+            captured_externals,
             windows,
             control,
             groups,
@@ -1777,6 +1799,7 @@ impl Prepared {
             layout,
             works,
             captured,
+            captured_externals,
             conditions: vec![0; layout.slots.len()],
             condition_kernels: conditions,
             peer_kernels,
@@ -1801,9 +1824,11 @@ impl Prepared {
             mut executables,
             uses,
             users,
-            captured,
+            mut captured,
+            captured_externals,
             ..
         } = builder;
+        captured.extend(captured_externals);
         for executable in &mut executables {
             // SAFETY: the graph is complete, and no other thread has it.
             unsafe { sys::cuGraphInstantiateWithFlags(&mut executable.launchable, executable.graph, 0) }.result()?;
@@ -1972,6 +1997,7 @@ struct Builder<'a> {
     layout: &'a Layout,
     works: Vec<Option<Work>>,
     captured: Vec<Captured>,
+    captured_externals: Vec<Captured>,
     /// CUDA's handle for each slot that is a loop's condition.
     conditions: Vec<sys::CUgraphConditionalHandle>,
     condition_kernels: Option<ConditionKernels>,
@@ -2037,10 +2063,11 @@ impl Builder<'_> {
                     self.staging_bytes = self.staging_bytes.max(bytes.max(1));
                     Piece::Transfer { channel, slot, bytes, to_host }
                 }
-                Action::External { ref reads, ref writes, ref call } => {
+                Action::External { ref reads, ref writes, ref call, capture: false } => {
                     self.graph_before(&mut pieces, (frame, plan), start..nth)?;
                     Piece::External { reads: reads.clone(), writes: writes.clone(), call: Arc::clone(call) }
                 }
+                Action::External { capture: true, .. } => continue,
                 Action::Loop { condition, until, ref body, .. } => {
                     let (_, turn) = loops.next().expect("every loop has a plan");
                     if self.control[condition] != Control::Host {
@@ -2198,8 +2225,14 @@ impl Builder<'_> {
                     Some(added) => vec![added],
                     None => passthrough(self, waits)?,
                 },
+                Action::External { capture: true, .. } => match self.captured_external(graph, &waits)? {
+                    Some(added) => vec![added],
+                    None => passthrough(self, waits)?,
+                },
                 // The host's, between the graphs of a run (`pieces`), or a pure dependency fence.
-                Action::Transfer { .. } | Action::External { .. } | Action::Barrier => passthrough(self, waits)?,
+                Action::Transfer { .. } | Action::External { capture: false, .. } | Action::Barrier => {
+                    passthrough(self, waits)?
+                }
                 Action::Launch { ref kernel, ref certified, ref args, ref rets, ref scratch } => {
                     let work = self.works[self.at.work].clone().expect("every launch was bound");
                     self.at.work += 1;
@@ -2446,46 +2479,21 @@ impl Builder<'_> {
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
     ) -> Result<Option<sys::CUgraphNode>, DriverError> {
-        let captured = &mut self.captured[self.at.collective];
+        let idx = self.at.collective;
         self.at.collective += 1;
-        if captured.empty {
-            return Ok(None);
-        }
-        let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH);
-        // CUDA 12.9+ supports moving child graph ownership (`CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE = 1`);
-        // on CUDA 12.8 drivers and unrolled loop writes, clone the child graph (`ownership = 0`) so
-        // `Captured::drop` releases the original cleanly. Writing the shared `{ CUgraph, u32 }` layout
-        // into `node.__bindgen_anon_1` compiles identically against CUDA 12.8 headers (where `graph`
-        // is `CUgraph` followed by zeroed union bytes) and CUDA 12.9+/13.x headers (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
-        #[repr(C)]
-        struct ChildGraphNodeParams {
-            graph: sys::CUgraph,
-            ownership: u32,
-            reserved: u32,
-        }
-        const { assert!(size_of::<ChildGraphNodeParams>() == 16) };
-        const CHILD_GRAPH_OWNERSHIP_CLONE: u32 = 0;
-        const CHILD_GRAPH_OWNERSHIP_MOVE: u32 = 1;
-        let can_move = !self.writing_out && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
-        let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
-        assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
-        assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
-        // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` has no padding bytes
-        // (explicit zeroed `reserved` tail) and fits/aligns inside `node.__bindgen_anon_1`,
-        // matching both CUDA 12.8 (`CUgraph` at offset 0 with zeroed tail) and CUDA 12.9+
-        // (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
-        unsafe {
-            (&raw mut node.__bindgen_anon_1)
-                .cast::<ChildGraphNodeParams>()
-                .write(ChildGraphNodeParams { graph: captured.graph, ownership, reserved: 0 });
-        }
-        // SAFETY: as in `launch`; the captured graph is no part of another.
-        let added = unsafe { add_node(graph, waits, &mut node) }?;
-        if can_move {
-            // It is `graph`'s now, and destroyed with it.
-            captured.graph = null_mut();
-        }
-        Ok(Some(added))
+        add_child_graph(self.writing_out, graph, waits, &mut self.captured[idx])
+    }
+
+    /// Makes the next stream-captured external GPU call a child graph node of `graph`, returning
+    /// `None` when the callback captured no operations.
+    fn captured_external(
+        &mut self,
+        graph: sys::CUgraph,
+        waits: &[sys::CUgraphNode],
+    ) -> Result<Option<sys::CUgraphNode>, DriverError> {
+        let idx = self.at.external;
+        self.at.external += 1;
+        add_child_graph(self.writing_out, graph, waits, &mut self.captured_externals[idx])
     }
 
     fn launch(
@@ -2864,12 +2872,112 @@ fn one_thread(function: Arc<EntryPoint>, params: Vec<Param>) -> Work {
 /// The threads of a block of the ragged all-to-all's kernel, each moving sixteen bytes at a time where it can.
 const RAGGED_THREADS: u32 = 256;
 
-/// Where a [`Builder`] is in the launches, collectives and ragged all-to-alls of a step, in the order it comes to them.
+/// Where a [`Builder`] is in the launches, collectives, captured externals and ragged all-to-alls
+/// of a step, in the order it comes to them.
 #[derive(Clone, Copy, Default)]
 struct Cursor {
     work: usize,
     collective: usize,
+    external: usize,
     table: usize,
+}
+
+/// Embeds a non-empty stream-captured child `CUgraph` into `graph` (`MOVE` on CUDA 12.9+ when not
+/// unrolling loop turns, `CLONE` otherwise).
+fn add_child_graph(
+    writing_out: bool,
+    graph: sys::CUgraph,
+    waits: &[sys::CUgraphNode],
+    captured: &mut Captured,
+) -> Result<Option<sys::CUgraphNode>, DriverError> {
+    if captured.empty {
+        return Ok(None);
+    }
+    let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH);
+    // CUDA 12.9+ supports moving child graph ownership (`CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE = 1`);
+    // on CUDA 12.8 drivers and unrolled loop writes, clone the child graph (`ownership = 0`) so
+    // `Captured::drop` releases the original cleanly. Writing the shared `{ CUgraph, u32 }` layout
+    // into `node.__bindgen_anon_1` compiles identically against CUDA 12.8 headers (where `graph`
+    // is `CUgraph` followed by zeroed union bytes) and CUDA 12.9+/13.x headers (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+    #[repr(C)]
+    struct ChildGraphNodeParams {
+        graph: sys::CUgraph,
+        ownership: u32,
+        reserved: u32,
+    }
+    const { assert!(size_of::<ChildGraphNodeParams>() == 16) };
+    const CHILD_GRAPH_OWNERSHIP_CLONE: u32 = 0;
+    const CHILD_GRAPH_OWNERSHIP_MOVE: u32 = 1;
+    let can_move = !writing_out && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
+    let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
+    assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
+    assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
+    // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` has no padding bytes
+    // (explicit zeroed `reserved` tail) and fits/aligns inside `node.__bindgen_anon_1`,
+    // matching both CUDA 12.8 (`CUgraph` at offset 0 with zeroed tail) and CUDA 12.9+
+    // (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+    unsafe {
+        (&raw mut node.__bindgen_anon_1)
+            .cast::<ChildGraphNodeParams>()
+            .write(ChildGraphNodeParams { graph: captured.graph, ownership, reserved: 0 });
+    }
+    // SAFETY: as in `launch`; the captured graph is no part of another.
+    let added = unsafe { add_node(graph, waits, &mut node) }?;
+    if can_move {
+        // It is `graph`'s now, and destroyed with it.
+        captured.graph = null_mut();
+    }
+    Ok(Some(added))
+}
+
+/// Stream-captures every `Action::External { capture: true, .. }` in `frame` in execution order.
+fn capture_externals(
+    gpu: &Gpu,
+    layout: &Layout,
+    frame: &Frame,
+    stream: &mut Option<Stream>,
+    out: &mut Vec<Captured>,
+) -> Result<(), RuntimeError> {
+    for node in &frame.nodes {
+        match &node.action {
+            Action::External { reads, writes, call, capture: true } => {
+                let cap_stream = match stream {
+                    Some(s) => s,
+                    None => stream.insert(gpu.stream()?),
+                };
+                gpu.context().bind_to_thread()?;
+                let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                let device = gpu.context().cu_device();
+                let pool = gpu.pool().cu_pool();
+                // SAFETY: `cap_stream` is a private idle stream owned by this capture pass and
+                // `gpu.context()` was bound above; fixed/workspace slot addresses are valid for the
+                // lifetime of `Graph`.
+                let captured = unsafe {
+                    Captured::capture_on_stream(gpu.context(), cap_stream.raw().cu_stream(), None, |raw| {
+                        let ctx = ExternalContext {
+                            device,
+                            stream: raw,
+                            pool,
+                            inputs: &inputs,
+                            outputs: &outputs,
+                            user_context: None,
+                        };
+                        (call)(&ctx)
+                    })
+                }?;
+                out.push(captured);
+            }
+            Action::Loop { body, .. } => capture_externals(gpu, layout, body, stream, out)?,
+            Action::Conditional { bodies, .. } => {
+                for body in bodies {
+                    capture_externals(gpu, layout, body, stream, out)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// CUDA conditional bodies can include captured device work. Host and event nodes require an
@@ -2884,7 +2992,12 @@ enum Control {
 
 /// Visit each capture once in execution order. The strongest constraint in a body also applies
 /// to the enclosing loop. Sibling loops retain their own choices.
-fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops: &mut [Control]) -> Control {
+fn controls(
+    frame: &Frame,
+    captured: &mut std::slice::Iter<'_, Captured>,
+    captured_externals: &mut std::slice::Iter<'_, Captured>,
+    loops: &mut [Control],
+) -> Control {
     let mut needed = Control::Device;
     for node in &frame.nodes {
         let mode = match &node.action {
@@ -2892,9 +3005,13 @@ fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops:
                 let capture = captured.next().expect("each collective has a capture");
                 if capture.calls_host { Control::Written } else { Control::Device }
             }
-            Action::Transfer { .. } | Action::External { .. } => Control::Host,
+            Action::External { capture: true, .. } => {
+                let capture = captured_externals.next().expect("each captured external has a capture");
+                if capture.calls_host { Control::Written } else { Control::Device }
+            }
+            Action::Transfer { .. } | Action::External { capture: false, .. } => Control::Host,
             Action::Loop { condition, until, body, .. } => {
-                let within = controls(body, captured, loops);
+                let within = controls(body, captured, captured_externals, loops);
                 loops[*condition] = match (within, until) {
                     (Control::Written, Until::Zero(_) | Until::OnceIf(_)) => Control::Host,
                     _ => within,
@@ -2904,7 +3021,7 @@ fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops:
             Action::Conditional { condition, bodies, .. } => {
                 let mut within = Control::Device;
                 for body in bodies {
-                    within = within.max(controls(body, captured, loops));
+                    within = within.max(controls(body, captured, captured_externals, loops));
                 }
                 loops[*condition] = if within == Control::Written { Control::Host } else { within };
                 loops[*condition]

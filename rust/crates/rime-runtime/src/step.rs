@@ -148,9 +148,18 @@ impl Frame {
 
     pub(crate) fn has_host_work(&self) -> bool {
         self.nodes.iter().any(|node| match &node.action {
-            Action::Transfer { .. } | Action::External { .. } => true,
+            Action::Transfer { .. } | Action::External { capture: false, .. } => true,
             Action::Loop { body, .. } => body.has_host_work(),
             Action::Conditional { bodies, .. } => bodies.iter().any(Self::has_host_work),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn has_captured_externals(&self) -> bool {
+        self.nodes.iter().any(|node| match &node.action {
+            Action::External { capture: true, .. } => true,
+            Action::Loop { body, .. } => body.has_captured_externals(),
+            Action::Conditional { bodies, .. } => bodies.iter().any(Self::has_captured_externals),
             _ => false,
         })
     }
@@ -231,6 +240,7 @@ pub(crate) enum Action {
         reads: Vec<Option<usize>>,
         writes: Vec<Option<usize>>,
         call: ExternalCall,
+        capture: bool,
     },
     /// Adds one to `counter`, and sets `condition` to whether it is still below `limit`.
     Count {
@@ -630,14 +640,13 @@ impl Step {
         Ok(())
     }
 
-    /// Runs an external stream-ordered callback (such as an XLA FFI handler) between CUDA graph
-    /// segments. `aliases` names `(result_index, operand_index)` pairs that share storage in place.
-    pub fn external_call(
+    fn add_external_call(
         &mut self,
         reads: &[Option<Value>],
         writes: &[Option<Value>],
         aliases: &[(usize, usize)],
         call: ExternalCall,
+        capture: bool,
     ) -> Result<(), RuntimeError> {
         let resolve = |values: &[Option<Value>]| -> Result<Vec<Option<usize>>, RuntimeError> {
             values
@@ -650,6 +659,17 @@ impl Step {
         };
         let read_slots = resolve(reads)?;
         let write_slots = resolve(writes)?;
+        if capture
+            && read_slots
+                .iter()
+                .chain(&write_slots)
+                .flatten()
+                .any(|&slot| Slot::argument_root(&self.slots, slot).is_some())
+        {
+            return Err(RuntimeError::Buffers(
+                "captured external calls require fixed tensor or workspace buffers, not arguments".into(),
+            ));
+        }
         let mut seen_res = vec![false; write_slots.len()];
         let mut seen_op = vec![false; read_slots.len()];
         for &(res, op) in aliases {
@@ -684,8 +704,36 @@ impl Step {
             }
         }
         let accesses = rime_graph::placement::external_call(&read_slots, &write_slots, aliases);
-        self.push(accesses, Action::External { reads: read_slots, writes: write_slots, call });
+        self.push(accesses, Action::External { reads: read_slots, writes: write_slots, call, capture });
         Ok(())
+    }
+
+    /// Runs an external stream-ordered callback (such as an XLA FFI handler) between CUDA graph
+    /// segments. `aliases` names `(result_index, operand_index)` pairs that share storage in place.
+    pub fn external_call(
+        &mut self,
+        reads: &[Option<Value>],
+        writes: &[Option<Value>],
+        aliases: &[(usize, usize)],
+        call: ExternalCall,
+    ) -> Result<(), RuntimeError> {
+        self.add_external_call(reads, writes, aliases, call, false)
+    }
+
+    /// Captures a pure-GPU external stream callback (such as cuBLAS, cuDNN, or FlashAttention on
+    /// fixed/workspace buffers) directly into a CUDA child graph node (`CU_GRAPH_NODE_TYPE_GRAPH`)
+    /// inside the monolithic `CUgraphExec`, avoiding any `Piece::External` host split.
+    ///
+    /// The callback runs once at compile time on a relaxed capture stream (`user_context = None`)
+    /// and must enqueue only stream-ordered GPU work with no per-replay host side effects.
+    pub fn captured_external_call(
+        &mut self,
+        reads: &[Option<Value>],
+        writes: &[Option<Value>],
+        aliases: &[(usize, usize)],
+        call: ExternalCall,
+    ) -> Result<(), RuntimeError> {
+        self.add_external_call(reads, writes, aliases, call, true)
     }
 
     /// Copies `from` over `to`, which must be of the same type and shape.
@@ -1427,6 +1475,7 @@ impl Step {
                     | Action::Fill { .. }
                     | Action::Copy { .. }
                     | Action::Send { among: None, .. }
+                    | Action::External { capture: true, .. }
             )
         {
             accesses.push(write(self.compute()));

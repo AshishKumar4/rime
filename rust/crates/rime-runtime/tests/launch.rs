@@ -3380,3 +3380,110 @@ fn switch_exhaustive_initializes_workspace_output_across_arms() {
     drop((graph, out, a2, a1, a0, sel, stream, gpu));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
+    use cuda_core::{IntoResult, sys};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // 1. Standalone pure-GPU `captured_external_call` captures once into a child graph inside a
+    //    single monolithic `CUgraphExec` (`has_host_work() == false`), replaying purely on GPU.
+    let src = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x33u8; 16]).unwrap();
+    let dst = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let capture_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&capture_calls);
+    let mut step = Step::new();
+    let v_src = step.tensor(&src);
+    let v_mid = step.workspace(BufferDType::U8, &[16]).unwrap();
+    let v_dst = step.tensor(&dst);
+    step.captured_external_call(
+        &[Some(v_src)],
+        &[Some(v_mid)],
+        &[],
+        Arc::new(move |ctx| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            let s = ctx.inputs[0].expect("src ptr");
+            let m = ctx.outputs[0].expect("mid ptr");
+            // SAFETY: pointers are live 16-byte device allocations bound to `ctx.stream`.
+            unsafe { sys::cuMemcpyDtoDAsync_v2(m, s, 16, ctx.stream) }.result()?;
+            Ok(())
+        }),
+    )
+    .unwrap();
+    step.copy(v_mid, v_dst).unwrap();
+    assert!(!step.has_host_work(), "captured external call must keep step monolithic without host work");
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert_eq!(capture_calls.load(Ordering::SeqCst), 1, "callback runs once during graph capture");
+
+    for _ in 0..2 {
+        let mut clear = Step::new();
+        let clear_dst = clear.tensor(&dst);
+        clear.zero(clear_dst).unwrap();
+        let mut clear_graph = gpu.compile(&mut stream, clear).unwrap();
+        stream.replay(&mut clear_graph).unwrap();
+        stream.replay(&mut graph).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(dst.to_host::<u8>(&mut stream).unwrap(), [0x33u8; 16]);
+    }
+    assert_eq!(capture_calls.load(Ordering::SeqCst), 1, "replays execute child graph on GPU without calling host");
+
+    // 2. `captured_external_call` inside both arms of native `Step::if_else` remains `Control::Device`
+    //    (single monolithic `CUgraphExec` with `CU_GRAPH_COND_TYPE_IF`, zero host callback on replay).
+    let flag = gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap();
+    let cond_out = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let arm0_calls = Arc::new(AtomicUsize::new(0));
+    let arm1_calls = Arc::new(AtomicUsize::new(0));
+    let mut cstep = Step::new();
+    let v_flag = cstep.tensor(&flag);
+    let v_out = cstep.tensor(&cond_out);
+    let mk_fill = |byte: u8, counter: Arc<AtomicUsize>| -> rime_runtime::ExternalCall {
+        Arc::new(move |ctx| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let ptr = ctx.outputs[0].expect("out ptr");
+            // SAFETY: `ptr` is a live 16-byte device allocation on `ctx.stream`.
+            unsafe { sys::cuMemsetD8Async(ptr, byte, 16, ctx.stream) }.result()?;
+            Ok(())
+        })
+    };
+    let cb0 = mk_fill(0x5A, Arc::clone(&arm0_calls));
+    let cb1 = mk_fill(0xA5, Arc::clone(&arm1_calls));
+    cstep
+        .if_else(
+            v_flag,
+            |s| s.captured_external_call(&[], &[Some(v_out)], &[], cb0),
+            |s| s.captured_external_call(&[], &[Some(v_out)], &[], cb1),
+        )
+        .unwrap();
+    assert!(!cstep.has_host_work(), "if_else with captured externals must have no host work");
+    let mut cgraph = gpu.compile(&mut stream, cstep).unwrap();
+    assert_eq!((arm0_calls.load(Ordering::SeqCst), arm1_calls.load(Ordering::SeqCst)), (1, 1));
+    for (sel_word, want) in [(1u32, [0x5Au8; 16]), (0u32, [0xA5u8; 16])] {
+        let src_flag = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[sel_word]).unwrap();
+        let mut set = Step::new();
+        let (vf, vt) = (set.tensor(&src_flag), set.tensor(&flag));
+        set.copy(vf, vt).unwrap();
+        let mut set_graph = gpu.compile(&mut stream, set).unwrap();
+        stream.replay(&mut set_graph).unwrap();
+        stream.replay(&mut cgraph).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(cond_out.to_host::<u8>(&mut stream).unwrap(), want);
+    }
+    assert_eq!(
+        (arm0_calls.load(Ordering::SeqCst), arm1_calls.load(Ordering::SeqCst)),
+        (1, 1),
+        "conditional replays must dispatch captured child graphs on device without re-invoking callbacks"
+    );
+
+    // 3. Rejecting an argument-rooted buffer passed to `captured_external_call`.
+    let mut bad = Step::new();
+    let arg = bad.argument(BufferDType::U8, &[16]).unwrap();
+    let err = bad.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())));
+    assert!(matches!(err, Err(RuntimeError::Buffers(_))));
+
+    drop((cgraph, graph, cond_out, flag, dst, src, stream, gpu));
+    driver.assert_no_misuse();
+}
