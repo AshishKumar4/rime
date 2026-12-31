@@ -43,6 +43,18 @@ fn validate_axes(in_rank: usize, axes: &[usize]) -> Result<(), ProofError> {
     Ok(())
 }
 
+/// The inner variable of each origin root (`root` of an outer variable) that `pairs` maps first, in order.
+fn origins(pairs: &[(usize, usize)], root: impl Fn(usize) -> usize) -> Vec<(usize, usize)> {
+    let mut by_origin: Vec<(usize, usize)> = Vec::new();
+    for &(outer, inner) in pairs {
+        let origin = root(outer);
+        if !by_origin.iter().any(|&(r, _)| r == origin) {
+            by_origin.push((origin, inner));
+        }
+    }
+    by_origin
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeptRef {
     Inline { axes: [Option<usize>; 8], len: u8 },
@@ -492,27 +504,9 @@ impl NormTrack {
 
     /// Maps tracked norm provenance into a peeled call body (`_NormTrack.child`).
     pub fn child(&self, pairs: &[(usize, usize)]) -> Result<Self, ProofError> {
-        let mut by_origin: Vec<(usize, usize)> = Vec::new();
-        for &(outer, inner) in pairs {
-            let root = self.canon(outer);
-            let mut found = false;
-            for &(r, _) in &by_origin {
-                if r == root {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                by_origin.push((root, inner));
-            }
-        }
+        let by_origin = origins(pairs, |outer| self.canon(outer));
         let lookup_origin = |root: usize| -> Option<usize> {
-            for &(r, inner) in &by_origin {
-                if r == root {
-                    return Some(inner);
-                }
-            }
-            None
+            by_origin.iter().find(|(r, _)| *r == root).map(|&(_, inner)| inner)
         };
         let mut out = Self::default();
         for &(outer, inner) in pairs {
@@ -792,27 +786,9 @@ impl SoftmaxTrack {
 
     /// Maps tracked softmax provenance into a peeled call body (`_SoftmaxTrack.child`).
     pub fn child(&self, pairs: &[(usize, usize)]) -> Result<Self, ProofError> {
-        let mut by_origin: Vec<(usize, usize)> = Vec::new();
-        for &(outer, inner) in pairs {
-            let root = self.canon(outer);
-            let mut found = false;
-            for &(r, _) in &by_origin {
-                if r == root {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                by_origin.push((root, inner));
-            }
-        }
+        let by_origin = origins(pairs, |outer| self.canon(outer));
         let lookup_origin = |root: usize| -> Option<usize> {
-            for &(r, inner) in &by_origin {
-                if r == root {
-                    return Some(inner);
-                }
-            }
-            None
+            by_origin.iter().find(|(r, _)| *r == root).map(|&(_, inner)| inner)
         };
         let mut out = Self::default();
         for &(outer, inner) in pairs {
