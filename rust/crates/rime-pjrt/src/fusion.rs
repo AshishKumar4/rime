@@ -1109,7 +1109,11 @@ mod tests {
     /// raw reference evaluation across negative, in-bounds, sentinel, and out-of-bounds indices.
     #[test]
     fn stage6_recognizes_and_runs_gather_row_with_exact_parity() {
-        let reduce_tail = |src_var: &str| {
+        let reduce_tail = |src_var: &str, extra_ret: Option<(&str, &str)>| {
+            let ret = match extra_ret {
+                Some((v, ty)) => format!(r#""func.return"(%out, {v}) : (tensor<4x64xbf16>, {ty}) -> ()"#),
+                None => r#""func.return"(%out) : (tensor<4x64xbf16>) -> ()"#.to_owned(),
+            };
             format!(
                 r#"%init = "stablehlo.constant"() <{{value = dense<0.0> : tensor<f32>}}> : () -> tensor<f32>
             %sum = "stablehlo.reduce"({src_var}, %init) <{{dimensions = array<i64: 1>}}> ({{
@@ -1118,7 +1122,7 @@ mod tests {
               "stablehlo.return"(%s) : (tensor<f32>) -> ()
             }}) : (tensor<4x8x64xf32>, tensor<f32>) -> tensor<4x64xf32>
             %out = "stablehlo.convert"(%sum) : (tensor<4x64xf32>) -> tensor<4x64xbf16>
-            "func.return"(%out) : (tensor<4x64xbf16>) -> ()
+            {ret}
           }}) : () -> ()
         }}) : () -> ()"#
             )
@@ -1148,7 +1152,7 @@ mod tests {
             %z_f = "stablehlo.constant"() <{{value = dense<0.0> : tensor<4x8x64xf32>}}> : () -> tensor<4x8x64xf32>
             %masked = "stablehlo.select"(%ok_b, %prod, %z_f) : (tensor<4x8x64xi1>, tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
             {}"#,
-            reduce_tail("%masked")
+            reduce_tail("%masked", None)
         );
         let mut prog = Program::read(mlir.as_bytes()).expect("read gather_row mlir");
         super::recognize(&mut prog, &B200, false).expect("stage6 recognize gather_row");
@@ -1235,7 +1239,7 @@ mod tests {
         // `rime.gather_row` with exact bit-for-bit parity.
         let form_b_mlir = format!(
             r#""builtin.module"() ({{
-          "func.func"() <{{sym_name = "main", function_type = (tensor<16x64xbf16>, tensor<32xi32>, tensor<16xf32>) -> tensor<4x64xbf16>}}> ({{
+          "func.func"() <{{sym_name = "main", function_type = (tensor<16x64xbf16>, tensor<32xi32>, tensor<16xf32>) -> (tensor<4x64xbf16>, tensor<4x8xf32>)}}> ({{
           ^bb0(%rows: tensor<16x64xbf16>, %raw_idx: tensor<32xi32>, %w_src: tensor<16xf32>):
             %c0 = "stablehlo.constant"() <{{value = dense<0> : tensor<32xi32>}}> : () -> tensor<32xi32>
             %c16 = "stablehlo.constant"() <{{value = dense<16> : tensor<32xi32>}}> : () -> tensor<32xi32>
@@ -1268,7 +1272,7 @@ mod tests {
             %wb = "stablehlo.broadcast_in_dim"(%w_2d) <{{broadcast_dimensions = array<i64: 0, 1>}}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>
             %prod = "stablehlo.multiply"(%gf, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
             {}"#,
-            reduce_tail("%prod")
+            reduce_tail("%prod", Some(("%w_2d", "tensor<4x8xf32>")))
         );
         let mut fb_prog = Program::read(form_b_mlir.as_bytes()).expect("read form B mlir");
         crate::simplify::simplify(&mut fb_prog).expect("simplify form B before recognize");
