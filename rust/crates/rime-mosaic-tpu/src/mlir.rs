@@ -809,6 +809,81 @@ fn emit_tpu_tail_tree(
     Ok(())
 }
 
+/// Shared HBM + VMEM/SMEM tile slice pair emitter for bounded loads, stores, and ReduceAdd RMW.
+#[allow(clippy::too_many_arguments)]
+fn emit_tpu_slice_hbm_and_vmem(
+    out: &mut String,
+    ind: &str,
+    nssa: &mut dyn FnMut(&str) -> String,
+    hbm_v: &TensorView,
+    hbm_base: &(String, String),
+    vmem_ssa: &str,
+    vmem_ty: &str,
+    vmem_shape: &[u64],
+    is_smem: bool,
+    has_tm: bool,
+    offs: &[String],
+    slice_dims: &[u64],
+) -> Result<(String, String, String, String, Vec<u64>, bool), TpuLowerError> {
+    let h_slice_ty = format_tpu_memref_shape(slice_dims, hbm_v.dtype, MemorySpace::Gmem, None)
+        .map_err(TpuLowerError::Lower)?;
+    let (mut h_ssa, mut h_ty) = if has_tm || slice_dims != hbm_v.shape.as_slice() {
+        let sl = nssa("hsl");
+        let _ = writeln!(
+            out,
+            "{ind}{sl} = tpu.memref_slice {}[{}] : {} -> {h_slice_ty}",
+            hbm_base.0,
+            offs.join(", "),
+            hbm_base.1
+        );
+        (sl, h_slice_ty)
+    } else {
+        hbm_base.clone()
+    };
+    let live_vmem = squeezed_vmem_dims(&hbm_v.shape, vmem_shape, slice_dims);
+    if live_vmem.len() < slice_dims.len() {
+        let sq_ty = format_tpu_memref_shape(&live_vmem, hbm_v.dtype, MemorySpace::Gmem, None)
+            .map_err(TpuLowerError::Lower)?;
+        let sq = nssa("hsq");
+        let _ = writeln!(out, "{ind}{sq} = tpu.memref_squeeze {h_ssa} : {h_ty} -> {sq_ty}");
+        h_ssa = sq;
+        h_ty = sq_ty;
+    }
+    let is_tail = !is_smem && live_vmem.as_slice() != vmem_shape;
+    let (v_ssa, v_ty) = if is_tail {
+        let vt_ty = format_tpu_memref_shape(&live_vmem, hbm_v.dtype, MemorySpace::Vmem, None)
+            .map_err(TpuLowerError::Lower)?;
+        let vs = nssa("vsl");
+        let zoffs = repeated_tokens("%c0_i32", vmem_shape.len());
+        let _ = writeln!(out, "{ind}{vs} = tpu.memref_slice {vmem_ssa}[{zoffs}] : {vmem_ty} -> {vt_ty}");
+        (vs, vt_ty)
+    } else {
+        (vmem_ssa.to_string(), vmem_ty.to_string())
+    };
+    Ok((h_ssa, h_ty, v_ssa, v_ty, live_vmem, is_tail))
+}
+
+fn emit_tpu_sync_dma(
+    out: &mut String,
+    ind: &str,
+    nssa: &mut dyn FnMut(&str) -> String,
+    src_ssa: &str,
+    src_ty: &str,
+    dst_ssa: &str,
+    dst_ty: &str,
+) {
+    let sem = nssa("dma_sem");
+    let _ = writeln!(out, "{ind}{sem} = tpu.sem_alloc : {DMA_SEM_TY}");
+    let _ = writeln!(
+        out,
+        "{ind}tpu.enqueue_dma source({src_ssa} : {src_ty}) target({dst_ssa} : {dst_ty}) target_semaphore({sem} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>"
+    );
+    let _ = writeln!(
+        out,
+        "{ind}tpu.wait_dma source({src_ssa} : {src_ty}) target({dst_ssa} : {dst_ty}) target_semaphore({sem} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>"
+    );
+}
+
 /// Emits bounded HBM -> VMEM/SMEM DMA load, initializing ONLY inactive staging lanes on tail tiles.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tpu_bounded_hbm_load(
@@ -829,51 +904,10 @@ pub(crate) fn emit_tpu_bounded_hbm_load(
     let mut cur_dims = hbm_v.shape.clone();
     let is_smem = dst_shape == [1] && dst_ty.contains("<smem>");
     emit_tpu_tail_tree(out, indent, next_ssa, &offs, tails, &mut cur_dims, &mut |out, ind, nssa, slice_dims| {
-        let h_slice_ty = format_tpu_memref_shape(slice_dims, hbm_v.dtype, MemorySpace::Gmem, None)
-            .map_err(TpuLowerError::Lower)?;
-        let (mut h_ssa, mut h_ty) = if tm.is_some() || slice_dims != hbm_v.shape.as_slice() {
-            let sl = nssa("hsl");
-            let _ = writeln!(
-                out,
-                "{ind}{sl} = tpu.memref_slice {}[{}] : {} -> {h_slice_ty}",
-                hbm_base.0,
-                offs.join(", "),
-                hbm_base.1
-            );
-            (sl, h_slice_ty)
-        } else {
-            hbm_base.clone()
-        };
-        let live_vmem = squeezed_vmem_dims(&hbm_v.shape, dst_shape, slice_dims);
-        if live_vmem.len() < slice_dims.len() {
-            let sq_ty = format_tpu_memref_shape(&live_vmem, hbm_v.dtype, MemorySpace::Gmem, None)
-                .map_err(TpuLowerError::Lower)?;
-            let sq = nssa("hsq");
-            let _ = writeln!(out, "{ind}{sq} = tpu.memref_squeeze {h_ssa} : {h_ty} -> {sq_ty}");
-            h_ssa = sq;
-            h_ty = sq_ty;
-        }
-        let is_tail = !is_smem && live_vmem.as_slice() != dst_shape;
-        let (v_ssa, v_ty) = if is_tail {
-            let vt_ty = format_tpu_memref_shape(&live_vmem, hbm_v.dtype, MemorySpace::Vmem, None)
-                .map_err(TpuLowerError::Lower)?;
-            let vs = nssa("vsl");
-            let zoffs = repeated_tokens("%c0_i32", dst_shape.len());
-            let _ = writeln!(out, "{ind}{vs} = tpu.memref_slice {dst_ssa}[{zoffs}] : {dst_ty} -> {vt_ty}");
-            (vs, vt_ty)
-        } else {
-            (dst_ssa.to_string(), dst_ty.to_string())
-        };
-        let sem = nssa("dma_sem");
-        let _ = writeln!(out, "{ind}{sem} = tpu.sem_alloc : {DMA_SEM_TY}");
-        let _ = writeln!(
-            out,
-            "{ind}tpu.enqueue_dma source({h_ssa} : {h_ty}) target({v_ssa} : {v_ty}) target_semaphore({sem} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>"
-        );
-        let _ = writeln!(
-            out,
-            "{ind}tpu.wait_dma source({h_ssa} : {h_ty}) target({v_ssa} : {v_ty}) target_semaphore({sem} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>"
-        );
+        let (h_ssa, h_ty, v_ssa, v_ty, live_vmem, is_tail) = emit_tpu_slice_hbm_and_vmem(
+            out, ind, nssa, hbm_v, hbm_base, dst_ssa, dst_ty, dst_shape, is_smem, tm.is_some(), &offs, slice_dims,
+        )?;
+        emit_tpu_sync_dma(out, ind, nssa, &h_ssa, &h_ty, &v_ssa, &v_ty);
         if is_tail {
             emit_zero_inactive_lanes(out, ind, nssa, dst_shape, hbm_v.dtype, dst_ssa, dst_ty, &live_vmem)?;
         }
@@ -902,51 +936,10 @@ pub(crate) fn emit_tpu_bounded_hbm_store(
     let mut cur_dims = hbm_v.shape.clone();
     let is_smem = src_shape == [1] && src_ty.contains("<smem>");
     emit_tpu_tail_tree(out, indent, next_ssa, &offs, tails, &mut cur_dims, &mut |out, ind, nssa, slice_dims| {
-        let h_slice_ty = format_tpu_memref_shape(slice_dims, hbm_v.dtype, MemorySpace::Gmem, None)
-            .map_err(TpuLowerError::Lower)?;
-        let (mut h_ssa, mut h_ty) = if tm.is_some() || slice_dims != hbm_v.shape.as_slice() {
-            let sl = nssa("hsl");
-            let _ = writeln!(
-                out,
-                "{ind}{sl} = tpu.memref_slice {}[{}] : {} -> {h_slice_ty}",
-                hbm_base.0,
-                offs.join(", "),
-                hbm_base.1
-            );
-            (sl, h_slice_ty)
-        } else {
-            hbm_base.clone()
-        };
-        let live_vmem = squeezed_vmem_dims(&hbm_v.shape, src_shape, slice_dims);
-        if live_vmem.len() < slice_dims.len() {
-            let sq_ty = format_tpu_memref_shape(&live_vmem, hbm_v.dtype, MemorySpace::Gmem, None)
-                .map_err(TpuLowerError::Lower)?;
-            let sq = nssa("hsq");
-            let _ = writeln!(out, "{ind}{sq} = tpu.memref_squeeze {h_ssa} : {h_ty} -> {sq_ty}");
-            h_ssa = sq;
-            h_ty = sq_ty;
-        }
-        let is_tail = !is_smem && live_vmem.as_slice() != src_shape;
-        let (v_ssa, v_ty) = if is_tail {
-            let vt_ty = format_tpu_memref_shape(&live_vmem, hbm_v.dtype, MemorySpace::Vmem, None)
-                .map_err(TpuLowerError::Lower)?;
-            let vs = nssa("vsl");
-            let zoffs = repeated_tokens("%c0_i32", src_shape.len());
-            let _ = writeln!(out, "{ind}{vs} = tpu.memref_slice {src_ssa}[{zoffs}] : {src_ty} -> {vt_ty}");
-            (vs, vt_ty)
-        } else {
-            (src_ssa.to_string(), src_ty.to_string())
-        };
-        let sem = nssa("dma_sem");
-        let _ = writeln!(out, "{ind}{sem} = tpu.sem_alloc : {DMA_SEM_TY}");
-        let _ = writeln!(
-            out,
-            "{ind}tpu.enqueue_dma source({v_ssa} : {v_ty}) target({h_ssa} : {h_ty}) target_semaphore({sem} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>"
-        );
-        let _ = writeln!(
-            out,
-            "{ind}tpu.wait_dma source({v_ssa} : {v_ty}) target({h_ssa} : {h_ty}) target_semaphore({sem} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>"
-        );
+        let (h_ssa, h_ty, v_ssa, v_ty, _, _) = emit_tpu_slice_hbm_and_vmem(
+            out, ind, nssa, hbm_v, hbm_base, src_ssa, src_ty, src_shape, is_smem, tm.is_some(), &offs, slice_dims,
+        )?;
+        emit_tpu_sync_dma(out, ind, nssa, &v_ssa, &v_ty, &h_ssa, &h_ty);
         Ok(())
     })
 }
@@ -973,51 +966,10 @@ fn emit_tpu_bounded_radd_rmw(
     let mut cur_dims = hbm_v.shape.clone();
     let is_smem = radd_shape == [1] && radd_ty.contains("<smem>");
     emit_tpu_tail_tree(out, indent, next_ssa, &offs, tails, &mut cur_dims, &mut |out, ind, nssa, slice_dims| {
-        let h_slice_ty = format_tpu_memref_shape(slice_dims, hbm_v.dtype, MemorySpace::Gmem, None)
-            .map_err(TpuLowerError::Lower)?;
-        let (mut h_ssa, mut h_ty) = if tm.is_some() || slice_dims != hbm_v.shape.as_slice() {
-            let sl = nssa("hsl");
-            let _ = writeln!(
-                out,
-                "{ind}{sl} = tpu.memref_slice {}[{}] : {} -> {h_slice_ty}",
-                hbm_base.0,
-                offs.join(", "),
-                hbm_base.1
-            );
-            (sl, h_slice_ty)
-        } else {
-            hbm_base.clone()
-        };
-        let live_vmem = squeezed_vmem_dims(&hbm_v.shape, radd_shape, slice_dims);
-        if live_vmem.len() < slice_dims.len() {
-            let sq_ty = format_tpu_memref_shape(&live_vmem, hbm_v.dtype, MemorySpace::Gmem, None)
-                .map_err(TpuLowerError::Lower)?;
-            let sq = nssa("hsq");
-            let _ = writeln!(out, "{ind}{sq} = tpu.memref_squeeze {h_ssa} : {h_ty} -> {sq_ty}");
-            h_ssa = sq;
-            h_ty = sq_ty;
-        }
-        let is_tail = !is_smem && live_vmem.as_slice() != radd_shape;
-        let (r_ssa, r_ty) = if is_tail {
-            let rt_ty = format_tpu_memref_shape(&live_vmem, hbm_v.dtype, MemorySpace::Vmem, None)
-                .map_err(TpuLowerError::Lower)?;
-            let rs = nssa("rsl");
-            let zoffs = repeated_tokens("%c0_i32", radd_shape.len());
-            let _ = writeln!(out, "{ind}{rs} = tpu.memref_slice {radd_ssa}[{zoffs}] : {radd_ty} -> {rt_ty}");
-            (rs, rt_ty)
-        } else {
-            (radd_ssa.to_string(), radd_ty.to_string())
-        };
-        let sem_r = nssa("dma_sem");
-        let _ = writeln!(out, "{ind}{sem_r} = tpu.sem_alloc : {DMA_SEM_TY}");
-        let _ = writeln!(
-            out,
-            "{ind}tpu.enqueue_dma source({h_ssa} : {h_ty}) target({r_ssa} : {r_ty}) target_semaphore({sem_r} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>"
-        );
-        let _ = writeln!(
-            out,
-            "{ind}tpu.wait_dma source({h_ssa} : {h_ty}) target({r_ssa} : {r_ty}) target_semaphore({sem_r} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>"
-        );
+        let (h_ssa, h_ty, r_ssa, r_ty, live_vmem, is_tail) = emit_tpu_slice_hbm_and_vmem(
+            out, ind, nssa, hbm_v, hbm_base, radd_ssa, radd_ty, radd_shape, is_smem, tm.is_some(), &offs, slice_dims,
+        )?;
+        emit_tpu_sync_dma(out, ind, nssa, &h_ssa, &h_ty, &r_ssa, &r_ty);
         if is_smem {
             let v_cur = nssa("rcur");
             let v_inc = nssa("rinc");
@@ -1040,16 +992,7 @@ fn emit_tpu_bounded_radd_rmw(
             let _ = writeln!(out, "{ind}{v_sum} = arith.addf {v_cur}, {v_inc} : {vty}");
             let _ = writeln!(out, "{ind}vector.store {v_sum}, {radd_ssa}[{idxs}] : {radd_ty}, {vty}");
         }
-        let sem_w = nssa("dma_sem");
-        let _ = writeln!(out, "{ind}{sem_w} = tpu.sem_alloc : {DMA_SEM_TY}");
-        let _ = writeln!(
-            out,
-            "{ind}tpu.enqueue_dma source({r_ssa} : {r_ty}) target({h_ssa} : {h_ty}) target_semaphore({sem_w} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>"
-        );
-        let _ = writeln!(
-            out,
-            "{ind}tpu.wait_dma source({r_ssa} : {r_ty}) target({h_ssa} : {h_ty}) target_semaphore({sem_w} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>"
-        );
+        emit_tpu_sync_dma(out, ind, nssa, &r_ssa, &r_ty, &h_ssa, &h_ty);
         Ok(())
     })
 }
@@ -2181,56 +2124,29 @@ pub fn lower_tiled_tpu_schedule(
                     grid_coords: &grid_coords,
                     loop_ivs: &loop_ivs,
                 };
+                let resolve_opt_loc = |id: Option<BufferId>| {
+                    id.map(|v| (v, resolve_view_ssa(&consumer_ring_slice, &view_ssa, v)))
+                };
                 if let ReduceKind::OnlineSoftmax {
-                    p_view,
-                    sum_view,
-                    acc_view,
-                    mask_view,
-                    bias_view,
-                    scale_bits,
-                    kv_bounds_from,
-                    score_cfg,
+                    p_view, sum_view, acc_view, mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg,
                 } = red_kind
                 {
-                    let p_v = view_by_id[&p_view];
-                    let l_v = view_by_id[&sum_view];
-                    let acc_v = acc_view.map(|id| view_by_id[&id]);
                     let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
-                    let dst_loc = view_ssa[dst].clone();
-                    let p_loc = view_ssa[&p_view].clone();
-                    let l_loc = view_ssa[&sum_view].clone();
+                    let (dst_loc, p_loc, l_loc) = (view_ssa[dst].clone(), view_ssa[&p_view].clone(), view_ssa[&sum_view].clone());
                     let acc_loc = acc_view.map(|id| view_ssa[&id].clone());
-                    let mask_loc = mask_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
-                    let bias_loc = bias_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
-                    let qseg_loc = score_cfg.q_seg_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
-                    let kvseg_loc = score_cfg.kv_seg_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
-                    let qst_loc = score_cfg.q_start_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
+                    let [mask_l, bias_l, qseg_l, kvseg_l, qst_l] = [
+                        mask_view, bias_view, score_cfg.q_seg_view, score_cfg.kv_seg_view, score_cfg.q_start_view,
+                    ].map(resolve_opt_loc);
+                    let as_v = |opt: &Option<(BufferId, (String, String))>| opt.as_ref().map(|(id, loc)| (view_by_id[id], loc));
                     let score_inputs = TpuScoreInputs {
-                        mask_v: mask_view.zip(mask_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        bias_v: bias_view.zip(bias_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        q_seg_v: score_cfg.q_seg_view.zip(qseg_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        kv_seg_v: score_cfg.kv_seg_view.zip(kvseg_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        q_start_v: score_cfg.q_start_view.zip(qst_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        scale_bits,
-                        kv_bounds_from,
-                        score_cfg,
+                        mask_v: as_v(&mask_l), bias_v: as_v(&bias_l), q_seg_v: as_v(&qseg_l),
+                        kv_seg_v: as_v(&kvseg_l), q_start_v: as_v(&qst_l),
+                        scale_bits, kv_bounds_from, score_cfg,
                     };
                     emit_tpu_online_softmax(
-                        &mut out,
-                        &indent,
-                        &mut next_ssa,
-                        &coord_ctx,
-                        src_v,
-                        dst_v,
-                        p_v,
-                        l_v,
-                        acc_v,
-                        &score_inputs,
-                        &src_loc,
-                        &dst_loc,
-                        &p_loc,
-                        &l_loc,
-                        acc_loc.as_ref(),
+                        &mut out, &indent, &mut next_ssa, &coord_ctx, src_v, dst_v,
+                        view_by_id[&p_view], view_by_id[&sum_view], acc_view.map(|id| view_by_id[&id]),
+                        &score_inputs, &src_loc, &dst_loc, &p_loc, &l_loc, acc_loc.as_ref(),
                         loop_ivs.last().map(|(iv, _)| iv.as_str()),
                     )?;
                     consumer_ring_slice.remove(dst);
@@ -2244,17 +2160,13 @@ pub fn lower_tiled_tpu_schedule(
                 if let Some(rime_schedule::tile_graph::SoftmaxBackward {
                     dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg,
                 }) = red_kind.softmax_backward() {
-                    let dp_v = view_by_id[&dp_view];
-                    let lse_v = view_by_id[&lse_view];
                     let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
                     let dst_loc = view_ssa[dst].clone();
                     let dp_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, dp_view);
                     let lse_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, lse_view);
-                    let mask_loc = mask_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
-                    let bias_loc = bias_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
-                    let qseg_loc = score_cfg.q_seg_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
-                    let kvseg_loc = score_cfg.kv_seg_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
-                    let qst_loc = score_cfg.q_start_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
+                    let [mask_l, bias_l, qseg_l, kvseg_l, qst_l] = [
+                        mask_view, bias_view, score_cfg.q_seg_view, score_cfg.kv_seg_view, score_cfg.q_start_view,
+                    ].map(resolve_opt_loc);
                     let vis_loc = vis_view.map(|id| {
                         if matches!(red_kind, ReduceKind::SoftmaxBwdAccumD { .. }) {
                             view_ssa[&id].clone()
@@ -2262,33 +2174,20 @@ pub fn lower_tiled_tpu_schedule(
                             resolve_view_ssa(&consumer_ring_slice, &view_ssa, id)
                         }
                     });
+                    let as_v = |opt: &Option<(BufferId, (String, String))>| opt.as_ref().map(|(id, loc)| (view_by_id[id], loc));
                     let score_inputs = TpuScoreInputs {
-                        mask_v: mask_view.zip(mask_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        bias_v: bias_view.zip(bias_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        q_seg_v: score_cfg.q_seg_view.zip(qseg_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        kv_seg_v: score_cfg.kv_seg_view.zip(kvseg_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        q_start_v: score_cfg.q_start_view.zip(qst_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc)),
-                        scale_bits,
-                        kv_bounds_from,
-                        score_cfg,
+                        mask_v: as_v(&mask_l), bias_v: as_v(&bias_l), q_seg_v: as_v(&qseg_l),
+                        kv_seg_v: as_v(&kvseg_l), q_start_v: as_v(&qst_l),
+                        scale_bits, kv_bounds_from, score_cfg,
                     };
                     let vis_arg = vis_view.zip(vis_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     let d_loc_opt = match red_kind {
-                        ReduceKind::SoftmaxBwdGrad {
-                            d_view,
-                            p_view,
-                            d_out_view,
-                            ..
-                        } => {
-                            Some((
-                                d_view,
-                                resolve_view_ssa(&consumer_ring_slice, &view_ssa, d_view),
-                                p_view,
-                                view_ssa[&p_view].clone(),
-                                d_out_view.map(|id| (id, view_ssa[&id].clone())),
-                                dbias_view.map(|id| (id, view_ssa[&id].clone())),
-                            ))
-                        }
+                        ReduceKind::SoftmaxBwdGrad { d_view, p_view, d_out_view, .. } => Some((
+                            d_view, resolve_view_ssa(&consumer_ring_slice, &view_ssa, d_view),
+                            p_view, view_ssa[&p_view].clone(),
+                            d_out_view.map(|id| (id, view_ssa[&id].clone())),
+                            dbias_view.map(|id| (id, view_ssa[&id].clone())),
+                        )),
                         _ => None,
                     };
                     let grad_arg = d_loc_opt.as_ref().map(|(dv_id, dloc, pv_id, ploc, dov_opt, dbv_opt)| {
@@ -2300,40 +2199,18 @@ pub fn lower_tiled_tpu_schedule(
                         }
                     });
                     emit_tpu_softmax_bwd(
-                        &mut out,
-                        &indent,
-                        &mut next_ssa,
-                        &coord_ctx,
-                        src_v,
-                        dst_v,
-                        dp_v,
-                        lse_v,
-                        &score_inputs,
-                        vis_arg,
-                        grad_arg,
-                        &src_loc,
-                        &dst_loc,
-                        &dp_loc,
-                        &lse_loc,
+                        &mut out, &indent, &mut next_ssa, &coord_ctx, src_v, dst_v,
+                        view_by_id[&dp_view], view_by_id[&lse_view], &score_inputs,
+                        vis_arg, grad_arg, &src_loc, &dst_loc, &dp_loc, &lse_loc,
                     )?;
                     consumer_ring_slice.remove(dst);
                     if let ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } = red_kind {
                         consumer_ring_slice.remove(&vv);
                     }
-                    if let ReduceKind::SoftmaxBwdGrad {
-                        p_view,
-                        d_out_view,
-                        dbias_view,
-                        ..
-                    } = red_kind
-                    {
+                    if let ReduceKind::SoftmaxBwdGrad { p_view, d_out_view, dbias_view, .. } = red_kind {
                         consumer_ring_slice.remove(&p_view);
-                        if let Some(dov) = d_out_view {
-                            consumer_ring_slice.remove(&dov);
-                        }
-                        if let Some(dbv) = dbias_view {
-                            consumer_ring_slice.remove(&dbv);
-                        }
+                        if let Some(dov) = d_out_view { consumer_ring_slice.remove(&dov); }
+                        if let Some(dbv) = dbias_view { consumer_ring_slice.remove(&dbv); }
                     }
                     continue;
                 }

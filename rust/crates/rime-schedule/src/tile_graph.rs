@@ -463,7 +463,7 @@ impl TiledProgram {
             ScheduleOp::Reduce { dst, .. } => {
                 write(dst, mode);
                 if let Some(TileOpAttachment::Reduce(kind)) = attachment {
-                    let aux = |id| write(id, DrainMode::Store);
+                    let mut aux = |id| write(id, DrainMode::Store);
                     match *kind {
                         ReduceKind::OnlineSoftmax { p_view, sum_view, acc_view, .. } => {
                             [p_view, sum_view].into_iter().chain(acc_view).for_each(aux);
@@ -1505,17 +1505,17 @@ pub fn validate_tiled_program_with_access_plan(
                         | ReduceKind::SoftmaxBwdAccumD { kv_bounds_from, score_cfg, .. }
                         | ReduceKind::SoftmaxBwdGrad { kv_bounds_from, score_cfg, .. } = kind
                     {
-                        if let Some((id, _)) = kv_bounds_from {
-                            refs.push(*id);
+                        if let Some((id, _)) = *kv_bounds_from {
+                            refs.push(id);
                         }
                         if let Some((id, _)) = score_cfg.q_bounds_from {
-                            refs.push(*id);
+                            refs.push(id);
                         }
                     }
                     if let ReduceKind::FlashSoftmaxFinalize { q_bounds_from: Some((id, _)), .. }
-                        | ReduceKind::FlashSoftmaxSinkBwd { q_bounds_from: Some((id, _)), .. } = kind
+                        | ReduceKind::FlashSoftmaxSinkBwd { q_bounds_from: Some((id, _)), .. } = *kind
                     {
-                        refs.push(*id);
+                        refs.push(id);
                     }
                 }
             }
