@@ -2001,7 +2001,7 @@ mod tests {
     #[test]
     fn lower_tiled_row_reduce_program_runs_rmsnorm_with_weight_aux_and_alignment() {
         use rime_schedule::tile_graph::{
-            RowReduceMode, RowReduceProgramConfig, build_tiled_row_reduce_program,
+            RowReduceMode, RowReduceProgramConfig, TileOpAttachment, build_tiled_row_reduce_program,
         };
         let eps = 1e-5f32;
         let pre_prog = {
@@ -2148,9 +2148,9 @@ mod tests {
                     let mut b = Builder::new(0);
                     let x = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
                     let s0 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
-                    let p = b.compare(crate::codegen::hooks::Compare::Gt, x, s0).unwrap();
-                    b.output(p, Dtype::Pred).unwrap();
-                    b.output(x, Dtype::Bf16).unwrap();
+                    let h = b.binary(Binary::Add, x, s0).unwrap();
+                    b.output(h, Dtype::Bf16).unwrap();
+                    b.output(h, Dtype::Bf16).unwrap();
                     b.finish().unwrap()
                 };
                 let mut bad_kind = tiled;
