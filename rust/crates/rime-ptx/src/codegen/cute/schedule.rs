@@ -3684,13 +3684,23 @@ pub fn lower_tiled_schedule(
                     let mv = view_by_id[&mask_id];
                     let dst = view_storage[&data_id];
                     let mst = view_storage[&mask_id];
+                    if out_v.dtype == ScalarDType::F4E2M1 {
+                        return Err(ScheduleLowerError::UnsupportedFeature(
+                            "ZeroMaskedRows does not support sub-byte F4E2M1".into(),
+                        ));
+                    }
+                    let eb = scalar_elem_bytes(out_v.dtype);
                     let cols = u32::try_from(dv.shape[1]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("ZeroMaskedRows cols exceed u32".into())
                     })?;
+                    // Capture active ring-slot override BEFORE removing `output` so a ring-bound
+                    // view writing into ordinary SMEM copies live rows instead of skipping them.
+                    let src_ring = consumer_ring_view_off.get(&data_id).map(|&(_, _, off)| off);
+                    let mask_ring = consumer_ring_view_off.get(&mask_id).map(|&(_, _, off)| off);
+                    let same_phys = data_id == *output && src_ring.is_none();
                     body.push(format!("div.u32 %r_row, %r_i, {cols};"));
                     let (mg, mp) = emit_view_elem_addr(
-                        &mut body, mv, mst, consumer_ring_view_off.get(&mask_id).map(|v| v.2),
-                        &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                        &mut body, mv, mst, mask_ring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                     )?;
                     let mspace = if mg { "global" } else { "shared" };
                     let maddr = if mg { "%rd_a" } else { "%r_saddr" };
@@ -3704,24 +3714,52 @@ pub fn lower_tiled_schedule(
                     let l_zskip = format!("L_ZMR_S_{op_idx}");
                     let l_zdone = format!("L_ZMR_D_{op_idx}");
                     consumer_ring_view_off.remove(output);
-                    if data_id == *output {
+                    if same_phys {
                         body.push(format!("@%p_tchk bra {l_zdone};"));
-                        body.push("mov.f32 %f_acc, 0f00000000;".into());
+                        match eb {
+                            2 => body.push("mov.b16 %h_tmp, 0;".into()),
+                            1 | 4 => body.push("mov.u32 %r_k, 0;".into()),
+                            _ => unreachable!(),
+                        }
                     } else {
-                        body.push("mov.f32 %f_acc, 0f00000000;".into());
+                        match eb {
+                            2 => body.push("mov.b16 %h_tmp, 0;".into()),
+                            1 | 4 => body.push("mov.u32 %r_k, 0;".into()),
+                            _ => unreachable!(),
+                        }
                         body.push(format!("@!%p_tchk bra {l_zskip};"));
                         let (dg, dp) = emit_view_elem_addr(
-                            &mut body, dv, dst, consumer_ring_view_off.get(&data_id).map(|v| v.2),
-                            &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
+                            &mut body, dv, dst, src_ring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
                         )?;
-                        emit_load_elem_f32(&mut body, dg, dp, if dg { "%rd_a" } else { "%r_saddr" }, dv.dtype, "%f_acc")?;
+                        let dspace = if dg { "global" } else { "shared" };
+                        let daddr = if dg { "%rd_a" } else { "%r_saddr" };
+                        let pfx = if dp { "@%p_inb " } else { "" };
+                        match eb {
+                            1 => body.push(format!("{pfx}ld.{dspace}.u8 %r_k, [{daddr}];")),
+                            2 => body.push(format!("{pfx}ld.{dspace}.b16 %h_tmp, [{daddr}];")),
+                            4 => body.push(format!("{pfx}ld.{dspace}.u32 %r_k, [{daddr}];")),
+                            _ => unreachable!(),
+                        }
                         body.push(format!("{l_zskip}:"));
                     }
                     let (og, op) = emit_view_elem_addr(
                         &mut body, out_v, out_st, None, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
                     )?;
-                    emit_store_elem_f32(&mut body, og, op, drain_mode, if og { "%rd_a" } else { "%r_saddr" }, out_v.dtype, "%f_acc")?;
-                    if data_id == *output {
+                    if drain_mode == DrainMode::ReduceAdd {
+                        body.push("mov.b32 %f_acc, %r_k;".into());
+                        emit_store_elem_f32(&mut body, og, op, drain_mode, if og { "%rd_a" } else { "%r_saddr" }, out_v.dtype, "%f_acc")?;
+                    } else {
+                        let ospace = if og { "global" } else { "shared" };
+                        let oaddr = if og { "%rd_a" } else { "%r_saddr" };
+                        let pfx = if op { "@%p_inb " } else { "" };
+                        match eb {
+                            1 => body.push(format!("{pfx}st.{ospace}.u8 [{oaddr}], %r_k;")),
+                            2 => body.push(format!("{pfx}st.{ospace}.b16 [{oaddr}], %h_tmp;")),
+                            4 => body.push(format!("{pfx}st.{ospace}.u32 [{oaddr}], %r_k;")),
+                            _ => unreachable!(),
+                        }
+                    }
+                    if same_phys {
                         body.push(format!("{l_zdone}:"));
                     }
                 } else {
@@ -7210,5 +7248,72 @@ mod tests {
             0.0, 0.0, 0.0, 0.0,
             13.0, -8.5, 2.0, 16.5,
         ]);
+
+        // 3. Ring-override same-view-ID (`ZeroMaskedRows([ring_view, mask] -> ring_view)`) AND
+        //    typed non-float (`I32`) bit preservation: reading a ring-bound view and writing the
+        //    same logical view ID targets ordinary SMEM (different physical storage!), so live rows
+        //    MUST copy exact raw bits rather than skipping writes or converting through F32.
+        {
+            let ring_bytes = 4 * 4 * 4u64;
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::I32, vec![4, 4], &["r", "c"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::I32, vec![4], &["r"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::I32, vec![4, 4], &["r", "c"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::I32, vec![4, 4], &["r", "c"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::I32, vec![4], &["r"], MemorySpace::Smem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 16, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ring_bytes, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: ring_bytes, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                ScheduleOp::elementwise(vec![3, 4], 3, 0),
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                ScheduleOp::AsyncCopy { src: 3, dst: 2, ring: None, slot: 0, bytes: ring_bytes, role: 0, multicast_mask: 0 },
+            ];
+            let mut sched = KernelSchedule::uniform_single_role(
+                "zmr_ring_i32_exact", KernelFamily::Attention, LaunchVariant::Main, [1; 3], 32, views, ops,
+            );
+            sched.barriers = vec![
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+            ];
+            sched.rings.push(RingSpec {
+                id: 0, space: MemorySpace::Smem, stages: 1, bytes_per_stage: ring_bytes,
+                full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 0,
+            });
+            let mut prog = TiledProgram::single_tile(sched);
+            prog.op_attachments.insert(9, TileOpAttachment::ZeroMaskedRows);
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            // Include large I32 integers > 2^24 that would lose bits under F32 conversion!
+            let raw_i32: Vec<i32> = vec![
+                0x1234_5678, -0x7654_3210, 1, 2,
+                0x7FFF_FFFF, -1, 42, 99,
+                0x3456_789A, 0x0102_0304, -0x1122_3344, 7,
+                -0x5566_7788, 13, 14, 15,
+            ];
+            let mask_i32 = [1i32, 0, 2, 0];
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 32,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![to_i32_bytes(&raw_i32), to_i32_bytes(&mask_i32), vec![0u8; 64]],
+            ).unwrap();
+            let got_i32: Vec<i32> = run.buffers[2]
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            assert_eq!(got_i32, vec![
+                0x1234_5678, -0x7654_3210, 1, 2,
+                0, 0, 0, 0,
+                0x3456_789A, 0x0102_0304, -0x1122_3344, 7,
+                0, 0, 0, 0,
+            ]);
+        }
     }
 }

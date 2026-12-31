@@ -1118,7 +1118,37 @@ fn emit_radd_zero_hbm(
     Ok(())
 }
 
-/// Loads a VMEM memref as an F32 MLIR vector (casting from BF16/F16/etc. when needed).
+/// Loads a 1D `I32` staged view (`<smem>` scalar `[1]` or `<vmem>` `[len]`/`[1]`) as `vector<{len}xi32>`.
+pub(crate) fn emit_tpu_load_i32_vec(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    v: &TensorView,
+    loc: &(String, String),
+    len: u64,
+    tag: &str,
+) -> String {
+    let dst_vty = format!("vector<{len}xi32>");
+    if is_smem_scalar_view(v) {
+        let s = next_ssa(&format!("{tag}_s"));
+        let b = next_ssa(tag);
+        let _ = writeln!(out, "{indent}{s} = memref.load {}[%c0] : {}", loc.0, loc.1);
+        let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : i32 to {dst_vty}");
+        b
+    } else if v.shape == [1] && len > 1 {
+        let s = next_ssa(&format!("{tag}_l"));
+        let b = next_ssa(tag);
+        let _ = writeln!(out, "{indent}{s} = vector.load {}[%c0] : {}, vector<1xi32>", loc.0, loc.1);
+        let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : vector<1xi32> to {dst_vty}");
+        b
+    } else {
+        let r = next_ssa(tag);
+        let _ = writeln!(out, "{indent}{r} = vector.load {}[%c0] : {}, {dst_vty}", loc.0, loc.1);
+        r
+    }
+}
+
+/// Loads a VMEM (or `<smem>` `[1]` scalar) memref as an F32 MLIR vector (casting from BF16/F16/etc. when needed).
 pub(crate) fn emit_tpu_load_f32_vec(
     out: &mut String,
     indent: &str,
@@ -1128,9 +1158,16 @@ pub(crate) fn emit_tpu_load_f32_vec(
     tag: &str,
 ) -> Result<String, TpuLowerError> {
     let raw_vty = format_mlir_vector(&v.shape, v.dtype);
-    let idxs = repeated_tokens("%c0", v.rank());
     let mut ssa = next_ssa(tag);
-    let _ = writeln!(out, "{indent}{ssa} = vector.load {}[{idxs}] : {}, {raw_vty}", loc.0, loc.1);
+    if is_smem_scalar_view(v) {
+        let elem = crate::layout::scalar_dtype_to_mlir(crate::layout::storage_dtype(v.dtype));
+        let sc = next_ssa(&format!("{tag}_s"));
+        let _ = writeln!(out, "{indent}{sc} = memref.load {}[%c0] : {}", loc.0, loc.1);
+        let _ = writeln!(out, "{indent}{ssa} = vector.broadcast {sc} : {elem} to {raw_vty}");
+    } else {
+        let idxs = repeated_tokens("%c0", v.rank());
+        let _ = writeln!(out, "{indent}{ssa} = vector.load {}[{idxs}] : {}, {raw_vty}", loc.0, loc.1);
+    }
     if v.dtype != ScalarDType::F32 {
         let f32_vty = format_mlir_vector(&v.shape, ScalarDType::F32);
         let cvt = scalar_cast_op(v.dtype, ScalarDType::F32)?;
@@ -1141,7 +1178,7 @@ pub(crate) fn emit_tpu_load_f32_vec(
     Ok(ssa)
 }
 
-/// Stores an F32 MLIR vector into a VMEM memref (casting to `v.dtype` when needed).
+/// Stores an F32 MLIR vector into a VMEM (or `<smem>` `[1]` scalar) memref (casting to `v.dtype` when needed).
 pub(crate) fn emit_tpu_store_f32_vec(
     out: &mut String,
     indent: &str,
@@ -1159,8 +1196,15 @@ pub(crate) fn emit_tpu_store_f32_vec(
         let _ = writeln!(out, "{indent}{c} = {cvt} {val_ssa} : {f32_vty} to {dst_vty}");
         val_ssa = c;
     }
-    let idxs = repeated_tokens("%c0", v.rank());
-    let _ = writeln!(out, "{indent}vector.store {val_ssa}, {}[{idxs}] : {}, {dst_vty}", loc.0, loc.1);
+    if is_smem_scalar_view(v) {
+        let elem = crate::layout::scalar_dtype_to_mlir(crate::layout::storage_dtype(v.dtype));
+        let sc = next_ssa(&format!("{tag}_s"));
+        let _ = writeln!(out, "{indent}{sc} = vector.extract {val_ssa}[0] : {elem} from {dst_vty}");
+        let _ = writeln!(out, "{indent}memref.store {sc}, {}[%c0] : {}", loc.0, loc.1);
+    } else {
+        let idxs = repeated_tokens("%c0", v.rank());
+        let _ = writeln!(out, "{indent}vector.store {val_ssa}, {}[{idxs}] : {}, {dst_vty}", loc.0, loc.1);
+    }
     Ok(())
 }
 
@@ -2516,7 +2560,6 @@ pub fn lower_tiled_tpu_schedule(
                     let i1_m1_vty = format!("vector<{rows}x1xi1>");
                     let i1_2d_vty = format!("vector<{rows}x{cols}xi1>");
                     let raw = next_ssa("zmr_in");
-                    let seg = next_ssa("zmr_seg");
                     let z_i32 = next_ssa("zmr_zi");
                     let live1 = next_ssa("zmr_ok1");
                     let live12 = next_ssa("zmr_ok12");
@@ -2525,13 +2568,9 @@ pub fn lower_tiled_tpu_schedule(
                     let clean = next_ssa("zmr_cln");
                     let zlit = if is_float_dtype(out_v.dtype) { "0.0" } else { "0" };
                     let _ = writeln!(out, "{indent}{raw} = vector.load {data_ssa}[%c0, %c0] : {data_ty}, {vty}");
-                    if is_smem_scalar_view(mask_v) {
-                        let s = next_ssa("zmr_ss");
-                        let _ = writeln!(out, "{indent}{s} = memref.load {mask_ssa}[%c0] : {mask_ty}");
-                        let _ = writeln!(out, "{indent}{seg} = vector.broadcast {s} : i32 to {i32_m_vty}");
-                    } else {
-                        let _ = writeln!(out, "{indent}{seg} = vector.load {mask_ssa}[%c0] : {mask_ty}, {i32_m_vty}");
-                    }
+                    let seg = emit_tpu_load_i32_vec(
+                        &mut out, &indent, &mut next_ssa, mask_v, &(mask_ssa, mask_ty), rows, "zmr_seg",
+                    );
                     let _ = writeln!(out, "{indent}{z_i32} = arith.constant dense<0> : {i32_m_vty}");
                     let _ = writeln!(out, "{indent}{live1} = arith.cmpi ne, {seg}, {z_i32} : {i32_m_vty}");
                     let _ = writeln!(out, "{indent}{live12} = vector.shape_cast {live1} : {i1_m_vty} to {i1_m1_vty}");
@@ -3600,51 +3639,77 @@ mod tests {
         assert_eq!(dec_art.outputs[0].shape, vec![2, 4, 1, 64]);
         assert_eq!(dec_art.outputs[0].dtype, ScalarDType::Bf16);
 
-        // 4. Segmented BHSD FlashAttention fwd + bwd must sanitize doc-0 staged matrix rows
-        //    (`q_s`, `k_s`, `v_s` in fwd; `q_s`, `do_s`, `k_s`, `v_s` in bwd) via `seg != 0`
-        //    `arith.select` -> `vector.store` BEFORE every `tpu.matmul` reads them so `NaN` in
-        //    doc-0 padding never poisons live outputs via `0 * NaN`.
+        // 4. Segmented BHSD FlashAttention fwd + bwd (`tile_q=128 != tile_kv=64`, `seq_kv=256` with
+        //    Pass-2 reload): derive staged `q_s`/`do_s`/`k_s`/`v_s` and exact `q_seg_s`/`kv_seg_s`
+        //    directly from HBM input slots (not from `ZeroMaskedRows`), verify the exact mask memref
+        //    feeding `arith.cmpi ne`, invalidate on `tpu.enqueue_dma` reloads, and check sanitization
+        //    state at the moment of `vector.load` rather than at `tpu.matmul`.
         let seg_cfg = FlashAttentionConfig {
-            batch: 1, num_q_heads: 2, num_kv_heads: 2, seq_q: 128, seq_kv: 128, head_dim: 64,
-            tile_q: 128, tile_kv: 128, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
+            batch: 1, num_q_heads: 2, num_kv_heads: 2, seq_q: 128, seq_kv: 256, head_dim: 64,
+            tile_q: 128, tile_kv: 64, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
             scale_bits: 0.125f32.to_bits(), softcap_bits: 0, causal: false,
             window_left: None, window_right: None, bias: None, mask: None,
             sinks: SinksKind::None, has_segment_ids: true, has_q_start: false,
         };
         let seg_fwd = build_tiled_bhsd_flash_attention_fwd("tpu_bhsd_doc0_fwd", seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
         let seg_bwd = build_tiled_bhsd_flash_attention_bwd("tpu_bhsd_doc0_bwd", seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
-        let assert_doc0_sanitized_before_matmuls = |prog: &TiledProgram, mlir: &str, expected_vmem_ids: &[u32], tag: &str| {
+        let assert_doc0_sanitized_before_loads = |prog: &TiledProgram, mlir: &str, q_inputs: &[u32], kv_inputs: &[u32], q_seg_g: u32, kv_seg_g: u32, tag: &str| {
+            let mut staged_of_gmem: BTreeMap<u32, u32> = BTreeMap::new();
+            for op in &prog.schedule.ops {
+                if let ScheduleOp::AsyncCopy { src, dst, .. } = *op
+                    && prog.schedule.views.iter().any(|v| v.id == src && v.space == MemorySpace::Gmem && !v.is_output)
+                {
+                    staged_of_gmem.insert(src, dst);
+                }
+            }
+            let q_seg_mem = format!("%vmem_{}", staged_of_gmem[&q_seg_g]);
+            let kv_seg_mem = format!("%vmem_{}", staged_of_gmem[&kv_seg_g]);
+            let mut want_mask_by_mem: BTreeMap<String, String> = BTreeMap::new();
+            for &g in q_inputs {
+                want_mask_by_mem.insert(format!("%vmem_{}", staged_of_gmem[&g]), q_seg_mem.clone());
+            }
+            for &g in kv_inputs {
+                want_mask_by_mem.insert(format!("%vmem_{}", staged_of_gmem[&g]), kv_seg_mem.clone());
+            }
+
             let mut defs: BTreeMap<&str, &str> = BTreeMap::new();
             let mut sanitized_vmem: BTreeSet<String> = BTreeSet::new();
-            let mut checked_vmem: BTreeSet<String> = BTreeSet::new();
-            let expected: BTreeSet<String> = expected_vmem_ids.iter().map(|id| format!("%vmem_{id}")).collect();
-            let mut vmem_of_load: BTreeMap<&str, String> = BTreeMap::new();
+            let mut checked_loads: BTreeMap<String, usize> = BTreeMap::new();
+            // Maps SSA value -> (source VMEM memref, whether that memref was sanitized AT load time).
+            let mut load_info: BTreeMap<&str, (String, bool)> = BTreeMap::new();
             for raw_line in mlir.lines() {
                 let line = raw_line.trim();
                 if let Some((lhs, rhs)) = line.split_once(" = ") {
                     let lhs = lhs.trim();
                     let rhs = rhs.trim();
                     defs.insert(lhs, rhs);
-                    if let Some(rest) = rhs.strip_prefix("vector.load ")
+                    if let Some(rest) = rhs.strip_prefix("vector.load ").or_else(|| rhs.strip_prefix("memref.load "))
                         && let Some((mem, _)) = rest.split_once('[')
                     {
-                        vmem_of_load.insert(lhs, mem.trim().to_string());
+                        let mem = mem.trim().to_string();
+                        let is_clean = sanitized_vmem.contains(&mem);
+                        load_info.insert(lhs, (mem, is_clean));
+                    } else if let Some(rest) = rhs.strip_prefix("vector.broadcast ")
+                        && let Some((src, _)) = rest.split_once(" : ")
+                        && let Some(info) = load_info.get(src.trim()).cloned()
+                    {
+                        load_info.insert(lhs, info);
                     } else if let Some(rest) = rhs.strip_prefix("vector.transpose ")
                         && let Some((src, _)) = rest.split_once(',')
-                        && let Some(mem) = vmem_of_load.get(src.trim()).cloned()
+                        && let Some(info) = load_info.get(src.trim()).cloned()
                     {
-                        vmem_of_load.insert(lhs, mem);
+                        load_info.insert(lhs, info);
                     } else if let Some(rest) = rhs.strip_prefix("tpu.matmul ") {
                         let args: Vec<&str> = rest.split('<').next().unwrap_or("").split(',').map(str::trim).collect();
                         for op in &args[..2] {
-                            if let Some(mem) = vmem_of_load.get(op)
-                                && expected.contains(mem)
+                            if let Some((mem, was_clean_at_load)) = load_info.get(op)
+                                && want_mask_by_mem.contains_key(mem)
                             {
                                 assert!(
-                                    sanitized_vmem.contains(mem),
-                                    "{tag}: tpu.matmul consumes {mem} before doc-0 ZeroMaskedRows sanitization"
+                                    *was_clean_at_load,
+                                    "{tag}: tpu.matmul consumes {op} loaded from unsanitized {mem}"
                                 );
-                                checked_vmem.insert(mem.clone());
+                                *checked_loads.entry(mem.clone()).or_default() += 1;
                             }
                         }
                     }
@@ -3654,7 +3719,7 @@ mod tests {
                         && let Some((mem, _)) = dst_part.split_once('[')
                     {
                         let mem = mem.trim();
-                        if expected.contains(mem)
+                        if let Some(expected_mask_mem) = want_mask_by_mem.get(mem)
                             && let Some(sel_rhs) = defs.get(val_ssa.trim()).and_then(|r| r.strip_prefix("arith.select "))
                         {
                             let ops: Vec<&str> = sel_rhs.split(" : ").next().unwrap_or("").split(',').map(str::trim).collect();
@@ -3668,11 +3733,13 @@ mod tests {
                                 .and_then(|s| defs.get(s.trim()))
                                 .and_then(|r| r.strip_prefix("arith.cmpi ne, "));
                             let zero_rhs = defs.get(ops[2]).copied().unwrap_or("");
-                            let raw_mem = vmem_of_load.get(ops[1]).map(String::as_str);
+                            let raw_mem = load_info.get(ops[1]).map(|(m, _)| m.as_str());
                             if let Some(cmp_r) = cmp_rhs {
                                 let cmp_ops: Vec<&str> = cmp_r.split(" : ").next().unwrap_or("").split(',').map(str::trim).collect();
+                                let mask_mem = load_info.get(cmp_ops[0]).map(|(m, _)| m.as_str());
                                 let z_i32 = defs.get(cmp_ops[1]).copied().unwrap_or("");
                                 if raw_mem == Some(mem)
+                                    && mask_mem == Some(expected_mask_mem.as_str())
                                     && zero_rhs.starts_with("arith.constant dense<0.0>")
                                     && z_i32.starts_with("arith.constant dense<0>")
                                 {
@@ -3682,7 +3749,6 @@ mod tests {
                         }
                     }
                 } else if line.starts_with("tpu.enqueue_dma ") && line.contains("target(%vmem_") {
-                    // Fresh KV load in Pass 2 must re-sanitize before Pass 2 matmuls!
                     if let Some(after) = line.split("target(").nth(1)
                         && let Some((mem, _)) = after.split_once(' ')
                     {
@@ -3690,25 +3756,45 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(checked_vmem, expected, "{tag}: expected every staged Q/dO/K/V view checked before matmul (views={:?})", prog.schedule.views.len());
+            let expected_keys: BTreeSet<String> = want_mask_by_mem.keys().cloned().collect();
+            let got_keys: BTreeSet<String> = checked_loads.keys().cloned().collect();
+            assert_eq!(got_keys, expected_keys, "{tag}: every staged Q/dO/K/V must be loaded after exact-mask sanitization");
+            if tag == "bhsd_doc0_bwd" {
+                // K and V are reloaded in Pass 2 and consumed across Pass 1 + Pass 2 matmuls.
+                for &g in kv_inputs {
+                    let km = format!("%vmem_{}", staged_of_gmem[&g]);
+                    assert!(checked_loads[&km] >= 2, "{tag}: {km} must be sanitized across both passes");
+                }
+            }
         };
         let sf_art = MosaicTpuLowerer.lower_tiled(&seg_fwd, &TargetSm::TpuV6e).unwrap();
         let sb_art = MosaicTpuLowerer.lower_tiled(&seg_bwd, &TargetSm::TpuV6e).unwrap();
-        // Identify staged Q/K/V/(dO) VMEM view ids directly from `ZeroMaskedRows` ops in the IR.
-        let zmr_targets = |p: &TiledProgram| -> Vec<u32> {
-            p.op_attachments.iter()
-                .filter(|(_, a)| **a == TileOpAttachment::ZeroMaskedRows)
-                .filter_map(|(&idx, _)| match p.schedule.ops[idx] {
-                    ScheduleOp::Elementwise { output, .. } => Some(output),
-                    _ => None,
-                })
-                .collect()
+        assert_doc0_sanitized_before_loads(&seg_fwd, &sf_art.mlir_text, &[0], &[1, 2], 3, 4, "bhsd_doc0_fwd");
+        assert_doc0_sanitized_before_loads(&seg_bwd, &sb_art.mlir_text, &[0, 3], &[1, 2], 5, 6, "bhsd_doc0_bwd");
+
+        // 5. Scalar decode (`Sq=1`, `tile_q=1`, `has_segment_ids=true`): `[1]` `q_seg` lives in
+        //    TPU `<smem>`, so both `ZeroMaskedRows` and `attention_emit` segment masking must load
+        //    it via `memref.load` + `vector.broadcast` (never `vector.load` on `<smem>`).
+        let dec_seg_cfg = FlashAttentionConfig {
+            batch: 1, num_q_heads: 2, num_kv_heads: 1, seq_q: 1, seq_kv: 128, head_dim: 64,
+            tile_q: 1, tile_kv: 128, io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
+            scale_bits: 0.125f32.to_bits(), softcap_bits: 0, causal: true,
+            window_left: None, window_right: None, bias: None, mask: None,
+            sinks: SinksKind::None, has_segment_ids: true, has_q_start: true,
         };
-        let fwd_targets = zmr_targets(&seg_fwd);
-        let bwd_targets = zmr_targets(&seg_bwd);
-        assert_eq!(fwd_targets.len(), 3);
-        assert_eq!(bwd_targets.len(), 6);
-        assert_doc0_sanitized_before_matmuls(&seg_fwd, &sf_art.mlir_text, &fwd_targets, "bhsd_doc0_fwd");
-        assert_doc0_sanitized_before_matmuls(&seg_bwd, &sb_art.mlir_text, &bwd_targets, "bhsd_doc0_bwd");
+        let dec_seg_fwd = build_tiled_bhsd_flash_attention_fwd(
+            "tpu_bhsd_decode_sq1_seg", dec_seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity,
+        ).unwrap();
+        let dec_seg_art = MosaicTpuLowerer.lower_tiled(&dec_seg_fwd, &TargetSm::TpuV6e).unwrap();
+        assert_eq!(dec_seg_art.outputs[0].shape, vec![1, 2, 1, 64]);
+        assert_doc0_sanitized_before_loads(&dec_seg_fwd, &dec_seg_art.mlir_text, &[0], &[1, 2], 3, 4, "bhsd_doc0_dec_sq1");
+        // Verify no `vector.load` or `vector.store` touches `<smem>` memrefs (`q_seg`/`q_start`/`m`/`l`/`lse`).
+        for line in dec_seg_art.mlir_text.lines() {
+            let t = line.trim();
+            assert!(
+                !((t.contains("vector.load ") || t.contains("vector.store ")) && t.contains("#tpu.memory_space<smem>")),
+                "illegal vector op on <smem> scalar view: {t}"
+            );
+        }
     }
 }

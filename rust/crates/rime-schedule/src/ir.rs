@@ -1948,27 +1948,13 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     attachments.get(&op_idx),
                     Some(crate::tile_graph::TileOpAttachment::ZeroMaskedRows)
                 );
-                if is_zero_masked_rows {
-                    if inputs.len() != 2 {
-                        return Err(ScheduleContractError::ShapeMismatch {
-                            op: "Elementwise",
-                            detail: "ZeroMaskedRows requires [data, row_mask] inputs".into(),
-                        });
-                    }
-                    let dv = find_view(inputs[0])?;
-                    let mv = find_view(inputs[1])?;
-                    if dv.rank() != 2 || dv.shape != ov.shape || dv.dtype != ov.dtype {
-                        return Err(ScheduleContractError::ShapeMismatch {
-                            op: "Elementwise",
-                            detail: "ZeroMaskedRows requires rank-2 data matching output shape and dtype".into(),
-                        });
-                    }
-                    if mv.shape != [dv.shape[0]] || mv.dtype != ScalarDType::I32 {
-                        return Err(ScheduleContractError::ShapeMismatch {
-                            op: "Elementwise",
-                            detail: "ZeroMaskedRows requires I32[rows] mask input".into(),
-                        });
-                    }
+                if is_zero_masked_rows
+                    && let Err(detail) = crate::tile_graph::validate_zero_masked_rows_views(inputs, *output, &schedule.views)
+                {
+                    return Err(ScheduleContractError::ShapeMismatch {
+                        op: "Elementwise",
+                        detail: detail.into(),
+                    });
                 }
                 let extra_row_outs: Vec<BufferId> = match attachments.get(&op_idx) {
                     Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. }) => {
