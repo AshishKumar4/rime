@@ -4457,7 +4457,7 @@ fn build_ws_tcgen05_kernel(
                 }
                 body.push("L_TMA_CLC_SPINF:".into());
                 body.push(format!(
-                    "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_smem + {clc_full_off}], %r_cpar;"
+                    "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_smem + {clc_full_off}], %r_cpar;"
                 ));
                 body.push("@!%p_wait bra L_TMA_CLC_SPINF;".into());
                 body.push(format!("ld.shared.b128 %q_clc, [%r_smem + {clc_buf_off}];"));
@@ -4466,7 +4466,7 @@ fn build_ws_tcgen05_kernel(
             } else {
                 body.push(format!("L_{role}_CLC_SPINF:"));
                 body.push(format!(
-                    "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_smem + {clc_full_off}], %r_cpar;"
+                    "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_smem + {clc_full_off}], %r_cpar;"
                 ));
                 body.push(format!("@!%p_wait bra L_{role}_CLC_SPINF;"));
                 body.push(format!("ld.shared.b128 %q_clc, [%r_smem + {clc_buf_off}];"));
