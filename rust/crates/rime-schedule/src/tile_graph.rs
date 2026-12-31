@@ -1178,99 +1178,41 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
         }
     }
 
-    // Track reaching GMEM backing sources through staging (`AsyncCopy`), `Elementwise`, and
-    // `ScanStep` (fixed-point union across loops) so whole-row reductions (`RmsNorm`, `RmsNormBwd`)
-    // and `ChunkDecay` (`g[C-1]`) reject overhanging or axis-1-split backing GMEM even when inputs
-    // are staged into SMEM/VMEM.
-    let mut reaching_gmem: BTreeMap<BufferId, BTreeSet<BufferId>> = BTreeMap::new();
-    for v in &sched.views {
-        if v.space == MemorySpace::Gmem {
-            reaching_gmem.entry(v.id).or_default().insert(v.id);
-        }
-    }
-    let propagate_once = |state: &mut BTreeMap<BufferId, BTreeSet<BufferId>>,
-                          union_only: bool|
-     -> bool {
-        let mut changed = false;
-        let mut depth = 0usize;
-        for op in &sched.ops {
-            match op {
-                ScheduleOp::LoopStart { .. } => depth += 1,
-                ScheduleOp::LoopEnd { .. } => depth = depth.saturating_sub(1),
-                ScheduleOp::AsyncCopy { src, dst, .. } => {
-                    let srcs = state.get(src).cloned().unwrap_or_default();
-                    let entry = state.entry(*dst).or_default();
-                    if union_only || depth > 0 {
-                        let prev = entry.len();
-                        entry.extend(srcs);
-                        if entry.len() != prev {
-                            changed = true;
-                        }
-                    } else if *entry != srcs {
-                        *entry = srcs;
-                        changed = true;
-                    }
+    // Flow-sensitive reaching-GMEM dataflow analysis with strong updates for full overwrites,
+    // preserved GMEM identity on mapped GMEM writes, and exact least-fixed-point joins on real
+    // loop backedges. Validates whole-row reductions (`RmsNorm`, `RmsNormBwd`) and `ChunkDecay`
+    // (`g[C-1]`) at each op site against the exact backing GMEM sources reaching that op.
+    let gmem_views: BTreeSet<BufferId> = sched
+        .views
+        .iter()
+        .filter(|v| v.space == MemorySpace::Gmem)
+        .map(|v| v.id)
+        .collect();
+    let view_bytes_by_id: BTreeMap<BufferId, u64> =
+        sched.views.iter().map(|v| (v.id, v.bytes())).collect();
+    let mut loop_end_for: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut lp_open: Vec<usize> = Vec::new();
+    for (idx, op) in sched.ops.iter().enumerate() {
+        match op {
+            ScheduleOp::LoopStart { .. } => lp_open.push(idx),
+            ScheduleOp::LoopEnd { .. } => {
+                if let Some(s) = lp_open.pop() {
+                    loop_end_for.insert(s, idx);
                 }
-                ScheduleOp::Elementwise { inputs, output, .. } => {
-                    let mut combined = BTreeSet::new();
-                    for inp in inputs {
-                        if let Some(s) = state.get(inp) {
-                            combined.extend(s.iter().copied());
-                        }
-                    }
-                    let entry = state.entry(*output).or_default();
-                    if union_only || depth > 0 {
-                        let prev = entry.len();
-                        entry.extend(combined);
-                        if entry.len() != prev {
-                            changed = true;
-                        }
-                    } else if *entry != combined {
-                        *entry = combined;
-                        changed = true;
-                    }
-                }
-                ScheduleOp::ScanStep { state: st, input, output, .. } => {
-                    let mut combined = state.get(st).cloned().unwrap_or_default();
-                    if let Some(s) = state.get(input) {
-                        combined.extend(s.iter().copied());
-                    }
-                    for dst in [*st, *output] {
-                        let entry = state.entry(dst).or_default();
-                        let prev = entry.len();
-                        entry.extend(combined.iter().copied());
-                        if entry.len() != prev {
-                            changed = true;
-                        }
-                    }
-                }
-                ScheduleOp::GenericStore { dst, .. } => {
-                    if !union_only
-                        && depth == 0
-                        && let Some(entry) = state.get_mut(dst)
-                        && !entry.is_empty()
-                    {
-                        entry.clear();
-                        changed = true;
-                    }
-                }
-                _ => {}
             }
-        }
-        changed
-    };
-    propagate_once(&mut reaching_gmem, false);
-    for _ in 0..sched.views.len().saturating_add(1) {
-        if !propagate_once(&mut reaching_gmem, true) {
-            break;
+            _ => {}
         }
     }
 
-    let check_full_axis1 = |op_idx: usize, vid: BufferId, label: &str| -> Result<(), TiledProgramError> {
+    let check_full_axis1 = |op_idx: usize,
+                            vid: BufferId,
+                            label: &str,
+                            state: &BTreeMap<BufferId, BTreeSet<BufferId>>|
+     -> Result<(), TiledProgramError> {
         let Some(vv) = sched.views.iter().find(|v| v.id == vid) else {
             return Ok(());
         };
-        let Some(g_ids) = reaching_gmem.get(&vid) else {
+        let Some(g_ids) = state.get(&vid) else {
             return Ok(());
         };
         for &g_id in g_ids {
@@ -1293,37 +1235,215 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
         Ok(())
     };
 
-    for (&op_idx, att) in &prog.op_attachments {
-        if let ScheduleOp::Reduce { src, .. } = sched.ops[op_idx] {
-            match att {
-                TileOpAttachment::Reduce(ReduceKind::RmsNorm { .. }) => {
-                    check_full_axis1(op_idx, src, "RmsNorm")?;
-                }
-                TileOpAttachment::Reduce(ReduceKind::RmsNormBwd { x_view, .. }) => {
-                    check_full_axis1(op_idx, src, "RmsNormBwd")?;
-                    check_full_axis1(op_idx, *x_view, "RmsNormBwd")?;
-                }
-                TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
-                    g_view: Some(gv_id),
-                    ..
-                }) => {
-                    if let Some(g_ids) = reaching_gmem.get(gv_id) {
-                        for &g_id in g_ids {
-                            if views_needing_tail_bounds.contains(&g_id) {
-                                return Err(TiledProgramError::InvalidAttachment {
-                                    op_idx,
-                                    detail: format!(
-                                        "ChunkDecay g_view {gv_id} (backed by GMEM {g_id}) cannot have tail overhang"
-                                    ),
-                                });
+    #[allow(clippy::too_many_arguments)]
+    fn eval_reaching_range(
+        sched: &KernelSchedule,
+        prog: &TiledProgram,
+        start: usize,
+        end: usize,
+        loop_end_for: &BTreeMap<usize, usize>,
+        gmem_views: &BTreeSet<BufferId>,
+        view_bytes_by_id: &BTreeMap<BufferId, u64>,
+        views_needing_tail_bounds: &BTreeSet<BufferId>,
+        check_full_axis1: &impl Fn(
+            usize,
+            BufferId,
+            &str,
+            &BTreeMap<BufferId, BTreeSet<BufferId>>,
+        ) -> Result<(), TiledProgramError>,
+        state: &mut BTreeMap<BufferId, BTreeSet<BufferId>>,
+        check_uses: bool,
+    ) -> Result<(), TiledProgramError> {
+        let strong_write = |st: &mut BTreeMap<BufferId, BTreeSet<BufferId>>,
+                            dst: BufferId,
+                            mut incoming: BTreeSet<BufferId>| {
+            if gmem_views.contains(&dst) {
+                incoming.insert(dst);
+            }
+            st.insert(dst, incoming);
+        };
+        let mut idx = start;
+        while idx < end {
+            match &sched.ops[idx] {
+                ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                    let Some(&close_idx) = loop_end_for.get(&idx) else {
+                        idx += 1;
+                        continue;
+                    };
+                    if *trip_count_hint == 0 {
+                        idx = close_idx + 1;
+                        continue;
+                    }
+                    let mut entry = state.clone();
+                    loop {
+                        let mut body_out = entry.clone();
+                        eval_reaching_range(
+                            sched,
+                            prog,
+                            idx + 1,
+                            close_idx,
+                            loop_end_for,
+                            gmem_views,
+                            view_bytes_by_id,
+                            views_needing_tail_bounds,
+                            check_full_axis1,
+                            &mut body_out,
+                            false,
+                        )?;
+                        let mut grew = false;
+                        for (k, vs) in body_out {
+                            let e = entry.entry(k).or_default();
+                            let prev = e.len();
+                            e.extend(vs);
+                            if e.len() != prev {
+                                grew = true;
                             }
                         }
+                        if !grew {
+                            break;
+                        }
                     }
+                    let mut exit_state = entry;
+                    eval_reaching_range(
+                        sched,
+                        prog,
+                        idx + 1,
+                        close_idx,
+                        loop_end_for,
+                        gmem_views,
+                        view_bytes_by_id,
+                        views_needing_tail_bounds,
+                        check_full_axis1,
+                        &mut exit_state,
+                        check_uses,
+                    )?;
+                    *state = exit_state;
+                    idx = close_idx + 1;
                 }
-                _ => {}
+                ScheduleOp::LoopEnd { .. } => {
+                    idx += 1;
+                }
+                ScheduleOp::AsyncCopy { src, dst, ring, bytes, .. } => {
+                    let mut incoming = state.get(src).cloned().unwrap_or_default();
+                    let full_overwrite =
+                        ring.is_none() && view_bytes_by_id.get(dst).copied() == Some(*bytes);
+                    if full_overwrite {
+                        strong_write(state, *dst, incoming);
+                    } else {
+                        if gmem_views.contains(dst) {
+                            incoming.insert(*dst);
+                        }
+                        state.entry(*dst).or_default().extend(incoming);
+                    }
+                    idx += 1;
+                }
+                ScheduleOp::Elementwise { inputs, output, .. } => {
+                    let mut incoming = BTreeSet::new();
+                    for inp in inputs {
+                        if let Some(s) = state.get(inp) {
+                            incoming.extend(s.iter().copied());
+                        }
+                    }
+                    strong_write(state, *output, incoming);
+                    idx += 1;
+                }
+                ScheduleOp::ScanStep { state: st_id, input, output, .. } => {
+                    let mut incoming = state.get(st_id).cloned().unwrap_or_default();
+                    if let Some(s) = state.get(input) {
+                        incoming.extend(s.iter().copied());
+                    }
+                    strong_write(state, *st_id, incoming.clone());
+                    strong_write(state, *output, incoming);
+                    idx += 1;
+                }
+                ScheduleOp::GenericStore { dst, .. } => {
+                    strong_write(state, *dst, BTreeSet::new());
+                    idx += 1;
+                }
+                ScheduleOp::Product { acc, .. } => {
+                    strong_write(state, *acc, BTreeSet::new());
+                    idx += 1;
+                }
+                ScheduleOp::Reduce { src, dst, .. } => {
+                    if check_uses && let Some(att) = prog.op_attachments.get(&idx) {
+                        match att {
+                            TileOpAttachment::Reduce(ReduceKind::RmsNorm { .. }) => {
+                                check_full_axis1(idx, *src, "RmsNorm", state)?;
+                            }
+                            TileOpAttachment::Reduce(ReduceKind::RmsNormBwd { x_view, .. }) => {
+                                check_full_axis1(idx, *src, "RmsNormBwd", state)?;
+                                check_full_axis1(idx, *x_view, "RmsNormBwd", state)?;
+                            }
+                            TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
+                                g_view: Some(gv_id),
+                                ..
+                            }) => {
+                                if let Some(g_ids) = state.get(gv_id) {
+                                    for &g_id in g_ids {
+                                        if views_needing_tail_bounds.contains(&g_id) {
+                                            return Err(TiledProgramError::InvalidAttachment {
+                                                op_idx: idx,
+                                                detail: format!(
+                                                    "ChunkDecay g_view {gv_id} (backed by GMEM {g_id}) cannot have tail overhang"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    strong_write(state, *dst, BTreeSet::new());
+                    if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachments.get(&idx) {
+                        match *kind {
+                            ReduceKind::OnlineSoftmax { p_view, sum_view, .. } => {
+                                strong_write(state, p_view, BTreeSet::new());
+                                strong_write(state, sum_view, BTreeSet::new());
+                            }
+                            ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } => {
+                                strong_write(state, vv, BTreeSet::new());
+                            }
+                            ReduceKind::SoftmaxBwdGrad { p_view, d_out_view, .. } => {
+                                strong_write(state, p_view, BTreeSet::new());
+                                if let Some(dov) = d_out_view {
+                                    strong_write(state, dov, BTreeSet::new());
+                                }
+                            }
+                            ReduceKind::RmsNorm { inv_view: Some(iv), .. }
+                            | ReduceKind::RmsNormBwd { dw_view: Some(iv), .. } => {
+                                strong_write(state, iv, BTreeSet::new());
+                            }
+                            _ => {}
+                        }
+                    }
+                    idx += 1;
+                }
+                _ => {
+                    idx += 1;
+                }
             }
         }
+        Ok(())
     }
+
+    let mut reaching_gmem: BTreeMap<BufferId, BTreeSet<BufferId>> = BTreeMap::new();
+    for &gid in &gmem_views {
+        reaching_gmem.entry(gid).or_default().insert(gid);
+    }
+    eval_reaching_range(
+        sched,
+        prog,
+        0,
+        sched.ops.len(),
+        &loop_end_for,
+        &gmem_views,
+        &view_bytes_by_id,
+        &views_needing_tail_bounds,
+        &check_full_axis1,
+        &mut reaching_gmem,
+        true,
+    )?;
 
     // Prove multi-CTA / multi-program output write disjointness: every GMEM output written via
     // normal `DrainMode::Store` MUST partition across EVERY grid axis with `grid[ga] > 1` with
@@ -2923,6 +3043,99 @@ mod tests {
         assert!(matches!(
             validate_tiled_program(&bad_rnb_col),
             Err(TiledProgramError::InvalidAttachment { .. })
+        ));
+
+        // Positive scratch-reuse witness: valid 8-wide RMSNorm using `x_s`, followed AFTER the
+        // reduction by reusing `x_s` to stage a 7-wide overhanging GMEM tensor MUST pass because
+        // future writes do not flow backwards to earlier reductions.
+        let mut reuse_ok = build_tiled_row_norm_program(
+            "ok_scratch_reuse_after_rms",
+            (4, 8),
+            4,
+            ScalarDType::F32,
+            MemorySpace::Smem,
+            32,
+            1e-5,
+            false,
+            false,
+            false,
+        )
+        .expect("base 4x8 rmsnorm valid");
+        let tail_in_id = reuse_ok.schedule.views.len() as BufferId;
+        reuse_ok.schedule.views.push(TensorView::row_major(
+            tail_in_id,
+            ScalarDType::F32,
+            vec![4, 8],
+            &["r", "c"],
+            MemorySpace::Gmem,
+            false,
+        ));
+        reuse_ok.tile_maps.push(ViewTileMap {
+            view_id: tail_in_id,
+            global_shape: vec![4, 7],
+            mappings: vec![],
+        });
+        // View 2 is `x_s` in `build_tiled_row_norm_program(has_weight=false, has_residual=false, emit_inv=false)`.
+        reuse_ok.schedule.ops.push(ScheduleOp::AsyncCopy {
+            src: tail_in_id,
+            dst: 2,
+            ring: None,
+            slot: 0,
+            bytes: 4 * 8 * 4,
+            role: 0,
+            multicast_mask: 0,
+        });
+        validate_tiled_program(&reuse_ok).expect("future scratch reuse must not poison earlier RmsNorm");
+
+        // Negative mapped-short-GMEM-intermediate witness: copying full 4x8 GMEM data into a
+        // mapped short [4, 7] GMEM intermediate, then staging into `x_s` for RmsNorm MUST preserve
+        // the intermediate GMEM view's own identity and reject its short tail on reload.
+        let mut short_mid_att = BTreeMap::new();
+        short_mid_att.insert(
+            2,
+            TileOpAttachment::Reduce(ReduceKind::RmsNorm {
+                weight_view: None,
+                inv_view: None,
+                eps_bits: 1e-5f32.to_bits(),
+            }),
+        );
+        let bad_mapped_mid = TiledProgram {
+            schedule: KernelSchedule {
+                name: "bad_mapped_short_gmem_mid".into(),
+                family: KernelFamily::Reduction,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+                views: vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
+                    TensorView::row_major(2, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Smem, false),
+                    TensorView::row_major(3, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
+                ],
+                barriers: vec![],
+                rings: vec![],
+                ops: vec![
+                    ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: None, slot: 0, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
+                    ScheduleOp::AsyncCopy { src: 1, dst: 2, ring: None, slot: 0, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
+                    ScheduleOp::Reduce { src: 2, dst: 3, axis: 1, role: 0 },
+                ],
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap { view_id: 0, global_shape: vec![4, 8], mappings: vec![] },
+                ViewTileMap { view_id: 1, global_shape: vec![4, 7], mappings: vec![] },
+                ViewTileMap { view_id: 3, global_shape: vec![4, 8], mappings: vec![] },
+            ],
+            op_attachments: short_mid_att,
+        };
+        assert!(matches!(
+            validate_tiled_program(&bad_mapped_mid),
+            Err(TiledProgramError::InvalidAttachment { op_idx: 2, .. })
         ));
     }
 }
