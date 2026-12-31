@@ -4107,6 +4107,101 @@ fn product_price_slices<E>(
         work.device_bytes += extra;
         work.l2_bytes += extra;
     }
+    // Non-split Blackwell `tcgen05` `store_kept` routes kept epilogue outputs through warp-local
+    // `smem_ep` (`emit_blackwell_smem_coalesced_stores`) whenever available, else falls back to
+    // `emit_coalesced_row_stores`; charge the matching SMEM round-trips, vector ops, and stores.
+    if !pair
+        && !reduced
+        && let Some(program) = hooks.epilogue
+        && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        && !req.output_dtype.is_block_quant()
+        && !crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan)
+        && !crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan)
+        && !crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(*req, *plan)
+    {
+        let family = plan.exec_family();
+        let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let local_m = plan.tile_m / cta_div;
+        let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+        let has_tma_ep = crate::codegen::gemm::persistent::blackwell_smem_epilogue(
+            *req, *plan, family, drain.elem_ops, false, drain.inline_stores,
+        )
+        .is_some();
+        let bw_rb = if has_tma_ep {
+            0
+        } else {
+            let base_off = plan
+                .stage_stride_bytes
+                .saturating_mul(plan.stages)
+                .saturating_add(gemm_stage_trailer_bytes(plan.stages));
+            let ep_slack = plan.smem_bytes.saturating_sub(base_off);
+            crate::codegen::gemm::ring::blackwell_lsu_epilogue_smem_box(
+                *req, *plan, cta_div, drain.elem_ops, ep_slack,
+            )
+            .0
+        };
+        let (chunk, _) = crate::codegen::gemm::ring::blackwell_tcgen05_lsu_drain_chunk(
+            *req,
+            drain.elem_ops,
+            *plan,
+            cta_div,
+            bw_rb > 0 && !req.scale_mode.is_per_step(),
+            false,
+            false,
+        );
+        let tiles_m = grouped_m_tiles(req, plan.tile_m) as f64;
+        let tiles_n = req
+            .n
+            .div_ceil(plan.tile_n)
+            .div_ceil(plan.blackwell_a_mcast_peers())
+            .saturating_mul(plan.blackwell_a_mcast_peers()) as f64;
+        let ep_elems = tiles_m * tiles_n * f64::from(plan.tile_m) * f64::from(out_tile_n);
+        for made in program.outputs().iter().skip(1) {
+            let (None, Some(kept_dt)) =
+                (made.summed, crate::codegen::gemm::hooked::row_stored(made.dtype))
+            else {
+                continue;
+            };
+            let kept_eb = kept_dt.element_bytes();
+            let kept_bytes = ep_elems * f64::from(kept_eb);
+            let tile_kept_bytes =
+                f64::from(local_m) * f64::from(out_tile_n) * f64::from(kept_eb);
+            let sub_bytes = if bw_rb > 0 {
+                crate::codegen::gemm::ring::blackwell_smem_coalesced_sub_bytes(
+                    bw_rb, chunk, local_m, kept_dt, false, false, false, false,
+                )
+            } else {
+                0
+            };
+            let (ops, tile_ops) = if sub_bytes > 0 {
+                let vb = f64::from(
+                    crate::codegen::gemm::ring::blackwell_smem_coalesced_vec_bytes(
+                        kept_dt, false, sub_bytes,
+                    ),
+                );
+                work.shared_bytes += 2.0 * kept_bytes;
+                (kept_bytes / vb, tile_kept_bytes / (128.0 * vb))
+            } else {
+                let vb = crate::codegen::gemm::ring::blackwell_coalesced_vec_bytes(
+                    kept_dt, chunk, false, false,
+                );
+                if vb > 0 && (u64::from(out_cols) * u64::from(kept_eb)).is_multiple_of(u64::from(vb))
+                {
+                    let vb_f = f64::from(vb);
+                    (kept_bytes / vb_f, tile_kept_bytes / (128.0 * vb_f))
+                } else {
+                    (ep_elems, f64::from(local_m * out_tile_n) / 128.0)
+                }
+            };
+            work.integer_operations += 6.0 * ops;
+            work.control += ops;
+            for chain in work.chains.iter_mut().filter(|c| c.products > 0.0) {
+                chain.stores += tile_ops;
+                chain.store_bytes += tile_kept_bytes / 128.0;
+            }
+        }
+    }
     let mut auxiliary = 0.0;
     if reduced {
         let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
@@ -16914,6 +17009,13 @@ mod tests {
             ));
             let gmm_d_elem = DrainMode::from_epilogue(no_scales, elem_hooks, PairMode::Whole);
             let gmm_res = GemmPlanRequest { epilogue: GemmEpilogue::ResidualAdd, ..gmm_base };
+            let mut ehb2 = crate::codegen::hooks::Builder::new(1);
+            let ex_a = ehb2.lane(0).unwrap();
+            let ex_b = ehb2.binary(crate::codegen::hooks::Binary::Add, ex_a, ex_a).unwrap();
+            ehb2.output(ex_b, HookDtype::Bf16).unwrap();
+            let elem_hook2 = ehb2.finish().unwrap();
+            let elem_hooks2 = Hooks { epilogue: Some(&elem_hook2), a: None, b: None };
+            let gmm_d_elem2 = DrainMode::from_epilogue(no_scales, elem_hooks2, PairMode::Whole);
             assert!(matches!(
                 (
                     blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, DrainMode::default()),
@@ -16921,15 +17023,20 @@ mod tests {
                     blackwell_drain_kind(&gmm_res, &b300_bf16, b300.family, DrainMode::default()),
                 ),
                 (
-                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 }),
+                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 2, vec_bytes: 16 }),
                     Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 }),
                     Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 4, vec_bytes: 16 }),
                 )
             ));
-            assert!(gemm_delta_shares_residual(
+            assert!(!gemm_delta_shares_residual(
                 GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },
                 GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: elem_hooks, mode: PairMode::Whole },
                 DrainMode::default(), gmm_d_elem, no_scales,
+            ));
+            assert!(gemm_delta_shares_residual(
+                GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: elem_hooks, mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: elem_hooks2, mode: PairMode::Whole },
+                gmm_d_elem, gmm_d_elem2, no_scales,
             ));
             assert!(!gemm_delta_shares_residual(
                 GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },

@@ -22613,7 +22613,7 @@ mod tests {
             ("p_hook_o1", ParamVal::Buf(5)),
             ("p_hook_o2", ParamVal::Buf(6)),
             ("p_groups", ParamVal::U32(g2 as u32)),
-            ("p_n", ParamVal::U32((out_n2 * 2) as u32)),
+            ("p_n", ParamVal::U32(out_n2 as u32)),
             ("p_k", ParamVal::U32(k2 as u32)),
             ("p_m_src", ParamVal::U32(m2 as u32)),
             ("p_m_out", ParamVal::U32(m2 as u32)),

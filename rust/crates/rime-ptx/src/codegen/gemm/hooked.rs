@@ -140,7 +140,7 @@ pub struct Kept {
 
 /// The type a kernel's row store writes a further output of `dtype` as, where it writes one: a mask and an
 /// E5M2 output are stored at each element.
-const fn row_stored(dtype: Dtype) -> Option<GemmOutputDType> {
+pub(crate) const fn row_stored(dtype: Dtype) -> Option<GemmOutputDType> {
     match dtype {
         Dtype::F32 => Some(GemmOutputDType::F32),
         Dtype::Bf16 => Some(GemmOutputDType::Bf16),
