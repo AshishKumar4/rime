@@ -7199,7 +7199,13 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     let v_bytes = align_up(64 * value_cols * 2, 1024);
     let k_dq_bytes = if adds_dq { align_up(128 * half_d * 2, 1024) } else { 0 };
     let prod_warp = if adds_dq { 12u32 } else { 8u32 };
-    let comp_inc_regs = if adds_dq { 192u32 } else { 232u32 };
+    let (prod_dec_regs, comp_inc_regs) = if adds_dq {
+        (40u32, 192u32)
+    } else if pk_sparse_bits {
+        (56u32, 224u32)
+    } else {
+        (40u32, 232u32)
+    };
 
     // Header mbarriers inside `[0 .. tmem_slot_off)` + Layout B TMEM offsets (`dK | dV | Turn 0 | Turn 1 [| dQ0 | dQ1]`).
     let (kv_bar, dk_done_bar, s_full_off, p_full_off, p_empty_off, dq_full_off, dq_empty_off) =
@@ -7388,7 +7394,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         ]);
     }
     body.extend([
-        "setmaxnreg.dec.sync.aligned.u32 40;".into(),
+        format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"),
         format!("setp.eq.u32 %p_role, %r_warp, {prod_warp};"),
         "@%p_role bra L_PK64_LOAD;".into(),
         format!("setp.eq.u32 %p_role, %r_warp, {};", prod_warp + 2),

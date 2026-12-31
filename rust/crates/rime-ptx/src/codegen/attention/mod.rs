@@ -15375,7 +15375,7 @@ pub(crate) mod tests {
                             let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                             let exps: Vec<f64> = scores.iter().map(|&x| (x - mx).exp()).collect();
                             let denom: f64 = exps.iter().sum();
-                            lse[st_off] = (mx + denom.ln()) as f32;
+                            lse[st_off] = ((mx + denom.ln()) * log2e) as f32;
                             let probs: Vec<f64> = exps.iter().map(|&e| e / denom).collect();
                             let mut out_row = vec![0.0f64; hd_p];
                             for (li, &ki) in live.iter().enumerate() {

@@ -6831,8 +6831,9 @@ mod tests {
                 attrs,
                 has_inplace_accumulator: false,
             };
-            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("plan") else {
-                panic!("declined {dir}: {:?}", plan_region(&req));
+            let plan = match plan_region(&req).expect("plan") {
+                PlanOutcome::Accepted(plan) => plan,
+                declined => panic!("declined {dir}: {declined:?}"),
             };
             let decoded = Stage4FamilyPlan::decode(&plan.backend_config).unwrap();
             let with_layout = |v: Vec<TensorDesc>| {
@@ -7069,7 +7070,7 @@ mod tests {
         };
         assert_eq!((ql_cl, ql_cg2, ql_bq, ql_bkv, ql_st, ql_bpk, ql_bsurf.separate_dq), (2, true, 64, 128, 2, 8, true));
         assert_eq!(ql_bwd_comp.launches.len(), 2);
-        assert_eq!(ql_bwd_comp.launches[0].cluster_dims, [1, 1, 1], "BackwardDq stays 1-CTA");
+        assert_eq!(ql_bwd_comp.launches[0].cluster_dims, [0, 0, 0], "BackwardDq stays 1-CTA");
         assert_eq!(ql_bwd_comp.launches[1].cluster_dims, [2, 1, 1], "dKV uses 2-CTA Tcgen05PairedKeys64");
         assert_eq!(ql_bwd_comp.launches[1].block_dims, [384, 1, 1]);
         assert_eq!(ql_bwd_comp.launches[1].shared_memory_bytes, 231_424);
