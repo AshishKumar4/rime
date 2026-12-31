@@ -2105,7 +2105,7 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
             op_attachments={7: {"kind": "hook", "program": hb.finish()}},
         )
         hook_res = rime.schedule_lower_tpu_mlir(hook_sched, "v6e")
-        assert as_kernel(hook_res, ctx).shape == (192, 128)
+        assert [v.shape for v in as_kernel(hook_res, ctx)] == [(192, 128)]
 
     with pytest.raises(ValueError):
         rime.schedule_lower_tpu_mlir(ring_gemm, "sm_103a")
