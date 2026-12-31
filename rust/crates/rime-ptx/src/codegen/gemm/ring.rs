@@ -4734,7 +4734,7 @@ fn build_ws_tcgen05_kernel(
                     "gmma",
                 );
             }
-            let emit_gmm_b_tma = |body: &mut Vec<String>, b_map: &str, bcol_reg: &str| {
+            let emit_gmm_b_tma = |body: &mut Vec<String>, b_map: &str, bcol_reg: &str, tag: &str| {
                 emit_gmm_tma_atoms(
                     body,
                     req.dtype,
@@ -4756,17 +4756,18 @@ fn build_ws_tcgen05_kernel(
                     if is_swiglu { 2 } else { 0 },
                     cfg.b_kn_swz,
                     tma_cluster,
+                    Some(tag),
                 );
             };
             if plain_parted_bs {
                 body.push("@%p_bpart1 bra L_TMA_BP1;".into());
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol_loc");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol_loc", "0");
                 body.push("bra L_TMA_BP_DONE;".into());
                 body.push("L_TMA_BP1:".into());
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w1", "%r_bcol_loc");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_w1", "%r_bcol_loc", "1");
                 body.push("L_TMA_BP_DONE:".into());
             } else {
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol", "g");
             }
         } else if has_tma_producer {
             let emit_tma_plane = |body: &mut Vec<String>, sbase: &str, arow: &str, bcol: &str| {

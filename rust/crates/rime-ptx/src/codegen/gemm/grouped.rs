@@ -311,6 +311,7 @@ pub(crate) fn emit_gmm_tma_atoms(
     swiglu_b_segments: u32,
     b_kn_swz: Option<SwizzleMode>,
     cluster: TmaLoadCluster<'_>,
+    loop_tag: Option<&str>,
 ) {
     let tma_mode = TmaCopyMode::Load { bar: bar_reg, cluster: cluster.to_cute() };
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
@@ -350,24 +351,17 @@ pub(crate) fn emit_gmm_tma_atoms(
         body.push(format!("add.u32 %r_bcol_g1, {n_reg}, {q};"));
         body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
     }
-    for atom in 0..num_atoms {
-        if atom > 0 {
-            body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
-            if b_kn_swz.is_none() && load_b {
-                body.push(format!("add.u32 {b_base_reg}, {b_base_reg}, {b_atom_bytes};"));
-            }
-        }
+    let emit_atom_loads = |body: &mut Vec<String>, a_dst: &str, b_dst: &str| {
         if load_a {
-            let a_dst = smem_offset_expr(a_base_reg, atom * a_atom_bytes);
-            cute::emit_tma_copy(body, 2, tma_mode, &a_dst, "%rd_tmap_a", &[k_reg, m_reg]);
+            cute::emit_tma_copy(body, 2, tma_mode, a_dst, "%rd_tmap_a", &[k_reg, m_reg]);
         }
         if b_kn_swz.is_some() || !load_b {
-            continue;
+            return;
         }
         if swiglu_b_segments == 2 {
             let seg_bytes = (rows_b / 2) * atom_bytes;
-            let dst1 = smem_offset_expr(b_base_reg, seg_bytes);
-            cute::emit_tma_copy(body, 3, tma_mode, b_base_reg, b_map, &[k_reg, n_reg, g_reg]);
+            let dst1 = smem_offset_expr(b_dst, seg_bytes);
+            cute::emit_tma_copy(body, 3, tma_mode, b_dst, b_map, &[k_reg, n_reg, g_reg]);
             cute::emit_tma_copy(body, 3, tma_mode, &dst1, up_map, &[k_reg, "%r_bcol_u", g_reg]);
         } else if swiglu_b_segments == 4 {
             let q_bytes = (rows_b / 4) * atom_bytes;
@@ -377,12 +371,41 @@ pub(crate) fn emit_gmm_tma_atoms(
                 (2, "%r_bcol_g1", b_map),
                 (3, "%r_bcol_u1", up_map),
             ] {
-                let dst = smem_offset_expr(b_base_reg, sidx * q_bytes);
+                let dst = smem_offset_expr(b_dst, sidx * q_bytes);
                 cute::emit_tma_copy(body, 3, tma_mode, &dst, map, &[k_reg, row_r, g_reg]);
             }
         } else {
-            cute::emit_tma_copy(body, 3, tma_mode, b_base_reg, b_map, &[k_reg, n_reg, g_reg]);
+            cute::emit_tma_copy(body, 3, tma_mode, b_dst, b_map, &[k_reg, n_reg, g_reg]);
         }
+    };
+    if let Some(tag) = loop_tag.filter(|_| num_atoms > 1 && b_kn_swz.is_none() && (load_a || load_b)) {
+        body.push("mov.u32 %r_tmp, 0;".into());
+        if load_a {
+            body.push(format!("mov.u32 %r_dst, {a_base_reg};"));
+        }
+        body.push(format!("L_GMMA_{tag}:"));
+        emit_atom_loads(body, "%r_dst", b_base_reg);
+        body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
+        if load_a {
+            body.push(format!("add.u32 %r_dst, %r_dst, {a_atom_bytes};"));
+        }
+        if load_b {
+            body.push(format!("add.u32 {b_base_reg}, {b_base_reg}, {b_atom_bytes};"));
+        }
+        body.push("add.u32 %r_tmp, %r_tmp, 1;".into());
+        body.push(format!("setp.lt.u32 %p_v, %r_tmp, {num_atoms};"));
+        body.push(format!("@%p_v bra L_GMMA_{tag};"));
+        return;
+    }
+    for atom in 0..num_atoms {
+        if atom > 0 {
+            body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
+            if b_kn_swz.is_none() && load_b {
+                body.push(format!("add.u32 {b_base_reg}, {b_base_reg}, {b_atom_bytes};"));
+            }
+        }
+        let a_dst = smem_offset_expr(a_base_reg, atom * a_atom_bytes);
+        emit_atom_loads(body, &a_dst, b_base_reg);
     }
 }
 
@@ -1332,6 +1355,7 @@ fn build_gmm_hopper(
             if is_gated { 2 } else { 0 },
             b_kn_swz,
             TmaLoadCluster::Local,
+            None,
         );
     };
     // A staged operand's rows come through raw slots beside the stages: the fetching lanes fill them (lane 0 having
@@ -2849,6 +2873,7 @@ fn build_gmm_mma_sync(
                 if is_gated { 4 } else { 0 },
                 None,
                 TmaLoadCluster::Local,
+                None,
             );
         };
         rings.push(ws_ring.produce(&mut body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load_tma));

@@ -1217,26 +1217,32 @@ pub(crate) fn emit_tma_gather4_atoms(
     body.push("mov.u32 %r_g4_q, 0;".into());
     body.push(format!("L_G4_Q_{tag}:"));
     body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());
-    for atom in 0..num_atoms {
-        let col_use = if atom == 0 {
-            col_reg
-        } else {
-            body.push(format!("add.u32 %r_g4_col, {col_reg}, {};", atom * atom_elems));
-            "%r_g4_col"
-        };
-        let atom_off = atom * atom_plane_bytes;
-        let dst = if atom_off == 0 {
-            "%r_g4_dst".to_string()
-        } else {
-            format!("%r_g4_dst + {atom_off}")
-        };
+    if num_atoms > 1 {
+        body.push("mov.u32 %r_g4_r, 0;".into());
+        body.push("mov.u32 %r_g4_t, %r_g4_dst;".into());
+        body.push(format!("mov.u32 %r_g4_col, {col_reg};"));
+        body.push(format!("L_G4_A_{tag}:"));
         cute::emit_tma_copy(
             body,
             2,
             TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
-            &dst,
+            "%r_g4_t",
             map_reg,
-            &[col_use, "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
+            &["%r_g4_col", "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
+        );
+        body.push(format!("add.u32 %r_g4_t, %r_g4_t, {atom_plane_bytes};"));
+        body.push(format!("add.u32 %r_g4_col, %r_g4_col, {atom_elems};"));
+        body.push("add.u32 %r_g4_r, %r_g4_r, 1;".into());
+        body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {num_atoms};"));
+        body.push(format!("@%p_g4 bra L_G4_A_{tag};"));
+    } else {
+        cute::emit_tma_copy(
+            body,
+            2,
+            TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
+            "%r_g4_dst",
+            map_reg,
+            &[col_reg, "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
         );
     }
     body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 16;".into());
