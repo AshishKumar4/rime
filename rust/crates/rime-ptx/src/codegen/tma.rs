@@ -1176,8 +1176,11 @@ pub fn emit_tma_expect_tx(
 
 /// Wraps a single-lane TMA issue batch (`mbarrier.arrive.expect_tx` + its copies, or bulk reductions + commit/wait)
 /// in one converged `elect.sync` block so `ptxas` never if-converts a uniform `UTMALDG`/`UTMAREDG` across divergent
-/// groups of a warp. When `single_warp` is false, warps other than warp 0 skip via a uniform `%r_tid < 32` branch;
-/// when true, the caller already branched uniformly to a single warp whose 32 lanes arrive converged.
+/// groups of a warp. Reconverges the warp via `bar.warp.sync 0xffffffff` before `elect.sync` and after `done_label`
+/// so Independent Thread Scheduling cannot advance non-elected lanes into a subsequent `elect.sync` (such as a
+/// multi-stage prefill loop) before the elected lane finishes issuing its batch. When `single_warp` is false, warps
+/// other than warp 0 skip via a uniform `%r_tid < 32` branch; when true, the caller already branched uniformly to a
+/// single warp whose 32 lanes arrive converged.
 pub fn emit_elected_tma_issue(
     body: &mut Vec<String>,
     pred: &str,
@@ -1189,10 +1192,12 @@ pub fn emit_elected_tma_issue(
         body.push(format!("setp.lt.u32 {pred}, %r_tid, 32;"));
         body.push(format!("@!{pred} bra {done_label};"));
     }
+    body.push("bar.warp.sync 0xffffffff;".into());
     body.push(format!("elect.sync _|{pred}, 0xffffffff;"));
     body.push(format!("@!{pred} bra {done_label};"));
     issue(body);
     body.push(format!("{done_label}:"));
+    body.push("bar.warp.sync 0xffffffff;".into());
 }
 
 /// Registers reserved by [`emit_tma_tile_atoms_rolled`] when rolling multi-atom (`num_atoms >= 5`) TMA copies.
