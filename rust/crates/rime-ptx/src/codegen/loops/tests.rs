@@ -118,7 +118,7 @@ fn a_middle_warp_fold_is_audited_without_sweeping_the_grid() {
             Node::Beside(0),
             Node::Binary(Binary::Add, 1, 4),
         ],
-        fold: Some(Fold { dims: vec![columns], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() }),
+        fold: Some(Fold { dims: vec![columns], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new(), stages: Vec::new() }),
         stores: vec![Store::new(2, Index::dim(0), 1)],
     };
     let loops = Loops {
@@ -432,7 +432,7 @@ fn folds_go_over_every_element_once() {
             let to = (0..kept.len()).fold(Index::default(), |at, dim| at.times(extents[dim] as i64).plus(&Index::dim(dim)));
             let store = |output, of| Store::new(output, to.clone(), of);
             let over_dims = over.iter().map(|dim| dims[*dim]).collect();
-            let fold = Fold { dims: over_dims, inits: vec![0, 1, 2], next: vec![7, 9, 11], joined, then: Vec::new() };
+            let fold = Fold { dims: over_dims, inits: vec![0, 1, 2], next: vec![7, 9, 11], joined, then: Vec::new(), stages: Vec::new() };
             let part = Part { dims: extents, nodes, fold: Some(fold), stores: vec![store(0, 3), store(1, 4), store(2, 12)] };
             let outputs = vec![buffer(Ty::F32, count); 3];
             let loops = Loops { inputs: vec![buffer(Ty::F32, 270)], outputs, parts: vec![part], in_place: Vec::new(), scalars: Vec::new() };
@@ -478,7 +478,7 @@ fn what_comes_after_a_fold_goes_over_its_row_again() {
                 load(0, place(&column)),
                 Node::Binary(Binary::Multiply, 6, 1),
             ];
-            let fold = Fold { dims: vec![columns], inits: vec![0], next: vec![3], joined, then: then.clone() };
+            let fold = Fold { dims: vec![columns], inits: vec![0], next: vec![3], joined, then: then.clone(), stages: Vec::new() };
             let stores = vec![Store::new(0, place(&column), 7), Store::new(1, Index::dim(0), 1)];
             let part = Part { dims: vec![rows], nodes, fold: Some(fold), stores };
             let outputs = vec![buffer(Ty::F32, rows * columns), buffer(Ty::F32, rows)];
@@ -2656,6 +2656,7 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
                 next: vec![next],
                 joined: vec![joined],
                 then: vec![cols],
+                stages: Vec::new(),
             }),
             stores,
         };
@@ -2883,6 +2884,7 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
             next: vec![7],
             joined: vec![9],
             then: Vec::new(),
+            stages: Vec::new(),
         }),
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
@@ -2959,6 +2961,7 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
             next: vec![6],
             joined: Vec::new(),
             then: Vec::new(),
+            stages: Vec::new(),
         }),
         stores: vec![Store::new(0, Index::ravel(&[Index::dim(0), Index::dim(1)], &[2, 10]), 1)],
     };
@@ -3014,6 +3017,7 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
             next: vec![3],
             joined: vec![5],
             then: Vec::new(),
+            stages: Vec::new(),
         }),
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
@@ -3095,6 +3099,7 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
                 next: vec![5],
                 joined: vec![7],
                 then: vec![cols],
+                stages: Vec::new(),
             }),
             stores: vec![Store::new(0, x_then_at, 9)],
         };
@@ -3145,6 +3150,7 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
             next: vec![3],
             joined: vec![5],
             then: vec![u8_cols],
+            stages: Vec::new(),
         }),
         stores: vec![Store::new(0, u8_then_at, 7)],
     };
@@ -3204,6 +3210,7 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
             next: vec![6],
             joined: vec![8],
             then: vec![mix_cols],
+            stages: Vec::new(),
         }),
         stores: vec![Store::new(0, mix_then_at, 11)],
     };
@@ -4089,7 +4096,7 @@ fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses(
             Node::Binary(Binary::Add, 13, 1),
             Node::Convert(Ty::Bf16, 14),
         ],
-        fold: Some(Fold { dims: vec![cols], inits: vec![0], next: vec![4], joined: vec![6], then: vec![cols] }),
+        fold: Some(Fold { dims: vec![cols], inits: vec![0], next: vec![4], joined: vec![6], then: vec![cols], stages: Vec::new() }),
         stores: vec![Store::new(0, Index::dim(0), 11), Store::new(1, then_at, 15)],
     };
     let fold_loops = Loops {
@@ -4874,7 +4881,7 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
         nodes.push(Node::Beside(0));
         let joined = nodes.len();
         nodes.push(Node::Binary(Binary::Add, 1, beside));
-        let fold = Fold { dims: fold_dims, inits: vec![0], next: vec![next], joined: vec![joined], then: Vec::new() };
+        let fold = Fold { dims: fold_dims, inits: vec![0], next: vec![next], joined: vec![joined], then: Vec::new(), stages: Vec::new() };
         make_single_fold(vec![buffer(Ty::Bf16, rows * cols)], rows, vec![rows], fold, nodes, Index::dim(0))
     };
 
@@ -5004,7 +5011,7 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
             Node::Beside(0),
             Node::Binary(op, 1, 4),
         ];
-        let fold = Fold { dims: vec![n128], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() };
+        let fold = Fold { dims: vec![n128], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new(), stages: Vec::new() };
         make_single_fold(vec![buffer(Ty::F32, n128)], 1, Vec::new(), fold, nodes, Index::default())
     };
     let sc_merged = make_scalar_fold(0, Binary::Add).beside(
@@ -5032,7 +5039,7 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
             Node::Beside(0),
             Node::Binary(Binary::Add, 1, 4),
         ];
-        let fold = Fold { dims: vec![cols], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() };
+        let fold = Fold { dims: vec![cols], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new(), stages: Vec::new() };
         make_single_fold(
             vec![buffer(Ty::F32, rows * cols), buffer(Ty::F32, rows)],
             rows,
@@ -5065,7 +5072,7 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
         vec![buffer(Ty::Bf16, rows * 256), buffer(Ty::Bf16, rows * 256)],
         rows,
         vec![rows],
-        Fold { dims: vec![8, 32], inits: vec![0], next: vec![7], joined: vec![9], then: Vec::new() },
+        Fold { dims: vec![8, 32], inits: vec![0], next: vec![7], joined: vec![9], then: Vec::new(), stages: Vec::new() },
         uncoalesced_nodes,
         Index::dim(0),
     );
@@ -5113,6 +5120,7 @@ fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
             next: vec![7],
             joined: vec![9],
             then: vec![cols],
+            stages: Vec::new(),
         }),
         stores: vec![Store {
             output: 0,
@@ -5212,6 +5220,7 @@ fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
             next: vec![5],
             joined: vec![7],
             then: Vec::new(),
+            stages: Vec::new(),
         }),
         stores: vec![Store {
             output: 0,
@@ -5266,6 +5275,7 @@ fn wide_shuffle_uses_mov_b64_pack_and_addresses_use_mad_wide_u32() {
             next: vec![3],
             joined: vec![5],
             then: Vec::new(),
+            stages: Vec::new(),
         }),
         stores: vec![Store { output: slot, of: 1, at: Index::dim(0), when: None, by: None, unique: false }],
     };
@@ -5578,6 +5588,29 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
     }
 }
 
+fn run_emulated_outcome(loops: &Loops, inputs: &[Vec<u8>]) -> numbers::Outcome {
+    let kernel = emit(loops, TargetSm::Sm90a).expect("emit sm_90a");
+    let mut memory: Vec<Vec<u8>> = inputs.to_vec();
+    let mut places: Vec<(&str, Argument)> = Vec::new();
+    let names: Vec<String> = (0..inputs.len()).map(|i| format!("in{i}")).collect();
+    for (i, _) in inputs.iter().enumerate() {
+        places.push((names[i].as_str(), Argument::Buffer { buffer: i, first: 0 }));
+    }
+    let mut out_names = Vec::new();
+    for (nth, output) in loops.outputs.iter().enumerate() {
+        let own = loops.in_place.iter().find(|(o, _)| *o == nth).map(|(_, i)| *i);
+        let buf = own.unwrap_or_else(|| {
+            memory.push(vec![0xa5; (output.count * output.ty.bytes()) as usize]);
+            memory.len() - 1
+        });
+        out_names.push((format!("out{nth}"), buf));
+    }
+    for (name, buf) in &out_names {
+        places.push((name.as_str(), Argument::Buffer { buffer: *buf, first: 0 }));
+    }
+    numbers::launch(&kernel, &places, memory).expect("emulated run")
+}
+
 #[test]
 fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
     let make_row_norm_like = |ty: Ty, rows: u64, cols: u64, unique_then: bool| -> Loops {
@@ -5605,6 +5638,7 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
                 next: vec![4],
                 joined: vec![6],
                 then: vec![cols],
+                stages: Vec::new(),
             }),
             stores: vec![Store {
                 output: 0,
@@ -5628,36 +5662,13 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
             scalars: Vec::new(),
         }
     };
-    let run_outcome = |loops: &Loops, inputs: &[Vec<u8>]| -> numbers::Outcome {
-        let kernel = emit(loops, TargetSm::Sm90a).expect("emit sm_90a");
-        let mut memory: Vec<Vec<u8>> = inputs.to_vec();
-        let mut places: Vec<(&str, Argument)> = Vec::new();
-        let names: Vec<String> = (0..inputs.len()).map(|i| format!("in{i}")).collect();
-        for (i, _) in inputs.iter().enumerate() {
-            places.push((names[i].as_str(), Argument::Buffer { buffer: i, first: 0 }));
-        }
-        let mut out_names = Vec::new();
-        for (nth, output) in loops.outputs.iter().enumerate() {
-            let own = loops.in_place.iter().find(|(o, _)| *o == nth).map(|(_, i)| *i);
-            let buf = own.unwrap_or_else(|| {
-                memory.push(vec![0xa5; (output.count * output.ty.bytes()) as usize]);
-                memory.len() - 1
-            });
-            out_names.push((format!("out{nth}"), buf));
-        }
-        for (name, buf) in &out_names {
-            places.push((name.as_str(), Argument::Buffer { buffer: *buf, first: 0 }));
-        }
-        numbers::launch(&kernel, &places, memory).expect("emulated run")
-    };
-
     // 1. D=384 BF16 (`full_turns=1, tail_lanes=16`): verify EXECUTED global read bytes from `x`
     //    equal `1 * 4 * 384 * 2` (proving `FoldCache` reuse across both full and partial-warp tail
     //    turns; an uncached two-loop implementation reads `2x`), plus aligned & misaligned parity.
     let bf16_384 = make_row_norm_like(Ty::Bf16, 4, 384, false);
     let bf16_in: Vec<u16> = (0..4 * 384).map(|i| half(Ty::Bf16, ((i % 13) as f64 - 6.0) * 0.25)).collect();
     let bf16_bytes: Vec<u8> = bf16_in.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let out_384 = run_outcome(&bf16_384, std::slice::from_ref(&bf16_bytes));
+    let out_384 = run_emulated_outcome(&bf16_384, std::slice::from_ref(&bf16_bytes));
     assert_eq!(
         out_384.buffer_read_bytes.get(&0).copied().unwrap_or(0),
         4 * 384 * 2,
@@ -5689,7 +5700,7 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
         } else {
             vec![floats(&x)]
         };
-        let outcome = run_outcome(&loops, &inputs);
+        let outcome = run_emulated_outcome(&loops, &inputs);
         if cols == 192 || cols == 16 {
             assert_eq!(
                 outcome.buffer_read_bytes.get(&0).copied().unwrap_or(0),
@@ -5789,6 +5800,7 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
                     next: vec![next_node],
                     joined: vec![joined_node],
                     then: then_dims.to_vec(),
+                    stages: Vec::new(),
                 }),
                 stores: vec![Store::new(0, then_idx, out_val)],
             }],
@@ -5826,7 +5838,7 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
             (floats(&f), f)
         };
         let inputs = vec![in_bytes, floats(&bias_vals)];
-        let outcome = run_outcome(&loops, &inputs);
+        let outcome = run_emulated_outcome(&loops, &inputs);
         let read_bytes = outcome.buffer_read_bytes.get(&0).copied().unwrap_or(0);
         let one_pass = rows * total * ty.bytes();
         if transpose_fold {
@@ -5913,6 +5925,7 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
                     next: vec![7],
                     joined: vec![9],
                     then: vec![total],
+                    stages: Vec::new(),
                 }),
                 stores: vec![Store::new(0, then_idx, 11)],
             }],
@@ -5926,7 +5939,7 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
         let b0 = [0.25f32, 0.75];
         let b1 = [0.125f32, 0.375];
         let inputs = vec![floats(&x), floats(&b0), floats(&b1)];
-        let out3 = run_outcome(&loops3, &inputs);
+        let out3 = run_emulated_outcome(&loops3, &inputs);
         assert_eq!(
             out3.buffer_read_bytes.get(&0).copied().unwrap_or(0),
             rows * total * 4,
@@ -5944,5 +5957,710 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance() {
+    let make_max_sumexp_loops = |rows: u64, cols: u64, with_then: bool| -> Loops {
+        let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let then_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+        let mut nodes = vec![
+            Node::Const(Ty::F32, u64::from(f32::NEG_INFINITY.to_bits())), // 0: max init
+            Node::Const(Ty::F32, 0),                                       // 1: sum init
+            Node::Held(0),                                                 // 2: max acc / result
+            Node::Held(1),                                                 // 3: sum acc / result
+            Node::Load { input: 0, at: fold_idx },                         // 4: x_fold
+            Node::Binary(Binary::Maximum, 2, 4),                           // 5: max next
+            Node::Binary(Binary::Subtract, 4, 2),                          // 6: x - max (stage 1)
+            Node::Unary(Unary::Exp, 6),                                    // 7: exp(x - max)
+            Node::Binary(Binary::Add, 3, 7),                               // 8: sum next
+            Node::Beside(0),                                               // 9
+            Node::Binary(Binary::Maximum, 2, 9),                           // 10: max join
+            Node::Beside(1),                                               // 11
+            Node::Binary(Binary::Add, 3, 11),                              // 12: sum join
+        ];
+        let (out_elems, then, store) = if with_then {
+            nodes.extend([
+                Node::Load { input: 0, at: then_idx.clone() }, // 13: x_then
+                Node::Binary(Binary::Subtract, 13, 2),         // 14: x - max
+                Node::Unary(Unary::Exp, 14),                   // 15: exp(x - max)
+                Node::Binary(Binary::Divide, 15, 3),           // 16: prob
+            ]);
+            (rows * cols, vec![cols], Store::new(0, then_idx, 16))
+        } else {
+            nodes.extend([
+                Node::Unary(Unary::Log, 3),       // 13: log(sum_exp)
+                Node::Binary(Binary::Add, 13, 2), // 14: log(sum_exp) + max
+            ]);
+            (rows, Vec::new(), Store::new(0, Index::dim(0), 14))
+        };
+        Loops {
+            inputs: vec![buffer(Ty::F32, rows * cols)],
+            outputs: vec![buffer(Ty::F32, out_elems)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes,
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0, 1],
+                    next: vec![5, 8],
+                    joined: vec![10, 12],
+                    then,
+                    stages: vec![1, 2],
+                }),
+                stores: vec![store],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        }
+    };
+
+    // 1. 1-launch F32 Softmax (`max -> sum_exp -> div`) across both full-warp (`256`, 2 full turns)
+    //    and partial-warp tail (`320` = 80 vectors of 4 = 2 full turns + `tail_lanes = 16`): proves
+    //    `FoldCache` executes exactly 1 pass of global HBM reads across all 3 passes (Stage 0 max +
+    //    Stage 1 sum_exp + then div) with 16B stores and aligned/misaligned float64 parity.
+    for (rows, cols) in [(4u64, 256u64), (3, 320)] {
+        let sm = make_max_sumexp_loops(rows, cols, true);
+        let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 19) as f32 - 9.0) * 0.25).collect();
+        let bytes = floats(&x);
+        let out = run_emulated_outcome(&sm, std::slice::from_ref(&bytes));
+        assert_eq!(
+            out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            rows * cols * 4,
+            "1-launch F32 Softmax ({rows}x{cols}) must execute exactly 1 pass of global reads on x"
+        );
+        assert!(out.buffer_store_bytes.get(&1).is_some_and(|w| w.contains(&16)));
+        for shift in [0u64, 4] {
+            let got = run_shifted(&sm, std::slice::from_ref(&bytes), &[shift, shift]);
+            let got_f = read(&got[0]);
+            for r in 0..rows as usize {
+                let row = &x[r * cols as usize..(r + 1) * cols as usize];
+                let max = row.iter().copied().fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+                let exps: Vec<f64> = row.iter().map(|&v| (f64::from(v) - max).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                for (c, &e) in exps.iter().enumerate() {
+                    let want = (e / sum) as f32;
+                    let g = got_f[r * cols as usize + c];
+                    assert!((g - want).abs() <= 1e-4, "softmax ({rows}x{cols}) shift={shift} ({r},{c}): {g} vs {want}");
+                }
+            }
+        }
+    }
+
+    // 2. 1-launch BF16 LayerNorm (`mean -> var -> norm` with lane-0 saved `mean` + `var` stores):
+    //    proves 1x HBM read of BF16 `x`, hoisted `mean = Held(0) / C` before Stage 1, and exact
+    //    saved `(mean, var)` + BF16 output across aligned and misaligned buffers.
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let inv_c = 1.0f32 / cols as f32;
+        let eps = 1e-5f32;
+        let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let then_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+        let nodes = vec![
+            Node::Const(Ty::F32, 0),                             // 0: sum init
+            Node::Const(Ty::F32, u64::from(inv_c.to_bits())),    // 1: 1/C
+            Node::Const(Ty::F32, u64::from(eps.to_bits())),      // 2: eps
+            Node::Held(0),                                       // 3: sum_x
+            Node::Held(1),                                       // 4: sum_sq
+            Node::Load { input: 0, at: fold_idx },               // 5: x_bf16
+            Node::Convert(Ty::F32, 5),                           // 6: x_f32
+            Node::Binary(Binary::Add, 3, 6),                     // 7: stage 0 next (sum_x)
+            Node::Binary(Binary::Multiply, 3, 1),                // 8: mean = Held(0) * inv_c (hoisted!)
+            Node::Binary(Binary::Subtract, 6, 8),                // 9: centered = x_f32 - mean
+            Node::Binary(Binary::Multiply, 9, 9),                // 10: centered^2
+            Node::Binary(Binary::Add, 4, 10),                    // 11: stage 1 next (sum_sq)
+            Node::Beside(0),                                     // 12
+            Node::Binary(Binary::Add, 3, 12),                    // 13: stage 0 join
+            Node::Beside(1),                                     // 14
+            Node::Binary(Binary::Add, 4, 14),                    // 15: stage 1 join
+            Node::Binary(Binary::Multiply, 4, 1),                // 16: var = Held(1) * inv_c
+            Node::Binary(Binary::Add, 16, 2),                    // 17: var + eps
+            Node::Unary(Unary::Rsqrt, 17),                       // 18: rstd
+            Node::Load { input: 0, at: then_idx.clone() },       // 19: x_then_bf16
+            Node::Convert(Ty::F32, 19),                          // 20: x_then_f32
+            Node::Binary(Binary::Subtract, 20, 8),               // 21: x - mean
+            Node::Binary(Binary::Multiply, 21, 18),              // 22: (x - mean) * rstd
+            Node::Convert(Ty::Bf16, 22),                         // 23: y_bf16
+        ];
+        let ln = Loops {
+            inputs: vec![buffer(Ty::Bf16, rows * cols)],
+            outputs: vec![buffer(Ty::Bf16, rows * cols), buffer(Ty::F32, rows), buffer(Ty::F32, rows)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes,
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0, 0],
+                    next: vec![7, 11],
+                    joined: vec![13, 15],
+                    then: vec![cols],
+                    stages: vec![1, 2],
+                }),
+                stores: vec![
+                    Store::new(0, then_idx, 23),
+                    Store::new(1, Index::dim(0), 8),
+                    Store::new(2, Index::dim(0), 16),
+                ],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let x_h: Vec<u16> = (0..(rows * cols) as usize).map(|i| half(Ty::Bf16, ((i % 17) as f64 - 8.0) * 0.25)).collect();
+        let x_b: Vec<u8> = x_h.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = run_emulated_outcome(&ln, std::slice::from_ref(&x_b));
+        assert_eq!(
+            out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            rows * cols * 2,
+            "1-launch BF16 LayerNorm must execute exactly 1 pass of global reads on x"
+        );
+        for shift in [0u64, 2] {
+            let got = run_shifted(&ln, std::slice::from_ref(&x_b), &[shift, shift, 0, 0]);
+            let got_y = halves(&got[0]);
+            let got_mean = read(&got[1]);
+            let got_var = read(&got[2]);
+            for r in 0..rows as usize {
+                let row: Vec<f64> = x_h[r * 256..(r + 1) * 256]
+                    .iter()
+                    .map(|&b| f64::from(f32::from_bits(u32::from(b) << 16)))
+                    .collect();
+                let mean: f64 = row.iter().sum::<f64>() / 256.0;
+                let var: f64 = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / 256.0;
+                let rstd = (var + f64::from(eps)).recip().sqrt();
+                assert!((f64::from(got_mean[r]) - mean).abs() <= 1e-4, "ln mean shift={shift} r={r}");
+                assert!((f64::from(got_var[r]) - var).abs() <= 1e-4, "ln var shift={shift} r={r}");
+                for c in 0..256 {
+                    let g_bits = got_y[r * 256 + c];
+                    let w_bits = half(Ty::Bf16, (row[c] - mean) * rstd);
+                    let ord = |b: u16| if b & 0x7fff == 0 { 0 } else if b & 0x8000 != 0 { -((b & 0x7fff) as i32) } else { b as i32 };
+                    assert!(
+                        ord(g_bits).abs_diff(ord(w_bits)) <= 1,
+                        "ln y shift={shift} ({r},{c}): 0x{g_bits:04x} vs 0x{w_bits:04x}"
+                    );
+                }
+            }
+        }
+    }
+
+    let make_variance_loops = |dims: Vec<u64>, k_len: u64, fold_idx: Index, out_idx: Index, warp: bool| -> Loops {
+        let mut nodes = vec![
+            Node::Const(Ty::F32, 0),
+            Node::Const(Ty::F32, u64::from((1.0f32 / k_len as f32).to_bits())),
+            Node::Held(0),
+            Node::Held(1),
+            Node::Load { input: 0, at: fold_idx },
+            Node::Binary(Binary::Add, 2, 4),
+            Node::Binary(Binary::Multiply, 2, 1),
+            Node::Binary(Binary::Subtract, 4, 6),
+            Node::Binary(Binary::Multiply, 7, 7),
+            Node::Binary(Binary::Add, 3, 8),
+        ];
+        let joined = if warp {
+            nodes.extend([
+                Node::Beside(0),
+                Node::Binary(Binary::Add, 2, 10),
+                Node::Beside(1),
+                Node::Binary(Binary::Add, 3, 12),
+            ]);
+            vec![11, 13]
+        } else {
+            Vec::new()
+        };
+        let var_node = nodes.len();
+        nodes.push(Node::Binary(Binary::Multiply, 3, 1));
+        let out_elems: u64 = dims.iter().product();
+        Loops {
+            inputs: vec![buffer(Ty::F32, out_elems * k_len)],
+            outputs: vec![buffer(Ty::F32, out_elems)],
+            parts: vec![Part {
+                dims,
+                nodes,
+                fold: Some(Fold {
+                    dims: vec![k_len],
+                    inits: vec![0, 0],
+                    next: vec![5, 9],
+                    joined,
+                    then: Vec::new(),
+                    stages: vec![1, 2],
+                }),
+                stores: vec![Store::new(0, out_idx, var_node)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        }
+    };
+
+    // 3. Standalone 2-pass variance (`mean -> var`, EMPTY `then = []`): proves `FoldCache` fires
+    //    from Stage 0 -> Stage 1 even without a `then` epilogue (1 pass of global reads on x).
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let var_only = make_variance_loops(vec![rows], cols, fold_idx, Index::dim(0), true);
+        let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 13) as f32 - 6.0) * 0.5).collect();
+        let bytes = floats(&x);
+        let out = run_emulated_outcome(&var_only, std::slice::from_ref(&bytes));
+        assert_eq!(
+            out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            rows * cols * 4,
+            "standalone 2-pass variance (empty then) must execute 1 pass of global reads on x"
+        );
+        let got = read(&run(&var_only, &[bytes], 0)[0]);
+        for r in 0..rows as usize {
+            let row = &x[r * 256..(r + 1) * 256];
+            let mean: f32 = row.iter().sum::<f32>() / 256.0;
+            let var: f32 = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / 256.0;
+            assert!((got[r] - var).abs() <= 1e-4, "var r={r}: {} vs {var}", got[r]);
+        }
+    }
+
+    // 4. Genuine 3-stage warp-shared chain (`stages: [1, 2, 3]`) with a Stage-1 hoisted indirect
+    //    load (`table[r, Start(Held(0))]`) shared across all 4 vector lanes of Stage 1 and Stage 2:
+    //    proves `FoldCache` reads `x` exactly once across all 4 logical passes, and stage-aware
+    //    `needs_of` reads `table` exactly once per warp thread per row (`rows * 32 * 4` bytes)
+    //    rather than reloading on lanes 1..3 of every turn.
+    {
+        let (rows, cols, tab_cols) = (4u64, 256u64, 16u64);
+        let inv_c = 1.0f32 / cols as f32;
+        let eps = 1e-5f32;
+        let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let then_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+        let tab_idx = Index::dim(0).times(tab_cols as i64).plus(&Index::start(7, tab_cols - 1));
+        let nodes = vec![
+            Node::Const(Ty::F32, 0),                             // 0: sum init
+            Node::Const(Ty::F32, u64::from(inv_c.to_bits())),    // 1: 1/C
+            Node::Const(Ty::F32, u64::from(eps.to_bits())),      // 2: eps
+            Node::Held(0),                                       // 3: sum_x (Stage 0)
+            Node::Held(1),                                       // 4: sum_sq (Stage 1)
+            Node::Held(2),                                       // 5: sum_norm (Stage 2)
+            Node::Convert(Ty::S32, 3),                           // 6: floor/trunc(sum_x) in [0..15]
+            Node::Start { of: 6, most: tab_cols - 1 },           // 7: table offset from Stage 0
+            Node::Load { input: 1, at: tab_idx },                // 8: hoisted indirect load table[r, idx]
+            Node::Load { input: 0, at: fold_idx },               // 9: x_fold
+            Node::Binary(Binary::Add, 3, 9),                     // 10: Stage 0 next
+            Node::Binary(Binary::Multiply, 3, 1),                // 11: mean = Held(0) * inv_c
+            Node::Binary(Binary::Add, 11, 8),                    // 12: shift = mean + bias (hoisted!)
+            Node::Binary(Binary::Subtract, 9, 12),               // 13: x - shift
+            Node::Binary(Binary::Multiply, 13, 13),              // 14: (x - shift)^2
+            Node::Binary(Binary::Add, 4, 14),                    // 15: Stage 1 next
+            Node::Binary(Binary::Multiply, 4, 1),                // 16: var = Held(1) * inv_c
+            Node::Binary(Binary::Add, 16, 2),                    // 17: var + eps
+            Node::Unary(Unary::Rsqrt, 17),                       // 18: rstd (hoisted before Stage 2!)
+            Node::Binary(Binary::Multiply, 13, 18),              // 19: (x - shift) * rstd (reuses hoisted shift!)
+            Node::Binary(Binary::Add, 5, 19),                    // 20: Stage 2 next
+            Node::Beside(0),                                     // 21
+            Node::Binary(Binary::Add, 3, 21),                    // 22: Stage 0 join
+            Node::Beside(1),                                     // 23
+            Node::Binary(Binary::Add, 4, 23),                    // 24: Stage 1 join
+            Node::Beside(2),                                     // 25
+            Node::Binary(Binary::Add, 5, 25),                    // 26: Stage 2 join
+            Node::Load { input: 0, at: then_idx.clone() },       // 27: x_then (cached!)
+            Node::Binary(Binary::Multiply, 27, 18),              // 28: x * rstd
+            Node::Binary(Binary::Multiply, 5, 1),                // 29: avg_norm = Held(2) * inv_c
+            Node::Binary(Binary::Add, 28, 29),                   // 30: y = x * rstd + avg_norm
+        ];
+        let chain3 = Loops {
+            inputs: vec![buffer(Ty::F32, rows * cols), buffer(Ty::F32, rows * tab_cols)],
+            outputs: vec![buffer(Ty::F32, rows * cols)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes,
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0, 0, 0],
+                    next: vec![10, 15, 20],
+                    joined: vec![22, 24, 26],
+                    then: vec![cols],
+                    stages: vec![1, 2, 3],
+                }),
+                stores: vec![Store::new(0, then_idx, 30)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let x: Vec<f32> = (0..(rows * cols) as usize)
+            .map(|i| {
+                let r = i / cols as usize;
+                let c = i % cols as usize;
+                ((r * 3 + (c % 7)) as f32 + 0.5) * 0.004
+            })
+            .collect();
+        let table: Vec<f32> = (0..(rows * tab_cols) as usize).map(|i| ((i % 11) as f32 - 5.0) * 0.125).collect();
+        let x_bytes = floats(&x);
+        let tab_bytes = floats(&table);
+        let out = run_emulated_outcome(&chain3, &[x_bytes.clone(), tab_bytes.clone()]);
+        assert_eq!(
+            out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            rows * cols * 4,
+            "3-stage chain must read x exactly once across Stage 0, Stage 1, Stage 2, and then"
+        );
+        assert_eq!(
+            out.buffer_read_bytes.get(&1).copied().unwrap_or(0),
+            rows * 32 * 4,
+            "hoisted Stage-1 indirect load must execute once per warp thread (not per lane/turn)"
+        );
+        for shift in [0u64, 4] {
+            let got = run_shifted(&chain3, &[x_bytes.clone(), tab_bytes.clone()], &[shift, 0, shift]);
+            let got_f = read(&got[0]);
+            for r in 0..rows as usize {
+                let row = &x[r * cols as usize..(r + 1) * cols as usize];
+                let sum_x: f64 = row.iter().map(|&v| f64::from(v)).sum();
+                let idx = (sum_x as i32).clamp(0, (tab_cols - 1) as i32) as usize;
+                let bias = f64::from(table[r * tab_cols as usize + idx]);
+                let shift_val = sum_x / cols as f64 + bias;
+                let var: f64 = row.iter().map(|&v| (f64::from(v) - shift_val).powi(2)).sum::<f64>() / cols as f64;
+                let rstd = (var + f64::from(eps)).recip().sqrt();
+                let avg_norm: f64 = row.iter().map(|&v| (f64::from(v) - shift_val) * rstd).sum::<f64>() / cols as f64;
+                for (c, &rv) in row.iter().enumerate() {
+                    let want = (f64::from(rv) * rstd + avg_norm) as f32;
+                    assert!(
+                        (got_f[r * cols as usize + c] - want).abs() <= 1e-4,
+                        "3-stage shift={shift} ({r},{c}): {} vs {want}",
+                        got_f[r * cols as usize + c]
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Outer-column vectorized 2-stage fold (`self.folds == false`, `lanes = 4` along outer
+    //    columns): proves completed Stage-0 `Held(0)` retains per-column variation across vector
+    //    lanes `0..4`, and `write_phases` accounts for multi-stage fold turns identically to `write`.
+    {
+        let (rows, k_len, cols) = (4u64, 8u64, 16u64);
+        let fold_idx = Index::dim(0)
+            .times((k_len * cols) as i64)
+            .plus(&Index::dim(2).times(cols as i64))
+            .plus(&Index::dim(1));
+        let out_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let col_var = make_variance_loops(vec![rows, cols], k_len, fold_idx, out_idx, false);
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90 facts");
+        let device = Parallelism {
+            resident: 16,
+            stream: None,
+            sums: false,
+            max_smem_bytes: facts.max_smem_bytes,
+            max_threads_per_block: facts.max_threads_per_block,
+        };
+        let written = write::write(&col_var, &facts, device).expect("write col_var");
+        assert_eq!(written.steps, rows * (cols / 4), "must vectorize 4 wide along outer columns");
+        assert_eq!(written.turns, 4 * k_len * 2, "write must count both fold stages across 4 lanes");
+        let phases = Phases {
+            phases: vec![col_var.clone()],
+            bound: vec![vec![None]],
+        };
+        let phase_written = write::write_phases(&phases, &facts, device).expect("write_phases col_var");
+        assert_eq!(phase_written.turns, written.turns, "write_phases must share multi-stage turn bound");
+        let buffers = Buffers { inputs: &col_var.inputs, outputs: &col_var.outputs, in_place: &[], scalars: &[] };
+        let kernel = certified(Emitter::Loops, written, &buffers, (BLOCK, 0), facts).expect("certify col_var");
+        let x: Vec<f32> = (0..(rows * k_len * cols) as usize).map(|i| ((i * 13) % 29) as f32 - 14.0).collect();
+        let x_bytes = floats(&x);
+        for shift in [0usize, 4] {
+            let arguments = vec![
+                ("in0", Argument::Buffer { buffer: 0, first: shift }),
+                ("out0", Argument::Buffer { buffer: 1, first: shift }),
+            ];
+            let shifted = vec![
+                [vec![0xa5; shift], x_bytes.clone()].concat(),
+                vec![0xa5; shift + (rows * cols * 4) as usize],
+            ];
+            let outcome = numbers::launch(&kernel, &arguments, shifted).unwrap_or_else(|why| panic!("{why}"));
+            if shift == 0 {
+                assert!(outcome.buffer_store_bytes.get(&1).is_some_and(|w| w.contains(&16)));
+            }
+            let got = read(&outcome.buffers[1][shift..]);
+            for r in 0..rows as usize {
+                for c in 0..cols as usize {
+                    let mean: f64 = (0..k_len as usize)
+                        .map(|k| f64::from(x[(r * k_len as usize + k) * cols as usize + c]))
+                        .sum::<f64>()
+                        / k_len as f64;
+                    let var: f64 = (0..k_len as usize)
+                        .map(|k| (f64::from(x[(r * k_len as usize + k) * cols as usize + c]) - mean).powi(2))
+                        .sum::<f64>()
+                        / k_len as f64;
+                    assert!(
+                        (f64::from(got[r * cols as usize + c]) - var).abs() <= 1e-4,
+                        "outer-col shift={shift} ({r},{c}): {} vs {var}",
+                        got[r * cols as usize + c]
+                    );
+                }
+            }
+        }
+    }
+
+    // 6. Malformed multi-stage `Fold::stages` rejections:
+    let fold_idx = Index::dim(0).times(64).plus(&Index::dim(1));
+    let check_bad = |nodes: Vec<Node>, fold: Fold, msg: &str| {
+        let loops = Loops {
+            inputs: vec![buffer(Ty::F32, 64)],
+            outputs: vec![buffer(Ty::F32, 1)],
+            parts: vec![Part {
+                dims: vec![1],
+                nodes,
+                fold: Some(fold),
+                stores: vec![Store::new(0, Index::dim(0), 2)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        assert!(emit(&loops, TargetSm::Sm90a).is_err(), "{msg}");
+    };
+    let base_nodes = vec![
+        Node::Const(Ty::F32, 0),              // 0
+        Node::Load { input: 0, at: fold_idx }, // 1
+        Node::Held(0),                        // 2
+        Node::Held(1),                        // 3
+        Node::Binary(Binary::Add, 2, 1),      // 4: s0 ok
+        Node::Binary(Binary::Add, 3, 1),      // 5: s1 ok
+        Node::Beside(0),                      // 6
+        Node::Beside(1),                      // 7
+        Node::Binary(Binary::Add, 2, 6),      // 8: j0 ok
+        Node::Binary(Binary::Add, 3, 7),      // 9: j1 ok
+        Node::Binary(Binary::Add, 2, 3),      // 10: reads Held(1)!
+        Node::Binary(Binary::Add, 3, 6),      // 11: reads Beside(0)!
+    ];
+    // (a) Non-covering stages `[1]` for 2 accumulators.
+    check_bad(
+        base_nodes.clone(),
+        Fold { dims: vec![64], inits: vec![0, 0], next: vec![4, 5], joined: vec![8, 9], then: Vec::new(), stages: vec![1] },
+        "non-covering stage boundaries must fail",
+    );
+    // (b) Stage 0 `next` reads Stage 1 `Held(1)`.
+    check_bad(
+        base_nodes.clone(),
+        Fold { dims: vec![64], inits: vec![0, 0], next: vec![10, 5], joined: vec![8, 9], then: Vec::new(), stages: vec![1, 2] },
+        "stage 0 reading stage 1 Held must fail",
+    );
+    // (c) Same-stage sibling init: node 4 (`Held(1) + 0`) precedes `Held(2)` (node 5), so
+    //     `Part::types()` passes (proven by valid 3-stage `[1, 2, 3]`), while grouping `{1, 2}`
+    //     into one stage `[1, 3]` must be rejected by the stage-isolation init check.
+    let sib_nodes = vec![
+        Node::Const(Ty::F32, 0),                              // 0
+        Node::Load { input: 0, at: Index::dim(0).times(64).plus(&Index::dim(1)) }, // 1
+        Node::Held(0),                                        // 2
+        Node::Held(1),                                        // 3
+        Node::Binary(Binary::Add, 3, 0),                      // 4: init for Held(2), reads Held(1)
+        Node::Held(2),                                        // 5: inits[2] == 4 < 5 (types() OK!)
+        Node::Binary(Binary::Add, 2, 1),                      // 6: next 0
+        Node::Binary(Binary::Add, 3, 1),                      // 7: next 1
+        Node::Binary(Binary::Add, 5, 1),                      // 8: next 2
+        Node::Beside(0),                                      // 9
+        Node::Beside(1),                                      // 10
+        Node::Beside(2),                                      // 11
+        Node::Binary(Binary::Add, 2, 9),                      // 12: join 0
+        Node::Binary(Binary::Add, 3, 10),                     // 13: join 1
+        Node::Binary(Binary::Add, 5, 11),                     // 14: join 2
+    ];
+    let valid_3stage = Loops {
+        inputs: vec![buffer(Ty::F32, 64)],
+        outputs: vec![buffer(Ty::F32, 1)],
+        parts: vec![Part {
+            dims: vec![1],
+            nodes: sib_nodes.clone(),
+            fold: Some(Fold {
+                dims: vec![64],
+                inits: vec![0, 0, 4],
+                next: vec![6, 7, 8],
+                joined: vec![12, 13, 14],
+                then: Vec::new(),
+                stages: vec![1, 2, 3],
+            }),
+            stores: vec![Store::new(0, Index::dim(0), 5)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    assert!(emit(&valid_3stage, TargetSm::Sm90a).is_ok(), "3-stage init reading earlier stage Held(1) must pass");
+    check_bad(
+        sib_nodes,
+        Fold {
+            dims: vec![64],
+            inits: vec![0, 0, 4],
+            next: vec![6, 7, 8],
+            joined: vec![12, 13, 14],
+            then: Vec::new(),
+            stages: vec![1, 3],
+        },
+        "stage 1 init reading same-stage sibling Held(1) must fail",
+    );
+    // (d) Stage 1 `joined` reads Stage 0 `Beside(0)`.
+    check_bad(
+        base_nodes,
+        Fold { dims: vec![64], inits: vec![0, 0], next: vec![4, 5], joined: vec![8, 11], then: Vec::new(), stages: vec![1, 2] },
+        "stage 1 joined reading stage 0 Beside(0) must fail",
+    );
+
+    // 7. Masked Softmax (`max(x)` -> `sum(exp(x - max) * mask)` -> `exp(x - max) * mask / sum`):
+    //    Stage-1 `FoldCache` load promotion caches BOTH `x` (recorded in Stage 0) and `mask`
+    //    (recorded in Stage 1, replayed in `then`) within the 16-reg `Sm90a` cache budget for both
+    //    full-warp (`256`, 8+8=16 regs) and partial-warp tail (`192`, `tail_lanes = 16`, 8+8=16
+    //    regs), and gracefully keeps Stage-0 `x` cached (12 regs) while spilling `mask` (24 > 16)
+    //    at `320` (2 full turns + `tail_lanes = 16`).
+    for (rows, cols, mask_fits) in [(4u64, 256u64, true), (3, 192, true), (3, 320, false)] {
+        let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let then_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+        let nodes = vec![
+            Node::Const(Ty::F32, u64::from(f32::NEG_INFINITY.to_bits())), // 0: max init
+            Node::Const(Ty::F32, 0),                                       // 1: sum init
+            Node::Held(0),                                                 // 2: max
+            Node::Held(1),                                                 // 3: sum
+            Node::Load { input: 0, at: fold_idx.clone() },                 // 4: x_fold (stage 0)
+            Node::Binary(Binary::Maximum, 2, 4),                           // 5: max next
+            Node::Load { input: 1, at: fold_idx },                         // 6: mask_fold (stage 1!)
+            Node::Binary(Binary::Subtract, 4, 2),                          // 7: x - max
+            Node::Unary(Unary::Exp, 7),                                    // 8: exp(x - max)
+            Node::Binary(Binary::Multiply, 8, 6),                          // 9: w = exp * mask
+            Node::Binary(Binary::Add, 3, 9),                               // 10: sum next
+            Node::Beside(0),                                               // 11
+            Node::Binary(Binary::Maximum, 2, 11),                          // 12: max join
+            Node::Beside(1),                                               // 13
+            Node::Binary(Binary::Add, 3, 13),                              // 14: sum join
+            Node::Load { input: 0, at: then_idx.clone() },                 // 15: x_then (cached s0)
+            Node::Load { input: 1, at: then_idx.clone() },                 // 16: mask_then (cached s1)
+            Node::Binary(Binary::Subtract, 15, 2),                         // 17: x - max
+            Node::Unary(Unary::Exp, 17),                                   // 18: exp(x - max)
+            Node::Binary(Binary::Multiply, 18, 16),                        // 19: w_then
+            Node::Binary(Binary::Divide, 19, 3),                           // 20: prob
+        ];
+        let msm = Loops {
+            inputs: vec![buffer(Ty::F32, rows * cols), buffer(Ty::F32, rows * cols)],
+            outputs: vec![buffer(Ty::F32, rows * cols)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes,
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0, 1],
+                    next: vec![5, 10],
+                    joined: vec![12, 14],
+                    then: vec![cols],
+                    stages: vec![1, 2],
+                }),
+                stores: vec![Store::new(0, then_idx, 20)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 17) as f32 - 8.0) * 0.25).collect();
+        let mask: Vec<f32> = (0..(rows * cols) as usize).map(|i| if i % 5 == 0 { 0.25 } else { 1.0 }).collect();
+        let xb = floats(&x);
+        let mb = floats(&mask);
+        let out = run_emulated_outcome(&msm, &[xb.clone(), mb.clone()]);
+        assert_eq!(
+            out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            rows * cols * 4,
+            "masked softmax ({rows}x{cols}) must read x exactly once"
+        );
+        assert_eq!(
+            out.buffer_read_bytes.get(&1).copied().unwrap_or(0),
+            rows * cols * 4 * if mask_fits { 1 } else { 2 },
+            "masked softmax ({rows}x{cols}, mask_fits={mask_fits}) mask global read pass count mismatch"
+        );
+        for shift in [0u64, 4] {
+            let got = run_shifted(&msm, &[xb.clone(), mb.clone()], &[shift, shift, shift]);
+            let got_f = read(&got[0]);
+            for r in 0..rows as usize {
+                let start = r * cols as usize;
+                let end = start + cols as usize;
+                let row_max = x[start..end].iter().copied().fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+                let numer: Vec<f64> = x[start..end]
+                    .iter()
+                    .zip(&mask[start..end])
+                    .map(|(&xv, &mv)| (f64::from(xv) - row_max).exp() * f64::from(mv))
+                    .collect();
+                let denom: f64 = numer.iter().sum();
+                for (c, &num) in numer.iter().enumerate() {
+                    let want = (num / denom) as f32;
+                    assert!(
+                        (got_f[start + c] - want).abs() <= 1e-4,
+                        "masked softmax ({rows}x{cols}) shift={shift} ({r},{c}): {} vs {want}",
+                        got_f[start + c]
+                    );
+                }
+            }
+        }
+    }
+
+    // 8. Multi-stage `Part::together` via `Loops::beside`: two independent 2-stage folds sharing `x`
+    //    (`mean -> var` and `max -> log_sum_exp`) interleave into 1 `Part` (`stages == [2, 4]`) and
+    //    read `x` from HBM once across all 4 reduction passes.
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let fold_idx = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        let var_loops = make_variance_loops(vec![rows], cols, fold_idx, Index::dim(0), true);
+        let lse_loops = make_max_sumexp_loops(rows, cols, false);
+        let merged = var_loops.clone().beside(lse_loops.clone(), &[0]);
+        assert_eq!(merged.parts.len(), 1, "two 2-stage folds sharing x must merge into 1 Part");
+        assert_eq!(
+            merged.parts[0].fold.as_ref().map(|f| f.stages.as_slice()),
+            Some([2usize, 4].as_slice()),
+            "merged 2-stage parts must interleave into stages [2, 4]"
+        );
+        let x: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 15) as f32 - 7.0) * 0.25).collect();
+        let xb = floats(&x);
+        let out = run_emulated_outcome(&merged, std::slice::from_ref(&xb));
+        assert_eq!(
+            out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            rows * cols * 4,
+            "merged multi-stage folds must read shared x from HBM once"
+        );
+        let got = run(&merged, &[xb], 0);
+        let (got_var, got_lse) = (read(&got[0]), read(&got[1]));
+        for r in 0..rows as usize {
+            let row = &x[r * cols as usize..(r + 1) * cols as usize];
+            let mean: f64 = row.iter().map(|&v| f64::from(v)).sum::<f64>() / cols as f64;
+            let var: f64 = row.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / cols as f64;
+            let mx: f64 = row.iter().copied().fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+            let lse: f64 = mx + row.iter().map(|&v| (f64::from(v) - mx).exp()).sum::<f64>().ln();
+            assert!((f64::from(got_var[r]) - var).abs() <= 1e-4, "merged var r={r}");
+            assert!((f64::from(got_lse[r]) - lse).abs() <= 1e-4, "merged lse r={r}");
+        }
+        // Malformed 2-stage inputs to `beside` (missing `next` entry or out-of-range `Held`) must
+        // neither panic nor silently repair into `Const(0)` — they remain malformed until `emit`.
+        let mut missing_next = var_loops.clone();
+        missing_next.parts[0].fold.as_mut().unwrap().next.pop();
+        let bad_missing = missing_next.beside(lse_loops.clone(), &[0]);
+        assert!(emit(&bad_missing, TargetSm::Sm90a).is_err(), "missing next in beside must remain malformed");
+        let mut bad_held = var_loops;
+        bad_held.parts[0].nodes.push(Node::Held(9));
+        let bad_oob = bad_held.beside(lse_loops, &[0]);
+        assert!(emit(&bad_oob, TargetSm::Sm90a).is_err(), "out-of-range Held in beside must remain malformed");
+
+        // 9. Multi-stage warp-shared fold inside single-block `Phases` (`dims: []`, 256-wide
+        //    vectorized fold feeding a dependent second phase): proves unified `shared_steps`
+        //    emits one `fold_end` (`shfl.sync`) per stage after the vector/scalar merge so
+        //    `audit_protocol` passes on aligned `Phases`, executes 1x global read via `FoldCache`,
+        //    and preserves nonzero-mean Stage-0 `Held(0)` into Stage 1 and Phase 2.
+        let p_cols = 256u64;
+        let phase_var = make_variance_loops(Vec::new(), p_cols, Index::dim(0), Index::default(), true);
+        let phase_double = Loops {
+            inputs: vec![buffer(Ty::F32, 1)],
+            outputs: vec![buffer(Ty::F32, 1)],
+            parts: vec![each(&[1], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let phase_kernel = emit_phases(
+            &Phases { phases: vec![phase_var, phase_double], bound: vec![vec![None], vec![Some((0, 0))]] },
+            TargetSm::Sm100a,
+        )
+        .expect("2-stage warp-shared fold in Phases must pass audit_protocol");
+        let p_in: Vec<f32> = (0..p_cols as usize).map(|i| (i % 13) as f32 + 1.5).collect();
+        let p_args = vec![
+            ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+            ("out0", Argument::Buffer { buffer: 1, first: 0 }),
+            ("out1", Argument::Buffer { buffer: 2, first: 0 }),
+        ];
+        let p_out = numbers::launch(&phase_kernel, &p_args, vec![floats(&p_in), vec![0u8; 4], vec![0u8; 4]])
+            .expect("emulate 2-stage warp fold in Phases");
+        assert_eq!(
+            p_out.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+            p_cols * 4,
+            "2-stage warp fold in Phases must run vectorized shared_steps + FoldCache (1x read)"
+        );
+        let p_mean: f64 = p_in.iter().map(|&v| f64::from(v)).sum::<f64>() / p_cols as f64;
+        let p_want: f64 = p_in.iter().map(|&v| (f64::from(v) - p_mean).powi(2)).sum::<f64>() / p_cols as f64;
+        assert!((f64::from(read(&p_out.buffers[1])[0]) - p_want).abs() <= 1e-4);
+        assert!((f64::from(read(&p_out.buffers[2])[0]) - 2.0 * p_want).abs() <= 1e-4);
     }
 }

@@ -57,10 +57,43 @@ fn entry(code: &Code) -> (Vec<&str>, Option<&str>, Vec<PtxStmt>) {
     (params, shared, parse_ptx_body(&body).unwrap_or_else(|why| refused(&code.symbol, why)))
 }
 
+fn launch_kernel(
+    kernel: &crate::kernel::Kernel,
+    reads: &[usize],
+    writes: &[usize],
+    memory: &mut [Vec<u8>],
+) -> HashMap<usize, u64> {
+    for (nth, from) in reads.iter().enumerate() {
+        let to = writes.iter().position(|to| to == from);
+        assert!(to.is_none_or(|to| kernel.allows_alias(to, nth)), "a kernel writes what it reads");
+    }
+    assert!(kernel.updates.iter().all(|(to, from)| writes[*to] == reads[*from]));
+    let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
+    let at = |of: &[usize], nths: &[u32]| nths.iter().map(|nth| of[*nth as usize]).collect::<Vec<usize>>();
+    let mut read_bytes: HashMap<usize, u64> = HashMap::new();
+    for each in &kernel.launches {
+        let own: Vec<(usize, usize)> = each.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
+        for zero in &each.zeroed_scratch {
+            let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
+            memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
+        }
+        for (tensor, bytes) in launch_reads(each, &at(reads, &each.operands), &at(results, &each.results), &own, memory) {
+            *read_bytes.entry(tensor).or_insert(0) += bytes;
+        }
+    }
+    read_bytes
+}
+
 /// What `kernel` leaves in what it `writes` and in its `scratch` (each a tensor and the byte its parameter starts at), of
 /// `memory`, each tensor at some address of its own: its PTX run as its ABI derives the launch from the tensors it was
-/// compiled for (`eval_launch`), tensor maps among its parameters.
-fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize, usize)], memory: &mut [Vec<u8>]) {
+/// compiled for (`eval_launch`), tensor maps among its parameters, returning executed read bytes per tensor.
+fn launch_reads(
+    kernel: &Launch,
+    reads: &[usize],
+    writes: &[usize],
+    scratch: &[(usize, usize)],
+    memory: &mut [Vec<u8>],
+) -> HashMap<usize, u64> {
     let mut tensors: Vec<usize> = reads.iter().chain(writes).chain(scratch.iter().map(|(tensor, _)| tensor)).copied().collect();
     tensors.sort_unstable();
     tensors.dedup();
@@ -130,6 +163,11 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         assert!(written || memory[*tensor] == bytes, "{} writes what it reads", code.symbol);
         memory[*tensor] = bytes;
     }
+    tensors
+        .iter()
+        .enumerate()
+        .map(|(buf_idx, &tensor)| (tensor, after.buffer_read_bytes.get(&buf_idx).copied().unwrap_or(0)))
+        .collect()
 }
 
 /// A kernel that cannot be launched here, and why.
@@ -244,21 +282,7 @@ fn steps(
                 }
             }
             Action::Launch(kernel) => {
-                for (nth, from) in reads.iter().enumerate() {
-                    let to = writes.iter().position(|to| to == from);
-                    assert!(to.is_none_or(|to| kernel.allows_alias(to, nth)), "a kernel writes what it reads");
-                }
-                assert!(kernel.updates.iter().all(|(to, from)| writes[*to] == reads[*from]));
-                let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
-                let at = |of: &[usize], nths: &[u32]| nths.iter().map(|nth| of[*nth as usize]).collect::<Vec<usize>>();
-                for each in &kernel.launches {
-                    let own: Vec<(usize, usize)> = each.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
-                    for zero in &each.zeroed_scratch {
-                        let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
-                        memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
-                    }
-                    launch(each, &at(reads, &each.operands), &at(results, &each.results), &own, memory);
-                }
+                let _ = launch_kernel(kernel, reads, writes, memory);
             }
             Action::Loop { until, own, steps: turn, .. } => {
                 let mut taken = 0;
@@ -2342,14 +2366,15 @@ fn softmax_program(rows: u64, cols: u64, seed: u64) -> (Program, Random) {
     (maker.returns(&[y]), maker.random)
 }
 
-/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
-/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
+/// A softmax over rows: `max -> sum_exp -> div` chains into one multi-stage warp-shared launch
+/// with zero intermediate workspace and one HBM pass over the input via `FoldCache`.
 #[test]
 fn a_softmax_is_two_launches() {
     let (program, mut random) = softmax_program(16, 300, 5);
     let (compiled, found, want) = both(&program, &mut random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
-    assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert_eq!(compiled.workspace, 0);
     near(&found, &want, &compiled);
 }
 
@@ -13985,13 +14010,13 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     near_bf16_1ulp(&ln_found, &ln_wanted, &ln_compiled);
     assert_eq!(
         launch_names(&ln_compiled),
-        vec!["loops", "loops"],
-        "BF16 centered-var norm must fuse x_f32 and (x-mean) into var+norm (2 loops total); got {:?}",
+        vec!["loops"],
+        "BF16 centered-var norm must chain mean->var->norm into 1 single loops launch; got {:?}",
         launch_names(&ln_compiled)
     );
-    assert!(
-        ln_compiled.workspace < rows * cols * 4,
-        "centered-var norm must not materialize a full [16,256] F32 intermediate; workspace={} B",
+    assert_eq!(
+        ln_compiled.workspace, 0,
+        "1-launch centered-var norm must allocate 0 workspace; workspace={} B",
         ln_compiled.workspace
     );
 
@@ -14012,13 +14037,13 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     near(&sm_found, &sm_wanted, &sm_compiled);
     assert_eq!(
         launch_names(&sm_compiled),
-        vec!["loops", "loops"],
-        "F32 Softmax must fuse exp(x-m) into sum+div (2 loops total); got {:?}",
+        vec!["loops"],
+        "F32 Softmax must chain max->sum_exp->div into 1 single loops launch; got {:?}",
         launch_names(&sm_compiled)
     );
-    assert!(
-        sm_compiled.workspace < rows * cols * 4,
-        "F32 Softmax must not materialize exp(x-m); workspace={} B",
+    assert_eq!(
+        sm_compiled.workspace, 0,
+        "1-launch F32 Softmax must allocate 0 workspace; workspace={} B",
         sm_compiled.workspace
     );
 
@@ -14440,5 +14465,201 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         );
         let (c_rs, f_rs, w_rs) = both_on(&rs_prog, &mut Random(seed + 1), B200);
         near_bf16_1ulp(&f_rs, &w_rs, &c_rs);
+    }
+
+    // 5. Chained multi-stage warp-shared folds (`Fold::stages`):
+    let single_launch_reads = |compiled: &Compiled| -> HashMap<usize, u64> {
+        let launch_steps: Vec<&Step> = compiled
+            .steps
+            .iter()
+            .filter(|s| matches!(s.action, Action::Launch(_)))
+            .collect();
+        assert_eq!(launch_steps.len(), 1, "expected exactly one launch step");
+        let step = launch_steps[0];
+        let Action::Launch(kernel) = &step.action else {
+            unreachable!();
+        };
+        assert_eq!(kernel.launches.len(), 1, "expected exactly one Launch inside kernel");
+        let mut mem: Vec<Vec<u8>> = compiled.tensors.iter().map(|t| vec![0u8; t.shape.bytes()]).collect();
+        launch_kernel(kernel, &step.reads, &step.writes, &mut mem)
+    };
+    let fold_summaries = |frame: &Frame| -> Vec<(usize, Vec<usize>)> {
+        frame
+            .work
+            .iter()
+            .filter_map(|w| match &w.doing {
+                Doing::Loops(loops) => Some(loops),
+                _ => None,
+            })
+            .flat_map(|l| l.parts.iter())
+            .filter_map(|p| p.fold.as_ref().map(|f| (f.inits.len(), f.stages.clone())))
+            .collect()
+    };
+    //    (a) Training BF16 LayerNorm saving `(y, mean, var)` chains into 1 launch, 0 workspace,
+    //        with `fold.stages == [1, 2]` and exact mean/var + <=1 BF16 ULP output parity.
+    {
+        let mut m_tln = Maker::new(207365);
+        let tx = m_tln.param(Element::Bf16, &[rows, cols]);
+        let tx_f = m_tln.op(0, Op::Convert, &[tx], (Element::F32, &[rows, cols]));
+        let sum_x = m_tln.reduce(0, tx_f, &[1], Binary::Add, 0);
+        let inv_c = f32_const(&mut m_tln, 1.0 / cols as f32);
+        let inv_cr = m_tln.op(0, Op::Broadcast { dims: Vec::new() }, &[inv_c], (Element::F32, &[rows]));
+        let mean = m_tln.op(0, Op::Binary(Binary::Multiply), &[sum_x, inv_cr], (Element::F32, &[rows]));
+        let mean_b = m_tln.op(0, Op::Broadcast { dims: vec![0] }, &[mean], (Element::F32, &[rows, cols]));
+        let diff = m_tln.op(0, Op::Binary(Binary::Subtract), &[tx_f, mean_b], (Element::F32, &[rows, cols]));
+        let sq = m_tln.op(0, Op::Binary(Binary::Multiply), &[diff, diff], (Element::F32, &[rows, cols]));
+        let sum_sq = m_tln.reduce(0, sq, &[1], Binary::Add, 0);
+        let var = m_tln.op(0, Op::Binary(Binary::Multiply), &[sum_sq, inv_cr], (Element::F32, &[rows]));
+        let eps = f32_const(&mut m_tln, 1e-5);
+        let eps_r = m_tln.op(0, Op::Broadcast { dims: Vec::new() }, &[eps], (Element::F32, &[rows]));
+        let v_eps = m_tln.op(0, Op::Binary(Binary::Add), &[var, eps_r], (Element::F32, &[rows]));
+        let rstd = m_tln.op(0, Op::Unary(Unary::Rsqrt), &[v_eps], (Element::F32, &[rows]));
+        let rstd_b = m_tln.op(0, Op::Broadcast { dims: vec![0] }, &[rstd], (Element::F32, &[rows, cols]));
+        let y_f = m_tln.op(0, Op::Binary(Binary::Multiply), &[diff, rstd_b], (Element::F32, &[rows, cols]));
+        let y = m_tln.op(0, Op::Convert, &[y_f], (Element::Bf16, &[rows, cols]));
+        let prog = m_tln.returns(&[y, mean, var]);
+        let frame = fuse_main_frame(&prog, &b200_target, &[]);
+        assert_eq!(
+            fold_summaries(&frame),
+            vec![(2, vec![1, 2])],
+            "training LayerNorm must emit 2-stage Fold::stages"
+        );
+        let (c_tln, f_tln, w_tln) = both_on(&prog, &mut Random(207366), B200);
+        assert_eq!(launch_names(&c_tln), vec!["loops"]);
+        assert_eq!(c_tln.workspace, 0);
+        near_bf16_1ulp(&f_tln, &w_tln, &c_tln);
+    }
+
+    //    (b) Standalone 2-pass variance (`mean -> var`, empty `then`), plus shared `@add` reduction
+    //        body collision freshening: compiles to 1 launch, 0 workspace, `stages == [1, 2]`.
+    {
+        let mut m_var = Maker::new(207367);
+        let vx = m_var.param(Element::F32, &[rows, cols]);
+        let add_body = m_var.body(&[]);
+        let a0 = m_var.value(Element::F32, &[]);
+        let a1 = m_var.value(Element::F32, &[]);
+        let asum = m_var.op(add_body, Op::Binary(Binary::Add), &[a0, a1], (Element::F32, &[]));
+        m_var.program.bodies[add_body].args = vec![a0, a1];
+        m_var.program.bodies[add_body].results = vec![asum];
+        let zero = f32_const(&mut m_var, 0.0);
+        let s1 = m_var.op(0, Op::Reduce { dims: vec![1], body: add_body }, &[vx, zero], (Element::F32, &[rows]));
+        let inv_c = f32_const(&mut m_var, 1.0 / cols as f32);
+        let inv_cr = m_var.op(0, Op::Broadcast { dims: Vec::new() }, &[inv_c], (Element::F32, &[rows]));
+        let mean = m_var.op(0, Op::Binary(Binary::Multiply), &[s1, inv_cr], (Element::F32, &[rows]));
+        let mean_b = m_var.op(0, Op::Broadcast { dims: vec![0] }, &[mean], (Element::F32, &[rows, cols]));
+        let diff = m_var.op(0, Op::Binary(Binary::Subtract), &[vx, mean_b], (Element::F32, &[rows, cols]));
+        let sq = m_var.op(0, Op::Binary(Binary::Multiply), &[diff, diff], (Element::F32, &[rows, cols]));
+        let s2 = m_var.op(0, Op::Reduce { dims: vec![1], body: add_body }, &[sq, zero], (Element::F32, &[rows]));
+        let var = m_var.op(0, Op::Binary(Binary::Multiply), &[s2, inv_cr], (Element::F32, &[rows]));
+        let prog = m_var.returns(&[var]);
+        let (c_var, f_var, w_var) = both_on(&prog, &mut Random(207368), B200);
+        assert_eq!(launch_names(&c_var), vec!["loops"]);
+        assert_eq!(c_var.workspace, 0);
+        near(&f_var, &w_var, &c_var);
+    }
+
+    //    (c) Intervening `Op::Barrier` between `max(x)` and `sum_exp` prevents merging across fence.
+    {
+        let mut m_bsm = Maker::new(207369);
+        let bx = m_bsm.param(Element::F32, &[rows, cols]);
+        let bm = m_bsm.reduce(0, bx, &[1], Binary::Maximum, -1_000_000);
+        let bm_bar = m_bsm.op(0, Op::Barrier, &[bm], (Element::F32, &[rows]));
+        let bm_b = m_bsm.op(0, Op::Broadcast { dims: vec![0] }, &[bm_bar], (Element::F32, &[rows, cols]));
+        let bd = m_bsm.op(0, Op::Binary(Binary::Subtract), &[bx, bm_b], (Element::F32, &[rows, cols]));
+        let be = m_bsm.op(0, Op::Unary(Unary::Exp), &[bd], (Element::F32, &[rows, cols]));
+        let bs = m_bsm.reduce(0, be, &[1], Binary::Add, 0);
+        let bs_b = m_bsm.op(0, Op::Broadcast { dims: vec![0] }, &[bs], (Element::F32, &[rows, cols]));
+        let by = m_bsm.op(0, Op::Binary(Binary::Divide), &[be, bs_b], (Element::F32, &[rows, cols]));
+        let (c_bsm, f_bsm, w_bsm) = both_on(&m_bsm.returns(&[by]), &mut Random(207370), B200);
+        assert_eq!(launch_names(&c_bsm), vec!["loops", "loops"]);
+        near(&f_bsm, &w_bsm, &c_bsm);
+    }
+
+    //    (d) LayerNorm backward (`s1 = sum(dx_hat)` + `s2 = sum(dx_hat * x_hat)` -> `dx`):
+    //        independent sibling folds merge into ONE parallel Stage-0 fold (`stages == []`,
+    //        2 accumulators, 1 launch, 0 workspace) rather than 2 sequential stages.
+    {
+        let mut m_lnb = Maker::new(207371);
+        let l_dy = m_lnb.param(Element::F32, &[rows, cols]);
+        let l_x = m_lnb.param(Element::F32, &[rows, cols]);
+        let l_mean = m_lnb.param(Element::F32, &[rows]);
+        let l_rstd = m_lnb.param(Element::F32, &[rows]);
+        let l_gamma = m_lnb.param(Element::F32, &[cols]);
+        let gamma_b = m_lnb.op(0, Op::Broadcast { dims: vec![1] }, &[l_gamma], (Element::F32, &[rows, cols]));
+        let mean_b = m_lnb.op(0, Op::Broadcast { dims: vec![0] }, &[l_mean], (Element::F32, &[rows, cols]));
+        let rstd_b = m_lnb.op(0, Op::Broadcast { dims: vec![0] }, &[l_rstd], (Element::F32, &[rows, cols]));
+        let dx_hat = m_lnb.op(0, Op::Binary(Binary::Multiply), &[l_dy, gamma_b], (Element::F32, &[rows, cols]));
+        let centered = m_lnb.op(0, Op::Binary(Binary::Subtract), &[l_x, mean_b], (Element::F32, &[rows, cols]));
+        let x_hat = m_lnb.op(0, Op::Binary(Binary::Multiply), &[centered, rstd_b], (Element::F32, &[rows, cols]));
+        let s1 = m_lnb.reduce(0, dx_hat, &[1], Binary::Add, 0);
+        let prod = m_lnb.op(0, Op::Binary(Binary::Multiply), &[dx_hat, x_hat], (Element::F32, &[rows, cols]));
+        let s2 = m_lnb.reduce(0, prod, &[1], Binary::Add, 0);
+        let inv_c = f32_const(&mut m_lnb, 1.0 / cols as f32);
+        let inv_cb = m_lnb.op(0, Op::Broadcast { dims: Vec::new() }, &[inv_c], (Element::F32, &[rows, cols]));
+        let s1_b = m_lnb.op(0, Op::Broadcast { dims: vec![0] }, &[s1], (Element::F32, &[rows, cols]));
+        let s2_b = m_lnb.op(0, Op::Broadcast { dims: vec![0] }, &[s2], (Element::F32, &[rows, cols]));
+        let s2_x = m_lnb.op(0, Op::Binary(Binary::Multiply), &[x_hat, s2_b], (Element::F32, &[rows, cols]));
+        let corr_sum = m_lnb.op(0, Op::Binary(Binary::Add), &[s1_b, s2_x], (Element::F32, &[rows, cols]));
+        let corr = m_lnb.op(0, Op::Binary(Binary::Multiply), &[corr_sum, inv_cb], (Element::F32, &[rows, cols]));
+        let diff = m_lnb.op(0, Op::Binary(Binary::Subtract), &[dx_hat, corr], (Element::F32, &[rows, cols]));
+        let dx = m_lnb.op(0, Op::Binary(Binary::Multiply), &[diff, rstd_b], (Element::F32, &[rows, cols]));
+        let prog = m_lnb.returns(&[dx]);
+        let frame = fuse_main_frame(&prog, &b200_target, &[]);
+        assert_eq!(
+            fold_summaries(&frame),
+            vec![(2, Vec::new())],
+            "LayerNorm backward independent sibling folds must co-merge into 1 parallel Stage-0 fold"
+        );
+        let (c_lnb, f_lnb, w_lnb) = both_on(&prog, &mut Random(207372), B200);
+        assert_eq!(launch_names(&c_lnb), vec!["loops"]);
+        assert_eq!(c_lnb.workspace, 0);
+        near(&f_lnb, &w_lnb, &c_lnb);
+        let lnb_reads = single_launch_reads(&c_lnb);
+        assert_eq!(
+            lnb_reads[&c_lnb.inputs[0]],
+            rows * cols * 4,
+            "LayerNorm bwd must read per-row dy matrix 1x from HBM"
+        );
+        assert_eq!(
+            lnb_reads[&c_lnb.inputs[1]],
+            rows * cols * 4,
+            "LayerNorm bwd must read per-row x matrix 1x from HBM (not evicted by broadcast gamma)"
+        );
+        assert_eq!(
+            lnb_reads[&c_lnb.inputs[4]],
+            2 * rows * cols * 4,
+            "row-broadcast gamma must yield FoldCache slot to per-row dy and x matrices"
+        );
+    }
+
+    //    (e) Masked Softmax (`max(x)` -> `sum(exp(x - max) * mask)` -> `exp(x - max) * mask / sum`):
+    //        compiles to 1 single launch, 0 workspace, `stages == [1, 2]`, promoting Stage-1 `mask`
+    //        into `FoldCache` alongside Stage-0 `x`.
+    {
+        let mut m_ms = Maker::new(207373);
+        let mx = m_ms.param(Element::F32, &[rows, cols]);
+        let mraw = m_ms.param(Element::F32, &[rows, cols]);
+        let one = f32_const(&mut m_ms, 1.0);
+        let one_b = m_ms.op(0, Op::Broadcast { dims: Vec::new() }, &[one], (Element::F32, &[rows, cols]));
+        let mabs = m_ms.op(0, Op::Unary(Unary::Abs), &[mraw], (Element::F32, &[rows, cols]));
+        let mask = m_ms.op(0, Op::Binary(Binary::Add), &[mabs, one_b], (Element::F32, &[rows, cols]));
+        let mmax = m_ms.reduce(0, mx, &[1], Binary::Maximum, -1_000_000);
+        let mmax_b = m_ms.op(0, Op::Broadcast { dims: vec![0] }, &[mmax], (Element::F32, &[rows, cols]));
+        let mdiff = m_ms.op(0, Op::Binary(Binary::Subtract), &[mx, mmax_b], (Element::F32, &[rows, cols]));
+        let mexp = m_ms.op(0, Op::Unary(Unary::Exp), &[mdiff], (Element::F32, &[rows, cols]));
+        let mnum = m_ms.op(0, Op::Binary(Binary::Multiply), &[mexp, mask], (Element::F32, &[rows, cols]));
+        let msum = m_ms.reduce(0, mnum, &[1], Binary::Add, 0);
+        let msum_b = m_ms.op(0, Op::Broadcast { dims: vec![0] }, &[msum], (Element::F32, &[rows, cols]));
+        let my = m_ms.op(0, Op::Binary(Binary::Divide), &[mnum, msum_b], (Element::F32, &[rows, cols]));
+        let prog = m_ms.returns(&[my]);
+        let frame = fuse_main_frame(&prog, &b200_target, &[]);
+        assert_eq!(fold_summaries(&frame), vec![(2, vec![1, 2])]);
+        let (c_ms, f_ms, w_ms) = both_on(&prog, &mut Random(207374), B200);
+        assert_eq!(launch_names(&c_ms), vec!["loops"]);
+        assert_eq!(c_ms.workspace, 0);
+        near(&f_ms, &w_ms, &c_ms);
+        let ms_reads = single_launch_reads(&c_ms);
+        assert_eq!(ms_reads[&c_ms.inputs[0]], rows * cols * 4, "masked Softmax must read x 1x from HBM");
+        assert_eq!(ms_reads[&c_ms.inputs[1]], rows * cols * 4, "masked Softmax must read mask 1x from HBM");
     }
 }
