@@ -4879,20 +4879,23 @@ pub fn emit_gather_row_ptx_with_facts(
             if warps > 1 {
                 body.push("bar.sync 0;".into());
             }
-            body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_row_next;".into());
+            body.push(format!("setp.lt.u32 %p_t0, %r_tid, {routes}; @!%p_t0 bra L_row_next;"));
             body.push(format!("mul.wide.u32 %rd_tmp, %r_t, {}; add.u64 %rd_tmp, %rd_out, %rd_tmp;", routes * 4));
-            for k in 0..routes {
-                if warps > 1 {
-                    body.push("mov.f32 %f_sum, 0f00000000;".into());
-                    for w in 0..warps {
-                        body.push(format!("ld.shared.f32 %f_v, [%r_smem_base + {}];", (k * warps + w) * 4));
-                        body.push("add.f32 %f_sum, %f_sum, %f_v;".into());
-                    }
-                    body.push(format!("st.global.f32 [%rd_tmp + {}], %f_sum;", k * 4));
-                } else {
-                    body.push(format!("st.global.f32 [%rd_tmp + {}], %f_acc{k};", k * 4));
+            body.push("mul.wide.u32 %rd_eoff, %r_tid, 4; add.u64 %rd_tmp, %rd_tmp, %rd_eoff;".into());
+            if warps > 1 {
+                body.push(format!("mul.lo.u32 %r_soff, %r_tid, {}; add.u32 %r_saddr, %r_smem_base, %r_soff;", warps * 4));
+                body.push("mov.f32 %f_sum, 0f00000000;".into());
+                for w in 0..warps {
+                    body.push(format!("ld.shared.f32 %f_v, [%r_saddr + {}];", w * 4));
+                    body.push("add.f32 %f_sum, %f_sum, %f_v;".into());
+                }
+            } else {
+                body.push("mov.f32 %f_sum, %f_acc0;".into());
+                for k in 1..routes {
+                    body.push(format!("setp.eq.u32 %p_lane0, %r_tid, {k}; selp.f32 %f_sum, %f_acc{k}, %f_sum, %p_lane0;"));
                 }
             }
+            body.push("st.global.f32 [%rd_tmp], %f_sum;".into());
         } else {
             body.push("mov.u32 %r_k, 0;".into());
             body.push(format!("L_dk: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_dke;"));
