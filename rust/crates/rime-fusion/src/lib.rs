@@ -694,32 +694,158 @@ fn prod_with_dead_views(
     Some(cloned)
 }
 
-/// Validates a complete candidate set of `CommittedRep`s simultaneously on `base_graph` over their
-/// final bound operand/result edges (order-independent, handling both `rms_split_fusion`
-/// `dead_views` and multi-candidate cycle-breaking recomputations cleanly).
-fn verify_composed_plan(
+/// Validates a complete candidate set of `CommittedRep`s (plus optional winning external
+/// `TileLoop` synthetic replacements) simultaneously on `base_graph` over their final bound
+/// operand/result edges (order-independent, handling both `rms_split_fusion` `dead_views`,
+/// Verifies quotient-DAG acyclicity and value-erasure across `committed` templates plus any
+/// winning `TileLoop` supernodes, returning the unified `ContractedDag`.
+fn verify_composed_plan_with_extras(
     base_graph: &Graph,
     base_index: &GraphIndex,
     committed: &[CommittedRep],
+    extra_reps: &[Replacement],
 ) -> Option<ContractedDag> {
     let owned: Vec<Option<Replacement>> = committed
         .iter()
         .map(|cre| prod_with_dead_views(&cre.rep, &cre.dead_views, base_index))
         .collect();
-    let batch: Vec<&Replacement> = committed
+    let mut batch: Vec<&Replacement> = committed
         .iter()
         .zip(&owned)
         .map(|(cre, alt)| alt.as_ref().unwrap_or(&cre.rep))
         .collect();
+    batch.extend(extra_reps.iter());
     ContractedDag::new(base_graph).try_commit_batch(base_graph, base_index, &batch)
 }
 
+/// Derives the canonical synthetic [`Replacement`] for a `TileLoop` covering `nodes` in `graph`
+/// (sorted/deduped node cover, exact external operands, and exact escaping results), shared by
+/// Stage 6 pricing (`candidate_saved_seconds`) and [`rewrite_graph_with_tile_loops`].
+pub fn tile_loop_replacement(
+    graph: &Graph,
+    index: &GraphIndex,
+    nodes: &[NodeId],
+    saved_seconds: f64,
+) -> Option<Replacement> {
+    let n_nodes = graph.nodes.len();
+    if nodes.is_empty() || nodes.iter().any(|nid| (nid.0 as usize) >= n_nodes) {
+        return None;
+    }
+    let mut covered: Vec<NodeId> = nodes.to_vec();
+    covered.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    covered.dedup();
+    let covered_set: HashSet<NodeId> = covered.iter().copied().collect();
+    let mut derived_ops = Vec::new();
+    let mut seen_ops = HashSet::new();
+    for &nid in &covered {
+        for &ov in &graph.node(nid).operands {
+            if index.producer_of(ov).is_none_or(|(p, _)| !covered_set.contains(&p))
+                && seen_ops.insert(ov)
+            {
+                derived_ops.push(ov);
+            }
+        }
+    }
+    derived_ops.sort_by_key(|v| v.0);
+    let mut derived_res = Vec::new();
+    for &nid in &covered {
+        for &rv in &graph.node(nid).results {
+            let escapes = index.graph_outputs.contains(&rv)
+                || index.users[rv.0 as usize].iter().any(|u| !covered_set.contains(u));
+            if escapes {
+                derived_res.push(rv);
+            }
+        }
+    }
+    derived_res.sort_by_key(|v| v.0);
+    derived_res.dedup();
+    if derived_res.is_empty() {
+        return None;
+    }
+    let anchor = *covered.first()?;
+    let operands = derived_ops
+        .into_iter()
+        .map(|v| {
+            let sh = graph.value_shape(v);
+            crate::ir::SlotShape::bound(v, sh.dtype, sh.dims.clone())
+        })
+        .collect();
+    let results = derived_res
+        .into_iter()
+        .map(|rv| {
+            let sh = graph.value_shape(rv);
+            crate::ir::SlotShape::bound(rv, sh.dtype, sh.dims.clone())
+        })
+        .collect();
+    Some(Replacement::new(anchor, covered, "loops", Vec::new(), operands, results, saved_seconds))
+}
+
+/// Builds a canonical synthetic [`Replacement`] representing an external
+/// [`partition_milp::RegionKind::TileLoop`] candidate so BOTH `partition_milp` AND
+/// `ContractedDag::try_commit_batch` / `materialize_graph` share ONE exact node cover, ONE exact
+/// external-operand set, and ONE exact escaping-result set. Rejects any out-of-range ID,
+/// self-dependent operand, or mismatched caller `external_operands` / `replacement` payload.
+fn synthetic_tile_loop_rep(
+    graph: &Graph,
+    index: &GraphIndex,
+    cand: &partition_milp::FusedRegionCandidate,
+) -> Option<Replacement> {
+    if !cand.saved_seconds.is_finite() || cand.saved_seconds <= 0.0 {
+        return None;
+    }
+    let n_vals = graph.values.len();
+    let mut raw_nodes: Vec<NodeId> = Vec::with_capacity(cand.nodes.len() + cand.dead_views.len());
+    raw_nodes.extend_from_slice(&cand.nodes);
+    raw_nodes.extend_from_slice(&cand.dead_views);
+    let canonical = tile_loop_replacement(graph, index, &raw_nodes, cand.saved_seconds)?;
+    let covered_set: HashSet<NodeId> = canonical.replaced_nodes.iter().copied().collect();
+    let derived_ops: Vec<ValueId> = canonical.operands.iter().filter_map(|s| s.value).collect();
+    let derived_res: Vec<ValueId> = canonical.results.iter().filter_map(|s| s.value).collect();
+    if let Some(ext) = &cand.external_operands {
+        let mut ext_sorted = Vec::with_capacity(ext.len());
+        for &val in ext {
+            if (val.0 as usize) >= n_vals {
+                return None;
+            }
+            let (prod, _) = index.producer_of(val)?;
+            if covered_set.contains(&prod) {
+                return None;
+            }
+            ext_sorted.push(val);
+        }
+        ext_sorted.sort_by_key(|v| v.0);
+        ext_sorted.dedup();
+        if ext_sorted != derived_ops {
+            return None;
+        }
+    }
+    if let Some(rep) = &cand.replacement {
+        let mut rep_nodes = rep.replaced_nodes.clone();
+        rep_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        rep_nodes.dedup();
+        let rep_ops: Option<Vec<ValueId>> = rep.operands.iter().map(|s| s.value).collect();
+        let rep_res: Option<Vec<ValueId>> = rep.results.iter().map(|s| s.value).collect();
+        let (Some(mut rep_ops), Some(mut rep_res)) = (rep_ops, rep_res) else {
+            return None;
+        };
+        rep_ops.sort_by_key(|v| v.0);
+        rep_ops.dedup();
+        rep_res.sort_by_key(|v| v.0);
+        rep_res.dedup();
+        if rep_nodes != canonical.replaced_nodes || rep_ops != derived_ops || rep_res != derived_res {
+            return None;
+        }
+    }
+    Some(canonical)
+}
+
 /// Runs one full fusion/recognition pass sequence over `graph`, returning the replacements
-/// committed in this round alongside their auxiliary real-value maps, dead-view lists, and
-/// `ContractedDag`.
+/// committed in this round alongside their auxiliary real-value maps, dead-view lists,
+/// `ContractedDag`, and any winning external `TileLoop` candidates (`(cand_id, synthetic_rep, nodes)`).
 #[allow(clippy::too_many_arguments)]
 type GroupAdmitFn<'a> = &'a dyn Fn(&[Replacement], &Replacement, &[NodeId]) -> bool;
 type GroupCommitFn<'a> = &'a dyn Fn(&[Replacement], &Replacement);
+type WinningTileLoop = (usize, Replacement, Vec<NodeId>);
 
 #[allow(clippy::too_many_arguments)]
 fn run_single_round(
@@ -729,21 +855,27 @@ fn run_single_round(
     options: &RewriteOptions,
     oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
     run_recognize: bool,
+    pre_claimed: &HashSet<NodeId>,
+    extra_candidates: &[partition_milp::FusedRegionCandidate],
     admit_single: &dyn Fn(&Replacement) -> bool,
     admit_split_single: &dyn Fn(&Replacement) -> bool,
     admit_group_outer: GroupAdmitFn<'_>,
     on_group_committed: GroupCommitFn<'_>,
     admit_transpose: &dyn Fn(&Replacement) -> bool,
-) -> (Vec<CommittedRep>, ContractedDag) {
-    let mut claimed: HashSet<NodeId> = HashSet::new();
+) -> (Vec<CommittedRep>, ContractedDag, Vec<WinningTileLoop>) {
+    let mut claimed: HashSet<NodeId> = pre_claimed.clone();
     let contracted = RefCell::new(ContractedDag::new(graph));
     let mut replacements: Vec<Replacement> = Vec::new();
     let mut aux_by_anchor: HashMap<NodeId, Vec<Option<ValueId>>> = HashMap::new();
     let mut dead_views_by_anchor: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut winning_tile_loops: Vec<WinningTileLoop> = Vec::new();
 
-    // 1. Structural recognition of high-level attention/norm composites runs first so competing
-    //    fusion passes in this or the next materialized round observe canonical composites.
-    if run_recognize && options.recognize_patterns {
+    // 1. When no external `TileLoop` candidates compete (Stage 5 fast path & virtual rounds),
+    //    structural recognition of high-level attention/norm composites runs first so competing
+    //    fusion passes observe canonical composites. When external `TileLoop` candidates are
+    //    supplied (Stage 6 unified MILP), structural templates instead enter Step 2's MILP pool
+    //    alongside all other templates and tile-loops so neither greedily pre-commits.
+    if run_recognize && options.recognize_patterns && extra_candidates.is_empty() {
         let rec_admit = |rep: &Replacement| -> bool {
             let mut state = contracted.borrow_mut();
             let Some(check) = state.check_replacement(graph, index, rep) else {
@@ -788,6 +920,11 @@ fn run_single_round(
         GroupMember {
             group_idx: usize,
             is_producer: bool,
+        },
+        TileLoop {
+            extra_id: usize,
+            synthetic_rep: Replacement,
+            covered_nodes: Vec<NodeId>,
         },
     }
 
@@ -977,6 +1114,22 @@ fn run_single_round(
     };
     let no_aux = |reps: Vec<Replacement>| reps.into_iter().map(|r| (r, Vec::new())).collect();
 
+    if run_recognize && options.recognize_patterns && !extra_candidates.is_empty() {
+        collect_pass(&|a, lc| {
+            recognize::recognize_stage(
+                recognize::RecognizeStage::AttentionAndNorms,
+                graph,
+                index,
+                target,
+                options,
+                a,
+                lc,
+            )
+            .into_iter()
+            .map(|rec| (rec.rep, rec.aux_real_vals))
+            .collect()
+        });
+    }
     if options.fuse_products || options.fuse_row_hooks {
         collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_producer_boundaries(graph, index, target, a, lc)));
     }
@@ -996,6 +1149,63 @@ fn run_single_round(
                 .into_iter()
                 .map(|rec| (rec.rep, rec.aux_real_vals))
                 .collect()
+        });
+    }
+    // Validate external `TileLoop` candidates before constructing synthetic supernodes, retaining
+    // all-or-none external `atomic_group` semantics and remapping external group IDs cleanly past
+    // internal template group IDs (`1..=proposed_groups.len()`) so caller groups never collide.
+    let mut prepared_extras: Vec<(&partition_milp::FusedRegionCandidate, Option<Replacement>)> =
+        Vec::with_capacity(extra_candidates.len());
+    let mut invalid_ext_groups: HashSet<u32> = HashSet::new();
+    for extra in extra_candidates {
+        let valid_rep = if extra.kind == partition_milp::RegionKind::TileLoop
+            && !extra.nodes.iter().chain(&extra.dead_views).any(|n| claimed.contains(n))
+        {
+            synthetic_tile_loop_rep(graph, index, extra)
+        } else {
+            None
+        };
+        if valid_rep.is_none()
+            && let Some(g) = extra.atomic_group
+        {
+            invalid_ext_groups.insert(g);
+        }
+        prepared_extras.push((extra, valid_rep));
+    }
+    let mut next_ext_group: u32 = (proposed_groups.len() as u32).saturating_add(1);
+    let mut ext_group_map: HashMap<u32, u32> = HashMap::new();
+    for (extra, synthetic_rep) in prepared_extras {
+        if extra.atomic_group.is_some_and(|g| invalid_ext_groups.contains(&g)) {
+            continue;
+        }
+        let Some(synthetic_rep) = synthetic_rep else {
+            continue;
+        };
+        let remapped_group = extra.atomic_group.map(|g| {
+            *ext_group_map.entry(g).or_insert_with(|| {
+                let assigned = next_ext_group;
+                next_ext_group = next_ext_group.saturating_add(1);
+                assigned
+            })
+        });
+        let covered_nodes = synthetic_rep.replaced_nodes.clone();
+        let canonical_ops: Vec<ValueId> =
+            synthetic_rep.operands.iter().filter_map(|s| s.value).collect();
+        let id = candidates.len();
+        candidates.push(partition_milp::FusedRegionCandidate {
+            id,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: covered_nodes.clone(),
+            dead_views: Vec::new(),
+            saved_seconds: extra.saved_seconds,
+            atomic_group: remapped_group,
+            external_operands: Some(canonical_ops),
+            replacement: None,
+        });
+        payloads.push(ProposalPayload::TileLoop {
+            extra_id: extra.id,
+            synthetic_rep,
+            covered_nodes,
         });
     }
 
@@ -1042,7 +1252,7 @@ fn run_single_round(
                         }
                         committed_sel_indices.push(sel_idx);
                     }
-                    ProposalPayload::Single { .. } => {
+                    ProposalPayload::Single { .. } | ProposalPayload::TileLoop { .. } => {
                         batch_items.push(BatchItem::Single(sel_idx));
                         committed_sel_indices.push(sel_idx);
                     }
@@ -1053,6 +1263,7 @@ fn run_single_round(
                 .map(|item| match *item {
                     BatchItem::Single(sel_idx) => match &payloads[sel_idx] {
                         ProposalPayload::Single { rep, .. } => rep,
+                        ProposalPayload::TileLoop { synthetic_rep, .. } => synthetic_rep,
                         ProposalPayload::GroupMember { .. } => unreachable!(),
                     },
                     BatchItem::GroupProd(group_idx, prod_idx) => {
@@ -1100,6 +1311,10 @@ fn run_single_round(
                         }
                         replacements.push(rep.clone());
                     }
+                    ProposalPayload::TileLoop { extra_id, synthetic_rep, covered_nodes } => {
+                        claimed.extend(covered_nodes.iter().copied());
+                        winning_tile_loops.push((*extra_id, synthetic_rep.clone(), covered_nodes.clone()));
+                    }
                 }
             }
             break;
@@ -1136,7 +1351,16 @@ fn run_single_round(
             CommittedRep { rep, aux_real_vals, dead_views }
         })
         .collect();
-    (committed, contracted.into_inner())
+    (committed, contracted.into_inner(), winning_tile_loops)
+}
+
+/// Output of [`rewrite_graph_with_tile_loops`]: winning template replacements plus the sorted
+/// caller IDs (`FusedRegionCandidate::id`) of winning [`partition_milp::RegionKind::TileLoop`]
+/// regions selected jointly in the unified MILP partitioner.
+#[derive(Debug, Clone, Default)]
+pub struct UnifiedRewritePlan {
+    pub plan: RewritePlan,
+    pub selected_tile_loops: Vec<usize>,
 }
 
 /// Runs recognition, product-region fusion, and row-hook fusion over `graph` for `target`,
@@ -1168,6 +1392,25 @@ pub fn rewrite_graph_with_oracle<F>(
 where
     F: Fn(&Replacement) -> bool,
 {
+    rewrite_graph_with_tile_loops(graph, target, options, oracle, &[], admit).plan
+}
+
+/// Unified Stage 5 + Stage 6 entry point competing ALL template proposals (including structural
+/// attention/norm recognition) against caller-supplied [`partition_milp::RegionKind::TileLoop`]
+/// candidates inside ONE [`partition_milp::select_unified_fusion_regions_with_cuts`] +
+/// `ContractedDag::try_commit_batch` loop before committing either, keeping winning `TileLoop`
+/// regions contracted and protected across all subsequent `materialize_graph` rounds.
+pub fn rewrite_graph_with_tile_loops<F>(
+    graph: &Graph,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
+    extra_candidates: &[partition_milp::FusedRegionCandidate],
+    admit: F,
+) -> UnifiedRewritePlan
+where
+    F: Fn(&Replacement) -> bool,
+{
     let base_index = GraphIndex::build(graph);
     let admit_cache: RefCell<HashMap<RepStateKey, bool>> = RefCell::new(HashMap::new());
     let memo_admit = |rep: &Replacement| -> bool {
@@ -1183,29 +1426,72 @@ where
         |deps: &[Replacement], prod: &Replacement, _dead: &[NodeId]| -> bool {
             memo_admit(prod) && deps.iter().all(&memo_admit)
         };
-    let (mut current_committed, _) = run_single_round(
+    let empty_claimed: HashSet<NodeId> = HashSet::new();
+    let (mut current_committed, _, winning_tiles) = run_single_round(
         graph,
         &base_index,
         target,
         options,
         oracle,
         true,
+        &empty_claimed,
+        extra_candidates,
         &memo_admit,
         &memo_admit,
         &admit_group_r0,
         &|_, _| {},
         &memo_admit,
     );
+    let mut selected_tile_loops: Vec<usize> = winning_tiles.iter().map(|(id, _, _)| *id).collect();
+    selected_tile_loops.sort_unstable();
+    selected_tile_loops.dedup();
+    let winning_tile_reps: Vec<Replacement> = winning_tiles.iter().map(|(_, r, _)| r.clone()).collect();
+    let winning_tile_committed: Vec<CommittedRep> = winning_tile_reps
+        .iter()
+        .map(|rep| CommittedRep {
+            aux_real_vals: vec![None; rep.results.len()],
+            dead_views: Vec::new(),
+            rep: rep.clone(),
+        })
+        .collect();
+    let winning_tile_nodes: HashSet<NodeId> =
+        winning_tiles.iter().flat_map(|(_, _, ns)| ns.iter().copied()).collect();
 
     type PendingGroupMeta = HashMap<RepStateKey, (Option<usize>, HashSet<ValueId>)>;
     if !current_committed.is_empty()
         && (options.fuse_products || options.fuse_row_hooks)
-        && let Some(mut current_base_dag) = verify_composed_plan(graph, &base_index, &current_committed)
+        && let Some(mut current_base_dag) =
+            verify_composed_plan_with_extras(graph, &base_index, &current_committed, &winning_tile_reps)
     {
         let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
         seen_states.insert(plan_state_key(&current_committed));
-        while let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag) {
+        loop {
+            let tile_start = current_committed.len();
+            let mut all_committed: Vec<CommittedRep> =
+                Vec::with_capacity(tile_start + winning_tile_committed.len());
+            all_committed.extend(current_committed.iter().cloned());
+            all_committed.extend(winning_tile_committed.iter().cloned());
+            let Some(mat) = materialize_graph(graph, &all_committed, &current_base_dag) else {
+                break;
+            };
             let virt_index = GraphIndex::build(&mat.graph);
+            let pre_claimed_virt: HashSet<NodeId> = if winning_tile_nodes.is_empty() {
+                HashSet::new()
+            } else {
+                mat.node_origins
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(vn, origin)| match origin {
+                        VirtNodeOrigin::Original(b) if winning_tile_nodes.contains(b) => {
+                            Some(NodeId(vn as u32))
+                        }
+                        VirtNodeOrigin::Replacement(r) if *r >= tile_start => {
+                            Some(NodeId(vn as u32))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
             let empty_binds: HashSet<ValueId> = HashSet::new();
             let dep_internal_for_anchor: RefCell<HashMap<NodeId, usize>> =
                 RefCell::new(HashMap::new());
@@ -1213,192 +1499,221 @@ where
                 RefCell::new(HashMap::new());
             let pending_group_meta: RefCell<PendingGroupMeta> = RefCell::new(HashMap::new());
 
-                let lift_ok = |virt_rep: &Replacement, policy: InternalOperandPolicy| -> bool {
-                    lift_replacement_to_base(
-                        graph,
-                        &base_index,
-                        &current_committed,
-                        &mat,
-                        virt_rep,
-                        policy,
-                        &empty_binds,
-                    )
-                    .is_some_and(|(cre, _, _)| memo_admit(&cre.rep))
-                };
-                let admit_single_virt =
-                    |virt_rep: &Replacement| lift_ok(virt_rep, InternalOperandPolicy::Forbid);
-                let admit_split_single_virt =
-                    |virt_rep: &Replacement| lift_ok(virt_rep, InternalOperandPolicy::AllowAny);
-                let admit_transpose_virt = |virt_rep: &Replacement| {
-                    let policy = dep_internal_for_anchor
-                        .borrow()
-                        .get(&virt_rep.anchor)
-                        .copied()
+            let lift_ok = |virt_rep: &Replacement, policy: InternalOperandPolicy| -> bool {
+                lift_replacement_to_base(
+                    graph,
+                    &base_index,
+                    &all_committed,
+                    &mat,
+                    virt_rep,
+                    policy,
+                    &empty_binds,
+                )
+                .is_some_and(|(cre, absorbed, _)| {
+                    !absorbed.iter().any(|&r| r >= tile_start)
+                        && !cre.rep.replaced_nodes.iter().any(|n| winning_tile_nodes.contains(n))
+                        && memo_admit(&cre.rep)
+                })
+            };
+            let admit_single_virt =
+                |virt_rep: &Replacement| lift_ok(virt_rep, InternalOperandPolicy::Forbid);
+            let admit_split_single_virt =
+                |virt_rep: &Replacement| lift_ok(virt_rep, InternalOperandPolicy::AllowAny);
+            let admit_transpose_virt = |virt_rep: &Replacement| {
+                let policy = dep_internal_for_anchor
+                    .borrow()
+                    .get(&virt_rep.anchor)
+                    .copied()
+                    .map_or(InternalOperandPolicy::Forbid, InternalOperandPolicy::AllowRep);
+                lift_ok(virt_rep, policy)
+            };
+            let admit_group_virt =
+                |deps: &[Replacement], prod: &Replacement, dead_views: &[NodeId]| -> bool {
+                    let prod_rep_idx = prod.replaced_nodes.iter().find_map(|&vn| {
+                        match mat.node_origins.get(vn.0 as usize).copied() {
+                            Some(VirtNodeOrigin::Replacement(r)) => Some(r),
+                            _ => None,
+                        }
+                    });
+                    if prod_rep_idx.is_some_and(|r| r >= tile_start) {
+                        return false;
+                    }
+                    if dead_views.iter().any(|&vn| {
+                        matches!(
+                            mat.node_origins.get(vn.0 as usize),
+                            None | Some(VirtNodeOrigin::Replacement(_))
+                        ) || pre_claimed_virt.contains(&vn)
+                    }) {
+                        return false;
+                    }
+                    let policy = prod_rep_idx
                         .map_or(InternalOperandPolicy::Forbid, InternalOperandPolicy::AllowRep);
-                    lift_ok(virt_rep, policy)
-                };
-                let admit_group_virt =
-                    |deps: &[Replacement], prod: &Replacement, dead_views: &[NodeId]| -> bool {
-                        let prod_rep_idx = prod.replaced_nodes.iter().find_map(|&vn| {
-                            match mat.node_origins.get(vn.0 as usize).copied() {
-                                Some(VirtNodeOrigin::Replacement(r)) => Some(r),
-                                _ => None,
-                            }
-                        });
-                        if dead_views.iter().any(|&vn| {
-                            matches!(
-                                mat.node_origins.get(vn.0 as usize),
-                                None | Some(VirtNodeOrigin::Replacement(_))
-                            )
-                        }) {
-                            return false;
-                        }
-                        let policy = prod_rep_idx
-                            .map_or(InternalOperandPolicy::Forbid, InternalOperandPolicy::AllowRep);
-                        let mut used_internals: HashSet<ValueId> = HashSet::new();
-                        let mut lifted_deps: Vec<Replacement> = Vec::with_capacity(deps.len());
-                        for dep in deps {
-                            let Some((cre, _, used)) = lift_replacement_to_base(
-                                graph,
-                                &base_index,
-                                &current_committed,
-                                &mat,
-                                dep,
-                                policy,
-                                &empty_binds,
-                            ) else {
-                                return false;
-                            };
-                            used_internals.extend(used);
-                            lifted_deps.push(cre.rep);
-                        }
-                        let Some((lifted_prod, _, _)) = lift_replacement_to_base(
+                    let mut used_internals: HashSet<ValueId> = HashSet::new();
+                    let mut lifted_deps: Vec<Replacement> = Vec::with_capacity(deps.len());
+                    for dep in deps {
+                        let Some((cre, dep_absorbed, used)) = lift_replacement_to_base(
                             graph,
                             &base_index,
-                            &current_committed,
+                            &all_committed,
                             &mat,
-                            prod,
-                            InternalOperandPolicy::Forbid,
-                            &used_internals,
+                            dep,
+                            policy,
+                            &empty_binds,
                         ) else {
                             return false;
                         };
-                        if !used_internals.iter().all(|iv| {
-                            lifted_prod.rep.results.iter().any(|s| s.value == Some(*iv))
-                        }) {
+                        if dep_absorbed.iter().any(|&r| r >= tile_start) {
                             return false;
                         }
-                        if !memo_admit(&lifted_prod.rep) || !lifted_deps.iter().all(&memo_admit) {
-                            return false;
-                        }
-                        pending_group_meta
-                            .borrow_mut()
-                            .insert(rep_state_key(prod), (prod_rep_idx, used_internals));
-                        true
-                    };
-                let on_group_committed_virt = |deps: &[Replacement], prod: &Replacement| {
-                    if let Some((Some(pri), used_internals)) =
-                        pending_group_meta.borrow_mut().remove(&rep_state_key(prod))
-                    {
-                        let mut dmap = dep_internal_for_anchor.borrow_mut();
-                        for dep in deps {
-                            dmap.insert(dep.anchor, pri);
-                        }
-                        if !used_internals.is_empty() {
-                            prod_binds_for_anchor
-                                .borrow_mut()
-                                .insert(prod.anchor, used_internals);
-                        }
+                        used_internals.extend(used);
+                        lifted_deps.push(cre.rep);
                     }
-                };
-
-                let (round_virt, _) = run_single_round(
-                    &mat.graph,
-                    &virt_index,
-                    target,
-                    options,
-                    oracle,
-                    false,
-                    &admit_single_virt,
-                    &admit_split_single_virt,
-                    &admit_group_virt,
-                    &on_group_committed_virt,
-                    &admit_transpose_virt,
-                );
-                if round_virt.is_empty() {
-                    break;
-                }
-
-                let dep_map = dep_internal_for_anchor.into_inner();
-                let prod_binds = prod_binds_for_anchor.into_inner();
-                let mut absorbed_all: HashSet<usize> = HashSet::new();
-                let mut lifted_round: Vec<CommittedRep> = Vec::with_capacity(round_virt.len());
-                let mut lift_failed = false;
-                for virt_cre in round_virt {
-                    let policy = dep_map
-                        .get(&virt_cre.rep.anchor)
-                        .copied()
-                        .map_or(InternalOperandPolicy::Forbid, InternalOperandPolicy::AllowRep);
-                    let binds = prod_binds
-                        .get(&virt_cre.rep.anchor)
-                        .unwrap_or(&empty_binds);
-                    let Some((mut base_cre, absorbed, _)) = lift_replacement_to_base(
+                    let Some((lifted_prod, prod_absorbed, _)) = lift_replacement_to_base(
                         graph,
                         &base_index,
-                        &current_committed,
+                        &all_committed,
                         &mat,
-                        &virt_cre.rep,
-                        policy,
-                        binds,
+                        prod,
+                        InternalOperandPolicy::Forbid,
+                        &used_internals,
                     ) else {
-                        lift_failed = true;
-                        break;
+                        return false;
                     };
-                    for &dv in &virt_cre.dead_views {
-                        match mat.node_origins.get(dv.0 as usize).copied() {
-                            Some(VirtNodeOrigin::Original(orig_nid)) => {
-                                base_cre.dead_views.push(orig_nid);
-                            }
-                            Some(VirtNodeOrigin::VirtualAdapter) => {}
-                            _ => {
-                                lift_failed = true;
-                                break;
-                            }
-                        }
+                    if prod_absorbed.iter().any(|&r| r >= tile_start) {
+                        return false;
                     }
-                    if lift_failed {
-                        break;
+                    if !used_internals.iter().all(|iv| {
+                        lifted_prod.rep.results.iter().any(|s| s.value == Some(*iv))
+                    }) {
+                        return false;
                     }
-                    base_cre.dead_views.sort_by_key(|nid| {
-                        base_index.topo_pos.get(nid).copied().unwrap_or(usize::MAX)
-                    });
-                    base_cre.dead_views.dedup();
-                    absorbed_all.extend(absorbed);
-                    lifted_round.push(base_cre);
+                    if lifted_prod.rep.replaced_nodes.iter().any(|n| winning_tile_nodes.contains(n))
+                        || lifted_deps.iter().any(|d| d.replaced_nodes.iter().any(|n| winning_tile_nodes.contains(n)))
+                        || !memo_admit(&lifted_prod.rep)
+                        || !lifted_deps.iter().all(&memo_admit)
+                    {
+                        return false;
+                    }
+                    pending_group_meta
+                        .borrow_mut()
+                        .insert(rep_state_key(prod), (prod_rep_idx, used_internals));
+                    true
+                };
+            let on_group_committed_virt = |deps: &[Replacement], prod: &Replacement| {
+                if let Some((Some(pri), used_internals)) =
+                    pending_group_meta.borrow_mut().remove(&rep_state_key(prod))
+                {
+                    let mut dmap = dep_internal_for_anchor.borrow_mut();
+                    for dep in deps {
+                        dmap.insert(dep.anchor, pri);
+                    }
+                    if !used_internals.is_empty() {
+                        prod_binds_for_anchor
+                            .borrow_mut()
+                            .insert(prod.anchor, used_internals);
+                    }
                 }
-                if lift_failed || lifted_round.is_empty() {
-                    break;
-                }
+            };
 
-                let mut candidate_next: Vec<CommittedRep> =
-                    Vec::with_capacity(current_committed.len() + lifted_round.len());
-                for (i, cre) in current_committed.iter().enumerate() {
-                    if !absorbed_all.contains(&i) {
-                        candidate_next.push(cre.clone());
-                    }
-                }
-                candidate_next.extend(lifted_round);
+            let (round_virt, _, _) = run_single_round(
+                &mat.graph,
+                &virt_index,
+                target,
+                options,
+                oracle,
+                false,
+                &pre_claimed_virt,
+                &[],
+                &admit_single_virt,
+                &admit_split_single_virt,
+                &admit_group_virt,
+                &on_group_committed_virt,
+                &admit_transpose_virt,
+            );
+            if round_virt.is_empty() {
+                break;
+            }
 
-                if !seen_states.insert(plan_state_key(&candidate_next)) {
-                    break;
-                }
-                let Some(next_dag) = verify_composed_plan(graph, &base_index, &candidate_next)
-                else {
+            let dep_map = dep_internal_for_anchor.into_inner();
+            let prod_binds = prod_binds_for_anchor.into_inner();
+            let mut absorbed_all: HashSet<usize> = HashSet::new();
+            let mut lifted_round: Vec<CommittedRep> = Vec::with_capacity(round_virt.len());
+            let mut lift_failed = false;
+            for virt_cre in round_virt {
+                let policy = dep_map
+                    .get(&virt_cre.rep.anchor)
+                    .copied()
+                    .map_or(InternalOperandPolicy::Forbid, InternalOperandPolicy::AllowRep);
+                let binds = prod_binds
+                    .get(&virt_cre.rep.anchor)
+                    .unwrap_or(&empty_binds);
+                let Some((mut base_cre, absorbed, _)) = lift_replacement_to_base(
+                    graph,
+                    &base_index,
+                    &all_committed,
+                    &mat,
+                    &virt_cre.rep,
+                    policy,
+                    binds,
+                ) else {
+                    lift_failed = true;
                     break;
                 };
-                current_committed = candidate_next;
-                current_base_dag = next_dag;
+                if absorbed.iter().any(|&r| r >= tile_start)
+                    || base_cre.rep.replaced_nodes.iter().any(|n| winning_tile_nodes.contains(n))
+                {
+                    lift_failed = true;
+                    break;
+                }
+                for &dv in &virt_cre.dead_views {
+                    match mat.node_origins.get(dv.0 as usize).copied() {
+                        Some(VirtNodeOrigin::Original(orig_nid)) => {
+                            base_cre.dead_views.push(orig_nid);
+                        }
+                        Some(VirtNodeOrigin::VirtualAdapter) => {}
+                        _ => {
+                            lift_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if lift_failed {
+                    break;
+                }
+                base_cre.dead_views.sort_by_key(|nid| {
+                    base_index.topo_pos.get(nid).copied().unwrap_or(usize::MAX)
+                });
+                base_cre.dead_views.dedup();
+                absorbed_all.extend(absorbed);
+                lifted_round.push(base_cre);
             }
+            if lift_failed || lifted_round.is_empty() {
+                break;
+            }
+
+            let mut candidate_next: Vec<CommittedRep> =
+                Vec::with_capacity(current_committed.len() + lifted_round.len());
+            for (i, cre) in current_committed.iter().enumerate() {
+                if !absorbed_all.contains(&i) {
+                    candidate_next.push(cre.clone());
+                }
+            }
+            candidate_next.extend(lifted_round);
+
+            if !seen_states.insert(plan_state_key(&candidate_next)) {
+                break;
+            }
+            let Some(next_dag) = verify_composed_plan_with_extras(
+                graph,
+                &base_index,
+                &candidate_next,
+                &winning_tile_reps,
+            ) else {
+                break;
+            };
+            current_committed = candidate_next;
+            current_base_dag = next_dag;
+        }
     }
 
     let mut replacements: Vec<Replacement> =
@@ -1415,7 +1730,7 @@ where
 
     // Sort replacements deterministically by anchor node order in the original graph.
     replacements.sort_by_key(|r| r.anchor);
-    RewritePlan { replacements }
+    UnifiedRewritePlan { plan: RewritePlan { replacements }, selected_tile_loops }
 }
 
 /// Runs [`rewrite_graph_with_admission`] across multiple independent computations in parallel
@@ -5220,8 +5535,140 @@ mod tests {
             CommittedRep { rep: rep_b, aux_real_vals: Vec::new(), dead_views: vec![] },
             CommittedRep { rep: rep_c, aux_real_vals: Vec::new(), dead_views: vec![] },
         ];
-        let vdag = verify_composed_plan(&g, &idx, &committed).expect("verify_composed_plan must accept {A, B, C}");
+        let vdag = verify_composed_plan_with_extras(&g, &idx, &committed, &[])
+            .expect("verify_composed_plan_with_extras must accept {A, B, C}");
         assert!(vdag.super_ord[2] < vdag.super_ord[1] && vdag.super_ord[1] < vdag.super_ord[0]);
         assert!(materialize_graph(&g, &committed, &vdag).is_some());
+    }
+
+    #[test]
+    fn rewrite_graph_with_tile_loops_competes_jointly_and_protects_winners_across_rounds() {
+        // Build `x -> mul(x, scale) + bias -> RMSNorm(pre) -> y` where:
+        // - `rime.row_norm_fwd` recognizes the inner RMSNorm (`rms_nodes`),
+        // - a competing Stage 6 `TileLoop` fuses `mul + add + RMSNorm` into one launch with
+        //   strictly greater CM02 savings, AND
+        // - a disjoint downstream `SwiGLU` on a separate branch must still be selected cleanly.
+        let facts = sm103_facts();
+        let sh = Shape::new(Dtype::F32, [4, 256]);
+        let rsh = Shape::new(Dtype::F32, [4]);
+        let s0 = Shape::new(Dtype::F32, []);
+        let mut g = Graph::default();
+        let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![sh.clone()]);
+        let (_, sc) = g.push_node(Op::Parameter(1), vec![], vec![sh.clone()]);
+        let (_, bi) = g.push_node(Op::Parameter(2), vec![], vec![sh.clone()]);
+        let (_, g_in) = g.push_node(Op::Parameter(3), vec![], vec![sh.clone()]);
+        let (_, u_in) = g.push_node(Op::Parameter(4), vec![], vec![sh.clone()]);
+        let (n_mul, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![x[0], sc[0]], vec![sh.clone()]);
+        let (n_add, pre) = g.push_node(Op::Binary(BinaryOp::Add), vec![scaled[0], bi[0]], vec![sh.clone()]);
+        let (n_sq, sq) = g.push_node(Op::Binary(BinaryOp::Mul), vec![pre[0], pre[0]], vec![sh.clone()]);
+        let (n_sum, sum) = g.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![sq[0]], vec![rsh.clone()]);
+        let (n_inv, inv_c) = g.push_node(Op::Constant(ScalarConst::from_f32(1.0 / 256.0)), vec![], vec![s0.clone()]);
+        let (n_inv_b, inv_b) = g.push_node(Op::Broadcast { dims: vec![] }, vec![inv_c[0]], vec![rsh.clone()]);
+        let (n_msq, msq) = g.push_node(Op::Binary(BinaryOp::Mul), vec![sum[0], inv_b[0]], vec![rsh.clone()]);
+        let (n_eps, eps) = g.push_node(Op::Constant(ScalarConst::from_f32(1e-5)), vec![], vec![s0.clone()]);
+        let (n_eps_b, eps_b) = g.push_node(Op::Broadcast { dims: vec![] }, vec![eps[0]], vec![rsh.clone()]);
+        let (n_veps, veps) = g.push_node(Op::Binary(BinaryOp::Add), vec![msq[0], eps_b[0]], vec![rsh.clone()]);
+        let (n_rstd, rstd) = g.push_node(Op::Unary(UnaryOp::Rsqrt), vec![veps[0]], vec![rsh.clone()]);
+        let (n_rstd_b, rstd_b) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![rstd[0]], vec![sh.clone()]);
+        let (n_y, y) = g.push_node(Op::Binary(BinaryOp::Mul), vec![pre[0], rstd_b[0]], vec![sh.clone()]);
+        // Independent branch: SwiGLU (`silu(g_in) * u_in`) must still be recognized as `rime.swiglu`.
+        let (n_sig, sig) = g.push_node(Op::Unary(UnaryOp::Silu), vec![g_in[0]], vec![sh.clone()]);
+        let (n_sw, sw) = g.push_node(Op::Binary(BinaryOp::Mul), vec![sig[0], u_in[0]], vec![sh.clone()]);
+        g.outputs = vec![y[0], sw[0]];
+
+        let idx = GraphIndex::build(&g);
+        let tile_nodes = vec![n_mul, n_add, n_sq, n_sum, n_inv, n_inv_b, n_msq, n_eps, n_eps_b, n_veps, n_rstd, n_rstd_b, n_y];
+        let tile_rep = Replacement::new(
+            n_mul,
+            tile_nodes.clone(),
+            "loops",
+            vec![],
+            vec![g.bound_slot(x[0]), g.bound_slot(sc[0]), g.bound_slot(bi[0])],
+            vec![g.bound_slot(y[0])],
+            0.0,
+        );
+        let tile_saved = candidate_saved_seconds(&g, &idx, facts, &[&tile_rep], &[]);
+        assert!(tile_saved > 0.0);
+        let extra = vec![partition_milp::FusedRegionCandidate {
+            id: 7,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: tile_nodes.clone(),
+            dead_views: vec![],
+            saved_seconds: tile_saved,
+            atomic_group: None,
+            external_operands: Some(vec![x[0], sc[0], bi[0]]),
+            replacement: Some(tile_rep),
+        }];
+        let opts = RewriteOptions::default();
+        // Without TileLoop candidate: `rime.row_norm_fwd` + `rime.swiglu` are selected.
+        let base_plan = rewrite_graph(&g, facts, &opts);
+        assert!(base_plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"));
+        // With TileLoop candidate: unified MILP selects TileLoop #7 over `rime.row_norm_fwd`,
+        // preserves `rime.swiglu`, and Round 1+ never steals any node from TileLoop #7.
+        let unified = rewrite_graph_with_tile_loops(&g, facts, &opts, None, &extra, |_| true);
+        assert_eq!(unified.selected_tile_loops, vec![7]);
+        assert!(
+            !unified.plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"),
+            "wider TileLoop must beat rime.row_norm_fwd in unified MILP"
+        );
+        assert!(
+            unified.plan.replacements.iter().any(|r| r.composite_name == "rime.swiglu"),
+            "disjoint rime.swiglu template must still be selected alongside winning TileLoop"
+        );
+        let tile_set: HashSet<NodeId> = tile_nodes.iter().copied().collect();
+        for rep in &unified.plan.replacements {
+            assert!(
+                !rep.replaced_nodes.iter().any(|n| tile_set.contains(n)),
+                "Round 1+ template must never steal nodes from winning TileLoop"
+            );
+        }
+
+        // Malformed out-of-range caller extras (and any external atomic group containing one)
+        // must be rejected cleanly without panicking or breaking valid candidates.
+        let mut with_bad = extra;
+        with_bad.push(partition_milp::FusedRegionCandidate {
+            id: 99,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: vec![NodeId(9999)],
+            dead_views: vec![],
+            saved_seconds: 1.0,
+            atomic_group: Some(1),
+            external_operands: None,
+            replacement: None,
+        });
+        with_bad.push(partition_milp::FusedRegionCandidate {
+            id: 100,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: vec![n_mul],
+            dead_views: vec![],
+            saved_seconds: 1.0,
+            atomic_group: Some(1),
+            external_operands: None,
+            replacement: None,
+        });
+        // Mismatched replacement payload (`nodes = [n_mul]`, `replacement.replaced_nodes = [n_sig, n_sw]`
+        // on a disjoint output) must be rejected so MILP and `try_commit_batch` never disagree.
+        let bad_rep = Replacement::new(
+            n_sig,
+            vec![n_sig, n_sw],
+            "loops",
+            vec![],
+            vec![g.bound_slot(g_in[0]), g.bound_slot(u_in[0])],
+            vec![g.bound_slot(sw[0])],
+            1.0,
+        );
+        with_bad.push(partition_milp::FusedRegionCandidate {
+            id: 101,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: vec![n_mul],
+            dead_views: vec![],
+            saved_seconds: 10.0,
+            atomic_group: None,
+            external_operands: Some(vec![x[0], sc[0]]),
+            replacement: Some(bad_rep),
+        });
+        let safe = rewrite_graph_with_tile_loops(&g, facts, &opts, None, &with_bad, |_| true);
+        assert_eq!(safe.selected_tile_loops, vec![7]);
+        assert!(safe.plan.replacements.iter().any(|r| r.composite_name == "rime.swiglu"));
     }
 }

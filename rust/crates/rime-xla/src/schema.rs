@@ -850,6 +850,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
 const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     opt_bool("score_tape", false),
     opt_bool("query_tape", false),
+    opt_bool("tapes_only", false),
     req_str("decay", DECAY_NAMES),
     opt_bool("delta_rule", true),
     opt_bool("has_write_gate", false),
@@ -1736,15 +1737,15 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         operands: &[
             req_slot("q"),
             req_slot("k"),
-            req_slot("v_new"),
-            req_slot("h_chunks"),
+            opt_slot("v_new", "!tapes_only"),
+            opt_slot("h_chunks", "!tapes_only"),
             opt_slot("beta", "has_write_gate"),
             opt_slot("decay", "decay != none"),
             opt_slot("own", "has_own"),
             opt_slot("chunks", "has_chunks"),
         ],
         results: &[
-            req_slot("out"),
+            opt_slot("out", "!tapes_only"),
             opt_slot("scores", "score_tape"),
             opt_slot("qg", "query_tape"),
         ],
