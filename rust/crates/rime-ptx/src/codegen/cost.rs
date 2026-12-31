@@ -4218,12 +4218,13 @@ fn gemm_launch_geometry_slices(
         req, plan, facts, (reads, read_hooks), (b_kn, residual_slices), drain, [programs, resident],
     )?;
     // On Hopper dense `Whole` TMA launches at `resident == 1`, `hopper_epilogue_tma_box_expanded`
-    // (`epilogue.rs:848-861`) expands epilogue staging beyond one legal bank (`ep.base_offset +
-    // warpgroups * ep.sub_bytes`). When both the one-bank baseline and `plan.smem_bytes` (including
-    // `reserved_smem_per_cta`) land in the exact same hardware SMEM carveout
-    // (`sm_allocated_smem_bytes`), the extra buffers cost zero occupancy and zero L1 SRAM — score
-    // the one-bank baseline as `shared_bytes_cta` while keeping exact `plan.smem_bytes` whenever
-    // extra buffers step up the carveout or belong to `drain.is_pair()` (`Launch::Sums` scratch).
+    // (`epilogue.rs:848-861`) expands multi-subtile (`ep.subtiles > 1`) epilogue staging beyond
+    // smaller legal buffer counts `b < ep.bufs`. When a smaller legal buffer count `b ∈ 1..ep.bufs`
+    // and `plan.smem_bytes` (each plus `reserved_smem_per_cta`) land in the exact same hardware
+    // SMEM carveout (`sm_allocated_smem_bytes`), those extra buffers cost zero occupancy and zero
+    // L1 SRAM — score the smallest same-carveout buffer baseline as `shared_bytes_cta`, while
+    // retaining exact `plan.smem_bytes` for `ep.subtiles == 1`, cross-carveout expansion, and
+    // `drain.is_pair()` (`Launch::Sums` scratch).
     let feature_smem = if !drain.is_pair()
         && req.kind.is_dense()
         && resident == 1
@@ -4231,26 +4232,27 @@ fn gemm_launch_geometry_slices(
         && (plan.uses_tma || plan.b_uses_tma)
         && let Some(ep) =
             crate::codegen::gemm::persistent::hopper_smem_epilogue(*req, *plan, plan.exec_family())
+        && ep.subtiles > 1
         && let Some(unified_sram) = sm_unified_sram_bytes(facts.target_sm)
     {
-        let one_bank_smem =
-            ep.base_offset.saturating_add(plan.warpgroups.saturating_mul(ep.sub_bytes));
         let reserved = u64::from(facts.reserved_smem_per_cta);
-        if one_bank_smem < plan.smem_bytes
-            && sm_allocated_smem_bytes(
-                facts.target_sm,
-                u64::from(one_bank_smem).saturating_add(reserved),
-                unified_sram,
-            ) == sm_allocated_smem_bytes(
-                facts.target_sm,
-                u64::from(plan.smem_bytes).saturating_add(reserved),
-                unified_sram,
-            )
-        {
-            one_bank_smem
-        } else {
-            plan.smem_bytes
-        }
+        let full_alloc = sm_allocated_smem_bytes(
+            facts.target_sm,
+            u64::from(plan.smem_bytes).saturating_add(reserved),
+            unified_sram,
+        );
+        let bank_bytes = plan.warpgroups.saturating_mul(ep.sub_bytes);
+        (1..ep.bufs)
+            .map(|b| ep.base_offset.saturating_add(bank_bytes.saturating_mul(b)))
+            .find(|&smem| {
+                smem < plan.smem_bytes
+                    && sm_allocated_smem_bytes(
+                        facts.target_sm,
+                        u64::from(smem).saturating_add(reserved),
+                        unified_sram,
+                    ) == full_alloc
+            })
+            .unwrap_or(plan.smem_bytes)
     } else {
         plan.smem_bytes
     };
@@ -18936,6 +18938,22 @@ mod tests {
             capture_whole_smem(&req_192, &p192),
             Some(u64::from(p192.smem_bytes)),
             "128x192x64 st=4 stepping up hardware carveout (196->228 KiB) must retain exact smem_bytes",
+        );
+        // On 1-wave H100 `1024x2048x512 nk`, `256x160 st=5` (104 CTAs; b=2 already in 228 KiB
+        // carveout, expanded to b=5 inside 228 KiB) must retain its lead over 64-CTA `256x256`.
+        let req_1k_nk = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: true,
+            ..request(1024, 2048, 512)
+        };
+        let (_, p_1k_nk, _) = cheapest_gemm_request_for_layout(
+            req_1k_nk, &h100, (false, 1), GemmReads::NONE, |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            (p_1k_nk.tile_m, p_1k_nk.tile_n, p_1k_nk.stages),
+            (256, 160, 5),
+            "H100 1024x2048x512 nk must retain 104-CTA 256x160 st=5 over 64-CTA 256x256: {p_1k_nk:?}",
         );
     }
 }

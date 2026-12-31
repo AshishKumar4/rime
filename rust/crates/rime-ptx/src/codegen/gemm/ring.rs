@@ -7818,10 +7818,12 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("fence.proxy.async.shared::cta;".into());
 
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+        let mut aux_cold_mask = Vec::new();
         if is_block_scaled_in {
             debug_assert!(uses_tma, "block-scaled TGMM requires TMA");
             emit_tgmm_smem_mask_k_bounds(
                 &mut body,
+                Some(&mut aux_cold_mask),
                 req.dtype,
                 plan.swizzle,
                 tile_k,
@@ -7900,6 +7902,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("L_AUX_NEXT:".into());
         body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
         body.push("bra L_AUX_TILE;".into());
+        body.extend(aux_cold_mask);
     }
     }
 

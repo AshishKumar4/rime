@@ -959,6 +959,7 @@ pub fn derive_gemm_plan_for_destination(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body: &mut Vec<String>,
+    mut cold_body: Option<&mut Vec<String>>,
     dtype: MmaDType,
     swizzle: SwizzleMode,
     tile_k: u32,
@@ -982,7 +983,20 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push(format!("add.u32 %r_tmp, {t_reg}, {tile_k};"));
     body.push(format!("setp.gt.u32 %p_r_in, %r_tmp, {gend_reg};"));
     body.push("or.pred %p_k_in, %p_k_in, %p_r_in;".into());
-    body.push(format!("@!%p_k_in bra L_KMASK_DONE_{tag};"));
+    let outlined = cold_body.is_some();
+    if outlined {
+        body.push(format!("@%p_k_in bra L_KMASK_COLD_{tag};"));
+        body.push(format!("L_KMASK_DONE_{tag}:"));
+    } else {
+        body.push(format!("@!%p_k_in bra L_KMASK_DONE_{tag};"));
+    }
+    let out: &mut Vec<String> = match cold_body.as_deref_mut() {
+        Some(cold) => {
+            cold.push(format!("L_KMASK_COLD_{tag}:"));
+            cold
+        }
+        None => body,
+    };
 
     let emit_masked_dst_addr = |body: &mut Vec<String>, rows: u32, base_off: u32, pow2_atom: bool| {
         if atom_bytes < row_bytes {
@@ -1024,111 +1038,116 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
         && atom_bytes.is_power_of_two();
     if vec_ok {
         let align_mask: u32 = if is_fp4 { 31 } else { 15 };
-        body.push(format!("or.b32 %r_tmp, {t_reg}, {gstart_reg};"));
-        body.push(format!("or.b32 %r_tmp, %r_tmp, {gend_reg};"));
-        body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
-        body.push("setp.ne.u32 %p_v, %r_tmp, 0;".into());
-        body.push(format!("@%p_v bra L_KM_SCALAR_{tag};"));
+        out.push(format!("or.b32 %r_tmp, {t_reg}, {gstart_reg};"));
+        out.push(format!("or.b32 %r_tmp, %r_tmp, {gend_reg};"));
+        out.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
+        out.push("setp.ne.u32 %p_v, %r_tmp, 0;".into());
+        out.push(format!("@%p_v bra L_KM_SCALAR_{tag};"));
         let cpr = row_bytes / 16;
         let cpr_sh = cpr.trailing_zeros();
         let cpr_mk = cpr - 1;
-        body.push("mov.u32 %r_val, 0;".into());
         for &(pfx, rows, base_off) in planes {
             let total_chunks = rows * cpr;
-            body.push("mov.u32 %r_el, %r_tid;".into());
-            body.push(format!("L_KMV_{tag}_{pfx}:"));
-            body.push(".pragma \"nounroll\";".into());
-            body.push(format!("setp.ge.u32 %p_v, %r_el, {total_chunks};"));
-            body.push(format!("@%p_v bra L_KMVE_{tag}_{pfx};"));
-            body.push(format!("shr.u32 %r_lr, %r_el, {cpr_sh};"));
-            body.push(format!("and.b32 %r_lc, %r_el, {cpr_mk};"));
-            body.push("shl.b32 %r_lc, %r_lc, 4;".into());
+            out.push("mov.u32 %r_el, %r_tid;".into());
+            out.push(format!("L_KMV_{tag}_{pfx}:"));
+            out.push(".pragma \"nounroll\";".into());
+            out.push(format!("setp.ge.u32 %p_v, %r_el, {total_chunks};"));
+            out.push(format!("@%p_v bra L_KMVE_{tag}_{pfx};"));
+            out.push(format!("shr.u32 %r_lr, %r_el, {cpr_sh};"));
+            out.push(format!("and.b32 %r_lc, %r_el, {cpr_mk};"));
+            out.push("shl.b32 %r_lc, %r_lc, 4;".into());
             if is_fp4 {
-                body.push("shl.b32 %r_gt, %r_lc, 1;".into());
-                body.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
+                out.push("shl.b32 %r_gt, %r_lc, 1;".into());
+                out.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
             } else {
-                body.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
+                out.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
             }
-            body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
-            body.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
-            body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            body.push(format!("@%p_r_in bra L_KMVN_{tag}_{pfx};"));
-            emit_masked_dst_addr(body, rows, base_off, true);
-            body.push("st.shared.v4.u32 [%r_dst], {%r_val, %r_val, %r_val, %r_val};".into());
-            body.push(format!("L_KMVN_{tag}_{pfx}:"));
-            body.push(format!("add.u32 %r_el, %r_el, {threads};"));
-            body.push(format!("bra L_KMV_{tag}_{pfx};"));
-            body.push(format!("L_KMVE_{tag}_{pfx}:"));
+            out.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            out.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
+            out.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            out.push(format!("@%p_r_in bra L_KMVN_{tag}_{pfx};"));
+            emit_masked_dst_addr(out, rows, base_off, true);
+            // Pair two 8B immediate-zero stores instead of `st.shared.v4.u32` so the cold boundary
+            // loop avoids pinning a 4-register aligned GPR quad inside tight 64-reg kernels.
+            out.push("st.shared.u64 [%r_dst], 0;".into());
+            out.push("st.shared.u64 [%r_dst + 8], 0;".into());
+            out.push(format!("L_KMVN_{tag}_{pfx}:"));
+            out.push(format!("add.u32 %r_el, %r_el, {threads};"));
+            out.push(format!("bra L_KMV_{tag}_{pfx};"));
+            out.push(format!("L_KMVE_{tag}_{pfx}:"));
         }
-        body.push(format!("bra L_KM_SYNC_{tag};"));
-        body.push(format!("L_KM_SCALAR_{tag}:"));
+        out.push(format!("bra L_KM_SYNC_{tag};"));
+        out.push(format!("L_KM_SCALAR_{tag}:"));
     }
 
     for &(pfx, rows, base_off) in planes {
         let total_bytes = rows * row_bytes;
-        body.push("mov.u32 %r_el, %r_tid;".into());
-        body.push(format!("L_KM_{tag}_{pfx}:"));
-        body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
-        body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
-        body.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));
-        body.push(format!("rem.u32 %r_lc, %r_el, {row_bytes};"));
+        out.push("mov.u32 %r_el, %r_tid;".into());
+        out.push(format!("L_KM_{tag}_{pfx}:"));
+        out.push(".pragma \"nounroll\";".into());
+        out.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
+        out.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
+        out.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));
+        out.push(format!("rem.u32 %r_lc, %r_el, {row_bytes};"));
         if is_fp4 {
-            body.push("shl.b32 %r_gt, %r_lc, 1;".into());
-            body.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
+            out.push("shl.b32 %r_gt, %r_lc, 1;".into());
+            out.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
             // `even_ok` in `%p_r_in`, `odd_ok` in `%p_k_in`.
-            body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
-            body.push(format!("setp.lt.u32 %p_v, %r_gt, {gend_reg};"));
-            body.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
-            body.push("add.u32 %r_tmp, %r_gt, 1;".into());
-            body.push(format!("setp.ge.u32 %p_k_in, %r_tmp, {gstart_reg};"));
-            body.push(format!("setp.lt.u32 %p_v, %r_tmp, {gend_reg};"));
-            body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
-            body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
-            body.push(format!("@%p_v bra L_KMN_{tag}_{pfx};"));
+            out.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            out.push(format!("setp.lt.u32 %p_v, %r_gt, {gend_reg};"));
+            out.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
+            out.push("add.u32 %r_tmp, %r_gt, 1;".into());
+            out.push(format!("setp.ge.u32 %p_k_in, %r_tmp, {gstart_reg};"));
+            out.push(format!("setp.lt.u32 %p_v, %r_tmp, {gend_reg};"));
+            out.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
+            out.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
+            out.push(format!("@%p_v bra L_KMN_{tag}_{pfx};"));
         } else {
-            body.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
-            body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
-            body.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
-            body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
+            out.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
+            out.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            out.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
+            out.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            out.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
         }
 
-        emit_masked_dst_addr(body, rows, base_off, false);
+        emit_masked_dst_addr(out, rows, base_off, false);
 
         if is_fp4 {
-            body.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
-            body.push("mov.u32 %r_val, 0;".into());
-            body.push(format!("@!%p_v bra L_KMS_{tag}_{pfx};"));
-            body.push("ld.shared.u8 %r_val, [%r_dst];".into());
-            body.push("selp.u32 %r_tmp, 0x0F, 0xF0, %p_r_in;".into());
-            body.push("and.b32 %r_val, %r_val, %r_tmp;".into());
-            body.push(format!("L_KMS_{tag}_{pfx}:"));
-            body.push("st.shared.u8 [%r_dst], %r_val;".into());
+            out.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
+            out.push("mov.u32 %r_val, 0;".into());
+            out.push(format!("@!%p_v bra L_KMS_{tag}_{pfx};"));
+            out.push("ld.shared.u8 %r_val, [%r_dst];".into());
+            out.push("selp.u32 %r_tmp, 0x0F, 0xF0, %p_r_in;".into());
+            out.push("and.b32 %r_val, %r_val, %r_tmp;".into());
+            out.push(format!("L_KMS_{tag}_{pfx}:"));
+            out.push("st.shared.u8 [%r_dst], %r_val;".into());
         } else {
-            body.push("mov.u32 %r_val, 0;".into());
-            body.push("st.shared.u8 [%r_dst], %r_val;".into());
+            out.push("st.shared.u8 [%r_dst], 0;".into());
         }
-        body.push(format!("L_KMN_{tag}_{pfx}:"));
-        body.push(format!("add.u32 %r_el, %r_el, {threads};"));
-        body.push(format!("bra L_KM_{tag}_{pfx};"));
-        body.push(format!("L_KME_{tag}_{pfx}:"));
+        out.push(format!("L_KMN_{tag}_{pfx}:"));
+        out.push(format!("add.u32 %r_el, %r_el, {threads};"));
+        out.push(format!("bra L_KM_{tag}_{pfx};"));
+        out.push(format!("L_KME_{tag}_{pfx}:"));
     }
 
     if vec_ok {
-        body.push(format!("L_KM_SYNC_{tag}:"));
+        out.push(format!("L_KM_SYNC_{tag}:"));
     }
 
     if emit_sync {
-        body.push("fence.proxy.async.shared::cta;".into());
+        out.push("fence.proxy.async.shared::cta;".into());
         if cta_group == 2 {
-            body.push("barrier.cluster.arrive.release.aligned;".into());
-            body.push("barrier.cluster.wait.acquire.aligned;".into());
+            out.push("barrier.cluster.arrive.release.aligned;".into());
+            out.push("barrier.cluster.wait.acquire.aligned;".into());
         } else {
-            body.push("bar.sync 0;".into());
+            out.push("bar.sync 0;".into());
         }
     }
-    body.push(format!("L_KMASK_DONE_{tag}:"));
+    if outlined {
+        out.push(format!("bra L_KMASK_DONE_{tag};"));
+    } else {
+        out.push(format!("L_KMASK_DONE_{tag}:"));
+    }
 }
 
 /// Cluster delivery mode for TMA bulk tensor loads (`cp.async.bulk.tensor`).
