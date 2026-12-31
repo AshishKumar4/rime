@@ -5101,58 +5101,70 @@ mod tests {
 
     #[test]
     fn rewrite_graph_with_highs_oracle_resolves_competing_cross_template_fusions() {
-        // Real competing cross-template graph:
-        //   `rime.row_norm_fwd(X: [4096, 1024] bf16, W: [1024] bf16) -> F32` ->
-        //   `Convert(f32 -> bf16)` -> `Op::Dot(B: [1024, 1024] bf16)`.
-        // Competing passes ALL propose valid fusions overlapping on the norm/convert/dot chain:
-        //   - `row_hook_fusion` proposes fusing `Convert` into `row_norm_fwd` epilogue,
-        //   - `product_fusion` proposes fusing `Convert` into `rime.gemm` prologue_a,
-        //   - `rms_split_fusion` proposes atomic split `{row_norm_fwd(emit_msq=true), rime.gemm(prologue_a=rms_inv)}`
-        //     eliminating the entire `[4096, 1024]` intermediate DRAM write+read!
-        // Both `HighsOracle` and the exact B&B fallback (`oracle = None`) must pick the globally
-        // optimal split-norm + GEMM prologue composition identically.
-        let facts = NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm103a).expect("b300 facts");
-        let mut g = Graph::default();
-        let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
-        let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1024])]);
-        let (_, b) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
-        let norm_attrs = vec![
-            ("kind".into(), AttrVal::Str("rmsnorm".into())),
-            ("has_weight".into(), AttrVal::Bool(true)),
-            ("eps".into(), AttrVal::F64(1e-6)),
-        ];
-        let (_, norm) = g.push_node(
-            Op::Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs: norm_attrs },
-            vec![x[0], w[0]],
-            vec![Shape::new(Dtype::F32, [4096, 1024]), Shape::new(Dtype::F32, [4096])],
-        );
-        let (_, cvt_bf16) = g.push_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
-        let (_, dot) = g.push_node(
-            Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-            vec![cvt_bf16[0], b[0]],
-            vec![Shape::new(Dtype::Bf16, [4096, 1024])],
-        );
-        g.outputs = vec![dot[0]];
-
-        let opts = RewriteOptions { use_cost_gate: true, ..RewriteOptions::default() };
+        // On B300 a single N tile replays the normalization once. A wide projection
+        // replays it across consumers. Price admission and region selection are distinct.
+        let facts = sm103_facts();
         let highs = rime_highs::HighsOracle::global();
-        let plan_highs = rewrite_graph_with_oracle(&g, facts, &opts, Some(highs), |_| true);
-        let plan_bnb = rewrite_graph_with_oracle(&g, facts, &opts, None, |_| true);
-        assert_eq!(plan_highs.replacements.len(), plan_bnb.replacements.len());
-        assert!(
-            plan_highs.replacements.iter().any(|r| {
-                r.composite_name == "rime.row_norm_fwd"
-                    && r.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true))
-            }),
-            "MILP must select atomic stats-only RMSNorm split over local convert-only fusion"
-        );
-        assert!(
-            plan_highs.replacements.iter().any(|r| {
-                r.composite_name == "rime.gemm"
-                    && r.attrs.iter().any(|(k, _)| k == "prologue_a")
-            }),
-            "MILP must pair stats-only RMSNorm with prologued rime.gemm"
-        );
+        for (rows, n) in [(18_944, 128), (4_096, 1_024)] {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [rows, 1024])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1024])]);
+            let (_, b) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1024, n])]);
+            let norm_attrs = vec![
+                ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                ("has_weight".into(), AttrVal::Bool(true)),
+                ("eps".into(), AttrVal::F64(1e-6)),
+            ];
+            let (_, norm) = g.push_node(
+                Op::Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs: norm_attrs },
+                vec![x[0], w[0]],
+                vec![Shape::new(Dtype::F32, [rows, 1024]), Shape::new(Dtype::F32, [rows])],
+            );
+            let (_, cvt_bf16) = g.push_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::Bf16, [rows, 1024])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![cvt_bf16[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [rows, n])],
+            );
+            g.outputs = vec![dot[0]];
+
+            let ungated = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+            let index = GraphIndex::build(&g);
+            let split = rms_split_fusion::split_row_norms(
+                &g, &index, facts, &ungated, &|_| true, &|_, _, _| true, &mut HashSet::new(),
+            );
+            assert_eq!(split.len(), 2, "missing structural split for {rows}x{n}");
+            let saving = split.iter().map(|r| r.estimated_saved_seconds).sum::<f64>();
+            assert!(saving.is_finite());
+            assert_eq!(saving > 0.0, n == 128, "unexpected split saving for {rows}x{n}: {saving}");
+            for use_cost_gate in [true, false] {
+                let opts = RewriteOptions { use_cost_gate, ..RewriteOptions::default() };
+                let external = rewrite_graph_with_oracle(&g, facts, &opts, Some(highs), |_| true);
+                let exact = rewrite_graph_with_oracle(&g, facts, &opts, None, |_| true);
+                let keys = |p: &RewritePlan| p.replacements.iter().map(rep_state_key).collect::<HashSet<_>>();
+                assert_eq!(external.replacements.len(), exact.replacements.len());
+                assert!(keys(&external) == keys(&exact), "different bindings for {rows}x{n}");
+                let stats = external.replacements.iter().find(|r| {
+                    r.composite_name == "rime.row_norm_fwd"
+                        && r.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true))
+                });
+                let prologue = external.replacements.iter().find(|r| {
+                    r.composite_name == "rime.gemm"
+                        && r.attrs.iter().any(|(k, _)| k == "prologue_a")
+                        && r.operands.iter().any(|s| s.value == Some(norm[1]))
+                });
+                assert_eq!(stats.is_some(), prologue.is_some(), "partial atomic split");
+                assert_eq!(
+                    stats.is_some(), !use_cost_gate || saving > 0.0,
+                    "{rows}x{n}, gate={use_cost_gate}, saving={saving}: {external:?}",
+                );
+                if let Some(gemm) = prologue {
+                    assert_eq!(gemm.results[0].value, Some(dot[0]));
+                    assert!(gemm.operands.iter().any(|s| s.value == Some(x[0])));
+                    assert!(!gemm.operands.iter().any(|s| s.value == Some(cvt_bf16[0])));
+                }
+            }
+        }
     }
 
     #[test]
