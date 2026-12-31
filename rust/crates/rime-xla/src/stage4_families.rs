@@ -6832,7 +6832,7 @@ mod tests {
                 has_inplace_accumulator: false,
             };
             let PlanOutcome::Accepted(plan) = plan_region(&req).expect("plan") else {
-                panic!("declined {dir}");
+                panic!("declined {dir}: {:?}", plan_region(&req));
             };
             let decoded = Stage4FamilyPlan::decode(&plan.backend_config).unwrap();
             let with_layout = |v: Vec<TensorDesc>| {
@@ -7034,7 +7034,6 @@ mod tests {
             tensor(Dtype::F32, &[bl, hql, sl], false),
             tensor(Dtype::F32, &[bl, hql, sl], false),
             tensor(Dtype::F32, &[bl, hql, sl], false),
-            tensor(Dtype::F32, &[bl, sl, hql, d], false),
         ]);
         qsa_long_bwd_ops.extend_from_slice(&qsa_long_spans);
         qsa_long_bwd_ops.extend([

@@ -8426,7 +8426,6 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         extra_u64s.extend(["%rd_bt_wstride", "%rd_bt_ptr"]);
     }
     let mut reg_decls = surface::surface_registers(spec, &["0"]);
-    reg_decls.extend(rope_pullback_registers(spec));
     reg_decls.extend(tma_atom_loop_registers());
     reg_decls.extend(surface::causal_grid_remap_registers(causal_remap));
     reg_decls.extend([
