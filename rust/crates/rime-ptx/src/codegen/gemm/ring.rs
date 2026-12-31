@@ -48,8 +48,8 @@ use crate::codegen::gemm::persistent::{
     emit_tma_2d_atoms_stage4, tma_up,
 };
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
-    blackwell_epilogue_smem_box, blackwell_gmm_a_gather4, blackwell_gmm_uses_prefix,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest,
+    GemmScaleMode, blackwell_epilogue_smem_box, blackwell_gmm_a_gather4, blackwell_gmm_uses_prefix,
     blackwell_swapped_ab_epilogue_box, blackwell_swapped_ab_tmem_turn_stride,
     block_scale_sf_slots, block_scale_smem_bytes_per_stage, gemm_stage_trailer_bytes,
     is_blackwell_dense_swapped_ab, tgmm_gathers,
@@ -63,7 +63,7 @@ use crate::codegen::ir::{
     core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_smem_desc,
     encode_tcgen05_smem_desc_abs, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::sync_check::{
     AUX_STAGERS, CONSUMERS, Consumed, OwnedArrival, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide,
 };
