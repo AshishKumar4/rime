@@ -6502,6 +6502,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                  step_exponents: true,
                  ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 256, 64, false)
              })),
+            ("rec_s4_chunk_fwd_o_tapes_only_kda",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 score_tape: true,
+                 query_tape: true,
+                 tapes_only: true,
+                 req: RecurrencePlanRequest { decay: DecayKind::PerKeyDim, key_dim: 128, value_dim: 128, ..tabled(ChunkOutput, false).req },
+                 ..tabled(ChunkOutput, false)
+             })),
+            ("rec_s4_chunk_fwd_o_tapes_only_per_head",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 score_tape: true,
+                 tapes_only: true,
+                 ..tabled(ChunkOutput, false)
+             })),
             ("rec_s4_chunk_bwd_wy_key_whole_gated_se",
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
                  gated: true,

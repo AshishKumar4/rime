@@ -3618,6 +3618,7 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     score_tape: bool = False,
     key_tape: bool = False,
     query_tape: bool = False,
+    tapes_only: bool = False,
     step_decay: bool = False,
     whole: bool = False,
     step_exponents: bool = False,
