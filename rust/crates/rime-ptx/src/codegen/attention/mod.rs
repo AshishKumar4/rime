@@ -11694,10 +11694,12 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
             "bar.sync 0;".into(),
             "setp.ne.u32 %p_kdone, %r_zero, 0;".into(),
             "bra L_FA2_LOOP;".into(),
-            "L_FA2_EPILOGUE:".into(),
         ]);
     }
-    body.push("add.u32 %r_q_tok1, %r_q_tok, 8;".into());
+    body.extend([
+        "L_FA2_EPILOGUE:".into(),
+        "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
+    ]);
     if two_frag {
         body.extend([
             "add.u32 %r_q_tok2, %r_q_tok, 16;".into(),
