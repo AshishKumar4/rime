@@ -4143,11 +4143,19 @@ fn product_price_slices<E>(
             // Ordered partial-plane split-K: each split writes its disjoint `[M, N]` FP32 plane
             // with plain non-atomic stores (zero memset, zero atomic reductions), and the finish
             // launch reduces all `S` planes in fixed ascending order before running the epilogue.
-            // Partial planes stay L2-resident between Sums and Finish only to the extent L2
-            // capacity remains after streaming Sums' A/B operands through L2.
+            // Partial planes stay L2-resident between Sums and Finish to the extent L2 capacity
+            // survives operand streaming from later waves (`waves > 1`); in a 1-wave Sums launch
+            // every CTA writes its epilogue after all A/B reads finish, so only `updates > l2_cap`
+            // spills to HBM.
             let l2_cap = spec.l2_bytes.map_or(0.0, |b| b as f64);
             let operands = (work.device_bytes - scratch).max(0.0);
-            let avail_l2 = (l2_cap - operands).max(0.0);
+            let full_slots = i64::from(facts.multiprocessors.max(1)) * geometry.1.max(1);
+            let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1)
+                .filter(|&s| s > 0)
+                .map_or(full_slots, |s| s.min(full_slots));
+            let waves = ((geometry.0 as f64) / (wave_slots as f64)).max(1.0);
+            let post_write_operands = operands * (1.0 - 1.0 / waves);
+            let avail_l2 = (l2_cap - post_write_operands).max(0.0);
             let spill_frac = if avail_l2 > 0.0 {
                 (1.0 - avail_l2 / updates.max(1.0)).clamp(0.0, 1.0)
             } else {

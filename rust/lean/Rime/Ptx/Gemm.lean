@@ -12541,7 +12541,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
     apply Bool.eq_false_iff.mpr
     intro ht
     exact hnt (htake.mp ht)
-  refine ⟨?_, hswab, rfl, rfl⟩
+  refine ⟨?_, hswab⟩
   unfold GemmPlanOk; dsimp only
   exact ⟨rfl, by omega, (fun h => absurd hswab h.2.2.2.2), (fun h => absurd h.2 hnot_wo),
     htn_bounds.1, htk_s, hst1, (fun _ => hst32),
@@ -12741,7 +12741,7 @@ private theorem gemm_try_double_ctas_spec
         simp only [try_branch_ok, bind_ok]
         dsimp only at htm_r
         obtain ⟨ht1_12, hc1_max, hc1_512, hc1_32, h1_eq, _⟩ := htm_r
-        exact (WP.spec_ok _).mpr ⟨hdc1, hc1_max, hc1_512, ht1_12, hc1_32, fun _ => h1_eq rfl⟩
+        exact (WP.spec_ok _).mpr ⟨hdc1, hc1_max, hc1_512, ht1_12, hc1_32, fun _ => h1_eq⟩
     · simp only [hle, ↓reduceIte, WP.spec_ok]
       refine ⟨hdc1, hcmax, hc512, hturns, hc32, fun hnt => False.elim (hnt ?_)⟩
       right; right; right; refine ⟨rfl, ?_⟩
