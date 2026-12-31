@@ -1889,6 +1889,28 @@ pub(crate) fn emit_resolve_tile_row(
     lr_reg: &str,
     base: Option<&str>,
 ) -> Option<String> {
+    emit_resolve_tile_row_inner(body, row_src, lr_reg, base, false)
+}
+
+/// Resolves a tile row for an operand read program (`staging::emit_read_fragment`): when
+/// `routed_rows` is true on `TileRowSource::Gathered`, validates `gather[slot] < m_src` into
+/// `%p_r_in` and returns the routed `slot` (`[0, M_out)`) in `lr_reg` instead of `gather[slot]`.
+pub(crate) fn emit_resolve_tile_row_for_read(
+    body: &mut Vec<String>,
+    row_src: TileRowSource<'_>,
+    lr_reg: &str,
+    routed_rows: bool,
+) {
+    let _ = emit_resolve_tile_row_inner(body, row_src, lr_reg, None, routed_rows);
+}
+
+fn emit_resolve_tile_row_inner(
+    body: &mut Vec<String>,
+    row_src: TileRowSource<'_>,
+    lr_reg: &str,
+    base: Option<&str>,
+    routed_rows: bool,
+) -> Option<String> {
     match row_src {
         TileRowSource::Direct { base_row, row_lim } => {
             body.push(format!("add.u32 {lr_reg}, {base_row}, {lr_reg};"));
@@ -1916,9 +1938,11 @@ pub(crate) fn emit_resolve_tile_row(
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
             body.push(format!("setp.lt.u32 %p_k_in, %r_src_row, {m_src};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            body.push(format!("selp.u32 {lr_reg}, %r_src_row, 0, %p_r_in;"));
+            let resolved = if routed_rows && base.is_none() { lr_reg } else { "%r_src_row" };
+            body.push(format!("selp.u32 {lr_reg}, {resolved}, 0, %p_r_in;"));
         }
         TileRowSource::GatheredCached { smem_base, smem_off } => {
+            debug_assert!(!routed_rows, "GatheredCached does not carry routed slot indices");
             body.push(format!("shl.b32 %r_src_row, {lr_reg}, 2;"));
             body.push(format!("add.u32 %r_src_row, %r_src_row, {smem_base};"));
             body.push(format!("ld.shared.u32 %r_src_row, [%r_src_row + {smem_off}];"));
@@ -3250,15 +3274,37 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
 pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    (m_atoms, n_atoms, k_subtiles, dbl_a): (u32, u32, u32, bool),
-    mut load_a: FLoadA,
-    mut load_b_x4: FLoadB,
+    dims: (u32, u32, u32, bool),
+    load_a: FLoadA,
+    load_b_x4: FLoadB,
 ) where
     FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
     FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 4]),
 {
+    emit_mma_sync_dbl_k_subtiles_x4_with_step(body, dtype, dims, load_a, load_b_x4, |_, _| {});
+}
+
+/// Like [`emit_mma_sync_dbl_k_subtiles_x4`], invoking `on_step(body, step)` for every
+/// `step in 0..(k_subtiles * (n_atoms / 2))`: `step = 0` runs after the first A `ldmatrix` and
+/// before the first B `ldmatrix` (so zero B words of the current stage are consumed when the first
+/// interleaved `cp.async.cg` opens its batch), and `step = ks * n_pairs + p + 1` runs after each
+/// HMMA pair except the final one so every `cp.async.cg` is followed by Tensor Core compute before
+/// `cp.async.commit_group`.
+pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4_with_step<FLoadA, FLoadB, FStep>(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (m_atoms, n_atoms, k_subtiles, dbl_a): (u32, u32, u32, bool),
+    mut load_a: FLoadA,
+    mut load_b_x4: FLoadB,
+    mut on_step: FStep,
+) where
+    FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
+    FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 4]),
+    FStep: FnMut(&mut Vec<String>, u32),
+{
     debug_assert!(n_atoms >= 2 && n_atoms.is_multiple_of(2));
     let n_pairs = n_atoms / 2;
+    let total_steps = k_subtiles * n_pairs;
     if dbl_a {
         for mi in 0..m_atoms {
             load_a(body, 0, mi, mi);
@@ -3270,6 +3316,9 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
             for mi in 0..m_atoms {
                 load_a(body, ks, mi, mi);
             }
+        }
+        if ks == 0 {
+            on_step(body, 0);
         }
         load_b_x4(body, ks, 0, mma_sync_fb_quad(0));
         for p in 0..n_pairs {
@@ -3289,6 +3338,10 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
             }
             for mi in 0..m_atoms {
                 emit_mma_sync_quad(body, dtype, "%f", (mi * n_atoms + ni1) * 4, a_base + mi, [fb[1], fb[3]], false);
+            }
+            let next_step = ks * n_pairs + p + 1;
+            if next_step < total_steps {
+                on_step(body, next_step);
             }
         }
     }

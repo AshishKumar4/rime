@@ -2349,19 +2349,21 @@ fn try_fuse_matmul_inner(
         if (options.use_cost_gate || has_synthetic_a)
             && (ca.is_some() || cb.is_some() || ce.is_some() || b_tr_node.is_some())
         {
-            let Some(unfused_extra_s) = score_hooked_unfused_extra_seconds(
-                graph,
-                index,
-                target,
-                options,
-                has_synthetic_a,
-                mm.out_val,
-                ce,
-                [(true, ca, mm.a_val), (false, cb, mm.b_val)],
-                b_tr_node,
-                &keep,
-                &replaced_set,
-            ) else {
+            let Some((unfused_extra_s, epilogue_eliminated_launch)) =
+                score_hooked_unfused_extra_seconds(
+                    graph,
+                    index,
+                    target,
+                    options,
+                    has_synthetic_a,
+                    mm.out_val,
+                    ce,
+                    [(true, ca, mm.a_val), (false, cb, mm.b_val)],
+                    b_tr_node,
+                    &keep,
+                    &replaced_set,
+                )
+            else {
                 continue;
             };
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
@@ -2380,7 +2382,14 @@ fn try_fuse_matmul_inner(
                     GemmEpilogueScales::default(),
                 )
                 .ok()??;
-                Some(delta - unfused_extra_s)
+                let extra_s = unfused_extra_s
+                    + pair_finish_launch_clock_align(
+                        target,
+                        bare_mode,
+                        fused_mode,
+                        epilogue_eliminated_launch,
+                    );
+                Some(delta - extra_s)
             });
             match quoted {
                 Some(delta_s) => {
@@ -2987,6 +2996,25 @@ fn push_product_hook_attrs(
 /// Computes the net standalone time (launch + boundary DRAM minus severed side penalties) saved
 /// by absorbing prologues, epilogue, and optional B transpose. Returns `None` when no materialized
 /// work is absorbed or a kept shared prologue would strictly increase read traffic.
+/// When epilogue fusion promotes an unpaired split-K product into a `SplitPair`, `cost.rs`
+/// bills the new finish launch at `extra_kernel_launch_seconds` while
+/// `score_hooked_unfused_extra_seconds` credited the replaced standalone epilogue launch at
+/// `kernel_launch_seconds`. Align that single replaced epilogue launch onto `cost.rs`'s clock.
+fn pair_finish_launch_clock_align(
+    target: NvidiaTargetFacts,
+    bare_mode: PairMode,
+    fused_mode: PairMode,
+    epilogue_eliminated_launch: bool,
+) -> f64 {
+    if epilogue_eliminated_launch && fused_mode.is_pair() && !bare_mode.is_pair() {
+        let pair_launch = rime_ptx::codegen::cost::extra_kernel_launch_seconds(target);
+        let fusion_launch = crate::kernel_launch_seconds(target);
+        pair_launch - fusion_launch
+    } else {
+        0.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_hooked_unfused_extra_seconds(
     graph: &Graph,
@@ -3000,13 +3028,14 @@ fn score_hooked_unfused_extra_seconds(
     b_tr_node: Option<(NodeId, u64)>,
     keep: &HashSet<NodeId>,
     replaced_set: &HashSet<NodeId>,
-) -> Option<f64> {
+) -> Option<(f64, bool)> {
     let ce_materialized = ce.is_some_and(|e| {
         e.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op))
     });
     let mut boundary_saved_bytes = 0u64;
     let mut severed_bytes = 0u64;
     let mut net_eliminated_kernels: f64 = 0.0;
+    let mut epilogue_eliminated_launch = false;
     let mut seen_severed: HashSet<ValueId> = HashSet::new();
     let mut only_region_memo: HashMap<ValueId, bool> = HashMap::new();
     if let Some(e) = ce
@@ -3024,6 +3053,7 @@ fn score_hooked_unfused_extra_seconds(
         boundary_saved_bytes += e_saved;
         severed_bytes = severed_bytes.saturating_add(e_sev);
         net_eliminated_kernels += e_kern;
+        epilogue_eliminated_launch = e_kern > 0.0;
     }
     let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
     let mut any_pro_materialized = false;
@@ -3103,7 +3133,10 @@ fn score_hooked_unfused_extra_seconds(
     }
     let bw = crate::dram_bytes_per_sec(target);
     let launch_s = crate::kernel_launch_seconds(target);
-    Some(net_eliminated_kernels * launch_s + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw)
+    Some((
+        net_eliminated_kernels * launch_s + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw,
+        epilogue_eliminated_launch,
+    ))
 }
 
 pub(crate) type OwnedPrologue = (Stored, HookProgram);
@@ -3261,7 +3294,7 @@ fn score_existing_saved_seconds(
     bare: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, PairMode),
     fused: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, PairMode),
 ) -> Option<f64> {
-    let unfused_extra_s = score_hooked_unfused_extra_seconds(
+    let (unfused_extra_s, epilogue_eliminated_launch) = score_hooked_unfused_extra_seconds(
         graph,
         index,
         target,
@@ -3290,7 +3323,9 @@ fn score_existing_saved_seconds(
         opts.epilogue_scales,
     )
     .ok()??;
-    let saved = unfused_extra_s - delta_s;
+    let extra_s = unfused_extra_s
+        + pair_finish_launch_clock_align(target, bare.3, fused.3, epilogue_eliminated_launch);
+    let saved = extra_s - delta_s;
     (saved > 0.0).then_some(saved)
 }
 
@@ -3792,6 +3827,13 @@ fn try_fuse_existing_product(
                 }
                 launch_opts.first = *b;
             }
+            "routed_prologue_a" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if *b && !grouped {
+                    return None;
+                }
+                launch_opts.routed_prologue_a = *b;
+            }
             _ => return None,
         }
     }
@@ -3824,6 +3866,11 @@ fn try_fuse_existing_product(
     let explicit_output_dtype = common.explicit_output_dtype;
     let (read_a_owned, read_b_owned, mma_dtype) =
         resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
+    if launch_opts.routed_prologue_a
+        && (gather_mode != GemmGatherMode::GatheredRows || read_a_owned.is_none())
+    {
+        return None;
+    }
     let raw_k = if mma_dtype.is_block_scaled_fp4() && a_sh.dtype == Dtype::U8 {
         a_sh.dims.get(1)?.checked_mul(2)?
     } else {
@@ -4541,6 +4588,7 @@ pub(crate) struct GemmLaunchOptions {
     pub(crate) shared_matrix: bool,
     pub(crate) scatter: bool,
     pub(crate) deterministic: bool,
+    pub(crate) routed_prologue_a: bool,
 }
 
 impl GemmLaunchOptions {
@@ -4555,6 +4603,7 @@ impl GemmLaunchOptions {
             shared_matrix: false,
             scatter: false,
             deterministic: false,
+            routed_prologue_a: false,
         }
     }
 }
@@ -4587,6 +4636,7 @@ fn plan_gemm_launch_full(
                     scatter: opts.scatter,
                     shared_matrix: opts.shared_matrix,
                     b_tiled_scales: false,
+                    routed_prologue_a: opts.routed_prologue_a,
                 },
             )
             .ok()
@@ -4893,5 +4943,60 @@ mod tests {
                 cplan.replacements
             );
         }
+    }
+
+    #[test]
+    fn existing_grouped_gmm_preserves_routed_prologue_a_when_fusing_epilogue() {
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let mut hb = rime_ptx::codegen::hooks::Builder::new(1);
+        let lx = hb.lane(0).unwrap();
+        let ls = hb
+            .side(
+                rime_ptx::codegen::hooks::Dtype::F32,
+                rime_ptx::codegen::hooks::Index::ROW,
+            )
+            .unwrap();
+        let ly = hb.binary(rime_ptx::codegen::hooks::Binary::Mul, lx, ls).unwrap();
+        hb.output(ly, rime_ptx::codegen::hooks::Dtype::Bf16).unwrap();
+        let pro_a = hb.finish().unwrap().canonical();
+
+        let mut g = Graph::default();
+        let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [32, 128])]);
+        let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 128, 128])]);
+        let (_, offs) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::S32, [5])]);
+        let (_, gath) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::S32, [64])]);
+        let (_, pro_sc) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [64])]);
+        let (_, bias) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::Bf16, [64, 128])]);
+        let (_, gmm) = g.push_node(
+            Op::Composite {
+                name: "rime.grouped_gmm".into(),
+                version: 1,
+                attrs: vec![
+                    ("gather_mode".into(), AttrVal::Str("gathered_rows".into())),
+                    ("prologue_a".into(), AttrVal::Str(pro_a)),
+                    ("routed_prologue_a".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![a[0], w[0], offs[0], gath[0], pro_sc[0]],
+            vec![Shape::new(Dtype::Bf16, [64, 128])],
+        );
+        let (_, add) = g.push_node(
+            Op::Binary(BinaryOp::Add),
+            vec![gmm[0], bias[0]],
+            vec![Shape::new(Dtype::Bf16, [64, 128])],
+        );
+        g.outputs = vec![add[0]];
+
+        let plan = crate::rewrite_graph(&g, b300, &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() });
+        assert_eq!(plan.replacements.len(), 1, "expected epilogue fused onto routed_prologue_a grouped_gmm: {plan:?}");
+        let rep = &plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.grouped_gmm");
+        assert!(
+            rep.attrs.iter().any(|(k, v)| k == "routed_prologue_a" && *v == AttrVal::Bool(true)),
+            "replacement must preserve routed_prologue_a=true: {:?}",
+            rep.attrs
+        );
+        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "replacement must attach epilogue hook: {:?}", rep.attrs);
+        assert_eq!(rep.operands.len(), 6, "expected [A, W, offs, gath, ep_bias, pro_sc]");
     }
 }
