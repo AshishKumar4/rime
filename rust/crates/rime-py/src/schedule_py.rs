@@ -1101,91 +1101,43 @@ fn schedule_lower_tpu_mlir<'py>(
     lower_tpu_program_dict(py, &prog, target)
 }
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale, has_mask=false, has_bias=false, causal_group_x=0))]
-fn schedule_lower_tpu_flash_attention_fwd<'py>(
-    py: Python<'py>,
-    name: &str,
-    seq_q: u64,
-    seq_kv: u64,
-    head_dim: u64,
-    tile_q: u32,
-    tile_kv: u32,
-    dtype: &str,
-    target: &str,
-    scale: f32,
-    has_mask: bool,
-    has_bias: bool,
-    causal_group_x: u32,
-) -> PyResult<Bound<'py, PyDict>> {
-    let dt = parse_dtype(dtype)?;
-    let remap = if causal_group_x > 0 {
-        GridRemap::CausalBandPartition {
-            group_x: causal_group_x,
-            longest_first: true,
+// The two passes have the same shape, remap, mask and bias contract.
+macro_rules! tpu_attention_binding {
+    ($binding:ident, $builder:ident) => {
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale, has_mask=false, has_bias=false, causal_group_x=0))]
+        fn $binding<'py>(
+            py: Python<'py>,
+            name: &str,
+            seq_q: u64,
+            seq_kv: u64,
+            head_dim: u64,
+            tile_q: u32,
+            tile_kv: u32,
+            dtype: &str,
+            target: &str,
+            scale: f32,
+            has_mask: bool,
+            has_bias: bool,
+            causal_group_x: u32,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let remap = if causal_group_x > 0 {
+                GridRemap::CausalBandPartition { group_x: causal_group_x, longest_first: true }
+            } else {
+                GridRemap::Identity
+            };
+            let prog = rime_schedule::tile_graph::$builder(
+                name, (seq_q, seq_kv, head_dim), (tile_q, tile_kv), parse_dtype(dtype)?,
+                MemorySpace::Vmem, 1, remap, scale, has_mask, has_bias,
+            ).map_err(|e| val_err(e.to_string()))?;
+            lower_tpu_program_dict(py, &prog, target)
         }
-    } else {
-        GridRemap::Identity
     };
-    let prog = rime_schedule::tile_graph::build_tiled_flash_attention_masked_program(
-        name,
-        (seq_q, seq_kv, head_dim),
-        (tile_q, tile_kv),
-        dt,
-        MemorySpace::Vmem,
-        1,
-        remap,
-        scale,
-        has_mask,
-        has_bias,
-    )
-    .map_err(|e| val_err(e.to_string()))?;
-    lower_tpu_program_dict(py, &prog, target)
 }
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale, has_mask=false, has_bias=false, causal_group_x=0))]
-fn schedule_lower_tpu_flash_attention_bwd<'py>(
-    py: Python<'py>,
-    name: &str,
-    seq_q: u64,
-    seq_kv: u64,
-    head_dim: u64,
-    tile_q: u32,
-    tile_kv: u32,
-    dtype: &str,
-    target: &str,
-    scale: f32,
-    has_mask: bool,
-    has_bias: bool,
-    causal_group_x: u32,
-) -> PyResult<Bound<'py, PyDict>> {
-    let dt = parse_dtype(dtype)?;
-    let remap = if causal_group_x > 0 {
-        GridRemap::CausalBandPartition {
-            group_x: causal_group_x,
-            longest_first: true,
-        }
-    } else {
-        GridRemap::Identity
-    };
-    let prog = rime_schedule::tile_graph::build_tiled_flash_attention_bwd_program(
-        name,
-        (seq_q, seq_kv, head_dim),
-        (tile_q, tile_kv),
-        dt,
-        MemorySpace::Vmem,
-        1,
-        remap,
-        scale,
-        has_mask,
-        has_bias,
-    )
-    .map_err(|e| val_err(e.to_string()))?;
-    lower_tpu_program_dict(py, &prog, target)
-}
+tpu_attention_binding!(schedule_lower_tpu_flash_attention_fwd, build_tiled_flash_attention_masked_program);
+tpu_attention_binding!(schedule_lower_tpu_flash_attention_bwd, build_tiled_flash_attention_bwd_program);
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -1247,69 +1199,38 @@ fn schedule_lower_tpu_row_norm_bwd<'py>(
     lower_tpu_program_dict(py, &prog, target)
 }
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (name, seq_len, dk, dv, chunk_size, dtype, target, scale=1.0, gated=true, has_initial_state=false, emit_chunk_states=false))]
-fn schedule_lower_tpu_chunk_recurrence_fwd<'py>(
-    py: Python<'py>,
-    name: &str,
-    seq_len: u64,
-    dk: u64,
-    dv: u64,
-    chunk_size: u32,
-    dtype: &str,
-    target: &str,
-    scale: f32,
-    gated: bool,
-    has_initial_state: bool,
-    emit_chunk_states: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let dt = parse_dtype(dtype)?;
-    let prog = rime_schedule::tile_graph::build_tiled_chunk_recurrence_fwd_with_options(
-        name,
-        (seq_len, dk, dv),
-        chunk_size,
-        dt,
-        MemorySpace::Vmem,
-        1,
-        scale,
-        gated,
-        has_initial_state,
-        emit_chunk_states,
-    )
-    .map_err(|e| val_err(e.to_string()))?;
-    lower_tpu_program_dict(py, &prog, target)
+macro_rules! tpu_recurrence_binding {
+    ($binding:ident, $builder:ident $(, $option:ident)*) => {
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (name, seq_len, dk, dv, chunk_size, dtype, target, scale=1.0, gated=true $(, $option=false)*))]
+        fn $binding<'py>(
+            py: Python<'py>,
+            name: &str,
+            seq_len: u64,
+            dk: u64,
+            dv: u64,
+            chunk_size: u32,
+            dtype: &str,
+            target: &str,
+            scale: f32,
+            gated: bool,
+            $($option: bool,)*
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let prog = rime_schedule::tile_graph::$builder(
+                name, (seq_len, dk, dv), chunk_size, parse_dtype(dtype)?,
+                MemorySpace::Vmem, 1, scale, gated, $($option,)*
+            ).map_err(|e| val_err(e.to_string()))?;
+            lower_tpu_program_dict(py, &prog, target)
+        }
+    };
 }
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (name, seq_len, dk, dv, chunk_size, dtype, target, scale=1.0, gated=true))]
-fn schedule_lower_tpu_chunk_recurrence_bwd<'py>(
-    py: Python<'py>,
-    name: &str,
-    seq_len: u64,
-    dk: u64,
-    dv: u64,
-    chunk_size: u32,
-    dtype: &str,
-    target: &str,
-    scale: f32,
-    gated: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let dt = parse_dtype(dtype)?;
-    let prog = rime_schedule::tile_graph::build_tiled_chunk_recurrence_bwd_program(
-        name,
-        (seq_len, dk, dv),
-        chunk_size,
-        dt,
-        MemorySpace::Vmem,
-        1,
-        scale,
-        gated,
-    )
-    .map_err(|e| val_err(e.to_string()))?;
-    lower_tpu_program_dict(py, &prog, target)
-}
+tpu_recurrence_binding!(
+    schedule_lower_tpu_chunk_recurrence_fwd, build_tiled_chunk_recurrence_fwd_with_options,
+    has_initial_state, emit_chunk_states
+);
+tpu_recurrence_binding!(schedule_lower_tpu_chunk_recurrence_bwd, build_tiled_chunk_recurrence_bwd_program);
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]

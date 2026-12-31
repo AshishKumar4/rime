@@ -1995,25 +1995,9 @@ pub fn lower_tiled_tpu_schedule(
                     }
                     continue;
                 }
-                if let ReduceKind::SoftmaxBwdAccumD {
-                    dp_view,
-                    lse_view,
-                    mask_view,
-                    bias_view,
-                    vis_view,
-                    scale_bits,
-                    ..
-                }
-                | ReduceKind::SoftmaxBwdGrad {
-                    dp_view,
-                    lse_view,
-                    mask_view,
-                    bias_view,
-                    vis_view,
-                    scale_bits,
-                    ..
-                } = red_kind
-                {
+                if let Some(rime_schedule::tile_graph::SoftmaxBackward {
+                    dp_view, lse_view, mask_view, bias_view, vis_view, scale_bits, ..
+                }) = red_kind.softmax_backward() {
                     let dp_v = view_by_id[&dp_view];
                     let lse_v = view_by_id[&lse_view];
                     require_row_major_layout(dp_v, "SoftmaxBwd dp_view")?;
@@ -2725,13 +2709,7 @@ mod tests {
                     TensorView::row_major(0, ScalarDType::F32, vec![128], &["n"], MemorySpace::Gmem, false),
                     TensorView::row_major(1, ScalarDType::F32, vec![128], &["n"], MemorySpace::Gmem, true),
                 ],
-                vec![ScheduleOp::Elementwise {
-                    inputs: vec![0],
-                    output: 1,
-                    role: 0,
-                    accurate_subnormal_lift: false,
-                    fast_flush_approx: false,
-                }],
+                vec![ScheduleOp::elementwise(vec![0], 1, 0)],
             ),
             grid_remap: GridRemap::Identity,
             tile_maps: vec![
@@ -2755,19 +2733,24 @@ mod tests {
         // 6. Device-agnostic FlashAttention backward (exact FP32 `D = sum_k P * dP` + mask + bias
         //    + transposed `Product`s + loop-indexed `ReduceAdd` `dK`/`dV`) and tiled RMSNorm lower
         //    cleanly across `v5e`, `v5p`, `v6e`, `tpu7x`.
-        let fa_bwd = rime_schedule::tile_graph::build_tiled_flash_attention_bwd_program(
-            "tpu_tiled_fa_bwd_fp32_d",
-            (256, 256, 128),
-            (128, 128),
-            ScalarDType::Bf16,
-            MemorySpace::Vmem,
-            1,
-            GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
-            0.088_388_35,
-            true,
-            true,
-        )
-        .expect("build_tiled_flash_attention_bwd_program valid");
+        let masked_attention = |backward| {
+            use rime_schedule::tile_graph::{
+                build_tiled_flash_attention_bwd_program, build_tiled_flash_attention_masked_program,
+            };
+            let name = if backward { "tpu_tiled_fa_bwd_fp32_d" } else { "tpu_tiled_fa_fwd_masked_biased" };
+            let build = if backward {
+                build_tiled_flash_attention_bwd_program
+            } else {
+                build_tiled_flash_attention_masked_program
+            };
+            build(
+                name, (256, 256, 128), (128, 128), ScalarDType::Bf16, MemorySpace::Vmem, 1,
+                GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
+                0.088_388_35, true, true,
+            ).expect("valid masked attention")
+        };
+        let fa_bwd = masked_attention(true);
+        let fa_fwd_masked = masked_attention(false);
         let rms_norm = rime_schedule::tile_graph::build_tiled_row_norm_program(
             "tpu_tiled_rmsnorm",
             (256, 128),
@@ -2927,19 +2910,6 @@ mod tests {
             assert_eq!(gm_art.block_spec.grid, [2, 2, 4]);
             assert_eq!(gm_art.mlir_blake3, compute_mlir_blake3(&gm_art.mlir_text));
 
-            let fa_fwd_masked = rime_schedule::tile_graph::build_tiled_flash_attention_masked_program(
-                "tpu_tiled_fa_fwd_masked_biased",
-                (256, 256, 128),
-                (128, 128),
-                ScalarDType::Bf16,
-                MemorySpace::Vmem,
-                1,
-                GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
-                0.088_388_35,
-                true,
-                true,
-            )
-            .expect("build_tiled_flash_attention_masked_program valid");
             let ffm_art = MosaicTpuLowerer
                 .lower_tiled(&fa_fwd_masked, &target)
                 .unwrap_or_else(|e| panic!("Masked/biased FA fwd on {target} failed: {e}"));

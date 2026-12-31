@@ -50,10 +50,14 @@ pub fn emit_elected_region(
         body.push(format!("setp.lt.u32 {pred}, {tid_reg}, 32;"));
         body.push(format!("@!{pred} bra {done_label};"));
     }
+    // Independent thread scheduling must not let a lane enter the next election
+    // while the previous leader is still issuing its transactions.
+    emit_warp_sync(body, u32::MAX);
     emit_elect_sync(body, pred);
     body.push(format!("@!{pred} bra {done_label};"));
     issue(body);
     body.push(format!("{done_label}:"));
+    emit_warp_sync(body, u32::MAX);
 }
 
 /// Maps `rime_schedule::ir::Scope` to PTX mbarrier `(scope_mod, space_mod)` qualifiers.

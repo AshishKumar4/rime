@@ -12,7 +12,7 @@
 //! the kernel declares its registers through [`with_ring_registers`].
 
 use crate::codegen::cute::sync::{
-    MemorySpace, Scope, emit_bar_sync, emit_cluster_peer_mbar_arrive, emit_elect_sync,
+    MemorySpace, Scope, emit_bar_sync, emit_cluster_peer_mbar_arrive, emit_elect_sync, emit_elected_region,
     emit_mbar_arrive, emit_mbar_try_wait_spin, emit_proxy_fence, emit_ring_advance,
     emit_tmem_dealloc, emit_tmem_sync_barrier, emit_warp_sync,
 };
@@ -98,9 +98,9 @@ pub(crate) fn with_ring_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDec
     kernels
 }
 
-fn emit_spin(body: &mut Vec<String>, label: &str, bar: &str, parity: &str) {
-    emit_mbar_try_wait_spin(body, label, "%p_wait", bar, parity, Scope::Cta)
-        .expect("CTA mbarrier scope is valid");
+fn emit_spin(body: &mut Vec<String>, label: &str, bar: &str, parity: &str, scope: Scope) {
+    emit_mbar_try_wait_spin(body, label, "%p_wait", bar, parity, scope)
+        .expect("ring waits have CTA or cluster scope");
 }
 
 impl StepRing<'_> {
@@ -121,19 +121,19 @@ impl StepRing<'_> {
 
     /// Loads step `%r_ring_step`, if there is one, into the current stage.
     fn emit_load(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>, suffix: &str) {
+        let done = format!("L_LOADED_{suffix}");
+        let issue = |body: &mut Vec<String>| {
+            body.push(format!("setp.lt.u32 %p_ring_skip, %r_ring_step, {};", self.steps));
+            body.push(format!("@!%p_ring_skip bra {done};"));
+            load(body, "%r_ring_step", suffix);
+        };
         if matches!(copies, Copies::Tma { .. }) {
-            body.extend([
-                "mov.u32 %r_ring_next, %tid.x;".into(),
-                "setp.lt.u32 %p_ring_skip, %r_ring_next, 32;".into(),
-                format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
-            ]);
-            emit_elect_sync(body, "%p_ring_skip");
-            body.push(format!("@!%p_ring_skip bra L_LOADED_{suffix};"));
+            body.push("mov.u32 %r_ring_next, %tid.x;".into());
+            emit_elected_region(body, "%p_ring_skip", &done, false, "%r_ring_next", issue);
+        } else {
+            issue(body);
+            body.push(format!("{done}:"));
         }
-        body.push(format!("setp.lt.u32 %p_ring_skip, %r_ring_step, {};", self.steps));
-        body.push(format!("@!%p_ring_skip bra L_LOADED_{suffix};"));
-        load(body, "%r_ring_step", suffix);
-        body.push(format!("L_LOADED_{suffix}:"));
         if matches!(copies, Copies::CpAsync { .. }) {
             // Also where there was nothing to load, so that a count of groups is a count of steps.
             body.push("cp.async.commit_group;".into());
@@ -182,6 +182,7 @@ fn emit_settler(
     ring: StepRing<'_>,
     staging: &Staging<'_>,
     (loaded, freed): (&str, &str),
+    scope: Scope,
     exit: &str,
 ) {
     body.push("mov.u32 %r_stage, 0;".into());
@@ -192,7 +193,9 @@ fn emit_settler(
     body.push(format!("@%p_kdone bra {exit};"));
     ring.emit_stage_address(body);
     body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    staging.emit_await(body, "%r_sg_par", freed, "cta");
+    let (qualifier, _) = crate::codegen::cute::sync::mbarrier_scope_qualifiers(scope)
+        .expect("ring waits have CTA or cluster scope");
+    staging.emit_await(body, "%r_sg_par", freed, qualifier);
     staging.emit_settle(body, "%r_sbase", "%r_sg_tid", None);
     body.push(format!("add.u32 %r_sg_bar, {loaded}, %r_boff;"));
     emit_mbar_arrive(body, "%r_sg_bar", Scope::Cta, None, None).expect("CTA arrive");
@@ -235,6 +238,7 @@ pub(crate) fn emit_split_ring(
         body.push(format!("mov.u32 %r_par, {parity};"));
         body.push("mov.u32 %r_kidx, 0;".into());
     };
+    let scope = if bars.pair.is_some() { Scope::Cluster } else { Scope::Cta };
     body.push("setp.eq.u32 %p_ring_mma, %r_tid, 32;".into());
     if staging.is_empty() {
         body.push("setp.lt.u32 %p_ring_skip, %r_tid, 32;".into());
@@ -248,7 +252,7 @@ pub(crate) fn emit_split_ring(
         body.push("setp.lt.u32 %p_ring_skip, %r_tid, 64;".into());
         body.push("@%p_ring_skip bra L_RING_JOIN;".into());
         body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
-        emit_settler(body, ring, staging, (bars.loaded, bars.freed), "L_RING_JOIN");
+        emit_settler(body, ring, staging, (bars.loaded, bars.freed), scope, "L_RING_JOIN");
     }
 
     body.push("L_LOADER:".into());
@@ -265,7 +269,8 @@ pub(crate) fn emit_split_ring(
     body.push(format!("setp.lt.u32 %p_ring_skip, %r_kidx, {};", ring.stages));
     body.push("@%p_ring_skip bra L_STAGE_FREE;".into());
     let free_bar = emit_free_bar(body, staging, "%r_mma_bar");
-    emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par");
+    let free_scope = if staging.waits_for_slots() { Scope::Cta } else { scope };
+    emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par", free_scope);
     body.push("L_STAGE_FREE:".into());
     if staging.is_empty() {
         load(body, "%r_kidx", "");
@@ -281,7 +286,7 @@ pub(crate) fn emit_split_ring(
     body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
     body.push("@%p_kdone bra L_RING_JOIN;".into());
     emit_stage(body);
-    emit_spin(body, "L_SPIN_LOADED", "%r_tma_bar", "%r_par");
+    emit_spin(body, "L_SPIN_LOADED", "%r_tma_bar", "%r_par", scope);
     if let Some(pair) = bars.pair {
         body.push(format!("@{} bra L_MULTIPLY;", pair.leads));
         emit_cluster_peer_mbar_arrive(body, "%r_tma_bar", 0, "%rd_ring_peer");
@@ -309,7 +314,7 @@ pub(crate) fn emit_split_ring(
 
     body.push("L_RING_JOIN:".into());
     emit_warp_sync(body, 0xffff_ffff);
-    emit_spin(body, "L_SPIN_DONE", bars.done, "0");
+    emit_spin(body, "L_SPIN_DONE", bars.done, "0", scope);
 }
 
 /// Emits what the producer warpgroup of a Hopper kernel that runs one tile does, walking the ring `ws` (the engine's):
@@ -394,9 +399,9 @@ fn emit_ring_walk(
     body.push(format!("@%p_kdone bra {exit};"));
     ring.emit_stage(body, copies);
     match copies {
-        Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par"),
+        Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par", Scope::Cta),
         Copies::TmaWithScalar { bar, .. } => {
-            emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par");
+            emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par", Scope::Cta);
             emit_bar_sync(body, 0);
         }
         Copies::CpAsync { tensor_cores } => {

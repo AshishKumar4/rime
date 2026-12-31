@@ -381,6 +381,13 @@ pub enum ScheduleOp {
 }
 
 impl ScheduleOp {
+    /// An elementwise operation without a precision override.
+    pub fn elementwise(inputs: Vec<BufferId>, output: BufferId, role: RoleId) -> Self {
+        Self::Elementwise {
+            inputs, output, role, accurate_subnormal_lift: false, fast_flush_approx: false,
+        }
+    }
+
     /// Returns the executing `RoleId` that owns this schedule operation.
     #[inline]
     pub const fn role(&self) -> RoleId {
@@ -1614,19 +1621,17 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             }
                         }
                     }
-                    Some(crate::tile_graph::ReduceKind::ChunkDecay { g_view, .. }) => {
-                        if let Some(g_id) = g_view {
-                            if canonical_root(*dst) == canonical_root(g_id) {
-                                return Err(ScheduleContractError::AliasConflict {
-                                    op: "ChunkDecay",
-                                    output: *dst,
-                                    input: g_id,
-                                });
-                            }
-                            let gv = find_view(g_id)?;
-                            check_readable(&initialized, &consumer_active, gv, "ChunkDecay g_view")?;
-                            hb.check_read(&consumer_active, gv, role, epoch)?;
+                    Some(crate::tile_graph::ReduceKind::ChunkDecay { g_view: Some(g_id), .. }) => {
+                        if canonical_root(*dst) == canonical_root(g_id) {
+                            return Err(ScheduleContractError::AliasConflict {
+                                op: "ChunkDecay",
+                                output: *dst,
+                                input: g_id,
+                            });
                         }
+                        let gv = find_view(g_id)?;
+                        check_readable(&initialized, &consumer_active, gv, "ChunkDecay g_view")?;
+                        hb.check_read(&consumer_active, gv, role, epoch)?;
                     }
                     _ => {}
                 }
