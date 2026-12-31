@@ -13,11 +13,11 @@ use rime_mosaic_tpu::MosaicTpuLowerer;
 use rime_schedule::ir::{
     BarrierSpec, GradientBarrierKind, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
     PrecisionMode, RingSpec, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope, SwizzleMode,
-    TargetCapabilities, TensorView,
+    TargetCapabilities, TensorView, validate_schedule_op_contracts_with_attachments,
 };
 use rime_schedule::tile_graph::{
     DrainMode, GridAxis, GridRemap, ReduceKind, TileDimMap, TileIndexSource, TileOpAttachment,
-    TiledProgram, TiledScheduleLowerer, ViewTileMap,
+    TiledProgram, TiledScheduleLowerer, ViewTileMap, validate_tiled_program,
 };
 use rime_schedule::plan::{
     address_registers, allocated_smem, checked_tmem_alloc_ncols, copied_rows, derive_fitting_tile,
@@ -363,8 +363,43 @@ fn parse_schedule(d: &Bound<'_, PyDict>) -> PyResult<KernelSchedule> {
     })
 }
 
-/// Verifies `schedule` against `target`'s `TargetCapabilities` using the Aeneas-clean certifying
-/// core, derives `operand_dims`/`output_dims` mechanically, and computes resource occupancy budget.
+fn parse_tiled_program(schedule: &Bound<'_, PyDict>) -> PyResult<(TiledProgram, bool)> {
+    let sched = parse_schedule(schedule)?;
+    let has_remap = schedule
+        .get_item("grid_remap")?
+        .is_some_and(|v| !v.is_none());
+    let has_maps = schedule
+        .get_item("tile_maps")?
+        .is_some_and(|v| !v.is_none());
+    let has_atts = schedule
+        .get_item("op_attachments")?
+        .is_some_and(|v| !v.is_none());
+    let grid_remap = match schedule.get_item("grid_remap")? {
+        Some(v) => parse_grid_remap(&v)?,
+        None => GridRemap::Identity,
+    };
+    let tile_maps = match schedule.get_item("tile_maps")? {
+        Some(v) => parse_tile_maps(&v)?,
+        None => Vec::new(),
+    };
+    let op_attachments = match schedule.get_item("op_attachments")? {
+        Some(v) => parse_op_attachments(&v)?,
+        None => std::collections::BTreeMap::new(),
+    };
+    Ok((
+        TiledProgram {
+            schedule: sched,
+            grid_remap,
+            tile_maps,
+            op_attachments,
+        },
+        has_remap || has_maps || has_atts,
+    ))
+}
+
+/// Verifies `schedule` (plain [`KernelSchedule`] or tiled [`TiledProgram`] dict with
+/// `grid_remap`/`tile_maps`/`op_attachments`) against `target`'s `TargetCapabilities`, derives
+/// backing `operand_dims`/`output_dims` mechanically, and computes resource occupancy budget.
 #[pyfunction]
 #[pyo3(signature = (schedule, target, per_program_work=None, serial_consumers=None, serial_ahead=0.0, family=None))]
 fn schedule_verify_and_plan<'py>(
@@ -376,14 +411,47 @@ fn schedule_verify_and_plan<'py>(
     serial_ahead: f64,
     family: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let sched = parse_schedule(schedule)?;
+    let (prog, has_tiled_meta) = parse_tiled_program(schedule)?;
     let handle = extract_target(target)?;
     let spec = handle.priced.spec();
     let caps = TargetCapabilities::from_target_spec(spec);
-    let report = verify_schedule(&sched, caps)
+    let active = if has_tiled_meta {
+        prog.normalize_zero_trip_loops()
+            .map_err(|failure| val_err(format!("schedule verification failed: {failure:?}")))?
+    } else {
+        std::borrow::Cow::Borrowed(&prog)
+    };
+    let sched = &active.schedule;
+    let report = verify_schedule(sched, caps)
         .map_err(|failure| val_err(format!("schedule verification failed: {failure:?}")))?;
-    let budget = plan_resources(&sched, spec, report.peak_tmem_columns);
-    let dims = sched.derive_dims();
+    let (operand_dims, output_dims) = if has_tiled_meta {
+        validate_schedule_op_contracts_with_attachments(sched, &active.op_attachments)
+            .map_err(|e| val_err(format!("schedule op contract invalid: {e}")))?;
+        let trep = validate_tiled_program(active.as_ref())
+            .map_err(|e| val_err(format!("tiled program invalid: {e}")))?;
+        let mut ops = Vec::new();
+        let mut outs = Vec::new();
+        for v in &sched.views {
+            if v.space != MemorySpace::Gmem {
+                continue;
+            }
+            let shape = trep
+                .global_shapes
+                .get(&v.id)
+                .cloned()
+                .unwrap_or_else(|| v.shape.clone());
+            if v.is_output {
+                outs.push(shape);
+            } else {
+                ops.push(shape);
+            }
+        }
+        (ops, outs)
+    } else {
+        let dims = sched.derive_dims();
+        (dims.operand_dims, dims.output_dims)
+    };
+    let budget = plan_resources(sched, spec, report.peak_tmem_columns);
     let serial = match serial_consumers {
         Some(c) => {
             if c <= 0 {
@@ -401,10 +469,10 @@ fn schedule_verify_and_plan<'py>(
     };
     let seconds = per_program_work
         .as_ref()
-        .map(|w| price_schedule_launch(&w.inner, &sched, &budget, &handle.priced, serial));
+        .map(|w| price_schedule_launch(&w.inner, sched, &budget, &handle.priced, serial));
     // A kernel family names the calibration's cell: its quote and its rank key beside the analytic price.
     let read = |reading| match (&per_program_work, family) {
-        (Some(w), Some(family)) => read_schedule_launch(&w.inner, &sched, &budget, &handle.priced, serial, family, reading)
+        (Some(w), Some(family)) => read_schedule_launch(&w.inner, sched, &budget, &handle.priced, serial, family, reading)
             .transpose()
             .map_err(|e| val_err(format!("{e:?}"))),
         _ => Ok(None),
@@ -422,8 +490,8 @@ fn schedule_verify_and_plan<'py>(
     out.set_item("threads_per_block", budget.threads_per_block)?;
     out.set_item("resident_blocks_per_sm", budget.resident_blocks_per_sm)?;
     out.set_item("wave_size", budget.wave_size)?;
-    out.set_item("operand_dims", dims.operand_dims)?;
-    out.set_item("output_dims", dims.output_dims)?;
+    out.set_item("operand_dims", operand_dims)?;
+    out.set_item("output_dims", output_dims)?;
     out.set_item("launch_seconds", seconds)?;
     out.set_item("quoted_seconds", quoted)?;
     out.set_item("rank_key", rank_key)?;
@@ -910,11 +978,14 @@ fn parse_op_attachments(
             "online_softmax" => {
                 let scale_log2: f32 = req(d, "scale_log2")?.extract()?;
                 let acc_view: Option<u32> = opt_or(d, "acc_view", None)?;
+                let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
+                let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 1usize)?;
                 TileOpAttachment::Reduce(ReduceKind::OnlineSoftmax {
                     p_view: req(d, "p_view")?.extract()?,
                     sum_view: req(d, "sum_view")?.extract()?,
                     acc_view,
                     scale_log2_bits: scale_log2.to_bits(),
+                    kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                 })
             }
             "drain_store" => TileOpAttachment::Drain(DrainMode::Store),
@@ -936,25 +1007,7 @@ fn schedule_lower_tpu_mlir<'py>(
     schedule: &Bound<'_, PyDict>,
     target: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let sched = parse_schedule(schedule)?;
-    let grid_remap = match schedule.get_item("grid_remap")? {
-        Some(v) => parse_grid_remap(&v)?,
-        None => GridRemap::Identity,
-    };
-    let tile_maps = match schedule.get_item("tile_maps")? {
-        Some(v) => parse_tile_maps(&v)?,
-        None => Vec::new(),
-    };
-    let op_attachments = match schedule.get_item("op_attachments")? {
-        Some(v) => parse_op_attachments(&v)?,
-        None => std::collections::BTreeMap::new(),
-    };
-    let prog = TiledProgram {
-        schedule: sched,
-        grid_remap,
-        tile_maps,
-        op_attachments,
-    };
+    let (prog, _) = parse_tiled_program(schedule)?;
     let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
     let lowered = MosaicTpuLowerer
         .lower_tiled(&prog, &sm)

@@ -381,7 +381,8 @@ fn emit_load_shaped_and_cast(
     Ok(val)
 }
 
-/// Emits `i32` logical grid coordinates `(bx, by, bz)` from raw `i32` loop coordinates `(rx, ry, rz)`.
+/// Emits `i32` logical grid coordinates `(bx, by, bz)` from raw `i32` loop coordinates `(rx, ry, rz)`,
+/// performing 2D swizzle linearization in `i64` so large grids with `gx * gy > u32::MAX` never wrap.
 fn emit_tpu_grid_remap(
     out: &mut String,
     indent: &str,
@@ -401,6 +402,8 @@ fn emit_tpu_grid_remap(
         } => (group_x.max(1), longest_first),
     };
     let (mut lx, ly) = if gx > 1 && gy > 1 && group_x > 1 {
+        let rx64 = next_ssa("rx64");
+        let ry64 = next_ssa("ry64");
         let c_gx = next_ssa("gx");
         let c_grp = next_ssa("grp");
         let c_pt = next_ssa("pt");
@@ -411,23 +414,29 @@ fn emit_tpu_grid_remap(
         let px0 = next_ssa("px0");
         let span = next_ssa("span");
         let pw = next_ssa("pw");
-        let ly_v = next_ssa("ly");
+        let ly64 = next_ssa("ly64");
         let rx_in = next_ssa("rxin");
+        let lx64 = next_ssa("lx64");
+        let ly_v = next_ssa("ly");
         let lx_v = next_ssa("lx");
-        let panel_tiles = group_x.saturating_mul(gy);
-        let _ = writeln!(out, "{indent}{c_gx} = arith.constant {gx} : i32");
-        let _ = writeln!(out, "{indent}{c_grp} = arith.constant {group_x} : i32");
-        let _ = writeln!(out, "{indent}{c_pt} = arith.constant {panel_tiles} : i32");
-        let _ = writeln!(out, "{indent}{prod} = arith.muli {ry}, {c_gx} : i32");
-        let _ = writeln!(out, "{indent}{lin} = arith.addi {prod}, {rx} : i32");
-        let _ = writeln!(out, "{indent}{panel} = arith.divui {lin}, {c_pt} : i32");
-        let _ = writeln!(out, "{indent}{rem} = arith.remui {lin}, {c_pt} : i32");
-        let _ = writeln!(out, "{indent}{px0} = arith.muli {panel}, {c_grp} : i32");
-        let _ = writeln!(out, "{indent}{span} = arith.subi {c_gx}, {px0} : i32");
-        let _ = writeln!(out, "{indent}{pw} = arith.minui {span}, {c_grp} : i32");
-        let _ = writeln!(out, "{indent}{ly_v} = arith.divui {rem}, {pw} : i32");
-        let _ = writeln!(out, "{indent}{rx_in} = arith.remui {rem}, {pw} : i32");
-        let _ = writeln!(out, "{indent}{lx_v} = arith.addi {px0}, {rx_in} : i32");
+        let panel_tiles = u64::from(group_x) * u64::from(gy);
+        let _ = writeln!(out, "{indent}{rx64} = arith.extui {rx} : i32 to i64");
+        let _ = writeln!(out, "{indent}{ry64} = arith.extui {ry} : i32 to i64");
+        let _ = writeln!(out, "{indent}{c_gx} = arith.constant {gx} : i64");
+        let _ = writeln!(out, "{indent}{c_grp} = arith.constant {group_x} : i64");
+        let _ = writeln!(out, "{indent}{c_pt} = arith.constant {panel_tiles} : i64");
+        let _ = writeln!(out, "{indent}{prod} = arith.muli {ry64}, {c_gx} : i64");
+        let _ = writeln!(out, "{indent}{lin} = arith.addi {prod}, {rx64} : i64");
+        let _ = writeln!(out, "{indent}{panel} = arith.divui {lin}, {c_pt} : i64");
+        let _ = writeln!(out, "{indent}{rem} = arith.remui {lin}, {c_pt} : i64");
+        let _ = writeln!(out, "{indent}{px0} = arith.muli {panel}, {c_grp} : i64");
+        let _ = writeln!(out, "{indent}{span} = arith.subi {c_gx}, {px0} : i64");
+        let _ = writeln!(out, "{indent}{pw} = arith.minui {span}, {c_grp} : i64");
+        let _ = writeln!(out, "{indent}{ly64} = arith.divui {rem}, {pw} : i64");
+        let _ = writeln!(out, "{indent}{rx_in} = arith.remui {rem}, {pw} : i64");
+        let _ = writeln!(out, "{indent}{lx64} = arith.addi {px0}, {rx_in} : i64");
+        let _ = writeln!(out, "{indent}{ly_v} = arith.trunci {ly64} : i64 to i32");
+        let _ = writeln!(out, "{indent}{lx_v} = arith.trunci {lx64} : i64 to i32");
         (lx_v, ly_v)
     } else {
         (rx, ry)
@@ -872,7 +881,11 @@ pub fn lower_tiled_tpu_schedule(
         .iter()
         .map(|s| format!("#tpu.dimension_semantics<{s}>"))
         .collect();
-    let bounds_attrs: Vec<String> = block_spec.grid.iter().map(u32::to_string).collect();
+    let bounds_attrs: Vec<String> = block_spec
+        .launch_bounds
+        .iter()
+        .map(u32::to_string)
+        .collect();
 
     let _ = writeln!(
         out,
@@ -892,6 +905,73 @@ pub fn lower_tiled_tpu_schedule(
         ssa_counter += 1;
         format!("%{prefix}_{id}")
     };
+
+    // Zero-initialize every `DrainMode::ReduceAdd` HBM output tile ONCE before the grid loops so
+    // split accumulations never read stale HBM contents regardless of host buffer initialization.
+    let mut zeroed_views = BTreeSet::new();
+    for (&op_idx, (radd_ssa, radd_ty)) in &radd_scratches {
+        if let Some(ScheduleOp::AsyncCopy { dst, .. }) = schedule.ops.get(op_idx)
+            && zeroed_views.insert(*dst)
+        {
+            let dv = view_by_id[dst];
+            let vty = format_mlir_vector(&dv.shape, dv.dtype);
+            let idxs = repeated_tokens("%c0", dv.rank());
+            let zv = next_ssa("radd_z");
+            let _ = writeln!(out, "    {zv} = arith.constant dense<0.0> : {vty}");
+            let _ = writeln!(out, "    vector.store {zv}, {radd_ssa}[{idxs}] : {radd_ty}, {vty}");
+            let mut z_depth = 0usize;
+            let mut z_coords = ["%c0_i32".to_string(), "%c0_i32".to_string(), "%c0_i32".to_string()];
+            let mut z_axes = Vec::new();
+            if let Some(&tm) = tile_map_by_id.get(dst) {
+                for ga in GridAxis::ALL {
+                    if schedule.grid[ga.index()] > 1
+                        && tm
+                            .mappings
+                            .iter()
+                            .any(|m| m.source == TileIndexSource::Grid(ga))
+                    {
+                        z_axes.push(ga);
+                    }
+                }
+            }
+            for &ga in &z_axes {
+                let zi = "    ".to_string() + &"  ".repeat(z_depth);
+                let ub = next_ssa("zub");
+                let iv = next_ssa("ziv");
+                let iv32 = next_ssa("zi32");
+                let _ = writeln!(out, "{zi}{ub} = arith.constant {} : index", schedule.grid[ga.index()]);
+                let _ = writeln!(out, "{zi}scf.for {iv} = %c0 to {ub} step %c1 {{");
+                z_depth += 1;
+                let bi = "    ".to_string() + &"  ".repeat(z_depth);
+                let _ = writeln!(out, "{bi}{iv32} = arith.index_cast {iv} : index to i32");
+                z_coords[ga.index()] = iv32;
+            }
+            let zi = "    ".to_string() + &"  ".repeat(z_depth);
+            let (z_dst_ssa, z_dst_ty) = if let Some(&tm) = tile_map_by_id.get(dst) {
+                let (base_ssa, base_ty) = &view_ssa[dst];
+                emit_tpu_hbm_slice(
+                    &mut out, &zi, &mut next_ssa, dv, base_ssa, base_ty, tm, &z_coords, &[],
+                )?
+            } else {
+                view_ssa[dst].clone()
+            };
+            let z_sem = next_ssa("zsem");
+            let _ = writeln!(out, "{zi}{z_sem} = tpu.sem_alloc : {DMA_SEM_TY}");
+            let _ = writeln!(
+                out,
+                "{zi}tpu.enqueue_dma source({radd_ssa} : {radd_ty}) target({z_dst_ssa} : {z_dst_ty}) target_semaphore({z_sem} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>"
+            );
+            let _ = writeln!(
+                out,
+                "{zi}tpu.wait_dma source({radd_ssa} : {radd_ty}) target({z_dst_ssa} : {z_dst_ty}) target_semaphore({z_sem} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>"
+            );
+            for _ in 0..z_axes.len() {
+                z_depth = z_depth.saturating_sub(1);
+                let ei = "    ".to_string() + &"  ".repeat(z_depth);
+                let _ = writeln!(out, "{ei}}}");
+            }
+        }
+    }
 
     let mut loop_depth = 0usize;
     let mut grid_loop_count = 0usize;
@@ -1201,6 +1281,7 @@ pub fn lower_tiled_tpu_schedule(
                     sum_view,
                     acc_view,
                     scale_log2_bits,
+                    ..
                 } = red_kind
                 {
                     let p_v = view_by_id[&p_view];
@@ -1717,5 +1798,54 @@ mod tests {
             .lower_tiled(&flash_prog, &TargetSm::TpuV6e)
             .expect("lower_tiled online softmax FlashAttention on v6e");
         assert_eq!(flash_art.block_spec.grid, [2, 1, 1]);
+        assert_eq!(flash_art.block_spec.launch_bounds, [1, 1, 1]);
+        assert_eq!(sk_art.block_spec.launch_bounds, [1, 1, 1]);
+
+        // 5. Direct mapped HBM compute op (bypassing AsyncCopy -> VMEM) and unsupported
+        //    ReleaseBeforeStore must be refused explicitly on TPU.
+        let direct_hbm_ew = TiledProgram {
+            schedule: KernelSchedule {
+                name: "tpu_bad_direct_hbm_ew".into(),
+                family: KernelFamily::Reduction,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [2, 1, 1],
+                block: [1, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 1, reg_target: None }],
+                views: vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![128], &["n"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![128], &["n"], MemorySpace::Gmem, true),
+                ],
+                barriers: vec![],
+                rings: vec![],
+                ops: vec![ScheduleOp::Elementwise {
+                    inputs: vec![0],
+                    output: 1,
+                    role: 0,
+                    accurate_subnormal_lift: false,
+                    fast_flush_approx: false,
+                }],
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap { view_id: 0, global_shape: vec![256], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
+                ViewTileMap { view_id: 1, global_shape: vec![256], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
+            ],
+            op_attachments: BTreeMap::new(),
+        };
+        assert!(matches!(
+            MosaicTpuLowerer.lower_tiled(&direct_hbm_ew, &TargetSm::TpuV6e),
+            Err(TpuLowerError::Verify(TpuVerifyError::UnsupportedMemorySpace { space: MemorySpace::Gmem, .. }))
+        ));
+
+        let mut bad_rbs = tiled_gemm;
+        bad_rbs.op_attachments.insert(7, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
+        assert!(matches!(
+            MosaicTpuLowerer.lower_tiled(&bad_rbs, &TargetSm::TpuV6e),
+            Err(TpuLowerError::Verify(TpuVerifyError::UnsupportedOp { op: "DrainMode::ReleaseBeforeStore" }))
+        ));
     }
 }

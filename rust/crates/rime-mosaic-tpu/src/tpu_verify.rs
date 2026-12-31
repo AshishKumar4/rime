@@ -149,6 +149,11 @@ pub fn verify_tiled_tpu_program(
                 op: "TileOpAttachment::Hook",
             });
         }
+        if *att == TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::ReleaseBeforeStore) {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "DrainMode::ReleaseBeforeStore",
+            });
+        }
         if *att == TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::ReduceAdd)
             && !matches!(sched.ops.get(op_idx), Some(ScheduleOp::AsyncCopy { .. }))
         {
@@ -158,7 +163,18 @@ pub fn verify_tiled_tpu_program(
         }
     }
 
-    for op in &sched.ops {
+    let require_vmem = |vid: u32| -> Result<(), TpuVerifyError> {
+        if let Some(v) = sched.views.iter().find(|v| v.id == vid)
+            && v.space != MemorySpace::Vmem
+        {
+            return Err(TpuVerifyError::UnsupportedMemorySpace {
+                view_id: v.id,
+                space: v.space,
+            });
+        }
+        Ok(())
+    };
+    for (op_idx, op) in sched.ops.iter().enumerate() {
         match op {
             ScheduleOp::TmemAlloc { .. } => {
                 return Err(TpuVerifyError::UnsupportedOp { op: "TmemAlloc" });
@@ -175,7 +191,13 @@ pub fn verify_tiled_tpu_program(
             ScheduleOp::MaskedStart { .. } | ScheduleOp::MaskedEnd { .. } => {
                 return Err(TpuVerifyError::UnsupportedOp { op: "MaskedRegion" });
             }
-            ScheduleOp::Product { acc, .. } => {
+            ScheduleOp::GenericStore { dst, .. } => {
+                require_vmem(*dst)?;
+            }
+            ScheduleOp::Product { lhs, rhs, acc, .. } => {
+                require_vmem(*lhs)?;
+                require_vmem(*rhs)?;
+                require_vmem(*acc)?;
                 if let Some(av) = sched.views.iter().find(|v| v.id == *acc)
                     && av.dtype.bits() != 32
                 {
@@ -185,6 +207,36 @@ pub fn verify_tiled_tpu_program(
                         target,
                     });
                 }
+            }
+            ScheduleOp::Reduce { src, dst, .. } => {
+                require_vmem(*src)?;
+                require_vmem(*dst)?;
+                if let Some(TileOpAttachment::Reduce(
+                    rime_schedule::tile_graph::ReduceKind::OnlineSoftmax {
+                        p_view,
+                        sum_view,
+                        acc_view,
+                        ..
+                    },
+                )) = prog.op_attachments.get(&op_idx)
+                {
+                    require_vmem(*p_view)?;
+                    require_vmem(*sum_view)?;
+                    if let Some(av) = acc_view {
+                        require_vmem(*av)?;
+                    }
+                }
+            }
+            ScheduleOp::ScanStep { state, input, output, .. } => {
+                require_vmem(*state)?;
+                require_vmem(*input)?;
+                require_vmem(*output)?;
+            }
+            ScheduleOp::Elementwise { inputs, output, .. } => {
+                for &inp in inputs {
+                    require_vmem(inp)?;
+                }
+                require_vmem(*output)?;
             }
             _ => {}
         }
@@ -210,10 +262,37 @@ pub fn verify_tiled_tpu_program(
     let access_plan = validate_schedule_op_contracts_with_attachments(sched, &prog.op_attachments)
         .map_err(TpuVerifyError::OpContract)?;
     let tiled_report = validate_tiled_program(prog)?;
+    if sched.grid.iter().any(|&g| i32::try_from(g).is_err()) {
+        return Err(TpuVerifyError::InvalidTpuGeometry {
+            grid: sched.grid,
+            cluster: sched.cluster,
+            cta_group: sched.cta_group,
+        });
+    }
+    for (vid, gshape) in &tiled_report.global_shapes {
+        if gshape.iter().any(|&d| i32::try_from(d).is_err()) {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "HBM global dimension exceeds i32::MAX required by tpu.memref_slice",
+            });
+        }
+        let _ = vid;
+    }
     if !tiled_report.views_needing_tail_bounds.is_empty() {
         return Err(TpuVerifyError::UnsupportedOp {
             op: "tail-overhang HBM slice (global_shape must cover tile windows on TPU)",
         });
+    }
+    for &vid in &tiled_report.reduce_add_outputs {
+        if let Some(tm) = prog.tile_maps.iter().find(|tm| tm.view_id == vid)
+            && tm
+                .mappings
+                .iter()
+                .any(|m| matches!(m.source, rime_schedule::tile_graph::TileIndexSource::Loop(_)))
+        {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "loop-indexed DrainMode::ReduceAdd output on TPU",
+            });
+        }
     }
     Ok(VerifiedTpuSchedule {
         caps,

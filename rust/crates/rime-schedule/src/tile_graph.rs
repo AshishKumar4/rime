@@ -78,14 +78,17 @@ fn swizzle_2d(gx: u32, gy: u32, group_x: u32, rx: u32, ry: u32) -> (u32, u32) {
     if gx <= 1 || gy <= 1 || group_x <= 1 {
         return (rx, ry);
     }
-    let linear = ry.saturating_mul(gx).saturating_add(rx);
-    let panel_tiles = group_x.saturating_mul(gy);
+    let gx64 = u64::from(gx);
+    let gy64 = u64::from(gy);
+    let grp64 = u64::from(group_x);
+    let linear = u64::from(ry) * gx64 + u64::from(rx);
+    let panel_tiles = grp64 * gy64;
     let panel = linear / panel_tiles;
     let rem = linear % panel_tiles;
-    let panel_x0 = panel.saturating_mul(group_x);
-    let panel_w = (gx.saturating_sub(panel_x0)).min(group_x).max(1);
-    let ly = rem / panel_w;
-    let lx = panel_x0 + (rem % panel_w);
+    let panel_x0 = panel * grp64;
+    let panel_w = gx64.saturating_sub(panel_x0).min(grp64).max(1);
+    let ly = (rem / panel_w) as u32;
+    let lx = (panel_x0 + (rem % panel_w)) as u32;
     (lx, ly)
 }
 
@@ -135,6 +138,10 @@ pub enum ReduceKind {
         acc_view: Option<BufferId>,
         /// Log2-domain score scale stored as IEEE-754 `f32::to_bits()`.
         scale_log2_bits: u32,
+        /// Optional `(gmem_view_id, axis)` whose [`ViewTileMap`] defines the global KV column
+        /// coordinate & bound when `scores` is staged in on-chip memory (so odd-tail KV columns
+        /// mask to `-inf` in max and `0.0` in `P`, even when `scores` or `scale <= 0`).
+        kv_bounds_from: Option<(BufferId, usize)>,
     },
 }
 
@@ -223,35 +230,68 @@ impl TiledProgram {
 }
 
 /// Structured validation error for [`validate_tiled_program`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TiledProgramError {
-    #[error("invalid grid remap parameter: {0}")]
     InvalidGridRemap(String),
-    #[error("duplicate tile map for view {0}")]
     DuplicateTileMap(BufferId),
-    #[error("tile map references unknown or non-GMEM view {0}")]
     InvalidTileMapView(BufferId),
-    #[error("tile map for view {view} shape rank/extent invalid: {detail}")]
     InvalidGlobalShape { view: BufferId, detail: String },
-    #[error("tile map for view {view} references invalid axis or loop depth: {detail}")]
     InvalidTileDimMap { view: BufferId, detail: String },
-    #[error("tile origin for view {view} axis {axis} reaches {max_origin} >= global {global_dim}")]
     OutOfBoundsTileOrigin {
         view: BufferId,
         axis: usize,
         max_origin: u64,
         global_dim: u64,
     },
-    #[error("output view {view} overlaps across grid axis {grid_axis:?} without DrainMode::ReduceAdd")]
     OverlappingOutputTiles {
         view: BufferId,
         grid_axis: GridAxis,
     },
-    #[error("op attachment at index {op_idx} incompatible with op: {detail}")]
     InvalidAttachment { op_idx: usize, detail: String },
-    #[error("role {role} reg_target={regs} invalid (must be 24..=256 and multiple of 8)")]
+    InvalidAlias { output: BufferId, input: BufferId, detail: String },
     InvalidRoleRegTarget { role: u32, regs: u32 },
 }
+
+impl std::fmt::Display for TiledProgramError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidGridRemap(s) => write!(f, "invalid grid remap parameter: {s}"),
+            Self::DuplicateTileMap(v) => write!(f, "duplicate tile map for view {v}"),
+            Self::InvalidTileMapView(v) => {
+                write!(f, "tile map references unknown or non-GMEM view {v}")
+            }
+            Self::InvalidGlobalShape { view, detail } => {
+                write!(f, "tile map for view {view} shape rank/extent invalid: {detail}")
+            }
+            Self::InvalidTileDimMap { view, detail } => {
+                write!(f, "tile map for view {view} references invalid axis or loop depth: {detail}")
+            }
+            Self::OutOfBoundsTileOrigin { view, axis, max_origin, global_dim } => {
+                write!(
+                    f,
+                    "tile origin for view {view} axis {axis} reaches {max_origin} >= global {global_dim}"
+                )
+            }
+            Self::OverlappingOutputTiles { view, grid_axis } => {
+                write!(
+                    f,
+                    "output view {view} overlaps across grid axis {grid_axis:?} without DrainMode::ReduceAdd"
+                )
+            }
+            Self::InvalidAttachment { op_idx, detail } => {
+                write!(f, "op attachment at index {op_idx} incompatible with op: {detail}")
+            }
+            Self::InvalidAlias { output, input, detail } => {
+                write!(f, "aliased output view {output} -> input {input} invalid: {detail}")
+            }
+            Self::InvalidRoleRegTarget { role, regs } => {
+                write!(f, "role {role} reg_target={regs} invalid (must be 24..=256 and multiple of 8)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TiledProgramError {}
 
 /// Certified tile-window summary returned by [`validate_tiled_program`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,8 +377,25 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                     sum_view,
                     acc_view,
                     scale_log2_bits,
+                    kv_bounds_from,
                 } = *kind
                 {
+                    if let Some((kv_vid, kv_axis)) = kv_bounds_from {
+                        let Some(kv_v) = sched.views.iter().find(|v| v.id == kv_vid) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("OnlineSoftmax unknown kv_bounds_from view {kv_vid}"),
+                            });
+                        };
+                        if kv_v.space != MemorySpace::Gmem || kv_axis >= kv_v.shape.len() {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!(
+                                    "OnlineSoftmax kv_bounds_from ({kv_vid}, {kv_axis}) must name a valid GMEM view axis"
+                                ),
+                            });
+                        }
+                    }
                     if !f32::from_bits(scale_log2_bits).is_finite() {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -462,23 +519,51 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
     }
 
     for (op_idx, op) in sched.ops.iter().enumerate() {
-        let dst_opt = match op {
-            ScheduleOp::AsyncCopy { dst, .. }
-            | ScheduleOp::GenericStore { dst, .. }
-            | ScheduleOp::Reduce { dst, .. } => Some(*dst),
-            ScheduleOp::Product { acc, .. } => Some(*acc),
-            ScheduleOp::ScanStep { output, .. } | ScheduleOp::Elementwise { output, .. } => {
-                Some(*output)
+        let is_reduce_add = matches!(
+            prog.op_attachments.get(&op_idx),
+            Some(TileOpAttachment::Drain(DrainMode::ReduceAdd))
+        );
+        match op {
+            ScheduleOp::AsyncCopy { dst, .. } | ScheduleOp::GenericStore { dst, .. } => {
+                if !is_reduce_add {
+                    non_reduce_add_outputs.insert(*dst);
+                }
             }
-            _ => None,
-        };
-        if let Some(dst) = dst_opt
-            && !matches!(
-                prog.op_attachments.get(&op_idx),
-                Some(TileOpAttachment::Drain(DrainMode::ReduceAdd))
-            )
-        {
-            non_reduce_add_outputs.insert(dst);
+            ScheduleOp::Product { acc, .. } => {
+                if !is_reduce_add {
+                    non_reduce_add_outputs.insert(*acc);
+                }
+            }
+            ScheduleOp::Reduce { dst, .. } => {
+                if !is_reduce_add {
+                    non_reduce_add_outputs.insert(*dst);
+                }
+                if let Some(TileOpAttachment::Reduce(ReduceKind::OnlineSoftmax {
+                    p_view,
+                    sum_view,
+                    acc_view,
+                    ..
+                })) = prog.op_attachments.get(&op_idx)
+                {
+                    non_reduce_add_outputs.insert(*p_view);
+                    non_reduce_add_outputs.insert(*sum_view);
+                    if let Some(av) = acc_view {
+                        non_reduce_add_outputs.insert(*av);
+                    }
+                }
+            }
+            ScheduleOp::ScanStep { state, output, .. } => {
+                non_reduce_add_outputs.insert(*state);
+                if !is_reduce_add {
+                    non_reduce_add_outputs.insert(*output);
+                }
+            }
+            ScheduleOp::Elementwise { output, .. } => {
+                if !is_reduce_add {
+                    non_reduce_add_outputs.insert(*output);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -557,12 +642,16 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                     p_view,
                     sum_view,
                     acc_view,
+                    kv_bounds_from,
                     ..
                 })) = prog.op_attachments.get(&op_idx)
                 {
                     refs.extend([*p_view, *sum_view]);
                     if let Some(av) = acc_view {
                         refs.push(*av);
+                    }
+                    if let Some((kv_vid, _)) = kv_bounds_from {
+                        refs.push(*kv_vid);
                     }
                 }
             }
@@ -666,30 +755,82 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                     grid_axis: active_grid_axes[0],
                 });
             };
-            // Group grid-sourced mappings by backing tensor axis and verify disjoint non-overlapping
-            // stride hierarchy: sorted by `step`, `step_0 >= tile_shape[axis]` and each subsequent
-            // `step_{i+1} >= grid[ga_i] * step_i`.
+            // Group ALL active mappings (both grid axes with `grid > 1` and loop depths with
+            // `trips > 1`) by backing tensor axis, summing duplicate `(axis, source)` steps.
+            // On any axis carrying at least one active grid axis, verify a mixed-radix
+            // non-overlapping stride hierarchy across grid AND loop spans so distinct CTAs can
+            // never collide on any loop iteration (admitting both per-CTA contiguous panels
+            // `Loop*W + Grid*(T*W)` and interleaved tiles `Grid*W + Loop*(G*W)` while rejecting
+            // collisions like `Grid*W + Loop*W`).
             let mut covered_axes = BTreeSet::new();
-            let mut by_tensor_axis: BTreeMap<usize, Vec<(GridAxis, u64)>> = BTreeMap::new();
+            let mut combined: BTreeMap<(usize, TileIndexSource), u64> = BTreeMap::new();
             for m in &tm.mappings {
-                if let TileIndexSource::Grid(ga) = m.source
-                    && sched.grid[ga.index()] > 1
-                {
-                    by_tensor_axis.entry(m.axis).or_default().push((ga, m.step));
+                let extent = match m.source {
+                    TileIndexSource::Grid(ga) => u64::from(sched.grid[ga.index()]),
+                    TileIndexSource::Loop(d) => view_loop_trips
+                        .get(&(v.id, d))
+                        .copied()
+                        .unwrap_or(loop_max_trips[d as usize]),
+                };
+                if extent <= 1 {
+                    continue;
                 }
+                let entry = combined.entry((m.axis, m.source)).or_insert(0);
+                *entry = entry.checked_add(m.step).ok_or_else(|| {
+                    TiledProgramError::InvalidTileDimMap {
+                        view: v.id,
+                        detail: "combined tile step overflows u64".into(),
+                    }
+                })?;
+            }
+            let mut by_tensor_axis: BTreeMap<usize, Vec<(TileIndexSource, u64, u64)>> =
+                BTreeMap::new();
+            for ((axis, source), step) in combined {
+                let extent = match source {
+                    TileIndexSource::Grid(ga) => u64::from(sched.grid[ga.index()]),
+                    TileIndexSource::Loop(d) => view_loop_trips
+                        .get(&(v.id, d))
+                        .copied()
+                        .unwrap_or(loop_max_trips[d as usize]),
+                };
+                by_tensor_axis.entry(axis).or_default().push((source, extent, step));
             }
             for (tensor_axis, mut terms) in by_tensor_axis {
-                terms.sort_by_key(|&(_, step)| step);
-                let mut required_step = v.shape[tensor_axis];
-                for (ga, step) in terms {
-                    if step < required_step {
-                        return Err(TiledProgramError::OverlappingOutputTiles {
-                            view: v.id,
-                            grid_axis: ga,
-                        });
+                let Some(first_grid_axis) = terms.iter().find_map(|&(src, _, _)| match src {
+                    TileIndexSource::Grid(ga) => Some(ga),
+                    TileIndexSource::Loop(_) => None,
+                }) else {
+                    continue;
+                };
+                terms.sort_by_key(|&(src, _, step)| {
+                    (step, matches!(src, TileIndexSource::Loop(_)))
+                });
+                let mut span = v.shape[tensor_axis];
+                let mut seen_grid: Option<GridAxis> = None;
+                for (src, extent, step) in terms {
+                    match src {
+                        TileIndexSource::Grid(ga) => {
+                            if step < span {
+                                return Err(TiledProgramError::OverlappingOutputTiles {
+                                    view: v.id,
+                                    grid_axis: ga,
+                                });
+                            }
+                            covered_axes.insert(ga);
+                            seen_grid = Some(ga);
+                        }
+                        TileIndexSource::Loop(_) => {
+                            if step < span && seen_grid.is_some() {
+                                return Err(TiledProgramError::OverlappingOutputTiles {
+                                    view: v.id,
+                                    grid_axis: seen_grid.unwrap_or(first_grid_axis),
+                                });
+                            }
+                        }
                     }
-                    covered_axes.insert(ga);
-                    required_step = step.saturating_mul(u64::from(sched.grid[ga.index()]));
+                    span = (extent - 1)
+                        .saturating_mul(step)
+                        .saturating_add(span);
                 }
             }
             for &ga in &active_grid_axes {
@@ -699,6 +840,73 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                         grid_axis: ga,
                     });
                 }
+            }
+        }
+    }
+
+    // Validate aliased GMEM output views:
+    // 1. Disallow aliasing a live input into a zeroed `DrainMode::ReduceAdd` output.
+    // 2. Require identical backing global shape, layout (`major_to_minor`), and dtype.
+    // 3. On multi-CTA grids (`active_grid_axes` non-empty), require identical canonical tile
+    //    mappings on the aliased output and input so each CTA reads and writes strictly its own
+    //    disjoint partition of the shared backing buffer.
+    let canonical_map = |tm: Option<&&ViewTileMap>| -> BTreeMap<(usize, TileIndexSource), u64> {
+        let mut acc: BTreeMap<(usize, TileIndexSource), u64> = BTreeMap::new();
+        if let Some(tm) = tm {
+            for m in &tm.mappings {
+                *acc.entry((m.axis, m.source)).or_insert(0) += m.step;
+            }
+        }
+        acc
+    };
+    for out_v in sched
+        .views
+        .iter()
+        .filter(|v| v.space == MemorySpace::Gmem && v.is_output)
+    {
+        let Some(in_id) = out_v.aliased_input else {
+            continue;
+        };
+        if reduce_add_outputs.contains(&out_v.id) {
+            return Err(TiledProgramError::InvalidAlias {
+                output: out_v.id,
+                input: in_id,
+                detail: "cannot alias live input into zeroed DrainMode::ReduceAdd output".into(),
+            });
+        }
+        let Some(in_v) = sched.views.iter().find(|v| v.id == in_id) else {
+            return Err(TiledProgramError::InvalidAlias {
+                output: out_v.id,
+                input: in_id,
+                detail: "unknown aliased input view".into(),
+            });
+        };
+        let out_gshape = &global_shapes[&out_v.id];
+        let in_gshape = global_shapes.get(&in_id).unwrap_or(&in_v.shape);
+        if in_v.space != MemorySpace::Gmem
+            || in_v.dtype != out_v.dtype
+            || in_v.major_to_minor != out_v.major_to_minor
+            || in_gshape != out_gshape
+        {
+            return Err(TiledProgramError::InvalidAlias {
+                output: out_v.id,
+                input: in_id,
+                detail: format!(
+                    "backing shape/layout/dtype mismatch: out={out_gshape:?}/{:?}/{:?} vs in={in_gshape:?}/{:?}/{:?}",
+                    out_v.major_to_minor, out_v.dtype, in_v.major_to_minor, in_v.dtype
+                ),
+            });
+        }
+        if !active_grid_axes.is_empty() {
+            if in_v.shape != out_v.shape
+                || canonical_map(map_by_view.get(&out_v.id))
+                    != canonical_map(map_by_view.get(&in_id))
+            {
+                return Err(TiledProgramError::InvalidAlias {
+                    output: out_v.id,
+                    input: in_id,
+                    detail: "multi-CTA aliased GMEM input and output must share identical tile shape and index mappings".into(),
+                });
             }
         }
     }
@@ -913,6 +1121,7 @@ pub fn build_tiled_flash_attention_program(
             sum_view: 12,
             acc_view: Some(13),
             scale_log2_bits: scale_log2.to_bits(),
+            kv_bounds_from: Some((1, 1)),
         }),
     );
     let prog = TiledProgram {
@@ -1028,6 +1237,14 @@ mod tests {
                 assert_eq!(seen.len(), total);
             }
         }
+        // Large grid whose `ry * gx` exceeds `u32::MAX` (`131072 * 32768 = 2^32`) must not wrap
+        // or saturate: raw `(0, 32768)` maps cleanly inside the second half of the grid, not `(0, 0)`.
+        let big = [131_072u32, 32_769, 1];
+        let remap = GridRemap::SwizzleGroup { group_x: 2 };
+        let mapped = remap.eval(big, [0, 32_768, 0]);
+        assert_ne!(mapped, [0, 0, 0]);
+        assert!(mapped[0] < big[0] && mapped[1] < big[1]);
+        assert_eq!(remap.eval(big, [0, 0, 0]), [0, 0, 0]);
     }
 
     #[test]
@@ -1121,5 +1338,142 @@ mod tests {
             validate_tiled_program(&bad_regs),
             Err(TiledProgramError::InvalidRoleRegTarget { role: 0, regs: 60 })
         );
+
+        // Mixed grid+loop output ownership:
+        // - Collision: tile [4], global [12], grid.x=2, loop depth 0 trips=2, X*4 + Loop(0)*4
+        //   collides on [4..8) between (CTA 0, iter 1) and (CTA 1, iter 0) -> rejected.
+        // - Legal interleaved: tile [4], global [16], X*4 + Loop(0)*8 -> CTA 0 writes [0..4),[8..12)
+        //   and CTA 1 writes [4..8),[12..16) -> admitted.
+        // - Legal contiguous panels: tile [4], global [16], Loop(0)*4 + X*8 -> admitted.
+        // - Loop-mapped view accessed outside its loop -> rejected.
+        let make_loop_out = |global: u64, x_step: u64, l_step: u64| TiledProgram {
+            schedule: KernelSchedule {
+                name: "mixed_grid_loop_out".into(),
+                family: KernelFamily::Reduction,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [2, 1, 1],
+                block: [32, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+                views: vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, true),
+                ],
+                barriers: vec![],
+                rings: vec![],
+                ops: vec![
+                    ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                    ScheduleOp::GenericStore { dst: 0, space: MemorySpace::Gmem, role: 0 },
+                    ScheduleOp::LoopEnd { role: 0 },
+                ],
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![ViewTileMap {
+                view_id: 0,
+                global_shape: vec![global],
+                mappings: vec![
+                    TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: x_step },
+                    TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: l_step },
+                ],
+            }],
+            op_attachments: BTreeMap::new(),
+        };
+        assert_eq!(
+            validate_tiled_program(&make_loop_out(12, 4, 4)),
+            Err(TiledProgramError::OverlappingOutputTiles {
+                view: 0,
+                grid_axis: GridAxis::X,
+            })
+        );
+        assert_eq!(
+            validate_tiled_program(&make_loop_out(14, 4, 6)),
+            Err(TiledProgramError::OverlappingOutputTiles {
+                view: 0,
+                grid_axis: GridAxis::X,
+            })
+        );
+        validate_tiled_program(&make_loop_out(16, 4, 8)).expect("legal interleaved grid*4 + loop*8");
+        validate_tiled_program(&make_loop_out(16, 8, 4)).expect("legal contiguous loop*4 + grid*8");
+
+        let mut outside_loop = make_loop_out(16, 4, 8);
+        outside_loop.schedule.ops.push(ScheduleOp::GenericStore {
+            dst: 0,
+            space: MemorySpace::Gmem,
+            role: 0,
+        });
+        assert!(matches!(
+            validate_tiled_program(&outside_loop),
+            Err(TiledProgramError::InvalidTileDimMap { view: 0, .. })
+        ));
+
+        // Aliased GMEM validation:
+        // 1. grid.x=2 elementwise donating input [4] (global [8], NO X term) to output mapped X*4
+        //    must be rejected so CTA 0 cannot overwrite CTA 1's input.
+        // 2. Legal in-place grid.x=2 elementwise where both share X*4 passes.
+        // 3. Aliasing a live input into a zeroed ReduceAdd output is rejected.
+        let make_aliased = |input_mapped_x: bool, reduce_add: bool| {
+            let mut out_v = TensorView::row_major(1, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, true);
+            out_v.aliased_input = Some(0);
+            let mut att = BTreeMap::new();
+            if reduce_add {
+                att.insert(0, TileOpAttachment::Drain(DrainMode::ReduceAdd));
+            }
+            TiledProgram {
+                schedule: KernelSchedule {
+                    name: "aliased_ew".into(),
+                    family: KernelFamily::Reduction,
+                    variant: LaunchVariant::Main,
+                    precision: PrecisionMode::FastDefault,
+                    grid: [2, 1, 1],
+                    block: [32, 1, 1],
+                    cluster: [1, 1, 1],
+                    cta_group: 1,
+                    roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+                    views: vec![
+                        TensorView::row_major(0, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, false),
+                        out_v,
+                    ],
+                    barriers: vec![],
+                    rings: vec![],
+                    ops: vec![ScheduleOp::Elementwise {
+                        inputs: vec![0],
+                        output: 1,
+                        role: 0,
+                        accurate_subnormal_lift: false,
+                        fast_flush_approx: false,
+                    }],
+                    requires_gradient_barrier: false,
+                },
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![
+                    ViewTileMap {
+                        view_id: 0,
+                        global_shape: vec![8],
+                        mappings: if input_mapped_x {
+                            vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 4 }]
+                        } else {
+                            vec![]
+                        },
+                    },
+                    ViewTileMap {
+                        view_id: 1,
+                        global_shape: vec![8],
+                        mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 4 }],
+                    },
+                ],
+                op_attachments: att,
+            }
+        };
+        assert!(matches!(
+            validate_tiled_program(&make_aliased(false, false)),
+            Err(TiledProgramError::InvalidAlias { output: 1, input: 0, .. })
+        ));
+        assert!(matches!(
+            validate_tiled_program(&make_aliased(true, true)),
+            Err(TiledProgramError::InvalidAlias { output: 1, input: 0, .. })
+        ));
+        validate_tiled_program(&make_aliased(true, false)).expect("disjoint in-place alias valid");
     }
 }

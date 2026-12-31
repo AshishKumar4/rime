@@ -1194,57 +1194,6 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
                 initialized.insert(*dst);
-                if let Some(crate::tile_graph::TileOpAttachment::Reduce(
-                    crate::tile_graph::ReduceKind::OnlineSoftmax {
-                        p_view,
-                        sum_view,
-                        acc_view,
-                        ..
-                    },
-                )) = attachments.get(&op_idx)
-                {
-                    let pv = find_view(*p_view)?;
-                    let lv = find_view(*sum_view)?;
-                    check_writable(pv, "OnlineSoftmax p_view")?;
-                    check_writable(lv, "OnlineSoftmax sum_view")?;
-                    if canonical_root(*p_view) == canonical_root(*src) {
-                        return Err(ScheduleContractError::AliasConflict {
-                            op: "OnlineSoftmax",
-                            output: *p_view,
-                            input: *src,
-                        });
-                    }
-                    if canonical_root(*sum_view) == canonical_root(*src) {
-                        return Err(ScheduleContractError::AliasConflict {
-                            op: "OnlineSoftmax",
-                            output: *sum_view,
-                            input: *src,
-                        });
-                    }
-                    hb.check_write(pv, role, epoch, None)?;
-                    hb.check_write(lv, role, epoch, None)?;
-                    consumer_active.remove(p_view);
-                    consumer_active.remove(sum_view);
-                    initialized.insert(*p_view);
-                    initialized.insert(*sum_view);
-                    if let Some(av_id) = acc_view {
-                        let av = find_view(*av_id)?;
-                        check_writable(av, "OnlineSoftmax acc_view")?;
-                        if canonical_root(*av_id) == canonical_root(*src) {
-                            return Err(ScheduleContractError::AliasConflict {
-                                op: "OnlineSoftmax",
-                                output: *av_id,
-                                input: *src,
-                            });
-                        }
-                        if initialized.contains(av_id) || consumer_active.contains_key(av_id) {
-                            hb.check_read(&consumer_active, av, role, epoch)?;
-                        }
-                        hb.check_write(av, role, epoch, None)?;
-                        consumer_active.remove(av_id);
-                        initialized.insert(*av_id);
-                    }
-                }
             }
             ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
                 let lv = find_view(*lhs)?;

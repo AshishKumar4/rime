@@ -21,9 +21,15 @@ pub struct TpuTileLayout {
 }
 
 /// Mosaic TPU grid & window descriptor derived from [`KernelSchedule`].
+///
+/// `grid` records the logical tile grid (`[gx, gy, gz]`), while `launch_bounds` &
+/// `dimension_semantics` describe the actual Mosaic invocation grid (`[1, 1, 1]` `"arbitrary"`
+/// whenever the lowered body owns the grid via in-body `scf.for` loops, preventing double grid
+/// execution).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockSpecDesc {
     pub grid: [u32; 3],
+    pub launch_bounds: [u32; 3],
     pub dimension_semantics: Vec<&'static str>,
     pub mxu_tile: (u32, u32),
     pub vreg_tile: (u32, u32),
@@ -144,17 +150,14 @@ pub fn derive_tpu_tile_layout(
     })
 }
 
-/// Derives Mosaic TPU [`BlockSpecDesc`] (`iteration_bounds` & `dimension_semantics`) from
-/// `schedule` and `caps`.
+/// Derives Mosaic TPU [`BlockSpecDesc`] for single-launch in-body `scf.for` lowering:
+/// records logical `schedule.grid` while advertising `launch_bounds = [1, 1, 1]` and
+/// `dimension_semantics = ["arbitrary"; 3]` so Mosaic launches the body strictly once.
 pub fn derive_tpu_block_spec(schedule: &KernelSchedule, caps: TpuCapabilities) -> BlockSpecDesc {
-    let dimension_semantics = schedule
-        .grid
-        .iter()
-        .map(|&g| if g > 1 { "parallel" } else { "arbitrary" })
-        .collect();
     BlockSpecDesc {
         grid: schedule.grid,
-        dimension_semantics,
+        launch_bounds: [1, 1, 1],
+        dimension_semantics: vec!["arbitrary", "arbitrary", "arbitrary"],
         mxu_tile: (caps.mxu_rows, caps.mxu_cols),
         vreg_tile: (caps.vreg_sublanes, caps.vreg_lanes),
     }

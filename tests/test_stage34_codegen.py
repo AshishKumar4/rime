@@ -1891,3 +1891,13 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
 
     with pytest.raises(ValueError):
         rime.schedule_lower_tpu_mlir(ring_gemm, "sm_103a")
+
+    # Python schedule_verify_and_plan must honor tiled metadata (backing dims + ownership checks).
+    v6e_target = rime.facts_catalog_targets()["v6e"]
+    verified_tiled = rime.schedule_verify_and_plan(tiled_gemm_splitk, v6e_target)
+    assert verified_tiled["operand_dims"] == [[256, 512], [512, 256]]
+    assert verified_tiled["output_dims"] == [[256, 256]]
+    bad_overlap = dict(tiled_gemm_splitk)
+    bad_overlap["op_attachments"] = {}
+    with pytest.raises(ValueError):
+        rime.schedule_verify_and_plan(bad_overlap, v6e_target)
