@@ -4,7 +4,7 @@
 use super::{
     BTreeMap, BTreeSet, BufferId, KernelSchedule, MemorySpace, PtxRegDecl, PtxType, RoleCtx,
     ScalarDType, ScheduleLowerError, ScheduleOp, Scope, TargetSm, TensorView, TmemPlan,
-    ViewStorage, emit_mbar_init, emit_mbar_try_wait_spin,
+    ViewStorage, emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence,
     emit_role_local_tid, emit_tmem_sync_barrier, is_col_major_2d, supports_tmem_ops,
 };
 use crate::codegen::cute::{
@@ -102,6 +102,21 @@ impl ViewStorage {
         match self {
             Self::Smem { matrix, .. } => matrix,
             _ => None,
+        }
+    }
+
+    /// An unmapped AsyncCopy is a physical byte interval, even when its two
+    /// views have different major orders. A split fill's offset lies inside
+    /// that interval, before panel packing, while the slot base lies outside.
+    pub(super) fn copy_address(self, body: &mut Vec<String>, base: u32, offset: u32, index: &str) {
+        if let Some(matrix) = self.matrix() {
+            body.push(format!("add.u32 %r_saddr, {index}, {offset};"));
+            matrix.pack(body, "%r_saddr");
+            body.push(format!("add.u32 %r_saddr, %r_saddr, {base};"));
+            body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
+        } else {
+            body.push(format!("add.u32 %r_saddr, %r_smem, {};", base + offset));
+            body.push(format!("add.u32 %r_saddr, %r_saddr, {index};"));
         }
     }
 
@@ -226,6 +241,7 @@ impl Products {
             body.push("mov.u32 %r_tcpar, 0;".into());
             body.push("setp.eq.u32 %p_mma, %r_tid, 0;".into());
             emit_mbar_init(body, "%r_tcbar", "1", Some("%p_mma"));
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("publish completion barrier");
         }
     }
 }
@@ -253,7 +269,12 @@ impl Product {
                 let idesc = tcgen05_idesc(self.atom, self.dtype, am, bm, None);
                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
                 body.push(format!("add.u32 %r_tcd, %r_tmem, {};", self.tmem_dst.map_or(0, |start| start + column)));
-                body.push("tcgen05.fence::after_thread_sync;".into());
+                if self.tmem_dst.is_some() {
+                    // A prior drain may still be loading the same columns in another warp.
+                    emit_tmem_sync_barrier(body, 1);
+                } else {
+                    body.push("tcgen05.fence::after_thread_sync;".into());
+                }
                 body.push(format!("@!%p_mma bra L_MMA_WAIT_{op_idx};"));
                 body.push("setp.ne.u32 %p_acc, %r_tid, 0;".into());
                 emit_smem_desc_u32_step(body, "%r_smem", None, templates, &offsets(0), |body, i, a, b| {
@@ -267,12 +288,15 @@ impl Product {
                     });
                 });
                 emit_tcgen05_commit(body, 1, None, "%r_tcbar", None);
-                body.push(format!("L_MMA_WAIT_{op_idx}:"));
+                // Only the issuer advances parity. A second arrival could otherwise
+                // flip the phase again before a slower warp observed the first one.
                 emit_mbar_try_wait_spin(
                     body, &format!("L_MMA_POLL_{op_idx}"), "%p_wait", "%r_tcbar", "%r_tcpar", Scope::Cta,
                 ).map_err(ScheduleLowerError::Emit)?;
+                emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).map_err(ScheduleLowerError::Emit)?;
                 body.push("xor.b32 %r_tcpar, %r_tcpar, 1;".into());
-                body.push("tcgen05.fence::after_thread_sync;".into());
+                body.push(format!("L_MMA_WAIT_{op_idx}:"));
+                emit_tmem_sync_barrier(body, 1);
                 if self.tmem_dst.is_none() {
                     body.push("shr.u32 %r_row, %r_tid, 5;".into());
                     body.push("shl.b32 %r_off, %r_row, 21;".into());
@@ -315,6 +339,7 @@ impl Product {
                     });
                     emit_wgmma_commit(body);
                     emit_wgmma_wait(body, 0);
+                    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).map_err(ScheduleLowerError::Emit)?;
                     for reg in 0..wgmma_accum_regs(self.atom) {
                         let r = row + 8 * (reg / 2 % 2);
                         let c = column + reg % 2 + 8 * (reg / 4);

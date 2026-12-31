@@ -151,6 +151,7 @@ impl RoleCtx {
 struct RoleSmemHazards {
     reads: BTreeMap<u32, BTreeSet<BufferId>>,
     writes: BTreeMap<u32, BTreeSet<BufferId>>,
+    slot_reads: BTreeSet<(u32, u32, u32)>,
 }
 
 impl RoleSmemHazards {
@@ -182,6 +183,7 @@ impl RoleSmemHazards {
 
     fn record(
         &mut self, body: &mut Vec<String>, storage: &BTreeMap<BufferId, ViewStorage>,
+        rings: &BTreeMap<BufferId, (u32, u32, u32)>,
         role: u32, reads: &[BufferId], writes: &[BufferId],
     ) {
         // A consumer may be in a different role. Publish the writing threads'
@@ -191,6 +193,11 @@ impl RoleSmemHazards {
         }
         if !reads.is_empty() {
             self.reads.entry(role).or_default().extend(reads.iter().copied());
+            // View names can change at a refill. The bytes live until the last
+            // reader of this physical ring slot reaches a real rendezvous.
+            self.slot_reads.extend(reads.iter().filter_map(|id| {
+                rings.get(id).map(|&(ring, slot, _)| (role, ring, slot))
+            }));
         }
         if !writes.is_empty() {
             self.writes.entry(role).or_default().extend(writes.iter().copied());
@@ -198,6 +205,7 @@ impl RoleSmemHazards {
     }
 
     fn clear_role(&mut self, role: u32) {
+        self.slot_reads.retain(|&(reader, _, _)| reader != role);
         if let Some(s) = self.reads.get_mut(&role) {
             s.clear();
         }
@@ -209,6 +217,7 @@ impl RoleSmemHazards {
     fn clear_all(&mut self) {
         self.reads.clear();
         self.writes.clear();
+        self.slot_reads.clear();
     }
 
     fn is_empty(&self) -> bool {
@@ -1772,6 +1781,14 @@ pub fn lower_tiled_schedule(
                 for_producer,
                 ..
             } => {
+                if *for_producer && hazards.slot_reads.contains(&(role, *ring, *slot)) {
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    emit_role_sync(&mut body, role_ctx)?;
+                    hazards.clear_role(role);
+                    if guarded {
+                        body.push(format!("{skip}:"));
+                    }
+                }
                 if !*for_producer
                     && let Some(bound) = consumer_ring_phys_bindings.get(&op_idx)
                 {
@@ -1853,8 +1870,7 @@ pub fn lower_tiled_schedule(
                     Ok((s_off, base + rslot * bps + d_base, d_rel))
                 };
                 if !matches!(src_st, ViewStorage::Tmem)
-                    && (src_mapped || dst_mapped || drain_mode == DrainMode::ReduceAdd
-                        || src_st.matrix().is_some() || dst_st.matrix().is_some())
+                    && (src_mapped || dst_mapped || drain_mode == DrainMode::ReduceAdd)
                 {
                     if src_v.dtype == ScalarDType::F4E2M1 || dst_v.dtype == ScalarDType::F4E2M1 {
                         return Err(ScheduleLowerError::UnsupportedFeature(
@@ -2021,13 +2037,13 @@ pub fn lower_tiled_schedule(
                         },
                         ViewStorage::Smem { offset: dst_off, .. },
                     ) => {
-                        let (src_byte_off, smem_dst_base) = if let Some(rid) = ring {
-                            let (s_off, v_base, d_rel) = ring_copy_phys(*rid, *slot)?;
-                            (s_off, v_base + d_rel)
+                        let (src_byte_off, dst_base, dst_off_in_view) = if let Some(rid) = ring {
+                            ring_copy_phys(*rid, *slot)?
                         } else {
                             consumer_ring_view_off.remove(dst);
-                            (0u32, dst_off)
+                            (0u32, dst_off, 0)
                         };
+                        let smem_dst_base = dst_base + dst_off_in_view;
                         emit_role_local_tid(&mut body, span, "%r_i");
                         let aligned_cp = supports_cp_async(target)
                             && copy_bytes.is_multiple_of(4)
@@ -2052,8 +2068,7 @@ pub fn lower_tiled_schedule(
                             body.push(format!("@%p_done bra {l_cpe};"));
                             body.push(format!("mul.lo.u32 %r_off, %r_i, {w32};"));
                             emit_gmem_byte_addr(&mut body, src_p, "%r_off", src_byte_off);
-                            body.push(format!("add.u32 %r_saddr, %r_smem, {smem_dst_base};"));
-                            body.push("add.u32 %r_saddr, %r_saddr, %r_off;".into());
+                            dst_st.copy_address(&mut body, dst_base, dst_off_in_view, "%r_off");
                             emit_cp_async(
                                 &mut body,
                                 CopyAtom::CpAsync {
@@ -2075,8 +2090,7 @@ pub fn lower_tiled_schedule(
                             body.push(format!("@%p_done bra {l_cpe};"));
                             emit_gmem_byte_addr(&mut body, src_p, "%r_i", src_byte_off);
                             body.push("ld.global.u8 %r_tmp, [%rd_a];".into());
-                            body.push(format!("add.u32 %r_saddr, %r_smem, {smem_dst_base};"));
-                            body.push("add.u32 %r_saddr, %r_saddr, %r_i;".into());
+                            dst_st.copy_address(&mut body, dst_base, dst_off_in_view, "%r_i");
                             body.push("st.shared.u8 [%r_saddr], %r_tmp;".into());
                             body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                             body.push(format!("bra {l_cp};"));
@@ -2163,9 +2177,9 @@ pub fn lower_tiled_schedule(
                             ),
                             _ => None,
                         };
-                        let (src_byte_off, smem_dst_base) = if let Some(rid) = ring {
+                        let (src_byte_off, smem_dst_base, dst_off_in_view) = if let Some(rid) = ring {
                             let (s_off, v_base, d_rel) = ring_copy_phys(*rid, *slot)?;
-                            (s_off, Some(v_base + d_rel))
+                            (s_off, Some(v_base), d_rel)
                         } else {
                             let dst_base = match dst_st {
                                 ViewStorage::Smem { offset, .. } => {
@@ -2174,7 +2188,7 @@ pub fn lower_tiled_schedule(
                                 }
                                 _ => None,
                             };
-                            (0u32, dst_base)
+                            (0u32, dst_base, 0)
                         };
                         emit_role_local_tid(&mut body, span, "%r_i");
                         body.push(format!("{l_cp}:"));
@@ -2182,9 +2196,7 @@ pub fn lower_tiled_schedule(
                         body.push(format!("@%p_done bra {l_cpe};"));
                         match (src_st, smem_src_base) {
                             (ViewStorage::Smem { .. }, Some(sbase)) => {
-                                let base = sbase + src_byte_off;
-                                body.push(format!("add.u32 %r_saddr, %r_smem, {base};"));
-                                body.push("add.u32 %r_saddr, %r_saddr, %r_i;".into());
+                                src_st.copy_address(&mut body, sbase, src_byte_off, "%r_i");
                                 body.push("ld.shared.u8 %r_tmp, [%r_saddr];".into());
                             }
                             (ViewStorage::Gmem { param_reg_idx: sp, .. }, _) => {
@@ -2199,8 +2211,7 @@ pub fn lower_tiled_schedule(
                                 body.push("st.global.u8 [%rd_a], %r_tmp;".into());
                             }
                             (ViewStorage::Smem { .. }, Some(dbase)) => {
-                                body.push(format!("add.u32 %r_saddr, %r_smem, {dbase};"));
-                                body.push("add.u32 %r_saddr, %r_saddr, %r_i;".into());
+                                dst_st.copy_address(&mut body, dbase, dst_off_in_view, "%r_i");
                                 body.push("st.shared.u8 [%r_saddr], %r_tmp;".into());
                             }
                             _ => unreachable!(),
@@ -2216,7 +2227,7 @@ pub fn lower_tiled_schedule(
                     }
                 }
                 }
-                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -2275,7 +2286,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("bra {l_gs};"));
                     body.push(format!("{l_gse}:"));
                 }
-                hazards.record(&mut body, &view_storage, role, &[], &smem_writes);
+                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &[], &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -2586,7 +2597,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("bra {l_mn};"));
                     body.push(format!("{l_mne}:"));
                 }
-                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -2811,7 +2822,7 @@ pub fn lower_tiled_schedule(
                     if let Some(av) = acc_view {
                         consumer_ring_view_off.remove(&av);
                     }
-                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                    hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -3078,7 +3089,7 @@ pub fn lower_tiled_schedule(
                     if let ReduceKind::SoftmaxBwdGrad { p_view, .. } = red_kind {
                         consumer_ring_view_off.remove(&p_view);
                     }
-                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                    hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -3223,7 +3234,7 @@ pub fn lower_tiled_schedule(
                         body.push(format!("bra {l_c};"));
                         body.push(format!("{l_ce}:"));
                     }
-                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                    hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -3356,7 +3367,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
                     body.push(format!("bra {l_o};"));
                     body.push(format!("{l_oe}:"));
-                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                    hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -3418,7 +3429,7 @@ pub fn lower_tiled_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_o};"));
                 body.push(format!("{l_oe}:"));
-                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -3462,7 +3473,7 @@ pub fn lower_tiled_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_s};"));
                 body.push(format!("{l_se}:"));
-                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -3645,7 +3656,7 @@ pub fn lower_tiled_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_e};"));
                 body.push(format!("{l_ee}:"));
-                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -4654,6 +4665,130 @@ mod tests {
     }
 
     #[test]
+    fn split_ring_fills_preserve_physical_order_across_consumer_widths() {
+        // A [M,16] is staged in column-major order. A byte copy keeps its
+        // physical order, including a split inside the first column. The next
+        // generation overwrites the same slot under a different view ID.
+        let b: Vec<f32> = (0..256).map(|i| if i % 17 == 0 { 1.0 } else { 0.0 }).collect();
+        for (target, m, threads) in [
+            (TargetSm::Sm90a, 64u32, 32u32),
+            (TargetSm::Sm90a, 64, 256),
+            (TargetSm::Sm103a, 128, 128),
+        ] {
+            let shape = vec![u64::from(m), 16];
+            let bytes = u64::from(m) * 16 * 2;
+            let mut views = Vec::new();
+            for id in 0..6 {
+                let mut view = TensorView::row_major(
+                    id, if id >= 4 { ScalarDType::F32 } else { ScalarDType::Bf16 },
+                    shape.clone(), &["m", "k"],
+                    if (2..4).contains(&id) { MemorySpace::Smem } else { MemorySpace::Gmem },
+                    id >= 4,
+                );
+                if view.space == MemorySpace::Smem {
+                    view.major_to_minor.swap(0, 1);
+                }
+                views.push(view);
+            }
+            for (id, space) in [(6, MemorySpace::Gmem), (7, MemorySpace::Smem)] {
+                views.push(TensorView::row_major(id, ScalarDType::Bf16, vec![16, 16], &["k", "n"], space, false));
+            }
+            let mut ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 6, dst: 7, ring: None, slot: 0, bytes: 512, role: 0, multicast_mask: 0 },
+            ];
+            for src in 0..2 {
+                let phase = src as u8;
+                let lhs = src + 2;
+                ops.push(ScheduleOp::RingAcquire { ring: 0, slot: 0, phase, for_producer: true, role: 0 });
+                for part in [48, bytes - 48] {
+                    ops.push(ScheduleOp::BarrierArrive {
+                        barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: part, masked_drain: false,
+                    });
+                    ops.push(ScheduleOp::AsyncCopy {
+                        src, dst: lhs, ring: Some(0), slot: 0, bytes: part, role: 0, multicast_mask: 0,
+                    });
+                }
+                ops.extend([
+                    ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                    ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase },
+                    ScheduleOp::RingAcquire { ring: 0, slot: 0, phase, for_producer: false, role: 0 },
+                    ScheduleOp::Product { lhs, rhs: 7, acc: src + 4, m, n: 16, k: 16, cta_group: 1, role: 0 },
+                    ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                ]);
+            }
+            let mut schedule = KernelSchedule::uniform_single_role(
+                "split_matrix_copy", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], threads, views, ops,
+            );
+            schedule.barriers = vec![
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 2, track_tx_bytes: true },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+            ];
+            schedule.rings.push(RingSpec {
+                id: 0, space: MemorySpace::Smem, stages: 1, bytes_per_stage: bytes,
+                full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 0,
+            });
+            let lowered = NvidiaPtxLowerer.lower(&schedule, &target).unwrap();
+            let m = m as usize;
+            let a: Vec<_> = (0..m * 16).map(|i| (i % 67) as f32).collect();
+            let neg: Vec<_> = a.iter().map(|v| -v).collect();
+            let result = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3],
+                threads, lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0", "p_ret_1", "p_arg_2"]),
+                vec![bf16_bytes(&a), bf16_bytes(&neg), vec![0; m * 64], vec![0; m * 64], bf16_bytes(&b)],
+            ).unwrap();
+            for (slot, operand) in [(2, a), (3, neg)] {
+                for (i, value) in read_f32s(&result.buffers[slot]).iter().enumerate() {
+                    assert_eq!(*value, operand[i / 16 + m * (i % 16)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_tensor_memory_products_publish_every_atom_before_reuse() {
+        // A single output wider than one instruction requires several independent
+        // commits through the same completion barrier before the first load.
+        let width = 264u32;
+        let mut program = rime_schedule::tile_graph::build_tiled_gemm_program(
+            "wide_tensor_drain", (128, u64::from(width), 16), (128, width, 16),
+            ScalarDType::Bf16, MemorySpace::Smem, 128, GridRemap::Identity, 1,
+        ).unwrap();
+        let schedule = &mut program.schedule;
+        schedule.views.retain(|view| view.id <= 5);
+        schedule.views[5].space = MemorySpace::Tmem;
+        let columns = checked_tmem_alloc_ncols(width).unwrap();
+        schedule.ops.retain(|op| matches!(op, ScheduleOp::AsyncCopy { .. } | ScheduleOp::Product { .. }));
+        schedule.ops.insert(0, ScheduleOp::TmemAlloc { alloc_id: 0, columns, cta_group: 1, role: 0 });
+        if let Some(ScheduleOp::AsyncCopy { src, .. }) = schedule.ops.last_mut() {
+            *src = 5;
+        }
+        schedule.ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns, cta_group: 1, role: 0 });
+        // There is only one full K tile. Its two inputs are now unindexed.
+        program.tile_maps.retain(|map| map.view_id == 2);
+        let lowered = NvidiaPtxLowerer.lower_tiled(&program, &TargetSm::Sm103a).unwrap();
+        let n = width as usize;
+        let a: Vec<_> = (0..128 * 16).map(|i| if i % 17 == 0 { 1.0 } else { 0.0 }).collect();
+        let b: Vec<_> = (0..16 * n).map(|i| (i % 113) as f32).collect();
+        let stmts = lowered.kernel.body.stmts().unwrap();
+        let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+            stmts, Some("smem_sched"), [1; 3], [1; 3], 128, lowered.smem_bytes,
+            &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+            vec![bf16_bytes(&a), bf16_bytes(&b), vec![0; 128 * n * 4]],
+        ).unwrap();
+        let result = read_f32s(&run.buffers[2]);
+        for (row, output) in result.chunks_exact(n).enumerate() {
+            let offset = (row % 17) * n;
+            if offset == b.len() {
+                assert!(output.iter().all(|&val| val == 0.0));
+            } else {
+                assert_eq!(output, &b[offset..offset + n]);
+            }
+        }
+    }
+
+    #[test]
     fn grouped_products_replay_k_tiles_and_apply_the_group_bias_at_the_drain() {
         use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
         use rime_schedule::tile_graph::build_tiled_grouped_gemm_program;
@@ -4667,7 +4802,7 @@ mod tests {
 
         // K spans two loop iterations of two tensor operations each. The final
         // panel on N exercises the guarded copy and the hook's global indexing.
-        let (groups, m, n, k) = (2usize, 128usize, 24usize, 64usize);
+        let (groups, m, n, k) = (2usize, 128usize, 24usize, 33usize);
         let a: Vec<_> = (0..groups * m * k).map(|i| (i % 11) as f32 - 5.0).collect();
         let b: Vec<_> = (0..groups * k * n).map(|i| (i % 7) as f32 - 3.0).collect();
         let bias: Vec<_> = (0..groups * n).map(|i| i as f32 * 0.5).collect();
@@ -4681,6 +4816,10 @@ mod tests {
             prog.schedule.views.push(TensorView::row_major(
                 side, ScalarDType::F32, vec![groups as u64, n as u64], &["e", "n"], MemorySpace::Gmem, false,
             ));
+            assert!(prog.clone().with_output_hook(3, &[side], formula.clone()).is_err());
+            let mut overwritten = prog.clone();
+            overwritten.schedule.ops.push(ScheduleOp::GenericStore { dst: 2, space: MemorySpace::Gmem, role: 0 });
+            assert!(overwritten.with_output_hook(2, &[side], formula.clone()).is_err());
             let prog = prog.with_output_hook(2, &[side], formula.clone()).unwrap();
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
@@ -6352,7 +6491,7 @@ mod tests {
             //     (64 KiB ring, NOT 128 KiB union!) so 2x64 KiB base views + 64 KiB ring fit on Sm103a.
             let seq_64k = attach_ring(
                 KernelSchedule::uniform_single_role(
-                    "sched_seq_64k_ring_reuse_no_bloat", KernelFamily::Reduction, LaunchVariant::Main, [1, 1, 1], 32,
+                    "sched_seq_64k_ring_reuse_no_bloat", KernelFamily::Reduction, LaunchVariant::Main, [1, 1, 1], 256,
                     vec![
                         TensorView::row_major(0, ScalarDType::F32, vec![16384], &["n"], MemorySpace::Gmem, false),
                         TensorView::row_major(1, ScalarDType::F32, vec![16384], &["n"], MemorySpace::Gmem, false),
@@ -6384,9 +6523,13 @@ mod tests {
                 ),
                 1, 1, 65536,
             );
-            NvidiaPtxLowerer
-                .lower_tiled(&seq_64k, &TargetSm::Sm103a)
-                .expect("sequential 64 KiB A-only then B-only fills must share 64 KiB stage without Sm103a SMEM overflow");
+            let first = vec![0x11; 65536];
+            let second = vec![0x22; 65536];
+            let reused = exec_tiled(&seq_64k, vec![
+                first.clone(), second.clone(), vec![0; 65536], vec![0; 65536],
+            ]);
+            assert_eq!(reused.buffers[2], first);
+            assert_eq!(reused.buffers[3], second);
 
             // Negative backedge witness 1: loop refill omitting view 5 (`Bool1`) must fail `RingSlotConflict`.
             let mut bad_backedge = loop_rev_fill.clone();

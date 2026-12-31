@@ -362,6 +362,44 @@ impl TiledProgram {
         }
     }
 
+    // A reduction can expose more than its named destination. Track all writes
+    // for output ownership, including scan carry and auxiliary statistics.
+    fn visit_writes(&self, idx: usize, mut write: impl FnMut(BufferId, DrainMode)) {
+        let attachment = self.op_attachments.get(&idx);
+        let mode = match attachment {
+            Some(TileOpAttachment::Drain(mode)) => *mode,
+            _ => DrainMode::Store,
+        };
+        match self.schedule.ops[idx] {
+            ScheduleOp::GenericStore { dst, .. } | ScheduleOp::AsyncCopy { dst, .. } => write(dst, mode),
+            ScheduleOp::Product { acc, .. } => write(acc, mode),
+            ScheduleOp::Elementwise { output, .. } => write(output, mode),
+            ScheduleOp::ScanStep { state, output, .. } => {
+                write(state, DrainMode::Store);
+                write(output, mode);
+            }
+            ScheduleOp::Reduce { dst, .. } => {
+                write(dst, mode);
+                if let Some(TileOpAttachment::Reduce(kind)) = attachment {
+                    let aux = |id| write(id, DrainMode::Store);
+                    match *kind {
+                        ReduceKind::OnlineSoftmax { p_view, sum_view, acc_view, .. } => {
+                            [p_view, sum_view].into_iter().chain(acc_view).for_each(aux);
+                        }
+                        ReduceKind::SoftmaxBwdAccumD { vis_view, .. } => vis_view.into_iter().for_each(aux),
+                        ReduceKind::SoftmaxBwdGrad { p_view, d_out_view, .. } => {
+                            std::iter::once(p_view).chain(d_out_view).for_each(aux);
+                        }
+                        ReduceKind::RmsNorm { inv_view, .. } => inv_view.into_iter().for_each(aux),
+                        ReduceKind::RmsNormBwd { dw_view, .. } => dw_view.into_iter().for_each(aux),
+                        ReduceKind::Sum | ReduceKind::Max | ReduceKind::ChunkDecay { .. } => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Move a pointwise epilogue onto a staged output's final store. Side operands
     /// refer to existing input views in program order. A collective reduction must
     /// finish across CTAs before any nonlinear epilogue can be applied.
@@ -371,26 +409,28 @@ impl TiledProgram {
         sides: &[BufferId],
         program_canonical: String,
     ) -> Result<Self, TiledProgramError> {
-        let mut stores = self.schedule.ops.iter().enumerate().filter_map(|(idx, op)| {
-            if let ScheduleOp::AsyncCopy { src, dst, role, ring: None, multicast_mask: 0, .. } = *op
-                && dst == output
-            {
-                Some((idx, src, role))
-            } else {
-                None
-            }
-        });
-        let Some((op_idx, src, role)) = stores.next() else {
+        let Some(view) = self.schedule.views.iter().find(|view| view.id == output
+            && view.space == MemorySpace::Gmem && view.is_output)
+        else {
             return Err(TiledProgramError::InvalidTileMapView(output));
         };
-        if stores.next().is_some() || !matches!(self.op_attachments.get(&op_idx),
-            None | Some(TileOpAttachment::Drain(DrainMode::Store))
-        ) {
-            return Err(TiledProgramError::InvalidAttachment {
-                op_idx,
-                detail: "output hook needs one disjoint final store".into(),
+        let mut writers = crate::ir::collect_live_op_indices(&self.schedule.ops)
+            .into_iter().filter(|&idx| {
+                let mut writes = false;
+                self.visit_writes(idx, |id, _| writes |= id == output);
+                writes
             });
-        }
+        let op_idx = writers.next().ok_or(TiledProgramError::InvalidTileMapView(output))?;
+        let (src, role) = match self.schedule.ops[op_idx] {
+            ScheduleOp::AsyncCopy { src, role, bytes, ring: None, multicast_mask: 0, .. }
+                if bytes == view.bytes() && writers.next().is_none()
+                    && matches!(self.op_attachments.get(&op_idx),
+                        None | Some(TileOpAttachment::Drain(DrainMode::Store))) => (src, role),
+            _ => return Err(TiledProgramError::InvalidAttachment {
+                op_idx,
+                detail: "output hook needs one disjoint full-tile store".into(),
+            }),
+        };
         let mut inputs = vec![src];
         inputs.extend_from_slice(sides);
         self.schedule.ops[op_idx] = ScheduleOp::elementwise(inputs, output, role);
@@ -976,79 +1016,12 @@ pub fn validate_tiled_program_with_access_plan(
         }
     }
 
-    for (op_idx, op) in sched.ops.iter().enumerate() {
-        let is_reduce_add = matches!(
-            prog.op_attachments.get(&op_idx),
-            Some(TileOpAttachment::Drain(DrainMode::ReduceAdd))
-        );
-        match op {
-            ScheduleOp::AsyncCopy { dst, .. } | ScheduleOp::GenericStore { dst, .. } => {
-                if !is_reduce_add {
-                    non_reduce_add_outputs.insert(*dst);
-                }
+    for idx in 0..sched.ops.len() {
+        prog.visit_writes(idx, |id, mode| {
+            if mode != DrainMode::ReduceAdd {
+                non_reduce_add_outputs.insert(id);
             }
-            ScheduleOp::Product { acc, .. } => {
-                if !is_reduce_add {
-                    non_reduce_add_outputs.insert(*acc);
-                }
-            }
-            ScheduleOp::Reduce { dst, .. } => {
-                if !is_reduce_add {
-                    non_reduce_add_outputs.insert(*dst);
-                }
-                match prog.op_attachments.get(&op_idx) {
-                    Some(TileOpAttachment::Reduce(ReduceKind::OnlineSoftmax {
-                        p_view,
-                        sum_view,
-                        acc_view,
-                        ..
-                    })) => {
-                        non_reduce_add_outputs.insert(*p_view);
-                        non_reduce_add_outputs.insert(*sum_view);
-                        if let Some(av) = acc_view {
-                            non_reduce_add_outputs.insert(*av);
-                        }
-                    }
-                    Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdAccumD {
-                        vis_view: Some(vv),
-                        ..
-                    })) => {
-                        non_reduce_add_outputs.insert(*vv);
-                    }
-                    Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad {
-                        p_view,
-                        d_out_view,
-                        ..
-                    })) => {
-                        non_reduce_add_outputs.insert(*p_view);
-                        if let Some(dov) = d_out_view {
-                            non_reduce_add_outputs.insert(*dov);
-                        }
-                    }
-                    Some(TileOpAttachment::Reduce(ReduceKind::RmsNorm {
-                        inv_view: Some(iv),
-                        ..
-                    }))
-                    | Some(TileOpAttachment::Reduce(ReduceKind::RmsNormBwd {
-                        dw_view: Some(iv),
-                        ..
-                    })) => {
-                        non_reduce_add_outputs.insert(*iv);
-                    }
-                    _ => {}
-                }
-            }
-            ScheduleOp::ScanStep { state, output, .. } => {
-                non_reduce_add_outputs.insert(*state);
-                if !is_reduce_add {
-                    non_reduce_add_outputs.insert(*output);
-                }
-            }
-            ScheduleOp::Elementwise { output, .. } if !is_reduce_add => {
-                non_reduce_add_outputs.insert(*output);
-            }
-            _ => {}
-        }
+        });
     }
 
     // Validate tile maps & compute global shapes + tail-bounds requirements.
