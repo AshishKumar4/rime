@@ -1136,12 +1136,15 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("lanes_or_dout"),
             req_slot("mix"),
             req_slot("rate"),
-            opt_slot("branch", "!backward"),
+            opt_slot("lanes", "backward && emit_param_grads"),
+            opt_slot("branch", "!backward || emit_param_grads"),
         ],
         results: &[
             req_slot("out_or_dlanes"),
             opt_slot("dbranch", "backward"),
             opt_slot("squares", "!backward && emit_squares"),
+            opt_slot("dmix", "backward && emit_param_grads"),
+            opt_slot("drate", "backward && emit_param_grads"),
         ],
     },
     CompositeSchema {
@@ -2409,6 +2412,55 @@ mod tests {
                 td(Dtype::S32, &[4]),
             ],
             vec![td(Dtype::F32, &[4, 128])],
+        );
+        // `rime.mhc_stream_mix` forward, backward dx-only, and backward with `emit_param_grads=true`
+        // (5 operands `[dout, mix, rate, lanes, branch]`, 4 results `[dlanes, dbranch, dmix, drate]`).
+        let mhc_attrs = |bwd: bool, pg: bool, tr: bool| {
+            vec![
+                ("kind".into(), AttrValue::Str("mhc_residual_mix".into())),
+                ("streams".into(), AttrValue::I64(4)),
+                ("backward".into(), AttrValue::Bool(bwd)),
+                ("emit_param_grads".into(), AttrValue::Bool(pg)),
+                ("transpose_mix".into(), AttrValue::Bool(tr)),
+            ]
+        };
+        check_admitted(
+            COMPOSITE_MHC_STREAM_MIX,
+            mhc_attrs(false, false, false),
+            vec![
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::F32, &[8, 16]),
+                td(Dtype::F32, &[8, 4]),
+                td(Dtype::Bf16, &[8, 64]),
+            ],
+            vec![td(Dtype::Bf16, &[8, 256])],
+        );
+        check_admitted(
+            COMPOSITE_MHC_STREAM_MIX,
+            mhc_attrs(true, false, false),
+            vec![
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::F32, &[8, 16]),
+                td(Dtype::F32, &[8, 4]),
+            ],
+            vec![td(Dtype::Bf16, &[8, 256]), td(Dtype::Bf16, &[8, 64])],
+        );
+        check_admitted(
+            COMPOSITE_MHC_STREAM_MIX,
+            mhc_attrs(true, true, true),
+            vec![
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::F32, &[8, 16]),
+                td(Dtype::F32, &[8, 4]),
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::Bf16, &[8, 64]),
+            ],
+            vec![
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::Bf16, &[8, 64]),
+                td(Dtype::F32, &[8, 16]),
+                td(Dtype::F32, &[8, 4]),
+            ],
         );
     }
 }

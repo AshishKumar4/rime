@@ -2787,17 +2787,21 @@ pub(super) fn derive_dq_dh_layout(
         && layout.q_off == layout.g_off + 1024;
     let is_tf32 = matches!(req.dtype, MmaDType::Tf32);
     let header_drop = if is_tf32 && layout.g_off == 1024 { 1024 } else { 0 };
+    let blocks = u64::from(req.batch) * u64::from(req.num_heads) * u64::from(req.value_dim / bv);
     let g_in_header = !is_tf32
         && compact_per_head_g
         && plan.stages <= 2
         && {
             let saved = 1024 * plan.stages;
             let new_smem = plan.smem_bytes.saturating_sub(saved);
-            let old_res = facts.smem_per_sm
-                / plan.smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
-            let new_res = facts.smem_per_sm
-                / new_smem.saturating_add(facts.reserved_smem_per_cta).max(1);
-            plan.smem_bytes > facts.max_smem_bytes || new_res > old_res
+            plan.smem_bytes > facts.max_smem_bytes
+                || matches!(
+                    (
+                        super::state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, (req.key_dim, bv, 32)),
+                        super::state_grid(facts, plan.threads_per_block, new_smem, plan.tmem_columns, blocks, (req.key_dim, bv, 32)),
+                    ),
+                    (Some(old_grid), Some(new_grid)) if new_grid.waves < old_grid.waves
+                )
         };
     let per_stage_drop = if g_in_header {
         1024
@@ -2828,7 +2832,6 @@ pub(super) fn derive_dq_dh_layout(
     if split_head_gate && !striped && 2 * bv <= c {
         let do_bytes = align_up(c * bv * 2, 1024);
         let new_smem = plan.smem_bytes + 2 * do_bytes;
-        let blocks = u64::from(req.batch) * u64::from(req.num_heads) * u64::from(req.value_dim / bv);
         let waves_ok = new_smem <= facts.max_smem_bytes
             && matches!(
                 (
@@ -2943,7 +2946,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         if layout.g_off == 0 { "_nh" } else { "" },
         if !g_in_header && layout.q_off == layout.g_off + 256 { "_cg" } else { "" },
         if g_in_header { "_gh" } else { "" },
-        if split_tiles.is_some() { "_st" } else { "" },
+        if spec.split_head_gate() && !striped && 2 * bv <= c && split_tiles.is_none() { "_nst" } else { "" },
         table_tag(spec),
         spec.readout.tag(),
         spec.tape_tag(),

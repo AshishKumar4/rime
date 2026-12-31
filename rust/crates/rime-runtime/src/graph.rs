@@ -1467,6 +1467,7 @@ impl Graph {
         let mut plans = Vec::with_capacity(graphs.len());
         for graph in graphs {
             let State::Unbuilt(plan) = &mut graph.state else { return Err(RuntimeError::Unbuilt) };
+            plan.spmd = true;
             plans.push(plan.as_mut());
         }
         coordinate(&mut plans)
@@ -1478,6 +1479,7 @@ impl Graph {
         &mut self, rank: usize, local: &[u32], mut exchange: impl FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>>,
     ) -> Result<(), RuntimeError> {
         let State::Unbuilt(plan) = &mut self.state else { return Err(RuntimeError::Unbuilt) };
+        plan.spmd = true;
         let mine = contacts(plan);
         let mut message = Vec::new();
         for group in &mine {

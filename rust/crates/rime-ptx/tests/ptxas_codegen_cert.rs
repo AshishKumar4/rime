@@ -7597,23 +7597,124 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 MemorySpace::Smem, 128, 0.25, true,
             ).expect("cert tiled rec bwd"),
         ];
+        let mut cert_tiled_on = |prog: &rime_schedule::tile_graph::TiledProgram, sm: TargetSm| {
+            let lowered = NvidiaPtxLowerer
+                .lower_tiled(prog, &sm)
+                .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
+            check_clean_cubin_ptx(
+                &prog.schedule.name, &lowered.ptx_text, sm, &prog.schedule.name, ptxas, &scratch, &mut report,
+            );
+        };
         for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
             if !ptxas_supports_target(version, sm) {
                 continue;
             }
             for prog in &tiled_progs {
-                let lowered = NvidiaPtxLowerer
-                    .lower_tiled(prog, &sm)
-                    .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
-                check_clean_cubin_ptx(
-                    &prog.schedule.name,
-                    &lowered.ptx_text,
-                    sm,
-                    &prog.schedule.name,
-                    ptxas,
-                    &scratch,
-                    &mut report,
-                );
+                cert_tiled_on(prog, sm);
+            }
+        }
+
+        // 7. Real `ptxas` CUBIN + 0-spill certification for warp-specialized TMA + RingCycle
+        //    GEMMs and `TiledFusedDag` cross-template schedules across Sm90a/Sm100a/Sm103a.
+        use rime_schedule::fused_dag::{
+            BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot,
+            FusedReadout, FusedRecurrenceKind, FusedStage, FusedStageKind, FusedTensorSlot,
+            FusedValueRef, TILED_FUSED_DAG_VERSION, TiledFusedDag, build_tiled_fused_program,
+        };
+        use rime_schedule::tile_graph::{RowReduceMode, build_tiled_pipelined_gemm_program};
+        let ws_hopper = build_tiled_pipelined_gemm_program(
+            "cert_ws_tma_wgmma_gemm", (64, 64, 256), (64, 64, 64), ScalarDType::Bf16,
+            3, false, true, GridRemap::Identity,
+        ).expect("cert ws hopper gemm");
+        let ws_blackwell = build_tiled_pipelined_gemm_program(
+            "cert_ws_tma_tcgen_gemm", (128, 64, 256), (128, 64, 64), ScalarDType::Bf16,
+            3, true, false, GridRemap::Identity,
+        ).expect("cert ws blackwell gemm");
+        let mk_g = |m, n, k, operands, out_dt| FusedStage {
+            kind: FusedStageKind::Gemm {
+                m, n, k, batch: 1, transpose_a: false, transpose_b: false,
+                accum_dtype: ScalarDType::F32, cta_group: 1,
+            },
+            operands,
+            result_dtypes: vec![out_dt],
+            result_shapes: vec![vec![m, n]],
+        };
+        let mk_br = |placement, space| vec![FusedBridge {
+            producer_stage: 0, producer_output: 0, consumer_stage: 1, consumer_operand: 0,
+            handoff_dtype: ScalarDType::Bf16, placement, space,
+        }];
+        let fused_chain_dag = TiledFusedDag {
+            version: TILED_FUSED_DAG_VERSION,
+            inputs: vec![
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![128, 32] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
+            ],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![128, 32], escapes: true }],
+            stages: vec![
+                mk_g(128, 32, 32, vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1)], ScalarDType::Bf16),
+                mk_g(128, 32, 32, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2)], ScalarDType::F32),
+            ],
+            bridges: mk_br(BridgePlacement::OnChipOnly, BridgeSpace::Auto),
+            accurate: false,
+        };
+        let fused_rms_dag = TiledFusedDag {
+            version: TILED_FUSED_DAG_VERSION,
+            inputs: vec![
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 32] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
+            ],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![64, 32], escapes: true }],
+            stages: vec![
+                FusedStage { kind: FusedStageKind::RowReduce { mode: RowReduceMode::RmsNorm { eps_bits: 1e-6f32.to_bits() }, has_weight: false }, operands: vec![FusedValueRef::ExternalInput(0)], result_dtypes: vec![ScalarDType::Bf16], result_shapes: vec![vec![64, 32]] },
+                mk_g(64, 32, 32, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(1)], ScalarDType::F32),
+            ],
+            bridges: mk_br(BridgePlacement::OnChipOnly, BridgeSpace::Smem),
+            accurate: false,
+        };
+        let fused_chunk_dag = TiledFusedDag {
+            version: TILED_FUSED_DAG_VERSION,
+            inputs: vec![
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 16, 2, 16] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 16, 2, 16] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 16, 4, 16] },
+                FusedTensorSlot { dtype: ScalarDType::F32, shape: vec![1, 4, 1, 16, 16] },
+                FusedTensorSlot { dtype: ScalarDType::F32, shape: vec![1, 16, 4] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 16] },
+            ],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![16, 16], escapes: true }],
+            stages: vec![
+                FusedStage {
+                    kind: FusedStageKind::Recurrence {
+                        kind: FusedRecurrenceKind::ChunkO, chunk_size: 16, heads_k: 2, heads_v: 4,
+                        head_dim: 16, value_dim: 16, decay: FusedDecayKind::PerHead, delta_rule: true,
+                        has_write_gate: false, has_chunks: false, has_own: false,
+                        score_tape: false, query_tape: false, readout: FusedReadout::After,
+                        ranks: 1, wide: false, whole: false, step_exponents: false,
+                    },
+                    operands: (0..5u32).map(FusedValueRef::ExternalInput).collect(),
+                    result_dtypes: vec![ScalarDType::Bf16],
+                    result_shapes: vec![vec![1, 16, 4, 16]],
+                },
+                mk_g(16, 16, 64, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(5)], ScalarDType::F32),
+            ],
+            bridges: mk_br(BridgePlacement::ReduceAcrossGrid, BridgeSpace::Smem),
+            accurate: false,
+        };
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            let spec = rime_facts::catalog::target_for_sm(sm).expect("target spec");
+            let caps = rime_schedule::ir::TargetCapabilities::from_target_spec(&spec);
+            let mut sm_progs = vec![
+                build_tiled_fused_program("cert_fused_gemm_chain", &fused_chain_dag, &caps).expect("fused chain"),
+                build_tiled_fused_program("cert_fused_rms_gemm", &fused_rms_dag, &caps).expect("fused rms"),
+                build_tiled_fused_program("cert_fused_chunk_o_gemm", &fused_chunk_dag, &caps).expect("fused chunk_o"),
+            ];
+            sm_progs.push(if sm == TargetSm::Sm90a { ws_hopper.clone() } else { ws_blackwell.clone() });
+            for prog in &sm_progs {
+                cert_tiled_on(prog, sm);
             }
         }
     }

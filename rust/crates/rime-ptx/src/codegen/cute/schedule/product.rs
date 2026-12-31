@@ -105,10 +105,16 @@ impl Matrix {
     }
 
     /// Maps a tile-local byte offset in `reg` onto its final shared-memory address
-    /// (`%r_smem + base + packed_offset`, then XOR-swizzled on the full SMEM address so
+    /// (`%r_smem + base [+ dyn_reg] + packed_offset`, then XOR-swizzled on the full SMEM address so
     /// `base_offset = 0` descriptors match hardware swizzling at any 128B-aligned `%r_smem`
-    /// or `base`, including nonzero bases).
-    pub(super) fn pack_addr(self, body: &mut Vec<String>, reg: &str, base: u32) {
+    /// or `base`, including nonzero bases and dynamic `RingCycle` stage offsets).
+    pub(super) fn pack_addr_with_reg(
+        self,
+        body: &mut Vec<String>,
+        reg: &str,
+        base: u32,
+        dyn_reg: Option<&str>,
+    ) {
         if self.row_bytes != self.atom_bytes {
             if self.row_bytes.is_power_of_two() {
                 let rsh = self.row_bytes.trailing_zeros();
@@ -127,6 +133,9 @@ impl Matrix {
         if base != 0 {
             body.push(format!("add.u32 {reg}, {reg}, {base};"));
         }
+        if let Some(dr) = dyn_reg {
+            body.push(format!("add.u32 {reg}, {reg}, {dr};"));
+        }
         body.push(format!("add.u32 {reg}, {reg}, %r_smem;"));
         let xor_mask = self.swizzle.tma_xor_mask();
         if xor_mask != 0 {
@@ -143,16 +152,20 @@ pub(super) fn emit_pair(
     body: &mut Vec<String>,
     storage: ViewStorage,
     base: u32,
+    dyn_reg: Option<&str>,
     packed: bool,
     row_bytes: u32,
     dst: &str,
 ) {
     body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
     if let Some(matrix) = storage.matrix() {
-        matrix.pack_addr(body, "%r_saddr", base);
+        matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
     } else {
         if base != 0 {
             body.push(format!("add.u32 %r_saddr, %r_saddr, {base};"));
+        }
+        if let Some(dr) = dyn_reg {
+            body.push(format!("add.u32 %r_saddr, %r_saddr, {dr};"));
         }
         body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
     }
@@ -163,7 +176,7 @@ pub(super) fn emit_pair(
         match storage.matrix() {
             Some(matrix) if matrix.swizzle != SwizzleMode::None => {
                 body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 2, {row_bytes};"));
-                matrix.pack_addr(body, "%r_saddr", base);
+                matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
             }
             Some(_) => body.push("add.u32 %r_saddr, %r_saddr, 16;".into()),
             None => body.push(format!("add.u32 %r_saddr, %r_saddr, {row_bytes};")),
@@ -184,12 +197,22 @@ impl ViewStorage {
     /// An unmapped AsyncCopy is a physical byte interval, even when its two
     /// views have different major orders. A split fill's offset lies inside
     /// that interval, before panel/swizzle packing, while the slot base lies outside.
-    pub(super) fn copy_address(self, body: &mut Vec<String>, base: u32, offset: u32, index: &str) {
+    pub(super) fn copy_address(
+        self,
+        body: &mut Vec<String>,
+        base: u32,
+        offset: u32,
+        index: &str,
+        dyn_reg: Option<&str>,
+    ) {
         if let Some(matrix) = self.matrix() {
             body.push(format!("add.u32 %r_saddr, {index}, {offset};"));
-            matrix.pack_addr(body, "%r_saddr", base);
+            matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
         } else {
             body.push(format!("add.u32 %r_saddr, %r_smem, {};", base + offset));
+            if let Some(dr) = dyn_reg {
+                body.push(format!("add.u32 %r_saddr, %r_saddr, {dr};"));
+            }
             body.push(format!("add.u32 %r_saddr, %r_saddr, {index};"));
         }
     }
@@ -1336,14 +1359,32 @@ pub(super) fn emit_tmem_drain_vec(
     Ok(())
 }
 
-/// Flushes a deferred Blackwell `tcgen05` completion wait (`mbarrier.try_wait` + proxy fence +
-/// parity flip + role-scoped TMEM barrier).
+/// Emits an asynchronous Blackwell `tcgen05.commit` directly onto `%r_bar` (for example a ring's
+/// `empty_barrier`) so a pipelined K-loop releases SMEM stages without stalling on `mbarrier.try_wait`.
+pub(super) fn emit_tcgen_empty_commit(body: &mut Vec<String>, cta_group: u8, tag: &str) {
+    let mcast = (cta_group == 2).then_some("%rh_mcast");
+    let done = format!("L_TCEMPTY_{tag}");
+    body.push(format!("@!%p_mma bra {done};"));
+    emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
+    body.push(format!("{done}:"));
+}
+
+/// Flushes a deferred Blackwell `tcgen05` completion wait (optionally emitting one `tcgen05.commit`
+/// onto `%r_tcbar` first, then `mbarrier.try_wait` + proxy fence + parity flip + TMEM barrier).
 pub(super) fn emit_tcgen_wait_flush(
     body: &mut Vec<String>,
     cta_group: u8,
     ctx: RoleCtx,
     tag: &str,
+    commit_first: bool,
 ) -> Result<(), ScheduleLowerError> {
+    if commit_first {
+        let mcast = (cta_group == 2).then_some("%rh_mcast");
+        let com_done = format!("L_MMA_COM_{tag}");
+        body.push(format!("@!%p_mma bra {com_done};"));
+        emit_tcgen05_commit(body, cta_group, None, "%r_tcbar", mcast);
+        body.push(format!("{com_done}:"));
+    }
     body.push(format!("@!%p_tcwait bra L_MMA_WAIT_{tag};"));
     let wait_scope = if cta_group == 2 { Scope::Cluster } else { Scope::Cta };
     emit_mbar_try_wait_spin(
@@ -1544,7 +1585,9 @@ impl Product {
             };
 
             if defer_here {
-                // Single count-1 mbarrier commit covering ALL N atoms of a deferred TMEM product.
+                // Deferred TMEM product: defer `tcgen05.commit` until either an async ring
+                // `empty_barrier` release or the single final `%r_tcbar` flush, eliminating
+                // intra-loop MMA-on-MMA stalls while still covering all N atoms with one commit.
                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
                 if self.cta_group == 2 {
                     emit_cluster_barrier(body);
@@ -1559,7 +1602,6 @@ impl Product {
                 for column in (0..self.n).step_by(self.atom.n as usize) {
                     emit_tcgen_col_issue(body, column);
                 }
-                emit_tcgen05_commit(body, self.cta_group, None, "%r_tcbar", mcast);
                 body.push(format!("{issue_done_lbl}:"));
             } else {
                 for column in (0..self.n).step_by(self.atom.n as usize) {
@@ -1578,7 +1620,7 @@ impl Product {
                     emit_tcgen_col_issue(body, column);
                     emit_tcgen05_commit(body, self.cta_group, None, "%r_tcbar", mcast);
                     body.push(format!("{issue_done_lbl}:"));
-                    emit_tcgen_wait_flush(body, self.cta_group, ctx, &tag)?;
+                    emit_tcgen_wait_flush(body, self.cta_group, ctx, &tag, false)?;
                     if self.tmem_dst.is_none() && !in_fused_loop {
                         let half_w = self.atom.n / 2;
                         let emit_sub_drain =
