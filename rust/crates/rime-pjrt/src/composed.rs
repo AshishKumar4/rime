@@ -12,13 +12,23 @@ pub(crate) use eigh::Eigen;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use rime_ptx::codegen::rows::{DEFAULT_SCAN_THREADS, SCAN_ITEMS_PER_THREAD};
 use rime_xla::loops::{BLOCK, Ty, sort_passes, sort_passes_for};
+use rime_xla::schema::{COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_VERSION};
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
 use crate::kernel::{admits_single_group_tgmm, kernel_order, on_tensor_cores, symmetric_dot_layout};
 use crate::number::{Class, Element, Number};
-use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Origin, Program, Scatter, Shape, Unary, Value};
+use crate::program::{
+    Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Grouped, Literal, Node, Op, Origin, Param, Program,
+    Scatter, Setting, Shape, Space, Unary, Value,
+};
+
+/// Elements processed per tile by Stage 4 `rime.chunked_prefix_scan` (`256 * 4 = 1024`).
+const CHUNK_SCAN_TILE: u64 = (DEFAULT_SCAN_THREADS as u64) * (SCAN_ITEMS_PER_THREAD as u64);
+/// Minimum scan axis length to route F32 `Add`/`Multiply` scans onto Stage 4 `rime.chunked_prefix_scan`.
+const CHUNK_SCAN_MIN_LEN: u64 = 8;
 
 /// Operations being added to a body.
 pub(crate) struct Maker<'m> {
@@ -1435,11 +1445,17 @@ impl Maker<'_> {
         self.op(Op::Gather(gather), &[value, starts], element, &to)
     }
 
-    /// A prefix (or suffix) reduction. Each round doubles the span already reduced.
-    fn scan(&mut self, mut sums: Value, dim: usize, up: bool, by: Binary, init: Value) -> Value {
+    /// Runs Hillis-Steele doubling rounds up to span `limit` along `dim`.
+    fn scan_doubling_up_to(
+        &mut self,
+        mut sums: Value,
+        (dim, up, limit): (usize, bool, u64),
+        by: Binary,
+        init: Value,
+    ) -> Value {
         let Shape { dims, element } = self.shape(sums);
         let mut done = 1;
-        while done < dims[dim] {
+        while done < limit {
             let kept = if up { (0, dims[dim] - done) } else { (done, dims[dim]) };
             let part = self.slice(sums, dim, kept);
             let mut low = vec![0; dims.len()];
@@ -1451,19 +1467,250 @@ impl Maker<'_> {
         sums
     }
 
-    /// Associative 1-input/1-carry `chlo.scan` via `O(log N)` Hillis-Steele doubling.
-    /// Pads doubling rounds with `identity` so a non-identity `init` is combined exactly once.
-    #[allow(clippy::too_many_arguments)]
+    /// A prefix (or suffix) reduction via `O(log N)` Hillis-Steele doubling.
+    fn scan_doubling(&mut self, sums: Value, dim: usize, up: bool, by: Binary, init: Value) -> Value {
+        let len = self.shape(sums).dims[dim];
+        self.scan_doubling_up_to(sums, (dim, up, len), by, init)
+    }
+
+    /// Exclusive prefix (or suffix) reduction: shifts by one element with `init` first, then runs
+    /// doubling rounds up to `len - 1` (requiring zero binary ops when `len == 2`).
+    fn scan_exclusive_doubling(&mut self, input: Value, dim: usize, up: bool, by: Binary, init: Value) -> Value {
+        let Shape { dims, element } = self.shape(input);
+        let len = dims[dim];
+        if len <= 1 {
+            return self.spread(init, &dims);
+        }
+        let kept = if up { (0, len - 1) } else { (1, len) };
+        let part = self.slice(input, dim, kept);
+        let mut low = vec![0; dims.len()];
+        if up {
+            low[dim] = 1;
+        }
+        let shifted = self.op(Op::Pad { low, interior: vec![0; dims.len()] }, &[part, init], element, &dims);
+        self.scan_doubling_up_to(shifted, (dim, up, len - 1), by, init)
+    }
+
+    /// Emits a Stage 4 `rime.chunked_prefix_scan` composite for a 2-D `[rows, len]` or 3-D
+    /// `[rows, len, channels]` F32 `Add`/`Multiply` scan along axis 1, together with a self-contained
+    /// portable fallback body matching the exact chunking and reverse-tile contract for Host
+    /// execution and `partition/composite.rs` `Role::Each` analysis.
+    fn chunked_scan_composite(
+        &mut self,
+        functions: &mut Vec<Function>,
+        input: Value,
+        (up, exclusive, emit_chunk_totals): (bool, bool, bool),
+        by: Binary,
+    ) -> Vec<Value> {
+        let Shape { dims, element } = self.shape(input);
+        debug_assert_eq!(element, Element::F32);
+        debug_assert!(matches!(dims.len(), 2 | 3));
+        let len = dims[1];
+        let ntiles = len.div_ceil(CHUNK_SCAN_TILE);
+        let mut totals_dims = dims.clone();
+        totals_dims[1] = ntiles;
+
+        let arg = self.value(Element::F32, &dims);
+        let mut body_maker = Maker { values: self.values, bodies: self.bodies, nodes: Vec::new() };
+        let id_bytes = if by == Binary::Add { 0.0f32.to_le_bytes() } else { 1.0f32.to_le_bytes() };
+        let id_val = body_maker.op(
+            Op::Constant(Literal { bytes: id_bytes.to_vec(), splat: true }),
+            &[],
+            Element::F32,
+            &[],
+        );
+        let body_results = if !emit_chunk_totals {
+            let out = if exclusive {
+                body_maker.scan_exclusive_doubling(arg, 1, up, by, id_val)
+            } else {
+                body_maker.scan_doubling(arg, 1, up, by, id_val)
+            };
+            vec![out]
+        } else {
+            let logical = if up {
+                arg
+            } else {
+                body_maker.op(Op::Reverse { dims: vec![1] }, &[arg], Element::F32, &dims)
+            };
+            let padded_len = ntiles * CHUNK_SCAN_TILE;
+            let mut padded_dims = dims.clone();
+            padded_dims[1] = padded_len;
+            let padded = if padded_len > len {
+                body_maker.op(
+                    Op::Pad { low: vec![0; dims.len()], interior: vec![0; dims.len()] },
+                    &[logical, id_val],
+                    Element::F32,
+                    &padded_dims,
+                )
+            } else {
+                logical
+            };
+            let mut tile_dims = vec![dims[0], ntiles, CHUNK_SCAN_TILE];
+            if dims.len() == 3 {
+                tile_dims.push(dims[2]);
+            }
+            let tiled = body_maker.reshape(padded, &tile_dims);
+            let tile_incl = body_maker.scan_doubling(tiled, 2, true, by, id_val);
+            let last_slice = body_maker.slice(tile_incl, 2, (CHUNK_SCAN_TILE - 1, CHUNK_SCAN_TILE));
+            let totals = body_maker.reshape(last_slice, &totals_dims);
+            let tile_out = if exclusive {
+                let shifted = body_maker.slice(tile_incl, 2, (0, CHUNK_SCAN_TILE - 1));
+                let mut low = vec![0; tile_dims.len()];
+                low[2] = 1;
+                body_maker.op(
+                    Op::Pad { low, interior: vec![0; tile_dims.len()] },
+                    &[shifted, id_val],
+                    Element::F32,
+                    &tile_dims,
+                )
+            } else {
+                tile_incl
+            };
+            let flat_out = body_maker.reshape(tile_out, &padded_dims);
+            let trimmed = if padded_len > len {
+                body_maker.slice(flat_out, 1, (0, len))
+            } else {
+                flat_out
+            };
+            let out = if up {
+                trimmed
+            } else {
+                body_maker.op(Op::Reverse { dims: vec![1] }, &[trimmed], Element::F32, &dims)
+            };
+            vec![out, totals]
+        };
+        let body_nodes = body_maker.nodes;
+        let body_id = self.bodies.len();
+        self.bodies.push(Body { args: vec![arg], nodes: body_nodes, results: body_results });
+        let n_res = 1 + usize::from(emit_chunk_totals);
+        let func_id = functions.len();
+        functions.push(Function {
+            name: format!("__rime_chunked_prefix_scan_{func_id}"),
+            body: body_id,
+            params: vec![Param::default()],
+            results: vec![None; n_res],
+            spaces: vec![Space::Device; n_res],
+        });
+        let attrs = vec![
+            ("op".to_owned(), Setting::Text(if by == Binary::Add { "add" } else { "mul" }.to_owned())),
+            ("exclusive".to_owned(), Setting::Bool(exclusive)),
+            ("reverse".to_owned(), Setting::Bool(!up)),
+            ("emit_chunk_totals".to_owned(), Setting::Bool(emit_chunk_totals)),
+            ("has_carry_in".to_owned(), Setting::Bool(false)),
+            ("threads_per_block".to_owned(), Setting::Integer(i64::from(DEFAULT_SCAN_THREADS))),
+        ];
+        let mut results = vec![self.value(Element::F32, &dims)];
+        if emit_chunk_totals {
+            results.push(self.value(Element::F32, &totals_dims));
+        }
+        self.nodes.push(Node {
+            op: Op::Composite(Composite {
+                name: COMPOSITE_CHUNKED_PREFIX_SCAN.to_owned(),
+                version: COMPOSITE_VERSION,
+                attrs,
+                function: func_id,
+            }),
+            operands: vec![input],
+            results: results.clone(),
+            captures: Vec::new(),
+        });
+        results
+    }
+
+    /// Hierarchical `O(log_{1024} N)` prefix/suffix scan for 2-D `[rows, len]` or 3-D
+    /// `[rows, len, channels]` F32 `Add`/`Multiply` tensors: 1 `rime.chunked_prefix_scan` launch
+    /// for `len <= 1024`, 2 launches for `len <= 2048` (2-tile exclusive carry is a pure shifted
+    /// pad that fuses into the add-carries loop), and 3 launches for `len <= 1,048,576`.
+    fn scan_hierarchical(
+        &mut self,
+        functions: &mut Vec<Function>,
+        input: Value,
+        (up, exclusive): (bool, bool),
+        by: Binary,
+        init: Value,
+    ) -> Value {
+        let dims = self.shape(input).dims;
+        let len = dims[1];
+        // A 2-element exclusive scan is a single shifted pad (0 binary ops, fusible into the
+        // broadcast add-carries loop); 3..=7 elements cannot fuse into the 1024x broadcast and
+        // take 1..=3 doubling launches, so route them directly to 1 `chunked_prefix_scan` launch.
+        let min_len = if exclusive { 3 } else { CHUNK_SCAN_MIN_LEN };
+        if len < min_len {
+            return if exclusive {
+                self.scan_exclusive_doubling(input, 1, up, by, init)
+            } else {
+                self.scan_doubling(input, 1, up, by, init)
+            };
+        }
+        if len <= CHUNK_SCAN_TILE {
+            return self.chunked_scan_composite(functions, input, (up, exclusive, false), by)[0];
+        }
+        let pair = self.chunked_scan_composite(functions, input, (up, exclusive, true), by);
+        let (chunk_out, chunk_totals) = (pair[0], pair[1]);
+        let carries = self.scan_hierarchical(functions, chunk_totals, (true, true), by, init);
+        let ntiles = len.div_ceil(CHUNK_SCAN_TILE);
+        let padded_len = ntiles * CHUNK_SCAN_TILE;
+        let (bcast_dims, tile_dims, padded_dims) = if dims.len() == 2 {
+            (vec![0, 1], vec![dims[0], ntiles, CHUNK_SCAN_TILE], vec![dims[0], padded_len])
+        } else {
+            (
+                vec![0, 1, 3],
+                vec![dims[0], ntiles, CHUNK_SCAN_TILE, dims[2]],
+                vec![dims[0], padded_len, dims[2]],
+            )
+        };
+        let bcast = self.op(Op::Broadcast { dims: bcast_dims }, &[carries], Element::F32, &tile_dims);
+        let flat = self.reshape(bcast, &padded_dims);
+        let trimmed = if padded_len > len { self.slice(flat, 1, (0, len)) } else { flat };
+        let aligned = if up {
+            trimmed
+        } else {
+            self.op(Op::Reverse { dims: vec![1] }, &[trimmed], Element::F32, &dims)
+        };
+        self.binary(by, chunk_out, aligned)
+    }
+
+    /// A prefix (or suffix) reduction along `dim`, using Stage 4 `rime.chunked_prefix_scan` for
+    /// F32 `Add`/`Multiply` scans of length `>= CHUNK_SCAN_MIN_LEN` when `functions` is provided
+    /// and `O(log N)` Hillis-Steele doubling otherwise.
+    fn scan(
+        &mut self,
+        functions: Option<&mut Vec<Function>>,
+        sums: Value,
+        dim: usize,
+        up: bool,
+        by: Binary,
+        init: Value,
+    ) -> Value {
+        let Shape { dims, element } = self.shape(sums);
+        let n = dims[dim];
+        let prefix = dims[..dim].iter().try_fold(1u64, |a, &d| a.checked_mul(d));
+        let suffix = dims[dim + 1..].iter().try_fold(1u64, |a, &d| a.checked_mul(d));
+        if let Some(functions) = functions
+            && element == Element::F32
+            && matches!(by, Binary::Add | Binary::Multiply)
+            && (CHUNK_SCAN_MIN_LEN..=u64::from(u32::MAX)).contains(&n)
+            && let Some(rows) = prefix.filter(|&r| (1..=u64::from(u32::MAX)).contains(&r))
+            && let Some(channels) = suffix.filter(|&c| (1..=u64::from(u32::MAX)).contains(&c))
+        {
+            let flat_dims = if channels == 1 { vec![rows, n] } else { vec![rows, n, channels] };
+            let flat_in = if flat_dims == dims { sums } else { self.reshape(sums, &flat_dims) };
+            let flat_out = self.scan_hierarchical(functions, flat_in, (up, false), by, init);
+            return if flat_dims == dims { flat_out } else { self.reshape(flat_out, &dims) };
+        }
+        self.scan_doubling(sums, dim, up, by, init)
+    }
+
+    /// Associative 1-input/1-carry `chlo.scan`: routes F32 `Add`/`Multiply` scans (`N >= 8`) via
+    /// hierarchical `rime.chunked_prefix_scan`, and uses `O(log N)` Hillis-Steele doubling
+    /// otherwise. Pads with `identity` so a non-identity `init` is combined exactly once.
     pub(crate) fn chlo_prefix_scan(
         &mut self,
-        x: Value,
-        init: Value,
-        dim: usize,
-        is_reverse: bool,
-        by: Binary,
-        identity: &[u8],
-        init_is_identity: bool,
+        (x, init): (Value, Value),
+        (dim, is_reverse, by): (usize, bool, Binary),
+        (identity, init_is_identity, allow_chunked): (&[u8], bool, bool),
         [out, final_carry]: [Value; 2],
+        functions: &mut Vec<Function>,
     ) {
         let Shape { element, dims } = self.shape(x);
         let n = dims[dim];
@@ -1473,7 +1720,14 @@ impl Maker<'_> {
             element,
             &[],
         );
-        let mut sums = self.scan(x, dim, !is_reverse, by, pad_identity);
+        let mut sums = self.scan(
+            allow_chunked.then_some(functions),
+            x,
+            dim,
+            !is_reverse,
+            by,
+            pad_identity,
+        );
         if !init_is_identity {
             let bcast_dims: Vec<usize> = (0..dims.len()).filter(|&d| d != dim).collect();
             let init_bcast = self.op(Op::Broadcast { dims: bcast_dims }, &[init], element, &dims);
@@ -1495,6 +1749,8 @@ impl Maker<'_> {
         windows: &Windows,
         (body, by): (usize, Option<Binary>),
         results: &[Value],
+        functions: &mut Vec<Function>,
+        allow_chunked: bool,
     ) {
         let dims = self.shape(inputs[0]).dims;
         let moving = windows.moving();
@@ -1508,11 +1764,18 @@ impl Maker<'_> {
                 && (0..dims.len()).all(|other| other == dim || edges(other) == (0, 0))
                 && [(last, 0), (0, last)].contains(&edges(dim))
         };
-        // Sums of all up to each: of two, then of four, and so on.
+        // Sums of all up to each: Stage 4 hierarchical chunked scan for F32 Add/Mul, else doubling.
         if let ([dim], Some(by), [input], [init]) = (&moving[..], by, inputs, inits)
             && is_all(*dim)
         {
-            let sums = self.scan(*input, *dim, windows.high[*dim] == 0, by, *init);
+            let sums = self.scan(
+                allow_chunked.then_some(functions),
+                *input,
+                *dim,
+                windows.high[*dim] == 0,
+                by,
+                *init,
+            );
             self.becomes(sums, results[0]);
             return;
         }
@@ -1709,7 +1972,7 @@ impl Maker<'_> {
         }
         let sizes = self.convert(sizes, Element::S32);
         let zero = self.all(Element::S32, &[], 0);
-        let ends = self.scan(sizes, axis, true, Binary::Add, zero);
+        let ends = self.scan(None, sizes, axis, true, Binary::Add, zero);
         let batch = |maker: &mut Self, value: Value, nth| {
             if axis == 0 {
                 return value;
