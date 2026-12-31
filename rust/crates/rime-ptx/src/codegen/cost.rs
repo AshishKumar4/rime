@@ -5439,11 +5439,10 @@ fn rank_dense_gemm_tiles_pass(
             } else {
                 &[1, 2, 4]
             }
-        } else if swapped_ab_m64 {
-            &[0, 2, 4]
-        } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && tile_m == 128
-            && matches!(req.kind, GemmKernelKind::Dense)
+        } else if swapped_ab_m64
+            || (matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && tile_m == 128
+                && matches!(req.kind, GemmKernelKind::Dense))
         {
             &[0, 2, 4]
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
