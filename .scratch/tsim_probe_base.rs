@@ -9,13 +9,13 @@ use rime_ptx::codegen::gemm::{
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec, emit_grouped_gmm_ptx,
     emit_stage4_gemm_ptx,
 };
-use rime_ptx::codegen::hooks::{Builder, Dtype as HookDtype};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_ptx::codegen::rows::chain::{RowChainReduce, RowChainSpec, emit_row_chain_ptx_with_facts};
-use rime_ptx::codegen::rows::plan::{BlockQuantFormat, BlockQuantizeSpec};
-use rime_ptx::codegen::rows::quantize::emit_block_quantize_ptx_with_facts;
+use rime_ptx::codegen::rows::{
+    BlockQuantFormat, BlockQuantizeSpec, RowChainReduce, RowChainSpec,
+    emit_block_quantize_ptx_with_facts, emit_row_chain_ptx_with_facts,
+};
 use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Stream};
 
 fn device() -> (Gpu, Stream, TargetSm) {
@@ -139,16 +139,6 @@ fn rows_and_tile128_base_tsim_probe() {
     }
 
     if has_suite("rows_base") {
-        let mut pre_b = Builder::new(1);
-        let x = pre_b.lane(0).unwrap();
-        pre_b.output(x, HookDtype::F32).unwrap();
-        let pre = pre_b.finish().unwrap();
-
-        let mut post_b = Builder::new(3);
-        let nrm = post_b.lane(0).unwrap();
-        post_b.output(nrm, HookDtype::Bf16).unwrap();
-        let post = post_b.finish().unwrap();
-
         let x_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &[64, 512]).unwrap();
         let y_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &[64, 512]).unwrap();
         for (reduce, tag) in [
@@ -163,7 +153,7 @@ fn rows_and_tile128_base_tsim_probe() {
                     reduce, num_sides: 0, num_aux_outs: 0, eps_bits: 1e-5f32.to_bits(),
                     accurate: false, uses_pdl: false, threads_per_block: 128, row_width_hint: 512,
                 },
-                &pre, &post, facts,
+                &[], &[], facts,
             ).unwrap();
             eprintln!("=== CASE row_chain_{tag}_64x512 sym={} smem={} tpb={} ===", ck.symbol, ck.smem_bytes, ck.threads_per_block);
             stream.run(load(&gpu, &ck).launch(&[&x_buf], &[&y_buf], &[]).unwrap()).unwrap();

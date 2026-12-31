@@ -2,8 +2,10 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_ptx::codegen::rows::plan::{BlockQuantFormat, BlockQuantizeSpec};
-use rime_ptx::codegen::rows::quantize::{BlockQuantizeOptions, emit_block_quantize_ptx_with_options};
+use rime_ptx::codegen::rows::{
+    BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec,
+    emit_block_quantize_ptx_with_options,
+};
 use rime_runtime::{BufferDType, Gpu, Kernel, Stream};
 
 fn device() -> (Gpu, Stream, TargetSm) {
