@@ -286,7 +286,7 @@ fn ptx_version_for_target(target: TargetSm) -> Result<(u32, u32), ScheduleLowerE
     let floor = if maj >= 10 {
         (8, 8)
     } else if maj == 9 {
-        (8, 5)
+        (8, 6)
     } else {
         (8, 0)
     };
@@ -1174,6 +1174,21 @@ fn commit_role_cp_async(
     Ok(())
 }
 
+fn emit_mbar_slot_addr(
+    body: &mut Vec<String>,
+    bar_base_off: u32,
+    slot: u32,
+    dyn_cycle: Option<(u8, u32)>,
+) {
+    if let Some((depth, stages)) = dyn_cycle {
+        tma_ring::emit_ring_cursor(body, depth, slot, stages, 0, 0);
+        body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
+        body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
+    } else {
+        body.push(format!("add.u32 %r_bar, %r_smem, {};", bar_base_off + slot * 8));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flush_deferred_ring_arrivals(
     body: &mut Vec<String>,
@@ -1195,13 +1210,7 @@ fn flush_deferred_ring_arrivals(
     hazards.clear_role(role_ctx.id);
     body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", role_ctx.span.start));
     body.push(format!("@!%p_r0 bra {skip_label};"));
-    if let Some((depth, stages)) = dyn_cycle {
-        tma_ring::emit_ring_cursor(body, depth, fslot, stages, 0, 0);
-        body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
-        body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
-    } else {
-        body.push(format!("add.u32 %r_bar, %r_smem, {};", bar_base_off + fslot * 8));
-    }
+    emit_mbar_slot_addr(body, bar_base_off, fslot, dyn_cycle);
     for _ in 0..count {
         emit_mbar_arrive(body, "%r_bar", scope, None, None)
             .map_err(ScheduleLowerError::UnsupportedFeature)?;
@@ -1403,6 +1412,54 @@ pub fn lower_tiled_schedule(
     let mut zeroed_ret_indices: Vec<u8> = Vec::new();
 
     let mut gmem_param_count = 0usize;
+    // Identify SMEM views written exclusively through a ring copy and read exclusively while held
+    // by `RingAcquire`; their static non-ring SMEM slots are unreachable and must be elided so
+    // pipelined schedules never waste dead SMEM or trip `LiveBuffers`.
+    let mut ring_only_smem_views: BTreeSet<BufferId> = schedule
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            ScheduleOp::AsyncCopy { dst, ring: Some(_), .. }
+                if view_by_id[&dst].space == MemorySpace::Smem =>
+            {
+                Some(dst)
+            }
+            _ => None,
+        })
+        .collect();
+    if !ring_only_smem_views.is_empty() {
+        let mut held: BTreeMap<BufferId, (u32, u32)> = BTreeMap::new();
+        for (op_idx, op) in schedule.ops.iter().enumerate() {
+            match *op {
+                ScheduleOp::RingAcquire { ring, slot, for_producer: false, .. } => {
+                    if let Some(bound) = access_plan.consumer_ring_bindings.get(&op_idx) {
+                        for &vid in bound.keys() {
+                            held.insert(vid, (ring, slot));
+                        }
+                    }
+                }
+                ScheduleOp::RingRelease { ring, slot, for_producer: false, .. } => {
+                    held.retain(|_, &mut rs| rs != (ring, slot));
+                }
+                ScheduleOp::AsyncCopy { src, ring: Some(_), .. } => {
+                    if !held.contains_key(&src) {
+                        ring_only_smem_views.remove(&src);
+                    }
+                }
+                _ => {
+                    prog.visit_reads(op_idx, |vid| {
+                        if !held.contains_key(&vid) {
+                            ring_only_smem_views.remove(&vid);
+                        }
+                    });
+                    prog.visit_writes(op_idx, |vid, _| {
+                        ring_only_smem_views.remove(&vid);
+                    });
+                }
+            }
+        }
+    }
+
     for view in &schedule.views {
         match view.space {
             MemorySpace::Gmem => {
@@ -1506,7 +1563,9 @@ pub fn lower_tiled_schedule(
                 }
             }
             MemorySpace::Smem => {
-                if products.elided_smem_views.contains(&view.id) {
+                if products.elided_smem_views.contains(&view.id)
+                    || ring_only_smem_views.contains(&view.id)
+                {
                     view_storage.insert(view.id, ViewStorage::Smem { offset: 0, matrix: None });
                 } else {
                     let bytes = u32::try_from(view.bytes()).map_err(|_| ScheduleLowerError::SmemOverflow {
@@ -2147,6 +2206,7 @@ pub fn lower_tiled_schedule(
     let mut unawaited_cp_commits: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
     let mut pending_unringed_cp: BTreeMap<u32, Vec<(BufferId, usize)>> = BTreeMap::new();
     let mut pending_tcgen_wait: Option<PendingTcgen> = None;
+    let mut async_tcgen_empty_bar: Option<(usize, u8)> = None;
     let mut pending_wgmma_wait: Option<PendingWgmma> = None;
 
     for (seg_idx, (seg_role, op_indices)) in emit_segments.into_iter().enumerate() {
@@ -2175,9 +2235,10 @@ pub fn lower_tiled_schedule(
             unawaited_cp_commits.clear();
             pending_unringed_cp.clear();
             pending_tcgen_wait = None;
+            async_tcgen_empty_bar = None;
             pending_wgmma_wait = None;
         }
-        for op_idx in op_indices {
+        for (seg_pos, op_idx) in op_indices.iter().copied().enumerate() {
             if products.skipped_ops.contains(&op_idx) {
                 continue;
             }
@@ -2194,16 +2255,49 @@ pub fn lower_tiled_schedule(
             let role_ctx = role_of(role);
             let span = role_ctx.span;
             let guarded = !in_disjoint_role && role_ctx.is_partial();
+            // When a consumer releases a ring slot immediately followed by arriving on that ring's
+            // count-1 `empty_barrier`, hand off completion asynchronously via `tcgen05.commit` on
+            // the `empty_barrier` so pipelined K-loops never stall MMA-on-MMA.
+            if let ScheduleOp::RingRelease { ring, slot, for_producer: false, .. } = op
+                && let Some(ref mut p) = pending_tcgen_wait
+                && p.ring_slots.contains(&(*ring, *slot))
+                && supports_mbarrier_parity(target)
+                && let Some(&next_idx) = op_indices.get(seg_pos + 1)
+                && let ScheduleOp::BarrierArrive { barrier, tx_bytes: 0, .. } = schedule.ops[next_idx]
+                && barrier == ring_specs[ring].empty_barrier
+                && seg_role.unwrap_or_else(|| schedule.ops[next_idx].role()) == p.role_ctx.id
+                && barrier_specs[&barrier].expected_arrivals == 1
+            {
+                p.ring_slots.remove(&(*ring, *slot));
+                async_tcgen_empty_bar = Some((next_idx, p.cta_group));
+            }
             // Flush any deferred async MMA before any op that reads its accumulator or overwrites
             // its live SMEM/TMEM operands or active ring slot.
-            if let Some(ref p) = pending_tcgen_wait
-                && conflicts_pending(&p.input_views, &p.ring_slots, p.acc_view, op, prog.op_attachments.get(&op_idx))
-            {
+            let tcgen_needs_flush = pending_tcgen_wait.as_ref().is_some_and(|p| match op {
+                ScheduleOp::LoopEnd { .. } => !p.ring_slots.is_empty() || !p.input_views.is_empty(),
+                ScheduleOp::Product { lhs, rhs, acc, .. }
+                    if *acc == p.acc_view
+                        && *lhs != p.acc_view
+                        && *rhs != p.acc_view
+                        && p.ring_slots.is_empty()
+                        && p.input_views.is_empty()
+                        && role == p.role_ctx.id
+                        && products.by_op.get(&op_idx).is_some_and(|np| {
+                            np.defer_wait
+                                && np.cta_group == p.cta_group
+                                && matches!(np.atom.kind, rime_cute::MmaAtomKind::Tcgen05 { .. })
+                        }) =>
+                {
+                    false
+                }
+                _ => conflicts_pending(&p.input_views, &p.ring_slots, p.acc_view, op, prog.op_attachments.get(&op_idx)),
+            });
+            if tcgen_needs_flush {
                 let p = pending_tcgen_wait.take().unwrap();
                 let p_guarded = !in_disjoint_role && p.role_ctx.is_partial();
                 let p_skip = format!("L_TCFLUSH_SKIP_{op_idx}");
                 emit_role_guard_enter(&mut body, p.role_ctx, p_guarded, &p_skip);
-                product::emit_tcgen_wait_flush(&mut body, p.cta_group, p.role_ctx, &p.tag)?;
+                product::emit_tcgen_wait_flush(&mut body, p.cta_group, p.role_ctx, &p.tag, true)?;
                 if p_guarded {
                     body.push(format!("{p_skip}:"));
                 }
@@ -2315,6 +2409,21 @@ pub fn lower_tiled_schedule(
                     continue;
                 }
                 let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
+                let dyn_cycle = dyn_depth.and_then(|d| {
+                    tma_ring::ring_for_barrier(schedule, *barrier).map(|(_, stages, _)| (d, stages))
+                });
+                if let Some((exp_idx, tc_group)) = async_tcgen_empty_bar
+                    && exp_idx == op_idx
+                {
+                    async_tcgen_empty_bar = None;
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
+                    product::emit_tcgen_empty_commit(&mut body, tc_group, &format!("{op_idx}"));
+                    if guarded {
+                        body.push(format!("{skip}:"));
+                    }
+                    continue;
+                }
                 if let Some((rid, stages, true)) = tma_ring::ring_for_barrier(schedule, *barrier)
                     && tma_ring::ring_is_tma(&tma_plan, rid)
                 {
@@ -2338,16 +2447,7 @@ pub fn lower_tiled_schedule(
                 hazards.clear_role(role);
                 body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                 body.push(format!("@!%p_r0 bra {skip};"));
-                if let Some(depth) = dyn_depth
-                    && let Some((_, stages, _)) = tma_ring::ring_for_barrier(schedule, *barrier)
-                {
-                    tma_ring::emit_ring_cursor(&mut body, depth, *slot, stages, 0, 0);
-                    body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {};", barrier_offsets[barrier]));
-                    body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
-                } else {
-                    let off = barrier_offsets[barrier] + slot * 8;
-                    body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
-                }
+                emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
                 emit_mbar_arrive(&mut body, "%r_bar", *scope, None, None)
                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                 body.push(format!("{skip}:"));
@@ -5271,7 +5371,7 @@ pub fn lower_tiled_schedule(
             let p_guarded = !in_disjoint_role && p.role_ctx.is_partial();
             let p_skip = format!("L_SEGTC_SKIP_{seg_idx}");
             emit_role_guard_enter(&mut body, p.role_ctx, p_guarded, &p_skip);
-            product::emit_tcgen_wait_flush(&mut body, p.cta_group, p.role_ctx, &p.tag)?;
+            product::emit_tcgen_wait_flush(&mut body, p.cta_group, p.role_ctx, &p.tag, true)?;
             if p_guarded {
                 body.push(format!("{p_skip}:"));
             }

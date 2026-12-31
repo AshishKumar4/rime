@@ -1359,14 +1359,32 @@ pub(super) fn emit_tmem_drain_vec(
     Ok(())
 }
 
-/// Flushes a deferred Blackwell `tcgen05` completion wait (`mbarrier.try_wait` + proxy fence +
-/// parity flip + role-scoped TMEM barrier).
+/// Emits an asynchronous Blackwell `tcgen05.commit` directly onto `%r_bar` (for example a ring's
+/// `empty_barrier`) so a pipelined K-loop releases SMEM stages without stalling on `mbarrier.try_wait`.
+pub(super) fn emit_tcgen_empty_commit(body: &mut Vec<String>, cta_group: u8, tag: &str) {
+    let mcast = (cta_group == 2).then_some("%rh_mcast");
+    let done = format!("L_TCEMPTY_{tag}");
+    body.push(format!("@!%p_mma bra {done};"));
+    emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
+    body.push(format!("{done}:"));
+}
+
+/// Flushes a deferred Blackwell `tcgen05` completion wait (optionally emitting one `tcgen05.commit`
+/// onto `%r_tcbar` first, then `mbarrier.try_wait` + proxy fence + parity flip + TMEM barrier).
 pub(super) fn emit_tcgen_wait_flush(
     body: &mut Vec<String>,
     cta_group: u8,
     ctx: RoleCtx,
     tag: &str,
+    commit_first: bool,
 ) -> Result<(), ScheduleLowerError> {
+    if commit_first {
+        let mcast = (cta_group == 2).then_some("%rh_mcast");
+        let com_done = format!("L_MMA_COM_{tag}");
+        body.push(format!("@!%p_mma bra {com_done};"));
+        emit_tcgen05_commit(body, cta_group, None, "%r_tcbar", mcast);
+        body.push(format!("{com_done}:"));
+    }
     body.push(format!("@!%p_tcwait bra L_MMA_WAIT_{tag};"));
     let wait_scope = if cta_group == 2 { Scope::Cluster } else { Scope::Cta };
     emit_mbar_try_wait_spin(
@@ -1567,7 +1585,9 @@ impl Product {
             };
 
             if defer_here {
-                // Single count-1 mbarrier commit covering ALL N atoms of a deferred TMEM product.
+                // Deferred TMEM product: defer `tcgen05.commit` until either an async ring
+                // `empty_barrier` release or the single final `%r_tcbar` flush, eliminating
+                // intra-loop MMA-on-MMA stalls while still covering all N atoms with one commit.
                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
                 if self.cta_group == 2 {
                     emit_cluster_barrier(body);
@@ -1582,7 +1602,6 @@ impl Product {
                 for column in (0..self.n).step_by(self.atom.n as usize) {
                     emit_tcgen_col_issue(body, column);
                 }
-                emit_tcgen05_commit(body, self.cta_group, None, "%r_tcbar", mcast);
                 body.push(format!("{issue_done_lbl}:"));
             } else {
                 for column in (0..self.n).step_by(self.atom.n as usize) {
@@ -1601,7 +1620,7 @@ impl Product {
                     emit_tcgen_col_issue(body, column);
                     emit_tcgen05_commit(body, self.cta_group, None, "%r_tcbar", mcast);
                     body.push(format!("{issue_done_lbl}:"));
-                    emit_tcgen_wait_flush(body, self.cta_group, ctx, &tag)?;
+                    emit_tcgen_wait_flush(body, self.cta_group, ctx, &tag, false)?;
                     if self.tmem_dst.is_none() && !in_fused_loop {
                         let half_w = self.atom.n / 2;
                         let emit_sub_drain =
