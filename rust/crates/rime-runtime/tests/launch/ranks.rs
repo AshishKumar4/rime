@@ -1410,7 +1410,7 @@ fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
 #[test]
 fn uneven_subgroup_repeat_while_agrees_on_potential_host_cuts() {
     let mut driver = Driver::take();
-    for reach_out in [0u64, 0b01] {
+    for reach_out in [0, 0b01] {
         driver.set(b"stand_in_reach_out", reach_out);
         on_ranks(3, |mut rank| {
             rank.gpu.share_workspace().unwrap();
