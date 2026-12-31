@@ -561,7 +561,11 @@ impl Part {
     }
 
     /// Checks that every index is inside its buffer, and that a store is of its output's type.
-    fn check(&self, loops: &Loops, half_adds: bool) -> Result<(), LoopsError> {
+    fn check(&self, loops: &Loops) -> Result<(), LoopsError> {
+        self.check_for(loops, true)
+    }
+
+    fn check_for(&self, loops: &Loops, half_adds: bool) -> Result<(), LoopsError> {
         let (types, extents) = (self.types(&loops.inputs, &loops.scalars)?, self.extents());
         if extents.contains(&0) {
             return malformed("a part takes no steps");
@@ -922,8 +926,8 @@ impl Loops {
                 if Self::parts_compatible(&self.parts[i], &self.parts[j])
                     && self.part_shareable(&self.parts[j])
                     && self.parts_share_tensor_load(&self.parts[i], &self.parts[j])
-                    && self.parts[i].check(self, true).is_ok()
-                    && self.parts[j].check(self, true).is_ok()
+                    && self.parts[i].check(self).is_ok()
+                    && self.parts[j].check(self).is_ok()
                 {
                     let combined = Part::together(&[&self.parts[i], &self.parts[j]]);
                     let pa = self.simplified_vector_profile(&self.parts[i]);
@@ -1199,7 +1203,7 @@ pub fn emit_with_facts(loops: &Loops, facts: NvidiaTargetFacts) -> Result<Genera
 pub fn emit_planned(
     loops: &Loops, facts: NvidiaTargetFacts, parallel: Parallelism,
 ) -> Result<GeneratedKernel, EmitError<LoopsError>> {
-    check(loops, parallel.sums)?;
+    check_for(loops, parallel.sums)?;
     if loops.inputs.len() + loops.outputs.len() + loops.scalars.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
@@ -1222,9 +1226,13 @@ pub fn emit_planned(
 
 /// Whether each part of `loops` is as it says, and each output it updates in place can be the memory of its input, one
 /// of each.
-fn check(loops: &Loops, half_adds: bool) -> Result<(), LoopsError> {
+fn check(loops: &Loops) -> Result<(), LoopsError> {
+    check_for(loops, true)
+}
+
+fn check_for(loops: &Loops, half_adds: bool) -> Result<(), LoopsError> {
     for part in &loops.parts {
-        part.check(loops, half_adds)?;
+        part.check_for(loops, half_adds)?;
     }
     if let Some((output, input)) = loops.in_place.iter().find(|(output, input)| !loops.can_update(*output, *input)) {
         return Err(LoopsError::Malformed(format!("output {output} cannot be the memory of input {input}")));
@@ -1392,7 +1400,7 @@ pub fn emit_phases_planned(
                 return malformed("a bound input is an earlier phase's output of its type and size");
             }
         }
-        check(loops, parallel.sums)?;
+        check_for(loops, parallel.sums)?;
         loops.parts.iter_mut().for_each(Part::simplify);
     }
     let [inputs, outputs] = simple.buffers();

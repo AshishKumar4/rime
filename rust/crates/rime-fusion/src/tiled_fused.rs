@@ -186,22 +186,16 @@ fn parse_plain_gemm_2d(graph: &Graph, nid: NodeId) -> Option<PlainGemm2d> {
                 _ => return None,
             }
         }
-        Op::Composite { name, attrs, .. } if name == "rime.gemm" => {
-            if attrs.iter().any(|(k, v)| match k.as_str() {
-                "hook" | "prologue_a" | "epilogue" => !matches!(v, AttrVal::Str(s) if s.is_empty()),
-                "accumulate" | "inplace" => matches!(v, AttrVal::Bool(true)),
-                "b_parts" => matches!(v, AttrVal::I64(n) if *n > 1),
-                "requested_splits" => matches!(v, AttrVal::I64(n) if *n > 0),
-                _ => false,
-            }) {
+        Op::Composite { name, version: 1, attrs } if name == "rime.gemm" => {
+            let mm = crate::product_fusion::match_plain_gemm_composite(graph, nid, attrs, false)?;
+            if mm.controls.requested_splits != 0
+                || mm.controls.deterministic
+                || mm.controls.accurate
+                || mm.controls.explicit
+            {
                 return None;
             }
-            match attrs.iter().find(|(k, _)| k == "b_layout").map(|(_, v)| v) {
-                Some(AttrVal::Str(s)) if s == "nk" => true,
-                Some(AttrVal::Str(s)) if s == "kn" => false,
-                None => false,
-                _ => return None,
-            }
+            !mm.b_kn
         }
         _ => return None,
     };
@@ -1278,6 +1272,38 @@ mod tests {
             assert_eq!(reps[0].operands.len(), 6);
             assert_eq!(reps[0].results.len(), 3);
             assert_eq!(dag.bridges[0].placement, BridgePlacement::ReduceAcrossGrid);
+        }
+
+        // 4. Dew production `rime.gemm` attrs (`epilogue="plain"` + omitted `b_layout` defaulting
+        //    to schema default `"nk"` -> `transpose_b=true`) on both rectangular `[64, 256]` and
+        //    square `[64, 64]` weights.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 64])]);
+            let (_, w1) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
+            let (_, w2) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [32, 64])]);
+            let dew_gemm_attrs = vec![
+                ("epilogue".into(), AttrVal::Str("plain".into())),
+                ("scale_mode".into(), AttrVal::Str("none".into())),
+            ];
+            let (_, h) = g.push_node(
+                Op::Composite { name: "rime.gemm".into(), version: 1, attrs: dew_gemm_attrs.clone() },
+                vec![x[0], w1[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 64])],
+            );
+            let (_, y) = g.push_node(
+                Op::Composite { name: "rime.gemm".into(), version: 1, attrs: dew_gemm_attrs },
+                vec![h[0], w2[0]],
+                vec![Shape::new(Dtype::F32, [128, 32])],
+            );
+            g.outputs = vec![y[0]];
+            let idx = GraphIndex::build(&g);
+            let mut claimed = HashSet::new();
+            let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &mut claimed);
+            assert_eq!(reps.len(), 1, "Dew epilogue=plain + omitted b_layout Gemm chain must fuse: {reps:?}");
+            let dag = decode_dag_hex(attr_str(&reps[0].attrs, "dag_hex").unwrap()).unwrap();
+            assert!(matches!(dag.stages[0].kind, FusedStageKind::Gemm { m: 128, n: 64, k: 64, transpose_b: true, .. }));
+            assert!(matches!(dag.stages[1].kind, FusedStageKind::Gemm { m: 128, n: 32, k: 64, transpose_b: true, .. }));
         }
     }
 }

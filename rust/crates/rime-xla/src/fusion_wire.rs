@@ -5786,14 +5786,14 @@ mod tests {
         }
 
         // 3. Real production `schema.rs` `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay] -> [out, scores, qg]`,
-        //    GQA `Hk=2, Hv=4`, `decay="per_head"`, `delta_rule=true`) -> `Reshape -> Dot(W_o)`.
+        //    GQA `Hk=2, Hv=4`, `decay="per_head"`, `delta_rule=true`) -> `Reshape -> rime.gemm(epilogue="plain", default NK)`.
         let mut rec = Graph::default();
         let rq = rec.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 2, 64])]).1[0];
         let rk = rec.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 2, 64])]).1[0];
         let rv = rec.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 4, 64])]).1[0];
         let rh = rec.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [1, 4, 2, 64, 64])]).1[0];
         let rg = rec.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [1, 128, 4])]).1[0];
-        let rwo = rec.push_node(Op::Parameter(5), vec![], sh(FusionDtype::Bf16, 256, 64)).1[0];
+        let rwo = rec.push_node(Op::Parameter(5), vec![], sh(FusionDtype::Bf16, 64, 256)).1[0];
         let r_res = rec.push_node(
             Op::Composite {
                 name: "rime.recurrence_chunk_o".into(),
@@ -5813,7 +5813,15 @@ mod tests {
             ],
         ).1;
         let ro_2d = rec.push_node(Op::Reshape, vec![r_res[0]], sh(FusionDtype::Bf16, 128, 256)).1[0];
-        let ry = rec.push_node(Op::Dot(dot()), vec![ro_2d, rwo], sh(FusionDtype::F32, 128, 64)).1[0];
+        let ry = rec.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("epilogue".into(), AttrVal::Str("plain".into()))],
+            },
+            vec![ro_2d, rwo],
+            sh(FusionDtype::F32, 128, 64),
+        ).1[0];
         rec.outputs = vec![ry, r_res[1], r_res[2]];
         verify("production_recurrence_chunk_o_gemm", &rec, 3, &[0]);
     }

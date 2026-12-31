@@ -7493,7 +7493,7 @@ fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics(
     ] {
         // Test 16B (`v4.{bf16,f16}x2`), 8B (`v2`), 4B (`x2`), and odd scalar tail (`.bf16`/`.f16`).
         for (width, expect_vec_len) in [(16u64, Some(4usize)), (4, Some(2)), (2, Some(1)), (3, None)] {
-            let loops = scatter(ty, 5, 8, width, Some(Binary::Add));
+            let loops = scattered(ty, (5, width), 8, Some(Binary::Add));
             // Ampere lacks native BF16/F16 `red.global.add.noftz` and must reject before emission.
             assert!(emit(&loops, TargetSm::Sm86).is_err(), "{ty:?} w={width} must decline on sm_86");
             for sm in [TargetSm::Sm90a, TargetSm::Sm103a] {
@@ -7540,7 +7540,12 @@ fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics(
                             want[dst_off..dst_off + 2].copy_from_slice(&res.to_le_bytes());
                         }
                     }
-                    let args = [Some(0), Some(1), Some(2), Some(0)];
+                    let args = [
+                        ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+                        ("in1", Argument::Buffer { buffer: 1, first: 0 }),
+                        ("in2", Argument::Buffer { buffer: 2, first: 0 }),
+                        ("out0", Argument::Buffer { buffer: 0, first: 0 }),
+                    ];
                     let out = numbers::launch(&kernel, &args, vec![into, starts.clone(), updates])
                         .expect("emulate half RedGlobal");
                     assert_eq!(out.buffers[0], want, "{ty:?} w={width} numerical mismatch");
