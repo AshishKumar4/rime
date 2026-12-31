@@ -710,6 +710,39 @@ fn then_preissue_loads(part: &Part, roots: &[usize], needs: &[Needs]) -> Vec<usi
         .collect()
 }
 
+/// Groups `loads` into topological dependency levels (`level 0` = direct loads independent of
+/// other pre-issued loads, `level 1` = indirect/gathered loads depending on a level-0 load, etc.)
+/// so `unrolled_turns` bursts all direct index/weight loads across every unrolled turn before
+/// issuing the dependent gathered data loads.
+fn load_levels(part: &Part, loads: &[usize]) -> Vec<Vec<usize>> {
+    let mut in_loads = vec![false; part.nodes.len()];
+    for &nth in loads {
+        in_loads[nth] = true;
+    }
+    let mut depth: Vec<Option<usize>> = vec![None; part.nodes.len()];
+    let mut levels: Vec<Vec<usize>> = Vec::new();
+    for (nth, node) in part.nodes.iter().enumerate() {
+        let pred_max = operands(node).into_iter().filter_map(|op| depth[op]).max();
+        if in_loads[nth] {
+            let lvl = pred_max.map_or(0, |d| d + 1);
+            depth[nth] = Some(lvl);
+            if levels.len() <= lvl {
+                levels.resize_with(lvl + 1, Vec::new);
+            }
+            levels[lvl].push(nth);
+        } else {
+            depth[nth] = pred_max;
+        }
+    }
+    levels
+}
+
+/// Whether [`Body::ahead_loop`] (`AHEAD` turns of `stride` each starting from `at_0 < stride`)
+/// covers `[0, end)` completely on every thread so the scalar tail loop is unreachable.
+fn ahead_loop_covers_all(stride: u64, end: u64) -> bool {
+    stride > 0 && end > 0 && stride.checked_mul(AHEAD).is_some_and(|chunk| end.is_multiple_of(chunk))
+}
+
 /// Direct consumer counts per node in `part` (across node operands, stores, and fold roots),
 /// computed once per part so `half_store_f32` checks single-consumer eligibility in O(1).
 fn node_use_counts(part: &Part) -> Vec<u32> {
@@ -2055,18 +2088,23 @@ impl<'a> Body<'a> {
             }
         } else {
             // What a turn loads may be what an earlier one stores only where an output is the memory of an input.
-            if self.loops.in_place.is_empty() {
+            let covered = if self.loops.in_place.is_empty() {
                 self.then_ahead(turns, (&roots, count), (then, first), (&at, by, all));
+                ahead_loop_covers_all(by, all)
+            } else {
+                false
+            };
+            if !covered {
+                let (again, past) = (self.out.label(), self.out.label());
+                self.leave_unless_below(&at, all, &past);
+                self.out.put(format!("{again}:"));
+                self.emit_then_stores(turns, (then, first), &at, count);
+                let bits = if self.wide { 64 } else { 32 };
+                self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
+                let more = self.below(&at, all);
+                self.out.put(format!("@{more} bra {again};"));
+                self.out.put(format!("{past}:"));
             }
-            let (again, past) = (self.out.label(), self.out.label());
-            self.leave_unless_below(&at, all, &past);
-            self.out.put(format!("{again}:"));
-            self.emit_then_stores(turns, (then, first), &at, count);
-            let bits = if self.wide { 64 } else { 32 };
-            self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
-            let more = self.below(&at, all);
-            self.out.put(format!("@{more} bra {again};"));
-            self.out.put(format!("{past}:"));
         }
         self.out.put(format!("{done}:"));
     }
@@ -2193,18 +2231,23 @@ impl<'a> Body<'a> {
             }
         } else {
             let stride = group * lanes;
-            if self.loops.in_place.is_empty() {
+            let covered = if self.loops.in_place.is_empty() {
                 self.then_ahead(turns, (roots, lanes), (then, first), (&at, stride, whole * lanes));
+                ahead_loop_covers_all(stride, whole * lanes)
+            } else {
+                false
+            };
+            if !covered {
+                let (again, past) = (self.out.label(), self.out.label());
+                self.leave_unless_below(&at, whole * lanes, &past);
+                self.out.put(format!("{again}:"));
+                self.emit_then_stores(turns, (then, first), &at, lanes);
+                let bits = if self.wide { 64 } else { 32 };
+                self.out.put(format!("add.u{bits} {at}, {at}, {stride};"));
+                let more = self.below(&at, whole * lanes);
+                self.out.put(format!("@{more} bra {again};"));
+                self.out.put(format!("{past}:"));
             }
-            let (again, past) = (self.out.label(), self.out.label());
-            self.leave_unless_below(&at, whole * lanes, &past);
-            self.out.put(format!("{again}:"));
-            self.emit_then_stores(turns, (then, first), &at, lanes);
-            let bits = if self.wide { 64 } else { 32 };
-            self.out.put(format!("add.u{bits} {at}, {at}, {stride};"));
-            let more = self.below(&at, whole * lanes);
-            self.out.put(format!("@{more} bra {again};"));
-            self.out.put(format!("{past}:"));
         }
         if rest > 0 {
             let past = self.out.label();
@@ -2378,10 +2421,10 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// Pre-issues `loads` for `count` steps into a fresh per-turn `known` frame, keeping half-floats
-    /// in compact `B16` registers until widened at use.
-    fn preissue_loads(&mut self, loads: &[usize], count: u64) -> HashMap<Known, String> {
-        self.known.push(HashMap::new());
+    /// Pre-issues `loads` for `count` steps into `turn_known`, keeping half-floats in compact
+    /// `B16` registers until widened at use and reusing any earlier load levels cached in `turn_known`.
+    fn preissue_loads(&mut self, loads: &[usize], count: u64, turn_known: HashMap<Known, String>) -> HashMap<Known, String> {
+        self.known.push(turn_known);
         for &nth in loads {
             for step in 0..count {
                 if is_half(self.types[nth]) {
@@ -2394,7 +2437,8 @@ impl<'a> Body<'a> {
         self.known.pop().unwrap_or_default()
     }
 
-    /// Runs `ats` turns either with all eligible loads pre-issued ahead of the turns (`loads`)
+    /// Runs `ats` turns either with all eligible loads pre-issued ahead of the turns (`loads`,
+    /// grouped by dependency depth so indirect gathered loads burst after all direct index loads)
     /// or turn-by-turn, updating `fold_cache.turn` and sharing turn-0 linear base addresses via
     /// immediate PTX offsets across the batch when `unroll_stride` is provided.
     fn unrolled_turns<S, E>(
@@ -2412,16 +2456,20 @@ impl<'a> Body<'a> {
         self.unroll = unroll_stride.map(|(dim, _)| UnrollBatch { dim, turn_offset: 0, addrs: HashMap::new() });
         let stride = unroll_stride.map_or(0, |(_, s)| s);
         if let Some((loads, count)) = loads {
-            let mut loaded = Vec::with_capacity(ats.len());
-            for (t, turn_at) in ats.iter().enumerate() {
-                if let Some(cache) = &mut self.fold_cache {
-                    cache.turn = t as u64;
+            let levels = load_levels(self.part, loads);
+            let mut loaded: Vec<HashMap<Known, String>> = vec![HashMap::new(); ats.len()];
+            for level in &levels {
+                for (t, (turn_at, turn_known)) in ats.iter().zip(&mut loaded).enumerate() {
+                    if let Some(cache) = &mut self.fold_cache {
+                        cache.turn = t as u64;
+                    }
+                    if let Some(u) = &mut self.unroll {
+                        u.turn_offset = t as u64 * stride;
+                    }
+                    set_turn(self, turn_at);
+                    let prev = std::mem::take(turn_known);
+                    *turn_known = self.preissue_loads(level, count, prev);
                 }
-                if let Some(u) = &mut self.unroll {
-                    u.turn_offset = t as u64 * stride;
-                }
-                set_turn(self, turn_at);
-                loaded.push(self.preissue_loads(loads, count));
             }
             for (t, (turn_at, loaded_known)) in ats.iter().zip(loaded).enumerate() {
                 if let Some(cache) = &mut self.fold_cache {
@@ -2641,16 +2689,20 @@ impl<'a> Body<'a> {
                                 self.out.put(format!("{past}:"));
                             }
                         } else {
-                            self.turns_ahead(fold, stage.clone(), (banks, sums), (&at, axis), (group * by, whole * by), steps);
+                            let stride = group * by;
+                            let end = whole * by;
+                            self.turns_ahead(fold, stage.clone(), (banks, sums), (&at, axis), (stride, end), steps);
                             self.counters[axis].clone_from(&at);
-                            let (again, past) = (self.out.label(), self.out.label());
-                            self.leave_unless_below(&at, whole * by, &past);
-                            self.out.put(format!("{again}:"));
-                            self.fold_once(fold, stage.clone(), banks, sums, steps);
-                            self.out.put(format!("add.u{bits} {at}, {at}, {};", group * by));
-                            let more = self.below(&at, whole * by);
-                            self.out.put(format!("@{more} bra {again};"));
-                            self.out.put(format!("{past}:"));
+                            if !ahead_loop_covers_all(stride, end) {
+                                let (again, past) = (self.out.label(), self.out.label());
+                                self.leave_unless_below(&at, end, &past);
+                                self.out.put(format!("{again}:"));
+                                self.fold_once(fold, stage.clone(), banks, sums, steps);
+                                self.out.put(format!("add.u{bits} {at}, {at}, {stride};"));
+                                let more = self.below(&at, end);
+                                self.out.put(format!("@{more} bra {again};"));
+                                self.out.put(format!("{past}:"));
+                            }
                         }
                         if rest > 0 {
                             let past = self.out.label();
@@ -2674,16 +2726,19 @@ impl<'a> Body<'a> {
                         self.counters[axis].clone_from(&at);
                         // A thread that folds by itself, beside others that read beside it, waits for each turn's
                         // loads as a warp's thread does.
-                        self.turns_ahead(fold, stage.clone(), (banks, sums), (&at, axis), (by, whole * by), steps);
+                        let end = whole * by;
+                        self.turns_ahead(fold, stage.clone(), (banks, sums), (&at, axis), (by, end), steps);
                         self.counters[axis].clone_from(&at);
-                        let (again, past) = (self.out.label(), self.out.label());
-                        self.leave_unless_below(&at, whole * by, &past);
-                        self.out.put(format!("{again}:"));
-                        self.fold_once(fold, stage.clone(), banks, sums, steps);
-                        self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
-                        let more = self.below(&at, whole * by);
-                        self.out.put(format!("@{more} bra {again};"));
-                        self.out.put(format!("{past}:"));
+                        if !ahead_loop_covers_all(by, end) {
+                            let (again, past) = (self.out.label(), self.out.label());
+                            self.leave_unless_below(&at, end, &past);
+                            self.out.put(format!("{again}:"));
+                            self.fold_once(fold, stage.clone(), banks, sums, steps);
+                            self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
+                            let more = self.below(&at, end);
+                            self.out.put(format!("@{more} bra {again};"));
+                            self.out.put(format!("{past}:"));
+                        }
                         if rest > 0 {
                             // The counter is where the last vector ended.
                             self.vectors = false;
