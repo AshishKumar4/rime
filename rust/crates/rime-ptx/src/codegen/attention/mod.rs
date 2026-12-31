@@ -1318,7 +1318,6 @@ pub fn plan_attention_with_facts(
         && !surface.dq_only
         && !surface.bias_grads
         && surface.bias.is_none()
-        && !(spec.adds_query_grads() && surface.rope_pullback.is_some_and(|back| back.query))
         && !surface.deterministic
         && surface.dropout.is_none()
         && !surface.fill
@@ -15230,16 +15229,29 @@ pub(crate) mod tests {
                     nan_bytes(s_p * hd_p), nan_bytes(s_p * hd_p),
                 ],
             );
+            let assert_rel_l2 = |tag: &str, got: &[f32], want: &[f64], max_rel: f64| {
+                let (mut num, mut den) = (0.0f64, 0.0f64);
+                for (&g, &w) in got.iter().zip(want.iter()) {
+                    assert!(g.is_finite(), "{tag}: non-finite {g}");
+                    let d = f64::from(g) - w;
+                    num += d * d;
+                    den += w * w;
+                }
+                assert!(den > 0.0, "{tag}: reference slice has zero energy");
+                let rel = (num / den).sqrt();
+                assert!(rel < max_rel, "{tag}: rel L2 {rel:.4e} >= {max_rel:.4e}");
+            };
             let check_dkv = |tag: &str, bufs: &[Vec<u8>], want: [&[f64]; 2], empty_from: Option<usize>| {
                 for (name, idx, w) in [("dK", 7usize, want[0]), ("dV", 8, want[1])] {
                     let got = read_f32s(&bufs[idx]);
-                    for i in 0..w.len() {
+                    for (i, (&g, &r)) in got.iter().zip(w.iter()).enumerate() {
                         assert!(
-                            got[i].is_finite() && (f64::from(got[i]) - w[i]).abs() < 3.5e-2 * w[i].abs().max(1.0),
-                            "{tag} {name}[{i}] got={} ref={}",
-                            got[i], w[i],
+                            g.is_finite() && (f64::from(g) - r).abs() < 3.5e-2 * r.abs().max(1.0),
+                            "{tag} {name}[{i}] got={g} ref={r}",
                         );
                     }
+                    let active_end = empty_from.unwrap_or(w.len());
+                    assert_rel_l2(&format!("{tag} {name}"), &got[..active_end], &w[..active_end], 2.5e-2);
                     if let Some(from) = empty_from {
                         assert!(got[from..].iter().all(|&x| x == 0.0), "{tag} empty causal KV {name} must be exact zero");
                     }
@@ -15336,7 +15348,7 @@ pub(crate) mod tests {
                                        do_buf: &[f32],
                                        bits_buf: &[i32]| {
                 let words = skv / 32;
-                let mut lse = vec![0.0f64; b_n * hq * sq];
+                let mut lse = vec![0.0f32; b_n * hq * sq];
                 let mut d_row = vec![0.0f32; b_n * hq * sq];
                 let mut ref_dq = vec![0.0f64; b_n * sq * hq * hd_p];
                 let mut ref_dk = vec![0.0f64; b_n * skv * hd_p];
@@ -15350,7 +15362,7 @@ pub(crate) mod tests {
                                 .filter(|&ki| (((bits_buf[(b * words + ki / 32) * sq + t] as u32) >> (ki & 31)) & 1) != 0)
                                 .collect();
                             if live.is_empty() {
-                                lse[st_off] = f64::NEG_INFINITY;
+                                lse[st_off] = f32::NEG_INFINITY;
                                 continue;
                             }
                             let scores: Vec<f64> = live
@@ -15363,7 +15375,7 @@ pub(crate) mod tests {
                             let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                             let exps: Vec<f64> = scores.iter().map(|&x| (x - mx).exp()).collect();
                             let denom: f64 = exps.iter().sum();
-                            lse[st_off] = mx + denom.ln();
+                            lse[st_off] = (mx + denom.ln()) as f32;
                             let probs: Vec<f64> = exps.iter().map(|&e| e / denom).collect();
                             let mut out_row = vec![0.0f64; hd_p];
                             for (li, &ki) in live.iter().enumerate() {
@@ -15476,16 +15488,26 @@ pub(crate) mod tests {
                 ],
             );
             check_dkv("pk64 d256 sparse pk8 rope", &res_pk64_qsa.buffers, [&ref_dk_qsa, &ref_dv_qsa], None);
+            let got_dk_qsa = read_f32s(&res_pk64_qsa.buffers[7]);
+            let got_dv_qsa = read_f32s(&res_pk64_qsa.buffers[8]);
             for b in 0..b_qsa {
-                let empty_lo = (b * skv_qsa + 128) * hd_p;
+                let act_lo = b * skv_qsa * hd_p;
+                let act_hi = (b * skv_qsa + 128) * hd_p;
                 let empty_hi = (b * skv_qsa + skv_qsa) * hd_p;
-                for (name, idx) in [("dK", 7usize), ("dV", 8)] {
-                    let got = read_f32s(&res_pk64_qsa.buffers[idx]);
-                    assert!(
-                        got[empty_lo..empty_hi].iter().all(|&x| x == 0.0),
-                        "pk64 sparse empty KV block (b={b}) {name} must be exact zero",
-                    );
+                assert_rel_l2(&format!("pk64 sparse dK b={b}"), &got_dk_qsa[act_lo..act_hi], &ref_dk_qsa[act_lo..act_hi], 2.5e-2);
+                assert_rel_l2(&format!("pk64 sparse dV b={b}"), &got_dv_qsa[act_lo..act_hi], &ref_dv_qsa[act_lo..act_hi], 2.5e-2);
+                let (mut g_rot, mut r_rot, mut g_plain, mut r_plain) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for ki in 0..128usize {
+                    let off = (b * skv_qsa + ki) * hd_p;
+                    g_rot.extend_from_slice(&got_dk_qsa[off..off + rot_dim]);
+                    r_rot.extend_from_slice(&ref_dk_qsa[off..off + rot_dim]);
+                    g_plain.extend_from_slice(&got_dk_qsa[off + rot_dim..off + hd_p]);
+                    r_plain.extend_from_slice(&ref_dk_qsa[off + rot_dim..off + hd_p]);
                 }
+                assert_rel_l2(&format!("pk64 sparse dK rotary b={b}"), &g_rot, &r_rot, 2.5e-2);
+                assert_rel_l2(&format!("pk64 sparse dK non-rotary b={b}"), &g_plain, &r_plain, 2.5e-2);
+                assert!(got_dk_qsa[act_hi..empty_hi].iter().all(|&x| x == 0.0), "pk64 sparse empty KV (b={b}) dK must be exact zero");
+                assert!(got_dv_qsa[act_hi..empty_hi].iter().all(|&x| x == 0.0), "pk64 sparse empty KV (b={b}) dV must be exact zero");
             }
             let dq_qsa_spec = AttentionCodegenSpec {
                 gqa_ratio: hq_qsa as u32,
@@ -15532,6 +15554,27 @@ pub(crate) mod tests {
                     g.is_finite() && (f64::from(g) - w).abs() < 3.5e-2 * w.abs().max(1.0),
                     "BackwardDq d256 sparse pk8 rope dQ[{i}] got={g} ref={w}",
                 );
+            }
+            for b in 0..b_qsa {
+                for h in 0..hq_qsa {
+                    let (mut g_rot, mut r_rot, mut g_plain, mut r_plain) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    for t in 0..sq_qsa {
+                        let off = ((b * sq_qsa + t) * hq_qsa + h) * hd_p;
+                        if (8..16).contains(&t) {
+                            assert!(
+                                got_dq_qsa[off..off + hd_p].iter().all(|&x| x == 0.0),
+                                "BackwardDq skipped query (b={b}, h={h}, t={t}) dQ must be exact zero",
+                            );
+                        } else {
+                            g_rot.extend_from_slice(&got_dq_qsa[off..off + rot_dim]);
+                            r_rot.extend_from_slice(&ref_dq_qsa[off..off + rot_dim]);
+                            g_plain.extend_from_slice(&got_dq_qsa[off + rot_dim..off + hd_p]);
+                            r_plain.extend_from_slice(&ref_dq_qsa[off + rot_dim..off + hd_p]);
+                        }
+                    }
+                    assert_rel_l2(&format!("BackwardDq sparse dQ rotary b={b} h={h}"), &g_rot, &r_rot, 2.5e-2);
+                    assert_rel_l2(&format!("BackwardDq sparse dQ non-rotary b={b} h={h}"), &g_plain, &r_plain, 2.5e-2);
+                }
             }
             // `packed_heads = 1` sparse-bits `Tcgen05PairedKeys64` (`tile_tokens = 64`, `q_iters = 2`, rolled `L_PK64_SV`, `232,448 B`).
             let (sq_p1, skv_p1) = (128usize, 128usize);
