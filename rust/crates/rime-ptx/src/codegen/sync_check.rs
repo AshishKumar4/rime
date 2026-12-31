@@ -717,6 +717,7 @@ fn ws_side(side: &WsSide) -> Template {
                     format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"),
                     "<load>".into(),
                     format!("L_{role}_ISSUED:"),
+                    "bar.warp.sync 0xffffffff;".into(),
                 ]);
             }
             lines.extend([

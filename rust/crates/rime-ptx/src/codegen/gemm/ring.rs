@@ -663,6 +663,7 @@ impl WsRing<'_> {
                 body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
                 load(body, "%r_kidx", "%r_psbase", "%r_pbar");
                 body.push(format!("L_{role}_ISSUED:"));
+                body.push("bar.warp.sync 0xffffffff;".into());
                 Some(bytes)
             }
         };
@@ -4775,6 +4776,7 @@ fn build_ws_tcgen05_kernel(
         if !staging.is_empty() {
             if has_tma_producer {
                 body.push("L_TMA_ISSUED:".into());
+                body.push("bar.warp.sync 0xffffffff;".into());
             }
             staging.emit_fetch(&mut body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_lane");
         }
