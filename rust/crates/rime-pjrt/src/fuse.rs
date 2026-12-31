@@ -120,6 +120,7 @@ struct OpenFold {
     next: Vec<At>,
     joined: Vec<At>,
     then: Vec<u64>,
+    stages: Vec<usize>,
 }
 
 /// An element that goes into a result.
@@ -686,6 +687,52 @@ impl Open {
         self.map_indices(&|at| at.with_counters(to));
     }
 
+    /// Shifts every `Made::Held`/`Made::Beside` accumulator index in `self.known` by `offset`.
+    fn shift_held(&mut self, offset: usize) {
+        if offset == 0 {
+            return;
+        }
+        for made in self.known.values_mut() {
+            match made {
+                Made::Held(h) | Made::Beside(h) => *h += offset,
+                _ => {}
+            }
+        }
+    }
+
+    /// Rewrites every value ID listed in `map` across `known`, `starts`, `stores`, and `fold`
+    /// (used to freshen colliding body-private scalar IDs when chaining two fold parts).
+    fn remap_values(&mut self, map: &HashMap<Value, Value>) {
+        if map.is_empty() {
+            return;
+        }
+        let place = |(value, at): &At| (*map.get(value).unwrap_or(value), at.clone());
+        let made = |made: Made| match made {
+            Made::Same(at) => Made::Same(place(&at)),
+            Made::Op(op, of) => Made::Op(op, of.iter().map(place).collect()),
+            Made::Inside(insides, then, otherwise) => Made::Inside(insides, place(&then), place(&otherwise)),
+            other @ (Made::Count(_) | Made::Held(_) | Made::Beside(_)) => other,
+        };
+        let mut remapped = HashMap::with_capacity(self.known.len());
+        for (at, how) in std::mem::take(&mut self.known) {
+            remapped.insert(place(&at), made(how));
+        }
+        self.known = remapped;
+        for (start, _) in &mut self.starts {
+            if let Start::Element(at) = start {
+                *at = place(at);
+            }
+        }
+        for put in &mut self.stores {
+            put.of = place(&put.of);
+        }
+        if let Some(fold) = &mut self.fold {
+            fold.inits = fold.inits.iter().map(place).collect();
+            fold.next = fold.next.iter().map(place).collect();
+            fold.joined = fold.joined.iter().map(place).collect();
+        }
+    }
+
     /// Shifts every `Start` table index in this part (including any fold and store predicates) by `shift`.
     fn shift_starts(&mut self, shift: usize) {
         if shift == 0 {
@@ -779,7 +826,57 @@ impl Open {
                 return None;
             }
         }
+        if let Some(fold) = &self.fold
+            && !fold.inits.iter().chain(&fold.next).chain(&fold.joined).all(&mut visit)
+        {
+            return None;
+        }
         Some(refs)
+    }
+
+    /// Whether any `At` in `roots` transitively references a value in `targets` through
+    /// `self.known` or `self.starts`.
+    fn reaches_any(&self, roots: &[At], targets: &HashSet<Value>) -> bool {
+        let mut seen: HashSet<At> = HashSet::new();
+        let mut seen_starts: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<At> = roots.to_vec();
+        let push_starts = |idx: &Index, stack: &mut Vec<At>, seen_starts: &mut HashSet<usize>| {
+            let mut s_stack = idx.starts();
+            while let Some(s) = s_stack.pop() {
+                if !seen_starts.insert(s) {
+                    continue;
+                }
+                match &self.starts[s].0 {
+                    Start::Element(at) => stack.push(at.clone()),
+                    Start::Padded(inside) => s_stack.extend(inside.at.starts()),
+                }
+            }
+        };
+        while let Some(at) = stack.pop() {
+            if targets.contains(&at.0) {
+                return true;
+            }
+            if !seen.insert(at.clone()) {
+                continue;
+            }
+            for ix in &at.1 {
+                push_starts(ix, &mut stack, &mut seen_starts);
+            }
+            match self.known.get(&at) {
+                Some(Made::Same(from)) => stack.push(from.clone()),
+                Some(Made::Op(_, args)) => stack.extend(args.iter().cloned()),
+                Some(Made::Count(idx)) => push_starts(idx, &mut stack, &mut seen_starts),
+                Some(Made::Inside(insides, yes, no)) => {
+                    for inside in insides {
+                        push_starts(&inside.at, &mut stack, &mut seen_starts);
+                    }
+                    stack.push(yes.clone());
+                    stack.push(no.clone());
+                }
+                Some(Made::Held(_) | Made::Beside(_)) | None => {}
+            }
+        }
+        false
     }
 
     /// Sub-part restricting own counter `axis` (`axis < self.dims.len()`) of `Open` to `[shift, shift + size)`.
@@ -1810,7 +1907,7 @@ impl Fuser<'_> {
     /// inputs from `FoldCache` across `then`, eliminating a launch and a full HBM reread without
     /// extending any input tensor lifetime.
     fn fuse_fold_into_consumers(
-        &self,
+        &mut self,
         items: &[Result<Work, usize>],
         frame_results: &[Value],
         groups: &mut [Option<Group>],
@@ -1920,31 +2017,9 @@ impl Fuser<'_> {
                             .filter(|&&v| fold_result_roots.contains(&self.views.viewed(v).0))
                             .all(|v| eligible_results.contains(v));
                         let base_ok = use_grp.updates.is_none()
-                            && use_part.fold.is_none()
                             && !use_grp.results.iter().any(|v| self.hosted.contains(v))
                             && all_direct;
                         if base_ok {
-                            // Choose a row-factorized prefix `use_part.dims[..use_rows]` whose
-                            // product equals `fold_steps` (supporting reshaped `[B, S]` <-> `[B*S]`,
-                            // 1-D `[]` -> `[D]` folds, and same-row-grid `use_rows == dims.len()`
-                            // row epilogues such as saved `msq -> rsqrt(msq)`), preferring exact
-                            // `then == ofold.dims` so `FoldCache` fires cleanly.
-                            let mut prefix_prod = 1u64;
-                            let mut candidates: Vec<usize> = Vec::new();
-                            for (use_rows, &d) in use_part.dims.iter().enumerate() {
-                                if prefix_prod == fold_steps {
-                                    candidates.push(use_rows);
-                                }
-                                prefix_prod = prefix_prod.saturating_mul(d);
-                            }
-                            if prefix_prod == fold_steps {
-                                candidates.push(use_part.dims.len());
-                            }
-                            candidates.sort_by_key(|&ur| {
-                                let exact_rows = use_part.dims[..ur] == fold_part.dims[..];
-                                let exact_then = use_part.dims[ur..] == ofold.dims[..];
-                                (!exact_then, !exact_rows, std::cmp::Reverse(ur))
-                            });
                             let no_lifetime_growth = !intervening
                                 || fold_grp.asks.iter().all(|&v| {
                                     let root = self.views.viewed(v).0;
@@ -1961,43 +2036,91 @@ impl Fuser<'_> {
                             let fits_buffers =
                                 merged_asks.len() + use_grp.results.len() + fold_grp.results.len() <= MOST_BUFFERS;
                             if no_lifetime_growth && fits_buffers {
-                                for use_rows in candidates {
-                                    let after: u64 = use_part.dims[use_rows..].iter().product();
-                                    let row_epilogue = use_rows == use_part.dims.len();
-                                    if after > limit || (!row_epilogue && after <= 1) {
-                                        continue;
-                                    }
-                                    if row_epilogue
-                                        && !use_part
-                                            .stores
-                                            .iter()
-                                            .all(|p| p.inside.is_empty() && p.by.is_none() && !p.unique)
-                                    {
-                                        continue;
-                                    }
+                                let map_row_indices = |use_rows: usize| -> (Vec<Index>, Vec<Index>) {
                                     let use_row_dims = &use_part.dims[..use_rows];
-                                    let mapped_fold_rows: Vec<Index> = if use_row_dims == fold_part.dims.as_slice() {
+                                    let mapped: Vec<Index> = if use_row_dims == fold_part.dims.as_slice() {
                                         counters(rows)
                                     } else {
                                         let row_linear = Index::ravel(&counters(use_rows), use_row_dims);
                                         row_linear.unravel(&fold_part.dims, use_row_dims)
                                     };
-                                    let expected_at: Vec<Index> =
-                                        mapped_fold_rows.iter().map(|ix| ix.over(&use_part.dims)).collect();
-                                    if row_epilogue
-                                        && use_grp.results.len() == 1
-                                        && eligible_results.iter().any(|&r| {
-                                            use_part.is_pure_linear_copy_of(&(r, expected_at.clone()), self.shape(r))
-                                        })
+                                    let expected: Vec<Index> =
+                                        mapped.iter().map(|ix| ix.over(&use_part.dims)).collect();
+                                    (mapped, expected)
+                                };
+                                if let Some(use_fold) = &use_part.fold {
+                                    // Chained multi-stage warp-shared fold (`Softmax` `max -> sum_exp -> div`,
+                                    // `LayerNorm` `mean -> var -> norm`, standalone `mean -> var`): fuse
+                                    // `fold_grp` as an earlier stage of `use_grp` when both share identical
+                                    // warp-shared `dims` and matching row counts.
+                                    let use_rows = use_part.dims.len();
+                                    let use_row_steps: u64 = use_part.dims.iter().product();
+                                    let use_then_steps: u64 = use_fold.then.iter().product();
+                                    if !use_fold.joined.is_empty()
+                                        && use_fold.dims == ofold.dims
+                                        && use_row_steps == fold_steps
+                                        && use_then_steps <= limit
                                     {
-                                        continue;
+                                        let (mapped_fold_rows, expected_at) = map_row_indices(use_rows);
+                                        if let Some(refs) =
+                                            use_part.collect_target_refs(&fold_result_set, &expected_at, use_rows)
+                                            && !refs.is_empty()
+                                        {
+                                            target = Some((pos, *g_use, use_rows, mapped_fold_rows, refs, true));
+                                        }
                                     }
-                                    if let Some(refs) =
-                                        use_part.collect_target_refs(&fold_result_set, &expected_at, use_rows)
-                                        && !refs.is_empty()
-                                    {
-                                        target = Some((pos, *g_use, use_rows, mapped_fold_rows, refs));
-                                        break;
+                                } else {
+                                    // Choose a row-factorized prefix `use_part.dims[..use_rows]` whose
+                                    // product equals `fold_steps` (supporting reshaped `[B, S]` <-> `[B*S]`,
+                                    // 1-D `[]` -> `[D]` folds, and same-row-grid `use_rows == dims.len()`
+                                    // row epilogues such as saved `msq -> rsqrt(msq)`), preferring exact
+                                    // `then == ofold.dims` so `FoldCache` fires cleanly.
+                                    let mut prefix_prod = 1u64;
+                                    let mut candidates: Vec<usize> = Vec::new();
+                                    for (use_rows, &d) in use_part.dims.iter().enumerate() {
+                                        if prefix_prod == fold_steps {
+                                            candidates.push(use_rows);
+                                        }
+                                        prefix_prod = prefix_prod.saturating_mul(d);
+                                    }
+                                    if prefix_prod == fold_steps {
+                                        candidates.push(use_part.dims.len());
+                                    }
+                                    candidates.sort_by_key(|&ur| {
+                                        let exact_rows = use_part.dims[..ur] == fold_part.dims[..];
+                                        let exact_then = use_part.dims[ur..] == ofold.dims[..];
+                                        (!exact_then, !exact_rows, std::cmp::Reverse(ur))
+                                    });
+                                    for use_rows in candidates {
+                                        let after: u64 = use_part.dims[use_rows..].iter().product();
+                                        let row_epilogue = use_rows == use_part.dims.len();
+                                        if after > limit || (!row_epilogue && after <= 1) {
+                                            continue;
+                                        }
+                                        if row_epilogue
+                                            && !use_part
+                                                .stores
+                                                .iter()
+                                                .all(|p| p.inside.is_empty() && p.by.is_none() && !p.unique)
+                                        {
+                                            continue;
+                                        }
+                                        let (mapped_fold_rows, expected_at) = map_row_indices(use_rows);
+                                        if row_epilogue
+                                            && use_grp.results.len() == 1
+                                            && eligible_results.iter().any(|&r| {
+                                                use_part.is_pure_linear_copy_of(&(r, expected_at.clone()), self.shape(r))
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        if let Some(refs) =
+                                            use_part.collect_target_refs(&fold_result_set, &expected_at, use_rows)
+                                            && !refs.is_empty()
+                                        {
+                                            target = Some((pos, *g_use, use_rows, mapped_fold_rows, refs, false));
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -2007,7 +2130,67 @@ impl Fuser<'_> {
                 }
             }
 
-            if let Some((use_pos, g_use, use_rows, mapped_fold_rows, refs)) = target {
+            if let Some((use_pos, g_use, use_rows, mapped_fold_rows, refs, chain_fold)) = target {
+                // Prepare a transformed preview of `fold_part` and freshen any colliding
+                // body-private scalar IDs (e.g. when two `Op::Reduce` ops share one `@add` body)
+                // before mutating either group.
+                let mut fold_part_pre = groups[g_fold].as_ref().expect("fold group").parts[0].clone();
+                let (use_dims_pre, use_starts_len) = {
+                    let use_part = &groups[g_use].as_ref().expect("use group").parts[0];
+                    (use_part.dims.clone(), use_part.starts.len())
+                };
+                let over_dims = fold_part_pre.fold.as_ref().expect("fold present").dims.clone();
+                let over_len = over_dims.len();
+                let new_row_dims = use_dims_pre[..use_rows].to_vec();
+                if new_row_dims != fold_part_pre.dims {
+                    let mut new_fold_extents = new_row_dims.clone();
+                    new_fold_extents.extend_from_slice(&over_dims);
+                    fold_part_pre.map_indices(&|at| {
+                        at.with_dims(
+                            &|d| {
+                                if d < rows {
+                                    mapped_fold_rows[d].clone()
+                                } else {
+                                    Index::dim(d - rows + use_rows)
+                                }
+                            },
+                            &new_fold_extents,
+                        )
+                    });
+                }
+                fold_part_pre.shift_starts(use_starts_len);
+                if chain_fold {
+                    let collide: Vec<Value> = {
+                        let fold_grp_ref = groups[g_fold].as_ref().expect("fold group");
+                        let use_part_ref = &groups[g_use].as_ref().expect("use group").parts[0];
+                        let use_known_vals: HashSet<Value> =
+                            use_part_ref.known.keys().map(|(v, _)| *v).collect();
+                        fold_part_pre
+                            .known
+                            .keys()
+                            .map(|(v, _)| *v)
+                            .filter(|v| {
+                                use_known_vals.contains(v)
+                                    && !fold_grp_ref.asks.contains(v)
+                                    && !fold_grp_ref.results.contains(v)
+                            })
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect()
+                    };
+                    if !collide.is_empty() {
+                        let mut remap = HashMap::with_capacity(collide.len());
+                        for v in collide {
+                            let shape = self.shape(v).clone();
+                            remap.insert(v, self.value(shape.element, shape.dims));
+                        }
+                        fold_part_pre.remap_values(&remap);
+                    }
+                    let use_part_ref = &groups[g_use].as_ref().expect("use group").parts[0];
+                    if fold_part_pre.known.keys().any(|k| use_part_ref.known.contains_key(k)) {
+                        continue;
+                    }
+                }
                 let mut live_after: HashSet<Value> = frame_results
                     .iter()
                     .map(|&v| self.views.viewed(v).0)
@@ -2035,38 +2218,55 @@ impl Fuser<'_> {
                         }
                     }
                 }
-                let mut fold_grp = groups[g_fold].take().expect("fold group present");
-                let mut fold_part = fold_grp.parts.pop().expect("single fold part");
+                let fold_grp = groups[g_fold].take().expect("fold group present");
+                let mut fold_part = fold_part_pre;
                 let use_grp = groups[g_use].as_mut().expect("use group present");
                 let use_part = &mut use_grp.parts[0];
-                let over_dims = fold_part.fold.as_ref().expect("fold present").dims.clone();
-                let over_len = over_dims.len();
-                let then = use_part.dims[use_rows..].to_vec();
-                let new_row_dims = use_part.dims[..use_rows].to_vec();
-                if new_row_dims != fold_part.dims {
-                    let mut new_fold_extents = new_row_dims.clone();
-                    new_fold_extents.extend_from_slice(&over_dims);
-                    fold_part.map_indices(&|at| {
-                        at.with_dims(
-                            &|d| {
-                                if d < rows {
-                                    mapped_fold_rows[d].clone()
-                                } else {
-                                    Index::dim(d - rows + use_rows)
-                                }
-                            },
-                            &new_fold_extents,
-                        )
-                    });
+                let mut ofold = fold_part.fold.take().expect("fold present");
+                if chain_fold {
+                    let k1 = ofold.inits.len();
+                    let parallel_stage0 = ofold.stages.len() <= 1 && {
+                        let ufold = use_part.fold.as_ref().expect("consumer fold present");
+                        let u0 = ufold.stages.first().copied().unwrap_or(ufold.inits.len());
+                        let stage0_roots: Vec<At> = ufold.inits[..u0]
+                            .iter()
+                            .chain(&ufold.next[..u0])
+                            .chain(&ufold.joined[..u0])
+                            .cloned()
+                            .collect();
+                        !use_part.reaches_any(&stage0_roots, &fold_result_set)
+                    };
+                    let ufold = use_part.fold.take().expect("consumer fold present");
+                    use_part.shift_held(k1);
+                    let stages = if parallel_stage0 {
+                        if ufold.stages.len() <= 1 {
+                            Vec::new()
+                        } else {
+                            ufold.stages.into_iter().map(|end| k1 + end).collect()
+                        }
+                    } else {
+                        let mut stages = if ofold.stages.is_empty() { vec![k1] } else { ofold.stages };
+                        if ufold.stages.is_empty() {
+                            stages.push(k1 + ufold.inits.len());
+                        } else {
+                            stages.extend(ufold.stages.into_iter().map(|end| k1 + end));
+                        }
+                        stages
+                    };
+                    ofold.inits.extend(ufold.inits);
+                    ofold.next.extend(ufold.next);
+                    ofold.joined.extend(ufold.joined);
+                    ofold.then = ufold.then;
+                    ofold.stages = stages;
+                    use_part.fold = Some(ofold);
+                } else {
+                    let then = use_part.dims[use_rows..].to_vec();
+                    use_part.renumber(&|dim| if dim < use_rows { dim } else { dim + over_len });
+                    use_part.dims.truncate(use_rows);
+                    ofold.then = then;
+                    use_part.fold = Some(ofold);
                 }
-                use_part.renumber(&|dim| if dim < use_rows { dim } else { dim + over_len });
-                use_part.dims.truncate(use_rows);
-                let start_shift = use_part.starts.len();
-                fold_part.shift_starts(start_shift);
                 use_part.starts.extend(fold_part.starts);
-                let mut ofold = fold_part.fold.expect("fold present");
-                ofold.then = then;
-                use_part.fold = Some(ofold);
                 use_part.known.extend(fold_part.known);
                 let mut new_result_slot: Vec<Option<usize>> = Vec::with_capacity(fold_grp.results.len());
                 for &r in &fold_grp.results {
@@ -5426,7 +5626,7 @@ impl Pass<'_, '_> {
             joined = scalars(&join.next);
         }
         let (inits, next) = (scalars(inits), scalars(&folding.next));
-        part.fold = Some(OpenFold { dims: over.to_vec(), inits, next, joined, then: Vec::new() });
+        part.fold = Some(OpenFold { dims: over.to_vec(), inits, next, joined, then: Vec::new(), stages: Vec::new() });
         for (nth, held) in folding.held.iter().enumerate() {
             part.known.insert((*held, Vec::new()), Made::Held(nth));
         }
@@ -5551,8 +5751,7 @@ impl Writer<'_> {
         let Open { dims, fold, known, starts, stores } = part;
         let known: Known = (known, starts);
         let mut nodes = Nodes::default();
-        let fold = fold.map(|OpenFold { dims, inits, next, joined, then }| {
-            let inits: Vec<usize> = inits.iter().map(|init| self.element(&mut nodes, &known, init)).collect();
+        let fold = fold.map(|OpenFold { dims, inits, next, joined, then, stages }| {
             let mut fold_inputs: Vec<((u8, usize), &At)> = known
                 .0
                 .iter()
@@ -5563,14 +5762,25 @@ impl Writer<'_> {
                 })
                 .collect();
             fold_inputs.sort_unstable_by_key(|&(key, at)| (key, at.0));
-            for ((kind, nth), at) in fold_inputs {
-                let node = if kind == 0 { loops::Node::Held(nth) } else { loops::Node::Beside(nth) };
-                let node = nodes.add(node);
-                nodes.of.insert(at.clone(), node);
+            let stage_ends: Vec<usize> = if stages.is_empty() { vec![inits.len()] } else { stages.clone() };
+            let mut init_nodes: Vec<usize> = Vec::with_capacity(inits.len());
+            let mut start = 0usize;
+            for end in stage_ends {
+                for init in &inits[start..end] {
+                    init_nodes.push(self.element(&mut nodes, &known, init));
+                }
+                for &((kind, nth), at) in &fold_inputs {
+                    if nth >= start && nth < end {
+                        let node = if kind == 0 { loops::Node::Held(nth) } else { loops::Node::Beside(nth) };
+                        let node = nodes.add(node);
+                        nodes.of.insert(at.clone(), node);
+                    }
+                }
+                start = end;
             }
             let next = next.iter().map(|next| self.element(&mut nodes, &known, next)).collect();
             let joined = joined.iter().map(|joined| self.element(&mut nodes, &known, joined)).collect();
-            Fold { dims, inits, next, joined, then }
+            Fold { dims, inits: init_nodes, next, joined, then, stages }
         });
         let stores = stores.into_iter().map(|Put { result, at, of, inside, by, unique }| {
             for value in values(&known, &at) {

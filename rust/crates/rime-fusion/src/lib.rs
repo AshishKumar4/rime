@@ -128,52 +128,542 @@ pub fn rewrite_graph(
     rewrite_graph_with_admission(graph, target, options, |_| true)
 }
 
-/// Runs recognition, product-region fusion, and row-hook fusion over `graph` for `target`,
-/// calling `admit(&candidate)` BEFORE claiming a candidate's nodes.
-///
-/// Any candidate declined by `admit` leaves its nodes unclaimed so downstream passes (or the
-/// original unfused graph) can keep running without ever turning a valid program into a refusal.
-/// Callers with a target composite planner (such as `rime-xla::plan::plan_region` or `rime-pjrt`)
-/// pass their exact planner admission check here.
-pub fn rewrite_graph_with_admission<F>(
+#[derive(Clone)]
+struct CommittedRep {
+    rep: Replacement,
+    /// Real `base_graph` `ValueId`s produced inside `rep.replaced_nodes` for auxiliary
+    /// (`value: None`) result slots (e.g. recognized RMSNorm `add_eps_val` / residual `x_io`).
+    aux_real_vals: Vec<Option<ValueId>>,
+    /// Intermediate view/cast nodes retired alongside a producer in `rms_split_fusion` (excluded
+    /// from `rep.replaced_nodes` so XLA frontend-attribute matching stays intact).
+    dead_views: Vec<NodeId>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum AttrKey {
+    Bool(bool),
+    I64(i64),
+    F64(u64),
+    Str(String),
+    I64List(Vec<i64>),
+}
+
+type RepStateKey = (
+    NodeId,
+    Vec<NodeId>,
+    String,
+    Vec<(String, AttrKey)>,
+    Vec<(Option<ValueId>, crate::ir::Dtype, Vec<u64>)>,
+    Vec<(Option<ValueId>, crate::ir::Dtype, Vec<u64>)>,
+);
+
+fn rep_state_key(r: &Replacement) -> RepStateKey {
+    let mut replaced = r.replaced_nodes.clone();
+    replaced.sort_by_key(|n| n.0);
+    let mut attrs: Vec<(String, AttrKey)> = r
+        .attrs
+        .iter()
+        .map(|(k, v)| {
+            let av = match v {
+                crate::ir::AttrVal::Bool(b) => AttrKey::Bool(*b),
+                crate::ir::AttrVal::I64(i) => AttrKey::I64(*i),
+                crate::ir::AttrVal::F64(f) => AttrKey::F64(f.to_bits()),
+                crate::ir::AttrVal::Str(s) => AttrKey::Str(s.clone()),
+                crate::ir::AttrVal::I64List(xs) => AttrKey::I64List(xs.clone()),
+            };
+            (k.clone(), av)
+        })
+        .collect();
+    attrs.sort_by(|a, b| a.0.cmp(&b.0));
+    let ops = r
+        .operands
+        .iter()
+        .map(|s| (s.value, s.dtype, s.composite_dims.clone()))
+        .collect();
+    let res = r
+        .results
+        .iter()
+        .map(|s| (s.value, s.dtype, s.composite_dims.clone()))
+        .collect();
+    (r.anchor, replaced, r.composite_name.clone(), attrs, ops, res)
+}
+
+/// Canonical structural fingerprint of a committed replacement set, used to guarantee finite
+/// fixed-point convergence without an arbitrary round cap.
+fn plan_state_key(committed: &[CommittedRep]) -> Vec<RepStateKey> {
+    let mut keys: Vec<RepStateKey> = committed.iter().map(|c| rep_state_key(&c.rep)).collect();
+    keys.sort_by_key(|k| k.0);
+    keys
+}
+
+#[inline]
+fn set_val_origin(origins: &mut Vec<VirtValOrigin>, vid: ValueId, origin: VirtValOrigin) {
+    let idx = vid.0 as usize;
+    if origins.len() <= idx {
+        origins.resize(idx + 1, VirtValOrigin::Synthetic);
+    }
+    origins[idx] = origin;
+}
+
+#[derive(Clone, Copy)]
+enum VirtNodeOrigin {
+    Original(NodeId),
+    Replacement(usize),
+    VirtualAdapter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirtValOrigin {
+    Base(ValueId),
+    VirtualAdapter(ValueId),
+    InternalReal { base_val: ValueId, rep_idx: usize },
+    Synthetic,
+}
+
+struct MaterializedGraph {
+    graph: Graph,
+    node_origins: Vec<VirtNodeOrigin>,
+    val_origins: Vec<VirtValOrigin>,
+}
+
+/// Materializes `base_graph` with `committed` contracted into `Op::Composite` nodes in the exact
+/// topological order maintained by `base_dag`, inserting zero-cost `VirtualAdapter` `Op::Reshape`
+/// bridges wherever a replacement's `SlotShape.composite_dims` differs from the original value's
+/// rank so downstream rewrite rounds observe exact ABI-valid tensor shapes.
+fn materialize_graph(
+    base_graph: &Graph,
+    committed: &[CommittedRep],
+    base_dag: &ContractedDag,
+) -> Option<MaterializedGraph> {
+    let mut graph = Graph::default();
+    let mut node_origins: Vec<VirtNodeOrigin> = Vec::with_capacity(base_graph.nodes.len());
+    let mut val_origins: Vec<VirtValOrigin> = Vec::with_capacity(base_graph.values.len());
+    let mut base_to_virt: Vec<Option<ValueId>> = vec![None; base_graph.values.len()];
+
+    for vertex in base_dag.by_ord.iter().flatten().copied() {
+        match vertex {
+            DagVertex::Single(orig_nid) => {
+                let node = base_graph.node(orig_nid);
+                let mut operands = Vec::with_capacity(node.operands.len());
+                for &ov in &node.operands {
+                    operands.push(base_to_virt[ov.0 as usize]?);
+                }
+                let shapes: Vec<crate::ir::Shape> = node
+                    .results
+                    .iter()
+                    .map(|&r| base_graph.value_shape(r).clone())
+                    .collect();
+                let (_, vres) = graph.push_node(node.op.clone(), operands, shapes);
+                node_origins.push(VirtNodeOrigin::Original(orig_nid));
+                for (&orig_r, virt_r) in node.results.iter().zip(vres) {
+                    set_val_origin(&mut val_origins, virt_r, VirtValOrigin::Base(orig_r));
+                    base_to_virt[orig_r.0 as usize] = Some(virt_r);
+                }
+            }
+            DagVertex::Super(rep_idx) => {
+                let cre = &committed[rep_idx];
+                let mut operands = Vec::with_capacity(cre.rep.operands.len());
+                for slot in &cre.rep.operands {
+                    let orig_v = slot.value?;
+                    let virt_v = base_to_virt[orig_v.0 as usize]?;
+                    if graph.value_shape(virt_v).dims == slot.composite_dims {
+                        operands.push(virt_v);
+                    } else {
+                        let (_, adapted) = graph.push_node(
+                            crate::ir::Op::Reshape,
+                            vec![virt_v],
+                            vec![crate::ir::Shape::new(slot.dtype, slot.composite_dims.clone())],
+                        );
+                        node_origins.push(VirtNodeOrigin::VirtualAdapter);
+                        set_val_origin(
+                            &mut val_origins,
+                            adapted[0],
+                            VirtValOrigin::VirtualAdapter(orig_v),
+                        );
+                        operands.push(adapted[0]);
+                    }
+                }
+                let res_shapes: Vec<crate::ir::Shape> = cre
+                    .rep
+                    .results
+                    .iter()
+                    .map(|s| crate::ir::Shape::new(s.dtype, s.composite_dims.clone()))
+                    .collect();
+                let (_, vres) = graph.push_node(
+                    crate::ir::Op::Composite {
+                        name: cre.rep.composite_name.clone(),
+                        version: 1,
+                        attrs: cre.rep.attrs.clone(),
+                    },
+                    operands,
+                    res_shapes,
+                );
+                node_origins.push(VirtNodeOrigin::Replacement(rep_idx));
+                // Assign every composite result's origin by its exact allocated `ValueId` BEFORE
+                // pushing any rank-adapting `Op::Reshape` nodes so multi-result composites never
+                // interleave result and adapter value slots.
+                let mut deferred_adapters: Vec<(ValueId, ValueId)> = Vec::new();
+                for (slot_idx, (slot, virt_r)) in cre.rep.results.iter().zip(vres).enumerate() {
+                    let origin = if let Some(orig_v) = slot.value {
+                        let orig_sh = base_graph.value_shape(orig_v);
+                        if orig_sh.dims == slot.composite_dims {
+                            base_to_virt[orig_v.0 as usize] = Some(virt_r);
+                            VirtValOrigin::Base(orig_v)
+                        } else {
+                            deferred_adapters.push((virt_r, orig_v));
+                            VirtValOrigin::VirtualAdapter(orig_v)
+                        }
+                    } else if let Some(real_v) =
+                        cre.aux_real_vals.get(slot_idx).copied().flatten()
+                    {
+                        VirtValOrigin::InternalReal { base_val: real_v, rep_idx }
+                    } else {
+                        VirtValOrigin::Synthetic
+                    };
+                    set_val_origin(&mut val_origins, virt_r, origin);
+                }
+                for (virt_r, orig_v) in deferred_adapters {
+                    let (_, adapted) = graph.push_node(
+                        crate::ir::Op::Reshape,
+                        vec![virt_r],
+                        vec![base_graph.value_shape(orig_v).clone()],
+                    );
+                    node_origins.push(VirtNodeOrigin::VirtualAdapter);
+                    set_val_origin(&mut val_origins, adapted[0], VirtValOrigin::Base(orig_v));
+                    base_to_virt[orig_v.0 as usize] = Some(adapted[0]);
+                }
+            }
+        }
+    }
+
+    let mut outputs = Vec::with_capacity(base_graph.outputs.len());
+    for &ov in &base_graph.outputs {
+        outputs.push(base_to_virt[ov.0 as usize]?);
+    }
+    graph.outputs = outputs;
+    graph.validate().ok()?;
+    if node_origins.len() != graph.nodes.len() || val_origins.len() != graph.values.len() {
+        return None;
+    }
+    Some(MaterializedGraph { graph, node_origins, val_origins })
+}
+
+#[derive(Clone, Copy)]
+enum InternalOperandPolicy {
+    Forbid,
+    AllowRep(usize),
+    AllowAny,
+}
+
+/// Lifts a candidate replacement computed on `mat.graph` back onto `base_graph`, expanding any
+/// absorbed prior `Replacement` nodes, dropping zero-cost `VirtualAdapter` nodes, resolving
+/// internal real values cleanly, and rejecting no-op or ill-scoped rewrites.
+#[allow(clippy::too_many_arguments)]
+fn lift_replacement_to_base(
+    base_graph: &Graph,
+    base_index: &GraphIndex,
+    committed: &[CommittedRep],
+    mat: &MaterializedGraph,
+    virt_rep: &Replacement,
+    internal_policy: InternalOperandPolicy,
+    bind_internal_results: &HashSet<ValueId>,
+) -> Option<(CommittedRep, HashSet<usize>, HashSet<ValueId>)> {
+    let mut base_replaced: Vec<NodeId> = Vec::new();
+    let mut absorbed_reps: HashSet<usize> = HashSet::new();
+    let mut extra_dead_views: Vec<NodeId> = Vec::new();
+    let mut has_original = false;
+    let mut prior_saved = 0.0f64;
+    let mut prior_model_flops = 0.0f64;
+    let mut prior_hw_flops = 0.0f64;
+
+    for &vn in &virt_rep.replaced_nodes {
+        match *mat.node_origins.get(vn.0 as usize)? {
+            VirtNodeOrigin::Original(orig_nid) => {
+                has_original = true;
+                base_replaced.push(orig_nid);
+            }
+            VirtNodeOrigin::Replacement(rep_idx) => {
+                if absorbed_reps.insert(rep_idx) {
+                    let prev = &committed[rep_idx];
+                    base_replaced.extend_from_slice(&prev.rep.replaced_nodes);
+                    extra_dead_views.extend_from_slice(&prev.dead_views);
+                    prior_saved += prev.rep.estimated_saved_seconds;
+                    prior_model_flops += prev.rep.model_flops;
+                    prior_hw_flops += prev.rep.hardware_flops;
+                }
+            }
+            VirtNodeOrigin::VirtualAdapter => {}
+        }
+    }
+    if base_replaced.is_empty() {
+        return None;
+    }
+    base_replaced.sort_by_key(|nid| base_index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    base_replaced.dedup();
+    extra_dead_views
+        .sort_by_key(|nid| base_index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    extra_dead_views.dedup();
+
+    let rep_set: HashSet<NodeId> = base_replaced.iter().copied().collect();
+    extra_dead_views.retain(|nid| !rep_set.contains(nid));
+
+    let mut operands: Vec<crate::ir::SlotShape> = Vec::with_capacity(virt_rep.operands.len());
+    let mut used_internal_operands: HashSet<ValueId> = HashSet::new();
+    for slot in &virt_rep.operands {
+        let vv = slot.value?;
+        let base_val = match *mat.val_origins.get(vv.0 as usize)? {
+            VirtValOrigin::Base(bv) | VirtValOrigin::VirtualAdapter(bv) => bv,
+            VirtValOrigin::InternalReal { base_val, rep_idx } => {
+                if absorbed_reps.contains(&rep_idx) {
+                    return None;
+                }
+                let ok = match internal_policy {
+                    InternalOperandPolicy::Forbid => false,
+                    InternalOperandPolicy::AllowRep(r) => r == rep_idx,
+                    InternalOperandPolicy::AllowAny => true,
+                };
+                if !ok {
+                    return None;
+                }
+                used_internal_operands.insert(base_val);
+                base_val
+            }
+            VirtValOrigin::Synthetic => return None,
+        };
+        if base_index.producer_of(base_val).is_some_and(|(p, _)| rep_set.contains(&p)) {
+            return None;
+        }
+        operands.push(crate::ir::SlotShape::bound(
+            base_val,
+            slot.dtype,
+            slot.composite_dims.clone(),
+        ));
+    }
+
+    let mut results: Vec<crate::ir::SlotShape> = Vec::with_capacity(virt_rep.results.len());
+    let mut new_aux_real_vals: Vec<Option<ValueId>> = Vec::with_capacity(virt_rep.results.len());
+    let mut seen_bound_results: HashSet<ValueId> = HashSet::new();
+    for slot in &virt_rep.results {
+        match slot.value {
+            None => {
+                results.push(crate::ir::SlotShape::auxiliary(
+                    slot.dtype,
+                    slot.composite_dims.clone(),
+                ));
+                new_aux_real_vals.push(None);
+            }
+            Some(vv) => match *mat.val_origins.get(vv.0 as usize)? {
+                VirtValOrigin::Base(bv) | VirtValOrigin::VirtualAdapter(bv) => {
+                    if !base_index.producer_of(bv).is_some_and(|(p, _)| rep_set.contains(&p))
+                        || !seen_bound_results.insert(bv)
+                    {
+                        return None;
+                    }
+                    results.push(crate::ir::SlotShape::bound(
+                        bv,
+                        slot.dtype,
+                        slot.composite_dims.clone(),
+                    ));
+                    new_aux_real_vals.push(None);
+                }
+                VirtValOrigin::InternalReal { base_val, rep_idx } => {
+                    if !absorbed_reps.contains(&rep_idx)
+                        || !base_index
+                            .producer_of(base_val)
+                            .is_some_and(|(p, _)| rep_set.contains(&p))
+                    {
+                        return None;
+                    }
+                    if bind_internal_results.contains(&base_val) {
+                        if !seen_bound_results.insert(base_val) {
+                            return None;
+                        }
+                        results.push(crate::ir::SlotShape::bound(
+                            base_val,
+                            slot.dtype,
+                            slot.composite_dims.clone(),
+                        ));
+                        new_aux_real_vals.push(None);
+                    } else {
+                        results.push(crate::ir::SlotShape::auxiliary(
+                            slot.dtype,
+                            slot.composite_dims.clone(),
+                        ));
+                        new_aux_real_vals.push(Some(base_val));
+                    }
+                }
+                VirtValOrigin::Synthetic => {
+                    results.push(crate::ir::SlotShape::auxiliary(
+                        slot.dtype,
+                        slot.composite_dims.clone(),
+                    ));
+                    new_aux_real_vals.push(None);
+                }
+            },
+        }
+    }
+
+    let anchor = match *mat.node_origins.get(virt_rep.anchor.0 as usize)? {
+        VirtNodeOrigin::Original(id) => id,
+        VirtNodeOrigin::Replacement(rep_idx) => committed[rep_idx].rep.anchor,
+        VirtNodeOrigin::VirtualAdapter => *base_replaced.last()?,
+    };
+    let (model_flops, hardware_flops) =
+        if virt_rep.model_flops > 0.0 || virt_rep.hardware_flops > 0.0 {
+            (virt_rep.model_flops, virt_rep.hardware_flops)
+        } else {
+            (prior_model_flops, prior_hw_flops)
+        };
+    let lifted = Replacement {
+        anchor,
+        replaced_nodes: base_replaced,
+        composite_name: virt_rep.composite_name.clone(),
+        attrs: virt_rep.attrs.clone(),
+        operands,
+        results,
+        estimated_saved_seconds: prior_saved + virt_rep.estimated_saved_seconds,
+        model_flops,
+        hardware_flops,
+    };
+
+    // Strict progress guard: never re-emit an unchanged single absorbed replacement.
+    if !has_original && absorbed_reps.len() == 1 {
+        let &only_idx = absorbed_reps.iter().next()?;
+        let prev = &committed[only_idx].rep;
+        if lifted.composite_name == prev.composite_name
+            && lifted.attrs == prev.attrs
+            && lifted.operands == prev.operands
+            && lifted.results == prev.results
+        {
+            return None;
+        }
+    }
+
+    // Verify slot shapes still match `base_graph` values exactly.
+    for slot in lifted.operands.iter().chain(&lifted.results) {
+        if let Some(bv) = slot.value {
+            let sh = base_graph.value_shape(bv);
+            let slot_elems = slot
+                .composite_dims
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d));
+            if sh.dtype != slot.dtype || slot_elems.is_none() || slot_elems != sh.num_elements() {
+                return None;
+            }
+        }
+    }
+
+    Some((
+        CommittedRep { rep: lifted, aux_real_vals: new_aux_real_vals, dead_views: extra_dead_views },
+        absorbed_reps,
+        used_internal_operands,
+    ))
+}
+
+/// Validates a complete candidate set of `CommittedRep`s directly on `base_graph`, committing
+/// consumers before producers so `rms_split_fusion` `dead_views` contract cleanly and returning
+/// the exact resulting [`ContractedDag`] on success.
+fn verify_composed_plan(
+    base_graph: &Graph,
+    base_index: &GraphIndex,
+    committed: &[CommittedRep],
+) -> Option<ContractedDag> {
+    let mut order: Vec<usize> = (0..committed.len()).collect();
+    order.sort_by_key(|&i| {
+        let max_pos = committed[i]
+            .rep
+            .replaced_nodes
+            .iter()
+            .filter_map(|nid| base_index.topo_pos.get(nid).copied())
+            .max()
+            .unwrap_or(0);
+        std::cmp::Reverse(max_pos)
+    });
+    let mut dag = ContractedDag::new(base_graph);
+    let mut rep_to_super: Vec<usize> = vec![0; committed.len()];
+    for &idx in &order {
+        let cre = &committed[idx];
+        let prod_with_views = if cre.dead_views.is_empty() {
+            None
+        } else {
+            let mut cloned = cre.rep.clone();
+            cloned.replaced_nodes.extend_from_slice(&cre.dead_views);
+            cloned
+                .replaced_nodes
+                .sort_by_key(|nid| base_index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+            cloned.replaced_nodes.dedup();
+            Some(cloned)
+        };
+        let target_rep = prod_with_views.as_ref().unwrap_or(&cre.rep);
+        let check = dag.check_replacement(base_graph, base_index, target_rep)?;
+        let super_id = dag.super_ord.len();
+        dag.commit_replacement(base_graph, target_rep, check);
+        rep_to_super[idx] = super_id;
+    }
+    // Remap `Super(super_id)` indices back to `0..committed.len()` so `materialize_graph` indexes
+    // `committed` directly via `DagVertex::Super(rep_idx)`.
+    let mut super_to_rep: Vec<usize> = vec![0; committed.len()];
+    for (rep_idx, &super_id) in rep_to_super.iter().enumerate() {
+        super_to_rep[super_id] = rep_idx;
+    }
+    for entry in &mut dag.by_ord {
+        if let Some(DagVertex::Super(sid)) = entry {
+            *sid = super_to_rep[*sid];
+        }
+    }
+    Some(dag)
+}
+
+/// Runs one full fusion/recognition pass sequence over `graph`, returning the replacements
+/// committed in this round alongside their auxiliary real-value maps, dead-view lists, and
+/// `ContractedDag`.
+#[allow(clippy::too_many_arguments)]
+type GroupAdmitFn<'a> = &'a dyn Fn(&[Replacement], &Replacement, &[NodeId]) -> bool;
+type GroupCommitFn<'a> = &'a dyn Fn(&[Replacement], &Replacement);
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_round(
     graph: &Graph,
+    index: &GraphIndex,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
-    admit: F,
-) -> RewritePlan
-where
-    F: Fn(&Replacement) -> bool,
-{
-    let index = GraphIndex::build(graph);
+    run_recognize: bool,
+    admit_single: &dyn Fn(&Replacement) -> bool,
+    admit_split_single: &dyn Fn(&Replacement) -> bool,
+    admit_group_outer: GroupAdmitFn<'_>,
+    on_group_committed: GroupCommitFn<'_>,
+    admit_transpose: &dyn Fn(&Replacement) -> bool,
+) -> (Vec<CommittedRep>, ContractedDag) {
     let mut claimed: HashSet<NodeId> = HashSet::new();
     let contracted = RefCell::new(ContractedDag::new(graph));
     let safe_admit = |rep: &Replacement| -> bool {
         let mut state = contracted.borrow_mut();
-        let Some(check) = state.check_replacement(graph, &index, rep) else {
+        let Some(check) = state.check_replacement(graph, index, rep) else {
             return false;
         };
-        if !admit(rep) {
+        if !admit_single(rep) {
             return false;
         }
         state.commit_replacement(graph, rep, check);
         true
     };
+    let dead_views_by_anchor: RefCell<HashMap<NodeId, Vec<NodeId>>> = RefCell::new(HashMap::new());
     let admit_group =
         |dependents: &[Replacement], producer: &Replacement, dead_views: &[NodeId]| -> bool {
-            if !admit(producer) || dependents.iter().any(|r| !admit(r)) {
+            if !admit_group_outer(dependents, producer, dead_views) {
                 return false;
             }
             let mut state = contracted.borrow_mut();
             let mut undo = DagUndo::new(&state);
             for rep in dependents {
-                let Some(check) = state.check_replacement(graph, &index, rep) else {
+                let Some(check) = state.check_replacement(graph, index, rep) else {
                     state.rollback(undo);
                     return false;
                 };
                 state.commit_replacement_impl(graph, rep, check, Some(&mut undo));
             }
-            // Contract intermediate view nodes inside `ContractedDag` alongside the producer so
-            // existing non-escaping-user & `erased_values` checks apply verbatim without adding
+            // Contract intermediate view/cast nodes inside `ContractedDag` alongside the producer
+            // so existing non-escaping-user & `erased_values` checks apply verbatim without adding
             // `checkpoint_name`-tagged views to the emitted `producer.replaced_nodes`.
             let prod_for_dag = if dead_views.is_empty() {
                 None
@@ -186,28 +676,38 @@ where
                 Some(cloned)
             };
             let dag_prod = prod_for_dag.as_ref().unwrap_or(producer);
-            let Some(prod_check) = state.check_replacement(graph, &index, dag_prod) else {
+            let Some(prod_check) = state.check_replacement(graph, index, dag_prod) else {
                 state.rollback(undo);
                 return false;
             };
             state.commit_replacement_impl(graph, dag_prod, prod_check, Some(&mut undo));
+            if !dead_views.is_empty() {
+                dead_views_by_anchor.borrow_mut().insert(producer.anchor, dead_views.to_vec());
+            }
+            on_group_committed(dependents, producer);
             true
         };
     let mut replacements: Vec<Replacement> = Vec::new();
+    let mut aux_by_anchor: HashMap<NodeId, Vec<Option<ValueId>>> = HashMap::new();
 
-    if options.recognize_patterns {
-        replacements.extend(recognize::recognize_stage(
+    if run_recognize && options.recognize_patterns {
+        for rec in recognize::recognize_stage(
             recognize::RecognizeStage::AttentionAndNorms,
-            graph, &index, target, options, &safe_admit, &mut claimed,
-        ));
+            graph, index, target, options, &safe_admit, &mut claimed,
+        ) {
+            if !rec.aux_real_vals.is_empty() {
+                aux_by_anchor.insert(rec.rep.anchor, rec.aux_real_vals);
+            }
+            replacements.push(rec.rep);
+        }
     }
     if options.fuse_products {
         for rep in rms_split_fusion::split_row_norms(
             graph,
-            &index,
+            index,
             target,
             options,
-            &admit,
+            admit_split_single,
             &admit_group,
             &mut claimed,
         ) {
@@ -216,32 +716,34 @@ where
     }
     if options.fuse_products || options.fuse_row_hooks {
         replacements.extend(boundary_fusion::fuse_producer_boundaries(
-            graph, &index, target, &safe_admit, &mut claimed,
+            graph, index, target, &safe_admit, &mut claimed,
         ));
     }
     if options.fuse_products {
         replacements.extend(boundary_fusion::fuse_product_boundaries(
-            graph, &index, target, options, &safe_admit, &mut claimed,
+            graph, index, target, options, &safe_admit, &mut claimed,
         ));
         replacements.extend(product_fusion::fuse_products(
-            graph, &index, target, options, &safe_admit, &mut claimed,
+            graph, index, target, options, &safe_admit, &mut claimed,
         ));
     }
     if options.fuse_row_hooks {
         replacements.extend(row_hook_fusion::fuse_row_hooks(
-            graph, &index, target, options, &safe_admit, &mut claimed,
+            graph, index, target, options, &safe_admit, &mut claimed,
         ));
     }
     if options.fuse_products || options.fuse_row_hooks {
         replacements.extend(boundary_fusion::fuse_post_boundaries(
-            graph, &index, target, options, &safe_admit, &mut claimed,
+            graph, index, target, options, &safe_admit, &mut claimed,
         ));
     }
-    if options.recognize_patterns {
-        replacements.extend(recognize::recognize_stage(
+    if run_recognize && options.recognize_patterns {
+        for rec in recognize::recognize_stage(
             recognize::RecognizeStage::Swiglu,
-            graph, &index, target, options, &safe_admit, &mut claimed,
-        ));
+            graph, index, target, options, &safe_admit, &mut claimed,
+        ) {
+            replacements.push(rec.rep);
+        }
     }
     if options.fuse_products || options.fuse_row_hooks {
         let commit_transpose_group =
@@ -250,20 +752,280 @@ where
              new_reps: &[Replacement]|
              -> bool {
                 contracted.borrow_mut().commit_transpose_group(
-                    graph, &index, erased, rebinds, new_reps,
+                    graph, index, erased, rebinds, new_reps,
                 )
             };
         boundary_fusion::fuse_gemm_weight_transposes(
             graph,
-            &index,
+            index,
             target,
-            &admit,
+            admit_transpose,
             &commit_transpose_group,
             &mut claimed,
             &mut replacements,
         );
     }
 
+    let mut dead_map = dead_views_by_anchor.into_inner();
+    let committed: Vec<CommittedRep> = replacements
+        .into_iter()
+        .map(|rep| {
+            let aux_real_vals = aux_by_anchor.remove(&rep.anchor).unwrap_or_default();
+            let dead_views = dead_map.remove(&rep.anchor).unwrap_or_default();
+            CommittedRep { rep, aux_real_vals, dead_views }
+        })
+        .collect();
+    (committed, contracted.into_inner())
+}
+
+/// Runs recognition, product-region fusion, and row-hook fusion over `graph` for `target`,
+/// iterating to a strict fixed point so recognized and fused composites compose cleanly across
+/// template boundaries (e.g. raw `RMSNorm -> SwiGLU -> MXFP8`, raw `Attention -> gate + narrow
+/// cast`, raw `SwiGLU -> block_quantize`, or pre-prologued `GEMM -> SwiGLU / MXFP8 / NVFP4`),
+/// calling `admit(&candidate)` on the composed `graph` replacement BEFORE claiming a candidate's
+/// nodes.
+pub fn rewrite_graph_with_admission<F>(
+    graph: &Graph,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit: F,
+) -> RewritePlan
+where
+    F: Fn(&Replacement) -> bool,
+{
+    let base_index = GraphIndex::build(graph);
+    let admit_cache: RefCell<HashMap<RepStateKey, bool>> = RefCell::new(HashMap::new());
+    let memo_admit = |rep: &Replacement| -> bool {
+        let key = rep_state_key(rep);
+        if let Some(&cached) = admit_cache.borrow().get(&key) {
+            return cached;
+        }
+        let ok = admit(rep);
+        admit_cache.borrow_mut().insert(key, ok);
+        ok
+    };
+    let admit_group_r0 =
+        |deps: &[Replacement], prod: &Replacement, _dead: &[NodeId]| -> bool {
+            memo_admit(prod) && deps.iter().all(&memo_admit)
+        };
+    let (mut current_committed, _) = run_single_round(
+        graph,
+        &base_index,
+        target,
+        options,
+        true,
+        &memo_admit,
+        &memo_admit,
+        &admit_group_r0,
+        &|_, _| {},
+        &memo_admit,
+    );
+
+    if !current_committed.is_empty() && (options.fuse_products || options.fuse_row_hooks) {
+        // Re-index `current_base_dag` so `Super(idx)` aligns 1:1 with `current_committed[idx]`
+        // (in Round 0 `admit_group` commits dependents before producer while `replacements` pushes
+        // producer before dependents).
+        if let Some(mut current_base_dag) = verify_composed_plan(graph, &base_index, &current_committed) {
+            let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
+            seen_states.insert(plan_state_key(&current_committed));
+            while let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag) {
+                let virt_index = GraphIndex::build(&mat.graph);
+                let empty_binds: HashSet<ValueId> = HashSet::new();
+                let dep_internal_for_anchor: RefCell<HashMap<NodeId, usize>> =
+                    RefCell::new(HashMap::new());
+                let prod_binds_for_anchor: RefCell<HashMap<NodeId, HashSet<ValueId>>> =
+                    RefCell::new(HashMap::new());
+                let pending_group_meta: RefCell<Option<(Option<usize>, HashSet<ValueId>)>> =
+                    RefCell::new(None);
+
+                let lift_ok = |virt_rep: &Replacement, policy: InternalOperandPolicy| -> bool {
+                    lift_replacement_to_base(
+                        graph,
+                        &base_index,
+                        &current_committed,
+                        &mat,
+                        virt_rep,
+                        policy,
+                        &empty_binds,
+                    )
+                    .is_some_and(|(cre, _, _)| memo_admit(&cre.rep))
+                };
+                let admit_single_virt =
+                    |virt_rep: &Replacement| lift_ok(virt_rep, InternalOperandPolicy::Forbid);
+                let admit_split_single_virt =
+                    |virt_rep: &Replacement| lift_ok(virt_rep, InternalOperandPolicy::AllowAny);
+                let admit_transpose_virt = |virt_rep: &Replacement| {
+                    let policy = dep_internal_for_anchor
+                        .borrow()
+                        .get(&virt_rep.anchor)
+                        .copied()
+                        .map_or(InternalOperandPolicy::Forbid, InternalOperandPolicy::AllowRep);
+                    lift_ok(virt_rep, policy)
+                };
+                let admit_group_virt =
+                    |deps: &[Replacement], prod: &Replacement, dead_views: &[NodeId]| -> bool {
+                        let prod_rep_idx = prod.replaced_nodes.iter().find_map(|&vn| {
+                            match mat.node_origins.get(vn.0 as usize).copied() {
+                                Some(VirtNodeOrigin::Replacement(r)) => Some(r),
+                                _ => None,
+                            }
+                        });
+                        // Every dead view must be an original node or zero-cost adapter, never an
+                        // absorbed replacement node.
+                        if dead_views.iter().any(|&vn| {
+                            matches!(
+                                mat.node_origins.get(vn.0 as usize),
+                                None | Some(VirtNodeOrigin::Replacement(_))
+                            )
+                        }) {
+                            return false;
+                        }
+                        let policy = prod_rep_idx
+                            .map_or(InternalOperandPolicy::Forbid, InternalOperandPolicy::AllowRep);
+                        let mut used_internals: HashSet<ValueId> = HashSet::new();
+                        let mut lifted_deps: Vec<Replacement> = Vec::with_capacity(deps.len());
+                        for dep in deps {
+                            let Some((cre, _, used)) = lift_replacement_to_base(
+                                graph,
+                                &base_index,
+                                &current_committed,
+                                &mat,
+                                dep,
+                                policy,
+                                &empty_binds,
+                            ) else {
+                                return false;
+                            };
+                            used_internals.extend(used);
+                            lifted_deps.push(cre.rep);
+                        }
+                        let Some((lifted_prod, _, _)) = lift_replacement_to_base(
+                            graph,
+                            &base_index,
+                            &current_committed,
+                            &mat,
+                            prod,
+                            InternalOperandPolicy::Forbid,
+                            &used_internals,
+                        ) else {
+                            return false;
+                        };
+                        if !used_internals.iter().all(|iv| {
+                            lifted_prod.rep.results.iter().any(|s| s.value == Some(*iv))
+                        }) {
+                            return false;
+                        }
+                        if !memo_admit(&lifted_prod.rep) || !lifted_deps.iter().all(&memo_admit) {
+                            return false;
+                        }
+                        *pending_group_meta.borrow_mut() = Some((prod_rep_idx, used_internals));
+                        true
+                    };
+                let on_group_committed_virt = |deps: &[Replacement], prod: &Replacement| {
+                    if let Some((Some(pri), used_internals)) = pending_group_meta.borrow_mut().take() {
+                        let mut dmap = dep_internal_for_anchor.borrow_mut();
+                        for dep in deps {
+                            dmap.insert(dep.anchor, pri);
+                        }
+                        if !used_internals.is_empty() {
+                            prod_binds_for_anchor
+                                .borrow_mut()
+                                .insert(prod.anchor, used_internals);
+                        }
+                    }
+                };
+
+                let (round_virt, _) = run_single_round(
+                    &mat.graph,
+                    &virt_index,
+                    target,
+                    options,
+                    false,
+                    &admit_single_virt,
+                    &admit_split_single_virt,
+                    &admit_group_virt,
+                    &on_group_committed_virt,
+                    &admit_transpose_virt,
+                );
+                if round_virt.is_empty() {
+                    break;
+                }
+
+                let dep_map = dep_internal_for_anchor.into_inner();
+                let prod_binds = prod_binds_for_anchor.into_inner();
+                let mut absorbed_all: HashSet<usize> = HashSet::new();
+                let mut lifted_round: Vec<CommittedRep> = Vec::with_capacity(round_virt.len());
+                let mut lift_failed = false;
+                for virt_cre in round_virt {
+                    let policy = dep_map
+                        .get(&virt_cre.rep.anchor)
+                        .copied()
+                        .map_or(InternalOperandPolicy::Forbid, InternalOperandPolicy::AllowRep);
+                    let binds = prod_binds
+                        .get(&virt_cre.rep.anchor)
+                        .unwrap_or(&empty_binds);
+                    let Some((mut base_cre, absorbed, _)) = lift_replacement_to_base(
+                        graph,
+                        &base_index,
+                        &current_committed,
+                        &mat,
+                        &virt_cre.rep,
+                        policy,
+                        binds,
+                    ) else {
+                        lift_failed = true;
+                        break;
+                    };
+                    for &dv in &virt_cre.dead_views {
+                        match mat.node_origins.get(dv.0 as usize).copied() {
+                            Some(VirtNodeOrigin::Original(orig_nid)) => {
+                                base_cre.dead_views.push(orig_nid);
+                            }
+                            Some(VirtNodeOrigin::VirtualAdapter) => {}
+                            _ => {
+                                lift_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if lift_failed {
+                        break;
+                    }
+                    base_cre.dead_views.sort_by_key(|nid| {
+                        base_index.topo_pos.get(nid).copied().unwrap_or(usize::MAX)
+                    });
+                    base_cre.dead_views.dedup();
+                    absorbed_all.extend(absorbed);
+                    lifted_round.push(base_cre);
+                }
+                if lift_failed || lifted_round.is_empty() {
+                    break;
+                }
+
+                let mut candidate_next: Vec<CommittedRep> =
+                    Vec::with_capacity(current_committed.len() + lifted_round.len());
+                for (i, cre) in current_committed.iter().enumerate() {
+                    if !absorbed_all.contains(&i) {
+                        candidate_next.push(cre.clone());
+                    }
+                }
+                candidate_next.extend(lifted_round);
+
+                if !seen_states.insert(plan_state_key(&candidate_next)) {
+                    break;
+                }
+                let Some(next_dag) = verify_composed_plan(graph, &base_index, &candidate_next)
+                else {
+                    break;
+                };
+                current_committed = candidate_next;
+                current_base_dag = next_dag;
+            }
+        }
+    }
+
+    let mut replacements: Vec<Replacement> =
+        current_committed.into_iter().map(|c| c.rep).collect();
     // Populate model & hardware FLOPs from replaced `Op::Dot` nodes when not explicitly stated
     // by a recognizer (e.g. causal/sliding-window attention computes visible-pair FLOPs).
     for rep in &mut replacements {
