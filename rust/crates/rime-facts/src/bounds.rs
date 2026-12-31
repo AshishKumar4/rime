@@ -311,6 +311,9 @@ impl Bound {
     }
 }
 
+/// Canonical `BoundTerm.resource` name for L1 / shared-memory traffic in `SkuBounds::roofline_bound`.
+pub const L1_SHARED_RESOURCE: &str = "L1/shared data";
+
 /// Workload counts fed into `SkuBounds::roofline_bound`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkloadDemands {
@@ -444,7 +447,7 @@ impl SkuBounds {
         };
 
         let l1 = positive_i64_u128(facts.l1_bytes_per_cycle).map(|bpc| RatedResource {
-            name: "L1/shared data".into(),
+            name: L1_SHARED_RESOURCE.into(),
             unit: "bytes".into(),
             capacity: Capacity {
                 instances: sms_u,
@@ -794,8 +797,7 @@ pub struct ResidualCalibrator {
     max_log_residual: f64,
     sku_cells: BTreeMap<String, ResidualCell>,
     family_cells: BTreeMap<String, ResidualCell>,
-    pair_cells: BTreeMap<(String, String), ResidualCell>,
-    pair_index: BTreeMap<String, BTreeMap<String, ResidualCell>>,
+    pair_cells: BTreeMap<String, BTreeMap<String, ResidualCell>>,
     feature_cell_counts: BTreeMap<(String, String), u64>,
     min_gbdt_cell_rows: u64,
     gbdt: Option<GbdtEnsemble>,
@@ -845,7 +847,7 @@ fn compute_backoff_variances(
     global_bias: f64,
     sku_cells: &BTreeMap<String, ResidualCell>,
     family_cells: &BTreeMap<String, ResidualCell>,
-    pair_cells: &BTreeMap<(String, String), ResidualCell>,
+    pair_cells: &BTreeMap<String, BTreeMap<String, ResidualCell>>,
 ) -> BackoffVariances {
     let tau_sku_sq = sample_variance(sku_cells.values().map(|c| c.bias));
     let tau_fam_sq = sample_variance(
@@ -854,9 +856,11 @@ fn compute_backoff_variances(
             .filter(|(f, _)| is_native_family(f))
             .map(|(_, c)| c.bias),
     );
-    let native_pairs = pair_cells
-        .iter()
-        .filter(|((_, f), _)| is_native_family(f));
+    let native_pairs = pair_cells.iter().flat_map(|(s, fams)| {
+        fams.iter()
+            .filter(|(f, _)| is_native_family(f))
+            .map(move |(f, c)| ((s.as_str(), f.as_str()), c))
+    });
     let tau_pair_sq = sample_variance(native_pairs.clone().map(|(_, c)| c.bias));
     let tau_pair_resid_sq = sample_variance(native_pairs.clone().filter_map(|((s, f), cell)| {
         let sc = sku_cells.get(s)?;
@@ -911,7 +915,6 @@ impl ResidualCalibrator {
             sku_cells: BTreeMap::new(),
             family_cells: BTreeMap::new(),
             pair_cells: BTreeMap::new(),
-            pair_index: BTreeMap::new(),
             feature_cell_counts: BTreeMap::new(),
             min_gbdt_cell_rows: GbdtConfig::default().min_cell_rows,
             gbdt: None,
@@ -993,14 +996,11 @@ impl ResidualCalibrator {
                 }
             }
         }
-        let mut pair_index: BTreeMap<String, BTreeMap<String, ResidualCell>> = BTreeMap::new();
-        for ((sku, fam), &cell) in &pair_cells {
-            pair_index
-                .entry(sku.clone())
-                .or_default()
-                .insert(fam.clone(), cell);
+        let mut nested_pairs: BTreeMap<String, BTreeMap<String, ResidualCell>> = BTreeMap::new();
+        for ((sku, fam), cell) in pair_cells {
+            nested_pairs.entry(sku).or_default().insert(fam, cell);
         }
-        let backoff = compute_backoff_variances(global_bias, &sku_cells, &family_cells, &pair_cells);
+        let backoff = compute_backoff_variances(global_bias, &sku_cells, &family_cells, &nested_pairs);
         Ok(Self {
             global_bias,
             global_var,
@@ -1009,8 +1009,7 @@ impl ResidualCalibrator {
             max_log_residual,
             sku_cells,
             family_cells,
-            pair_cells,
-            pair_index,
+            pair_cells: nested_pairs,
             feature_cell_counts,
             min_gbdt_cell_rows,
             gbdt,
@@ -1055,16 +1054,39 @@ impl ResidualCalibrator {
         &self.family_cells
     }
 
+    /// Borrowed O(log S + log F) lookup of the `(sku, family)` pair cell with zero allocation.
     #[inline]
-    pub fn pair_cells(&self) -> &BTreeMap<(String, String), ResidualCell> {
-        &self.pair_cells
+    pub fn pair_cell(&self, sku: &str, family: &str) -> Option<&ResidualCell> {
+        self.pair_cells.get(sku).and_then(|fams| fams.get(family))
+    }
+
+    /// Ordered iteration over every `((sku, family), &ResidualCell)` in exact lexicographic
+    /// `(sku, family)` order, matching canonical `rimecal1` serialization order.
+    #[inline]
+    pub fn pair_cells_iter(&self) -> impl Iterator<Item = ((&str, &str), &ResidualCell)> {
+        self.pair_cells.iter().flat_map(|(sku, fams)| {
+            fams.iter()
+                .map(move |(fam, cell)| ((sku.as_str(), fam.as_str()), cell))
+        })
+    }
+
+    /// Total number of calibrated `(sku, family)` pair cells.
+    #[inline]
+    pub fn pair_cells_len(&self) -> usize {
+        self.pair_cells.values().map(BTreeMap::len).sum()
+    }
+
+    /// Whether no `(sku, family)` pair cells are present.
+    #[inline]
+    pub fn pair_cells_is_empty(&self) -> bool {
+        self.pair_cells.values().all(BTreeMap::is_empty)
     }
 
     /// Exact `(sku, "fused")` pair cell if calibrated for `sku` (`None` when absent; never falls
     /// back to native SKU or global bias cells).
     #[inline]
     pub fn fused_cell(&self, sku: &str) -> Option<&ResidualCell> {
-        self.pair_index.get(sku).and_then(|fams| fams.get(FUSED_FAMILY))
+        self.pair_cell(sku, FUSED_FAMILY)
     }
 
     /// Immutable view of the validated, split-normalized Layer 2 GBDT ensemble.
@@ -1096,7 +1118,9 @@ impl ResidualCalibrator {
             self.max_log_residual,
             self.sku_cells.clone(),
             self.family_cells.clone(),
-            self.pair_cells.clone(),
+            self.pair_cells_iter()
+                .map(|((s, f), &c)| ((s.to_owned(), f.to_owned()), c))
+                .collect(),
             self.feature_cell_counts.clone(),
             self.min_gbdt_cell_rows,
             gbdt,
@@ -1127,8 +1151,7 @@ impl ResidualCalibrator {
                 .map(|(family, &cell)| row("", family, cell))
                 .collect(),
             pairs: self
-                .pair_cells
-                .iter()
+                .pair_cells_iter()
                 .map(|((sku, family), &cell)| row(sku, family, cell))
                 .collect(),
             feature_counts: self
@@ -1484,12 +1507,12 @@ impl ResidualCalibrator {
         let (l1_bias, l1_var, l1_count) = if self.global_count == 0
             && self.sku_cells.is_empty()
             && self.family_cells.is_empty()
-            && self.pair_cells.is_empty()
+            && self.pair_cells_is_empty()
         {
             (self.global_bias, self.global_var, self.global_count)
         } else {
             let pair_hit = match (sku, family) {
-                (Some(s), Some(f)) => self.pair_index.get(s).and_then(|fams| fams.get(f)).copied(),
+                (Some(s), Some(f)) => self.pair_cell(s, f).copied(),
                 _ => None,
             };
             let sku_hit = sku.and_then(|s| self.sku_cells.get(s).copied());
@@ -2108,7 +2131,10 @@ mod tests {
             gated_cal.max_log_residual,
             gated_cal.sku_cells.clone(),
             gated_cal.family_cells.clone(),
-            gated_cal.pair_cells.clone(),
+            gated_cal
+                .pair_cells_iter()
+                .map(|((s, f), &c)| ((s.to_owned(), f.to_owned()), c))
+                .collect(),
             gated_cal.feature_cell_counts.clone(),
             gated_cal.min_gbdt_cell_rows,
             Some(small_gbdt),
@@ -2117,6 +2143,16 @@ mod tests {
             matches!(bad_restore, Err(BoundsError::InvalidModel(_))),
             "ResidualCalibrator restore must reject non-23-feature GBDT ensembles"
         );
+        // Single borrowed-lookup pair map preserves exact lexicographic `(sku, family)` order
+        // and canonical `rimecal1` round-trip bytes without a duplicate map copy.
+        let ordered_keys: Vec<(&str, &str)> = gated_cal.pair_cells_iter().map(|(k, _)| k).collect();
+        assert!(ordered_keys.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(ordered_keys.len(), gated_cal.pair_cells_len());
+        for ((s, f), cell) in gated_cal.pair_cells_iter() {
+            assert_eq!(gated_cal.pair_cell(s, f), Some(cell));
+        }
+        let raw_bytes = gated_cal.to_bytes();
+        assert_eq!(ResidualCalibrator::from_bytes(&raw_bytes).unwrap().to_bytes(), raw_bytes);
 
         // Exactly 8 feature rows (paired fast/slow INSIDE every group so ranking Hessians are
         // non-trivial) with default min_samples_leaf=8 cannot learn any split:
