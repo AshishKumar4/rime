@@ -5339,8 +5339,8 @@ const fn fwd_packed_groups(spec: &AttentionCodegenSpec) -> u32 {
     if spec.packed_heads > 1 { spec.gqa_ratio / spec.packed_heads } else { 1 }
 }
 
-/// Shared L2-bounded KV-head band parameters `(max_kv_rows, copies_per_kv, min_band_ctas)`
-/// for causal forward grid remapping, shared between PTX emission (`attention/mod.rs`) and `cost.rs` wave pricing.
+/// Shared L2-bounded KV-head band parameters `(max_kv_rows, copies_per_kv)` for causal forward
+/// grid remapping, shared between PTX emission (`attention/mod.rs`) and `cost.rs` wave pricing.
 /// Caps each head band's resident K+V working set to half L2 (`l2_bytes / 2`) so wide heads (`D=256`,
 /// `1024 B/row`) stay L2-resident across causal bands (`[48, 40, 40]` on `2x8192x256`).
 #[allow(clippy::too_many_arguments)]
@@ -5354,8 +5354,7 @@ pub(crate) fn fwd_causal_l2_band_params(
     packed_heads: u32,
     kv_splits: u32,
     part_ctas: u32,
-    _group_x: u32,
-) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, u32)> {
     if kv_splits > 1 || part_ctas > 1 {
         return None;
     }
@@ -5370,25 +5369,29 @@ pub(crate) fn fwd_causal_l2_band_params(
     }
     let max_kv_rows = ((l2_bytes as u64 / 2) / row_bytes).clamp(1, u64::from(u32::MAX)) as u32;
     let copies_per_kv = (gqa_ratio / packed_heads.max(1)).max(1);
-    Some((max_kv_rows, copies_per_kv, 0))
+    Some((max_kv_rows, copies_per_kv))
 }
 
 pub(crate) use surface::CausalBandPartition;
 
 /// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
-/// for forward causal grids with width-derived L2-bounded KV-head banding and SM wave floor.
+/// for forward causal grids with half-L2 KV-head banding.
 pub(crate) fn fwd_causal_l2_bands(
-    params: Option<(u32, u32, u32)>,
+    params: Option<(u32, u32)>,
     seq_kv: u32,
     total_tiles: u64,
     total_copies: u64,
 ) -> CausalBandPartition {
-    surface::balanced_l2_band_partition(params, seq_kv, total_tiles, total_copies)
+    surface::balanced_l2_band_partition(
+        params.map(|(max_rows, cpk)| (max_rows, cpk, 0)),
+        seq_kv,
+        total_tiles,
+        total_copies,
+    )
 }
 
 fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
-    let group_x = if spec.uses_cta_group_2 { 2 } else { 1 };
-    let (max_kv_rows, cpk, min_band_ctas) = fwd_causal_l2_band_params(
+    let (max_kv_rows, cpk) = fwd_causal_l2_band_params(
         spec.target_sm,
         spec.dtype,
         spec.head_cols(),
@@ -5398,9 +5401,8 @@ fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32,
         spec.packed_heads,
         spec.kv_splits,
         spec.part_ctas(),
-        group_x,
     )?;
-    Some(("%r_seq_kv", max_kv_rows, cpk, min_band_ctas))
+    Some(("%r_seq_kv", max_kv_rows, cpk, 0))
 }
 
 /// Emits forward head coordinates from remapped `(%r_bid_q, %r_cg_y, %r_cg_z)` or raw `%ctaid.{x,y,z}`.

@@ -6543,7 +6543,6 @@ fn attention_work_with_grid_waves(
             packed,
             kv_splits,
             part_ctas_u32,
-            cta_div,
         ),
         req.seq_kv,
         tiles.len() as u64,
@@ -7026,7 +7025,6 @@ fn backward_attention_work_with_grid_waves(
                     req.values_in_key,
                     effective_gqa(req, grid_z),
                     packed,
-                    1,
                     1,
                     1,
                 ),
@@ -15993,7 +15991,7 @@ mod tests {
             (8192, 128, 64, 64, CausalBandPartition::uniform(32)),
         ] {
             let bp = crate::codegen::attention::fwd_causal_l2_band_params(
-                TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1, 1,
+                TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1,
             );
             assert_eq!(
                 crate::codegen::attention::fwd_causal_l2_bands(bp, seq, tiles_n, total),

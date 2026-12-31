@@ -191,7 +191,7 @@ fn bwd_causal_l2_band(spec: &AttentionCodegenSpec, group_x: u32) -> Option<(&'st
 }
 
 fn dq_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
-    let (max_kv_rows, cpk, min_band_ctas) = super::fwd_causal_l2_band_params(
+    let (max_kv_rows, cpk) = super::fwd_causal_l2_band_params(
         spec.target_sm,
         spec.dtype,
         spec.head_cols(),
@@ -201,9 +201,8 @@ fn dq_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, 
         spec.packed_heads,
         1,
         1,
-        1,
     )?;
-    Some(("%r_seq_kv", max_kv_rows, cpk, min_band_ctas))
+    Some(("%r_seq_kv", max_kv_rows, cpk, 0))
 }
 
 /// Shared scalar U64 register declarations for TMA backward kernels (common bases + caller-specific pointers).
