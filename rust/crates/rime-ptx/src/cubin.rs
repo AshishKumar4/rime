@@ -460,7 +460,25 @@ pub fn audit_sass(
     }
 
     let listing = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_sass_listing(&listing))
+    let info = inspect_cubin(cubin)?;
+    let entries = info.kernels.iter().filter(|k| k.is_kernel_entry).map(|k| k.name.as_str());
+    audit_sass_listing(&listing, entries)
+}
+
+fn audit_sass_listing<'a>(
+    listing: &str,
+    entries: impl Iterator<Item = &'a str>,
+) -> Result<SassAudit, PtxError> {
+    let (audit, decoded) = scan_sass_listing(listing);
+    for entry in entries {
+        if !decoded.contains(entry) {
+            return Err(PtxError::MissingDisassembly(entry.to_owned()));
+        }
+    }
+    if decoded.is_empty() {
+        return Err(PtxError::MissingDisassembly("any executable section".into()));
+    }
+    Ok(audit)
 }
 
 enum SassLine<'a> {
@@ -510,6 +528,12 @@ fn parse_sass_imm(tok: &str) -> Option<u32> {
 
 /// Scans decoded SASS instruction text for local/uniform spills and Hopper/Blackwell tensor ops.
 pub fn parse_sass_listing(listing: &str) -> SassAudit {
+    scan_sass_listing(listing).0
+}
+
+fn scan_sass_listing(listing: &str) -> (SassAudit, std::collections::BTreeSet<&str>) {
+    let mut decoded = std::collections::BTreeSet::new();
+    let mut section = None;
     let mut audit = SassAudit {
         local_loads: 0,
         local_stores: 0,
@@ -532,6 +556,12 @@ pub fn parse_sass_listing(listing: &str) -> SassAudit {
         let body = match classify_sass_line(line) {
             SassLine::Ignore => continue,
             SassLine::Boundary => {
+                let mut directive = line.split_whitespace();
+                if directive.next() == Some(".section") {
+                    section = directive.next()
+                        .and_then(|name| name.split(',').next())
+                        .and_then(|name| name.trim_matches('"').strip_prefix(".text."));
+                }
                 pending_wgmma = 0;
                 serialized_run = 0;
                 continue;
@@ -553,6 +583,15 @@ pub fn parse_sass_listing(listing: &str) -> SassAudit {
             continue;
         }
         let base = op.split('.').next().unwrap_or(op);
+        // Real nvdisasm instructions carry a hexadecimal PC. Labels,
+        // section headers and diagnostic text cannot certify a kernel.
+        if let Some(name) = section
+            && let Some((addr, _)) = line.trim_start().strip_prefix("/*").and_then(|s| s.split_once("*/"))
+            && u64::from_str_radix(addr.trim(), 16).is_ok()
+            && base.starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            decoded.insert(name);
+        }
         if matches!(
             base,
             "BRA"
@@ -621,7 +660,7 @@ pub fn parse_sass_listing(listing: &str) -> SassAudit {
             audit.uses_tmem = true;
         }
     }
-    audit
+    (audit, decoded)
 }
 
 fn slice_checked(bytes: &[u8], off: usize, len: usize) -> Result<&[u8], PtxError> {
@@ -859,6 +898,17 @@ mod tests {
                 .iter()
                 .any(|k| k.name == "my_kernel" && k.is_kernel_entry)
         );
+    }
+
+    #[test]
+    fn disassembly_must_cover_each_executable_entry() {
+        let entries = ["a", "b"];
+        let first = ".section .text.a,\"ax\",@progbits\n/*0000*/ EXIT ;\n.section .text.b,\"ax\",@progbits\nb:\n";
+        for listing in ["", "no disassembly", first] {
+            assert!(audit_sass_listing(listing, entries.into_iter()).is_err());
+        }
+        let both = format!("{first}/*0000*/ @P0 MOV.SPILL R3, UR4 ;\n/*0010*/ EXIT ;");
+        assert!(audit_sass_listing(&both, entries.into_iter()).unwrap().has_uniform_spills());
     }
 
     #[test]

@@ -7016,11 +7016,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
         let ptx = PtxModule { ptx_version, target_sm: sm, kernels: vec![kernel], mma_throughput: false }
             .emit_text()
             .expect("emit cute cert PTX");
-        match assemble_ptx(&ptx, sm, ptxas, &scratch, &[]) {
-            Ok(a) if a.info.kernels.iter().any(|k| k.name == name && k.is_kernel_entry) => {}
-            Ok(a) => report.failures.push(format!("{label} ({sm}): missing entry `{name}` in {:?}", a.info.kernels)),
-            Err(e) => report.failures.push(format!("{label} ({sm}): {e}")),
-        }
+        check_clean_cubin_ptx(label, &ptx, sm, &name, ptxas, &scratch, &mut report);
     };
 
     // 1. Ampere (sm_80): mma.sync (BF16/TF32), coords, composed_addr (nonzero offset), ldmatrix, cp.async, vec global.

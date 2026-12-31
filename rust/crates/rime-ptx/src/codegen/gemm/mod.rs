@@ -20941,40 +20941,48 @@ mod tests {
             assert_eq!(gplanned.launch_plan.unwrap().smem_bytes, gk.smem_bytes);
             let gstmts = gk.module.kernels[0].body.stmts().unwrap();
             use std::collections::BTreeSet;
-            let mut mma_a = BTreeSet::new();
-            let mut mma_b = BTreeSet::<&crate::codegen::inst::Reg>::new();
-            for s in gstmts {
-                if let PtxStmt::Op { inst: PtxInst::MmaSync { a, b, .. }, .. } = s {
-                    mma_a.insert(a.as_slice());
-                    mma_b.extend(b);
-                }
-            }
-            let mut loaded_a = BTreeSet::new();
-            let mut loaded_b = BTreeSet::<&crate::codegen::inst::Reg>::new();
-            let (mut prev_a, mut prev_b) = (None, None);
-            let (mut a_overlap, mut b_overlap) = (false, false);
-            for s in gstmts {
-                match s {
+            let mut loads = Vec::new();
+            let mut uses = Vec::new();
+            let mut loaded = BTreeSet::<&crate::codegen::inst::Reg>::new();
+            let mut consumed = BTreeSet::<&crate::codegen::inst::Reg>::new();
+            for (pc, stmt) in gstmts.iter().enumerate() {
+                match stmt {
                     PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } => {
                         assert_eq!(dst.len(), 4);
-                        if mma_a.contains(dst.as_slice()) {
-                            loaded_a.insert(dst.as_slice());
-                            prev_a = Some(dst);
-                        } else {
-                            loaded_b.extend(dst);
-                            prev_b = Some(dst);
-                        }
+                        loads.push((pc, dst));
+                        loaded.extend(dst.iter());
                     }
-                    PtxStmt::Op { inst: PtxInst::MmaSync { a, b, .. }, .. } => {
-                        a_overlap |= prev_a.is_some_and(|p| p.iter().all(|r| !a.contains(r)));
-                        b_overlap |= prev_b.is_some_and(|p| p.iter().all(|r| !b.contains(r)));
+                    PtxStmt::Op { inst: PtxInst::MmaSync { d, a, b, .. }, .. } => {
+                        let defining_load = |operand: &[crate::codegen::inst::Reg]| {
+                            loads.iter().rev().copied()
+                                .find(|(_, dst)| operand.iter().all(|r| dst.contains(r)))
+                                .expect("MMA fragment has a preceding matrix load")
+                        };
+                        uses.push((pc, d, defining_load(a), defining_load(b)));
+                        consumed.extend(a.iter().chain(b));
                     }
                     _ => {}
                 }
             }
-            assert_eq!(loaded_a, mma_a);
-            assert_eq!(loaded_b, mma_b);
-            assert!(loaded_a.len() >= 4 && loaded_b.len() >= 8 && a_overlap && b_overlap,
+            assert_eq!(loaded, consumed);
+            let mut a_banks = BTreeSet::new();
+            let mut b_banks = BTreeSet::new();
+            let (mut a_overlap, mut b_overlap) = (false, false);
+            for (idx, &(pc, acc, (load_a, a), (load_b, b))) in uses.iter().enumerate() {
+                a_banks.insert(a);
+                b_banks.insert(b);
+                for &(_, out, (next_a, next_a_regs), (next_b, next_b_regs)) in &uses[idx + 1..] {
+                    // Same accumulator across K panels. The new A bank is
+                    // already live during a use of the preceding panel.
+                    a_overlap |= acc == out && load_a < next_a && next_a < pc
+                        && a.iter().all(|reg| !next_a_regs.contains(reg));
+                    // Same A panel, different N quads. The new B bank was
+                    // loaded early and is subsequently consumed by MMA.
+                    b_overlap |= load_a == next_a && load_b < next_b && next_b < pc
+                        && b.iter().all(|reg| !next_b_regs.contains(reg));
+                }
+            }
+            assert!(a_banks.len() >= 4 && b_banks.len() >= 2 && a_overlap && b_overlap,
                 "{sm:?} {out_dt:?} N={n_cols} must overlap disjoint A and B loads with grouped MMA");
             let ga: Vec<f32> = (0..m_tot)
                 .flat_map(|r| (0..k_dim).map(move |kk| r_bf16((((r * 17 + kk * 5 + 1) % 13) as f32 - 6.0) * 0.0625)))

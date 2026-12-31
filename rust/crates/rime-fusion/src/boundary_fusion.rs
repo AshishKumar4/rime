@@ -1628,11 +1628,11 @@ fn try_fuse_prologued_gemm_quant(
         );
         let (base_plan, base_mode) = plan_gemm_launch(target, base_req, base_opts, hooks)?;
         let base_s = gemm_product_seconds_mode(
-            &base_req, base_plan.launch_plan.as_ref()?, &target, b_kn, hooks, false, base_mode,
+            &base_req, base_plan.launch_plan.as_ref()?, &target, b_kn, hooks, base_opts.epilogue_scales, base_mode,
         )
         .ok()??;
         let fused_s = gemm_product_seconds_mode(
-            &fused_req, fused_plan.launch_plan.as_ref()?, &target, b_kn, hooks, false, fused_mode,
+            &fused_req, fused_plan.launch_plan.as_ref()?, &target, b_kn, hooks, fused_opts.epilogue_scales, fused_mode,
         )
         .ok()??;
         saved_s = (base_s + standalone_bq_s) - fused_s;
