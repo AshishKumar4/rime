@@ -1983,7 +1983,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
             }
             body.push("L_EP_REL_DONE:".into());
         }
-        body.push("bar.sync 1, 128;".into());
+        body.push("barrier.sync 1, 128;".into());
         if m_base == 0 {
             body.push("mov.u32 %r_arow_cur, %r_arow;".into());
         } else {
@@ -2219,7 +2219,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
             body.push(format!("bra L_EPS_M_{ptag};"));
             body.push(format!("L_EPS_M_DONE_{ptag}:"));
         }
-        body.push("bar.sync 1, 128;".into());
+        body.push("barrier.sync 1, 128;".into());
     }
     body.push(format!("xor.b32 %r_turn, %r_turn, {};", WEIGHT_ONLY_TMEM_TURNS - 1));
     body.push("setp.eq.u32 %p_wrap, %r_turn, 0;".into());
@@ -2589,7 +2589,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         }
     }
     if has_gather {
-        body.push("bar.sync 2, 64;".into());
+        body.push("barrier.sync 2, 64;".into());
         body.push(format!("add.u32 %r_gath_base, %r_smem, {gath_off};"));
         if tile_m < 64 {
             body.push(format!("setp.lt.u32 %p_v, %r_pid, {tile_m};"));
@@ -2599,7 +2599,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         if tile_m < 64 {
             body.push("L_BSXG_DONE:".into());
         }
-        body.push("bar.sync 2, 64;".into());
+        body.push("barrier.sync 2, 64;".into());
     }
 
     let x_chunks = atom_bytes / 16; // 4 (B64) or 8 (B128)

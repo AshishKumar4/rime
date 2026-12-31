@@ -611,7 +611,7 @@ fn ws_side(side: &WsSide) -> Template {
                     if async_writes {
                         lines.push("fence.proxy.async.shared::cta;".into());
                     }
-                    lines.extend([format!("bar.sync {id}, {threads};"), "@!%p_t0 bra L_WS_SKIP_E;".into()]);
+                    lines.extend([format!("barrier.sync {id}, {threads};"), "@!%p_t0 bra L_WS_SKIP_E;".into()]);
                     lines.extend(free("%r_boff", ""));
                     lines.push("L_WS_SKIP_E:".into());
                 }
@@ -711,11 +711,13 @@ fn ws_side(side: &WsSide) -> Template {
                     format!("add.u32 %r_pbar, {full}, %r_boff;"),
                     "setp.lt.u32 %p_wrap, %r_tid, 32;".into(),
                     format!("@!%p_wrap bra L_{role}_ISSUED;"),
+                    "bar.warp.sync 0xffffffff;".into(),
                     "elect.sync _|%p_wrap, 0xffffffff;".into(),
                     format!("@!%p_wrap bra L_{role}_ISSUED;"),
                     format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"),
                     "<load>".into(),
                     format!("L_{role}_ISSUED:"),
+                    "bar.warp.sync 0xffffffff;".into(),
                 ]);
             }
             lines.extend([
@@ -1697,7 +1699,7 @@ mod tests {
             ("a wait at the producer's phase", edited(&tma, wait, &["mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_epar;"], false), &rings),
             ("a wait on the empty barrier", edited(&tma, "add.u32 %r_fbar, %r_bars, %r_boff;", &["add.u32 %r_fbar, %r_ebars, %r_boff;"], false), &rings),
             ("a guarded wait", edited(&tma, wait, &[&format!("@%p_row {wait}")], false), &rings),
-            ("a free before the consumers meet", edited(&tma, "bar.sync 1, 128;", &[], false), &rings),
+            ("a free before the consumers meet", edited(&tma, "barrier.sync 1, 128;", &[], false), &rings),
             ("a free by 127 threads", edited(&tma, "@!%p_t0 bra L_WS_SKIP_E;", &["@%p_t0 bra L_WS_SKIP_E;"], false), &rings),
             ("no free", edited(&tma, "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];", &[], false), &rings),
             ("a deleted step", edited(&tma, "@%p_wrap xor.b32 %r_par, %r_par, 1;", &[], false), &rings),

@@ -795,7 +795,7 @@ fn build_spec_hopper(
     body.push("add.u32 %r_gc0, %r_bcol, %r_pr;".into());
     emit_epilogue(&mut body, acc_per_p, n_groups);
     if cfg.uses_pdl {
-        body.push(format!("bar.sync 1, {consumer_threads};"));
+        body.push(format!("barrier.sync 1, {consumer_threads};"));
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());

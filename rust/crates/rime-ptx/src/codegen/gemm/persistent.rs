@@ -309,16 +309,16 @@ fn blackwell_tma_epilogue_inner(
     })
 }
 
-/// Emits a 128-thread warpgroup-local barrier (`bar.sync 2, 128` for consumer WG 0, `bar.sync 3, 128` for WG 1).
+/// Emits a 128-thread warpgroup-local barrier (`barrier.sync 2, 128` for consumer WG 0, `barrier.sync 3, 128` for WG 1).
 pub(crate) fn emit_wg_bar_sync(body: &mut Vec<String>, consumer_wgs: u32, tag: &str) {
     if consumer_wgs <= 1 {
-        body.push("bar.sync 2, 128;".into());
+        body.push("barrier.sync 2, 128;".into());
     } else {
         body.push(format!("@%p_cwg1 bra L_EP_B1_{tag};"));
-        body.push("bar.sync 2, 128;".into());
+        body.push("barrier.sync 2, 128;".into());
         body.push(format!("bra L_EP_BD_{tag};"));
         body.push(format!("L_EP_B1_{tag}:"));
-        body.push("bar.sync 3, 128;".into());
+        body.push("barrier.sync 3, 128;".into());
         body.push(format!("L_EP_BD_{tag}:"));
     }
 }
@@ -681,7 +681,7 @@ fn emit_zeroed_a_rows(body: &mut Vec<String>, plan: &GemmLaunchPlan, atom_bytes:
     body.push("bra L_ZERO_A;".into());
     body.push("L_ZERO_A_DONE:".into());
     body.push("fence.proxy.async.shared::cta;".into());
-    body.push(format!("bar.sync 1, {threads};"));
+    body.push(format!("barrier.sync 1, {threads};"));
 }
 
 /// Emits contiguous swizzle-atom 2D TMA loads for A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
@@ -2644,7 +2644,7 @@ fn build_stage4_hopper_wgmma(
         body.push("barrier.cluster.arrive.release.aligned;".into());
         body.push("barrier.cluster.wait.acquire.aligned;".into());
     } else if req.uses_pdl {
-        body.push(format!("bar.sync 1, {consumer_threads};"));
+        body.push(format!("barrier.sync 1, {consumer_threads};"));
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());

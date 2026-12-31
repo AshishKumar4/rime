@@ -2250,7 +2250,7 @@ pub(crate) fn emit_cache_gathered_rows(
     body.push("add.u32 %r_lr, %r_tmp, 7;".into());
     body.push("and.b32 %r_lr, %r_lr, 0xFFFFFFF8;".into());
     body.push(format!("mul.lo.u32 {valid_bytes}, %r_lr, {row_bytes};"));
-    body.push(format!("bar.sync {bar}, {threads};"));
+    body.push(format!("barrier.sync {bar}, {threads};"));
     for round in 0..tile_rows.div_ceil(threads) {
         if round == 0 {
             body.push("mov.u32 %r_lr, %r_tid;".into());
@@ -2282,7 +2282,7 @@ pub(crate) fn emit_cache_gathered_rows(
             body.push(format!("L_GC_SKIP_{round}:"));
         }
     }
-    body.push(format!("bar.sync {bar}, {threads};"));
+    body.push(format!("barrier.sync {bar}, {threads};"));
 }
 
 /// An N-minor B as an `mma.sync` stage holds it (`B[K, N]`, a 16-bit element's): the tile's `[tile_k, tile_n]` rows
