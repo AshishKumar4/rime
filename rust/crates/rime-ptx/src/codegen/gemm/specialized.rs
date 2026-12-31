@@ -2718,7 +2718,7 @@ pub fn plan_batched_gemm_pair_with_facts(
         ""
     };
     let sums_key = format!(
-        "rime_bgemm_{}_f32_plain{}{}{}{}_sp{}_ord_sums_{}x{}x{}_{}",
+        "rime_bgemm_{}_f32_plain{}{}{}{}{}_sp{}_ord_sums_{}x{}x{}_{}",
         spec.dtype.ptx_elem(),
         if spec.a_km { "_akm" } else { "" },
         if spec.b_kn { "_bkn" } else { "" },
