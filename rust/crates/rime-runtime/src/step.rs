@@ -47,9 +47,6 @@ pub struct Step {
     /// reuse across data-independent compute launches while keeping collectives and transfers concurrent.
     compute: Option<usize>,
     serial_compute: bool,
-    /// Nesting depth inside dynamic control (`repeat_while`, `if_nonzero`, `if_else`, `switch`,
-    /// `alternatives`), where argument-bound external captures cannot defer past SPMD cut sync.
-    dynamic_depth: usize,
     /// The step's own operations, then those of each loop now being written, outermost first.
     frames: Vec<Frame>,
 }
@@ -532,19 +529,16 @@ impl Step {
     }
 
     /// Whether an external call reading `reads` and writing `writes` can be captured into the
-    /// monolithic CUDA graph at the current control-flow position: fixed-buffer calls capture
-    /// anywhere (including inside `IF`/`SWITCH`/`WHILE`), while argument-bound calls capture
-    /// outside dynamic control flow (re-binding in place via `cuGraphExecChildGraphNodeSetParams`).
+    /// monolithic CUDA graph: fixed-buffer calls capture at compile time, and argument-bound calls
+    /// (both straight-line and inside `IF`/`SWITCH`/`WHILE`) defer capture until first argument
+    /// binding and rebind in place via `cuGraphExecChildGraphNodeSetParams`.
     pub fn can_capture_external(
         &self,
         reads: &[Option<Value>],
         writes: &[Option<Value>],
     ) -> Result<bool, RuntimeError> {
         for v in reads.iter().chain(writes).flatten() {
-            let fixed = self.is_fixed(*v)?;
-            if !fixed && self.dynamic_depth > 0 {
-                return Ok(false);
-            }
+            let _ = self.is_fixed(*v)?;
         }
         Ok(true)
     }
@@ -556,7 +550,6 @@ impl Step {
             network: None,
             compute: None,
             serial_compute: false,
-            dynamic_depth: 0,
             frames: vec![Frame::new()],
         }
     }
@@ -824,19 +817,6 @@ impl Step {
         };
         let read_slots = resolve(reads)?;
         let write_slots = resolve(writes)?;
-        if capture
-            && self.dynamic_depth > 0
-            && read_slots
-                .iter()
-                .chain(&write_slots)
-                .flatten()
-                .any(|&slot| self.is_argument(slot))
-        {
-            return Err(RuntimeError::Buffers(
-                "captured external calls inside dynamic control require fixed tensor or workspace buffers, not arguments"
-                    .into(),
-            ));
-        }
         let mut seen_res = vec![false; write_slots.len()];
         let mut seen_op = vec![false; read_slots.len()];
         for &(res, op) in aliases {
@@ -1413,10 +1393,7 @@ impl Step {
         arms: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         let first = self.innermost().nodes.len();
-        self.dynamic_depth += 1;
-        let res = arms(self);
-        self.dynamic_depth -= 1;
-        res?;
+        arms(self)?;
         let frame = self.frames.last_mut().expect("a step has a frame");
         let mut definite = Vec::new();
         let mut last = None;
@@ -1561,14 +1538,11 @@ impl Step {
             );
         };
         let until = if once { Until::OnceIf(flag) } else { Until::Zero(flag) };
-        self.dynamic_depth += 1;
-        let res = self.add_loop(condition, until, test, body, |step| {
+        self.add_loop(condition, until, test, body, |step| {
             if !once {
                 test(step);
             }
-        });
-        self.dynamic_depth -= 1;
-        res
+        })
     }
 
     /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
@@ -1601,14 +1575,8 @@ impl Step {
         when_zero: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         let flag = self.flag_slot(flag)?;
-        self.dynamic_depth += 1;
-        let bodies_res = (|| {
-            let then_body = self.capture_frame(when_nonzero)?;
-            let else_body = self.capture_frame(when_zero)?;
-            Ok::<_, RuntimeError>((then_body, else_body))
-        })();
-        self.dynamic_depth -= 1;
-        let (then_body, else_body) = bodies_res?;
+        let then_body = self.capture_frame(when_nonzero)?;
+        let else_body = self.capture_frame(when_zero)?;
         let condition = self.place(0);
         let mut accesses = outside(&then_body, &self.slots, false);
         accesses.extend(outside(&else_body, &self.slots, false));
@@ -1644,20 +1612,14 @@ impl Step {
         let mut bodies = Vec::with_capacity(arms.len());
         let mut accesses = Vec::new();
         let mut definite = Vec::with_capacity(if exhaustive { arms.len() } else { 0 });
-        self.dynamic_depth += 1;
-        let arms_res: Result<(), RuntimeError> = (|| {
-            for arm in arms {
-                let body = self.capture_frame(|step| arm(step))?;
-                accesses.extend(outside(&body, &self.slots, false));
-                if exhaustive {
-                    definite.push(outside(&body, &self.slots, true));
-                }
-                bodies.push(body);
+        for arm in arms {
+            let body = self.capture_frame(|step| arm(step))?;
+            accesses.extend(outside(&body, &self.slots, false));
+            if exhaustive {
+                definite.push(outside(&body, &self.slots, true));
             }
-            Ok(())
-        })();
-        self.dynamic_depth -= 1;
-        arms_res?;
+            bodies.push(body);
+        }
         if exhaustive {
             rime_graph::placement::alternatives(&definite, &mut accesses);
         }

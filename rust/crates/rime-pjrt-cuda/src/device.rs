@@ -3671,9 +3671,49 @@ mod tests {
         assert_eq!(arg_out.to_host::<u8>(&mut stream).unwrap(), bytes2, "relocated child graph must read new input");
         assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_arg + 2, "moved argument re-captures child graph once");
 
-        // Negative guards: side-effectful, non-compatible, prepare-staged, and argument-bound calls
-        // inside dynamic control (`stablehlo.if`) stay host-dispatched (`calls == 0` at compile, `+1` on execute).
-        let neg_cases: [(&str, &[u8], bool); 4] = [
+        // Argument-bound `COMMAND_BUFFER_COMPATIBLE` GPU FFI custom calls inside dynamic control
+        // (`stablehlo.if`) also defer capture until first argument binding, resolve the enclosing
+        // conditional to `Control::Device` (`!waits_for_host()`), skip re-capture on unchanged
+        // pointers, and update the nested child graph in place on pointer relocation.
+        {
+            let arg_if_mlir = br#""builtin.module"() ({
+              "func.func"() <{sym_name = "main", function_type = (tensor<i1>, tensor<4xf32>) -> tensor<4xf32>}> ({
+              ^bb0(%p: tensor<i1>, %x: tensor<4xf32>):
+                %out = "stablehlo.if"(%p) ({
+                  "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
+                }, {
+                  %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+                  "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
+                }) : (tensor<i1>) -> tensor<4xf32>
+                "func.return"(%out) : (tensor<4xf32>) -> ()
+              }) : () -> ()
+            }) : () -> ()"#;
+            let c0 = CAP_CALLS.load(Ordering::Acquire);
+            let prog_arg_if = client.compile(arg_if_mlir, &[]).expect("compile argument-bound captured FFI in if");
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "deferred capture must not fire at compile");
+            let arg_if_step = build_test_step(prog_arg_if.compiled(), &prog_arg_if.compiled().steps);
+            assert!(!arg_if_step.has_host_work(), "argument-bound FFI in if must have zero host splits");
+            assert!(arg_if_step.has_captured_externals(), "argument-bound FFI in if must capture");
+            let mut arg_if_graph = dev.gpu.compile(&mut stream, arg_if_step).unwrap();
+            let pred_false_t = dev.gpu.from_host(&mut stream, BufferDType::U8, &[1], &[0u8]).unwrap();
+            let if_out = dev.gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+            stream.replay_with(&mut arg_if_graph, &[&pred_false_t, &arg_in1, &if_out], None).unwrap();
+            stream.synchronize().unwrap();
+            assert!(!arg_if_graph.waits_for_host(), "pure-GPU argument-bound FFI inside if must resolve to Control::Device");
+            assert_eq!(if_out.to_host::<u8>(&mut stream).unwrap(), bytes1);
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "first bind inside if captures once");
+            stream.replay_with(&mut arg_if_graph, &[&pred_false_t, &arg_in1, &if_out], None).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "unchanged args inside if must not re-capture");
+            stream.replay_with(&mut arg_if_graph, &[&pred_false_t, &arg_in2, &if_out], None).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(if_out.to_host::<u8>(&mut stream).unwrap(), bytes2, "relocated args inside if must update child graph");
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 2, "relocated args inside if re-capture once");
+        }
+
+        // Negative guards: side-effectful, non-compatible, and prepare-staged calls stay
+        // host-dispatched (`calls == 0` at compile, `+1` on execute).
+        let neg_cases: [(&str, &[u8]); 3] = [
             (
                 "has_side_effect",
                 br#""builtin.module"() ({
@@ -3685,7 +3725,6 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
-                false,
             ),
             (
                 "missing_trait",
@@ -3698,7 +3737,6 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
-                false,
             ),
             (
                 "prepare_stage",
@@ -3711,39 +3749,15 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
-                false,
-            ),
-            (
-                "direct_argument_in_if",
-                br#""builtin.module"() ({
-                  "func.func"() <{sym_name = "main", function_type = (tensor<i1>, tensor<4xf32>) -> tensor<4xf32>}> ({
-                  ^bb0(%p: tensor<i1>, %x: tensor<4xf32>):
-                    %out = "stablehlo.if"(%p) ({
-                      "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
-                    }, {
-                      %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
-                      "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
-                    }) : (tensor<i1>) -> tensor<4xf32>
-                    "func.return"(%out) : (tensor<4xf32>) -> ()
-                  }) : () -> ()
-                }) : () -> ()"#,
-                true,
             ),
         ];
-        let pred_false = client.buffer(0, Space::Device, Shape { element: Element::Pred, dims: vec![] }, &[0u8]).unwrap();
-        for (label, mlir_src, with_pred) in neg_cases {
+        for (label, mlir_src) in neg_cases {
             let c0 = CAP_CALLS.load(Ordering::Acquire);
             let p = client.compile(mlir_src, &[]).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "{label} must not stream-capture at compile");
-            let args_ref = if with_pred { vec![&pred_false, &x] } else { vec![&x] };
-            let (_, done_n) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
+            let (_, done_n) = p.execute(&[&x], &[], &[]).unwrap().remove(0);
             done_n.wait().unwrap();
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "{label} must invoke handler on host per replay");
-            if with_pred {
-                let (_, done_n2) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
-                done_n2.wait().unwrap();
-                assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 2, "{label} must stay host-dispatched across replays");
-            }
         }
         assert_eq!(NOOP_PREP_CALLS.load(Ordering::Acquire), 1, "prepare_stage case must invoke prepare handler");
     }
