@@ -63,8 +63,7 @@ fn mhc_ext_tsim_probe() {
         }
     }
     for (kind, ktag) in [(StreamMixKind::MhcResidualMix, "mhcmix"), (StreamMixKind::MemoryBlend, "memblend")] {
-        for s in [4u32, 6] {
-            let (r, d) = (8u64, 256u64);
+        for (s, r, d) in [(4u32, 16u64, 2560u64), (6u32, 8u64, 256u64)] {
             let sd = u64::from(s) * d;
             let ss = u64::from(s * s);
             let dout = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, sd]).unwrap();
@@ -76,23 +75,27 @@ fn mhc_ext_tsim_probe() {
             let dbr = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, d]).unwrap();
             let dmix = gpu.zeros(&mut stream, BufferDType::F32, &[r, ss]).unwrap();
             let drate = gpu.zeros(&mut stream, BufferDType::F32, &[r, u64::from(s)]).unwrap();
+            let base_spec = MhcStreamMixSpec {
+                target_sm,
+                io_dtype: ReductionIoDType::Bf16,
+                branch_dtype: ReductionIoDType::Bf16,
+                kind,
+                streams: s,
+                backward: true,
+                uses_pdl: false,
+                threads_per_block: if d >= 2560 { 256 } else { 128 },
+                row_width_hint: d as u32,
+            };
+            let mk_base = emit_mhc_stream_mix_ptx_with_options(base_spec, MhcStreamMixOptions::default(), facts).unwrap();
+            eprintln!("=== CASE {ktag}_bwd_base_s{s}_d{d} sym={} smem={} tpb={} ===", mk_base.symbol, mk_base.smem_bytes, mk_base.threads_per_block);
+            stream.run(load(&gpu, &mk_base).launch(&[&dout, &mix, &rate], &[&dlanes, &dbr], &[]).unwrap()).unwrap();
             let mk = emit_mhc_stream_mix_ptx_with_options(
-                MhcStreamMixSpec {
-                    target_sm,
-                    io_dtype: ReductionIoDType::Bf16,
-                    branch_dtype: ReductionIoDType::Bf16,
-                    kind,
-                    streams: s,
-                    backward: true,
-                    uses_pdl: false,
-                    threads_per_block: 128,
-                    row_width_hint: d as u32,
-                },
+                base_spec,
                 MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true },
                 facts,
             )
             .unwrap();
-            eprintln!("=== CASE {ktag}_bwd_pg_tm_s{s} sym={} smem={} tpb={} ===", mk.symbol, mk.smem_bytes, mk.threads_per_block);
+            eprintln!("=== CASE {ktag}_bwd_pg_tm_s{s}_d{d} sym={} smem={} tpb={} ===", mk.symbol, mk.smem_bytes, mk.threads_per_block);
             stream.run(load(&gpu, &mk).launch(&[&dout, &mix, &rate, &lanes, &br], &[&dlanes, &dbr, &dmix, &drate], &[]).unwrap()).unwrap();
         }
     }

@@ -173,6 +173,7 @@ fn canonical_tsim_probe() {
                     staged_key_bytes: 0,
                     values_in_key: false,
                     makes: GRADIENTS_MADE,
+                    split_grads: false,
                 };
                 let plan = derive_attention_plan(req, facts).unwrap();
                 let ak = emit_attention_ptx(&AttentionCodegenSpec {
