@@ -61,15 +61,14 @@ use rime_ptx::codegen::rows::{
     GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixOptions, MhcStreamMixSpec,
     MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode,
     RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
-    RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
-    TopKMaskSpec, emit_block_quantize_ptx, emit_block_quantize_ptx_with_options,
+    RowNormOperands, RowNormSpec, SinkhornOptions, SinkhornSpec, StreamMixKind, SwigluLayout,
+    SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx, emit_block_quantize_ptx_with_options,
     emit_chunked_prefix_scan_ptx, emit_gated_read_ptx_with_facts, emit_gather_row_ptx,
     emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
     emit_mhc_stream_mix_ptx_with_options, emit_mixed_sources_ptx_with_options, emit_router_ptx,
-    emit_row_chain_ptx, emit_row_norm_bwd_ptx,
-    emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
-    emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
-    emit_top_k_mask_ptx,
+    emit_row_chain_ptx, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_operands,
+    emit_row_norm_fwd_ptx, emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_options,
+    emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
 use rime_ptx::cubin::audit_sass;
 use rime_ptx::ptxas::{
@@ -3061,14 +3060,18 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        for (tag, kind, branch_dtype, backward, emit_squares, threads) in [
-            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false, 0u32),
-            ("rows_memblend_fwd_256t", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false, 256u32),
-            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false, 0u32),
-            ("rows_memblend_bwd_256t", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false, 256u32),
-            ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, false, 0u32),
-            ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, true, false, 0u32),
-            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, false, true, 0u32),
+        for (tag, kind, streams, branch_dtype, backward, opts, threads) in [
+            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::Bf16, false, MhcStreamMixOptions::default(), 0u32),
+            ("rows_memblend_fwd_256t", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::Bf16, false, MhcStreamMixOptions::default(), 256u32),
+            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions::default(), 0u32),
+            ("rows_memblend_bwd_256t", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions::default(), 256u32),
+            ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::F32, false, MhcStreamMixOptions::default(), 0u32),
+            ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::F32, true, MhcStreamMixOptions::default(), 0u32),
+            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, 4u32, ReductionIoDType::Bf16, false, MhcStreamMixOptions { emit_squares: true, transpose_mix: true, emit_param_grads: false }, 0u32),
+            ("rows_mhcmix_bwd_pg_tm", StreamMixKind::MhcResidualMix, 4u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 256u32),
+            ("rows_memblend_bwd_pg_f32br", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::F32, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: false, emit_param_grads: true }, 256u32),
+            ("rows_mhcmix_bwd_pg_s6", StreamMixKind::MhcResidualMix, 6u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 128u32),
+            ("rows_memblend_bwd_pg_s6", StreamMixKind::MemoryBlend, 6u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 128u32),
         ] {
             let g = emit_mhc_stream_mix_ptx_with_options(
                 MhcStreamMixSpec {
@@ -3076,13 +3079,13 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     io_dtype: ReductionIoDType::Bf16,
                     branch_dtype,
                     kind,
-                    streams: 4,
+                    streams,
                     backward,
                     uses_pdl: pdl,
                     threads_per_block: threads,
                     row_width_hint: 2560,
                 },
-                MhcStreamMixOptions { emit_squares },
+                opts,
                 row_facts,
             )
             .unwrap();
@@ -3090,22 +3093,30 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
-        for (tag, dim, backward, threads) in [
-            ("rows_sinkhorn_h4_i20_fwd", 4u32, false, 0u32),
-            ("rows_sinkhorn_h4_i20_bwd", 4u32, true, 0u32),
-            ("rows_sinkhorn_h12_i20_fwd_t256", 12u32, false, 256u32),
-            ("rows_sinkhorn_h12_i20_bwd", 12u32, true, 0u32),
+        for (tag, dim, backward, transpose_output, threads) in [
+            ("rows_sinkhorn_h4_i20_fwd", 4u32, false, false, 0u32),
+            ("rows_sinkhorn_h4_i20_fwd_to", 4u32, false, true, 0u32),
+            ("rows_sinkhorn_h4_i20_bwd", 4u32, true, false, 0u32),
+            ("rows_sinkhorn_h4_i20_bwd_to", 4u32, true, true, 0u32),
+            ("rows_sinkhorn_h12_i20_fwd_t256", 12u32, false, false, 256u32),
+            ("rows_sinkhorn_h12_i20_fwd_to_t256", 12u32, false, true, 256u32),
+            ("rows_sinkhorn_h12_i20_bwd", 12u32, true, false, 0u32),
+            ("rows_sinkhorn_h12_i20_bwd_to", 12u32, true, true, 0u32),
         ] {
-            let g = emit_sinkhorn_ptx(SinkhornSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                dim,
-                iters: 20,
-                backward,
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: threads,
-            })
+            let g = emit_sinkhorn_ptx_with_options(
+                SinkhornSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    dim,
+                    iters: 20,
+                    backward,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: threads,
+                },
+                SinkhornOptions { transpose_output },
+                row_facts,
+            )
             .unwrap();
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);

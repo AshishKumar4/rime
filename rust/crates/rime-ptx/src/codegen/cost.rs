@@ -65,13 +65,14 @@ use crate::codegen::rows::plan::{
     TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
     sinkhorn_replay_rounds, validate_block_quant_spec, validate_chunked_prefix_scan_spec,
     validate_gather_row_spec,
-    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
+    validate_mhc_collapsed_spec,
     validate_row_chain_spec, validate_sinkhorn_spec,
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
-    mhc_stream_mix_target_regs, mhc_stream_mix_vec_elems, mixed_sources_est_regs,
+    mhc_stream_mix_vec_elems_with_options, plan_mhc_stream_mix_launch,
+    mixed_sources_est_regs,
     validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::quantize::{
@@ -9056,64 +9057,92 @@ fn row_launch_work(
             Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::MhcStreamMix(spec, opts) => {
-            if opts.emit_squares && spec.backward {
-                return Err(RowSpecError::InvalidChainConfig);
-            }
-            let plan = validate_mhc_stream_mix_spec(spec, *facts)?;
+            let launch = plan_mhc_stream_mix_launch(spec, opts, *facts)?;
+            let plan = launch.plan;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let br_elem = f64::from(spec.branch_dtype.element_bytes());
             let s = f64::from(spec.streams);
             let rates = r * s * 4.0;
             let mix = r * s * s * 4.0;
-            let extra = if matches!(spec.kind, StreamMixKind::MemoryBlend) { 2.0 } else { 1.0 };
+            let is_blend = matches!(spec.kind, StreamMixKind::MemoryBlend);
+            let extra = if is_blend { 2.0 } else { 1.0 };
             let sq_bytes = if opts.emit_squares { r * 4.0 } else { 0.0 };
             let device_bytes = if !spec.backward {
                 elems * (elem * 2.0 * s + br_elem) + rates + mix + sq_bytes
-            } else {
+            } else if opts.emit_param_grads {
                 elems * (elem * 3.0 * s + br_elem * 2.0) + 2.0 * (rates + mix)
-            };
-            let smem = if opts.emit_squares {
-                let red_off = crate::codegen::ir::checked_align_up(plan.stage_smem_bytes, 16)
-                    .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-                let total = red_off
-                    .checked_add(plan.reduce_scratch_bytes)
-                    .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-                if total > facts.max_smem_bytes {
-                    return Err(RowSpecError::SmemBudgetInsufficient);
-                }
-                total
             } else {
-                plan.stage_smem_bytes
+                elems * (elem * 2.0 * s + br_elem) + rates + mix
             };
-            let red_pass = if opts.emit_squares { 1.0 } else { 0.0 };
-            let shared_bytes = r * f64::from(plan.stage_smem_bytes)
-                + elems * s * (s + 1.0) * 4.0
-                + if opts.emit_squares { warp_reduce_smem(r, plan.warps_per_block, 1.0) } else { 0.0 };
+            let smem = plan.total_smem_bytes;
+            let pg_in_smem = opts.emit_param_grads && spec.streams > 4;
+            let warp_red_count = if opts.emit_squares {
+                1.0
+            } else if opts.emit_param_grads && !pg_in_smem {
+                s * (s + 1.0)
+            } else {
+                0.0
+            };
+            let shared_bytes = if pg_in_smem {
+                let tiles = (f64::from(cols) / f64::from(launch.k_tile.max(1))).ceil();
+                let grad_count = s * (s + 1.0);
+                // Prologue mix+rate + staged tile writes `(2*S+1)` + SMEM reads across
+                // `dbranch` (`2*S`), `dlanes` (`S^2 * (2 + is_blend)` incl. per-(i,j,t) rate
+                // reload), `dmix` (`2*S^2`), and `drate` (`2*S + is_blend*2*S^2`), plus
+                // per-tile grad accum read-modify-writes and final drain.
+                let blend_s2 = if is_blend { 3.0 * s * s } else { 0.0 };
+                let stage_and_tile = r * f64::from(plan.stage_smem_bytes)
+                    + elems * (2.0 * s + 1.0) * 4.0
+                    + elems * (4.0 * s * s + 4.0 * s + blend_s2) * 4.0;
+                stage_and_tile + r * (tiles + 1.0) * grad_count * 8.0 + r * grad_count * 4.0
+            } else {
+                r * f64::from(plan.stage_smem_bytes)
+                    + elems * s * (s + 1.0) * 4.0
+                    + if warp_red_count > 0.0 {
+                        warp_reduce_smem(r, plan.warps_per_block, warp_red_count)
+                    } else {
+                        0.0
+                    }
+            };
+            let operations = if pg_in_smem {
+                // `dbranch`: 2*S; `dlanes`: (2 + 2*blend)*S^2; `dmix`: 2*S^2;
+                // `drate`: 2*S + blend*(2*S^2 + S).
+                let b = if is_blend { 1.0 } else { 0.0 };
+                elems * ((4.0 + 4.0 * b) * s * s + (4.0 + b) * s)
+            } else {
+                let pg_ops = if opts.emit_param_grads {
+                    elems * (2.0 * s * s + (extra + 1.0) * s)
+                } else {
+                    0.0
+                };
+                elems
+                    * (2.0 * s * s + (extra + 2.0) * s + if opts.emit_squares { 2.0 * s } else { 0.0 })
+                    + pg_ops
+            };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes,
-                operations: elems * (2.0 * s * s + (extra + 2.0) * s + if opts.emit_squares { 2.0 * s } else { 0.0 }),
-                conversions: (if elem < 4.0 { elems * 2.0 * s } else { 0.0 })
-                    + (if br_elem < 4.0 { elems } else { 0.0 }),
-                shuffles: if opts.emit_squares { warp_reduce_shuffles(r, plan.threads_per_block, 1.0) } else { 0.0 },
-                whole_reductions: r * red_pass,
+                operations,
+                conversions: (if elem < 4.0 {
+                    elems * s * if opts.emit_param_grads { 3.0 } else { 2.0 }
+                } else {
+                    0.0
+                }) + (if br_elem < 4.0 {
+                    elems * if opts.emit_param_grads { 2.0 } else { 1.0 }
+                } else {
+                    0.0
+                }),
+                shuffles: if warp_red_count > 0.0 {
+                    warp_reduce_shuffles(r, plan.threads_per_block, warp_red_count)
+                } else {
+                    0.0
+                },
+                whole_reductions: r * warp_red_count,
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.streams <= 4
-                && mhc_stream_mix_vec_elems(spec) > 1
-                && plan.threads_per_block <= 512
-            {
-                mhc_stream_mix_target_regs(spec, *facts)
-            } else if spec.streams <= 4 {
-                spec.streams * 4 + 36
-            } else if spec.streams <= 8 {
-                spec.streams * 4 + 32
-            } else {
-                40
-            };
-            Ok((work, i64::from(rows), plan.threads_per_block, smem, live_regs))
+            Ok((work, i64::from(rows), plan.threads_per_block, smem, launch.live_regs))
         }
         RowPriceSpec::Sinkhorn(spec) => {
             let plan = validate_sinkhorn_spec(spec, *facts)?;
@@ -9995,8 +10024,8 @@ fn row_candidate_warps(
         RowPriceSpec::MhcCollapsedNorm(mc, _) => {
             pow2(cols.div_ceil(mhc_collapsed_vec_elems(mc) * 32))
         }
-        RowPriceSpec::MhcStreamMix(sm, _) => {
-            pow2(cols.div_ceil(mhc_stream_mix_vec_elems(sm) * 32))
+        RowPriceSpec::MhcStreamMix(sm, opts) => {
+            pow2(cols.div_ceil(mhc_stream_mix_vec_elems_with_options(sm, opts) * 32))
         }
         RowPriceSpec::GatedRead(gr, opts) => [1u32, 2, 4, 8, 16, 32]
             .into_iter()
@@ -11258,7 +11287,10 @@ mod tests {
             threads_per_block: 128,
             row_width_hint: 64,
         };
-        let mix_plan = validate_mhc_stream_mix_spec(mix_spec, sm103).unwrap();
+        let mix_plan =
+            plan_mhc_stream_mix_launch(mix_spec, MhcStreamMixOptions::default(), sm103)
+                .unwrap()
+                .plan;
         let (_, _, _, mix_smem, _) = row_launch_work(
             RowPriceSpec::MhcStreamMix(mix_spec, MhcStreamMixOptions::default()),
             64,
@@ -11268,6 +11300,57 @@ mod tests {
         .unwrap();
         assert_eq!(mix_smem, mix_plan.stage_smem_bytes);
         assert_eq!(mix_smem, 66_048);
+
+        // 1b. MhcStreamMix `S > 4` `emit_param_grads=true`: single-read tiled SMEM path uses 0
+        //     warp shuffles, prices exact single-read device_bytes, and matches Sm89 S=64/S=80
+        //     full-layout occupancy.
+        let pg_opts = MhcStreamMixOptions {
+            emit_squares: false,
+            transpose_mix: true,
+            emit_param_grads: true,
+        };
+        let mix_s6_pg = MhcStreamMixSpec {
+            streams: 6,
+            backward: true,
+            row_width_hint: 4096,
+            ..mix_spec
+        };
+        let (s6_work, _, s6_t, s6_smem, s6_regs) =
+            row_launch_work(RowPriceSpec::MhcStreamMix(mix_s6_pg, pg_opts), 64, 4096, &sm103)
+                .unwrap();
+        assert_eq!(s6_work.shuffles, 0.0);
+        assert_eq!(s6_work.whole_reductions, 0.0);
+        let s6_launch = plan_mhc_stream_mix_launch(mix_s6_pg, pg_opts, sm103).unwrap();
+        assert_eq!((s6_t, s6_smem, s6_regs), (s6_launch.plan.threads_per_block, s6_launch.plan.total_smem_bytes, s6_launch.live_regs));
+        assert_eq!(s6_launch.mix_stride, 7);
+        assert_eq!(s6_launch.live_regs, 72);
+        assert!(s6_launch.k_tile >= 32);
+        assert_eq!(s6_launch.k_stride, s6_launch.k_tile | 1);
+        let s32_256 = MhcStreamMixSpec { streams: 32, threads_per_block: 256, ..mix_s6_pg };
+        let s32_launch = plan_mhc_stream_mix_launch(s32_256, pg_opts, sm103).unwrap();
+        assert_eq!(s32_launch.mix_stride, 33);
+        assert_eq!(s32_launch.live_regs, 72);
+        assert_eq!(rows_resident(&sm103, 256, s32_launch.plan.total_smem_bytes, 72).unwrap(), 3);
+        let blend_s6_pg = MhcStreamMixSpec { kind: StreamMixKind::MemoryBlend, ..mix_s6_pg };
+        let (blend_s6_work, ..) =
+            row_launch_work(RowPriceSpec::MhcStreamMix(blend_s6_pg, pg_opts), 64, 4096, &sm103)
+                .unwrap();
+        assert_eq!(blend_s6_work.operations, (64.0 * 4096.0) * 318.0);
+        assert!(blend_s6_work.shared_bytes > s6_work.shared_bytes);
+        let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
+        let mix_s80_sm89 = MhcStreamMixSpec {
+            target_sm: TargetSm::Sm89,
+            streams: 80,
+            backward: true,
+            threads_per_block: 0,
+            ..mix_spec
+        };
+        let (_, _, s80_t, s80_smem, s80_regs) =
+            row_launch_work(RowPriceSpec::MhcStreamMix(mix_s80_sm89, pg_opts), 16, 512, &sm89)
+                .unwrap();
+        let s80_launch = plan_mhc_stream_mix_launch(mix_s80_sm89, pg_opts, sm89).unwrap();
+        assert_eq!(s80_launch.plan.min_cta_per_sm, 1);
+        assert_eq!(rows_resident(&sm89, s80_t, s80_smem, s80_regs).unwrap(), 1);
 
         // 2. MixedSources anchored+shifted accounts for query, state, bias, and 2 reductions per source.
         let ms_plain = MixedSourcesSpec {
