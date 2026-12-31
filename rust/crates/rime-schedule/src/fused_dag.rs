@@ -18,7 +18,7 @@ use crate::plan::checked_tmem_alloc_ncols;
 use crate::tile_graph::{
     DrainMode, FlashAttentionConfig, GridAxis, GridRemap, ReduceKind, RowReduceMode, SinksKind,
     TileDimMap, TileIndexSource, TileOpAttachment, TiledProgram, TiledProgramError, ViewTileMap,
-    build_tiled_bhsd_flash_attention_fwd, validate_tiled_program,
+    build_tiled_bhsd_flash_attention_fwd, rhs_tile_and_global_shape, validate_tiled_program,
 };
 
 /// Magic prefix for canonical [`TiledFusedDag`] wire payloads (`"RTFD"`).
@@ -759,10 +759,8 @@ fn build_gemm_chain_program(
         && n1 <= 128
         && tn2 <= 128;
 
-    let w1_shape = if tb1 { vec![tn1, tk1] } else { vec![tk1, tn1] };
-    let w1_gshape = if tb1 { vec![n1, k1] } else { vec![k1, n1] };
-    let w2_shape = if tb2 { vec![tn2, tn1] } else { vec![tn1, tn2] };
-    let w2_gshape = if tb2 { vec![n2, n1] } else { vec![n1, n2] };
+    let (w1_shape, w1_gshape) = rhs_tile_and_global_shape(tb1, tk1, tn1, k1, n1);
+    let (w2_shape, w2_gshape) = rhs_tile_and_global_shape(tb2, tn1, tn2, n1, n2);
 
     // Views:
     // 0: GMEM A [tm, tk1], 1: GMEM W1, 2: GMEM W2, 3: GMEM Out [tm, tn2]
@@ -955,8 +953,7 @@ fn build_row_reduce_gemm_program(
     let tn = n.min(64);
     let gx = u32::try_from(m.div_ceil(tm)).map_err(|_| bad_dag("grid X overflow"))?;
     let gy = u32::try_from(n.div_ceil(tn)).map_err(|_| bad_dag("grid Y overflow"))?;
-    let w_shape = if tb { vec![tn, k] } else { vec![k, tn] };
-    let w_gshape = if tb { vec![n, k] } else { vec![k, n] };
+    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, k, tn, k, n);
 
     let mut views = vec![
         TensorView::row_major(0, x_dt, vec![tm, k], &["m", "k"], MemorySpace::Gmem, false),
@@ -1197,8 +1194,7 @@ fn build_attention_gemm_program(
     // exact on-chip `FlashSoftmaxFinalize(acc_s / l_s) -> o_cast_s -> @ W_o -> Y_s -> GMEM(3)`,
     // giving exact 4-input `[Q, K^T, V, W_o]`, 1-output `[Y]` ABI.
     let (tq64, tn64) = (u64::from(tq), u64::from(tn));
-    let w_shape = if tb { vec![tn64, d64] } else { vec![d64, tn64] };
-    let w_gshape = if tb { vec![n, d64] } else { vec![d64, n] };
+    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, d64, tn64, d64, n);
     let gy = u32::try_from(n.div_ceil(tn64)).map_err(|_| bad_dag("grid Y overflow"))?;
     prog.schedule.grid[1] = gy;
     if let Some(o_g) = prog.schedule.views.iter_mut().find(|v| v.id == 3) {
@@ -1235,7 +1231,7 @@ fn build_attention_gemm_program(
     let old_ops = std::mem::take(&mut prog.schedule.ops);
     let old_atts = std::mem::take(&mut prog.op_attachments);
     for (idx, op) in old_ops.into_iter().enumerate() {
-        if matches!(op, ScheduleOp::AsyncCopy { dst: 3 | 4 | 5, .. }) {
+        if matches!(op, ScheduleOp::AsyncCopy { dst: 3..=5, .. }) {
             continue;
         }
         let new_idx = prog.schedule.ops.len();

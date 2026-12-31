@@ -1479,15 +1479,15 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: "TmaTransfer attachment requires ScheduleOp::AsyncCopy".into(),
                     });
                 };
-                if let Some(d) = *ring_cycle_depth {
-                    if ring.is_none() || usize::from(d) >= op_loop_depth[*op_idx] {
-                        return Err(TiledProgramError::InvalidAttachment {
-                            op_idx: *op_idx,
-                            detail: format!(
-                                "TmaTransfer ring_cycle_depth {d} requires ring copy inside enclosing loop depth > {d}"
-                            ),
-                        });
-                    }
+                if let Some(d) = *ring_cycle_depth
+                    && (ring.is_none() || usize::from(d) >= op_loop_depth[*op_idx])
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "TmaTransfer ring_cycle_depth {d} requires ring copy inside enclosing loop depth > {d}"
+                        ),
+                    });
                 }
                 let (Some(sv), Some(dv)) = (
                     sched.views.iter().find(|v| v.id == src),
@@ -3699,6 +3699,20 @@ fn push_bhsd_kv_copies(
     }
 }
 
+pub(crate) fn rhs_tile_and_global_shape(
+    transpose_b: bool,
+    tk: u64,
+    tn: u64,
+    k: u64,
+    n: u64,
+) -> (Vec<u64>, Vec<u64>) {
+    if transpose_b {
+        (vec![tn, tk], vec![n, k])
+    } else {
+        (vec![tk, tn], vec![k, n])
+    }
+}
+
 /// Builds a warp-specialized, multi-stage rolling TMA + `RingCycle` + `ProductAccum(defer_wait)`
 /// GEMM [`TiledProgram`] (`C[M,N] = A[M,K] @ B[K,N]`):
 /// - Role 0 (`128t`, `setmaxnreg.dec 40`): TMA producer cycling `stages` SMEM slots via `RingCycle`
@@ -3731,8 +3745,7 @@ pub fn build_tiled_pipelined_gemm_program(
     let b_bytes = io_dtype.byte_size_of(tk64 * tn64);
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
     let c_bytes = ScalarDType::F32.byte_size_of(tm64 * tn64);
-    let b_shape = if transpose_b { vec![tn64, tk64] } else { vec![tk64, tn64] };
-    let b_gshape = if transpose_b { vec![n, k] } else { vec![k, n] };
+    let (b_shape, b_gshape) = rhs_tile_and_global_shape(transpose_b, tk64, tn64, k, n);
 
     let mut views = vec![
         TensorView::row_major(0, io_dtype, vec![tm64, tk64], &["m", "k"], MemorySpace::Gmem, false),
@@ -3756,7 +3769,7 @@ pub fn build_tiled_pipelined_gemm_program(
     }
     let mut atts = BTreeMap::new();
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
-    let mut push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
+    let push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
         atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
         ops.push(op);
     };

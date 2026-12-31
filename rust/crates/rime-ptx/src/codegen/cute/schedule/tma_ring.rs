@@ -243,8 +243,8 @@ impl TmaSchedulePlan {
                     let mma_dt = match gmem_v.dtype {
                         ScalarDType::Bf16 => MmaDType::Bf16,
                         ScalarDType::F16 => MmaDType::F16,
-                        ScalarDType::F8E4M3 => MmaDType::Fp8E4m3,
-                        ScalarDType::F8E5M2 => MmaDType::Fp8E5m2,
+                        ScalarDType::F8E4M3 => MmaDType::F8E4M3,
+                        ScalarDType::F8E5M2 => MmaDType::F8E5M2,
                         _ => MmaDType::Tf32,
                     };
                     tma_atom_bytes(mma_dt, swizzle, inner_elems)

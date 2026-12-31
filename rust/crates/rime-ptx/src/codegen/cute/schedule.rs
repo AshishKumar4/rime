@@ -3605,7 +3605,6 @@ pub fn lower_tiled_schedule(
                     body.push(format!("{l_re}:"));
                     consumer_ring_view_off.remove(dst);
                     consumer_ring_view_off.remove(&lse_view);
-                    hazards.record_writes(&smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -8961,7 +8960,7 @@ mod tests {
             let w2: Vec<f32> = (0..32 * 32).map(|i| ((i % 3) as f32 - 1.0) * 0.5).collect();
             for target in [TargetSm::Sm103a, TargetSm::Sm90a] {
                 let spec = rime_facts::catalog::target_for_sm(target).unwrap();
-                let caps = rime_schedule::ir::TargetCapabilities::from_target_spec(spec);
+                let caps = rime_schedule::ir::TargetCapabilities::from_target_spec(&spec);
                 let prog = build_tiled_fused_program("fused_g1_g2", &gemm2_dag, &caps).unwrap();
                 let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
                 audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
@@ -9005,7 +9004,7 @@ mod tests {
                 BridgeSpace::Smem,
             );
             let caps_h = rime_schedule::ir::TargetCapabilities::from_target_spec(
-                rime_facts::catalog::target_for_sm(TargetSm::Sm90a).unwrap(),
+                &rime_facts::catalog::target_for_sm(TargetSm::Sm90a).unwrap(),
             );
             let rms_prog = build_tiled_fused_program("fused_rms_gemm", &rms_dag, &caps_h).unwrap();
             let rms_low = NvidiaPtxLowerer.lower_tiled(&rms_prog, &TargetSm::Sm90a).unwrap();

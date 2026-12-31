@@ -245,7 +245,7 @@ pub(super) struct Product {
     k: u32,
     pub(super) n: u32,
     a_smem: Option<Matrix>,
-    a_tmem_src: Option<u32>,
+    pub(super) a_tmem_src: Option<u32>,
     b: Matrix,
     pub(super) tmem_dst: Option<u32>,
     /// Enclosing loop depth when hardware TMEM/WGMMA holds the running accumulator natively.
