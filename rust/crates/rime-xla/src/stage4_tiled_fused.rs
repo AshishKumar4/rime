@@ -204,8 +204,10 @@ fn estimate_tiled_fused_seconds(
     )
     .min(facts.resident_blocks)
     .max(1);
-    let resident = i64::from(hw_resident)
-        .min(programs.div_ceil(i64::from(facts.multiprocessors.max(1))).max(1));
+    let per_sm = u64::try_from(programs.max(1))
+        .unwrap_or(1)
+        .div_ceil(u64::from(facts.multiprocessors.max(1)));
+    let resident = i64::from(hw_resident).min(i64::try_from(per_sm).unwrap_or(i64::MAX).max(1));
 
     let external_bytes: u64 = dag
         .inputs

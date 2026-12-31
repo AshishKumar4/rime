@@ -3992,18 +3992,17 @@ pub fn gemm_product_seconds_mode_tiled(
     mode: PairMode,
     b_tiled_scales: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let drain = DrainMode::from_epilogue(epilogue_scales, hooks, mode)
-        .with_b_tiled_scales(b_tiled_scales);
-    product_price_inner(
+    Ok(gemm_product_timing_mode_tiled(
         req,
         plan,
         facts,
         b_kn,
-        (hooks.reads(), hooks),
-        drain,
-        false,
-        quote,
-    )
+        hooks,
+        epilogue_scales,
+        mode,
+        b_tiled_scales,
+    )?
+    .map(LaunchTiming::calibrated_seconds))
 }
 
 /// [`gemm_product_seconds_for`] with an explicit split-K [`PairMode`] (`Whole`, `Atomic`, or `Ordered`).
