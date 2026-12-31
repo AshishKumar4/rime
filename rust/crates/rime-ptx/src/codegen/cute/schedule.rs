@@ -1961,12 +1961,13 @@ pub fn lower_tiled_schedule(
                     }
                 }
                 _ => {
+                    let stack_len = loop_stack.len();
                     if let Some(&mut (ls, lr, ref mut cross)) = loop_stack.last_mut()
                         && lr != op.role()
                     {
                         // Top-level producer/consumer ring loop spanning disjoint roles is supported
                         // when depth == 1 and ring ops carry `RingCycle` / TMA barriers.
-                        if loop_stack.len() == 1
+                        if stack_len == 1
                             && (ls + 1..ep_start).any(|j| tma_ring::op_ring_cycle_depth(prog, j).is_some())
                         {
                             *cross = true;
