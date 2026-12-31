@@ -2778,6 +2778,7 @@ pub(super) fn derive_dq_dh_layout(
     // (`2 CTAs/SM` on B300/B200/H100).
     let g_in_header = !terminal_g
         && !striped
+        && !matches!(req.dtype, MmaDType::Tf32)
         && matches!(req.decay, DecayKind::PerHead)
         && spec.is_none_or(|s| !s.step_exponents)
         && plan.stages <= 2
