@@ -14079,11 +14079,9 @@ mod tests {
             }
         }
 
-        // 5. Blackwell `TMA gather4` (`tile::gather4` + `.cta_group::2`, Row 20390 R12):
-        //    (a) 2-CTA `GroupedGmm` `GatheredRows` eliminates aux stager & `pfull_bars` relay and matches FP32 truth
-        //        including negative, `>= M_src`, and past-group-end OOB rows.
-        //    (b) 2-CTA `GroupedTgmm` `GatheredBoth` eliminates aux stager & `pfull_bars` relay and matches FP32 truth
-        //        including negative, `>= M_src`, and past-part OOB rows.
+        // 5. Blackwell 2-CTA gathered GMM uses 64-thread parallel `cp.async` staging (avoiding
+        //    slow single-lane `tile::gather4`) and matches FP32 truth including negative,
+        //    `>= M_src`, and past-group-end OOB rows; TGMM `GatheredBoth` still exercises `gather4`.
         let (gm_src, gm_out, gn, gk, gg) = (100usize, 260usize, 128usize, 128usize, 2usize);
         let g4_gmm_k = emit_grouped_gmm_ptx_with_facts(
             test_grouped_spec(
@@ -14101,14 +14099,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            g4_gmm_k.ptx_text.contains(
-                "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
-            ),
-            "2-CTA gathered GMM must emit .tile::gather4.cta_group::2"
+            !g4_gmm_k.ptx_text.contains("tile::gather4"),
+            "2-CTA gathered GMM must use parallel cp.async staging rather than tile::gather4"
         );
-        let g4_a_exp = &g4_gmm_k.formal_abi.tma_expectations[0];
-        let g4_w_exp = &g4_gmm_k.formal_abi.tma_expectations[1];
-        assert_eq!(g4_a_exp.box_dim[1], 1, "gather4 tensor map must set box_dim[1] == 1");
+        assert!(g4_gmm_k.ptx_text.contains("L_ROLE_AUX:"), "gathered GMM must emit parallel cp.async aux stager");
+        let g4_w_exp = &g4_gmm_k.formal_abi.tma_expectations[0];
         let mut ga = vec![0.0f32; gm_src * gk];
         for r in 0..gm_src {
             for k in 0..gk {
@@ -14133,7 +14128,7 @@ mod tests {
             g4_gmm_k.threads_per_block,
             g4_gmm_k.smem_bytes,
             &[
-                ("tmap_a", tma2d(0, gm_src, gk, g4_a_exp)),
+                ("p_a", ParamVal::Buf(0)),
                 (
                     "tmap_w",
                     ParamVal::Swizzled(
@@ -23395,6 +23390,161 @@ mod tests {
             let src_out = eval_case(16, [0, 7, 16], &perm, &scales_16, false);
             let rtd_out = eval_case(16, [0, 7, 16], &perm, &scales_16, true);
             assert_ne!(src_out, rtd_out, "{tag} top_k==1 routed vs source indexing must differ");
+        }
+    }
+
+    #[test]
+    fn grouped_gmm_k_parted_blackwell_matches_dual_product() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
+        let sm = TargetSm::Sm103a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let (m, n, k_half, g) = (160u32, 128u32, 128u32, 4u32);
+        let bank_g = 6u32;
+        let first_off = 2u32;
+        let k = 2 * k_half;
+        let spec = GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m,
+                n,
+                k,
+                groups: g,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 2,
+                requested_splits: 1,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let call = GroupedCall { first: true, k_parted: true, ..GroupedCall::default() };
+        let kernel = emit_grouped_gmm_ptx_called(spec, facts, call).expect("k_parted GMM emits cleanly");
+        assert_eq!(kernel.formal_abi.tma_expectations.len(), 4);
+        assert_eq!(kernel.formal_abi.arg_specs.len(), 6);
+
+        let bounds = [0u32, 37, 81, 129, m];
+        let a0_f: Vec<f32> = (0..(m * k_half) as usize)
+            .map(|i| (((i / k_half as usize) % 7 + (i % k_half as usize) % 5 + 1) as f32) * 0.0625)
+            .collect();
+        let a1_f: Vec<f32> = (0..(m * k_half) as usize)
+            .map(|i| ((((i / k_half as usize) * 3 + (i % k_half as usize)) % 9 + 1) as f32) * 0.03125)
+            .collect();
+        let w0_f: Vec<f32> = (0..(bank_g * n * k_half) as usize)
+            .map(|i| {
+                let bg = i / (n * k_half) as usize;
+                let rem = i % (n * k_half) as usize;
+                let c = rem / k_half as usize;
+                let kk = rem % k_half as usize;
+                ((bg + c % 11 + kk % 7 + 1) as f32) * 0.03125
+            })
+            .collect();
+        let w1_f: Vec<f32> = (0..(bank_g * n * k_half) as usize)
+            .map(|i| {
+                let bg = i / (n * k_half) as usize;
+                let rem = i % (n * k_half) as usize;
+                let c = rem / k_half as usize;
+                let kk = rem % k_half as usize;
+                ((bg * 2 + c % 13 + kk % 5 + 1) as f32) * 0.03125
+            })
+            .collect();
+        let off_b: Vec<u8> = bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let first_b = first_off.to_le_bytes().to_vec();
+        let out_b = vec![0u8; (m * n * 4) as usize];
+
+        let grid_x = match kernel.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(c) => c,
+            _ => 1,
+        };
+        let swz_a = kernel.formal_abi.tma_expectations[0].swizzle;
+        let swz_w = kernel.formal_abi.tma_expectations[1].swizzle;
+        let mk_a = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: m,
+                    cols: k_half,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 2,
+                }),
+                swz_a,
+            )
+        };
+        let mk_w = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma3d {
+                    buf,
+                    batches: bank_g,
+                    rows: n,
+                    cols: k_half,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 2,
+                }),
+                swz_w,
+            )
+        };
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [grid_x, 1],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &[
+                ("tmap_a", mk_a(0)),
+                ("tmap_w", mk_w(1)),
+                ("tmap_a1", mk_a(2)),
+                ("tmap_w1", mk_w(3)),
+                ("p_offsets", ParamVal::Buf(4)),
+                ("p_first", ParamVal::Buf(5)),
+                ("p_out", ParamVal::Buf(6)),
+                ("p_groups", ParamVal::U32(g)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m)),
+                ("p_m_out", ParamVal::U32(m)),
+                ("p_bank", ParamVal::U32(bank_g)),
+            ],
+            vec![bf16_bytes(&a0_f), bf16_bytes(&w0_f), bf16_bytes(&a1_f), bf16_bytes(&w1_f), off_b, first_b, out_b],
+        );
+        let got = read_f32s(&res.buffers[6]);
+        for gi in 0..g as usize {
+            let bg = (first_off as usize) + gi;
+            for r in bounds[gi] as usize..bounds[gi + 1] as usize {
+                for c in 0..n as usize {
+                    let mut ref_sum = 0.0f32;
+                    for kk in 0..k_half as usize {
+                        let av0 = bf16_to_f32(f32_to_bf16(a0_f[r * k_half as usize + kk]));
+                        let wv0 = bf16_to_f32(f32_to_bf16(w0_f[(bg * n as usize + c) * k_half as usize + kk]));
+                        let av1 = bf16_to_f32(f32_to_bf16(a1_f[r * k_half as usize + kk]));
+                        let wv1 = bf16_to_f32(f32_to_bf16(w1_f[(bg * n as usize + c) * k_half as usize + kk]));
+                        ref_sum += av0 * wv0 + av1 * wv1;
+                    }
+                    assert_eq!(
+                        got[r * n as usize + c],
+                        ref_sum,
+                        "k_parted exact dyadic mismatch g={gi} r={r} c={c}"
+                    );
+                }
+            }
         }
     }
 }

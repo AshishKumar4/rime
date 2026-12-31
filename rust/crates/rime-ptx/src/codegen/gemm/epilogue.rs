@@ -984,6 +984,68 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push("or.pred %p_k_in, %p_k_in, %p_r_in;".into());
     body.push(format!("@!%p_k_in bra L_KMASK_DONE_{tag};"));
 
+    // Fast 16B-vectorized shift path when `t`, `gstart`, and `gend` are 16B-element aligned
+    // (16 elements for FP8, 32 elements for FP4 — all standard MXFP8/NVFP4 block boundaries).
+    let vec_ok = row_bytes >= 16
+        && row_bytes.is_power_of_two()
+        && atom_bytes >= 16
+        && atom_bytes.is_power_of_two();
+    if vec_ok {
+        let align_mask: u32 = if is_fp4 { 31 } else { 15 };
+        body.push(format!("or.b32 %r_tmp, {t_reg}, {gstart_reg};"));
+        body.push(format!("or.b32 %r_tmp, %r_tmp, {gend_reg};"));
+        body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
+        body.push("setp.ne.u32 %p_v, %r_tmp, 0;".into());
+        body.push(format!("@%p_v bra L_KM_SCALAR_{tag};"));
+        let cpr = row_bytes / 16;
+        let cpr_sh = cpr.trailing_zeros();
+        let cpr_mk = cpr - 1;
+        let atom_sh = atom_bytes.trailing_zeros();
+        let atom_mk = atom_bytes - 1;
+        body.push("mov.u32 %r_val, 0;".into());
+        for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
+            let total_chunks = rows * cpr;
+            body.push("mov.u32 %r_el, %r_tid;".into());
+            body.push(format!("L_KMV_{tag}_{pfx}:"));
+            body.push(format!("setp.ge.u32 %p_v, %r_el, {total_chunks};"));
+            body.push(format!("@%p_v bra L_KMVE_{tag}_{pfx};"));
+            body.push(format!("shr.u32 %r_lr, %r_el, {cpr_sh};"));
+            body.push(format!("and.b32 %r_lc, %r_el, {cpr_mk};"));
+            body.push("shl.b32 %r_lc, %r_lc, 4;".into());
+            if is_fp4 {
+                body.push("shl.b32 %r_gt, %r_lc, 1;".into());
+                body.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
+            } else {
+                body.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
+            }
+            body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            body.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
+            body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            body.push(format!("@%p_r_in bra L_KMVN_{tag}_{pfx};"));
+            if atom_bytes < row_bytes {
+                body.push(format!("shr.u32 %r_soff, %r_lc, {atom_sh};"));
+                body.push(format!("and.b32 %r_tmp, %r_lc, {atom_mk};"));
+                body.push(format!("mul.lo.u32 %r_dst, %r_soff, {};", rows * atom_bytes));
+                body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_dst;"));
+                body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+            } else {
+                body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_lc;"));
+            }
+            if base_off > 0 {
+                body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
+            }
+            body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+            emit_tma_swizzle(body, "%r_dst", "%r_tmp", swizzle);
+            body.push("st.shared.v4.u32 [%r_dst], {%r_val, %r_val, %r_val, %r_val};".into());
+            body.push(format!("L_KMVN_{tag}_{pfx}:"));
+            body.push(format!("add.u32 %r_el, %r_el, {threads};"));
+            body.push(format!("bra L_KMV_{tag}_{pfx};"));
+            body.push(format!("L_KMVE_{tag}_{pfx}:"));
+        }
+        body.push(format!("bra L_KM_SYNC_{tag};"));
+        body.push(format!("L_KM_SCALAR_{tag}:"));
+    }
+
     for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
         let total_bytes = rows * row_bytes;
         body.push("mov.u32 %r_el, %r_tid;".into());
@@ -1045,6 +1107,10 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
         body.push(format!("add.u32 %r_el, %r_el, {threads};"));
         body.push(format!("bra L_KM_{tag}_{pfx};"));
         body.push(format!("L_KME_{tag}_{pfx}:"));
+    }
+
+    if vec_ok {
+        body.push(format!("L_KM_SYNC_{tag}:"));
     }
 
     if emit_sync {
@@ -1154,9 +1220,6 @@ pub(crate) fn gather4_registers() -> [PtxRegDecl; 3] {
             &[
                 "%r_g4_buf", "%r_g4_ptr", "%r_g4_dst", "%r_g4_q", "%r_g4_col",
                 "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3",
-                "%r_g4_y4", "%r_g4_y5", "%r_g4_y6", "%r_g4_y7",
-                "%r_g4_y8", "%r_g4_y9", "%r_g4_y10", "%r_g4_y11",
-                "%r_g4_y12", "%r_g4_y13", "%r_g4_y14", "%r_g4_y15",
                 "%r_g4_r", "%r_g4_v", "%r_g4_t",
             ],
         ),
@@ -1270,78 +1333,39 @@ pub(crate) fn emit_tma_gather4_atoms(
     body.push("mov.u32 %r_g4_q, 0;".into());
     body.push(format!("L_G4_Q_{tag}:"));
     body.push(".pragma \"nounroll\";".into());
-    if num_atoms == 1 && num_quartets >= 4 && num_quartets.is_multiple_of(4) {
-        // Batch 4 quartets per rolled iteration so all 4 `ld.shared.v4.u32` index loads overlap
-        // ahead of the 4 `UTMALDG.GATHER4` issues while keeping `.pragma "nounroll"` UR-spill-free.
-        for b in 0..4u32 {
-            let y0 = b * 4;
-            let ptr = if b == 0 {
-                "[%r_g4_ptr]".to_string()
-            } else {
-                format!("[%r_g4_ptr + {}]", b * 16)
-            };
-            body.push(format!(
-                "ld.shared.v4.u32 {{%r_g4_y{y0}, %r_g4_y{}, %r_g4_y{}, %r_g4_y{}}}, {ptr};",
-                y0 + 1,
-                y0 + 2,
-                y0 + 3
-            ));
-        }
-        body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 64;".into());
-        for b in 0..4u32 {
-            let y0 = b * 4;
-            let (s0, s1, s2, s3) = (
-                format!("%r_g4_y{y0}"),
-                format!("%r_g4_y{}", y0 + 1),
-                format!("%r_g4_y{}", y0 + 2),
-                format!("%r_g4_y{}", y0 + 3),
-            );
-            cute::emit_tma_copy(
-                body,
-                2,
-                TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
-                "%r_g4_dst",
-                map_reg,
-                &[col_reg, &s0, &s1, &s2, &s3],
-            );
-            body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
-        }
-        body.push("add.u32 %r_g4_q, %r_g4_q, 4;".into());
+    body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());
+    if num_atoms > 1 {
+        body.push("mov.u32 %r_g4_r, 0;".into());
+        body.push("mov.u32 %r_g4_t, %r_g4_dst;".into());
+        body.push(format!("mov.u32 %r_g4_col, {col_reg};"));
+        body.push(format!("L_G4_A_{tag}:"));
+        body.push(".pragma \"nounroll\";".into());
+        cute::emit_tma_copy(
+            body,
+            2,
+            TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
+            "%r_g4_t",
+            map_reg,
+            &["%r_g4_col", "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
+        );
+        body.push(format!("add.u32 %r_g4_t, %r_g4_t, {atom_plane_bytes};"));
+        body.push(format!("add.u32 %r_g4_col, %r_g4_col, {atom_elems};"));
+        body.push("add.u32 %r_g4_r, %r_g4_r, 1;".into());
+        body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {num_atoms};"));
+        body.push(format!("@%p_g4 bra L_G4_A_{tag};"));
     } else {
-        body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());
-        if num_atoms > 1 {
-            body.push("mov.u32 %r_g4_r, 0;".into());
-            body.push("mov.u32 %r_g4_t, %r_g4_dst;".into());
-            body.push(format!("mov.u32 %r_g4_col, {col_reg};"));
-            body.push(format!("L_G4_A_{tag}:"));
-            body.push(".pragma \"nounroll\";".into());
-            cute::emit_tma_copy(
-                body,
-                2,
-                TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
-                "%r_g4_t",
-                map_reg,
-                &["%r_g4_col", "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
-            );
-            body.push(format!("add.u32 %r_g4_t, %r_g4_t, {atom_plane_bytes};"));
-            body.push(format!("add.u32 %r_g4_col, %r_g4_col, {atom_elems};"));
-            body.push("add.u32 %r_g4_r, %r_g4_r, 1;".into());
-            body.push(format!("setp.lt.u32 %p_g4, %r_g4_r, {num_atoms};"));
-            body.push(format!("@%p_g4 bra L_G4_A_{tag};"));
-        } else {
-            cute::emit_tma_copy(
-                body,
-                2,
-                TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
-                "%r_g4_dst",
-                map_reg,
-                &[col_reg, "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
-            );
-        }
-        body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 16;".into());
-        body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
-        body.push("add.u32 %r_g4_q, %r_g4_q, 1;".into());
+        cute::emit_tma_copy(
+            body,
+            2,
+            TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
+            "%r_g4_dst",
+            map_reg,
+            &[col_reg, "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
+        );
     }
+    body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 16;".into());
+    body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
+    body.push("add.u32 %r_g4_q, %r_g4_q, 1;".into());
     body.push(format!("setp.lt.u32 %p_g4, %r_g4_q, {num_quartets};"));
     body.push(format!("@%p_g4 bra L_G4_Q_{tag};"));
 }

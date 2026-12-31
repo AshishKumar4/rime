@@ -5232,9 +5232,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 requested_tile_k: 64,
                 ..base_req
             };
-            for (tag, epilogue, n, b_kn, b_parts, hook) in [
-                ("gmm_kn_plain_bf16_ep128", GemmEpilogue::Plain, 2048u32, true, 1u8, None),
-                ("gmm_swiglu_3out_kept_smem", GemmEpilogue::SwigluPacked, 1024u32, false, 2u8, Some(&swiglu_keep)),
+            for (tag, epilogue, n, b_kn, b_parts, hook, k_parted) in [
+                ("gmm_kn_plain_bf16_ep128", GemmEpilogue::Plain, 2048u32, true, 1u8, None, false),
+                ("gmm_swiglu_3out_kept_smem", GemmEpilogue::SwigluPacked, 1024u32, false, 2u8, Some(&swiglu_keep), false),
+                ("gmm_k_parted_bf16", GemmEpilogue::Plain, 2048u32, false, 1u8, None, true),
             ] {
                 let gmm_k = emit_grouped_gmm_ptx_called(
                     GroupedGemmSpec {
@@ -5249,6 +5250,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     facts,
                     GroupedCall {
                         hooks: Hooks { epilogue: hook, ..Hooks::default() },
+                        k_parted,
                         ..GroupedCall::default()
                     },
                 )

@@ -5397,7 +5397,15 @@ fn rank_dense_gemm_tiles_pass(
                 && blackwell_relays_2cta_peer(&req, plan, reads);
             bad_k || bad_swz || relayed_2cta
         } else {
-            (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
+            // Block-scaled MXFP8 `GroupedTgmm` contracts over 128-row scale-block groups: `tile_k > 128`
+            // straddles group boundaries (triggering SMEM K-bound zeroing on most experts) while cutting
+            // ring depth; 2-CTA block-scaled TGMM also relays every K-step through peer `pfull_bars`.
+            let bs_mx_tgmm_bad = matches!(req.kind, GemmKernelKind::GroupedTgmm)
+                && matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8)
+                && ((req.requested_tile_k == 0 && plan.tile_k > 128)
+                    || (req.requested_tile_m == 0 && blackwell_relays_2cta_peer(&req, plan, reads)));
+            bs_mx_tgmm_bad
+                || (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
                 || (red_k >= row_k
                     && (plan.uses_tma || plan.b_uses_tma)
                     && tile_rows > 64
@@ -14154,7 +14162,7 @@ mod tests {
         let (uf_hook_plan, _) = derive_gemm_plan_for_layout(uf_dense_req, b300, (false, 1), uf_hook_reads).unwrap();
         let uf_gath_plan = crate::codegen::gemm::plan::derive_gemm_plan(uf_gath_req, b300).unwrap();
         assert!(!uf_hook_plan.uses_tma && uf_hook_plan.b_uses_tma);
-        assert!(crate::codegen::gemm::plan::blackwell_gmm_a_gather4(uf_gath_req, uf_gath_plan));
+        assert!(!crate::codegen::gemm::plan::blackwell_gmm_a_gather4(uf_gath_req, uf_gath_plan));
         let uf_res = gemm_resident_ctas(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE);
         assert_eq!(uf_res, 1);
         let svc_32_dense = tma_ring_service(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE, false, 32, uf_res).unwrap();
@@ -14162,8 +14170,8 @@ mod tests {
         let svc_32_gath = tma_ring_service(&uf_gath_req, &uf_gath_plan, &b300, GemmReads::NONE, false, 32, uf_res).unwrap();
         assert!(
             svc_32_dense.load_busy_s > svc_32_hook.load_busy_s + 25e-9
-                && svc_32_gath.load_busy_s >= svc_32_dense.load_busy_s,
-            "underfilled wave must exclude non-TMA A from TMA cap and charge gather4 on gathered GMM: dense={svc_32_dense:?}, hook={svc_32_hook:?}, gath={svc_32_gath:?}",
+                && (svc_32_gath.load_busy_s - svc_32_hook.load_busy_s).abs() < 1e-12,
+            "underfilled wave must exclude non-TMA A from TMA cap for both hooked and cp.async-gathered GMM: dense={svc_32_dense:?}, hook={svc_32_hook:?}, gath={svc_32_gath:?}",
         );
 
         // Non-subchunk-aligned N=260 SplitPair splits 256 coalesced columns vs 4 direct remainder columns.

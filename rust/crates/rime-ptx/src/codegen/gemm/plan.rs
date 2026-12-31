@@ -898,19 +898,11 @@ pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered
     tgmm_mn_rows(req) && gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128).is_some()
 }
 
-/// Whether Blackwell `GroupedGmm` (`GatheredRows`) loads A via hardware `TMA gather4`
-/// (`box_dim = [atom_elems, 1]`, eliminating Warp 6/7 `cp.async` staging and unlocking
-/// `.cta_group::2` direct TMA arrival).
-pub fn blackwell_gmm_a_gather4(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
-    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
-    let local_m = plan.tile_m / cta_div;
-    matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && req.kind == GemmKernelKind::GroupedGmm
-        && matches!(req.gather_mode, GemmGatherMode::GatheredRows)
-        && plan.uses_tma
-        && plan.b_uses_tma
-        && local_m.is_multiple_of(4)
-        && crate::codegen::tma::tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k) >= 32
+/// Whether Blackwell `GroupedGmm` (`GatheredRows`) loads A via hardware `TMA gather4`.
+/// Disabled on B200/B300 because single-lane `tile::gather4` serializes scattered loads 36-48%
+/// slower than 64-thread parallel `cp.async.cg` B128 staging.
+pub fn blackwell_gmm_a_gather4(_req: GemmPlanRequest, _plan: GemmLaunchPlan) -> bool {
+    false
 }
 
 /// Whether a 2-CTA Blackwell `tcgen05` Dense or `GroupedGmm` ring uses direct

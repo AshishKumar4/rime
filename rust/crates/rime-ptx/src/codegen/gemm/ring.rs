@@ -4568,6 +4568,9 @@ struct WsTcgen05Config {
     b_kn: bool,
     /// The buffers B lies in side by side (`Stage4GemmSpec::b_parts`): a gated pair's values apart in `2`.
     b_parts: u8,
+    /// When `true` on Blackwell TMA `GroupedGmm`, loads `(tmap_a, tmap_w)` for `k < kt/2` and
+    /// `(tmap_a1, tmap_w1)` for `k >= kt/2` into one accumulator (`A0 @ W0^T + A1 @ W1^T`).
+    k_parted: bool,
     b_kn_swz: Option<SwizzleMode>,
     is_gmm: bool,
     dense_split_k: bool,
@@ -5533,6 +5536,13 @@ fn build_ws_tcgen05_kernel(
             body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
         }
         emit_load_b_part(&mut body, cfg.b_parts, b_uses_tma, if is_gmm { "w" } else { "b" });
+        if cfg.k_parted {
+            body.push("mov.u64 %rd_tmap_a1, tmap_a1;".into());
+            body.push("cvta.param.u64 %rd_tmap_a1, %rd_tmap_a1;".into());
+            body.push("mov.u64 %rd_tmap_w1, tmap_w1;".into());
+            body.push("cvta.param.u64 %rd_tmap_w1, %rd_tmap_w1;".into());
+            body.push("shr.u32 %r_kt_half, %r_kt, 1;".into());
+        }
         if has_gather && !a_gather4 && !a_uses_tma && !a_copied {
             emit_load_gather(&mut body);
         }
@@ -5590,7 +5600,14 @@ fn build_ws_tcgen05_kernel(
             body.push("add.u32 %r_bar, %r_smem, %r_boff;".into());
             body.push(format!("add.u32 %r_bar, %r_bar, {full_bars_off};"));
             emit_tma_expect_tx_or_pair_map(&mut body, direct_2cta_tma, tx_bytes);
-            body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
+            if cfg.k_parted {
+                body.push("setp.ge.u32 %p_kp1, %r_kidx, %r_kt_half;".into());
+                body.push("sub.u32 %r_kidx_loc, %r_kidx, %r_kt_half;".into());
+                body.push("selp.u32 %r_kidx_loc, %r_kidx_loc, %r_kidx, %p_kp1;".into());
+                body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx_loc, {tma_k_step};"));
+            } else {
+                body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
+            }
         }
         let tma_cluster = if is_bw_mcast_a {
             TmaLoadCluster::Paired2CtaPeerSlicedA { a_mask: "%rh_amcast", npeer: "%r_npeer" }
@@ -5617,7 +5634,7 @@ fn build_ws_tcgen05_kernel(
                     "gmma",
                 );
             }
-            let emit_gmm_b_tma = |body: &mut Vec<String>, b_map: &str, bcol_reg: &str, tag: &str| {
+            let emit_gmm_b_tma = |body: &mut Vec<String>, a_map: &str, b_map: &str, bcol_reg: &str, tag: &str| {
                 emit_gmm_tma_atoms(
                     body,
                     req.dtype,
@@ -5632,6 +5649,7 @@ fn build_ws_tcgen05_kernel(
                     "%r_arow",
                     bcol_reg,
                     gw,
+                    a_map,
                     b_map,
                     tma_up(cfg.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
                     "%r_bar",
@@ -5642,15 +5660,22 @@ fn build_ws_tcgen05_kernel(
                     Some(tag),
                 );
             };
-            if plain_parted_bs {
+            if cfg.k_parted {
+                body.push("@%p_kp1 bra L_TMA_KP1;".into());
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w", "%r_bcol", "kp0");
+                body.push("bra L_TMA_KP_DONE;".into());
+                body.push("L_TMA_KP1:".into());
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a1", "%rd_tmap_w1", "%r_bcol", "kp1");
+                body.push("L_TMA_KP_DONE:".into());
+            } else if plain_parted_bs {
                 body.push("@%p_bpart1 bra L_TMA_BP1;".into());
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol_loc", "0");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w", "%r_bcol_loc", "0");
                 body.push("bra L_TMA_BP_DONE;".into());
                 body.push("L_TMA_BP1:".into());
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w1", "%r_bcol_loc", "1");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w1", "%r_bcol_loc", "1");
                 body.push("L_TMA_BP_DONE:".into());
             } else {
-                emit_gmm_b_tma(&mut body, "%rd_tmap_w", "%r_bcol", "g");
+                emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w", "%r_bcol", "g");
             }
         } else if has_tma_producer {
             let emit_tma_plane = |body: &mut Vec<String>, sbase: &str, arow: &str, bcol: &str| {
@@ -6599,6 +6624,11 @@ fn build_ws_tcgen05_kernel(
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", plan.tile_n));
         reg_decls.push(step_scale_registers());
     }
+    if cfg.k_parted {
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_kp1"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_kt_half", "%r_kidx_loc"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_tmap_a1"]));
+    }
     if plain_parted_bs {
         reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bpart1"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_part_n", "%r_dcol_sf", "%r_bcol_loc"]));
@@ -6677,6 +6707,7 @@ fn dense_ws_config(
         round_pre_act: spec.round_pre_act,
         b_kn: spec.b_kn,
         b_parts: spec.b_parts,
+        k_parted: false,
         b_kn_swz,
         is_gmm: false,
         dense_split_k,
@@ -6846,6 +6877,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
             round_pre_act: spec.round_pre_act,
             b_kn: spec.b_kn,
             b_parts: spec.b_parts,
+            k_parted: call.k_parted,
             b_kn_swz,
             is_gmm: true,
             dense_split_k: false,
