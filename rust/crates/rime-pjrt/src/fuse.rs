@@ -1885,6 +1885,56 @@ impl Fuser<'_> {
     }
 }
 
+/// Whether `node` is a static, 256B-aligned contiguous slice `Op::DynamicUpdateSlice` on device
+/// memory that `Placer::direct_parts` eliminates at zero launch/traffic cost by redirecting its
+/// slice producer into a `within` view of the destination bank.
+fn is_static_aligned_full_slice_dus(
+    program: &Program,
+    node: &Node,
+    constants: &HashMap<Value, Literal>,
+    hosted: &HashSet<Value>,
+) -> bool {
+    let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [res]) =
+        (&node.op, &node.operands[..], &node.results[..])
+    else {
+        return false;
+    };
+    if hosted.contains(old) || hosted.contains(upd) || hosted.contains(res) {
+        return false;
+    }
+    let bank_shape = &program.values[*old];
+    let upd_shape = &program.values[*upd];
+    if bank_shape.dims.len() != upd_shape.dims.len() || bank_shape.dims.len() != starts.len() {
+        return false;
+    }
+    let upd_bytes = upd_shape.bytes() as u64;
+    let bank_bytes = bank_shape.bytes() as u64;
+    if upd_bytes == 0 || upd_bytes > bank_bytes {
+        return false;
+    }
+    let Some(fixed) = crate::simplify::clamped_starts(program, *old, &upd_shape.dims, starts, constants)
+    else {
+        return false;
+    };
+    let mut seen_wide = false;
+    let mut linear_off = 0u64;
+    for ((&b, &u), &s) in bank_shape.dims.iter().zip(&upd_shape.dims).zip(&fixed) {
+        if seen_wide {
+            if u != b || s != 0 {
+                return false;
+            }
+        } else if u > 1 {
+            seen_wide = true;
+        }
+        linear_off = linear_off.saturating_mul(b).saturating_add(s);
+    }
+    let Some(byte_off) = linear_off.checked_mul(bank_shape.element.bytes() as u64) else {
+        return false;
+    };
+    byte_off.is_multiple_of(rime_graph::ALIGN)
+        && byte_off.checked_add(upd_bytes).is_some_and(|end| end <= bank_bytes)
+}
+
 /// One connected Stage 6 tile-loop cluster proposed by [`propose_tile_loops`] before templates are
 /// committed, ready to compete against Stage 4/5 templates in `rime_fusion::partition_milp`.
 #[derive(Clone, Debug)]
@@ -2005,6 +2055,7 @@ pub(crate) fn propose_tile_loops(
     let mut frame = Frame { args, work, results };
     fuser.initial_zeros(&mut frame);
     let (_, groups) = fuser.fuse_work_to_groups(&frame.args, frame.work, &frame.results, aliases, &mut splats);
+    let constants = fuser.constants;
     // Restore `program.values` and `program.origins` to exact pre-proposal state.
     for v in orig_values_len..fuser.program.values.len() {
         fuser.program.origins.remove(&v);
@@ -2027,6 +2078,32 @@ pub(crate) fn propose_tile_loops(
                 if v < orig_values_len && let Some(&nth) = val_to_node.get(&v) {
                     raw_nodes.insert(nth);
                 }
+            }
+        }
+        // Static aligned full-slice `Op::DynamicUpdateSlice` nodes are eliminated at zero launch
+        // and traffic cost by `Placer::direct_parts` (`within` view redirection), so exclude them
+        // from MILP `TileLoop` covers (promoting their slice producer to root) so they never
+        // fabricate phantom launch/byte savings against multi-output hardware templates.
+        let excluded_dus: Vec<usize> = raw_nodes
+            .iter()
+            .copied()
+            .filter(|&nth| {
+                is_static_aligned_full_slice_dus(
+                    program,
+                    &program.bodies[body].nodes[nth],
+                    &constants,
+                    hosted,
+                )
+            })
+            .collect();
+        for nth in excluded_dus {
+            raw_nodes.remove(&nth);
+            root_nodes.remove(&nth);
+            if let Some(&upd) = program.bodies[body].nodes[nth].operands.get(1)
+                && let Some(&prod_nth) = val_to_node.get(&upd)
+                && raw_nodes.contains(&prod_nth)
+            {
+                root_nodes.insert(prod_nth);
             }
         }
         if raw_nodes.len() < 2 {

@@ -24,7 +24,7 @@ use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use crate::Error;
 use crate::ahead;
-use crate::composed::{fold_batch_summed_dots, for_kernels, narrow_exact_dots};
+use crate::composed::{compact_zero_scatter_adds, fold_batch_summed_dots, for_kernels, narrow_exact_dots};
 use crate::eval::literal;
 use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
@@ -699,6 +699,7 @@ pub(crate) fn finish(
         crate::apart::write_out(&mut local, &viewable)?;
         narrow_exact_dots(&mut local.program);
         fold_batch_summed_dots(&mut local.program, deterministic);
+        compact_zero_scatter_adds(&mut local.program);
         crate::simplify::simplify(&mut local.program)?;
         if crate::composed::prepare_dots_for_fusion(&mut local.program, device, deterministic)? {
             crate::simplify::simplify(&mut local.program)?;

@@ -2440,10 +2440,6 @@ pub(crate) fn for_kernels(
             Ok(())
         },
     )?;
-    // Rewrite sparse `Add(x, Scatter_Add(0, idx, upd))` (e.g. tied-embedding gradients) using
-    // compact O(T*D + V) bucketed reduction + unique replace into `x + 0`, preserving bit-exact
-    // semantics (including colliding updates, -0.0, and deterministic `orderly` lowering).
-    compact_zero_scatter_adds(program, protected);
     if deterministic {
         try_rewrite_if(
             program,
@@ -2614,7 +2610,7 @@ fn compact_row_geometry(
 /// Rewrites single-use zero-seeded `Add(x, Scatter_Add(0, starts, updates))` in each barrier region
 /// so sparse scatters (such as tied-embedding gradients) never materialize a full `[V, D]` zero
 /// buffer or add pass, while preserving exact IEEE-754 semantics and `deterministic` ordering.
-fn compact_zero_scatter_adds(program: &mut Program, protected: &HashSet<Value>) {
+pub(crate) fn compact_zero_scatter_adds(program: &mut Program) {
     if !program
         .bodies
         .iter()
@@ -2665,7 +2661,6 @@ fn compact_zero_scatter_adds(program: &mut Program, protected: &HashSet<Value>) 
                     && scatter.by == Some(Binary::Add)
                     && uses.get(s) == Some(&1)
                     && zero_splats.contains(into)
-                    && !protected.contains(s)
                     && !hosted.contains(s)
                     && !hosted.contains(into)
                     && !hosted.contains(starts)
@@ -2680,7 +2675,6 @@ fn compact_zero_scatter_adds(program: &mut Program, protected: &HashSet<Value>) 
                     continue;
                 }
                 if let (Op::Binary(Binary::Add), [a, b], [y]) = (&node.op, &node.operands[..], &node.results[..])
-                    && !protected.contains(y)
                     && !hosted.contains(y)
                 {
                     let hit = scatters
