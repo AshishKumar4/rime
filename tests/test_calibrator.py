@@ -121,6 +121,40 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
     )
     assert nameless["total"] == pytest.approx(expected_0)
     assert nameless["launch_inputs"][0]["work"] is work
+    from tools.fit_calibrator import observation
+
+    receipt = {
+        "device_kind": "NVIDIA H100 80GB HBM3", "family": "gemm_wgmma", "group": "same-problem",
+        "measured_us": 200.0, "family_seconds": 0.0003, "sm_clock_mhz": 1575.0,
+        "launches": [{
+            "work": {"device_bytes": 2e8, "flops": 2e12, "kernels": 1.0},
+            "programs": 148, "resident": 2, "warps": 8.0, "live": [96, 128], "wave_slots": 124,
+        }],
+    }
+    sample = observation(receipt)
+    replayed = dict(nameless["launch_inputs"][0], wave_slots=124)
+    del replayed["shared_bytes_cta"]
+    floor, features = rime.facts_extract_residual_features("h100", [replayed], receipt["family_seconds"])
+    assert (sample["floor"], sample["features"]) == (floor, features)
+
+    # A cluster can occupy fewer slots than the full set of resident CTAs.
+    # Replaying the result must preserve both the analytic price and the rank features.
+    clustered = rime.facts_quote_emitted(
+        [dict(nameless["launch_inputs"][0], wave_slots=132)], b200, family="gemm", by_kernel=False
+    )
+    assert clustered["total"] > nameless["total"]
+    replay = rime.facts_quote_emitted(clustered["launch_inputs"], b200, family="gemm", by_kernel=False)
+    assert replay["total"] == clustered["total"]
+    assert replay["calibrated"] == clustered["calibrated"]
+    launch = clustered["launch_inputs"]
+    floor, _ = rime.facts_extract_residual_features("b200", launch)
+    full, _ = rime.facts_extract_residual_features("b200", nameless["launch_inputs"])
+    assert floor > full
+    unconstrained = dict(nameless["launch_inputs"][0], wave_slots=4 * 148)
+    assert rime.facts_extract_residual_features("b200", [unconstrained]) == (
+        rime.facts_extract_residual_features("b200", nameless["launch_inputs"])
+    )
+    assert rime.facts_quote_emitted([unconstrained], b200)["total"] == nameless["total"]
     assert "by_kernel" not in nameless and "per_kernel" not in nameless
     ordered = rime.facts_quote_emitted(launches, b200, by_kernel=False, per_kernel=True)
     assert "by_kernel" not in ordered

@@ -683,6 +683,7 @@ class LaunchFeatureDict(TypedDict):
     warps: float
     live_regs: NotRequired[float]
     shared_bytes_cta: NotRequired[int]
+    wave_slots: NotRequired[int]
 
 class QuoteEmittedBaseDict(TypedDict):
     total: float
@@ -2582,7 +2583,17 @@ def schedule_staged_address(row: int, column_bytes: int, row_bytes: int, swizzle
 def schedule_wavefronts(addresses: Sequence[int], width: int) -> int: ...
 def schedule_fragment_swizzle(rows: int, columns: int, itemsize: int) -> int: ...
 
+class TpuBufferDict(TypedDict):
+    view_id: int
+    shape: list[int]
+    dtype: str
+    logical_dtype: str
+
 class TpuLoweredScheduleDict(TypedDict):
+    kernel_name: str
+    inputs: list[TpuBufferDict]
+    outputs: list[TpuBufferDict]
+    input_output_aliases: list[tuple[int, int]]
     mlir_text: str
     mlir_blake3_hex: str
     vmem_bytes: int
