@@ -8329,12 +8329,13 @@ fn build_blackwell_tcgen05_attn_kernel(
             co_row_bytes,
             ("%r_step_b", "%r_load_bar"),
         );
+        let ld_p = if partial_lanes { "@%p_pad " } else { "" };
         body.extend([
             "add.u32 %r_step_b, %r_step_a, %r_q_addr;".into(),
             "xor.b32 %r_step_a, %r_step_a, 16;".into(),
             "add.u32 %r_step_a, %r_step_a, %r_q_addr;".into(),
-            "ld.shared.v4.f32 {%f_o0, %f_o1, %f_o2, %f_o3}, [%r_step_b];".into(),
-            "ld.shared.v4.f32 {%f_o4, %f_o5, %f_o6, %f_o7}, [%r_step_a];".into(),
+            format!("{ld_p}ld.shared.v4.f32 {{%f_o0, %f_o1, %f_o2, %f_o3}}, [%r_step_b];"),
+            format!("{ld_p}ld.shared.v4.f32 {{%f_o4, %f_o5, %f_o6, %f_o7}}, [%r_step_a];"),
             "shl.b32 %r_step_a, %r_warp, 5;".into(),
             "add.u32 %r_step_a, %r_step_a, %r_b;".into(),
         ]);
