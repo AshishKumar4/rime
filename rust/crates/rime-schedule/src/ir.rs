@@ -697,6 +697,9 @@ pub struct TmemSliceBinding {
 /// and TPU (`rime-mosaic-tpu`) lowerers so neither backend duplicates slot or lifetime tracking.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScheduleAccessPlan {
+    // A view held at a loop header, read from a slot and then rebound to its
+    // ordinary storage in the body needs a one-time initial value in that storage.
+    pub(crate) loop_inputs: std::collections::BTreeMap<usize, Vec<ScheduleOp>>,
     pub ring_copies: std::collections::BTreeMap<usize, RingCopyPlan>,
     pub consumer_ring_bindings:
         std::collections::BTreeMap<usize, std::collections::BTreeMap<BufferId, u64>>,
@@ -737,6 +740,7 @@ fn is_mutable_shared(v: &TensorView) -> bool {
 type ConsumerActiveMap = std::collections::BTreeMap<BufferId, (RingId, u32, u64, RoleId)>;
 
 struct InterRoleHb {
+    ring_reads: std::collections::BTreeMap<(BufferId, RingId, u32), usize>,
     role_hb: std::collections::BTreeMap<RoleId, std::collections::BTreeMap<RoleId, usize>>,
     bar_hb: std::collections::BTreeMap<(BarrierId, u32), std::collections::BTreeMap<RoleId, usize>>,
     ring_hb: std::collections::BTreeMap<(RingId, u32), std::collections::BTreeMap<RoleId, usize>>,
@@ -756,6 +760,7 @@ impl InterRoleHb {
         };
         Self {
             role_hb,
+            ring_reads: std::collections::BTreeMap::new(),
             bar_hb: std::collections::BTreeMap::new(),
             ring_hb: std::collections::BTreeMap::new(),
             last_write: std::collections::BTreeMap::new(),
@@ -816,7 +821,7 @@ impl InterRoleHb {
         reader: RoleId,
         epoch: usize,
     ) -> Result<(), ScheduleContractError> {
-        if let Some(&(_, _, _, owner)) = active.get(&view.id) {
+        if let Some(&(ring, slot, _, owner)) = active.get(&view.id) {
             if owner != reader {
                 return Err(ScheduleContractError::InterRoleDataRace {
                     view: view.id,
@@ -824,6 +829,7 @@ impl InterRoleHb {
                     reader_role: reader,
                 });
             }
+            self.ring_reads.insert((view.id, ring, slot), epoch);
             return Ok(());
         }
         if !is_mutable_shared(view) {
@@ -980,6 +986,8 @@ pub fn validate_schedule_op_contracts_with_attachments(
     let mut flushed_ring_slots: std::collections::BTreeSet<(RingId, u32)> =
         std::collections::BTreeSet::new();
     struct LoopRingFrame {
+        header: usize,
+        held: ConsumerActiveMap,
         trips: u64,
         filled_slots: std::collections::BTreeSet<(RingId, u32)>,
         carried_consumed:
@@ -1021,7 +1029,20 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 hb.sync_all(epoch);
             }
             ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                // An outer repeated loop owns the transition if it inherited
+                // this same slot. A slot acquired in the body of that loop is
+                // instead refreshed on each outer iteration.
+                let held = if *trip_count_hint > 1 {
+                    consumer_active.iter().filter_map(|(&id, &binding)| {
+                        (!loop_ring_stack.iter().any(|frame| frame.held.get(&id) == Some(&binding)))
+                            .then_some((id, binding))
+                    }).collect()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
                 loop_ring_stack.push(LoopRingFrame {
+                    header: op_idx,
+                    held,
                     trips: *trip_count_hint,
                     filled_slots: std::collections::BTreeSet::new(),
                     carried_consumed: std::collections::BTreeMap::new(),
@@ -1031,6 +1052,16 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 if let Some(frame) = loop_ring_stack.pop()
                     && frame.trips >= 2
                 {
+                    for (id, binding @ (ring, slot, _, owner)) in frame.held {
+                        if consumer_active.get(&id) != Some(&binding)
+                            && hb.ring_reads.get(&(id, ring, slot)).is_some_and(|&at| at > frame.header + 1)
+                        {
+                            plan.loop_inputs.entry(frame.header).or_default().push(ScheduleOp::AsyncCopy {
+                                src: id, dst: id, ring: None, slot: 0, bytes: find_view(id)?.bytes(),
+                                role: owner, multicast_mask: 0,
+                            });
+                        }
+                    }
                     for ((ring, slot), expected_views) in frame.carried_consumed {
                         let actual_views: std::collections::BTreeSet<BufferId> = ready_slots
                             .get(&(ring, slot))

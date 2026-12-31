@@ -22,7 +22,6 @@ use rime_facts::TargetSm;
 use rime_schedule::ir::{
     BufferId, KernelSchedule, MemorySpace, PrecisionMode, ScalarDType, ScheduleContractError,
     ScheduleAccessPlan, ScheduleLowerer, ScheduleOp, Scope, TargetCapabilities, TensorView,
-    validate_schedule_op_contracts_with_attachments,
 };
 use rime_schedule::plan::checked_tmem_alloc_ncols;
 use rime_schedule::tile_graph::{
@@ -30,7 +29,7 @@ use rime_schedule::tile_graph::{
     TiledProgram, TiledProgramError, TiledScheduleLowerer, ViewTileMap,
     validate_tiled_program_with_access_plan,
 };
-use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
+use rime_schedule::verify::{VerifiedReport, VerifyFailure};
 
 use crate::codegen::abi::{
     AliasRule, BufferStarts, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole,
@@ -1001,14 +1000,14 @@ pub fn lower_tiled_schedule(
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
     let caps = TargetCapabilities::from_target_spec(&spec);
-    let active_prog = program
+    let mut active_prog = program
         .normalize_zero_trip_loops()
         .map_err(ScheduleLowerError::Verify)?;
+    let (mut report, access_plan) = TiledProgram::prepare_access(
+        &mut active_prog, caps, ScheduleLowerError::Verify, ScheduleLowerError::OpContract,
+    )?;
     let prog = active_prog.as_ref();
     let schedule = &prog.schedule;
-    let mut report = verify_schedule(schedule, caps).map_err(ScheduleLowerError::Verify)?;
-    let access_plan = validate_schedule_op_contracts_with_attachments(schedule, &prog.op_attachments)
-        .map_err(ScheduleLowerError::OpContract)?;
     let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
         prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
@@ -6530,13 +6529,31 @@ mod tests {
                 ),
                 1, 1, 65536,
             );
-            let first = vec![0x11; 65536];
+            let first = to_f32_bytes(&vec![0.25; 16384]);
             let second = vec![0x22; 65536];
             let reused = exec_tiled(&seq_64k, vec![
                 first.clone(), second.clone(), vec![0; 65536], vec![0; 65536],
             ]);
             assert_eq!(reused.buffers[2], first);
             assert_eq!(reused.buffers[3], second);
+
+            // The ring stays acquired across both laps. The second lap must
+            // consume the first lap's base write, not reread the held slot.
+            let mut carried = seq_64k;
+            let ops = &mut carried.schedule.ops;
+            let update = ops.iter().position(|op| matches!(op,
+                ScheduleOp::Elementwise { output: 4, .. }
+            )).unwrap();
+            ops.splice(update..=update, [
+                ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                ScheduleOp::elementwise(vec![4, 4], 4, 0),
+                ScheduleOp::LoopEnd { role: 0 },
+            ]);
+            let repeated = exec_tiled(&carried, vec![
+                first, second.clone(), vec![0; 65536], vec![0; 65536],
+            ]);
+            assert_eq!(read_f32s(&repeated.buffers[2]), vec![1.0; 16384]);
+            assert_eq!(repeated.buffers[3], second);
 
             // Negative backedge witness 1: loop refill omitting view 5 (`Bool1`) must fail `RingSlotConflict`.
             let mut bad_backedge = loop_rev_fill.clone();

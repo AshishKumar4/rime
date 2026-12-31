@@ -17,13 +17,13 @@
 use rime_facts::TargetSm;
 use rime_schedule::ir::{
     KernelSchedule, MemorySpace, ScalarDType, ScheduleAccessPlan, ScheduleContractError,
-    ScheduleOp, TpuCapabilities, validate_schedule_op_contracts_with_attachments,
+    ScheduleOp, TpuCapabilities,
 };
 use rime_schedule::tile_graph::{
     TileOpAttachment, TiledProgram, TiledProgramError, TiledProgramReport,
     validate_tiled_program_with_access_plan,
 };
-use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
+use rime_schedule::verify::{VerifiedReport, VerifyFailure};
 
 /// Structured TPU hardware verification error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -85,7 +85,7 @@ pub fn verify_tpu_schedule(
 
 /// Validates `program` (`KernelSchedule` + `GridRemap` + `ViewTileMap`s + `TileOpAttachment`s)
 /// against `target`'s pinned `rime-facts` [`TpuCapabilities`], the shared Aeneas-verified
-/// `verify_schedule` core, [`validate_schedule_op_contracts_with_attachments`], and
+/// `verify_schedule` core, [`TiledProgram::prepare_access`], and
 /// [`validate_tiled_program`].
 pub fn verify_tiled_tpu_program(
     program: &TiledProgram,
@@ -96,7 +96,7 @@ pub fn verify_tiled_tpu_program(
     let caps = TpuCapabilities::from_target_spec(target, &spec)
         .map_err(|e| TpuVerifyError::TargetLookup(e.into()))?;
 
-    let active = program
+    let mut active = program
         .normalize_zero_trip_loops()
         .map_err(TpuVerifyError::ScheduleVerify)?;
     let prog = active.as_ref();
@@ -247,10 +247,12 @@ pub fn verify_tiled_tpu_program(
         });
     }
 
-    let report = verify_schedule(sched, caps.to_schedule_capabilities())
-        .map_err(TpuVerifyError::ScheduleVerify)?;
-    let access_plan = validate_schedule_op_contracts_with_attachments(sched, &prog.op_attachments)
-        .map_err(TpuVerifyError::OpContract)?;
+    let (report, access_plan) = TiledProgram::prepare_access(
+        &mut active, caps.to_schedule_capabilities(),
+        TpuVerifyError::ScheduleVerify, TpuVerifyError::OpContract,
+    )?;
+    let prog = active.as_ref();
+    let sched = &prog.schedule;
     let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
     if sched.grid.iter().any(|&g| i32::try_from(g).is_err()) {
         return Err(TpuVerifyError::InvalidTpuGeometry {

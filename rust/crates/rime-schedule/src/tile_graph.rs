@@ -439,6 +439,61 @@ impl TiledProgram {
         Ok(self)
     }
 
+    /// Make outer-held ring inputs which become loop state use one stable address.
+    /// The preheader copy reads the slot while it is owned, then writes the same
+    /// view's base. Later laps see the preceding lap's writes. Revalidate the
+    /// resulting operations so every backend sees the same offsets and lifetimes.
+    pub fn prepare_access<E>(
+        active: &mut std::borrow::Cow<'_, Self>,
+        caps: crate::ir::TargetCapabilities,
+        verify_error: fn(crate::verify::VerifyFailure) -> E,
+        contract_error: fn(crate::ir::ScheduleContractError) -> E,
+    ) -> Result<(crate::verify::VerifiedReport, crate::ir::ScheduleAccessPlan), E> {
+        let verify = |program: &Self| {
+            let report = crate::verify::verify_schedule(&program.schedule, caps).map_err(verify_error)?;
+            let plan = crate::ir::validate_schedule_op_contracts_with_attachments(
+                &program.schedule, &program.op_attachments,
+            ).map_err(contract_error)?;
+            Ok::<_, E>((report, plan))
+        };
+        let (report, mut plan) = verify(active)?;
+        if plan.loop_inputs.is_empty() {
+            return Ok((report, plan));
+        }
+        let program = active.to_mut();
+        // Keep invalid attachment indices invalid when the operation count grows.
+        let ops = &mut program.schedule.ops;
+        let original = std::mem::take(ops);
+        let mut attachments = std::mem::take(&mut program.op_attachments);
+        let mut dirty = false;
+        for (idx, op) in original.into_iter().enumerate() {
+            if let Some(copies) = plan.loop_inputs.remove(&idx) {
+                if dirty {
+                    ops.push(ScheduleOp::ProxyFence {
+                        space: MemorySpace::Smem, scope: Scope::Cta, role: op.role(),
+                    });
+                    dirty = false;
+                }
+                ops.extend(copies);
+            }
+            match op {
+                ScheduleOp::GenericStore { space: MemorySpace::Smem, .. } => dirty = true,
+                ScheduleOp::ProxyFence { space: MemorySpace::Smem, .. } => dirty = false,
+                _ => {}
+            }
+            if let Some(att) = attachments.remove(&idx) {
+                program.op_attachments.insert(ops.len(), att);
+            }
+            ops.push(op);
+        }
+        if !attachments.is_empty() {
+            return Err(contract_error(crate::ir::ScheduleContractError::ShapeMismatch {
+                op: "attachment", detail: "op index outside program".into(),
+            }));
+        }
+        verify(program)
+    }
+
     /// Validates loop/mask structural balance and prunes statically dead zero-trip loop bodies
     /// while remapping `op_attachments` to the surviving op indices.
     pub fn normalize_zero_trip_loops(
