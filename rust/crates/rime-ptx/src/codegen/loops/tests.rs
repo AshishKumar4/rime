@@ -7192,8 +7192,10 @@ fn gathered_topk_weighted_combine_bursts_index_loads_and_elides_dead_tail_loop()
         )
         .expect("emulate MoE top-k combine");
         let got_u16: Vec<u16> = out.buffers[3]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         for t in 0..tokens as usize {
             for d in 0..cols as usize {
