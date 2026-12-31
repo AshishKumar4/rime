@@ -671,14 +671,14 @@ theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp 
           lt_of_lt_of_le (div_lt_ceilDiv hr htm) hgx,
           lt_of_lt_of_le (div_lt_ceilDiv hc htn) hgy, hgz,
           ⟨rfl, hidx, hrm.1, hrm.2, hcn.1, hcn.2⟩⟩
-      simp only [denoteLoops, hop, hidx, and_self, hex, ↓reduceIte, ctaCompute]
+      simp only [denoteLoops, hidx, and_self, hex, ↓reduceIte, ctaCompute]
     · have hnex : ¬ ∃ lx ly lz,
           lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
           ctaOwns (.elementwise2d primaryBuf sideBufs outBuf rows cols tileM tileN hook drain)
             (lx, ly, lz) buf idx := by
         rintro ⟨_, _, _, _, _, _, hbuf, hidx, _⟩
         exact h ⟨hbuf, hidx⟩
-      simp only [denoteLoops, hop, h, hnex, ↓reduceIte]
+      simp only [denoteLoops, h, hnex, ↓reduceIte]
   | rowReduce srcBuf outBuf rows cols tileM kind =>
     simp only [tiledToLoops, hop, Option.some.injEq] at hlp
     subst hlp
@@ -695,14 +695,14 @@ theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp 
               (lx, ly, lz) buf idx :=
           ⟨idx / tileM, 0, 0, lt_of_lt_of_le (div_lt_ceilDiv hr htm) hgx, hgy, hgz,
             ⟨rfl, hr, hrm.1, hrm.2⟩⟩
-        simp only [denoteLoops, hop, hr, and_self, hex, ↓reduceIte, ctaCompute]
+        simp only [denoteLoops, hr, and_self, hex, ↓reduceIte, ctaCompute]
       · have hnex : ¬ ∃ lx ly lz,
             lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
             ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.sum : TiledReduceKind V))
               (lx, ly, lz) buf idx := by
           rintro ⟨_, _, _, _, _, _, hbuf, hr, _⟩
           exact h ⟨hbuf, hr⟩
-        simp only [denoteLoops, hop, h, hnex, ↓reduceIte]
+        simp only [denoteLoops, h, hnex, ↓reduceIte]
     | max =>
       by_cases h : buf = outBuf ∧ idx < rows
       · rcases h with ⟨rfl, hr⟩
@@ -713,14 +713,14 @@ theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp 
               (lx, ly, lz) buf idx :=
           ⟨idx / tileM, 0, 0, lt_of_lt_of_le (div_lt_ceilDiv hr htm) hgx, hgy, hgz,
             ⟨rfl, hr, hrm.1, hrm.2⟩⟩
-        simp only [denoteLoops, hop, hr, and_self, hex, ↓reduceIte, ctaCompute]
+        simp only [denoteLoops, hr, and_self, hex, ↓reduceIte, ctaCompute]
       · have hnex : ¬ ∃ lx ly lz,
             lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
             ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.max : TiledReduceKind V))
               (lx, ly, lz) buf idx := by
           rintro ⟨_, _, _, _, _, _, hbuf, hr, _⟩
           exact h ⟨hbuf, hr⟩
-        simp only [denoteLoops, hop, h, hnex, ↓reduceIte]
+        simp only [denoteLoops, h, hnex, ↓reduceIte]
     | rmsNorm weightView invView eps =>
       rcases hkind with ⟨hcols, hinv_ne⟩
       by_cases h1 : buf = outBuf ∧ idx < rows * cols
@@ -733,7 +733,7 @@ theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp 
               (lx, ly, lz) buf idx :=
           ⟨(idx / cols) / tileM, 0, 0, lt_of_lt_of_le (div_lt_ceilDiv hr htm) hgx, hgy, hgz,
             Or.inl ⟨rfl, hidx, hrm.1, hrm.2⟩⟩
-        simp only [denoteLoops, hop, hidx, and_self, hex, ↓reduceIte, ctaCompute]
+        simp only [denoteLoops, hidx, and_self, hex, ↓reduceIte, ctaCompute]
       · cases invView with
         | none =>
           have hnex : ¬ ∃ lx ly lz,
@@ -744,7 +744,7 @@ theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp 
             rcases ho with ⟨hbuf, hidx, _⟩ | hfalse
             · exact h1 ⟨hbuf, hidx⟩
             · exact hfalse
-          simp only [denoteLoops, hop, h1, hnex, ↓reduceIte]
+          simp only [denoteLoops, h1, hnex, ↓reduceIte]
         | some ib =>
           have hib_ne : ib ≠ outBuf := fun heq => hinv_ne (congrArg some heq)
           by_cases h2 : buf = ib ∧ idx < rows
@@ -753,12 +753,11 @@ theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp 
             have hrm := mul_div_le_and_lt (x := idx) htm
             have hex : ∃ lx ly lz,
                 lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
-                ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView (some buf) eps))
-                  (lx, ly, lz) buf idx :=
+                ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView (some ib) eps))
+                  (lx, ly, lz) ib idx :=
               ⟨idx / tileM, 0, 0, lt_of_lt_of_le (div_lt_ceilDiv hr htm) hgx, hgy, hgz,
                 Or.inr ⟨rfl, hr, hrm.1, hrm.2⟩⟩
-            have hbuf_ne : buf ≠ outBuf := hib_ne
-            simp only [denoteLoops, hop, h1, hr, and_self, hex, hbuf_ne, ↓reduceIte, ctaCompute]
+            simp only [denoteLoops, hr, and_self, hex, hib_ne, false_and, ↓reduceIte, ctaCompute]
           · have hnex : ¬ ∃ lx ly lz,
                 lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
                 ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView (some ib) eps))
@@ -767,7 +766,7 @@ theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp 
               rcases ho with ⟨hbuf, hidx, _⟩ | ⟨hbuf, hr, _⟩
               · exact h1 ⟨hbuf, hidx⟩
               · exact h2 ⟨hbuf, hr⟩
-            simp only [denoteLoops, hop, h1, h2, hnex, ↓reduceIte]
+            simp only [denoteLoops, h1, h2, hnex, ↓reduceIte]
   | gemm2d _ _ _ _ _ _ _ _ _ =>
     simp only [tiledToLoops, hop] at hlp
     cases hlp
