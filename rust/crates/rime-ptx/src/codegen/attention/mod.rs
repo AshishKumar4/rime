@@ -491,20 +491,16 @@ impl AttentionCodegenSpec {
     }
 
     /// Whether `self` uses the Blackwell `cta_group::2` Layout B (`M=128`) 64×128 keys-first
-    /// backward kernel (`Tcgen05PairedKeys64`, `TURNS = 2`, `stages >= 2`): 3-WG (`384t/CTA`)
-    /// two-pass `dK+dV` for `D, Dv ∈ {128, 256}` (including `rope_pullback.key`, single-run
-    /// `spans.bits`, and GQA `packed_heads`) or 4-WG (`512t/CTA`) fused single-pass `dK+dV+dQ`
-    /// for `D = Dv = 128`.
+    /// two-pass `dK+dV` backward kernel (`Tcgen05PairedKeys64`, `384t/CTA`, `TURNS = 2`,
+    /// `stages >= 2`, `D, Dv ∈ {128, 256}`, with optional `rope_pullback.key`, single-run
+    /// `spans.bits`, and GQA `packed_heads`).
     pub fn supports_blackwell_paired_keys64(&self) -> bool {
-        if !(self.blackwell_pair_bwd_common() && self.block_q == 64 && self.stages >= 2) {
+        if !(self.blackwell_pair_bwd_common()
+            && self.block_q == 64
+            && self.surface.separate_dq
+            && self.stages >= 2)
+        {
             return false;
-        }
-        if !self.surface.separate_dq {
-            return self.head_dim == 128
-                && self.value_dim == 128
-                && self.packed_heads <= 1
-                && self.surface.rope_pullback.is_none()
-                && self.surface.spans.is_none();
         }
         let spans_ok = self.surface.spans.is_none() || self.pk64_sparse_bits();
         let packed_ok = self.packed_heads <= 1
@@ -870,12 +866,7 @@ impl AttentionCodegenSpec {
         if is_bwd && is_blackwell_dc && self.uses_cta_group_2 {
             if let Some(pk64_smem) = bwd::blackwell_bwd_paired_keys64_for(self, facts.max_smem_bytes) {
                 res.smem_bytes = pk64_smem;
-                if bwd::walk_adds_dq(self) {
-                    res.threads_per_block = 512;
-                    res.tmem_columns = 512;
-                } else {
-                    res.threads_per_block = 384;
-                }
+                res.threads_per_block = 384;
                 is_pk64 = true;
             } else if bwd::blackwell_pair_bwd_ws_3wg(self) {
                 res.threads_per_block = 384;
@@ -5348,11 +5339,10 @@ const fn fwd_packed_groups(spec: &AttentionCodegenSpec) -> u32 {
     if spec.packed_heads > 1 { spec.gqa_ratio / spec.packed_heads } else { 1 }
 }
 
-/// Shared width-derived L2-bounded KV-head band parameters `(max_kv_rows, copies_per_kv, min_band_ctas)`
+/// Shared L2-bounded KV-head band parameters `(max_kv_rows, copies_per_kv, min_band_ctas)`
 /// for causal forward grid remapping, shared between PTX emission (`attention/mod.rs`) and `cost.rs` wave pricing.
-/// Narrow heads (`D=64`, `256 B/row`) use tighter `L2/16` bands for L2 line locality while wide heads
-/// (`D=256`, `1024 B/row`) scale up to the `2×L2` causal half-triangle budget to avoid extra band-tail waves,
-/// floored at `2 * sms / group_x` logical CTAs per band.
+/// Caps each head band's resident K+V working set to half L2 (`l2_bytes / 2`) so wide heads (`D=256`,
+/// `1024 B/row`) stay L2-resident across causal bands (`[48, 40, 40]` on `2x8192x256`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fwd_causal_l2_band_params(
     target_sm: TargetSm,
@@ -5364,7 +5354,7 @@ pub(crate) fn fwd_causal_l2_band_params(
     packed_heads: u32,
     kv_splits: u32,
     part_ctas: u32,
-    group_x: u32,
+    _group_x: u32,
 ) -> Option<(u32, u32, u32)> {
     if kv_splits > 1 || part_ctas > 1 {
         return None;
@@ -5373,24 +5363,14 @@ pub(crate) fn fwd_causal_l2_band_params(
     if l2_bytes <= 0 {
         return None;
     }
-    let sms = NvidiaTargetFacts::for_sm(target_sm).ok()?.multiprocessors.max(1);
     let row_elems = if values_share_keys { head_cols } else { head_cols.saturating_add(value_cols) };
     let row_bytes = u64::from(row_elems).saturating_mul(u64::from(dtype.element_bits())) / 8;
     if row_bytes == 0 {
         return None;
     }
-    let w_step = (row_bytes / 256).clamp(1, 4);
-    let eff_l2_bytes = ((l2_bytes as u64)
-        .saturating_mul(w_step)
-        .saturating_mul(w_step)
-        .saturating_mul(w_step)
-        / 16)
-        .min((l2_bytes as u64).saturating_mul(2))
-        .max(row_bytes);
-    let max_kv_rows = (eff_l2_bytes / row_bytes).clamp(1, u64::from(u32::MAX)) as u32;
+    let max_kv_rows = ((l2_bytes as u64 / 2) / row_bytes).clamp(1, u64::from(u32::MAX)) as u32;
     let copies_per_kv = (gqa_ratio / packed_heads.max(1)).max(1);
-    let min_band_ctas = (2 * sms).div_ceil(group_x.max(1));
-    Some((max_kv_rows, copies_per_kv, min_band_ctas))
+    Some((max_kv_rows, copies_per_kv, 0))
 }
 
 pub(crate) use surface::CausalBandPartition;
@@ -14311,8 +14291,6 @@ pub(crate) mod tests {
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 64, 64, 4, false);
                 assert_eq!(k_pb2.threads_per_block, 384, "pair bwd st=2 must use 384t 3-WG warp specialization");
-                let k_pk64_fused = run_bwd6("Sm103a d128 pk64 fused 4wg st3 bwd", &mk6("rime_c6_bw_d128_pk64_fused", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 3), true, bshd_out_only), 32, 64, 4, true);
-                assert_eq!((k_pk64_fused.threads_per_block, k_pk64_fused.tmem_columns), (512, 512), "fused Tcgen05PairedKeys64 D=128 st=3 must use 512t 512 TMEM");
                 run_bwd6("Sm90a d128 RS dQ bwd", &mk6("rime_c6_h_d128_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
                 let dq_spec = mk6("rime_c6_bw_d128_dq", TargetSm::Sm103a, AttentionDirection::BackwardDq, (128, 64, 2), false, AttentionSurface { separate_dq: true, ..bshd_out_only });
                 let k_dq = emit_attention_ptx(&dq_spec).unwrap();

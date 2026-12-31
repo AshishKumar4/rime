@@ -114,7 +114,9 @@ pub(crate) fn hopper_epilogue_tma_box_expanded(
             return (atom, subtiles, one.saturating_mul(subtiles));
         }
         if max_fit >= 2 {
-            let bufs = (max_fit / 2) * 2;
+            // Cap double-buffered batches to 2 banks × 2 subtiles (`4` bufs, 32 KiB) so partial-fit
+            // tiles (e.g. `256x224` with 7 subtiles) double-buffer without filling ~99% of SMEM.
+            let bufs = ((max_fit / 2) * 2).min(4);
             return (atom, bufs, one.saturating_mul(bufs));
         }
     }
@@ -2376,11 +2378,11 @@ fn build_stage4_hopper_wgmma(
         }
     };
     if ordered_planes {
-        body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_sp;".into());
-        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        body.push("add.u64 %rd_plane_out, %rd_out, %rd_ep_off;".into());
+        body.push("mul.wide.u32 %rd_out_off, %r_M, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_out_ptr, %r_sp;".into());
+        body.push("mul.lo.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+        body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+        body.push("add.u64 %rd_plane_out, %rd_out, %rd_out_off;".into());
     }
     if matches!(req.output_dtype, GemmOutputDType::MxFp8) {
         let blocks_32 = eff_groups / 4;
@@ -2615,6 +2617,8 @@ fn build_stage4_hopper_wgmma(
             tmp_u32: "%r_st0",
             pred_align: "%p_col_ok",
             packed_b32: "%b_stm0",
+            off_u64: "%rd_ep_off",
+            ptr_u64: "%rd_ep_ptr",
         };
         for g in 0..eff_groups {
             if spec.epilogue_scales.has_tensor_scale() {
@@ -3865,11 +3869,11 @@ fn build_stage4_mma_sync(
         body.push("@%p_kdone bra L_NEXT_TILE;".into());
     }
     if ordered_planes {
-        body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_sp;".into());
-        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        body.push("add.u64 %rd_plane_out, %rd_out, %rd_ep_off;".into());
+        body.push("mul.wide.u32 %rd_out_off, %r_M, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_out_ptr, %r_sp;".into());
+        body.push("mul.lo.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+        body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+        body.push("add.u64 %rd_plane_out, %rd_out, %rd_out_off;".into());
     }
     let ep_out_ptr = if ordered_planes { "%rd_plane_out" } else { "%rd_out" };
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
@@ -3938,12 +3942,12 @@ fn build_stage4_mma_sync(
             ("%r_st0", "%r_st1", "%r_st2"),
             "DSR",
             |body, val, row, col, _tag| {
-                body.push(format!("mul.wide.u32 %rd_ep_off, {row}, %r_ldo;"));
-                body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col};"));
-                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
-                body.push(format!("red.global.add.f32 [%rd_ep_ptr], {val};"));
+                body.push(format!("mul.wide.u32 %rd_out_off, {row}, %r_ldo;"));
+                body.push(format!("cvt.u64.u32 %rd_out_ptr, {col};"));
+                body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+                body.push("add.u64 %rd_out_ptr, %rd_out, %rd_out_off;".into());
+                body.push(format!("red.global.add.f32 [%rd_out_ptr], {val};"));
             },
         );
     } else {
@@ -4085,6 +4089,8 @@ fn build_stage4_mma_sync(
                 tmp_u32: "%r_tmp",
                 pred_align: "%p_v",
                 packed_b32: "%b_qpair",
+                off_u64: "%rd_out_off",
+                ptr_u64: "%rd_out_ptr",
             };
             if smem_v4_ep {
                 let eb_shift = ep_elem_bytes.trailing_zeros();
@@ -4149,15 +4155,15 @@ fn build_stage4_mma_sync(
                     body.push(format!("@!%p_store bra L_EPV4_SK_{mi}_{p};"));
                     body.push(format!("mad.lo.u32 %r_off, %r_tmp, {ep_row_stride}, %r_dst;"));
                     body.push("add.u32 %r_off, %r_off, %r_st0;".into());
-                    body.push("mul.wide.u32 %rd_ep_off, %r_gcol, %r_ldo;".into());
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_cbase_tile;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {eb_shift};"));
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_st0;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push(format!("add.u64 %rd_ep_ptr, {ep_out_ptr}, %rd_ep_off;"));
+                    body.push("mul.wide.u32 %rd_out_off, %r_gcol, %r_ldo;".into());
+                    body.push("cvt.u64.u32 %rd_out_ptr, %r_cbase_tile;".into());
+                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                    body.push(format!("shl.b64 %rd_out_off, %rd_out_off, {eb_shift};"));
+                    body.push("cvt.u64.u32 %rd_out_ptr, %r_st0;".into());
+                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                    body.push(format!("add.u64 %rd_out_ptr, {ep_out_ptr}, %rd_out_off;"));
                     body.push("ld.shared.v4.b32 {%r_fb0, %r_fb1, %r_fb2, %r_fb3}, [%r_off];".into());
-                    body.push("st.global.v4.b32 [%rd_ep_ptr], {%r_fb0, %r_fb1, %r_fb2, %r_fb3};".into());
+                    body.push("st.global.v4.b32 [%rd_out_ptr], {%r_fb0, %r_fb1, %r_fb2, %r_fb3};".into());
                     body.push(format!("L_EPV4_SK_{mi}_{p}:"));
                 }
                 body.push("bar.warp.sync 0xffffffff;".into());
@@ -4206,14 +4212,23 @@ fn build_stage4_mma_sync(
                     )
                 };
                 if atomic_split {
-                    body.push(format!("mul.wide.u32 %rd_ep_off, {rreg}, %r_ldo;"));
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                    body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
-                    body.push(format!("red.global.add.f32 [%rd_ep_ptr], {out};"));
+                    body.push(format!("mul.wide.u32 %rd_out_off, {rreg}, %r_ldo;"));
+                    body.push("cvt.u64.u32 %rd_out_ptr, %r_gcol;".into());
+                    body.push("add.u64 %rd_out_off, %rd_out_off, %rd_out_ptr;".into());
+                    body.push("shl.b64 %rd_out_off, %rd_out_off, 2;".into());
+                    body.push("add.u64 %rd_out_ptr, %rd_out, %rd_out_off;".into());
+                    body.push(format!("red.global.add.f32 [%rd_out_ptr], {out};"));
                 } else {
-                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, ep_out_ptr, rreg, "%r_gcol", "%r_ldo");
+                    crate::codegen::gemm::epilogue::emit_epilogue_store_f32_to(
+                        &mut body,
+                        &out,
+                        req.output_dtype,
+                        ep_out_ptr,
+                        ("%rd_out_off", "%rd_out_ptr"),
+                        rreg,
+                        "%r_gcol",
+                        "%r_ldo",
+                    );
                 }
                 body.push(format!("{tag}:"));
             }
@@ -4355,7 +4370,7 @@ fn build_stage4_mma_sync(
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_a", "%rd_b", "%rd_b1", "%rd_sfa", "%rd_sfb", "%rd_bias",
                 "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_plane_out", "%rd_os", "%rd_smem",
-                "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_out_off", "%rd_out_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),

@@ -21937,6 +21937,49 @@ mod tests {
                 }
             }
         }
+
+        // 3. Sm86 (`72` SMs > `FULL_SCRATCH_CLUSTERS = 64`) persistent Split-K scratch coverage
+        //    regression witness: output/scratch addressing (`%rd_out_off`/`%rd_out_ptr`) must
+        //    never taint input-staging `cp.async` registers (`%rd_acp*` under `hoist_cp_async`
+        //    or `%rd_ep_ptr` under `emit_stage_rows`) on either Atomic (`only_reduces_into`) or
+        //    Ordered (`closed_static_noncommuting_producer`) persistent launches.
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        for &(label, m, n, k, b_kn, deterministic, tm, tn, tk, splits) in &[
+            ("sm86_atomic_hoisted_nk", 512u32, 512u32, 1024u32, false, false, 64u32, 64u32, 32u32, 4u32),
+            ("sm86_atomic_hoisted_kn", 512, 512, 1024, true, false, 64, 64, 32, 4),
+            ("sm86_atomic_stage_rows_unaligned_kn", 512, 514, 1024, true, false, 64, 64, 32, 4),
+            ("sm86_ordered_persistent", 256, 192, 128, false, true, 64, 32, 32, 4),
+        ] {
+            let spec = Stage4GemmSpec {
+                b_kn,
+                ..mk_spec(
+                    TargetSm::Sm86, m, n, k, GemmOutputDType::Bf16, GemmEpilogue::Plain,
+                    tm, tn, tk, splits,
+                )
+            };
+            let pair = emit_stage4_gemm_pair_for(spec, sm86, Hooks::default(), deterministic)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: expected SplitPair"));
+            let b_dims = if b_kn { [k as u64, n as u64, 1, 1, 1] } else { [n as u64, k as u64, 1, 1, 1] };
+            let ops = [
+                BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [m as u64, k as u64, 1, 1, 1] },
+                BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: b_dims },
+            ];
+            let rets = [BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
+            let sums_grid = pair.sums.formal_abi.eval_launch(TargetSm::Sm86, &ops, &[], &[], None).unwrap().grid();
+            assert!(
+                sums_grid[0] > 64,
+                "{label}: test must exceed FULL_SCRATCH_CLUSTERS=64 (got grid={sums_grid:?})"
+            );
+            crate::codegen::protocol::verify_launch_scratch_coverage(
+                &pair.sums.module.kernels[0], &pair.sums.formal_abi, TargetSm::Sm86, &ops, &[], &[],
+            )
+            .unwrap_or_else(|why| panic!("{label} sums scratch coverage failed: {why}"));
+            crate::codegen::protocol::verify_launch_scratch_coverage(
+                &pair.finish.module.kernels[0], &pair.finish.formal_abi, TargetSm::Sm86, &ops, &rets, &[],
+            )
+            .unwrap_or_else(|why| panic!("{label} finish scratch coverage failed: {why}"));
+        }
     }
 
     #[test]

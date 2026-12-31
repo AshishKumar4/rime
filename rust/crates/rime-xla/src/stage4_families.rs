@@ -2436,12 +2436,7 @@ fn build_family_plan(
                             }
                             Ok(best_p)
                         };
-                        let pair128_res = rank_bw_pair("rime_attn_pair_bwd_admit", surface, makes, 128, &[2, 1], 1)?;
-                        let pk64_fused_res = rank_bw_pair("rime_attn_pk64_fused_bwd_admit", surface, makes, 64, &[3, 2], 1)?;
-                        let pair_res = match (pair128_res, pk64_fused_res) {
-                            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
-                            (a, b) => a.or(b),
-                        };
+                        let pair_res = rank_bw_pair("rime_attn_pair_bwd_admit", surface, makes, 128, &[2, 1], 1)?;
                         let pk64_res = if needs_key_walk {
                             rank_bw_pair(
                                 "rime_attn_pk64_bwd_admit",
