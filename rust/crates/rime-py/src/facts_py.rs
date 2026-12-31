@@ -2512,10 +2512,11 @@ impl PyResidualCalibrator {
     }
 }
 
+type PairCellList = Vec<(String, String, f64, f64, u64)>;
+type FeatureCountList = Vec<(String, String, u64)>;
+
 impl PyResidualCalibrator {
-    fn pair_and_feature_lists(
-        &self,
-    ) -> (Vec<(String, String, f64, f64, u64)>, Vec<(String, String, u64)>) {
+    fn pair_and_feature_lists(&self) -> (PairCellList, FeatureCountList) {
         let pairs = self
             .inner
             .pair_cells_iter()

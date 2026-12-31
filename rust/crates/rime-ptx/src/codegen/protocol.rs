@@ -6523,9 +6523,10 @@ mod tests {
             let mut abi = FormalKernelAbi {
                 arg_specs: Vec::new(),
                 param_roles: vec![FormalParamRole::TmaOutput(0), FormalParamRole::DeviceRet(0)],
+                zeroed_ret_indices: if is_reduce { vec![0] } else { Vec::new() },
                 tma_expectations: vec![
                     crate::codegen::abi::derive_expected_tma_spec_with_dtype(
-                        0, 2, 16, 16, crate::codegen::tma::TmaDataType::F32, SwizzleMode::None,
+                        0, 2, 16, 16, crate::codegen::tma::TmaDataType::Float32, SwizzleMode::None,
                     )
                     .unwrap(),
                 ],
