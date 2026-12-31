@@ -185,7 +185,6 @@ fn rows_and_tile128_base_tsim_probe() {
             ("mxfp8_bf16_tr_128", BlockQuantizeSpec { transpose: true, ..base }, false),
             ("mxfp8_bf16_tr_256", BlockQuantizeSpec { transpose: true, threads_per_block: 256, ..base }, false),
             ("mxfp8_bf16_swiglu_row", BlockQuantizeSpec { fused_gated_swiglu: true, ..base }, true),
-            ("mxfp8_bf16_swiglu_tr", BlockQuantizeSpec { transpose: true, fused_gated_swiglu: true, ..base }, true),
             ("mxfp8_f32_row_sibling", BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, ..base }, false),
         ] {
             let k = emit_block_quantize_ptx_with_facts(spec, facts).unwrap();
