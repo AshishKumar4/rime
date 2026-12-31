@@ -1530,6 +1530,7 @@ fn try_fuse_batched_matmul(
                 output_dtype,
                 epilogue,
                 batch,
+                b_batch: 0,
                 m,
                 n,
                 k,
@@ -2376,7 +2377,7 @@ fn try_fuse_matmul_inner(
                         hooks, mode: fused_mode,
                     },
                     &target,
-                    false,
+                    GemmEpilogueScales::default(),
                 )
                 .ok()??;
                 Some(delta - unfused_extra_s)
@@ -3286,7 +3287,7 @@ fn score_existing_saved_seconds(
             hooks: fused.2, mode: fused.3,
         },
         &target,
-        opts.epilogue_scales.has_b_column_scales,
+        opts.epilogue_scales,
     )
     .ok()??;
     let saved = unfused_extra_s - delta_s;
@@ -3550,7 +3551,7 @@ fn quote_existing_gemm(
         target,
         opts.b_kn,
         hooks,
-        opts.epilogue_scales.has_b_column_scales,
+        opts.epilogue_scales,
         mode,
     )
     .ok()?
@@ -4585,6 +4586,7 @@ fn plan_gemm_launch_full(
                     first: opts.first,
                     scatter: opts.scatter,
                     shared_matrix: opts.shared_matrix,
+                    b_tiled_scales: false,
                 },
             )
             .ok()

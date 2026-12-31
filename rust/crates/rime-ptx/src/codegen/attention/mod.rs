@@ -4445,21 +4445,22 @@ fn key_tile_page_prefetch(
                 return u32::MAX;
             }
             // Blackwell provides 63 uniform registers (`UR0..UR62`) per warp. Each hoisted page keeps one
-            // `%r_kv_pg{i}` UR plus unrolled TMA SMEM-base URs per atom (capped at 4 since >=5 atoms roll),
+            // `%r_kv_pg{i}` UR and the address registers the TMA emitter keeps live,
             // alongside `live_regs`, CTA header/coord URs, and active bias/span/split uniform bases.
             const SM100_UNIFORM_REGS: u32 = 63;
             let k_bytes = spec.dtype.checked_tile_bytes(spec.head_cols()).unwrap_or(0);
-            let k_atoms = k_bytes
+            let k_atoms = crate::codegen::tma::tma_atom_registers(k_bytes
                 .checked_div(tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_cols()))
-                .unwrap_or(1)
-                .min(4);
+                .unwrap_or(1));
             let local_dv = spec.value_part();
             let v_swz = effective_local_swizzle(spec.dtype, local_dv, spec.swizzle);
             let v_bytes = spec.dtype.checked_tile_bytes(local_dv).unwrap_or(0);
             let v_atoms = if spec.values_share_keys() {
                 0
             } else {
-                v_bytes.checked_div(tma_atom_bytes(spec.dtype, v_swz, local_dv)).unwrap_or(1).min(4)
+                crate::codegen::tma::tma_atom_registers(
+                    v_bytes.checked_div(tma_atom_bytes(spec.dtype, v_swz, local_dv)).unwrap_or(1),
+                )
             };
             let per_page_urs = 1 + if shared_kv_loader { k_atoms + v_atoms } else { k_atoms.max(v_atoms) };
             let surface_urs = if spec.surface.bias.is_some() { 4 } else { 0 }

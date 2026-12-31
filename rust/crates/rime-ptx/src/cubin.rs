@@ -74,12 +74,39 @@ pub struct SassAudit {
     pub uses_tmem: bool,
     pub setmaxnreg_ops: u32,
     pub wgmma_ops: u32,
+    /// Hopper warpgroup MMA instructions (`HGMMA`, `QGMMA`, `IGMMA`, `BGMMA`, `GMMA`), excluding
+    /// synchronization instructions (`WARPGROUP.ARRIVE`, `WARPGROUP.DEPBAR`).
+    pub wgmma_mma_ops: u32,
+    /// `WARPGROUP.DEPBAR` wait instructions draining asynchronous warpgroup MMA groups.
+    pub warpgroup_depbars: u32,
+    /// `WARPGROUP.DEPBAR` instructions draining pending warpgroup MMA groups to zero (`0x0`).
+    pub warpgroup_depbar_zero: u32,
+    /// Zero-drain `WARPGROUP.DEPBAR` waits that drained a single pending warpgroup MMA instruction.
+    pub wgmma_single_drains: u32,
+    /// Longest consecutive run of single-MMA-to-zero-drain steps within one basic block.
+    pub max_serialized_wgmma_run: u32,
+    /// Uniform-register spills into general-purpose registers (`MOV.SPILL`).
+    pub uniform_spills: u32,
+    /// Uniform-register fills from general-purpose registers (`R2UR.FILL`).
+    pub uniform_fills: u32,
+    /// Non-fill GPR-to-uniform register transfers (`R2UR`, `R2UR.BROADCAST`, etc.).
+    pub r2ur_ops: u32,
     pub tcgen05_ops: u32,
 }
 
 impl SassAudit {
     pub const fn has_spills(&self) -> bool {
         self.local_loads > 0 || self.local_stores > 0
+    }
+
+    pub const fn has_uniform_spills(&self) -> bool {
+        self.uniform_spills > 0 || self.uniform_fills > 0
+    }
+
+    /// Returns true when any basic block contains at least two consecutive single-MMA-to-zero-drain
+    /// (`HGMMA/QGMMA -> WARPGROUP.DEPBAR 0x0`) steps instead of pipelined warpgroup MMA groups.
+    pub const fn is_wgmma_serialized(&self) -> bool {
+        self.max_serialized_wgmma_run >= 2
     }
 }
 
@@ -433,39 +460,207 @@ pub fn audit_sass(
     }
 
     let listing = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_sass_listing(&listing))
+    let info = inspect_cubin(cubin)?;
+    let entries = info.kernels.iter().filter(|k| k.is_kernel_entry).map(|k| k.name.as_str());
+    audit_sass_listing(&listing, entries)
 }
 
-/// Scans decoded SASS instruction text for spills and Hopper/Blackwell tensor ops.
+fn audit_sass_listing<'a>(
+    listing: &str,
+    entries: impl Iterator<Item = &'a str>,
+) -> Result<SassAudit, PtxError> {
+    let (audit, decoded) = scan_sass_listing(listing);
+    for entry in entries {
+        if !decoded.contains(entry) {
+            return Err(PtxError::MissingDisassembly(entry.to_owned()));
+        }
+    }
+    if decoded.is_empty() {
+        return Err(PtxError::MissingDisassembly("any executable section".into()));
+    }
+    Ok(audit)
+}
+
+enum SassLine<'a> {
+    Ignore,
+    Boundary,
+    Instruction(&'a str),
+}
+
+fn classify_sass_line(line: &str) -> SassLine<'_> {
+    let mut s = line.trim();
+    while let Some(rest) = s.strip_prefix("/*") {
+        let Some(end) = rest.find("*/") else {
+            return SassLine::Ignore;
+        };
+        s = rest[end + 2..].trim_start();
+    }
+    if let Some(idx) = s.find("//") {
+        s = s[..idx].trim_end();
+    }
+    if let Some(idx) = s.find("/*") {
+        s = s[..idx].trim_end();
+    }
+    let s = s
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if s.is_empty() {
+        SassLine::Ignore
+    } else if s.starts_with('.') || s.ends_with(':') {
+        SassLine::Boundary
+    } else {
+        SassLine::Instruction(s)
+    }
+}
+
+fn parse_sass_imm(tok: &str) -> Option<u32> {
+    let t = tok.trim().trim_matches(',');
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+/// Scans decoded SASS instruction text for local/uniform spills and Hopper/Blackwell tensor ops.
 pub fn parse_sass_listing(listing: &str) -> SassAudit {
+    scan_sass_listing(listing).0
+}
+
+fn scan_sass_listing(listing: &str) -> (SassAudit, std::collections::BTreeSet<&str>) {
+    let mut decoded = std::collections::BTreeSet::new();
+    let mut section = None;
     let mut audit = SassAudit {
         local_loads: 0,
         local_stores: 0,
         uses_tmem: false,
         setmaxnreg_ops: 0,
         wgmma_ops: 0,
+        wgmma_mma_ops: 0,
+        warpgroup_depbars: 0,
+        warpgroup_depbar_zero: 0,
+        wgmma_single_drains: 0,
+        max_serialized_wgmma_run: 0,
+        uniform_spills: 0,
+        uniform_fills: 0,
+        r2ur_ops: 0,
         tcgen05_ops: 0,
     };
+    let mut pending_wgmma: u32 = 0;
+    let mut serialized_run: u32 = 0;
     for line in listing.lines() {
-        let trimmed = line.trim();
-        // SASS instruction lines contain an opcode token (possibly preceded by `@P0` predicate).
-        for token in trimmed.split_whitespace() {
-            let op = token.trim_end_matches(';');
-            if op == "LDL" || op.starts_with("LDL.") {
-                audit.local_loads += 1;
-            } else if op == "STL" || op.starts_with("STL.") {
-                audit.local_stores += 1;
-            } else if op.starts_with("USETMAXREG") || op.starts_with("SETMAXREG") {
-                audit.setmaxnreg_ops += 1;
-            } else if op.starts_with("GMMA") || op.starts_with("HGMMA") || op.starts_with("QGMMA") || op.starts_with("WARPGROUP.") {
-                audit.wgmma_ops += 1;
-            } else if op.starts_with("UTC") || op.starts_with("LDTM") || op.starts_with("STTM") {
-                audit.tcgen05_ops += 1;
-                audit.uses_tmem = true;
+        let body = match classify_sass_line(line) {
+            SassLine::Ignore => continue,
+            SassLine::Boundary => {
+                let mut directive = line.split_whitespace();
+                if directive.next() == Some(".section") {
+                    section = directive.next()
+                        .and_then(|name| name.split(',').next())
+                        .and_then(|name| name.trim_matches('"').strip_prefix(".text."));
+                }
+                pending_wgmma = 0;
+                serialized_run = 0;
+                continue;
             }
+            SassLine::Instruction(body) => body,
+        };
+        let mut parts = body.split_whitespace();
+        let Some(mut op) = parts.next() else {
+            continue;
+        };
+        while op.starts_with('@') {
+            let Some(next) = parts.next() else {
+                op = "";
+                break;
+            };
+            op = next;
+        }
+        if op.is_empty() {
+            continue;
+        }
+        let base = op.split('.').next().unwrap_or(op);
+        // Real nvdisasm instructions carry a hexadecimal PC. Labels,
+        // section headers and diagnostic text cannot certify a kernel.
+        if let Some(name) = section
+            && let Some((addr, _)) = line.trim_start().strip_prefix("/*").and_then(|s| s.split_once("*/"))
+            && u64::from_str_radix(addr.trim(), 16).is_ok()
+            && base.starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            decoded.insert(name);
+        }
+        if matches!(
+            base,
+            "BRA"
+                | "BRX"
+                | "JMP"
+                | "JMX"
+                | "CALL"
+                | "RET"
+                | "EXIT"
+                | "BREAK"
+                | "BSSY"
+                | "BSYNC"
+                | "BAR"
+                | "WARPSYNC"
+                | "KILL"
+                | "TRAP"
+        ) {
+            pending_wgmma = 0;
+            serialized_run = 0;
+            continue;
+        }
+        if base == "LDL" {
+            audit.local_loads += 1;
+        } else if base == "STL" {
+            audit.local_stores += 1;
+        } else if matches!(base, "USETMAXREG" | "SETMAXREG") {
+            audit.setmaxnreg_ops += 1;
+        } else if matches!(base, "GMMA" | "HGMMA" | "QGMMA" | "IGMMA" | "BGMMA") {
+            audit.wgmma_mma_ops += 1;
+            audit.wgmma_ops += 1;
+            pending_wgmma = pending_wgmma.saturating_add(1);
+        } else if base == "WARPGROUP" {
+            audit.wgmma_ops += 1;
+            if op == "WARPGROUP.DEPBAR" || op.starts_with("WARPGROUP.DEPBAR.") {
+                audit.warpgroup_depbars += 1;
+                let imm = parts
+                    .flat_map(|tok| tok.split(','))
+                    .rfind(|t| !t.is_empty())
+                    .and_then(parse_sass_imm);
+                if imm == Some(0) {
+                    audit.warpgroup_depbar_zero += 1;
+                    if pending_wgmma == 1 {
+                        audit.wgmma_single_drains += 1;
+                        serialized_run = serialized_run.saturating_add(1);
+                        audit.max_serialized_wgmma_run =
+                            audit.max_serialized_wgmma_run.max(serialized_run);
+                    } else {
+                        serialized_run = 0;
+                    }
+                    pending_wgmma = 0;
+                } else {
+                    // A partial wait (`DEPBAR > 0`) cannot establish how many MMA instructions
+                    // sit in the remaining group(s): keep `pending_wgmma` as the issue count since
+                    // the last zero drain, and break any active single-drain serialization streak.
+                    serialized_run = 0;
+                }
+            }
+        } else if op == "MOV.SPILL" || op.starts_with("MOV.SPILL.") {
+            audit.uniform_spills += 1;
+        } else if op == "R2UR.FILL" || op.starts_with("R2UR.FILL.") {
+            audit.uniform_fills += 1;
+        } else if base == "R2UR" {
+            audit.r2ur_ops += 1;
+        } else if base.starts_with("UTC") || matches!(base, "LDTM" | "STTM") {
+            audit.tcgen05_ops += 1;
+            audit.uses_tmem = true;
         }
     }
-    audit
+    (audit, decoded)
 }
 
 fn slice_checked(bytes: &[u8], off: usize, len: usize) -> Result<&[u8], PtxError> {
@@ -706,13 +901,146 @@ mod tests {
     }
 
     #[test]
+    fn disassembly_must_cover_each_executable_entry() {
+        let entries = ["a", "b"];
+        let first = ".section .text.a,\"ax\",@progbits\n/*0000*/ EXIT ;\n.section .text.b,\"ax\",@progbits\nb:\n";
+        for listing in ["", "no disassembly", first] {
+            assert!(audit_sass_listing(listing, entries.into_iter()).is_err());
+        }
+        let both = format!("{first}/*0000*/ @P0 MOV.SPILL R3, UR4 ;\n/*0010*/ EXIT ;");
+        assert!(audit_sass_listing(&both, entries.into_iter()).unwrap().has_uniform_spills());
+    }
+
+    #[test]
     fn sass_parser_detects_spills_and_tensor_ops() {
         let sample = "/*0010*/ LDL.E R4, [R1+0x8] ;\n/*0020*/ STL.E [R1+0x10], R4 ;\n/*0030*/ UTCMMA.16816 R0 ;\n";
         let audit = parse_sass_listing(sample);
         assert_eq!(audit.local_loads, 1);
         assert_eq!(audit.local_stores, 1);
         assert!(audit.has_spills());
+        assert!(!audit.has_uniform_spills());
+        assert!(!audit.is_wgmma_serialized());
         assert!(audit.uses_tmem);
         assert_eq!(audit.tcgen05_ops, 1);
+    }
+
+    #[test]
+    fn sass_parser_detects_uniform_spills_and_ignores_comments_and_labels() {
+        let sample = "\
+            .section .text.MOV.SPILL,\"ax\",@progbits\n\
+            MOV.SPILL_entry:\n\
+            // MOV.SPILL R0, UR0 ;\n\
+            /* R2UR.FILL UR0, R0 ; */\n\
+            /*0d40*/ { MOV.SPILL R10, UR63 ; /* 0x0000003f000a7c02 */\n\
+            /*0d50*/   @P0 MOV.SPILL R11, UR62 ; }\n\
+            /*0ed0*/   @!UP0 R2UR.FILL UR63, R10 ; /* 0x000000000a3f72ca */\n\
+            /*0ee0*/   R2UR UR8, R4 ;\n\
+            /*0ef0*/   R2UR.BROADCAST UR9, R5 ;\n\
+            /*0f00*/   MOV R12, UR10 ;\n";
+        let audit = parse_sass_listing(sample);
+        assert_eq!(audit.uniform_spills, 2);
+        assert_eq!(audit.uniform_fills, 1);
+        assert_eq!(audit.r2ur_ops, 2);
+        assert!(audit.has_uniform_spills());
+        assert!(!audit.has_spills());
+    }
+
+    #[test]
+    fn sass_parser_distinguishes_pipelined_and_serialized_wgmma() {
+        let pipelined = "\
+            /*18e0*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ, !UPT ;\n\
+            /*1930*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*1980*/ WARPGROUP.ARRIVE ;\n\
+            /*19a0*/ WARPGROUP.DEPBAR.LE gsb0, 0x1 ; /* 0x00008000000079c5 */\n\
+            /*19c0*/ QGMMA.64x64x32.F32.E4M3.E4M3 R56, gdesc[UR8], RZ ;\n\
+            /*1a00*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let p = parse_sass_listing(pipelined);
+        assert_eq!(p.wgmma_mma_ops, 3);
+        assert_eq!(p.warpgroup_depbars, 2);
+        assert_eq!(p.warpgroup_depbar_zero, 1);
+        assert_eq!(p.wgmma_single_drains, 0);
+        assert_eq!(p.max_serialized_wgmma_run, 0);
+        assert_eq!(p.wgmma_ops, 6);
+        assert!(!p.is_wgmma_serialized());
+
+        // Pipelined pair followed by a redundant zero-drain must NOT false-positive.
+        let redundant_drain = "\
+            /*0010*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ ;\n\
+            /*0020*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*0030*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n\
+            /*0040*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let r = parse_sass_listing(redundant_drain);
+        assert_eq!(r.wgmma_mma_ops, 2);
+        assert_eq!(r.warpgroup_depbar_zero, 2);
+        assert_eq!(r.wgmma_single_drains, 0);
+        assert_eq!(r.max_serialized_wgmma_run, 0);
+        assert!(!r.is_wgmma_serialized());
+
+        // Partial wait (`DEPBAR 0x1`) after two pipelined MMAs must NOT clamp `pending_wgmma`
+        // down to 1 and falsely count the subsequent `DEPBAR 0x0` as a solitary drain, and must
+        // break any active single-drain streak.
+        let partial_wait = "\
+            /*0010*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ ;\n\
+            /*0020*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*0030*/ WARPGROUP.DEPBAR.LE gsb0, 0x1 ;\n\
+            /*0040*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n\
+            /*0050*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*0060*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let pw = parse_sass_listing(partial_wait);
+        assert_eq!(pw.wgmma_mma_ops, 3);
+        assert_eq!(pw.warpgroup_depbars, 3);
+        assert_eq!(pw.warpgroup_depbar_zero, 2);
+        assert_eq!(pw.wgmma_single_drains, 1);
+        assert_eq!(pw.max_serialized_wgmma_run, 1);
+        assert!(!pw.is_wgmma_serialized());
+
+        let partial_breaks_streak = "\
+            /*0010*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ ;\n\
+            /*0020*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n\
+            /*0030*/ WARPGROUP.DEPBAR.LE gsb0, 0x1 ;\n\
+            /*0040*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*0050*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let pbs = parse_sass_listing(partial_breaks_streak);
+        assert_eq!(pbs.wgmma_single_drains, 2);
+        assert_eq!(pbs.max_serialized_wgmma_run, 1);
+        assert!(!pbs.is_wgmma_serialized());
+
+        // Serialized run followed by a pipelined pair MUST still flag serialization,
+        // even when control-word comment lines sit between instructions.
+        let mixed = "\
+            /*18e0*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ, gsb0 ;\n\
+                     /* 0x000fe20008000000 */\n\
+            /*1930*/ WARPGROUP.DEPBAR.LE gsb0,0x0 ;\n\
+            /*1950*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24, gsb0 ;\n\
+            /*19a0*/ @P0 WARPGROUP.DEPBAR.LE gsb0, 0 ;\n\
+            /*19c0*/ HGMMA.64x64x16.F32.BF16 R56, gdesc[UR8], RZ ;\n\
+            /*1a00*/ HGMMA.64x64x16.F32.BF16 R56, gdesc[UR8], R56 ;\n\
+            /*1a40*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let m = parse_sass_listing(mixed);
+        assert_eq!(m.wgmma_mma_ops, 4);
+        assert_eq!(m.warpgroup_depbar_zero, 3);
+        assert_eq!(m.wgmma_single_drains, 2);
+        assert_eq!(m.max_serialized_wgmma_run, 2);
+        assert!(m.is_wgmma_serialized());
+
+        // Separate single-MMA blocks across control-flow / function boundaries reset the run.
+        let split_blocks = "\
+            func_a:\n\
+            /*0010*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ, gsb0 ;\n\
+            /*0020*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n\
+            /*0030*/ BRA .L_next ;\n\
+            .L_next:\n\
+            /*0040*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24, gsb0 ;\n\
+            /*0050*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n\
+            .section .text.func_b,\"ax\",@progbits\n\
+            func_b:\n\
+            /*0010*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ, gsb0 ;\n\
+            /*0020*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let sb = parse_sass_listing(split_blocks);
+        assert_eq!(sb.wgmma_mma_ops, 3);
+        assert_eq!(sb.warpgroup_depbar_zero, 3);
+        assert_eq!(sb.wgmma_single_drains, 3);
+        assert_eq!(sb.max_serialized_wgmma_run, 1);
+        assert!(!sb.is_wgmma_serialized());
     }
 }
