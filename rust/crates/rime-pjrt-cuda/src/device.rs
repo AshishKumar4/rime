@@ -949,15 +949,17 @@ impl Part {
             custom_calls: &mut custom_iter,
         };
         writer.add(&mut step, &compiled.steps, &mut values).map_err(failed)?;
-        let hosted = step.has_host_work();
+        let mut hosted = step.has_host_work();
         let writes = compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0));
-        let graph = if writes || hosted {
+        let graph = if writes || hosted || step.has_captured_externals() {
             let graph = if compiled.communicates() {
                 device.gpu.compile_among(&mut stream, step, exchange_all(peer, compiled.program.devices()))
             } else {
                 device.gpu.compile(&mut stream, step)
             };
-            Some(Mutex::new(graph.map_err(failed)?))
+            let graph = graph.map_err(failed)?;
+            hosted |= graph.waits_for_host();
+            Some(Mutex::new(graph))
         } else {
             None
         };
@@ -1269,6 +1271,13 @@ impl Writer<'_> {
                     let context = Arc::clone(&self.context);
                     let read_vals: Vec<Option<Value>> = operation.reads.iter().map(|&t| values[t]).collect();
                     let write_vals: Vec<Option<Value>> = operation.writes.iter().map(|&t| values[t]).collect();
+                    let all_fixed = read_vals
+                        .iter()
+                        .chain(&write_vals)
+                        .flatten()
+                        .try_fold(true, |ok, &v| Ok::<_, RuntimeError>(ok && step.is_fixed(v)?))?;
+                    let can_capture =
+                        !call.has_side_effect && instance.command_buffer_compatible() && all_fixed;
                     let callback: rime_runtime::ExternalCall = Arc::new(move |ctx| {
                         let scratch = CudaScratch {
                             context: Arc::clone(&context),
@@ -1284,8 +1293,8 @@ impl Writer<'_> {
                         };
                         #[allow(unsafe_code)]
                         // SAFETY: `ctx.stream` belongs to `ctx.device`, and `ctx.inputs`/`ctx.outputs`
-                        // are bound live device addresses from `Graph::rebind` matching declared shapes
-                        // and `call.aliases`.
+                        // are bound live device addresses from `Graph::rebind` (or fixed workspace
+                        // addresses during stream capture) matching declared shapes and `call.aliases`.
                         unsafe {
                             instance.execute_gpu(
                                 rime_pjrt::ffi::GpuCall {
@@ -1304,7 +1313,11 @@ impl Writer<'_> {
                             message: err.message,
                         })
                     });
-                    step.external_call(&read_vals, &write_vals, &call.aliases, callback)?;
+                    if can_capture {
+                        step.captured_external_call(&read_vals, &write_vals, &call.aliases, callback)?;
+                    } else {
+                        step.external_call(&read_vals, &write_vals, &call.aliases, callback)?;
+                    }
                 }
                 // A program for a device has none that is computed so.
                 Action::Define(_) => {}
@@ -3161,21 +3174,24 @@ mod tests {
             assert!(!gpu_ext.is_null() && (*gpu_ext).handles_traits && (*gpu_ext).handles_record);
             gpu_ext
         };
-        let register_ffi = |name: &str, exec: *mut c_void| {
+        let register_ffi_opts = |name: &str, prep: *mut c_void, exec: *mut c_void, traits: u32| {
             let mut reg = GpuRegArgs {
                 struct_size: size_of::<GpuRegArgs>(),
                 name: name.as_ptr().cast(),
                 name_size: name.len(),
                 api_version: 1,
                 inst: std::ptr::null_mut(),
-                prep: std::ptr::null_mut(),
+                prep,
                 init: std::ptr::null_mut(),
                 exec,
-                traits: 0,
+                traits,
                 rec: std::ptr::null_mut(),
             };
             // SAFETY: `gpu_ext` is the static PJRT GPU extension table returned by `GetPjrtApi`.
             assert!(unsafe { (*gpu_ext).custom_call.unwrap()(&raw mut reg) }.is_null());
+        };
+        let register_ffi = |name: &str, exec: *mut c_void| {
+            register_ffi_opts(name, std::ptr::null_mut(), exec, 0);
         };
         register_ffi("rime_cuda_test_scratch_copy", gpu_scratch_copy as *mut c_void);
 
@@ -3289,38 +3305,44 @@ mod tests {
         let cuda = Cuda::open().expect("open cuda");
         let dev = cuda.device(0).expect("device 0");
         let mut stream = dev.gpu.stream().unwrap();
-        let mut step = Step::new().serial_compute();
-        let mut values: Vec<Option<Value>> = vec![None; compiled.tensors.len()];
-        let bytes = |t: usize| compiled.tensors[t].shape.bytes() as u64;
-        for &t in compiled.inputs.iter().chain(&compiled.outputs) {
-            if bytes(t) > 0 && values[t].is_none() {
-                values[t] = Some(step.argument(BufferDType::U8, &[bytes(t)]).unwrap());
-            }
-        }
-        let mut inside = vec![false; compiled.tensors.len()];
-        for_each(&steps, &mut |s| {
-            if let Action::Loop { own, .. } = &s.action {
-                for &slot in own { inside[slot] = true; }
-            }
-        });
-        for (t, value) in values.iter_mut().enumerate().filter(|(t, _)| bytes(*t) > 0) {
-            if value.is_none() && !inside[t] && compiled.tensors[t].within.is_none() {
-                *value = Some(step.workspace(BufferDType::U8, &[bytes(t)]).unwrap());
-            }
-        }
-        let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(compiled, true).unwrap();
-        let mut custom_iter = ffi.steps().iter();
         let joined = HashMap::new();
-        let mut writer = Writer {
-            kernel: &|_| unreachable!("selector launch replaced with Copy"),
-            context: Arc::clone(dev.gpu.context()),
-            own: 0,
-            joined: &joined,
-            tensors: &compiled.tensors,
-            custom_calls: &mut custom_iter,
+        let build_test_step = |compiled: &Compiled, steps: &[Operation]| -> Step {
+            let mut step = Step::new().serial_compute();
+            let mut values: Vec<Option<Value>> = vec![None; compiled.tensors.len()];
+            let bytes = |t: usize| compiled.tensors[t].shape.bytes() as u64;
+            for &t in compiled.inputs.iter().chain(&compiled.outputs) {
+                if bytes(t) > 0 && values[t].is_none() {
+                    values[t] = Some(step.argument(BufferDType::U8, &[bytes(t)]).unwrap());
+                }
+            }
+            let mut inside = vec![false; compiled.tensors.len()];
+            for_each(steps, &mut |s| {
+                if let Action::Loop { own, .. } = &s.action {
+                    for &slot in own {
+                        inside[slot] = true;
+                    }
+                }
+            });
+            for (t, value) in values.iter_mut().enumerate().filter(|(t, _)| bytes(*t) > 0) {
+                if value.is_none() && !inside[t] && compiled.tensors[t].within.is_none() {
+                    *value = Some(step.workspace(BufferDType::U8, &[bytes(t)]).unwrap());
+                }
+            }
+            let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(compiled, true).unwrap();
+            let mut custom_iter = ffi.steps().iter();
+            let mut writer = Writer {
+                kernel: &|_| unreachable!("test fixture replaces PTX launches with Copy"),
+                context: Arc::clone(dev.gpu.context()),
+                own: 0,
+                joined: &joined,
+                tensors: &compiled.tensors,
+                custom_calls: &mut custom_iter,
+            };
+            writer.add(&mut step, steps, &mut values).unwrap();
+            assert_eq!(writer.custom_calls.len(), 0, "every FFI instance must be bound");
+            step
         };
-        writer.add(&mut step, &steps, &mut values).unwrap();
-        assert_eq!(writer.custom_calls.len(), 0, "both arm FFI instances must be bound");
+        let step = build_test_step(compiled, &steps);
         let mut graph = dev.gpu.compile(&mut stream, step).unwrap();
         let x_t = dev.gpu.from_host(&mut stream, BufferDType::U8, &[4], &0u32.to_le_bytes()).unwrap();
         let out_t = dev.gpu.zeros(&mut stream, BufferDType::U8, &[4]).unwrap();
@@ -3338,6 +3360,182 @@ mod tests {
                 want_counts
             );
         }
+
+        // `COMMAND_BUFFER_COMPATIBLE` GPU FFI v4 custom calls on fixed/workspace buffers capture
+        // directly into a monolithic `CUgraphExec` child graph (including inside `stablehlo.if`),
+        // running once at compile/capture and zero times on host per replay, while side-effectful,
+        // non-compatible, prepare-staged, and argument-bound calls stay host-dispatched (`Piece::External`).
+        static CAP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static NOOP_PREP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn gpu_captured_copy(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: `frame`, `f.api`, `f.args.ptrs[0]`, and `f.rets.ptrs[0]` are valid XLA FFI structs.
+            unsafe {
+                let f = &*frame;
+                let api = &*f.api;
+                let mut sa = StreamArgs {
+                    struct_size: size_of::<StreamArgs>(),
+                    ext: std::ptr::null_mut(),
+                    ctx: f.ctx,
+                    stream: std::ptr::null_mut(),
+                };
+                assert!(api.stream_get.unwrap()(&raw mut sa).is_null() && !sa.stream.is_null());
+                let src = &*(*f.args.ptrs).cast::<FfiBuf>();
+                let dst = &*(*f.rets.ptrs).cast::<FfiBuf>();
+                let stream = sa.stream as sys::CUstream;
+                assert_eq!(
+                    sys::cuMemcpyDtoDAsync_v2(dst.data as u64, src.data as u64, 16, stream),
+                    sys::cudaError_enum_CUDA_SUCCESS
+                );
+            }
+            CAP_CALLS.fetch_add(1, Ordering::AcqRel);
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn gpu_noop_prepare(_frame: *mut CallFrame) -> *mut c_void {
+            NOOP_PREP_CALLS.fetch_add(1, Ordering::AcqRel);
+            std::ptr::null_mut()
+        }
+        let cb_trait = rime_pjrt::ffi::COMMAND_BUFFER_COMPATIBLE;
+        register_ffi_opts("rime_cuda_test_cap_copy", std::ptr::null_mut(), gpu_captured_copy as *mut c_void, cb_trait);
+        register_ffi_opts("rime_cuda_test_uncap_copy", std::ptr::null_mut(), gpu_captured_copy as *mut c_void, 0);
+        register_ffi_opts(
+            "rime_cuda_test_prep_copy",
+            gpu_noop_prepare as *mut c_void,
+            gpu_captured_copy as *mut c_void,
+            cb_trait,
+        );
+
+        let ws_cap_mlir = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+          ^bb0(%x: tensor<4xf32>):
+            %t0 = "stablehlo.add"(%x, %x) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+            %t1 = "stablehlo.custom_call"(%t0) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+            %out = "stablehlo.add"(%t1, %t1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+            "func.return"(%out) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let before = CAP_CALLS.load(Ordering::Acquire);
+        let prog_cap = client.compile(ws_cap_mlir, &[]).expect("compile monolithic captured FFI with offline placement");
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before + 1, "captured FFI must execute once at graph capture");
+        let (_, done_c1) = prog_cap.execute(&[&x], &[], &[]).unwrap().remove(0);
+        done_c1.wait().unwrap();
+        let (_, done_c2) = prog_cap.execute(&[&x], &[], &[]).unwrap().remove(0);
+        done_c2.wait().unwrap();
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before + 1, "captured FFI must not re-enter host across replays");
+
+        // Verify fresh-input data propagation through the captured FFI child graph on the stand-in driver
+        // by replacing the two PTX `add` launches around the real `Action::CustomCall` with `Action::Copy`.
+        let cap_compiled = prog_cap.compiled();
+        let mut cap_steps = cap_compiled.steps.clone();
+        let mut replaced_launches = 0usize;
+        for s in &mut cap_steps {
+            if matches!(s.action, Action::Launch(_)) {
+                s.action = Action::Copy;
+                s.reads.truncate(1);
+                replaced_launches += 1;
+            }
+        }
+        assert_eq!(replaced_launches, 2, "expected surrounding add launches around workspace custom call");
+        let cap_step = build_test_step(cap_compiled, &cap_steps);
+        assert!(!cap_step.has_host_work(), "captured FFI step must have zero host work");
+        assert!(cap_step.has_captured_externals(), "captured FFI step must record captured external");
+        let before_replay = CAP_CALLS.load(Ordering::Acquire);
+        let mut cap_graph = dev.gpu.compile(&mut stream, cap_step).unwrap();
+        assert!(!cap_graph.waits_for_host(), "captured FFI graph must stay Control::Device");
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_replay + 1);
+        let cap_out = dev.gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+        for trial in [[1.0f32, -2.5, 3.25, 8.0], [9.5f32, 0.25, -4.0, 16.0]] {
+            let in_bytes: Vec<u8> = trial.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let cap_in = dev.gpu.from_host(&mut stream, BufferDType::U8, &[16], &in_bytes).unwrap();
+            stream.replay_with(&mut cap_graph, &[&cap_in, &cap_out], None).unwrap();
+            stream.synchronize().unwrap();
+            let got: Vec<u8> = cap_out.to_host(&mut stream).unwrap();
+            assert_eq!(got, in_bytes, "captured child graph must replay fresh workspace bytes");
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_replay + 1);
+        }
+
+        // Captured FFI inside a `stablehlo.if` arm compiles with offline placement and captures once.
+        let if_cap_mlir = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<i1>, tensor<4xf32>) -> tensor<4xf32>}> ({
+          ^bb0(%p: tensor<i1>, %x: tensor<4xf32>):
+            %t0 = "stablehlo.add"(%x, %x) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+            %r = "stablehlo.if"(%p) ({
+              %c = "stablehlo.custom_call"(%t0) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
+            }, {
+              %n = "stablehlo.negate"(%t0) : (tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%n) : (tensor<4xf32>) -> ()
+            }) : (tensor<i1>) -> tensor<4xf32>
+            %out = "stablehlo.add"(%r, %r) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+            "func.return"(%out) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let before_if = CAP_CALLS.load(Ordering::Acquire);
+        let prog_if = client.compile(if_cap_mlir, &[]).expect("compile captured FFI inside stablehlo.if");
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_if + 1);
+        let pred_buf = client.buffer(0, Space::Device, Shape { element: Element::Pred, dims: vec![] }, &[1u8]).unwrap();
+        let (_, done_if) = prog_if.execute(&[&pred_buf, &x], &[], &[]).unwrap().remove(0);
+        done_if.wait().unwrap();
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_if + 1);
+
+        // Negative guards: side-effectful, non-compatible, prepare-staged, and direct-argument calls
+        // must remain host-dispatched (`calls == 0` at compile, `+1` on execute).
+        let neg_cases: [(&str, &[u8]); 4] = [
+            (
+                "has_side_effect",
+                br#""builtin.module"() ({
+                  "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+                  ^bb0(%x: tensor<4xf32>):
+                    %t0 = "stablehlo.add"(%x, %x) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    %t1 = "stablehlo.custom_call"(%t0) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = true}> : (tensor<4xf32>) -> tensor<4xf32>
+                    %out = "stablehlo.add"(%t1, %t1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    "func.return"(%out) : (tensor<4xf32>) -> ()
+                  }) : () -> ()
+                }) : () -> ()"#,
+            ),
+            (
+                "missing_trait",
+                br#""builtin.module"() ({
+                  "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+                  ^bb0(%x: tensor<4xf32>):
+                    %t0 = "stablehlo.add"(%x, %x) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    %t1 = "stablehlo.custom_call"(%t0) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_uncap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+                    %out = "stablehlo.add"(%t1, %t1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    "func.return"(%out) : (tensor<4xf32>) -> ()
+                  }) : () -> ()
+                }) : () -> ()"#,
+            ),
+            (
+                "prepare_stage",
+                br#""builtin.module"() ({
+                  "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+                  ^bb0(%x: tensor<4xf32>):
+                    %t0 = "stablehlo.add"(%x, %x) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    %t1 = "stablehlo.custom_call"(%t0) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_prep_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+                    %out = "stablehlo.add"(%t1, %t1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    "func.return"(%out) : (tensor<4xf32>) -> ()
+                  }) : () -> ()
+                }) : () -> ()"#,
+            ),
+            (
+                "direct_argument",
+                br#""builtin.module"() ({
+                  "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+                  ^bb0(%x: tensor<4xf32>):
+                    %out = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+                    "func.return"(%out) : (tensor<4xf32>) -> ()
+                  }) : () -> ()
+                }) : () -> ()"#,
+            ),
+        ];
+        for (label, mlir_src) in neg_cases {
+            let c0 = CAP_CALLS.load(Ordering::Acquire);
+            let p = client.compile(mlir_src, &[]).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "{label} must not stream-capture at compile");
+            let (_, done_n) = p.execute(&[&x], &[], &[]).unwrap().remove(0);
+            done_n.wait().unwrap();
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "{label} must invoke handler on host per replay");
+        }
+        assert_eq!(NOOP_PREP_CALLS.load(Ordering::Acquire), 1, "prepare_stage case must invoke prepare handler");
     }
 
     #[test]

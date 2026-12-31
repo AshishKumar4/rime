@@ -1345,7 +1345,7 @@ impl Graph {
             }
             self.waits_for_host = prepared.resolve_controls() == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
-            if prepared.frame.has_host_work() { return Ok(()); }
+            if needs_cut_sync(&prepared.frame) { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => {
@@ -1441,7 +1441,7 @@ impl Graph {
         let mut slots = Vec::new();
         if built.is_ok() {
             cuts.extend_from_slice(BUILT);
-            if let State::Unbuilt(plan) = &graph.state && plan.frame.has_host_work() {
+            if let State::Unbuilt(plan) = &graph.state && needs_cut_sync(&plan.frame) {
                 loop_slots(&plan.frame, &mut slots);
                 cuts.extend(slots.iter().map(|&slot| u8::from(plan.control[slot] == Control::Host)));
             }
@@ -1454,7 +1454,10 @@ impl Graph {
             }
             if let State::Unbuilt(plan) = &mut graph.state {
                 for (&slot, &host) in slots.iter().zip(&other[BUILT.len()..]) {
-                    if host != 0 { plan.control[slot] = Control::Host; }
+                    if host != 0 {
+                        plan.control[slot] = Control::Host;
+                        graph.waits_for_host = true;
+                    }
                 }
             }
         }
@@ -3034,6 +3037,14 @@ enum Control {
     Device,
     Written,
     Host,
+}
+
+/// Whether `frame` must defer eager build and synchronize `Control::Host` cuts across SPMD ranks
+/// (explicit host work, or captured external calls inside loops/conditionals that may capture a host node).
+fn needs_cut_sync(frame: &Frame) -> bool {
+    frame.has_host_work()
+        || (frame.has_captured_externals()
+            && frame.nodes.iter().any(|n| matches!(n.action, Action::Loop { .. } | Action::Conditional { .. })))
 }
 
 /// Visit each capture once in execution order. The strongest constraint in a body also applies

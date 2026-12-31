@@ -385,6 +385,18 @@ impl Step {
         self.frames.iter().any(Frame::has_host_work)
     }
 
+    /// Whether this step contains any stream-captured external call (`captured_external_call`).
+    pub fn has_captured_externals(&self) -> bool {
+        self.frames.iter().any(Frame::has_captured_externals)
+    }
+
+    /// Whether `value` resolves to fixed device/workspace storage (not a per-replay caller
+    /// `Argument`), matching [`Self::captured_external_call`]'s buffer contract.
+    pub fn is_fixed(&self, value: Value) -> Result<bool, RuntimeError> {
+        let (_, slots) = self.operands(&[value])?;
+        Ok(!self.is_argument(slots[0]))
+    }
+
     pub fn new() -> Self {
         Self {
             slots: Vec::new(),
@@ -664,7 +676,7 @@ impl Step {
                 .iter()
                 .chain(&write_slots)
                 .flatten()
-                .any(|&slot| Slot::argument_root(&self.slots, slot).is_some())
+                .any(|&slot| self.is_argument(slot))
         {
             return Err(RuntimeError::Buffers(
                 "captured external calls require fixed tensor or workspace buffers, not arguments".into(),
@@ -1475,7 +1487,7 @@ impl Step {
                     | Action::Fill { .. }
                     | Action::Copy { .. }
                     | Action::Send { among: None, .. }
-                    | Action::External { capture: true, .. }
+                    | Action::External { .. }
             )
         {
             accesses.push(write(self.compute()));
