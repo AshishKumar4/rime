@@ -2090,10 +2090,7 @@ def foldSumU64 (ops : ValueOps UInt64) (xs : List UInt64) : UInt64 :=
 /-- Fold a list of `UInt64` values matching `rowReduce ops isMax (fun j => xs.getD j ops.zero) xs.length 0`. -/
 def foldRowReduceU64 (ops : ValueOps UInt64) (isMax : Bool) (xs : List UInt64) : UInt64 :=
   if isMax then
-    match xs.length with
-    | 0 => ops.zero
-    | n + 1 =>
-      (List.range n).foldl (fun acc j => ops.binary .max acc (xs.getD (j + 1) ops.zero)) (xs.getD 0 ops.zero)
+    maxRange ops (fun j => xs.getD j ops.zero) xs.length
   else
     foldSumU64 ops xs
 
@@ -2304,6 +2301,14 @@ private theorem sumRange_congr_u64 (ops : ValueOps UInt64) {f g : Nat → UInt64
   | zero => rfl
   | succ n ih =>
     simp only [sumRange]
+    rw [ih (fun j hj => h j (Nat.lt_succ_of_lt hj)), h n (Nat.lt_succ_self n)]
+
+private theorem maxRange_congr_u64 (ops : ValueOps UInt64) {f g : Nat → UInt64} {n : Nat}
+    (h : ∀ j < n, f j = g j) : maxRange ops f n = maxRange ops g n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [maxRange]
     rw [ih (fun j hj => h j (Nat.lt_succ_of_lt hj)), h n (Nat.lt_succ_self n)]
 
 private theorem nodup_map_on {α β : Type} {f : α → β} {l : List α} (hnd : l.Nodup)
@@ -2550,7 +2555,7 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
-  rw [ite_eq_left_iff.mpr fun h => absurd hex h]
+  simp only [hex, ↓reduceIte]
   simp only [ctaCompute, tp, lowerElementwiseToTiled]
   have hbij := (gridRemap_bijective remap (ceilDiv rows tileM) (ceilDiv cols tileN) 1).2
     (r / tileM) (c / tileN) 0 hlx hly Nat.zero_lt_one
@@ -2719,26 +2724,7 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
     rw [hdone]
     change foldRowReduceU64 ops true ws = _
     simp only [tp, lowerRowReduceToTiled, ctaCompute, foldRowReduceU64, rowReduce, ↓reduceIte, hws_len]
-    cases hcols : cols with
-    | zero => rfl
-    | succ n =>
-      have h0 : ws.getD 0 ops.zero = projectWordMem layout initG srcBuf (r * (n + 1) + 0) := by
-        simpa [ravel2, hcols] using hws_get 0 (by omega)
-      rw [h0]
-      have hfold : ∀ (l : List Nat) (acc : UInt64), (∀ j ∈ l, j < n) →
-          l.foldl (fun a j => ops.binary .max a (ws.getD (j + 1) ops.zero)) acc =
-          l.foldl (fun a j => ops.binary .max a (projectWordMem layout initG srcBuf (r * (n + 1) + (j + 1)))) acc := by
-        intro l
-        induction l with
-        | nil => intro _ _; rfl
-        | cons x xs ih =>
-          intro acc hlt
-          simp only [List.foldl_cons]
-          have hx := hws_get (x + 1) (by have := hlt x (by simp); omega)
-          simp only [ravel2, hcols] at hx
-          rw [hx]
-          exact ih _ (fun y hy => hlt y (List.mem_cons_of_mem x hy))
-      exact hfold (List.range n) _ (fun j hj => List.mem_range.mp hj)
+    exact maxRange_congr_u64 ops fun j hj => by simpa [ravel2] using hws_get j hj
 
 set_option maxHeartbeats 800000 in
 /-- **Layer 2 Witness 3 — 2D RMSNorm (`lowerRmsNorm_refines_ptx`)**:
@@ -3018,6 +3004,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         (ops.unary .rsqrt (ops.binary .add (ops.binary .div
           (sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)) eps)) = _
       rw [hsum, hxc]
+      rfl
     | some wb =>
       let t : LoweredTask :=
         { reads := elemAddr layout wb c :: rowReads
@@ -3054,6 +3041,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
           (sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)) eps)))
         (readU64 initG (elemAddr layout wb c)) = _
       rw [hsum, hxc, hwc]
+      rfl
   · -- `b = ib` for `invView = some ib`
     simp only [hbo, ↓reduceIte] at hidx
     cases hib : invView with
@@ -3064,7 +3052,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       simp only [tp, lowerRmsNormToTiled, hib, List.mem_cons, List.not_mem_nil, or_false] at hb
       rcases hb with h1 | h2
       · exact absurd h1 hbo
-      · subst b have hr : idx < rows := hidx
+      · subst b
+        have hr : idx < rows := hidx
         have hlx : idx / tileM < ceilDiv rows tileM := div_lt_ceilDiv' hr htm
         have hrm := Nat.div_add_mod idx tileM; have hrm' := Nat.mod_lt idx htm
         have hown : ctaOwns tp.op (idx / tileM, 0, 0) ib idx := by
@@ -3107,6 +3096,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         change ops.unary .rsqrt (ops.binary .add (ops.binary .div
           (sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)) eps) = _
         rw [hsum]
+        rfl
 
 set_option maxHeartbeats 800000 in
 /-- **Layer 2 Witness 4 — Tiled-K 2D GEMM (`lowerGemm_refines_ptx`)**:
@@ -3239,7 +3229,7 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
-  rw [ite_eq_left_iff.mpr fun h => absurd hex h]
+  simp only [hex, ↓reduceIte]
   simp only [ctaCompute, tp, lowerGemmToTiled]
   have hbij := (gridRemap_bijective remap (ceilDiv m tileM) (ceilDiv n tileN) 1).2
     (r / tileM) (c / tileN) 0 hlx hly Nat.zero_lt_one
