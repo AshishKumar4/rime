@@ -219,7 +219,8 @@ impl Products {
         regs.push(PtxRegDecl::named(PtxType::U32, &[
             "%r_mrow", "%r_mpanel", "%r_da_base", "%r_db_base", "%r_da", "%r_db",
         ]));
-        regs.push(PtxRegDecl::named(PtxType::U64, &["%rd_da", "%rd_db"]));
+        // Descriptor and TMEM operands have bit types in the tensor instruction ABI.
+        regs.push(PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]));
         let widths: BTreeSet<_> = self.by_op.values()
             .filter(|p| matches!(p.atom.kind, MmaAtomKind::Wgmma))
             .map(|p| p.atom.n).collect();
@@ -230,7 +231,8 @@ impl Products {
             regs.push(PtxRegDecl::bank(PtxType::F32, format!("%f_wg{n}_"), n / 2));
         }
         if self.uses_tcgen {
-            regs.push(PtxRegDecl::named(PtxType::U32, &["%r_tcbar", "%r_tcpar", "%r_tcd", "%r_idesc"]));
+            regs.push(PtxRegDecl::named(PtxType::U32, &["%r_tcbar", "%r_tcpar"]));
+            regs.push(PtxRegDecl::named(PtxType::B32, &["%r_tcd", "%r_idesc"]));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_mma", "%p_acc"]));
         }
     }
