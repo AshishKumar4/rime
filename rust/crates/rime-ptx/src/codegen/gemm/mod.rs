@@ -22569,6 +22569,329 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn blackwell_tcgen05_dbuf_drain_and_swiglu_single_wait_exact() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::inst::{PtxInst, PtxStmt};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
+        };
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let r_bf16 = |v: f32| bf16_to_f32(f32_to_bf16(v));
+        let has_overlapped_tmem_ld = |stmts: &[PtxStmt]| {
+            let mut in_flight = 0usize;
+            let mut max_in_flight = 0usize;
+            for stmt in stmts {
+                match stmt {
+                    PtxStmt::Op { inst: PtxInst::Tcgen05Ld { .. }, .. } => {
+                        in_flight += 1;
+                        max_in_flight = max_in_flight.max(in_flight);
+                    }
+                    PtxStmt::Op { inst: PtxInst::Tcgen05Wait { store: false }, .. } => {
+                        in_flight = 0;
+                    }
+                    _ => {}
+                }
+            }
+            max_in_flight
+        };
+
+        let distinct_tmem_ld_targets = |stmts: &[PtxStmt]| {
+            let mut bases = std::collections::BTreeSet::new();
+            for stmt in stmts {
+                if let PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } = stmt
+                    && let Some(first) = dst.first()
+                {
+                    bases.insert(first.clone());
+                }
+            }
+            bases.len()
+        };
+
+        // 1. Dense BF16 2-bank double-buffered TMA epilogue across `n_chunks == 2` (`2x64` at
+        //    N=128 with 5 stages -> 1 CTA/SM `ep_inc_regs = 232`), odd (`3x64` at N=192), and even
+        //    (`4x64` at N=256) chunk counts.
+        for &(m, n, tn, st) in &[(128usize, 128usize, 128u32, 5u32), (128, 192, 192, 2), (130, 256, 256, 2)] {
+            let k = 64usize;
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    groups: 1,
+                    accumulate: false,
+                    tiled_scales: false,
+                    persistent: true,
+                    uses_pdl: false,
+                    uses_clc: false,
+                    accurate: false,
+                    requested_tile_m: 128,
+                    requested_tile_n: tn,
+                    requested_tile_k: 64,
+                    requested_stages: st,
+                    requested_splits: 1,
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let kern = emit_stage4_gemm_ptx_hooked(spec, b300, Hooks::default()).unwrap();
+            let k_stmts = kern.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                distinct_tmem_ld_targets(&k_stmts) >= 4,
+                "dbuf dense (tn={tn}) must load two 64-col banks (4 distinct x32 targets)",
+            );
+            if tn == 128 {
+                assert!(
+                    has_overlapped_tmem_ld(&k_stmts) >= 4,
+                    "n_chunks == 2 must issue both 64-col banks before a single wait::ld",
+                );
+            }
+            let GridDimRule::Fixed(gx) = kern.formal_abi.grid_rules[0] else { panic!("fixed grid") };
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| r_bf16((((i * 5 + 3) % 9) as f32 - 4.0) * 0.125))
+                .collect();
+            let b: Vec<f32> = (0..n * k)
+                .map(|i| r_bf16((((i * 7 + 1) % 9) as f32 - 4.0) * 0.125))
+                .collect();
+            let mut params = vec![
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ];
+            for exp in &kern.formal_abi.tma_expectations {
+                let idx = usize::from(exp.param_index);
+                let name = kern.module.kernels[0].params[idx].name.as_str();
+                if name == "tmap_a" {
+                    params.push(("tmap_a", tma_in_bound(&kern, idx, 0, m as u32, k as u32, 2)));
+                } else if name == "tmap_b" {
+                    params.push(("tmap_b", tma_in_bound(&kern, idx, 1, n as u32, k as u32, 2)));
+                }
+            }
+            params.push(out_bound(&kern, 2, m as u32, n as u32, 2));
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [gx, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0x55u8; m * n * 2]],
+            );
+            let got = read_bf16s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let dot: f32 = (0..k).map(|kk| a[r * k + kk] * b[c * k + kk]).sum();
+                    let want = r_bf16(dot);
+                    assert!(got[r * n + c] == want, "dbuf dense (m={m},n={n}) ({r},{c}): {} vs {want}", got[r * n + c]);
+                }
+            }
+        }
+
+        // 2. Rolled 8-chunk (`n_chunks == 8`, `chunk == 32`) `GroupedGmm` F32 with non-aliased
+        //    `accumulate = true`: verifies rolled `L_EL_DB` loop AND that Phase B `batch == 4`
+        //    scratch reuse (`slice[0..32]`) never clobbers the peer in-flight TMEM bank.
+        let (gm, gn, gk, gg) = (132usize, 256usize, 64usize, 2usize);
+        let g_bounds = [0i32, 67, 132];
+        let gmm_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: gm as u32,
+                n: gn as u32,
+                k: gk as u32,
+                groups: gg as u32,
+                accumulate: true,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 128,
+                requested_tile_n: 256,
+                requested_tile_k: 64,
+                requested_stages: 2,
+                requested_splits: 1,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let gmm_k = emit_grouped_gmm_ptx_called(gmm_spec, b300, GroupedCall::default()).unwrap();
+        let gmm_stmts = gmm_k.module.kernels[0].body.stmts().unwrap();
+        assert!(
+            distinct_tmem_ld_targets(&gmm_stmts) >= 2,
+            "8-chunk F32 GroupedGmm must double-buffer across two distinct TMEM load banks",
+        );
+        let GridDimRule::Fixed(gx_g) = gmm_k.formal_abi.grid_rules[0] else { panic!("fixed grid") };
+        let ga: Vec<f32> = (0..gm * gk).map(|i| r_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.125)).collect();
+        let gw: Vec<f32> = (0..gg * gn * gk).map(|i| r_bf16((((i * 5 + 2) % 7) as f32 - 3.0) * 0.125)).collect();
+        let gacc: Vec<f32> = (0..gm * gn).map(|i| (((i * 11 + 5) % 13) as f32 - 6.0) * 0.0625).collect();
+        let goff: Vec<u8> = g_bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let gacc_b: Vec<u8> = gacc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut gp = vec![
+            ("p_offsets", ParamVal::Buf(2)),
+            ("p_acc_in", ParamVal::Buf(3)),
+            ("p_out", ParamVal::Buf(4)),
+            ("p_groups", ParamVal::U32(gg as u32)),
+            ("p_n", ParamVal::U32(gn as u32)),
+            ("p_k", ParamVal::U32(gk as u32)),
+            ("p_m_src", ParamVal::U32(gm as u32)),
+            ("p_m_out", ParamVal::U32(gm as u32)),
+        ];
+        for exp in &gmm_k.formal_abi.tma_expectations {
+            let (cols, rows) = (exp.box_dim[0], exp.box_dim[1]);
+            let (name, raw) = if exp.rank == 2 {
+                ("tmap_a", ParamVal::Tma2d { buf: 0, rows: gm as u32, cols: gk as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+            } else {
+                ("tmap_w", ParamVal::Tma3d { buf: 1, batches: gg as u32, rows: gn as u32, cols: gk as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+            };
+            gp.push((name, ParamVal::Swizzled(Box::new(raw), exp.swizzle)));
+        }
+        let gres = run_ptx_grid(
+            &gmm_k.ptx_text,
+            [gx_g, 1],
+            gmm_k.threads_per_block,
+            gmm_k.smem_bytes,
+            &gp,
+            vec![bf16_bytes(&ga), bf16_bytes(&gw), goff, gacc_b, vec![0u8; gm * gn * 4]],
+        );
+        let ggot = read_f32s(&gres.buffers[4]);
+        for g in 0..gg {
+            for r in (g_bounds[g] as usize)..(g_bounds[g + 1] as usize) {
+                for c in 0..gn {
+                    let dot: f32 = (0..gk).map(|kk| ga[r * gk + kk] * gw[(g * gn + c) * gk + kk]).sum();
+                    let want = dot + gacc[r * gn + c];
+                    assert!(ggot[r * gn + c] == want, "dbuf gmm acc g={g} ({r},{c}): {} vs {want}", ggot[r * gn + c]);
+                }
+            }
+        }
+
+        // 3. Rolled 8-chunk (`n_chunks == 8`, `chunk == 32`) `GroupedTgmm` F32 with non-aliased
+        //    `accumulate = true`.
+        let (tm, tn_, tk_, tg) = (128usize, 128usize, 256usize, 2usize);
+        let t_bounds = [0i32, 64, 128];
+        let tgmm_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                m: tm as u32,
+                n: tn_ as u32,
+                k: tk_ as u32,
+                groups: tg as u32,
+                ..gmm_spec.req
+            },
+            ..gmm_spec
+        };
+        let tgmm_k = emit_grouped_tgmm_ptx_called(tgmm_spec, b300, Hooks::default()).unwrap();
+        let tgmm_stmts = tgmm_k.module.kernels[0].body.stmts().unwrap();
+        assert!(
+            distinct_tmem_ld_targets(&tgmm_stmts) >= 2,
+            "8-chunk F32 GroupedTgmm must double-buffer across two distinct TMEM load banks",
+        );
+        let GridDimRule::Fixed(gx_t) = tgmm_k.formal_abi.grid_rules[0] else { panic!("fixed grid") };
+        let tdy: Vec<f32> = (0..tm * tn_).map(|i| r_bf16((((i * 3 + 2) % 7) as f32 - 3.0) * 0.125)).collect();
+        let tx: Vec<f32> = (0..tm * tk_).map(|i| r_bf16((((i * 5 + 1) % 7) as f32 - 3.0) * 0.125)).collect();
+        let tacc: Vec<f32> = (0..tg * tn_ * tk_).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.0625).collect();
+        let toff: Vec<u8> = t_bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tacc_b: Vec<u8> = tacc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut tp = vec![
+            ("p_offsets", ParamVal::Buf(2)),
+            ("p_acc_in", ParamVal::Buf(3)),
+            ("p_dw", ParamVal::Buf(4)),
+            ("p_groups", ParamVal::U32(tg as u32)),
+            ("p_n", ParamVal::U32(tn_ as u32)),
+            ("p_k", ParamVal::U32(tk_ as u32)),
+            ("p_m_tok", ParamVal::U32(tm as u32)),
+            ("p_m_src", ParamVal::U32(tm as u32)),
+        ];
+        for exp in &tgmm_k.formal_abi.tma_expectations {
+            let idx = usize::from(exp.param_index);
+            let name = tgmm_k.module.kernels[0].params[idx].name.as_str();
+            let (buf, cols) = if name == "tmap_a" { (0, tn_ as u32) } else { (1, tk_ as u32) };
+            tp.push((name, tma_in_bound(&tgmm_k, idx, buf, tm as u32, cols, 2)));
+        }
+        let tres = run_ptx_grid(
+            &tgmm_k.ptx_text,
+            [gx_t, 1],
+            tgmm_k.threads_per_block,
+            tgmm_k.smem_bytes,
+            &tp,
+            vec![bf16_bytes(&tdy), bf16_bytes(&tx), toff, tacc_b, vec![0u8; tg * tn_ * tk_ * 4]],
+        );
+        let tgot = read_f32s(&tres.buffers[4]);
+        for g in 0..tg {
+            let (gs, ge) = (t_bounds[g] as usize, t_bounds[g + 1] as usize);
+            for ni in 0..tn_ {
+                for ki in 0..tk_ {
+                    let dot: f32 = (gs..ge).map(|t| tdy[t * tn_ + ni] * tx[t * tk_ + ki]).sum();
+                    let idx = (g * tn_ + ni) * tk_ + ki;
+                    let want = dot + tacc[idx];
+                    assert!(tgot[idx] == want, "dbuf tgmm acc g={g} ({ni},{ki}): {} vs {want}", tgot[idx]);
+                }
+            }
+        }
+
+        // 4. SwiGLU `gate + up` single-wait `tcgen05.ld`: both `gate` and `up` TMEM loads issue
+        //    back-to-back before one `tcgen05.wait::ld`.
+        let sw_k = emit_stage4_gemm_ptx_hooked(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::SwigluPacked,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: 128,
+                    n: 256,
+                    k: 64,
+                    groups: 1,
+                    accumulate: false,
+                    tiled_scales: false,
+                    persistent: true,
+                    uses_pdl: false,
+                    uses_clc: false,
+                    accurate: false,
+                    requested_tile_m: 128,
+                    requested_tile_n: 256,
+                    requested_tile_k: 64,
+                    requested_stages: 2,
+                    requested_splits: 1,
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300,
+            Hooks::default(),
+        )
+        .unwrap();
+        let sw_stmts = sw_k.module.kernels[0].body.stmts().unwrap();
+        assert!(
+            has_overlapped_tmem_ld(&sw_stmts) >= 2,
+            "SwiGLU must issue gate and up tcgen05.ld back-to-back before one wait::ld",
+        );
+    }
 }
 
 #[cfg(kani)]
