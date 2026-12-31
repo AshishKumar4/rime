@@ -1076,7 +1076,7 @@ fn solve_exact_bnb(
         Solve {
             active: Vec<usize>,
             cuts: Vec<ActiveCut>,
-            lb: Option<ExactSum>,
+            lb: Option<Box<ExactSum>>,
         },
         SumComponents {
             count: usize,
@@ -1085,7 +1085,7 @@ fn solve_exact_bnb(
         MaxTwo,
     }
 
-    let root_lb = seed.as_ref().map(|(v, _)| *v);
+    let root_lb = seed.as_ref().map(|(v, _)| Box::new(*v));
     let mut frames: Vec<Frame> = vec![Frame::Solve {
         active: root_active,
         cuts: root_cuts,
@@ -1150,13 +1150,14 @@ fn solve_exact_bnb(
                     results.push(gb.incumbent);
                     continue;
                 }
-                if let Some(cur_lb) = lb
+                let lb_val = lb.as_deref().copied();
+                if let Some(cur_lb) = lb_val
                     && !gb.ub.at_least(&cur_lb)
                 {
                     results.push(None);
                     continue;
                 }
-                let eff_lb = match (lb, gb.incumbent.as_ref().map(|(v, _)| *v)) {
+                let eff_lb = match (lb_val, gb.incumbent.as_ref().map(|(v, _)| *v)) {
                     (Some(a), Some(b)) => Some(if b.at_least(&a) { b } else { a }),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
@@ -1188,7 +1189,7 @@ fn solve_exact_bnb(
 
                 match inc_sub {
                     Some((active_inc, cuts_inc)) => {
-                        let inc_lb = eff_lb.map(|l| exact_minus_var(&l, candidates, &vars[pivot]));
+                        let inc_lb = eff_lb.map(|l| Box::new(exact_minus_var(&l, candidates, &vars[pivot])));
                         frames.push(Frame::AddPivotThenExclude(Box::new(PivotExcludeFrame {
                             pivot,
                             seed_incumbent: gb.incumbent,
@@ -1210,7 +1211,7 @@ fn solve_exact_bnb(
                             frames.push(Frame::Solve {
                                 active: active_exc,
                                 cuts: cuts_exc,
-                                lb: eff_lb,
+                                lb: eff_lb.map(Box::new),
                             });
                         }
                         None => results.push(gb.incumbent),
@@ -1257,7 +1258,7 @@ fn solve_exact_bnb(
                         frames.push(Frame::Solve {
                             active: active_exc,
                             cuts: cuts_exc,
-                            lb: lb_exc,
+                            lb: lb_exc.map(Box::new),
                         });
                     }
                     None => results.push(best_inc),
@@ -1752,11 +1753,15 @@ mod tests {
         oob_val[0].external_operands = Some(vec![ValueId(9999)]);
         assert!(select_unified_fusion_regions(&g, &oob_val, None, &[]).selected.is_empty());
 
-        // Assignment-aware breaker cycle-cut witness:
-        //   A = {n1, n3} (ext=[p, n2], w=10) cycles alone (`A -> n2 -> A`),
-        //   D = {n2}     (ext=None,    w=2)  competes with B and keeps `n1 -> n2` (so `{A, D}` cycles),
-        //   B = {n2}     (ext=[p],     w=1)  recomputes `n2` from `p`, breaking `n1 -> n2` (`B -> A` acyclic!).
-        // Both HiGHS and exact B&B must emit `x_A + x_D <= 1` and `x_A - x_B <= 0` and select `{A, B}` (11)!
+        // Assignment-aware signed breaker cycle-cut witness on a 4-node chain (`p -> n1 -> n2 -> n3 -> n4`):
+        //   A = {n1, n3} (ext=[p, n2], w=10) cycles whenever `n2` stays a singleton (`A -> n2 -> A`),
+        //   D = {n4}     (ext=None,    w=2)  competes with B on `n4` while leaving `n2` singleton,
+        //   B = {n2, n4} (ext=[p],     w=1)  recomputes `n2` from `p`, breaking `n1 -> n2` (`B -> A` acyclic!).
+        // Round 1 chooses `{A, D}` (12.0), leaving `n2` singleton -> emits ONLY the signed cut `x_A - x_B <= 0`.
+        // Round 2 (both HiGHS with negative cut coeff & exact B&B) must select `{A, B}` (11.0) in 1 cut!
+        let g4 = make_chain_graph(4);
+        let p4 = g4.node(NodeId(0)).results[0];
+        let n2_4 = g4.node(NodeId(2)).results[0];
         let mk_cand = |id, kind, nodes, saved_seconds, external_operands| FusedRegionCandidate {
             id,
             kind,
@@ -1769,14 +1774,16 @@ mod tests {
         };
         let row_map = || RegionKind::Template { composite_name: "rime.row_map".into() };
         let breaker_cands = vec![
-            mk_cand(0, row_map(), vec![NodeId(1), NodeId(3)], 10.0, Some(vec![p_val, n2_val])),
-            mk_cand(1, row_map(), vec![NodeId(2)], 1.0, Some(vec![p_val])),
-            mk_cand(2, RegionKind::TileLoop, vec![NodeId(2)], 2.0, None),
+            mk_cand(0, row_map(), vec![NodeId(1), NodeId(3)], 10.0, Some(vec![p4, n2_4])),
+            mk_cand(1, row_map(), vec![NodeId(2), NodeId(4)], 1.0, Some(vec![p4])),
+            mk_cand(2, RegionKind::TileLoop, vec![NodeId(4)], 2.0, None),
         ];
-        let rep_br_hi = select_unified_fusion_regions(&g, &breaker_cands, Some(HighsOracle::global()), &[]);
-        let rep_br_bb = select_unified_fusion_regions(&g, &breaker_cands, None, &[]);
+        let rep_br_hi = select_unified_fusion_regions(&g4, &breaker_cands, Some(HighsOracle::global()), &[]);
+        let rep_br_bb = select_unified_fusion_regions(&g4, &breaker_cands, None, &[]);
         assert_eq!(rep_br_hi.selected, vec![0, 1], "HiGHS must select breaker pair {{A, B}} (11.0)");
         assert_eq!(rep_br_bb.selected, vec![0, 1], "exact B&B must select breaker pair {{A, B}} (11.0)");
+        assert_eq!(rep_br_hi.cycle_cuts_added, 1, "signed cut x_A - x_B <= 0 must settle in 1 cut");
+        assert_eq!(rep_br_bb.cycle_cuts_added, 1, "exact B&B must settle signed cut x_A - x_B <= 0 in 1 cut");
         assert!((rep_br_hi.total_saved_seconds - 11.0).abs() < 1e-12);
         assert!((rep_br_bb.total_saved_seconds - 11.0).abs() < 1e-12);
     }
