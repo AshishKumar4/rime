@@ -9584,21 +9584,34 @@ mod tests {
 
             // (c) Production multi-head GQA causal + softcap `Attention -> Gemm` (BOTH BHSD & BSHD,
             //     contracting `W_o [Hq*D, N]` across heads via `ReduceAdd` + exporting `LSE[B, Hq, Sq]`).
+            let mk_reduce_dag = |inputs, outputs, stages| TiledFusedDag {
+                version: TILED_FUSED_DAG_VERSION,
+                inputs,
+                outputs,
+                stages,
+                bridges: vec![FusedBridge {
+                    producer_stage: 0, producer_output: 0,
+                    consumer_stage: 1, consumer_operand: 0,
+                    handoff_dtype: ScalarDType::Bf16,
+                    placement: BridgePlacement::ReduceAcrossGrid,
+                    space: BridgeSpace::Smem,
+                }],
+                accurate: false,
+            };
             for bshd in [false, true] {
                 let (b, hq, hkv, sq, skv, d, n_out) = (2usize, 4usize, 2usize, 8usize, 8usize, 8usize, 8usize);
                 let q_sh = if bshd { vec![b as u64, sq as u64, hq as u64, d as u64] } else { vec![b as u64, hq as u64, sq as u64, d as u64] };
                 let kv_sh = if bshd { vec![b as u64, skv as u64, hkv as u64, d as u64] } else { vec![b as u64, hkv as u64, skv as u64, d as u64] };
                 let softcap = 30.0f32;
                 let scale = 0.25f32;
-                let attn_dag = TiledFusedDag {
-                    version: TILED_FUSED_DAG_VERSION,
-                    inputs: vec![
+                let attn_dag = mk_reduce_dag(
+                    vec![
                         FusedTensorSlot { dtype: ScalarDType::Bf16, shape: q_sh.clone() },
                         FusedTensorSlot { dtype: ScalarDType::Bf16, shape: kv_sh.clone() },
                         FusedTensorSlot { dtype: ScalarDType::Bf16, shape: kv_sh },
                         FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![(hq * d) as u64, n_out as u64] },
                     ],
-                    outputs: vec![
+                    vec![
                         FusedOutputSlot {
                             source: FusedValueRef::StageOutput { stage: 1, output: 0 },
                             dtype: ScalarDType::F32,
@@ -9612,7 +9625,7 @@ mod tests {
                             escapes: true,
                         },
                     ],
-                    stages: vec![
+                    vec![
                         FusedStage {
                             kind: FusedStageKind::Attention {
                                 heads_q: hq as u32, heads_kv: hkv as u32,
@@ -9633,15 +9646,7 @@ mod tests {
                             ScalarDType::F32,
                         ),
                     ],
-                    bridges: vec![FusedBridge {
-                        producer_stage: 0, producer_output: 0,
-                        consumer_stage: 1, consumer_operand: 0,
-                        handoff_dtype: ScalarDType::Bf16,
-                        placement: BridgePlacement::ReduceAcrossGrid,
-                        space: BridgeSpace::Smem,
-                    }],
-                    accurate: false,
-                };
+                );
                 let ag_prog = build_tiled_fused_program("fused_gqa_attn_gemm", &attn_dag, &caps_h).unwrap();
                 let ag_low = NvidiaPtxLowerer.lower_tiled(&ag_prog, &TargetSm::Sm90a).unwrap();
                 assert_eq!(ag_low.abi.zeroed_ret_indices, vec![0]);
@@ -9708,9 +9713,8 @@ mod tests {
             {
                 let (b, t, c_sz, hk, hv, dk, dv, n_out) = (1usize, 16usize, 8usize, 2usize, 4usize, 8usize, 8usize, 8usize);
                 let nc = t / c_sz;
-                let rec_dag = TiledFusedDag {
-                    version: TILED_FUSED_DAG_VERSION,
-                    inputs: vec![
+                let rec_dag = mk_reduce_dag(
+                    vec![
                         FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![b as u64, t as u64, hk as u64, dk as u64] },
                         FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![b as u64, t as u64, hk as u64, dk as u64] },
                         FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![b as u64, t as u64, hv as u64, dv as u64] },
@@ -9718,7 +9722,7 @@ mod tests {
                         FusedTensorSlot { dtype: ScalarDType::F32, shape: vec![b as u64, t as u64, hv as u64] },
                         FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![(hv * dv) as u64, n_out as u64] },
                     ],
-                    outputs: vec![
+                    vec![
                         FusedOutputSlot {
                             source: FusedValueRef::StageOutput { stage: 1, output: 0 },
                             dtype: ScalarDType::F32,
@@ -9738,7 +9742,7 @@ mod tests {
                             escapes: true,
                         },
                     ],
-                    stages: vec![
+                    vec![
                         FusedStage {
                             kind: FusedStageKind::Recurrence {
                                 kind: FusedRecurrenceKind::ChunkO,
@@ -9775,15 +9779,7 @@ mod tests {
                             ScalarDType::F32,
                         ),
                     ],
-                    bridges: vec![FusedBridge {
-                        producer_stage: 0, producer_output: 0,
-                        consumer_stage: 1, consumer_operand: 0,
-                        handoff_dtype: ScalarDType::Bf16,
-                        placement: BridgePlacement::ReduceAcrossGrid,
-                        space: BridgeSpace::Smem,
-                    }],
-                    accurate: false,
-                };
+                );
                 let rec_bytes = rec_dag.encode();
                 assert_eq!(TiledFusedDag::decode(&rec_bytes).unwrap(), rec_dag);
                 let rg_prog = build_tiled_fused_program("fused_chunk_o_gemm", &rec_dag, &caps_h).unwrap();
