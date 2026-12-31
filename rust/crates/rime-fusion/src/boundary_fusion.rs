@@ -1057,7 +1057,7 @@ impl SwigluQuantFusion {
         let (planned, mode) = plan_gemm_launch(target, req, launch_opts, hooks)?;
         gemm_product_seconds_mode(
             &req, planned.launch_plan.as_ref()?, &target, self.fused_b_kn, hooks,
-            launch_opts.epilogue_scales.has_b_column_scales, mode,
+            launch_opts.epilogue_scales, mode,
         )
         .ok()
     }
@@ -1083,7 +1083,8 @@ impl SwigluQuantFusion {
             };
             let (planned, mode) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
             gemm_product_seconds_mode(
-                &bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), false, mode,
+                &bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(),
+                GemmEpilogueScales::default(), mode,
             )
             .ok()?
         };
@@ -1627,11 +1628,11 @@ fn try_fuse_prologued_gemm_quant(
         );
         let (base_plan, base_mode) = plan_gemm_launch(target, base_req, base_opts, hooks)?;
         let base_s = gemm_product_seconds_mode(
-            &base_req, base_plan.launch_plan.as_ref()?, &target, b_kn, hooks, false, base_mode,
+            &base_req, base_plan.launch_plan.as_ref()?, &target, b_kn, hooks, base_opts.epilogue_scales, base_mode,
         )
         .ok()??;
         let fused_s = gemm_product_seconds_mode(
-            &fused_req, fused_plan.launch_plan.as_ref()?, &target, b_kn, hooks, false, fused_mode,
+            &fused_req, fused_plan.launch_plan.as_ref()?, &target, b_kn, hooks, fused_opts.epilogue_scales, fused_mode,
         )
         .ok()??;
         saved_s = (base_s + standalone_bq_s) - fused_s;

@@ -30,7 +30,7 @@ use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaSyncCoordRegs, MmaSyncScale, TileRows, TiledMma, TmaCopy, WgmmaA,
     emit_composed_addr, emit_cp_async, emit_cp_async_commit, emit_cp_async_wait,
     emit_elected_tma_issue, emit_ldmatrix, emit_mma_sync_atom, emit_mma_sync_coords,
-    emit_row_swizzle, emit_smem_desc_monotonic_step, emit_tma_tile_atoms_offset, emit_wgmma_atom,
+    emit_row_swizzle, emit_smem_desc_monotonic_step, emit_wgmma_atom,
     emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type, smem_desc_template,
     tile_layout,
 };
@@ -43,7 +43,7 @@ use crate::codegen::ir::{
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use super::RecurrenceLaunchPlan;
-use crate::codegen::tma::{TmaDataType, tma_atom_subtile_offset};
+use crate::codegen::tma::{TmaDataType, emit_tma_tile_atoms_rolled, tma_atom_loop_registers, tma_atom_subtile_offset};
 use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, gram,
     legalize_recurrence_request, select_recurrence_tile,
@@ -786,16 +786,12 @@ pub(super) fn emit_tma_4d_load(
     let swz = tile_swizzle(smem_cols * elem_bytes);
     body.push(format!("mov.u64 %rd_tmap, {tmap_param_name};"));
     body.push("cvta.param.u64 %rd_tmap, %rd_tmap;".into());
-    emit_tma_tile_atoms_offset(
+    emit_tma_tile_atoms_rolled(
         body,
-        dtype,
-        swz,
-        smem_cols,
-        (CHUNK, CHUNK, CHUNK),
-        smem_dst,
-        "%rd_tmap",
-        col_base,
-        "%r_tma_col",
+        (dtype, swz),
+        (smem_cols, CHUNK, CHUNK, CHUNK),
+        (smem_dst, "%rd_tmap"),
+        col_base.map(|base| (base, "%r_tma_col")),
         TileRows::Tokens { head: head_reg, row: row_reg, batch: batch_reg },
         TmaCopy::Load(bar_reg),
     );
@@ -4058,6 +4054,7 @@ pub fn emit_scaled_query_adjoint(
     if spec.step_exponents {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
+    reg_decls.extend(tma_atom_loop_registers());
     reg_decls.extend(accurate_reg_decls(req, eb));
     if split_query && split_tiles.is_none() {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%r_qlo", 16));
@@ -5882,6 +5879,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     } else {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
+    reg_decls.extend(tma_atom_loop_registers());
     reg_decls.extend(accurate_reg_decls(req, eb));
     reg_decls.extend(slice_acc_bank_decls(family, req.dtype, slice_widths));
 

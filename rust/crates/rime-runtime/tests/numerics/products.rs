@@ -148,6 +148,7 @@ fn a_batch_of_products_is_exact() {
         output_dtype: GemmOutputDType::F32,
         epilogue: GemmEpilogue::Plain,
         batch: batch as u32,
+        b_batch: 0,
         m: m as u32,
         n: n as u32,
         k: K as u32,

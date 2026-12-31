@@ -196,6 +196,9 @@ pub struct Stage4GemmPlan {
     pub b_parts: u8,
     pub epilogue_scales: GemmEpilogueScales,
     pub input_tiled_scales: bool,
+    /// When `true` on block-scaled `GroupedGmm`, weight block scales (`p_sfb`/`p_sfb1`) use
+    /// Blackwell 128×4 tiled rank-5 layout independently of flat rank-2 activation scales (`p_sfa`).
+    pub b_tiled_scales: bool,
     /// The element programs a dense or grouped GEMM runs (`PlanHooks`).
     pub hooks: PlanHooks,
     /// Whether a grouped GEMM's matrices are a bank's from its operand `first` on (`GroupedCall::first`), its
@@ -235,6 +238,7 @@ impl Stage4GemmPlan {
             b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
+            b_tiled_scales: false,
             hooks: PlanHooks::default(),
             first: false,
             shared_matrix: false,
@@ -395,17 +399,64 @@ impl Stage4GemmPlan {
             && self.req.requested_splits <= 1
     }
 
-    /// Whether the launch computes more than its product: an epilogue, an element program of its own, a sum onto an
-    /// accumulator, its result's block scales or a head's loss, which a product launched alone leaves to other kernels.
-    pub(crate) fn computes_more_than_its_product(&self) -> bool {
+    /// Names every non-product fused capability this GEMM launch performs (epilogue activation/bias/
+    /// residual/gate, operand/epilogue element programs, accumulation, grouped gather/scatter/first/
+    /// shared-matrix/multi-part banks, block-quantized output, epilogue scales, or linear CE loss).
+    pub(crate) fn fused_parts(&self) -> Vec<&'static str> {
+        let mut parts = Vec::new();
         // A split GEMV's launch stores its partial sums: its epilogue is the merge's.
         let partial = matches!(self.req.kind, GemmKernelKind::SplitKGemv) && self.req.requested_splits > 1;
-        (!partial && !matches!(self.req.epilogue, GemmEpilogue::Plain))
-            || !self.hooks.is_empty()
-            || self.req.accumulate
-            || self.req.output_dtype.is_block_quant()
-            || self.epilogue_scales.any()
-            || matches!(self.req.kind, GemmKernelKind::LinearCe)
+        if !partial && !matches!(self.req.epilogue, GemmEpilogue::Plain) {
+            parts.push(self.req.epilogue.tag());
+        }
+        if self.hooks.a.is_some() {
+            parts.push("hook_a");
+        }
+        if self.hooks.b.is_some() {
+            parts.push("hook_b");
+        }
+        if self.hooks.epilogue.is_some() {
+            parts.push("hook_epilogue");
+        }
+        if self.req.accumulate {
+            parts.push("accumulate");
+        }
+        match self.req.gather_mode {
+            GemmGatherMode::None => {}
+            GemmGatherMode::GatheredRows => parts.push("gather_rows"),
+            GemmGatherMode::GatheredSteps => parts.push("gather_steps"),
+            GemmGatherMode::GatheredBoth => parts.push("gather_both"),
+        }
+        if self.scatter {
+            parts.push("scatter");
+        }
+        if self.first {
+            parts.push("first");
+        }
+        if self.shared_matrix {
+            parts.push("shared_matrix");
+        }
+        if self.b_parts > 1 {
+            parts.push("b_parts");
+        }
+        if self.req.output_dtype.is_block_quant() {
+            parts.push("block_quant_out");
+        }
+        if self.epilogue_scales.any()
+            || (self.req.output_dtype.is_block_quant() && self.out_tensor_scale_bits.is_some())
+        {
+            parts.push("epilogue_scales");
+        }
+        if matches!(self.req.kind, GemmKernelKind::LinearCe) {
+            parts.push("linear_ce");
+        }
+        parts
+    }
+
+    /// Whether the launch computes more than its bare product: derived directly from [`Self::fused_parts`]
+    /// so the boolean and named part list never drift.
+    pub(crate) fn computes_more_than_its_product(&self) -> bool {
+        !self.fused_parts().is_empty()
     }
 
     fn validate_kind_fields(&self) -> Result<(), String> {
@@ -474,6 +525,16 @@ impl Stage4GemmPlan {
         {
             return Err(
                 "input_tiled_scales=true requires block-scaled MXFP8/NVFP4 dense or grouped GEMM, or step scales"
+                    .into(),
+            );
+        }
+        if self.b_tiled_scales
+            && (!is_block_scaled_in
+                || !matches!(self.req.kind, GemmKernelKind::GroupedGmm)
+                || self.input_tiled_scales)
+        {
+            return Err(
+                "b_tiled_scales=true requires block-scaled GroupedGmm with flat activation scales"
                     .into(),
             );
         }
@@ -723,6 +784,7 @@ impl Stage4GemmPlan {
                     first: self.first,
                     scatter: self.scatter,
                     shared_matrix: self.shared_matrix,
+                    b_tiled_scales: self.b_tiled_scales,
                 },
             ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
@@ -911,7 +973,8 @@ impl Stage4GemmPlan {
             || self.shared_matrix
             || self.scatter
             || self.b_parts != 1
-            || self.deterministic;
+            || self.deterministic
+            || self.b_tiled_scales;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             write_wire(&mut out, &self.b_kn)?;
             out.push(self.epilogue_scales.to_mask());
@@ -939,10 +1002,11 @@ impl Stage4GemmPlan {
                     write_wire(&mut out, program)?;
                 }
                 // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`,
-                // bit 2: `shared_matrix`), omitted when all are default (`0`).
+                // bit 2: `shared_matrix`, bit 3: `b_tiled_scales`), omitted when all are default (`0`).
                 let tail_flags = u8::from(self.deterministic)
                     | if self.b_parts == 2 { 0x02 } else { 0 }
-                    | if self.shared_matrix { 0x04 } else { 0 };
+                    | if self.shared_matrix { 0x04 } else { 0 }
+                    | if self.b_tiled_scales { 0x08 } else { 0 };
                 if tail_flags != 0 {
                     out.push(tail_flags);
                 }
@@ -1003,6 +1067,7 @@ impl Stage4GemmPlan {
         let mut scatter = false;
         let mut b_parts = 1;
         let mut deterministic = false;
+        let mut b_tiled_scales = false;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -1064,7 +1129,7 @@ impl Stage4GemmPlan {
                 }
                 if cur.remaining() > 0 {
                     let tail_flags = cur.read_u8()?;
-                    if tail_flags == 0 || (tail_flags & !0x07) != 0 {
+                    if tail_flags == 0 || (tail_flags & !0x0F) != 0 {
                         return Err(XlaError::Wire(format!(
                             "non-canonical Stage4GemmPlan tail flags {tail_flags:#x}"
                         )));
@@ -1074,6 +1139,7 @@ impl Stage4GemmPlan {
                         b_parts = 2;
                     }
                     shared_matrix = (tail_flags & 0x04) != 0;
+                    b_tiled_scales = (tail_flags & 0x08) != 0;
                 }
                 (flags & 0x01) != 0
             } else {
@@ -1128,6 +1194,7 @@ impl Stage4GemmPlan {
             deterministic,
             epilogue_scales,
             input_tiled_scales,
+            b_tiled_scales,
             hooks,
             first,
             shared_matrix,
@@ -1668,12 +1735,16 @@ fn build_gemm_plan(
                 );
             let input_tiled_scales = tiled_steps
                 || (is_bs_in && req.operands.get(scale_op_idx).is_some_and(|s| s.dims.len() == 4));
+            let b_tiled_scales = !input_tiled_scales
+                && is_bs_in
+                && matches!(kind, GemmKernelKind::GroupedGmm)
+                && req.operands.get(scale_op_idx + 1).is_some_and(|s| s.dims.len() == 5);
             let out_tiled_scales = if output_dtype.is_block_quant() {
                 tiled_scales
             } else {
-                if tiled_scales && !(input_tiled_scales && is_bs_in) {
+                if tiled_scales && !((input_tiled_scales || b_tiled_scales) && is_bs_in) {
                     return Ok(Err(
-                        "tiled_scales=true requires either block-quantized output_dtype or rank-4 tiled input scales"
+                        "tiled_scales=true requires either block-quantized output_dtype or tiled input scales"
                             .into(),
                     ));
                 }
@@ -1738,6 +1809,7 @@ fn build_gemm_plan(
                 b_parts,
                 epilogue_scales,
                 input_tiled_scales,
+                b_tiled_scales,
                 hooks,
                 first,
                 shared_matrix,
@@ -1922,48 +1994,38 @@ fn build_gemm_plan(
                 None => io_dtype_to_output_dtype(io_dtype),
             };
             Stage4GemmPlan {
-                target_sm,
-                req: GemmPlanRequest {
-                    kind,
-                    dtype: io_dtype.to_mma_dtype(),
-                    output_dtype,
-                    epilogue,
-                    scale_mode,
-                    gather_mode,
-                    m,
-                    n,
-                    k,
-                    groups,
-                    accumulate,
-                    tiled_scales: false,
-                    persistent: false,
-                    uses_pdl,
-                    uses_clc: false,
-                    accurate,
-                    requested_tile_m: 0,
-                    requested_tile_n: 0,
-                    requested_tile_k,
-                    requested_stages: 0,
-                    requested_splits,
-                },
                 out_tensor_scale_bits: w_tensor_scale_bits,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
                 io_dtype,
                 round_pre_act,
-                round_logits: false,
-                emit_best: false,
-                keep_oob_logsumexp: false,
-                store_logits: false,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
-                first: false,
-                shared_matrix: false,
-                scatter: false,
-                deterministic: false,
+                ..Stage4GemmPlan::plain_defaults(
+                    target_sm,
+                    GemmPlanRequest {
+                        kind,
+                        dtype: io_dtype.to_mma_dtype(),
+                        output_dtype,
+                        epilogue,
+                        scale_mode,
+                        gather_mode,
+                        m,
+                        n,
+                        k,
+                        groups,
+                        accumulate,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl,
+                        uses_clc: false,
+                        accurate,
+                        requested_tile_m: 0,
+                        requested_tile_n: 0,
+                        requested_tile_k,
+                        requested_stages: 0,
+                        requested_splits,
+                    },
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                )
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -2407,9 +2469,17 @@ impl PlanResult {
         };
         let (plan, mode) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_seconds_mode(
-            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales.has_b_column_scales, *mode,
-        ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
+        rime_ptx::codegen::cost::gemm_product_seconds_mode_tiled(
+            &plan.req,
+            launch,
+            &facts,
+            plan.b_kn,
+            plan.hooks.hooks(),
+            plan.epilogue_scales,
+            *mode,
+            plan.input_tiled_scales || plan.b_tiled_scales,
+        )
+        .map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
 }
 
@@ -3203,12 +3273,14 @@ mod tests {
             ("sm_80", a100, 256u64, 256u64, 512u64, false),
             ("sm_86", a10, 256, 256, 512, false),
             ("sm_100a", b200, 256, 256, 512, false),
-            ("sm_103a", b300, 256, 256, 512, false),
+            ("sm_103a_small", b300, 256, 256, 512, false),
+            ("sm_103a_large", b300, 4096, 4096, 4096, false),
             ("sm_90a_skinny", h100, 128, 4096, 512, true),
             ("sm_90a_narrow_n_512", h100, 512, 512, 4096, true),
             ("sm_90a_narrow_n_1024", h100, 1024, 512, 4096, true),
             ("sm_90a_filled", h100, 4096, 4096, 4096, true),
-            ("sm_90a_subwave_256", h100, 256, 4096, 12288, false),
+            ("sm_90a_subwave_256_4096", h100, 256, 4096, 12288, false),
+            ("sm_90a_subwave_256_12288", h100, 256, 12288, 4096, false),
             ("sm_90a_subwave_512", h100, 512, 4096, 4096, false),
             ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false),
         ] {
@@ -4754,6 +4826,53 @@ mod tests {
         let dec_rpa = Stage4GemmPlan::decode(&rpa_plan.backend_config).unwrap();
         assert!(dec_rpa.round_pre_act);
         assert_eq!(dec_rpa.encode().unwrap(), rpa_plan.backend_config);
+
+        // Per-operand tiled weight scales (`b_tiled_scales`): rank-2 flat X_scales + rank-5 tiled
+        // W_scales inferred automatically with zero new wire attrs, round-tripping cleanly (for
+        // both `b_parts=1` and `b_parts=2`) and emitting 2D TMA X + 3D TMA W(s).
+        let (bts_plan, bts_comp) = plan_and_compile(
+            COMPOSITE_GROUPED_GMM,
+            b300,
+            vec![
+                tensor(Dtype::U8, &[512, 1152], false),
+                tensor(Dtype::U8, &[128, 2304, 1152], false),
+                tensor(Dtype::S32, &[129], false),
+                tensor(Dtype::F8E4M3Fn, &[512, 144], false),
+                tensor(Dtype::F8E4M3Fn, &[128, 18, 36, 32, 16], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[512, 2304], false)],
+            vec![("scale_mode".into(), AttrValue::Str("nvfp4".into()))],
+            false,
+        );
+        let dec_bts = Stage4GemmPlan::decode(&bts_plan.backend_config).unwrap();
+        assert!(!dec_bts.input_tiled_scales && dec_bts.b_tiled_scales);
+        assert_eq!(dec_bts.encode().unwrap(), bts_plan.backend_config);
+        assert!(bts_comp.entry_symbol.starts_with("rime_gmm_nvfp4_"));
+        assert_eq!(bts_comp.tma_descriptors.len(), 2, "ungathered NVFP4 W-as-A uses 2D TMA X + 3D TMA W");
+        let (bts_p2_plan, bts_p2_comp) = plan_and_compile(
+            COMPOSITE_GROUPED_GMM,
+            b300,
+            vec![
+                tensor(Dtype::U8, &[512, 1024], false),
+                tensor(Dtype::U8, &[128, 512, 1024], false),
+                tensor(Dtype::U8, &[128, 512, 1024], false),
+                tensor(Dtype::S32, &[129], false),
+                tensor(Dtype::F8E4M3Fn, &[512, 128], false),
+                tensor(Dtype::F8E4M3Fn, &[128, 4, 32, 32, 16], false),
+                tensor(Dtype::F8E4M3Fn, &[128, 4, 32, 32, 16], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[512, 1024], false)],
+            vec![
+                ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+                ("b_parts".into(), AttrValue::I64(2)),
+            ],
+            false,
+        );
+        let dec_bts_p2 = Stage4GemmPlan::decode(&bts_p2_plan.backend_config).unwrap();
+        assert_eq!(dec_bts_p2.b_parts, 2);
+        assert!(!dec_bts_p2.input_tiled_scales && dec_bts_p2.b_tiled_scales);
+        assert_eq!(dec_bts_p2.encode().unwrap(), bts_p2_plan.backend_config);
+        assert_eq!(bts_p2_comp.tma_descriptors.len(), 3, "ungathered b_parts=2 NVFP4 W-as-A uses 2D TMA X + 2x 3D TMA W");
         let bad_plain_rpa = RegionPlanRequest {
             composite_name: COMPOSITE_STAGE4_GEMM.into(),
             composite_version: 1,

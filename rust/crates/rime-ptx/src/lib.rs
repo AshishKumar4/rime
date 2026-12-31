@@ -38,6 +38,8 @@ pub enum PtxError {
     },
     #[error("nvdisasm failed (exit {code}): {stderr}")]
     DisasmFailed { code: i32, stderr: String },
+    #[error("nvdisasm listing has no decoded instructions for {0}")]
+    MissingDisassembly(String),
     #[error("invalid CUBIN ELF64 binary: {0}")]
     InvalidCubin(String),
 }
