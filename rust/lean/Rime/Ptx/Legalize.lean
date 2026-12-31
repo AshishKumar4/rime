@@ -225,7 +225,7 @@ private theorem mma_tiles_invalid_spec
                       obtain ⟨_, hm256, h384_512⟩ := hvalid hvt
                       refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
                       simp only [hm256, Bool.true_and, beq_self_eq_true, ↓reduceIte]
-                      rcases h384_512 with rfl | rfl <;> decide
+                      rcases h384_512 with h | h <;> rw [h] <;> decide
               · simp [WP.spec_ok, hm_pos, hn_pos, hk_pos]
 
 private theorem dtype_supported_on_eq_ok (sm : rime_ptx.rime_facts.TargetSm) (dt : codegen.ir.MmaDType) :
