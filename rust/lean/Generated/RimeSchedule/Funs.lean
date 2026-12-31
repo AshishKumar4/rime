@@ -72,6 +72,7 @@ def ir.ScalarDType.bits (self : ir.ScalarDType) : Result Std.U32 := do
   | ir.ScalarDType.F8E4M3 => ok 8#u32
   | ir.ScalarDType.F8E5M2 => ok 8#u32
   | ir.ScalarDType.F4E2M1 => ok 4#u32
+  | ir.ScalarDType.I8 => ok 8#u32
   | ir.ScalarDType.I32 => ok 32#u32
   | ir.ScalarDType.U32 => ok 32#u32
   | ir.ScalarDType.Bool => ok 8#u32

@@ -1134,6 +1134,14 @@ fn schedule_lower_tpu_mlir<'py>(
     lower_tpu_program_dict(py, &prog, target)
 }
 
+fn make_causal_remap(causal_group_x: u32) -> GridRemap {
+    if causal_group_x > 0 {
+        GridRemap::CausalBandPartition { group_x: causal_group_x, longest_first: true }
+    } else {
+        GridRemap::Identity
+    }
+}
+
 // The two passes have the same shape, remap, mask and bias contract.
 macro_rules! tpu_attention_binding {
     ($binding:ident, $builder:ident) => {
@@ -1141,28 +1149,13 @@ macro_rules! tpu_attention_binding {
         #[allow(clippy::too_many_arguments)]
         #[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale, has_mask=false, has_bias=false, causal_group_x=0))]
         fn $binding<'py>(
-            py: Python<'py>,
-            name: &str,
-            seq_q: u64,
-            seq_kv: u64,
-            head_dim: u64,
-            tile_q: u32,
-            tile_kv: u32,
-            dtype: &str,
-            target: &str,
-            scale: f32,
-            has_mask: bool,
-            has_bias: bool,
-            causal_group_x: u32,
+            py: Python<'py>, name: &str, seq_q: u64, seq_kv: u64, head_dim: u64,
+            tile_q: u32, tile_kv: u32, dtype: &str, target: &str, scale: f32,
+            has_mask: bool, has_bias: bool, causal_group_x: u32,
         ) -> PyResult<Bound<'py, PyDict>> {
-            let remap = if causal_group_x > 0 {
-                GridRemap::CausalBandPartition { group_x: causal_group_x, longest_first: true }
-            } else {
-                GridRemap::Identity
-            };
             let prog = rime_schedule::tile_graph::$builder(
                 name, (seq_q, seq_kv, head_dim), (tile_q, tile_kv), parse_dtype(dtype)?,
-                MemorySpace::Vmem, 1, remap, scale, has_mask, has_bias,
+                MemorySpace::Vmem, 1, make_causal_remap(causal_group_x), scale, has_mask, has_bias,
             ).map_err(|e| val_err(e.to_string()))?;
             lower_tpu_program_dict(py, &prog, target)
         }
@@ -1172,29 +1165,23 @@ macro_rules! tpu_attention_binding {
 tpu_attention_binding!(schedule_lower_tpu_flash_attention_fwd, build_tiled_flash_attention_masked_program);
 tpu_attention_binding!(schedule_lower_tpu_flash_attention_bwd, build_tiled_flash_attention_bwd_program);
 
-#[allow(clippy::too_many_arguments)]
-fn parse_bhsd_flash_config(
-    batch: u64,
-    num_q_heads: u64,
-    num_kv_heads: u64,
-    seq_q: u64,
-    seq_kv: u64,
-    head_dim: u64,
-    tile_q: u32,
-    tile_kv: u32,
+struct ParsedBhsdAttrs {
+    io_dtype: ScalarDType,
+    out_dtype: ScalarDType,
+    softcap_bits: u32,
+    bias: Option<(u64, u64, ScalarDType)>,
+    mask: Option<(u64, u64, ScalarDType)>,
+    sinks: SinksKind,
+}
+
+fn parse_bhsd_flash_attrs(
     dtype: &str,
     out_dtype: Option<&str>,
-    scale: f32,
     softcap: Option<f32>,
-    causal: bool,
-    window_left: Option<i32>,
-    window_right: Option<i32>,
     bias: Option<(u64, u64, String)>,
     mask: Option<(u64, u64, String)>,
     sinks: &str,
-    has_segment_ids: bool,
-    has_q_start: bool,
-) -> PyResult<FlashAttentionConfig> {
+) -> PyResult<ParsedBhsdAttrs> {
     let io_dtype = parse_dtype(dtype)?;
     let out_dt = match out_dtype {
         Some(s) => parse_dtype(s)?,
@@ -1219,27 +1206,13 @@ fn parse_bhsd_flash_config(
         "per_query" => SinksKind::PerQuery,
         other => return Err(val_err(format!("unknown sinks layout {other:?}"))),
     };
-    Ok(FlashAttentionConfig {
-        batch,
-        num_q_heads,
-        num_kv_heads,
-        seq_q,
-        seq_kv,
-        head_dim,
-        tile_q,
-        tile_kv,
+    Ok(ParsedBhsdAttrs {
         io_dtype,
         out_dtype: out_dt,
-        scale_bits: scale.to_bits(),
         softcap_bits,
-        causal,
-        window_left,
-        window_right,
         bias: bias_cfg,
         mask: mask_cfg,
         sinks: sinks_kind,
-        has_segment_ids,
-        has_q_start,
     })
 }
 
@@ -1255,43 +1228,24 @@ macro_rules! tpu_bhsd_attention_binding {
             causal_group_x=0
         ))]
         fn $binding<'py>(
-            py: Python<'py>,
-            name: &str,
-            batch: u64,
-            num_q_heads: u64,
-            num_kv_heads: u64,
-            seq_q: u64,
-            seq_kv: u64,
-            head_dim: u64,
-            tile_q: u32,
-            tile_kv: u32,
-            dtype: &str,
-            target: &str,
-            scale: f32,
-            out_dtype: Option<&str>,
-            softcap: Option<f32>,
-            causal: bool,
-            window_left: Option<i32>,
-            window_right: Option<i32>,
-            bias: Option<(u64, u64, String)>,
-            mask: Option<(u64, u64, String)>,
-            sinks: &str,
-            has_segment_ids: bool,
-            has_q_start: bool,
-            causal_group_x: u32,
+            py: Python<'py>, name: &str, batch: u64, num_q_heads: u64, num_kv_heads: u64,
+            seq_q: u64, seq_kv: u64, head_dim: u64, tile_q: u32, tile_kv: u32,
+            dtype: &str, target: &str, scale: f32, out_dtype: Option<&str>, softcap: Option<f32>,
+            causal: bool, window_left: Option<i32>, window_right: Option<i32>,
+            bias: Option<(u64, u64, String)>, mask: Option<(u64, u64, String)>,
+            sinks: &str, has_segment_ids: bool, has_q_start: bool, causal_group_x: u32,
         ) -> PyResult<Bound<'py, PyDict>> {
-            let cfg = parse_bhsd_flash_config(
-                batch, num_q_heads, num_kv_heads, seq_q, seq_kv, head_dim,
-                tile_q, tile_kv, dtype, out_dtype, scale, softcap, causal,
-                window_left, window_right, bias, mask, sinks, has_segment_ids, has_q_start,
-            )?;
-            let remap = if causal_group_x > 0 {
-                GridRemap::CausalBandPartition { group_x: causal_group_x, longest_first: true }
-            } else {
-                GridRemap::Identity
+            let parsed = parse_bhsd_flash_attrs(dtype, out_dtype, softcap, bias, mask, sinks)?;
+            let cfg = FlashAttentionConfig {
+                batch, num_q_heads, num_kv_heads, seq_q, seq_kv, head_dim, tile_q, tile_kv,
+                io_dtype: parsed.io_dtype, out_dtype: parsed.out_dtype,
+                scale_bits: scale.to_bits(), softcap_bits: parsed.softcap_bits,
+                causal, window_left, window_right,
+                bias: parsed.bias, mask: parsed.mask, sinks: parsed.sinks,
+                has_segment_ids, has_q_start,
             };
             let prog = rime_schedule::tile_graph::$builder(
-                name, cfg, MemorySpace::Vmem, 1, remap,
+                name, cfg, MemorySpace::Vmem, 1, make_causal_remap(causal_group_x),
             ).map_err(|e| val_err(e.to_string()))?;
             lower_tpu_program_dict(py, &prog, target)
         }

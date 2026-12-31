@@ -2835,19 +2835,36 @@ struct BhsdAuxViews {
     q_start_s: Option<BufferId>,
 }
 
+struct BhsdAuxGmemIds {
+    bias: Option<BufferId>,
+    mask: Option<BufferId>,
+    sinks: Option<BufferId>,
+    q_seg: Option<BufferId>,
+    kv_seg: Option<BufferId>,
+    q_start: Option<BufferId>,
+}
+
+fn add_bhsd_qkv_gmem_views(
+    cfg: &FlashAttentionConfig,
+    c: &BhsdFlashCommon,
+    views: &mut TileViews,
+    tile_maps: &mut Vec<ViewTileMap>,
+) -> (BufferId, BufferId, BufferId) {
+    let q_g = views.add(cfg.io_dtype, vec![1, 1, c.tq64, c.d64], &["b", "h", "q", "d"], MemorySpace::Gmem, false);
+    let k_g = views.add(cfg.io_dtype, vec![1, 1, c.tk64, c.d64], &["b", "h", "k", "d"], MemorySpace::Gmem, false);
+    let v_g = views.add(cfg.io_dtype, vec![1, 1, c.tk64, c.d64], &["b", "h", "k", "d"], MemorySpace::Gmem, false);
+    tile_maps.push(ViewTileMap { view_id: q_g, global_shape: vec![cfg.batch, cfg.num_q_heads, cfg.seq_q, c.d64], mappings: bhsd_q_maps(cfg.batch, cfg.num_q_heads, c.tq64) });
+    tile_maps.push(ViewTileMap { view_id: k_g, global_shape: vec![cfg.batch, cfg.num_kv_heads, cfg.seq_kv, c.d64], mappings: bhsd_kv_maps(cfg.batch, cfg.num_kv_heads, c.gqa_group, c.tk64) });
+    tile_maps.push(ViewTileMap { view_id: v_g, global_shape: vec![cfg.batch, cfg.num_kv_heads, cfg.seq_kv, c.d64], mappings: bhsd_kv_maps(cfg.batch, cfg.num_kv_heads, c.gqa_group, c.tk64) });
+    (q_g, k_g, v_g)
+}
+
 fn add_bhsd_aux_gmem_views(
     cfg: &FlashAttentionConfig,
     c: &BhsdFlashCommon,
     views: &mut TileViews,
     tile_maps: &mut Vec<ViewTileMap>,
-) -> (
-    Option<BufferId>,
-    Option<BufferId>,
-    Option<BufferId>,
-    Option<BufferId>,
-    Option<BufferId>,
-    Option<BufferId>,
-) {
+) -> BhsdAuxGmemIds {
     let bias_g = cfg.bias.map(|(bb, bh, bdt)| {
         let id = views.add(bdt, vec![1, 1, c.tq64, c.tk64], &["b", "h", "q", "k"], MemorySpace::Gmem, false);
         tile_maps.push(ViewTileMap {
@@ -2918,7 +2935,14 @@ fn add_bhsd_aux_gmem_views(
         tile_maps.push(ViewTileMap { view_id: id, global_shape: vec![cfg.batch], mappings: maps });
         id
     });
-    (bias_g, mask_g, sinks_g, q_seg_g, kv_seg_g, q_start_g)
+    BhsdAuxGmemIds {
+        bias: bias_g,
+        mask: mask_g,
+        sinks: sinks_g,
+        q_seg: q_seg_g,
+        kv_seg: kv_seg_g,
+        q_start: q_start_g,
+    }
 }
 
 fn add_bhsd_aux_staged_views(
@@ -2926,16 +2950,16 @@ fn add_bhsd_aux_staged_views(
     c: &BhsdFlashCommon,
     stage_space: MemorySpace,
     views: &mut TileViews,
-    gmem: (
-        Option<BufferId>,
-        Option<BufferId>,
-        Option<BufferId>,
-        Option<BufferId>,
-        Option<BufferId>,
-        Option<BufferId>,
-    ),
+    gmem: BhsdAuxGmemIds,
 ) -> BhsdAuxViews {
-    let (bias_g, mask_g, sinks_g, q_seg_g, kv_seg_g, q_start_g) = gmem;
+    let BhsdAuxGmemIds {
+        bias: bias_g,
+        mask: mask_g,
+        sinks: sinks_g,
+        q_seg: q_seg_g,
+        kv_seg: kv_seg_g,
+        q_start: q_start_g,
+    } = gmem;
     let bias_s = cfg.bias.map(|(_, _, bdt)| views.add(bdt, vec![c.tq64, c.tk64], &["q", "k"], stage_space, false));
     let mask_s = cfg.mask.map(|(_, _, mdt)| views.add(mdt, vec![c.tq64, c.tk64], &["q", "k"], stage_space, false));
     let sinks_s = match cfg.sinks {
@@ -2952,6 +2976,48 @@ fn add_bhsd_aux_staged_views(
 fn push_copy(ops: &mut Vec<ScheduleOp>, views: &TileViews, src: BufferId, dst: BufferId) {
     let bytes = views.0[src as usize].bytes();
     ops.push(ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role: 0, multicast_mask: 0 });
+}
+
+fn push_bhsd_prolog_aux_and_score_cfg(
+    cfg: &FlashAttentionConfig,
+    q_g: BufferId,
+    aux: &BhsdAuxViews,
+    views: &TileViews,
+    ops: &mut Vec<ScheduleOp>,
+) -> AttentionScoreConfig {
+    for pair in [(aux.sinks_g, aux.sinks_s), (aux.q_seg_g, aux.q_seg_s), (aux.q_start_g, aux.q_start_s)] {
+        if let (Some(g), Some(s)) = pair {
+            push_copy(ops, views, g, s);
+        }
+    }
+    AttentionScoreConfig {
+        softcap_bits: cfg.softcap_bits,
+        causal: cfg.causal,
+        window_left: cfg.window_left,
+        window_right: cfg.window_right,
+        q_bounds_from: Some((q_g, 2)),
+        q_seg_view: aux.q_seg_s,
+        kv_seg_view: aux.kv_seg_s,
+        q_start_view: aux.q_start_s,
+    }
+}
+
+fn push_bhsd_kv_copies(
+    k_g: BufferId,
+    k_s: BufferId,
+    v_g: BufferId,
+    v_s: BufferId,
+    aux: &BhsdAuxViews,
+    views: &TileViews,
+    ops: &mut Vec<ScheduleOp>,
+) {
+    push_copy(ops, views, k_g, k_s);
+    push_copy(ops, views, v_g, v_s);
+    for pair in [(aux.bias_g, aux.bias_s), (aux.mask_g, aux.mask_s), (aux.kv_seg_g, aux.kv_seg_s)] {
+        if let (Some(g), Some(s)) = pair {
+            push_copy(ops, views, g, s);
+        }
+    }
 }
 
 /// Builds a full 12-point BHSD FlashAttention forward [`TiledProgram`] (`[B, Hq, Sq, D]` `Q`,
@@ -2973,12 +3039,7 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
     let mut views = TileViews::default();
     let mut tile_maps = Vec::new();
 
-    let q_g = views.add(cfg.io_dtype, vec![1, 1, c.tq64, c.d64], &["b", "h", "q", "d"], MemorySpace::Gmem, false);
-    let k_g = views.add(cfg.io_dtype, vec![1, 1, c.tk64, c.d64], &["b", "h", "k", "d"], MemorySpace::Gmem, false);
-    let v_g = views.add(cfg.io_dtype, vec![1, 1, c.tk64, c.d64], &["b", "h", "k", "d"], MemorySpace::Gmem, false);
-    tile_maps.push(ViewTileMap { view_id: q_g, global_shape: vec![cfg.batch, cfg.num_q_heads, cfg.seq_q, c.d64], mappings: bhsd_q_maps(cfg.batch, cfg.num_q_heads, c.tq64) });
-    tile_maps.push(ViewTileMap { view_id: k_g, global_shape: vec![cfg.batch, cfg.num_kv_heads, cfg.seq_kv, c.d64], mappings: bhsd_kv_maps(cfg.batch, cfg.num_kv_heads, c.gqa_group, c.tk64) });
-    tile_maps.push(ViewTileMap { view_id: v_g, global_shape: vec![cfg.batch, cfg.num_kv_heads, cfg.seq_kv, c.d64], mappings: bhsd_kv_maps(cfg.batch, cfg.num_kv_heads, c.gqa_group, c.tk64) });
+    let (q_g, k_g, v_g) = add_bhsd_qkv_gmem_views(&cfg, &c, &mut views, &mut tile_maps);
     let aux_g = add_bhsd_aux_gmem_views(&cfg, &c, &mut views, &mut tile_maps);
 
     let o_g = views.add(cfg.out_dtype, vec![1, 1, c.tq64, c.d64], &["b", "h", "q", "d"], MemorySpace::Gmem, true);
@@ -3009,28 +3070,11 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
         ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     }
     push_copy(&mut ops, &views, q_g, q_s);
-    if let (Some(g), Some(s)) = (aux.sinks_g, aux.sinks_s) { push_copy(&mut ops, &views, g, s); }
-    if let (Some(g), Some(s)) = (aux.q_seg_g, aux.q_seg_s) { push_copy(&mut ops, &views, g, s); }
-    if let (Some(g), Some(s)) = (aux.q_start_g, aux.q_start_s) { push_copy(&mut ops, &views, g, s); }
-
     let mut op_attachments = BTreeMap::new();
-    let score_cfg = AttentionScoreConfig {
-        softcap_bits: cfg.softcap_bits,
-        causal: cfg.causal,
-        window_left: cfg.window_left,
-        window_right: cfg.window_right,
-        q_bounds_from: Some((q_g, 2)),
-        q_seg_view: aux.q_seg_s,
-        kv_seg_view: aux.kv_seg_s,
-        q_start_view: aux.q_start_s,
-    };
+    let score_cfg = push_bhsd_prolog_aux_and_score_cfg(&cfg, q_g, &aux, &views, &mut ops);
 
     ops.push(ScheduleOp::LoopStart { trip_count_hint: c.kv_tiles, role: 0 });
-    push_copy(&mut ops, &views, k_g, k_s);
-    push_copy(&mut ops, &views, v_g, v_s);
-    if let (Some(g), Some(s)) = (aux.bias_g, aux.bias_s) { push_copy(&mut ops, &views, g, s); }
-    if let (Some(g), Some(s)) = (aux.mask_g, aux.mask_s) { push_copy(&mut ops, &views, g, s); }
-    if let (Some(g), Some(s)) = (aux.kv_seg_g, aux.kv_seg_s) { push_copy(&mut ops, &views, g, s); }
+    push_bhsd_kv_copies(k_g, k_s, v_g, v_s, &aux, &views, &mut ops);
     let qk_idx = ops.len();
     ops.push(ScheduleOp::Product { lhs: q_s, rhs: k_s, acc: s_s, m: cfg.tile_q, n: cfg.tile_kv, k: c.d32, cta_group: 1, role: 0 });
     op_attachments.insert(qk_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
@@ -3093,14 +3137,9 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
     let mut views = TileViews::default();
     let mut tile_maps = Vec::new();
 
-    let q_g = views.add(cfg.io_dtype, vec![1, 1, c.tq64, c.d64], &["b", "h", "q", "d"], MemorySpace::Gmem, false);
-    let k_g = views.add(cfg.io_dtype, vec![1, 1, c.tk64, c.d64], &["b", "h", "k", "d"], MemorySpace::Gmem, false);
-    let v_g = views.add(cfg.io_dtype, vec![1, 1, c.tk64, c.d64], &["b", "h", "k", "d"], MemorySpace::Gmem, false);
+    let (q_g, k_g, v_g) = add_bhsd_qkv_gmem_views(&cfg, &c, &mut views, &mut tile_maps);
     let do_g = views.add(cfg.io_dtype, vec![1, 1, c.tq64, c.d64], &["b", "h", "q", "d"], MemorySpace::Gmem, false);
     let lse_g = views.add(ScalarDType::F32, vec![1, 1, c.tq64], &["b", "h", "q"], MemorySpace::Gmem, false);
-    tile_maps.push(ViewTileMap { view_id: q_g, global_shape: vec![cfg.batch, cfg.num_q_heads, cfg.seq_q, c.d64], mappings: bhsd_q_maps(cfg.batch, cfg.num_q_heads, c.tq64) });
-    tile_maps.push(ViewTileMap { view_id: k_g, global_shape: vec![cfg.batch, cfg.num_kv_heads, cfg.seq_kv, c.d64], mappings: bhsd_kv_maps(cfg.batch, cfg.num_kv_heads, c.gqa_group, c.tk64) });
-    tile_maps.push(ViewTileMap { view_id: v_g, global_shape: vec![cfg.batch, cfg.num_kv_heads, cfg.seq_kv, c.d64], mappings: bhsd_kv_maps(cfg.batch, cfg.num_kv_heads, c.gqa_group, c.tk64) });
     tile_maps.push(ViewTileMap { view_id: do_g, global_shape: vec![cfg.batch, cfg.num_q_heads, cfg.seq_q, c.d64], mappings: bhsd_q_maps(cfg.batch, cfg.num_q_heads, c.tq64) });
     tile_maps.push(ViewTileMap { view_id: lse_g, global_shape: vec![cfg.batch, cfg.num_q_heads, cfg.seq_q], mappings: bhsd_q_maps(cfg.batch, cfg.num_q_heads, c.tq64) });
     let aux_g = add_bhsd_aux_gmem_views(&cfg, &c, &mut views, &mut tile_maps);
@@ -3184,29 +3223,12 @@ pub fn build_tiled_bhsd_flash_attention_bwd(
     push_copy(&mut ops, &views, q_g, q_s);
     push_copy(&mut ops, &views, do_g, do_s);
     push_copy(&mut ops, &views, lse_g, lse_s);
-    if let (Some(g), Some(s)) = (aux.sinks_g, aux.sinks_s) { push_copy(&mut ops, &views, g, s); }
-    if let (Some(g), Some(s)) = (aux.q_seg_g, aux.q_seg_s) { push_copy(&mut ops, &views, g, s); }
-    if let (Some(g), Some(s)) = (aux.q_start_g, aux.q_start_s) { push_copy(&mut ops, &views, g, s); }
-
     let mut op_attachments = BTreeMap::new();
-    let score_cfg = AttentionScoreConfig {
-        softcap_bits: cfg.softcap_bits,
-        causal: cfg.causal,
-        window_left: cfg.window_left,
-        window_right: cfg.window_right,
-        q_bounds_from: Some((q_g, 2)),
-        q_seg_view: aux.q_seg_s,
-        kv_seg_view: aux.kv_seg_s,
-        q_start_view: aux.q_start_s,
-    };
+    let score_cfg = push_bhsd_prolog_aux_and_score_cfg(&cfg, q_g, &aux, &views, &mut ops);
 
     let emit_kv_scores = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>| {
         ops.push(ScheduleOp::LoopStart { trip_count_hint: c.kv_tiles, role: 0 });
-        push_copy(ops, &views, k_g, k_s);
-        push_copy(ops, &views, v_g, v_s);
-        if let (Some(g), Some(s)) = (aux.bias_g, aux.bias_s) { push_copy(ops, &views, g, s); }
-        if let (Some(g), Some(s)) = (aux.mask_g, aux.mask_s) { push_copy(ops, &views, g, s); }
-        if let (Some(g), Some(s)) = (aux.kv_seg_g, aux.kv_seg_s) { push_copy(ops, &views, g, s); }
+        push_bhsd_kv_copies(k_g, k_s, v_g, v_s, &aux, &views, ops);
         atts.insert(ops.len(), TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
         ops.push(ScheduleOp::Product { lhs: q_s, rhs: k_s, acc: s_s, m: cfg.tile_q, n: cfg.tile_kv, k: c.d32, cta_group: 1, role: 0 });
         atts.insert(ops.len(), TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });

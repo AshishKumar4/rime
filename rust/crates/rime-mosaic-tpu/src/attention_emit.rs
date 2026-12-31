@@ -44,7 +44,7 @@ pub(crate) struct TpuSoftmaxBwdGradViews<'a> {
 fn emit_global_axis_coords_i32(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     ctx: &TpuCoordCtx<'_>,
     vid: BufferId,
     axis: usize,
@@ -83,7 +83,7 @@ fn emit_global_axis_coords_i32(
 fn emit_q_in_bounds_1d(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     ctx: &TpuCoordCtx<'_>,
     q_bounds_from: Option<(BufferId, usize)>,
     m: u64,
@@ -115,7 +115,7 @@ fn emit_q_in_bounds_1d(
 fn emit_load_row_or_scalar_f32(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     v: &TensorView,
     loc: &(String, String),
     m: u64,
@@ -154,7 +154,7 @@ struct EvaluatedScores {
 fn emit_tpu_attention_logits_and_valid(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     ctx: &TpuCoordCtx<'_>,
     s_f32: &str,
     m: u64,
@@ -214,7 +214,7 @@ fn emit_tpu_attention_logits_and_valid(
     let _ = writeln!(out, "{indent}{zero_2d} = arith.constant dense<0.0> : {s_vty}");
     let _ = writeln!(out, "{indent}{valid} = arith.cmpf ogt, {logits}, {ninf_2d} : {s_vty}");
 
-    let mut and_mask = |out: &mut String, cond: &str| {
+    let mut and_mask = |out: &mut String, next_ssa: &mut dyn FnMut(&str) -> String, cond: &str| {
         let next = next_ssa("at_vld");
         let _ = writeln!(out, "{indent}{next} = arith.andi {valid}, {cond} : {mask_vty}");
         valid = next;
@@ -230,7 +230,7 @@ fn emit_tpu_attention_logits_and_valid(
                 let _ = writeln!(out, "{indent}{raw} = vector.load {}[%c0, %c0] : {}, {m_vty}", mloc.0, mloc.1);
                 let _ = writeln!(out, "{indent}{z8} = arith.constant dense<0> : {m_vty}");
                 let _ = writeln!(out, "{indent}{ok} = arith.cmpi ne, {raw}, {z8} : {m_vty}");
-                and_mask(out, &ok);
+                and_mask(out, next_ssa, &ok);
             }
             ScalarDType::Bool | ScalarDType::I32 | ScalarDType::U32 => {
                 let m_vty = format_mlir_vector(&[m, n], ScalarDType::I32);
@@ -240,13 +240,13 @@ fn emit_tpu_attention_logits_and_valid(
                 let _ = writeln!(out, "{indent}{raw} = vector.load {}[%c0, %c0] : {}, {m_vty}", mloc.0, mloc.1);
                 let _ = writeln!(out, "{indent}{z32} = arith.constant dense<0> : {m_vty}");
                 let _ = writeln!(out, "{indent}{ok} = arith.cmpi ne, {raw}, {z32} : {m_vty}");
-                and_mask(out, &ok);
+                and_mask(out, next_ssa, &ok);
             }
             _ => {
                 let m_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, mv, mloc, "at_msk")?;
                 let ok = next_ssa("at_mok");
                 let _ = writeln!(out, "{indent}{ok} = arith.cmpf ogt, {m_f32}, {zero_2d} : {s_vty}");
-                and_mask(out, &ok);
+                and_mask(out, next_ssa, &ok);
             }
         }
     }
@@ -276,7 +276,7 @@ fn emit_tpu_attention_logits_and_valid(
                 let _ = writeln!(out, "{indent}{ok1} = arith.cmpi slt, {qc}, {lim_v} : {i32_m_vty}");
                 let _ = writeln!(out, "{indent}{ok1_2} = vector.shape_cast {ok1} : vector<{m}xi1> to vector<{m}x1xi1>");
                 let _ = writeln!(out, "{indent}{ok2} = vector.broadcast {ok1_2} : vector<{m}x1xi1> to {mask_vty}");
-                and_mask(out, &ok2);
+                and_mask(out, next_ssa, &ok2);
             }
             q_coords_1d = Some((qc, gd));
         }
@@ -301,7 +301,7 @@ fn emit_tpu_attention_logits_and_valid(
                 let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_n_vty}");
                 let _ = writeln!(out, "{indent}{ok1} = arith.cmpi slt, {kc}, {lim_v} : {i32_n_vty}");
                 let _ = writeln!(out, "{indent}{ok2} = vector.broadcast {ok1} : vector<{n}xi1> to {mask_vty}");
-                and_mask(out, &ok2);
+                and_mask(out, next_ssa, &ok2);
             }
             k_coords_1d = Some((kc, gd));
         }
@@ -356,7 +356,7 @@ fn emit_tpu_attention_logits_and_valid(
         if inputs.score_cfg.causal {
             let cm = next_ssa("c_ok");
             let _ = writeln!(out, "{indent}{cm} = arith.cmpi sle, {k2d}, {q2d} : {i32_2d_vty}");
-            and_mask(out, &cm);
+            and_mask(out, next_ssa, &cm);
         }
         if let Some(wl) = inputs.score_cfg.window_left {
             let wv = next_ssa("wl_v");
@@ -365,7 +365,7 @@ fn emit_tpu_attention_logits_and_valid(
             let _ = writeln!(out, "{indent}{wv} = arith.constant dense<{wl}> : {i32_2d_vty}");
             let _ = writeln!(out, "{indent}{lo} = arith.subi {q2d}, {wv} : {i32_2d_vty}");
             let _ = writeln!(out, "{indent}{wm} = arith.cmpi sge, {k2d}, {lo} : {i32_2d_vty}");
-            and_mask(out, &wm);
+            and_mask(out, next_ssa, &wm);
         }
         if let Some(wr) = inputs.score_cfg.window_right {
             let wv = next_ssa("wr_v");
@@ -374,7 +374,7 @@ fn emit_tpu_attention_logits_and_valid(
             let _ = writeln!(out, "{indent}{wv} = arith.constant dense<{wr}> : {i32_2d_vty}");
             let _ = writeln!(out, "{indent}{hi} = arith.addi {q2d}, {wv} : {i32_2d_vty}");
             let _ = writeln!(out, "{indent}{wm} = arith.cmpi sle, {k2d}, {hi} : {i32_2d_vty}");
-            and_mask(out, &wm);
+            and_mask(out, next_ssa, &wm);
         }
     }
 
@@ -397,7 +397,7 @@ fn emit_tpu_attention_logits_and_valid(
         let _ = writeln!(out, "{indent}{qnz} = arith.cmpi ne, {qs2}, {z2} : {i32_2d_vty}");
         let _ = writeln!(out, "{indent}{eq} = arith.cmpi eq, {qs2}, {kvs2} : {i32_2d_vty}");
         let _ = writeln!(out, "{indent}{dok} = arith.andi {qnz}, {eq} : {mask_vty}");
-        and_mask(out, &dok);
+        and_mask(out, next_ssa, &dok);
     }
 
     Ok(EvaluatedScores { logits, valid, tanh_val, sc_v, ninf_2d, zero_2d })
@@ -407,7 +407,7 @@ fn emit_tpu_attention_logits_and_valid(
 pub(crate) fn emit_tpu_online_softmax(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     ctx: &TpuCoordCtx<'_>,
     src_v: &TensorView,
     dst_v: &TensorView,
@@ -546,7 +546,7 @@ pub(crate) fn emit_tpu_online_softmax(
 pub(crate) fn emit_tpu_flash_softmax_finalize(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     ctx: &TpuCoordCtx<'_>,
     acc_v: &TensorView,
     o_v: &TensorView,
@@ -686,7 +686,7 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
 pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     ctx: &TpuCoordCtx<'_>,
     d_v: &TensorView,
     vis_total_v: &TensorView,
@@ -792,7 +792,7 @@ pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
 pub(crate) fn emit_tpu_softmax_bwd(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     ctx: &TpuCoordCtx<'_>,
     src_v: &TensorView,
     dst_v: &TensorView,

@@ -142,7 +142,7 @@ pub(crate) fn plan_hook_scratches(
             }
         };
 
-        let mut account_vmem = |shape: &[u64], dtype: ScalarDType| -> Result<u64, TpuLowerError> {
+        let account_vmem = |shape: &[u64], dtype: ScalarDType| -> Result<u64, TpuLowerError> {
             let mut tv = TensorView::row_major(0, dtype, shape.to_vec(), &vec!["d"; shape.len()], MemorySpace::Vmem, false);
             tv.major_to_minor = (0..shape.len() as u32).collect();
             let tl = derive_tpu_tile_layout(&tv, caps).map_err(TpuLowerError::Lower)?;
@@ -203,7 +203,7 @@ pub(crate) fn plan_hook_scratches(
 fn emit_stage_hook_side(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     sv: &TensorView,
     sv_base: &(String, String),
     sv_gshape: &[u64],
@@ -476,7 +476,7 @@ fn emit_stage_hook_side(
 fn emit_load_and_broadcast_side(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     src_ssa: &str,
     src_ty: &str,
     src_shape: &[u64],
@@ -680,7 +680,7 @@ fn emit_load_and_broadcast_side(
 pub(crate) fn emit_tpu_hook_op(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     op_idx: usize,
     program_canonical: &str,
     inputs: &[BufferId],
@@ -782,7 +782,7 @@ pub(crate) fn emit_tpu_hook_op(
         } else {
             raw_vty
         };
-        if !hprog.is_unsigned_lane(0) && prim_v.dtype != ScalarDType::F32 {
+        if hprog.lane_kind(0) != Kind::U32 && prim_v.dtype != ScalarDType::F32 {
             let op = scalar_cast_op(prim_v.dtype, ScalarDType::F32)?;
             let c = next_ssa("hk_l0f");
             let _ = writeln!(out, "{indent}{c} = {op} {v} : {cur_vty} to {f32_vty}");
@@ -871,7 +871,7 @@ pub(crate) fn emit_tpu_hook_op(
         let (ssa, kind) = match node {
             Node::Lane(0) => (
                 lane0_val.clone(),
-                if hprog.is_unsigned_lane(0) { Kind::U32 } else { Kind::F32 },
+                hprog.lane_kind(0),
             ),
             Node::Lane(l) => {
                 return Err(TpuLowerError::Lower(format!(

@@ -434,7 +434,7 @@ fn resolve_view_ssa(
 fn emit_load_shaped_and_cast(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     view: &TensorView,
     ssa: &str,
     memref_ty: &str,
@@ -469,7 +469,7 @@ fn emit_load_shaped_and_cast(
 fn emit_tpu_grid_remap(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     grid: [u32; 3],
     remap: GridRemap,
     raw: [String; 3],
@@ -540,7 +540,7 @@ fn emit_tpu_grid_remap(
 pub(crate) fn emit_tpu_axis_offset(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     view_id: BufferId,
     tm: &ViewTileMap,
     axis: usize,
@@ -621,7 +621,7 @@ pub(crate) fn emit_tpu_axis_offset(
 fn emit_tpu_hbm_offsets(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     view: &TensorView,
     tm: Option<&ViewTileMap>,
     grid_coords: &[String; 3],
@@ -643,7 +643,7 @@ fn emit_tpu_hbm_offsets(
 fn emit_tpu_hbm_slice(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     view: &TensorView,
     base_ssa: &str,
     base_ty: &str,
@@ -668,7 +668,7 @@ fn emit_tpu_hbm_slice(
 pub(crate) fn emit_zero_inactive_lanes(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     vmem_shape: &[u64],
     dtype: ScalarDType,
     vmem_ssa: &str,
@@ -775,7 +775,7 @@ fn squeezed_vmem_dims(hbm_tile_shape: &[u64], vmem_shape: &[u64], hbm_slice_dims
 fn emit_tpu_tail_tree(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     offs: &[String],
     tails: &[TpuAxisTail],
     cur_dims: &mut [u64],
@@ -889,7 +889,7 @@ fn emit_tpu_sync_dma(
 pub(crate) fn emit_tpu_bounded_hbm_load(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     hbm_v: &TensorView,
     hbm_base: &(String, String),
     dst_ssa: &str,
@@ -921,7 +921,7 @@ pub(crate) fn emit_tpu_bounded_hbm_load(
 pub(crate) fn emit_tpu_bounded_hbm_store(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     hbm_v: &TensorView,
     hbm_base: &(String, String),
     src_ssa: &str,
@@ -949,7 +949,7 @@ pub(crate) fn emit_tpu_bounded_hbm_store(
 fn emit_tpu_bounded_radd_rmw(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     hbm_v: &TensorView,
     hbm_base: &(String, String),
     src_ssa: &str,
@@ -1003,7 +1003,7 @@ fn emit_tpu_bounded_radd_rmw(
 fn emit_radd_zero_hbm(
     out: &mut String,
     depth: usize,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     axis: usize,
     dv: &TensorView,
     gshape: &[u64],
@@ -1129,7 +1129,7 @@ fn is_unit_squeeze(src_shape: &[u64], dst_shape: &[u64]) -> bool {
 pub(crate) fn emit_tpu_load_f32_vec(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     v: &TensorView,
     loc: &(String, String),
     tag: &str,
@@ -1152,7 +1152,7 @@ pub(crate) fn emit_tpu_load_f32_vec(
 pub(crate) fn emit_tpu_store_f32_vec(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     v: &TensorView,
     loc: &(String, String),
     mut val_ssa: String,
@@ -1177,7 +1177,7 @@ pub(crate) fn emit_tpu_store_f32_vec(
 fn emit_tpu_rms_norm(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     src_v: &TensorView,
     dst_v: &TensorView,
     weight_v: Option<(&TensorView, &(String, String))>,
@@ -1240,7 +1240,7 @@ fn emit_tpu_rms_norm(
 fn emit_tpu_rms_norm_bwd(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     src_v: &TensorView,
     dst_v: &TensorView,
     x_v: &TensorView,
@@ -1326,7 +1326,7 @@ fn emit_tpu_rms_norm_bwd(
 fn emit_tpu_chunk_decay(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut impl FnMut(&str) -> String,
+    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
     src_v: &TensorView,
     dst_v: &TensorView,
     g_v: Option<(&TensorView, &(String, String))>,
@@ -2127,6 +2127,12 @@ pub fn lower_tiled_tpu_schedule(
                 let resolve_opt_loc = |id: Option<BufferId>| {
                     id.map(|v| (v, resolve_view_ssa(&consumer_ring_slice, &view_ssa, v)))
                 };
+                fn opt_view_loc<'a, 'b>(
+                    views: &BTreeMap<BufferId, &'a TensorView>,
+                    opt: &'b Option<(BufferId, (String, String))>,
+                ) -> Option<(&'a TensorView, &'b (String, String))> {
+                    opt.as_ref().map(|(id, loc)| (views[id], loc))
+                }
                 if let ReduceKind::OnlineSoftmax {
                     p_view, sum_view, acc_view, mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg,
                 } = red_kind
@@ -2137,10 +2143,12 @@ pub fn lower_tiled_tpu_schedule(
                     let [mask_l, bias_l, qseg_l, kvseg_l, qst_l] = [
                         mask_view, bias_view, score_cfg.q_seg_view, score_cfg.kv_seg_view, score_cfg.q_start_view,
                     ].map(resolve_opt_loc);
-                    let as_v = |opt: &Option<(BufferId, (String, String))>| opt.as_ref().map(|(id, loc)| (view_by_id[id], loc));
                     let score_inputs = TpuScoreInputs {
-                        mask_v: as_v(&mask_l), bias_v: as_v(&bias_l), q_seg_v: as_v(&qseg_l),
-                        kv_seg_v: as_v(&kvseg_l), q_start_v: as_v(&qst_l),
+                        mask_v: opt_view_loc(&view_by_id, &mask_l),
+                        bias_v: opt_view_loc(&view_by_id, &bias_l),
+                        q_seg_v: opt_view_loc(&view_by_id, &qseg_l),
+                        kv_seg_v: opt_view_loc(&view_by_id, &kvseg_l),
+                        q_start_v: opt_view_loc(&view_by_id, &qst_l),
                         scale_bits, kv_bounds_from, score_cfg,
                     };
                     emit_tpu_online_softmax(
@@ -2174,10 +2182,12 @@ pub fn lower_tiled_tpu_schedule(
                             resolve_view_ssa(&consumer_ring_slice, &view_ssa, id)
                         }
                     });
-                    let as_v = |opt: &Option<(BufferId, (String, String))>| opt.as_ref().map(|(id, loc)| (view_by_id[id], loc));
                     let score_inputs = TpuScoreInputs {
-                        mask_v: as_v(&mask_l), bias_v: as_v(&bias_l), q_seg_v: as_v(&qseg_l),
-                        kv_seg_v: as_v(&kvseg_l), q_start_v: as_v(&qst_l),
+                        mask_v: opt_view_loc(&view_by_id, &mask_l),
+                        bias_v: opt_view_loc(&view_by_id, &bias_l),
+                        q_seg_v: opt_view_loc(&view_by_id, &qseg_l),
+                        kv_seg_v: opt_view_loc(&view_by_id, &kvseg_l),
+                        q_start_v: opt_view_loc(&view_by_id, &qst_l),
                         scale_bits, kv_bounds_from, score_cfg,
                     };
                     let vis_arg = vis_view.zip(vis_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
