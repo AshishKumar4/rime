@@ -4340,8 +4340,9 @@ pub fn plan_grouped_gmm_called(
         String::new()
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let narrow_ep = super::ring::blackwell_epilogue_narrow(req, plan);
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4364,6 +4365,7 @@ pub fn plan_grouped_gmm_called(
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         if expanded_ep128 { "_ep128" } else { "" },
+        if narrow_ep { "_nrw" } else { "" },
         hook_tag,
         grp_tag,
         plan.tile_m,
@@ -6795,8 +6797,9 @@ fn plan_grouped_tgmm_internal(
         _ => String::new(),
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let narrow_ep = super::ring::blackwell_epilogue_narrow(req, plan);
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6816,6 +6819,7 @@ fn plan_grouped_tgmm_internal(
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+        if narrow_ep { "_nrw" } else { "" },
         hooks.tag(),
         plan.tile_m,
         plan.tile_n,

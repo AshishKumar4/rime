@@ -3336,6 +3336,34 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     }
 }
 
+/// Whether `req`'s output column width is narrower than one Blackwell `tcgen05` epilogue tile
+/// (forcing the rolled chunk loop instead of unrolled 2-bank double-buffered TMEM drain).
+/// Shared by both the emitter and kernel specialization keys so narrow vs full variants stay unique.
+pub(crate) const fn blackwell_epilogue_narrow(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+) -> bool {
+    let exec_family = plan.exec_family();
+    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || req.epilogue.is_gated_packed()
+        || req.scale_mode.is_per_step()
+        || super::plan::is_blackwell_dense_swapped_ab(req, plan)
+    {
+        return false;
+    }
+    if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
+        req.k < plan.tile_n
+    } else {
+        let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let ep_tile_n = if super::plan::blackwell_is_layout_b(exec_family, plan.tile_m, cta_group) {
+            plan.tile_n / 2
+        } else {
+            plan.tile_n
+        };
+        req.n < ep_tile_n
+    }
+}
+
 /// Emits the shared chunked Blackwell `tcgen05` epilogue (drain width `<= 128` columns) for BOTH
 /// dense `rime.gemm` and ragged `rime.grouped_gmm`, firing `on_tmem_released` immediately after
 /// the **last** chunk's `tcgen05.wait::ld` and BEFORE that chunk's epilogue math & global stores.
@@ -3721,8 +3749,12 @@ where
             || (req.accumulate && phase_b_add.is_none());
         let n_chunks = ep_tile_n / chunk;
         // Unrolled 2-bank double-buffered TMEM drain requires at least one full epilogue tile
-        // width (`req.n >= ep_tile_n`) so trailing chunks are not dead OOB blocks on narrow `N`.
-        if !needs_elem_ops && n_chunks >= 2 && chunk <= max_dbuf_chunk && req.n >= ep_tile_n {
+        // width (`!blackwell_epilogue_narrow`) so trailing chunks are not dead OOB blocks on narrow `N`.
+        if !needs_elem_ops
+            && n_chunks >= 2
+            && chunk <= max_dbuf_chunk
+            && !blackwell_epilogue_narrow(req, plan)
+        {
             emit_tcgen05_dbuf_drain(
                 body,
                 ep_tile_n,
@@ -8134,7 +8166,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         }
     } else {
         emit_turn_full(&mut body);
-        if !needs_elem && n_chunks >= 2 && chunk <= 32 && spec.req.k >= tile_n {
+        if !needs_elem && n_chunks >= 2 && chunk <= 32 && !blackwell_epilogue_narrow(spec.req, plan) {
             drain_regs = drain_regs.max(chunk * 2);
             emit_tcgen05_dbuf_drain(
                 &mut body,

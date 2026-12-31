@@ -23074,6 +23074,19 @@ mod tests {
             ..gmm_spec
         };
         let tgmm_k = emit_grouped_tgmm_ptx_called(tgmm_spec, b300, Hooks::default()).unwrap();
+        let tgmm_narrow = emit_grouped_tgmm_ptx_called(
+            GroupedGemmSpec {
+                req: GemmPlanRequest { k: 64, ..tgmm_spec.req },
+                ..tgmm_spec
+            },
+            b300,
+            Hooks::default(),
+        )
+        .unwrap();
+        assert_ne!(
+            tgmm_k.symbol, tgmm_narrow.symbol,
+            "narrow rolled Blackwell TGMM (`k < tile_n`) must carry a distinct symbol from full double-buffered TGMM",
+        );
         let tgmm_stmts = tgmm_k.module.kernels[0].body.stmts().unwrap();
         assert!(
             distinct_tmem_ld_targets(tgmm_stmts) >= 2,
