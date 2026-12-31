@@ -159,6 +159,7 @@ impl RoleSmemHazards {
         &mut self,
         body: &mut Vec<String>,
         ctx: RoleCtx,
+        rings: &BTreeMap<BufferId, (u32, u32, u32)>,
         reads: &[BufferId],
         writes: &[BufferId],
     ) -> Result<(), ScheduleLowerError> {
@@ -178,12 +179,16 @@ impl RoleSmemHazards {
             emit_role_sync(body, ctx)?;
             self.clear_role(ctx.id);
         }
+        // Snapshot before any destination replaces the input's ring binding.
+        // A later generation can overwrite the same bytes under another ID.
+        self.slot_reads.extend(reads.iter().filter_map(|id| {
+            rings.get(id).map(|&(ring, slot, _)| (ctx.id, ring, slot))
+        }));
         Ok(())
     }
 
     fn record(
         &mut self, body: &mut Vec<String>, storage: &BTreeMap<BufferId, ViewStorage>,
-        rings: &BTreeMap<BufferId, (u32, u32, u32)>,
         role: u32, reads: &[BufferId], writes: &[BufferId],
     ) {
         // A consumer may be in a different role. Publish the writing threads'
@@ -193,11 +198,6 @@ impl RoleSmemHazards {
         }
         if !reads.is_empty() {
             self.reads.entry(role).or_default().extend(reads.iter().copied());
-            // View names can change at a refill. The bytes live until the last
-            // reader of this physical ring slot reaches a real rendezvous.
-            self.slot_reads.extend(reads.iter().filter_map(|id| {
-                rings.get(id).map(|&(ring, slot, _)| (role, ring, slot))
-            }));
         }
         if !writes.is_empty() {
             self.writes.entry(role).or_default().extend(writes.iter().copied());
@@ -1848,7 +1848,7 @@ pub fn lower_tiled_schedule(
                 let smem_reads = filter_mutable_views(&view_storage, std::slice::from_ref(src));
                 let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(dst));
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                 let drain_mode = match prog.op_attachments.get(&op_idx) {
                     Some(TileOpAttachment::Drain(m)) => *m,
                     _ => DrainMode::Store,
@@ -2227,7 +2227,7 @@ pub fn lower_tiled_schedule(
                     }
                 }
                 }
-                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -2238,7 +2238,7 @@ pub fn lower_tiled_schedule(
                 consumer_ring_view_off.remove(dst);
                 let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(dst));
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                hazards.sync_if_needed(&mut body, role_ctx, &[], &smem_writes)?;
+                hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &[], &smem_writes)?;
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_gs = format!("L_GS_{op_idx}");
                 let l_gse = format!("L_GSE_{op_idx}");
@@ -2286,7 +2286,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("bra {l_gs};"));
                     body.push(format!("{l_gse}:"));
                 }
-                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &[], &smem_writes);
+                hazards.record(&mut body, &view_storage, role, &[], &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -2318,7 +2318,7 @@ pub fn lower_tiled_schedule(
                 let smem_reads = filter_mutable_views(&view_storage, &[*lhs, *rhs]);
                 let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(acc));
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                 let emit_acc_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
                     if acc_mapped || drain_mode == DrainMode::ReduceAdd {
                         let index = if let Some(reg) = linear {
@@ -2597,7 +2597,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("bra {l_mn};"));
                     body.push(format!("{l_mne}:"));
                 }
-                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -2610,7 +2610,6 @@ pub fn lower_tiled_schedule(
                 let src_st = view_storage[src];
                 let dst_st = view_storage[dst];
                 let src_ring = consumer_ring_view_off.get(src).map(|&(_, _, off)| off);
-                consumer_ring_view_off.remove(dst);
                 let red_kind = match prog.op_attachments.get(&op_idx) {
                     Some(TileOpAttachment::Reduce(k)) => *k,
                     _ => ReduceKind::Sum,
@@ -2658,7 +2657,7 @@ pub fn lower_tiled_schedule(
                     let smem_reads = filter_mutable_views(&view_storage, &r_ids);
                     let smem_writes = filter_mutable_views(&view_storage, &w_ids);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                    hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                    hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                     emit_role_local_tid(&mut body, span, "%r_row");
                     let l_o = format!("L_SM_{op_idx}");
                     let l_oe = format!("L_SME_{op_idx}");
@@ -2735,13 +2734,15 @@ pub fn lower_tiled_schedule(
                         body.push(format!("setp.eq.u64 %p_first, %rd_lp{depth}, 0;"));
                         body.push(format!("@%p_first bra {l_init};"));
                         let (mg, mp) = emit_view_elem_addr(
-                            &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            &mut body, dst_v, dst_st, consumer_ring_view_off.get(dst).map(|v| v.2),
+                            &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                         )?;
                         emit_load_elem_f32_default(
                             &mut body, mg, mp, if mg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_a", "0fFF800000",
                         )?;
                         let (lg, lp) = emit_view_elem_addr(
-                            &mut body, l_v, l_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                            &mut body, l_v, l_st, consumer_ring_view_off.get(&sum_view).map(|v| v.2),
+                            &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
                         )?;
                         emit_load_elem_f32(&mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, l_v.dtype, "%f_l")?;
                         body.push(format!("{l_init}:"));
@@ -2777,7 +2778,8 @@ pub fn lower_tiled_schedule(
                         body.push("mov.f32 %f_a, 0f00000000;".into());
                         body.push(format!("@%p_first bra {l_ast};"));
                         let (ag, ap) = emit_view_elem_addr(
-                            &mut body, av, ast, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                            &mut body, av, ast, consumer_ring_view_off.get(&av_id).map(|v| v.2),
+                            &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                         )?;
                         emit_load_elem_f32(&mut body, ag, ap, if ag { "%rd_a" } else { "%r_saddr" }, av.dtype, "%f_a")?;
                         body.push("mul.f32 %f_a, %f_a, %f_alpha;".into());
@@ -2817,12 +2819,13 @@ pub fn lower_tiled_schedule(
                     body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
                     body.push(format!("bra {l_o};"));
                     body.push(format!("{l_oe}:"));
+                    consumer_ring_view_off.remove(dst);
                     consumer_ring_view_off.remove(&p_view);
                     consumer_ring_view_off.remove(&sum_view);
                     if let Some(av) = acc_view {
                         consumer_ring_view_off.remove(&av);
                     }
-                    hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -2887,7 +2890,7 @@ pub fn lower_tiled_schedule(
                     let smem_reads = filter_mutable_views(&view_storage, &r_ids);
                     let smem_writes = filter_mutable_views(&view_storage, &w_ids);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                    hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                    hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                     emit_role_local_tid(&mut body, span, "%r_row");
                     let l_o = format!("L_SB_{op_idx}");
                     let l_oe = format!("L_SBE_{op_idx}");
@@ -3086,10 +3089,11 @@ pub fn lower_tiled_schedule(
                     body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
                     body.push(format!("bra {l_o};"));
                     body.push(format!("{l_oe}:"));
+                    consumer_ring_view_off.remove(dst);
                     if let ReduceKind::SoftmaxBwdGrad { p_view, .. } = red_kind {
                         consumer_ring_view_off.remove(&p_view);
                     }
-                    hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -3116,7 +3120,7 @@ pub fn lower_tiled_schedule(
                     let smem_reads = filter_mutable_views(&view_storage, &r_ids);
                     let smem_writes = filter_mutable_views(&view_storage, &w_ids);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                    hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                    hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                     for id in &w_ids {
                         consumer_ring_view_off.remove(id);
                     }
@@ -3234,7 +3238,7 @@ pub fn lower_tiled_schedule(
                         body.push(format!("bra {l_c};"));
                         body.push(format!("{l_ce}:"));
                     }
-                    hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -3261,7 +3265,8 @@ pub fn lower_tiled_schedule(
                     let smem_reads = filter_mutable_views(&view_storage, &r_ids);
                     let smem_writes = filter_mutable_views(&view_storage, &w_ids);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                    hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                    hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
+                    consumer_ring_view_off.remove(dst);
                     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
                     body.push(format!("mov.f32 %f_sc, 0f{scale_bits:08X};"));
                     if matches!(mode, ChunkDecayMode::RowToTerminal | ChunkDecayMode::TileTerminal) {
@@ -3367,7 +3372,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
                     body.push(format!("bra {l_o};"));
                     body.push(format!("{l_oe}:"));
-                    hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -3390,7 +3395,7 @@ pub fn lower_tiled_schedule(
                 let smem_reads = filter_mutable_views(&view_storage, std::slice::from_ref(src));
                 let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(dst));
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_o = format!("L_RO_{op_idx}");
                 let l_oe = format!("L_ROE_{op_idx}");
@@ -3429,7 +3434,8 @@ pub fn lower_tiled_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_o};"));
                 body.push(format!("{l_oe}:"));
-                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                consumer_ring_view_off.remove(dst);
+                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -3453,7 +3459,7 @@ pub fn lower_tiled_schedule(
                 let smem_reads = filter_mutable_views(&view_storage, &[*state, *input]);
                 let smem_writes = filter_mutable_views(&view_storage, &[*state, *output]);
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_s = format!("L_SC_{op_idx}");
                 let l_se = format!("L_SCE_{op_idx}");
@@ -3473,7 +3479,7 @@ pub fn lower_tiled_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_s};"));
                 body.push(format!("{l_se}:"));
-                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -3491,7 +3497,7 @@ pub fn lower_tiled_schedule(
                 let smem_reads = filter_mutable_views(&view_storage, inputs);
                 let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(output));
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
-                hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                 emit_role_local_tid(&mut body, span, "%r_i");
                 let l_e = format!("L_EW_{op_idx}");
                 let l_ee = format!("L_EWE_{op_idx}");
@@ -3656,7 +3662,7 @@ pub fn lower_tiled_schedule(
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_e};"));
                 body.push(format!("{l_ee}:"));
-                hazards.record(&mut body, &view_storage, &consumer_ring_view_off, role, &smem_reads, &smem_writes);
+                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -6509,7 +6515,7 @@ mod tests {
                         ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
                         ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
                         ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
-                        ScheduleOp::AsyncCopy { src: 4, dst: 2, ring: None, slot: 0, bytes: 65536, role: 0, multicast_mask: 0 },
+                        ScheduleOp::elementwise(vec![4], 4, 0),
                         ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
                         ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: true, role: 0 },
                         ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 65536, masked_drain: false },
@@ -6517,6 +6523,7 @@ mod tests {
                         ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
                         ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 1 },
                         ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: false, role: 0 },
+                        ScheduleOp::AsyncCopy { src: 4, dst: 2, ring: None, slot: 0, bytes: 65536, role: 0, multicast_mask: 0 },
                         ScheduleOp::AsyncCopy { src: 5, dst: 3, ring: None, slot: 0, bytes: 65536, role: 0, multicast_mask: 0 },
                         ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
                     ],

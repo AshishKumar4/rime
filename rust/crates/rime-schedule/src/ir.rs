@@ -1426,6 +1426,11 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         bias_view,
                         ..
                     }) => {
+                        for state in [*dst, sum_view].into_iter().chain(acc_view) {
+                            if initialized.contains(&state) || consumer_active.contains_key(&state) {
+                                hb.check_read(&consumer_active, find_view(state)?, role, epoch)?;
+                            }
+                        }
                         for r_id in mask_view.into_iter().chain(bias_view) {
                             let rv = find_view(r_id)?;
                             check_readable(&initialized, &consumer_active, rv, "OnlineSoftmax input")?;
@@ -1678,9 +1683,6 @@ pub fn validate_schedule_op_contracts_with_attachments(
                                     output: av_id,
                                     input: *src,
                                 });
-                            }
-                            if initialized.contains(&av_id) || consumer_active.contains_key(&av_id) {
-                                hb.check_read(&consumer_active, av, role, epoch)?;
                             }
                             hb.check_write(av, role, epoch, None)?;
                             consumer_active.remove(&av_id);
