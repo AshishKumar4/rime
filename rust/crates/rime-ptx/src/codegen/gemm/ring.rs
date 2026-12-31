@@ -4248,9 +4248,12 @@ fn build_ws_tcgen05_kernel(
         a_bytes + b_bytes + scale_bytes,
     )
     .with_hw_e2m1(crate::codegen::legalize::dtype_supported_on(cfg.target_sm, MmaDType::NvFp4));
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src` (M where dense), B's its N.
-    let a_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
+    // Operands read through programs (`hooked::Read`): A's rows span `M_src` (or `M_out` when
+    // `routed_prologue_a` indexes routed slots; `M` where dense), B's its N.
+    let a_routed = is_gmm && has_gather && call.routed_prologue_a;
+    let a_rows = if is_gmm { if a_routed { "%r_M_out" } else { "%r_M_src" } } else { "%r_M" };
     let (a_read, b_read) = staged_reads(hooks, (a_rows, "%r_N"), is_gmm.then_some(("%r_g", gw)), req.accurate);
+    let a_read = a_read.map(|r| r.with_routed_rows(a_routed));
     if !a_uses_tma && !a_copied {
         let row_lim = if is_gmm { "%r_gend" } else { "%r_M" };
         let rows = if has_gather {

@@ -113,6 +113,16 @@ pub(crate) struct StagedRead<'a> {
     pub(crate) group: Option<&'a str>,
     /// Whether the program computes as the request's `accurate` asks (`hooks::emit::Site::accurate`).
     pub(crate) accurate: bool,
+    /// When `true` on `TileRowSource::Gathered`, side operands span routed slots `[0, M_out)` and
+    /// index by routed slot `base_row + tile_row` rather than source row `gather[slot]`.
+    pub(crate) routed_rows: bool,
+}
+
+impl<'a> StagedRead<'a> {
+    pub(crate) const fn with_routed_rows(mut self, routed_rows: bool) -> Self {
+        self.routed_rows = routed_rows;
+        self
+    }
 }
 
 /// Along which coordinate a staged row's elements go: K, the row being one of the operand's own; or a B's N
@@ -1178,16 +1188,23 @@ impl StagedRows<'_> {
             }
             (Along::K, TileRowSource::Gathered { base_row, row_lim, gather_ptr, m_src }) => {
                 // The row a gathered row is of, as the fetching lane read it: none past the tile's own.
-                body.push(format!("add.u32 %r_sg_rrow, {base_row}, %r_sg_row;"));
-                body.push(format!("setp.lt.u32 %p_sg_rin, %r_sg_rrow, {row_lim};"));
-                body.push("mul.wide.u32 %rd_sg_off, %r_sg_rrow, 4;".into());
+                body.push(format!("add.u32 %r_sg_tmp, {base_row}, %r_sg_row;"));
+                body.push(format!("setp.lt.u32 %p_sg_rin, %r_sg_tmp, {row_lim};"));
+                body.push("mul.wide.u32 %rd_sg_off, %r_sg_tmp, 4;".into());
                 body.push(format!("add.u64 %rd_sg_off, {gather_ptr}, %rd_sg_off;"));
                 body.push("mov.u32 %r_sg_rrow, 0xFFFFFFFF;".into());
                 body.push("@%p_sg_rin ld.global.u32 %r_sg_rrow, [%rd_sg_off];".into());
                 body.push(format!("setp.lt.u32 %p_sg_rin, %r_sg_rrow, {m_src};"));
+                if self.read.is_some_and(|r| r.routed_rows) {
+                    body.push("mov.u32 %r_sg_rrow, %r_sg_tmp;".into());
+                }
                 body.push("min.u32 %r_sg_rrow, %r_sg_rrow, %r_sg_rlast;".into());
             }
             (Along::K, TileRowSource::GatheredCached { smem_base, smem_off }) => {
+                debug_assert!(
+                    !self.read.is_some_and(|r| r.routed_rows),
+                    "GatheredCached does not carry routed slot indices"
+                );
                 body.push("shl.b32 %r_sg_tmp, %r_sg_row, 2;".into());
                 body.push(format!("add.u32 %r_sg_tmp, %r_sg_tmp, {smem_base};"));
                 body.push(format!("ld.shared.u32 %r_sg_rrow, [%r_sg_tmp + {smem_off}];"));
@@ -1273,6 +1290,7 @@ pub(crate) fn staged_reads<'a>(
             rows,
             group,
             accurate,
+            routed_rows: false,
         })
     };
     (
@@ -1874,7 +1892,7 @@ pub(crate) fn emit_read_fragment(
             body.push(format!("add.u32 %r_fr_raw{j}, %r_fr_raw{j}, {};", tile.raw));
         }
         body.push("setp.eq.u32 %p_k_in, %r_lr, %r_lr;".into());
-        emit_resolve_tile_row(body, row_src, "%r_lr", None);
+        crate::codegen::gemm::epilogue::emit_resolve_tile_row_for_read(body, row_src, "%r_lr", read.routed_rows);
         body.push(format!("mov.u32 %r_fr_row{j}, %r_lr;"));
         body.push(format!("selp.u32 %r_fr_in{j}, 1, 0, %p_r_in;"));
     }

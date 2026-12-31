@@ -5279,7 +5279,8 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                             facts_bs,
                             GroupedCall {
                                 hooks: Hooks { epilogue: Some(&bparts_hook), ..Hooks::default() },
-                                first: true, scatter: false, shared_matrix: false, b_tiled_scales: false,
+                                first: true,
+                                ..GroupedCall::default()
                             },
                         )
                         .unwrap();

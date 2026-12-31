@@ -12516,10 +12516,7 @@ mod tests {
                 };
                 let pcall = GroupedCall {
                     hooks: Hooks { epilogue: Some(&hook_prog), a: None, b: None },
-                    first: false,
-                    scatter: false,
-                    shared_matrix: false,
-                    b_tiled_scales: false,
+                    ..GroupedCall::default()
                 };
                 let pplan = plan_grouped_gmm_called(pspec, facts, pcall).unwrap().launch_plan.unwrap();
                 assert_eq!((pplan.tile_m, pplan.tile_n, pplan.tile_k), (16, 128, req_tk));
@@ -19759,9 +19756,8 @@ mod tests {
                     Hooks::default()
                 },
                 first: first_off > 0,
-                scatter: false,
-                shared_matrix: false,
                 b_tiled_scales: b_tiled,
+                ..GroupedCall::default()
             };
             let kern = emit_grouped_gmm_ptx_called(wasa_spec, sm103_2, call).unwrap();
             if a_tiled || b_tiled {
@@ -20129,7 +20125,9 @@ mod tests {
             };
             let call = GroupedCall {
                 hooks: Hooks { epilogue: Some(&split_half_hook), ..Hooks::default() },
-                first: true, scatter: false, shared_matrix: false, b_tiled_scales: b_tiled_sf,
+                first: true,
+                b_tiled_scales: b_tiled_sf,
+                ..GroupedCall::default()
             };
             let run_facts = if tile_n == 256 { sm103_2 } else { sm103_1 };
             let kern = emit_grouped_gmm_ptx_called(spec, run_facts, call).unwrap();
@@ -20475,10 +20473,8 @@ mod tests {
                 };
                 let call = GroupedCall {
                     hooks: Hooks { epilogue: Some(&prog), ..Hooks::default() },
-                    first: false,
-                    scatter: false,
                     shared_matrix: true,
-                    b_tiled_scales: false,
+                    ..GroupedCall::default()
                 };
                 let kern = emit_grouped_gmm_ptx_called(spec, capped, call).unwrap();
                 let w_buf = if b_kn {
@@ -20579,9 +20575,8 @@ mod tests {
             let call = GroupedCall {
                 hooks: Hooks { b: Some(b_read), ..Hooks::default() },
                 first,
-                scatter: false,
                 shared_matrix,
-                b_tiled_scales: false,
+                ..GroupedCall::default()
             };
             let kern = emit_grouped_gmm_ptx_called(spec, sm103_cap, call).unwrap();
             let mut params = vec![
@@ -22567,6 +22562,297 @@ mod tests {
                     assert!((f64::from(got_r[si]) - r_sum).abs() < 2e-3 * r_sum.max(1.0), "LinearCe out_r ({m},{v},{nt},{r}): {} vs {r_sum}", got_r[si]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn grouped_gmm_routed_prologue_a_exact_across_families() {
+        use super::grouped::{GroupedCall, emit_grouped_gmm_ptx_called, plan_grouped_gmm_called};
+        use super::hooked::{Hooks, Read as HookRead, Stored as HookStored};
+        use crate::codegen::abi::{DimConstraint, GridDimRule};
+        use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index as HookIndex};
+        use crate::codegen::machine::launch::{ParamVal, run_ptx_grid};
+        use crate::codegen::types::GemmEpilogueScales;
+
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect()
+        };
+        let read_bf16s = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks_exact(2)
+                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect()
+        };
+        let r_bf16 = |v: f32| bf16_to_f32(f32_to_bf16(v));
+        let grid_x_of = |kern: &GeneratedKernel| match kern.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(count) => count,
+            _ => 1,
+        };
+
+        let mut b = Builder::new(1);
+        let x = b.lane(0).unwrap();
+        let s = b.side(HookDtype::F32, HookIndex::ROW).unwrap();
+        let y = b.binary(Binary::Mul, x, s).unwrap();
+        b.output(y, HookDtype::Bf16).unwrap();
+        let scale_a = b.finish().unwrap();
+
+        let dyadic_q = |i: usize| -> f32 {
+            match i & 3 {
+                0 => -0.5,
+                1 => -0.25,
+                2 => 0.25,
+                _ => 0.5,
+            }
+        };
+
+        let make_spec = |sm: TargetSm, gather_mode: GemmGatherMode, m_out: u32, n: u32, k: u32| GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode,
+                m: m_out,
+                n,
+                k,
+                groups: 2,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+
+        let sm103_1 = NvidiaTargetFacts {
+            multiprocessors: 1,
+            ..NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap()
+        };
+        // Reject invalid routed_prologue_a combinations (missing gather or missing prologue_a).
+        assert!(plan_grouped_gmm_called(
+            make_spec(TargetSm::Sm103a, GemmGatherMode::None, 16, 64, 64),
+            sm103_1,
+            GroupedCall {
+                hooks: Hooks {
+                    a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
+                    ..Hooks::default()
+                },
+                routed_prologue_a: true,
+                ..GroupedCall::default()
+            },
+        )
+        .is_err());
+        assert!(plan_grouped_gmm_called(
+            make_spec(TargetSm::Sm103a, GemmGatherMode::GatheredRows, 32, 64, 64),
+            sm103_1,
+            GroupedCall { routed_prologue_a: true, ..GroupedCall::default() },
+        )
+        .is_err());
+
+        // Exercise Blackwell (`ring.rs`), Hopper (`build_gmm_hopper`), and Ampere (`build_gmm_mma_sync`):
+        // 1) `top_k > 1`: `M_src = 16`, `M_out = 32` with unrouted tail `[29..32)`, verifying formal ABI
+        //    binds `prologue_a` side dim 0 to `gather` (`arg: 3`) and exact full-matrix BF16 outputs.
+        // 2) `top_k == 1`: `M_src = 16`, `M_out = 16` with non-identity gather permutation, verifying
+        //    `routed_prologue_a=false` reads `scale[gather[slot]]` and `routed_prologue_a=true`
+        //    reads `scale[slot]` with exact full-matrix outputs and distinct results.
+        let (n, k) = (64usize, 64usize);
+        let ga: Vec<f32> = (0..16 * k).map(|i| dyadic_q(i * 3 + 1)).collect();
+        let gw: Vec<f32> = (0..2 * n * k).map(|i| dyadic_q(i * 5 + 2)).collect();
+
+        for (tag, sm) in [("Sm103a", TargetSm::Sm103a), ("Sm90a", TargetSm::Sm90a), ("Sm80", TargetSm::Sm80)] {
+            let facts = NvidiaTargetFacts { multiprocessors: 1, ..NvidiaTargetFacts::for_sm(sm).unwrap() };
+
+            // Case 1: top_k > 1 (`M_src=16, M_out=32`, active `[0..29)`, unrouted tail `[29..32)`).
+            let (m_src, m_out) = (16usize, 32usize);
+            let offsets: [u32; 3] = [0, 11, 29];
+            let gather: Vec<i32> = (0..m_out).map(|r| ((r * 7 + 5) % m_src) as i32).collect();
+            let scales_routed: Vec<f32> = (0..m_out).map(|r| 0.5 + (r % 16) as f32 * 0.125 + if r >= 16 { 0.25 } else { 0.0 }).collect();
+            let kern = emit_grouped_gmm_ptx_called(
+                make_spec(sm, GemmGatherMode::GatheredRows, m_out as u32, n as u32, k as u32),
+                facts,
+                GroupedCall {
+                    hooks: Hooks {
+                        a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
+                        ..Hooks::default()
+                    },
+                    routed_prologue_a: true,
+                    ..GroupedCall::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                kern.formal_abi.arg_specs[4].dims[0],
+                DimConstraint::EqArgDim { arg: 3, dim: 0 },
+                "{tag} routed_prologue_a side dim 0 must bind to gather arg 3"
+            );
+            let w_param = if let Some(&tw) = kern.formal_abi.tma_expectations.first() {
+                (
+                    "tmap_w",
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma3d {
+                            buf: 1,
+                            batches: 2,
+                            rows: n as u32,
+                            cols: k as u32,
+                            box_rows: tw.box_dim[1],
+                            box_cols: tw.box_dim[0],
+                            elem_bytes: 2,
+                        }),
+                        tw.swizzle,
+                    ),
+                )
+            } else {
+                ("p_w", ParamVal::Buf(1))
+            };
+            let params = [
+                ("p_a", ParamVal::Buf(0)),
+                w_param,
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_gather", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_groups", ParamVal::U32(2)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_m_src", ParamVal::U32(m_src as u32)),
+                ("p_m_out", ParamVal::U32(m_out as u32)),
+                ("p_hook_a0", ParamVal::Buf(5)),
+            ];
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [grid_x_of(&kern), 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                vec![
+                    bf16_bytes(&ga),
+                    bf16_bytes(&gw),
+                    offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    gather.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![0u8; m_out * n * 2],
+                    scales_routed.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ],
+            );
+            let got = read_bf16s(&res.buffers[4]);
+            for r in 0..29usize {
+                let grp = usize::from(r >= 11);
+                let sr = gather[r] as usize;
+                for c in 0..n {
+                    let dot: f64 = (0..k)
+                        .map(|kk| f64::from(r_bf16(ga[sr * k + kk] * scales_routed[r])) * f64::from(gw[(grp * n + c) * k + kk]))
+                        .sum();
+                    let exp = r_bf16(dot as f32);
+                    assert_eq!(
+                        got[r * n + c], exp,
+                        "{tag} top_k>1 routed_prologue_a mismatch at ({r},{c})"
+                    );
+                }
+            }
+
+            // Case 2: top_k == 1 (`M_src=16, M_out=16`, non-identity permutation) contrasting
+            // `routed_prologue_a=false` vs `routed_prologue_a=true` on the same buffers.
+            let perm: Vec<i32> = (0..16usize).map(|r| ((r * 5 + 3) % 16) as i32).collect();
+            let off1: [u32; 3] = [0, 7, 16];
+            let scales_16: Vec<f32> = (0..16usize).map(|i| 0.5 + i as f32 * 0.125).collect();
+            let mut outputs = Vec::new();
+            for routed in [false, true] {
+                let k1 = emit_grouped_gmm_ptx_called(
+                    make_spec(sm, GemmGatherMode::GatheredRows, 16, n as u32, k as u32),
+                    facts,
+                    GroupedCall {
+                        hooks: Hooks {
+                            a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
+                            ..Hooks::default()
+                        },
+                        routed_prologue_a: routed,
+                        ..GroupedCall::default()
+                    },
+                )
+                .unwrap();
+                let exp_arg = if routed { 3 } else { 0 };
+                assert_eq!(
+                    k1.formal_abi.arg_specs[4].dims[0],
+                    DimConstraint::EqArgDim { arg: exp_arg, dim: 0 },
+                    "{tag} routed={routed} side dim 0 binding"
+                );
+                let w1_param = if let Some(&tw) = k1.formal_abi.tma_expectations.first() {
+                    (
+                        "tmap_w",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma3d {
+                                buf: 1,
+                                batches: 2,
+                                rows: n as u32,
+                                cols: k as u32,
+                                box_rows: tw.box_dim[1],
+                                box_cols: tw.box_dim[0],
+                                elem_bytes: 2,
+                            }),
+                            tw.swizzle,
+                        ),
+                    )
+                } else {
+                    ("p_w", ParamVal::Buf(1))
+                };
+                let p1 = [
+                    ("p_a", ParamVal::Buf(0)),
+                    w1_param,
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_gather", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_groups", ParamVal::U32(2)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                    ("p_m_src", ParamVal::U32(16)),
+                    ("p_m_out", ParamVal::U32(16)),
+                    ("p_hook_a0", ParamVal::Buf(5)),
+                ];
+                let r1 = run_ptx_grid(
+                    &k1.ptx_text,
+                    [grid_x_of(&k1), 1],
+                    k1.threads_per_block,
+                    k1.smem_bytes,
+                    &p1,
+                    vec![
+                        bf16_bytes(&ga),
+                        bf16_bytes(&gw),
+                        off1.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        perm.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        vec![0u8; 16 * n * 2],
+                        scales_16.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    ],
+                );
+                let got1 = read_bf16s(&r1.buffers[4]);
+                for r in 0..16usize {
+                    let grp = usize::from(r >= 7);
+                    let sr = perm[r] as usize;
+                    let sc = if routed { scales_16[r] } else { scales_16[sr] };
+                    for c in 0..n {
+                        let dot: f64 = (0..k)
+                            .map(|kk| f64::from(r_bf16(ga[sr * k + kk] * sc)) * f64::from(gw[(grp * n + c) * k + kk]))
+                            .sum();
+                        let exp = r_bf16(dot as f32);
+                        assert_eq!(
+                            got1[r * n + c], exp,
+                            "{tag} top_k==1 routed={routed} mismatch at ({r},{c})"
+                        );
+                    }
+                }
+                outputs.push(got1);
+            }
+            assert_ne!(outputs[0], outputs[1], "{tag} top_k==1 routed vs source indexing must differ");
         }
     }
 }
