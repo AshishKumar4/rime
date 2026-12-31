@@ -1087,6 +1087,7 @@ fn parse_op_attachments(
                     g_view: opt_or(d, "g_view", None)?,
                     scale_bits: scale.to_bits(),
                     mode,
+                    base2: opt_or(d, "base2", false)?,
                 })
             }
             "hook" => TileOpAttachment::Hook {

@@ -4,10 +4,8 @@
 
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::{
-    AliasRule, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,
-};
-use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::abi::FormalKernelAbi;
+use crate::codegen::ir::{MmaDType, PtxParam, PtxRegDecl, PtxType};
 use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts};
 use crate::codegen::recurrence::plan::RecurrencePlanError;
 use crate::codegen::recurrence::{PlannedRecurrenceKernel, legalize_recurrence_request};
@@ -572,69 +570,6 @@ pub(super) struct LaneLaunch {
     pub(super) threads: u32,
     pub(super) smem_bytes: u32,
     pub(super) uses_pdl: bool,
-}
-
-/// Builder for plain lane-kernel `PtxParam` lists and `FormalKernelAbi` tables.
-#[derive(Default)]
-pub(super) struct LaneAbiBuilder {
-    pub(super) params: Vec<PtxParam>,
-    pub(super) param_roles: Vec<FormalParamRole>,
-    pub(super) scalar_rules: Vec<ScalarParamRule>,
-    pub(super) arg_specs: Vec<FormalBufferSpec>,
-    pub(super) ret_specs: Vec<FormalBufferSpec>,
-    pub(super) allowed_aliases: Vec<AliasRule>,
-}
-
-impl LaneAbiBuilder {
-    pub(super) fn arg(&mut self, name: &str, buf: FormalBufferSpec) -> u8 {
-        let idx = self.arg_specs.len() as u8;
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        self.param_roles.push(FormalParamRole::DeviceArg(idx));
-        self.scalar_rules.push(ScalarParamRule::Any);
-        self.arg_specs.push(buf);
-        idx
-    }
-
-    pub(super) fn ret(&mut self, name: &str, buf: FormalBufferSpec) -> u8 {
-        let idx = self.ret_specs.len() as u8;
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        self.param_roles.push(FormalParamRole::DeviceRet(idx));
-        self.scalar_rules.push(ScalarParamRule::Any);
-        self.ret_specs.push(buf);
-        idx
-    }
-
-    pub(super) fn scalar_u32(&mut self, name: &str, rule: ScalarParamRule) {
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        self.param_roles.push(FormalParamRole::ScalarU32);
-        self.scalar_rules.push(rule);
-    }
-
-    pub(super) fn finish(
-        self,
-        threads: u32,
-        grid_rules: [GridDimRule; 3],
-        smem_bytes: u32,
-    ) -> (Vec<PtxParam>, FormalKernelAbi) {
-        let abi = FormalKernelAbi {
-            param_roles: self.param_roles,
-            scalar_rules: self.scalar_rules,
-            arg_specs: self.arg_specs,
-            ret_specs: self.ret_specs,
-            scratch_specs: Vec::new(),
-            allowed_aliases: self.allowed_aliases,
-            zeroed_ret_indices: Vec::new(),
-            required_block: [threads, 1, 1],
-            required_cluster: [1, 1, 1],
-            grid_rules,
-            smem_bytes,
-            subbyte_fp4: false,
-            tma_expectations: Vec::new(),
-            starts: Default::default(),
-            ptx_blake3: [0u8; 32],
-        };
-        (self.params, abi)
-    }
 }
 
 /// Legalizes a lane kernel of `launch`: its plan, no PTX emitted (`finalize_planned_recurrence_kernel` certifies

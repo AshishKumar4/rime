@@ -13,7 +13,6 @@ mod heads;
 mod inverse;
 mod lanes;
 pub mod plan;
-pub mod ring_step;
 pub mod step;
 pub mod walk;
 
@@ -33,10 +32,6 @@ pub use conv1d::{
     emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_depthwise_conv1d_fwd_ptx_with_facts,
     plan_depthwise_conv1d_bwd_with_facts, plan_depthwise_conv1d_fwd_with_facts,
-};
-pub use ring_step::{
-    ShortConvRingStepSpec, emit_short_conv_ring_step_ptx_with_facts,
-    plan_short_conv_ring_step_with_facts,
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,

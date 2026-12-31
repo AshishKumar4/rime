@@ -69,7 +69,6 @@ pub const COMPOSITE_RECURRENCE_CHUNK_O: &str = "rime.recurrence_chunk_o";
 pub const COMPOSITE_RECURRENCE_CHUNK_WU_BWD: &str = "rime.recurrence_chunk_wu_bwd";
 pub const COMPOSITE_DEPTHWISE_CONV1D_FWD: &str = "rime.depthwise_conv1d_fwd";
 pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
-pub const COMPOSITE_SHORT_CONV_RING_STEP: &str = "rime.short_conv_ring_step";
 
 // Stage 4 channel walks.
 pub const COMPOSITE_DIAGONAL_SCAN: &str = "rime.diagonal_scan";
@@ -947,17 +946,6 @@ const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-const SHORT_CONV_RING_STEP_ATTRS: &[AttrSpec] = &[
-    opt_bool("has_places", false),
-    opt_bool("has_valid", false),
-    opt_bool("has_own", false),
-    opt_u32("dynamic_heads", 0),
-    req_f64("scale"),
-    opt_bool("inplace", false),
-    opt_bool("accurate", false),
-    opt_bool("uses_pdl", false),
-];
-
 const DEPTHWISE_CONV1D_FWD_ATTRS: &[AttrSpec] = &[
     opt_bool("has_bias", false),
     opt_bool("has_silu", false),
@@ -1803,23 +1791,6 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("documents", "has_documents"),
         ],
         results: &[req_slot("out_or_pieces"), opt_slot("state_out", "has_state_out")],
-    },
-    CompositeSchema {
-        name: COMPOSITE_SHORT_CONV_RING_STEP,
-        family: CompositeFamily::RecurrenceStep,
-        version: COMPOSITE_VERSION,
-        attrs: SHORT_CONV_RING_STEP_ATTRS,
-        operands: &[
-            req_slot("x"),
-            req_slot("ring"),
-            req_slot("taps"),
-            req_slot("before"),
-            req_slot("layer"),
-            opt_slot("places", "has_places"),
-            opt_slot("valid", "has_valid"),
-            opt_slot("own", "has_own"),
-        ],
-        results: &[req_slot("out"), opt_slot("ring_out", "has_places")],
     },
     CompositeSchema {
         name: COMPOSITE_DEPTHWISE_CONV1D_BWD,
