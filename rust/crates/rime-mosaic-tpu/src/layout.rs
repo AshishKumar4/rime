@@ -5,7 +5,12 @@
 //! `dimension_semantics` / `window_params` directly from `KernelSchedule` and `TpuCapabilities`.
 
 use rime_cute::{IntTuple, Layout};
+use rime_facts::TargetSm;
 use rime_schedule::ir::{KernelSchedule, MemorySpace, ScalarDType, TensorView, TpuCapabilities};
+use rime_schedule::tile_graph::{
+    FlashAttentionConfig, GridRemap, build_tiled_bhsd_flash_attention_bwd,
+    build_tiled_bhsd_flash_attention_fwd,
+};
 
 /// Derived TPU VMEM/VREG tile layout for one [`TensorView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,5 +181,215 @@ pub fn derive_tpu_block_spec(schedule: &KernelSchedule, caps: TpuCapabilities) -
         dimension_semantics: vec!["arbitrary", "arbitrary", "arbitrary"],
         mxu_tile: (caps.mxu_rows, caps.mxu_cols),
         vreg_tile: (caps.vreg_sublanes, caps.vreg_lanes),
+    }
+}
+
+fn pow2_tile_candidates(seq: u64, mxu: u32, pref_min: u32, floor: u32) -> Vec<u32> {
+    let start = if seq >= u64::from(mxu) {
+        mxu
+    } else {
+        (seq as u32).next_power_of_two().clamp(pref_min, mxu)
+    };
+    let mut out = Vec::new();
+    let mut t = start;
+    while t >= floor {
+        out.push(t);
+        if t == floor {
+            break;
+        }
+        t /= 2;
+    }
+    if out.is_empty() {
+        out.push(floor);
+    }
+    out
+}
+
+fn scheduled_tpu_vmem_bytes(schedule: &KernelSchedule, caps: TpuCapabilities) -> Result<u64, String> {
+    let raw = schedule
+        .checked_total_vmem_bytes()
+        .ok_or_else(|| "VMEM byte overflow".to_string())?;
+    let mut tiled = 0u64;
+    for view in &schedule.views {
+        if view.space != MemorySpace::Vmem {
+            continue;
+        }
+        // Rank-1 single-element scalar views live in TPU SMEM (`is_smem_scalar_view`), not VMEM.
+        if view.shape.len() == 1 && view.shape[0] == 1 {
+            continue;
+        }
+        let tl = derive_tpu_tile_layout(view, caps)?;
+        tiled = tiled
+            .checked_add(tl.vmem_bytes)
+            .ok_or_else(|| "tiled VMEM byte overflow".to_string())?;
+    }
+    Ok(raw.max(tiled))
+}
+
+/// Derives hardware-legal `(tile_q, tile_kv)` for BHSD FlashAttention forward or backward on
+/// `target` whenever `cfg.tile_q == 0` or `cfg.tile_kv == 0`, honoring any caller-pinned nonzero
+/// axis. Derives candidate tiles from `TpuCapabilities` MXU dimensions (`128x128` on `v5e`/`v5p`,
+/// `256x256` on `v6e`/`tpu7x`), VREG lane geometry `(8, 128)`, and `scoped_vmem_bytes` (preferring
+/// `<= scoped_vmem_bytes / 2` for compiler double-buffering headroom, falling back up to
+/// `scoped_vmem_bytes`), sharing exact VMEM view sizing with [`build_tiled_bhsd_flash_attention_fwd`]
+/// / [`build_tiled_bhsd_flash_attention_bwd`] and [`derive_tpu_tile_layout`].
+pub fn plan_tpu_bhsd_flash_attention_tiles(
+    cfg: FlashAttentionConfig,
+    backward: bool,
+    target: TargetSm,
+) -> Result<(u32, u32), String> {
+    if cfg.tile_q > 0 && cfg.tile_kv > 0 {
+        return Ok((cfg.tile_q, cfg.tile_kv));
+    }
+    if cfg.batch == 0
+        || cfg.num_q_heads == 0
+        || cfg.num_kv_heads == 0
+        || cfg.seq_q == 0
+        || cfg.seq_kv == 0
+        || cfg.head_dim == 0
+    {
+        return Err("BHSD FlashAttention dimensions must be positive".into());
+    }
+    let spec = rime_facts::catalog::target_for_sm(target).map_err(|e| e.to_string())?;
+    let caps = TpuCapabilities::from_target_spec(target, &spec).map_err(str::to_owned)?;
+    let sub = caps.vreg_sublanes.max(8);
+    let lanes = caps.vreg_lanes.max(sub);
+    let mxu_q = caps.mxu_rows.max(sub);
+    let mxu_kv = caps.mxu_cols.max(lanes);
+
+    let q_cands = if cfg.tile_q > 0 {
+        vec![cfg.tile_q]
+    } else {
+        pow2_tile_candidates(cfg.seq_q, mxu_q, sub, sub)
+    };
+    let kv_cands = if cfg.tile_kv > 0 {
+        vec![cfg.tile_kv]
+    } else {
+        pow2_tile_candidates(cfg.seq_kv, mxu_kv, lanes, sub)
+    };
+
+    let mut pairs = Vec::with_capacity(q_cands.len() * kv_cands.len());
+    for &tq in &q_cands {
+        for &tk in &kv_cands {
+            pairs.push((tq, tk));
+        }
+    }
+    pairs.sort_by(|&(qa, ka), &(qb, kb)| {
+        let lane_ok_a = ka >= lanes;
+        let lane_ok_b = kb >= lanes;
+        lane_ok_b
+            .cmp(&lane_ok_a)
+            .then_with(|| (u64::from(qb) * u64::from(kb)).cmp(&(u64::from(qa) * u64::from(ka))))
+            .then_with(|| qa.abs_diff(ka).cmp(&qb.abs_diff(kb)))
+            .then_with(|| qb.cmp(&qa))
+    });
+
+    let preferred_budget = caps.scoped_vmem_bytes / 2;
+    let mut fallback: Option<(u32, u32)> = None;
+    for &(tq, tk) in &pairs {
+        let cand = FlashAttentionConfig { tile_q: tq, tile_kv: tk, ..cfg };
+        let prog = if backward {
+            build_tiled_bhsd_flash_attention_bwd("plan", cand, MemorySpace::Vmem, 1, GridRemap::Identity)
+        } else {
+            build_tiled_bhsd_flash_attention_fwd("plan", cand, MemorySpace::Vmem, 1, GridRemap::Identity)
+        }
+        .map_err(|e| e.to_string())?;
+        let vmem = scheduled_tpu_vmem_bytes(&prog.schedule, caps)?;
+        if vmem <= preferred_budget {
+            return Ok((tq, tk));
+        }
+        if fallback.is_none() && vmem <= caps.scoped_vmem_bytes {
+            fallback = Some((tq, tk));
+        }
+    }
+    fallback.ok_or_else(|| {
+        format!(
+            "no BHSD FlashAttention tile pair fits {target} scoped VMEM limit {} B (head_dim={})",
+            caps.scoped_vmem_bytes, cfg.head_dim
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rime_schedule::tile_graph::SinksKind;
+
+    fn sample_cfg(seq_q: u64, seq_kv: u64, head_dim: u64) -> FlashAttentionConfig {
+        FlashAttentionConfig {
+            batch: 2,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            seq_q,
+            seq_kv,
+            head_dim,
+            tile_q: 0,
+            tile_kv: 0,
+            io_dtype: ScalarDType::Bf16,
+            out_dtype: ScalarDType::Bf16,
+            scale_bits: 0.08838835f32.to_bits(),
+            softcap_bits: 30.0f32.to_bits(),
+            causal: true,
+            window_left: Some(63),
+            window_right: Some(0),
+            bias: Some((1, 4, ScalarDType::Bf16)),
+            mask: Some((2, 1, ScalarDType::I8)),
+            sinks: SinksKind::PerHead,
+            has_segment_ids: true,
+            has_q_start: true,
+        }
+    }
+
+    #[test]
+    fn auto_plans_bhsd_flash_attention_tiles_from_tpu_caps() {
+        for (target, want_mxu) in [
+            (TargetSm::TpuV5e, 128u32),
+            (TargetSm::TpuV5p, 128u32),
+            (TargetSm::TpuV6e, 256u32),
+            (TargetSm::Tpu7x, 256u32),
+        ] {
+            for backward in [false, true] {
+                // Full sequence saturates target MXU dimensions.
+                let (tq, tk) = plan_tpu_bhsd_flash_attention_tiles(
+                    sample_cfg(1024, 1024, 128), backward, target,
+                )
+                .unwrap();
+                assert_eq!((tq, tk), (want_mxu, want_mxu), "{target} bwd={backward}");
+
+                // Decode `seq_q = 1` keeps compact sublane Q tile (`8`) and full VREG lane KV tile.
+                let (dq, dk) = plan_tpu_bhsd_flash_attention_tiles(
+                    sample_cfg(1, 512, 128), backward, target,
+                )
+                .unwrap();
+                assert_eq!((dq, dk), (8, want_mxu), "decode {target} bwd={backward}");
+
+                // Caller-pinned single axis stays intact while `0` axis auto-derives.
+                let pinned_q = FlashAttentionConfig { tile_q: 64, ..sample_cfg(512, 512, 128) };
+                assert_eq!(
+                    plan_tpu_bhsd_flash_attention_tiles(pinned_q, backward, target).unwrap(),
+                    (64, want_mxu)
+                );
+                let pinned_kv = FlashAttentionConfig { tile_kv: 128, ..sample_cfg(512, 512, 128) };
+                assert_eq!(
+                    plan_tpu_bhsd_flash_attention_tiles(pinned_kv, backward, target).unwrap(),
+                    (want_mxu, 128)
+                );
+            }
+        }
+
+        // Large head dimension steps down tiles below full MXU to fit `v5e` scoped VMEM headroom
+        // and lowers cleanly through `MosaicTpuLowerer`.
+        let v5e_spec = rime_facts::catalog::target_for_sm(TargetSm::TpuV5e).unwrap();
+        let v5e_caps = TpuCapabilities::from_target_spec(TargetSm::TpuV5e, &v5e_spec).unwrap();
+        let wide = sample_cfg(512, 512, 4096);
+        let (tq, tk) = plan_tpu_bhsd_flash_attention_tiles(wide, true, TargetSm::TpuV5e).unwrap();
+        assert!(tq > 0 && tk > 0 && (tq < 128 || tk < 128), "expected VMEM step-down, got ({tq}, {tk})");
+        let resolved = FlashAttentionConfig { tile_q: tq, tile_kv: tk, ..wide };
+        let prog = build_tiled_bhsd_flash_attention_bwd(
+            "tpu_wide_bwd", resolved, MemorySpace::Vmem, 1, GridRemap::Identity,
+        )
+        .unwrap();
+        let art = crate::mlir::lower_tiled_tpu_schedule(&prog, TargetSm::TpuV5e).unwrap();
+        assert!(art.vmem_bytes <= v5e_caps.scoped_vmem_bytes);
     }
 }

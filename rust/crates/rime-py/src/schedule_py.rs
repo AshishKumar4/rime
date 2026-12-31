@@ -1217,7 +1217,7 @@ fn parse_bhsd_flash_attrs(
 }
 
 macro_rules! tpu_bhsd_attention_binding {
-    ($binding:ident, $builder:ident) => {
+    ($binding:ident, $builder:ident, $is_bwd:expr) => {
         #[pyfunction]
         #[allow(clippy::too_many_arguments)]
         #[pyo3(signature = (
@@ -1236,7 +1236,7 @@ macro_rules! tpu_bhsd_attention_binding {
             sinks: &str, has_segment_ids: bool, has_q_start: bool, causal_group_x: u32,
         ) -> PyResult<Bound<'py, PyDict>> {
             let parsed = parse_bhsd_flash_attrs(dtype, out_dtype, softcap, bias, mask, sinks)?;
-            let cfg = FlashAttentionConfig {
+            let mut cfg = FlashAttentionConfig {
                 batch, num_q_heads, num_kv_heads, seq_q, seq_kv, head_dim, tile_q, tile_kv,
                 io_dtype: parsed.io_dtype, out_dtype: parsed.out_dtype,
                 scale_bits: scale.to_bits(), softcap_bits: parsed.softcap_bits,
@@ -1244,6 +1244,13 @@ macro_rules! tpu_bhsd_attention_binding {
                 bias: parsed.bias, mask: parsed.mask, sinks: parsed.sinks,
                 has_segment_ids, has_q_start,
             };
+            if cfg.tile_q == 0 || cfg.tile_kv == 0 {
+                let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
+                let (tq, tk) = rime_mosaic_tpu::plan_tpu_bhsd_flash_attention_tiles(cfg, $is_bwd, sm)
+                    .map_err(val_err)?;
+                cfg.tile_q = tq;
+                cfg.tile_kv = tk;
+            }
             let prog = rime_schedule::tile_graph::$builder(
                 name, cfg, MemorySpace::Vmem, 1, make_causal_remap(causal_group_x),
             ).map_err(|e| val_err(e.to_string()))?;
@@ -1252,8 +1259,8 @@ macro_rules! tpu_bhsd_attention_binding {
     };
 }
 
-tpu_bhsd_attention_binding!(schedule_lower_tpu_bhsd_flash_attention_fwd, build_tiled_bhsd_flash_attention_fwd);
-tpu_bhsd_attention_binding!(schedule_lower_tpu_bhsd_flash_attention_bwd, build_tiled_bhsd_flash_attention_bwd);
+tpu_bhsd_attention_binding!(schedule_lower_tpu_bhsd_flash_attention_fwd, build_tiled_bhsd_flash_attention_fwd, false);
+tpu_bhsd_attention_binding!(schedule_lower_tpu_bhsd_flash_attention_bwd, build_tiled_bhsd_flash_attention_bwd, true);
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
