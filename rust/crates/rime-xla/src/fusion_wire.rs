@@ -1591,7 +1591,7 @@ mod tests {
             let pg_g = build_mhc_bwd_graph(use_reduce_dpost);
             assert_plans_and_compiles(&pg_g, "rime.mhc_stream_mix");
             let pg_resp = rewrite_computation(&GraphRewriteRequest {
-                target: b300_target(),
+                target: sm103_target(),
                 options: RewriteOptions::default(),
                 graph: pg_g,
             })

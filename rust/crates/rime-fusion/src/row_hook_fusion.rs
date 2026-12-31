@@ -2838,17 +2838,15 @@ fn try_fuse_mhc_stream_mix(
             })
             .collect();
 
-        if !emit_squares {
-            if let Some((sq_nodes, red_val, sq_saved)) =
+        if !emit_squares
+            && let Some((sq_nodes, red_val, sq_saved)) =
                 match_mhc_stream_mix_squares(ctx, anchor_id, out_val, grid)
-            {
-                if !options.use_cost_gate || sq_saved > 0.0 {
-                    replaced_nodes.extend(sq_nodes);
-                    results.push(SlotShape::bound(red_val, Dtype::F32, vec![rows]));
-                    new_emit_squares = true;
-                    saved_seconds += sq_saved;
-                }
-            }
+            && (!options.use_cost_gate || sq_saved > 0.0)
+        {
+            replaced_nodes.extend(sq_nodes);
+            results.push(SlotShape::bound(red_val, Dtype::F32, vec![rows]));
+            new_emit_squares = true;
+            saved_seconds += sq_saved;
         }
         if new_transpose_mix == transpose_mix && new_emit_squares == emit_squares {
             return None;
@@ -2919,8 +2917,15 @@ fn try_fuse_mhc_stream_mix(
         let dout_root = strip_reshapes(graph, index, io_val);
         let dout_views = collect_dout_views(graph, index, claimed, dout_root, total_sd);
 
-        let mut dcomb_match: Option<(NodeId, ValueId, ValueId, Vec<NodeId>, Vec<NodeId>)> = None;
-        let mut dpost_match: Option<(NodeId, ValueId, ValueId, Vec<NodeId>, Vec<NodeId>)> = None;
+        struct ParamGradMatch {
+            node: NodeId,
+            res: ValueId,
+            raw_input: ValueId,
+            dv_path: Vec<NodeId>,
+            other_path: Vec<NodeId>,
+        }
+        let mut dcomb_match: Option<ParamGradMatch> = None;
+        let mut dpost_match: Option<ParamGradMatch> = None;
 
         for (&dv, dv_path) in &dout_views {
             for &uid in index.users_of(dv) {
@@ -3000,8 +3005,13 @@ fn try_fuse_mhc_stream_mix(
                         if index.escapes(mul_val, &mul_only_red) {
                             continue;
                         }
-                        dpost_match =
-                            Some((rid, red_val, raw_output, dv_path.clone(), out_path));
+                        dpost_match = Some(ParamGradMatch {
+                            node: rid,
+                            res: red_val,
+                            raw_input: raw_output,
+                            dv_path: dv_path.clone(),
+                            other_path: out_path,
+                        });
                         break;
                     }
                     continue;
@@ -3039,17 +3049,23 @@ fn try_fuse_mhc_stream_mix(
                     if dot_is_transposed != new_transpose_mix {
                         continue;
                     }
-                    if dcomb_match.is_none() {
-                        if let Some((raw_streams, other_path)) = strip_reshape_and_widen(
+                    if dcomb_match.is_none()
+                        && let Some((raw_streams, other_path)) = strip_reshape_and_widen(
                             graph,
                             index,
                             claimed,
                             other_val,
                             io_dt,
                             total_sd,
-                        ) {
-                            dcomb_match = Some((uid, res_val, raw_streams, dv_path.clone(), other_path));
-                        }
+                        )
+                    {
+                        dcomb_match = Some(ParamGradMatch {
+                            node: uid,
+                            res: res_val,
+                            raw_input: raw_streams,
+                            dv_path: dv_path.clone(),
+                            other_path,
+                        });
                     }
                 } else if ((lhs_free == 1 && rhs_free == s_u64) || (lhs_free == s_u64 && rhs_free == 1))
                     && res_sh.num_elements() == Some(rows * s_u64)
@@ -3062,32 +3078,34 @@ fn try_fuse_mhc_stream_mix(
                     } else {
                         continue;
                     };
-                    if dpost_match.is_none() {
-                        if let Some((raw_output, other_path)) = strip_reshape_and_widen(
+                    if dpost_match.is_none()
+                        && let Some((raw_output, other_path)) = strip_reshape_and_widen(
                             graph,
                             index,
                             claimed,
                             other_val,
                             br_dt,
                             total_d,
-                        ) {
-                            dpost_match = Some((uid, res_val, raw_output, dv_path.clone(), other_path));
-                        }
+                        )
+                    {
+                        dpost_match = Some(ParamGradMatch {
+                            node: uid,
+                            res: res_val,
+                            raw_input: raw_output,
+                            dv_path: dv_path.clone(),
+                            other_path,
+                        });
                     }
                 }
             }
         }
 
-        if let (
-            Some((dc_id, dc_res, raw_streams, dc_dv_path, dc_other_path)),
-            Some((dp_id, dp_res, raw_output, dp_dv_path, dp_other_path)),
-        ) = (dcomb_match, dpost_match)
-        {
+        if let (Some(dc), Some(dp)) = (dcomb_match, dpost_match) {
             let mut cand_replaced = replaced_nodes.clone();
-            cand_replaced.push(dc_id);
-            cand_replaced.push(dp_id);
+            cand_replaced.push(dc.node);
+            cand_replaced.push(dp.node);
             let mut cand_set: HashSet<NodeId> = cand_replaced.iter().copied().collect();
-            for path in [&dc_dv_path, &dp_dv_path, &dc_other_path, &dp_other_path] {
+            for path in [&dc.dv_path, &dp.dv_path, &dc.other_path, &dp.other_path] {
                 for &nid in path.iter().rev() {
                     if !cand_set.contains(&nid) && !index.escapes(graph.node(nid).results[0], &cand_set) {
                         cand_set.insert(nid);
@@ -3096,8 +3114,8 @@ fn try_fuse_mhc_stream_mix(
                 }
             }
             let mut cand_ops = operands.clone();
-            cand_ops.push(SlotShape::bound(raw_streams, io_dt, vec![rows, grid.cols]));
-            cand_ops.push(SlotShape::bound(raw_output, br_dt, vec![rows, cols]));
+            cand_ops.push(SlotShape::bound(dc.raw_input, io_dt, vec![rows, grid.cols]));
+            cand_ops.push(SlotShape::bound(dp.raw_input, br_dt, vec![rows, cols]));
             if is_region_cycle_free(
                 graph,
                 index,
@@ -3105,27 +3123,27 @@ fn try_fuse_mhc_stream_mix(
                 cand_ops.iter().filter_map(|s| s.value),
             ) {
                 let mut cand_rets = results.clone();
-                cand_rets.push(SlotShape::bound(dc_res, Dtype::F32, vec![rows, ss_u64]));
-                cand_rets.push(SlotShape::bound(dp_res, Dtype::F32, vec![rows, s_u64]));
+                cand_rets.push(SlotShape::bound(dc.res, Dtype::F32, vec![rows, ss_u64]));
+                cand_rets.push(SlotShape::bound(dp.res, Dtype::F32, vec![rows, s_u64]));
                 let fused_opts = MhcStreamMixOptions {
                     emit_squares: false,
                     transpose_mix: new_transpose_mix,
                     emit_param_grads: true,
                 };
-                if let Ok(fused_planned) = plan_mhc_stream_mix_with_options(spec, fused_opts, target) {
-                    if validate_abi_slots(&fused_planned.formal_abi, &cand_ops, &cand_rets, target) {
-                        let dout_bytes = graph.value_shape(io_val).byte_size().unwrap_or(0);
-                        let bw = crate::dram_bytes_per_sec(target);
-                        // Eliminates 2 separate launches and 2 full `[R, S, D]` re-reads of `dout`.
-                        let pg_saved = 2.0 * crate::kernel_launch_seconds(target)
-                            + (dout_bytes.saturating_mul(2) as f64) / bw;
-                        if !options.use_cost_gate || pg_saved > 0.0 {
-                            replaced_nodes = cand_replaced;
-                            operands = cand_ops;
-                            results = cand_rets;
-                            new_emit_param_grads = true;
-                            saved_seconds += pg_saved;
-                        }
+                if let Ok(fused_planned) = plan_mhc_stream_mix_with_options(spec, fused_opts, target)
+                    && validate_abi_slots(&fused_planned.formal_abi, &cand_ops, &cand_rets, target)
+                {
+                    let dout_bytes = graph.value_shape(io_val).byte_size().unwrap_or(0);
+                    let bw = crate::dram_bytes_per_sec(target);
+                    // Eliminates 2 separate launches and 2 full `[R, S, D]` re-reads of `dout`.
+                    let pg_saved = 2.0 * crate::kernel_launch_seconds(target)
+                        + (dout_bytes.saturating_mul(2) as f64) / bw;
+                    if !options.use_cost_gate || pg_saved > 0.0 {
+                        replaced_nodes = cand_replaced;
+                        operands = cand_ops;
+                        results = cand_rets;
+                        new_emit_param_grads = true;
+                        saved_seconds += pg_saved;
                     }
                 }
             }
