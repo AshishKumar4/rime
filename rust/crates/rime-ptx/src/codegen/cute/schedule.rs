@@ -4033,9 +4033,32 @@ mod tests {
         let mut ws_unassigned = ws_reg.clone();
         ws_unassigned.block = [512, 1, 1];
         assert!(matches!(NvidiaPtxLowerer.lower(&ws_unassigned, &TargetSm::Sm103a), Err(ScheduleLowerError::UnsupportedFeature(_))));
-        let mut ws_over = ws_reg.clone();
-        ws_over.roles[1].reg_target = Some(240);
-        assert!(matches!(NvidiaPtxLowerer.lower(&ws_over, &TargetSm::Sm103a), Err(ScheduleLowerError::UnsupportedFeature(_))));
+        let mut ws_over_sm = ws_reg.clone();
+        ws_over_sm.roles[1].reg_target = Some(240);
+        assert!(matches!(
+            NvidiaPtxLowerer.lower(&ws_over_sm, &TargetSm::Sm103a),
+            Err(ScheduleLowerError::Verify(rime_schedule::verify::VerifyFailure::RegisterBudgetExceeded))
+        ));
+        // 48*128 + 232*256 = 65536 passes SM file verify, but dec=15360 < inc=16384 at entry=168.
+        let mut ws_over_entry = ws_reg.clone();
+        ws_over_entry.roles[0].reg_target = Some(48);
+        assert!(matches!(
+            NvidiaPtxLowerer.lower(&ws_over_entry, &TargetSm::Sm103a),
+            Err(ScheduleLowerError::UnsupportedFeature(_))
+        ));
+        // Legal 256-register `setmaxnreg.inc` immediate on 256t (2 warpgroups: 40 dec / 256 inc).
+        let mut ws_256 = ws_reg.clone();
+        ws_256.block = [256, 1, 1];
+        ws_256.roles[0].threads = 128;
+        ws_256.roles[0].reg_target = Some(40);
+        ws_256.roles[1].threads = 128;
+        ws_256.roles[1].reg_target = Some(256);
+        let lowered_256 = NvidiaPtxLowerer
+            .lower(&ws_256, &TargetSm::Sm103a)
+            .expect("256-reg setmaxnreg.inc lowers cleanly on Sm103a");
+        assert!(lowered_256.kernel.body.stmts().expect("parse 256").iter().any(|s| {
+            matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: true, count: 256 }, .. })
+        }));
         let mut singleton_reg = odd_gemm.schedule.clone();
         singleton_reg.block = [128, 1, 1];
         singleton_reg.roles[0].threads = 128;

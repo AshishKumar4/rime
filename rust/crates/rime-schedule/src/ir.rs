@@ -1508,9 +1508,12 @@ impl TargetCapabilities {
             .legality
             .portable_max_cluster_ctas
             .clamp(1, u32::MAX as i64) as u32;
-        let max_regs_per_thread = arch
-            .multiprocessor
-            .map_or(255, |mp| mp.thread_registers.clamp(1, 255) as u32);
+        let max_regs_per_thread = arch.multiprocessor.map_or(255, |mp| {
+            let base = mp.thread_registers.clamp(1, 255);
+            mp.raises()
+                .map(|r| r.highest.max(base).clamp(1, u32::MAX as i64) as u32)
+                .unwrap_or(base as u32)
+        });
         let max_threads_per_block = arch
             .multiprocessor
             .map_or(1024, |mp| mp.block_threads.clamp(1, 1024) as u32);
