@@ -91,11 +91,11 @@ pub(crate) fn write(
     Ok(out.bytes)
 }
 
-/// Whether an executable compiled for `made_for` can run on `target`.
-/// Codegen depends on architecture, SM count, opt-in SMEM, and L2 capacity; clock frequency is
-/// unused by planning/codegen, and any live driver PTX ISA at least as new as the ISA compiled
-/// against can load the emitted PTX.
-fn compatible_target(made_for: Option<&DeviceTarget>, target: Option<&DeviceTarget>) -> bool {
+/// Whether an executable compiled for `made_for` can legally run on `target`.
+/// Codegen correctness depends on architecture, SM count, sufficient opt-in SMEM, and a live
+/// driver PTX ISA at least as new as the ISA compiled against; `clock_mhz` and `l2_bytes` are
+/// cost-model/tiling hints that never invalidate emitted PTX or ABI compatibility.
+pub(crate) fn compatible_target(made_for: Option<&DeviceTarget>, target: Option<&DeviceTarget>) -> bool {
     match (made_for, target) {
         (None, None) => true,
         (Some(made), Some(live)) => {
@@ -104,18 +104,15 @@ fn compatible_target(made_for: Option<&DeviceTarget>, target: Option<&DeviceTarg
                 made.sm_minor,
                 made.arch_suffix,
                 made.sm_count,
-                made.smem_per_block_optin,
-                made.l2_bytes,
             ) == (
                 live.sm_major,
                 live.sm_minor,
                 live.arch_suffix,
                 live.sm_count,
-                live.smem_per_block_optin,
-                live.l2_bytes,
-            ) && ((live.driver_ptx_major == 0 && live.driver_ptx_minor == 0)
-                || (live.driver_ptx_major, live.driver_ptx_minor)
-                    >= (made.driver_ptx_major, made.driver_ptx_minor))
+            ) && made.smem_per_block_optin <= live.smem_per_block_optin
+                && ((live.driver_ptx_major == 0 && live.driver_ptx_minor == 0)
+                    || (live.driver_ptx_major, live.driver_ptx_minor)
+                        >= (made.driver_ptx_major, made.driver_ptx_minor))
         }
         _ => false,
     }

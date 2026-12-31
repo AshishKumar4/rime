@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn a_calibrator_reads_back_from_its_bytes() {
         let calibrator = fitted(40);
-        assert!(calibrator.has_learned_gbdt() && calibrator.pair_cells().len() == 4);
+        assert!(calibrator.has_learned_gbdt() && calibrator.pair_cells_len() == 4);
         for calibrator in [calibrator, ResidualCalibrator::pure_physics()] {
             let bytes = calibrator.to_bytes();
             let read = ResidualCalibrator::from_bytes(&bytes).unwrap();

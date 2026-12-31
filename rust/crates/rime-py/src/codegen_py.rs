@@ -285,6 +285,7 @@ fn codegen_emit_gemm_ptx<'py>(
     packed_heads=1,
     gate=None,
     gate_per_head=false,
+    gate_dtype=None,
     output_scale=1.0,
     keeps_ungated=false,
     query_norm_eps=None,
@@ -356,6 +357,7 @@ fn codegen_emit_attention_ptx<'py>(
     packed_heads: u32,
     gate: Option<&str>,
     gate_per_head: bool,
+    gate_dtype: Option<&str>,
     output_scale: f32,
     keeps_ungated: bool,
     query_norm_eps: Option<f32>,
@@ -448,18 +450,27 @@ fn codegen_emit_attention_ptx<'py>(
         rounds: rounds.map(Rounds::of),
         gate: match gate {
             None => None,
-            Some(act) => Some(Gate {
-                act: match act {
-                    "sigmoid" => GateAct::Sigmoid,
-                    "silu" => GateAct::Silu,
-                    "softplus" => GateAct::Softplus,
-                    "softplus2" => GateAct::Softplus2,
-                    other => return Err(val_err(format!("unknown attention gate {other:?}"))),
-                },
-                per_head: gate_per_head,
-                scale: output_scale.to_bits(),
-                keeps_ungated,
-            }),
+            Some(act) => {
+                let g_dt = match gate_dtype.unwrap_or(dtype) {
+                    "bf16" => rime_ptx::codegen::reduction::ReductionIoDType::Bf16,
+                    "f16" => rime_ptx::codegen::reduction::ReductionIoDType::F16,
+                    "f32" | "tf32" => rime_ptx::codegen::reduction::ReductionIoDType::F32,
+                    other => return Err(val_err(format!("unknown attention gate_dtype {other:?}"))),
+                };
+                Some(Gate {
+                    act: match act {
+                        "sigmoid" => GateAct::Sigmoid,
+                        "silu" => GateAct::Silu,
+                        "softplus" => GateAct::Softplus,
+                        "softplus2" => GateAct::Softplus2,
+                        other => return Err(val_err(format!("unknown attention gate {other:?}"))),
+                    },
+                    per_head: gate_per_head,
+                    scale: output_scale.to_bits(),
+                    keeps_ungated,
+                    dtype: g_dt,
+                })
+            }
         },
         deterministic,
         // fp32 operands multiply as TF32, or as three products of their TF32 parts at the highest precision.
@@ -510,8 +521,8 @@ fn codegen_emit_attention_ptx<'py>(
     if forward && keeps_prologued && query_norm_eps.is_none() && !query_rope {
         return Err(val_err("keeps_prologued keeps the queries' prologue: set query_norm_eps or a rope that turns the queries"));
     }
-    if gate.is_none() && (output_scale != 1.0 || keeps_ungated) {
-        return Err(val_err("output_scale and keeps_ungated describe a gate: set gate"));
+    if gate.is_none() && (gate_per_head || gate_dtype.is_some() || output_scale != 1.0 || keeps_ungated) {
+        return Err(val_err("gate_per_head, gate_dtype, output_scale and keeps_ungated describe a gate: set gate"));
     }
     let surface = if forward {
         let query = query_norm_eps.is_some() || query_rope;

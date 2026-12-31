@@ -73,9 +73,10 @@ struct Node {
     CUfunction function = nullptr;
     Shape grid = {1, 1, 1}, cluster = {1, 1, 1};
     unsigned smem = 0;
-    // A loop's: the word that steers it, and the graph of one turn.
+    // A conditional node's: the word that steers it, its type, and its body graphs.
     uint32_t* condition = nullptr;
-    CUgraph turn = nullptr;
+    CUgraphConditionalNodeType cond_type = CU_GRAPH_COND_TYPE_WHILE;
+    std::vector<CUgraph> cond_graphs;
     Graph* child = nullptr;
     // A collective's: comes to the other ranks, and returns what says whether they are done.
     std::function<Op()> meet;
@@ -327,22 +328,50 @@ std::map<Node*, std::function<void()>> works(Graph* graph) {
 void start(Graph* graph) {
     for (uint32_t* condition : graph->conditions) *condition = kUnset;
     for (Node* node : graph->nodes)
-        if (node->turn) start(of(node->turn));
+        for (CUgraph sub : node->cond_graphs) start(of(sub));
 }
 
 // Does what it can of a graph, and returns whether that was all.
 bool advance(Run& run);
 
 bool attempt(Run& run, Node* node) {
-    if (node->turn) {
-        for (auto& turn = run.turns[node];; turn = nullptr) {
-            if (!turn) {
-                if (*node->condition == kUnset) return note("unset-condition"), true;
-                if (!*node->condition) return true;
-                note("turn");
-                turn = std::make_shared<Run>(Run{of(node->turn), {}, {}, {}, {}});
+    if (!node->cond_graphs.empty()) {
+        if (node->cond_type == CU_GRAPH_COND_TYPE_WHILE) {
+            for (auto& turn = run.turns[node];; turn = nullptr) {
+                if (!turn) {
+                    if (*node->condition == kUnset) return note("unset-condition"), true;
+                    if (!*node->condition) return true;
+                    note("turn");
+                    turn = std::make_shared<Run>(Run{of(node->cond_graphs[0]), {}, {}, {}, {}});
+                }
+                if (!advance(*turn)) return false;
             }
-            if (!advance(*turn)) return false;
+        } else if (node->cond_type == CU_GRAPH_COND_TYPE_IF) {
+            auto& active = run.turns[node];
+            if (!active) {
+                if (*node->condition == kUnset) return note("unset-condition"), true;
+                if (*node->condition) {
+                    note("if-then");
+                    active = std::make_shared<Run>(Run{of(node->cond_graphs[0]), {}, {}, {}, {}});
+                } else if (node->cond_graphs.size() == 2) {
+                    note("if-else");
+                    active = std::make_shared<Run>(Run{of(node->cond_graphs[1]), {}, {}, {}, {}});
+                } else {
+                    return true;
+                }
+            }
+            return advance(*active);
+        } else {
+            // CU_GRAPH_COND_TYPE_SWITCH (enum value 2, CUDA 12.8+).
+            auto& active = run.turns[node];
+            if (!active) {
+                if (*node->condition == kUnset) return note("unset-condition"), true;
+                uint32_t sel = *node->condition;
+                if (sel >= node->cond_graphs.size()) return true;
+                note("switch ", sel);
+                active = std::make_shared<Run>(Run{of(node->cond_graphs[sel]), {}, {}, {}, {}});
+            }
+            return advance(*active);
         }
     }
     if (node->child) {
@@ -389,10 +418,15 @@ CUresult complete_turn(Graph* graph) {
 
 CUresult complete(Graph* graph) {
     for (Node* node : graph->nodes) {
-        CUresult result = node->turn       ? complete_turn(of(node->turn))
-                          : node->function ? launchable(node->function, node->grid, node->cluster, node->smem)
-                                           : CUDA_SUCCESS;
-        if (result != CUDA_SUCCESS) return result;
+        if (!node->cond_graphs.empty()) {
+            for (CUgraph sub : node->cond_graphs) {
+                CUresult result = complete_turn(of(sub));
+                if (result != CUDA_SUCCESS) return result;
+            }
+        } else if (node->function) {
+            CUresult result = launchable(node->function, node->grid, node->cluster, node->smem);
+            if (result != CUDA_SUCCESS) return result;
+        }
     }
     return CUDA_SUCCESS;
 }
@@ -912,16 +946,46 @@ CUresult CUDAAPI cuGraphConditionalHandleCreate(CUgraphConditionalHandle* handle
 CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNode* waits, const CUgraphEdgeData* edges,
                                 size_t count, CUgraphNodeParams* params) {
     Guard guard(lock);
-    if (edges || params->reserved0[0] || params->reserved0[1] || params->reserved0[2] || params->reserved2)
+    if (params->reserved0[0] || params->reserved0[1] || params->reserved0[2] || params->reserved2)
         return CUDA_ERROR_INVALID_VALUE;
     auto* node = new Node;
     node->type = params->type;
+    std::vector<Node*> pdl_sources;
     for (size_t i = 0; i < count; ++i) {
         auto* first = reinterpret_cast<Node*>(waits[i]);
         const auto& nodes = of(graph)->nodes;
         bool twice = std::find(node->waits.begin(), node->waits.end(), first) != node->waits.end();
         // CUDA takes no wait twice, and only on nodes of the same graph.
-        if (twice || std::find(nodes.begin(), nodes.end(), first) == nodes.end()) return CUDA_ERROR_INVALID_VALUE;
+        if (twice || std::find(nodes.begin(), nodes.end(), first) == nodes.end()) {
+            delete node;
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        if (edges) {
+            const CUgraphEdgeData& edge = edges[i];
+            if (edge.to_port != 0 || edge.reserved[0] || edge.reserved[1] || edge.reserved[2] || edge.reserved[3] ||
+                edge.reserved[4]) {
+                delete node;
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            if (edge.type == CU_GRAPH_DEPENDENCY_TYPE_DEFAULT) {
+                if (edge.from_port != 0) {
+                    delete node;
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+            } else if (edge.type == CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC) {
+                bool valid_port = edge.from_port == CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC ||
+                                  edge.from_port == CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER;
+                if (!valid_port || capability[0] < 9 || first->type != CU_GRAPH_NODE_TYPE_KERNEL ||
+                    params->type != CU_GRAPH_NODE_TYPE_KERNEL) {
+                    delete node;
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+                pdl_sources.push_back(first);
+            } else {
+                delete node;
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+        }
         node->waits.push_back(first);
     }
     switch (params->type) {
@@ -929,19 +993,43 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
         case CU_GRAPH_NODE_TYPE_MEMSET:
         case CU_GRAPH_NODE_TYPE_MEMCPY: {
             CUresult result = become(node, params);
-            if (result != CUDA_SUCCESS) return result;
+            if (result != CUDA_SUCCESS) {
+                delete node;
+                return result;
+            }
+            if (params->type == CU_GRAPH_NODE_TYPE_KERNEL) {
+                auto* dst_fn = reinterpret_cast<Function*>(node->function);
+                for (Node* src : pdl_sources) {
+                    auto* src_fn = reinterpret_cast<Function*>(src->function);
+                    note("pdl-edge ", src_fn->name, " -> ", dst_fn->name);
+                }
+            }
             break;
         }
         case CU_GRAPH_NODE_TYPE_CONDITIONAL: {
-            auto& loop = params->conditional;
+            auto& cond = params->conditional;
             const auto& conditions = of(graph)->conditions;
-            auto* condition = reinterpret_cast<uint32_t*>(loop.handle);
+            auto* condition = reinterpret_cast<uint32_t*>(cond.handle);
             bool ours = std::find(conditions.begin(), conditions.end(), condition) != conditions.end();
-            if (!ours || loop.type != CU_GRAPH_COND_TYPE_WHILE || loop.size != 1 || loop.ctx != current)
+            bool valid_kind =
+                (cond.type == CU_GRAPH_COND_TYPE_WHILE && cond.size == 1) ||
+                (cond.type == CU_GRAPH_COND_TYPE_IF && (cond.size == 1 || cond.size == 2)) ||
+                (static_cast<unsigned>(cond.type) == 2 && cond.size >= 1);
+            if (!ours || !valid_kind || cond.ctx != current) {
+                delete node;
                 return CUDA_ERROR_INVALID_VALUE;
+            }
             node->condition = condition;
-            cuGraphCreate(&node->turn, 0);
-            loop.phGraph_out = &node->turn;
+            node->cond_type = cond.type;
+            node->cond_graphs.resize(cond.size, nullptr);
+            for (unsigned i = 0; i < cond.size; ++i) {
+                CUresult r = cuGraphCreate(&node->cond_graphs[i], 0);
+                if (r != CUDA_SUCCESS) {
+                    delete node;
+                    return r;
+                }
+            }
+            cond.phGraph_out = node->cond_graphs.data();
             break;
         }
         case CU_GRAPH_NODE_TYPE_EMPTY: note("empty-node"); break;
@@ -971,10 +1059,12 @@ CUresult CUDAAPI cuGraphKernelNodeSetAttribute(CUgraphNode node, CUkernelNodeAtt
     reinterpret_cast<Node*>(node)->cluster = {value->clusterDim.x, value->clusterDim.y, value->clusterDim.z};
     return CUDA_SUCCESS;
 }
-// Whether `node` is of `graph`, or of the body of a loop in it.
+// Whether `node` is of `graph`, or of the body of a conditional node in it.
 static bool has(const Graph* graph, const Node* node) {
-    return std::any_of(graph->nodes.begin(), graph->nodes.end(),
-                       [&](const Node* own) { return own == node || (own->turn && has(of(own->turn), node)); });
+    return std::any_of(graph->nodes.begin(), graph->nodes.end(), [&](const Node* own) {
+        return own == node || std::any_of(own->cond_graphs.begin(), own->cond_graphs.end(),
+                                          [&](CUgraph sub) { return has(of(sub), node); });
+    });
 }
 CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraphNodeParams* params) {
     Guard guard(lock);

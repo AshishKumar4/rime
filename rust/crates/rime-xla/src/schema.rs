@@ -997,6 +997,30 @@ const INDEXER_SCORES_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
+macro_rules! decode_kv_operands {
+    ($($extra:expr),* $(,)?) => {
+        &[
+            req_slot("q"),
+            req_slot("k"),
+            opt_slot("v", "values != key"),
+            opt_slot("span_starts", "spans"),
+            opt_slot("span_ends", "spans"),
+            opt_slot("query_ids", "spans && ids"),
+            opt_slot("key_ids", "spans && ids"),
+            opt_slot("key_bits", "spans && bits"),
+            req_slot("kv_lens"),
+            opt_slot("page_table", "page_size > 0"),
+            opt_slot("sources", "sources"),
+            opt_slot("key_code_scales", "codes != none"),
+            opt_slot("value_code_scales", "codes != none"),
+            $($extra,)*
+            opt_slot("query_norm", "query_norm"),
+            opt_slot("query_cos", "rope != none && query_rope != false"),
+            opt_slot("query_sin", "rope != none && query_rope != false"),
+        ]
+    };
+}
+
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.so`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
     // --- Stage 4 rows ---
@@ -1353,24 +1377,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
         attrs: ATTENTION_DECODE_SPLIT_ATTRS,
-        operands: &[
-            req_slot("q"),
-            req_slot("k"),
-            opt_slot("v", "values != key"),
-            opt_slot("span_starts", "spans"),
-            opt_slot("span_ends", "spans"),
-            opt_slot("query_ids", "spans && ids"),
-            opt_slot("key_ids", "spans && ids"),
-            opt_slot("key_bits", "spans && bits"),
-            req_slot("kv_lens"),
-            opt_slot("page_table", "page_size > 0"),
-            opt_slot("sources", "sources"),
-            opt_slot("key_code_scales", "codes != none"),
-            opt_slot("value_code_scales", "codes != none"),
-            opt_slot("query_norm", "query_norm"),
-            opt_slot("query_cos", "rope != none && query_rope != false"),
-            opt_slot("query_sin", "rope != none && query_rope != false"),
-        ],
+        operands: decode_kv_operands!(),
         results: &[req_slot("partial_o"), req_slot("partial_lse")],
     },
     CompositeSchema {
@@ -1394,29 +1401,13 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
         attrs: ATTENTION_DECODE_DIRECT_ATTRS,
-        operands: &[
-            req_slot("q"),
-            req_slot("k"),
-            opt_slot("v", "values != key"),
-            opt_slot("gate", "gate != none"),
-            opt_slot("span_starts", "spans"),
-            opt_slot("span_ends", "spans"),
-            opt_slot("query_ids", "spans && ids"),
-            opt_slot("key_ids", "spans && ids"),
-            opt_slot("key_bits", "spans && bits"),
-            req_slot("kv_lens"),
-            opt_slot("page_table", "page_size > 0"),
-            opt_slot("sources", "sources"),
-            opt_slot("key_code_scales", "codes != none"),
-            opt_slot("value_code_scales", "codes != none"),
+        operands: decode_kv_operands!(
             opt_slot("sinks", "sinks != none || has_sinks"),
             opt_slot("carried_m", "initial != none"),
             opt_slot("carried_l", "initial != none"),
             opt_slot("carried_acc", "initial == carried_values"),
-            opt_slot("query_norm", "query_norm"),
-            opt_slot("query_cos", "rope != none && query_rope != false"),
-            opt_slot("query_sin", "rope != none && query_rope != false"),
-        ],
+            opt_slot("gate", "gate != none"),
+        ),
         // A decode keeps neither the ungated output nor its prologued queries (`stage4_families::decode_on_forward`).
         results: &[req_slot("out"), req_slot("lse")],
     },

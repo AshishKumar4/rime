@@ -19,9 +19,13 @@ use crate::nccl::Part;
 use crate::owned::Owned;
 use crate::schedule::schedule;
 use crate::step::{
-    Action, ExternalCall, ExternalContext, Frame, Node, Operand, Pair, Route, ScratchView, Slot, Until,
+    Action, ConditionalKind, ExternalCall, ExternalContext, Frame, Node, Operand, Pair, Route,
+    ScratchView, Slot, Until,
 };
-use crate::work::{EntryPoint, Param, Work, add_node, copy_node, fill_node, set_node, zeroed_node};
+use crate::work::{
+    EntryPoint, Param, Work, add_node, copy_node, default_edge, fill_node, programmatic_edge,
+    set_node, zeroed_node,
+};
 use crate::workspace::OnePiece;
 use crate::{Communicator, Gpu, Kernel, RuntimeError, Staging, Step, Stream, Tensor};
 
@@ -301,6 +305,9 @@ pub struct StepPlan {
     pub collective_plan: Plan,
     /// The plan of each loop's turn, by the loop's place among the operations.
     pub loops: Vec<(usize, StepPlan)>,
+    /// The plans of each multi-arm conditional (`if_else` / `switch`), by the conditional's place
+    /// among the operations.
+    pub branches: Vec<(usize, Vec<StepPlan>)>,
     /// The step's slot for each of the program's tensors.
     pub(crate) slots: Vec<usize>,
 }
@@ -317,8 +324,8 @@ impl StepPlan {
         format!("{{\"step\": {own}, \"collective\": {exchange}, \"loops\": [{}]}}", loops.join(", "))
     }
 
-    /// Plans `frame`, its loops first, and checks each plan against its operations: the slots that `collective` says
-    /// are apart from the rest.
+    /// Plans `frame`, its loops and conditionals first, and checks each plan against its
+    /// operations: the slots that `collective` says are apart from the rest.
     fn make(
         slots: &[Slot],
         frame: &Frame,
@@ -326,12 +333,50 @@ impl StepPlan {
         placements: &mut Option<std::vec::IntoIter<Placement>>,
     ) -> Result<(Self, u64), RuntimeError> {
         let mut loops = Vec::new();
+        let mut branches: Vec<(usize, Vec<StepPlan>)> = Vec::new();
+        let mut branch_envelopes: Vec<(usize, Plan, Plan)> = Vec::new();
         let mut children = Vec::new();
         for (op, node) in frame.nodes.iter().enumerate() {
-            if let Action::Loop { body, .. } = &node.action {
-                let (child, before) = Self::make(slots, body, collective, placements)?;
-                loops.push((op, child));
-                if placements.is_none() { children.push(before); }
+            match &node.action {
+                Action::Loop { body, .. } => {
+                    let (child, before) = Self::make(slots, body, collective, placements)?;
+                    loops.push((op, child));
+                    if placements.is_none() {
+                        children.push(before);
+                    }
+                }
+                Action::Conditional { bodies, .. } => {
+                    let mut arm_plans = Vec::with_capacity(bodies.len());
+                    let mut max_before = 0u64;
+                    let (mut max_local, mut max_local_least) = (0u64, 0u64);
+                    let (mut max_coll, mut max_coll_least) = (0u64, 0u64);
+                    for body in bodies {
+                        let (child, before) = Self::make(slots, body, collective, placements)?;
+                        max_before = max_before.max(before);
+                        max_local = max_local.max(child.plan.bytes);
+                        max_local_least = max_local_least.max(child.plan.bound.bytes);
+                        max_coll = max_coll.max(child.collective_plan.bytes);
+                        max_coll_least = max_coll_least.max(child.collective_plan.bound.bytes);
+                        arm_plans.push(child);
+                    }
+                    let env_plan = |bytes: u64, least: u64| Plan {
+                        waits: Vec::new(),
+                        offsets: Vec::new(),
+                        bytes,
+                        bound: rime_graph::Bound { bytes: least, tensors: Vec::new() },
+                    };
+                    // Mutually exclusive arms share one workspace envelope sized to the largest arm.
+                    branch_envelopes.push((
+                        op,
+                        env_plan(max_local, max_local_least),
+                        env_plan(max_coll, max_coll_least),
+                    ));
+                    branches.push((op, arm_plans));
+                    if placements.is_none() {
+                        children.push(max_before);
+                    }
+                }
+                _ => {}
             }
         }
         let ops = frame.nodes.iter().map(|node| crate::step::of_whole(&node.accesses, slots)).collect();
@@ -346,7 +391,25 @@ impl StepPlan {
             };
             (place, collective[id])
         };
-        let turns = loops.iter().map(|(op, child)| (*op, &child.plan, &child.collective_plan));
+        let mut turns: Vec<(usize, &Plan, &Plan)> = Vec::with_capacity(loops.len() + branch_envelopes.len());
+        let (mut li, mut bi) = (0usize, 0usize);
+        while li < loops.len() || bi < branch_envelopes.len() {
+            let take_loop = match (loops.get(li), branch_envelopes.get(bi)) {
+                (Some((lo, _)), Some((bo, _, _))) => lo < bo,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_loop {
+                let (op, child) = &loops[li];
+                turns.push((*op, &child.plan, &child.collective_plan));
+                li += 1;
+            } else {
+                let (op, lp, cp) = &branch_envelopes[bi];
+                turns.push((*op, lp, cp));
+                bi += 1;
+            }
+        }
         let (used, mut program, mut apart) = Placement::split(ops, memory, turns);
         let (placement, before) = match placements {
             Some(plans) => {
@@ -364,6 +427,7 @@ impl StepPlan {
             collective: apart,
             collective_plan,
             loops,
+            branches,
             slots: used,
         }, before))
     }
@@ -379,11 +443,32 @@ impl StepPlan {
                 addresses[slot] = collective + self.collective_plan.offsets[tensor];
             }
         }
-        for (nth, (op, turn)) in self.loops.iter().enumerate() {
-            if let Action::Loop { body, .. } = &frame.nodes[*op].action {
-                let at = self.slots.len() + nth;
-                turn.place((base + self.plan.offsets[at], collective + self.collective_plan.offsets[at]), body, addresses);
+        let (mut li, mut bi, mut nth) = (0usize, 0usize, 0usize);
+        while li < self.loops.len() || bi < self.branches.len() {
+            let take_loop = match (self.loops.get(li), self.branches.get(bi)) {
+                (Some((lo, _)), Some((bo, _))) => lo < bo,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let at = self.slots.len() + nth;
+            let bases = (base + self.plan.offsets[at], collective + self.collective_plan.offsets[at]);
+            if take_loop {
+                let (op, turn) = &self.loops[li];
+                if let Action::Loop { body, .. } = &frame.nodes[*op].action {
+                    turn.place(bases, body, addresses);
+                }
+                li += 1;
+            } else {
+                let (op, arms) = &self.branches[bi];
+                if let Action::Conditional { bodies, .. } = &frame.nodes[*op].action {
+                    for (arm, body) in arms.iter().zip(bodies) {
+                        arm.place(bases, body, addresses);
+                    }
+                }
+                bi += 1;
             }
+            nth += 1;
         }
     }
 }
@@ -465,10 +550,11 @@ unsafe impl Send for Run {}
 // SAFETY: as above: a shared `Run` only launches, from code that has `&mut Graph`.
 unsafe impl Sync for Run {}
 
-/// A graph of a run's, by its number, a loop of them, a host transfer, or an external stream call.
+/// A graph of a run's, by its number, a loop/conditional of them, a host transfer, or an external stream call.
 enum Piece {
     Graph(usize),
     Loop { until: Turned, body: Vec<Piece> },
+    Conditional { selector: usize, kind: ConditionalKind, bodies: Vec<Vec<Piece>> },
     Transfer { channel: i64, slot: Option<usize>, bytes: usize, to_host: bool },
     External { reads: Vec<Option<usize>>, writes: Vec<Option<usize>>, call: ExternalCall },
 }
@@ -497,11 +583,13 @@ pub(crate) struct Hosted<'h> {
     pub(crate) addresses: &'h [sys::CUdeviceptr],
 }
 
-/// How long a loop the host turns goes on: so many turns, or while the word in this slot is not zero.
+/// How long a loop the host turns goes on: so many turns, while the word in this slot is not zero,
+/// or at most once if non-zero (`CU_GRAPH_COND_TYPE_IF` host fallback).
 #[derive(Clone, Copy)]
 enum Turned {
     Turns(u32),
     Zero(usize),
+    OnceIf(usize),
 }
 
 /// A rank's stop word, visible to its host and device without a stream or
@@ -818,6 +906,38 @@ impl Run {
                         unsafe { self.run(body, stream, hosted) }?;
                     }
                 }
+                Piece::Loop { until: Turned::OnceIf(flag), body } => {
+                    let bridge = self.bridge.as_ref().expect("a host conditional has staging");
+                    // SAFETY: as above.
+                    let cond = unsafe {
+                        bridge.arrive(stream, hosted, Some(hosted.addresses[*flag]), size_of::<u32>())?;
+                        Cancellation::check(self.cancel.as_ref())?;
+                        bridge.staging.host().cast::<u32>().read_unaligned()
+                    };
+                    if cond != 0 {
+                        // SAFETY: as above.
+                        unsafe { self.run(body, stream, hosted) }?;
+                    }
+                }
+                Piece::Conditional { selector, kind, bodies } => {
+                    let bridge = self.bridge.as_ref().expect("a host conditional has staging");
+                    // SAFETY: as above.
+                    let value = unsafe {
+                        bridge.arrive(stream, hosted, Some(hosted.addresses[*selector]), size_of::<u32>())?;
+                        Cancellation::check(self.cancel.as_ref())?;
+                        bridge.staging.host().cast::<u32>().read_unaligned()
+                    };
+                    let chosen = match kind {
+                        ConditionalKind::IfElse => {
+                            if value != 0 { bodies.first() } else { bodies.get(1) }
+                        }
+                        ConditionalKind::Switch => bodies.get(value as usize),
+                    };
+                    if let Some(arm) = chosen {
+                        // SAFETY: as above.
+                        unsafe { self.run(arm, stream, hosted) }?;
+                    }
+                }
                 &Piece::Transfer { channel, slot, bytes, to_host } => {
                     let failed = |why: String| RuntimeError::Transfer { channel, why };
                     let host = hosted.host.ok_or_else(|| failed("the replay has no host".into()))?;
@@ -1130,7 +1250,7 @@ impl Graph {
             }
         }
         let collective = !schedule.events.is_empty();
-        let conditions = match plan.loops.is_empty() {
+        let conditions = match plan.loops.is_empty() && plan.branches.is_empty() {
             true => None,
             false => Some(ConditionKernels::load(context)?),
         };
@@ -1493,9 +1613,18 @@ struct Prepared {
 /// singleton collective. Number boundaries by control flow alone.
 fn loop_slots(frame: &Frame, into: &mut Vec<usize>) {
     for node in &frame.nodes {
-        if let Action::Loop { condition, body, .. } = &node.action {
-            into.push(*condition);
-            loop_slots(body, into);
+        match &node.action {
+            Action::Loop { condition, body, .. } => {
+                into.push(*condition);
+                loop_slots(body, into);
+            }
+            Action::Conditional { condition, bodies, .. } => {
+                into.push(*condition);
+                for body in bodies {
+                    loop_slots(body, into);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1509,6 +1638,14 @@ fn contacts(plan: &Prepared) -> Vec<Vec<usize>> {
                     let cut = control[*condition] == Control::Host;
                     if cut { groups.push(Vec::new()); }
                     visit(body, control, groups);
+                    if cut { groups.push(Vec::new()); }
+                }
+                Action::Conditional { condition, bodies, .. } => {
+                    let cut = control[*condition] == Control::Host;
+                    for body in bodies {
+                        if cut { groups.push(Vec::new()); }
+                        visit(body, control, groups);
+                    }
                     if cut { groups.push(Vec::new()); }
                 }
                 Action::Collective { among, .. } | Action::Send { among: Some(among), .. } => {
@@ -1633,6 +1770,8 @@ impl Prepared {
             Some(sends) => (Some(sends.kernels), sends.tables.into_iter().map(|table| table.address).collect()),
             None => (None, Vec::new()),
         };
+        let (major, _) = gpu.context().compute_capability()?;
+        let pdl_capable = major >= 9;
         let mut builder = Builder {
             gpu,
             layout,
@@ -1644,6 +1783,8 @@ impl Prepared {
             tables,
             at: Cursor::default(),
             writing_out: false,
+            pdl_capable,
+            suppress_cond_test: None,
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
             control,
@@ -1707,15 +1848,23 @@ fn bind_all(
                     }
                 }
             }
-            Action::Copy { .. } | Action::Collective { .. } | Action::Send { .. } | Action::External { .. }
-                if check_now =>
-            {
+            Action::Copy { from, to } if check_now => {
+                if !is_identity_copy(layout, *from, *to) {
+                    layout.check_apart(&node.accesses)?;
+                }
+            }
+            Action::Collective { .. } | Action::Send { .. } | Action::External { .. } if check_now => {
                 layout.check_apart(&node.accesses)?
             }
             Action::Test { flag, .. } if check_now => {
                 layout.flag(*flag)?;
             }
             Action::Loop { body, .. } => bind_all(layout, body, given, works, cursor)?,
+            Action::Conditional { bodies, .. } => {
+                for body in bodies {
+                    bind_all(layout, body, given, works, cursor)?;
+                }
+            }
             _ => {}
         }
     }
@@ -1732,6 +1881,11 @@ fn collective_slots(slots: &[Slot], frame: &Frame, found: &mut [bool]) {
                 }
             }
             Action::Loop { body, .. } => collective_slots(slots, body, found),
+            Action::Conditional { bodies, .. } => {
+                for body in bodies {
+                    collective_slots(slots, body, found);
+                }
+            }
             _ => {}
         }
     }
@@ -1761,6 +1915,11 @@ fn collectives(layout: &Layout, frame: &Frame, found: &mut Vec<Uncaptured>) {
                 });
             }
             Action::Loop { body, .. } => collectives(layout, body, found),
+            Action::Conditional { bodies, .. } => {
+                for body in bodies {
+                    collectives(layout, body, found);
+                }
+            }
             _ => {}
         }
     }
@@ -1776,6 +1935,7 @@ fn of_device(frame: &Frame, gpu: &Gpu) -> bool {
             among.as_ref().is_none_or(|among| Arc::ptr_eq(among.network(), gpu.network()))
         }
         Action::Loop { body, .. } => of_device(body, gpu),
+        Action::Conditional { bodies, .. } => bodies.iter().all(|body| of_device(body, gpu)),
         Action::Barrier
         | Action::Fill { .. }
         | Action::Copy { .. }
@@ -1822,6 +1982,11 @@ struct Builder<'a> {
     at: Cursor,
     /// Whether it is writing out a loop, whose collectives' graphs it copies for each turn.
     writing_out: bool,
+    /// Whether the target device supports Hopper/Blackwell PDL programmatic graph edges (`sm >= 90`).
+    pdl_capable: bool,
+    /// Condition slot of the enclosing `CU_GRAPH_COND_TYPE_IF` (`Until::OnceIf`) body whose
+    /// trailing re-test `Action::Test` is redundant and pruned during graph construction.
+    suppress_cond_test: Option<usize>,
     /// The largest payload or condition crossing a host boundary.
     staging_bytes: usize,
     stop: u64,
@@ -1860,7 +2025,7 @@ impl Builder<'_> {
     /// of its own (`controls`). What comes after such a loop waits for it, as the run goes on only once it is over.
     fn pieces(&mut self, frame: &Frame, plan: &StepPlan) -> Result<Vec<Piece>, RuntimeError> {
         let mut pieces = Vec::new();
-        let (mut start, mut loops) = (0, plan.loops.iter());
+        let (mut start, mut loops, mut branches) = (0, plan.loops.iter(), plan.branches.iter());
         // Each graph is built in the order of the operations, as what it takes of the step's launches and collectives
         // comes in that order (`Cursor`): what is before a piece, before what is in it.
         for (nth, node) in frame.nodes.iter().enumerate() {
@@ -1888,8 +2053,25 @@ impl Builder<'_> {
                             self.staging_bytes = self.staging_bytes.max(size_of::<u32>());
                             Turned::Zero(flag)
                         }
+                        Until::OnceIf(flag) => {
+                            self.staging_bytes = self.staging_bytes.max(size_of::<u32>());
+                            Turned::OnceIf(flag)
+                        }
                     };
                     Piece::Loop { until, body: self.pieces(body, turn)? }
+                }
+                Action::Conditional { condition, selector, kind, ref bodies } => {
+                    let (_, arm_plans) = branches.next().expect("every conditional has arm plans");
+                    if self.control[condition] != Control::Host {
+                        continue;
+                    }
+                    self.graph_before(&mut pieces, (frame, plan), start..nth)?;
+                    self.staging_bytes = self.staging_bytes.max(size_of::<u32>());
+                    let mut piece_bodies = Vec::with_capacity(bodies.len());
+                    for (body, arm_plan) in bodies.iter().zip(arm_plans) {
+                        piece_bodies.push(self.pieces(body, arm_plan)?);
+                    }
+                    Piece::Conditional { selector, kind, bodies: piece_bodies }
                 }
                 _ => continue,
             };
@@ -1939,14 +2121,18 @@ impl Builder<'_> {
         after: &[sys::CUgraphNode],
         range: Range<usize>,
     ) -> Result<Vec<sys::CUgraphNode>, RuntimeError> {
-        // An operation before a loop may set its condition, so the handles come first.
+        // An operation before a loop or conditional may set its condition, so the handles come first.
         for node in &frame.nodes[range.clone()] {
-            if let Action::Loop { condition, .. } = node.action
-                && self.control[condition] == Control::Device
-            {
-                self.conditions[condition] = self.condition(graph)?;
+            match node.action {
+                Action::Loop { condition, .. } | Action::Conditional { condition, .. }
+                    if self.control[condition] == Control::Device =>
+                {
+                    self.conditions[condition] = self.condition(graph)?;
+                }
+                _ => {}
             }
         }
+        let pruned = compute_pruned_nodes(frame, self.layout, range.clone());
         let mut consumers = vec![0usize; frame.nodes.len()];
         for (nth, waits) in plan.plan.waits.iter().enumerate() {
             if !range.contains(&nth) {
@@ -1960,12 +2146,20 @@ impl Builder<'_> {
         }
         let mut frontier: Vec<Vec<sys::CUgraphNode>> = Vec::with_capacity(frame.nodes.len());
         let mut waited = vec![false; frame.nodes.len()];
+        let mut pdl_producers: HashSet<usize> = HashSet::new();
         let mut loops = plan.loops.iter();
+        let mut branches = plan.branches.iter();
         for (nth, (node, waits)) in frame.nodes.iter().zip(&plan.plan.waits).enumerate() {
             // Of another graph of the run, before this one.
             if !range.contains(&nth) {
-                if matches!(node.action, Action::Loop { .. }) {
-                    loops.next();
+                match node.action {
+                    Action::Loop { .. } => {
+                        loops.next();
+                    }
+                    Action::Conditional { .. } => {
+                        branches.next();
+                    }
+                    _ => {}
                 }
                 frontier.push(Vec::new());
                 continue;
@@ -1995,6 +2189,10 @@ impl Builder<'_> {
                     Ok(deps)
                 }
             };
+            if pruned[nth] {
+                frontier.push(passthrough(self, waits)?);
+                continue;
+            }
             frontier.push(match node.action {
                 Action::Collective { .. } => match self.collective(graph, &waits)? {
                     Some(added) => vec![added],
@@ -2005,7 +2203,11 @@ impl Builder<'_> {
                 Action::Launch { ref kernel, ref certified, ref args, ref rets, ref scratch } => {
                     let work = self.works[self.at.work].clone().expect("every launch was bound");
                     self.at.work += 1;
-                    let added = self.launch(graph, &waits, work.clone())?;
+                    let is_pdl_producer = work.pdl_producer;
+                    let added = self.launch_pdl(graph, &waits, work.clone(), &pdl_producers)?;
+                    if is_pdl_producer {
+                        pdl_producers.insert(added as usize);
+                    }
                     if given {
                         let patch = Self::launch_patch(
                             self.layout,
@@ -2030,7 +2232,8 @@ impl Builder<'_> {
                     vec![added]
                 }
                 Action::Count { condition, .. } | Action::Test { condition, .. }
-                    if self.control[condition] != Control::Device =>
+                    if self.control[condition] != Control::Device
+                        || self.suppress_cond_test == Some(condition) =>
                 {
                     passthrough(self, waits)?
                 }
@@ -2142,12 +2345,52 @@ impl Builder<'_> {
                             self.writing_out = outer;
                             passthrough(self, last)?
                         }
+                        Until::OnceIf(_) => {
+                            let (added, mut graphs) = self.conditional_node(
+                                graph,
+                                &waits,
+                                self.conditions[condition],
+                                sys::CUgraphConditionalNodeType_enum_CU_GRAPH_COND_TYPE_IF,
+                                1,
+                            )?;
+                            let prev_suppress = self.suppress_cond_test.replace(condition);
+                            let res = self.add(graphs.remove(0), body, plan, &[], 0..body.nodes.len());
+                            self.suppress_cond_test = prev_suppress;
+                            res?;
+                            vec![added]
+                        }
                         _ => {
-                            let (added, turn) = self.while_node(graph, &waits, self.conditions[condition])?;
-                            self.add(turn, body, plan, &[], 0..body.nodes.len())?;
+                            let (added, mut graphs) = self.conditional_node(
+                                graph,
+                                &waits,
+                                self.conditions[condition],
+                                sys::CUgraphConditionalNodeType_enum_CU_GRAPH_COND_TYPE_WHILE,
+                                1,
+                            )?;
+                            self.add(graphs.remove(0), body, plan, &[], 0..body.nodes.len())?;
                             vec![added]
                         }
                     }
+                }
+                Action::Conditional { condition, kind, ref bodies, .. } => {
+                    let (_, arm_plans) = branches.next().expect("every conditional has arm plans");
+                    let cond_type = match kind {
+                        ConditionalKind::IfElse => sys::CUgraphConditionalNodeType_enum_CU_GRAPH_COND_TYPE_IF,
+                        // `CU_GRAPH_COND_TYPE_SWITCH = 2` (CUDA 12.8+).
+                        ConditionalKind::Switch => 2 as sys::CUgraphConditionalNodeType,
+                    };
+                    let size = u32::try_from(bodies.len()).expect("conditional arm count fits u32");
+                    let (added, graphs) = self.conditional_node(
+                        graph,
+                        &waits,
+                        self.conditions[condition],
+                        cond_type,
+                        size,
+                    )?;
+                    for ((arm_graph, body), arm_plan) in graphs.into_iter().zip(bodies).zip(arm_plans) {
+                        self.add(arm_graph, body, arm_plan, &[], 0..body.nodes.len())?;
+                    }
+                    vec![added]
                 }
             });
         }
@@ -2254,7 +2497,35 @@ impl Builder<'_> {
         self.executables[self.current].functions.push(work.function.clone());
         // SAFETY: `graph` is being built, `waits` are nodes of it, its context is current, and the
         // `Graph` made of it holds every slot and is held by each submission.
-        unsafe { work.add_to(graph, waits) }
+        unsafe { work.add_to_with_edges(graph, waits, None) }
+    }
+
+    fn launch_pdl(
+        &mut self,
+        graph: sys::CUgraph,
+        waits: &[sys::CUgraphNode],
+        work: Work,
+        pdl_producers: &HashSet<usize>,
+    ) -> Result<sys::CUgraphNode, DriverError> {
+        self.executables[self.current].functions.push(work.function.clone());
+        let use_pdl = self.pdl_capable
+            && work.pdl_consumer
+            && waits.iter().any(|&w| pdl_producers.contains(&(w as usize)));
+        let edges: Option<Vec<sys::CUgraphEdgeData>> = use_pdl.then(|| {
+            waits
+                .iter()
+                .map(|&w| {
+                    if pdl_producers.contains(&(w as usize)) {
+                        programmatic_edge()
+                    } else {
+                        default_edge()
+                    }
+                })
+                .collect()
+        });
+        // SAFETY: `graph` is being built, `waits` are nodes of it, its context is current, and
+        // `edges` (when `Some`) has length `waits.len()`.
+        unsafe { work.add_to_with_edges(graph, waits, edges.as_deref()) }
     }
 
     /// Builds a cached in-place launch patch recording only argument-rooted parameter slots so
@@ -2366,27 +2637,215 @@ impl Builder<'_> {
         Ok(handle)
     }
 
-    /// A node that runs a graph, returned empty beside it, while `condition` is not zero.
-    fn while_node(
+    /// A device-side conditional node (`WHILE` size 1, `IF` size 1|2, or `SWITCH` size `N`),
+    /// returning the node handle and its `size` empty child graphs.
+    fn conditional_node(
         &self,
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
         condition: sys::CUgraphConditionalHandle,
-    ) -> Result<(sys::CUgraphNode, sys::CUgraph), DriverError> {
+        cond_type: sys::CUgraphConditionalNodeType,
+        size: u32,
+    ) -> Result<(sys::CUgraphNode, Vec<sys::CUgraph>), DriverError> {
         let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_CONDITIONAL);
         node.__bindgen_anon_1.conditional = sys::CUDA_CONDITIONAL_NODE_PARAMS {
             handle: condition,
-            type_: sys::CUgraphConditionalNodeType_enum_CU_GRAPH_COND_TYPE_WHILE,
-            size: 1,
+            type_: cond_type,
+            size,
             phGraph_out: null_mut(),
             ctx: self.gpu.context().cu_ctx(),
         };
         // SAFETY: as in `launch`; `condition` was made for this graph.
         let added = unsafe { add_node(graph, waits, &mut node) }?;
-        // SAFETY: the driver has set this to an array of `size` graphs, which live as long as the node.
-        let turn = unsafe { *node.__bindgen_anon_1.conditional.phGraph_out };
-        Ok((added, turn))
+        // SAFETY: the driver sets `phGraph_out` to an array of `size` graphs owned by the node.
+        let graphs = unsafe {
+            std::slice::from_raw_parts(node.__bindgen_anon_1.conditional.phGraph_out, size as usize)
+        }
+        .to_vec();
+        Ok((added, graphs))
     }
+}
+
+/// Replay-invariant identity copy check shared between `bind_all` (exempting exact self-copies
+/// while still rejecting partial overlaps) and `compute_pruned_nodes` (pruning to zero nodes).
+fn is_identity_copy(layout: &Layout, from: usize, to: usize) -> bool {
+    let slots = &layout.slots;
+    if from == to {
+        return true;
+    }
+    let span = |slot: usize| -> (Option<usize>, u64) {
+        if let Some(arg_root) = Slot::argument_root(slots, slot) {
+            let base_off = slots[slot].within.map_or(0, |(_, o)| o);
+            (Some(arg_root), base_off)
+        } else {
+            (None, layout.addresses[slot])
+        }
+    };
+    span(from) == span(to) && slots[from].bytes == slots[to].bytes
+}
+
+/// Computes a replay-safe post-placement pruning mask for `frame.nodes[range]`, identifying
+/// zero-byte fills/copies, replay-invariant identity copies, redundant consecutive identical fills
+/// (tracked over physical byte intervals for non-argument buffers and root slots for arguments),
+/// and dead overwritten/unread frame-local private workspace fills/copies.
+fn compute_pruned_nodes(frame: &Frame, layout: &Layout, range: Range<usize>) -> Vec<bool> {
+    let mut pruned = vec![false; frame.nodes.len()];
+    let slots = &layout.slots;
+
+    let slot_span = |slot: usize, span: Option<(u64, u64)>| -> (Option<usize>, u64, u64) {
+        let (off, len) = span.unwrap_or((0, slots[slot].bytes));
+        if let Some(arg_root) = Slot::argument_root(slots, slot) {
+            let base_off = slots[slot].within.map_or(0, |(_, o)| o);
+            (Some(arg_root), base_off + off, len)
+        } else {
+            (None, layout.addresses[slot] + off, len)
+        }
+    };
+    let is_private_ws = |slot: usize| -> bool {
+        let root = Slot::root(slots, slot);
+        slots[root].tensor.is_none()
+            && slots[root].argument.is_none()
+            && slots[root].frame == frame.id
+    };
+
+    // Active known fills: `(arg_root_opt, start, len, byte)`.
+    let mut known_fills: Vec<(Option<usize>, u64, u64, u8)> = Vec::new();
+    let invalidate_fills = |fills: &mut Vec<(Option<usize>, u64, u64, u8)>,
+                            written_root: Option<usize>,
+                            w_start: u64,
+                            w_len: u64| {
+        fills.retain(|&(f_root, f_start, f_len, _)| {
+            f_root != written_root || !rime_graph::overlap(f_start, f_len, w_start, w_len)
+        });
+    };
+
+    for nth in range.clone() {
+        let node = &frame.nodes[nth];
+        match &node.action {
+            Action::Fill { slot, byte, span } => {
+                let (key_root, start, len) = slot_span(*slot, *span);
+                if len == 0 {
+                    pruned[nth] = true;
+                    continue;
+                }
+                let already_filled = known_fills.iter().any(|&(fr, fs, fl, fb)| {
+                    fr == key_root && fb == *byte && fs <= start && start + len <= fs + fl
+                });
+                if already_filled {
+                    pruned[nth] = true;
+                    continue;
+                }
+                invalidate_fills(&mut known_fills, key_root, start, len);
+                known_fills.push((key_root, start, len, *byte));
+            }
+            Action::Copy { from, to } => {
+                let bytes = slots[*from].bytes;
+                if bytes == 0 || is_identity_copy(layout, *from, *to) {
+                    pruned[nth] = true;
+                    continue;
+                }
+                let (tr, ts, _) = slot_span(*to, None);
+                invalidate_fills(&mut known_fills, tr, ts, bytes);
+            }
+            Action::Transfer { .. } | Action::External { .. } => {
+                known_fills.clear();
+            }
+            Action::Loop { .. } | Action::Conditional { .. } => {
+                // Nested control flow may reuse physical workspace addresses; drop physical fill
+                // tracking and invalidate any written argument roots.
+                known_fills.retain(|(r, _, _, _)| r.is_some());
+                for access in &node.accesses {
+                    if access.writes() {
+                        let (wr, ws, wl) = slot_span(access.tensor, None);
+                        invalidate_fills(&mut known_fills, wr, ws, wl);
+                    }
+                }
+            }
+            _ => {
+                for access in &node.accesses {
+                    if access.writes() {
+                        let (wr, ws, wl) = slot_span(access.tensor, None);
+                        invalidate_fills(&mut known_fills, wr, ws, wl);
+                    }
+                }
+            }
+        }
+    }
+
+    // Dead overwritten / unread private frame-local workspace fills and copies.
+    let reaches_frame_end = range.end == frame.nodes.len();
+    for nth in range.clone() {
+        if pruned[nth] {
+            continue;
+        }
+        let target_span = match &frame.nodes[nth].action {
+            Action::Fill { slot, span, .. } if is_private_ws(*slot) => Some(slot_span(*slot, *span)),
+            Action::Copy { to, .. } if is_private_ws(*to) => Some(slot_span(*to, None)),
+            _ => None,
+        };
+        let Some((None, t_start, t_len)) = target_span else {
+            continue;
+        };
+        if t_len == 0 {
+            pruned[nth] = true;
+            continue;
+        }
+        let mut dead = false;
+        let mut observed = false;
+        for later_idx in (nth + 1)..range.end {
+            if pruned[later_idx] {
+                continue;
+            }
+            let later = &frame.nodes[later_idx];
+            if matches!(
+                later.action,
+                Action::Transfer { .. }
+                    | Action::External { .. }
+                    | Action::Loop { .. }
+                    | Action::Conditional { .. }
+            ) {
+                observed = true;
+                break;
+            }
+            let reads_overlap = later.accesses.iter().any(|a| {
+                if !a.reads() {
+                    return false;
+                }
+                let (rr, rs, rl) = slot_span(a.tensor, None);
+                rr.is_none() && rime_graph::overlap(rs, rl, t_start, t_len)
+            });
+            if reads_overlap {
+                observed = true;
+                break;
+            }
+            let fully_overwritten = match &later.action {
+                Action::Fill { slot, span, .. } => {
+                    let (wr, ws, wl) = slot_span(*slot, *span);
+                    wr.is_none() && ws <= t_start && t_start + t_len <= ws + wl
+                }
+                Action::Copy { to, .. } => {
+                    let (wr, ws, wl) = slot_span(*to, None);
+                    wr.is_none() && ws <= t_start && t_start + t_len <= ws + wl
+                }
+                Action::Launch { .. } => later.accesses.iter().any(|a| {
+                    if !a.writes_all() {
+                        return false;
+                    }
+                    let (wr, ws, wl) = slot_span(a.tensor, None);
+                    wr.is_none() && ws <= t_start && t_start + t_len <= ws + wl
+                }),
+                _ => false,
+            };
+            if fully_overwritten {
+                dead = true;
+                break;
+            }
+        }
+        if dead || (!observed && reaches_frame_end) {
+            pruned[nth] = true;
+        }
+    }
+    pruned
 }
 
 fn one_thread(function: Arc<EntryPoint>, params: Vec<Param>) -> Work {
@@ -2397,6 +2856,8 @@ fn one_thread(function: Arc<EntryPoint>, params: Vec<Param>) -> Work {
         cluster: [1; 3],
         smem_bytes: 0,
         params,
+        pdl_producer: false,
+        pdl_consumer: false,
     }
 }
 
@@ -2435,9 +2896,17 @@ fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops:
             Action::Loop { condition, until, body, .. } => {
                 let within = controls(body, captured, loops);
                 loops[*condition] = match (within, until) {
-                    (Control::Written, Until::Zero(_)) => Control::Host,
+                    (Control::Written, Until::Zero(_) | Until::OnceIf(_)) => Control::Host,
                     _ => within,
                 };
+                loops[*condition]
+            }
+            Action::Conditional { condition, bodies, .. } => {
+                let mut within = Control::Device;
+                for body in bodies {
+                    within = within.max(controls(body, captured, loops));
+                }
+                loops[*condition] = if within == Control::Written { Control::Host } else { within };
                 loops[*condition]
             }
             _ => Control::Device,
@@ -2496,7 +2965,14 @@ impl PeerKernels {
             Param::U64(source_stride),
         ]);
         let work = Work {
-            function: self.send.clone(), grid, block: [RAGGED_THREADS, 1, 1], cluster: [1; 3], smem_bytes: 0, params,
+            function: self.send.clone(),
+            grid,
+            block: [RAGGED_THREADS, 1, 1],
+            cluster: [1; 3],
+            smem_bytes: 0,
+            params,
+            pdl_producer: false,
+            pdl_consumer: false,
         };
         (work, slots)
     }
@@ -2556,6 +3032,11 @@ impl PeerTables {
                         }
                     }
                     Action::Loop { body, .. } => collect(body, tables, words, has_send),
+                    Action::Conditional { bodies, .. } => {
+                        for body in bodies {
+                            collect(body, tables, words, has_send);
+                        }
+                    }
                     _ => {}
                 }
             }

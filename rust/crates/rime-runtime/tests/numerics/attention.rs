@@ -519,7 +519,7 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
     ] {
         let (h, sq) = (2usize, 64usize);
         let gate_scale = 1.25f32;
-        let gate = Gate { act: GateAct::Sigmoid, per_head, scale: gate_scale.to_bits(), keeps_ungated: false };
+        let gate = Gate { act: GateAct::Sigmoid, per_head, scale: gate_scale.to_bits(), keeps_ungated: false, dtype: ReductionIoDType::Bf16 };
         let g_width = if per_head { 1 } else { dv };
         let o_h = filled(h * sq * dv, 11);
         let do_h = filled(h * sq * dv, 17);
@@ -2700,7 +2700,7 @@ fn attention_takes_its_edges() {
         // The forward: `O`, its LSE, `O_u` and `Q'`.
         let surface = AttentionSurface {
             layout: AttentionLayout::Bshd,
-            gate: Some(Gate { act, per_head, scale: (scale_out as f32).to_bits(), keeps_ungated: true }),
+            gate: Some(Gate { act, per_head, scale: (scale_out as f32).to_bits(), keeps_ungated: true, dtype: ReductionIoDType::Bf16 }),
             query_prologue: Some(QueryPrologue { norm_eps: norm.then_some((eps as f32).to_bits()), rope: Some(rope), rope_first, keeps: true }),
             ..AttentionSurface::default()
         };
@@ -2784,7 +2784,7 @@ fn attention_takes_its_edges() {
         // The gated delta call: `D` of the output gradient through the gate, that gradient, and the gate's.
         let delta_surface = AttentionSurface {
             layout: AttentionLayout::Bshd,
-            gate: Some(Gate { act, per_head, scale: (scale_out as f32).to_bits(), keeps_ungated: false }),
+            gate: Some(Gate { act, per_head, scale: (scale_out as f32).to_bits(), keeps_ungated: false, dtype: ReductionIoDType::Bf16 }),
             dq_only: true,
             delta: true,
             ..AttentionSurface::default()

@@ -21,6 +21,8 @@ pub struct Kernel {
     function: Arc<EntryPoint>,
     abi: Arc<FormalKernelAbi>,
     target: TargetSm,
+    pdl_producer: bool,
+    pdl_consumer: bool,
 }
 
 /// A value for a kernel parameter the ABI leaves to the caller, such as a norm's epsilon.
@@ -65,7 +67,7 @@ impl Kernel {
         // SAFETY: the caller promises a whole cubin, and `verify` matched these bytes to its digest.
         let module = unsafe { gpu.context().load_module_from_bytes(&image.cubin) }?;
         let module = Owned::new(gpu.context().clone(), module);
-        Self::from_module(&module, &record.entry_symbol, abi, record.target_sm)
+        Self::from_module(&module, &record.entry_symbol, abi, record.target_sm, (false, false))
     }
 
     /// Loads entry `symbol` of `ptx`, PTX for `target` that `rime-ptx` emitted with `abi`, which the driver compiles
@@ -84,7 +86,12 @@ impl Kernel {
         require_target(gpu, target, Code::Ptx)?;
         let module = gpu.context().load_module_from_ptx_src(ptx)?;
         let module = Owned::new(gpu.context().clone(), module);
-        Self::from_module(&module, symbol, abi.clone(), target)
+        let pdl = if target_supports_pdl(target) {
+            ptx_entry_pdl_flags(ptx, symbol)
+        } else {
+            (false, false)
+        };
+        Self::from_module(&module, symbol, abi.clone(), target, pdl)
     }
 
     fn from_module(
@@ -92,6 +99,7 @@ impl Kernel {
         symbol: &str,
         abi: FormalKernelAbi,
         target: TargetSm,
+        (pdl_producer, pdl_consumer): (bool, bool),
     ) -> Result<Self, RuntimeError> {
         let function = module.load_function(symbol)?;
         let function = EntryPoint::new(function.context().clone(), function);
@@ -101,6 +109,8 @@ impl Kernel {
             function: Arc::new(function),
             abi: Arc::new(abi),
             target,
+            pdl_producer,
+            pdl_consumer,
         })
     }
 
@@ -236,6 +246,8 @@ impl Kernel {
             cluster: self.abi.required_cluster,
             smem_bytes: self.abi.smem_bytes,
             params: params.collect::<Result<_, RuntimeError>>()?,
+            pdl_producer: self.pdl_producer,
+            pdl_consumer: self.pdl_consumer,
         })
     }
 
@@ -245,6 +257,142 @@ impl Kernel {
         // buffer for as long as the descriptor is used.
         let map = unsafe { encode_tma_tiled(spec, self.target, address) }?;
         Ok(Param::TensorMap(Box::new(map)))
+    }
+}
+
+/// Whether `target` supports Hopper/Blackwell Programmatic Dependent Launch (`griddepcontrol`, sm_90+).
+const fn target_supports_pdl(target: TargetSm) -> bool {
+    matches!(target.compute_capability(), Some((major, _)) if major >= 9)
+}
+
+/// Extracts `(pdl_producer, pdl_consumer)` strictly within the balanced `{ ... }` body of
+/// `.entry <symbol>` using proper PTX tokenization (skipping `//` line comments, `/* ... */`
+/// block comments, and `"..."` string literals both before and inside the entry, and matching exact
+/// standalone `griddepcontrol.launch_dependents` / `griddepcontrol.wait` instruction tokens).
+fn ptx_entry_pdl_flags(ptx: &str, symbol: &str) -> (bool, bool) {
+    let bytes = ptx.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
+    let next_token = |idx: &mut usize| -> Option<&str> {
+        while *idx < len {
+            let b = bytes[*idx];
+            if b.is_ascii_whitespace() {
+                *idx += 1;
+                continue;
+            }
+            if b == b'/' && *idx + 1 < len && bytes[*idx + 1] == b'/' {
+                *idx += 2;
+                while *idx < len && bytes[*idx] != b'\n' {
+                    *idx += 1;
+                }
+                continue;
+            }
+            if b == b'/' && *idx + 1 < len && bytes[*idx + 1] == b'*' {
+                *idx += 2;
+                while *idx + 1 < len && !(bytes[*idx] == b'*' && bytes[*idx + 1] == b'/') {
+                    *idx += 1;
+                }
+                *idx = (*idx + 2).min(len);
+                continue;
+            }
+            if b == b'"' {
+                *idx += 1;
+                while *idx < len {
+                    if bytes[*idx] == b'\\' && *idx + 1 < len {
+                        *idx += 2;
+                    } else if bytes[*idx] == b'"' {
+                        *idx += 1;
+                        break;
+                    } else {
+                        *idx += 1;
+                    }
+                }
+                continue;
+            }
+            let start = *idx;
+            if is_ident(b) {
+                while *idx < len && is_ident(bytes[*idx]) {
+                    *idx += 1;
+                }
+            } else {
+                *idx += 1;
+            }
+            return Some(&ptx[start..*idx]);
+        }
+        None
+    };
+
+    while let Some(tok) = next_token(&mut i) {
+        if tok != ".entry" {
+            continue;
+        }
+        let Some(name) = next_token(&mut i) else {
+            break;
+        };
+        if name != symbol {
+            continue;
+        }
+        // Advance past parameter list to the opening `{` of the entry body (or `;` prototype).
+        let mut found_body = false;
+        while let Some(t) = next_token(&mut i) {
+            if t == "{" {
+                found_body = true;
+                break;
+            }
+            if t == ";" {
+                break;
+            }
+        }
+        if !found_body {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut producer = false;
+        let mut consumer = false;
+        while depth > 0 {
+            let Some(t) = next_token(&mut i) else {
+                break;
+            };
+            match t {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                "griddepcontrol.launch_dependents" => producer = true,
+                "griddepcontrol.wait" => consumer = true,
+                _ => {}
+            }
+        }
+        return (producer, consumer);
+    }
+    (false, false)
+}
+
+#[cfg(test)]
+mod pdl_tests {
+    use super::ptx_entry_pdl_flags;
+
+    #[test]
+    fn ptx_entry_pdl_flags_ignores_comments_strings_and_siblings() {
+        let ptx = r#"
+            // .entry target() { griddepcontrol.wait; griddepcontrol.launch_dependents; }
+            /* .entry target() { griddepcontrol.wait; } */
+            .visible .entry sibling() {
+                griddepcontrol.wait;
+                griddepcontrol.launch_dependents;
+                ret;
+            }
+            .visible .entry target(.param .u64 p0) {
+                /* griddepcontrol.wait; */
+                // griddepcontrol.launch_dependents;
+                .pragma "griddepcontrol.wait";
+                griddepcontrol.launch_dependents;
+                ret;
+            }
+        "#;
+        assert_eq!(ptx_entry_pdl_flags(ptx, "target"), (true, false));
+        assert_eq!(ptx_entry_pdl_flags(ptx, "sibling"), (true, true));
+        assert_eq!(ptx_entry_pdl_flags(ptx, "missing"), (false, false));
     }
 }
 

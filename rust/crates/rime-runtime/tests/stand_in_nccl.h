@@ -326,7 +326,7 @@ void later(Comm* comm, F work) {
 void forget(Graph* graph) {
     for (Comm* comm : graph->comms) --comm->captured;
     for (Node* node : graph->nodes) {
-        if (node->turn) forget(of(node->turn));
+        for (CUgraph sub : node->cond_graphs) forget(of(sub));
         if (node->child) forget(node->child);
     }
 }
@@ -342,13 +342,13 @@ bool graph_blocks_launch(const Graph* graph) {
 }
 
 // A copy of `graph`, its nodes and children with it, as CUDA makes of a child graph it is not given; none of one
-// with a loop, which CUDA copies into no other.
+// with a conditional node, which CUDA copies into no other.
 Graph* copied(const Graph* graph) {
     auto* copy = new Graph(*graph);
     copy->moved = false;
     std::map<const Node*, Node*> made;
     for (Node*& node : copy->nodes) {
-        if (node->turn) return nullptr;
+        if (!node->cond_graphs.empty()) return nullptr;
         auto* own = new Node(*node);
         if (own->child && !(own->child = copied(own->child))) return nullptr;
         made[node] = own;
