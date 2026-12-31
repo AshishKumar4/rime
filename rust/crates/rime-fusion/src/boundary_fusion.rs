@@ -1580,17 +1580,15 @@ fn try_fuse_prologued_gemm_quant(
     let fused_acc = base_acc || bq.accurate;
     let det = options.deterministic || controls.deterministic;
 
-    let req_splits = if det {
-        crate::deterministic_splits(controls.requested_splits)?
-    } else {
-        controls.requested_splits
-    };
+    let req_splits = controls.requested_splits;
     let dims = [u32::try_from(m).ok()?, u32::try_from(n).ok()?, u32::try_from(k).ok()?, 1];
     let base_opts = GemmLaunchOptions {
         deterministic: det,
         ..GemmLaunchOptions::plain(b_kn)
     };
-    let fused_req = controls.build_request(
+    let mut fused_controls = controls;
+    fused_controls.uses_pdl |= bq.uses_pdl;
+    let fused_req = fused_controls.build_request(
         GemmKernelKind::Dense,
         mma_dtype,
         out_dt,

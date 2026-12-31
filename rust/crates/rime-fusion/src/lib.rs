@@ -676,58 +676,42 @@ fn lift_replacement_to_base(
     ))
 }
 
-/// Validates a complete candidate set of `CommittedRep`s directly on `base_graph`, committing
-/// consumers before producers so `rms_split_fusion` `dead_views` contract cleanly and returning
-/// the exact resulting [`ContractedDag`] on success.
+/// Builds a replacement whose `replaced_nodes` includes any `dead_views` absorbed with `prod`.
+fn prod_with_dead_views(
+    prod: &Replacement,
+    dead_views: &[NodeId],
+    index: &GraphIndex,
+) -> Option<Replacement> {
+    if dead_views.is_empty() {
+        return None;
+    }
+    let mut cloned = prod.clone();
+    cloned.replaced_nodes.extend_from_slice(dead_views);
+    cloned
+        .replaced_nodes
+        .sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    cloned.replaced_nodes.dedup();
+    Some(cloned)
+}
+
+/// Validates a complete candidate set of `CommittedRep`s simultaneously on `base_graph` over their
+/// final bound operand/result edges (order-independent, handling both `rms_split_fusion`
+/// `dead_views` and multi-candidate cycle-breaking recomputations cleanly).
 fn verify_composed_plan(
     base_graph: &Graph,
     base_index: &GraphIndex,
     committed: &[CommittedRep],
 ) -> Option<ContractedDag> {
-    let mut order: Vec<usize> = (0..committed.len()).collect();
-    order.sort_by_key(|&i| {
-        let max_pos = committed[i]
-            .rep
-            .replaced_nodes
-            .iter()
-            .filter_map(|nid| base_index.topo_pos.get(nid).copied())
-            .max()
-            .unwrap_or(0);
-        std::cmp::Reverse(max_pos)
-    });
-    let mut dag = ContractedDag::new(base_graph);
-    let mut rep_to_super: Vec<usize> = vec![0; committed.len()];
-    for &idx in &order {
-        let cre = &committed[idx];
-        let prod_with_views = if cre.dead_views.is_empty() {
-            None
-        } else {
-            let mut cloned = cre.rep.clone();
-            cloned.replaced_nodes.extend_from_slice(&cre.dead_views);
-            cloned
-                .replaced_nodes
-                .sort_by_key(|nid| base_index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-            cloned.replaced_nodes.dedup();
-            Some(cloned)
-        };
-        let target_rep = prod_with_views.as_ref().unwrap_or(&cre.rep);
-        let check = dag.check_replacement(base_graph, base_index, target_rep)?;
-        let super_id = dag.super_ord.len();
-        dag.commit_replacement(base_graph, target_rep, check);
-        rep_to_super[idx] = super_id;
-    }
-    // Remap `Super(super_id)` indices back to `0..committed.len()` so `materialize_graph` indexes
-    // `committed` directly via `DagVertex::Super(rep_idx)`.
-    let mut super_to_rep: Vec<usize> = vec![0; committed.len()];
-    for (rep_idx, &super_id) in rep_to_super.iter().enumerate() {
-        super_to_rep[super_id] = rep_idx;
-    }
-    for entry in &mut dag.by_ord {
-        if let Some(DagVertex::Super(sid)) = entry {
-            *sid = super_to_rep[*sid];
-        }
-    }
-    Some(dag)
+    let owned: Vec<Option<Replacement>> = committed
+        .iter()
+        .map(|cre| prod_with_dead_views(&cre.rep, &cre.dead_views, base_index))
+        .collect();
+    let batch: Vec<&Replacement> = committed
+        .iter()
+        .zip(&owned)
+        .map(|(cre, alt)| alt.as_ref().unwrap_or(&cre.rep))
+        .collect();
+    ContractedDag::new(base_graph).try_commit_batch(base_graph, base_index, &batch)
 }
 
 /// Runs one full fusion/recognition pass sequence over `graph`, returning the replacements
@@ -869,16 +853,7 @@ fn run_single_round(
             };
             dag.commit_replacement_impl(graph, rep, check, Some(&mut undo));
         }
-        let prod_for_dag = if dead_views.is_empty() {
-            None
-        } else {
-            let mut cloned = prod.clone();
-            cloned.replaced_nodes.extend_from_slice(dead_views);
-            cloned
-                .replaced_nodes
-                .sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-            Some(cloned)
-        };
+        let prod_for_dag = prod_with_dead_views(prod, dead_views, index);
         let dag_prod = prod_for_dag.as_ref().unwrap_or(prod);
         let Some(prod_check) = dag.check_replacement(graph, index, dag_prod) else {
             dag.rollback(undo);
@@ -1025,8 +1000,10 @@ fn run_single_round(
     }
 
     // 3. Solve global Weighted Set Packing + Lazy Quotient-DAG Cycle Cuts and commit winners.
-    //    If a chosen combination ever fails `ContractedDag`'s value-erasure check, record that
-    //    exact failing subset as a no-good cut, roll back `contracted`, and re-solve cleanly.
+    //    Validate the ENTIRE selected batch simultaneously over its final bound operand/result
+    //    edges via `try_commit_batch` (never failing on temporary candidate-index prefixes when a
+    //    later selected breaker removes an intermediate edge). If a whole selected batch fails
+    //    value-erasure or batch consistency, forbid that exact batch and re-solve cleanly.
     if !candidates.is_empty() {
         let mut extra_cuts: Vec<Vec<usize>> = Vec::new();
         loop {
@@ -1037,10 +1014,15 @@ fn run_single_round(
                 oracle,
                 &[],
             );
-            let mut trial_dag = base_dag_snapshot.clone();
+            enum BatchItem {
+                Single(usize),
+                GroupProd(usize, usize),
+                GroupDep(usize, usize),
+            }
             let mut committed_sel_indices: Vec<usize> = Vec::new();
             let mut committed_groups: HashSet<usize> = HashSet::new();
-            let mut failed_sel_idx: Option<usize> = None;
+            let mut owned_prods: Vec<Option<Replacement>> = Vec::new();
+            let mut batch_items: Vec<BatchItem> = Vec::new();
 
             for &sel_idx in &report.selected {
                 match &payloads[sel_idx] {
@@ -1052,39 +1034,47 @@ fn run_single_round(
                             continue;
                         }
                         let grp = &proposed_groups[*group_idx];
-                        if !commit_split_group_in_dag(
-                            &mut trial_dag,
-                            &grp.deps,
-                            &grp.prod,
-                            &grp.dead_views,
-                        ) {
-                            failed_sel_idx = Some(sel_idx);
-                            break;
+                        let prod_idx = owned_prods.len();
+                        owned_prods.push(prod_with_dead_views(&grp.prod, &grp.dead_views, index));
+                        batch_items.push(BatchItem::GroupProd(*group_idx, prod_idx));
+                        for dep_i in 0..grp.deps.len() {
+                            batch_items.push(BatchItem::GroupDep(*group_idx, dep_i));
                         }
                         committed_sel_indices.push(sel_idx);
                     }
-                    ProposalPayload::Single { rep, .. } => {
-                        let Some(check) = trial_dag.check_replacement(graph, index, rep) else {
-                            failed_sel_idx = Some(sel_idx);
-                            break;
-                        };
-                        trial_dag.commit_replacement(graph, rep, check);
+                    ProposalPayload::Single { .. } => {
+                        batch_items.push(BatchItem::Single(sel_idx));
                         committed_sel_indices.push(sel_idx);
                     }
                 }
             }
+            let batch_reps: Vec<&Replacement> = batch_items
+                .iter()
+                .map(|item| match *item {
+                    BatchItem::Single(sel_idx) => match &payloads[sel_idx] {
+                        ProposalPayload::Single { rep, .. } => rep,
+                        ProposalPayload::GroupMember { .. } => unreachable!(),
+                    },
+                    BatchItem::GroupProd(group_idx, prod_idx) => {
+                        owned_prods[prod_idx]
+                            .as_ref()
+                            .unwrap_or(&proposed_groups[group_idx].prod)
+                    }
+                    BatchItem::GroupDep(group_idx, dep_i) => &proposed_groups[group_idx].deps[dep_i],
+                })
+                .collect();
 
-            if let Some(fail_idx) = failed_sel_idx {
-                let mut cut = committed_sel_indices;
-                cut.push(fail_idx);
+            let Some(trial_dag) = base_dag_snapshot.try_commit_batch(graph, index, &batch_reps)
+            else {
+                let mut cut = report.selected;
                 cut.sort_unstable();
                 cut.dedup();
-                if extra_cuts.contains(&cut) {
+                if cut.is_empty() || extra_cuts.contains(&cut) {
                     break;
                 }
                 extra_cuts.push(cut);
                 continue;
-            }
+            };
 
             *contracted.borrow_mut() = trial_dag;
             for sel_idx in committed_sel_indices {
@@ -1630,6 +1620,202 @@ impl ContractedDag {
         }
     }
 
+    fn slot_matches_graph(graph: &Graph, slot: &crate::ir::SlotShape) -> bool {
+        let Some(v) = slot.value else {
+            return true;
+        };
+        let sh = graph.value_shape(v);
+        let slot_elems = slot
+            .composite_dims
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d));
+        sh.dtype == slot.dtype && slot_elems.is_some() && slot_elems == sh.num_elements()
+    }
+
+    /// Validates and commits an entire batch of replacements simultaneously over their final bound
+    /// operand/result edges via one deterministic whole-graph Kahn topological sort (`O(V + E)`).
+    /// Unlike sequential per-replacement checks, this is order-independent and accepts legal
+    /// cycle-breaker batches (e.g. `A, B, C` where `C` recomputes an intermediate breaking a cycle
+    /// present in prefix `{A, B}`).
+    fn try_commit_batch(
+        &self,
+        graph: &Graph,
+        index: &GraphIndex,
+        batch: &[&Replacement],
+    ) -> Option<Self> {
+        if batch.is_empty() {
+            return Some(self.clone());
+        }
+        let n = graph.nodes.len();
+        let base_supers = self.super_ord.len();
+        let total_supers = base_supers + batch.len();
+        let mut new_node_to_rep = self.node_to_rep.clone();
+        let mut bound_results: Vec<HashSet<ValueId>> = Vec::with_capacity(batch.len());
+
+        for (i, rep) in batch.iter().enumerate() {
+            if rep.replaced_nodes.is_empty() {
+                return None;
+            }
+            let super_id = base_supers + i;
+            for &nid in &rep.replaced_nodes {
+                let idx = nid.0 as usize;
+                if idx >= n || new_node_to_rep[idx].is_some() {
+                    return None;
+                }
+                new_node_to_rep[idx] = Some(super_id);
+            }
+            let mut bres = HashSet::with_capacity(rep.results.len());
+            for slot in &rep.results {
+                if !Self::slot_matches_graph(graph, slot) {
+                    return None;
+                }
+                if let Some(v) = slot.value {
+                    if self.erased_values.get(v.0 as usize).copied().unwrap_or(true) {
+                        return None;
+                    }
+                    bres.insert(v);
+                }
+            }
+            bound_results.push(bres);
+        }
+
+        let mut new_erased = self.erased_values.clone();
+        for (i, rep) in batch.iter().enumerate() {
+            for &nid in &rep.replaced_nodes {
+                for &r in &graph.node(nid).results {
+                    if bound_results[i].contains(&r) {
+                        continue;
+                    }
+                    if index.is_graph_output(r)
+                        || self.super_operand_users.get(&r).is_some_and(|us| !us.is_empty())
+                        || index
+                            .users_of(r)
+                            .iter()
+                            .any(|&u| new_node_to_rep[u.0 as usize].is_none())
+                    {
+                        return None;
+                    }
+                    new_erased[r.0 as usize] = true;
+                }
+            }
+        }
+
+        let mut new_super_operand_users = self.super_operand_users.clone();
+        let mut new_super_results = self.super_results.clone();
+        for (i, rep) in batch.iter().enumerate() {
+            let super_id = base_supers + i;
+            for &v in &bound_results[i] {
+                if new_erased.get(v.0 as usize).copied().unwrap_or(true) {
+                    return None;
+                }
+            }
+            for slot in &rep.operands {
+                let v = slot.value?;
+                if new_erased.get(v.0 as usize).copied().unwrap_or(true)
+                    || !Self::slot_matches_graph(graph, slot)
+                {
+                    return None;
+                }
+                if let Some((prod_id, _)) = index.producer_of(v)
+                    && new_node_to_rep[prod_id.0 as usize] == Some(super_id)
+                {
+                    return None;
+                }
+                let users = new_super_operand_users.entry(v).or_default();
+                if users.last() != Some(&super_id) {
+                    users.push(super_id);
+                }
+            }
+            new_super_results.push(rep.results.iter().filter_map(|s| s.value).collect());
+        }
+
+        let mut single_to_vid = vec![usize::MAX; n];
+        let mut vid_to_vertex: Vec<DagVertex> = (0..total_supers).map(DagVertex::Super).collect();
+        for (u, slot) in new_node_to_rep.iter().enumerate() {
+            if slot.is_none() {
+                single_to_vid[u] = vid_to_vertex.len();
+                vid_to_vertex.push(DagVertex::Single(NodeId(u as u32)));
+            }
+        }
+        let total_verts = vid_to_vertex.len();
+        let prod_vid = |v: ValueId| -> Option<usize> {
+            index.producer_of(v).map(|(pid, _)| match new_node_to_rep[pid.0 as usize] {
+                Some(r) => r,
+                None => single_to_vid[pid.0 as usize],
+            })
+        };
+
+        let mut edge_set: std::collections::BTreeSet<(usize, usize)> =
+            std::collections::BTreeSet::new();
+        for (&v, users) in &new_super_operand_users {
+            if let Some(src) = prod_vid(v) {
+                for &r in users {
+                    if src == r {
+                        return None;
+                    }
+                    edge_set.insert((src, r));
+                }
+            }
+        }
+        for (u, &dst) in single_to_vid.iter().enumerate() {
+            if dst == usize::MAX {
+                continue;
+            }
+            for &v in &graph.node(NodeId(u as u32)).operands {
+                if let Some(src) = prod_vid(v) {
+                    if src == dst {
+                        return None;
+                    }
+                    edge_set.insert((src, dst));
+                }
+            }
+        }
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_verts];
+        let mut indeg: Vec<u32> = vec![0; total_verts];
+        for (src, dst) in edge_set {
+            adj[src].push(dst);
+            indeg[dst] += 1;
+        }
+        let mut queue: VecDeque<usize> = indeg
+            .iter()
+            .enumerate()
+            .filter_map(|(vid, &d)| (d == 0).then_some(vid))
+            .collect();
+        let mut by_ord = vec![None; n];
+        let mut single_ord = vec![0usize; n];
+        let mut super_ord = vec![0usize; total_supers];
+        let mut ord = 0usize;
+        while let Some(vid) = queue.pop_front() {
+            let v = vid_to_vertex[vid];
+            by_ord[ord] = Some(v);
+            match v {
+                DagVertex::Single(nid) => single_ord[nid.0 as usize] = ord,
+                DagVertex::Super(r) => super_ord[r] = ord,
+            }
+            ord += 1;
+            for &nxt in &adj[vid] {
+                indeg[nxt] -= 1;
+                if indeg[nxt] == 0 {
+                    queue.push_back(nxt);
+                }
+            }
+        }
+        if ord != total_verts {
+            return None;
+        }
+
+        Some(Self {
+            node_to_rep: new_node_to_rep,
+            single_ord,
+            super_ord,
+            super_results: new_super_results,
+            super_operand_users: new_super_operand_users,
+            erased_values: new_erased,
+            by_ord,
+        })
+    }
+
     /// Universal graph-validity invariant enforced on EVERY replacement before its nodes are claimed:
     /// 1. Every bound operand/result slot matches its original graph value's dtype & element count,
     ///    and no operand is defined inside `rep.replaced_nodes`.
@@ -1658,18 +1844,8 @@ impl ContractedDag {
             min_rep_ord = min_rep_ord.min(self.single_ord[idx]);
         }
 
-        let slot_matches_graph = |slot: &crate::ir::SlotShape| -> bool {
-            let Some(v) = slot.value else {
-                return true;
-            };
-            let sh = graph.value_shape(v);
-            let slot_elems = slot.composite_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d));
-            sh.dtype == slot.dtype && slot_elems.is_some() && slot_elems == sh.num_elements()
-        };
-
-        let mut bound_results: HashSet<ValueId> = HashSet::with_capacity(rep.results.len());
         for slot in &rep.results {
-            if !slot_matches_graph(slot) {
+            if !Self::slot_matches_graph(graph, slot) {
                 return None;
             }
             if let Some(v) = slot.value {
@@ -1687,7 +1863,7 @@ impl ContractedDag {
             if self.erased_values.get(v.0 as usize).copied().unwrap_or(true) {
                 return None;
             }
-            if !slot_matches_graph(slot) {
+            if !Self::slot_matches_graph(graph, slot) {
                 return None;
             }
             if let Some((prod_id, _)) = index.producer_of(v) {
@@ -4965,5 +5141,60 @@ mod tests {
             }),
             "MILP must pair stats-only RMSNorm with prologued rime.gemm"
         );
+    }
+
+    #[test]
+    fn batch_dag_commit_accepts_order_independent_cycle_breaker_plan() {
+        // Witness: `p -> a -> u`, `p -> b`, `a2 = a + b`, `b2 = b + u`.
+        //   A = {a, a2} reading [p, b] (leaves `u` alive as `a` output or recomputed by C),
+        //   B = {b, b2} reading [p, u],
+        //   C = {u}     reading [p]    (recomputes `u` from `p`, breaking `a -> u`!).
+        // Prefix `{A, B}` cycles (`B -> A -> u -> B`), yet whole batch `{A, B, C}` is strictly
+        // acyclic (`p -> C -> B -> A`). Both `try_commit_batch` and `verify_composed_plan` must
+        // accept `[A, B, C]` in any order and produce topological order `C -> B -> A`.
+        let mut g = Graph::default();
+        let sh = || Shape::new(Dtype::F32, [16, 16]);
+        let (_, p) = g.push_node(Op::Parameter(0), vec![], vec![sh()]);
+        let (a_nid, a) = g.push_node(Op::Unary(UnaryOp::Neg), vec![p[0]], vec![sh()]);
+        let (u_nid, u) = g.push_node(Op::Unary(UnaryOp::Neg), vec![a[0]], vec![sh()]);
+        let (b_nid, b) = g.push_node(Op::Unary(UnaryOp::Abs), vec![p[0]], vec![sh()]);
+        let (a2_nid, a2) = g.push_node(Op::Binary(BinaryOp::Add), vec![a[0], b[0]], vec![sh()]);
+        let (b2_nid, b2) = g.push_node(Op::Binary(BinaryOp::Add), vec![b[0], u[0]], vec![sh()]);
+        g.outputs = vec![a2[0], b2[0]];
+        let idx = GraphIndex::build(&g);
+
+        let mk_rep = |anchor: NodeId, replaced: Vec<NodeId>, ops: Vec<ValueId>, res: Vec<ValueId>| Replacement {
+            anchor,
+            replaced_nodes: replaced,
+            composite_name: "rime.row_map".into(),
+            attrs: vec![],
+            operands: ops.into_iter().map(|v| g.bound_slot(v)).collect(),
+            results: res.into_iter().map(|v| g.bound_slot(v)).collect(),
+            estimated_saved_seconds: 1.0,
+            model_flops: 0.0,
+            hardware_flops: 0.0,
+        };
+        let rep_a = mk_rep(a2_nid, vec![a_nid, a2_nid], vec![p[0], b[0]], vec![a[0], a2[0]]);
+        let rep_b = mk_rep(b2_nid, vec![b_nid, b2_nid], vec![p[0], u[0]], vec![b[0], b2[0]]);
+        let rep_c = mk_rep(u_nid, vec![u_nid], vec![p[0]], vec![u[0]]);
+
+        // Confirm prefix `{A, B}` genuinely cycles on its own.
+        assert!(ContractedDag::new(&g).try_commit_batch(&g, &idx, &[&rep_a, &rep_b]).is_none());
+
+        // Whole batch `{A, B, C}` must succeed cleanly via both `try_commit_batch` & `verify_composed_plan`.
+        let dag = ContractedDag::new(&g)
+            .try_commit_batch(&g, &idx, &[&rep_a, &rep_b, &rep_c])
+            .expect("whole batch {A, B, C} must be acyclic");
+        assert!(dag.super_ord[2] < dag.super_ord[1], "C must precede B");
+        assert!(dag.super_ord[1] < dag.super_ord[0], "B must precede A");
+
+        let committed = vec![
+            CommittedRep { rep: rep_a, aux_real_vals: HashMap::new(), dead_views: vec![] },
+            CommittedRep { rep: rep_b, aux_real_vals: HashMap::new(), dead_views: vec![] },
+            CommittedRep { rep: rep_c, aux_real_vals: HashMap::new(), dead_views: vec![] },
+        ];
+        let vdag = verify_composed_plan(&g, &idx, &committed).expect("verify_composed_plan must accept {A, B, C}");
+        assert!(vdag.super_ord[2] < vdag.super_ord[1] && vdag.super_ord[1] < vdag.super_ord[0]);
+        assert!(materialize_graph(&g, &committed, &vdag).is_some());
     }
 }
