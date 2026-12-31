@@ -1367,7 +1367,8 @@ fn is_private_fusable_side(
             Op::Broadcast { .. }
             | Op::Slice { .. }
             | Op::Concatenate { .. }
-            | Op::Iota { .. } => return true,
+            | Op::Iota { .. }
+            | Op::Gather(_) => return true,
             Op::Opaque { opcode }
                 if matches!(opcode.as_str(), "gather" | "dynamic-slice" | "pad" | "reverse") =>
             {
