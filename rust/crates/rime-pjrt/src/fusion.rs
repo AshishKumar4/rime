@@ -1122,11 +1122,11 @@ mod tests {
             %wb = "stablehlo.broadcast_in_dim"(%w) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>
             %prod = "stablehlo.multiply"(%masked, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
             %init = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
-            %sum = "stablehlo.reduce"(%prod, %init) ({
+            %sum = "stablehlo.reduce"(%prod, %init) <{dimensions = array<i64: 1>}> ({
             ^bb0(%a: tensor<f32>, %b: tensor<f32>):
               %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
               "stablehlo.return"(%s) : (tensor<f32>) -> ()
-            }) <{dimensions = array<i64: 1>}> : (tensor<4x8x64xf32>, tensor<f32>) -> tensor<4x64xf32>
+            }) : (tensor<4x8x64xf32>, tensor<f32>) -> tensor<4x64xf32>
             %out = "stablehlo.convert"(%sum) : (tensor<4x64xf32>) -> tensor<4x64xbf16>
             "func.return"(%out) : (tensor<4x64xbf16>) -> ()
           }) : () -> ()
@@ -1154,7 +1154,7 @@ mod tests {
                 ((f.to_bits() >> 16) as u16).to_le_bytes()
             })
             .collect();
-        let mut idx = vec![16i32; 4 * 8];
+        let mut idx = [16i32; 4 * 8];
         idx[0] = 3;
         idx[1] = -2;
         idx[8 + 4] = 15;
