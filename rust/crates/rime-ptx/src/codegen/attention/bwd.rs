@@ -6767,8 +6767,8 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "fence.proxy.async.shared::cta;".into(),
         "L_KF_DQ_BUF_READY:".into(),
     ]);
-    if head_cols == 64 {
-        cute::emit_tcgen05_wait_ld(&mut body);
+    // Release TMEM immediately after final `tcgen05.wait::ld` (`ReleaseBeforeStore`).
+    let emit_kf_dq_release = |body: &mut Vec<String>| {
         body.extend([
             "tcgen05.fence::before_thread_sync;".into(),
             "bar.warp.sync 0xffffffff;".into(),
@@ -6778,6 +6778,10 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
             "L_KF_DQ_REL_DONE:".into(),
         ]);
+    };
+    if head_cols == 64 {
+        cute::emit_tcgen05_wait_ld(&mut body);
+        emit_kf_dq_release(&mut body);
         for i in 0..32u32 {
             let k = i & 3;
             let off = (i >> 2) * 1024;
@@ -6796,16 +6800,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
             if ch + 1 < 4 {
                 emit_tmem_ld_issue_at(&mut body, "%r_tmem_s_row", (ch + 1) * 16, 16, dq_banks[((ch + 1) & 1) as usize]);
             } else {
-                // Release TMEM immediately after final `tcgen05.wait::ld` (`ReleaseBeforeStore`).
-                body.extend([
-                    "tcgen05.fence::before_thread_sync;".into(),
-                    "bar.warp.sync 0xffffffff;".into(),
-                    "@!%p_l0 bra L_KF_DQ_REL_DONE;".into(),
-                    "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
-                    format!("add.u32 %r_bar, %r_bar, {dq_empty_off};"),
-                    "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
-                    "L_KF_DQ_REL_DONE:".into(),
-                ]);
+                emit_kf_dq_release(&mut body);
             }
             for i in 0..16u32 {
                 let r = i & 7;
