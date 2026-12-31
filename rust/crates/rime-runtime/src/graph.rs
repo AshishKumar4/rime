@@ -1772,7 +1772,6 @@ impl Prepared {
         };
         let (major, _) = gpu.context().compute_capability()?;
         let pdl_capable = major >= 9;
-        let sms = gpu.multiprocessors()?;
         let mut builder = Builder {
             gpu,
             layout,
@@ -1785,7 +1784,6 @@ impl Prepared {
             at: Cursor::default(),
             writing_out: false,
             pdl_capable,
-            sms,
             suppress_cond_test: None,
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
@@ -1986,8 +1984,6 @@ struct Builder<'a> {
     writing_out: bool,
     /// Whether the target device supports Hopper/Blackwell PDL programmatic graph edges (`sm >= 90`).
     pdl_capable: bool,
-    /// Streaming multiprocessor count of `gpu` for peer copy CTA striping.
-    sms: u32,
     /// Condition slot of the enclosing `CU_GRAPH_COND_TYPE_IF` (`Until::OnceIf`) body whose
     /// trailing re-test `Action::Test` is redundant and pruned during graph construction.
     suppress_cond_test: Option<usize>,
@@ -2292,7 +2288,7 @@ impl Builder<'_> {
                             self.at.table += 1;
                             t
                         });
-                        let (work, slots) = kernels.send(self.layout, piece, table, skip, [own, ranks], self.sms);
+                        let (work, slots) = kernels.send(self.layout, piece, table, skip, [own, ranks]);
                         let moves = given && slots.iter().any(|&slot| Slot::argument_root(&self.layout.slots, slot).is_some());
                         let patch = moves.then(|| Patch::Send { work: work.clone(), slots });
                         let added = self.launch(graph, waits, work)?;
@@ -2926,6 +2922,7 @@ struct PeerKernels {
     send: Arc<EntryPoint>,
     barrier: Arc<EntryPoint>,
     maximum: Arc<EntryPoint>,
+    sms: u32,
 }
 
 impl PeerKernels {
@@ -2949,19 +2946,18 @@ impl PeerKernels {
         table: Option<u64>,
         skip: u64,
         [own, ranks]: [u32; 2],
-        sms: u32,
     ) -> (Work, Vec<usize>) {
         let mut slots = vec![piece.operand];
         let (kinds, per_peer, row_bytes, rows, grid, source_stride) = match piece.route {
             Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows, source_stride } => {
                 slots.extend(offsets);
                 let max_bytes = row_bytes.saturating_mul(rows[0].min(rows[1]));
-                let stripes = Self::stripes(max_bytes, updates, sms, 65_535);
+                let stripes = Self::stripes(max_bytes, updates, self.sms, 65_535);
                 (kinds, per_peer, row_bytes, rows, [updates, stripes, 1], source_stride)
             }
             Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1], 0),
             Route::Uniform { kind, bytes } => {
-                let blocks = Self::stripes(bytes, ranks, sms, i32::MAX as u32);
+                let blocks = Self::stripes(bytes, ranks, self.sms, i32::MAX as u32);
                 let source = if kind == rime_graph::Kind::AllGather { 1 } else { u64::from(ranks) };
                 (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1], 0)
             }
@@ -3071,6 +3067,7 @@ impl PeerTables {
             send: function("rime_ragged")?,
             barrier: function("rime_ragged_barrier")?,
             maximum: function("rime_word_maximum")?,
+            sms: context.multiprocessor_count()?.max(1),
         };
         let memory = if words > 0 {
             let tensor = gpu.uninitialized(stream, BufferDType::U64, &[words as u64])?;

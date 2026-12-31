@@ -154,16 +154,27 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
         assert_eq!(found, want, "rows of {row_bytes} bytes among {ranks} ranks, in {turns:?} turns");
     }
 
-    // Multi-stripe (`grid.y = 2`) + 4x-unrolled (`VECTORS4`) + odd tail (`VECTORS_TAIL`) +
-    // empty-update (`EARLY_EXIT`) parity across 2 ranks (34,048 B = 2 * 16 KiB + 1,280 B tail).
+    // Multi-stripe (`stripes = 2`) + 4x-unrolled (`VECTORS4`) + odd tail (`VECTORS_TAIL`) +
+    // empty-update (`EARLY_EXIT`) parity across 2 ranks for BOTH `Route::Indexed` (`ragged_all_to_all`)
+    // and `Route::Uniform` (`Step::distribute` `AllGather` + `AllToAll`) at 34,048 B (`2 * 16 KiB + 1,280 B`).
     let (row_bytes, total_rows, send_rows, tail_rows) = (64usize, 532usize, 532usize, 0usize);
+    let part_bytes = total_rows * row_bytes; // 34,048 B
     let ranks = 2usize;
     let byte = |d: usize, at: usize| ((d * 73 + at * 13 + (at >> 8)) & 0xff) as u8;
-    let mut want = vec![vec![0xee_u8; total_rows * row_bytes]; ranks];
+    let a2a_byte = |from: usize, to: usize, at: usize| ((from * 97 + to * 41 + at * 7 + (at >> 8)) & 0xff) as u8;
+    let mut want_ragged = vec![vec![0xee_u8; part_bytes]; ranks];
+    let mut want_ag = vec![vec![0u8; ranks * part_bytes]; ranks];
+    let mut want_a2a = vec![vec![0u8; ranks * part_bytes]; ranks];
     for to in 0..ranks {
         let from = 1 - to;
         for at in 0..send_rows * row_bytes {
-            want[to][at] = byte(from, at);
+            want_ragged[to][at] = byte(from, at);
+        }
+        for src_r in 0..ranks {
+            for at in 0..part_bytes {
+                want_ag[to][src_r * part_bytes + at] = byte(src_r, at);
+                want_a2a[to][src_r * part_bytes + at] = a2a_byte(src_r, to, at);
+            }
         }
     }
     let found = on_ranks(ranks, |mut rank| {
@@ -172,9 +183,15 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
         let make_bytes = |rank: &mut Rank, data: &[u8]| {
             rank.gpu.from_host(&mut rank.stream, BufferDType::U8, &[data.len() as u64], data).unwrap()
         };
-        let operand = make_bytes(&mut rank, &(0..total_rows * row_bytes).map(|at| byte(d, at)).collect::<Vec<u8>>());
-        let output = make_bytes(&mut rank, &vec![0xee; total_rows * row_bytes]);
-        let result = make_bytes(&mut rank, &vec![0; total_rows * row_bytes]);
+        let operand = make_bytes(&mut rank, &(0..part_bytes).map(|at| byte(d, at)).collect::<Vec<u8>>());
+        let output = make_bytes(&mut rank, &vec![0xee; part_bytes]);
+        let result = make_bytes(&mut rank, &vec![0; part_bytes]);
+        let ag_out = make_bytes(&mut rank, &vec![0; ranks * part_bytes]);
+        let a2a_in_bytes: Vec<u8> = (0..ranks)
+            .flat_map(|to| (0..part_bytes).map(move |at| a2a_byte(d, to, at)))
+            .collect();
+        let a2a_in = make_bytes(&mut rank, &a2a_in_bytes);
+        let a2a_out = make_bytes(&mut rank, &vec![0; ranks * part_bytes]);
         let i32_buf = |rank: &mut Rank, vals: &[i32]| {
             let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
             make_bytes(rank, &raw)
@@ -183,8 +200,9 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
         let sizes = if d == 0 { [tail_rows as i32, send_rows as i32] } else { [send_rows as i32, tail_rows as i32] };
         let offsets = [i32_buf(&mut rank, &[0, 0]), i32_buf(&mut rank, &sizes), i32_buf(&mut rank, &[0, 0])];
         let mut step = Step::new();
+        let v_op = step.tensor(&operand);
         let ragged = Ragged {
-            operand: step.tensor(&operand),
+            operand: v_op,
             output: step.tensor(&output),
             offsets: [step.tensor(&offsets[0]), step.tensor(&offsets[1]), step.tensor(&offsets[2])],
             indices: [rime_runtime::Index { bytes: 4, signed: true }; 3],
@@ -192,11 +210,22 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
             row_bytes: row_bytes as u64,
         };
         step.ragged_all_to_all(Some(&among), ragged).unwrap();
+        let (v_ag_out, v_a2a_in, v_a2a_out) = (step.tensor(&ag_out), step.tensor(&a2a_in), step.tensor(&a2a_out));
+        step.distribute(&among, rime_runtime::Collective::AllGather, [(v_op, v_ag_out)]).unwrap();
+        step.distribute(&among, rime_runtime::Collective::AllToAll, [(v_a2a_in, v_a2a_out)]).unwrap();
         let mut graph = rank.compile(step).unwrap();
         rank.replay(&mut graph);
-        result.to_host::<u8>(&mut rank.stream).unwrap()
+        (
+            result.to_host::<u8>(&mut rank.stream).unwrap(),
+            ag_out.to_host::<u8>(&mut rank.stream).unwrap(),
+            a2a_out.to_host::<u8>(&mut rank.stream).unwrap(),
+        )
     });
-    assert_eq!(found, want, "multi-stripe 4x-unrolled ragged_all_to_all + tail must match bit-exact");
+    for r in 0..ranks {
+        assert_eq!(found[r].0, want_ragged[r], "rank {r} multi-stripe 4x-unrolled ragged_all_to_all + tail");
+        assert_eq!(found[r].1, want_ag[r], "rank {r} multi-stripe 4x-unrolled distribute AllGather + tail");
+        assert_eq!(found[r].2, want_a2a[r], "rank {r} multi-stripe 4x-unrolled distribute AllToAll + tail");
+    }
 }
 
 /// The two ranks disagree on entry. Both take the body, see the
