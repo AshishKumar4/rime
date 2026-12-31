@@ -1551,12 +1551,7 @@ pub fn lower_tiled_schedule(
                     consumer_ring_view_off.retain(|_, &mut (r, s, _)| !(r == *ring && s == *slot));
                 }
             }
-            ScheduleOp::TmemAlloc {
-                alloc_id,
-                columns,
-                cta_group,
-                ..
-            } => {
+            ScheduleOp::TmemAlloc { alloc_id, columns, cta_group, .. } => {
                 let ncols = checked_tmem_alloc_ncols(*columns).map_err(|e| {
                     ScheduleLowerError::UnsupportedFeature(format!("invalid TMEM cols: {e}"))
                 })?;
@@ -1578,25 +1573,14 @@ pub fn lower_tiled_schedule(
             ScheduleOp::ClusterPeerRelease { .. } => {
                 emit_tmem_sync_barrier(&mut body, schedule.cta_group);
             }
-            ScheduleOp::TmemDealloc {
-                alloc_id,
-                columns,
-                cta_group,
-                ..
-            } => {
+            ScheduleOp::TmemDealloc { alloc_id, columns, cta_group, .. } => {
                 let ncols = checked_tmem_alloc_ncols(*columns).map_err(|e| {
                     ScheduleLowerError::UnsupportedFeature(format!("invalid TMEM cols: {e}"))
                 })?;
                 let (slot, _) = tmem_cells[alloc_id];
                 emit_tmem_sync_barrier(&mut body, *cta_group);
                 emit_tmem_warp_pred(&mut body, span);
-                emit_tmem_dealloc(
-                    &mut body,
-                    *cta_group,
-                    &format!("%r_tmem{slot}"),
-                    ncols,
-                    Some("%p_r0"),
-                );
+                emit_tmem_dealloc(&mut body, *cta_group, &format!("%r_tmem{slot}"), ncols, Some("%p_r0"));
             }
             ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
                 let copy_bytes = u32::try_from(*bytes).map_err(|_| {
@@ -3329,29 +3313,49 @@ mod tests {
             }
         }
 
+        let uniform_sched = |name: &str,
+                             family: KernelFamily,
+                             threads: u32,
+                             views: Vec<TensorView>,
+                             barriers: Vec<BarrierSpec>,
+                             rings: Vec<RingSpec>,
+                             ops: Vec<ScheduleOp>,
+                             requires_gradient_barrier: bool| {
+            KernelSchedule {
+                name: name.into(),
+                family,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [1, 1, 1],
+                block: [threads, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads, reg_target: None }],
+                views,
+                barriers,
+                rings,
+                ops,
+                requires_gradient_barrier,
+            }
+        };
+
         // Same-role early `BarrierWait` before `RingRelease(P)` (`Acquire(P)->Arrive->Copy->Wait->Release(P)->Acquire(C)`)
         // must flush deferred ring arrivals before waiting and execute cleanly without deadlock.
-        let early_wait = KernelSchedule {
-            name: "sched_same_role_early_ring_wait".into(),
-            family: KernelFamily::Gemm,
-            variant: LaunchVariant::Main,
-            precision: PrecisionMode::FastDefault,
-            grid: [1, 1, 1],
-            block: [32, 1, 1],
-            cluster: [1, 1, 1],
-            cta_group: 1,
-            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
-            views: vec![
+        let early_wait = uniform_sched(
+            "sched_same_role_early_ring_wait",
+            KernelFamily::Gemm,
+            32,
+            vec![
                 TensorView::row_major(0, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Gmem, false),
                 TensorView::row_major(1, ScalarDType::F32, vec![8, 4], &["k", "n"], MemorySpace::Gmem, false),
                 TensorView::row_major(2, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true),
                 TensorView::row_major(3, ScalarDType::F32, vec![4, 8], &["m", "k"], MemorySpace::Smem, false),
             ],
-            barriers: vec![
+            vec![
                 BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
                 BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
             ],
-            rings: vec![RingSpec {
+            vec![RingSpec {
                 id: 0,
                 space: MemorySpace::Smem,
                 stages: 1,
@@ -3361,7 +3365,7 @@ mod tests {
                 producer_role: 0,
                 consumer_role: 0,
             }],
-            ops: vec![
+            vec![
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
@@ -3373,8 +3377,8 @@ mod tests {
                 ScheduleOp::Product { lhs: 3, rhs: 1, acc: 2, m: 4, n: 4, k: 8, cta_group: 1, role: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
             ],
-            requires_gradient_barrier: false,
-        };
+            false,
+        );
         // Two-role plain SMEM write by P between early Wait(C) (which already flushed the ring
         // full barrier) and Release(P) is NOT published to C and must be caught as InterRoleDataRace.
         let mut early_wait_race = early_wait.clone();
@@ -3466,17 +3470,11 @@ mod tests {
         col_in.major_to_minor = vec![1, 0];
         let mut singleton_bias = TensorView::row_major(1, ScalarDType::F32, vec![2, 1], &["r", "u"], MemorySpace::Gmem, false);
         singleton_bias.major_to_minor = vec![1, 0];
-        let col_rse = KernelSchedule {
-            name: "sched_colmajor_reduce_scan_ew".into(),
-            family: KernelFamily::Reduction,
-            variant: LaunchVariant::Main,
-            precision: PrecisionMode::FastDefault,
-            grid: [1, 1, 1],
-            block: [32, 1, 1],
-            cluster: [1, 1, 1],
-            cta_group: 1,
-            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
-            views: vec![
+        let col_rse = uniform_sched(
+            "sched_colmajor_reduce_scan_ew",
+            KernelFamily::Reduction,
+            32,
+            vec![
                 col_in,
                 singleton_bias,
                 TensorView::row_major(2, ScalarDType::F32, vec![2], &["r"], MemorySpace::Gmem, true),
@@ -3484,9 +3482,9 @@ mod tests {
                 TensorView::row_major(4, ScalarDType::F32, vec![2], &["r"], MemorySpace::Smem, false),
                 TensorView::row_major(5, ScalarDType::F32, vec![2], &["r"], MemorySpace::Smem, false),
             ],
-            barriers: vec![],
-            rings: vec![],
-            ops: vec![
+            vec![],
+            vec![],
+            vec![
                 ScheduleOp::Reduce { src: 0, dst: 3, axis: 1, role: 0 },
                 ScheduleOp::RematBarrier { kind: rime_schedule::ir::GradientBarrierKind::GradientsFormed, buffer: 3, role: 0 },
                 ScheduleOp::GenericStore { dst: 4, space: MemorySpace::Smem, role: 0 },
@@ -3496,8 +3494,8 @@ mod tests {
                 ScheduleOp::RematBarrier { kind: rime_schedule::ir::GradientBarrierKind::GradientsFormed, buffer: 5, role: 0 },
                 ScheduleOp::Elementwise { inputs: vec![5, 1], output: 2, role: 0, accurate_subnormal_lift: false, fast_flush_approx: false },
             ],
-            requires_gradient_barrier: true,
-        };
+            true,
+        );
         let lowered_rse = NvidiaPtxLowerer.lower(&col_rse, &TargetSm::Sm103a).expect("lower col rse");
         audit_protocol(
             &lowered_rse.kernel,
@@ -3525,17 +3523,11 @@ mod tests {
         // 5. Blackwell TMEM 128x8 @ 8x4 with two DISTINCT RHS matrices into two disjoint column
         //    slices (proving zero slice overlap), equal-bytes/wrong-shape drain rejection, and
         //    dual-TmemAlloc single-relinquish + per-alloc dealloc contract witnesses.
-        let tmem_sched = KernelSchedule {
-            name: "sched_blackwell_tmem_128x4".into(),
-            family: KernelFamily::Gemm,
-            variant: LaunchVariant::Main,
-            precision: PrecisionMode::FastDefault,
-            grid: [1, 1, 1],
-            block: [128, 1, 1],
-            cluster: [1, 1, 1],
-            cta_group: 1,
-            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 128, reg_target: None }],
-            views: vec![
+        let tmem_sched = uniform_sched(
+            "sched_blackwell_tmem_128x4",
+            KernelFamily::Gemm,
+            128,
+            vec![
                 TensorView::row_major(0, ScalarDType::F32, vec![128, 8], &["m", "k"], MemorySpace::Gmem, false),
                 TensorView::row_major(1, ScalarDType::F32, vec![8, 4], &["k", "n"], MemorySpace::Gmem, false),
                 TensorView::row_major(2, ScalarDType::F32, vec![128, 4], &["m", "n"], MemorySpace::Gmem, true),
@@ -3547,9 +3539,9 @@ mod tests {
                 TensorView::row_major(8, ScalarDType::F32, vec![8, 4], &["k", "n"], MemorySpace::Gmem, false),
                 TensorView::row_major(9, ScalarDType::F32, vec![8, 4], &["k", "n"], MemorySpace::Smem, false),
             ],
-            barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
-            rings: vec![],
-            ops: vec![
+            vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
+            vec![],
+            vec![
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::TmemAlloc { alloc_id: 0, columns: 32, cta_group: 1, role: 0 },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 4096, role: 0, multicast_mask: 0 },
@@ -3563,8 +3555,8 @@ mod tests {
                 ScheduleOp::AsyncCopy { src: 6, dst: 7, ring: None, slot: 0, bytes: 2048, role: 0, multicast_mask: 0 },
                 ScheduleOp::TmemDealloc { alloc_id: 0, columns: 32, cta_group: 1, role: 0 },
             ],
-            requires_gradient_barrier: false,
-        };
+            false,
+        );
         // Equal-bytes but wrong-shape TMEM drain (`F32[128,4]` -> `F16[128,8]`) must fail typed contract.
         let mut bad_tmem_drain = tmem_sched.clone();
         bad_tmem_drain.views[2].dtype = ScalarDType::F16;
@@ -3590,7 +3582,7 @@ mod tests {
         let b_tm1: Vec<f32> = (0..32).map(|i| -((i / 4) as f32) * 0.25 + ((i % 4) as f32) * 0.75 - 0.5).collect();
         let stmts = lowered_tmem.kernel.body.stmts().expect("parse tmem ptx");
         let out_tm = crate::codegen::machine::launch::try_run_ptx_stmts(
-            &stmts,
+            stmts,
             Some("smem_sched"),
             [1, 1, 1],
             [1, 1, 1],

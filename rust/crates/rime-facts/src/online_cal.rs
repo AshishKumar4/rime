@@ -20,11 +20,9 @@
 use std::collections::BTreeMap;
 
 use crate::FactsError;
-use crate::bounds::{
-    BoundsError, CandidateSelection, ResidualEstimate, SkuBounds, select_candidates,
-};
+use crate::bounds::{BoundsError, CandidateSelection, ResidualEstimate, select_candidates};
 use crate::catalog::pinned_facts_for;
-use crate::gbdt::RESIDUAL_FEATURE_COUNT;
+use crate::gbdt::{RESIDUAL_FEATURE_COUNT, SkuFeatureRates};
 use crate::nvgpu_lean::NvgpuLeanFacts;
 
 /// Maximum physically plausible ratio between a measured node rate and the pinned SKU spec rate
@@ -143,60 +141,31 @@ impl NodeSiliconProfile {
                 probe.sku, facts.part
             )));
         }
-        let bounds = SkuBounds::from_facts(facts)?;
-        let spec_clock_mhz = bounds.clock_mhz as f64;
-        let clock_hz = spec_clock_mhz * 1e6;
+        let rates = SkuFeatureRates::cached_or_compute(facts)?;
+        let spec_clock_mhz = rates.clock_mhz;
         let clock_scale = checked_ratio(probe.sm_clock_mhz, spec_clock_mhz, "sm_clock_mhz")?;
 
-        let dram_spec = bounds
-            .dram
-            .as_ref()
-            .map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
-            .ok_or_else(|| {
-                BoundsError::InvalidModel(format!("SKU {:?} missing DRAM spec rate", facts.part))
-            })?;
         let dram_scale = match probe.dram_bytes_per_s {
-            Some(v) => checked_ratio(v, dram_spec, "dram_bytes_per_s")?,
+            Some(v) => checked_ratio(v, rates.dram_per_s, "dram_bytes_per_s")?,
             None => 1.0,
         };
 
         let l2_scale = match probe.l2_bytes_per_s {
             Some(v) => {
-                let l2_spec = bounds
-                    .l2
-                    .as_ref()
-                    .map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
-                    .ok_or_else(|| {
-                        BoundsError::InvalidModel(format!(
-                            "SKU {:?} missing L2 spec rate",
-                            facts.part
-                        ))
-                    })?;
+                let l2_spec = rates.l2_per_s.ok_or_else(|| {
+                    BoundsError::InvalidModel(format!("SKU {:?} missing L2 spec rate", facts.part))
+                })?;
                 checked_ratio(v, l2_spec, "l2_bytes_per_s")?
             }
             None => clock_scale,
         };
 
         let tensor_scale = match probe.tensor16_flops_per_s {
-            Some(v) => {
-                let t16_spec = bounds
-                    .tensor_macs_16
-                    .as_ref()
-                    .map(|r| 2.0 * r.capacity.aggregate_per_cycle_f64() * clock_hz)
-                    .ok_or_else(|| {
-                        BoundsError::InvalidModel(format!(
-                            "SKU {:?} missing 16-bit tensor spec rate",
-                            facts.part
-                        ))
-                    })?;
-                checked_ratio(v, t16_spec, "tensor16_flops_per_s")?
-            }
+            Some(v) => checked_ratio(v, rates.tensor16_flops_per_s, "tensor16_flops_per_s")?,
             None => clock_scale,
         };
 
-        let spec_launch_gap_seconds = facts
-            .launch_kernel_gap_ps
-            .map_or(0.0, |ps| (ps as f64) * 1e-12);
+        let spec_launch_gap_seconds = rates.kernel_gap_s;
         let launch_gap_seconds = match probe.launch_gap_seconds {
             Some(g) => checked_launch_gap(g, "launch_gap_seconds")?,
             None => spec_launch_gap_seconds,
@@ -220,11 +189,9 @@ impl NodeSiliconProfile {
     /// `launch_gap_seconds == spec_launch_gap_seconds`).
     pub fn catalog(sku: &str) -> Result<Self, BoundsError> {
         let facts = pinned_facts_for(sku).ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
-        let bounds = SkuBounds::from_facts(facts)?;
-        let spec_clock_mhz = bounds.clock_mhz as f64;
-        let spec_launch_gap_seconds = facts
-            .launch_kernel_gap_ps
-            .map_or(0.0, |ps| (ps as f64) * 1e-12);
+        let rates = SkuFeatureRates::cached_or_compute(facts)?;
+        let spec_clock_mhz = rates.clock_mhz;
+        let spec_launch_gap_seconds = rates.kernel_gap_s;
         Ok(Self {
             sku: facts.part.clone(),
             spec_clock_mhz,
@@ -250,10 +217,10 @@ impl NodeSiliconProfile {
         let Some(facts) = pinned_facts_for(sku) else {
             return false;
         };
-        let Ok(bounds) = SkuBounds::from_facts(facts) else {
+        let Ok(rates) = SkuFeatureRates::cached_or_compute(facts) else {
             return false;
         };
-        checked_ratio(sm_clock_mhz, bounds.clock_mhz as f64, "sm_clock_mhz").is_ok()
+        checked_ratio(sm_clock_mhz, rates.clock_mhz, "sm_clock_mhz").is_ok()
     }
 
     /// Builds or updates a validated [`NodeSiliconProfile`] from optional probe fields without
@@ -272,9 +239,8 @@ impl NodeSiliconProfile {
     ) -> Result<(Self, BTreeMap<String, String>), BoundsError> {
         let facts = pinned_facts_for(sku)
             .ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
-        let bounds = SkuBounds::from_facts(facts)?;
-        let spec_clock_mhz = bounds.clock_mhz as f64;
-        let clock_hz = spec_clock_mhz * 1e6;
+        let rates = SkuFeatureRates::cached_or_compute(facts)?;
+        let spec_clock_mhz = rates.clock_mhz;
         let prior = base.filter(|p| p.sku.eq_ignore_ascii_case(&facts.part));
         let mut rejected = BTreeMap::new();
 
@@ -315,14 +281,7 @@ impl NodeSiliconProfile {
 
         let mut kept_dram: Option<f64> = None;
         if let Some(v) = dram_bytes_per_s {
-            let dram_spec = bounds
-                .dram
-                .as_ref()
-                .map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
-                .ok_or_else(|| {
-                    BoundsError::InvalidModel(format!("SKU {:?} missing DRAM spec rate", facts.part))
-                })?;
-            match checked_ratio(v, dram_spec, "dram_bytes_per_s") {
+            match checked_ratio(v, rates.dram_per_s, "dram_bytes_per_s") {
                 Ok(scale) => {
                     kept_dram = Some(scale);
                 }
@@ -334,13 +293,9 @@ impl NodeSiliconProfile {
 
         let mut kept_l2: Option<f64> = None;
         if let Some(v) = l2_bytes_per_s {
-            let l2_spec = bounds
-                .l2
-                .as_ref()
-                .map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
-                .ok_or_else(|| {
-                    BoundsError::InvalidModel(format!("SKU {:?} missing L2 spec rate", facts.part))
-                })?;
+            let l2_spec = rates.l2_per_s.ok_or_else(|| {
+                BoundsError::InvalidModel(format!("SKU {:?} missing L2 spec rate", facts.part))
+            })?;
             match checked_ratio(v, l2_spec, "l2_bytes_per_s") {
                 Ok(scale) => {
                     kept_l2 = Some(scale);
@@ -353,17 +308,7 @@ impl NodeSiliconProfile {
 
         let mut kept_tensor: Option<f64> = None;
         if let Some(v) = tensor16_flops_per_s {
-            let t16_spec = bounds
-                .tensor_macs_16
-                .as_ref()
-                .map(|r| 2.0 * r.capacity.aggregate_per_cycle_f64() * clock_hz)
-                .ok_or_else(|| {
-                    BoundsError::InvalidModel(format!(
-                        "SKU {:?} missing 16-bit tensor spec rate",
-                        facts.part
-                    ))
-                })?;
-            match checked_ratio(v, t16_spec, "tensor16_flops_per_s") {
+            match checked_ratio(v, rates.tensor16_flops_per_s, "tensor16_flops_per_s") {
                 Ok(scale) => {
                     kept_tensor = Some(scale);
                 }
@@ -388,9 +333,7 @@ impl NodeSiliconProfile {
         let mut profile = match prior {
             Some(existing) => reclock(existing),
             None => {
-                let spec_launch_gap_seconds = facts
-                    .launch_kernel_gap_ps
-                    .map_or(0.0, |ps| (ps as f64) * 1e-12);
+                let spec_launch_gap_seconds = rates.kernel_gap_s;
                 Self {
                     sku: facts.part.clone(),
                     spec_clock_mhz,
@@ -432,16 +375,14 @@ impl NodeSiliconProfile {
         derived: SerializedDerivedFields,
     ) -> Result<Self, BoundsError> {
         let facts = pinned_facts_for(sku).ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
-        let bounds = SkuBounds::from_facts(facts)?;
-        let spec_clock_mhz = bounds.clock_mhz as f64;
+        let rates = SkuFeatureRates::cached_or_compute(facts)?;
+        let spec_clock_mhz = rates.clock_mhz;
         let clock_scale = checked_ratio(measured_clock_mhz, spec_clock_mhz, "sm_clock_mhz")?;
         let dram_scale = checked_scale(dram_scale, "dram_scale")?;
         let l2_scale = checked_scale(l2_scale, "l2_scale")?;
         let tensor_scale = checked_scale(tensor_scale, "tensor_scale")?;
         let launch_gap_seconds = checked_launch_gap(launch_gap_seconds, "launch_gap_seconds")?;
-        let spec_launch_gap_seconds = facts
-            .launch_kernel_gap_ps
-            .map_or(0.0, |ps| (ps as f64) * 1e-12);
+        let spec_launch_gap_seconds = rates.kernel_gap_s;
 
         check_derived_match(derived.spec_clock_mhz, spec_clock_mhz, "spec_clock_mhz")?;
         check_derived_match(derived.clock_scale, clock_scale, "clock_scale")?;
@@ -772,6 +713,7 @@ pub fn refine_finalists_with_oracle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bounds::SkuBounds;
     use crate::gbdt::{LaunchFeatureInput, extract_residual_features};
     use crate::work::Work;
 

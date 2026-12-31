@@ -109,10 +109,12 @@ check() {
   done
 }
 
+# rime-xla's few tests are the longest, and share the machine with two crates' beside them.
+cores=$(nproc)
 for crate in "${need[@]}"; do
   case $crate in
-    rime-xla) check rime-xla c_api:: 2 ;;
-    rime-pjrt) check rime-pjrt abi:: 4 ;;
+    rime-xla) check rime-xla c_api:: $((cores > 2 ? cores / 2 : 1)) ;;
+    rime-pjrt) check rime-pjrt abi:: "$cores" ;;
     # rime-fs's tests open files.
     rime-fs) MIRIFLAGS=-Zmiri-disable-isolation check rime-fs "" 1 ;;
     rime-ffi) check rime-ffi "" 1 ;;

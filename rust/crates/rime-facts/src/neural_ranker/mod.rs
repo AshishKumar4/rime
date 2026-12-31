@@ -14,8 +14,79 @@
 mod train;
 
 use crate::bounds::{BoundsError, SplitMix64};
+use crate::gbdt::{LaunchFeatureView, RESIDUAL_FEATURE_COUNT};
+use crate::nvgpu_lean::NvgpuLeanFacts;
 
 pub(crate) const RMS_EPS: f64 = 1e-6;
+
+/// Canonical binary wire magic for [`GraphScheduleRanker::to_bytes`] / [`GraphScheduleRanker::from_bytes`].
+const RANKER_BYTES_MAGIC: [u8; 8] = *b"rimerk1\0";
+/// Fixed binary header size: 8-byte magic + 4 × `u64` dims + `f64` `max_abs_log_residual`.
+const RANKER_HEADER_BYTES: usize = 8 + 4 * 8 + 8;
+
+/// Node feature width produced by [`schedule_graph_from_launches`].
+pub const LAUNCH_NODE_FEATURE_DIM: usize = RESIDUAL_FEATURE_COUNT;
+/// Global feature width produced by [`schedule_graph_from_launches`].
+pub const LAUNCH_GLOBAL_FEATURE_DIM: usize = RESIDUAL_FEATURE_COUNT;
+
+/// Reusable scratch buffers eliminating per-candidate allocations when scoring or ranking multiple
+/// [`ScheduleGraph`]s with [`GraphScheduleRanker::predict_log_residual_with_scratch`].
+#[derive(Debug, Clone, Default)]
+pub struct RankerScratch {
+    in_deg: Vec<usize>,
+    out_deg: Vec<usize>,
+    cur: Vec<f64>,
+    next: Vec<f64>,
+    m_in: Vec<f64>,
+    m_out: Vec<f64>,
+    tmp_pre: Vec<f64>,
+    tmp_res: Vec<f64>,
+    p_mean: Vec<f64>,
+    p_attn: Vec<f64>,
+    p_max: Vec<f64>,
+    logits: Vec<f64>,
+    pooled: Vec<f64>,
+}
+
+/// Converts a slice of hardware launches + dependency edges on `facts` into `(lean_seconds, ScheduleGraph)`
+/// where every node holds its canonical 23-dim physics features and `global_features` holds the
+/// combined 23-dim schedule features.
+pub fn schedule_graph_from_launches<T: LaunchFeatureView>(
+    facts: &NvgpuLeanFacts,
+    launches: &[T],
+    edges: &[(usize, usize)],
+    rime_seconds: Option<f64>,
+    sm_clock_mhz: Option<f64>,
+) -> Result<(f64, ScheduleGraph), BoundsError> {
+    let n = launches.len();
+    for (idx, &(src, dst)) in edges.iter().enumerate() {
+        if src >= n || dst >= n {
+            return Err(BoundsError::InvalidModel(format!(
+                "launch graph edge {idx} ({src} -> {dst}) out of range for {n} launches"
+            )));
+        }
+    }
+    let (lean_seconds, global_arr) =
+        crate::gbdt::launch_features_from(facts, launches, rime_seconds, sm_clock_mhz)?;
+    let mut node_features = Vec::with_capacity(n);
+    for launch in launches {
+        let (_, node_arr) = crate::gbdt::launch_features_from(
+            facts,
+            std::slice::from_ref(launch),
+            None,
+            sm_clock_mhz,
+        )?;
+        node_features.push(node_arr.to_vec());
+    }
+    Ok((
+        lean_seconds,
+        ScheduleGraph {
+            node_features,
+            edges: edges.to_vec(),
+            global_features: global_arr.to_vec(),
+        },
+    ))
+}
 
 /// One directed Graph/Schedule IR instance consumed by [`GraphScheduleRanker`].
 #[derive(Debug, Clone, PartialEq)]
@@ -417,27 +488,44 @@ impl GraphScheduleRanker {
     /// Allocation-minimal streaming forward pass for inference (allocates zero reverse-mode AD
     /// caches; reuses two flat `V * H` ping-pong buffers across all message-passing layers).
     pub fn predict_log_residual(&self, graph: &ScheduleGraph) -> Result<f64, BoundsError> {
+        let mut scratch = RankerScratch::default();
+        self.predict_log_residual_with_scratch(graph, &mut scratch)
+    }
+
+    /// Streaming forward pass reusing `scratch` across repeated calls with bit-identical IEEE f64
+    /// output to [`Self::predict_log_residual`].
+    pub fn predict_log_residual_with_scratch(
+        &self,
+        graph: &ScheduleGraph,
+        scratch: &mut RankerScratch,
+    ) -> Result<f64, BoundsError> {
         self.validate_graph(graph)?;
         let v = graph.node_features.len();
         let h = self.hidden_dim;
         let vh = v
             .checked_mul(h)
             .ok_or_else(|| BoundsError::InvalidModel("graph buffer size overflow".into()))?;
+        let pool_dim = h
+            .checked_mul(3)
+            .and_then(|t| t.checked_add(self.global_dim))
+            .ok_or_else(|| BoundsError::InvalidModel("graph pool buffer size overflow".into()))?;
 
-        let mut in_deg = vec![0usize; v];
-        let mut out_deg = vec![0usize; v];
+        scratch.in_deg.clear();
+        scratch.in_deg.resize(v, 0);
+        scratch.out_deg.clear();
+        scratch.out_deg.resize(v, 0);
         for &(src, dst) in &graph.edges {
-            out_deg[src] += 1;
-            in_deg[dst] += 1;
+            scratch.out_deg[src] += 1;
+            scratch.in_deg[dst] += 1;
         }
 
-        let mut cur = vec![0.0; vh];
-        let mut next = vec![0.0; vh];
-        let mut tmp_pre = vec![0.0; h];
-        let mut tmp_res = vec![0.0; h];
+        scratch.cur.resize(vh, 0.0);
+        scratch.next.resize(vh, 0.0);
+        scratch.tmp_pre.resize(h, 0.0);
+        scratch.tmp_res.resize(h, 0.0);
 
         for (i, nf) in graph.node_features.iter().enumerate() {
-            let dst_slice = &mut cur[i * h..(i + 1) * h];
+            let dst_slice = &mut scratch.cur[i * h..(i + 1) * h];
             matvec(&self.w_in, h, self.node_dim, nf, &self.b_in, dst_slice);
             for slot in dst_slice.iter_mut() {
                 *slot = silu(*slot);
@@ -445,85 +533,276 @@ impl GraphScheduleRanker {
         }
 
         if !self.mp_layers.is_empty() {
-            let mut m_in = vec![0.0; vh];
-            let mut m_out = vec![0.0; vh];
+            scratch.m_in.resize(vh, 0.0);
+            scratch.m_out.resize(vh, 0.0);
             for layer in &self.mp_layers {
-                m_in.fill(0.0);
-                m_out.fill(0.0);
+                scratch.m_in[..vh].fill(0.0);
+                scratch.m_out[..vh].fill(0.0);
                 for &(src, dst) in &graph.edges {
-                    let inv_in = 1.0 / (in_deg[dst] as f64);
-                    let inv_out = 1.0 / (out_deg[src] as f64);
+                    let inv_in = 1.0 / (scratch.in_deg[dst] as f64);
+                    let inv_out = 1.0 / (scratch.out_deg[src] as f64);
                     let s_off = src * h;
                     let d_off = dst * h;
                     for j in 0..h {
-                        m_in[d_off + j] += cur[s_off + j] * inv_in;
-                        m_out[s_off + j] += cur[d_off + j] * inv_out;
+                        scratch.m_in[d_off + j] += scratch.cur[s_off + j] * inv_in;
+                        scratch.m_out[s_off + j] += scratch.cur[d_off + j] * inv_out;
                     }
                 }
                 for i in 0..v {
                     let off = i * h;
-                    let cur_i = &cur[off..off + h];
-                    matvec(&layer.w_self, h, h, cur_i, &layer.bias, &mut tmp_pre);
-                    matvec_add(&layer.w_in_msg, h, h, &m_in[off..off + h], &mut tmp_pre);
-                    matvec_add(&layer.w_out_msg, h, h, &m_out[off..off + h], &mut tmp_pre);
+                    let cur_i = &scratch.cur[off..off + h];
+                    matvec(
+                        &layer.w_self,
+                        h,
+                        h,
+                        cur_i,
+                        &layer.bias,
+                        &mut scratch.tmp_pre[..h],
+                    );
+                    matvec_add(
+                        &layer.w_in_msg,
+                        h,
+                        h,
+                        &scratch.m_in[off..off + h],
+                        &mut scratch.tmp_pre[..h],
+                    );
+                    matvec_add(
+                        &layer.w_out_msg,
+                        h,
+                        h,
+                        &scratch.m_out[off..off + h],
+                        &mut scratch.tmp_pre[..h],
+                    );
                     for j in 0..h {
-                        tmp_res[j] = cur_i[j] + silu(tmp_pre[j]);
+                        scratch.tmp_res[j] = cur_i[j] + silu(scratch.tmp_pre[j]);
                     }
-                    let ir = inv_rms_scaled(&tmp_res);
-                    let dst_i = &mut next[off..off + h];
+                    let ir = inv_rms_scaled(&scratch.tmp_res[..h]);
+                    let dst_i = &mut scratch.next[off..off + h];
                     for j in 0..h {
-                        dst_i[j] = layer.rms_gamma[j] * tmp_res[j] * ir;
+                        dst_i[j] = layer.rms_gamma[j] * scratch.tmp_res[j] * ir;
                     }
                 }
-                std::mem::swap(&mut cur, &mut next);
+                std::mem::swap(&mut scratch.cur, &mut scratch.next);
             }
         }
 
-        let mut p_mean = vec![0.0; h];
+        scratch.p_mean.clear();
+        scratch.p_mean.resize(h, 0.0);
         let inv_v = 1.0 / (v as f64);
-        let mut logits = Vec::with_capacity(v);
+        scratch.logits.clear();
+        scratch.logits.reserve(v);
         let mut max_logit = f64::NEG_INFINITY;
         for i in 0..v {
-            let row = &cur[i * h..(i + 1) * h];
+            let row = &scratch.cur[i * h..(i + 1) * h];
             let mut l = self.b_attn;
             for j in 0..h {
-                p_mean[j] += row[j] * inv_v;
+                scratch.p_mean[j] += row[j] * inv_v;
                 l += self.w_attn[j] * row[j];
             }
             max_logit = max_logit.max(l);
-            logits.push(l);
+            scratch.logits.push(l);
         }
         let mut sum_exp = 0.0;
-        for l in &mut logits {
+        for l in &mut scratch.logits {
             *l = (*l - max_logit).exp();
             sum_exp += *l;
         }
-        let mut p_attn = vec![0.0; h];
-        let mut p_max = vec![f64::NEG_INFINITY; h];
-        for (i, &ew) in logits.iter().enumerate() {
+        scratch.p_attn.clear();
+        scratch.p_attn.resize(h, 0.0);
+        scratch.p_max.clear();
+        scratch.p_max.resize(h, f64::NEG_INFINITY);
+        for (i, &ew) in scratch.logits.iter().enumerate() {
             let a = ew / sum_exp;
-            let row = &cur[i * h..(i + 1) * h];
+            let row = &scratch.cur[i * h..(i + 1) * h];
             for j in 0..h {
                 let val = row[j];
-                p_attn[j] += a * val;
-                if val > p_max[j] {
-                    p_max[j] = val;
+                scratch.p_attn[j] += a * val;
+                if val > scratch.p_max[j] {
+                    scratch.p_max[j] = val;
                 }
             }
         }
 
-        let pool_dim = 3 * h + self.global_dim;
-        let mut pooled = Vec::with_capacity(pool_dim);
-        pooled.extend_from_slice(&p_mean);
-        pooled.extend_from_slice(&p_attn);
-        pooled.extend_from_slice(&p_max);
-        pooled.extend_from_slice(&graph.global_features);
+        scratch.pooled.clear();
+        scratch.pooled.reserve(pool_dim);
+        scratch.pooled.extend_from_slice(&scratch.p_mean[..h]);
+        scratch.pooled.extend_from_slice(&scratch.p_attn[..h]);
+        scratch.pooled.extend_from_slice(&scratch.p_max[..h]);
+        scratch.pooled.extend_from_slice(&graph.global_features);
 
-        matvec(&self.w_head, h, pool_dim, &pooled, &self.b_head, &mut tmp_pre);
+        matvec(
+            &self.w_head,
+            h,
+            pool_dim,
+            &scratch.pooled,
+            &self.b_head,
+            &mut scratch.tmp_pre[..h],
+        );
         let mut raw = self.b_out;
         for j in 0..h {
-            raw += self.w_out[j] * silu(tmp_pre[j]);
+            raw += self.w_out[j] * silu(scratch.tmp_pre[j]);
         }
         Ok(self.max_abs_log_residual * (raw / self.max_abs_log_residual).tanh())
+    }
+
+    /// Scores and ranks a candidate decision group `[(graph, base_log_seconds)]` reusing one
+    /// [`RankerScratch`]. Returns `(candidate_index, predicted_log_seconds, log_residual)` sorted
+    /// ascending by `predicted_log_seconds` (fastest first) with stable index tie-breaking.
+    pub fn rank_candidates(
+        &self,
+        candidates: &[(ScheduleGraph, f64)],
+    ) -> Result<Vec<(usize, f64, f64)>, BoundsError> {
+        let refs: Vec<(&ScheduleGraph, f64)> = candidates.iter().map(|(g, b)| (g, *b)).collect();
+        self.rank_candidate_refs(&refs)
+    }
+
+    /// Borrowed variant of [`Self::rank_candidates`] avoiding graph clones in Rust planners.
+    pub fn rank_candidate_refs(
+        &self,
+        candidates: &[(&ScheduleGraph, f64)],
+    ) -> Result<Vec<(usize, f64, f64)>, BoundsError> {
+        if candidates.is_empty() {
+            return Err(BoundsError::InvalidModel(
+                "rank_candidates requires at least one candidate".into(),
+            ));
+        }
+        let mut scratch = RankerScratch::default();
+        let mut scored = Vec::with_capacity(candidates.len());
+        for (idx, &(graph, base_log_seconds)) in candidates.iter().enumerate() {
+            if !base_log_seconds.is_finite() {
+                return Err(BoundsError::InvalidModel(format!(
+                    "rank_candidates candidate {idx} base_log_seconds must be finite, got {base_log_seconds}"
+                )));
+            }
+            let delta = self.predict_log_residual_with_scratch(graph, &mut scratch)?;
+            let total = base_log_seconds + delta;
+            if !total.is_finite() {
+                return Err(BoundsError::InvalidModel(format!(
+                    "rank_candidates candidate {idx} predicted log_seconds overflowed"
+                )));
+            }
+            scored.push((idx, total, delta));
+        }
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(scored)
+    }
+
+    /// Canonical binary encoding (`rimerk1\0`) of all dimensions and finite weights; exact
+    /// round-trip counterpart of [`Self::from_bytes`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let total_params = self.param_count();
+        let mut out = Vec::with_capacity(RANKER_HEADER_BYTES + total_params * 8);
+        out.extend_from_slice(&RANKER_BYTES_MAGIC);
+        out.extend_from_slice(&(self.node_dim as u64).to_le_bytes());
+        out.extend_from_slice(&(self.global_dim as u64).to_le_bytes());
+        out.extend_from_slice(&(self.hidden_dim as u64).to_le_bytes());
+        out.extend_from_slice(&(self.mp_layers.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.max_abs_log_residual.to_le_bytes());
+        let push_slice = |buf: &mut Vec<u8>, xs: &[f64]| {
+            for &x in xs {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+        push_slice(&mut out, &self.w_in);
+        push_slice(&mut out, &self.b_in);
+        for l in &self.mp_layers {
+            push_slice(&mut out, &l.w_self);
+            push_slice(&mut out, &l.w_in_msg);
+            push_slice(&mut out, &l.w_out_msg);
+            push_slice(&mut out, &l.bias);
+            push_slice(&mut out, &l.rms_gamma);
+        }
+        push_slice(&mut out, &self.w_attn);
+        out.extend_from_slice(&self.b_attn.to_le_bytes());
+        push_slice(&mut out, &self.w_head);
+        push_slice(&mut out, &self.b_head);
+        push_slice(&mut out, &self.w_out);
+        out.extend_from_slice(&self.b_out.to_le_bytes());
+        out
+    }
+
+    /// Decodes and validates a [`GraphScheduleRanker`] produced by [`Self::to_bytes`], checking
+    /// exact byte length against [`checked_ranker_layout`] BEFORE allocating weight vectors and
+    /// verifying canonical round-trip equality.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BoundsError> {
+        let refused = || BoundsError::InvalidModel("not the bytes of a GraphScheduleRanker".into());
+        if bytes.len() < RANKER_HEADER_BYTES || bytes[..8] != RANKER_BYTES_MAGIC {
+            return Err(refused());
+        }
+        let read_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+        };
+        let read_f64_at = |off: usize| -> f64 {
+            f64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+        };
+        let node_dim = usize::try_from(read_u64(8)).map_err(|_| refused())?;
+        let global_dim = usize::try_from(read_u64(16)).map_err(|_| refused())?;
+        let hidden_dim = usize::try_from(read_u64(24)).map_err(|_| refused())?;
+        let num_mp_layers = usize::try_from(read_u64(32)).map_err(|_| refused())?;
+        let max_abs_log_residual = read_f64_at(40);
+        let layout = checked_ranker_layout(node_dim, global_dim, hidden_dim, num_mp_layers)?;
+        let payload_bytes = layout
+            .total_params
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(RANKER_HEADER_BYTES))
+            .ok_or_else(refused)?;
+        if bytes.len() != payload_bytes {
+            return Err(refused());
+        }
+
+        let mut pos = RANKER_HEADER_BYTES;
+        let take_f64 = |p: &mut usize| -> f64 {
+            let x = read_f64_at(*p);
+            *p += 8;
+            x
+        };
+        let take_vec = |p: &mut usize, len: usize| -> Vec<f64> {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                v.push(take_f64(p));
+            }
+            v
+        };
+
+        let w_in = take_vec(&mut pos, layout.w_in_len);
+        let b_in = take_vec(&mut pos, hidden_dim);
+        let mut mp_layers = Vec::with_capacity(num_mp_layers);
+        for _ in 0..num_mp_layers {
+            mp_layers.push(MpLayerWeights {
+                w_self: take_vec(&mut pos, layout.layer_mat_len),
+                w_in_msg: take_vec(&mut pos, layout.layer_mat_len),
+                w_out_msg: take_vec(&mut pos, layout.layer_mat_len),
+                bias: take_vec(&mut pos, hidden_dim),
+                rms_gamma: take_vec(&mut pos, hidden_dim),
+            });
+        }
+        let w_attn = take_vec(&mut pos, hidden_dim);
+        let b_attn = take_f64(&mut pos);
+        let w_head = take_vec(&mut pos, layout.w_head_len);
+        let b_head = take_vec(&mut pos, hidden_dim);
+        let w_out = take_vec(&mut pos, hidden_dim);
+        let b_out = take_f64(&mut pos);
+        debug_assert_eq!(pos, bytes.len());
+
+        let ranker = Self {
+            node_dim,
+            global_dim,
+            hidden_dim,
+            max_abs_log_residual,
+            w_in,
+            b_in,
+            mp_layers,
+            w_attn,
+            b_attn,
+            w_head,
+            b_head,
+            w_out,
+            b_out,
+        };
+        ranker.validate()?;
+        if ranker.to_bytes() != bytes {
+            return Err(refused());
+        }
+        Ok(ranker)
     }
 }

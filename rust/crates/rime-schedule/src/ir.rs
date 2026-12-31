@@ -539,10 +539,8 @@ impl KernelSchedule {
                     }
                 }
                 ScheduleOp::MaskedStart { .. } => scope_stack.push(2),
-                ScheduleOp::MaskedEnd { .. } => {
-                    if scope_stack.pop() != Some(2) {
-                        return Err(crate::verify::VerifyFailure::UnbalancedMaskedRegion);
-                    }
+                ScheduleOp::MaskedEnd { .. } if scope_stack.pop() != Some(2) => {
+                    return Err(crate::verify::VerifyFailure::UnbalancedMaskedRegion);
                 }
                 _ => {}
             }
