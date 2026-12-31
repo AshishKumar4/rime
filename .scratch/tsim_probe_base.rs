@@ -142,7 +142,7 @@ fn rows_and_tile128_base_tsim_probe() {
         let x_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &[64, 512]).unwrap();
         let y_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &[64, 512]).unwrap();
         for (reduce, tag) in [
-            (RowChainReduce::RmsNorm { has_weight: false }, "rmsnorm"),
+            (RowChainReduce::RmsNorm { has_weight: false, weight_offset: false }, "rmsnorm"),
             (RowChainReduce::LayerNorm { has_weight: false, has_bias: false }, "layernorm"),
             (RowChainReduce::Softmax, "softmax"),
             (RowChainReduce::Sum, "sum"),
