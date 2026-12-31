@@ -3953,7 +3953,7 @@ mod tests {
         // Behavioral proof that the refusal is the late-warp poll race (not duplicate TMA or a broken mutation):
         // synchronizing all 128 producers right after the spin and before the single-issuer guard makes the exact
         // same mutant pass.
-        let prod_bar = crate::codegen::inst::parse_ptx_body(&["bar.sync 2, 128;"]).unwrap().remove(0);
+        let prod_bar = crate::codegen::inst::parse_ptx_body(&["barrier.sync 2, 128;"]).unwrap().remove(0);
         mut_stmts.insert(spin_at + 1, prod_bar);
         crate::codegen::machine::launch::try_run_ptx_stmts(
             &mut_stmts,

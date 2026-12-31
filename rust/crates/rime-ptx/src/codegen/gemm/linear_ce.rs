@@ -33,7 +33,8 @@ use crate::codegen::gemm::ring::WsRing;
 use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, StageLayout, TileRowSource, emit_mma_sync_quad, emit_stage_rowmajor_tile_to_smem,
+    PlannedGemmKernel, StageLayout, TileRowSource, emit_mma_sync_quad, emit_pdl_consumer_exit,
+    emit_stage_rowmajor_tile_to_smem,
     legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr, spec_ring_bar_offsets,
     tcgen05_tile_spec,
 };
@@ -1115,11 +1116,7 @@ fn build_linear_ce_hopper(
         body.push(format!("L_HST_{r_idx}:"));
     }
 
-    if req.uses_pdl {
-        body.push(format!("barrier.sync 1, {consumer_threads};"));
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_consumer_exit(&mut body, req.uses_pdl, consumer_threads);
 
     let reg_decls = vec![
         PtxRegDecl::named(

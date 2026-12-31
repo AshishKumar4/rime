@@ -32,7 +32,7 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_hopper_smem_coalesced_subtile_stores, emit_load_block_scale_word,
-    emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
+    emit_load_epilogue_scales, emit_pdl_consumer_exit, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
     NMinorB, StageLayout, emit_mma_sync_quad, emit_mma_sync_row_swizzle,
     emit_mma_sync_smem_atomic_reduce_f32, emit_stage_rowmajor_tile_to_smem,
     emit_step_scale_column, emit_step_scale_row, mma_sync_row_swizzle,
@@ -1744,11 +1744,7 @@ fn build_gmm_hopper(
         hooked.as_ref(),
         call.scatter,
     );
-    if req.uses_pdl {
-        body.push(format!("barrier.sync 1, {consumer_threads};"));
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_consumer_exit(&mut body, req.uses_pdl, consumer_threads);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -5946,11 +5942,7 @@ fn build_tgmm_hopper(
         }
     });
     body.push("L_CONS_DONE:".into());
-    if req.uses_pdl {
-        body.push(format!("barrier.sync 1, {consumer_threads};"));
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_consumer_exit(&mut body, req.uses_pdl, consumer_threads);
 
     let reg_decls = vec![
         PtxRegDecl::named(

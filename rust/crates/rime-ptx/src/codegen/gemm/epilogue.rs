@@ -2285,6 +2285,15 @@ pub(crate) fn emit_cache_gathered_rows(
     body.push(format!("barrier.sync {bar}, {threads};"));
 }
 
+/// Emits the consumer warpgroup exit (non-aligned `barrier.sync 1` + PDL launch when enabled, then `ret`).
+pub(crate) fn emit_pdl_consumer_exit(body: &mut Vec<String>, uses_pdl: bool, consumer_threads: u32) {
+    if uses_pdl {
+        body.push(format!("barrier.sync 1, {consumer_threads};"));
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+}
+
 /// An N-minor B as an `mma.sync` stage holds it (`B[K, N]`, a 16-bit element's): the tile's `[tile_k, tile_n]` rows
 /// as they lie, each copied by `cp.async` (`emit_stage_rowmajor_tile_to_smem`, `StageLayout::Swizzled`), and
 /// each fragment read across its rows by `ldmatrix.trans`. Copied through a transpose element by element, a step
