@@ -606,14 +606,15 @@ impl Stage4RecurrencePlan {
             | Stage4RecurrenceKind::ChunkFwdH
             | Stage4RecurrenceKind::ChunkFwdO
             | Stage4RecurrenceKind::ChunkWuBwd => {
-                // The state's entering and final values are the states launch's alone, as are the linear rule
-                // (`delta_rule` false) and its write gate (`gated`).
+                // The linear rule (`delta_rule` false) and its write gate (`gated`) belong to the states and
+                // output launches; only `ChunkFwdH` takes external state in/out.
                 let states = matches!(self.kind, Stage4RecurrenceKind::ChunkFwdH);
+                let allows_linear = states || matches!(self.kind, Stage4RecurrenceKind::ChunkFwdO);
                 if self.num_heads == 0
                     || self.key_heads == 0
                     || !self.num_heads.is_multiple_of(self.key_heads)
                     || self.key_dim == 0
-                    || (!states && !self.delta_rule)
+                    || (!allows_linear && !self.delta_rule)
                     || self.conv_width != 0
                     || self.has_skip
                     || self.has_silu
@@ -1684,6 +1685,7 @@ fn build_recurrence_plan(
                 Err(reason) => return Ok(Err(reason)),
             };
             let delta_rule = attrs.take_req_bool("delta_rule")?;
+            let gated = is_wy_key && attrs.declares("has_write_gate") && attrs.take_bool("has_write_gate", false)?;
             let has_state_out = if is_wy_key {
                 false
             } else {
@@ -1733,6 +1735,7 @@ fn build_recurrence_plan(
                 key_heads,
                 chunks,
                 slots,
+                gated,
                 readout,
                 wide,
                 token_tape: token_tape(kind, req),
@@ -4012,5 +4015,58 @@ mod tests {
         bad_pkd.attrs[0] = ("decay".into(), AttrValue::Str("none".into()));
         bad_pkd.operands.pop();
         assert!(!matches!(plan_region(&bad_pkd), Ok(PlanOutcome::Accepted(_))), "step_exponents rejects decay=none");
+
+        // Linear-rule `has_write_gate=true` on `ChunkFwdO` and `ChunkBwdWyKey` (both BF16 and
+        // `whole=true`, with `step_exponents=true` + `step_decay=true`), wire round-trip, and
+        // symbol disambiguation from ungated launches.
+        for whole in [false, true] {
+            let mut o_g = request(
+                COMPOSITE_RECURRENCE_CHUNK_O,
+                vec![keys(), keys(), tokens(d), chunks(), gates(), gates()],
+                vec![tokens(d)],
+                false,
+            );
+            o_g.attrs.extend([
+                ("delta_rule".into(), AttrValue::Bool(false)),
+                ("has_write_gate".into(), AttrValue::Bool(true)),
+                ("step_exponents".into(), AttrValue::Bool(true)),
+                ("whole".into(), AttrValue::Bool(whole)),
+            ]);
+            let PlanOutcome::Accepted(o_plan) = plan_region(&o_g).unwrap() else {
+                panic!("gated ChunkFwdO whole={whole} must be accepted");
+            };
+            let o_dec = Stage4RecurrencePlan::decode(&o_plan.backend_config).unwrap();
+            assert!(o_dec.gated && !o_dec.delta_rule && o_dec.whole == whole && o_dec.step_exponents);
+            assert_eq!(o_dec.encode().unwrap(), o_plan.backend_config);
+            compile_planned(&o_g, &o_plan);
+
+            let mut wy_g = request(
+                COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+                vec![keys(), keys(), tokens(d), tokens(d), chunks(), chunks(), gates(), gates()],
+                vec![tokens(d), tokens(d), gates()],
+                false,
+            );
+            wy_g.attrs.extend([
+                ("delta_rule".into(), AttrValue::Bool(false)),
+                ("has_write_gate".into(), AttrValue::Bool(true)),
+                ("step_decay".into(), AttrValue::Bool(true)),
+                ("step_exponents".into(), AttrValue::Bool(true)),
+                ("whole".into(), AttrValue::Bool(whole)),
+            ]);
+            let PlanOutcome::Accepted(wy_plan) = plan_region(&wy_g).unwrap() else {
+                panic!("gated ChunkBwdWyKey whole={whole} must be accepted");
+            };
+            let wy_dec = Stage4RecurrencePlan::decode(&wy_plan.backend_config).unwrap();
+            assert!(wy_dec.gated && !wy_dec.delta_rule && wy_dec.whole == whole && wy_dec.step_decay && wy_dec.step_exponents);
+            assert_eq!(wy_dec.encode().unwrap(), wy_plan.backend_config);
+            let sym_gated = compile_planned(&wy_g, &wy_plan).entry_symbol;
+            let mut wy_plain = wy_g.clone();
+            wy_plain.attrs.retain(|(k, _)| k != "has_write_gate");
+            wy_plain.operands.remove(6);
+            let PlanOutcome::Accepted(wy_pplan) = plan_region(&wy_plain).unwrap() else {
+                panic!("ungated ChunkBwdWyKey whole={whole} must be accepted");
+            };
+            assert_ne!(sym_gated, compile_planned(&wy_plain, &wy_pplan).entry_symbol, "gated wy_key symbol must differ");
+        }
     }
 }

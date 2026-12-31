@@ -6481,6 +6481,34 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, score_tape: true, ..whole_linear(ChunkBwdDqDh, ReductionIoDType::Bf16, false, 64, 64, true) })),
             ("rec_s4_chunk_bwd_wy_key_whole_se_acc",
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::Bf16, false, 64, 64, true) })),
+            ("rec_s4_chunk_fwd_o_gated_se",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 gated: true,
+                 step_exponents: true,
+                 req: RecurrencePlanRequest { delta_rule: false, ..tabled(ChunkOutput, false).req },
+                 ..tabled(ChunkOutput, false)
+             })),
+            ("rec_s4_chunk_bwd_wy_key_gated_se",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
+                 gated: true,
+                 step_decay: true,
+                 step_exponents: true,
+                 req: RecurrencePlanRequest { delta_rule: false, ..tabled(ChunkBwdWyKey, false).req },
+                 ..tabled(ChunkBwdWyKey, false)
+             })),
+            ("rec_s4_chunk_fwd_o_whole_gated_se",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 gated: true,
+                 step_exponents: true,
+                 ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 256, 64, false)
+             })),
+            ("rec_s4_chunk_bwd_wy_key_whole_gated_se",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
+                 gated: true,
+                 step_decay: true,
+                 step_exponents: true,
+                 ..whole_linear(ChunkBwdWyKey, ReductionIoDType::Bf16, false, 256, 64, false)
+             })),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one

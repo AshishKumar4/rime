@@ -242,11 +242,10 @@ impl Index {
         Some(own.map_or(0, |(_, by)| *by))
     }
 
-    /// Width of the warp-shared fold axis selected after `Part::simplify` coalesces every
-    /// adjacent fold group that all `accesses` step through as one, returning `Some(width)` only
-    /// when the chosen (longest, innermost on ties — matching `write::shared_fold_axis`) group
-    /// has unit stride (`factor == Some(1)`) in `self`.
-    pub fn shared_fold_unit_width(&self, offset: usize, dims: &[u64], accesses: &[Self]) -> Option<u64> {
+    /// Longest fold axis `(inner_dim, width)` selected after `Part::simplify` coalesces every
+    /// adjacent fold group that all `accesses` step through as one (matching
+    /// `write::shared_fold_axis`).
+    pub fn shared_fold_extent(offset: usize, dims: &[u64], accesses: &[Self]) -> Option<(usize, u64)> {
         let mut groups: Vec<(usize, u64)> = Vec::new();
         for (i, &extent) in dims.iter().enumerate().filter(|(_, e)| **e > 1) {
             let dim = offset + i;
@@ -261,7 +260,15 @@ impl Index {
                 groups.push((dim, extent));
             }
         }
-        let &(inner_dim, width) = groups.iter().max_by_key(|&&(_, extent)| extent)?;
+        groups.into_iter().max_by_key(|&(_, extent)| extent)
+    }
+
+    /// Width of the warp-shared fold axis selected after `Part::simplify` coalesces every
+    /// adjacent fold group that all `accesses` step through as one, returning `Some(width)` only
+    /// when the chosen (longest, innermost on ties — matching `write::shared_fold_axis`) group
+    /// has unit stride (`factor == Some(1)`) in `self`.
+    pub fn shared_fold_unit_width(&self, offset: usize, dims: &[u64], accesses: &[Self]) -> Option<u64> {
+        let (inner_dim, width) = Self::shared_fold_extent(offset, dims, accesses)?;
         (self.factor(inner_dim) == Some(1)).then_some(width)
     }
 
