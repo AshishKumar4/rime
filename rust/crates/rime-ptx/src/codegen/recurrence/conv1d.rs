@@ -32,8 +32,8 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::lanes::{
     LaneLaunch, TRANSFER, at, emit_inverse_norm, emit_lane_sum, emit_lanes_fetch, emit_lanes_load, emit_lanes_store,
-    emit_lanes_widen, emit_mask_ptr, emit_scratch_lanes, emit_token_ptr, emit_widened, lane_names, lane_registers,
-    plan_lane_kernel,
+    emit_lanes_widen, emit_mask_ptr, emit_packed_lanes_fetch, emit_scratch_lanes, emit_token_ptr, emit_widened,
+    lane_names, lane_registers, plan_lane_kernel,
 };
 use crate::codegen::recurrence::{PlannedRecurrenceKernel, finalize_planned_recurrence_kernel};
 use crate::codegen::recurrence::plan::{
@@ -535,6 +535,14 @@ fn emit_packed_slot_store(body: &mut Vec<String>, words: &[Vec<String>], slot: u
     }
 }
 
+/// Typed transfer target for [`emit_window_fetch`]: either FP32/widening lane destinations
+/// (`emit_lanes_fetch`) or direct packed 16-bit `.b32` words (`emit_packed_lanes_fetch`).
+#[derive(Clone, Copy)]
+enum FetchTarget<'a> {
+    Lanes { words: &'a [&'a str], dsts: &'a [String] },
+    PackedWords { words: &'a [&'a str], lanes: usize },
+}
+
 /// Input `slot` of the window from the conv's position `%r_pos` into `WindowStorage`: widens only
 /// when `Float`, otherwise copies the fetched `.b32` pair words straight into the packed slot.
 fn emit_window_slot_input(
@@ -547,8 +555,13 @@ fn emit_window_slot_input(
     match storage {
         WindowStorage::Float(window) => emit_window_input(body, spec, window, docs, slot),
         WindowStorage::Packed { words, .. } => {
-            let dummy: Vec<String> = (0..words.len() * 2).map(|_| String::new()).collect();
-            emit_window_fetch(body, spec, &TRANSFER, &dummy, &docs[slot], None);
+            emit_window_fetch(
+                body,
+                spec,
+                FetchTarget::PackedWords { words: &TRANSFER, lanes: words.len() * 2 },
+                &docs[slot],
+                None,
+            );
             emit_store_packed_slot(body, words, slot, &TRANSFER);
         }
     }
@@ -566,17 +579,17 @@ fn emit_window_input(
     slot: usize,
 ) {
     let inputs = at(window, slot);
-    emit_window_fetch(body, spec, &TRANSFER, &inputs, &docs[slot], None);
+    emit_window_fetch(body, spec, FetchTarget::Lanes { words: &TRANSFER, dsts: &inputs }, &docs[slot], None);
     emit_lanes_widen(body, &TRANSFER, &inputs, spec.io_dtype);
 }
 
-/// Issues `emit_window_input`'s transfers without waiting on them (`emit_lanes_fetch`): the input's elements into
-/// `dsts` or `words`, its document into `doc`, none where `gate` (a predicate) is given and does not hold.
+/// Issues `emit_window_input`'s transfers without waiting on them (`emit_lanes_fetch` /
+/// `emit_packed_lanes_fetch`): the input's elements into `target`, its document into `doc`, none
+/// where `gate` (a predicate) is given and does not hold.
 fn emit_window_fetch(
     body: &mut Vec<String>,
     spec: &DepthwiseConv1dSpec,
-    words: &[&str],
-    dsts: &[String],
+    target: FetchTarget<'_>,
     doc: &str,
     gate: Option<&str>,
 ) {
@@ -604,7 +617,10 @@ fn emit_window_fetch(
         body.push("and.pred %p_ld, %p_in, %p_live;".into());
         emit_token_ptr(body, "%rd_x", "%r_pos", channels, "%rd_c", eb);
     }
-    emit_lanes_fetch(body, words, dsts, spec.io_dtype, "%p_ld");
+    match target {
+        FetchTarget::Lanes { words, dsts } => emit_lanes_fetch(body, words, dsts, spec.io_dtype, "%p_ld"),
+        FetchTarget::PackedWords { words, lanes } => emit_packed_lanes_fetch(body, words, lanes, "%p_ld"),
+    }
     if spec.has_documents {
         body.push(format!("mov.u32 {doc}, %r_dfirst;"));
         emit_mask_ptr(body, "%rd_docs", "%r_pos");
@@ -1393,35 +1409,39 @@ fn emit_token_gradient(
     }
 }
 
-/// Distinct `(out_dtype, HeadSum)` piece gradient groups so identical pieces (e.g. normalized Q and K
-/// in BF16) share one branch arm inside the backward token loop.
-fn piece_gradient_groups(spec: &DepthwiseConv1dSpec, layout: &ConvLayout) -> Vec<(usize, Vec<usize>)> {
-    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+/// Groups piece indices in appearance order by `key_fn(index, piece)`, returning
+/// `(representative_index, key, member_indices)` per distinct group.
+fn group_pieces_by<K: Eq>(
+    spec: &DepthwiseConv1dSpec,
+    mut key_fn: impl FnMut(usize, &ConvPiece) -> K,
+) -> Vec<(usize, K, Vec<usize>)> {
+    let mut groups: Vec<(usize, K, Vec<usize>)> = Vec::new();
     for (index, piece) in spec.pieces.iter().enumerate() {
-        let key = (piece.out_dtype, layout.sums[index]);
-        if let Some((_, members)) = groups
-            .iter_mut()
-            .find(|(rep, _)| (spec.pieces[*rep].out_dtype, layout.sums[*rep]) == key)
-        {
+        let key = key_fn(index, piece);
+        if let Some((_, _, members)) = groups.iter_mut().find(|(_, k, _)| *k == key) {
             members.push(index);
         } else {
-            groups.push((index, vec![index]));
+            groups.push((index, key, vec![index]));
         }
     }
     groups
 }
 
+/// Distinct `(out_dtype, HeadSum)` piece gradient groups so identical pieces (e.g. normalized Q and K
+/// in BF16) share one branch arm inside the backward token loop.
+fn piece_gradient_groups(spec: &DepthwiseConv1dSpec, layout: &ConvLayout) -> Vec<(usize, Vec<usize>)> {
+    group_pieces_by(spec, |index, piece| (piece.out_dtype, layout.sums[index]))
+        .into_iter()
+        .map(|(rep, _, members)| (rep, members))
+        .collect()
+}
+
 /// Distinct `out_dtype` groups across `spec.pieces` for running-pointer `%rd_dycur` fetches.
 fn piece_dtype_groups(spec: &DepthwiseConv1dSpec) -> Vec<(ReductionIoDType, Vec<usize>)> {
-    let mut groups: Vec<(ReductionIoDType, Vec<usize>)> = Vec::new();
-    for (index, piece) in spec.pieces.iter().enumerate() {
-        if let Some((_, members)) = groups.iter_mut().find(|(dt, _)| *dt == piece.out_dtype) {
-            members.push(index);
-        } else {
-            groups.push((piece.out_dtype, vec![index]));
-        }
-    }
-    groups
+    group_pieces_by(spec, |_, piece| piece.out_dtype)
+        .into_iter()
+        .map(|(_, dtype, members)| (dtype, members))
+        .collect()
 }
 
 /// Sets `%p_grp` to the OR of `%p_g{i}` across `members` (single piece uses `%p_g{i}` directly).
@@ -2079,7 +2099,13 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         emit_dy_fetch_cur(&mut body, &spec, &dy, "T");
         body.push("setp.ne.u32 %p_more, %r_r, 0;".into());
         body.push(format!("sub.u32 %r_pos, %r_t, {};", hist + 1));
-        emit_window_fetch(&mut body, &spec, &NEXT_WORDS, &next, "%r_dnext", Some("%p_more"));
+        let next_target = match win_storage {
+            WindowStorage::Packed { words, .. } => {
+                FetchTarget::PackedWords { words: &NEXT_WORDS, lanes: words.len() * 2 }
+            }
+            WindowStorage::Float(_) => FetchTarget::Lanes { words: &NEXT_WORDS, dsts: &next },
+        };
+        emit_window_fetch(&mut body, &spec, next_target, "%r_dnext", Some("%p_more"));
         if spec.has_documents {
             emit_document_masks(&mut body, &docs);
         }
