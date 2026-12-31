@@ -290,18 +290,18 @@ fn parse_common_row_attr(
     }
 }
 
-fn find_attr<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a AttrVal> {
+pub(crate) fn find_attr<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a AttrVal> {
     attrs.iter().find_map(|(k, v)| (k == key).then_some(v))
 }
 
-fn attr_str<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a str> {
+pub(crate) fn attr_str<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a str> {
     match find_attr(attrs, key)? {
         AttrVal::Str(s) => Some(s.as_str()),
         _ => None,
     }
 }
 
-fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
+pub(crate) fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
     match find_attr(attrs, key)? {
         AttrVal::Bool(b) => Some(*b),
         _ => None,

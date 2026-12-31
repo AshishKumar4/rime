@@ -30,6 +30,7 @@ use rime_xla::stage4_gemm_ext::{
 use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
 use rime_xla::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan};
+use rime_xla::stage4_tiled_fused::{Stage4TiledFusedPlan, dag_flops};
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
     ScratchZeroRegion, TensorDesc,
@@ -314,7 +315,7 @@ pub enum Plain {
 type PlainKey = (DeviceTarget, Option<String>, Plain);
 type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
 type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
-type AdmitCache = Cache<Vec<u8>, bool, Error>;
+type AdmitCache = Cache<Vec<u8>, rime_fusion::AdmitOutcome, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -352,18 +353,26 @@ impl Kernels {
         self.plains.get_or_build(key, move || Kernel::for_plain(&plain, target).map(Arc::new))
     }
 
-    /// Returns whether `request` is admitted by Stage 4 standalone planning with row-major outputs,
-    /// deduplicating identical `(device, composite, shapes, attrs)` checks across bodies and rounds.
-    pub(crate) fn admit_standalone(&self, request: &RegionPlanRequest) -> Result<bool, Error> {
+    /// Returns Stage 4 standalone admission and calibrated `PlanResult::plan_seconds()` for
+    /// `request` (requiring row-major outputs), deduplicating identical checks across bodies/rounds.
+    pub(crate) fn admit_standalone(
+        &self,
+        request: &RegionPlanRequest,
+    ) -> Result<rime_fusion::AdmitOutcome, Error> {
         let key = request
             .encode()
             .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
         self.admitted.get_or_build(key, || {
-            match rime_xla::plan::plan_region_standalone(request)
-                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?
-            {
-                PlanOutcome::Accepted(plan) => Ok(stored_by_rows(&plan)),
-                PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(false),
+            let res = rime_xla::plan::plan_region_standalone_with_output_dims(request)
+                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
+            let secs = res
+                .plan_seconds()
+                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
+            match res.outcome {
+                PlanOutcome::Accepted(plan) if stored_by_rows(&plan) => {
+                    Ok(rime_fusion::AdmitOutcome::admitted(secs))
+                }
+                _ => Ok(rime_fusion::AdmitOutcome::Reject),
             }
         })
     }
@@ -531,7 +540,8 @@ pub(crate) fn is_work_op(op: &Op) -> bool {
                 | CompositeFamily::AttentionPrefill
                 | CompositeFamily::AttentionDecodeQsa
                 | CompositeFamily::RecurrenceStep
-                | CompositeFamily::IndexerScores => true,
+                | CompositeFamily::IndexerScores
+                | CompositeFamily::TiledFused => true,
                 CompositeFamily::Rows
                 | CompositeFamily::Reduction
                 | CompositeFamily::ChannelWalk
@@ -1442,6 +1452,22 @@ fn work_of(
                     hardware_flops: flops,
                     model_flops: flops,
                     bounded: s.live.is_some() || s.offset.is_some() || s.paged.is_some(),
+                    exact_group: None,
+                    unknown_work: false,
+                    folded_provenance: None,
+                },
+            )
+        }
+        CompositeFamily::TiledFused => {
+            let p = Stage4TiledFusedPlan::decode(config)?;
+            let (s, f8, t32) = dag_flops(&p.dag);
+            let flops = s + f8 + t32;
+            (
+                flops * 0.5,
+                KernelCost {
+                    hardware_flops: flops,
+                    model_flops: flops,
+                    bounded: false,
                     exact_group: None,
                     unknown_work: false,
                     folded_provenance: None,

@@ -188,8 +188,8 @@ pub(crate) fn partition_unified(
                     &extra_cands,
                     |found| read.can_splice(program_ref, found),
                     |found| match replacement_request(*device, found) {
-                        Some(req) => kernels.admit_standalone(&req),
-                        None => Ok(false),
+                        Some(req) => kernels.admit_standalone_with_seconds(&req),
+                        None => Ok(rime_fusion::AdmitOutcome::Reject),
                     },
                     |why| Error::internal(format!("Rime's recognition: {why}")),
                 )?;
@@ -1104,6 +1104,7 @@ mod tests {
         assert_eq!(compiled.tensors[compiled.outputs[1]].shape.dims, vec![0, 128]);
     }
 
+<<<<<<< ours
     /// Stage 6 recognizes explicit two-sided bounds-guarded weighted `stablehlo.gather` +
     /// `stablehlo.reduce(add)` directly into `rime.gather_row`, compiles it on B200, and matches
     /// raw reference evaluation across negative, in-bounds, sentinel, and out-of-bounds indices.
@@ -1156,10 +1157,36 @@ mod tests {
         );
         let mut prog = Program::read(mlir.as_bytes()).expect("read gather_row mlir");
         super::recognize(&mut prog, &B200, false).expect("stage6 recognize gather_row");
+=======
+    /// Stage 6 end-to-end cross-template fusion (`rime.tiled_fused`): plain StableHLO
+    /// `Dot(A, W1) -> Convert(bf16) -> Dot(H, W2)` fuses into one `rime.tiled_fused` composite
+    /// on Blackwell (`B200`), compiles cleanly, reports exact combined FLOPs, and matches
+    /// reference execution bit-for-bit on exact dyadic inputs.
+    #[test]
+    fn stage6_recognizes_compiles_and_runs_tiled_fused_gemm_chain_with_exact_parity() {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<128x64xbf16>, tensor<64x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%a: tensor<128x64xbf16>, %w1: tensor<64x64xbf16>, %w2: tensor<64x64xbf16>):
+            %h_f32 = "stablehlo.dot_general"(%a, %w1) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+            %h_bf16 = "stablehlo.convert"(%h_f32) : (tensor<128x64xf32>) -> tensor<128x64xbf16>
+            %y = "stablehlo.dot_general"(%h_bf16, %w2) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y) : (tensor<128x64xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut prog = Program::read(mlir.as_bytes()).expect("read gemm chain mlir");
+        super::recognize(&mut prog, &B200, false).expect("stage6 recognize tiled_fused");
+>>>>>>> theirs
         let main = prog.main().body;
         assert!(
             prog.bodies[main].nodes.iter().any(|n| matches!(
                 &n.op,
+<<<<<<< ours
                 super::Op::Composite(c) if c.name == "rime.gather_row"
             )),
             "Stage 6 must recognize bounds-guarded weighted gather into rime.gather_row: {:?}",
@@ -1300,5 +1327,48 @@ mod tests {
             .collect();
         let fb_inputs = vec![vec![rows_bytes, idx_bytes, w_src_bytes]];
         assert_eq!(run(&fb_c, &fb_inputs), run(&fb_ref, &fb_inputs));
+    }
+
+    /// Stage 6 end-to-end cross-template fusion (`rime.tiled_fused`): plain StableHLO
+    /// `Dot(A, W1) -> Convert(bf16) -> Dot(H, W2)` fuses into one `rime.tiled_fused` composite
+    /// on Blackwell (`B200`), compiles cleanly, reports exact combined FLOPs, and matches
+    /// reference execution bit-for-bit on exact dyadic inputs.
+    #[test]
+    fn stage6_recognizes_compiles_and_runs_tiled_fused_gemm_chain_with_exact_parity() {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<128x64xbf16>, tensor<64x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%a: tensor<128x64xbf16>, %w1: tensor<64x64xbf16>, %w2: tensor<64x64xbf16>):
+            %h_f32 = "stablehlo.dot_general"(%a, %w1) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+            %h_bf16 = "stablehlo.convert"(%h_f32) : (tensor<128x64xf32>) -> tensor<128x64xbf16>
+            %y = "stablehlo.dot_general"(%h_bf16, %w2) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y) : (tensor<128x64xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut prog = Program::read(mlir.as_bytes()).expect("read gemm chain mlir");
+        super::recognize(&mut prog, &B200, false).expect("stage6 recognize tiled_fused");
+        let main = prog.main().body;
+        assert!(
+            prog.bodies[main].nodes.iter().any(|n| matches!(
+                &n.op,
+                super::Op::Composite(c) if c.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+            )),
+            "Stage 6 must recognize Gemm->Convert->Gemm into rime.tiled_fused: {:?}",
+            prog.bodies[main].nodes
+        );
+        let orig = Program::read(mlir.as_bytes()).expect("reread gemm chain mlir");
+        let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let compiled = compile(orig.clone(), &Options::default(), &target).expect("compile tiled_fused");
+        let defined = compile(orig, &Options::default(), &Target::default()).expect("compile reference");
+        let a_bytes: Vec<u8> = (0..128 * 64).flat_map(|_| 0x3f00u16.to_le_bytes()).collect();
+        let w1_bytes: Vec<u8> = (0..64 * 64).flat_map(|_| 0x3e80u16.to_le_bytes()).collect();
+        let w2_bytes: Vec<u8> = (0..64 * 64).flat_map(|_| 0x3e00u16.to_le_bytes()).collect();
+        let inputs = vec![vec![a_bytes, w1_bytes, w2_bytes]];
+        assert_eq!(run(&compiled, &inputs), run(&defined, &inputs));
     }
 }

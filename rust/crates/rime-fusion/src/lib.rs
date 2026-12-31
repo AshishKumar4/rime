@@ -19,6 +19,7 @@ pub mod product_fusion;
 pub mod recognize;
 pub mod rms_split_fusion;
 pub mod row_hook_fusion;
+pub mod tiled_fused;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -61,6 +62,37 @@ pub fn saved_kernel_dram_seconds(
     (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
 }
 
+/// Result of admitting one proposed composite replacement, optionally carrying its calibrated
+/// Stage 4 hardware cost-model runtime quote (`PlanResult::plan_seconds()`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AdmitOutcome {
+    Reject,
+    Admit { planned_seconds: Option<f64> },
+}
+
+impl AdmitOutcome {
+    pub const fn admitted(planned_seconds: Option<f64>) -> Self {
+        Self::Admit { planned_seconds }
+    }
+
+    pub const fn is_admitted(self) -> bool {
+        matches!(self, Self::Admit { .. })
+    }
+
+    pub const fn planned_seconds(self) -> Option<f64> {
+        match self {
+            Self::Reject => None,
+            Self::Admit { planned_seconds } => planned_seconds,
+        }
+    }
+}
+
+impl From<bool> for AdmitOutcome {
+    fn from(ok: bool) -> Self {
+        if ok { Self::Admit { planned_seconds: None } } else { Self::Reject }
+    }
+}
+
 fn is_zero_cost_view_op(op: &crate::ir::Op) -> bool {
     matches!(
         op,
@@ -70,6 +102,283 @@ fn is_zero_cost_view_op(op: &crate::ir::Op) -> bool {
             | crate::ir::Op::Bitcast
             | crate::ir::Op::Broadcast { .. }
     )
+}
+
+/// Effective DRAM byte footprint of reading `val` after walking back through zero-cost
+/// `Reshape`/`Bitcast`/`Broadcast` views (so reading a broadcast scalar charges its backing
+/// scalar bytes rather than the expanded tensor size).
+fn effective_operand_bytes(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> u64 {
+    let mut best = graph.value_shape(val).byte_size().unwrap_or(0);
+    for _ in 0..16 {
+        let Some((pid, _)) = index.producer_of(val) else { break };
+        let node = graph.node(pid);
+        if matches!(
+            node.op,
+            crate::ir::Op::Reshape | crate::ir::Op::Bitcast | crate::ir::Op::Broadcast { .. }
+        ) && let Some(&src) = node.operands.first()
+        {
+            best = best.min(graph.value_shape(src).byte_size().unwrap_or(best));
+            val = src;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+/// Estimated standalone runtime (launch + DRAM reads/writes) of one raw non-view op in `graph`
+/// on the exact same `rime_facts::work::launch_seconds` hardware clock used by Stage 4 planners,
+/// falling back to `saved_kernel_dram_seconds` when catalog pricing is unavailable.
+fn raw_node_unfused_seconds(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    nid: NodeId,
+) -> f64 {
+    let node = graph.node(nid);
+    let read_bytes: u64 = node
+        .operands
+        .iter()
+        .map(|&v| effective_operand_bytes(graph, index, v))
+        .fold(0u64, u64::saturating_add);
+    let write_bytes: u64 = node
+        .results
+        .iter()
+        .map(|&v| graph.value_shape(v).byte_size().unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
+    let io_bytes = read_bytes.saturating_add(write_bytes);
+    if let Ok(priced) = rime_ptx::codegen::cost::priced_target(&target) {
+        let elems: u64 = node
+            .results
+            .iter()
+            .filter_map(|&v| graph.value_shape(v).num_elements())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let programs = i64::try_from(elems.div_ceil(256).max(1)).unwrap_or(i64::MAX);
+        let resident = target.resident_blocks.max(1);
+        let bytes_f = io_bytes as f64;
+        let work = rime_facts::work::Work {
+            device_bytes: bytes_f,
+            l2_bytes: bytes_f,
+            kernels: 1.0,
+            ..rime_facts::work::Work::default()
+        };
+        let secs = rime_facts::work::launch_seconds(
+            &work,
+            programs,
+            &priced,
+            i64::from(resident),
+            8.0,
+            None,
+        );
+        if secs.is_finite() && secs >= 0.0 {
+            return secs;
+        }
+    }
+    saved_kernel_dram_seconds(target, io_bytes, 1)
+}
+
+/// Constructs the canonical 1-node `Replacement` view of an existing `Op::Composite` or plain
+/// 2D unbatched `Op::Dot` node in `graph` so its baseline `PlanResult::plan_seconds()` can be
+/// queried best-effort via `quote_baseline`.
+fn existing_node_as_baseline_rep(graph: &Graph, nid: NodeId) -> Option<Replacement> {
+    let node = graph.node(nid);
+    let to_slot = |&v: &ValueId| {
+        let sh = graph.value_shape(v);
+        crate::ir::SlotShape::bound(v, sh.dtype, sh.dims.clone())
+    };
+    let (composite_name, attrs) = match &node.op {
+        crate::ir::Op::Composite { name, version: 1, attrs } => (name.clone(), attrs.clone()),
+        crate::ir::Op::Dot(d)
+            if node.operands.len() == 2
+                && node.results.len() == 1
+                && d.lhs_batch.is_empty()
+                && d.rhs_batch.is_empty()
+                && d.lhs_contract.as_slice() == [1]
+                && matches!(d.rhs_contract.as_slice(), [0] | [1]) =>
+        {
+            let b_layout = if d.rhs_contract.as_slice() == [1] { "nk" } else { "kn" };
+            let out_dt = match graph.value_shape(node.results[0]).dtype {
+                crate::ir::Dtype::Bf16 => "bf16",
+                crate::ir::Dtype::F16 => "f16",
+                crate::ir::Dtype::F32 => "f32",
+                _ => return None,
+            };
+            (
+                "rime.gemm".to_owned(),
+                vec![
+                    ("b_layout".to_owned(), crate::ir::AttrVal::Str(b_layout.to_owned())),
+                    ("output_dtype".to_owned(), crate::ir::AttrVal::Str(out_dt.to_owned())),
+                ],
+            )
+        }
+        _ => return None,
+    };
+    Some(Replacement {
+        anchor: nid,
+        replaced_nodes: vec![nid],
+        composite_name,
+        attrs,
+        operands: node.operands.iter().map(to_slot).collect(),
+        results: node.results.iter().map(to_slot).collect(),
+        estimated_saved_seconds: 0.0,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    })
+}
+
+/// Computes `(exact_plan_saved, dram_fallback_saved)` for contracting `members` + `dead_views`:
+/// - `exact_plan_saved`: `Some((sum T_plan(baseline composites/dots) + sum T_raw(raw ops)) - sum T_plan(members))`
+///   when `region_nodes` contains at least one composite or 2D dot AND every baseline node and
+///   every replacement member carries a calibrated Stage 4 `PlanResult::plan_seconds()` quote.
+/// - `dram_fallback_saved`: uniform `candidate_saved_seconds` (DRAM + launch savings) used when
+///   any competing candidate in the same conflict component lacks `plan_seconds()` quotes.
+fn region_saved_seconds(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    members: &[&Replacement],
+    dead_views: &[NodeId],
+    quote_rep: &dyn Fn(&Replacement) -> Option<f64>,
+    quote_baseline: &dyn Fn(&Replacement) -> Option<f64>,
+) -> (Option<f64>, f64) {
+    let dram_fallback = candidate_saved_seconds(graph, index, target, members, dead_views);
+    let mut region_nodes: HashSet<NodeId> = HashSet::new();
+    for rep in members {
+        region_nodes.extend(rep.replaced_nodes.iter().copied());
+    }
+    region_nodes.extend(dead_views.iter().copied());
+
+    let mut base_reps: Vec<Replacement> = Vec::new();
+    let mut raw_nodes: Vec<NodeId> = Vec::new();
+    let mut unquotable_dot = false;
+    for &nid in &region_nodes {
+        let node = graph.node(nid);
+        if is_zero_cost_view_op(&node.op) {
+            continue;
+        }
+        if matches!(node.op, crate::ir::Op::Composite { .. } | crate::ir::Op::Dot(_)) {
+            match existing_node_as_baseline_rep(graph, nid) {
+                Some(rep) => base_reps.push(rep),
+                None => unquotable_dot = true,
+            }
+        } else {
+            raw_nodes.push(nid);
+        }
+    }
+
+    if !base_reps.is_empty() && !unquotable_dot {
+        let fused_s = members.iter().try_fold(0.0f64, |acc, rep| {
+            quote_rep(rep).filter(|s| s.is_finite() && *s >= 0.0).map(|s| acc + s)
+        });
+        let base_s = base_reps.iter().try_fold(0.0f64, |acc, base_rep| {
+            quote_baseline(base_rep).filter(|s| s.is_finite() && *s >= 0.0).map(|s| acc + s)
+        });
+        if let (Some(fused_s), Some(base_s)) = (fused_s, base_s) {
+            let raw_s: f64 = raw_nodes
+                .iter()
+                .map(|&nid| raw_node_unfused_seconds(graph, index, target, nid))
+                .sum();
+            let exact_saved = (base_s + raw_s) - fused_s;
+            if exact_saved.is_finite() {
+                return (Some(exact_saved), dram_fallback);
+            }
+        }
+    }
+    (None, dram_fallback)
+}
+
+/// Reconciles per-candidate `(exact_saved, fallback_saved)` scores component by component so
+/// every candidate in a connected conflict component is priced on ONE consistent clock:
+/// exact Stage 4 `plan_seconds()` delta when ALL candidates in the component carry exact quotes,
+/// otherwise uniform `candidate_saved_seconds` DRAM+launch savings. Drops candidates (and whole
+/// atomic groups) whose reconciled score is rejected by `score_for_milp`.
+fn reconcile_component_scores<P>(
+    candidates: &mut Vec<partition_milp::FusedRegionCandidate>,
+    payloads: &mut Vec<P>,
+    exact_scores: &[Option<f64>],
+    fallback_scores: &[f64],
+    group_sizes: &[usize],
+    use_cost_gate: bool,
+) {
+    let n = candidates.len();
+    if n == 0 {
+        return;
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    fn unite(parent: &mut [usize], a: usize, b: usize) {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+    let mut node_owner: HashMap<NodeId, usize> = HashMap::new();
+    let mut grp_owner: HashMap<u32, usize> = HashMap::new();
+    for (ci, cand) in candidates.iter().enumerate() {
+        for &nid in cand.nodes.iter().chain(&cand.dead_views) {
+            if let Some(&prev) = node_owner.get(&nid) {
+                unite(&mut parent, prev, ci);
+            } else {
+                node_owner.insert(nid, ci);
+            }
+        }
+        if let Some(gid) = cand.atomic_group {
+            if let Some(&prev) = grp_owner.get(&gid) {
+                unite(&mut parent, prev, ci);
+            } else {
+                grp_owner.insert(gid, ci);
+            }
+        }
+    }
+    let mut comp_all_exact: HashMap<usize, bool> = HashMap::new();
+    for ci in 0..n {
+        let r = find(&mut parent, ci);
+        let entry = comp_all_exact.entry(r).or_insert(true);
+        if exact_scores[ci].is_none() {
+            *entry = false;
+        }
+    }
+    let mut bad_groups: HashSet<u32> = HashSet::new();
+    let mut keep = vec![false; n];
+    for ci in 0..n {
+        let r = find(&mut parent, ci);
+        let raw = if comp_all_exact[&r] {
+            exact_scores[ci].unwrap_or(fallback_scores[ci])
+        } else {
+            fallback_scores[ci]
+        };
+        if let Some(total) = score_for_milp(raw, use_cost_gate) {
+            let denom = group_sizes[ci].max(1) as f64;
+            candidates[ci].saved_seconds = total / denom;
+            keep[ci] = true;
+        } else if let Some(gid) = candidates[ci].atomic_group {
+            bad_groups.insert(gid);
+        }
+    }
+    for ci in 0..n {
+        if candidates[ci].atomic_group.is_some_and(|g| bad_groups.contains(&g)) {
+            keep[ci] = false;
+        }
+    }
+    let mut new_cands = Vec::with_capacity(n);
+    let mut new_payloads = Vec::with_capacity(n);
+    for (ci, (mut cand, payload)) in candidates.drain(..).zip(payloads.drain(..)).enumerate() {
+        if keep[ci] {
+            cand.id = new_cands.len();
+            new_cands.push(cand);
+            new_payloads.push(payload);
+        }
+    }
+    *candidates = new_cands;
+    *payloads = new_payloads;
 }
 
 /// Estimates signed CM02 net time savings (seconds) of contracting `members` (plus optional
@@ -981,6 +1290,8 @@ fn run_single_round(
     admit_group_outer: GroupAdmitFn<'_>,
     on_group_committed: GroupCommitFn<'_>,
     admit_transpose: &dyn Fn(&Replacement) -> bool,
+    quote_rep: &dyn Fn(&Replacement) -> Option<f64>,
+    quote_baseline: &dyn Fn(&Replacement) -> Option<f64>,
 ) -> (Vec<CommittedRep>, ContractedDag) {
     let mut claimed: HashSet<NodeId> = pre_claimed.clone();
     let contracted = RefCell::new(initial_dag);
@@ -1043,22 +1354,17 @@ fn run_single_round(
     let mut proposed_groups: Vec<ProposedGroup> = Vec::new();
     let mut candidates: Vec<partition_milp::FusedRegionCandidate> = Vec::new();
     let mut payloads: Vec<ProposalPayload> = Vec::new();
+    let mut exact_scores: Vec<Option<f64>> = Vec::new();
+    let mut fallback_scores: Vec<f64> = Vec::new();
+    let mut group_sizes: Vec<usize> = Vec::new();
     let mut seen_single_keys: HashSet<RepStateKey> = HashSet::new();
 
-    let push_single = |rep: Replacement,
-                       aux_real_vals: Vec<Option<ValueId>>,
-                       seen: &mut HashSet<RepStateKey>,
-                       candidates: &mut Vec<partition_milp::FusedRegionCandidate>,
-                       payloads: &mut Vec<ProposalPayload>| {
-        if !seen.insert(rep_state_key(&rep)) {
+    let mut push_single = |rep: Replacement, aux_real_vals: Vec<Option<ValueId>>| {
+        if !seen_single_keys.insert(rep_state_key(&rep)) {
             return;
         }
-        let Some(saved) = score_for_milp(
-            candidate_saved_seconds(graph, index, target, &[&rep], &[]),
-            options.use_cost_gate,
-        ) else {
-            return;
-        };
+        let (exact_s, fallback_s) =
+            region_saved_seconds(graph, index, target, &[&rep], &[], quote_rep, quote_baseline);
         let id = candidates.len();
         candidates.push(partition_milp::FusedRegionCandidate {
             id,
@@ -1067,12 +1373,15 @@ fn run_single_round(
             },
             nodes: rep.replaced_nodes.clone(),
             dead_views: Vec::new(),
-            saved_seconds: saved,
+            saved_seconds: 0.0,
             atomic_group: None,
             external_operands: Some(rep.operands.iter().filter_map(|s| s.value).collect()),
             replacement: None,
         });
         payloads.push(ProposalPayload::Single { rep, aux_real_vals });
+        exact_scores.push(exact_s);
+        fallback_scores.push(fallback_s);
+        group_sizes.push(1);
     };
 
     let commit_split_group_in_dag = |dag: &mut ContractedDag,
@@ -1139,13 +1448,16 @@ fn run_single_round(
             for d in &grp.deps {
                 all_refs.push(d);
             }
-            let Some(total_saved) = score_for_milp(
-                candidate_saved_seconds(graph, index, target, &all_refs, &grp.dead_views),
-                options.use_cost_gate,
-            ) else {
-                continue;
-            };
-            let member_share = total_saved / ((1 + grp.deps.len()) as f64);
+            let (exact_s, fallback_s) = region_saved_seconds(
+                graph,
+                index,
+                target,
+                &all_refs,
+                &grp.dead_views,
+                quote_rep,
+                quote_baseline,
+            );
+            let g_size = 1 + grp.deps.len();
 
             let pid = candidates.len();
             candidates.push(partition_milp::FusedRegionCandidate {
@@ -1155,7 +1467,7 @@ fn run_single_round(
                 },
                 nodes: grp.prod.replaced_nodes.clone(),
                 dead_views: grp.dead_views.clone(),
-                saved_seconds: member_share,
+                saved_seconds: 0.0,
                 atomic_group: Some(g_id),
                 external_operands: Some(grp.prod.operands.iter().filter_map(|s| s.value).collect()),
                 replacement: None,
@@ -1164,6 +1476,9 @@ fn run_single_round(
                 group_idx: g_idx,
                 is_producer: true,
             });
+            exact_scores.push(exact_s);
+            fallback_scores.push(fallback_s);
+            group_sizes.push(g_size);
             for dep in &grp.deps {
                 let did = candidates.len();
                 candidates.push(partition_milp::FusedRegionCandidate {
@@ -1173,7 +1488,7 @@ fn run_single_round(
                     },
                     nodes: dep.replaced_nodes.clone(),
                     dead_views: Vec::new(),
-                    saved_seconds: member_share,
+                    saved_seconds: 0.0,
                     atomic_group: Some(g_id),
                     external_operands: Some(dep.operands.iter().filter_map(|s| s.value).collect()),
                     replacement: None,
@@ -1182,29 +1497,26 @@ fn run_single_round(
                     group_idx: g_idx,
                     is_producer: false,
                 });
+                exact_scores.push(exact_s);
+                fallback_scores.push(fallback_s);
+                group_sizes.push(g_size);
             }
             proposed_groups.push(grp);
         }
     }
 
+    // Evaluate every competing proposal against the read-only `base_dag_snapshot` without
+    // committing locally inside a pass, so overlapping alternatives within the same pass (such as
+    // `GEMM_1 -> E -> GEMM_2` epilogue vs prologue) all enter the single global MILP together.
     type CollectPassFn<'a> =
         dyn Fn(&dyn Fn(&Replacement) -> bool, &mut HashSet<NodeId>) -> Vec<(Replacement, Vec<Option<ValueId>>)> + 'a;
     let mut collect_pass = |run: &CollectPassFn<'_>| {
         let mut local_claimed = claimed.clone();
-        let local_dag = RefCell::new(base_dag_snapshot.clone());
         let local_admit = |rep: &Replacement| -> bool {
-            let mut state = local_dag.borrow_mut();
-            let Some(check) = state.check_replacement(graph, index, rep) else {
-                return false;
-            };
-            if !admit_single(rep) {
-                return false;
-            }
-            state.commit_replacement(graph, rep, check);
-            true
+            base_dag_snapshot.check_replacement(graph, index, rep).is_some() && admit_single(rep)
         };
         for (rep, aux) in run(&local_admit, &mut local_claimed) {
-            push_single(rep, aux, &mut seen_single_keys, &mut candidates, &mut payloads);
+            push_single(rep, aux);
         }
     };
     let no_aux = |reps: Vec<Replacement>| reps.into_iter().map(|r| (r, Vec::new())).collect();
@@ -1215,6 +1527,7 @@ fn run_single_round(
     if options.fuse_products {
         collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_product_boundaries(graph, index, target, options, a, lc)));
         collect_pass(&|a, lc| no_aux(product_fusion::fuse_products(graph, index, target, options, a, lc)));
+        collect_pass(&|a, lc| no_aux(tiled_fused::fuse_tiled_regions(graph, index, target, options, a, lc)));
     }
     if options.fuse_row_hooks {
         collect_pass(&|a, lc| no_aux(row_hook_fusion::fuse_row_hooks(graph, index, target, options, a, lc)));
@@ -1230,6 +1543,17 @@ fn run_single_round(
                 .collect()
         });
     }
+
+    drop(collect_pass);
+    drop(push_single);
+    reconcile_component_scores(
+        &mut candidates,
+        &mut payloads,
+        &exact_scores,
+        &fallback_scores,
+        &group_sizes,
+        options.use_cost_gate,
+    );
 
     // 3. Solve global Weighted Set Packing + Lazy Quotient-DAG Cycle Cuts and commit winners.
     //    Validate the ENTIRE selected batch simultaneously over its final bound operand/result
@@ -1319,7 +1643,11 @@ fn run_single_round(
                     if !aux_real_vals.is_empty() {
                         aux_by_anchor.insert(rep.anchor, aux_real_vals.clone());
                     }
-                    replacements.push(rep.clone());
+                    let mut won = rep.clone();
+                    if candidates[sel_idx].saved_seconds > 1e-12 {
+                        won.estimated_saved_seconds = candidates[sel_idx].saved_seconds;
+                    }
+                    replacements.push(won);
                 }
             }
         }
@@ -1642,14 +1970,15 @@ pub struct UnifiedRewritePlan {
 /// Runs recognition, product-region fusion, and row-hook fusion over `graph` for `target`,
 /// iterating to a strict fixed point with exact connected-component Set Packing + lazy cycle-cut
 /// selection across competing fusion passes.
-pub fn rewrite_graph_with_admission<F>(
+pub fn rewrite_graph_with_admission<F, R>(
     graph: &Graph,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
     admit: F,
 ) -> RewritePlan
 where
-    F: Fn(&Replacement) -> bool,
+    F: Fn(&Replacement) -> R,
+    R: Into<AdmitOutcome>,
 {
     rewrite_graph_with_oracle(graph, target, options, None, admit)
 }
@@ -1658,7 +1987,7 @@ where
 /// proposals per round with an optional external [`rime_algebra::milp::MilpOracle`] (e.g.
 /// `rime-highs::HighsOracle`) verified for exact node-disjointness, atomic-group coherence, and
 /// quotient-DAG acyclicity, falling back cleanly to exact branch-and-bound when `oracle` is `None`.
-pub fn rewrite_graph_with_oracle<F>(
+pub fn rewrite_graph_with_oracle<F, R>(
     graph: &Graph,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
@@ -1666,7 +1995,8 @@ pub fn rewrite_graph_with_oracle<F>(
     admit: F,
 ) -> RewritePlan
 where
-    F: Fn(&Replacement) -> bool,
+    F: Fn(&Replacement) -> R,
+    R: Into<AdmitOutcome>,
 {
     rewrite_graph_with_tile_loops(graph, target, options, oracle, &[], admit).plan
 }
@@ -1681,11 +2011,14 @@ fn compose_templates_to_fixed_point(
     seed_committed: Vec<CommittedRep>,
     locked_nodes: &HashSet<NodeId>,
     locked_tile_reps: &[Replacement],
-    memo_admit: &dyn Fn(&Replacement) -> bool,
+    memo_admit_outcome: &dyn Fn(&Replacement) -> AdmitOutcome,
+    memo_quote_baseline: &dyn Fn(&Replacement) -> Option<f64>,
 ) -> Option<Vec<CommittedRep>> {
+    let memo_admit = |rep: &Replacement| memo_admit_outcome(rep).is_admitted();
+    let quote_base = |rep: &Replacement| memo_admit_outcome(rep).planned_seconds();
     let admit_group_r0 =
         |deps: &[Replacement], prod: &Replacement, _dead: &[NodeId]| -> bool {
-            memo_admit(prod) && deps.iter().all(memo_admit)
+            memo_admit(prod) && deps.iter().all(&memo_admit)
         };
     let initial_dag = if seed_committed.is_empty() && locked_tile_reps.is_empty() {
         ContractedDag::new(graph)
@@ -1706,11 +2039,13 @@ fn compose_templates_to_fixed_point(
         true,
         &pre_claimed,
         initial_dag,
-        memo_admit,
-        memo_admit,
+        &memo_admit,
+        &memo_admit,
         &admit_group_r0,
         &|_, _| {},
-        memo_admit,
+        &memo_admit,
+        &quote_base,
+        memo_quote_baseline,
     );
     let mut current_committed = seed_committed;
     current_committed.extend(round0_new);
@@ -1829,7 +2164,7 @@ fn compose_templates_to_fixed_point(
                     }) {
                         return false;
                     }
-                    if !memo_admit(&lifted_prod.rep) || !lifted_deps.iter().all(memo_admit) {
+                    if !memo_admit(&lifted_prod.rep) || !lifted_deps.iter().all(&memo_admit) {
                         return false;
                     }
                     pending_group_meta
@@ -1853,6 +2188,54 @@ fn compose_templates_to_fixed_point(
                 }
             };
 
+            let quote_virt = |virt_rep: &Replacement| -> Option<f64> {
+                if let [vn] = virt_rep.replaced_nodes.as_slice()
+                    && let Some(&VirtNodeOrigin::Replacement(rep_idx)) =
+                        mat.node_origins.get(vn.0 as usize)
+                {
+                    let prev = &current_committed[rep_idx].rep;
+                    if virt_rep.composite_name == prev.composite_name
+                        && virt_rep.attrs == prev.attrs
+                    {
+                        return memo_admit_outcome(prev).planned_seconds();
+                    }
+                }
+                let policy = dep_internal_for_anchor
+                    .borrow()
+                    .get(&virt_rep.anchor)
+                    .copied()
+                    .map_or(InternalOperandPolicy::AllowAny, InternalOperandPolicy::AllowRep);
+                let binds = prod_binds_for_anchor.borrow();
+                let bind_set = binds.get(&virt_rep.anchor).unwrap_or(&empty_binds);
+                let (cre, _, _) = lift_replacement_to_base(
+                    graph,
+                    base_index,
+                    &current_committed,
+                    &mat,
+                    virt_rep,
+                    policy,
+                    bind_set,
+                )?;
+                memo_admit_outcome(&cre.rep).planned_seconds()
+            };
+
+            let quote_virt_baseline = |virt_rep: &Replacement| -> Option<f64> {
+                if let [vn] = virt_rep.replaced_nodes.as_slice()
+                    && let Some(&VirtNodeOrigin::Replacement(rep_idx)) =
+                        mat.node_origins.get(vn.0 as usize)
+                {
+                    let prev = &current_committed[rep_idx].rep;
+                    if virt_rep.composite_name == prev.composite_name
+                        && virt_rep.attrs == prev.attrs
+                    {
+                        return memo_admit_outcome(prev)
+                            .planned_seconds()
+                            .or_else(|| memo_quote_baseline(prev));
+                    }
+                }
+                memo_quote_baseline(virt_rep)
+            };
+
             let (round_virt, _) = run_single_round(
                 &mat.graph,
                 &virt_index,
@@ -1867,6 +2250,8 @@ fn compose_templates_to_fixed_point(
                 &admit_group_virt,
                 &on_group_committed_virt,
                 &admit_transpose_virt,
+                &quote_virt,
+                &quote_virt_baseline,
             );
             if round_virt.is_empty() {
                 break;
@@ -1955,7 +2340,7 @@ fn compose_templates_to_fixed_point(
 /// candidates inside ONE [`partition_milp::select_unified_fusion_regions_with_cuts`] +
 /// `ContractedDag::try_commit_batch` loop before committing either, keeping winning `TileLoop`
 /// regions contracted and protected across all subsequent `materialize_graph` rounds.
-pub fn rewrite_graph_with_tile_loops<F>(
+pub fn rewrite_graph_with_tile_loops<F, R>(
     graph: &Graph,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
@@ -1964,18 +2349,65 @@ pub fn rewrite_graph_with_tile_loops<F>(
     admit: F,
 ) -> UnifiedRewritePlan
 where
-    F: Fn(&Replacement) -> bool,
+    F: Fn(&Replacement) -> R,
+    R: Into<AdmitOutcome>,
+{
+    let admit_ref = &admit;
+    rewrite_graph_with_tile_loops_priced(
+        graph,
+        target,
+        options,
+        oracle,
+        extra_candidates,
+        admit_ref,
+        |rep| admit_ref(rep).into().planned_seconds(),
+    )
+}
+
+/// Variant of [`rewrite_graph_with_tile_loops`] separating candidate admission (`admit`) from
+/// best-effort baseline pricing (`quote_baseline`) so quoting existing composites/dots never
+/// poisons admission errors and Stage 5 plain products still receive standalone runtime quotes.
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_graph_with_tile_loops_priced<F, R, B>(
+    graph: &Graph,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
+    extra_candidates: &[partition_milp::FusedRegionCandidate],
+    admit: F,
+    quote_baseline: B,
+) -> UnifiedRewritePlan
+where
+    F: Fn(&Replacement) -> R,
+    R: Into<AdmitOutcome>,
+    B: Fn(&Replacement) -> Option<f64>,
 {
     let base_index = GraphIndex::build(graph);
-    let admit_cache: RefCell<HashMap<RepStateKey, bool>> = RefCell::new(HashMap::new());
-    let memo_admit = |rep: &Replacement| -> bool {
+    let admit_cache: RefCell<HashMap<RepStateKey, AdmitOutcome>> = RefCell::new(HashMap::new());
+    let memo_admit_outcome = |rep: &Replacement| -> AdmitOutcome {
         let key = rep_state_key(rep);
         if let Some(&cached) = admit_cache.borrow().get(&key) {
             return cached;
         }
-        let ok = admit(rep);
-        admit_cache.borrow_mut().insert(key, ok);
-        ok
+        let outcome = admit(rep).into();
+        admit_cache.borrow_mut().insert(key, outcome);
+        outcome
+    };
+    let baseline_cache: RefCell<HashMap<RepStateKey, Option<f64>>> = RefCell::new(HashMap::new());
+    let memo_quote_baseline = |rep: &Replacement| -> Option<f64> {
+        let key = rep_state_key(rep);
+        if let Some(&cached) = baseline_cache.borrow().get(&key) {
+            return cached;
+        }
+        if let Some(&admitted) = admit_cache.borrow().get(&key)
+            && let Some(secs) = admitted.planned_seconds()
+        {
+            baseline_cache.borrow_mut().insert(key, Some(secs));
+            return Some(secs);
+        }
+        let secs = quote_baseline(rep);
+        baseline_cache.borrow_mut().insert(key, secs);
+        secs
     };
     let empty_claimed: HashSet<NodeId> = HashSet::new();
     let mut current_committed = compose_templates_to_fixed_point(
@@ -1987,7 +2419,8 @@ where
         Vec::new(),
         &empty_claimed,
         &[],
-        &memo_admit,
+        &memo_admit_outcome,
+        &memo_quote_baseline,
     )
     .unwrap_or_default();
 
@@ -2014,7 +2447,8 @@ where
             current_committed.clone(),
             &locked_nodes,
             &selected_tile_reps,
-            &memo_admit,
+            &memo_admit_outcome,
+            &memo_quote_baseline,
         ) && verify_composed_plan_with_extras(graph, &base_index, &recovered, &selected_tile_reps)
             .is_some()
         {
@@ -2041,14 +2475,15 @@ where
 
 /// Runs [`rewrite_graph_with_admission`] across multiple independent computations in parallel
 /// using scoped OS worker threads, returning plans in exact input order.
-pub fn rewrite_graphs_parallel<F>(
+pub fn rewrite_graphs_parallel<F, R>(
     graphs: &[Graph],
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
     admit: F,
 ) -> Vec<RewritePlan>
 where
-    F: Fn(usize, &Replacement) -> bool + Sync,
+    F: Fn(usize, &Replacement) -> R + Sync,
+    R: Into<AdmitOutcome>,
 {
     if graphs.len() <= 1 {
         return graphs
@@ -5917,7 +6352,7 @@ mod tests {
                 Vec::new(),
                 &locked_nodes,
                 &locked_tiles,
-                &|_| true,
+                &|_| AdmitOutcome::admitted(None),
             )
             .is_none(),
             "cyclic locked tiles without surviving breaker must return None"
@@ -5931,7 +6366,7 @@ mod tests {
             vec![committed[2].clone()],
             &locked_nodes,
             &locked_tiles,
-            &|_| true,
+            &|_| AdmitOutcome::admitted(None),
         )
         .expect("seeded cycle-breaker C must keep {A, B, C} valid");
         assert_eq!(recovered.len(), 1);
@@ -6278,5 +6713,76 @@ mod tests {
             "uncovered downstream SwiGLU GEMM over ybf16 must be recovered when norm TileLoop wins: {:?}",
             dropped.plan.replacements
         );
+    }
+
+    /// Verifies that the unified MILP:
+    /// 1. Collects competing overlapping alternatives across adjacent `rime.gemm` anchors
+    ///    (`GEMM_1 -> Silu -> GEMM_2`) without earlier anchors greedily blinding later ones.
+    /// 2. Prices composite-based regions from exact `AdmitOutcome::Admit { planned_seconds }`
+    ///    deltas (`T_base + T_raw - T_fused`), rejecting slower hooked plans under
+    ///    `use_cost_gate: true` even when raw DRAM traffic drops, and flipping the winner cleanly
+    ///    between `GEMM_1` epilogue and `GEMM_2` prologue_a according to `planned_seconds`.
+    #[test]
+    fn plan_seconds_milp_competes_adjacent_gemms_and_rejects_slower_hook() {
+        let facts = sm103_facts();
+        let sh = Shape::new(Dtype::Bf16, [512, 256]);
+        let sh_w = Shape::new(Dtype::Bf16, [256, 256]);
+        let gemm_attrs = vec![
+            ("b_layout".into(), AttrVal::Str("kn".into())),
+            ("accurate".into(), AttrVal::Bool(false)),
+        ];
+
+        let mut g = Graph::default();
+        let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![sh.clone()]);
+        let (_, w1) = g.push_node(Op::Parameter(1), vec![], vec![sh_w.clone()]);
+        let (_, w2) = g.push_node(Op::Parameter(2), vec![], vec![sh_w]);
+        let (n_g1, g1) = g.push_node(
+            Op::Composite { name: "rime.gemm".into(), version: 1, attrs: gemm_attrs.clone() },
+            vec![x[0], w1[0]],
+            vec![sh.clone()],
+        );
+        let (_, mid) = g.push_node(Op::Unary(UnaryOp::Silu), vec![g1[0]], vec![sh.clone()]);
+        let (n_g2, g2) = g.push_node(
+            Op::Composite { name: "rime.gemm".into(), version: 1, attrs: gemm_attrs },
+            vec![mid[0], w2[0]],
+            vec![sh],
+        );
+        g.outputs = vec![g2[0]];
+
+        let opts = RewriteOptions::default();
+        let run_with_quotes = |epi_s: f64, pro_s: f64| {
+            rewrite_graph_with_admission(&g, facts, &opts, |rep| {
+                let has_epi = rep.attrs.iter().any(|(k, _)| k == "hook");
+                let has_pro = rep.attrs.iter().any(|(k, _)| k == "prologue_a");
+                let secs = if has_epi {
+                    epi_s
+                } else if has_pro {
+                    pro_s
+                } else {
+                    50e-6
+                };
+                AdmitOutcome::admitted(Some(secs))
+            })
+        };
+
+        // 1. Both hooked kernels quote slower than `bare (50 us) + T_raw(Silu)` -> MILP rejects both.
+        let both_slow = run_with_quotes(150e-6, 150e-6);
+        assert!(
+            both_slow.replacements.is_empty(),
+            "slower plan_seconds() hooks must be rejected under use_cost_gate: {:?}",
+            both_slow.replacements
+        );
+
+        // 2. GEMM_1 epilogue faster than GEMM_2 prologue_a -> GEMM_1 absorbs Silu.
+        let epi_wins = run_with_quotes(49e-6, 51e-6);
+        assert_eq!(epi_wins.replacements.len(), 1);
+        assert_eq!(epi_wins.replacements[0].anchor, n_g1);
+        assert!(epi_wins.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
+
+        // 3. GEMM_2 prologue_a faster than GEMM_1 epilogue -> GEMM_2 absorbs Silu (no greedy theft!).
+        let pro_wins = run_with_quotes(51e-6, 49e-6);
+        assert_eq!(pro_wins.replacements.len(), 1);
+        assert_eq!(pro_wins.replacements[0].anchor, n_g2);
+        assert!(pro_wins.replacements[0].attrs.iter().any(|(k, _)| k == "prologue_a"));
     }
 }

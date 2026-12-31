@@ -328,6 +328,39 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             fused: None,
             parts: Vec::new(),
         })
+    } else if inner.starts_with(crate::stage4_tiled_fused::MAGIC_STAGE4_TILED_FUSED_PLAN) {
+        let plan = crate::stage4_tiled_fused::Stage4TiledFusedPlan::decode(inner).ok()?;
+        let family = if plan
+            .dag
+            .stages
+            .iter()
+            .any(|s| matches!(s.kind, rime_schedule::fused_dag::FusedStageKind::Attention { .. }))
+        {
+            "attention"
+        } else if plan
+            .dag
+            .stages
+            .iter()
+            .any(|s| matches!(s.kind, rime_schedule::fused_dag::FusedStageKind::Recurrence { .. }))
+        {
+            "recurrence"
+        } else {
+            "gemm"
+        };
+        let arithmetic = match plan.dag.inputs.first().map(|s| s.dtype) {
+            Some(rime_schedule::ir::ScalarDType::Bf16) => "bf16",
+            Some(rime_schedule::ir::ScalarDType::F16) => "fp16",
+            Some(rime_schedule::ir::ScalarDType::F8E4M3 | rime_schedule::ir::ScalarDType::F8E5M2) => "fp8",
+            Some(rime_schedule::ir::ScalarDType::F4E2M1) => "nvfp4",
+            Some(rime_schedule::ir::ScalarDType::F32) => "tf32",
+            _ => "f32",
+        };
+        Some(PlanDescription {
+            family,
+            arithmetic: Some(arithmetic),
+            fused: Some(true),
+            parts: vec!["tiled_fused"],
+        })
     } else {
         None
     }
@@ -585,6 +618,8 @@ fn compile_kernel_with_abi_uncached(req: &CompileKernelRequest) -> Result<Compil
         crate::stage4_bits::compile_stage4_bits_kernel(req)?
     } else if inner.starts_with(crate::stage4_indexer::MAGIC_STAGE4_INDEXER_PLAN) {
         crate::stage4_indexer::compile_stage4_indexer_kernel(req)?
+    } else if inner.starts_with(crate::stage4_tiled_fused::MAGIC_STAGE4_TILED_FUSED_PLAN) {
+        crate::stage4_tiled_fused::compile_stage4_tiled_fused_kernel(req)?
     } else {
         return Err(XlaError::Wire(
             "unknown Rime backend_config plan magic header".into(),

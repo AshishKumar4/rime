@@ -82,6 +82,9 @@ pub const COMPOSITE_SELECTIVE_SCAN_BWD: &str = "rime.selective_scan_bwd";
 pub const COMPOSITE_WKV4: &str = "rime.wkv4";
 pub const COMPOSITE_WKV4_BWD: &str = "rime.wkv4_bwd";
 
+// Unified cross-template Tile-Graph fusion (`TiledFusedDag`, Stage 5 + Stage 6).
+pub const COMPOSITE_TILED_FUSED: &str = "rime.tiled_fused";
+
 /// Dispatch family owning planning and compilation for a `stablehlo.composite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompositeFamily {
@@ -95,6 +98,7 @@ pub enum CompositeFamily {
     ChannelWalk,
     BitPacking,
     IndexerScores,
+    TiledFused,
 }
 
 impl CompositeFamily {
@@ -110,6 +114,7 @@ impl CompositeFamily {
             Self::ChannelWalk => "channel_walk",
             Self::BitPacking => "bit_packing",
             Self::IndexerScores => "indexer_scores",
+            Self::TiledFused => "tiled_fused",
         }
     }
 }
@@ -1010,6 +1015,12 @@ const INDEXER_SCORES_ATTRS: &[AttrSpec] = &[
     opt_bool("has_live", false),
     opt_bool("has_offset", false),
     opt_u32("total_keys", 0),
+    opt_bool("uses_pdl", false),
+];
+
+const TILED_FUSED_ATTRS: &[AttrSpec] = &[
+    req_str("dag_hex", &[]),
+    opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
 
@@ -1984,6 +1995,14 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("offset", "has_offset"),
         ],
         results: &[req_slot("scores")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_TILED_FUSED,
+        family: CompositeFamily::TiledFused,
+        version: COMPOSITE_VERSION,
+        attrs: TILED_FUSED_ATTRS,
+        operands: &[req_slot("inputs"), opt_slot("extra_inputs", "dag.inputs.len() > 1")],
+        results: &[req_slot("outputs"), opt_slot("extra_outputs", "dag.outputs.len() > 1")],
     },
 ];
 

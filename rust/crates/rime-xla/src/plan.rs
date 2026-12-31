@@ -215,6 +215,9 @@ fn dispatch_plan_uncached(
         CompositeFamily::IndexerScores => {
             crate::stage4_indexer::plan_stage4_indexer_composite_detailed(req, results_optional)
         }
+        CompositeFamily::TiledFused => {
+            crate::stage4_tiled_fused::plan_stage4_tiled_fused_detailed(req, results_optional)
+        }
     }
 }
 

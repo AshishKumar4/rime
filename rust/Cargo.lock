@@ -565,6 +565,7 @@ dependencies = [
  "rime-facts",
  "rime-highs",
  "rime-ptx",
+ "rime-schedule",
 ]
 
 [[package]]
@@ -696,6 +697,7 @@ dependencies = [
  "rime-fusion",
  "rime-highs",
  "rime-ptx",
+ "rime-schedule",
  "syn 2.0.119",
  "thiserror",
 ]
