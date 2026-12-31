@@ -1770,6 +1770,7 @@ ptxas: &Path, version: Version) -> Report {
                     ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
                     ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, 0, 384),
                     ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, 0, 384),
+                    ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, false, 0, 384),
                 ] {
                     let lbl = format!("attn_{tag}_sm100a");
                     let sp = AttentionCodegenSpec {
@@ -1787,6 +1788,7 @@ ptxas: &Path, version: Version) -> Report {
                             layout: AttentionLayout::Bshd,
                             heads: 32,
                             narrow_output: dir == AttentionDirection::Forward,
+                            separate_dq: dir != AttentionDirection::Forward && pair && bq == 64,
                             output_only: dir != AttentionDirection::Forward,
                             gqa_splits,
                             ..AttentionSurface::default()

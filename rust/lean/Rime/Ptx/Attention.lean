@@ -315,7 +315,7 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : co
   16 ≤ head_dim ∧ (is_bwd = true → head_dim ≤ 256) ∧ head_dim % 16 = 0 ∧
   16 ≤ value_dim ∧ valuePart is_bwd value_dim ≤ 256 ∧ value_dim % 16 = 0 ∧
   (family = .BlackwellTcgen05Tmem →
-    (block_q = 64 ∨ block_q = 128 ∨ (block_q = 256 ∧ is_bwd = false)) ∧
+    (block_q = 64 ∨ block_q = 128 ∨ (block_q = 256 ∧ is_bwd = false) ∨ (block_q = 32 ∧ is_bwd = true)) ∧
     (is_bwd = true → block_kv = 64 ∨ block_kv = 128)) ∧
   (family ≠ .BlackwellTcgen05Tmem →
     (block_q = 64 ∨
@@ -2150,7 +2150,7 @@ private theorem warpgroups_hold_spec (is_hopper is_bwd wide narrow_d64 : Bool) (
 @[step]
 private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group_2 : Bool) :
     codegen.attention.plan.blackwell_rows_hold rows is_bwd uses_cta_group_2 ⦃ r =>
-      r = true → rows.val = 64 ∨ rows.val = 128 ∨ (rows.val = 256 ∧ is_bwd = false) ⦄ := by
+      r = true → rows.val = 64 ∨ rows.val = 128 ∨ (rows.val = 256 ∧ is_bwd = false) ∨ (rows.val = 32 ∧ is_bwd = true) ⦄ := by
   unfold codegen.attention.plan.blackwell_rows_hold
   by_cases h128 : rows = 128#u32
   · simp only [h128, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inr (Or.inl rfl)
@@ -2163,7 +2163,7 @@ private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group
         by_cases h256 : rows = 256#u32
         · simp only [h256, ↓reduceIte, WP.spec_ok]
           cases is_bwd
-          · intro _; exact Or.inr (Or.inr ⟨rfl, rfl⟩)
+          · intro _; exact Or.inr (Or.inr (Or.inl ⟨rfl, rfl⟩))
           · intro h; exact absurd h (by decide)
         · simp only [h256, ↓reduceIte, WP.spec_ok]; intro h; cases h
     · simp only [↓reduceIte]
@@ -2171,11 +2171,14 @@ private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         intro h
         rw [of_decide_eq_true h]
-        exact Or.inr (Or.inr ⟨rfl, trivial⟩)
-      · simp only [↓reduceIte, WP.spec_ok]
-        intro h
-        rw [of_decide_eq_true h]
-        exact Or.inl rfl
+        exact Or.inr (Or.inr (Or.inl ⟨rfl, trivial⟩))
+      · simp only [↓reduceIte]
+        by_cases h64 : rows = 64#u32
+        · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
+        · simp only [h64, ↓reduceIte, WP.spec_ok]
+          intro h
+          rw [of_decide_eq_true h]
+          exact Or.inr (Or.inr (Or.inr ⟨rfl, trivial⟩))
 
 theorem valueParts_pos (is_bwd : Bool) (dv : Nat) : 0 < valueParts is_bwd dv := by
   unfold valueParts
