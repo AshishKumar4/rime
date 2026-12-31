@@ -1,4 +1,5 @@
 use rime_facts::TargetSm;
+use rime_ptx::codegen::abi::compute_ptx_blake3;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -27,6 +28,12 @@ fn load(gpu: &Gpu, k: &GeneratedKernel) -> Kernel {
         .unwrap()
 }
 
+fn ptx_hex16(k: &GeneratedKernel) -> String {
+    let h = compute_ptx_blake3(&k.ptx_text);
+    assert_eq!(h, k.formal_abi.ptx_blake3);
+    h[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[test]
 fn tile128_gather_tsim_probe() {
     let (gpu, mut stream, target_sm) = device();
@@ -48,6 +55,6 @@ fn tile128_gather_tsim_probe() {
         BlockQuantizeOptions { has_gather: true, ..BlockQuantizeOptions::default() },
         facts,
     ).unwrap();
-    eprintln!("=== CASE bquant_mxfp8_bf16_gather_tr_128 sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
+    eprintln!("=== CASE bquant_mxfp8_bf16_gather_tr_128 blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
     stream.run(load(&gpu, &k).launch(&[&x, &g], &[&codes, &scales], &[]).unwrap()).unwrap();
 }

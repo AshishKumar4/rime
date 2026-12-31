@@ -1,4 +1,5 @@
 use rime_facts::TargetSm;
+use rime_ptx::codegen::abi::compute_ptx_blake3;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -29,6 +30,12 @@ fn load(gpu: &Gpu, k: &GeneratedKernel) -> Kernel {
         .unwrap()
 }
 
+fn ptx_hex16(k: &GeneratedKernel) -> String {
+    let h = compute_ptx_blake3(&k.ptx_text);
+    assert_eq!(h, k.formal_abi.ptx_blake3);
+    h[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[test]
 fn harvested_new_rows_tsim_probe() {
     let (gpu, mut stream, target_sm) = device();
@@ -47,7 +54,7 @@ fn harvested_new_rows_tsim_probe() {
         let x = gpu.zeros(&mut stream, BufferDType::Bf16, &[64, cols]).unwrap();
         let sc = gpu.zeros(&mut stream, BufferDType::F32, &[4, cols]).unwrap();
         let y = gpu.zeros(&mut stream, BufferDType::Bf16, &[64, cols]).unwrap();
-        eprintln!("=== CASE new_l2_clip_{lbl} sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
+        eprintln!("=== CASE new_l2_clip_{lbl} blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
         stream.run(load(&gpu, &k).launch(&[&x, &sc], &[&y], &[Scalar::F32(1.0), Scalar::F32(1e-6)]).unwrap()).unwrap();
     }
 
@@ -66,7 +73,7 @@ fn harvested_new_rows_tsim_probe() {
         let r = gpu.zeros(&mut stream, BufferDType::Bf16, &[4, 32, 1024]).unwrap();
         let y = gpu.zeros(&mut stream, BufferDType::Bf16, &[4, 32, 2048]).unwrap();
         let sig = gpu.zeros(&mut stream, BufferDType::F32, &[4, 32]).unwrap();
-        eprintln!("=== CASE new_pair_rms_norm_4x32x1024 sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
+        eprintln!("=== CASE new_pair_rms_norm_4x32x1024 blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
         stream.run(load(&gpu, &k).launch(&[&u, &r], &[&y, &sig], &[Scalar::F32(1e-5)]).unwrap()).unwrap();
     }
 
@@ -89,7 +96,7 @@ fn harvested_new_rows_tsim_probe() {
         let sig = gpu.zeros(&mut stream, BufferDType::F32, &[4, 32]).unwrap();
         let nw = gpu.zeros(&mut stream, BufferDType::Bf16, &[4, 1024]).unwrap();
         let y = gpu.zeros(&mut stream, BufferDType::Bf16, &[4, 32, 1024]).unwrap();
-        eprintln!("=== CASE new_cross_pass_blend_{lbl}_4x32x1024 sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
+        eprintln!("=== CASE new_cross_pass_blend_{lbl}_4x32x1024 blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
         if has_norm {
             stream.run(load(&gpu, &k).launch(&[&u, &r, &g, &sig, &nw], &[&y], &[Scalar::F32(1e-5)]).unwrap()).unwrap();
         } else {
@@ -110,11 +117,11 @@ fn harvested_new_rows_tsim_probe() {
         let vals = gpu.zeros(&mut stream, BufferDType::Bf16, &[32, 4, 1024]).unwrap();
         let q = gpu.zeros(&mut stream, BufferDType::F32, &[1, 1024]).unwrap();
         let y = gpu.zeros(&mut stream, BufferDType::Bf16, &[32, 1, 1024]).unwrap();
-        eprintln!("=== CASE new_depth_read_32x4x1024 sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
+        eprintln!("=== CASE new_depth_read_32x4x1024 blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
         stream.run(load(&gpu, &k).launch(&[&vals, &q], &[&y], &[Scalar::F32(1e-5)]).unwrap()).unwrap();
     }
 
-    // 5. rime.expert_order (T=512, E=64)
+    // 5. rime.expert_order (T=512, E=64; 4 returns: slots, sorted_ids, bounds, inverse)
     {
         let k = emit_expert_order_ptx_with_facts(
             ExpertOrderSpec { target_sm, experts: 64, slots: 512, uses_pdl: false, threads_per_block: 0 },
@@ -122,10 +129,12 @@ fn harvested_new_rows_tsim_probe() {
         ).unwrap();
         let ids_host: Vec<i32> = (0..512).map(|i| (i * 13) % 64).collect();
         let ids = gpu.from_host(&mut stream, BufferDType::S32, &[512], &ids_host).unwrap();
-        let order = gpu.zeros(&mut stream, BufferDType::S32, &[512]).unwrap();
-        let offs = gpu.zeros(&mut stream, BufferDType::S32, &[65]).unwrap();
-        eprintln!("=== CASE new_expert_order_512_e64 sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
-        stream.run(load(&gpu, &k).launch(&[&ids], &[&order, &offs], &[]).unwrap()).unwrap();
+        let slots = gpu.zeros(&mut stream, BufferDType::S32, &[512]).unwrap();
+        let sorted_ids = gpu.zeros(&mut stream, BufferDType::S32, &[512]).unwrap();
+        let bounds = gpu.zeros(&mut stream, BufferDType::S32, &[65]).unwrap();
+        let inverse = gpu.zeros(&mut stream, BufferDType::S32, &[512]).unwrap();
+        eprintln!("=== CASE new_expert_order_512_e64 blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
+        stream.run(load(&gpu, &k).launch(&[&ids], &[&slots, &sorted_ids, &bounds, &inverse], &[]).unwrap()).unwrap();
     }
 
     // 6. rime.paged_kv_write (T=64, H=4, D=128)
@@ -149,7 +158,7 @@ fn harvested_new_rows_tsim_probe() {
         let pos_h: Vec<i32> = (0..64).map(|i| i % 16).collect();
         let pos = gpu.from_host(&mut stream, BufferDType::S32, &[64], &pos_h).unwrap();
         let layer = gpu.from_host(&mut stream, BufferDType::S32, &[1], &[0i32]).unwrap();
-        eprintln!("=== CASE new_paged_kv_write_64x4x128 sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
+        eprintln!("=== CASE new_paged_kv_write_64x4x128 blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
         stream.run(load(&gpu, &k).launch(&[&kp, &vp, &kv_k, &kv_v, &tbl, &rows, &pos, &layer], &[&kp, &vp], &[]).unwrap()).unwrap();
     }
 }

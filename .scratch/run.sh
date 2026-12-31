@@ -19,28 +19,35 @@ export DEW_PTXAS="$site/nvidia/cu13/bin/ptxas"
 export LIBCLANG_PATH="$site/clang/native"
 export NCCL_PATH="$site/nvidia/nccl"
 
-cp .scratch/tsim_probe_base.rs "$RUNNER_TEMP/tsim_probe_base.rs"
-cp .scratch/tsim_probe_rows_new.rs "$RUNNER_TEMP/tsim_probe_rows_new.rs"
-cp .scratch/tsim_probe_tile128_ext.rs "$RUNNER_TEMP/tsim_probe_tile128_ext.rs"
+for f in stage4_ptx_cert.rs tsim_stage4_canon.rs tsim_probe_base.rs tsim_probe_mhc_ext.rs tsim_probe_labrec_ext.rs tsim_probe_rows_new.rs tsim_probe_tile128_ext.rs; do
+  cp ".scratch/$f" "$RUNNER_TEMP/$f"
+done
+
 . "$RUNNER_TEMP/nvgpu-extract/nvgpu-lean/env.sh"
 export NVGPU_LEAN_TIMED=rime
 export NVGPU_LEAN_VERBOSE=1
 
 git fetch origin \
   main \
+  work/rime-topk-radix-refine \
+  work/rime-21526-mhc-cuts \
+  work/rime-chunk-state-peak \
+  work/rime-lab-recurrence-harvest \
   work/rime-lab-rows-harvest \
   work/rime-lab-tile128-mxfp8
 
 run_parallel_gpus() {
   local label="$1"
-  local test_name="$2"
-  local suites="$3"
+  local manifest="$2"
+  local test_name="$3"
+  local suites="$4"
+  local extra_env="$5"
   local pids=()
   for gpu in b300 b200 h100; do
     (
       echo "---- $label ($test_name) GPU=$gpu ----"
-      env NVGPU_LEAN_GPU="$gpu" TSIM_SUITES="$suites" \
-        sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml \
+      env NVGPU_LEAN_GPU="$gpu" TSIM_SUITES="$suites" $extra_env \
+        sh tools/rust_toolchain.sh cargo test --manifest-path "$manifest" \
         --release --locked --test "$test_name" -- --nocapture \
         > ".scratch/out/${label}_${gpu}.txt" 2>&1
     ) &
@@ -57,27 +64,80 @@ run_parallel_gpus() {
   return "$fail"
 }
 
+run_stage4_cert() {
+  local label="$1"
+  local extra="$2"
+  echo "================ S4CERT $label (extra=$extra) ================"
+  cp "$RUNNER_TEMP/stage4_ptx_cert.rs" rust/crates/rime-xla/tests/stage4_ptx_cert.rs
+  local rc=0
+  STAGE4_EXTRA="$extra" sh tools/rust_toolchain.sh cargo test \
+    --manifest-path rust/crates/rime-xla/Cargo.toml --release --locked \
+    --test stage4_ptx_cert -- --nocapture \
+    > ".scratch/out/s4cert_${label}.txt" 2>&1 || rc=$?
+  rm -f rust/crates/rime-xla/tests/stage4_ptx_cert.rs
+  if [ "$rc" -ne 0 ]; then
+    tail -n 80 ".scratch/out/s4cert_${label}.txt"
+    return "$rc"
+  fi
+  grep -E "^S4CERT |FAILED|panicked" ".scratch/out/s4cert_${label}.txt" || true
+  grep "^S4CERT canon_" ".scratch/out/s4cert_${label}.txt" | sort > ".scratch/out/canon_hashes_${label}.txt"
+}
+
+run_canon_tsim() {
+  local label="$1"
+  cp "$RUNNER_TEMP/tsim_stage4_canon.rs" rust/crates/rime-pjrt-cuda/tests/tsim_stage4_canon.rs
+  sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --test tsim_stage4_canon --no-run
+  run_parallel_gpus "${label}_canon" "rust/crates/rime-pjrt-cuda/Cargo.toml" "tsim_stage4_canon" "all" ""
+  rm -f rust/crates/rime-pjrt-cuda/tests/tsim_stage4_canon.rs
+}
+
 probe_branch() {
   local label="$1"
   local ref="$2"
-  local suites="$3"
-  local extra_test="$4"
+  local s4_extra="$3"
+  local suites="$4"
+  local extra_test="$5"
+  local extra_env="$6"
+  local force_canon_tsim="$7"
 
-  echo "================ BUILD $label ($ref) ================"
+  echo "================ CHECKOUT $label ($ref @ $(git rev-parse --short "$ref")) ================"
   git checkout -f "$ref"
+  mkdir -p .scratch/out
+
+  run_stage4_cert "$label" "$s4_extra"
+
+  local run_canon="$force_canon_tsim"
+  if [ "$label" != "parent_main" ]; then
+    if diff -u ".scratch/out/canon_hashes_parent_main.txt" ".scratch/out/canon_hashes_${label}.txt" > ".scratch/out/canon_diff_${label}.txt"; then
+      echo "CANON_PTX_BLAKE3_DIFF($label vs parent_main): IDENTICAL (27/27 bit-identical PTX + regs)"
+    else
+      echo "CANON_PTX_BLAKE3_DIFF($label vs parent_main): CHANGED!"
+      cat ".scratch/out/canon_diff_${label}.txt"
+      run_canon="1"
+    fi
+  fi
+
+  if [ "$run_canon" = "1" ]; then
+    run_canon_tsim "$label"
+  fi
+
   cp "$RUNNER_TEMP/tsim_probe_base.rs" rust/crates/rime-runtime/tests/tsim_probe_base.rs
   sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --release --locked --test tsim_probe_base --no-run
-  run_parallel_gpus "$label" "tsim_probe_base" "$suites"
+  run_parallel_gpus "$label" "rust/crates/rime-runtime/Cargo.toml" "tsim_probe_base" "$suites" "$extra_env"
   rm -f rust/crates/rime-runtime/tests/tsim_probe_base.rs
 
   if [ -n "$extra_test" ]; then
     cp "$RUNNER_TEMP/${extra_test}.rs" "rust/crates/rime-runtime/tests/${extra_test}.rs"
     sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --release --locked --test "$extra_test" --no-run
-    run_parallel_gpus "${label}_ext" "$extra_test" "all"
+    run_parallel_gpus "${label}_ext" "rust/crates/rime-runtime/Cargo.toml" "$extra_test" "all" "$extra_env"
     rm -f "rust/crates/rime-runtime/tests/${extra_test}.rs"
   fi
 }
 
-probe_branch "parent_main" "origin/main" "gemm_attn,rows_base,bquant" ""
-probe_branch "rows_harvest" "origin/work/rime-lab-rows-harvest" "gemm_attn,rows_base" "tsim_probe_rows_new"
-probe_branch "tile128_mxfp8" "origin/work/rime-lab-tile128-mxfp8" "gemm_attn,bquant" "tsim_probe_tile128_ext"
+probe_branch "parent_main"   "origin/main"                        "base"         "topk,mhc,rec,rows_base,bquant" ""                      ""                 "1"
+probe_branch "topk"          "origin/work/rime-topk-radix-refine" "topk"         "topk"                          ""                      "TSIM_TOPK_1024=1" "0"
+probe_branch "mhc"           "origin/work/rime-21526-mhc-cuts"    "mhc"          "mhc"                           "tsim_probe_mhc_ext"    ""                 "1"
+probe_branch "chunk"         "origin/work/rime-chunk-state-peak"  "chunk"        "rec"                           ""                      ""                 "0"
+probe_branch "labrec"        "origin/work/rime-lab-recurrence-harvest" "labrec"  "rec"                           "tsim_probe_labrec_ext" ""                 "0"
+probe_branch "rows_harvest"  "origin/work/rime-lab-rows-harvest"  "rows_harvest" "rows_base"                     "tsim_probe_rows_new"   ""                 "0"
+probe_branch "tile128_mxfp8" "origin/work/rime-lab-tile128-mxfp8" "tile128"      "bquant"                        "tsim_probe_tile128_ext" ""                "0"
