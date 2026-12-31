@@ -23,6 +23,10 @@ use crate::codegen::rows::plan::{
     GatherRowKind, GatherRowSpec, RowLaunchPlan, RowSpecError, RouterSpec,
     validate_block_quant_spec, validate_gather_row_spec, validate_router_spec,
 };
+use crate::codegen::rows::tile128_quantize::{
+    BLOCK_QUANT_TILE128_ROW_SMEM_BYTES, BLOCK_QUANT_TILE128_SMEM_BYTES,
+    block_quantize_uses_tile128, emit_block_quantize_tile128_ptx,
+};
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
     emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
@@ -81,6 +85,9 @@ pub struct BlockQuantizeOptions<'a> {
     /// `ceil_pow2(amax * fp32(1/448))` with min exponent `0` (`raw <= 2^-127`, no `1e-4` floor),
     /// saturation at `254` (`+inf` codes as `448`), and `255` on NaN (`inverse = 0`, NaN kept).
     pub ceil_pow2_scale: bool,
+    /// Gather source rows from `x [M_src, C]` via `gather_indices: S32[M_out]` (OOB / negative
+    /// indices zero-filled) directly inside the vectorized `[128×128]` transposed MXFP8 quantizer.
+    pub has_gather: bool,
 }
 
 impl<'a> BlockQuantizeOptions<'a> {
@@ -202,6 +209,7 @@ impl<'a> BlockQuantizeOptions<'a> {
             && !self.has_slices()
             && !self.slice_planes
             && !self.per_row_46_mae
+            && !self.has_gather
     }
 
     pub const fn is_default(self) -> bool {
@@ -228,7 +236,7 @@ pub(crate) const fn block_quantize_per_row_46_legal(
 }
 
 /// Shared `BlockQuantize` entry header (`uses_pdl` wait + `p_x` + optional `p_live`).
-fn emit_bq_entry_x_and_live(body: &mut Vec<String>, banner: &str, spec: BlockQuantizeSpec) {
+pub(super) fn emit_bq_entry_x_and_live(body: &mut Vec<String>, banner: &str, spec: BlockQuantizeSpec) {
     body.push(banner.into());
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -271,7 +279,7 @@ fn emit_load_bq_prologue_lanes(
     }
 }
 
-fn finalize_bq_kernel(
+pub(super) fn finalize_bq_kernel(
     facts: NvidiaTargetFacts,
     planned: PlannedRowKernel,
     kernel_name: String,
@@ -297,7 +305,7 @@ fn finalize_bq_kernel(
 /// floor: `e = 0` for `raw <= 2^-127` (`inverse = 2^127`), `e = 1..=254` (`inverse = 2^(127 - e)`,
 /// using subnormal `2^-127` at `e = 254` so `+/-inf` saturates to `+/-448`), and `e = 255` on NaN
 /// (`inverse = 0`, keeping NaN and zeroing finite lanes).
-fn emit_mxfp8_scale_only(body: &mut Vec<String>, ceil_pow2_scale: bool) {
+pub(super) fn emit_mxfp8_scale_only(body: &mut Vec<String>, ceil_pow2_scale: bool) {
     if ceil_pow2_scale {
         body.push("setp.le.u32 %p_fin, %r_peak, 0x7f800000;".into());
         body.push("mov.b32 %f_peak, %r_peak;".into());
@@ -354,7 +362,7 @@ fn emit_bq_scale_store(
 }
 
 /// Unpacks 4 packed `.b32` BF16/F16 words (`{b_pfx}0..3`) into 8 `.f32` registers (`{f_pfx}{base..base+8}`).
-fn emit_bq_unpack_v4_to_f32(
+pub(super) fn emit_bq_unpack_v4_to_f32(
     body: &mut Vec<String>,
     dt: ReductionIoDType,
     base: usize,
@@ -375,7 +383,7 @@ fn emit_bq_unpack_v4_to_f32(
 /// with optional `rounded_to` quantization (shared by vectorized untransposed and `per_row_46_mae`).
 /// Unpacks packed `input_parts` vectors, evaluates a `BlockQuantize` prologue at lane `i`,
 /// and rounds its output into `dst` (zeroing if the prologue has no output).
-fn emit_bq_eval_prologue_lane(
+pub(super) fn emit_bq_eval_prologue_lane(
     body: &mut Vec<String>,
     spec: BlockQuantizeSpec,
     prog: &Program,
@@ -439,7 +447,7 @@ fn emit_nvfp4_default_scale(body: &mut Vec<String>) {
 
 /// Stores `count` (`4`, `8`, or `16`) `.f32` values (`{f_pfx}0..count`) to `[%rd_ptr]` in `kept_dt`
 /// using coalesced 16B `v4` (or 8B `v2` for 4× 16-bit) vector stores.
-fn emit_bq_store_kept_vec(
+pub(super) fn emit_bq_store_kept_vec(
     body: &mut Vec<String>,
     kept_dt: ReductionIoDType,
     f_pfx: &str,
@@ -631,9 +639,32 @@ fn validate_block_quant_with_options(
     if group_blocks == 4 && (threads < 128 || !threads.is_multiple_of(128)) {
         return Err(RowSpecError::InvalidThreadsPerBlock);
     }
-    let tiled_tr = block_quantize_uses_tiled_transpose(spec, opts, threads);
+    let tile128 = block_quantize_uses_tile128(spec, opts, threads, facts);
+    if opts.has_gather
+        && (!tile128
+            || !spec.transpose
+            || spec.dual_orientation
+            || spec.batched
+            || spec.has_live
+            || spec.dynamic_tensor_scale
+            || spec.fused_gated_swiglu
+            || opts.prologue.is_some()
+            || opts.input_parts > 1
+            || opts.keeps_activation(spec)
+            || opts.per_row_46_mae
+            || opts.has_slices())
+    {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    let tiled_tr = !tile128 && block_quantize_uses_tiled_transpose(spec, opts, threads);
     let smem_bytes = if opts.per_row_46_mae {
         opts.per_row_46_smem_bytes(threads, facts)
+    } else if tile128 {
+        if !spec.transpose && !spec.dual_orientation {
+            BLOCK_QUANT_TILE128_ROW_SMEM_BYTES
+        } else {
+            BLOCK_QUANT_TILE128_SMEM_BYTES
+        }
     } else if tiled_tr {
         BLOCK_QUANT_DUAL_SMEM_BYTES
     } else if group_blocks > 1 {
@@ -691,7 +722,9 @@ fn plan_block_quantize_single_inner(
         DimConstraint::EqArgDim { arg: 0, dim: col_dim }
     };
 
-    let (x_dim0, x_dim1) = if spec.transpose {
+    let (x_dim0, x_dim1) = if opts.has_gather {
+        (d_any, DimConstraint::MultipleOf(128))
+    } else if spec.transpose {
         let m0 = if spec.tiled_scales {
             DimConstraint::MultipleOf(tiled_along_unit)
         } else {
@@ -725,6 +758,18 @@ fn plan_block_quantize_single_inner(
     }];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
     let mut scalar_rules = vec![ScalarParamRule::Any];
+
+    if opts.has_gather {
+        params.push(PtxParam { name: "p_gather".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: s32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::MultipleOf(128), d_any, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
 
     if spec.has_live {
         params.push(PtxParam { name: "p_live".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -786,7 +831,9 @@ fn plan_block_quantize_single_inner(
                 plain_dim(dim, div)
             }
         };
-        let (code_across, code_along) = if opts.slice_planes {
+        let (code_across, code_along) = if opts.has_gather {
+            (eq_c, DimConstraint::EqArgDim { arg: 1, dim: 0 })
+        } else if opts.slice_planes {
             if spec.transpose {
                 (scaled_dim(col_dim, parts_u16), plain_dim(row_dim, pack as u16))
             } else {
@@ -809,7 +856,20 @@ fn plan_block_quantize_single_inner(
         };
         let e8m0_u8_mask = dtype_bit(BufferDType::F8E8M0Fnu) | u8_mask;
         let scale_mask = if is_fp4 { f8_mask | u8_mask } else { e8m0_u8_mask };
-        let scale_spec = if spec.tiled_scales {
+        let scale_spec = if opts.has_gather {
+            FormalBufferSpec {
+                dtype_mask: scale_mask,
+                rank: Some(4),
+                dims: [
+                    DimConstraint::DivArgDim { arg: 0, dim: 1, div: 128 },
+                    DimConstraint::DivArgDim { arg: 1, dim: 0, div: 128 },
+                    DimConstraint::Fixed(32),
+                    DimConstraint::Fixed(16),
+                    DimConstraint::AnyPos,
+                ],
+                same_dtype_as_arg: None,
+            }
+        } else if spec.tiled_scales {
             let (sa_dim, sa_div, sb_dim, sb_div) = if spec.transpose {
                 (col_dim, (parts * 128) as u16, row_dim, (4 * block_sz) as u16)
             } else {
@@ -893,13 +953,22 @@ fn plan_block_quantize_single_inner(
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
     scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
+        if opts.has_gather {
+            ScalarParamRule::EqArgDim { arg: 1, dim: 0 }
+        } else {
+            ScalarParamRule::EqArgDim { arg: 0, dim: row_dim }
+        },
         if parts > 1 {
             ScalarParamRule::EqArgDiv { arg: 0, dim: col_dim, div: parts }
         } else {
             ScalarParamRule::EqArgDim { arg: 0, dim: col_dim }
         },
     ]);
+    if opts.has_gather {
+        params.push(PtxParam { name: "p_m_src".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        param_roles.push(FormalParamRole::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    }
     if is_fp4 && !spec.dynamic_tensor_scale && !opts.per_row_46_mae {
         params.push(PtxParam { name: "p_tensor_scale".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
         param_roles.push(FormalParamRole::ScalarF32);
@@ -907,9 +976,22 @@ fn plan_block_quantize_single_inner(
     }
     check_param_budget(params.len())?;
 
-    let tiled_tr = block_quantize_uses_tiled_transpose(spec, opts, threads);
+    let tile128 = block_quantize_uses_tile128(spec, opts, threads, facts);
+    let tiled_tr = !tile128 && block_quantize_uses_tiled_transpose(spec, opts, threads);
     let (grid0, grid1) = if opts.per_row_46_mae {
         (GridDimRule::EqArgDim { arg: 0, dim: row_dim }, GridDimRule::Fixed(1))
+    } else if tile128 {
+        let (r_arg, r_dim) = if opts.has_gather { (1u8, 0u8) } else { (0u8, row_dim) };
+        (
+            GridDimRule::CeilDivArgDim { arg: 0, dim: col_dim, div: parts * 128, mul: 1 },
+            GridDimRule::CeilDivArgDimClamped {
+                arg: r_arg,
+                dim: r_dim,
+                div: 128,
+                mul: 1,
+                max: 65_535,
+            },
+        )
     } else if tiled_tr {
         (
             GridDimRule::CeilDivArgDim { arg: 0, dim: col_dim, div: parts * 32, mul: 1 },
@@ -951,14 +1033,25 @@ fn plan_block_quantize_single_inner(
         param_roles, scalar_rules, arg_specs, ret_specs,
         threads_per_block: threads, grid_rules: [grid0, grid1, grid2], smem_bytes,
     });
-    let min_cta = if smem_bytes <= facts.max_smem_bytes / 2
-        && threads <= 512
-        && !(opts.per_row_46_mae && threads >= 512)
-        && threads * 2 <= facts.resident_threads
-    {
-        2
+    let tile128_row_plain = tile128
+        && !spec.transpose
+        && !spec.dual_orientation
+        && opts.prologue.is_none()
+        && !spec.fused_gated_swiglu;
+    let min_cta = if tile128_row_plain {
+        crate::codegen::rows::primitives::row_target_min_cta_per_sm(threads, smem_bytes, 40, 1, facts)
+            .clamp(1, 4)
     } else {
-        1
+        let cap2 = crate::codegen::rows::plan::cta_smem_cap(facts, 2).is_some_and(|c| smem_bytes <= c);
+        if cap2
+            && threads <= 512
+            && !(opts.per_row_46_mae && threads >= 512)
+            && threads * 2 <= facts.resident_threads
+        {
+            2
+        } else {
+            1
+        }
     };
     let legalize_dt = row_legalize_dtype(
         spec.io_dtype,
@@ -1078,6 +1171,13 @@ fn plan_block_quantize_dual_inner(
         ScalarParamRule::EqArgDim { arg: 0, dim: col_dim },
     ]);
 
+    let tile128 = block_quantize_uses_tile128(spec, BlockQuantizeOptions::default(), threads, facts);
+    let tile_dim = if tile128 { 128 } else { 32 };
+    let smem_bytes = if tile128 {
+        BLOCK_QUANT_TILE128_SMEM_BYTES
+    } else {
+        BLOCK_QUANT_DUAL_SMEM_BYTES
+    };
     let grid2 = if spec.batched {
         GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 65_535 }
     } else {
@@ -1087,13 +1187,13 @@ fn plan_block_quantize_dual_inner(
         param_roles, scalar_rules, arg_specs, ret_specs,
         threads_per_block: threads,
         grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 32, mul: 1 },
-            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 32, mul: 1, max: 65_535 },
+            GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: tile_dim, mul: 1 },
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: tile_dim, mul: 1, max: 65_535 },
             grid2,
         ],
-        smem_bytes: BLOCK_QUANT_DUAL_SMEM_BYTES,
+        smem_bytes,
     });
-    let fits_two = BLOCK_QUANT_DUAL_SMEM_BYTES <= facts.max_smem_bytes / 2
+    let fits_two = crate::codegen::rows::plan::cta_smem_cap(facts, 2).is_some_and(|c| smem_bytes <= c)
         && threads <= 512
         && threads * 2 <= facts.resident_threads;
     plan_row_kernel(
@@ -1146,11 +1246,18 @@ pub fn emit_block_quantize_ptx_with_options(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let (threads, smem_bytes) = validate_block_quant_with_options(spec, opts, facts)?;
+    let tile128 = block_quantize_uses_tile128(spec, opts, threads, facts);
     if spec.dual_orientation {
         let planned = plan_block_quantize_dual_inner(spec, facts, threads)?;
+        if tile128 {
+            return emit_block_quantize_tile128_ptx(spec, opts, facts, threads, planned);
+        }
         return emit_block_quantize_dual_ptx(spec, opts.ceil_pow2_scale, facts, planned);
     }
     let planned = plan_block_quantize_single_inner(spec, opts, facts, threads, smem_bytes)?;
+    if tile128 {
+        return emit_block_quantize_tile128_ptx(spec, opts, facts, threads, planned);
+    }
     if opts.per_row_46_mae {
         return emit_block_quantize_per_row_46_ptx(spec, opts, facts, threads, planned);
     }

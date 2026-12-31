@@ -336,6 +336,7 @@ pub struct BlockQuantizePlanOpts {
     pub per_row_46_mae: bool,
     pub row_width_hint: u32,
     pub ceil_pow2_scale: bool,
+    pub has_gather: bool,
 }
 
 impl Default for BlockQuantizePlanOpts {
@@ -351,6 +352,7 @@ impl Default for BlockQuantizePlanOpts {
             per_row_46_mae: false,
             row_width_hint: 0,
             ceil_pow2_scale: false,
+            has_gather: false,
         }
     }
 }
@@ -671,7 +673,9 @@ impl Stage4RowsPlan {
                 ))
             }
             Self::BlockQuantize { spec, opts, .. } => {
-                let (batch, rows, raw_cols) = if spec.batched {
+                let (batch, rows, raw_cols) = if opts.has_gather {
+                    (1, dim_u32(operands.get(1), 0)?, *op0?.dims.get(1)?)
+                } else if spec.batched {
                     (dim_u32(op0, 0)?, dim_u32(op0, 1)?, *op0?.dims.get(2)?)
                 } else {
                     (1, dim_u32(op0, 0)?, *op0?.dims.get(1)?)
@@ -690,7 +694,8 @@ impl Stage4RowsPlan {
                         scale_group_blocks: opts.scale_group_blocks,
                         prologue: block_quantize_price_opts(opts.prologue.as_ref(), rows, cols)
                             .with_batch_and_slices(batch, &opts.slices)
-                            .with_per_row_46(opts.per_row_46_mae, opts.row_width_hint),
+                            .with_per_row_46(opts.per_row_46_mae, opts.row_width_hint)
+                            .with_gather(opts.has_gather),
                     },
                     rows,
                     cols,
@@ -927,6 +932,7 @@ impl Stage4RowsPlan {
                     per_row_46_mae: opts.per_row_46_mae,
                     row_width_hint: opts.row_width_hint,
                     ceil_pow2_scale: opts.ceil_pow2_scale,
+                    has_gather: opts.has_gather,
                 },
             ),
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
@@ -1037,6 +1043,14 @@ impl Stage4RowsPlan {
                 }
                 if opts.slice_planes && (opts.slices.is_empty() || opts.slices.as_slice() == [0]) {
                     return Err("BlockQuantize slice_planes requires non-empty slices".into());
+                }
+                if opts.has_gather
+                    && (!matches!(spec.format, BlockQuantFormat::MxFp8)
+                        || opts.slice_planes
+                        || !(opts.slices.is_empty() || opts.slices.as_slice() == [0])
+                        || opts.per_row_46_mae)
+                {
+                    return Err("BlockQuantize has_gather requires mxfp8 format".into());
                 }
             }
             Self::Router { spec, opts } => {
@@ -1379,7 +1393,7 @@ impl Stage4RowsPlan {
                 let BlockQuantizePlanOpts {
                     prologue, input_parts, decoded_dtype, kept_dtype,
                     scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
-                    ceil_pow2_scale,
+                    ceil_pow2_scale, has_gather,
                 } = opts;
                 out.push(TAG_BLOCK_QUANTIZE);
                 write_wire(&mut out, &spec.io_dtype)?;
@@ -1393,6 +1407,16 @@ impl Stage4RowsPlan {
                 if *slice_planes && !has_slices {
                     return Err(XlaError::Wire(
                         "BlockQuantize slice_planes requires non-empty slices".into(),
+                    ));
+                }
+                if *has_gather
+                    && (!matches!(spec.format, BlockQuantFormat::MxFp8)
+                        || *slice_planes
+                        || has_slices
+                        || *per_row_46_mae)
+                {
+                    return Err(XlaError::Wire(
+                        "BlockQuantize has_gather requires mxfp8 format".into(),
                     ));
                 }
                 if *per_row_46_mae && (*slice_planes || has_slices) {
@@ -1425,7 +1449,7 @@ impl Stage4RowsPlan {
                     spec.dynamic_tensor_scale,
                     has_bq_opts,
                     has_slices,
-                    *slice_planes,
+                    *slice_planes || *has_gather,
                 ]);
                 let has_ext = ext_flags != 0 || spec.rounded_to.is_some();
                 out.push(pack_flags_u8(&[
@@ -1999,7 +2023,7 @@ impl Stage4RowsPlan {
                 } else {
                     None
                 };
-                let (ext_flags, rounded_to, prologue, input_parts, decoded_dtype, kept_dtype, scale_group_blocks, slices, slice_planes) =
+                let (ext_flags, rounded_to, prologue, input_parts, decoded_dtype, kept_dtype, scale_group_blocks, slices, slice_planes, has_gather) =
                     if (flags & (1 << 6)) != 0 {
                         let ef = cur.read_flags_u8(8, "BlockQuantize ext_flags")?;
                         let rt: Option<ReductionIoDType> = cur.read_wire()?;
@@ -2050,15 +2074,17 @@ impl Stage4RowsPlan {
                         } else {
                             Vec::new()
                         };
-                        let slice_planes = (ef & (1 << 7)) != 0;
-                        if slice_planes && slices.is_empty() {
+                        let ef7 = (ef & (1 << 7)) != 0;
+                        let slice_planes = ef7 && !slices.is_empty();
+                        let has_gather = ef7 && slices.is_empty();
+                        if has_gather && !matches!(format, BlockQuantFormat::MxFp8) {
                             return Err(XlaError::Wire(
-                                "non-canonical BlockQuantize slice_planes without slices".into(),
+                                "non-canonical BlockQuantize has_gather requires mxfp8 format".into(),
                             ));
                         }
-                        (ef, rt, prog, ip, dec_dt, kept_dt, sgb, slices, slice_planes)
+                        (ef, rt, prog, ip, dec_dt, kept_dt, sgb, slices, slice_planes, has_gather)
                     } else {
-                        (0u8, None, None, 1u32, None, None, 1u32, Vec::new(), false)
+                        (0u8, None, None, 1u32, None, None, 1u32, Vec::new(), false, false)
                     };
                 let dynamic_tensor_scale = (ext_flags & (1 << 4)) != 0;
                 let fmt_flag = (flags & (1 << 7)) != 0;
@@ -2110,7 +2136,7 @@ impl Stage4RowsPlan {
                     opts: BlockQuantizePlanOpts {
                         prologue, input_parts, decoded_dtype, kept_dtype,
                         scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
-                        ceil_pow2_scale,
+                        ceil_pow2_scale, has_gather,
                     },
                 }
             }
@@ -3243,6 +3269,7 @@ fn build_rows_plan(
                 }
             };
             let slice_planes = attrs.take_bool("slice_planes", false)?;
+            let has_gather = attrs.take_bool("has_gather", false)?;
             let row_width_hint = if per_row_46_mae {
                 let parts_u64 = u64::from(input_parts.max(1));
                 req.operands
@@ -3277,7 +3304,7 @@ fn build_rows_plan(
                 opts: BlockQuantizePlanOpts {
                     prologue, input_parts, decoded_dtype, kept_dtype,
                     scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
-                    ceil_pow2_scale,
+                    ceil_pow2_scale, has_gather,
                 },
             }
         }

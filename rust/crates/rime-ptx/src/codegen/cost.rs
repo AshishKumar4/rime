@@ -80,6 +80,10 @@ use crate::codegen::rows::quantize::{
     block_quantize_uses_tiled_transpose_params, router_uses_cta_histogram, router_warp_grouped,
     router_warp_grouped_eligible, validate_router_plan_with_options,
 };
+use crate::codegen::rows::tile128_quantize::{
+    BLOCK_QUANT_TILE128_ROW_SMEM_BYTES, BLOCK_QUANT_TILE128_SMEM_BYTES,
+    block_quantize_uses_tile128_params,
+};
 use crate::codegen::rows::row_map::{
     RowMapPriceOpts, RowMapSpec, row_map_smem_bytes, row_map_vec_width_and_regs,
 };
@@ -1337,6 +1341,9 @@ pub fn row_norm_price_opts(ops: RowNormOperands<'_>, rows: u32, cols: u32) -> Ro
 /// derived from the hook `Program` via [`block_quantize_price_opts`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BlockQuantizePriceOpts {
+    pub has_prologue: bool,
+    pub has_prologue_sides: bool,
+    pub prologue_out_tag: u8,
     pub prologue_side_bytes: u64,
     pub prologue_fp_ops: u32,
     pub prologue_special_ops: u32,
@@ -1352,6 +1359,8 @@ pub struct BlockQuantizePriceOpts {
     pub per_row_46_mae: bool,
     /// Static column hint for `per_row_46_mae` single-pass SMEM row caching (`0` = two-pass).
     pub row_width_hint: u32,
+    /// Indexed `[128×128]` transposed MXFP8 row gather via `gather_indices: S32[M_out]`.
+    pub has_gather: bool,
 }
 
 impl BlockQuantizePriceOpts {
@@ -1367,6 +1376,11 @@ impl BlockQuantizePriceOpts {
     pub const fn with_per_row_46(mut self, per_row_46_mae: bool, row_width_hint: u32) -> Self {
         self.per_row_46_mae = per_row_46_mae;
         self.row_width_hint = row_width_hint;
+        self
+    }
+
+    pub const fn with_gather(mut self, has_gather: bool) -> Self {
+        self.has_gather = has_gather;
         self
     }
 }
@@ -1481,7 +1495,16 @@ pub fn block_quantize_price_opts(
             .first()
             .is_some_and(|out| out.dtype.bytes() < 4),
     );
+    let prologue_out_tag = match prog.outputs().first().map(|o| o.dtype) {
+        Some(crate::codegen::hooks::Dtype::F16) => 1,
+        Some(crate::codegen::hooks::Dtype::Bf16) => 2,
+        Some(crate::codegen::hooks::Dtype::F32) => 3,
+        _ => 0,
+    };
     let mut opts = BlockQuantizePriceOpts {
+        has_prologue: true,
+        has_prologue_sides: !prog.sides().is_empty(),
+        prologue_out_tag,
         prologue_side_bytes: side_bytes,
         prologue_convs: narrow_sides.saturating_add(final_round),
         ..BlockQuantizePriceOpts::default()
@@ -9418,16 +9441,57 @@ fn row_launch_work(
             let device_bytes = parts * total_elems * elem
                 + out_bytes
                 + kept_bytes
-                + prologue.prologue_side_bytes as f64;
+                + prologue.prologue_side_bytes as f64
+                + if prologue.has_gather { r * 4.0 } else { 0.0 };
             let l2_bytes = device_bytes
                 + (read_passes - 1.0)
                     * (parts * total_elems * elem + prologue.prologue_side_bytes as f64);
-            let tiled_tr = block_quantize_uses_tiled_transpose_params(
-                spec,
-                group_blocks,
-                decoded_dtype.is_some(),
-                threads,
-            );
+            let prologue_matches_io = !prologue.has_prologue
+                || matches!(
+                    (spec.io_dtype, prologue.prologue_out_tag),
+                    (ReductionIoDType::F16, 1) | (ReductionIoDType::Bf16, 2)
+                );
+            let eff_parts = if spec.fused_gated_swiglu { 2 } else { input_parts.max(1) };
+            let tile128 = !per_row_46
+                && !has_slices
+                && block_quantize_uses_tile128_params(
+                    spec,
+                    group_blocks,
+                    eff_parts,
+                    prologue.has_prologue,
+                    prologue.has_prologue_sides,
+                    prologue_matches_io,
+                    decoded_dtype.is_some(),
+                    spec.keep_activation || kept_dtype.is_some(),
+                    threads,
+                    facts.max_smem_bytes,
+                );
+            if prologue.has_gather
+                && (!tile128
+                    || !spec.transpose
+                    || spec.dual_orientation
+                    || spec.batched
+                    || spec.has_live
+                    || spec.dynamic_tensor_scale
+                    || spec.fused_gated_swiglu
+                    || prologue.has_prologue
+                    || input_parts > 1
+                    || spec.keep_activation
+                    || kept_dtype.is_some()
+                    || per_row_46
+                    || has_slices)
+            {
+                return Err(RowSpecError::InvalidBlockQuantConfig);
+            }
+            let tile128_row = tile128 && !spec.transpose && !spec.dual_orientation;
+            let tiled_tr = !per_row_46
+                && !tile128
+                && block_quantize_uses_tiled_transpose_params(
+                    spec,
+                    group_blocks,
+                    decoded_dtype.is_some(),
+                    threads,
+                );
             let vec_elems = block_quantize_untransposed_vec_elems_params(
                 spec,
                 group_blocks,
@@ -9441,6 +9505,23 @@ fn row_launch_work(
                 let traf =
                     if pr_cached { elems * 8.0 } else { 0.0 } + r * f64::from(threads / 32) * 8.0;
                 (i64::from(rows), sh, traf)
+            } else if tile128_row {
+                let tr = i64::from(rows.div_ceil(128));
+                let tc = i64::from(cols.div_ceil(128));
+                let tiles = f64::from(batch) * (tr as f64) * (tc as f64);
+                let programs = grid_b * tc * tr.min(65_535);
+                (programs, BLOCK_QUANT_TILE128_ROW_SMEM_BYTES, tiles * 1024.0)
+            } else if tile128 {
+                let tr = i64::from(rows.div_ceil(128));
+                let tc = i64::from(cols.div_ceil(128));
+                let tiles = f64::from(batch) * (tr as f64) * (tc as f64);
+                let programs = if spec.dual_orientation {
+                    grid_b * tr * tc.min(65_535)
+                } else {
+                    grid_b * tc * tr.min(65_535)
+                };
+                let scale_traf = if spec.dual_orientation { 2048.0 } else { 1024.0 };
+                (programs, BLOCK_QUANT_TILE128_SMEM_BYTES, tiles * (65_536.0 + scale_traf))
             } else if spec.dual_orientation || tiled_tr {
                 let tr = i64::from(rows.div_ceil(32));
                 let tc = i64::from(cols.div_ceil(32));
@@ -9480,6 +9561,8 @@ fn row_launch_work(
                 let w0_steps = if warps > 1 { warps.next_power_of_two().trailing_zeros() } else { 0 };
                 let row_red = warp_reduce_shuffles(r, threads, 1.0) + r * 32.0 * f64::from(w0_steps);
                 if pr_reg { row_red } else { row_red + total_elems * 14.0 }
+            } else if tile128 {
+                total_elems * (2.0 / 8.0) * work_copies
             } else if vec_elems > 1 {
                 let lanes_per_blk = (block_sz as u32) / vec_elems;
                 let steps = lanes_per_blk.trailing_zeros();
@@ -9510,7 +9593,9 @@ fn row_launch_work(
             };
             // Every `per_row_46_mae` PTX kernel compiles both `L_FAST` and `L_P1`/`L_P2` in one
             // `.entry`, so both runtime branches share one static register allocation (`64`).
-            let live_regs = if spec.dual_orientation || tiled_tr || per_row_46 {
+            let live_regs = if tile128_row {
+                if prologue.has_prologue || spec.fused_gated_swiglu { 56 } else { 40 }
+            } else if tile128 || spec.dual_orientation || tiled_tr || per_row_46 {
                 64
             } else if vec_elems > 1 {
                 48
@@ -9907,6 +9992,10 @@ fn row_candidate_warps(
     };
     match spec {
         RowPriceSpec::Sinkhorn(_) => (1..=max_warps).collect(),
+        RowPriceSpec::BlockQuantize { spec: bq, prologue, .. } if prologue.has_gather => {
+            let _ = bq;
+            [4u32, 8].into_iter().filter(|&w| w <= max_warps).collect()
+        }
         RowPriceSpec::BlockQuantize { spec: bq, .. } if bq.dual_orientation => vec![4],
         RowPriceSpec::BlockQuantize { scale_group_blocks: 4, .. } => [4u32, 8, 16, 32]
             .into_iter()
@@ -11519,7 +11608,11 @@ mod tests {
         // `RowSums` keep full column-level warp candidates and honest register estimates.
         {
             use crate::codegen::hooks::{Builder, Index};
-            use crate::codegen::rows::row_map::{RowMapOut, row_map_price_opts};
+            use crate::codegen::rows::tile128_quantize::{
+    BLOCK_QUANT_TILE128_ROW_SMEM_BYTES, BLOCK_QUANT_TILE128_SMEM_BYTES,
+    block_quantize_uses_tile128_params,
+};
+use crate::codegen::rows::row_map::{RowMapOut, row_map_price_opts};
             let mut b = Builder::new(0);
             let s0 = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
             let s1 = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();

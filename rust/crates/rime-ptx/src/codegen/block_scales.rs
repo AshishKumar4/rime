@@ -15,8 +15,42 @@ pub const BLOCKS: u32 = 4;
 pub const LINES: u32 = 32;
 /// Bytes a line holds: a scale byte for each block of each of its rows.
 pub const LINE_BYTES: u32 = ROWS / LINES * BLOCKS;
+/// Total bytes per `[ROWS, BLOCKS]` Blackwell scale tile (`32 * 16 = 512` B).
+pub const TILE_BYTES: u32 = LINES * LINE_BYTES;
 /// Permutation from `[row_tiles, rows / lines, lines, block_tiles, blocks]` to `[row_tiles, block_tiles, lines, rows / lines, blocks]`.
 pub const TILE_PERMUTATION: [u32; 5] = [0, 3, 2, 1, 4];
+
+/// Emits the byte offset inside one `[ROWS, BLOCKS]` (`512` B) Blackwell scale tile for local
+/// `(local_row ∈ 0..128, local_block ∈ 0..4)` into `dst` (using `scratch`).
+pub fn emit_in_tile_place(
+    body: &mut Vec<String>,
+    dst: &str,
+    (local_row, local_block): (&str, &str),
+    scratch: &str,
+) {
+    body.push(format!("and.b32 {dst}, {local_row}, {};", LINES - 1));
+    body.push(format!("shl.b32 {dst}, {dst}, {};", LINE_BYTES.trailing_zeros()));
+    body.push(format!("shr.u32 {scratch}, {local_row}, {};", LINES.trailing_zeros()));
+    body.push(format!("and.b32 {scratch}, {scratch}, {};", ROWS / LINES - 1));
+    body.push(format!("shl.b32 {scratch}, {scratch}, {};", BLOCKS.trailing_zeros()));
+    body.push(format!("or.b32 {dst}, {dst}, {scratch};"));
+    body.push(format!("and.b32 {scratch}, {local_block}, {};", BLOCKS - 1));
+    body.push(format!("or.b32 {dst}, {dst}, {scratch};"));
+}
+
+/// Emits the 64-bit byte base offset of tiled Blackwell scale panel `(tile_row, tile_block)`
+/// given `ntiles_block` panels per band into `dst` (using `tmp`).
+pub fn emit_tile_base(
+    body: &mut Vec<String>,
+    dst: &str,
+    (tile_row, tile_block, ntiles_block): (&str, &str, &str),
+    tmp: &str,
+) {
+    body.push(format!("mul.wide.u32 {dst}, {tile_row}, {ntiles_block};"));
+    body.push(format!("cvt.u64.u32 {tmp}, {tile_block};"));
+    body.push(format!("add.u64 {dst}, {dst}, {tmp};"));
+    body.push(format!("shl.b64 {dst}, {dst}, {};", TILE_BYTES.trailing_zeros()));
+}
 
 /// The tiled shape of `rows` rows of `blocks` scales each: tiles down, tiles across, lines, bytes a line.
 pub const fn shape(rows: u64, blocks: u64) -> [u64; 4] {

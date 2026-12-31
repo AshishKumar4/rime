@@ -25,6 +25,7 @@ pub mod primitives;
 pub mod quantize;
 pub mod row_map;
 pub mod scan;
+pub(crate) mod tile128_quantize;
 
 pub use chain::{
     RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, parse_row_chain_ops,
@@ -88,6 +89,7 @@ pub use scan::{
     emit_top_k_mask_ptx, emit_top_k_mask_ptx_with_facts, plan_chunked_prefix_scan_with_facts,
     plan_chunked_prefix_scan_with_mode, plan_top_k_mask_with_facts, validate_scan_mode,
 };
+pub use tile128_quantize::BLOCK_QUANT_TILE128_SMEM_BYTES;
 
 #[cfg(test)]
 mod tests {
@@ -11545,6 +11547,163 @@ mod tests {
             .enumerate()
         {
             assert!((a - b).abs() <= 1e-4, "streaming vs single-reg dw[{i}] {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn tile128_mxfp8_quantizer_matches_reference_across_row_transpose_dual_gather_and_unaligned() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let (rows, cols) = (128usize, 128usize);
+        let x: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 13 + 7) % 97) as f32 - 48.0) * 0.125)
+            .collect();
+        let x_q = read_bf16s(&bf16_bytes(&x));
+
+        let ref_mxfp8_block = |vals: &[f32]| -> (u8, Vec<u8>) {
+            let amax = vals.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let biased = (amax.to_bits() >> 23) & 0xff;
+            let stored = if biased > 8 { (biased - 8).min(254) as u8 } else { 0u8 };
+            let inv = if stored == 254 {
+                f32::from_bits(0x0040_0000)
+            } else {
+                f32::from_bits((254 - u32::from(stored)) << 23)
+            };
+            let codes = vals.iter().map(|&v| f32_to_e4m3fn_satfinite(v * inv)).collect();
+            (stored, codes)
+        };
+
+        // 1. Row-only `[128×128]` tiled MXFP8 (aligned + 2B misaligned fallback).
+        let row_spec = BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: true,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        };
+        let row_k = emit_block_quantize_ptx_with_facts(row_spec, facts).unwrap();
+        assert_eq!(row_k.smem_bytes, 512);
+        for shift in [0usize, 2usize] {
+            let mut raw_x = vec![0u8; shift];
+            raw_x.extend_from_slice(&bf16_bytes(&x));
+            let res = run_ptx_grid(
+                &row_k.ptx_text,
+                [1, 1],
+                128,
+                row_k.smem_bytes,
+                &[
+                    ("p_x", if shift > 0 { ParamVal::BufFrom(0, shift) } else { ParamVal::Buf(0) }),
+                    ("p_codes", ParamVal::Buf(1)),
+                    ("p_scales", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![raw_x, vec![0u8; rows * cols], vec![0u8; 512]],
+            );
+            for r in 0..rows {
+                for b in 0..4usize {
+                    let (exp_s, exp_c) = ref_mxfp8_block(&x_q[r * cols + b * 32..r * cols + (b + 1) * 32]);
+                    let s_off = crate::codegen::block_scales::place(r as u64, b as u64, 4) as usize;
+                    assert_eq!(res.buffers[2][s_off], exp_s, "row scale shift={shift} r={r} b={b}");
+                    assert_eq!(&res.buffers[1][r * cols + b * 32..r * cols + (b + 1) * 32], &exp_c[..]);
+                }
+            }
+        }
+
+        // 2. Dual-orientation `[128×128]` tiled MXFP8 (interleaved Phase-2 even/odd peak reductions).
+        let dual_spec = BlockQuantizeSpec {
+            dual_orientation: true,
+            tiled_scales_col: true,
+            ..row_spec
+        };
+        let dual_k = emit_block_quantize_ptx_with_facts(dual_spec, facts).unwrap();
+        assert_eq!(dual_k.smem_bytes, BLOCK_QUANT_TILE128_SMEM_BYTES);
+        let dres = run_ptx_grid(
+            &dual_k.ptx_text,
+            [1, 1],
+            128,
+            dual_k.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_codes_r", ParamVal::Buf(1)),
+                ("p_scales_r", ParamVal::Buf(2)),
+                ("p_codes_c", ParamVal::Buf(3)),
+                ("p_scales_c", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![bf16_bytes(&x), vec![0u8; rows * cols], vec![0u8; 512], vec![0u8; rows * cols], vec![0u8; 512]],
+        );
+        for c in 0..cols {
+            for b in 0..4usize {
+                let col_blk: Vec<f32> = (0..32).map(|k| x_q[(b * 32 + k) * cols + c]).collect();
+                let (exp_s, exp_c) = ref_mxfp8_block(&col_blk);
+                let s_off = crate::codegen::block_scales::place(c as u64, b as u64, 4) as usize;
+                assert_eq!(dres.buffers[4][s_off], exp_s, "dual col scale c={c} b={b}");
+                assert_eq!(&dres.buffers[3][c * rows + b * 32..c * rows + (b + 1) * 32], &exp_c[..]);
+            }
+        }
+
+        // 3. Gathered transposed `[128×128]` MXFP8 (`has_gather=true`, OOB/negative zero-fill).
+        let m_src = 96usize;
+        let gather_idx: Vec<i32> = (0..rows)
+            .map(|r| match r % 7 {
+                0 => -1,
+                1 => (m_src + 5) as i32,
+                _ => ((r * 11 + 3) % m_src) as i32,
+            })
+            .collect();
+        let gath_spec = BlockQuantizeSpec { transpose: true, ..row_spec };
+        let gath_opts = BlockQuantizeOptions { has_gather: true, ..Default::default() };
+        let gath_k = emit_block_quantize_ptx_with_options(gath_spec, gath_opts, facts).unwrap();
+        let gres = run_ptx_grid(
+            &gath_k.ptx_text,
+            [1, 1],
+            128,
+            gath_k.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_gather", ParamVal::Buf(1)),
+                ("p_codes", ParamVal::Buf(2)),
+                ("p_scales", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_m_src", ParamVal::U32(m_src as u32)),
+            ],
+            vec![
+                bf16_bytes(&x[..m_src * cols]),
+                s32_bytes(&gather_idx),
+                vec![0u8; cols * rows],
+                vec![0u8; 512],
+            ],
+        );
+        for c in 0..cols {
+            for b in 0..4usize {
+                let col_blk: Vec<f32> = (0..32)
+                    .map(|k| {
+                        let gi = gather_idx[b * 32 + k];
+                        if gi >= 0 && (gi as usize) < m_src {
+                            x_q[(gi as usize) * cols + c]
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                let (exp_s, exp_c) = ref_mxfp8_block(&col_blk);
+                let s_off = crate::codegen::block_scales::place(c as u64, b as u64, 4) as usize;
+                assert_eq!(gres.buffers[3][s_off], exp_s, "gather col scale c={c} b={b}");
+                assert_eq!(&gres.buffers[2][c * rows + b * 32..c * rows + (b + 1) * 32], &exp_c[..]);
+            }
         }
     }
 }

@@ -410,6 +410,7 @@ const BLOCK_QUANTIZE_ATTRS: &[AttrSpec] = &[
     opt_i64_list("slices"),
     opt_bool("per_row_46_mae", false),
     opt_bool("slice_planes", false),
+    opt_bool("has_gather", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
@@ -1195,6 +1196,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         attrs: BLOCK_QUANTIZE_ATTRS,
         operands: &[
             req_slot("x"),
+            opt_slot("gather_indices", "has_gather"),
             opt_slot("live", "has_live"),
             opt_slot("tensor_scale_buf", "dynamic_tensor_scale"),
             opt_slot("prologue_sides", "prologue != none"),
