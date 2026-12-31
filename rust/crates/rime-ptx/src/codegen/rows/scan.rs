@@ -117,15 +117,6 @@ fn plan_top_k_mask_inner(
     Ok((plan, planned))
 }
 
-fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
-    body.push("L_exit:".into());
-    if uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
-}
-
 /// Plans a Stage 4 Top-K logit/mask kernel without emitting PTX or auditing.
 pub fn plan_top_k_mask_with_facts(
     spec: TopKMaskSpec,
@@ -448,7 +439,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push(format!("add.u32 %r_c, %r_c, {threads};"));
     body.push("bra L_MASK;".into());
 
-    emit_pdl_exit(&mut body, spec.uses_pdl);
+    super::primitives::emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -1039,7 +1030,7 @@ fn emit_top_k_mask_radix_ptx(
     body.push("xor.b32 %r_flip, %r_flip, 1;".into());
     body.push(format!("add.u32 %r_cbase, %r_cbase, {threads}; bra L_P4V;"));
 
-    emit_pdl_exit(&mut body, spec.uses_pdl);
+    super::primitives::emit_row_exit(&mut body, spec.uses_pdl);
 
     let reg_decls = vec![
         PtxRegDecl::named(
@@ -2308,7 +2299,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     body.push("add.u32 %r_tile, %r_tile, %r_gy;".into());
     body.push("bra L_TILE;".into());
 
-    emit_pdl_exit(&mut body, spec.uses_pdl);
+    super::primitives::emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
