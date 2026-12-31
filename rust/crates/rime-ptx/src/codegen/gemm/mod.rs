@@ -23640,7 +23640,11 @@ mod tests {
                     }
                     assert_eq!(partial_got[r * n as usize + c], ref_sum, "partial active ({r},{c})");
                 } else {
-                    assert_eq!(partial_got[r * n as usize + c], 7.5, "partial inactive row {r} col {c} must remain untouched");
+                    assert_eq!(
+                        partial_got[r * n as usize + c],
+                        0.0,
+                        "partial unrouted tail row {r} col {c} must be zero-filled"
+                    );
                 }
             }
         }
