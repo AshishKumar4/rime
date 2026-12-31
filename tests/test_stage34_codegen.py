@@ -1634,6 +1634,42 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
     from jax._src.interpreters import mlir as jax_mlir
     from jax._src.lib.mlir import ir
     from jax.experimental.mosaic.dialects import tpu
+    import jax
+    from jax.experimental import mosaic
+
+    def as_kernel(artifact, ctx):
+        module = ir.Module.parse(artifact["mlir_text"], context=ctx)
+        assert module.operation.verify()
+        function = next(iter(module.body.operations))
+        grid_rank = len(ir.DenseI64ArrayAttr(function.attributes["iteration_bounds"]))
+        scratch = ir.IntegerAttr(function.attributes["scratch_operands"]).value
+        buffers = [*artifact["inputs"], *artifact["outputs"]]
+        args = list(function.type.inputs)
+        assert len(args) == grid_rank + len(buffers) + scratch
+        assert all(ir.IntegerType(t).width == 32 for t in args[:grid_rank])
+        hbm = ir.Attribute.parse("#tpu.memory_space<hbm>")
+        types = {
+            "int32": ir.IntegerType.get_signless(32),
+            "uint32": ir.IntegerType.get_signless(32),
+            "float32": ir.F32Type.get(),
+            "bfloat16": ir.BF16Type.get(),
+        }
+        for typ, buffer in zip(args[grid_rank:grid_rank + len(buffers)], buffers, strict=True):
+            ref = ir.MemRefType(typ)
+            assert list(ref.shape) == buffer["shape"]
+            assert ref.memory_space == hbm
+            assert ref.element_type == types[buffer["dtype"]]
+
+        def signature(buffers):
+            return tuple(jax.ShapeDtypeStruct(tuple(b["shape"]), b["dtype"]) for b in buffers)
+
+        kernel = mosaic.as_tpu_kernel(
+            module,
+            signature(artifact["outputs"]),
+            kernel_name=artifact["kernel_name"],
+            input_output_aliases=tuple(artifact["input_output_aliases"]),
+        )
+        return jax.eval_shape(kernel, *signature(artifact["inputs"]))
 
     def _view(
         vid: int, dtype: str, shape: list[int], dims: list[str], space: str, is_output: bool = False
@@ -1904,6 +1940,51 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
     with jax_mlir.make_ir_context() as ctx:
         tpu.register_dialect(ctx)
         ctx.load_all_available_dialects()
+        # Interleave the output views with the inputs. Both integer types
+        # cross the Mosaic boundary in signless 32-bit memory.
+        integer = dict(
+            ring_gemm,
+            name="integer_copy",
+            barriers=[],
+            rings=[],
+            views=[
+                _view(0, "u32", [8, 128], ["m", "n"], "gmem"),
+                _view(1, "u32", [8, 128], ["m", "n"], "gmem", True),
+                _view(2, "bool", [8, 128], ["m", "n"], "gmem"),
+                dict(_view(3, "bool", [8, 128], ["m", "n"], "gmem", True), aliased_input=2),
+                _view(4, "u32", [8, 128], ["m", "n"], "vmem"),
+                _view(5, "bool", [8, 128], ["m", "n"], "vmem"),
+            ],
+            ops=[
+                {"op": "async_copy", "src": src, "dst": dst, "bytes": size, "role": 0}
+                for src, dst, size in [(0, 4, 4096), (2, 5, 1024), (4, 1, 4096), (5, 3, 1024)]
+            ],
+        )
+        abi = rime.schedule_lower_tpu_mlir(integer, "v6e")
+        assert abi["input_output_aliases"] == [(1, 1)]
+        assert [v["view_id"] for v in abi["inputs"]] == [0, 2]
+        assert [v["view_id"] for v in abi["outputs"]] == [1, 3]
+        assert abi["vmem_bytes"] == 2 * 8 * 128 * 4
+        assert [v["logical_dtype"] for v in abi["outputs"]] == ["uint32", "bool"]
+        assert [v.dtype for v in as_kernel(abi, ctx)] == [jax.numpy.uint32, jax.numpy.int32]
+        for dtype in ("i32", "f32"):
+            counted = dict(
+                integer,
+                views=integer["views"] + [
+                    _view(6, dtype, [8], ["m"], "vmem"),
+                    _view(7, dtype, [8], ["m"], "gmem", True),
+                ],
+                ops=integer["ops"] + [
+                    {"op": "reduce", "src": 5, "dst": 6, "axis": 1, "role": 0},
+                    {"op": "async_copy", "src": 6, "dst": 7, "bytes": 32, "role": 0},
+                ],
+            )
+            result = rime.schedule_lower_tpu_mlir(counted, "v6e")
+            assert as_kernel(result, ctx)[-1].shape == (8,)
+        integer["views"][0]["major_to_minor"] = [1, 0]
+        with pytest.raises(ValueError):
+            rime.schedule_lower_tpu_mlir(integer, "v6e")
+
         for sku, want_mxu in [("v5e", (128, 128)), ("v5p", (128, 128)), ("v6e", (256, 256)), ("tpu7x", (256, 256))]:
             for sched in (ring_gemm, sync_reduce_ew, tiled_gemm_splitk, tiled_flash_attn, tiled_3d_radd):
                 res = rime.schedule_lower_tpu_mlir(sched, sku)
@@ -1915,12 +1996,18 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                 "tpu_fa_fwd_masked", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835, True, True, 2,
             )
             assert res_fwd["mxu_tile"] == want_mxu
-            assert ir.Module.parse(res_fwd["mlir_text"], context=ctx).operation.verify() is True
+            fwd = as_kernel(res_fwd, ctx)
+            assert [v.shape for v in fwd] == [(256, 128), (256,), (256,)]
+            assert [b["shape"] for b in res_fwd["inputs"]] == [
+                [256, 128], [128, 256], [256, 128], [256, 256], [256, 256],
+            ]
             res_bwd = rime.schedule_lower_tpu_flash_attention_bwd(
                 "tpu_fa_bwd", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835, True, True, 2,
             )
             assert res_bwd["mxu_tile"] == want_mxu
-            assert ir.Module.parse(res_bwd["mlir_text"], context=ctx).operation.verify() is True
+            bwd = as_kernel(res_bwd, ctx)
+            assert [v.shape for v in bwd] == [(256, 128)] * 3 + [(256,)]
+            assert all(v.dtype == jax.numpy.float32 for v in (*fwd, *bwd))
             res_rn = rime.schedule_lower_tpu_row_norm(
                 "tpu_rmsnorm", 256, 128, 128, "bf16", sku, 1e-6, True, True, True,
             )

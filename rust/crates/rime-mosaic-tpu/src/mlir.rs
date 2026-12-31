@@ -47,9 +47,21 @@ pub enum TpuLowerError {
     Audit(String),
 }
 
+/// A buffer at the Mosaic custom-call boundary, before the tile windows
+/// select a subarray. The view ID relates it to the producer/consumer graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HbmBuffer {
+    pub view_id: BufferId,
+    pub dtype: ScalarDType,
+    pub shape: Vec<u64>,
+}
+
 /// Complete certified Mosaic TPU MLIR artifact lowered from one verified [`KernelSchedule`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TpuLoweredArtifact {
+    pub inputs: Vec<HbmBuffer>,
+    pub outputs: Vec<HbmBuffer>,
+    pub input_output_aliases: Vec<(usize, usize)>,
     pub mlir_text: String,
     pub mlir_blake3: [u8; 32],
     pub vmem_bytes: u64,
@@ -297,11 +309,18 @@ fn numeric_zero_and_add(dt: ScalarDType, op_name: &str) -> Result<(&'static str,
         ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F32 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2 => {
             Ok(("0.0", "arith.addf"))
         }
-        ScalarDType::I32 => Ok(("0", "arith.addi")),
+        ScalarDType::I32 | ScalarDType::U32 => Ok(("0", "arith.addi")),
+        ScalarDType::Bool => Ok(("0", "arith.ori")),
         other => Err(TpuLowerError::Lower(format!(
             "{op_name} does not support non-signless/non-float dtype {other:?} in MLIR arith"
         ))),
     }
+}
+
+fn needs_cast(from: ScalarDType, to: ScalarDType) -> bool {
+    from != to && !matches!((from, to),
+        (ScalarDType::Bool | ScalarDType::I32 | ScalarDType::U32, ScalarDType::I32 | ScalarDType::U32)
+    )
 }
 
 fn scalar_cast_op(from: ScalarDType, to: ScalarDType) -> Result<&'static str, TpuLowerError> {
@@ -318,6 +337,8 @@ fn scalar_cast_op(from: ScalarDType, to: ScalarDType) -> Result<&'static str, Tp
             }
         }
         (ScalarDType::I32, b) if is_float_dtype(b) => Ok("arith.sitofp"),
+        (ScalarDType::Bool | ScalarDType::U32, b) if is_float_dtype(b) => Ok("arith.uitofp"),
+        (a, ScalarDType::U32) if is_float_dtype(a) => Ok("arith.fptoui"),
         (a, ScalarDType::I32) if is_float_dtype(a) => Ok("arith.fptosi"),
         _ => Err(TpuLowerError::Lower(format!(
             "unsupported MLIR vector cast {from:?} -> {to:?}"
@@ -325,11 +346,10 @@ fn scalar_cast_op(from: ScalarDType, to: ScalarDType) -> Result<&'static str, Tp
     }
 }
 
-fn require_row_major_layout(view: &TensorView, op_name: &str) -> Result<(), TpuLowerError> {
-    let want: Vec<u32> = (0..view.shape.len() as u32).collect();
-    if view.major_to_minor != want {
+fn require_row_major_layout(view: &TensorView) -> Result<(), TpuLowerError> {
+    if !view.major_to_minor.iter().copied().eq(0..view.rank() as u32) {
         return Err(TpuLowerError::Lower(format!(
-            "{op_name} view {} non-canonical layout {:?} requires explicit transpose",
+            "Mosaic buffer {} non-canonical layout {:?} requires explicit transpose",
             view.id, view.major_to_minor
         )));
     }
@@ -371,7 +391,7 @@ fn emit_load_shaped_and_cast(
     } else {
         ivty
     };
-    if view.dtype != target_dtype {
+    if needs_cast(view.dtype, target_dtype) {
         let dst_vty = format_mlir_vector(target_shape, target_dtype);
         let cvt_op = scalar_cast_op(view.dtype, target_dtype)?;
         let cast = next_ssa("v_cvt");
@@ -566,7 +586,7 @@ fn emit_tpu_online_softmax(
     let s_vty = format_mlir_vector(&[m, n], ScalarDType::F32);
     let m_vty = format_mlir_vector(&[m], ScalarDType::F32);
     let m1_vty = format_mlir_vector(&[m, 1], ScalarDType::F32);
-    let m_i1_vty = format_mlir_vector(&[m], ScalarDType::Bool);
+    let m_i1_vty = format!("vector<{m}xi1>");
     let mask_vty = format!("vector<{m}x{n}xi1>");
     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
 
@@ -1312,14 +1332,35 @@ pub fn lower_tiled_tpu_schedule(
     let mut view_by_id: BTreeMap<BufferId, &TensorView> = BTreeMap::new();
     let mut total_tiled_vmem = 0u64;
     for view in &schedule.views {
+        // Both Mosaic DMA and vector loads use identity memrefs. The JAX
+        // custom call fixes row-major layouts for every HBM input and output.
+        require_row_major_layout(view)?;
         view_by_id.insert(view.id, view);
         let tl = derive_tpu_tile_layout(view, caps).map_err(TpuLowerError::Lower)?;
         total_tiled_vmem = total_tiled_vmem.saturating_add(tl.vmem_bytes);
         tile_layouts.push(tl);
     }
+    let mut ring_view_id: BTreeMap<u32, BufferId> = BTreeMap::new();
+    for cp in access_plan.ring_copies.values() {
+        if let Some(&prev) = ring_view_id.get(&cp.ring)
+            && prev != cp.dst
+        {
+            return Err(TpuLowerError::Lower(format!(
+                "ring {} targets multiple VMEM views ({prev} and {}); bind one view per ring",
+                cp.ring, cp.dst
+            )));
+        }
+        ring_view_id.insert(cp.ring, cp.dst);
+    }
+
     for ring in &schedule.rings {
+        let stage_bytes = match ring_view_id.get(&ring.id) {
+            Some(id) => tile_layouts.iter().find(|tile| tile.view_id == *id)
+                .expect("verified ring destination").vmem_bytes,
+            None => ring.bytes_per_stage,
+        };
         total_tiled_vmem = total_tiled_vmem
-            .saturating_add(ring.bytes_per_stage.saturating_mul(u64::from(ring.stages)));
+            .saturating_add(stage_bytes.saturating_mul(u64::from(ring.stages)));
     }
 
     // Allocate one scratch VMEM tile param for each `DrainMode::ReduceAdd` op targeting HBM,
@@ -1358,7 +1399,8 @@ pub fn lower_tiled_tpu_schedule(
         .into());
     }
 
-    let mut hbm_args: Vec<(BufferId, String, String)> = Vec::new();
+    let mut inputs = Vec::with_capacity(report.num_operands);
+    let mut outputs = Vec::with_capacity(report.num_outputs);
     let mut vmem_views: Vec<(BufferId, String, String)> = Vec::new();
     let mut view_ssa: BTreeMap<BufferId, (String, String)> = BTreeMap::new();
     for view in &schedule.views {
@@ -1371,8 +1413,9 @@ pub fn lower_tiled_tpu_schedule(
                 let ty = format_tpu_memref_shape(gshape, view.dtype, MemorySpace::Gmem, None)
                     .map_err(TpuLowerError::Lower)?;
                 let ssa = format!("%hbm_{}", view.id);
-                view_ssa.insert(view.id, (ssa.clone(), ty.clone()));
-                hbm_args.push((view.id, ssa, ty));
+                view_ssa.insert(view.id, (ssa, ty));
+                let buffers = if view.is_output { &mut outputs } else { &mut inputs };
+                buffers.push(HbmBuffer { view_id: view.id, dtype: view.dtype, shape: gshape.to_vec() });
             }
             MemorySpace::Vmem => {
                 let ty = format_tpu_memref(view, None).map_err(TpuLowerError::Lower)?;
@@ -1384,19 +1427,6 @@ pub fn lower_tiled_tpu_schedule(
                 unreachable!("rejected by verify_tiled_tpu_program");
             }
         }
-    }
-
-    let mut ring_view_id: BTreeMap<u32, BufferId> = BTreeMap::new();
-    for cp in access_plan.ring_copies.values() {
-        if let Some(&prev) = ring_view_id.get(&cp.ring)
-            && prev != cp.dst
-        {
-            return Err(TpuLowerError::Lower(format!(
-                "ring {} targets multiple VMEM views ({prev} and {}); bind one view per ring",
-                cp.ring, cp.dst
-            )));
-        }
-        ring_view_id.insert(cp.ring, cp.dst);
     }
 
     let mut barrier_slots: BTreeMap<u32, u32> = BTreeMap::new();
@@ -1431,12 +1461,35 @@ pub fn lower_tiled_tpu_schedule(
 
     let mut out = String::with_capacity(4096);
     let _ = writeln!(out, "// target: {target}");
-    let _ = writeln!(out, "builtin.module {{");
+    // The function and module use the same MLIR symbol. Quote bytes outside
+    // the identifier alphabet so kernel names cannot introduce IR syntax.
+    let mut symbol = String::new();
+    for b in schedule.name.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            symbol.push(char::from(b));
+        } else {
+            let _ = write!(symbol, "\\{b:02X}");
+        }
+    }
+    let _ = writeln!(out, "builtin.module @\"{symbol}\" {{");
 
-    let mut fn_params = Vec::new();
-    for (_, ssa, ty) in &hbm_args {
+    // Mosaic supplies one i32 index per launch dimension, followed by all
+    // inputs, then all outputs, then scratch. HBM windows are explicit DMAs.
+    let mut fn_params: Vec<_> = (0..block_spec.launch_bounds.len())
+        .map(|axis| format!("%grid{axis}: i32")).collect();
+    let mut input_output_aliases = Vec::new();
+    for (output, buffer) in outputs.iter().enumerate() {
+        if let Some(id) = view_by_id[&buffer.view_id].aliased_input {
+            let input = inputs.iter().position(|v| v.view_id == id)
+                .ok_or_else(|| TpuLowerError::Lower(format!("missing aliased HBM input {id}")))?;
+            input_output_aliases.push((input, output));
+        }
+    }
+    for buffer in inputs.iter().chain(&outputs) {
+        let (ssa, ty) = &view_ssa[&buffer.view_id];
         fn_params.push(format!("{ssa}: {ty}"));
     }
+    let windows = repeated_tokens("{}", inputs.len() + outputs.len());
     let mut scratch_operands = 0usize;
     for (_, ssa, ty) in &vmem_views {
         fn_params.push(format!("{ssa}: {ty}"));
@@ -1482,8 +1535,7 @@ pub fn lower_tiled_tpu_schedule(
 
     let _ = writeln!(
         out,
-        "  func.func @{}({}) attributes {{dimension_semantics = [{}], iteration_bounds = array<i64: {}>, scalar_prefetch = 0 : i64, scratch_operands = {scratch_operands} : i64}} {{",
-        schedule.name,
+        "  func.func @\"{symbol}\"({}) attributes {{tpu.core_type = #tpu.core_type<tc>, window_params = [{windows}], dimension_semantics = [{}], iteration_bounds = array<i64: {}>, scalar_prefetch = 0 : i64, scratch_operands = {scratch_operands} : i64}} {{",
         fn_params.join(", "),
         sem_attrs.join(", "),
         bounds_attrs.join(", "),
@@ -1833,7 +1885,6 @@ pub fn lower_tiled_tpu_schedule(
             }
             ScheduleOp::GenericStore { dst, .. } => {
                 let dst_v = view_by_id[dst];
-                require_row_major_layout(dst_v, "GenericStore")?;
                 let (dst_ssa, dst_ty) = &view_ssa[dst];
                 consumer_ring_slice.remove(dst);
                 let vty = format_mlir_vector(&dst_v.shape, dst_v.dtype);
@@ -1867,9 +1918,6 @@ pub fn lower_tiled_tpu_schedule(
                 let lhs_v = view_by_id[lhs];
                 let rhs_v = view_by_id[rhs];
                 let acc_v = view_by_id[acc];
-                require_row_major_layout(lhs_v, "Product lhs")?;
-                require_row_major_layout(rhs_v, "Product rhs")?;
-                require_row_major_layout(acc_v, "Product acc")?;
                 let (lhs_ssa, lhs_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *lhs);
                 let (rhs_ssa, rhs_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *rhs);
                 let (acc_ssa, acc_ty) = &view_ssa[acc];
@@ -1929,8 +1977,6 @@ pub fn lower_tiled_tpu_schedule(
             } => {
                 let src_v = view_by_id[src];
                 let dst_v = view_by_id[dst];
-                require_row_major_layout(src_v, "Reduce src")?;
-                require_row_major_layout(dst_v, "Reduce dst")?;
                 let red_kind = match prog.op_attachments.get(&op_idx) {
                     Some(TileOpAttachment::Reduce(k)) => *k,
                     _ => ReduceKind::Sum,
@@ -1948,17 +1994,6 @@ pub fn lower_tiled_tpu_schedule(
                     let p_v = view_by_id[&p_view];
                     let l_v = view_by_id[&sum_view];
                     let acc_v = acc_view.map(|id| view_by_id[&id]);
-                    require_row_major_layout(p_v, "OnlineSoftmax p_view")?;
-                    require_row_major_layout(l_v, "OnlineSoftmax sum_view")?;
-                    if let Some(av) = acc_v {
-                        require_row_major_layout(av, "OnlineSoftmax acc_view")?;
-                    }
-                    if let Some(mv_id) = mask_view {
-                        require_row_major_layout(view_by_id[&mv_id], "OnlineSoftmax mask_view")?;
-                    }
-                    if let Some(bv_id) = bias_view {
-                        require_row_major_layout(view_by_id[&bv_id], "OnlineSoftmax bias_view")?;
-                    }
                     let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
                     let dst_loc = view_ssa[dst].clone();
                     let p_loc = view_ssa[&p_view].clone();
@@ -2000,8 +2035,6 @@ pub fn lower_tiled_tpu_schedule(
                 }) = red_kind.softmax_backward() {
                     let dp_v = view_by_id[&dp_view];
                     let lse_v = view_by_id[&lse_view];
-                    require_row_major_layout(dp_v, "SoftmaxBwd dp_view")?;
-                    require_row_major_layout(lse_v, "SoftmaxBwd lse_view")?;
                     let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
                     let dst_loc = view_ssa[dst].clone();
                     let dp_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, dp_view);
@@ -2015,15 +2048,6 @@ pub fn lower_tiled_tpu_schedule(
                             resolve_view_ssa(&consumer_ring_slice, &view_ssa, id)
                         }
                     });
-                    if let Some(mv_id) = mask_view {
-                        require_row_major_layout(view_by_id[&mv_id], "SoftmaxBwd mask_view")?;
-                    }
-                    if let Some(bv_id) = bias_view {
-                        require_row_major_layout(view_by_id[&bv_id], "SoftmaxBwd bias_view")?;
-                    }
-                    if let Some(vv_id) = vis_view {
-                        require_row_major_layout(view_by_id[&vv_id], "SoftmaxBwd vis_view")?;
-                    }
                     let mask_arg = mask_view.zip(mask_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     let bias_arg = bias_view.zip(bias_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     let vis_arg = vis_view.zip(vis_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
@@ -2034,11 +2058,6 @@ pub fn lower_tiled_tpu_schedule(
                             d_out_view,
                             ..
                         } => {
-                            require_row_major_layout(view_by_id[&d_view], "SoftmaxBwd d_view")?;
-                            require_row_major_layout(view_by_id[&p_view], "SoftmaxBwd p_view")?;
-                            if let Some(dov_id) = d_out_view {
-                                require_row_major_layout(view_by_id[&dov_id], "SoftmaxBwd d_out_view")?;
-                            }
                             Some((
                                 d_view,
                                 resolve_view_ssa(&consumer_ring_slice, &view_ssa, d_view),
@@ -2101,12 +2120,6 @@ pub fn lower_tiled_tpu_schedule(
                     let dst_loc = view_ssa[dst].clone();
                     let w_loc = weight_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
                     let inv_loc = inv_view.map(|id| view_ssa[&id].clone());
-                    if let Some(wv_id) = weight_view {
-                        require_row_major_layout(view_by_id[&wv_id], "RmsNorm weight_view")?;
-                    }
-                    if let Some(iv_id) = inv_view {
-                        require_row_major_layout(view_by_id[&iv_id], "RmsNorm inv_view")?;
-                    }
                     let w_arg = weight_view.zip(w_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     let inv_arg = inv_view.zip(inv_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     emit_tpu_rms_norm(
@@ -2136,14 +2149,6 @@ pub fn lower_tiled_tpu_schedule(
                 {
                     let x_v = view_by_id[&x_view];
                     let inv_v = view_by_id[&inv_view];
-                    require_row_major_layout(x_v, "RmsNormBwd x_view")?;
-                    require_row_major_layout(inv_v, "RmsNormBwd inv_view")?;
-                    if let Some(wv_id) = weight_view {
-                        require_row_major_layout(view_by_id[&wv_id], "RmsNormBwd weight_view")?;
-                    }
-                    if let Some(dw_id) = dw_view {
-                        require_row_major_layout(view_by_id[&dw_id], "RmsNormBwd dw_view")?;
-                    }
                     let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
                     let dst_loc = view_ssa[dst].clone();
                     let x_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, x_view);
@@ -2179,9 +2184,6 @@ pub fn lower_tiled_tpu_schedule(
                     mode,
                 } = red_kind
                 {
-                    if let Some(gv_id) = g_view {
-                        require_row_major_layout(view_by_id[&gv_id], "ChunkDecay g_view")?;
-                    }
                     let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
                     let dst_loc = view_ssa[dst].clone();
                     let g_loc = g_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
@@ -2245,7 +2247,13 @@ pub fn lower_tiled_tpu_schedule(
                     }
                     _ => {
                         let _ = writeln!(out, "{indent}{vz} = arith.constant dense<{zero_lit}> : {red_vty}");
-                        "add"
+                        // Boolean storage holds 0/1 in i32. Numeric sums count
+                        // those values before any conversion to the result type.
+                        if dst_v.dtype == ScalarDType::Bool && src_v.dtype == ScalarDType::Bool {
+                            "or"
+                        } else {
+                            "add"
+                        }
                     }
                 };
                 let _ = writeln!(
@@ -2261,7 +2269,7 @@ pub fn lower_tiled_tpu_schedule(
                     cur_vty = shaped_vty;
                 }
                 let dst_vty = format_mlir_vector(&dst_v.shape, dst_v.dtype);
-                if src_v.dtype != dst_v.dtype {
+                if needs_cast(src_v.dtype, dst_v.dtype) {
                     let cvt = scalar_cast_op(src_v.dtype, dst_v.dtype)?;
                     let c = next_ssa("r_cvt");
                     let _ = writeln!(out, "{indent}{c} = {cvt} {vo} : {cur_vty} to {dst_vty}");
@@ -2276,9 +2284,6 @@ pub fn lower_tiled_tpu_schedule(
                 let st_v = view_by_id[state];
                 let in_v = view_by_id[input];
                 let out_v = view_by_id[output];
-                require_row_major_layout(st_v, "ScanStep state")?;
-                require_row_major_layout(in_v, "ScanStep input")?;
-                require_row_major_layout(out_v, "ScanStep output")?;
                 let (_, add_op) = numeric_zero_and_add(st_v.dtype, "ScanStep")?;
                 let (st_ssa, st_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *state);
                 let (in_ssa, in_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *input);
@@ -2308,7 +2313,7 @@ pub fn lower_tiled_tpu_schedule(
                     cur_vty = shaped;
                 }
                 let out_vty = format_mlir_vector(&out_v.shape, out_v.dtype);
-                if st_v.dtype != out_v.dtype {
+                if needs_cast(st_v.dtype, out_v.dtype) {
                     let cvt = scalar_cast_op(st_v.dtype, out_v.dtype)?;
                     let c = next_ssa("st_cvt");
                     let _ = writeln!(out, "{indent}{c} = {cvt} {out_val} : {cur_vty} to {out_vty}");
@@ -2322,7 +2327,6 @@ pub fn lower_tiled_tpu_schedule(
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
                 let out_v = view_by_id[output];
-                require_row_major_layout(out_v, "Elementwise output")?;
                 let (zero_lit, add_op) = numeric_zero_and_add(out_v.dtype, "Elementwise")?;
                 let (out_ssa, out_ty) = &view_ssa[output];
                 let vty = format_mlir_vector(&out_v.shape, out_v.dtype);
@@ -2331,7 +2335,6 @@ pub fn lower_tiled_tpu_schedule(
                 let _ = writeln!(out, "{indent}{acc_ssa} = arith.constant dense<{zero_lit}> : {vty}");
                 for inp in inputs {
                     let iv = view_by_id[inp];
-                    require_row_major_layout(iv, "Elementwise input")?;
                     let (in_ssa, in_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *inp);
                     let casted = emit_load_shaped_and_cast(
                         &mut out, &indent, &mut next_ssa, iv, &in_ssa, &in_ty, &out_v.shape, out_v.dtype,
@@ -2394,6 +2397,9 @@ pub fn lower_tiled_tpu_schedule(
     let mlir_blake3 = compute_mlir_blake3(&out);
 
     Ok(TpuLoweredArtifact {
+        inputs,
+        outputs,
+        input_output_aliases,
         mlir_text: out,
         mlir_blake3,
         vmem_bytes: total_tiled_vmem,
