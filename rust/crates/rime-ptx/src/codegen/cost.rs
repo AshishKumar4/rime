@@ -3848,19 +3848,19 @@ pub struct GemmQuotedLaunch<'a> {
 /// When both launches execute the exact same product request (differing only in `output_dtype`,
 /// non-gated `epilogue`, `accumulate`, and epilogue hooks), hardware schedule (`plan`, `b_kn`,
 /// `mode`, operand `Read`s including `Packing.planes`), and epilogue drain route
-/// (`BlackwellDrainKind` / Hopper SMEM epilogue), scales the launch analytic delta by the bare
+/// (`BlackwellDrainKind` box/subtile/coalescing geometry, Hopper SMEM epilogue geometry, or
+/// Ampere/SM120 Split-K SMEM reduction chunk), scales the launch analytic delta by the bare
 /// launch's calibrated residual multiplier (`bare_launch_q / bare_launch_a`) plus exact auxiliary
 /// delta so discrete GBDT tree-boundary jumps never invert a monotone epilogue reduction (such as
 /// narrowing `F32 -> Bf16` or fusing in-place `accumulate=true`).
 /// Otherwise compares independent calibrated quotes `quote(fused) - quote(bare)`.
-pub fn gemm_product_delta_seconds(
+fn gemm_delta_shares_residual(
     bare: GemmQuotedLaunch<'_>,
     fused: GemmQuotedLaunch<'_>,
-    facts: &NvidiaTargetFacts,
+    bare_drain: DrainMode,
+    fused_drain: DrainMode,
     epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
-) -> Result<Option<f64>, GemmPlanError> {
-    let bare_drain = DrainMode::from_epilogue(epilogue_scales, bare.hooks, bare.mode);
-    let fused_drain = DrainMode::from_epilogue(epilogue_scales, fused.hooks, fused.mode);
+) -> bool {
     let same_read = |a: Option<Read<'_>>, b: Option<Read<'_>>| {
         a.map(|r| (r.stored, r.program)) == b.map(|r| (r.stored, r.program))
     };
@@ -3871,76 +3871,89 @@ pub fn gemm_product_delta_seconds(
             accumulate: bare.req.accumulate,
             ..*fused.req
         }
-        && bare.req.epilogue.is_gated_packed() == fused.req.epilogue.is_gated_packed();
-    let same_drain_route = |bare_d: DrainMode, fused_d: DrainMode| -> bool {
-        let fam = bare.plan.exec_family();
-        match fam {
-            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-                let bk = blackwell_drain_kind(bare.req, bare.plan, fam, bare_d);
-                let fk = blackwell_drain_kind(fused.req, fused.plan, fam, fused_d);
-                match (bk, fk) {
-                    (
-                        Some(BlackwellDrainKind::TmaStore(_)),
-                        Some(BlackwellDrainKind::TmaStore(_)),
-                    )
-                    | (
-                        Some(BlackwellDrainKind::DirectScalar),
-                        Some(BlackwellDrainKind::DirectScalar),
-                    )
-                    | (None, None) => true,
-                    (
-                        Some(BlackwellDrainKind::SmemCoalesced {
-                            vec_bytes: bv,
-                            stage_elem_bytes: bs,
-                            ..
-                        }),
-                        Some(BlackwellDrainKind::SmemCoalesced {
-                            vec_bytes: fv,
-                            stage_elem_bytes: fs,
-                            ..
-                        }),
-                    ) => bv == fv && bs == fs,
-                    (
-                        Some(BlackwellDrainKind::WasATranspose { vec_bytes: bv, .. }),
-                        Some(BlackwellDrainKind::WasATranspose { vec_bytes: fv, .. }),
-                    )
-                    | (
-                        Some(BlackwellDrainKind::DirectVector(bv)),
-                        Some(BlackwellDrainKind::DirectVector(fv)),
-                    ) => bv == fv,
-                    _ => false,
-                }
-            }
-            NvidiaIsaFamily::HopperWgmmaTma => {
-                let b_ep =
-                    crate::codegen::gemm::persistent::hopper_smem_epilogue(*bare.req, *bare.plan, fam);
-                let f_ep =
-                    crate::codegen::gemm::persistent::hopper_smem_epilogue(*fused.req, *fused.plan, fam);
-                b_ep.is_some() == f_ep.is_some()
-                    && (b_ep.is_some()
-                        || crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
-                            *bare.req,
-                            bare.req.epilogue.is_gated_packed(),
-                            bare_d.elem_ops,
-                            epilogue_scales,
-                        ) == crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
-                            *fused.req,
-                            fused.req.epilogue.is_gated_packed(),
-                            fused_d.elem_ops,
-                            epilogue_scales,
-                        ))
-            }
-            _ => true,
-        }
-    };
-    let same_schedule = same_product
+        && (bare.req.epilogue == fused.req.epilogue
+            || (!bare.req.epilogue.is_gated_packed() && !fused.req.epilogue.is_gated_packed()));
+    if !(same_product
         && bare.plan == fused.plan
         && bare.b_kn == fused.b_kn
         && bare.mode == fused.mode
         && same_read(bare.hooks.a, fused.hooks.a)
-        && same_read(bare.hooks.b, fused.hooks.b)
-        && same_drain_route(bare_drain, fused_drain);
-    if same_schedule {
+        && same_read(bare.hooks.b, fused.hooks.b))
+    {
+        return false;
+    }
+    let bare_prod = if bare_drain.is_pair() { bare.req.fp32_sums() } else { *bare.req };
+    let fused_prod = if fused_drain.is_pair() { fused.req.fp32_sums() } else { *fused.req };
+    let fam = bare.plan.exec_family();
+    match fam {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            let bk = blackwell_drain_kind(&bare_prod, bare.plan, fam, bare_drain);
+            let fk = blackwell_drain_kind(&fused_prod, fused.plan, fam, fused_drain);
+            match (bk, fk) {
+                (
+                    Some(BlackwellDrainKind::TmaStore(b)),
+                    Some(BlackwellDrainKind::TmaStore(f)),
+                ) => {
+                    (b.box_rows, b.atom_bytes, b.cols, b.bufs, b.sub_bytes, b.swizzle)
+                        == (f.box_rows, f.atom_bytes, f.cols, f.bufs, f.sub_bytes, f.swizzle)
+                }
+                _ => bk == fk,
+            }
+        }
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            let b_ep =
+                crate::codegen::gemm::persistent::hopper_smem_epilogue(bare_prod, *bare.plan, fam);
+            let f_ep = crate::codegen::gemm::persistent::hopper_smem_epilogue(
+                fused_prod,
+                *fused.plan,
+                fam,
+            );
+            match (b_ep, f_ep) {
+                (Some(b), Some(f)) => {
+                    (b.atom_bytes, b.cols, b.subtiles, b.bufs, b.sub_bytes, b.swizzle)
+                        == (f.atom_bytes, f.cols, f.subtiles, f.bufs, f.sub_bytes, f.swizzle)
+                }
+                (None, None) => {
+                    crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                        bare_prod,
+                        bare_prod.epilogue.is_gated_packed(),
+                        bare_drain.elem_ops,
+                        epilogue_scales,
+                    ) == crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                        fused_prod,
+                        fused_prod.epilogue.is_gated_packed(),
+                        fused_drain.elem_ops,
+                        epilogue_scales,
+                    )
+                }
+                _ => false,
+            }
+        }
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+            let chunk = |prod: GemmPlanRequest, plan: &GemmLaunchPlan, hooks: Hooks<'_>, d: DrainMode| {
+                crate::codegen::gemm::epilogue::mma_sync_smem_atomic_reduce_chunk(
+                    prod,
+                    *plan,
+                    !d.is_pair() && hooks.epilogue.is_some(),
+                    d.has_input_scales,
+                    d.pair == PairMode::Ordered,
+                )
+            };
+            chunk(bare_prod, bare.plan, bare.hooks, bare_drain)
+                == chunk(fused_prod, fused.plan, fused.hooks, fused_drain)
+        }
+    }
+}
+
+pub fn gemm_product_delta_seconds(
+    bare: GemmQuotedLaunch<'_>,
+    fused: GemmQuotedLaunch<'_>,
+    facts: &NvidiaTargetFacts,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
+) -> Result<Option<f64>, GemmPlanError> {
+    let bare_drain = DrainMode::from_epilogue(epilogue_scales, bare.hooks, bare.mode);
+    let fused_drain = DrainMode::from_epilogue(epilogue_scales, fused.hooks, fused.mode);
+    if gemm_delta_shares_residual(bare, fused, bare_drain, fused_drain, epilogue_scales) {
         let (mut bare_launch_a, mut bare_launch_q) = (0.0, 0.0);
         let Some(bare_total_q) = product_price_inner(
             bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
@@ -16578,6 +16591,9 @@ mod tests {
             assert!((degraded_delta - (fused_ind - bare_ind)).abs() <= 1e-12, "degraded drain must use independent quotes");
             // 256x192x128 (`56 KiB` stage) on B300 reserves 32 KiB double-buffered TMA epilogue
             // at 3 stages instead of letting a 4th stage leave 2 KiB slack and drop TmaStore.
+            // Plain drains 64 cols/B128 while Bias or an elementwise hook drains 32 cols/B64, so
+            // residual sharing must fall back to independent quotes on TMA geometry, SmemCoalesced
+            // sub_bytes, Hopper TMA geometry, and SwigluPacked <-> GegluPacked switches.
             let tma_192_req = GemmPlanRequest {
                 output_dtype: GemmOutputDType::Bf16, persistent: true, uses_clc: true, uses_pdl: false,
                 requested_tile_m: 256, requested_tile_n: 192, requested_tile_k: 128,
@@ -16585,9 +16601,77 @@ mod tests {
             };
             let tma_192_lp = crate::codegen::gemm::plan::derive_gemm_plan(tma_192_req, b300).unwrap();
             assert_eq!(tma_192_lp.stages, 3);
+            let Some(BlackwellDrainKind::TmaStore(plain_tma)) =
+                blackwell_drain_kind(&tma_192_req, &tma_192_lp, b300.family, DrainMode::default())
+            else {
+                panic!("expected Blackwell TmaStore on 256x192x128 Plain BF16");
+            };
+            assert_eq!((plain_tma.cols, plain_tma.atom_bytes, plain_tma.swizzle), (64, 128, SwizzleMode::B128));
+            let tma_192_bias = GemmPlanRequest { epilogue: GemmEpilogue::Bias, ..tma_192_req };
+            assert_eq!(crate::codegen::gemm::plan::derive_gemm_plan(tma_192_bias, b300).unwrap(), tma_192_lp);
+            let Some(BlackwellDrainKind::TmaStore(bias_tma)) =
+                blackwell_drain_kind(&tma_192_bias, &tma_192_lp, b300.family, DrainMode::default())
+            else {
+                panic!("expected Blackwell TmaStore on 256x192x128 Bias BF16");
+            };
+            assert_eq!((bias_tma.cols, bias_tma.atom_bytes, bias_tma.swizzle), (32, 64, SwizzleMode::B64));
+            let mut ehb = crate::codegen::hooks::Builder::new(1);
+            let ex = ehb.lane(0).unwrap();
+            let ex2 = ehb.binary(crate::codegen::hooks::Binary::Mul, ex, ex).unwrap();
+            ehb.output(ex2, HookDtype::Bf16).unwrap();
+            let elem_hook = ehb.finish().unwrap();
+            let elem_hooks = Hooks { epilogue: Some(&elem_hook), a: None, b: None };
+            let plain_q = GemmQuotedLaunch { req: &tma_192_req, plan: &tma_192_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole };
+            let plain_ind = gemm_product_seconds_mode(&tma_192_req, &tma_192_lp, &b300, false, Hooks::default(), no_scales, PairMode::Whole).unwrap().unwrap();
+            for (tag, req_f, hooks_f) in [
+                ("Bias 32/B64", &tma_192_bias, Hooks::default()),
+                ("elem hook 32/B64", &tma_192_req, elem_hooks),
+            ] {
+                let fused_q = GemmQuotedLaunch { req: req_f, plan: &tma_192_lp, b_kn: false, hooks: hooks_f, mode: PairMode::Whole };
+                let d_bare = DrainMode::from_epilogue(no_scales, Hooks::default(), PairMode::Whole);
+                let d_fused = DrainMode::from_epilogue(no_scales, hooks_f, PairMode::Whole);
+                assert!(!gemm_delta_shares_residual(plain_q, fused_q, d_bare, d_fused, no_scales), "{tag}: must not share B128 residual");
+                let got = gemm_product_delta_seconds(plain_q, fused_q, &b300, no_scales).unwrap().unwrap();
+                let want = gemm_product_seconds_mode(req_f, &tma_192_lp, &b300, false, hooks_f, no_scales, PairMode::Whole).unwrap().unwrap() - plain_ind;
+                assert!((got - want).abs() <= 1e-12, "{tag}: delta {got} != independent {want}");
+            }
+            let swiglu_req = GemmPlanRequest { epilogue: GemmEpilogue::SwigluPacked, ..tma_192_req };
+            let geglu_req = GemmPlanRequest { epilogue: GemmEpilogue::GegluPacked, ..tma_192_req };
+            let gated_lp = crate::codegen::gemm::plan::derive_gemm_plan(swiglu_req, b300).unwrap();
+            assert_eq!(crate::codegen::gemm::plan::derive_gemm_plan(geglu_req, b300).unwrap(), gated_lp);
+            assert!(!gemm_delta_shares_residual(
+                GemmQuotedLaunch { req: &swiglu_req, plan: &gated_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &geglu_req, plan: &gated_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                DrainMode::default(), DrainMode::default(), no_scales,
+            ));
+            let gmm_d_elem = DrainMode::from_epilogue(no_scales, elem_hooks, PairMode::Whole);
             assert!(matches!(
-                blackwell_drain_kind(&tma_192_req, &tma_192_lp, b300.family, DrainMode::default()),
-                Some(BlackwellDrainKind::TmaStore(_)),
+                (
+                    blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, DrainMode::default()),
+                    blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, gmm_d_elem),
+                ),
+                (
+                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 2, vec_bytes: 16 }),
+                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 }),
+                )
+            ));
+            assert!(!gemm_delta_shares_residual(
+                GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: elem_hooks, mode: PairMode::Whole },
+                DrainMode::default(), gmm_d_elem, no_scales,
+            ));
+            let hop_bf16 = GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16, persistent: true,
+                requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64, requested_stages: 4,
+                ..request(4096, 4096, 4096)
+            };
+            let hop_f32 = GemmPlanRequest { output_dtype: GemmOutputDType::F32, ..hop_bf16 };
+            let hop_lp = crate::codegen::gemm::plan::derive_gemm_plan(hop_bf16, h100).unwrap();
+            assert_eq!(crate::codegen::gemm::plan::derive_gemm_plan(hop_f32, h100).unwrap(), hop_lp);
+            assert!(!gemm_delta_shares_residual(
+                GemmQuotedLaunch { req: &hop_f32, plan: &hop_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &hop_bf16, plan: &hop_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                DrainMode::default(), DrainMode::default(), no_scales,
             ));
             let h100_mx = plan_grouped_gmm_called(
                 GroupedGemmSpec {

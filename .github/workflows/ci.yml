@@ -42,8 +42,8 @@ permissions:
   contents: read
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
-# branch runs share two lanes, main's push runs the Linux x86-64 checks alone, and every run skips the cells that passed on
-# a tree with the same of all they read. Both architectures' release wheels build only when called by release.yml
+# branch runs share two lanes, main's push makes only the builds that branches start from, and every run skips the cells that
+# passed on a tree with the same of all they read. Both architectures' release wheels build only when called by release.yml
 # (inputs.upload_artifacts) and for a candidate. A newer push ends a branch's run, but no candidate's, and waits for main's.
 concurrency:
   group: ${{ (inputs.upload_artifacts || inputs.candidate) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
@@ -89,6 +89,7 @@ jobs:
       jobs: ${{ steps.plan.outputs.jobs }}
       run_clippy: ${{ steps.plan.outputs.run_clippy }}
       run_rust_build: ${{ steps.plan.outputs.run_rust_build }}
+      run_rust_tests: ${{ steps.plan.outputs.run_rust_tests }}
       rust_tests_matrix: ${{ steps.plan.outputs.rust_tests_matrix }}
       run_packages: ${{ steps.plan.outputs.run_packages }}
       packages_matrix: ${{ steps.plan.outputs.packages_matrix }}
@@ -312,7 +313,7 @@ jobs:
   rust-tests:
     name: Build, test & package (linux-x86_64, ${{ matrix.part }})
     needs: [passed, rust-test-build]
-    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_rust_build == 'true' && needs.rust-test-build.result == 'success' }}
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_rust_tests == 'true' && needs.rust-test-build.result == 'success' }}
     concurrency:
       group: linux-x86_64-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -376,9 +377,8 @@ jobs:
             --share "${{ matrix.share }}" \
             -- --nocapture
 
-      # Beside the share of the shortest tests.
       - name: Run JAX on the PJRT plugin for the host
-        if: ${{ !cancelled() && matrix.share == '3/5' }}
+        if: ${{ !cancelled() && matrix.share == '1/8' }}
         run: |
           set -euo pipefail
           plugin="$RUNNER_TEMP/rust-tests/release/librime_pjrt_host.so"
@@ -1013,7 +1013,7 @@ jobs:
             mapfile -t chosen <<< "$names"
           fi
           sh tools/kani.sh --manifest-path rust/Cargo.toml "${moved[@]}" $features \
-            -j 4 --output-format=terse -Z unstable-options --harness-timeout 10m "${chosen[@]}"
+            -j "$(nproc)" --output-format=terse -Z unstable-options --harness-timeout 10m "${chosen[@]}"
           touch "${kept[@]}"
 
       # What an earlier run left there too, where this one is red.

@@ -776,5 +776,143 @@ mod tests {
         assert_eq!(deep.mp_layers.len(), 9);
         assert!((100_000..=150_000).contains(&deep.param_count()));
         deep.validate().unwrap();
+
+        // Reusable scratch matches standalone prediction bit-for-bit across varying graph sizes
+        // (growing and shrinking V) with multiple message-passing layers, `rank_candidates` orders
+        // fastest-first with stable tie-breaking, and canonical binary `to_bytes`/`from_bytes`
+        // round-trips cleanly while rejecting corrupted/oversized headers.
+        let mp2_ranker = GraphScheduleRanker::new_random(
+            3,
+            2,
+            &NeuralRankerConfig {
+                hidden_dim: 8,
+                num_mp_layers: 2,
+                seed: 11,
+                ..NeuralRankerConfig::default()
+            },
+        )
+        .unwrap();
+        let g_v4 = ScheduleGraph {
+            node_features: vec![
+                vec![0.1, 0.2, 0.3],
+                vec![0.4, 0.5, 0.6],
+                vec![0.7, 0.2, 0.1],
+                vec![0.9, 0.8, 0.4],
+            ],
+            edges: vec![(0, 1), (0, 2), (1, 3), (2, 3)],
+            global_features: vec![0.5, -0.2],
+        };
+        let g_v2 = ScheduleGraph {
+            node_features: vec![vec![0.3, 0.6, 0.9], vec![0.2, 0.1, 0.5]],
+            edges: vec![(0, 1)],
+            global_features: vec![-0.1, 0.4],
+        };
+        let g_v5 = ScheduleGraph {
+            node_features: vec![
+                vec![0.2, 0.3, 0.1],
+                vec![0.5, 0.4, 0.2],
+                vec![0.6, 0.1, 0.8],
+                vec![0.3, 0.9, 0.7],
+                vec![0.8, 0.5, 0.6],
+            ],
+            edges: vec![(0, 1), (1, 2), (1, 3), (2, 4), (3, 4)],
+            global_features: vec![0.8, 0.3],
+        };
+        let mut scratch = crate::neural_ranker::RankerScratch::default();
+        for g in [&g_v4, &g_v2, &g_v5, &g_v2] {
+            let got = mp2_ranker.predict_log_residual_with_scratch(g, &mut scratch).unwrap();
+            let want = mp2_ranker.predict_log_residual(g).unwrap();
+            assert_eq!(got.to_bits(), want.to_bits(), "scratch reuse must be bit-identical across V={}", g.node_features.len());
+        }
+
+        let d_fast_s = m_list.predict_log_residual(&g_fast).unwrap();
+        let ranked = m_list
+            .rank_candidates(&[(g_slow.clone(), -10.00), (g_fast.clone(), -9.92)])
+            .unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].0, 1, "rank_candidates must put g_fast (idx 1) first");
+        assert_eq!(ranked[1].0, 0);
+        assert_eq!(ranked[0].1.to_bits(), (-9.92 + d_fast_s).to_bits());
+        assert_eq!(ranked[0].2.to_bits(), d_fast_s.to_bits());
+        assert!(m_list.rank_candidates(&[]).is_err());
+        assert!(m_list.rank_candidates(&[(g_fast.clone(), f64::NAN)]).is_err());
+
+        let bytes = deep.to_bytes();
+        let restored = GraphScheduleRanker::from_bytes(&bytes).unwrap();
+        assert_eq!(restored, deep);
+        assert_eq!(restored.to_bytes(), bytes);
+        assert!(GraphScheduleRanker::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(GraphScheduleRanker::from_bytes(&bad_magic).is_err());
+        // Oversized header must be rejected before allocating weight vectors.
+        let mut forged = Vec::from(*b"rimerk1\0");
+        for dim in [1024u64, 0u64, 1_000_000u64, 16u64] {
+            forged.extend_from_slice(&dim.to_le_bytes());
+        }
+        forged.extend_from_slice(&1.5f64.to_le_bytes());
+        assert!(GraphScheduleRanker::from_bytes(&forged).is_err());
+
+        // Real hardware launch graph wiring (`schedule_graph_from_launches`) feeds fit + rank.
+        let b300 = crate::catalog::pinned_facts_for("b300").unwrap();
+        let launch_a = crate::gbdt::LaunchFeatureInput {
+            work: crate::work::Work {
+                flops: 1.0e12,
+                device_bytes: 6.4e7,
+                l2_bytes: 1.28e8,
+                ..crate::work::Work::default()
+            },
+            programs: 256,
+            resident: 2,
+            warps: 8.0,
+            live_regs: 128.0,
+            shared_bytes_cta: 65_536,
+            wave_slots: None,
+        };
+        let launch_b = crate::gbdt::LaunchFeatureInput {
+            work: crate::work::Work {
+                device_bytes: 3.2e7,
+                l2_bytes: 3.2e7,
+                operations: 1.0e7,
+                ..crate::work::Work::default()
+            },
+            programs: 512,
+            resident: 4,
+            warps: 4.0,
+            live_regs: 64.0,
+            shared_bytes_cta: 16_384,
+            wave_slots: None,
+        };
+        let (lean_s, lg) = crate::neural_ranker::schedule_graph_from_launches(
+            b300,
+            &[launch_a, launch_b],
+            &[(0, 1)],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(lean_s > 0.0 && lean_s.is_finite());
+        assert_eq!(lg.node_features.len(), 2);
+        assert_eq!(lg.node_features[0].len(), crate::neural_ranker::LAUNCH_NODE_FEATURE_DIM);
+        assert_eq!(lg.global_features.len(), crate::neural_ranker::LAUNCH_GLOBAL_FEATURE_DIM);
+        assert_eq!(lg.edges, vec![(0, 1)]);
+        let rk_launch = GraphScheduleRanker::fit_listwise(
+            &[RankedGraphExample {
+                graph: lg.clone(),
+                base_log_seconds: lean_s.ln(),
+                target_log_residual: -0.1,
+                group_id: None,
+            }],
+            &NeuralRankerConfig {
+                hidden_dim: 8,
+                num_mp_layers: 1,
+                epochs: 5,
+                seed: 3,
+                ..NeuralRankerConfig::default()
+            },
+        )
+        .unwrap();
+        let pred = rk_launch.predict_log_residual(&lg).unwrap();
+        assert!(pred.is_finite() && pred.abs() <= rk_launch.max_abs_log_residual);
     }
 }
