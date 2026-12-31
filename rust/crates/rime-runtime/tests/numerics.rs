@@ -153,6 +153,50 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
         });
         assert_eq!(found, want, "rows of {row_bytes} bytes among {ranks} ranks, in {turns:?} turns");
     }
+
+    // Multi-stripe (`grid.y = 2`) + 4x-unrolled (`VECTORS4`) + odd tail (`VECTORS_TAIL`) +
+    // empty-update (`EARLY_EXIT`) parity across 2 ranks (34,048 B = 2 * 16 KiB + 1,280 B tail).
+    let (row_bytes, total_rows, send_rows, tail_rows) = (64usize, 532usize, 532usize, 0usize);
+    let ranks = 2usize;
+    let byte = |d: usize, at: usize| ((d * 73 + at * 13 + (at >> 8)) & 0xff) as u8;
+    let mut want = vec![vec![0xee_u8; total_rows * row_bytes]; ranks];
+    for to in 0..ranks {
+        let from = 1 - to;
+        for at in 0..send_rows * row_bytes {
+            want[to][at] = byte(from, at);
+        }
+    }
+    let found = on_ranks(ranks, |mut rank| {
+        let d = rank.number;
+        let among = rank.world();
+        let make_bytes = |rank: &mut Rank, data: &[u8]| {
+            rank.gpu.from_host(&mut rank.stream, BufferDType::U8, &[data.len() as u64], data).unwrap()
+        };
+        let operand = make_bytes(&mut rank, &(0..total_rows * row_bytes).map(|at| byte(d, at)).collect::<Vec<u8>>());
+        let output = make_bytes(&mut rank, &vec![0xee; total_rows * row_bytes]);
+        let result = make_bytes(&mut rank, &vec![0; total_rows * row_bytes]);
+        let i32_buf = |rank: &mut Rank, vals: &[i32]| {
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            make_bytes(rank, &raw)
+        };
+        // Rank `d` sends 0 rows to itself (`EARLY_EXIT`) and `send_rows` (`34,048 B`) to `1 - d`.
+        let sizes = if d == 0 { [tail_rows as i32, send_rows as i32] } else { [send_rows as i32, tail_rows as i32] };
+        let offsets = [i32_buf(&mut rank, &[0, 0]), i32_buf(&mut rank, &sizes), i32_buf(&mut rank, &[0, 0])];
+        let mut step = Step::new();
+        let ragged = Ragged {
+            operand: step.tensor(&operand),
+            output: step.tensor(&output),
+            offsets: [step.tensor(&offsets[0]), step.tensor(&offsets[1]), step.tensor(&offsets[2])],
+            indices: [rime_runtime::Index { bytes: 4, signed: true }; 3],
+            result: step.tensor(&result),
+            row_bytes: row_bytes as u64,
+        };
+        step.ragged_all_to_all(Some(&among), ragged).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        result.to_host::<u8>(&mut rank.stream).unwrap()
+    });
+    assert_eq!(found, want, "multi-stripe 4x-unrolled ragged_all_to_all + tail must match bit-exact");
 }
 
 /// The two ranks disagree on entry. Both take the body, see the

@@ -1772,6 +1772,7 @@ impl Prepared {
         };
         let (major, _) = gpu.context().compute_capability()?;
         let pdl_capable = major >= 9;
+        let sms = gpu.multiprocessors()?;
         let mut builder = Builder {
             gpu,
             layout,
@@ -1784,6 +1785,7 @@ impl Prepared {
             at: Cursor::default(),
             writing_out: false,
             pdl_capable,
+            sms,
             suppress_cond_test: None,
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
@@ -1984,6 +1986,8 @@ struct Builder<'a> {
     writing_out: bool,
     /// Whether the target device supports Hopper/Blackwell PDL programmatic graph edges (`sm >= 90`).
     pdl_capable: bool,
+    /// Streaming multiprocessor count of `gpu` for peer copy CTA striping.
+    sms: u32,
     /// Condition slot of the enclosing `CU_GRAPH_COND_TYPE_IF` (`Until::OnceIf`) body whose
     /// trailing re-test `Action::Test` is redundant and pruned during graph construction.
     suppress_cond_test: Option<usize>,
@@ -2288,7 +2292,7 @@ impl Builder<'_> {
                             self.at.table += 1;
                             t
                         });
-                        let (work, slots) = kernels.send(self.layout, piece, table, skip, [own, ranks]);
+                        let (work, slots) = kernels.send(self.layout, piece, table, skip, [own, ranks], self.sms);
                         let moves = given && slots.iter().any(|&slot| Slot::argument_root(&self.layout.slots, slot).is_some());
                         let patch = moves.then(|| Patch::Send { work: work.clone(), slots });
                         let added = self.launch(graph, waits, work)?;
@@ -2925,8 +2929,19 @@ struct PeerKernels {
 }
 
 impl PeerKernels {
-    /// One block per indexed update. A uniform transfer stripes each
-    /// peer's interval over all the blocks along X, one vector per lane.
+    /// Stripes `rime_ragged` CTAs across `target_ctas` (4 resident 256-thread CTAs per SM) so
+    /// every stripe executes at least one full 4x-unrolled 16B pass (`16 KiB`) while saturating
+    /// NVLink bandwidth instead of launching 1 CTA per update or thousands of 1-iteration blocks.
+    fn stripes(max_bytes: u64, groups: u32, sms: u32, cap: u32) -> u32 {
+        const BYTES_PER_STRIPE: u64 = 4 * 16 * (RAGGED_THREADS as u64);
+        let work = (max_bytes / BYTES_PER_STRIPE).max(1);
+        let target_ctas = sms.saturating_mul(4).max(1);
+        let budget = u64::from((target_ctas / groups.max(1)).max(1));
+        work.min(budget).min(u64::from(cap)) as u32
+    }
+
+    /// One or more `grid.y` stripes per indexed update; uniform transfers stripe across `grid.x`
+    /// with one row per destination, avoiding intermediate copies and excess system fences.
     fn send(
         &self,
         layout: &Layout,
@@ -2934,17 +2949,19 @@ impl PeerKernels {
         table: Option<u64>,
         skip: u64,
         [own, ranks]: [u32; 2],
+        sms: u32,
     ) -> (Work, Vec<usize>) {
         let mut slots = vec![piece.operand];
         let (kinds, per_peer, row_bytes, rows, grid, source_stride) = match piece.route {
             Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows, source_stride } => {
                 slots.extend(offsets);
-                (kinds, per_peer, row_bytes, rows, [updates, 1, 1], source_stride)
+                let max_bytes = row_bytes.saturating_mul(rows[0].min(rows[1]));
+                let stripes = Self::stripes(max_bytes, updates, sms, 65_535);
+                (kinds, per_peer, row_bytes, rows, [updates, stripes, 1], source_stride)
             }
             Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1], 0),
             Route::Uniform { kind, bytes } => {
-                let blocks = bytes.div_ceil(16 * u64::from(RAGGED_THREADS));
-                let blocks = blocks.min(i32::MAX as u64) as u32;
+                let blocks = Self::stripes(bytes, ranks, sms, i32::MAX as u32);
                 let source = if kind == rime_graph::Kind::AllGather { 1 } else { u64::from(ranks) };
                 (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1], 0)
             }
