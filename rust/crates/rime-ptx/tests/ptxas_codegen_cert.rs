@@ -1891,60 +1891,45 @@ ptxas: &Path, version: Version) -> Report {
                     check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
                 }
                 // Blackwell D=256 QSA sparse-bits + packed-head + RoPE / prologue 0-spill certs (`Tcgen05PairedKeys64` + `3K+2V` fwd).
+                let mk_pk64_sparse = |sym: &str, pk: u32, rope: Option<RopePullback>| AttentionCodegenSpec {
+                    symbol: sym.into(),
+                    direction: AttentionDirection::BackwardDkvDq,
+                    block_q: 64,
+                    block_kv: 128,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 2,
+                    cluster_ctas: 2,
+                    uses_cta_group_2: true,
+                    gqa_ratio: pk,
+                    packed_heads: pk,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        separate_dq: true,
+                        spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                        rope_pullback: rope,
+                        ..AttentionSurface::default()
+                    },
+                    ..spec.clone()
+                };
                 for (qsa_tag, qsa_spec, want_t) in [
                     (
                         "bwd_pk64_d256_sparse_pk8_rope",
-                        AttentionCodegenSpec {
-                            symbol: "rime_attn_bwd_pk64_d256_sparse_pk8_rope_sm100a".into(),
-                            direction: AttentionDirection::BackwardDkvDq,
-                            block_q: 64,
-                            block_kv: 128,
-                            head_dim: 256,
-                            value_dim: 256,
-                            stages: 2,
-                            cluster_ctas: 2,
-                            uses_cta_group_2: true,
-                            gqa_ratio: 8,
-                            packed_heads: 8,
-                            surface: AttentionSurface {
-                                layout: AttentionLayout::Bshd,
-                                heads: 16,
-                                separate_dq: true,
-                                spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
-                                rope_pullback: Some(RopePullback {
-                                    rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
-                                    query: true,
-                                    key: true,
-                                }),
-                                ..AttentionSurface::default()
-                            },
-                            ..spec.clone()
-                        },
+                        mk_pk64_sparse(
+                            "rime_attn_bwd_pk64_d256_sparse_pk8_rope_sm100a",
+                            8,
+                            Some(RopePullback {
+                                rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                                query: true,
+                                key: true,
+                            }),
+                        ),
                         384u32,
                     ),
                     (
                         "bwd_pk64_d256_sparse_pk1",
-                        AttentionCodegenSpec {
-                            symbol: "rime_attn_bwd_pk64_d256_sparse_pk1_sm100a".into(),
-                            direction: AttentionDirection::BackwardDkvDq,
-                            block_q: 64,
-                            block_kv: 128,
-                            head_dim: 256,
-                            value_dim: 256,
-                            stages: 2,
-                            cluster_ctas: 2,
-                            uses_cta_group_2: true,
-                            gqa_ratio: 1,
-                            packed_heads: 1,
-                            surface: AttentionSurface {
-                                layout: AttentionLayout::Bshd,
-                                heads: 16,
-                                separate_dq: true,
-                                spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
-                                ..AttentionSurface::default()
-                            },
-                            ..spec.clone()
-                        },
+                        mk_pk64_sparse("rime_attn_bwd_pk64_d256_sparse_pk1_sm100a", 1, None),
                         384,
                     ),
                     (

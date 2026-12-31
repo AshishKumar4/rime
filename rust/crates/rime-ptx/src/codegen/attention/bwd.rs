@@ -7110,24 +7110,7 @@ fn emit_pair_dkv_epilogue_and_dealloc(
         format!("L_{tag}_DEALLOC:"),
     ];
     body.splice(drained..drained, free);
-    if let Some(back) = spec.surface.rope_pullback.filter(|back| back.key && !atomic_dkv) {
-        body.extend([
-            "setp.lt.u32 %p_tk_row, %r_tid, 64;".into(),
-            "add.u32 %r_rt_tok, %r_kv_local_base, %r_tid;".into(),
-            "setp.lt.u32 %p_rt, %r_rt_tok, %r_seq_kv;".into(),
-            "and.pred %p_tk_row, %p_tk_row, %p_rt;".into(),
-            format!("@!%p_tk_row bra L_{tag}_DK_ROTATED;"),
-        ]);
-        emit_rope_pullback_rows(
-            body,
-            spec,
-            back.rope,
-            Side::Key,
-            ("%rd_dk_base", "%r_rt_tok", "%r_bid_kv", "%r_kv_head"),
-            &format!("{tag}_DK"),
-        );
-        body.push(format!("L_{tag}_DK_ROTATED:"));
-    }
+    emit_key_rope_pullback_rows(body, spec, !atomic_dkv, 64, "%r_kv_local_base", None, tag);
     if !ws_3wg {
         body.extend([
             "barrier.cluster.arrive.release.aligned;".into(),
@@ -12616,19 +12599,23 @@ fn emit_two_row_gradient_writes_bar_on(
     emit_two_row_dv_write_bar_on(body, spec, grid, wcol, dv, tag, split_by_width, dv_overlap_off);
 }
 
-/// Turns `dK` back by its rotations once the CTA's writes of `dK` are done (one row per thread `0..block_kv`).
-fn emit_two_row_key_rope_pullback_bar(
+/// Turns `dK` back by its rotations once the CTA's writes of `dK` are done (one row per thread `0..rows`).
+fn emit_key_rope_pullback_rows(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     has_dk: bool,
+    rows: u32,
+    kv_base_reg: &str,
+    bar: Option<&str>,
     tag: &str,
-    bar: &str,
 ) {
     if let Some(back) = spec.surface.rope_pullback.filter(|back| back.key && has_dk) {
+        if let Some(bar) = bar {
+            body.push(bar.into());
+        }
         body.extend([
-            bar.into(),
-            format!("setp.lt.u32 %p_tk_row, %r_tid, {};", spec.block_kv),
-            "add.u32 %r_rt_tok, %r_kv_base, %r_tid;".into(),
+            format!("setp.lt.u32 %p_tk_row, %r_tid, {rows};"),
+            format!("add.u32 %r_rt_tok, {kv_base_reg}, %r_tid;"),
             "setp.lt.u32 %p_rt, %r_rt_tok, %r_seq_kv;".into(),
             "and.pred %p_tk_row, %p_tk_row, %p_rt;".into(),
             format!("@!%p_tk_row bra L_{tag}_DK_ROTATED;"),
@@ -12643,6 +12630,17 @@ fn emit_two_row_key_rope_pullback_bar(
         );
         body.push(format!("L_{tag}_DK_ROTATED:"));
     }
+}
+
+/// Turns `dK` back by its rotations once the CTA's writes of `dK` are done (one row per thread `0..block_kv`).
+fn emit_two_row_key_rope_pullback_bar(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    has_dk: bool,
+    tag: &str,
+    bar: &str,
+) {
+    emit_key_rope_pullback_rows(body, spec, has_dk, spec.block_kv, "%r_kv_base", Some(bar), tag);
 }
 
 /// When a 2-WG Hopper column partition is non-uniform (`[(0, len0), (len0, len1)]` with `len0 > len1 > 0`,
