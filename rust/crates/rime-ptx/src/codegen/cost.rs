@@ -6082,9 +6082,10 @@ fn rank_dense_gemm_tiles_pass(
                                     }
                                 }
                                 // Also allow a single-buffer (`bufs = 1`) epilogue at full
-                                // `cand_plan.stages` (keeping all 4 mainloop pipeline stages while
-                                // trimming 16 KiB SMEM on tight 256x256 tiles).
-                                if first_atom > 0 {
+                                // `cand_plan.stages` on multi-warpgroup tiles (`warpgroups >= 2`,
+                                // keeping all 4 mainloop stages while trimming 16 KiB SMEM on
+                                // tight 256x256 tiles without shrinking 1-WG decode epilogues).
+                                if first_atom > 0 && cand_plan.warpgroups >= 2 {
                                     let one_buf = cand_plan.warpgroups.saturating_mul(64 * first_atom);
                                     let b1_smem = base_smem.saturating_add(one_buf);
                                     if one_buf > 0 && b1_smem < min_cand_smem {
