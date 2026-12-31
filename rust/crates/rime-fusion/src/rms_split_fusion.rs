@@ -97,6 +97,7 @@ struct ExistingProductConsumer {
     first: bool,
     shared_matrix: bool,
     scatter: bool,
+    routed_prologue_a: bool,
     accumulate: bool,
     tiled_scales: bool,
     controls: crate::product_fusion::GemmControls,
@@ -791,6 +792,7 @@ fn try_split_row_norm(
                     shared_matrix: prod.shared_matrix,
                     scatter: prod.scatter,
                     deterministic: effective_det,
+                    routed_prologue_a: prod.routed_prologue_a,
                 };
                 let fused_opts = GemmLaunchOptions { b_kn: eff_b_kn, ..bare_opts };
                 let read = Read { stored: Stored::Elements(source_mma), program: &hook.program };
@@ -1340,6 +1342,7 @@ fn match_existing_product(
     let mut round_pre_act = false;
     let mut first = false;
     let mut scatter = false;
+    let mut routed_prologue_a = false;
     let mut accumulate_attr: Option<bool> = None;
     let mut inplace = false;
     let mut inplace_side: Option<u32> = None;
@@ -1456,6 +1459,13 @@ fn match_existing_product(
                 }
                 scatter = *b;
             }
+            "routed_prologue_a" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if *b && (is_a || !matches!(kind, GemmKernelKind::GroupedGmm)) {
+                    return None;
+                }
+                routed_prologue_a = *b;
+            }
             "round_pre_act" => {
                 let AttrVal::Bool(b) = v else { return None };
                 if *b && matches!(kind, GemmKernelKind::GroupedTgmm) {
@@ -1513,6 +1523,11 @@ fn match_existing_product(
     };
     if other_prologue.is_none()
         && graph.value_shape(node.operands[usize::from(is_a)]).dtype.to_mma_dtype()? != consumed_mma
+    {
+        return None;
+    }
+    if routed_prologue_a
+        && (gather_mode != GemmGatherMode::GatheredRows || other_prologue.is_none())
     {
         return None;
     }
@@ -1630,6 +1645,7 @@ fn match_existing_product(
         first,
         shared_matrix,
         scatter,
+        routed_prologue_a,
         accumulate,
         tiled_scales,
         controls,

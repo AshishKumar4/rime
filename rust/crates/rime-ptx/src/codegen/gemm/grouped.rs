@@ -143,6 +143,10 @@ pub struct GroupedCall<'a> {
     /// independently of activation scales (`p_sfa`), which stay flat `[M, K_blks]` unless
     /// `spec.input_tiled_scales` is also `true`.
     pub b_tiled_scales: bool,
+    /// When `true` on `GroupedGmm` with `GemmGatherMode::GatheredRows` and `hooks.a.is_some()`,
+    /// `prologue_a` side operands span routed slots `[0, M_out)` (`gather.dim[0]`) and index by
+    /// routed slot `slot` instead of source row `gather[slot]`.
+    pub routed_prologue_a: bool,
 }
 
 /// How a grouped GEMM indexes its matrix bank (`W`, its block scales, bias, and column scales):
@@ -420,6 +424,11 @@ fn build_gmm_abi_and_params(
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let (hooks, first, shared_matrix) = (call.hooks, call.first, call.shared_matrix);
     if shared_matrix && (first || spec.req.groups <= 1) {
+        return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
+    }
+    if call.routed_prologue_a
+        && (!matches!(spec.req.gather_mode, GemmGatherMode::GatheredRows) || hooks.a.is_none())
+    {
         return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
     }
     let req = spec.req;
@@ -898,10 +907,12 @@ fn build_gmm_abi_and_params(
             call.scatter,
         )?;
     }
-    // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]`, W's `[N, K]` (`hooked::Read`), K
-    // A's, however W lies (packed words, or as [K, N]).
+    // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]` (or `[M_out, K]`
+    // when `routed_prologue_a` indexes routed slots), W's `[N, K]` (`hooked::Read`), K A's,
+    // however W lies (packed words, or as [K, N]).
     if let Some(read) = hooks.a {
-        let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
+        let rows = Extent::of(if has_gather && call.routed_prologue_a { gather_arg_idx } else { 0 }, 0);
+        let extents = Extents { rows, cols: Extent::of(0, 1), groups };
         Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
     if let Some(read) = hooks.b {
@@ -1062,8 +1073,16 @@ fn build_gmm_hopper(
         a_bytes + b_bytes,
     )
     .with_settle_threads(HOPPER_SETTLE_THREADS);
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, each by its group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
+    // Operands read through programs (`hooked::Read`): A's rows span `M_src` (or `M_out` when
+    // `routed_prologue_a` indexes routed slots), W's its N, each by its group.
+    let a_routed = has_gather && call.routed_prologue_a;
+    let (a_read, b_read) = staged_reads(
+        hooks,
+        (if a_routed { "%r_M_out" } else { "%r_M_src" }, "%r_N"),
+        Some(("%r_g", gw)),
+        req.accurate,
+    );
+    let a_read = a_read.map(|r| r.with_routed_rows(a_routed));
     if !plan.uses_tma {
         let rows = if has_gather {
             TileRowSource::Gathered {
@@ -1969,9 +1988,17 @@ fn build_gmm_mma_sync(
     let (bg, gw) = call.bank_group_reg();
     let (hooks, req) = (call.hooks, spec.req);
     let hooked = hooks.epilogue();
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    // Operands read through programs (`hooked::Read`): A's rows span `M_src` (or `M_out` when
+    // `routed_prologue_a` indexes routed slots), W's its N, by the group.
+    let a_routed = has_gather && call.routed_prologue_a;
+    let (a_read, b_read) = staged_reads(
+        hooks,
+        (if a_routed { "%r_M_out" } else { "%r_M_src" }, "%r_N"),
+        Some(("%r_g", gw)),
+        req.accurate,
+    );
+    let a_read = a_read.map(|r| r.with_routed_rows(a_routed));
     let is_gated = req.epilogue.is_gated_packed();
     let is_block_scaled_in = matches!(
         req.scale_mode,
@@ -4158,6 +4185,8 @@ pub fn plan_grouped_gmm_called(
         // Input scales in tiles: block-scaled inputs', or each matrix's step scales one each 128 columns.
         || (spec.input_tiled_scales && !is_block_scaled_in && !spec.req.scale_mode.is_per_step())
         || (call.b_tiled_scales && !is_block_scaled_in)
+        || (call.routed_prologue_a
+            && (!matches!(spec.req.gather_mode, GemmGatherMode::GatheredRows) || hooks.a.is_none()))
         || !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act)
         || !parts_taken(spec.b_parts, spec.req, hooks.b.is_some())
     {
@@ -4262,8 +4291,9 @@ pub fn plan_grouped_gmm_called(
         String::new()
     };
     let hook_tag = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         hooks.tag(),
+        if call.routed_prologue_a { "_rpro" } else { "" },
         if call.first { "_bank" } else { "" },
         if call.shared_matrix { "_sm" } else { "" },
         if call.scatter { "_sct" } else { "" }

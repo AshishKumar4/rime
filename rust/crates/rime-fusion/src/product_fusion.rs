@@ -3792,6 +3792,13 @@ fn try_fuse_existing_product(
                 }
                 launch_opts.first = *b;
             }
+            "routed_prologue_a" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if *b && !grouped {
+                    return None;
+                }
+                launch_opts.routed_prologue_a = *b;
+            }
             _ => return None,
         }
     }
@@ -3824,6 +3831,11 @@ fn try_fuse_existing_product(
     let explicit_output_dtype = common.explicit_output_dtype;
     let (read_a_owned, read_b_owned, mma_dtype) =
         resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
+    if launch_opts.routed_prologue_a
+        && (gather_mode != GemmGatherMode::GatheredRows || read_a_owned.is_none())
+    {
+        return None;
+    }
     let raw_k = if mma_dtype.is_block_scaled_fp4() && a_sh.dtype == Dtype::U8 {
         a_sh.dims.get(1)?.checked_mul(2)?
     } else {
@@ -4541,6 +4553,7 @@ pub(crate) struct GemmLaunchOptions {
     pub(crate) shared_matrix: bool,
     pub(crate) scatter: bool,
     pub(crate) deterministic: bool,
+    pub(crate) routed_prologue_a: bool,
 }
 
 impl GemmLaunchOptions {
@@ -4555,6 +4568,7 @@ impl GemmLaunchOptions {
             shared_matrix: false,
             scatter: false,
             deterministic: false,
+            routed_prologue_a: false,
         }
     }
 }
@@ -4587,6 +4601,7 @@ fn plan_gemm_launch_full(
                     scatter: opts.scatter,
                     shared_matrix: opts.shared_matrix,
                     b_tiled_scales: false,
+                    routed_prologue_a: opts.routed_prologue_a,
                 },
             )
             .ok()
@@ -4893,5 +4908,60 @@ mod tests {
                 cplan.replacements
             );
         }
+    }
+
+    #[test]
+    fn existing_grouped_gmm_preserves_routed_prologue_a_when_fusing_epilogue() {
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let mut hb = rime_ptx::codegen::hooks::Builder::new(1);
+        let lx = hb.lane(0).unwrap();
+        let ls = hb
+            .side(
+                rime_ptx::codegen::hooks::Dtype::F32,
+                rime_ptx::codegen::hooks::Index::ROW,
+            )
+            .unwrap();
+        let ly = hb.binary(rime_ptx::codegen::hooks::Binary::Mul, lx, ls).unwrap();
+        hb.output(ly, rime_ptx::codegen::hooks::Dtype::Bf16).unwrap();
+        let pro_a = hb.finish().unwrap().canonical();
+
+        let mut g = Graph::default();
+        let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [32, 128])]);
+        let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 128, 128])]);
+        let (_, offs) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::S32, [5])]);
+        let (_, gath) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::S32, [64])]);
+        let (_, pro_sc) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [64])]);
+        let (_, bias) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::Bf16, [64, 128])]);
+        let (_, gmm) = g.push_node(
+            Op::Composite {
+                name: "rime.grouped_gmm".into(),
+                version: 1,
+                attrs: vec![
+                    ("gather_mode".into(), AttrVal::Str("gathered_rows".into())),
+                    ("prologue_a".into(), AttrVal::Str(pro_a)),
+                    ("routed_prologue_a".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![a[0], w[0], offs[0], gath[0], pro_sc[0]],
+            vec![Shape::new(Dtype::Bf16, [64, 128])],
+        );
+        let (_, add) = g.push_node(
+            Op::Binary(BinaryOp::Add),
+            vec![gmm[0], bias[0]],
+            vec![Shape::new(Dtype::Bf16, [64, 128])],
+        );
+        g.outputs = vec![add[0]];
+
+        let plan = crate::rewrite_graph(&g, b300, &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() });
+        assert_eq!(plan.replacements.len(), 1, "expected epilogue fused onto routed_prologue_a grouped_gmm: {plan:?}");
+        let rep = &plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.grouped_gmm");
+        assert!(
+            rep.attrs.iter().any(|(k, v)| k == "routed_prologue_a" && *v == AttrVal::Bool(true)),
+            "replacement must preserve routed_prologue_a=true: {:?}",
+            rep.attrs
+        );
+        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "replacement must attach epilogue hook: {:?}", rep.attrs);
+        assert_eq!(rep.operands.len(), 6, "expected [A, W, offs, gath, ep_bias, pro_sc]");
     }
 }

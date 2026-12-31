@@ -1847,6 +1847,28 @@ pub(crate) fn emit_resolve_tile_row(
     lr_reg: &str,
     base: Option<&str>,
 ) -> Option<String> {
+    emit_resolve_tile_row_inner(body, row_src, lr_reg, base, false)
+}
+
+/// Resolves a tile row for an operand read program (`staging::emit_read_fragment`): when
+/// `routed_rows` is true on `TileRowSource::Gathered`, validates `gather[slot] < m_src` into
+/// `%p_r_in` and returns the routed `slot` (`[0, M_out)`) in `lr_reg` instead of `gather[slot]`.
+pub(crate) fn emit_resolve_tile_row_for_read(
+    body: &mut Vec<String>,
+    row_src: TileRowSource<'_>,
+    lr_reg: &str,
+    routed_rows: bool,
+) {
+    let _ = emit_resolve_tile_row_inner(body, row_src, lr_reg, None, routed_rows);
+}
+
+fn emit_resolve_tile_row_inner(
+    body: &mut Vec<String>,
+    row_src: TileRowSource<'_>,
+    lr_reg: &str,
+    base: Option<&str>,
+    routed_rows: bool,
+) -> Option<String> {
     match row_src {
         TileRowSource::Direct { base_row, row_lim } => {
             body.push(format!("add.u32 {lr_reg}, {base_row}, {lr_reg};"));
@@ -1874,9 +1896,11 @@ pub(crate) fn emit_resolve_tile_row(
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
             body.push(format!("setp.lt.u32 %p_k_in, %r_src_row, {m_src};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            body.push(format!("selp.u32 {lr_reg}, %r_src_row, 0, %p_r_in;"));
+            let resolved = if routed_rows && base.is_none() { lr_reg } else { "%r_src_row" };
+            body.push(format!("selp.u32 {lr_reg}, {resolved}, 0, %p_r_in;"));
         }
         TileRowSource::GatheredCached { smem_base, smem_off } => {
+            debug_assert!(!routed_rows, "GatheredCached does not carry routed slot indices");
             body.push(format!("shl.b32 %r_src_row, {lr_reg}, 2;"));
             body.push(format!("add.u32 %r_src_row, %r_src_row, {smem_base};"));
             body.push(format!("ld.shared.u32 %r_src_row, [%r_src_row + {smem_off}];"));
