@@ -74,8 +74,8 @@ fn cert_one(
         operands: fin_ops,
         results: fin_rets,
         output_aliases: plan.output_aliases,
-        ptxas_path: Some(ptxas.to_path_buf()),
-        scratch_dir: Some(scratch.to_path_buf()),
+        ptxas_path: Some(ptxas.to_string_lossy().into_owned()),
+        scratch_dir: Some(scratch.to_string_lossy().into_owned()),
     })
     .unwrap_or_else(|e| panic!("{label} ({gpu}): compile error: {e}"));
 
