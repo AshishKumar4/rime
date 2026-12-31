@@ -2221,7 +2221,12 @@ mod tests {
                 &[],
                 vec![],
             );
-            assert_eq!(res.is_ok(), expect_ok, "sub-warp mbarrier poll_lanes={poll_lanes} verdict mismatch: {res:?}");
+            assert_eq!(
+                res.is_ok(),
+                expect_ok,
+                "sub-warp mbarrier poll_lanes={poll_lanes} verdict mismatch: {:?}",
+                res.as_ref().err()
+            );
         }
 
         let uniform_sched = |name: &str,
