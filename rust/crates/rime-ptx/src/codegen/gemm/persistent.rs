@@ -4798,8 +4798,15 @@ fn plan_dense(
             }
         }
     };
+    let ep_tag = if let Some(ep) = hopper_tma_epilogue(spec.req, plan, exec_family, launch) {
+        format!("_ep{}b{}", ep.atom_bytes, ep.bufs)
+    } else if let Some(ep) = blackwell_tma_epilogue(spec, plan, exec_family, hooks, launch) {
+        format!("_ep{}x{}b{}", ep.box_rows, ep.atom_bytes, ep.bufs)
+    } else {
+        String::new()
+    };
     let geom_tag = format!(
-        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}{}",
+        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}{}{}",
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
@@ -4811,6 +4818,7 @@ fn plan_dense(
         if plan.uses_tma { "_ta" } else { "" },
         if plan.b_uses_tma { "_tb" } else { "" },
         if super::plan::is_blackwell_dense_swapped_ab(spec.req, plan) { "_swab" } else { "" },
+        ep_tag,
     );
     let narrow_ep = super::ring::blackwell_epilogue_narrow(spec.req, plan);
     let spec_key = format!(
