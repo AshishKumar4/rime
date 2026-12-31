@@ -2906,11 +2906,13 @@ fn gemm_loaded_rows(
         let box_n = if req.epilogue.is_gated_packed() {
             local_n / 2
         } else if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && cta_group == 2
-            && tile_m == 256
-            && tile_n > 256
+            && local_n == 192
         {
-            if tile_n == 384 { 64 } else { 128 }
+            64
+        } else if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && local_n == 256
+        {
+            128
         } else {
             local_n
         };
