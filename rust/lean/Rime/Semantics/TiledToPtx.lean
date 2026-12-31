@@ -63,7 +63,7 @@ theorem combineU32_lo_hi (v : UInt64) : combineU32 (loU32 v) (hiU32 v) = v := by
   rw [hlo, hhi]
   have hrec : v.toNat % 2 ^ 32 + 2 ^ 32 * (v.toNat / 2 ^ 32) = v.toNat := by
     rw [Nat.add_comm]; exact Nat.div_add_mod v.toNat (2 ^ 32)
-  rw [hrec, UInt64.toNat_ofNat, Nat.mod_eq_of_lt hv]
+  rw [hrec, UInt64.toNat_ofNat_of_lt hv]
 
 theorem readLeNat_add (mem : GlobalMem) (addr a b : Nat) :
     readLeNat mem addr (a + b) = readLeNat mem addr a + 256 ^ a * readLeNat mem (addr + a) b := by
@@ -101,7 +101,7 @@ theorem readLeNat_eq_leNat_initBytes (initG : GlobalMem) (addr k : Nat) :
       congr 1
       apply List.map_congr_left
       intro i _
-      simp only [Function.comp_def, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+      simp only [Function.comp_def]
       congr 1
       omega
     rw [hstep, NV.leNat, List.foldr_cons, readLeNat]
@@ -142,7 +142,7 @@ theorem combineU32_from_initG (initG : GlobalMem) (addr : Nat) :
   have h8 : readLeNat initG addr 8 = readLeNat initG addr 4 + 2 ^ 32 * readLeNat initG (addr + 4) 4 := by
     simpa [show (256 ^ 4 : Nat) = 2 ^ 32 by decide] using readLeNat_add initG addr 4 4
   simp only [combineU32, readU64, h8]
-  rw [UInt32.toNat_ofNat, Nat.mod_eq_of_lt hlo, UInt32.toNat_ofNat, Nat.mod_eq_of_lt hhi]
+  rw [UInt32.toNat_ofNat_of_lt hlo, UInt32.toNat_ofNat_of_lt hhi]
 
 /-! ## 2. Concrete PTX 32-bit global load/store thread machine over `NV.Formal.Program` -/
 
@@ -157,13 +157,18 @@ def stWordReq (addr : Nat) (w : UInt32) : NV.Req :=
     addrs := #[some (UInt64.ofNat addr)], data := #[w] }
 
 theorem ldWordReq_pieces (addr : Nat) :
-    (ldWordReq addr).pieces = [{ write := false, off := 0, size := 4, rmwRead := false }] := rfl
+    (ldWordReq addr).pieces = [{ write := false, off := 0, size := 4, rmwRead := false }] := by
+  simp [ldWordReq, NV.Req.pieces, NV.Req.granule]
 
 theorem stWordReq_pieces (addr : Nat) (w : UInt32) :
-    (stWordReq addr w).pieces = [{ write := true, off := 0, size := 4, rmwRead := false }] := rfl
+    (stWordReq addr w).pieces = [{ write := true, off := 0, size := 4, rmwRead := false }] := by
+  simp [stWordReq, NV.Req.pieces, NV.Req.granule]
 
-theorem ldWordReq_readLen (addr : Nat) : (ldWordReq addr).readLen = 4 := rfl
-theorem stWordReq_readLen (addr : Nat) (w : UInt32) : (stWordReq addr w).readLen = 0 := rfl
+theorem ldWordReq_readLen (addr : Nat) : (ldWordReq addr).readLen = 4 := by
+  simp [NV.Req.readLen, ldWordReq_pieces, ldWordReq]
+
+theorem stWordReq_readLen (addr : Nat) (w : UInt32) : (stWordReq addr w).readLen = 0 := by
+  simp [NV.Req.readLen, stWordReq_pieces, stWordReq]
 
 theorem ldWordReq_unsupported (addr : Nat) (rd : Nat → List UInt8) :
     (ldWordReq addr).unsupported rd = false := by
@@ -295,8 +300,8 @@ private theorem ptxStep_ne_sync (s s' : PtxState) (op : NV.SyncOp) : ptxStep s �
     | loadLo rs _ => cases rs <;> simp [ptxStep]
     | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep]
 
-private theorem ptxStep_ne_collect (s s' : PtxState) (op : NV.CollectOp) (m : Nat)
-    (c : Array UInt32) (wb : Array UInt32 → PtxState → PtxState) :
+private theorem ptxStep_ne_collect (s s' : PtxState) (op : NV.Collective) (m : UInt32)
+    (c : Array UInt32) (wb : NV.Resp → PtxState → PtxState) :
     ptxStep s ≠ .collect op m c s' wb := by
   rcases s with ⟨cur, rest⟩
   cases cur with
@@ -307,8 +312,8 @@ private theorem ptxStep_ne_collect (s s' : PtxState) (op : NV.CollectOp) (m : Na
     | loadLo rs _ => cases rs <;> simp [ptxStep]
     | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep]
 
-private theorem ptxStep_ne_async (s s' : PtxState) (op : PtxState → NV.AsyncOp)
-    (wb : NV.AsyncRes → PtxState → PtxState) :
+private theorem ptxStep_ne_async (s s' : PtxState) (op : PtxState → NV.Async.Op)
+    (wb : NV.Resp → PtxState → PtxState) :
     ptxStep s ≠ .async op s' wb := by
   rcases s with ⟨cur, rest⟩
   cases cur with
@@ -339,10 +344,10 @@ private theorem ptxStep_mem_supported {s s' : PtxState} {rf : PtxState → NV.Re
       rcases hs with ⟨hrf, -, -⟩; subst hrf; exact ldWordReq_unsupported _ _
     | storeLo _ =>
       simp only [ptxStep, Effect.mem.injEq] at hs
-      rcases hs with ⟨hrf, -, -⟩; subst hrf; exact stWordReq_unsupported _ _
+      rcases hs with ⟨hrf, -, -⟩; subst hrf; exact stWordReq_unsupported _ _ _
     | storeHi _ =>
       simp only [ptxStep, Effect.mem.injEq] at hs
-      rcases hs with ⟨hrf, -, -⟩; subst hrf; exact stWordReq_unsupported _ _
+      rcases hs with ⟨hrf, -, -⟩; subst hrf; exact stWordReq_unsupported _ _ _
 
 /-- Every `ptxStep` run never ends in `.fault` or `.unsupported`. -/
 theorem ptxStep_run_no_fault_or_unsupported {s : PtxState} {acts : List Act} {e : End}
@@ -396,7 +401,7 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
           (fun t' ph' hq => by
             simp only [Option.some.injEq, Prod.mk.injEq] at hq
             rcases hq with ⟨rfl, rfl⟩
-            exact ⟨hrest t' (by simp), fun _ ha => ha⟩)
+            exact ⟨hrest t (by simp), fun _ ha => ha⟩)
     | some p =>
       rcases p with ⟨t, ph⟩
       cases ph with
@@ -408,7 +413,7 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
           exact ih hrest (fun t' ph' hq => by
             simp only [Option.some.injEq, Prod.mk.injEq] at hq
             rcases hq with ⟨rfl, rfl⟩
-            exact ⟨(hcur t' (.loadLo [] acc) rfl).1, trivial⟩)
+            exact ⟨(hcur t (.loadLo [] acc) rfl).1, trivial⟩)
         | cons _ _ => simp [ptxStep] at hs
       | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep] at hs
   | reg hs _ _ => exact absurd hs (ptxStep_ne_reg _ _ _)
@@ -428,7 +433,7 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
           subst hrf hs' hwb
           obtain ⟨ht, hrem⟩ := hcur t (.loadLo (a :: as) acc) rfl
           have hlen0 : (read 0).length = 4 := by
-            simpa [ldWordReq_readLen] using hlen 0 (by decide)
+            simpa [ldWordReq_readLen] using hlen 0 (by simp [NV.Req.active, ldWordReq])
           intro act hact
           rcases List.mem_cons.mp hact with rfl | htail
           · exact .inl ⟨t, ht, a, hrem a (by simp), read, .inl rfl, hlen0⟩
@@ -442,7 +447,7 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
         subst hrf hs' hwb
         obtain ⟨ht, ha, hrem⟩ := hcur t (.loadHi a as lo acc) rfl
         have hlen0 : (read 0).length = 4 := by
-          simpa [ldWordReq_readLen] using hlen 0 (by decide)
+          simpa [ldWordReq_readLen] using hlen 0 (by simp [NV.Req.active, ldWordReq])
         intro act hact
         rcases List.mem_cons.mp hact with rfl | htail
         · exact .inl ⟨t, ht, a, ha, read, .inr rfl, hlen0⟩
@@ -516,8 +521,9 @@ theorem actEvents_ldWord {σ : Type} (P : Program σ) (ag : Agent σ) (c : Nat �
     P.actEvents ag c (.mem (ldWordReq a) rd) = [ldEv ag.tid (c ag.tid) a (rd 0)] := by
   rw [actEvents_global_one P rfl hlt rfl c rd]
   rw [NV.Formal.one_events (ldWordReq_pieces a)]
+  have htake : (rd 0).take 4 = rd 0 := List.take_of_length_le (by omega)
   simp [NV.Formal.oneEv, ldEv, ldWordReq, NV.Req.event, NV.Req.eventScope, NV.Req.acquires,
-    NV.Req.releases, NV.Req.isRed, NV.Formal.take_all hlen]
+    NV.Req.releases, NV.Req.isRed, List.extract, htake]
 
 theorem actEvents_stWord {σ : Type} (P : Program σ) (ag : Agent σ) (c : Nat → Nat)
     {a : Nat} (hlt : a < 2 ^ 64) (w : UInt32) (rd : Nat → List UInt8) :
@@ -525,7 +531,17 @@ theorem actEvents_stWord {σ : Type} (P : Program σ) (ag : Agent σ) (c : Nat �
   rw [actEvents_global_one P rfl hlt rfl c rd]
   rw [NV.Formal.one_events (stWordReq_pieces a w)]
   simp [NV.Formal.oneEv, stEv, stWordReq, NV.Req.event, NV.Req.eventScope, NV.Req.acquires,
-    NV.Req.releases, NV.Req.isRed, stWordReq_written]
+    NV.Req.releases, NV.Req.isRed]
+
+private theorem mem_of_mem_zipIdx {α : Type} {l : List α} {x : α} {i k : Nat}
+    (h : (x, i) ∈ l.zipIdx k) : x ∈ l := by
+  induction l generalizing k with
+  | nil => cases h
+  | cons a as ih =>
+    simp only [List.zipIdx_cons, List.mem_cons] at h
+    rcases h with h0 | ht
+    · cases h0; exact .head _
+    · exact .tail _ (ih ht)
 
 /-- Every action in `acts` appears in `agentEvents` at some counter `ctr`. -/
 private theorem mem_agentEvents_of_mem_acts {σ : Type} (P : Program σ) (ag : Agent σ)
@@ -557,14 +573,14 @@ theorem buildPtx_event_shape {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
   have hag_mem : ag ∈ (buildPtxProgram ctaTasks initG).agents := (List.of_mem_zip hzip).1
   simp only [buildPtxProgram, List.mem_map] at hag_mem
   rcases hag_mem with ⟨⟨tasks, tid⟩, htasks_zip, rfl⟩
-  have htasks_mem : tasks ∈ ctaTasks := List.mem_of_mem_zipIdx htasks_zip
+  have htasks_mem : tasks ∈ ctaTasks := mem_of_mem_zipIdx htasks_zip
   have hacts_ok : ∀ act ∈ acts, ActFromTasks tasks act :=
     ptxStep_run_acts_from_tasks hrun (fun _ ht => ht) (fun _ _ hq => by cases hq)
   have hplain : ∀ act ∈ acts, act.plain = true := by
     intro act ha
     rcases hacts_ok act ha with ⟨_, _, _, _, _, h1 | h1, _⟩ | ⟨_, _, _, _, h1 | h1⟩ <;>
       simp [h1, Act.plain]
-  rw [Program.asyncEvents_plain _ _ _ _ hplain] at hmem
+  rw [Program.asyncEvents_plain _ _ _ _ _ hplain] at hmem
   rcases hmem with hmem | hnil
   · have hact_mem : ∃ act ∈ acts, ∃ ctr, ev ∈ (buildPtxProgram ctaTasks initG).actEvents
         { init := ⟨none, tasks⟩, tid := tid, lanes := 1, place := { cta := tid, cluster := 0, gpu := 0 } }
@@ -624,10 +640,10 @@ theorem buildPtx_no_fault (ctaTasks : List (List LoweredTask)) (initG : GlobalMe
   have hpair : ((buildPtxProgram ctaTasks initG).agents[idx], re) ∈
       (buildPtxProgram ctaTasks initG).agents.zip c.runs := by
     rw [List.mem_iff_getElem]
-    exact ⟨idx, by simp [c.length, hidx], by simp [heq]⟩
+    exact ⟨idx, by simp only [List.length_zip, c.length, Nat.min_self]; exact hidx, by simp [heq]⟩
   have hEnd := ptxStep_run_no_fault_or_unsupported (c.runs_ok _ hpair)
   rw [hfault] at hEnd
-  rcases hEnd with h1 | h2 <;> cases h1 <;> cases h2
+  rcases hEnd with h1 | h1 <;> cases h1
 
 /-- Zero unsupported outcomes for `buildPtxProgram` under `TasksWellFormed`. -/
 theorem buildPtx_no_unsupported {ctaTasks : List (List LoweredTask)} (hwf : TasksWellFormed ctaTasks)
@@ -640,10 +656,10 @@ theorem buildPtx_no_unsupported {ctaTasks : List (List LoweredTask)} (hwf : Task
     have hpair : ((buildPtxProgram ctaTasks initG).agents[idx], re) ∈
         (buildPtxProgram ctaTasks initG).agents.zip c.runs := by
       rw [List.mem_iff_getElem]
-      exact ⟨idx, by simp [c.length, hidx], by simp [heq]⟩
+      exact ⟨idx, by simp only [List.length_zip, c.length, Nat.min_self]; exact hidx, by simp [heq]⟩
     have hEnd := ptxStep_run_no_fault_or_unsupported (c.runs_ok _ hpair)
     rw [hu] at hEnd
-    rcases hEnd with h1 | h2 <;> cases h1 <;> cases h2
+    rcases hEnd with h1 | h1 <;> cases h1
   · exact hnu (buildPtx_uniform hwf initG c)
 
 /-- In any consistent execution of a well-formed `buildPtxProgram`, NO write event shares a key with
@@ -1008,14 +1024,14 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
     have hplain : ∀ act ∈ canonicalTasksActs initG ts, act.plain = true := by
       intro act ha
       rcases hact_ok act ha with ⟨_, _, _, _, _, h1 | h1, _⟩ | ⟨_, _, _, _, h1 | h1⟩ <;> simp [h1, Act.plain]
-    rw [Program.asyncEvents_plain _ _ _ _ hplain, List.append_nil]
+    rw [Program.asyncEvents_plain _ _ _ _ _ hplain, List.append_nil]
   have hts_inj : ∀ i j : Fin evs.length, evs[i].e.thread = evs[j].e.thread →
       evs[i].seq = evs[j].seq → i = j := by
     have hnodup : (evs.map fun v => (v.e.thread, v.seq)).Nodup := by
       rw [hflat, List.map_flatMap]
       apply NV.Formal.nodup_flatMap
       · intro ⟨ts, tid⟩ hmem
-        have hts : ts ∈ ctaTasks := List.mem_of_mem_zipIdx hmem
+        have hts : ts ∈ ctaTasks := mem_of_mem_zipIdx hmem
         have hact_ok := ptxStep_run_acts_from_tasks (canonicalTasksActs_run initG ts) (fun _ hx => hx) (fun _ _ hq => by cases hq)
         have hthr_act : ∀ (b : Act) (c' : Nat → Nat) (v : Ev), ActFromTasks ts b →
             v ∈ P.actEvents { init := ⟨none, ts⟩, tid := tid, lanes := 1, place := { cta := tid, cluster := 0, gpu := 0 } } c' b →
@@ -1054,6 +1070,8 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
               have hp_t : vp.e.thread = tid := hthr_act act ctr vp (hok act (by simp)) hvp
               have hq_t : vq.e.thread = tid := by
                 clear hp_t hlt_seq hvp
+                have hrest_ok : ∀ x ∈ rest, ActFromTasks ts x :=
+                  fun x hx => hok x (List.mem_cons_of_mem act hx)
                 generalize hc' : (fun t => ctr t + act.width { init := ⟨none, ts⟩, tid := tid, lanes := 1, place := { cta := tid, cluster := 0, gpu := 0 } } t) = c' at hvq
                 clear hc'
                 induction rest generalizing c' with
@@ -1061,22 +1079,20 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
                 | cons r0 rs0 ihr0 =>
                   simp only [Program.agentEvents, List.mem_append] at hvq
                   rcases hvq with h0 | ht0
-                  · exact hthr_act r0 c' vq (hok r0 (List.mem_cons_of_mem act (by simp))) h0
-                  · exact ihr0 (fun x hx => hok x (by
-                      rcases List.mem_cons.mp hx with rfl | hx'
-                      · exact List.mem_cons_self _ _
-                      · exact List.mem_cons_of_mem act (List.mem_cons_of_mem r0 hx'))) _ ht0
+                  · exact hthr_act r0 c' vq (hrest_ok r0 (by simp)) h0
+                  · exact ihr0 (fun x hx => hrest_ok x (List.mem_cons_of_mem r0 hx)) _ ht0
               exact ⟨by rw [hp_t, hq_t], hlt_seq (by rw [hp_t, hq_t])⟩
         exact (h1 _ _ hact_ok).imp fun h => by intro heq; have := congrArg Prod.snd heq; omega
-      · exact (NV.Formal.zipIdx_lt ctaTasks 0).imp fun hlt => by
+      · exact (NV.Formal.zipIdx_lt ctaTasks 0).imp_of_mem fun hx hy hlt => by
           intro p hp q hq heq
           simp only [List.mem_map] at hp hq
           rcases hp with ⟨vp, hvp, rfl⟩; rcases hq with ⟨vq, hvq, rfl⟩
           have hthr_any : ∀ (ts' : List LoweredTask) (tid' : Nat) (v : Ev),
+              ts' ∈ ctaTasks →
               v ∈ P.agentEvents { init := ⟨none, ts'⟩, tid := tid', lanes := 1, place := { cta := tid', cluster := 0, gpu := 0 } }
                 (fun _ => 0) (canonicalTasksActs initG ts') →
               v.e.thread = tid' := by
-            intro ts' tid' v hv'
+            intro ts' tid' v hts' hv'
             have hok' := ptxStep_run_acts_from_tasks (canonicalTasksActs_run initG ts') (fun _ hx => hx) (fun _ _ hq => by cases hq)
             generalize hc' : (fun _ : Nat => 0) = c' at hv'
             clear hc'
@@ -1085,16 +1101,18 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
             | cons a0 as0 iha =>
               simp only [Program.agentEvents, List.mem_append] at hv'
               rcases hv' with ha0 | htl0
-              · rcases hok' a0 (by simp) with ⟨_, _, _, _, _, rfl | rfl, _⟩ | ⟨_, _, _, _, rfl | rfl⟩ <;>
-                · simp only [Program.actEvents, ldWordReq, stWordReq, Array.size_singleton, List.range_one,
-                    List.flatMap_cons, List.flatMap_nil, List.append_nil, Nat.add_zero, Agent.loc] at ha0
-                  simp only [Array.getElem?_eq_getElem (by omega : 0 < 1), Option.join_some, Option.map_some] at ha0
-                  simp only [Req.laneEvents, List.mem_map] at ha0
-                  rcases ha0 with ⟨_, _, rfl⟩
-                  rfl
+              · rcases hok' a0 (by simp) with ⟨t', ht', a', ha', rd', rfl | rfl, hlen'⟩ | ⟨t', ht', w', rd', rfl | rfl⟩
+                · rw [actEvents_ldWord P _ c' (by have := (hwf.reads_aligned ts' hts' t' ht' a' ha').2; omega) rd' hlen'] at ha0
+                  simp only [List.mem_singleton] at ha0; subst ha0; rfl
+                · rw [actEvents_ldWord P _ c' (by have := (hwf.reads_aligned ts' hts' t' ht' a' ha').2; omega) rd' hlen'] at ha0
+                  simp only [List.mem_singleton] at ha0; subst ha0; rfl
+                · rw [actEvents_stWord P _ c' (by have := (hwf.writes_aligned ts' hts' t' ht').2; omega)] at ha0
+                  simp only [List.mem_singleton] at ha0; subst ha0; rfl
+                · rw [actEvents_stWord P _ c' (by have := (hwf.writes_aligned ts' hts' t' ht').2; omega)] at ha0
+                  simp only [List.mem_singleton] at ha0; subst ha0; rfl
               · exact iha (fun x hx => hok' x (List.mem_cons_of_mem a0 hx)) _ htl0
-          have ht1 := hthr_any _ _ vp hvp
-          have ht2 := hthr_any _ _ vq hvq
+          have ht1 := hthr_any _ _ vp (mem_of_mem_zipIdx hx) hvp
+          have ht2 := hthr_any _ _ vq (mem_of_mem_zipIdx hy) hvq
           have := congrArg Prod.fst heq
           omega
     intro i j ht hs
@@ -1105,22 +1123,22 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
     have his : ∀ a b : Fin evs.length, c.exec.issue a b = false := by
       intro a b
       have ha_af := (hshape evs[b] (List.getElem_mem b.isLt)).2.2.2.2.2.2.2.1
-      simp [Candidate.exec, toExec, ha_af]
+      simp [Candidate.exec, toExec, Rel.get_ofFn, ha_af]
     have hrmw : ∀ a b : Fin evs.length, c.exec.rmw a b = false := by
       intro a b
       have ha_r := (hshape evs[a] (List.getElem_mem a.isLt)).2.2.2.2.2.2.1
-      simp [Candidate.exec, toExec, ha_r]
+      simp [Candidate.exec, toExec, Rel.get_ofFn, ha_r]
     have hbar : ∀ a b : Fin evs.length, c.exec.bar a b = false := by
       intro a b
       rcases (hshape evs[a] (List.getElem_mem a.isLt)).1 with hk | hk <;>
-        simp [Candidate.exec, toExec, hk]
+        simp [Candidate.exec, toExec, Rel.get_ofFn, hk]
     have hpo_irref : ∀ a : Fin evs.length, c.exec.po a a = false := by
-      intro a; simp [Candidate.exec, toExec]
+      intro a; simp [Candidate.exec, toExec, Rel.get_ofFn]
     have hpo_trans : ∀ a b d : Fin evs.length, c.exec.po a b = true → c.exec.po b d = true → c.exec.po a d = true := by
       intro a b d hab hbd
       rw [Candidate.po_iff] at hab hbd ⊢
       exact ⟨hab.1.trans hbd.1, Nat.lt_trans hab.2 hbd.2⟩
-    have htc_po : ∀ a b : Fin evs.length, tc c.exec.po a b = true → c.exec.po a b = true := by
+    have htc_po : ∀ a b : Fin evs.length, Rel.tc c.exec.po a b = true → c.exec.po a b = true := by
       intro a b h
       rw [Rel.tc_iff_transGen] at h
       induction h with
@@ -1150,7 +1168,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
               simp [hp]
           · simp [Execution.sameThread, Execution.thr, Candidate.exec, toExec, hth]
       · intro a
-        cases htc : tc c.exec.order a a with
+        cases htc : Rel.tc c.exec.order a a with
         | false => rfl
         | true =>
           have hpo_aa := htc_po a a (Rel.tc_mono hord_sub_po htc)
@@ -1388,7 +1406,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
     have hnoThinAir : c.exec.noThinAir = true := by
       simp only [Execution.noThinAir, Rel.acyclic, Rel.irreflexive_iff]
       intro a
-      cases htc : tc (c.exec.rf ∪ c.exec.dep) a a with
+      cases htc : Rel.tc (c.exec.rf ∪ c.exec.dep) a a with
       | false => rfl
       | true =>
         have hsub : ∀ x y, (c.exec.rf ∪ c.exec.dep) x y = true → c.exec.po x y = true := by
@@ -1498,8 +1516,8 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
           · simp [Candidate.reads_iff] at hcond; simp [hcond.1.1.1] at hrf
     have hcom_false : ∀ a b : Fin evs.length, c.exec.com a b = false := by
       intro a b
-      have htc_e : tc (Rel.empty : Rel evs.length) a b = false := by
-        cases h : tc (Rel.empty : Rel evs.length) a b with
+      have htc_e : Rel.tc (Rel.empty : Rel evs.length) a b = false := by
+        cases h : Rel.tc (Rel.empty : Rel evs.length) a b with
         | false => rfl
         | true => rcases Rel.tc_first h with ⟨_, hv⟩; simp [Rel.empty] at hv
       simp [Execution.com, hfr_false a b, c, Candidate.exec, toExec, Rel.union, htc_e, Rel.empty]
