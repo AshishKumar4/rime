@@ -212,7 +212,19 @@ fn check_clean_cubin(
     scratch: &Path,
     report: &mut Report,
 ) -> Option<u32> {
-    let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
+    check_clean_cubin_ptx(label, &kernel.ptx_text, sm, expected_symbol, ptxas, scratch, report)
+}
+
+fn check_clean_cubin_ptx(
+    label: &str,
+    ptx_text: &str,
+    sm: TargetSm,
+    expected_symbol: &str,
+    ptxas: &Path,
+    scratch: &Path,
+    report: &mut Report,
+) -> Option<u32> {
+    let assembled = match assemble_ptx(ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
             let short = err.to_string();
@@ -1787,6 +1799,7 @@ ptxas: &Path, version: Version) -> Report {
                     ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
                     ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, 0, 384),
                     ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, 0, 384),
+                    ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, false, 0, 384),
                 ] {
                     let lbl = format!("attn_{tag}_sm100a");
                     let sp = AttentionCodegenSpec {
@@ -1804,6 +1817,7 @@ ptxas: &Path, version: Version) -> Report {
                             layout: AttentionLayout::Bshd,
                             heads: 32,
                             narrow_output: dir == AttentionDirection::Forward,
+                            separate_dq: dir != AttentionDirection::Forward && pair && bq == 64,
                             output_only: dir != AttentionDirection::Forward,
                             gqa_splits,
                             ..AttentionSurface::default()
@@ -7137,6 +7151,113 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
             ],
             body,
         );
+    }
+
+    // 5. Verified `rime-schedule` -> `NvidiaPtxLowerer` PTX certification across Sm80..Sm120a.
+    {
+        use rime_ptx::codegen::cute::NvidiaPtxLowerer;
+        use rime_schedule::ir::{
+            BarrierSpec, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, PrecisionMode,
+            RoleKind, RoleSpec, ScalarDType, ScheduleLowerer, ScheduleOp, Scope, TensorView,
+        };
+        let sched = KernelSchedule {
+            name: "cert_sched_bf16_gemm".into(),
+            family: KernelFamily::Gemm,
+            variant: LaunchVariant::Main,
+            precision: PrecisionMode::FastDefault,
+            grid: [1, 1, 1], block: [32, 1, 1], cluster: [1, 1, 1], cta_group: 1,
+            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+            views: vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![4, 8], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![8, 4], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![4, 8], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![8, 4], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(5, ScalarDType::F32, vec![4, 4], &["m", "n"], MemorySpace::Smem, false),
+            ],
+            barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
+            rings: vec![],
+            ops: vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 4, n: 4, k: 8, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+            ],
+            requires_gradient_barrier: false,
+        };
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            let lowered = NvidiaPtxLowerer
+                .lower(&sched, &sm)
+                .unwrap_or_else(|e| panic!("lower schedule on {sm}: {e}"));
+            check_clean_cubin_ptx(&sched.name, &lowered.ptx_text, sm, &sched.name, ptxas, &scratch, &mut report);
+        }
+
+        // 6. Real `ptxas` CUBIN + 0-spill certification for unified `TiledProgram` tensor-core
+        //    (`mma.sync.aligned.m16n8k16`) BF16 GEMM, MoE Grouped GEMM, FlashAttention fwd/bwd,
+        //    and ChunkRecurrence fwd/bwd across Sm80..Sm120a.
+        use rime_schedule::tile_graph::{
+            GridRemap, TiledScheduleLowerer, build_tiled_chunk_recurrence_bwd_program,
+            build_tiled_chunk_recurrence_fwd_program, build_tiled_flash_attention_bwd_program,
+            build_tiled_flash_attention_masked_program, build_tiled_gemm_program,
+            build_tiled_grouped_gemm_program,
+        };
+        let tiled_progs = vec![
+            build_tiled_gemm_program(
+                "cert_tiled_async_gemm", (256, 32, 64), (128, 32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::Identity, 1,
+            ).expect("staged warpgroup and tensor memory GEMM"),
+            build_tiled_gemm_program(
+                "cert_tiled_tc_gemm_bf16", (64, 64, 64), (32, 32, 16), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::SwizzleGroup { group_x: 2 }, 1,
+            ).expect("cert tiled gemm"),
+            build_tiled_grouped_gemm_program(
+                "cert_tiled_tc_moe_bf16", (4, 64, 64, 32), (32, 32, 16), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::SwizzleGroup { group_x: 2 }, true,
+            ).expect("cert tiled moe"),
+            build_tiled_flash_attention_masked_program(
+                "cert_tiled_tc_fa_fwd_bf16", (64, 64, 32), (32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
+                0.25, true, true,
+            ).expect("cert tiled fa fwd"),
+            build_tiled_flash_attention_bwd_program(
+                "cert_tiled_tc_fa_bwd_bf16", (64, 64, 32), (32, 32), ScalarDType::Bf16,
+                MemorySpace::Smem, 128, GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
+                0.25, true, true,
+            ).expect("cert tiled fa bwd"),
+            build_tiled_chunk_recurrence_fwd_program(
+                "cert_tiled_tc_rec_fwd_bf16", (64, 32, 32), 32, ScalarDType::Bf16,
+                MemorySpace::Smem, 128, 0.25, true,
+            ).expect("cert tiled rec fwd"),
+            build_tiled_chunk_recurrence_bwd_program(
+                "cert_tiled_tc_rec_bwd_bf16", (64, 32, 32), 32, ScalarDType::Bf16,
+                MemorySpace::Smem, 128, 0.25, true,
+            ).expect("cert tiled rec bwd"),
+        ];
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            for prog in &tiled_progs {
+                let lowered = NvidiaPtxLowerer
+                    .lower_tiled(prog, &sm)
+                    .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
+                check_clean_cubin_ptx(
+                    &prog.schedule.name,
+                    &lowered.ptx_text,
+                    sm,
+                    &prog.schedule.name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+        }
     }
 
     report

@@ -561,7 +561,9 @@ dependencies = [
 name = "rime-fusion"
 version = "0.2.23-rc.17"
 dependencies = [
+ "rime-algebra",
  "rime-facts",
+ "rime-highs",
  "rime-ptx",
 ]
 
@@ -578,6 +580,17 @@ dependencies = [
  "rime-algebra",
  "rime-facts",
  "rime-fs",
+]
+
+[[package]]
+name = "rime-mosaic-tpu"
+version = "0.2.23-rc.17"
+dependencies = [
+ "blake3",
+ "rime-cute",
+ "rime-facts",
+ "rime-schedule",
+ "thiserror",
 ]
 
 [[package]]
@@ -643,6 +656,7 @@ dependencies = [
  "rime-facts",
  "rime-ffi",
  "rime-highs",
+ "rime-mosaic-tpu",
  "rime-pjrt",
  "rime-ptx",
  "rime-schedule",

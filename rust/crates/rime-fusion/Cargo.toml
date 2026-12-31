@@ -11,8 +11,12 @@ name = "rime_fusion"
 doctest = false
 
 [dependencies]
+rime-algebra = { path = "../rime-algebra" }
 rime-facts = { path = "../rime-facts" }
 rime-ptx = { path = "../rime-ptx" }
+
+[dev-dependencies]
+rime-highs = { path = "../rime-highs" }
 
 [lints]
 workspace = true

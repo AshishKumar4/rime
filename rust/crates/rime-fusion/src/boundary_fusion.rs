@@ -23,7 +23,9 @@
 use std::collections::HashSet;
 
 use rime_ptx::codegen::cost::gemm_product_seconds_mode;
-use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType, GemmScaleMode};
+use rime_ptx::codegen::gemm::plan::{
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmScaleMode,
+};
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::{
     Binary as HookBinary, Builder as HookBuilder, Program as HookProgram, Unary as HookUnary,
@@ -39,12 +41,13 @@ use crate::hook_build::{
 };
 use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp,
-    ValueId, set_attr,
+    ValueId, has_duplicate_attrs, set_attr,
 };
 use crate::product_fusion::{
-    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
-    match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str, plan_gemm_launch,
-    wire_to_gemm_out_dtype,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, ExistingCommonAttrs, GemmControls, GemmLaunchOptions,
+    PrologueCapture, match_dense_matmul, match_plain_gemm_composite, match_swiglu_grouped_gmm,
+    owned_prologue_reads, parse_b_layout_str, plan_gemm_launch,
+    resolve_existing_prologues_and_dtype, wire_to_gemm_out_dtype,
 };
 use crate::{RewriteOptions, saved_kernel_dram_seconds};
 
@@ -234,6 +237,13 @@ pub fn fuse_product_boundaries(
                 graph, index, target, options, claimed, node.id, &mm, None,
             )
             .and_then(|f| f.gate_and_finish(graph, target, options));
+            record_admitted(rep, admit, claimed, &mut out);
+        } else if let Op::Composite { name, version: 1, attrs } = &node.op
+            && name == "rime.gemm"
+        {
+            let rep = try_fuse_prologued_gemm_quant(
+                graph, index, target, options, claimed, node.id, attrs,
+            );
             record_admitted(rep, admit, claimed, &mut out);
         }
     }
@@ -1447,6 +1457,235 @@ fn try_fuse_gemm_swiglu_and_quant(
         post_val, post_cols, replaced_nodes, saved_bytes, saved_launches,
         quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
+}
+
+/// Absorbs a trailing `rime.block_quantize` (`mxfp8` / `nvfp4`) into an existing plain-epilogue
+/// `rime.gemm` that already carries `prologue_a` and/or `prologue_b`, preserving existing prologue
+/// attributes and ordering any dynamic `out_tscale_buf` strictly before the prologue sides.
+#[allow(clippy::too_many_arguments)]
+fn try_fuse_prologued_gemm_quant(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    claimed: &HashSet<NodeId>,
+    node_id: NodeId,
+    attrs: &[(String, AttrVal)],
+) -> Option<Replacement> {
+    if has_duplicate_attrs(attrs) {
+        return None;
+    }
+    let node = graph.node(node_id);
+    if node.operands.len() < 2 || node.results.len() != 1 {
+        return None;
+    }
+    let out_val = node.results[0];
+    let out_sh = graph.value_shape(out_val);
+    if out_sh.dtype != Dtype::F32 || out_sh.dims.len() != 2 {
+        return None;
+    }
+    let (m, n) = (out_sh.dims[0], out_sh.dims[1]);
+
+    let mut b_kn = DEFAULT_B_LAYOUT_KN;
+    let mut controls = GemmControls::default();
+    let mut common = ExistingCommonAttrs::new();
+    for (k, v) in attrs {
+        if controls.parse_attr(k.as_str(), v, true, true)?
+            || common.parse_attr(k.as_str(), v, false, true)?
+        {
+            continue;
+        }
+        match k.as_str() {
+            "b_layout" => {
+                let AttrVal::Str(s) = v else { return None };
+                b_kn = parse_b_layout_str(s)?;
+            }
+            "epilogue" => {
+                if !matches!(v, AttrVal::Str(s) if s == "plain" || s == "none") {
+                    return None;
+                }
+            }
+            "gather_mode" => {
+                if !matches!(v, AttrVal::Str(s) if s == "none") {
+                    return None;
+                }
+            }
+            "b_parts" => {
+                if *v != AttrVal::I64(1) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if (common.prologue_a.is_none() && common.prologue_b.is_none())
+        || common.scale_mode != GemmScaleMode::None
+        || common.explicit_input_dtype.is_some()
+        || common.tiled_scales_attr
+        || matches!(common.explicit_output_dtype, Some(dt) if dt != GemmOutputDType::F32)
+    {
+        return None;
+    }
+    let expected_sides = common.prologue_a.as_ref().map_or(0, |p| p.sides().len())
+        + common.prologue_b.as_ref().map_or(0, |p| p.sides().len());
+    if node.operands.len() != 2 + expected_sides {
+        return None;
+    }
+
+    let a_sh = graph.value_shape(node.operands[0]);
+    let b_sh = graph.value_shape(node.operands[1]);
+    if a_sh.dims.len() != 2 || b_sh.dims.len() != 2 || a_sh.dims[0] != m {
+        return None;
+    }
+    let k = a_sh.dims[1];
+    let (read_a, read_b, mma_dtype) =
+        resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
+    let b_ok = match &read_b {
+        Some((rime_ptx::codegen::gemm::hooked::Stored::Packed(pk), _)) => {
+            let group = u64::from(pk.group);
+            let words = u64::from(pk.words);
+            !b_kn
+                && group > 0
+                && k.is_multiple_of(group)
+                && (k / group).checked_mul(words) == Some(b_sh.dims[1])
+                && b_sh.dims[0] == n
+        }
+        _ => {
+            if b_kn {
+                b_sh.dims[0] == k && b_sh.dims[1] == n
+            } else {
+                b_sh.dims[0] == n && b_sh.dims[1] == k
+            }
+        }
+    };
+    if !b_ok {
+        return None;
+    }
+    let (_, hooks) = owned_prologue_reads(&read_a, &read_b);
+
+    let (bq, bq_views) = match_post_gemm_block_quantize(graph, index, claimed, out_val, m, n, false)?;
+    let out_dt = match bq.format {
+        "mxfp8" => GemmOutputDType::MxFp8,
+        "nvfp4" => GemmOutputDType::NvFp4,
+        _ => return None,
+    };
+    let post_bytes = out_sh.byte_size().unwrap_or(0);
+    let quant_out_bytes: u64 = bq
+        .results
+        .iter()
+        .filter_map(|r| r.value)
+        .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+        .sum();
+    let standalone_bq_s = saved_kernel_dram_seconds(target, post_bytes.saturating_add(quant_out_bytes), 1);
+    let base_acc = options.accurate || controls.accurate;
+    let fused_acc = base_acc || bq.accurate;
+    let det = options.deterministic || controls.deterministic;
+
+    let req_splits = controls.requested_splits;
+    let dims = [u32::try_from(m).ok()?, u32::try_from(n).ok()?, u32::try_from(k).ok()?, 1];
+    let base_opts = GemmLaunchOptions {
+        deterministic: det,
+        ..GemmLaunchOptions::plain(b_kn)
+    };
+    let mut fused_controls = controls;
+    fused_controls.uses_pdl |= bq.uses_pdl;
+    let fused_req = fused_controls.build_request(
+        GemmKernelKind::Dense,
+        mma_dtype,
+        out_dt,
+        GemmEpilogue::Plain,
+        GemmScaleMode::None,
+        GemmGatherMode::None,
+        dims,
+        false,
+        bq.tiled_scales,
+        fused_acc,
+        req_splits,
+    );
+    let fused_opts = GemmLaunchOptions {
+        epilogue_scales: GemmEpilogueScales {
+            has_out_tensor_scale_buf: bq.scale_operand.is_some(),
+            ..GemmEpilogueScales::default()
+        },
+        ..base_opts
+    };
+    let (fused_plan, fused_mode) = plan_gemm_launch(target, fused_req, fused_opts, hooks)?;
+
+    let mut saved_s = saved_kernel_dram_seconds(target, post_bytes.saturating_mul(2), 1);
+    if options.use_cost_gate {
+        let base_req = controls.build_request(
+            GemmKernelKind::Dense,
+            mma_dtype,
+            GemmOutputDType::F32,
+            GemmEpilogue::Plain,
+            GemmScaleMode::None,
+            GemmGatherMode::None,
+            dims,
+            false,
+            false,
+            base_acc,
+            req_splits,
+        );
+        let (base_plan, base_mode) = plan_gemm_launch(target, base_req, base_opts, hooks)?;
+        let base_s = gemm_product_seconds_mode(
+            &base_req, base_plan.launch_plan.as_ref()?, &target, b_kn, hooks, false, base_mode,
+        )
+        .ok()??;
+        let fused_s = gemm_product_seconds_mode(
+            &fused_req, fused_plan.launch_plan.as_ref()?, &target, b_kn, hooks, false, fused_mode,
+        )
+        .ok()??;
+        saved_s = (base_s + standalone_bq_s) - fused_s;
+        if saved_s <= 0.0 {
+            return None;
+        }
+    }
+
+    let mut operands: Vec<SlotShape> = Vec::with_capacity(node.operands.len() + usize::from(bq.scale_operand.is_some()));
+    operands.push(graph.bound_slot(node.operands[0]));
+    operands.push(graph.bound_slot(node.operands[1]));
+    if let Some(sc_val) = bq.scale_operand {
+        operands.push(graph.bound_slot(sc_val));
+    }
+    for &side in &node.operands[2..] {
+        operands.push(graph.bound_slot(side));
+    }
+
+    let mut new_attrs = attrs.to_vec();
+    set_attr(&mut new_attrs, "output_dtype", AttrVal::Str(bq.format.to_owned()));
+    set_attr(&mut new_attrs, "accurate", AttrVal::Bool(fused_acc));
+    if controls.uses_pdl || bq.uses_pdl {
+        set_attr(&mut new_attrs, "uses_pdl", AttrVal::Bool(true));
+    }
+    if det {
+        set_attr(&mut new_attrs, "deterministic", AttrVal::Bool(true));
+    }
+    if bq.tiled_scales {
+        set_attr(&mut new_attrs, "tiled_scales", AttrVal::Bool(true));
+    }
+    if bq.scale_operand.is_some() {
+        set_attr(&mut new_attrs, "has_out_tensor_scale_buf", AttrVal::Bool(true));
+    } else if let Some(ts) = bq.tensor_scale {
+        set_attr(&mut new_attrs, "out_tensor_scale", AttrVal::F64(ts));
+    }
+
+    let mut replaced_nodes = vec![node_id];
+    replaced_nodes.extend(&bq_views);
+    replaced_nodes.push(bq.node_id);
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    replaced_nodes.dedup();
+
+    Some(Replacement {
+        anchor: node_id,
+        replaced_nodes,
+        composite_name: "rime.gemm".to_owned(),
+        attrs: new_attrs,
+        operands,
+        results: bq.results,
+        estimated_saved_seconds: saved_s,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    })
 }
 
 struct ApartSwigluCandidate {

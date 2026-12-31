@@ -120,7 +120,7 @@ impl GemmControls {
 
     /// Builds a [`GemmPlanRequest`] carrying these schedule/execution controls.
     #[allow(clippy::too_many_arguments)]
-    fn build_request(
+    pub(crate) fn build_request(
         &self,
         kind: GemmKernelKind,
         dtype: MmaDType,
@@ -3106,21 +3106,22 @@ fn score_hooked_unfused_extra_seconds(
     Some(net_eliminated_kernels * launch_s + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw)
 }
 
-type OwnedPrologue = (Stored, HookProgram);
+pub(crate) type OwnedPrologue = (Stored, HookProgram);
 
-/// Common attributes shared by `try_fuse_existing_product` and `try_fuse_grouped_tgmm`.
-struct ExistingCommonAttrs<'a> {
-    prologue_a: Option<HookProgram>,
-    prologue_b: Option<HookProgram>,
-    prologue_b_packing: Option<&'a str>,
-    scale_mode: GemmScaleMode,
-    explicit_input_dtype: Option<MmaDType>,
-    explicit_output_dtype: Option<GemmOutputDType>,
-    tiled_scales_attr: bool,
+/// Common attributes shared by `try_fuse_existing_product`, `try_fuse_grouped_tgmm`, and
+/// `try_fuse_prologued_gemm_quant`.
+pub(crate) struct ExistingCommonAttrs<'a> {
+    pub(crate) prologue_a: Option<HookProgram>,
+    pub(crate) prologue_b: Option<HookProgram>,
+    pub(crate) prologue_b_packing: Option<&'a str>,
+    pub(crate) scale_mode: GemmScaleMode,
+    pub(crate) explicit_input_dtype: Option<MmaDType>,
+    pub(crate) explicit_output_dtype: Option<GemmOutputDType>,
+    pub(crate) tiled_scales_attr: bool,
 }
 
 impl<'a> ExistingCommonAttrs<'a> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             prologue_a: None,
             prologue_b: None,
@@ -3134,7 +3135,7 @@ impl<'a> ExistingCommonAttrs<'a> {
 
     /// Consumes one common attribute, returning `Some(true)` if handled, `Some(false)` if
     /// unrecognized here, or `None` on invalid value or disallowed mode.
-    fn parse_attr(
+    pub(crate) fn parse_attr(
         &mut self,
         k: &str,
         v: &'a AttrVal,
@@ -3185,7 +3186,7 @@ impl<'a> ExistingCommonAttrs<'a> {
 
 /// Parses pre-existing `prologue_a`/`prologue_b` hooks and resolves the multiplied `MmaDType`,
 /// verifying unprologued operands on unscaled composites match the multiplied type.
-fn resolve_existing_prologues_and_dtype(
+pub(crate) fn resolve_existing_prologues_and_dtype(
     common: ExistingCommonAttrs<'_>,
     a_dt: Dtype,
     b_dt: Dtype,
@@ -3239,7 +3240,7 @@ fn resolve_existing_prologues_and_dtype(
     Some((read_a, read_b, mma_dtype))
 }
 
-fn owned_prologue_reads<'a>(
+pub(crate) fn owned_prologue_reads<'a>(
     read_a: &'a Option<OwnedPrologue>,
     read_b: &'a Option<OwnedPrologue>,
 ) -> ([Option<Read<'a>>; 2], Hooks<'a>) {

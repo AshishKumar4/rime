@@ -3269,6 +3269,7 @@ mod tests {
                     s.drain(full_wait..full_wait + 2);
                 }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
+                ("the pair allocates before both its CTAs run", |s| drop_first(s, IS_CLUSTER_WAIT)),
             ],
         );
     }
