@@ -164,10 +164,7 @@ fn candidate_node_cover(
     }
     if let Some(ext_ops) = &cand.external_operands {
         for &val in ext_ops {
-            let idx = val.0 as usize;
-            let Some(prod) = ge.val_producer.get(idx).copied().flatten() else {
-                return None;
-            };
+            let prod = ge.val_producer.get(val.0 as usize).copied().flatten()?;
             if set.contains(&(prod as u32)) {
                 return None;
             }

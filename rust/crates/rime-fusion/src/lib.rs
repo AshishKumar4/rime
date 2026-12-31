@@ -5192,7 +5192,7 @@ mod tests {
 
         // Confirm prefix `{A, B}` genuinely cycles on its own and foreign-output results are rejected.
         assert!(ContractedDag::new(&g).try_commit_batch(&g, &idx, &[&rep_a, &rep_b]).is_none());
-        let bad_foreign = mk_rep(u_nid, vec![u_nid], vec![p[0]], vec![b[0]]);
+        let bad_foreign = mk_rep(u_nid, vec![u_nid], vec![p[0]], vec![u[0], b[0]]);
         assert!(ContractedDag::new(&g).check_replacement(&g, &idx, &bad_foreign).is_none());
         assert!(ContractedDag::new(&g).try_commit_batch(&g, &idx, &[&bad_foreign]).is_none());
 
