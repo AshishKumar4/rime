@@ -1885,6 +1885,22 @@ impl Fuser<'_> {
     }
 }
 
+/// Control, collective, transfer, and external-call ops that form scheduling fences in Stage 6.
+fn is_fence_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::While { .. }
+            | Op::Case { .. }
+            | Op::Exchange(_)
+            | Op::Send { .. }
+            | Op::Recv { .. }
+            | Op::CustomCall(_)
+            | Op::Call { .. }
+            | Op::Manual { .. }
+            | Op::After
+    )
+}
+
 /// Whether `body_nodes[nth]` is a static, 256B-aligned contiguous slice `Op::DynamicUpdateSlice`
 /// on device memory whose slice producer is a non-escaping, single-use, non-given redirectable
 /// producer (`Placer::direct_parts`, `compile.rs:1638-1715`), eliminating the DUS copy at zero
@@ -1932,28 +1948,21 @@ fn is_static_aligned_full_slice_dus(
     let prod_node = &body_nodes[producer_nth];
     // Reject in-place updaters, dense constants, control/fence/host ops, and multi-write aliases
     // that `direct_parts` (`compile.rs:1695-1713`) refuses to redirect.
-    if matches!(
-        prod_node.op,
-        Op::DynamicUpdateSlice
-            | Op::Scatter(_)
-            | Op::Constant(_)
-            | Op::PartitionId
-            | Op::ReplicaId
-            | Op::Barrier
-            | Op::While { .. }
-            | Op::Case { .. }
-            | Op::Exchange(_)
-            | Op::Send { .. }
-            | Op::Recv { .. }
-            | Op::CustomCall(_)
-            | Op::Call { .. }
-            | Op::Manual { .. }
-            | Op::After
-            | Op::Place(_)
-            | Op::Constrain(_)
-            | Op::PropagationBarrier { .. }
-            | Op::Unknown(_)
-    ) {
+    if is_fence_op(&prod_node.op)
+        || matches!(
+            prod_node.op,
+            Op::DynamicUpdateSlice
+                | Op::Scatter(_)
+                | Op::Constant(_)
+                | Op::PartitionId
+                | Op::ReplicaId
+                | Op::Barrier
+                | Op::Place(_)
+                | Op::Constrain(_)
+                | Op::PropagationBarrier { .. }
+                | Op::Unknown(_)
+        )
+    {
         return false;
     }
     let bank_shape = &values[*old];
@@ -2059,18 +2068,7 @@ pub(crate) fn propose_tile_loops(
         {
             splats.insert(value, literal.bytes.clone());
         }
-        let is_fence_op = matches!(
-            node.op,
-            Op::While { .. }
-                | Op::Case { .. }
-                | Op::Exchange(_)
-                | Op::Send { .. }
-                | Op::Recv { .. }
-                | Op::CustomCall(_)
-                | Op::Call { .. }
-                | Op::Manual { .. }
-                | Op::After
-        );
+        let fence_op = is_fence_op(&node.op);
         let is_tensor_core_dot = matches!(
             (&node.op, &node.operands[..], &node.results[..]),
             (Op::Dot(dot), &[a, b], &[to])
@@ -2087,7 +2085,7 @@ pub(crate) fn propose_tile_loops(
                     | Op::Unknown(_)
             )
             || (!matches!(node.op, Op::Barrier) && !node_fits(&program.values, &program.bodies, node));
-        let doing = if is_fence_op {
+        let doing = if fence_op {
             Doing::Transfer { channel: 0, to_host: false }
         } else if is_opaque_op {
             Doing::Kernel(Arc::clone(&opaque))
