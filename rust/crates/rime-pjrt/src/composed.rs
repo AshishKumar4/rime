@@ -1579,8 +1579,9 @@ impl Maker<'_> {
             };
             vec![out, totals]
         };
+        let body_nodes = body_maker.nodes;
         let body_id = self.bodies.len();
-        self.bodies.push(Body { args: vec![arg], nodes: body_maker.nodes, results: body_results });
+        self.bodies.push(Body { args: vec![arg], nodes: body_nodes, results: body_results });
         let n_res = 1 + usize::from(emit_chunk_totals);
         let func_id = functions.len();
         functions.push(Function {
