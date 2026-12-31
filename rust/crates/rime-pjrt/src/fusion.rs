@@ -6,53 +6,191 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use rime_fusion::RewriteOptions;
 use rime_fusion::ir::{
-    AttrVal, BinaryOp, CompareOp, DotDims, Dtype, Graph, Op as Fused, ReduceKind, Replacement, ScalarConst,
-    Shape as Dims, UnaryOp, ValueId,
+    AttrVal, BinaryOp, CompareOp, DotDims, Dtype, Graph, GraphIndex, NodeId, Op as Fused,
+    ReduceKind, Replacement, ScalarConst, Shape as Dims, UnaryOp, ValueId,
 };
-use rime_xla::fusion_wire::rewrite_graph_admitted_standalone_with;
+use rime_fusion::partition_milp::{FusedRegionCandidate, RegionKind};
+use rime_fusion::{RewriteOptions, candidate_saved_seconds, tile_loop_replacement};
+use rime_ptx::codegen::loops::Parallelism;
+use rime_xla::fusion_wire::rewrite_graph_admitted_standalone_with_tile_loops;
 use rime_xla::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
 use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
 
 use crate::Error;
 use crate::flat::value as fresh;
+use crate::fuse::{ProposedTileLoop, loop_aliases_of, propose_tile_loops};
 use crate::kernel::{on_tensor_cores, stored_by_rows};
 use crate::number::{Element, Number};
 use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Origin, Param, Program, Setting, Shape, Space, Unary, Value};
 
-/// Has each body of `program` that a device runs take Rime's composites where recognition finds them on `device`; each
-/// product summing its depth in one part where runs are to agree to the bit (`deterministic`).
+/// Test entry point exercising [`partition_unified`] with representative device parallelism.
+#[cfg(test)]
 pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
+    let parallel = rime_xla::loops::LoopTarget::new(device, None)
+        .map_err(|why| Error::unimplemented(why.to_string()))?
+        .parallelism();
+    let _ = partition_unified(program, device, parallel, &HashSet::new(), &[], &HashMap::new(), deterministic)?;
+    Ok(())
+}
+
+/// Converts Stage 6 [`ProposedTileLoop`] clusters into priced [`FusedRegionCandidate`]s (`RegionKind::TileLoop`)
+/// on the exact same `rime_fusion::candidate_saved_seconds` CM02 scale as hardware templates (no
+/// objective perturbation, strictly positive savings only).
+fn build_tile_loop_candidates(
+    read: &Read,
+    facts: rime_ptx::codegen::legalize::NvidiaTargetFacts,
+    proposals: Vec<ProposedTileLoop>,
+) -> Vec<(FusedRegionCandidate, Vec<usize>)> {
+    if proposals.is_empty() {
+        return Vec::new();
+    }
+    let mut body_to_graph: HashMap<usize, NodeId> = HashMap::with_capacity(read.nodes.len());
+    for (gid, body_nth) in read.nodes.iter().enumerate() {
+        if let Some(nth) = body_nth {
+            body_to_graph.insert(*nth, NodeId(gid as u32));
+        }
+    }
+    let index = GraphIndex::build(&read.graph);
+    let mut out = Vec::with_capacity(proposals.len());
+    for ProposedTileLoop { nodes } in proposals {
+        let Some(g_nodes) = nodes.iter().map(|n| body_to_graph.get(n).copied()).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        // Derive canonical slots directly from `read.graph` via `rime_fusion::tile_loop_replacement`
+        // so pricing (`candidate_saved_seconds`) and MILP/contracted-DAG commitment share one exact
+        // operand/result view (even where `Read::of` drops `Fused::Reduce` start operands).
+        let Some(tile_rep) = tile_loop_replacement(&read.graph, &index, &g_nodes, 0.0) else {
+            continue;
+        };
+        let saved = candidate_saved_seconds(&read.graph, &index, facts, &[&tile_rep], &[]);
+        if !saved.is_finite() || saved <= 0.0 {
+            continue;
+        }
+        let id = out.len();
+        out.push((
+            FusedRegionCandidate {
+                id,
+                kind: RegionKind::TileLoop,
+                nodes: g_nodes,
+                dead_views: Vec::new(),
+                saved_seconds: saved,
+                atomic_group: None,
+                external_operands: None,
+                replacement: None,
+            },
+            nodes,
+        ));
+    }
+    out
+}
+
+/// Runs unified Stage 6 template + tile-loop fusion partitioning over every device body of
+/// `program`: BOTH Stage 4/5 hardware templates (`rime-fusion`, including `AttentionAndNorms`) AND
+/// Stage 6 tile-loop clusters (`fuse::propose_tile_loops`) submit priced regions on the shared CM02
+/// `candidate_saved_seconds` scale into ONE `rime_fusion::rewrite_graph_with_tile_loops` MILP +
+/// `ContractedDag::try_commit_batch` solve BEFORE either is committed. Returns a `value -> group_id`
+/// map for every winning `TileLoop` cluster so downstream `for_kernels`, `simplify_preserving`, and
+/// `Fuser` preserve each selected partition intact without foreign stealing or splitting.
+pub(crate) fn partition_unified(
+    program: &mut Program,
+    device: &DeviceTarget,
+    parallel: Parallelism,
+    viewable: &HashSet<Value>,
+    main_aliases: &[(Value, Value)],
+    fresh_stacks: &HashMap<Value, Value>,
+    deterministic: bool,
+) -> Result<HashMap<Value, usize>, Error> {
     let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
-    let bodies = running(program);
+    let hosted = crate::spaces::hosted(program)?;
+    let facts = rime_xla::loops::facts(device).ok();
+    let main_body = program.main().body;
+    let (bodies, while_bodies) = running(program);
     let reads: Vec<Read> = bodies.iter().map(|&body| Read::of(program, body)).collect();
+
+    // Propose Stage 6 TileLoop candidates on each raw body BEFORE any template commits,
+    // sharing the exact `main_aliases` and `Op::While` `loop_aliases_of` with `Fuser::frame_in`.
+    let tile_loop_sets: Vec<Vec<(FusedRegionCandidate, Vec<usize>)>> = reads
+        .iter()
+        .map(|read| {
+            let Some(facts) = facts else {
+                return Vec::new();
+            };
+            let owned_aliases;
+            let body_aliases: &[(Value, Value)] = if read.body == main_body {
+                main_aliases
+            } else if while_bodies.contains(&read.body) {
+                let b = &program.bodies[read.body];
+                owned_aliases = loop_aliases_of(program, &b.args, &b.results);
+                &owned_aliases
+            } else {
+                &[]
+            };
+            let proposals = propose_tile_loops(
+                program,
+                read.body,
+                parallel,
+                viewable,
+                &hosted,
+                body_aliases,
+                fresh_stacks,
+            );
+            build_tile_loop_candidates(read, facts, proposals)
+        })
+        .collect();
+
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .min(reads.len());
-    let plans = {
+    let work_items: Vec<(&Read, Vec<FusedRegionCandidate>)> = reads
+        .iter()
+        .zip(&tile_loop_sets)
+        .map(|(read, set)| (read, set.iter().map(|(c, _)| c.clone()).collect()))
+        .collect();
+    let unified_plans = {
         let program_ref: &Program = program;
         rime_xla::try_map_lpt(
-            &reads,
+            &work_items,
             workers,
-            |read| read.graph.nodes.len(),
-            |read| {
+            |(read, _)| read.graph.nodes.len(),
+            |(read, extra_cands)| {
                 let admitted = |found: &Replacement, plan: &RegionPlanResponse| {
                     stored_by_rows(plan) && read.can_splice(program_ref, found)
                 };
-                rewrite_graph_admitted_standalone_with(&read.graph, *device, &options, admitted)
-                    .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))
+                rewrite_graph_admitted_standalone_with_tile_loops(
+                    &read.graph,
+                    *device,
+                    &options,
+                    extra_cands,
+                    admitted,
+                )
+                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))
             },
         )?
     };
-    for (read, plan) in reads.into_iter().zip(plans) {
-        if plan.replacements.is_empty() {
+    let mut winning_tile_groups: HashMap<Value, usize> = HashMap::new();
+    let mut next_group_id = 0usize;
+    for ((read, tile_set), unified) in reads.into_iter().zip(tile_loop_sets).zip(unified_plans) {
+        let body = read.body;
+        for sel_id in unified.selected_tile_loops {
+            if let Some((_, body_nodes)) = tile_set.get(sel_id) {
+                let gid = next_group_id;
+                next_group_id += 1;
+                for &nth in body_nodes {
+                    if let Some(node) = program.bodies[body].nodes.get(nth) {
+                        for &res in &node.results {
+                            winning_tile_groups.insert(res, gid);
+                        }
+                    }
+                }
+            }
+        }
+        if unified.plan.replacements.is_empty() {
             continue;
         }
-        let body = read.body;
-        let mut spliced = Vec::with_capacity(plan.replacements.len());
-        for found in &plan.replacements {
+        let mut spliced = Vec::with_capacity(unified.plan.replacements.len());
+        for found in &unified.plan.replacements {
             spliced.push(read.splice(program, found)?);
         }
         let removed: HashSet<usize> = spliced.iter().flat_map(|splice| splice.removed.iter().copied()).collect();
@@ -80,19 +218,22 @@ pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, determinis
         nodes.reverse();
         program.bodies[body].nodes = nodes;
     }
-    Ok(())
+    Ok(winning_tile_groups)
 }
 
 /// The bodies a device runs as code, from the main one: those of loops, branches, calls and of what devices do by
 /// themselves; not a composite's definition, nor the bodies an operation applies (a reduction's, a sort's).
-fn running(program: &Program) -> Vec<usize> {
+/// Also returns the set of `Op::While` loop bodies so unified proposal shares `loop_aliases_of` with `Fuser::frame_in`.
+fn running(program: &Program) -> (Vec<usize>, HashSet<usize>) {
     let mut found = vec![program.main().body];
     let mut seen = HashSet::from([program.main().body]);
+    let mut while_bodies = HashSet::new();
     let mut next = 0;
     while next < found.len() {
         for node in &program.bodies[found[next]].nodes {
             match &node.op {
                 Op::While { condition, body } => {
+                    while_bodies.insert(*body);
                     for b in [*condition, *body] {
                         if seen.insert(b) {
                             found.push(b);
@@ -122,7 +263,7 @@ fn running(program: &Program) -> Vec<usize> {
         }
         next += 1;
     }
-    found
+    (found, while_bodies)
 }
 
 /// A body as recognition reads it: its graph, and the value and node of the body each of the graph's is.

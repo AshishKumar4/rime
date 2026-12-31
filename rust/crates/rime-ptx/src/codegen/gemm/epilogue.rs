@@ -683,6 +683,22 @@ pub(crate) fn emit_stage_block_scales_to_smem(
     }
 }
 
+/// Precomputes shared `mma.sync` / `ldmatrix` lane offsets (`%r_la`, `%r_lb`, `%r_ln`, `%r_grp`,
+/// `%r_lquad`, `%r_pr`) for dense `persistent.rs` and fused `linear_ce.rs` Ampere/Ada kernels.
+pub(crate) fn emit_mma_sync_lane_offsets(body: &mut Vec<String>, atom_bytes: u32) {
+    body.push("and.b32 %r_l0, %r_tid, 15;".into());
+    body.push("and.b32 %r_l1, %r_tid, 16;".into());
+    body.push(format!("mad.lo.u32 %r_la, %r_l0, {atom_bytes}, %r_l1;"));
+    body.push("and.b32 %r_l0, %r_tid, 7;".into());
+    body.push("and.b32 %r_l1, %r_tid, 8;".into());
+    body.push("shl.b32 %r_l1, %r_l1, 1;".into());
+    body.push(format!("mad.lo.u32 %r_lb, %r_l0, {atom_bytes}, %r_l1;"));
+    body.push("and.b32 %r_ln, %r_tid, 31;".into());
+    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
+    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
+    body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+}
+
 /// How an N-minor B (`B[K, N]`, `W[G, K, N]`) lies in the stages of `plan`; `None` where it lies K-minor, transposed.
 pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<SwizzleMode> {
     let (_, box_n) = super::plan::derive_gemm_box_mn(plan, req.epilogue);
@@ -701,10 +717,20 @@ pub struct DenseDestination {
     pub elem_ops: bool,
     /// Epilogue hook contains inline global stores that cannot share multi-chunk TMA staging.
     pub inline_stores: bool,
+    /// Count of 2D `Index::ELEMENT` F32 epilogue sides eligible for coalesced SMEM staging.
+    pub side_f32_count: u8,
+    /// Count of 2D `Index::ELEMENT` BF16/F16 epilogue sides eligible for coalesced SMEM staging.
+    pub side_f16_count: u8,
 }
 
 impl DenseDestination {
-    pub const WHOLE: Self = Self { scratch: false, elem_ops: false, inline_stores: false };
+    pub const WHOLE: Self = Self {
+        scratch: false,
+        elem_ops: false,
+        inline_stores: false,
+        side_f32_count: 0,
+        side_f16_count: 0,
+    };
 }
 
 /// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, in `b_parts` buffers side by side along N
@@ -820,8 +846,21 @@ pub fn derive_gemm_plan_for_destination(
                     } else {
                         plan.smem_bytes = base_smem;
                     }
-                } else if super::persistent::hopper_smem_epilogue(req, plan, family).is_none() {
-                    plan.smem_bytes = base_smem;
+                } else {
+                    let free_slack = super::plan::hopper_epilogue_slack_smem(
+                        facts,
+                        base_smem,
+                        plan.threads_per_block,
+                        0,
+                    );
+                    let (atom, _, bytes) = super::persistent::hopper_epilogue_tma_box_expanded(
+                        req, plan, family, free_slack,
+                    );
+                    plan.smem_bytes = if atom > 0 {
+                        base_smem.saturating_add(bytes)
+                    } else {
+                        base_smem
+                    };
                 }
             }
             NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -839,8 +878,27 @@ pub fn derive_gemm_plan_for_destination(
                 ) {
                     // Trim SMEM to the exact TMA epilogue buffers used (`ep.bufs * ep.sub_bytes`,
                     // e.g. 64 B hooked chunks use 16 KiB instead of `plan.rs`'s unhooked 32 KiB
-                    // box) so `live-buffers` sees zero unreferenced trailing SMEM.
-                    plan.smem_bytes = base_smem.saturating_add(ep.bufs.saturating_mul(ep.sub_bytes));
+                    // box), expanding only into already-free occupancy-preserving slack when a
+                    // multi-side 2D epilogue hook stages all sides cooperatively in SMEM so
+                    // `live-buffers` sees zero unreferenced trailing SMEM.
+                    let resident = (plan.active_ctas / facts.multiprocessors.max(1)).max(1);
+                    let per_cta_cap = if resident <= 1 {
+                        facts.max_smem_bytes
+                    } else {
+                        (facts.smem_per_sm / resident)
+                            .saturating_sub(facts.reserved_smem_per_cta)
+                            .min(facts.max_smem_bytes)
+                    };
+                    let free_slack = per_cta_cap.saturating_sub(base_smem);
+                    let ep_bytes = super::ring::blackwell_2d_side_epilogue_smem(
+                        req,
+                        plan,
+                        ep,
+                        dest.side_f32_count,
+                        dest.side_f16_count,
+                        free_slack,
+                    );
+                    plan.smem_bytes = base_smem.saturating_add(ep_bytes);
                 } else if super::plan::is_blackwell_dense_swapped_ab(req, plan) {
                     let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
                     let (_, _, single_ep) = super::plan::blackwell_swapped_ab_epilogue_box(
@@ -2334,12 +2392,12 @@ impl NMinorB {
         self.aligned.then_some(DimConstraint::LogicalMultipleOf(8))
     }
 
-    const fn row_bytes(self) -> u32 {
+    pub(crate) const fn row_bytes(self) -> u32 {
         self.tile_n * 2
     }
 
     /// Bank-conflict-free SMEM row swizzle matching `emit_stage_rows`.
-    const fn layout(self) -> StageLayout {
+    pub(crate) const fn layout(self) -> StageLayout {
         StageLayout::swizzled(self.row_bytes())
     }
 
@@ -2380,10 +2438,7 @@ impl NMinorB {
         );
     }
 
-    /// Each thread's place in the fragments it reads, once `warp_col` holds its warp's index along N: its row of the
-    /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
-    pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
-        body.push("and.b32 %r_nb_lk, %r_tid, 15;".into());
+    fn emit_swz_from_lk(self, body: &mut Vec<String>) {
         match self.layout() {
             StageLayout::Swizzled { row_shl, byte_mask } => {
                 let row_shift = 4 - row_shl;
@@ -2396,8 +2451,79 @@ impl NMinorB {
             }
             _ => body.push("mov.u32 %r_nb_lx, 0;".into()),
         }
+    }
+
+    /// Each thread's place in the fragments it reads, once `warp_col` holds its warp's index along N: its row of the
+    /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
+    pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
+        body.push("and.b32 %r_nb_lk, %r_tid, 15;".into());
+        self.emit_swz_from_lk(body);
         body.push(format!("mul.lo.u32 %r_nb_lk, %r_nb_lk, {};", self.row_bytes()));
         body.push(format!("mul.lo.u32 %r_nb_wp, {warp_col}, {};", self.warp_n / 8));
+    }
+
+    /// Like [`Self::emit_lanes`] for paired `ldmatrix.x4.trans` (`emit_mma_sync_dbl_k_subtiles_x4`):
+    /// maps lanes `0..7` -> `(k 0..7, ni0)`, `8..15` -> `(k 0..7, ni1)`,
+    /// `16..23` -> `(k 8..15, ni0)`, `24..31` -> `(k 8..15, ni1)`, folding `n_half` into `%r_nb_wp`.
+    pub(crate) fn emit_lanes_x4(self, body: &mut Vec<String>, warp_col: &str) {
+        body.push("and.b32 %r_nb_lk, %r_tid, 7;".into());
+        body.push("and.b32 %r_nb_p, %r_tid, 16;".into());
+        body.push("shr.u32 %r_nb_p, %r_nb_p, 1;".into());
+        body.push("or.b32 %r_nb_lk, %r_nb_lk, %r_nb_p;".into());
+        self.emit_swz_from_lk(body);
+        body.push(format!("mul.lo.u32 %r_nb_lk, %r_nb_lk, {};", self.row_bytes()));
+        body.push("shr.u32 %r_nb_p, %r_tid, 3;".into());
+        body.push("and.b32 %r_nb_p, %r_nb_p, 1;".into());
+        body.push(format!("mad.lo.u32 %r_nb_wp, {warp_col}, {}, %r_nb_p;", self.warp_n / 8));
+    }
+
+    /// Precomputes the K-step-invariant swizzled SMEM byte offset for paired `ldmatrix.x4.trans`
+    /// columns `[16 p, 16 p + 16)` (`row_bank_bits` has period dividing 8, so `+ 16 * ks` rows
+    /// preserves the XOR swizzle).
+    pub(crate) fn emit_swz_base_x4(self, body: &mut Vec<String>, p: u32, dst_reg: &str) {
+        if p == 0 {
+            body.push(format!("mov.u32 {dst_reg}, %r_nb_wp;"));
+        } else {
+            body.push(format!("add.u32 {dst_reg}, %r_nb_wp, {};", p * 2));
+        }
+        body.push(format!("xor.b32 {dst_reg}, {dst_reg}, %r_nb_lx;"));
+        body.push(format!("shl.b32 {dst_reg}, {dst_reg}, 4;"));
+        body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_nb_lk;"));
+    }
+
+    /// Loads two adjacent `m16n8k16` B fragments via one hoisted `ldmatrix.x4.trans` at step `ks`.
+    pub(crate) fn emit_load_hoisted_x4(
+        self,
+        body: &mut Vec<String>,
+        addr_reg: &str,
+        swz_base: &str,
+        sbase: &str,
+        ks: u32,
+        regs: [&str; 4],
+    ) {
+        body.push(format!("add.u32 {addr_reg}, {swz_base}, {sbase};"));
+        let k_off = ks * 16 * self.row_bytes();
+        if k_off > 0 {
+            body.push(format!("add.u32 {addr_reg}, {addr_reg}, {k_off};"));
+        }
+        cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: true }, &regs, addr_reg);
+    }
+
+    /// Unhoisted `ldmatrix.x4.trans` fallback for `NMinorB` when register budget disables `%r_bswz`.
+    pub(crate) fn emit_fragment_x4(
+        self,
+        body: &mut Vec<String>,
+        (sbase, b_off): (&str, u32),
+        (ks, p): (u32, u32),
+        regs: [&str; 4],
+    ) {
+        self.emit_swz_base_x4(body, p, "%r_nb_p");
+        let at = b_off + ks * 16 * self.row_bytes();
+        if at > 0 {
+            body.push(format!("add.u32 %r_nb_p, %r_nb_p, {at};"));
+        }
+        body.push(format!("add.u32 %r_nb_p, %r_nb_p, {sbase};"));
+        cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: true }, &regs, "%r_nb_p");
     }
 
     /// Loads the B fragment (`regs`, an `m16n8k16`'s two) of steps `[16 ks, 16 ks + 16)` and the warp's columns
