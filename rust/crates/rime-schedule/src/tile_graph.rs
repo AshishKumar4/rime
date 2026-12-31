@@ -2759,7 +2759,7 @@ mod tests {
         ));
 
         let mut bad_oob_origin = single_overhang;
-        bad_oob_origin.schedule.grid[1] = 2;
+        bad_oob_origin.schedule.grid[0] = 2;
         assert!(matches!(
             validate_tiled_program(&bad_oob_origin),
             Err(TiledProgramError::OutOfBoundsTileOrigin { view: 0, axis: 0, max_origin: 4, global_dim: 3 })
