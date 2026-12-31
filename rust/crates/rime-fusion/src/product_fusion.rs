@@ -3009,7 +3009,7 @@ fn pair_finish_launch_clock_align(
     if epilogue_eliminated_launch && fused_mode.is_pair() && !bare_mode.is_pair() {
         let pair_launch = rime_ptx::codegen::cost::extra_kernel_launch_seconds(target);
         let fusion_launch = crate::kernel_launch_seconds(target);
-        (pair_launch - fusion_launch).max(0.0)
+        pair_launch - fusion_launch
     } else {
         0.0
     }
