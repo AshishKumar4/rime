@@ -1266,17 +1266,7 @@ fn build_linear_ce_mma_sync(
     body.push("and.b32 %r_wni, %r_w, 1;".into());
     body.push(format!("mul.lo.u32 %r_wm, %r_wmi, {warp_m_bytes};"));
     body.push(format!("mul.lo.u32 %r_wn, %r_wni, {warp_n_bytes};"));
-    body.push("and.b32 %r_l0, %r_tid, 15;".into());
-    body.push("and.b32 %r_l1, %r_tid, 16;".into());
-    body.push(format!("mad.lo.u32 %r_la, %r_l0, {atom_bytes}, %r_l1;"));
-    body.push("and.b32 %r_l0, %r_tid, 7;".into());
-    body.push("and.b32 %r_l1, %r_tid, 8;".into());
-    body.push("shl.b32 %r_l1, %r_l1, 1;".into());
-    body.push(format!("mad.lo.u32 %r_lb, %r_l0, {atom_bytes}, %r_l1;"));
-    body.push("and.b32 %r_ln, %r_tid, 31;".into());
-    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    super::epilogue::emit_mma_sync_lane_offsets(&mut body, atom_bytes);
 
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));

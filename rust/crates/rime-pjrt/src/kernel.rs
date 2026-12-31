@@ -133,6 +133,22 @@ impl Kernel {
     pub fn allows_alias(&self, write: usize, read: usize) -> bool {
         self.updates.contains(&(write, read)) || self.optional_updates.contains(&(write, read))
     }
+
+    /// Empty non-fence [`Kernel`] metadata record (used by dry-run tile-loop proposal boundaries
+    /// and activation-planner tests without compiling PTX).
+    pub(crate) fn empty(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            launches: Vec::new(),
+            scratch: Vec::new(),
+            products: 0.0,
+            turns: 0.0,
+            cost: KernelCost::default(),
+            updates: Vec::new(),
+            optional_updates: Vec::new(),
+            fill_inputs: Vec::new(),
+        }
+    }
 }
 
 /// A kernel's code as a device loads it: the PTX of one entry, which the driver compiles for the device it finds, and the
@@ -1347,7 +1363,11 @@ fn work_of(
                     (w, w, false, p.chunk_spec().uses_tensor_cores())
                 }
                 Recurrence::ChunkFwdO => {
-                    (state + c * v + grams(2), state + c * v + c * k, false, p.chunk_spec().uses_tensor_cores())
+                    if p.tapes_only {
+                        (c * k, c * k, false, p.chunk_spec().uses_tensor_cores())
+                    } else {
+                        (state + c * v + grams(2), state + c * v + c * k, false, p.chunk_spec().uses_tensor_cores())
+                    }
                 }
                 Recurrence::ChunkBwdDqDh => {
                     let spec = p.chunk_spec();
@@ -1575,6 +1595,14 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
             vec![("requested_value_block", AttrValue::I64(64))],
             r * (st + cv + 2.0 * ck),
             r * (st + cv + ck),
+        ),
+        (
+            rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![f32_tok(64), f32_tok(64), gates()],
+            vec![f32_tok(64)],
+            vec![("score_tape", AttrValue::Bool(true)), ("tapes_only", AttrValue::Bool(true))],
+            r * ck,
+            r * ck,
         ),
         (
             rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
