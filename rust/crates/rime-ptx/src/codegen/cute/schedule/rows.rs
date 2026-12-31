@@ -29,7 +29,7 @@ use crate::codegen::hooks::emit::{
     emit_where_preloaded_entries, held_over,
 };
 use crate::codegen::hooks::{
-    Axis, Coordinate, Dtype, Extent, Kind, Node, Program, buffer_dtype, side_specs,
+    Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, buffer_dtype, side_specs,
 };
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -1085,6 +1085,9 @@ fn decode_row_reduce_program(
         };
         input_specs.push((scalar_to_io_dtype(view.dtype)?, is_1d));
     }
+    if pre_prog.outputs()[0].dtype != Dtype::F32 {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
     let map_sides = |side_views: &[rime_schedule::ir::BufferId], hprog: &Program| -> Result<Vec<usize>, RowSpecError> {
         let mut mapped = Vec::with_capacity(side_views.len());
         for (&sv, side) in side_views.iter().zip(hprog.sides()) {
@@ -1093,8 +1096,8 @@ fn decode_row_reduce_program(
                 .position(|&id| id == sv)
                 .ok_or(RowSpecError::InvalidChainConfig)?;
             let (io_dt, is_1d) = input_specs[arg_idx];
-            let expected_rank = if is_1d { 1 } else { 2 };
-            if side.dtype != io_to_hook_dtype(io_dt) || side.index.rank() != expected_rank {
+            let expected_index = if is_1d { Index::COL } else { Index::ELEMENT };
+            if side.dtype != io_to_hook_dtype(io_dt) || side.index != expected_index {
                 return Err(RowSpecError::InvalidChainConfig);
             }
             mapped.push(arg_idx);
@@ -2100,10 +2103,63 @@ mod tests {
                 }
             }
             if stage_cap == 0 {
-                // Reject bad side index / output dtype mismatch.
-                let mut bad = tiled;
-                bad.schedule.views[2].dtype = ScalarDType::F32;
-                assert!(NvidiaPtxLowerer.lower_tiled(&bad, &TargetSm::Sm103a).is_err());
+                // Reject view dtype mismatch, `Index::ROW` on 1-D `[C]` view, `Axis::Part` on
+                // 2-D `[R, C]` view, and non-F32 `pre_program` output 0.
+                let mut bad_dt = tiled.clone();
+                bad_dt.schedule.views[2].dtype = ScalarDType::F32;
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_dt, &TargetSm::Sm103a).is_err());
+
+                let bad_row_post = {
+                    let mut b = Builder::new(3);
+                    let nrm = b.lane(0).unwrap();
+                    let r = b.side(Dtype::Bf16, Index::ROW).unwrap();
+                    let y = b.binary(Binary::Mul, nrm, r).unwrap();
+                    b.output(y, Dtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let mut bad_row = tiled.clone();
+                if let Some(TileOpAttachment::RowReduceProgram { post_program, .. }) =
+                    bad_row.op_attachments.get_mut(&0)
+                {
+                    *post_program = bad_row_post.canonical();
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_row, &TargetSm::Sm103a).is_err());
+
+                let bad_part_pre = {
+                    let mut b = Builder::new(0);
+                    let x = b
+                        .side(Dtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } })
+                        .unwrap();
+                    let s0 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+                    let h = b.binary(Binary::Add, x, s0).unwrap();
+                    b.output(h, Dtype::F32).unwrap();
+                    b.output(h, Dtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let mut bad_part = tiled.clone();
+                if let Some(TileOpAttachment::RowReduceProgram { pre_program, .. }) =
+                    bad_part.op_attachments.get_mut(&0)
+                {
+                    *pre_program = bad_part_pre.canonical();
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_part, &TargetSm::Sm103a).is_err());
+
+                let bad_kind_pre = {
+                    let mut b = Builder::new(0);
+                    let x = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+                    let s0 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+                    let p = b.compare(crate::codegen::hooks::Compare::Gt, x, s0).unwrap();
+                    b.output(p, Dtype::Pred).unwrap();
+                    b.output(x, Dtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let mut bad_kind = tiled;
+                if let Some(TileOpAttachment::RowReduceProgram { pre_program, .. }) =
+                    bad_kind.op_attachments.get_mut(&0)
+                {
+                    *pre_program = bad_kind_pre.canonical();
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_kind, &TargetSm::Sm103a).is_err());
             }
         }
     }
