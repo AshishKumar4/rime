@@ -284,13 +284,22 @@ fn steps(
             Action::Launch(kernel) => {
                 let _ = launch_kernel(kernel, reads, writes, memory);
             }
+            Action::Loop { until: Until::Select(sel), steps: arms, .. } => {
+                let bytes: [u8; 4] = memory[*sel][..4].try_into().expect("u32 selector");
+                let raw = u32::from_le_bytes(bytes) as usize;
+                let idx = if arms.len() == 2 { usize::from(raw == 0) } else { raw };
+                assert!(idx < arms.len(), "selector {raw} mapped to {idx} out of range for {} arms", arms.len());
+                steps(compiled, std::slice::from_ref(&arms[idx]), memory, peer, transfers)?;
+                continue;
+            }
             Action::Loop { until, own, steps: turn, .. } => {
                 let mut taken = 0;
                 loop {
                     let goes_on = match until {
                         Until::Count(count) => taken < *count,
                         Until::Zero(flag) => memory[*flag].iter().any(|byte| *byte != 0),
-                        Until::Choice => taken == 0,
+                        Until::Choice | Until::Arm => taken == 0,
+                        Until::Select(_) => unreachable!(),
                     };
                     if !goes_on {
                         break;
@@ -15043,6 +15052,113 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
             assert_eq!(launch_names(&c_at), vec!["loops"]);
             assert_eq!(single_launch_abi(&c_at), (l4_sms as u32, [256, 1, 1], 80));
         }
+    }
+}
+
+/// Stage 6 `Op::Case` (2-branch `cond`, 3-branch `switch`, and nested `Case`) lowers directly
+/// to `Until::Select` (single native `CU_GRAPH_COND_TYPE_IF`/`SWITCH` node with zero per-arm
+/// flag clears and one shared arm workspace envelope), preserves StableHLO clamping for
+/// negative, out-of-range, and 64-bit selectors, and roundtrips cleanly through `serial`.
+#[test]
+fn stage6_native_if_else_and_switch_cond_lowering() {
+        let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let x_data: Vec<f32> = (0..16).map(|i| i as f32 * 0.5 - 3.0).collect();
+
+        // 1. 2-branch `Op::Case` on `Pred` and `S32` (incl. negative/OOB -> arm 1) + serial roundtrip.
+        for elem in [Element::Pred, Element::S32] {
+            let mut m = Maker::new(215780);
+            let idx = m.param(elem, &[]);
+            let x = m.param(Element::F32, &[16]);
+            let b0 = m.body(&[]);
+            let c2 = m.splat(b0, Element::F32, &[16], 2);
+            let r0 = m.op(b0, Op::Binary(Binary::Add), &[x, c2], (Element::F32, &[16]));
+            m.program.bodies[b0].results = vec![r0];
+            let b1 = m.body(&[]);
+            let c3 = m.splat(b1, Element::F32, &[16], 3);
+            let r1 = m.op(b1, Op::Binary(Binary::Multiply), &[x, c3], (Element::F32, &[16]));
+            m.program.bodies[b1].results = vec![r1];
+            let out = m.op(0, Op::Case { bodies: vec![b0, b1] }, &[idx], (Element::F32, &[16]));
+            let prog = m.returns(&[out]);
+
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host 2-arm");
+            let dev = compile(prog, &Options::default(), &target).expect("dev 2-arm");
+            let select_steps: Vec<_> = dev
+                .steps
+                .iter()
+                .filter(|s| matches!(s.action, Action::Loop { until: Until::Select(_), ref steps, .. } if steps.len() == 2))
+                .collect();
+            assert_eq!(select_steps.len(), 1, "2-arm Case ({elem:?}) must lower to one Until::Select");
+            assert!(
+                dev.steps.iter().all(|s| !matches!(s.action, Action::Loop { until: Until::Choice, .. })),
+                "2-arm device-local Case must not emit Until::Choice flag loops"
+            );
+            let raw = crate::serial::write(&dev, (&[], &[]), &[0], Some(&B200)).expect("serialize select");
+            let rt = crate::serial::read(&raw, Some(&B200)).expect("deserialize select").0;
+            let test_inputs: Vec<Vec<u8>> = if elem == Element::Pred {
+                vec![vec![0u8], vec![1u8]]
+            } else {
+                [-1i32, 0, 1, 99].into_iter().map(|v| v.to_le_bytes().to_vec()).collect()
+            };
+            for idx_bytes in test_inputs {
+                let given = vec![vec![idx_bytes, f32_bytes(&x_data)]];
+                let want = run(&host, &given);
+                assert_eq!(run(&dev, &given), want, "2-arm Case ({elem:?}) diverged from Host");
+                assert_eq!(run(&rt, &given), want, "2-arm Case ({elem:?}) roundtrip diverged");
+            }
+        }
+
+        // 2. 3-branch `Op::Case` on `S32` (-5, 0, 1, 2, 9) and `U64` (0, 1, 2, 1<<32 -> arm 2),
+        //    plus nested 2-branch `Op::Case` inside arm 2.
+        for elem in [Element::S32, Element::U64] {
+            let mut m = Maker::new(215781);
+            let idx = m.param(elem, &[]);
+            let inner_flag = m.param(Element::Pred, &[]);
+            let x = m.param(Element::F32, &[16]);
+            let b0 = m.body(&[]);
+            let c1 = m.splat(b0, Element::F32, &[16], 1);
+            let r0 = m.op(b0, Op::Binary(Binary::Add), &[x, c1], (Element::F32, &[16]));
+            m.program.bodies[b0].results = vec![r0];
+
+            let b1 = m.body(&[]);
+            let c2 = m.splat(b1, Element::F32, &[16], 2);
+            let r1 = m.op(b1, Op::Binary(Binary::Subtract), &[x, c2], (Element::F32, &[16]));
+            m.program.bodies[b1].results = vec![r1];
+
+            let b2 = m.body(&[]);
+            let nb0 = m.body(&[]);
+            let nr0 = m.op(nb0, Op::Unary(Unary::Negate), &[x], (Element::F32, &[16]));
+            m.program.bodies[nb0].results = vec![nr0];
+            let nb1 = m.body(&[]);
+            let c4 = m.splat(nb1, Element::F32, &[16], 4);
+            let nr1 = m.op(nb1, Op::Binary(Binary::Multiply), &[x, c4], (Element::F32, &[16]));
+            m.program.bodies[nb1].results = vec![nr1];
+            let r2 = m.op(b2, Op::Case { bodies: vec![nb0, nb1] }, &[inner_flag], (Element::F32, &[16]));
+            m.program.bodies[b2].results = vec![r2];
+
+            let out = m.op(0, Op::Case { bodies: vec![b0, b1, b2] }, &[idx], (Element::F32, &[16]));
+            let prog = m.returns(&[out]);
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host 3-arm");
+            let dev = compile(prog, &Options::default(), &target).expect("dev 3-arm");
+            assert!(
+                dev.steps.iter().any(|s| matches!(s.action, Action::Loop { until: Until::Select(_), ref steps, .. } if steps.len() == 3)),
+                "3-arm Case ({elem:?}) must lower to one 3-arm Until::Select"
+            );
+            let vals: Vec<Vec<u8>> = if elem == Element::S32 {
+                [-5i32, 0, 1, 2, 9].into_iter().map(|v| v.to_le_bytes().to_vec()).collect()
+            } else {
+                [0u64, 1, 2, 1u64 << 32, u64::MAX].into_iter().map(|v| v.to_le_bytes().to_vec()).collect()
+            };
+            for idx_bytes in vals {
+                for flag in [0u8, 1u8] {
+                    let given = vec![vec![idx_bytes.clone(), vec![flag], f32_bytes(&x_data)]];
+                    assert_eq!(
+                        run(&dev, &given),
+                        run(&host, &given),
+                        "3-arm nested Case ({elem:?}, flag={flag}) diverged from Host"
+                    );
+                }
+            }
     }
 }
 

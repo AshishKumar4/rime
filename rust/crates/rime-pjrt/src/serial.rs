@@ -538,7 +538,7 @@ variants!(Action {
     9 => Land { sources, shapes },
     10 => CustomCall(call),
 });
-variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice });
+variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice, 3 => Select(selector), 4 => Arm });
 
 /// A kernel's code object is the number of its place among those written before kernels.
 impl Serial for Arc<Code> {
