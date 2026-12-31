@@ -98,14 +98,13 @@ impl Writer<'_> {
                     self.schedule.events[begin] = Event::Begin(turns);
                     self.schedule.events.push(Event::End);
                 }
-                Action::Conditional { .. } => {
+                Action::Conditional { .. }
                     if node
                         .accesses
                         .iter()
-                        .any(|access| Some(access.tensor) == self.network)
-                    {
-                        return Err(RuntimeError::OwnWord);
-                    }
+                        .any(|access| Some(access.tensor) == self.network) =>
+                {
+                    return Err(RuntimeError::OwnWord);
                 }
                 _ => {}
             }

@@ -361,6 +361,9 @@ impl Default for Step {
     }
 }
 
+/// One arm callback passed to [`Step::switch`].
+pub type SwitchArm<'a> = &'a mut dyn FnMut(&mut Step) -> Result<(), RuntimeError>;
+
 impl Step {
     /// Whether a replay calls its host, including transfers nested in loops.
     pub fn has_transfers(&self) -> bool {
@@ -1273,7 +1276,7 @@ impl Step {
     pub fn switch(
         &mut self,
         index: Value,
-        arms: &mut [&mut dyn FnMut(&mut Self) -> Result<(), RuntimeError>],
+        arms: &mut [SwitchArm<'_>],
     ) -> Result<(), RuntimeError> {
         if arms.is_empty() || u32::try_from(arms.len()).is_err() {
             return Err(RuntimeError::OutOfScope);
