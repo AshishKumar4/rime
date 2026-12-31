@@ -1773,13 +1773,18 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
 }
 
 /// Whether a Blackwell CTA holds `rows` rows of queries: a warpgroup holds 64 or 128 of them, a pair of CTAs 128 or
-/// 256 (two alternating softmax warpgroups) each on forward (Layout A, M=256) or 64 each on backward (Layout B, M=128),
-/// and a forward CTA of its own has one or two warpgroups of 128 share keys and values.
+/// 256 (two alternating softmax warpgroups) each on forward (Layout A, M=256) or 64 (`128x128` single-pass) / 32
+/// (`64x128` keys-first `dK+dV`) each on backward (Layout B, M=128), and a forward CTA of its own has one or two
+/// warpgroups of 128 share keys and values.
 const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) -> bool {
     if rows == 128 {
         true
     } else if uses_cta_group_2 {
-        if is_bwd { rows == 64 } else { rows == 256 }
+        if is_bwd {
+            if rows == 64 { true } else { rows == 32 }
+        } else {
+            rows == 256
+        }
     } else if rows == 64 {
         true
     } else {
