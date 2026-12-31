@@ -746,16 +746,11 @@ fn gemm_chains_with_decode(
                 } else {
                     let subtiles = f64::from(ep.subtiles.max(1));
                     if req.kind.is_dense() {
-                        // Each emitted Hopper dense TMA epilogue batch (`persistent.rs:2484-2583`)
-                        // executes one PRE/POST WG barrier pair and one `fence.proxy.async` across
-                        // `n_batches = ceil(subtiles / batch_sz)`, amortized by ping-pong.
+                        // Each emitted Hopper dense TMA epilogue batch (`HopperTmaEpilogue::batch_count`)
+                        // executes one PRE/POST WG barrier pair and one `fence.proxy.async`,
+                        // amortized by ping-pong.
                         let drain_share = hopper_pingpong_drain_share(req, plan)?;
-                        let (batch_sz, _) = ep.batch_plan();
-                        let batches = if ep.atom_bytes < 64 {
-                            subtiles
-                        } else {
-                            f64::from(ep.subtiles.div_ceil(batch_sz.max(1)))
-                        };
+                        let batches = f64::from(ep.batch_count());
                         (
                             0.0,
                             0.0,
@@ -4230,8 +4225,7 @@ fn product_price_slices<E>(
             let (reduced_stores, extra_barriers, extra_fences, extra_fence_bytes) =
                 if let Some(ep) = hopper.filter(|_| !pair && req.kind.is_dense()) {
                     let subtiles = f64::from(ep.subtiles * consumers);
-                    let (batch_sz, _) = ep.batch_plan();
-                    let batches = f64::from(ep.subtiles.div_ceil(batch_sz.max(1)) * consumers);
+                    let batches = f64::from(ep.batch_count() * consumers);
                     work.bulk_reductions += updates;
                     work.shared_bytes += 2.0 * updates;
                     work.l2_bytes += 2.0 * updates - scratch;
@@ -5116,7 +5110,7 @@ fn rank_dense_gemm_tiles_pass(
             }
             if own_part == part_rows_only {
                 let own_tag = if own_splits != req.requested_splits {
-                    Some((req.requested_tile_m, req.requested_tile_n, req.requested_tile_k, 0, own_splits))
+                    Some((req.requested_tile_m, req.requested_tile_n, req.requested_tile_k, 0, own_splits, None))
                 } else {
                     None
                 };
@@ -5478,11 +5472,7 @@ fn rank_dense_gemm_tiles_pass(
                                 let base_smem = cand_plan
                                     .stage_stride_bytes
                                     .saturating_mul(cand_plan.stages)
-                                    .saturating_add(
-                                        crate::codegen::gemm::persistent::gemm_stage_trailer_bytes(
-                                            cand_plan.stages,
-                                        ),
-                                    );
+                                    .saturating_add(gemm_stage_trailer_bytes(cand_plan.stages));
                                 let free_slack = crate::codegen::gemm::plan::hopper_epilogue_slack_smem(
                                     *facts,
                                     base_smem,
@@ -16952,7 +16942,7 @@ mod tests {
                         DrainMode::default(), None, false,
                     ).unwrap();
                     choices.into_iter().filter_map(|c| match c {
-                        Some((_, tn, _, _, _)) => Some(tn),
+                        Some((_, tn, ..)) => Some(tn),
                         None => derive_gemm_tile_for_mode(
                             req, &b300, (false, 1), GemmReads::NONE, DrainMode::default(), 0,
                         ).ok().map(|(_, p, _)| p.tile_n),
@@ -18095,8 +18085,7 @@ mod tests {
                 2,
             )
             .unwrap();
-            let base_smem = p.stage_stride_bytes * p.stages
-                + crate::codegen::gemm::persistent::gemm_stage_trailer_bytes(p.stages);
+            let base_smem = p.stage_stride_bytes * p.stages + gemm_stage_trailer_bytes(p.stages);
             let slack = crate::codegen::gemm::plan::hopper_epilogue_slack_smem(
                 h100, base_smem, p.threads_per_block, 0,
             );

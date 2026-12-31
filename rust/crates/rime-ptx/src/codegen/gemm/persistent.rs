@@ -86,6 +86,13 @@ impl HopperTmaEpilogue {
             (1, 1)
         }
     }
+
+    /// Number of emitted epilogue TMA batches (`ceil(subtiles / batch_sz)`), shared across
+    /// `persistent.rs` emission and `cost.rs` dense/split-K barrier & fence pricing.
+    pub(crate) const fn batch_count(self) -> u32 {
+        let (batch_sz, _) = self.batch_plan();
+        self.subtiles.div_ceil(batch_sz)
+    }
 }
 
 /// Enumerates all nondominated Hopper dense TMA epilogue staging choices `(atom_bytes, bufs, bytes)`
@@ -2509,7 +2516,7 @@ fn build_stage4_hopper_wgmma(
                     || spec.epilogue_scales.has_input_scales()));
         let (r0_smem_off, r1_smem_off) = emit_ep_row_setup(&mut body, ep);
         let (batch_sz, banks) = ep.batch_plan();
-        let n_batches = ep.subtiles.div_ceil(batch_sz);
+        let n_batches = ep.batch_count();
         let emit_wg_tma = |body: &mut Vec<String>, done_label: &str, issue: &dyn Fn(&mut Vec<String>)| {
             body.push("setp.lt.u32 %p_wg0, %r_twg, 32;".into());
             body.push(format!("@!%p_wg0 bra {done_label};"));
