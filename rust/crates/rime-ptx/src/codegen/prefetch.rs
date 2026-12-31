@@ -124,6 +124,7 @@ impl StepRing<'_> {
                 "mov.u32 %r_ring_next, %tid.x;".into(),
                 "setp.lt.u32 %p_ring_skip, %r_ring_next, 32;".into(),
                 format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
+                "bar.warp.sync 0xffffffff;".into(),
                 "elect.sync _|%p_ring_skip, 0xffffffff;".into(),
                 format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
             ]);
@@ -132,6 +133,9 @@ impl StepRing<'_> {
         body.push(format!("@!%p_ring_skip bra L_LOADED_{suffix};"));
         load(body, "%r_ring_step", suffix);
         body.push(format!("L_LOADED_{suffix}:"));
+        if matches!(copies, Copies::Tma { .. }) {
+            body.push("bar.warp.sync 0xffffffff;".into());
+        }
         if matches!(copies, Copies::CpAsync { .. }) {
             // Also where there was nothing to load, so that a count of groups is a count of steps.
             body.push("cp.async.commit_group;".into());
