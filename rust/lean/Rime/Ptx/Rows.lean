@@ -220,9 +220,6 @@ theorem derive_row_warps_spec
         have hmw_lt : mw.val < dw.val := by scalar_tac
         exact ⟨hmw_pos, by omega, by omega, by omega, fun h => by omega, fun _ => by omega⟩
 
-/-- `derive_row_launch_plan` never panics and every accepted `RowLaunchPlan` satisfies `RowPlanOk`
-(128B-aligned SMEM within `facts.max_smem_bytes`, zero static width cap via `Streaming` fallback). -/
-@[step]
 @[step]
 private theorem cta_smem_cap_spec
     (facts : codegen.legalize.NvidiaTargetFacts) (c : Std.U32) :
@@ -245,6 +242,9 @@ private theorem cta_smem_cap_spec
       · simp only [hcap, ↓reduceIte, WP.spec_ok]; scalar_tac
       · simp only [hcap, ↓reduceIte, WP.spec_ok]; exact le_refl _
 
+/-- `derive_row_launch_plan` never panics and every accepted `RowLaunchPlan` satisfies `RowPlanOk`
+(128B-aligned SMEM within `facts.max_smem_bytes`, zero static width cap via `Streaming` fallback). -/
+@[step]
 theorem derive_row_launch_plan_spec
     (io_dtype : codegen.reduction.ReductionIoDType) (width_hint staged_rows_count : Std.U32)
     (gated : Bool) (requested_threads : Std.U32)

@@ -2215,16 +2215,23 @@ mod tests {
                 over_cap.schedule.views.last_mut().unwrap().shape = vec![115_840 / 4];
                 assert!(NvidiaPtxLowerer.lower_tiled(&over_cap, &TargetSm::Sm103a).is_err());
 
-                // Reject CTA count exceeding hardware `resident_blocks` (`33 * 32 <= 2048` threads,
-                // but `33 > 32` resident CTA slots on B300).
-                let mut over_slots = tiled;
-                over_slots.schedule.block = [32, 1, 1];
+                // Exact hardware `resident_blocks` boundary (`32` CTA slots on B300):
+                // `32 × 32` threads passes, while `33 × 32 = 1056 <= 2048` threads must fail `33 > 32`.
+                let mut slot_prog = tiled;
+                slot_prog.schedule.block = [32, 1, 1];
+                slot_prog.schedule.roles[0].threads = 32;
                 if let Some(TileOpAttachment::RowReduceProgram { min_cta_per_sm, .. }) =
-                    over_slots.op_attachments.get_mut(&0)
+                    slot_prog.op_attachments.get_mut(&0)
+                {
+                    *min_cta_per_sm = 32;
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&slot_prog, &TargetSm::Sm103a).is_ok());
+                if let Some(TileOpAttachment::RowReduceProgram { min_cta_per_sm, .. }) =
+                    slot_prog.op_attachments.get_mut(&0)
                 {
                     *min_cta_per_sm = 33;
                 }
-                assert!(NvidiaPtxLowerer.lower_tiled(&over_slots, &TargetSm::Sm103a).is_err());
+                assert!(NvidiaPtxLowerer.lower_tiled(&slot_prog, &TargetSm::Sm103a).is_err());
             }
         }
     }
