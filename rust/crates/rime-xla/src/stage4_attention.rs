@@ -2111,7 +2111,7 @@ mod tests {
         assert_eq!(f4_dec.encode(), f4_plan.backend_config);
         assert_eq!(compile_one(f4_plan.backend_config, f4_plan.output_aliases, &rx_f4_gated).launches.len(), 1);
         let f4_probe = crate::stage4_families::plan_stage4_decode_qsa_detailed(
-            &RegionPlanRequest { results: Vec::new(), ..rx_f4_gated },
+            &RegionPlanRequest { results: Vec::new(), ..rx_f4_gated.clone() },
             true,
         )
         .unwrap();
