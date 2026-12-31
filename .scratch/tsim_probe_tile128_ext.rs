@@ -34,7 +34,7 @@ fn tile128_gather_tsim_probe() {
     let x = gpu.zeros(&mut stream, BufferDType::Bf16, &[512, 512]).unwrap();
     let g_h: Vec<i32> = (0..512).map(|i| (511 - i) as i32).collect();
     let g = gpu.from_host(&mut stream, BufferDType::S32, &[512], &g_h).unwrap();
-    let codes = gpu.zeros(&mut stream, BufferDType::F8E4M3, &[512, 512]).unwrap();
+    let codes = gpu.zeros(&mut stream, BufferDType::F8E4M3Fn, &[512, 512]).unwrap();
     let scales = gpu.zeros(&mut stream, BufferDType::U8, &[4, 4, 32, 16]).unwrap();
     let spec = BlockQuantizeSpec {
         target_sm, io_dtype: ReductionIoDType::Bf16, format: BlockQuantFormat::MxFp8,
