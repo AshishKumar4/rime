@@ -4046,25 +4046,7 @@ pub(super) fn emit_rope_row_byte_offset(
 /// - saved `Q'` (`prologue.keeps`) writes 16-byte chunks coalesced along each row after `bar.warp.sync`.
 ///
 /// Rows past `%r_seq_q` stay as they came.
-pub(super) fn emit_query_prologue(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    (tile, layout): (&str, QueryTile),
-    (num_rows, logical_base, warp_id, num_warps): (u32, Option<&str>, &str, u32),
-    tag: &str,
-) {
-    let Some(prologue) = spec.surface.query_prologue else { return };
-    let d = spec.head_dim;
-    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-    let pairs = prologue.rope.map_or(0, |rope| rope.rotary_dim / 2);
-    let (first, last) = match prologue.rope {
-        Some(rope) => {
-            let start = if rope.trailing { d - rope.rotary_dim } else { 0 };
-            (start, start + rope.rotary_dim)
-        }
-        None => (0, 0),
-    };
-    let rope_first = prologue.rope.is_some() && prologue.rope_first;
+fn emit_prologue_params(body: &mut Vec<String>, prologue: QueryPrologue) {
     body.push("and.b32 %r_pl_l, %r_tid, 31;".into());
     if prologue.keeps {
         body.extend([
@@ -4086,6 +4068,361 @@ pub(super) fn emit_query_prologue(
             "cvta.to.global.u64 %rd_pl_w, %rd_pl_w;".into(),
         ]);
     }
+}
+
+fn emit_keep_prologued_row(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (tile, layout): (&str, QueryTile),
+    row: &QueryRow,
+    elem: u32,
+    tag: &str,
+) {
+    let d = spec.head_dim;
+    body.push("bar.warp.sync 0xffffffff;".into());
+    emit_row_address(body, spec, Side::Query, "%rd_pl_row", "%rd_pl_qout", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * d);
+    let step = 16 / elem;
+    body.extend([
+        format!("shl.b32 %r_pl_c, %r_pl_l, {};", step.trailing_zeros()),
+        format!("L_PL_KEEP_{tag}:"),
+        format!("setp.ge.u32 %p_pl_loop, %r_pl_c, {d};"),
+        format!("@%p_pl_loop bra L_PL_KEEP_END_{tag};"),
+    ]);
+    emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_c"), "%r_pl_a");
+    body.extend([
+        "ld.shared.v4.b32 {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}, [%r_pl_a];".into(),
+        format!("mul.wide.u32 %rd_pl_ptr, %r_pl_c, {elem};"),
+        "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_row;".into(),
+        format!(
+            "{}st.global.v4.b32 [%rd_pl_ptr], {{%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}};",
+            if spec.value_parts() > 1 { "@%p_vpart0 " } else { "" }
+        ),
+        format!("add.u32 %r_pl_c, %r_pl_c, {};", 32 * step),
+        format!("bra L_PL_KEEP_{tag};"),
+        format!("L_PL_KEEP_END_{tag}:"),
+    ]);
+}
+
+/// Derived fast-path geometry `(chunks_64, rot_groups_64, interleaved, first_col)` for single-pass
+/// hoisted-weight `emit_query_prologue`: 16-bit `D ∈ {64, 128, 192, 256}` with `query_norm` and
+/// optional 64-col-aligned `half` or `interleaved` RoPE (`<= 8` floats/lane, all weights hoisted
+/// once before the row loop and `cos`/`sin` shared across `packed_heads`).
+fn fast_query_prologue_cfg(spec: &AttentionCodegenSpec) -> Option<(u32, u32, bool, u32)> {
+    let prologue = spec.surface.query_prologue?;
+    prologue.norm_eps?;
+    let elem = spec.dtype.checked_tile_bytes(1)?;
+    let d = spec.head_dim;
+    if elem != 2 || d == 0 || d > 256 || !d.is_multiple_of(64) {
+        return None;
+    }
+    let (rot_groups, interleaved, first) = match prologue.rope {
+        None => (0, false, 0),
+        Some(rope) => {
+            let start = if rope.trailing { d.checked_sub(rope.rotary_dim)? } else { 0 };
+            if rope.rotary_dim == 0 || !rope.rotary_dim.is_multiple_of(64) || !start.is_multiple_of(64) {
+                return None;
+            }
+            (rope.rotary_dim / 64, rope.interleaved, start)
+        }
+    };
+    Some((d / 64, rot_groups, interleaved, first))
+}
+
+/// Fast single-pass hoisted-weight query prologue (RMSNorm + optional half/interleaved RoPE):
+/// loads all `d / 32 <= 8` norm weights once before the row loop, groups `packed_heads` heads per
+/// token to reuse `cos`/`sin`, and performs one SMEM read + one SMEM write per row with zero
+/// intra-row barrier.
+#[allow(clippy::too_many_arguments)]
+fn emit_query_prologue_fast(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (tile, layout): (&str, QueryTile),
+    (num_rows, logical_base, warp_id, num_warps): (u32, Option<&str>, &str, u32),
+    tag: &str,
+    (chunks, rot_groups, interleaved, first): (u32, u32, bool, u32),
+) {
+    let prologue = spec.surface.query_prologue.expect("fast prologue requires query_prologue");
+    let eps = prologue.norm_eps.expect("fast prologue requires norm_eps");
+    let d = spec.head_dim;
+    let elem = 2u32;
+    let rot_start_blk = first / 64;
+    let rot_end_blk = rot_start_blk + rot_groups;
+    let pairs = rot_groups * 32;
+    let rope_first = prologue.rope.is_some() && prologue.rope_first;
+    let half_rope = prologue.rope.is_some() && !interleaved;
+    // Build the exact lane-owned column pairs `(col_a, col_b, is_adjacent, rot_group_idx)`:
+    // - Non-RoPE 64-col blocks and interleaved RoPE blocks pair adjacent columns `(64*b + 2*l, +1)`.
+    // - Half-split RoPE pairs `(first + 32*g + l, first + 32*g + l + pairs)` directly in one lane.
+    struct LanePair {
+        base_a: u32,
+        base_b: u32,
+        adjacent: bool,
+        rot_g: Option<u32>,
+    }
+    let mut lane_pairs: Vec<LanePair> = Vec::with_capacity(chunks as usize);
+    for b in 0..chunks {
+        if half_rope && b >= rot_start_blk && b < rot_end_blk {
+            let g = b - rot_start_blk;
+            lane_pairs.push(LanePair {
+                base_a: first + g * 32,
+                base_b: first + g * 32 + pairs,
+                adjacent: false,
+                rot_g: Some(g),
+            });
+        } else {
+            let rot_g = if interleaved && b >= rot_start_blk && b < rot_end_blk {
+                Some(b - rot_start_blk)
+            } else {
+                None
+            };
+            lane_pairs.push(LanePair { base_a: b * 64, base_b: b * 64 + 1, adjacent: true, rot_g });
+        }
+    }
+
+    emit_prologue_params(body, prologue);
+    // Hoist all `2 * chunks <= 8` norm weights once into registers before entering the row loop.
+    for (idx, lp) in lane_pairs.iter().enumerate() {
+        let (wa, wb) = (format!("%f_pl_w{}", 2 * idx), format!("%f_pl_w{}", 2 * idx + 1));
+        if lp.adjacent {
+            body.extend([
+                format!("mad.lo.u32 %r_pl_c, %r_pl_l, 2, {};", lp.base_a),
+                "mul.wide.u32 %rd_pl_ptr, %r_pl_c, 4;".into(),
+                "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_w;".into(),
+                format!("ld.global.v2.f32 {{{wa}, {wb}}}, [%rd_pl_ptr];"),
+            ]);
+        } else {
+            body.extend([
+                format!("add.u32 %r_pl_c, %r_pl_l, {};", lp.base_a),
+                "mul.wide.u32 %rd_pl_ptr, %r_pl_c, 4;".into(),
+                "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_w;".into(),
+                format!("ld.global.f32 {wa}, [%rd_pl_ptr];"),
+                format!("ld.global.f32 {wb}, [%rd_pl_ptr + {}];", (lp.base_b - lp.base_a) * 4),
+            ]);
+        }
+    }
+
+    let load_cos_sin = |body: &mut Vec<String>, row: &QueryRow| {
+        if let Some(rope) = prologue.rope {
+            emit_rope_row_byte_offset(body, spec, rope, Side::Query, (&row.tok, &row.bh), ("%rd_pl_cs", "%rd_pl_ptr", "%r_pl_b"));
+            body.extend([
+                "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_cos_base;".into(),
+                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_sin_base;".into(),
+                "mul.wide.u32 %rd_pl_row, %r_pl_l, 4;".into(),
+                "add.u64 %rd_pl_cos, %rd_pl_cos, %rd_pl_row;".into(),
+                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_row;".into(),
+            ]);
+            for g in 0..rot_groups {
+                let off = g * 32 * 4;
+                if off == 0 {
+                    body.extend([
+                        format!("ld.global.f32 %f_pl_c{g}, [%rd_pl_cos];"),
+                        format!("ld.global.f32 %f_pl_s{g}, [%rd_pl_cs];"),
+                    ]);
+                } else {
+                    body.extend([
+                        format!("ld.global.f32 %f_pl_c{g}, [%rd_pl_cos + {off}];"),
+                        format!("ld.global.f32 %f_pl_s{g}, [%rd_pl_cs + {off}];"),
+                    ]);
+                }
+            }
+        }
+    };
+
+    let emit_row_body = |body: &mut Vec<String>, row: &QueryRow| {
+        // 1. Single SMEM read pass into `%f_pl_x0..`, saving SMEM addresses in `%r_pl_a0..`.
+        for (idx, lp) in lane_pairs.iter().enumerate() {
+            let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
+            let (aa, ab) = (format!("%r_pl_a{}", 2 * idx), format!("%r_pl_a{}", 2 * idx + 1));
+            if lp.adjacent {
+                body.push(format!("mad.lo.u32 %r_pl_ca, %r_pl_l, 2, {};", lp.base_a));
+                emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_ca"), &aa);
+                emit_load_query_pair(body, spec, &aa, (&xa, &xb));
+            } else {
+                body.push(format!("add.u32 %r_pl_ca, %r_pl_l, {};", lp.base_a));
+                emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_ca"), &aa);
+                let half_bytes = elem * pairs;
+                let mut fast_b = false;
+                if let QueryTile::Atoms { pitch, swizzle } = layout {
+                    let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_cols());
+                    if half_bytes.is_multiple_of(atom) {
+                        body.push(format!("add.u32 {ab}, {aa}, {};", (half_bytes / atom) * pitch * atom));
+                        fast_b = true;
+                    } else if half_bytes < atom
+                        && half_bytes.is_power_of_two()
+                        && atom.is_multiple_of(2 * half_bytes)
+                        && (first * elem).is_multiple_of(2 * half_bytes)
+                        && 1024u32.is_multiple_of(2 * half_bytes)
+                    {
+                        body.push(format!("xor.b32 {ab}, {aa}, {half_bytes};"));
+                        fast_b = true;
+                    }
+                }
+                if !fast_b {
+                    body.push(format!("add.u32 %r_pl_cb, %r_pl_l, {};", lp.base_b));
+                    emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_cb"), &ab);
+                }
+                emit_load_query_element(body, spec, &aa, &xa);
+                emit_load_query_element(body, spec, &ab, &xb);
+            }
+        }
+        let apply_rope_in_regs = |body: &mut Vec<String>| {
+            for (idx, lp) in lane_pairs.iter().enumerate() {
+                let Some(g) = lp.rot_g else { continue };
+                let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
+                body.extend([
+                    format!("mul.f32 %f_pl_ya, {xb}, %f_pl_s{g};"),
+                    "neg.f32 %f_pl_ya, %f_pl_ya;".into(),
+                    format!("fma.rn.f32 %f_pl_ya, {xa}, %f_pl_c{g}, %f_pl_ya;"),
+                    format!("mul.f32 %f_pl_yb, {xa}, %f_pl_s{g};"),
+                    format!("fma.rn.f32 {xb}, {xb}, %f_pl_c{g}, %f_pl_yb;"),
+                    format!("mov.f32 {xa}, %f_pl_ya;"),
+                ]);
+            }
+        };
+        if rope_first {
+            apply_rope_in_regs(body);
+        }
+        // 2. Register RMSNorm reduction (zero extra SMEM reads).
+        body.push("mov.f32 %f_pl_ss, 0f00000000;".into());
+        for i in 0..(2 * chunks) {
+            body.push(format!("fma.rn.f32 %f_pl_ss, %f_pl_x{i}, %f_pl_x{i}, %f_pl_ss;"));
+        }
+        for delta in [16u32, 8, 4, 2, 1] {
+            body.extend([
+                "mov.b32 %b_pl_in, %f_pl_ss;".into(),
+                format!("shfl.sync.bfly.b32 %b_pl_out, %b_pl_in, {delta}, 31, 0xffffffff;"),
+                "mov.b32 %f_pl_w, %b_pl_out;".into(),
+                "add.f32 %f_pl_ss, %f_pl_ss, %f_pl_w;".into(),
+            ]);
+        }
+        body.extend([
+            format!("mul.f32 %f_pl_ss, %f_pl_ss, 0f{:08X};", (1.0f32 / d as f32).to_bits()),
+            format!("add.f32 %f_pl_ss, %f_pl_ss, 0f{eps:08X};"),
+            "rsqrt.approx.f32 %f_pl_r, %f_pl_ss;".into(),
+        ]);
+        for i in 0..(2 * chunks) {
+            body.extend([
+                format!("mul.f32 %f_pl_x{i}, %f_pl_x{i}, %f_pl_r;"),
+                format!("mul.f32 %f_pl_x{i}, %f_pl_x{i}, %f_pl_w{i};"),
+            ]);
+        }
+        if !rope_first && prologue.rope.is_some() {
+            apply_rope_in_regs(body);
+        }
+        // 3. Single SMEM write pass using saved addresses.
+        for (idx, lp) in lane_pairs.iter().enumerate() {
+            let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
+            let (aa, ab) = (format!("%r_pl_a{}", 2 * idx), format!("%r_pl_a{}", 2 * idx + 1));
+            if lp.adjacent {
+                emit_store_query_pair(body, spec, &aa, (&xa, &xb));
+            } else {
+                emit_store_query_element(body, spec, &aa, &xa);
+                emit_store_query_element(body, spec, &ab, &xb);
+            }
+        }
+        if prologue.keeps {
+            emit_keep_prologued_row(body, spec, (tile, layout), row, elem, tag);
+        }
+    };
+
+    let p = spec.packed_heads;
+    let tok_grouped = p > 1
+        && spec.valid_q_rows() == spec.block_q
+        && num_rows.is_multiple_of(p)
+        && num_rows >= p * num_warps;
+    if tok_grouped {
+        let n_toks = num_rows / p;
+        body.extend([
+            format!("mov.u32 %r_pl_t, {warp_id};"),
+            format!("L_PL_TOK_{tag}:"),
+            format!("setp.ge.u32 %p_pl_in, %r_pl_t, {n_toks};"),
+            format!("@%p_pl_in bra L_PL_DONE_{tag};"),
+            format!("mul.lo.u32 %r_pl_r, %r_pl_t, {p};"),
+            match logical_base {
+                Some(base) => format!("add.u32 %r_pl_local, {base}, %r_pl_r;"),
+                None => "mov.u32 %r_pl_local, %r_pl_r;".into(),
+            },
+        ]);
+        let row = emit_query_row(body, spec, "p", "%r_pl_local");
+        body.extend([
+            format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
+            format!("@!%p_pl_in bra L_PL_TOK_NEXT_{tag};"),
+        ]);
+        load_cos_sin(body, &row);
+        body.extend([
+            "mov.u32 %r_pl_p, 0;".into(),
+            format!("L_PL_HEAD_{tag}:"),
+        ]);
+        emit_row_body(body, &row);
+        body.extend([
+            "add.u32 %r_pl_r, %r_pl_r, 1;".into(),
+            "add.u32 %r_pl_p, %r_pl_p, 1;".into(),
+        ]);
+        if prologue.keeps {
+            body.extend([
+                format!("add.u32 {}, {}, 1;", row.bh, row.bh),
+                format!("add.u32 {}, {}, 1;", row.head, row.head),
+            ]);
+        }
+        body.extend([
+            format!("setp.lt.u32 %p_pl_loop, %r_pl_p, {p};"),
+            format!("@%p_pl_loop bra L_PL_HEAD_{tag};"),
+            format!("L_PL_TOK_NEXT_{tag}:"),
+            format!("add.u32 %r_pl_t, %r_pl_t, {num_warps};"),
+            format!("bra L_PL_TOK_{tag};"),
+            format!("L_PL_DONE_{tag}:"),
+        ]);
+    } else {
+        body.extend([
+            format!("mov.u32 %r_pl_r, {warp_id};"),
+            format!("L_PL_ROW_{tag}:"),
+            format!("setp.ge.u32 %p_pl_in, %r_pl_r, {num_rows};"),
+            format!("@%p_pl_in bra L_PL_DONE_{tag};"),
+            match logical_base {
+                Some(base) => format!("add.u32 %r_pl_local, {base}, %r_pl_r;"),
+                None => "mov.u32 %r_pl_local, %r_pl_r;".into(),
+            },
+        ]);
+        let row = emit_query_row(body, spec, "p", "%r_pl_local");
+        body.extend([
+            format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
+            format!("@!%p_pl_in bra L_PL_NEXT_{tag};"),
+        ]);
+        load_cos_sin(body, &row);
+        emit_row_body(body, &row);
+        body.extend([
+            format!("L_PL_NEXT_{tag}:"),
+            format!("add.u32 %r_pl_r, %r_pl_r, {num_warps};"),
+            format!("bra L_PL_ROW_{tag};"),
+            format!("L_PL_DONE_{tag}:"),
+        ]);
+    }
+}
+
+pub(super) fn emit_query_prologue(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (tile, layout): (&str, QueryTile),
+    (num_rows, logical_base, warp_id, num_warps): (u32, Option<&str>, &str, u32),
+    tag: &str,
+) {
+    let Some(prologue) = spec.surface.query_prologue else { return };
+    if let Some(cfg) = fast_query_prologue_cfg(spec) {
+        emit_query_prologue_fast(body, spec, (tile, layout), (num_rows, logical_base, warp_id, num_warps), tag, cfg);
+        return;
+    }
+    let d = spec.head_dim;
+    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let pairs = prologue.rope.map_or(0, |rope| rope.rotary_dim / 2);
+    let (first, last) = match prologue.rope {
+        Some(rope) => {
+            let start = if rope.trailing { d - rope.rotary_dim } else { 0 };
+            (start, start + rope.rotary_dim)
+        }
+        None => (0, 0),
+    };
+    let rope_first = prologue.rope.is_some() && prologue.rope_first;
+    emit_prologue_params(body, prologue);
     body.extend([
         format!("mov.u32 %r_pl_r, {warp_id};"),
         format!("L_PL_ROW_{tag}:"),
@@ -4339,29 +4676,7 @@ pub(super) fn emit_query_prologue(
         );
     }
     if prologue.keeps {
-        // Synchronize the warp's element stores to row `%r_pl_r` before coalesced 16-byte row stores.
-        body.push("bar.warp.sync 0xffffffff;".into());
-        emit_row_address(body, spec, Side::Query, "%rd_pl_row", "%rd_pl_qout", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * d);
-        let step = 16 / elem;
-        body.extend([
-            format!("shl.b32 %r_pl_c, %r_pl_l, {};", step.trailing_zeros()),
-            format!("L_PL_KEEP_{tag}:"),
-            format!("setp.ge.u32 %p_pl_loop, %r_pl_c, {d};"),
-            format!("@%p_pl_loop bra L_PL_KEEP_END_{tag};"),
-        ]);
-        element(body, "%r_pl_c", "%r_pl_a");
-        body.extend([
-            "ld.shared.v4.b32 {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}, [%r_pl_a];".into(),
-            format!("mul.wide.u32 %rd_pl_ptr, %r_pl_c, {elem};"),
-            "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_row;".into(),
-            format!(
-                "{}st.global.v4.b32 [%rd_pl_ptr], {{%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}};",
-                if spec.value_parts() > 1 { "@%p_vpart0 " } else { "" }
-            ),
-            format!("add.u32 %r_pl_c, %r_pl_c, {};", 32 * step),
-            format!("bra L_PL_KEEP_{tag};"),
-            format!("L_PL_KEEP_END_{tag}:"),
-        ]);
+        emit_keep_prologued_row(body, spec, (tile, layout), &row, elem, tag);
     }
     body.extend([
         format!("L_PL_NEXT_{tag}:"),
@@ -4390,12 +4705,22 @@ pub(super) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl>
         }
     }
     let names: Vec<&str> = u32s.iter().map(String::as_str).collect();
-    vec![
+    let mut decls = vec![
         PtxRegDecl::named(PtxType::U32, &names),
         PtxRegDecl::named(PtxType::B32, &["%b_pl_in", "%b_pl_out"]),
         PtxRegDecl::named(PtxType::F32, &["%f_pl_ss", "%f_pl_r", "%f_pl_w", "%f_pl_xa", "%f_pl_xb", "%f_pl_ya", "%f_pl_yb", "%f_pl_c", "%f_pl_s"]),
         PtxRegDecl::named(PtxType::B16, &["%h_pl", "%h_pl1"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_pl_row", "%rd_pl_ptr", "%rd_pl_w", "%rd_pl_cs", "%rd_pl_cos", "%rd_pl_qout", "%rd_pl_cos_base", "%rd_pl_sin_base"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_pl_in", "%p_pl_loop", "%p_pl_skip"]),
-    ]
+    ];
+    if let Some((chunks, rot_groups, _, _)) = fast_query_prologue_cfg(spec) {
+        decls.push(PtxRegDecl::bank(PtxType::F32, "%f_pl_w", 2 * chunks));
+        decls.push(PtxRegDecl::bank(PtxType::F32, "%f_pl_x", 2 * chunks));
+        decls.push(PtxRegDecl::bank(PtxType::U32, "%r_pl_a", 2 * chunks));
+        if rot_groups > 0 {
+            decls.push(PtxRegDecl::bank(PtxType::F32, "%f_pl_c", rot_groups));
+            decls.push(PtxRegDecl::bank(PtxType::F32, "%f_pl_s", rot_groups));
+        }
+    }
+    decls
 }
