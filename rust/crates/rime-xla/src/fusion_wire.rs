@@ -1476,6 +1476,138 @@ mod tests {
         smg.outputs = vec![sm_c[0], sm_red[0]];
         assert_plans_and_compiles(&smg, "rime.mhc_stream_mix");
 
+        // 2d-ii. Row 21526: rime.sinkhorn fwd + trailing [H, H] swapaxes -> transpose_output=true,
+        //        rime.sinkhorn bwd + upstream swapaxes -> transpose_output=true, and
+        //        rime.mhc_stream_mix bwd + upstream comb swapaxes + sibling dcomb & dpost ->
+        //        single launch (transpose_mix=true, emit_param_grads=true).
+        let mut skg = Graph::default();
+        let (_, sk_in) = skg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [64, 16])]);
+        let (_, sk_c) = skg.push_node(
+            Op::Composite {
+                name: "rime.sinkhorn".into(),
+                version: 1,
+                attrs: vec![
+                    ("dim".into(), AttrVal::I64(4)),
+                    ("iters".into(), AttrVal::I64(20)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                ],
+            },
+            vec![sk_in[0]],
+            vec![Shape::new(FusionDtype::F32, [64, 16])],
+        );
+        let (_, sk_r) = skg.push_node(Op::Reshape, vec![sk_c[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 4])]);
+        let (_, sk_t) = skg.push_node(
+            Op::Transpose { perm: vec![0, 2, 1] },
+            vec![sk_r[0]],
+            vec![Shape::new(FusionDtype::F32, [64, 4, 4])],
+        );
+        skg.outputs = vec![sk_t[0]];
+        assert_plans_and_compiles(&skg, "rime.sinkhorn");
+
+        let mut skbg = Graph::default();
+        let (_, skb_l) = skbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [64, 16])]);
+        let (_, skb_dc) = skbg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [64, 4, 4])]);
+        let (_, skb_t) = skbg.push_node(
+            Op::Transpose { perm: vec![0, 2, 1] },
+            vec![skb_dc[0]],
+            vec![Shape::new(FusionDtype::F32, [64, 4, 4])],
+        );
+        let (_, skb_f) = skbg.push_node(Op::Reshape, vec![skb_t[0]], vec![Shape::new(FusionDtype::F32, [64, 16])]);
+        let (_, skb_out) = skbg.push_node(
+            Op::Composite {
+                name: "rime.sinkhorn".into(),
+                version: 1,
+                attrs: vec![
+                    ("dim".into(), AttrVal::I64(4)),
+                    ("iters".into(), AttrVal::I64(20)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![skb_l[0], skb_f[0]],
+            vec![Shape::new(FusionDtype::F32, [64, 16])],
+        );
+        skbg.outputs = vec![skb_out[0]];
+        assert_plans_and_compiles(&skbg, "rime.sinkhorn");
+
+        let build_mhc_bwd_graph = |use_reduce_dpost: bool| {
+            let mut g = Graph::default();
+            let (_, dout3) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 4, 256])]);
+            let (_, comb) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [64, 4, 4])]);
+            let (_, post) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [64, 4])]);
+            let (_, streams) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 4, 256])]);
+            let (_, out) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 256])]);
+            let (_, dout2) = g.push_node(Op::Reshape, vec![dout3[0]], vec![Shape::new(FusionDtype::Bf16, [64, 4 * 256])]);
+            let (_, comb_t) = g.push_node(Op::Transpose { perm: vec![0, 2, 1] }, vec![comb[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 4])]);
+            let (_, mix2) = g.push_node(Op::Reshape, vec![comb_t[0]], vec![Shape::new(FusionDtype::F32, [64, 16])]);
+            let (_, bwd) = g.push_node(
+                Op::Composite {
+                    name: "rime.mhc_stream_mix".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
+                        ("streams".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![dout2[0], mix2[0], post[0]],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [64, 4 * 256]),
+                    Shape::new(FusionDtype::Bf16, [64, 256]),
+                ],
+            );
+            let (_, dout_f32) = g.push_node(Op::Convert, vec![dout3[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 256])]);
+            let (_, str_f32) = g.push_node(Op::Convert, vec![streams[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 256])]);
+            let (_, out_f32) = g.push_node(Op::Convert, vec![out[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+            let (_, dcomb) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0],
+                    rhs_batch: vec![0],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![str_f32[0], dout_f32[0]],
+                vec![Shape::new(FusionDtype::F32, [64, 4, 4])],
+            );
+            let dpost = if use_reduce_dpost {
+                let (_, out_bc) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![out_f32[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 256])]);
+                let (_, mul) = g.push_node(Op::Binary(BinaryOp::Mul), vec![out_bc[0], dout_f32[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 256])]);
+                g.push_node(Op::Reduce { kind: ReduceKind::Sum, dims: vec![2] }, vec![mul[0]], vec![Shape::new(FusionDtype::F32, [64, 4])]).1[0]
+            } else {
+                g.push_node(
+                    Op::Dot(DotDims {
+                        lhs_batch: vec![0],
+                        rhs_batch: vec![0],
+                        lhs_contract: vec![1],
+                        rhs_contract: vec![2],
+                    }),
+                    vec![out_f32[0], dout_f32[0]],
+                    vec![Shape::new(FusionDtype::F32, [64, 4])],
+                ).1[0]
+            };
+            g.outputs = vec![bwd[0], bwd[1], dcomb[0], dpost];
+            g
+        };
+        for use_reduce_dpost in [false, true] {
+            let pg_g = build_mhc_bwd_graph(use_reduce_dpost);
+            assert_plans_and_compiles(&pg_g, "rime.mhc_stream_mix");
+            let pg_resp = rewrite_computation(&GraphRewriteRequest {
+                target: b300_target(),
+                options: RewriteOptions::default(),
+                graph: pg_g,
+            })
+            .unwrap();
+            let pg_rep = pg_resp
+                .plan
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.mhc_stream_mix")
+                .expect("fused mhc_stream_mix bwd replacement");
+            assert!(pg_rep.attrs.iter().any(|(k, v)| k == "transpose_mix" && *v == AttrVal::Bool(true)));
+            assert!(pg_rep.attrs.iter().any(|(k, v)| k == "emit_param_grads" && *v == AttrVal::Bool(true)));
+            assert_eq!(pg_rep.operands.len(), 5);
+            assert_eq!(pg_rep.results.len(), 4);
+        }
+
         // 2e. plain rime.gemm (b_layout="kn") with f32-master B cast absorbed into prologue_b.
         let mut bkn = Graph::default();
         let (_, bkn_a) = bkn.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 2048])]);

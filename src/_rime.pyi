@@ -3023,6 +3023,8 @@ def codegen_emit_mhc_stream_mix_ptx(
     row_width_hint: int = 2560,
     branch_dtype: str | None = None,
     emit_squares: bool = False,
+    transpose_mix: bool = False,
+    emit_param_grads: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_sinkhorn_ptx(
     target_sm: str,
@@ -3033,6 +3035,7 @@ def codegen_emit_sinkhorn_ptx(
     accurate: bool = False,
     uses_pdl: bool = False,
     threads_per_block: int = 0,
+    transpose_output: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_mixed_sources_ptx(
     target_sm: str,

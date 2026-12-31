@@ -340,6 +340,8 @@ const MHC_STREAM_MIX_ATTRS: &[AttrSpec] = &[
     req_u32("streams"),
     req_bool("backward"),
     opt_bool("emit_squares", false),
+    opt_bool("transpose_mix", false),
+    opt_bool("emit_param_grads", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
     opt_u32("row_width_hint", 0),
@@ -351,6 +353,7 @@ const SINKHORN_ATTRS: &[AttrSpec] = &[
     req_bool("backward"),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
+    opt_bool("transpose_output", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
 ];

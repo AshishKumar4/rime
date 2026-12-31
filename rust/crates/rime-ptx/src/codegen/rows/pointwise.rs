@@ -52,8 +52,20 @@ use crate::codegen::rows::primitives::{
 /// - Backward with `F32` branch carries 8 FP32 branch + 8 FP32 `dbranch` values (`96` regs).
 /// - Backward 16-bit branch, `F32`-branch forward, and 1536-thread SMs (`sm_86`/`sm_89`/`sm_120a`,
 ///   where `3` CTAs/SM at 256t already hits 50% occ) target `80` regs (`3` CTAs/SM).
-pub(crate) fn mhc_stream_mix_target_regs(spec: MhcStreamMixSpec, facts: NvidiaTargetFacts) -> u32 {
-    if !spec.backward
+pub(crate) fn mhc_stream_mix_target_regs(
+    spec: MhcStreamMixSpec,
+    opts: MhcStreamMixOptions,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    if opts.emit_param_grads {
+        if matches!(spec.kind, StreamMixKind::MemoryBlend)
+            || spec.branch_dtype == ReductionIoDType::F32
+        {
+            128
+        } else {
+            96
+        }
+    } else if !spec.backward
         && spec.branch_dtype != ReductionIoDType::F32
         && facts.resident_threads >= 2048
     {
@@ -63,6 +75,48 @@ pub(crate) fn mhc_stream_mix_target_regs(spec: MhcStreamMixSpec, facts: NvidiaTa
     } else {
         80
     }
+}
+
+/// Shared SMEM byte footprint for `MhcStreamMix` (stage `[S, S] + [S]` plus optional reduction
+/// scratch for `emit_squares` or `emit_param_grads`), shared between `pointwise.rs` and `cost.rs`.
+pub(crate) fn mhc_stream_mix_smem_layout(
+    spec: MhcStreamMixSpec,
+    opts: MhcStreamMixOptions,
+    plan: RowLaunchPlan,
+    facts: NvidiaTargetFacts,
+) -> Result<(u32, u32), RowSpecError> {
+    let red_off = crate::codegen::ir::checked_align_up(plan.stage_smem_bytes, 16)
+        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+    let smem_bytes = if opts.emit_squares {
+        let total = red_off
+            .checked_add(plan.reduce_scratch_bytes)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        if total > facts.max_smem_bytes {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+        total
+    } else if opts.emit_param_grads {
+        let grad_count = spec
+            .streams
+            .checked_mul(spec.streams)
+            .and_then(|ss| ss.checked_add(spec.streams))
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        let red_bytes = plan
+            .warps_per_block
+            .checked_mul(grad_count)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        let total = red_off
+            .checked_add(red_bytes)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        if total > facts.max_smem_bytes {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+        total
+    } else {
+        plan.stage_smem_bytes
+    };
+    Ok((red_off, smem_bytes))
 }
 use crate::codegen::tma::BufferDType;
 
@@ -301,6 +355,20 @@ pub(crate) const fn mhc_stream_mix_vec_elems(spec: MhcStreamMixSpec) -> u32 {
         4
     } else {
         1
+    }
+}
+
+/// Shared layout decision including [`MhcStreamMixOptions`]: `emit_param_grads` keeps `S <= 4`
+/// (`<= 20` FP32 accumulators) on the register-tiled vector path and uses the warp-shuffle SMEM
+/// accumulator path for `S > 4` without register spilling.
+pub(crate) const fn mhc_stream_mix_vec_elems_with_options(
+    spec: MhcStreamMixSpec,
+    opts: MhcStreamMixOptions,
+) -> u32 {
+    if opts.emit_param_grads && spec.streams > 4 {
+        1
+    } else {
+        mhc_stream_mix_vec_elems(spec)
     }
 }
 
@@ -2194,6 +2262,14 @@ pub struct MhcStreamMixOptions {
     /// `p_squares [R] = sum_{s, c} f32(round_io(out[r, s, c]))^2` in the same pass
     /// (fuses hyper-connection write + next-site `stream_mixes` RMS statistics).
     pub emit_squares: bool,
+    /// Interpret `p_mix` (and `p_dmix` when `emit_param_grads = true`) in transposed `[from, to]`
+    /// layout (`p_mix[j * S + i] == M[i, j]`, matching mHC `comb[j, k]`), eliminating explicit
+    /// `[..., S, S]` transposes around `rime.mhc_stream_mix`.
+    pub transpose_mix: bool,
+    /// On backward (`spec.backward`), also consume forward `p_lanes [R, S*D]` and
+    /// `p_branch [R, D]` and emit fused per-row FP32 `p_dmix [R, S*S]` and `p_drate [R, S]`
+    /// in the same single HBM pass (cutting separate `dcomb`/`dpost` launches and re-reads).
+    pub emit_param_grads: bool,
 }
 
 /// Emits fused multi-stream mixing / memory blend kernel:
@@ -2209,31 +2285,24 @@ fn plan_mhc_stream_mix_inner(
     opts: MhcStreamMixOptions,
     facts: NvidiaTargetFacts,
 ) -> Result<(RowLaunchPlan, u32, PlannedRowKernel), RowSpecError> {
-    if opts.emit_squares && spec.backward {
+    if (opts.emit_squares && spec.backward) || (opts.emit_param_grads && !spec.backward) {
         return Err(RowSpecError::InvalidChainConfig);
     }
     let mut plan = validate_mhc_stream_mix_spec(spec, facts)?;
     let s_cnt = spec.streams;
     let ss = s_cnt * s_cnt;
-    let red_off = crate::codegen::ir::checked_align_up(plan.stage_smem_bytes, 16)
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-    let smem_bytes = if opts.emit_squares {
-        let total = red_off
-            .checked_add(plan.reduce_scratch_bytes)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        if total > facts.max_smem_bytes {
-            return Err(RowSpecError::SmemBudgetInsufficient);
-        }
-        plan.total_smem_bytes = total;
-        total
-    } else {
-        plan.stage_smem_bytes
-    };
-    if mhc_stream_mix_vec_elems(spec) > 1 && s_cnt <= 4 && plan.threads_per_block <= 512 {
+    let (red_off, smem_bytes) = mhc_stream_mix_smem_layout(spec, opts, plan, facts)?;
+    if opts.emit_squares || opts.emit_param_grads {
+        plan.total_smem_bytes = smem_bytes;
+    }
+    if mhc_stream_mix_vec_elems_with_options(spec, opts) > 1
+        && s_cnt <= 4
+        && plan.threads_per_block <= 512
+    {
         plan.min_cta_per_sm = row_target_min_cta_per_sm(
             plan.threads_per_block,
             smem_bytes,
-            mhc_stream_mix_target_regs(spec, facts),
+            mhc_stream_mix_target_regs(spec, opts, facts),
             plan.min_cta_per_sm,
             facts,
         );
@@ -2305,7 +2374,7 @@ fn plan_mhc_stream_mix_inner(
             param_roles,
             scalar_rules,
         )
-    } else {
+    } else if !opts.emit_param_grads {
         (
             vec![
                 PtxParam { name: "p_dout".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -2332,6 +2401,49 @@ fn plan_mhc_stream_mix_inner(
             ],
             vec![
                 ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::Any,
+                ScalarParamRule::Any, ScalarParamRule::Any,
+                ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDiv { arg: 0, dim: 1, div: s_cnt },
+            ],
+        )
+    } else {
+        (
+            vec![
+                PtxParam { name: "p_dout".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_mix".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_rate".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_lanes".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_branch".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_dlanes".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_dbranch".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_dmix".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_drate".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+                PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+            ],
+            vec![
+                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(s_cnt), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(ss.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_sd, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+                FormalBufferSpec { dtype_mask: branch_mask, rank: Some(2), dims: [eq_r, div_d, d_any, d_any, d_any], same_dtype_as_arg: branch_same },
+            ],
+            vec![
+                FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_sd, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+                FormalBufferSpec { dtype_mask: branch_mask, rank: Some(2), dims: [eq_r, div_d, d_any, d_any, d_any], same_dtype_as_arg: Some(4) },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(ss.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
+            ],
+            vec![
+                FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1), FormalParamRole::DeviceArg(2),
+                FormalParamRole::DeviceArg(3), FormalParamRole::DeviceArg(4),
+                FormalParamRole::DeviceRet(0), FormalParamRole::DeviceRet(1),
+                FormalParamRole::DeviceRet(2), FormalParamRole::DeviceRet(3),
+                FormalParamRole::ScalarU32, FormalParamRole::ScalarU32,
+            ],
+            vec![
+                ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::Any,
+                ScalarParamRule::Any, ScalarParamRule::Any,
+                ScalarParamRule::Any, ScalarParamRule::Any,
                 ScalarParamRule::Any, ScalarParamRule::Any,
                 ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDiv { arg: 0, dim: 1, div: s_cnt },
             ],
@@ -2401,14 +2513,18 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         String::new()
     };
     let sq_tag = if opts.emit_squares { "_sq" } else { "" };
+    let tm_tag = if opts.transpose_mix { "_tm" } else { "" };
+    let pg_tag = if opts.emit_param_grads { "_pg" } else { "" };
     let spec_key = format!(
-        "rime_rows_{}_{}_{}{}_s{}_t{stride}{}{}_{}",
+        "rime_rows_{}_{}_{}{}_s{}_t{stride}{}{}{}{}_{}",
         if is_blend { "memblend" } else { "mhcmix" },
         if spec.backward { "bwd" } else { "fwd" },
         spec.io_dtype.tag(),
         br_tag,
         s_cnt,
         sq_tag,
+        tm_tag,
+        pg_tag,
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
@@ -2422,7 +2538,11 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         &spec_key,
     );
 
-    let mut body = Vec::with_capacity(288);
+    let pg_in_regs = opts.emit_param_grads && s_cnt <= 4;
+    let pg_in_smem = opts.emit_param_grads && s_cnt > 4;
+    let grad_count = ss + s_cnt;
+
+    let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 fused multi-stream mixing / memory blend".into());
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -2440,27 +2560,51 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         body.push("ld.param.u64 %rd_in, [p_dout]; cvta.to.global.u64 %rd_in, %rd_in;".into());
         body.push("ld.param.u64 %rd_mix, [p_mix]; cvta.to.global.u64 %rd_mix, %rd_mix;".into());
         body.push("ld.param.u64 %rd_rate, [p_rate]; cvta.to.global.u64 %rd_rate, %rd_rate;".into());
+        if opts.emit_param_grads {
+            body.push("ld.param.u64 %rd_lanes, [p_lanes]; cvta.to.global.u64 %rd_lanes, %rd_lanes;".into());
+            body.push("ld.param.u64 %rd_fwd_br, [p_branch]; cvta.to.global.u64 %rd_fwd_br, %rd_fwd_br;".into());
+        }
         body.push("ld.param.u64 %rd_out, [p_dlanes]; cvta.to.global.u64 %rd_out, %rd_out;".into());
         body.push("ld.param.u64 %rd_br, [p_dbranch]; cvta.to.global.u64 %rd_br, %rd_br;".into());
+        if opts.emit_param_grads {
+            body.push("ld.param.u64 %rd_dmix, [p_dmix]; cvta.to.global.u64 %rd_dmix, %rd_dmix;".into());
+            body.push("ld.param.u64 %rd_drate, [p_drate]; cvta.to.global.u64 %rd_drate, %rd_drate;".into());
+        }
     }
     body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_cols, [p_cols];".into());
     body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
     body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
     body.push("mov.u32 %r_tid, %tid.x;".into());
-    if opts.emit_squares {
+    if opts.emit_squares || opts.emit_param_grads {
         body.push("and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
+    }
+    if opts.emit_squares {
         body.push("mov.f32 %f_sq, 0f00000000;".into());
+    }
+    if pg_in_regs {
+        for idx in 0..ss {
+            body.push(format!("mov.f32 %f_dm{idx}, 0f00000000;"));
+        }
+        for i in 0..s_cnt {
+            body.push(format!("mov.f32 %f_dr{i}, 0f00000000;"));
+        }
     }
     body.push("mov.u64 %rd_smem_tmp, smem_mix; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
     body.push(format!("add.u32 %r_rate_base, %r_smem_base, {};", ss * 4));
 
-    // Collaboratively load row's M[S*S] and rate[S] into SMEM.
+    // Collaboratively load row's M[S*S] and rate[S] into SMEM (transposing on load when `transpose_mix`).
     body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_mix, %rd_tmp;", ss * 4));
     body.push("mov.u32 %r_i, %r_tid;".into());
     body.push(format!("L_lm: setp.ge.u32 %p_done, %r_i, {ss}; @%p_done bra L_lme;"));
     body.push("mul.wide.u32 %rd_ptr, %r_i, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
     body.push("ld.global.f32 %f_m, [%rd_ptr];".into());
-    body.push("shl.b32 %r_off, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_off; st.shared.f32 [%r_saddr], %f_m;".into());
+    if opts.transpose_mix {
+        body.push(format!("div.u32 %r_j, %r_i, {s_cnt}; rem.u32 %r_off, %r_i, {s_cnt};"));
+        body.push(format!("mad.lo.u32 %r_off, %r_off, {s_cnt}, %r_j; shl.b32 %r_off, %r_off, 2;"));
+    } else {
+        body.push("shl.b32 %r_off, %r_i, 2;".into());
+    }
+    body.push("add.u32 %r_saddr, %r_smem_base, %r_off; st.shared.f32 [%r_saddr], %f_m;".into());
     body.push(format!("add.u32 %r_i, %r_i, {stride}; bra L_lm; L_lme:"));
     body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_rate, %rd_tmp;", s_cnt * 4));
     body.push("mov.u32 %r_i, %r_tid;".into());
@@ -2479,13 +2623,18 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
     body.push("add.u64 %rd_in_row, %rd_in, %rd_st_off;".into());
     body.push("add.u64 %rd_out_row, %rd_out, %rd_st_off;".into());
     body.push("add.u64 %rd_br_row, %rd_br, %rd_br_row_off;".into());
+    if opts.emit_param_grads {
+        body.push("add.u64 %rd_lanes_row, %rd_lanes, %rd_st_off;".into());
+        body.push("add.u64 %rd_fwd_br_row, %rd_fwd_br, %rd_br_row_off;".into());
+    }
 
-    let col_done_lbl = if opts.emit_squares { "L_col_end" } else { "L_exit" };
-    // Register-tiled coalesced vector fast path (`S <= 8`, `cols % vec_elems == 0`, per-pointer aligned):
-    // loads each input stream ONCE into registers (`v4.b32` = 8 BF16/F16 elems for `S <= 4`,
-    // `v4.f32` / `v2.b32` = 4 elems for F32 or `5 <= S <= 8`), computes all `S` output vectors
-    // from registers, and emits `S` coalesced vector stores (eliminating S-fold global re-reads).
-    let raw_vec = mhc_stream_mix_vec_elems(spec);
+    let col_done_lbl = if opts.emit_squares || opts.emit_param_grads { "L_col_end" } else { "L_exit" };
+    // Register-tiled coalesced vector fast path (`S <= 8`, or `S <= 4` with `emit_param_grads`,
+    // `cols % vec_elems == 0`, per-pointer aligned): loads each input stream ONCE into registers
+    // (`v4.b32` = 8 BF16/F16 elems for `S <= 4`, `v4.f32` / `v2.b32` = 4 elems for F32 or
+    // `5 <= S <= 8`), computes all `S` output vectors from registers, and emits `S` coalesced
+    // vector stores (eliminating S-fold global re-reads).
+    let raw_vec = mhc_stream_mix_vec_elems_with_options(spec, opts);
     let vec_elems: u32 = if raw_vec > 1 { raw_vec } else { 0 };
     let emit_vec_store = |body: &mut Vec<String>, ptr: &str, srcs: &[String], dt: ReductionIoDType| {
         let refs: Vec<&str> = srcs.iter().map(String::as_str).collect();
@@ -2533,6 +2682,10 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_in_row", io_align);
         emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_out_row", io_align);
         emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_br_row", br_align);
+        if opts.emit_param_grads {
+            emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_lanes_row", io_align);
+            emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_fwd_br_row", br_align);
+        }
         body.push("cvt.u32.u64 %r_vtmp, %rd_al; and.b32 %r_vtmp, %r_vtmp, 15;".into());
         body.push(format!("and.b32 %r_off, %r_cols, {}; or.b32 %r_vtmp, %r_vtmp, %r_off;", vec_elems - 1));
         body.push("setp.eq.u32 %p_vec, %r_vtmp, 0; @!%p_vec bra L_col_scalar;".into());
@@ -2598,6 +2751,19 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
             }
         } else {
             // Backward: dbranch = sum_i rate[i] * dout[i]; dlanes[j] = sum_i M[i,j] * (1-r[i] if blend) * dout[i].
+            // When `emit_param_grads`, also load forward `lanes` and `branch` once and accumulate
+            // per-row FP32 `dmix` and `drate` in the exact same single HBM pass.
+            if opts.emit_param_grads {
+                body.push("add.u64 %rd_ptr, %rd_lanes_row, %rd_coff;".into());
+                for s in 0..s_cnt {
+                    if s > 0 {
+                        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_d_bytes;".into());
+                    }
+                    emit_raw_ld(&mut body, &format!("%b_vl{s}_"), "%rd_ptr", io_words);
+                }
+                body.push("add.u64 %rd_ptr, %rd_fwd_br_row, %rd_br_coff;".into());
+                emit_raw_ld(&mut body, "%b_vbr", "%rd_ptr", br_words);
+            }
             for p in 0..(vec_elems / 2) {
                 for i in 0..s_cnt {
                     emit_unpack_b32_pair(
@@ -2608,6 +2774,57 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
                         p,
                         spec.io_dtype,
                     );
+                }
+                if opts.emit_param_grads {
+                    emit_unpack_b32_pair(&mut body, "%b_vbr", "%f_br0", "%f_br1", p, spec.branch_dtype);
+                    if !is_blend {
+                        for i in 0..s_cnt {
+                            body.push(format!("fma.rn.f32 %f_dr{i}, %f_s{i}_0, %f_br0, %f_dr{i};"));
+                            body.push(format!("fma.rn.f32 %f_dr{i}, %f_s{i}_1, %f_br1, %f_dr{i};"));
+                        }
+                        for j in 0..s_cnt {
+                            emit_unpack_b32_pair(
+                                &mut body,
+                                &format!("%b_vl{j}_"),
+                                "%f_l0",
+                                "%f_l1",
+                                p,
+                                spec.io_dtype,
+                            );
+                            for i in 0..s_cnt {
+                                let idx = i * s_cnt + j;
+                                body.push(format!("fma.rn.f32 %f_dm{idx}, %f_s{i}_0, %f_l0, %f_dm{idx};"));
+                                body.push(format!("fma.rn.f32 %f_dm{idx}, %f_s{i}_1, %f_l1, %f_dm{idx};"));
+                            }
+                        }
+                    } else {
+                        for i in 0..s_cnt {
+                            body.push(format!("mov.f32 %f_mx{i}_0, 0f00000000; mov.f32 %f_mx{i}_1, 0f00000000;"));
+                        }
+                        for j in 0..s_cnt {
+                            emit_unpack_b32_pair(
+                                &mut body,
+                                &format!("%b_vl{j}_"),
+                                "%f_l0",
+                                "%f_l1",
+                                p,
+                                spec.io_dtype,
+                            );
+                            for i in 0..s_cnt {
+                                let idx = i * s_cnt + j;
+                                body.push(format!("fma.rn.f32 %f_dm{idx}, %f_s{i}_0, %f_l0, %f_dm{idx};"));
+                                body.push(format!("fma.rn.f32 %f_dm{idx}, %f_s{i}_1, %f_l1, %f_dm{idx};"));
+                                body.push(format!("ld.shared.f32 %f_m, [%r_smem_base + {}];", idx * 4));
+                                body.push(format!("fma.rn.f32 %f_mx{i}_0, %f_m, %f_l0, %f_mx{i}_0;"));
+                                body.push(format!("fma.rn.f32 %f_mx{i}_1, %f_m, %f_l1, %f_mx{i}_1;"));
+                            }
+                        }
+                        for i in 0..s_cnt {
+                            body.push(format!("sub.f32 %f_o0, %f_br0, %f_mx{i}_0; sub.f32 %f_o1, %f_br1, %f_mx{i}_1;"));
+                            body.push(format!("fma.rn.f32 %f_dr{i}, %f_s{i}_0, %f_o0, %f_dr{i};"));
+                            body.push(format!("fma.rn.f32 %f_dr{i}, %f_s{i}_1, %f_o1, %f_dr{i};"));
+                        }
+                    }
                 }
                 body.push("mov.f32 %f_o0, 0f00000000; mov.f32 %f_o1, 0f00000000;".into());
                 for i in 0..s_cnt {
@@ -2757,6 +2974,181 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
             body.push("add.u64 %rd_ptr, %rd_out_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
             emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.io_dtype);
             body.push("add.u32 %r_i, %r_i, 1; bra L_fi;".into());
+        } else if pg_in_regs {
+            // Scalar fallback (`S <= 4`, `emit_param_grads = true`): register-accumulates `dmix`
+            // and `drate` into the exact same `%f_dm*`/`%f_dr*` bank reduced at `L_col_end`.
+            body.push("add.u64 %rd_ptr, %rd_fwd_br_row, %rd_br_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_br", "%rd_ptr", spec.branch_dtype);
+            body.push("add.u64 %rd_ptr, %rd_in_row, %rd_coff;".into());
+            for i in 0..s_cnt {
+                if i > 0 {
+                    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_d_bytes;".into());
+                }
+                emit_scalar_load_to_f32(&mut body, &format!("%f_s{i}_0"), "%rd_ptr", spec.io_dtype);
+            }
+            if !is_blend {
+                for i in 0..s_cnt {
+                    body.push(format!("fma.rn.f32 %f_dr{i}, %f_s{i}_0, %f_br, %f_dr{i};"));
+                }
+                body.push("add.u64 %rd_ptr, %rd_lanes_row, %rd_coff;".into());
+                for j in 0..s_cnt {
+                    if j > 0 {
+                        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_d_bytes;".into());
+                    }
+                    emit_scalar_load_to_f32(&mut body, "%f_l0", "%rd_ptr", spec.io_dtype);
+                    for i in 0..s_cnt {
+                        let idx = i * s_cnt + j;
+                        body.push(format!("fma.rn.f32 %f_dm{idx}, %f_s{i}_0, %f_l0, %f_dm{idx};"));
+                    }
+                }
+            } else {
+                for i in 0..s_cnt {
+                    body.push(format!("mov.f32 %f_mx{i}_0, 0f00000000;"));
+                }
+                body.push("add.u64 %rd_ptr, %rd_lanes_row, %rd_coff;".into());
+                for j in 0..s_cnt {
+                    if j > 0 {
+                        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_d_bytes;".into());
+                    }
+                    emit_scalar_load_to_f32(&mut body, "%f_l0", "%rd_ptr", spec.io_dtype);
+                    for i in 0..s_cnt {
+                        let idx = i * s_cnt + j;
+                        body.push(format!("fma.rn.f32 %f_dm{idx}, %f_s{i}_0, %f_l0, %f_dm{idx};"));
+                        body.push(format!("ld.shared.f32 %f_m, [%r_smem_base + {}];", idx * 4));
+                        body.push(format!("fma.rn.f32 %f_mx{i}_0, %f_m, %f_l0, %f_mx{i}_0;"));
+                    }
+                }
+                for i in 0..s_cnt {
+                    body.push(format!("sub.f32 %f_acc, %f_br, %f_mx{i}_0;"));
+                    body.push(format!("fma.rn.f32 %f_dr{i}, %f_s{i}_0, %f_acc, %f_dr{i};"));
+                }
+            }
+            body.push("mov.f32 %f_acc, 0f00000000;".into());
+            for i in 0..s_cnt {
+                body.push(format!("ld.shared.f32 %f_r, [%r_rate_base + {}];", i * 4));
+                body.push(format!("fma.rn.f32 %f_acc, %f_r, %f_s{i}_0, %f_acc;"));
+                if is_blend {
+                    body.push("sub.f32 %f_omr, 0f3f800000, %f_r;".into());
+                    body.push(format!("mul.f32 %f_s{i}_0, %f_omr, %f_s{i}_0;"));
+                }
+            }
+            body.push("add.u64 %rd_ptr, %rd_br_row, %rd_br_coff;".into());
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.branch_dtype);
+            body.push("add.u64 %rd_ptr, %rd_out_row, %rd_coff;".into());
+            for j in 0..s_cnt {
+                if j > 0 {
+                    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_d_bytes;".into());
+                }
+                body.push("mov.f32 %f_acc, 0f00000000;".into());
+                for i in 0..s_cnt {
+                    body.push(format!("ld.shared.f32 %f_m, [%r_smem_base + {}];", (i * s_cnt + j) * 4));
+                    body.push(format!("fma.rn.f32 %f_acc, %f_m, %f_s{i}_0, %f_acc;"));
+                }
+                emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.io_dtype);
+            }
+        } else if pg_in_smem {
+            // General `S > 4` `emit_param_grads = true` path: zero warp-private SMEM slice, then
+            // walk columns in CTA-uniform chunks so `shfl.sync` stays 100% warp-convergent.
+            body.push("setp.eq.u32 %p_lane0, %r_lane, 0;".into());
+            body.push("@!%p_lane0 bra L_pg_z_done;".into());
+            body.push("mov.u32 %r_i, 0;".into());
+            body.push(format!("L_pg_z: setp.ge.u32 %p_id, %r_i, {grad_count}; @%p_id bra L_pg_z_done;"));
+            body.push(format!("mad.lo.u32 %r_off, %r_warp, {grad_count}, %r_i; shl.b32 %r_off, %r_off, 2;"));
+            body.push(format!("add.u32 %r_saddr, %r_smem_base, %r_off; st.shared.f32 [%r_saddr + {red_off}], 0f00000000;"));
+            body.push("add.u32 %r_i, %r_i, 1; bra L_pg_z; L_pg_z_done:".into());
+
+            body.push("mov.u64 %rd_col_base, 0;".into());
+            body.push("L_pg_col: setp.ge.u64 %p_done, %rd_col_base, %rd_cols; @%p_done bra L_col_end;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_tid; add.u64 %rd_col, %rd_col_base, %rd_tmp;".into());
+            body.push("setp.lt.u64 %p_in, %rd_col, %rd_cols;".into());
+            body.push(format!("mul.lo.u64 %rd_coff, %rd_col, {elem_bytes};"));
+            body.push(format!("mul.lo.u64 %rd_br_coff, %rd_col, {br_elem_bytes};"));
+            body.push("@!%p_in bra L_pg_skip_io;".into());
+            // dbranch & dlanes stores for active lanes.
+            body.push("mov.f32 %f_br, 0f00000000; mov.u32 %r_i, 0;".into());
+            body.push(format!("L_bbr: setp.ge.u32 %p_id, %r_i, {s_cnt}; @%p_id bra L_bbre;"));
+            body.push("shl.b32 %r_off, %r_i, 2; add.u32 %r_saddr, %r_rate_base, %r_off; ld.shared.f32 %f_r, [%r_saddr];".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_i; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+            body.push("add.u64 %rd_ptr, %rd_in_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+            body.push("fma.rn.f32 %f_br, %f_r, %f_v, %f_br;".into());
+            body.push("add.u32 %r_i, %r_i, 1; bra L_bbr; L_bbre:".into());
+            body.push("add.u64 %rd_ptr, %rd_br_row, %rd_br_coff;".into());
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_br", spec.branch_dtype);
+
+            body.push("mov.u32 %r_j, 0;".into());
+            body.push(format!("L_bj: setp.ge.u32 %p_jd, %r_j, {s_cnt}; @%p_jd bra L_pg_skip_io;"));
+            body.push("mov.f32 %f_acc, 0f00000000; mov.u32 %r_i, 0;".into());
+            body.push(format!("L_bi: setp.ge.u32 %p_id, %r_i, {s_cnt}; @%p_id bra L_bie;"));
+            body.push(format!("mad.lo.u32 %r_off, %r_i, {s_cnt}, %r_j; shl.b32 %r_off, %r_off, 2;"));
+            body.push("add.u32 %r_saddr, %r_smem_base, %r_off; ld.shared.f32 %f_m, [%r_saddr];".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_i; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+            body.push("add.u64 %rd_ptr, %rd_in_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+            if is_blend {
+                body.push("shl.b32 %r_off, %r_i, 2; add.u32 %r_saddr, %r_rate_base, %r_off; ld.shared.f32 %f_r, [%r_saddr];".into());
+                body.push("sub.f32 %f_omr, 0f3f800000, %f_r; mul.f32 %f_v, %f_omr, %f_v;".into());
+            }
+            body.push("fma.rn.f32 %f_acc, %f_m, %f_v, %f_acc;".into());
+            body.push("add.u32 %r_i, %r_i, 1; bra L_bi; L_bie:".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_j; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+            body.push("add.u64 %rd_ptr, %rd_out_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.io_dtype);
+            body.push("add.u32 %r_j, %r_j, 1; bra L_bj;".into());
+            body.push("L_pg_skip_io:".into());
+
+            // Convergent warp-reduced `dmix[i, j]`.
+            body.push("mov.u32 %r_i, 0;".into());
+            body.push(format!("L_pg_dmi: setp.ge.u32 %p_id, %r_i, {s_cnt}; @%p_id bra L_pg_dmie;"));
+            body.push("mov.u32 %r_j, 0;".into());
+            body.push(format!("L_pg_dmj: setp.ge.u32 %p_jd, %r_j, {s_cnt}; @%p_jd bra L_pg_dmje;"));
+            body.push("mov.f32 %f_acc, 0f00000000; @!%p_in bra L_pg_dm_z;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_i; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+            body.push("add.u64 %rd_ptr, %rd_in_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+            body.push("cvt.u64.u32 %rd_tmp, %r_j; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+            body.push("add.u64 %rd_ptr, %rd_lanes_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_br", "%rd_ptr", spec.io_dtype);
+            body.push("mul.f32 %f_acc, %f_v, %f_br;".into());
+            body.push("L_pg_dm_z: bar.warp.sync 0xffffffff;".into());
+            emit_warp_reduce_f32(&mut body, "%f_acc", "%f_wacc", ReduceOp::Sum);
+            body.push("@!%p_lane0 bra L_pg_dm_s;".into());
+            body.push(format!("mad.lo.u32 %r_off, %r_i, {s_cnt}, %r_j; mad.lo.u32 %r_off, %r_warp, {grad_count}, %r_off;"));
+            body.push(format!("shl.b32 %r_off, %r_off, 2; add.u32 %r_saddr, %r_smem_base, %r_off;"));
+            body.push(format!("ld.shared.f32 %f_v, [%r_saddr + {red_off}]; add.f32 %f_v, %f_v, %f_wacc; st.shared.f32 [%r_saddr + {red_off}], %f_v;"));
+            body.push("L_pg_dm_s: add.u32 %r_j, %r_j, 1; bra L_pg_dmj; L_pg_dmje:".into());
+            body.push("add.u32 %r_i, %r_i, 1; bra L_pg_dmi; L_pg_dmie:".into());
+
+            // Convergent warp-reduced `drate[i]`.
+            body.push("mov.u32 %r_i, 0;".into());
+            body.push(format!("L_pg_dri: setp.ge.u32 %p_id, %r_i, {s_cnt}; @%p_id bra L_pg_drie;"));
+            body.push("mov.f32 %f_acc, 0f00000000; @!%p_in bra L_pg_dr_z;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_i; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+            body.push("add.u64 %rd_ptr, %rd_in_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+            body.push("add.u64 %rd_ptr, %rd_fwd_br_row, %rd_br_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_br", "%rd_ptr", spec.branch_dtype);
+            if is_blend {
+                body.push("mov.f32 %f_mx, 0f00000000; mov.u32 %r_j, 0;".into());
+                body.push(format!("L_pg_mx: setp.ge.u32 %p_jd, %r_j, {s_cnt}; @%p_jd bra L_pg_mxe;"));
+                body.push(format!("mad.lo.u32 %r_off, %r_i, {s_cnt}, %r_j; shl.b32 %r_off, %r_off, 2;"));
+                body.push("add.u32 %r_saddr, %r_smem_base, %r_off; ld.shared.f32 %f_m, [%r_saddr];".into());
+                body.push("cvt.u64.u32 %rd_tmp, %r_j; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
+                body.push("add.u64 %rd_ptr, %rd_lanes_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
+                emit_scalar_load_to_f32(&mut body, "%f_r", "%rd_ptr", spec.io_dtype);
+                body.push("fma.rn.f32 %f_mx, %f_m, %f_r, %f_mx; add.u32 %r_j, %r_j, 1; bra L_pg_mx; L_pg_mxe:".into());
+                body.push("sub.f32 %f_br, %f_br, %f_mx;".into());
+            }
+            body.push("mul.f32 %f_acc, %f_v, %f_br;".into());
+            body.push("L_pg_dr_z: bar.warp.sync 0xffffffff;".into());
+            emit_warp_reduce_f32(&mut body, "%f_acc", "%f_wacc", ReduceOp::Sum);
+            body.push("@!%p_lane0 bra L_pg_dr_s;".into());
+            body.push(format!("add.u32 %r_off, %r_i, {ss}; mad.lo.u32 %r_off, %r_warp, {grad_count}, %r_off;"));
+            body.push(format!("shl.b32 %r_off, %r_off, 2; add.u32 %r_saddr, %r_smem_base, %r_off;"));
+            body.push(format!("ld.shared.f32 %f_v, [%r_saddr + {red_off}]; add.f32 %f_v, %f_v, %f_wacc; st.shared.f32 [%r_saddr + {red_off}], %f_v;"));
+            body.push("L_pg_dr_s: add.u32 %r_i, %r_i, 1; bra L_pg_dri; L_pg_drie:".into());
+
+            body.push(format!("add.u64 %rd_col_base, %rd_col_base, {stride}; bra L_pg_col;"));
         } else {
             // Backward: dbranch = sum_i rate[i] * dout[i]; dlanes[j] = sum_i M[i,j] * (1-r[i] if blend else 1) * dout[i].
             body.push("mov.f32 %f_br, 0f00000000; mov.u32 %r_i, 0;".into());
@@ -2790,13 +3182,88 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
             emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.io_dtype);
             body.push("add.u32 %r_j, %r_j, 1; bra L_bj;".into());
         }
-        body.push(format!("L_col_n: add.u64 %rd_col, %rd_col, {stride}; bra L_col;"));
+        if !pg_in_smem {
+            body.push(format!("L_col_n: add.u64 %rd_col, %rd_col, {stride}; bra L_col;"));
+        }
     }
     if opts.emit_squares {
         body.push("L_col_end:".into());
         emit_block_reduce_f32(&mut body, "%f_sq", "%f_sq_tot", ReduceOp::Sum, plan.warps_per_block, red_off, "mm_sq");
         body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
         body.push("mul.wide.u32 %rd_ptr, %r_row, 4; add.u64 %rd_ptr, %rd_sq, %rd_ptr; st.global.f32 [%rd_ptr], %f_sq_tot;".into());
+    } else if pg_in_regs {
+        body.push("L_col_end:".into());
+        let reg_names: Vec<String> = (0..ss)
+            .map(|idx| format!("%f_dm{idx}"))
+            .chain((0..s_cnt).map(|i| format!("%f_dr{i}")))
+            .collect();
+        let pairs: Vec<(&str, &str)> = reg_names.iter().map(|s| (s.as_str(), s.as_str())).collect();
+        emit_block_reduce_f32_batch(
+            &mut body,
+            &pairs,
+            ReduceOp::Sum,
+            plan.warps_per_block,
+            red_off,
+            "mm_pg",
+            false,
+        );
+        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_ptr, %rd_dmix, %rd_tmp;", ss * 4));
+        for i in 0..s_cnt {
+            if is_blend {
+                body.push(format!("ld.shared.f32 %f_r, [%r_rate_base + {}]; sub.f32 %f_omr, 0f3f800000, %f_r;", i * 4));
+            }
+            for j in 0..s_cnt {
+                let idx = i * s_cnt + j;
+                if is_blend {
+                    body.push(format!("mul.f32 %f_dm{idx}, %f_dm{idx}, %f_omr;"));
+                }
+                let out_idx = if opts.transpose_mix { j * s_cnt + i } else { idx };
+                let off = out_idx * 4;
+                if off == 0 {
+                    body.push(format!("st.global.f32 [%rd_ptr], %f_dm{idx};"));
+                } else {
+                    body.push(format!("st.global.f32 [%rd_ptr + {off}], %f_dm{idx};"));
+                }
+            }
+        }
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_ptr, %rd_drate, %rd_tmp;", s_cnt * 4));
+        for i in 0..s_cnt {
+            let off = i * 4;
+            if off == 0 {
+                body.push(format!("st.global.f32 [%rd_ptr], %f_dr{i};"));
+            } else {
+                body.push(format!("st.global.f32 [%rd_ptr + {off}], %f_dr{i};"));
+            }
+        }
+    } else if pg_in_smem {
+        body.push("L_col_end: bar.sync 0;".into());
+        body.push("mov.u32 %r_k, %r_tid;".into());
+        body.push(format!("L_pg_out: setp.ge.u32 %p_done, %r_k, {grad_count}; @%p_done bra L_exit;"));
+        body.push("mov.f32 %f_acc, 0f00000000; mov.u32 %r_j, 0;".into());
+        body.push(format!("L_pg_ws: setp.ge.u32 %p_jd, %r_j, {}; @%p_jd bra L_pg_wse;", plan.warps_per_block));
+        body.push(format!("mad.lo.u32 %r_off, %r_j, {grad_count}, %r_k; shl.b32 %r_off, %r_off, 2;"));
+        body.push(format!("add.u32 %r_saddr, %r_smem_base, %r_off; ld.shared.f32 %f_v, [%r_saddr + {red_off}];"));
+        body.push("add.f32 %f_acc, %f_acc, %f_v; add.u32 %r_j, %r_j, 1; bra L_pg_ws; L_pg_wse:".into());
+        body.push(format!("setp.lt.u32 %p_id, %r_k, {ss}; @!%p_id bra L_pg_wrate;"));
+        body.push(format!("div.u32 %r_i, %r_k, {s_cnt}; rem.u32 %r_j, %r_k, {s_cnt};"));
+        if is_blend {
+            body.push("shl.b32 %r_off, %r_i, 2; add.u32 %r_saddr, %r_rate_base, %r_off; ld.shared.f32 %f_r, [%r_saddr];".into());
+            body.push("sub.f32 %f_omr, 0f3f800000, %f_r; mul.f32 %f_acc, %f_acc, %f_omr;".into());
+        }
+        if opts.transpose_mix {
+            body.push(format!("mad.lo.u32 %r_off, %r_j, {s_cnt}, %r_i;"));
+        } else {
+            body.push("mov.u32 %r_off, %r_k;".into());
+        }
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_ptr, %rd_dmix, %rd_tmp;", ss * 4));
+        body.push("mul.wide.u32 %rd_tmp, %r_off, 4; add.u64 %rd_ptr, %rd_ptr, %rd_tmp;".into());
+        body.push("st.global.f32 [%rd_ptr], %f_acc; bra L_pg_onext;".into());
+        body.push(format!("L_pg_wrate: sub.u32 %r_i, %r_k, {ss};"));
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_ptr, %rd_drate, %rd_tmp;", s_cnt * 4));
+        body.push("mul.wide.u32 %rd_tmp, %r_i, 4; add.u64 %rd_ptr, %rd_ptr, %rd_tmp;".into());
+        body.push("st.global.f32 [%rd_ptr], %f_acc;".into());
+        body.push(format!("L_pg_onext: add.u32 %r_k, %r_k, {stride}; bra L_pg_out;"));
     }
     emit_row_exit(&mut body, spec.uses_pdl);
 
@@ -2810,12 +3277,22 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
     ];
     if vec_elems > 0 {
         let mut vf32 = vec!["%f_o0".to_string(), "%f_o1".to_string()];
-        if !spec.backward {
+        if !spec.backward || opts.emit_param_grads {
             vf32.push("%f_br0".into());
             vf32.push("%f_br1".into());
-            if opts.emit_squares {
-                for k in 0..vec_elems {
-                    vf32.push(format!("%f_vo{k}"));
+        }
+        if !spec.backward && opts.emit_squares {
+            for k in 0..vec_elems {
+                vf32.push(format!("%f_vo{k}"));
+            }
+        }
+        if pg_in_regs {
+            vf32.push("%f_l0".into());
+            vf32.push("%f_l1".into());
+            if is_blend {
+                for i in 0..s_cnt {
+                    vf32.push(format!("%f_mx{i}_0"));
+                    vf32.push(format!("%f_mx{i}_1"));
                 }
             }
         }
@@ -2835,6 +3312,13 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
                 vb32.push(format!("%b_vs{s}_{w}"));
             }
         }
+        if pg_in_regs {
+            for s in 0..s_cnt {
+                for w in 0..io_words {
+                    vb32.push(format!("%b_vl{s}_{w}"));
+                }
+            }
+        }
         for w in 0..br_words {
             vb32.push(format!("%b_vbr{w}"));
         }
@@ -2848,6 +3332,36 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_sq"]));
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_cvt"]));
         reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_lane0", "%p_w0", "%p_inw", "%p_t0"]));
+    } else if opts.emit_param_grads {
+        let mut pg_f32: Vec<String> = vec!["%f_shfl".into(), "%f_wacc".into()];
+        if pg_in_regs {
+            for idx in 0..ss {
+                pg_f32.push(format!("%f_dm{idx}"));
+            }
+            for i in 0..s_cnt {
+                pg_f32.push(format!("%f_dr{i}"));
+            }
+        } else {
+            pg_f32.push("%f_mx".into());
+        }
+        let pg_f32_refs: Vec<&str> = pg_f32.iter().map(String::as_str).collect();
+        reg_decls.push(PtxRegDecl::named(PtxType::F32, &pg_f32_refs));
+        let mut pg_u32 = vec!["%r_lane", "%r_warp", "%r_soff"];
+        if pg_in_smem {
+            pg_u32.push("%r_k");
+        }
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &pg_u32));
+        let mut pg_u64 = vec!["%rd_lanes", "%rd_lanes_row", "%rd_fwd_br", "%rd_fwd_br_row", "%rd_dmix", "%rd_drate"];
+        if pg_in_smem {
+            pg_u64.push("%rd_col_base");
+        }
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &pg_u64));
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_cvt"]));
+        let mut pg_pred = vec!["%p_lane0", "%p_w0", "%p_inw", "%p_t0"];
+        if pg_in_smem {
+            pg_pred.push("%p_in");
+        }
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &pg_pred));
     } else if vec_elems > 0 {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_cvt"]));
     }
@@ -2863,13 +3377,22 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
     )
 }
 
+/// Extended options for Stage 4 Sinkhorn kernels without altering Aeneas-extracted [`SinkhornSpec`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SinkhornOptions {
+    /// Emit transposed `[H, H]^T` output on forward (`out[c, r] = P[r, c]`) and accept transposed
+    /// cotangents `(dP)^T` on backward, eliminating trailing `[..., H, H]` transposes around
+    /// `rime.sinkhorn`.
+    pub transpose_output: bool,
+}
+
 /// Emits fused softmax + alternating Sinkhorn normalization kernel (1 matrix/thread, `[M, H*H]`).
 /// Consumes `validate_sinkhorn_spec`'s exact SMEM workspace and checkpoint plan (`kept_checkpoints`,
 /// `checkpoint_every`, `per_thread_floats`, `smem_bytes`) so backward saves real SMEM checkpoints
 /// and replays at most `checkpoint_every - 1` rounds per backward step with zero register spills.
 pub fn emit_sinkhorn_ptx(spec: SinkhornSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
-    emit_sinkhorn_ptx_with_facts(spec, facts)
+    emit_sinkhorn_ptx_with_options(spec, SinkhornOptions::default(), facts)
 }
 
 fn plan_sinkhorn_inner(
@@ -2941,11 +3464,28 @@ pub fn plan_sinkhorn_with_facts(
     spec: SinkhornSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_sinkhorn_with_options(spec, SinkhornOptions::default(), facts)
+}
+
+/// Plans a Stage 4 Sinkhorn kernel with extended options (`transpose_output`).
+pub fn plan_sinkhorn_with_options(
+    spec: SinkhornSpec,
+    _opts: SinkhornOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
     plan_sinkhorn_inner(spec, facts).map(|(_, planned)| planned)
 }
 
 pub fn emit_sinkhorn_ptx_with_facts(
     spec: SinkhornSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    emit_sinkhorn_ptx_with_options(spec, SinkhornOptions::default(), facts)
+}
+
+pub fn emit_sinkhorn_ptx_with_options(
+    spec: SinkhornSpec,
+    opts: SinkhornOptions,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let (plan, planned) = plan_sinkhorn_inner(spec, facts)?;
@@ -2958,7 +3498,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
     let hh = h * h;
 
     let spec_key = format!(
-        "rime_rows_sinkhorn_{}_{}_h{}_i{}_c{}_t{threads}_reg{}_{}{}_{}",
+        "rime_rows_sinkhorn_{}_{}_h{}_i{}_c{}_t{threads}_reg{}_{}{}{}_{}",
         if spec.backward { "bwd" } else { "fwd" },
         spec.io_dtype.tag(),
         h,
@@ -2966,6 +3506,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
         every,
         u8::from(plan.working_in_regs),
         if spec.accurate { "acc" } else { "fast" },
+        if opts.transpose_output { "_to" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
@@ -3025,8 +3566,9 @@ pub fn emit_sinkhorn_ptx_with_facts(
     if plan.working_in_regs {
         // Unrolled register-resident path: holds working matrices directly in FP32 registers
         // (0 B SMEM on forward, SMEM used strictly for backward checkpoints when `kept > 0`).
-        let emit_load_reg_mat = |body: &mut Vec<String>, row_ptr: &str, bank: &str| {
+        let emit_load_reg_mat = |body: &mut Vec<String>, row_ptr: &str, bank: &str, transposed: bool| {
             let v4_elems = 16 / elem_bytes;
+            let map_idx = |lin: u32| if transposed { (lin % h) * h + (lin / h) } else { lin };
             if (hh * elem_bytes).is_multiple_of(16) && hh.is_multiple_of(v4_elems) {
                 let mut idx = 0u32;
                 while idx < hh {
@@ -3036,7 +3578,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
                     } else {
                         body.push(format!("add.u64 %rd_ptr, {row_ptr}, {byte_off};"));
                     }
-                    let regs: Vec<String> = (0..v4_elems).map(|k| format!("{bank}{}", idx + k)).collect();
+                    let regs: Vec<String> = (0..v4_elems).map(|k| format!("{bank}{}", map_idx(idx + k))).collect();
                     let refs: Vec<&str> = regs.iter().map(String::as_str).collect();
                     emit_v4_global_load_to_f32(body, &refs, "%rd_ptr", spec.io_dtype);
                     idx += v4_elems;
@@ -3049,17 +3591,18 @@ pub fn emit_sinkhorn_ptx_with_facts(
                     } else {
                         body.push(format!("add.u64 %rd_ptr, {row_ptr}, {byte_off};"));
                     }
-                    emit_scalar_load_to_f32(body, &format!("{bank}{idx}"), "%rd_ptr", spec.io_dtype);
+                    emit_scalar_load_to_f32(body, &format!("{bank}{}", map_idx(idx)), "%rd_ptr", spec.io_dtype);
                 }
             }
         };
 
-        let emit_store_reg_mat = |body: &mut Vec<String>, bank: &str| {
+        let emit_store_reg_mat = |body: &mut Vec<String>, bank: &str, transposed: bool| {
             let lanes = results_per_store(hh, spec.io_dtype);
+            let map_idx = |lin: u32| if transposed { (lin % h) * h + (lin / h) } else { lin };
             let mut idx = 0u32;
             while idx < hh {
                 for k in 0..lanes {
-                    body.push(format!("mov.f32 %f_w{k}, {bank}{};", idx + k));
+                    body.push(format!("mov.f32 %f_w{k}, {bank}{};", map_idx(idx + k)));
                 }
                 let byte_off = idx * elem_bytes;
                 if byte_off == 0 {
@@ -3098,7 +3641,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
 
         // Load logits once into `%f_rp` (backward) or `%f_rs` (forward) and compute row-wise softmax.
         let sm_bank = if spec.backward { "%f_rp" } else { "%f_rs" };
-        emit_load_reg_mat(&mut body, "%rd_in_row", sm_bank);
+        emit_load_reg_mat(&mut body, "%rd_in_row", sm_bank, false);
         for r in 0..h {
             body.push(format!("mov.f32 %f_max, {sm_bank}{};", r * h));
             for c in 1..h {
@@ -3138,10 +3681,10 @@ pub fn emit_sinkhorn_ptx_with_facts(
                 emit_reg_norm_lines(&mut body, "%f_rs", "%f_rs", None, true);
                 body.push("add.u32 %r_it, %r_it, 1; bra L_fit; L_fite:".into());
             }
-            emit_store_reg_mat(&mut body, "%f_rs");
+            emit_store_reg_mat(&mut body, "%f_rs", opts.transpose_output);
         } else {
             // Backward with all 5 working matrices + line sums in registers; checkpoints (if any) at `%r_base`.
-            emit_load_reg_mat(&mut body, "%rd_cot_row", "%f_rct");
+            emit_load_reg_mat(&mut body, "%rd_cot_row", "%f_rct", opts.transpose_output);
 
             let emit_reg_pull_line = |body: &mut Vec<String>, found: &str, sums: &str, by_col: bool| {
                 for i in 0..h {
@@ -3255,7 +3798,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
                     body.push(format!("sub.f32 %f_rct{idx}, %f_rct{idx}, %f_sum; mul.f32 %f_rct{idx}, %f_rp{idx}, %f_rct{idx};"));
                 }
             }
-            emit_store_reg_mat(&mut body, "%f_rct");
+            emit_store_reg_mat(&mut body, "%f_rct", false);
         }
     } else {
     // Helper: normalize matrix at `src_base` -> `dst_base` along columns (`by_col=true`) or rows,
@@ -3325,14 +3868,28 @@ pub fn emit_sinkhorn_ptx_with_facts(
     body.push("st.shared.f32 [%r_saddr], %f_v; add.u32 %r_j, %r_j, 1; bra L_sm_n; L_sm_ne:".into());
     body.push("add.u32 %r_i, %r_i, 1; bra L_sm_r; L_sm_re:".into());
 
-    // Writes the matrix at `matrix` to global output and leaves.
-    let write_matrix = |body: &mut Vec<String>, matrix: &str| {
+    // Writes the matrix at `matrix` to global output (optionally transposed) and leaves.
+    let write_matrix = |body: &mut Vec<String>, matrix: &str, transposed: bool| {
         let lanes = results_per_store(hh, spec.io_dtype);
         body.push("mov.u32 %r_idx, 0;".into());
         body.push(format!("L_fw: setp.ge.u32 %p_d0, %r_idx, {hh}; @%p_d0 bra L_exit;"));
-        body.push(format!("mul.lo.u32 %r_off, %r_idx, {t_stride}; add.u32 %r_saddr, {matrix}, %r_off;"));
-        for i in 0..lanes {
-            body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr + {}];", i * t_stride));
+        if !transposed {
+            body.push(format!("mul.lo.u32 %r_off, %r_idx, {t_stride}; add.u32 %r_saddr, {matrix}, %r_off;"));
+            for i in 0..lanes {
+                body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr + {}];", i * t_stride));
+            }
+        } else {
+            for i in 0..lanes {
+                if i == 0 {
+                    body.push("mov.u32 %r_c, %r_idx;".into());
+                } else {
+                    body.push(format!("add.u32 %r_c, %r_idx, {i};"));
+                }
+                body.push(format!("div.u32 %r_i, %r_c, {h}; rem.u32 %r_j, %r_c, {h};"));
+                body.push(format!("mad.lo.u32 %r_c, %r_j, {h}, %r_i;"));
+                body.push(format!("mul.lo.u32 %r_off, %r_c, {t_stride}; add.u32 %r_saddr, {matrix}, %r_off;"));
+                body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr];"));
+            }
         }
         body.push(format!("mul.wide.u32 %rd_coff, %r_idx, {elem_bytes}; add.u64 %rd_ptr, %rd_out_row, %rd_coff;"));
         emit_results_store(body, "%rd_ptr", lanes, spec.io_dtype);
@@ -3348,7 +3905,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
             emit_norm_lines(&mut body, "%r_base", "%r_base", None, true, "f_cn");
             body.push("add.u32 %r_it, %r_it, 1; bra L_fit; L_fite:".into());
         }
-        write_matrix(&mut body, "%r_base");
+        write_matrix(&mut body, "%r_base", opts.transpose_output);
     } else {
         // Backward: slots: 0=softmax, 1=state, 2=rowed, 3=col_norm, 4=cot, + sums_r/sums_c + kept checkpoints.
         body.push(format!("add.u32 %r_b_st, %r_base, {};", mat_bytes));
@@ -3359,12 +3916,18 @@ pub fn emit_sinkhorn_ptx_with_facts(
         body.push(format!("add.u32 %r_b_sc, %r_b_sr, {h_bytes};"));
         body.push(format!("add.u32 %r_b_ck, %r_b_sc, {h_bytes};"));
 
-        // Load incoming cotangent into slot 4 (`%r_b_ct`).
+        // Load incoming cotangent into slot 4 (`%r_b_ct`), transposing on load when `transpose_output`.
         body.push("mov.u32 %r_idx, 0;".into());
         body.push(format!("L_bc_l: setp.ge.u32 %p_d0, %r_idx, {hh}; @%p_d0 bra L_bc_le;"));
         body.push(format!("mul.wide.u32 %rd_coff, %r_idx, {elem_bytes}; add.u64 %rd_ptr, %rd_cot_row, %rd_coff;"));
         emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-        body.push(format!("mul.lo.u32 %r_off, %r_idx, {t_stride}; add.u32 %r_saddr, %r_b_ct, %r_off; st.shared.f32 [%r_saddr], %f_v;"));
+        if opts.transpose_output {
+            body.push(format!("div.u32 %r_i, %r_idx, {h}; rem.u32 %r_j, %r_idx, {h};"));
+            body.push(format!("mad.lo.u32 %r_c, %r_j, {h}, %r_i; mul.lo.u32 %r_off, %r_c, {t_stride};"));
+        } else {
+            body.push(format!("mul.lo.u32 %r_off, %r_idx, {t_stride};"));
+        }
+        body.push("add.u32 %r_saddr, %r_b_ct, %r_off; st.shared.f32 [%r_saddr], %f_v;".into());
         body.push("add.u32 %r_idx, %r_idx, 1; bra L_bc_l; L_bc_le:".into());
 
         // Helper: pull cotangent in `%r_b_ct` back through one line normalization (`found`, `sums`).
@@ -3507,7 +4070,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
         body.push("add.u32 %r_saddr, %r_b_ct, %r_off; ld.shared.f32 %f_v, [%r_saddr];".into());
         body.push("sub.f32 %f_v, %f_v, %f_sum; mul.f32 %f_v, %f_f, %f_v; st.shared.f32 [%r_saddr], %f_v;".into());
         body.push("add.u32 %r_j, %r_j, 1; bra L_bsw; L_bswe: add.u32 %r_i, %r_i, 1; bra L_bsm; L_bsme:".into());
-        write_matrix(&mut body, "%r_b_ct");
+        write_matrix(&mut body, "%r_b_ct", false);
     }
     }
 
