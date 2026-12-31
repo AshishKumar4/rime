@@ -13,6 +13,7 @@
 pub mod bounds;
 pub mod catalog;
 pub mod exact;
+pub mod json;
 pub mod nvgpu_lean;
 pub mod op_work;
 pub mod work;
@@ -331,13 +332,6 @@ impl ProvenanceKind {
             ))),
         }
     }
-
-    pub const fn is_direct_evidence(self) -> bool {
-        matches!(
-            self,
-            Self::Documented | Self::Encoded | Self::Measured | Self::Published
-        )
-    }
 }
 
 /// Physical unit of a hardware fact.
@@ -405,15 +399,6 @@ pub struct Provenance {
     pub subject_sku: String,
     pub units: UnitKind,
     pub source: String,
-}
-
-impl Provenance {
-    pub fn is_native_for(&self, target_sku: &str) -> bool {
-        self.kind.is_direct_evidence()
-            && (self.subject_sku == target_sku
-                || target_sku.starts_with(&self.subject_sku)
-                || self.subject_sku.starts_with(target_sku))
-    }
 }
 
 /// A hardware value paired with its explicit provenance.
