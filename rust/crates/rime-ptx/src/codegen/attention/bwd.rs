@@ -2646,6 +2646,37 @@ fn emit_load_8_elems_swizzled_at(
     }
 }
 
+/// A tile with no contributing queries writes a row of zeros. Reuse
+/// one store descriptor across the row instead of keeping a separate
+/// address tuple live for every vector.
+fn emit_empty_gradient(
+    body: &mut Vec<String>,
+    (ptr, op): (&str, &str),
+    (in_row, done): (&str, &str),
+    bank: (&str, u32),
+    from: u32,
+    limit: u32,
+) {
+    let count = limit.saturating_sub(from).div_ceil(4);
+    if count == 0 {
+        return;
+    }
+    body.push(format!("@!{in_row} bra {done};"));
+    body.extend((0..4).map(|c| format!("mov.f32 {}{}, 0f00000000;", bank.0, bank.1 + c)));
+    let zeros = lanes_of_four(bank.0, bank.1);
+    body.extend([
+        format!("add.u64 %rd_zero_dst, {ptr}, {};", from * 4),
+        format!("mov.u32 %r_zero_left, {count};"),
+        format!("{done}_STORE:"),
+        ".pragma \"nounroll\";".into(),
+        format!("{op} [%rd_zero_dst], {zeros};"),
+        "add.u64 %rd_zero_dst, %rd_zero_dst, 16;".into(),
+        "sub.u32 %r_zero_left, %r_zero_left, 1;".into(),
+        "setp.ne.u32 %p_zero_more, %r_zero_left, 0;".into(),
+        format!("@%p_zero_more bra {done}_STORE;"),
+    ]);
+}
+
 /// Emits Blackwell TMEM gradient drain (`tcgen05.ld` + optional FP16 `dS` rescale + optional in-register
 /// inverse RoPE pullback + vectorized `st.global.v4.f32` or `red.global.add.v4.f32`), returning the body
 /// index immediately after the final `tcgen05.wait::ld.sync.aligned` so callers can insert `tcgen05.dealloc`
@@ -2683,14 +2714,8 @@ fn emit_blackwell_tmem_grad_out(
     if let Some(rope) = rope {
         emit_rope_row_ptrs(body, spec, rope, side, (tok_reg, bh_reg));
     }
-    let zbank = drain_banks[0];
-    let emit_zero_range = |body: &mut Vec<String>, done_lbl: &str, from: u32, limit: u32| {
-        body.push(format!("@!{in_pred} bra {done_lbl};"));
-        body.extend((0..4).map(|c| format!("mov.f32 {}{}, 0f00000000;", zbank.0, zbank.1 + c)));
-        let zeros = lanes_of_four(zbank.0, zbank.1);
-        for col in (from..limit).step_by(4) {
-            body.push(format!("{store_op} [{ptr} + {}], {zeros};", col * 4));
-        }
+    let emit_zero_range = |body: &mut Vec<String>, done: &str, from: u32, limit: u32| {
+        emit_empty_gradient(body, (ptr, store_op), (in_pred, done), drain_banks[0], from, limit);
     };
     let emit_plain_range = |body: &mut Vec<String>, from: u32, to: u32, chunk: &mut u32, drained: &mut usize| {
         let range_tag = format!("BW_{what}_{from}");
@@ -5611,16 +5636,7 @@ fn emit_pair_tmem_grad_out(
                 ));
             }
         },
-        |body, done_lbl| {
-            body.push(format!("@!{in_pred} bra {done_lbl};"));
-            body.extend((0..4).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
-            for col in (0..half_w).step_by(4) {
-                body.push(format!(
-                    "{store_op} [{ptr} + {}], {{%f_s0, %f_s1, %f_s2, %f_s3}};",
-                    col * 4,
-                ));
-            }
-        },
+        |body, done| emit_empty_gradient(body, (ptr, store_op), (in_pred, done), ("%f_s", 0), 0, half_w),
     );
     drained.unwrap_or(body.len())
 }
@@ -5631,9 +5647,14 @@ fn blackwell_bwd_ptx_kernel(
     threads_per_block: u32,
     reqnctapercluster: Option<[u32; 3]>,
     tma_dq: bool,
-    reg_decls: Vec<PtxRegDecl>,
+    mut reg_decls: Vec<PtxRegDecl>,
     body: Vec<String>,
 ) -> PtxKernel {
+    reg_decls.extend([
+        PtxRegDecl::named(PtxType::Pred, &["%p_zero_more"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_zero_left"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_zero_dst"]),
+    ]);
     PtxKernel {
         name: spec.symbol.clone(),
         params: attention_params(spec, true, tma_dq),
@@ -5975,22 +5996,26 @@ fn kf_compute_f32_regs(softcap: bool, keeps_tail: bool) -> Vec<PtxRegDecl> {
     decls
 }
 
-/// Shared CTA/cluster prologue, L2-banded causal remap, and backward head setup for 2-CTA pair backward kernels.
-fn emit_pair_bwd_prologue_and_heads(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    causal_remap: bool,
-    w0_tid: u32,
-    mma_tid: u32,
-    with_peer: bool,
-    with_turn: bool,
-) {
+/// Only barrier initialisation and TMEM allocation precede the rendezvous.
+fn emit_pair_init(body: &mut Vec<String>, spec: &AttentionCodegenSpec, w0_tid: u32) {
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
     body.extend([
         "mov.u32 %r_tid, %tid.x;".into(),
         "shr.u32 %r_warp, %r_tid, 5;".into(),
+        format!("setp.eq.u32 %p_w0, %r_tid, {w0_tid};"),
+        "setp.eq.u32 %p_alloc, %r_warp, 0;".into(),
+        "mov.u64 %rd_smem, smem_buf;".into(),
+        "cvt.u32.u64 %r_smem32, %rd_smem;".into(),
+    ]);
+}
+
+fn emit_pair_heads(
+    body: &mut Vec<String>, spec: &AttentionCodegenSpec, causal_remap: bool,
+    mma_tid: u32, with_peer: bool, with_turn: bool,
+) {
+    body.extend([
         "and.b32 %r_lane, %r_tid, 31;".into(),
         "and.b32 %r_wq, %r_warp, 3;".into(),
         "and.b32 %r_local_row, %r_tid, 63;".into(),
@@ -6009,13 +6034,9 @@ fn emit_pair_bwd_prologue_and_heads(
     }
     body.extend([
         "setp.eq.u32 %p_leader, %r_rank, 0;".into(),
-        format!("setp.eq.u32 %p_w0, %r_tid, {w0_tid};"),
-        "setp.eq.u32 %p_alloc, %r_warp, 0;".into(),
         format!("setp.eq.u32 %p_mma, %r_tid, {mma_tid};"),
         "and.pred %p_mma, %p_mma, %p_leader;".into(),
         "mov.u16 %rh_mcast, 3;".into(),
-        "mov.u64 %rd_smem, smem_buf;".into(),
-        "cvt.u32.u64 %r_smem32, %rd_smem;".into(),
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
     ]);
@@ -7096,7 +7117,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     };
 
     let mut body: Vec<String> = Vec::with_capacity(680);
-    emit_pair_bwd_prologue_and_heads(&mut body, spec, causal_remap, 256, 288, false, true);
+    emit_pair_init(&mut body, spec, 256);
     for &(off, cnt) in &[(kv_bar, 1u32), (dk_done_bar, 1)] {
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {off}], {cnt};"));
     }
@@ -7127,6 +7148,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
         format!("ld.shared.u32 %r_tmem_dk, [%r_smem32 + {tmem_slot_off}];"),
     ]);
+    emit_pair_heads(&mut body, spec, causal_remap, 288, false, true);
     emit_tile_count(&mut body, spec, threads_per_block, slots_off);
     body.extend([
         "setp.lt.u32 %p_role, %r_warp, 8;".into(),
@@ -7711,23 +7733,16 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     let kv_tx_bytes = 64 * head_cols * 2 + 128 * half_d * 2 + 64 * value_cols * 2;
     let emit_load_kv_raw = |body: &mut Vec<String>| {
         emit_tma_desc(body, "%rd_tmap_k", "tmap_k");
-        emit_tma_desc(body, "%rd_tmap_v", "tmap_v");
         body.extend([
             format!("add.u32 %r_load_bar, %r_smem32, {kv_bar_off};"),
             format!("add.u32 %r_k_addr, %r_smem32, {k_s_off};"),
             format!("add.u32 %r_kdq_addr, %r_smem32, {k_dq_off};"),
             format!("add.u32 %r_kdq_hi_addr, %r_kdq_addr, {half_kdq_bytes};"),
-            format!("add.u32 %r_v_addr, %r_smem32, {v_off};"),
         ]);
         emit_tma_expect_tx(body, "%r_load_bar", kv_tx_bytes, true);
         emit_tma_tile_atoms_copy(
             body, (MmaDType::Bf16, SwizzleMode::B128), (head_cols, 64),
             ("%r_k_addr", "%rd_tmap_k"), surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
-            TmaCopy::PairedLoad("%r_load_bar"),
-        );
-        emit_tma_tile_atoms_copy(
-            body, (MmaDType::Bf16, SwizzleMode::B128), (value_cols, 64),
-            ("%r_v_addr", "%rd_tmap_v"), surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
             TmaCopy::PairedLoad("%r_load_bar"),
         );
         emit_tma_tile_atoms_offset(
@@ -7740,6 +7755,13 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             body, MmaDType::Bf16, SwizzleMode::B128, half_d, (64, 64, 64),
             "%r_kdq_hi_addr", "%rd_tmap_k", Some("%r_k_col_base"), "%r_tma_col",
             surface::tile_rows(spec, "%r_kv_hi_base", "%r_bid_kv", "%r_kv_head"),
+            TmaCopy::PairedLoad("%r_load_bar"),
+        );
+        emit_tma_desc(body, "%rd_tmap_v", "tmap_v");
+        body.push(format!("add.u32 %r_v_addr, %r_smem32, {v_off};"));
+        emit_tma_tile_atoms_copy(
+            body, (MmaDType::Bf16, SwizzleMode::B128), (value_cols, 64),
+            ("%r_v_addr", "%rd_tmap_v"), surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
             TmaCopy::PairedLoad("%r_load_bar"),
         );
     };
@@ -7982,7 +8004,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
 
     let w0_tid = if ws_3wg { 256u32 } else { 0u32 };
     let mut body: Vec<String> = Vec::with_capacity(640);
-    emit_pair_bwd_prologue_and_heads(&mut body, spec, causal_remap, w0_tid, if ws_3wg { 288 } else { 32 }, true, false);
+    emit_pair_init(&mut body, spec, w0_tid);
     for &(off, count) in &[
         (kv_bar_off, 1u32),
         (s_bar_off, 1),
@@ -8020,6 +8042,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     body.push("fence.mbarrier_init.release.cluster;".into());
     emit_cluster_sync(&mut body, false);
     body.push(format!("ld.shared.u32 %r_tmem_dk, [%r_smem32 + {tmem_slot_off}];"));
+    emit_pair_heads(&mut body, spec, causal_remap, if ws_3wg { 288 } else { 32 }, true, false);
     emit_tile_count(&mut body, spec, threads_per_block, slots_off);
 
     if ws_3wg {
