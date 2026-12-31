@@ -8214,8 +8214,8 @@ L_WAIT:
     @%p0 mbarrier.init.shared::cta.b64 [%r_bar], 1;
     fence.proxy.async.shared::cta;
     fence.mbarrier_init.release.cluster;
-    barrier.cluster.arrive;
-    barrier.cluster.wait;
+    barrier.cluster.arrive.aligned;
+    barrier.cluster.wait.aligned;
     mapa.shared::cluster.u32 %r_peer_bar, %r_bar, %r_peer;
     @!%p0 bra L_CROSS_SKIP;
     cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%r_smem], [%rd_src], 16, [%r_peer_bar];

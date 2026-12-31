@@ -181,20 +181,13 @@ where
         let warps = f64::from(*threads) / 32.0;
         analytic += launch_seconds_with_slots(work, *programs, &target, *resident, warps * *issue_ilp, *serial, *wave_slots);
         let (programs, resident) = (feature_programs.unsigned_abs(), resident.unsigned_abs());
-        let shared_cta = if *shared > 0 && matches!(facts.target_sm.compute_capability(), Some((9, 0))) {
-            let res = resident.max(1);
-            let used = u64::from(*shared).saturating_mul(res);
-            sm_allocated_smem_bytes(facts.target_sm, used, u64::from(facts.smem_per_sm)) / res
-        } else {
-            u64::from(*shared)
-        };
         launches.push(LaunchFeatureInput {
             work: work.clone(),
             programs,
             resident,
             warps,
             live_regs: f64::from(*live_regs),
-            shared_bytes_cta: shared_cta,
+            shared_bytes_cta: (*shared).into(),
             wave_slots: wave_slots.filter(|&s| s > 0).map(i64::unsigned_abs),
         });
     }
@@ -790,23 +783,18 @@ fn gemm_chains_with_decode(
                 } else {
                     let subtiles = f64::from(ep.subtiles.max(1));
                     if req.kind.is_dense() {
-                        // Wide double-buffered swizzled Hopper TMA epilogues (`atom >= 64 B` and
-                        // `bufs >= 2`) overlap across subtiles, leaving one exposed drain amortized
-                        // by ping-pong; narrow unswizzled boxes (`atom < 64 B`) and single-buffered
-                        // multi-subtile epilogues (`bufs == 1 && subtiles > 1`) serialize per batch.
+                        // Each emitted Hopper dense TMA epilogue batch (`HopperTmaEpilogue::batch_count`)
+                        // executes one PRE/POST WG barrier pair and one `fence.proxy.async`,
+                        // amortized by ping-pong.
                         let drain_share = hopper_pingpong_drain_share(req, plan)?;
-                        if ep.atom_bytes < 64 || (ep.bufs == 1 && ep.subtiles > 1) {
-                            let batches = f64::from(ep.batch_count());
-                            (
-                                0.0,
-                                0.0,
-                                drain_share * batches,
-                                out_bytes * drain_share,
-                                2.0 * drain_share * batches,
-                            )
-                        } else {
-                            (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
-                        }
+                        let batches = f64::from(ep.batch_count());
+                        (
+                            0.0,
+                            0.0,
+                            drain_share * batches,
+                            out_bytes * drain_share,
+                            2.0 * drain_share * batches,
+                        )
                     } else {
                         // Grouped SMEM-coalesced epilogue (`grouped.rs:967,1028,1066`): POST + NEXT
                         // WG barriers and 16 B vectorized global LSU stores per subtile (no proxy fence).
@@ -6060,6 +6048,8 @@ fn rank_dense_gemm_tiles_pass(
                                     cand_plan.threads_per_block,
                                     0,
                                 );
+                                let mut min_cand_smem = cand_plan.smem_bytes;
+                                let mut first_atom = 0u32;
                                 for (atom, _bufs, ep_bytes) in
                                     crate::codegen::gemm::persistent::hopper_epilogue_tma_box_candidates(
                                         cand_req,
@@ -6071,8 +6061,12 @@ fn rank_dense_gemm_tiles_pass(
                                     if atom == 0 {
                                         continue;
                                     }
+                                    if first_atom == 0 {
+                                        first_atom = atom;
+                                    }
                                     let cand_smem = base_smem.saturating_add(ep_bytes);
                                     if cand_smem < cand_plan.smem_bytes {
+                                        min_cand_smem = min_cand_smem.min(cand_smem);
                                         derived.push((
                                             GemmLaunchPlan { smem_bytes: cand_smem, ..cand_plan },
                                             Some((
@@ -6083,6 +6077,27 @@ fn rank_dense_gemm_tiles_pass(
                                                 splits_choice,
                                                 0,
                                                 Some(cand_smem),
+                                            )),
+                                        ));
+                                    }
+                                }
+                                // Also allow a single-buffer (`bufs = 1`) epilogue at full
+                                // `cand_plan.stages` (keeping all 4 mainloop pipeline stages while
+                                // trimming 16 KiB SMEM on tight 256x256 tiles).
+                                if first_atom > 0 {
+                                    let one_buf = cand_plan.warpgroups.saturating_mul(64 * first_atom);
+                                    let b1_smem = base_smem.saturating_add(one_buf);
+                                    if one_buf > 0 && b1_smem < min_cand_smem {
+                                        derived.push((
+                                            GemmLaunchPlan { smem_bytes: b1_smem, ..cand_plan },
+                                            Some((
+                                                tile_m,
+                                                tile_n,
+                                                tile_k,
+                                                cl,
+                                                splits_choice,
+                                                0,
+                                                Some(b1_smem),
                                             )),
                                         ));
                                     }
