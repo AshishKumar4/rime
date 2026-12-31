@@ -980,7 +980,7 @@ fn parse_op_attachments(
             "reduce_sum" => TileOpAttachment::Reduce(ReduceKind::Sum),
             "reduce_max" => TileOpAttachment::Reduce(ReduceKind::Max),
             "online_softmax" => {
-                let scale_log2: f32 = req(d, "scale_log2")?.extract()?;
+                let scale: f32 = req(d, "scale")?.extract()?;
                 let acc_view: Option<u32> = opt_or(d, "acc_view", None)?;
                 let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
                 let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 1usize)?;
@@ -990,7 +990,7 @@ fn parse_op_attachments(
                     acc_view,
                     mask_view: opt_or(d, "mask_view", None)?,
                     bias_view: opt_or(d, "bias_view", None)?,
-                    scale_log2_bits: scale_log2.to_bits(),
+                    scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                 })
             }
@@ -1103,7 +1103,7 @@ fn schedule_lower_tpu_mlir<'py>(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale_log2, has_mask=false, has_bias=false, causal_group_x=0))]
+#[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale, has_mask=false, has_bias=false, causal_group_x=0))]
 fn schedule_lower_tpu_flash_attention_fwd<'py>(
     py: Python<'py>,
     name: &str,
@@ -1114,7 +1114,7 @@ fn schedule_lower_tpu_flash_attention_fwd<'py>(
     tile_kv: u32,
     dtype: &str,
     target: &str,
-    scale_log2: f32,
+    scale: f32,
     has_mask: bool,
     has_bias: bool,
     causal_group_x: u32,
@@ -1136,7 +1136,7 @@ fn schedule_lower_tpu_flash_attention_fwd<'py>(
         MemorySpace::Vmem,
         1,
         remap,
-        scale_log2,
+        scale,
         has_mask,
         has_bias,
     )
@@ -1249,7 +1249,7 @@ fn schedule_lower_tpu_row_norm_bwd<'py>(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (name, seq_len, dk, dv, chunk_size, dtype, target, scale=1.0, gated=true))]
+#[pyo3(signature = (name, seq_len, dk, dv, chunk_size, dtype, target, scale=1.0, gated=true, has_initial_state=false, emit_chunk_states=false))]
 fn schedule_lower_tpu_chunk_recurrence_fwd<'py>(
     py: Python<'py>,
     name: &str,
@@ -1261,9 +1261,11 @@ fn schedule_lower_tpu_chunk_recurrence_fwd<'py>(
     target: &str,
     scale: f32,
     gated: bool,
+    has_initial_state: bool,
+    emit_chunk_states: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dt = parse_dtype(dtype)?;
-    let prog = rime_schedule::tile_graph::build_tiled_chunk_recurrence_fwd_program(
+    let prog = rime_schedule::tile_graph::build_tiled_chunk_recurrence_fwd_with_options(
         name,
         (seq_len, dk, dv),
         chunk_size,
@@ -1272,6 +1274,8 @@ fn schedule_lower_tpu_chunk_recurrence_fwd<'py>(
         1,
         scale,
         gated,
+        has_initial_state,
+        emit_chunk_states,
     )
     .map_err(|e| val_err(e.to_string()))?;
     lower_tpu_program_dict(py, &prog, target)

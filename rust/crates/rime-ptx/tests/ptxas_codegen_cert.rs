@@ -211,7 +211,19 @@ fn check_clean_cubin(
     scratch: &Path,
     report: &mut Report,
 ) -> Option<u32> {
-    let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
+    check_clean_cubin_ptx(label, &kernel.ptx_text, sm, expected_symbol, ptxas, scratch, report)
+}
+
+fn check_clean_cubin_ptx(
+    label: &str,
+    ptx_text: &str,
+    sm: TargetSm,
+    expected_symbol: &str,
+    ptxas: &Path,
+    scratch: &Path,
+    report: &mut Report,
+) -> Option<u32> {
+    let assembled = match assemble_ptx(ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
             let short = err.to_string();
@@ -7027,11 +7039,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
             let lowered = NvidiaPtxLowerer
                 .lower(&sched, &sm)
                 .unwrap_or_else(|e| panic!("lower schedule on {sm}: {e}"));
-            match assemble_ptx(&lowered.ptx_text, sm, ptxas, &scratch, &[]) {
-                Ok(a) if a.info.kernels.iter().any(|k| k.name == sched.name && k.is_kernel_entry) => {}
-                Ok(a) => report.failures.push(format!("sched ({sm}): missing entry in {:?}", a.info.kernels)),
-                Err(e) => report.failures.push(format!("sched ({sm}): {e}")),
-            }
+            check_clean_cubin_ptx(&sched.name, &lowered.ptx_text, sm, &sched.name, ptxas, &scratch, &mut report);
         }
 
         // 6. Real `ptxas` CUBIN + 0-spill certification for unified `TiledProgram` tensor-core
@@ -7055,7 +7063,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
             build_tiled_flash_attention_masked_program(
                 "cert_tiled_tc_fa_fwd_bf16", (64, 64, 32), (32, 32), ScalarDType::Bf16,
                 MemorySpace::Smem, 128, GridRemap::CausalBandPartition { group_x: 2, longest_first: true },
-                0.25 * std::f32::consts::LOG2_E, true, true,
+                0.25, true, true,
             ).expect("cert tiled fa fwd"),
             build_tiled_flash_attention_bwd_program(
                 "cert_tiled_tc_fa_bwd_bf16", (64, 64, 32), (32, 32), ScalarDType::Bf16,
@@ -7079,21 +7087,15 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 let lowered = NvidiaPtxLowerer
                     .lower_tiled(prog, &sm)
                     .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
-                match assemble_ptx(&lowered.ptx_text, sm, ptxas, &scratch, &[]) {
-                    Ok(a) => {
-                        let Some(entry) = a.info.kernels.iter().find(|k| k.name == prog.schedule.name && k.is_kernel_entry) else {
-                            report.failures.push(format!("{} ({sm}): missing kernel entry", prog.schedule.name));
-                            continue;
-                        };
-                        if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
-                            report.failures.push(format!(
-                                "{} ({sm}): register spill frame={} stack={} regs={}",
-                                prog.schedule.name, entry.frame_bytes, entry.min_stack_bytes, entry.registers
-                            ));
-                        }
-                    }
-                    Err(e) => report.failures.push(format!("{} ({sm}): {e}", prog.schedule.name)),
-                }
+                check_clean_cubin_ptx(
+                    &prog.schedule.name,
+                    &lowered.ptx_text,
+                    sm,
+                    &prog.schedule.name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
             }
         }
     }

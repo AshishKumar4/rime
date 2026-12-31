@@ -1873,7 +1873,7 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                 "p_view": 11,
                 "sum_view": 12,
                 "acc_view": 13,
-                "scale_log2": 0.7213475,
+                "scale": 0.5,
             }
         },
     }
@@ -1889,7 +1889,7 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                 mod = ir.Module.parse(res["mlir_text"], context=ctx)
                 assert mod.operation.verify() is True
             res_fwd = rime.schedule_lower_tpu_flash_attention_fwd(
-                "tpu_fa_fwd_masked", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835 * 1.442695, True, True, 2,
+                "tpu_fa_fwd_masked", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835, True, True, 2,
             )
             assert res_fwd["mxu_tile"] == want_mxu
             assert ir.Module.parse(res_fwd["mlir_text"], context=ctx).operation.verify() is True
@@ -1910,7 +1910,7 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
             assert ir.Module.parse(res_rnb["mlir_text"], context=ctx).operation.verify() is True
             for gated in (True, False):
                 res_rec = rime.schedule_lower_tpu_chunk_recurrence_fwd(
-                    f"tpu_chunk_rec_{int(gated)}", 256, 128, 128, 128, "bf16", sku, 0.08838835, gated,
+                    f"tpu_chunk_rec_{int(gated)}", 256, 128, 128, 128, "bf16", sku, 0.08838835, gated, True, True,
                 )
                 assert res_rec["mxu_tile"] == want_mxu
                 assert ir.Module.parse(res_rec["mlir_text"], context=ctx).operation.verify() is True

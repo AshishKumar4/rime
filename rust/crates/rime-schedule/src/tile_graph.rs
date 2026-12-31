@@ -140,27 +140,29 @@ pub enum ReduceKind {
     Max,
     /// Fused FlashAttention-style online softmax tile step anchored on
     /// `ScheduleOp::Reduce { src: scores [M, N], dst: max_view [M], axis: 1 }`:
-    /// updates running row max (`dst` `[M]`, initialized to `-inf` on first tile or previous max)
-    /// and row sum (`sum_view` `[M]`), rescales optional `acc_view` (`[M, Dv]`) by
-    /// `exp2(m_old - m_new)`, and writes `P = exp2(scores * scale_log2 - m_new)` into `p_view`
-    /// (`[M, N]`).
+    /// computes natural-log logits `scores * scale + bias` (excluding `-inf`/NaN and masked/OOB
+    /// entries so all-masked tiles and extreme biases down to `-f32::MAX` never produce NaN),
+    /// updates running natural-log row max (`dst` `[M]`) and row sum (`sum_view` `[M]`), rescales
+    /// optional `acc_view` (`[M, Dv]`) by `exp(m_old - m_new)`, and writes
+    /// `P = valid ? exp(logit - m_new) : 0.0` into `p_view` (`[M, N]`).
     OnlineSoftmax {
         p_view: BufferId,
         sum_view: BufferId,
         acc_view: Option<BufferId>,
         mask_view: Option<BufferId>,
         bias_view: Option<BufferId>,
-        /// Log2-domain score scale stored as IEEE-754 `f32::to_bits()`.
-        scale_log2_bits: u32,
+        /// Natural-log score scale (e.g. `1 / sqrt(head_dim)`) stored as IEEE-754 `f32::to_bits()`.
+        scale_bits: u32,
         /// Optional `(gmem_view_id, axis)` whose [`ViewTileMap`] defines the global KV column
         /// coordinate & bound when `scores` is staged in on-chip memory (so odd-tail KV columns
         /// mask to `-inf` in max and `0.0` in `P`, even when `scores` or `scale <= 0`).
         kv_bounds_from: Option<(BufferId, usize)>,
     },
-    /// FlashAttention backward Pass 1: reconstructs exact FP32 probabilities
-    /// `P_ij = valid ? exp2((S_ij * scale + bias_ij) * LOG2_E - lse_i) : 0.0` (forcing `0.0` on
-    /// masked / out-of-bounds / non-finite-LSE rows so `-inf - (-inf)` never yields NaN) and
-    /// reduces `dst[i] = sum_j P_ij * dP_ij` directly in FP32 (never `rowsum(bf16(o) * do)`).
+    /// FlashAttention backward Pass 1: reconstructs exact FP32 probabilities in natural-log space
+    /// `P_ij = valid ? exp((S_ij * scale + bias_ij) - lse_i) : 0.0` (excluding `-inf`/NaN logits,
+    /// masked / OOB entries, and non-finite-LSE rows so `-inf - (-inf)` never yields NaN and
+    /// `vis_view` counts only truly visible finite-logit keys) and reduces
+    /// `dst[i] = sum_j P_ij * dP_ij` directly in FP32 (never `rowsum(bf16(o) * do)`).
     SoftmaxBwdAccumD {
         dp_view: BufferId,
         lse_view: BufferId,
@@ -281,25 +283,13 @@ impl TiledProgram {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
         let mut remapped_attachments = BTreeMap::new();
-        let mut dead_depth = 0usize;
-        let mut new_idx = 0usize;
-        for (old_idx, op) in self.schedule.ops.iter().enumerate() {
-            if dead_depth > 0 {
-                match op {
-                    ScheduleOp::LoopStart { .. } => dead_depth += 1,
-                    ScheduleOp::LoopEnd { .. } => dead_depth -= 1,
-                    _ => {}
-                }
-                continue;
-            }
-            if matches!(op, ScheduleOp::LoopStart { trip_count_hint: 0, .. }) {
-                dead_depth = 1;
-                continue;
-            }
+        for (new_idx, old_idx) in crate::ir::collect_live_op_indices(&self.schedule.ops)
+            .into_iter()
+            .enumerate()
+        {
             if let Some(att) = self.op_attachments.get(&old_idx) {
                 remapped_attachments.insert(new_idx, att.clone());
             }
-            new_idx += 1;
         }
         Ok(std::borrow::Cow::Owned(Self {
             schedule: active_sched.into_owned(),
@@ -468,7 +458,7 @@ pub fn validate_tiled_program_with_access_plan(
                     acc_view,
                     mask_view,
                     bias_view,
-                    scale_log2_bits,
+                    scale_bits,
                     kv_bounds_from,
                 } = *kind
                 {
@@ -488,10 +478,10 @@ pub fn validate_tiled_program_with_access_plan(
                             });
                         }
                     }
-                    if !f32::from_bits(scale_log2_bits).is_finite() {
+                    if !f32::from_bits(scale_bits).is_finite() {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
-                            detail: "OnlineSoftmax scale_log2 must be finite".into(),
+                            detail: "OnlineSoftmax scale must be finite".into(),
                         });
                     }
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
@@ -945,10 +935,8 @@ pub fn validate_tiled_program_with_access_plan(
                     non_reduce_add_outputs.insert(*output);
                 }
             }
-            ScheduleOp::Elementwise { output, .. } => {
-                if !is_reduce_add {
-                    non_reduce_add_outputs.insert(*output);
-                }
+            ScheduleOp::Elementwise { output, .. } if !is_reduce_add => {
+                non_reduce_add_outputs.insert(*output);
             }
             _ => {}
         }
@@ -997,31 +985,6 @@ pub fn validate_tiled_program_with_access_plan(
                 return Err(TiledProgramError::InvalidTileDimMap {
                     view: tm.view_id,
                     detail: format!("loop depth {d} >= max_loop_depth {max_loop_depth}"),
-                });
-            }
-        }
-        // Reject mixing forward `Loop(d)` and `LoopReverse(d)` on the same `(view, axis)` because
-        // `iv * s + (T - 1 - iv) * s` collapses to a constant offset and aliases iterations.
-        for axis in 0..v.shape.len() {
-            let mut fwd = BTreeSet::new();
-            let mut rev = BTreeSet::new();
-            for m in tm.mappings.iter().filter(|m| m.axis == axis) {
-                match m.source {
-                    TileIndexSource::Loop(d) => {
-                        fwd.insert(d);
-                    }
-                    TileIndexSource::LoopReverse(d) => {
-                        rev.insert(d);
-                    }
-                    TileIndexSource::Grid(_) => {}
-                }
-            }
-            if let Some(&d) = fwd.intersection(&rev).next() {
-                return Err(TiledProgramError::InvalidTileDimMap {
-                    view: tm.view_id,
-                    detail: format!(
-                        "axis {axis} mixes Loop({d}) and LoopReverse({d}), collapsing iteration offsets"
-                    ),
                 });
             }
         }
@@ -1205,30 +1168,105 @@ pub fn validate_tiled_program_with_access_plan(
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum NormIndexSource {
+        Grid(GridAxis),
+        LoopFwd(u32),
+        LoopRev(u32),
+    }
+
+    type NormAxisTerms = (u64, Vec<(NormIndexSource, u64, u64)>);
+
+    // Normalize per-axis `(Grid, Loop, LoopReverse)` mappings into `(const_off, active_terms)`
+    // using exact signed net steps: `iv*fwd + (T-1-iv)*rev = min(fwd,rev)*(T-1) + net_iv*|fwd-rev|`.
+    let normalize_axis = |tm: &ViewTileMap, axis: usize| -> Result<NormAxisTerms, TiledProgramError> {
+        let mut grid_steps: BTreeMap<GridAxis, u64> = BTreeMap::new();
+        let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for m in tm.mappings.iter().filter(|m| m.axis == axis) {
+            match m.source {
+                TileIndexSource::Grid(ga) => {
+                    let e = grid_steps.entry(ga).or_insert(0);
+                    *e = e.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                        view: tm.view_id,
+                        detail: "combined grid tile step overflows u64".into(),
+                    })?;
+                }
+                TileIndexSource::Loop(d) => {
+                    let e = loop_steps.entry(d).or_insert((0, 0));
+                    e.0 = e.0.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                        view: tm.view_id,
+                        detail: "combined loop tile step overflows u64".into(),
+                    })?;
+                }
+                TileIndexSource::LoopReverse(d) => {
+                    let e = loop_steps.entry(d).or_insert((0, 0));
+                    e.1 = e.1.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                        view: tm.view_id,
+                        detail: "combined reverse loop tile step overflows u64".into(),
+                    })?;
+                }
+            }
+        }
+        let mut const_off = 0u64;
+        let mut terms: Vec<(NormIndexSource, u64, u64)> = Vec::new();
+        for (ga, step) in grid_steps {
+            let extent = u64::from(sched.grid[ga.index()]);
+            if extent > 1 && step > 0 {
+                terms.push((NormIndexSource::Grid(ga), extent, step));
+            }
+        }
+        for (d, (fwd, rev)) in loop_steps {
+            let extent = view_loop_trips
+                .get(&(tm.view_id, d))
+                .copied()
+                .unwrap_or(loop_max_trips[d as usize]);
+            let max_idx = extent.saturating_sub(1);
+            let min_s = fwd.min(rev);
+            if min_s > 0 && max_idx > 0 {
+                let c = max_idx.checked_mul(min_s).ok_or_else(|| {
+                    TiledProgramError::InvalidTileDimMap {
+                        view: tm.view_id,
+                        detail: "normalized loop constant offset overflows u64".into(),
+                    }
+                })?;
+                const_off = const_off.checked_add(c).ok_or_else(|| {
+                    TiledProgramError::InvalidTileDimMap {
+                        view: tm.view_id,
+                        detail: "normalized constant offset sum overflows u64".into(),
+                    }
+                })?;
+            }
+            let net_s = fwd.abs_diff(rev);
+            if extent > 1 && net_s > 0 {
+                let src = if fwd >= rev {
+                    NormIndexSource::LoopFwd(d)
+                } else {
+                    NormIndexSource::LoopRev(d)
+                };
+                terms.push((src, extent, net_s));
+            }
+        }
+        Ok((const_off, terms))
+    };
+
     let mut global_shapes = BTreeMap::new();
     let mut views_needing_tail_bounds = BTreeSet::new();
+    let mut norm_view_axes: BTreeMap<BufferId, Vec<NormAxisTerms>> = BTreeMap::new();
     for v in &sched.views {
         if v.space != MemorySpace::Gmem {
             continue;
         }
         if let Some(tm) = map_by_view.get(&v.id) {
             global_shapes.insert(v.id, tm.global_shape.clone());
-            // Check per-axis maximum tile origin and tail overhang.
+            let mut axes_norm = Vec::with_capacity(v.shape.len());
+            // Check per-axis exact normalized maximum tile origin and tail overhang.
             for axis in 0..v.shape.len() {
-                let mut max_origin = 0u64;
-                for m in tm.mappings.iter().filter(|m| m.axis == axis) {
-                    let extent = match m.source {
-                        TileIndexSource::Grid(ga) => u64::from(sched.grid[ga.index()]),
-                        TileIndexSource::Loop(d) | TileIndexSource::LoopReverse(d) => {
-                            view_loop_trips
-                                .get(&(v.id, d))
-                                .copied()
-                                .unwrap_or(loop_max_trips[d as usize])
-                        }
-                    };
+                let (const_off, terms) = normalize_axis(tm, axis)?;
+                let mut max_origin = const_off;
+                for &(_, extent, step) in &terms {
                     let max_idx = extent.saturating_sub(1);
                     max_origin = max_origin
-                        .checked_add(max_idx.checked_mul(m.step).ok_or_else(|| {
+                        .checked_add(max_idx.checked_mul(step).ok_or_else(|| {
                             TiledProgramError::InvalidTileDimMap {
                                 view: v.id,
                                 detail: "tile origin overflows u64".into(),
@@ -1251,7 +1289,9 @@ pub fn validate_tiled_program_with_access_plan(
                 if max_origin.saturating_add(v.shape[axis]) > gdim {
                     views_needing_tail_bounds.insert(v.id);
                 }
+                axes_norm.push((const_off, terms));
             }
+            norm_view_axes.insert(v.id, axes_norm);
         } else {
             global_shapes.insert(v.id, v.shape.clone());
         }
@@ -1283,65 +1323,34 @@ pub fn validate_tiled_program_with_access_plan(
             {
                 continue;
             }
-            let Some(tm) = map_by_view.get(&v.id) else {
+            let Some(axes_norm) = norm_view_axes.get(&v.id) else {
                 return Err(TiledProgramError::OverlappingOutputTiles {
                     view: v.id,
                     grid_axis: active_grid_axes[0],
                 });
             };
-            // Group ALL active mappings (both grid axes with `grid > 1` and loop depths with
-            // `trips > 1`) by backing tensor axis, summing duplicate `(axis, source)` steps.
             // On any axis carrying at least one active grid axis, verify a mixed-radix
-            // non-overlapping stride hierarchy across grid AND loop spans so distinct CTAs can
-            // never collide on any loop iteration (admitting both per-CTA contiguous panels
-            // `Loop*W + Grid*(T*W)` and interleaved tiles `Grid*W + Loop*(G*W)` while rejecting
-            // collisions like `Grid*W + Loop*W`).
+            // non-overlapping stride hierarchy across normalized grid AND loop net steps so
+            // distinct CTAs can never collide on any loop iteration (admitting per-CTA contiguous
+            // panels, interleaved tiles, and non-colliding mixed forward/reverse loop steps while
+            // rejecting true collisions).
             let mut covered_axes = BTreeSet::new();
-            let mut combined: BTreeMap<(usize, TileIndexSource), u64> = BTreeMap::new();
-            for m in &tm.mappings {
-                let extent = match m.source {
-                    TileIndexSource::Grid(ga) => u64::from(sched.grid[ga.index()]),
-                    TileIndexSource::Loop(d) | TileIndexSource::LoopReverse(d) => view_loop_trips
-                        .get(&(v.id, d))
-                        .copied()
-                        .unwrap_or(loop_max_trips[d as usize]),
-                };
-                if extent <= 1 {
-                    continue;
-                }
-                let entry = combined.entry((m.axis, m.source)).or_insert(0);
-                *entry = entry.checked_add(m.step).ok_or_else(|| {
-                    TiledProgramError::InvalidTileDimMap {
-                        view: v.id,
-                        detail: "combined tile step overflows u64".into(),
-                    }
-                })?;
-            }
-            let mut by_tensor_axis: BTreeMap<usize, Vec<(TileIndexSource, u64, u64)>> =
-                BTreeMap::new();
-            for ((axis, source), step) in combined {
-                let extent = match source {
-                    TileIndexSource::Grid(ga) => u64::from(sched.grid[ga.index()]),
-                    TileIndexSource::Loop(d) | TileIndexSource::LoopReverse(d) => view_loop_trips
-                        .get(&(v.id, d))
-                        .copied()
-                        .unwrap_or(loop_max_trips[d as usize]),
-                };
-                by_tensor_axis.entry(axis).or_default().push((source, extent, step));
-            }
-            for (tensor_axis, mut terms) in by_tensor_axis {
-                let Some(first_grid_axis) = terms.iter().find_map(|&(src, _, _)| match src {
-                    TileIndexSource::Grid(ga) => Some(ga),
-                    TileIndexSource::Loop(_) | TileIndexSource::LoopReverse(_) => None,
+            for (tensor_axis, (_, orig_terms)) in axes_norm.iter().enumerate() {
+                let Some(first_grid_axis) = orig_terms.iter().find_map(|&(src, _, _)| match src {
+                    NormIndexSource::Grid(ga) => Some(ga),
+                    NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => None,
                 }) else {
                     continue;
                 };
-                terms.sort_by_key(|&(src, _, step)| (step, src.loop_depth().is_some()));
+                let mut terms = orig_terms.clone();
+                terms.sort_by_key(|&(src, _, step)| {
+                    (step, matches!(src, NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_)))
+                });
                 let mut span = v.shape[tensor_axis];
                 let mut seen_grid: Option<GridAxis> = None;
                 for (src, extent, step) in terms {
                     match src {
-                        TileIndexSource::Grid(ga) => {
+                        NormIndexSource::Grid(ga) => {
                             if step < span {
                                 return Err(TiledProgramError::OverlappingOutputTiles {
                                     view: v.id,
@@ -1351,7 +1360,7 @@ pub fn validate_tiled_program_with_access_plan(
                             covered_axes.insert(ga);
                             seen_grid = Some(ga);
                         }
-                        TileIndexSource::Loop(_) | TileIndexSource::LoopReverse(_) => {
+                        NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => {
                             if step < span && seen_grid.is_some() {
                                 return Err(TiledProgramError::OverlappingOutputTiles {
                                     view: v.id,
@@ -1379,17 +1388,14 @@ pub fn validate_tiled_program_with_access_plan(
     // Validate aliased GMEM output views:
     // 1. Disallow aliasing a live input into a zeroed `DrainMode::ReduceAdd` output.
     // 2. Require identical backing global shape, layout (`major_to_minor`), and dtype.
-    // 3. On multi-CTA grids (`active_grid_axes` non-empty), require identical canonical tile
-    //    mappings on the aliased output and input so each CTA reads and writes strictly its own
-    //    disjoint partition of the shared backing buffer.
-    let canonical_map = |tm: Option<&&ViewTileMap>| -> BTreeMap<(usize, TileIndexSource), u64> {
-        let mut acc: BTreeMap<(usize, TileIndexSource), u64> = BTreeMap::new();
-        if let Some(tm) = tm {
-            for m in &tm.mappings {
-                *acc.entry((m.axis, m.source)).or_insert(0) += m.step;
-            }
-        }
-        acc
+    // 3. On multi-CTA grids (`active_grid_axes` non-empty), require identical normalized tile
+    //    mappings `(const_off, active_terms)` on the aliased output and input so each CTA reads
+    //    and writes strictly its own disjoint partition of the shared backing buffer.
+    let canonical_norm = |vid: BufferId, rank: usize| -> Vec<NormAxisTerms> {
+        norm_view_axes
+            .get(&vid)
+            .cloned()
+            .unwrap_or_else(|| vec![(0, Vec::new()); rank])
     };
     for out_v in sched
         .views
@@ -1429,17 +1435,16 @@ pub fn validate_tiled_program_with_access_plan(
                 ),
             });
         }
-        if !active_grid_axes.is_empty() {
-            if in_v.shape != out_v.shape
-                || canonical_map(map_by_view.get(&out_v.id))
-                    != canonical_map(map_by_view.get(&in_id))
-            {
-                return Err(TiledProgramError::InvalidAlias {
-                    output: out_v.id,
-                    input: in_id,
-                    detail: "multi-CTA aliased GMEM input and output must share identical tile shape and index mappings".into(),
-                });
-            }
+        if !active_grid_axes.is_empty()
+            && (in_v.shape != out_v.shape
+                || canonical_norm(out_v.id, out_v.shape.len())
+                    != canonical_norm(in_id, in_v.shape.len()))
+        {
+            return Err(TiledProgramError::InvalidAlias {
+                output: out_v.id,
+                input: in_id,
+                detail: "multi-CTA aliased GMEM input and output must share identical tile shape and index mappings".into(),
+            });
         }
     }
 
@@ -1467,10 +1472,7 @@ pub fn build_tiled_gemm_program(
     grid_remap: GridRemap,
     split_k: u32,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
-        Scope, TensorView,
-    };
+    use crate::ir::{BarrierSpec, KernelFamily, LaunchVariant, ScalarDType, Scope, TensorView};
     let split_k = split_k.max(1);
     let (tm64, tn64, tk64) = (u64::from(tile_m), u64::from(tile_n), u64::from(tile_k));
     if m == 0 || n == 0 || k == 0 || tm64 == 0 || tn64 == 0 || tk64 == 0 {
@@ -1567,32 +1569,21 @@ pub fn build_tiled_gemm_program(
     if split_k > 1 {
         op_attachments.insert(drain_op_idx, TileOpAttachment::Drain(DrainMode::ReduceAdd));
     }
-    let schedule = KernelSchedule {
-        name: name.into(),
-        family: KernelFamily::Gemm,
-        variant: LaunchVariant::Main,
-        precision: PrecisionMode::FastDefault,
-        grid: [gx, gy, split_k],
-        block: [block_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles: vec![RoleSpec {
-            id: 0,
-            kind: RoleKind::Uniform,
-            threads: block_threads,
-            reg_target: None,
-        }],
+    let mut schedule = KernelSchedule::uniform_single_role(
+        name,
+        KernelFamily::Gemm,
+        LaunchVariant::Main,
+        [gx, gy, split_k],
+        block_threads,
         views,
-        barriers: vec![BarrierSpec {
-            id: 0,
-            scope: Scope::Cta,
-            expected_arrivals: 1,
-            track_tx_bytes: false,
-        }],
-        rings: vec![],
         ops,
-        requires_gradient_barrier: false,
-    };
+    );
+    schedule.barriers.push(BarrierSpec {
+        id: 0,
+        scope: Scope::Cta,
+        expected_arrivals: 1,
+        track_tx_bytes: false,
+    });
     let prog = TiledProgram {
         schedule,
         grid_remap,
@@ -1629,10 +1620,7 @@ pub fn build_tiled_flash_attention_bwd_program(
     has_mask: bool,
     has_bias: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
-        Scope, TensorView,
-    };
+    use crate::ir::{BarrierSpec, KernelFamily, LaunchVariant, ScalarDType, Scope, TensorView};
     let (tq64, tk64, d64) = (u64::from(tile_q), u64::from(tile_kv), head_dim);
     let d32 = u32::try_from(head_dim).map_err(|_| TiledProgramError::InvalidGlobalShape {
         view: 0,
@@ -1824,22 +1812,21 @@ pub fn build_tiled_flash_attention_bwd_program(
     ops.push(ScheduleOp::AsyncCopy { src: dq_acc_s, dst: dq_g, ring: None, slot: 0, bytes: dq_f32_bytes, role: 0, multicast_mask: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: d_final_acc_s, dst: d_g, ring: None, slot: 0, bytes: lse_bytes, role: 0, multicast_mask: 0 });
 
-    let schedule = KernelSchedule {
-        name: name.into(),
-        family: KernelFamily::Attention,
-        variant: LaunchVariant::Backward,
-        precision: PrecisionMode::FastDefault,
-        grid: [gx, 1, 1],
-        block: [block_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
+    let mut schedule = KernelSchedule::uniform_single_role(
+        name,
+        KernelFamily::Attention,
+        LaunchVariant::Backward,
+        [gx, 1, 1],
+        block_threads,
         views,
-        barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
-        rings: vec![],
         ops,
-        requires_gradient_barrier: false,
-    };
+    );
+    schedule.barriers.push(BarrierSpec {
+        id: 0,
+        scope: Scope::Cta,
+        expected_arrivals: 1,
+        track_tx_bytes: false,
+    });
     let prog = TiledProgram {
         schedule,
         grid_remap,
@@ -1869,10 +1856,7 @@ pub fn build_tiled_row_norm_program(
     has_residual: bool,
     emit_inv_rms: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
-        Scope, TensorView,
-    };
+    use crate::ir::{BarrierSpec, KernelFamily, LaunchVariant, ScalarDType, Scope, TensorView};
     let tr64 = u64::from(tile_rows);
     if rows == 0 || cols == 0 || tr64 == 0 || !eps.is_finite() || eps < 0.0 {
         return Err(TiledProgramError::InvalidGlobalShape {
@@ -1966,22 +1950,21 @@ pub fn build_tiled_row_norm_program(
         ops.push(ScheduleOp::AsyncCopy { src: is, dst: ig, ring: None, slot: 0, bytes: inv_bytes, role: 0, multicast_mask: 0 });
     }
 
-    let schedule = KernelSchedule {
-        name: name.into(),
-        family: KernelFamily::Reduction,
-        variant: LaunchVariant::Main,
-        precision: PrecisionMode::FastDefault,
-        grid: [gx, 1, 1],
-        block: [block_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
+    let mut schedule = KernelSchedule::uniform_single_role(
+        name,
+        KernelFamily::Reduction,
+        LaunchVariant::Main,
+        [gx, 1, 1],
+        block_threads,
         views,
-        barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
-        rings: vec![],
         ops,
-        requires_gradient_barrier: false,
-    };
+    );
+    schedule.barriers.push(BarrierSpec {
+        id: 0,
+        scope: Scope::Cta,
+        expected_arrivals: 1,
+        track_tx_bytes: false,
+    });
     let prog = TiledProgram {
         schedule,
         grid_remap: GridRemap::Identity,
@@ -1993,7 +1976,7 @@ pub fn build_tiled_row_norm_program(
 }
 
 /// Builds a complete device-agnostic FlashAttention-2 forward loop [`TiledProgram`] (`Q @ K^T ->
-/// OnlineSoftmax(scale_log2, rescale acc) -> P @ V -> ScanStep acc += PV -> drain O_unnorm, M, L`)
+/// OnlineSoftmax(scale, rescale acc) -> P @ V -> ScanStep acc += PV -> drain O_unnorm, M, L`)
 /// targeting EITHER NVIDIA (`stage_space = MemorySpace::Smem`) OR TPU (`stage_space = MemorySpace::Vmem`)
 /// with [`GridRemap::CausalBandPartition`] and a multi-tile KV loop.
 #[allow(clippy::too_many_arguments)]
@@ -2005,7 +1988,7 @@ pub fn build_tiled_flash_attention_program(
     stage_space: MemorySpace,
     block_threads: u32,
     grid_remap: GridRemap,
-    scale_log2: f32,
+    scale: f32,
 ) -> Result<TiledProgram, TiledProgramError> {
     build_tiled_flash_attention_masked_program(
         name,
@@ -2015,7 +1998,7 @@ pub fn build_tiled_flash_attention_program(
         stage_space,
         block_threads,
         grid_remap,
-        scale_log2,
+        scale,
         false,
         false,
     )
@@ -2023,11 +2006,12 @@ pub fn build_tiled_flash_attention_program(
 
 /// Builds a device-agnostic FlashAttention-2 forward loop [`TiledProgram`] with optional explicit
 /// boolean `mask` (`> 0` visible; NO finite `-0.7 * f32max` floor added to logits) and additive
-/// `bias` (log2 units, exact all the way down to `-f32::MAX`), handling all-masked tiles without
-/// NaN on BOTH NVIDIA PTX (`Smem`) and Google Cloud TPU Mosaic MLIR (`Vmem`).
+/// `bias` (natural-log units matching backward `SoftmaxBwd*`, exact all the way down to
+/// `-f32::MAX` while excluding `-inf` scores), handling all-masked tiles without NaN on BOTH
+/// NVIDIA PTX (`Smem`) and Google Cloud TPU Mosaic MLIR (`Vmem`).
 ///
 /// GMEM operand order: `[Q, K^T, V, mask?, bias?]`.
-/// GMEM output order: `[O_unnorm, M, L]`.
+/// GMEM output order: `[O_unnorm, M, L]` (natural-log `M`, so `lse = M + ln(L)`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_tiled_flash_attention_masked_program(
     name: impl Into<String>,
@@ -2037,13 +2021,11 @@ pub fn build_tiled_flash_attention_masked_program(
     stage_space: MemorySpace,
     block_threads: u32,
     grid_remap: GridRemap,
-    scale_log2: f32,
+    scale: f32,
     has_mask: bool,
     has_bias: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType, TensorView,
-    };
+    use crate::ir::{KernelFamily, LaunchVariant, ScalarDType, TensorView};
     let (tq64, tkv64) = (u64::from(tile_q), u64::from(tile_kv));
     let d32 = u32::try_from(head_dim).map_err(|_| TiledProgramError::InvalidGlobalShape {
         view: 0,
@@ -2147,32 +2129,20 @@ pub fn build_tiled_flash_attention_masked_program(
             acc_view: Some(13),
             mask_view: mask_pair.map(|(_, s)| s),
             bias_view: bias_pair.map(|(_, s)| s),
-            scale_log2_bits: scale_log2.to_bits(),
+            scale_bits: scale.to_bits(),
             kv_bounds_from: Some((1, 1)),
         }),
     );
     let prog = TiledProgram {
-        schedule: KernelSchedule {
-            name: name.into(),
-            family: KernelFamily::Attention,
-            variant: LaunchVariant::Main,
-            precision: PrecisionMode::FastDefault,
-            grid: [gx, 1, 1],
-            block: [block_threads, 1, 1],
-            cluster: [1, 1, 1],
-            cta_group: 1,
-            roles: vec![RoleSpec {
-                id: 0,
-                kind: RoleKind::Uniform,
-                threads: block_threads,
-                reg_target: None,
-            }],
+        schedule: KernelSchedule::uniform_single_role(
+            name,
+            KernelFamily::Attention,
+            LaunchVariant::Main,
+            [gx, 1, 1],
+            block_threads,
             views,
-            barriers: vec![],
-            rings: vec![],
             ops,
-            requires_gradient_barrier: false,
-        },
+        ),
         grid_remap,
         tile_maps,
         op_attachments,
@@ -2196,10 +2166,7 @@ pub fn build_tiled_row_norm_bwd_program(
     block_threads: u32,
     has_weight: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
-        Scope, TensorView,
-    };
+    use crate::ir::{BarrierSpec, KernelFamily, LaunchVariant, ScalarDType, Scope, TensorView};
     let tr64 = u64::from(tile_rows);
     if rows == 0 || cols == 0 || tr64 == 0 {
         return Err(TiledProgramError::InvalidGlobalShape {
@@ -2281,22 +2248,21 @@ pub fn build_tiled_row_norm_bwd_program(
         op_attachments.insert(dw_dr, TileOpAttachment::Drain(DrainMode::ReduceAdd));
     }
 
-    let schedule = KernelSchedule {
-        name: name.into(),
-        family: KernelFamily::Reduction,
-        variant: LaunchVariant::Backward,
-        precision: PrecisionMode::FastDefault,
-        grid: [gx, 1, 1],
-        block: [block_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
+    let mut schedule = KernelSchedule::uniform_single_role(
+        name,
+        KernelFamily::Reduction,
+        LaunchVariant::Backward,
+        [gx, 1, 1],
+        block_threads,
         views,
-        barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
-        rings: vec![],
         ops,
-        requires_gradient_barrier: false,
-    };
+    );
+    schedule.barriers.push(BarrierSpec {
+        id: 0,
+        scope: Scope::Cta,
+        expected_arrivals: 1,
+        track_tx_bytes: false,
+    });
     let prog = TiledProgram {
         schedule,
         grid_remap: GridRemap::Identity,
@@ -2317,7 +2283,7 @@ pub fn build_tiled_row_norm_bwd_program(
 #[allow(clippy::too_many_arguments)]
 pub fn build_tiled_chunk_recurrence_fwd_program(
     name: impl Into<String>,
-    (seq_len, dk, dv): (u64, u64, u64),
+    dims: (u64, u64, u64),
     chunk_size: u32,
     dtype: crate::ir::ScalarDType,
     stage_space: MemorySpace,
@@ -2325,10 +2291,41 @@ pub fn build_tiled_chunk_recurrence_fwd_program(
     scale: f32,
     gated: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
-        Scope, TensorView,
-    };
+    build_tiled_chunk_recurrence_fwd_with_options(
+        name,
+        dims,
+        chunk_size,
+        dtype,
+        stage_space,
+        block_threads,
+        scale,
+        gated,
+        false,
+        false,
+    )
+}
+
+/// Builds a device-agnostic chunked linear / gated state recurrence forward [`TiledProgram`]
+/// with optional initial state `H_0` (`has_initial_state`) and chunk-entry state tape `H_chunks`
+/// (`emit_chunk_states`, storing `h_cast_s` per chunk as `[num_chunks * dk, dv]` in `dtype` for
+/// direct consumption by [`build_tiled_chunk_recurrence_bwd_program`]).
+///
+/// GMEM operand order: `[Q, K, V, g_cum?, H_0?]`.
+/// GMEM output order: `[O, H_final, H_chunks?]`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tiled_chunk_recurrence_fwd_with_options(
+    name: impl Into<String>,
+    (seq_len, dk, dv): (u64, u64, u64),
+    chunk_size: u32,
+    dtype: crate::ir::ScalarDType,
+    stage_space: MemorySpace,
+    block_threads: u32,
+    scale: f32,
+    gated: bool,
+    has_initial_state: bool,
+    emit_chunk_states: bool,
+) -> Result<TiledProgram, TiledProgramError> {
+    use crate::ir::{BarrierSpec, KernelFamily, LaunchVariant, ScalarDType, Scope, TensorView};
     let c64 = u64::from(chunk_size);
     let dk32 = u32::try_from(dk).map_err(|_| TiledProgramError::InvalidGlobalShape {
         view: 0,
@@ -2345,6 +2342,12 @@ pub fn build_tiled_chunk_recurrence_fwd_program(
         });
     }
     let num_chunks = seq_len / c64;
+    let h_chunks_rows = num_chunks.checked_mul(dk).ok_or_else(|| {
+        TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "num_chunks * dk overflows u64".into(),
+        }
+    })?;
     let mut views: Vec<TensorView> = Vec::new();
     let mut tile_maps: Vec<ViewTileMap> = Vec::new();
     let mut push_view = |dt: ScalarDType, shape: Vec<u64>, names: &[&str], space: MemorySpace, is_out: bool| -> BufferId {
@@ -2357,8 +2360,10 @@ pub fn build_tiled_chunk_recurrence_fwd_program(
     let k_g = push_view(dtype, vec![c64, dk], &["c", "dk"], MemorySpace::Gmem, false);
     let v_g = push_view(dtype, vec![c64, dv], &["c", "dv"], MemorySpace::Gmem, false);
     let g_g = gated.then(|| push_view(ScalarDType::F32, vec![c64], &["c"], MemorySpace::Gmem, false));
+    let h0_g = has_initial_state.then(|| push_view(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], MemorySpace::Gmem, false));
     let o_g = push_view(ScalarDType::F32, vec![c64, dv], &["c", "dv"], MemorySpace::Gmem, true);
     let h_g = push_view(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], MemorySpace::Gmem, true);
+    let hc_g = emit_chunk_states.then(|| push_view(dtype, vec![dk, dv], &["dk", "dv"], MemorySpace::Gmem, true));
 
     let q_s = push_view(dtype, vec![c64, dk], &["c", "dk"], stage_space, false);
     let k_s = push_view(dtype, vec![c64, dk], &["c", "dk"], stage_space, false);
@@ -2390,20 +2395,39 @@ pub fn build_tiled_chunk_recurrence_fwd_program(
             mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: c64 }],
         });
     }
+    if let Some(hcg) = hc_g {
+        tile_maps.push(ViewTileMap {
+            view_id: hcg,
+            global_shape: vec![h_chunks_rows, dv],
+            mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: dk }],
+        });
+    }
 
     let qk_bytes = dtype.byte_size_of(c64 * dk);
     let v_bytes = dtype.byte_size_of(c64 * dv);
     let g_bytes = ScalarDType::F32.byte_size_of(c64);
     let o_bytes = ScalarDType::F32.byte_size_of(c64 * dv);
     let h_bytes = ScalarDType::F32.byte_size_of(dk * dv);
+    let hc_bytes = dtype.byte_size_of(dk * dv);
     let one_bits = 1.0f32.to_bits();
 
-    let mut ops: Vec<ScheduleOp> = vec![
-        ScheduleOp::GenericStore { dst: h_s, space: stage_space, role: 0 },
-    ];
-    if stage_space == MemorySpace::Smem {
-        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-    }
+    let mut ops: Vec<ScheduleOp> = if let Some(h0) = h0_g {
+        vec![ScheduleOp::AsyncCopy {
+            src: h0,
+            dst: h_s,
+            ring: None,
+            slot: 0,
+            bytes: h_bytes,
+            role: 0,
+            multicast_mask: 0,
+        }]
+    } else {
+        let mut init_ops = vec![ScheduleOp::GenericStore { dst: h_s, space: stage_space, role: 0 }];
+        if stage_space == MemorySpace::Smem {
+            init_ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+        }
+        init_ops
+    };
     let mut op_attachments: BTreeMap<usize, TileOpAttachment> = BTreeMap::new();
 
     ops.push(ScheduleOp::LoopStart { trip_count_hint: num_chunks, role: 0 });
@@ -2420,6 +2444,17 @@ pub fn build_tiled_chunk_recurrence_fwd_program(
         accurate_subnormal_lift: false,
         fast_flush_approx: false,
     });
+    if let Some(hcg) = hc_g {
+        ops.push(ScheduleOp::AsyncCopy {
+            src: h_cast_s,
+            dst: hcg,
+            ring: None,
+            slot: 0,
+            bytes: hc_bytes,
+            role: 0,
+            multicast_mask: 0,
+        });
+    }
     ops.push(ScheduleOp::Product { lhs: q_s, rhs: h_cast_s, acc: o_inter_raw_s, m: chunk_size, n: dv32, k: dk32, cta_group: 1, role: 0 });
     let inter_dec = ops.len();
     ops.push(ScheduleOp::Reduce { src: o_inter_raw_s, dst: o_inter_s, axis: 1, role: 0 });
@@ -2486,22 +2521,21 @@ pub fn build_tiled_chunk_recurrence_fwd_program(
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: h_s, dst: h_g, ring: None, slot: 0, bytes: h_bytes, role: 0, multicast_mask: 0 });
 
-    let schedule = KernelSchedule {
-        name: name.into(),
-        family: KernelFamily::Recurrence,
-        variant: LaunchVariant::Main,
-        precision: PrecisionMode::FastDefault,
-        grid: [1, 1, 1],
-        block: [block_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
+    let mut schedule = KernelSchedule::uniform_single_role(
+        name,
+        KernelFamily::Recurrence,
+        LaunchVariant::Main,
+        [1, 1, 1],
+        block_threads,
         views,
-        barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
-        rings: vec![],
         ops,
-        requires_gradient_barrier: false,
-    };
+    );
+    schedule.barriers.push(BarrierSpec {
+        id: 0,
+        scope: Scope::Cta,
+        expected_arrivals: 1,
+        track_tx_bytes: false,
+    });
     let prog = TiledProgram {
         schedule,
         grid_remap: GridRemap::Identity,
@@ -2816,22 +2850,21 @@ pub fn build_tiled_chunk_recurrence_bwd_program(
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: dh_s, dst: dh0_g, ring: None, slot: 0, bytes: dh_bytes, role: 0, multicast_mask: 0 });
 
-    let schedule = KernelSchedule {
-        name: name.into(),
-        family: KernelFamily::Recurrence,
-        variant: LaunchVariant::Backward,
-        precision: PrecisionMode::FastDefault,
-        grid: [1, 1, 1],
-        block: [block_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
+    let mut schedule = KernelSchedule::uniform_single_role(
+        name,
+        KernelFamily::Recurrence,
+        LaunchVariant::Backward,
+        [1, 1, 1],
+        block_threads,
         views,
-        barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
-        rings: vec![],
         ops,
-        requires_gradient_barrier: false,
-    };
+    );
+    schedule.barriers.push(BarrierSpec {
+        id: 0,
+        scope: Scope::Cta,
+        expected_arrivals: 1,
+        track_tx_bytes: false,
+    });
     let prog = TiledProgram {
         schedule,
         grid_remap: GridRemap::Identity,
@@ -2843,10 +2876,11 @@ pub fn build_tiled_chunk_recurrence_bwd_program(
 }
 
 /// Builds a complete device-agnostic multi-expert MoE grouped GEMM [`TiledProgram`] executing
-/// `E` experts across `GridAxis::Z` (`A [E * M, K]`, `B [E * K, N]` or `[E * N, K]` when
-/// `transpose_b = true`, `C [E * M, N]`) with optional L2-swizzled `(X, Y)` grid remap, lowering
-/// identically to BOTH NVIDIA PTX (`Smem`, hardware `mma.sync` for BF16/F16 tiles) and Google
-/// Cloud TPU Mosaic MLIR (`Vmem`).
+/// `E` experts across `GridAxis::Z` with true 3D expert-local global backing shapes
+/// (`A [E, M, K]`, `B [E, K, N]` or `[E, N, K]` when `transpose_b = true`, `C [E, M, N]`) so
+/// arbitrary irregular `(M, N, K)` tails never bleed across experts, with optional L2-swizzled
+/// `(X, Y)` grid remap, lowering identically to BOTH NVIDIA PTX (`Smem`, hardware `mma.sync` for
+/// BF16/F16 tiles) and Google Cloud TPU Mosaic MLIR (`Vmem`, regular tile-divisible shapes).
 #[allow(clippy::too_many_arguments)]
 pub fn build_tiled_grouped_gemm_program(
     name: impl Into<String>,
@@ -2858,77 +2892,58 @@ pub fn build_tiled_grouped_gemm_program(
     grid_remap: GridRemap,
     transpose_b: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
-    use crate::ir::{
-        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
-        Scope, TensorView,
-    };
+    use crate::ir::{BarrierSpec, KernelFamily, LaunchVariant, ScalarDType, Scope, TensorView};
     let (tm64, tn64, tk64) = (u64::from(tile_m), u64::from(tile_n), u64::from(tile_k));
-    if experts == 0
-        || m == 0
-        || n == 0
-        || k == 0
-        || tm64 == 0
-        || tn64 == 0
-        || tk64 == 0
-        || !m.is_multiple_of(tm64)
-        || !n.is_multiple_of(tn64)
-        || !k.is_multiple_of(tk64)
-    {
+    if experts == 0 || m == 0 || n == 0 || k == 0 || tm64 == 0 || tn64 == 0 || tk64 == 0 {
         return Err(TiledProgramError::InvalidGlobalShape {
             view: 0,
-            detail: "GroupedGemm requires positive experts and tile-divisible (M, N, K)".into(),
+            detail: "GroupedGemm requires positive experts, (M, N, K), and tile dimensions".into(),
         });
     }
-    let gx = u32::try_from(m / tm64).map_err(|_| TiledProgramError::InvalidGlobalShape {
+    let gx = u32::try_from(m.div_ceil(tm64)).map_err(|_| TiledProgramError::InvalidGlobalShape {
         view: 0,
         detail: "grid X overflows u32".into(),
     })?;
-    let gy = u32::try_from(n / tn64).map_err(|_| TiledProgramError::InvalidGlobalShape {
+    let gy = u32::try_from(n.div_ceil(tn64)).map_err(|_| TiledProgramError::InvalidGlobalShape {
         view: 0,
         detail: "grid Y overflows u32".into(),
     })?;
-    let k_tiles = k / tk64;
+    let k_tiles = k.div_ceil(tk64);
     let e64 = u64::from(experts);
-    let em = e64.checked_mul(m).ok_or_else(|| TiledProgramError::InvalidGlobalShape {
-        view: 0,
-        detail: "experts * M overflows u64".into(),
-    })?;
-    let b_rows_global = e64
-        .checked_mul(if transpose_b { n } else { k })
-        .ok_or_else(|| TiledProgramError::InvalidGlobalShape {
-            view: 1,
-            detail: "experts * B rows overflows u64".into(),
-        })?;
-    let (b_tile_shape, b_names, b_gshape, b_maps) = if transpose_b {
+    let (b_gmem_tile, b_smem_tile, b_gnames, b_snames, b_gshape, b_maps) = if transpose_b {
         (
+            vec![1, tn64, tk64],
             vec![tn64, tk64],
+            ["e", "n", "k"],
             ["n", "k"],
-            vec![b_rows_global, k],
+            vec![e64, n, k],
             vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: n },
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+                TileDimMap { axis: 2, source: TileIndexSource::Loop(0), step: tk64 },
             ],
         )
     } else {
         (
+            vec![1, tk64, tn64],
             vec![tk64, tn64],
+            ["e", "k", "n"],
             ["k", "n"],
-            vec![b_rows_global, n],
+            vec![e64, k, n],
             vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: k },
-                TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tk64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
+                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+                TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
             ],
         )
     };
 
     let views = vec![
-        TensorView::row_major(0, dtype, vec![tm64, tk64], &["m", "k"], MemorySpace::Gmem, false),
-        TensorView::row_major(1, dtype, b_tile_shape.clone(), &b_names, MemorySpace::Gmem, false),
-        TensorView::row_major(2, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Gmem, true),
+        TensorView::row_major(0, dtype, vec![1, tm64, tk64], &["e", "m", "k"], MemorySpace::Gmem, false),
+        TensorView::row_major(1, dtype, b_gmem_tile, &b_gnames, MemorySpace::Gmem, false),
+        TensorView::row_major(2, ScalarDType::F32, vec![1, tm64, tn64], &["e", "m", "n"], MemorySpace::Gmem, true),
         TensorView::row_major(3, dtype, vec![tm64, tk64], &["m", "k"], stage_space, false),
-        TensorView::row_major(4, dtype, b_tile_shape, &b_names, stage_space, false),
+        TensorView::row_major(4, dtype, b_smem_tile, &b_snames, stage_space, false),
         TensorView::row_major(5, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], stage_space, false),
         TensorView::row_major(6, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], stage_space, false),
         TensorView::row_major(7, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], stage_space, false),
@@ -2936,11 +2951,11 @@ pub fn build_tiled_grouped_gemm_program(
     let tile_maps = vec![
         ViewTileMap {
             view_id: 0,
-            global_shape: vec![em, k],
+            global_shape: vec![e64, m, k],
             mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: m },
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
+                TileDimMap { axis: 2, source: TileIndexSource::Loop(0), step: tk64 },
             ],
         },
         ViewTileMap {
@@ -2950,11 +2965,11 @@ pub fn build_tiled_grouped_gemm_program(
         },
         ViewTileMap {
             view_id: 2,
-            global_shape: vec![em, n],
+            global_shape: vec![e64, m, n],
             mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: m },
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
+                TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
             ],
         },
     ];
@@ -2985,22 +3000,21 @@ pub fn build_tiled_grouped_gemm_program(
             },
         );
     }
-    let schedule = KernelSchedule {
-        name: name.into(),
-        family: KernelFamily::Gemm,
-        variant: LaunchVariant::Main,
-        precision: PrecisionMode::FastDefault,
-        grid: [gx, gy, experts],
-        block: [block_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
+    let mut schedule = KernelSchedule::uniform_single_role(
+        name,
+        KernelFamily::Gemm,
+        LaunchVariant::Main,
+        [gx, gy, experts],
+        block_threads,
         views,
-        barriers: vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }],
-        rings: vec![],
         ops,
-        requires_gradient_barrier: false,
-    };
+    );
+    schedule.barriers.push(BarrierSpec {
+        id: 0,
+        scope: Scope::Cta,
+        expected_arrivals: 1,
+        track_tx_bytes: false,
+    });
     let prog = TiledProgram {
         schedule,
         grid_remap,
@@ -3634,28 +3648,19 @@ mod tests {
         // - Legal contiguous panels: tile [4], global [16], Loop(0)*4 + X*8 -> admitted.
         // - Loop-mapped view accessed outside its loop -> rejected.
         let make_loop_out = |global: u64, x_step: u64, l_step: u64| TiledProgram {
-            schedule: KernelSchedule {
-                name: "mixed_grid_loop_out".into(),
-                family: KernelFamily::Reduction,
-                variant: LaunchVariant::Main,
-                precision: PrecisionMode::FastDefault,
-                grid: [2, 1, 1],
-                block: [32, 1, 1],
-                cluster: [1, 1, 1],
-                cta_group: 1,
-                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
-                views: vec![
-                    TensorView::row_major(0, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, true),
-                ],
-                barriers: vec![],
-                rings: vec![],
-                ops: vec![
+            schedule: KernelSchedule::uniform_single_role(
+                "mixed_grid_loop_out",
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [2, 1, 1],
+                32,
+                vec![TensorView::row_major(0, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, true)],
+                vec![
                     ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
                     ScheduleOp::GenericStore { dst: 0, space: MemorySpace::Gmem, role: 0 },
                     ScheduleOp::LoopEnd { role: 0 },
                 ],
-                requires_gradient_barrier: false,
-            },
+            ),
             grid_remap: GridRemap::Identity,
             tile_maps: vec![ViewTileMap {
                 view_id: 0,
@@ -3708,31 +3713,24 @@ mod tests {
                 att.insert(0, TileOpAttachment::Drain(DrainMode::ReduceAdd));
             }
             TiledProgram {
-                schedule: KernelSchedule {
-                    name: "aliased_ew".into(),
-                    family: KernelFamily::Reduction,
-                    variant: LaunchVariant::Main,
-                    precision: PrecisionMode::FastDefault,
-                    grid: [2, 1, 1],
-                    block: [32, 1, 1],
-                    cluster: [1, 1, 1],
-                    cta_group: 1,
-                    roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
-                    views: vec![
+                schedule: KernelSchedule::uniform_single_role(
+                    "aliased_ew",
+                    KernelFamily::Reduction,
+                    LaunchVariant::Main,
+                    [2, 1, 1],
+                    32,
+                    vec![
                         TensorView::row_major(0, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, false),
                         out_v,
                     ],
-                    barriers: vec![],
-                    rings: vec![],
-                    ops: vec![ScheduleOp::Elementwise {
+                    vec![ScheduleOp::Elementwise {
                         inputs: vec![0],
                         output: 1,
                         role: 0,
                         accurate_subnormal_lift: false,
                         fast_flush_approx: false,
                     }],
-                    requires_gradient_barrier: false,
-                },
+                ),
                 grid_remap: GridRemap::Identity,
                 tile_maps: vec![
                     ViewTileMap {
@@ -3952,31 +3950,24 @@ mod tests {
             }),
         );
         let bad_mapped_mid = TiledProgram {
-            schedule: KernelSchedule {
-                name: "bad_mapped_short_gmem_mid".into(),
-                family: KernelFamily::Reduction,
-                variant: LaunchVariant::Main,
-                precision: PrecisionMode::FastDefault,
-                grid: [1, 1, 1],
-                block: [32, 1, 1],
-                cluster: [1, 1, 1],
-                cta_group: 1,
-                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
-                views: vec![
+            schedule: KernelSchedule::uniform_single_role(
+                "bad_mapped_short_gmem_mid",
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [1, 1, 1],
+                32,
+                vec![
                     TensorView::row_major(0, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, false),
                     TensorView::row_major(1, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
                     TensorView::row_major(2, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Smem, false),
                     TensorView::row_major(3, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
                 ],
-                barriers: vec![],
-                rings: vec![],
-                ops: vec![
+                vec![
                     ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: None, slot: 0, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
                     ScheduleOp::AsyncCopy { src: 1, dst: 2, ring: None, slot: 0, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
                     ScheduleOp::Reduce { src: 2, dst: 3, axis: 1, role: 0 },
                 ],
-                requires_gradient_barrier: false,
-            },
+            ),
             grid_remap: GridRemap::Identity,
             tile_maps: vec![
                 ViewTileMap { view_id: 0, global_shape: vec![4, 8], mappings: vec![] },
@@ -4078,41 +4069,37 @@ mod tests {
                 });
             }
             ops.push(ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 0 });
+            let mut ring_sched = KernelSchedule::uniform_single_role(
+                "ring_slot_provenance",
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [1, 1, 1],
+                32,
+                vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(2, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Smem, false),
+                    TensorView::row_major(3, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
+                    TensorView::row_major(4, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
+                ],
+                ops,
+            );
+            ring_sched.barriers = vec![
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+            ];
+            ring_sched.rings = vec![crate::ir::RingSpec {
+                id: 0,
+                space: MemorySpace::Smem,
+                stages: 2,
+                bytes_per_stage: 4 * 8 * 4,
+                full_barrier: 0,
+                empty_barrier: 1,
+                producer_role: 0,
+                consumer_role: 0,
+            }];
             TiledProgram {
-                schedule: KernelSchedule {
-                    name: "ring_slot_provenance".into(),
-                    family: KernelFamily::Reduction,
-                    variant: LaunchVariant::Main,
-                    precision: PrecisionMode::FastDefault,
-                    grid: [1, 1, 1],
-                    block: [32, 1, 1],
-                    cluster: [1, 1, 1],
-                    cta_group: 1,
-                    roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
-                    views: vec![
-                        TensorView::row_major(0, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, false),
-                        TensorView::row_major(1, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, false),
-                        TensorView::row_major(2, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Smem, false),
-                        TensorView::row_major(3, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
-                        TensorView::row_major(4, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
-                    ],
-                    barriers: vec![
-                        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
-                        BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-                    ],
-                    rings: vec![crate::ir::RingSpec {
-                        id: 0,
-                        space: MemorySpace::Smem,
-                        stages: 2,
-                        bytes_per_stage: 4 * 8 * 4,
-                        full_barrier: 0,
-                        empty_barrier: 1,
-                        producer_role: 0,
-                        consumer_role: 0,
-                    }],
-                    ops,
-                    requires_gradient_barrier: false,
-                },
+                schedule: ring_sched,
                 grid_remap: GridRemap::Identity,
                 tile_maps: vec![
                     ViewTileMap { view_id: 0, global_shape: vec![4, 8], mappings: vec![] },
@@ -4187,29 +4174,72 @@ mod tests {
             Err(TiledProgramError::InvalidAttachment { op_idx, .. }) if op_idx == sr_rms_idx
         ));
 
-        // LoopReverse + ChunkRecurrenceBwd + GroupedGemm validation & mixed Loop/LoopReverse rejection.
-        let mut rec_bwd = build_tiled_chunk_recurrence_bwd_program(
-            "rec_bwd_valid",
-            (8, 4, 4),
-            4,
-            ScalarDType::F32,
-            MemorySpace::Smem,
-            32,
-            0.5,
-            true,
-        )
-        .expect("ChunkRecurrenceBwd valid");
-        rec_bwd.tile_maps[0].mappings.push(TileDimMap {
-            axis: 0,
-            source: TileIndexSource::Loop(0),
-            step: 4,
-        });
+        // Normalized mixed Loop/LoopReverse bounds + ownership + alias witnesses, plus
+        // irregular 3D MoE GroupedGemm and composed Recurrence fwd (H_0 + H_chunks) -> bwd.
+        let make_mixed_loop_prog = |grid_step: u64, out_rev_step: u64, global_dim: u64, alias_in: bool| {
+            let mut out_v = TensorView::row_major(1, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, true);
+            if alias_in {
+                out_v.aliased_input = Some(0);
+            }
+            let in_maps = vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: grid_step },
+                TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 4 },
+            ];
+            let mut out_maps = vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: grid_step },
+                TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 8 },
+            ];
+            if out_rev_step > 0 {
+                out_maps.push(TileDimMap { axis: 0, source: TileIndexSource::LoopReverse(0), step: out_rev_step });
+            }
+            TiledProgram {
+                schedule: KernelSchedule::uniform_single_role(
+                    "mixed_fwd_rev_norm",
+                    KernelFamily::Reduction,
+                    LaunchVariant::Main,
+                    [2, 1, 1],
+                    32,
+                    vec![
+                        TensorView::row_major(0, ScalarDType::F32, vec![4], &["n"], MemorySpace::Gmem, false),
+                        out_v,
+                    ],
+                    vec![
+                        ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                        ScheduleOp::Elementwise {
+                            inputs: vec![0],
+                            output: 1,
+                            role: 0,
+                            accurate_subnormal_lift: false,
+                            fast_flush_approx: false,
+                        },
+                        ScheduleOp::LoopEnd { role: 0 },
+                    ],
+                ),
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![
+                    ViewTileMap { view_id: 0, global_shape: vec![global_dim], mappings: in_maps },
+                    ViewTileMap { view_id: 1, global_shape: vec![global_dim], mappings: out_maps },
+                ],
+                op_attachments: BTreeMap::new(),
+            }
+        };
+        // Non-colliding unequal steps (8 fwd + 4 rev, 2 trips -> origins 4, 8; CTA1 -> 12, 16)
+        // must pass with exact `max_origin = 16` (no false tail overhang on global_dim=20).
+        let mixed_ok = validate_tiled_program(&make_mixed_loop_prog(8, 4, 20, false))
+            .expect("non-colliding mixed 8/4 loop steps must pass");
+        assert!(!mixed_ok.views_needing_tail_bounds.contains(&1));
+        // Colliding grid step 4 with net loop step 4 (CTA0 writes 4,8; CTA1 writes 8,12) fails.
         assert!(matches!(
-            validate_tiled_program(&rec_bwd),
-            Err(TiledProgramError::InvalidTileDimMap { view: 0, .. })
+            validate_tiled_program(&make_mixed_loop_prog(4, 4, 20, false)),
+            Err(TiledProgramError::OverlappingOutputTiles { view: 1, grid_axis: GridAxis::X })
+        ));
+        // Constant-offset mismatch on aliased input/output (`Loop*4` vs `Loop*8+LoopRev*4` -> const_off 0 vs 4) fails.
+        assert!(matches!(
+            validate_tiled_program(&make_mixed_loop_prog(8, 4, 20, true)),
+            Err(TiledProgramError::InvalidAlias { output: 1, input: 0, .. })
         ));
 
-        let gmm = build_tiled_grouped_gemm_program(
+        let gmm_reg = build_tiled_grouped_gemm_program(
             "grouped_gemm_valid",
             (3, 32, 32, 32),
             (16, 16, 16),
@@ -4219,7 +4249,52 @@ mod tests {
             GridRemap::SwizzleGroup { group_x: 2 },
             true,
         )
-        .expect("GroupedGemm valid");
-        assert_eq!(gmm.schedule.grid, [2, 2, 3]);
+        .expect("GroupedGemm regular valid");
+        assert_eq!(gmm_reg.schedule.grid, [2, 2, 3]);
+        for tb in [false, true] {
+            let gmm_irr = build_tiled_grouped_gemm_program(
+                "grouped_gemm_irregular",
+                (3, 13, 13, 19),
+                (16, 16, 16),
+                ScalarDType::Bf16,
+                MemorySpace::Smem,
+                64,
+                GridRemap::Identity,
+                tb,
+            )
+            .expect("irregular 3D GroupedGemm must build with expert-local bounds");
+            let rep = validate_tiled_program(&gmm_irr).expect("irregular 3D GroupedGemm validates");
+            assert_eq!(gmm_irr.schedule.grid, [1, 1, 3]);
+            assert!(rep.views_needing_tail_bounds.contains(&0));
+            assert!(rep.views_needing_tail_bounds.contains(&1));
+            assert!(rep.views_needing_tail_bounds.contains(&2));
+        }
+
+        let rec_fwd_tape = build_tiled_chunk_recurrence_fwd_with_options(
+            "rec_fwd_with_h0_and_tape",
+            (8, 4, 4),
+            4,
+            ScalarDType::Bf16,
+            MemorySpace::Smem,
+            32,
+            0.5,
+            true,
+            true,
+            true,
+        )
+        .expect("composed ChunkRecurrence fwd with H_0 and H_chunks tape valid");
+        assert_eq!(rec_fwd_tape.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count(), 3);
+        let rec_bwd = build_tiled_chunk_recurrence_bwd_program(
+            "rec_bwd_valid",
+            (8, 4, 4),
+            4,
+            ScalarDType::Bf16,
+            MemorySpace::Smem,
+            32,
+            0.5,
+            true,
+        )
+        .expect("ChunkRecurrenceBwd valid");
+        assert_eq!(rec_bwd.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count(), 4);
     }
 }

@@ -2592,7 +2592,7 @@ def schedule_lower_tpu_flash_attention_fwd(
     tile_kv: int,
     dtype: str,
     target: str,
-    scale_log2: float,
+    scale: float,
     has_mask: bool = False,
     has_bias: bool = False,
     causal_group_x: int = 0,
@@ -2642,6 +2642,8 @@ def schedule_lower_tpu_chunk_recurrence_fwd(
     target: str,
     scale: float = 1.0,
     gated: bool = True,
+    has_initial_state: bool = False,
+    emit_chunk_states: bool = False,
 ) -> TpuLoweredScheduleDict: ...
 def schedule_lower_tpu_chunk_recurrence_bwd(
     name: str,
