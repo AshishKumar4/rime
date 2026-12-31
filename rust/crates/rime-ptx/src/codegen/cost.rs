@@ -6520,7 +6520,7 @@ fn attention_work_with_grid_waves(
     let eff_cut = if blackwell_not_in_regs { walked * part_ctas } else { cut };
     let not_in_regs_ops = if blackwell_not_in_regs { scores } else { 0.0 };
     let not_in_regs_tmem_bytes = if blackwell_not_in_regs { 8.0 * scores } else { 0.0 };
-    let fma_ex2 = crate::codegen::attention::surface::blackwell_fma_ex2_cols_cfg(
+    let fma_ex2 = crate::codegen::attention::blackwell_fma_ex2_cols_cfg(
         facts.target_sm,
         req.dtype,
         req.accurate,
@@ -7150,7 +7150,7 @@ fn backward_attention_work_with_grid_waves(
         && !req.softcap
         && (bw_keys_first || bw_pair_keys64 || blackwell_pair || walks_keys)
     {
-        crate::codegen::attention::surface::blackwell_fma_ex2_cols_cfg(
+        crate::codegen::attention::blackwell_fma_ex2_cols_cfg(
             target_sm,
             req.dtype,
             req.accurate,

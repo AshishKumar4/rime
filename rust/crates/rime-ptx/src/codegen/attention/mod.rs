@@ -5333,11 +5333,11 @@ pub(crate) fn fwd_causal_l2_band_params(
     if kv_splits > 1 || part_ctas > 1 {
         return None;
     }
-    let target = rime_facts::catalog::target_for_sm(target_sm).ok()?;
-    let l2_bytes = target.l2_bytes?;
+    let l2_bytes = rime_facts::catalog::target_for_sm(target_sm).ok()?.l2_bytes?;
     if l2_bytes <= 0 {
         return None;
     }
+    let sms = NvidiaTargetFacts::for_sm(target_sm).ok()?.multiprocessors.max(1);
     let row_elems = if values_share_keys { head_cols } else { head_cols.saturating_add(value_cols) };
     let row_bytes = u64::from(row_elems).saturating_mul(u64::from(dtype.element_bits())) / 8;
     if row_bytes == 0 {
@@ -5353,11 +5353,11 @@ pub(crate) fn fwd_causal_l2_band_params(
         .max(row_bytes);
     let max_kv_rows = (eff_l2_bytes / row_bytes).clamp(1, u64::from(u32::MAX)) as u32;
     let copies_per_kv = (gqa_ratio / packed_heads.max(1)).max(1);
-    let min_band_ctas = (2 * target.multiprocessors.max(1)).div_ceil(group_x.max(1));
+    let min_band_ctas = (2 * sms).div_ceil(group_x.max(1));
     Some((max_kv_rows, copies_per_kv, min_band_ctas))
 }
 
-pub(crate) use surface::CausalBandPartition;
+pub(crate) use surface::{CausalBandPartition, blackwell_fma_ex2_cols_cfg};
 
 /// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
 /// for forward causal grids with width-derived L2-bounded KV-head banding and SM wave floor.
