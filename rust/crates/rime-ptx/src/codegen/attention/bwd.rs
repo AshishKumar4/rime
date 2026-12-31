@@ -7385,6 +7385,9 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         format!("ld.shared.u32 %r_tmem_dk, [%r_smem32 + {tmem_slot_off}];"),
     ]);
     emit_pair_heads(&mut body, spec, causal_remap, (prod_warp + 1) * 32, adds_dq, true);
+    if pk_sparse_bits {
+        surface::emit_span_bound_pointers(&mut body, spec);
+    }
     emit_tile_count(&mut body, spec, threads_per_block, slots_off);
     body.extend([
         "setp.lt.u32 %p_role, %r_warp, 8;".into(),
@@ -7460,11 +7463,11 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         );
     });
     if pk_sparse_bits {
-        // Sparse-bits Warp 8: materialize span pointers strictly inside Warp 8 (never live in
+        // Sparse-bits Warp 8: materialize key-bit pointers strictly inside Warp 8 (never live in
         // other producer warps or prologue), scan all 4 key-pair bitmask words (`128` keys)
         // intersected with `[span_start, span_end)` & `walk_mask` across `tile_tokens`, skip empty
         // Q-tiles before TMA/MMA/softmax, and publish surviving `(kidx, local_2words)` via `act_full`.
-        surface::emit_span_pointers(&mut body, spec);
+        surface::emit_span_bit_pointers(&mut body, spec);
         let q_iters = tile_tokens.div_ceil(32);
         let q_bits_stage_bytes = tile_tokens * 8;
         body.extend([
