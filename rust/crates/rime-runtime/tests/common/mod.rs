@@ -137,18 +137,24 @@ pub fn load(gpu: &Gpu, kernel: &GeneratedKernel) -> Kernel {
         .unwrap()
 }
 
-/// `kernel` compiled by the ptxas `DEW_PTXAS` names, as a bundle holds it.
+/// `kernel` compiled by the ptxas `DEW_PTXAS` names, as a bundle holds it, carrying verified
+/// producer/consumer PDL roles derived directly from the emitted PTX entry.
 pub fn image(kernel: &GeneratedKernel) -> ImageEntry {
     let target = kernel.module.target_sm;
     let ptxas = PathBuf::from(std::env::var_os("DEW_PTXAS").expect("DEW_PTXAS names a ptxas"));
     let built = assemble_ptx(&kernel.ptx_text, target, &ptxas, &std::env::temp_dir(), &[]).unwrap();
-    ImageEntry::new_with_abi(
+    let pdl_roles = if rime_ptx::codegen::abi::target_supports_pdl(target) {
+        rime_ptx::codegen::abi::ptx_entry_pdl_roles(&kernel.ptx_text, &kernel.symbol)
+    } else {
+        rime_ptx::codegen::abi::PdlRoles::NONE
+    };
+    ImageEntry::new_with_abi_and_pdl(
         built.cubin,
         [0; 32],
         target,
         kernel.symbol.clone(),
         kernel.smem_bytes,
-        false,
+        pdl_roles,
         0,
         0,
         0,

@@ -76,6 +76,9 @@ pub enum Reduction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turns {
     Count(u32),
+    /// At most one turn, entered if the word left by `first` right around it is not zero, with no
+    /// re-test inside the body (`CU_GRAPH_COND_TYPE_IF` one-shot conditional).
+    If(usize),
     /// As many as it takes for a word to be zero, looking before each. That the ranks look at the same word is
     /// known where an all-reduce wrote it: it leaves the same bytes on all of them.
     While {
@@ -299,6 +302,9 @@ fn makes_sense(schedule: &Schedule, inside: &[usize], event: usize) -> bool {
                 && kind_makes_sense(schedule, collective)
         }
         Event::Begin(Turns::Count(_)) => true,
+        Event::Begin(Turns::If(first)) => {
+            first < event && inside[first] == inside[event] && all_reduces(schedule, first)
+        }
         Event::Begin(Turns::While { first, .. }) => {
             first < event && inside[first] == inside[event] && all_reduces(schedule, first)
         }
@@ -563,6 +569,9 @@ fn same_event(schedules: &[Schedule], ranks: &Ranks, state: &State, a: usize, b:
         }
         (Event::Begin(turns_a), Event::Begin(turns_b)) => match (turns_a, turns_b) {
             (Turns::Count(count_a), Turns::Count(count_b)) => count_a == count_b,
+            (Turns::If(first_a), Turns::If(first_b)) => {
+                same_meeting(state, a, first_a + 1, b, first_b + 1)
+            }
             (Turns::While { first: first_a, .. }, Turns::While { first: first_b, .. }) => {
                 same_meeting(state, a, first_a + 1, b, first_b + 1)
             }
@@ -690,6 +699,7 @@ impl Schedule {
                 Event::Begin(Turns::Count(count)) => [0, 4, count.into()],
                 Event::Begin(Turns::While { first, again }) => [first as u64, 5, again as u64],
                 Event::End => [0, 6, 0],
+                Event::Begin(Turns::If(first)) => [first as u64, 9, 0],
             });
         }
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -728,6 +738,7 @@ impl Schedule {
                     again: last.try_into().ok()?,
                 }),
                 6 => Event::End,
+                9 => Event::Begin(Turns::If(first)),
                 kind => {
                     let reduction = match (what >> 8) as u8 {
                         0 => Reduction::Sum,
@@ -762,4 +773,4 @@ impl Schedule {
 }
 
 /// The first word of a schedule's bytes, another for each way of writing them.
-const LAYOUT: u64 = u64::from_le_bytes(*b"rimeranL");
+const LAYOUT: u64 = u64::from_le_bytes(*b"rimeranM");

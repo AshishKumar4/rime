@@ -1695,10 +1695,20 @@ def ranks.same_event
           | ranks.Turns.Count count_a =>
             match turns_b with
             | ranks.Turns.Count count_b => ok (count_a = count_b)
+            | ranks.Turns.If _ => ok false
+            | ranks.Turns.While _ _ => ok false
+          | ranks.Turns.If first_a =>
+            match turns_b with
+            | ranks.Turns.Count _ => ok false
+            | ranks.Turns.If first_b =>
+              let i1 ← first_a + 1#usize
+              let i2 ← first_b + 1#usize
+              ranks.same_meeting state a i1 b i2
             | ranks.Turns.While _ _ => ok false
           | ranks.Turns.While first_a _ =>
             match turns_b with
             | ranks.Turns.Count _ => ok false
+            | ranks.Turns.If _ => ok false
             | ranks.Turns.While first_b _ =>
               let i1 ← first_a + 1#usize
               let i2 ← first_b + 1#usize
@@ -1725,9 +1735,11 @@ def ranks.same_event
             | ranks.Event.Begin t1 =>
               match t with
               | ranks.Turns.Count _ => ok true
+              | ranks.Turns.If _ => ok true
               | ranks.Turns.While _ again_a =>
                 match t1 with
                 | ranks.Turns.Count _ => ok true
+                | ranks.Turns.If _ => ok true
                 | ranks.Turns.While _ again_b =>
                   let i3 ← again_a + 1#usize
                   let i4 ← again_b + 1#usize
@@ -2526,6 +2538,15 @@ def ranks.makes_sense
   | ranks.Event.Begin t =>
     match t with
     | ranks.Turns.Count _ => ok true
+    | ranks.Turns.If first =>
+      if first < event
+      then
+        let i ← Slice.index_usize inside first
+        let i1 ← Slice.index_usize inside event
+        if i = i1
+        then ranks.all_reduces schedule first
+        else ok false
+      else ok false
     | ranks.Turns.While first _ =>
       if first < event
       then
@@ -2549,6 +2570,7 @@ def ranks.makes_sense
       | ranks.Event.Begin t =>
         match t with
         | ranks.Turns.Count _ => ok true
+        | ranks.Turns.If _ => ok true
         | ranks.Turns.While _ again =>
           if again < event
           then

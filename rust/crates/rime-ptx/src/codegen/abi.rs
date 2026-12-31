@@ -26,6 +26,149 @@ pub const CUDA_MAX_GRID_Z: u32 = 65_535;
 const ABI_MAGIC: &[u8; 4] = b"RABI";
 const ABI_VERSION: u8 = 5;
 
+/// Verified Programmatic Dependent Launch (PDL) roles for one CUDA kernel entry point.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct PdlRoles {
+    /// Entry executes `griddepcontrol.launch_dependents` (may release dependent kernels early).
+    pub producer: bool,
+    /// Entry executes `griddepcontrol.wait` (safely defers reads until predecessor signals).
+    pub consumer: bool,
+}
+
+impl PdlRoles {
+    pub const NONE: Self = Self { producer: false, consumer: false };
+    pub const BOTH: Self = Self { producer: true, consumer: true };
+
+    #[inline]
+    pub const fn any(self) -> bool {
+        self.producer || self.consumer
+    }
+
+    #[inline]
+    pub const fn to_bits(self) -> u8 {
+        (self.producer as u8) | ((self.consumer as u8) << 1)
+    }
+
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !0x03 != 0 {
+            None
+        } else {
+            Some(Self {
+                producer: (bits & 0x01) != 0,
+                consumer: (bits & 0x02) != 0,
+            })
+        }
+    }
+}
+
+/// Whether `target` supports Hopper/Blackwell Programmatic Dependent Launch (`griddepcontrol`, sm_90+).
+#[inline]
+pub const fn target_supports_pdl(target: TargetSm) -> bool {
+    matches!(target.compute_capability(), Some((major, _)) if major >= 9)
+}
+
+/// Extracts [`PdlRoles`] strictly within the balanced `{ ... }` body of `.entry <symbol>` using
+/// proper PTX tokenization (skipping `//` line comments, `/* ... */` block comments, and `"..."`
+/// string literals both before and inside the entry, matching exact standalone
+/// `griddepcontrol.launch_dependents` / `griddepcontrol.wait` instruction tokens).
+pub fn ptx_entry_pdl_roles(ptx: &str, symbol: &str) -> PdlRoles {
+    let bytes = ptx.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
+    let next_token = |idx: &mut usize| -> Option<&str> {
+        while *idx < len {
+            let b = bytes[*idx];
+            if b.is_ascii_whitespace() {
+                *idx += 1;
+                continue;
+            }
+            if b == b'/' && *idx + 1 < len && bytes[*idx + 1] == b'/' {
+                *idx += 2;
+                while *idx < len && bytes[*idx] != b'\n' {
+                    *idx += 1;
+                }
+                continue;
+            }
+            if b == b'/' && *idx + 1 < len && bytes[*idx + 1] == b'*' {
+                *idx += 2;
+                while *idx + 1 < len && !(bytes[*idx] == b'*' && bytes[*idx + 1] == b'/') {
+                    *idx += 1;
+                }
+                *idx = (*idx + 2).min(len);
+                continue;
+            }
+            if b == b'"' {
+                *idx += 1;
+                while *idx < len {
+                    if bytes[*idx] == b'\\' && *idx + 1 < len {
+                        *idx += 2;
+                    } else if bytes[*idx] == b'"' {
+                        *idx += 1;
+                        break;
+                    } else {
+                        *idx += 1;
+                    }
+                }
+                continue;
+            }
+            let start = *idx;
+            if is_ident(b) {
+                while *idx < len && is_ident(bytes[*idx]) {
+                    *idx += 1;
+                }
+            } else {
+                *idx += 1;
+            }
+            return Some(&ptx[start..*idx]);
+        }
+        None
+    };
+
+    while let Some(tok) = next_token(&mut i) {
+        if tok != ".entry" {
+            continue;
+        }
+        let Some(name) = next_token(&mut i) else {
+            break;
+        };
+        if name != symbol {
+            continue;
+        }
+        let mut found_body = false;
+        while let Some(t) = next_token(&mut i) {
+            if t == "{" {
+                found_body = true;
+                break;
+            }
+            if t == ";" {
+                break;
+            }
+        }
+        if !found_body {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut roles = PdlRoles::NONE;
+        while depth > 0 {
+            let Some(t) = next_token(&mut i) else {
+                break;
+            };
+            match t {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                "griddepcontrol.launch_dependents" => roles.producer = true,
+                "griddepcontrol.wait" => roles.consumer = true,
+                _ => {}
+            }
+        }
+        return roles;
+    }
+    PdlRoles::NONE
+}
+
 /// Canonical length-delimited BLAKE3 fingerprint of emitted PTX source text, matching
 /// `rime_canon::framing::blake3_domain(b"dew.ptx.source.v1", ptx_text.as_bytes())`.
 pub fn compute_ptx_blake3(ptx_text: &str) -> [u8; 32] {
@@ -2828,5 +2971,36 @@ mod tests {
             bad_abi.zeroed_ret_indices = bad_z;
             assert!(bad_abi.validate_self().is_err());
         }
+    }
+
+    #[test]
+    fn ptx_entry_pdl_roles_ignores_comments_strings_and_siblings() {
+        let ptx = r#"
+            // .entry target() { griddepcontrol.wait; griddepcontrol.launch_dependents; }
+            /* .entry target() { griddepcontrol.wait; } */
+            .visible .entry sibling() {
+                griddepcontrol.wait;
+                griddepcontrol.launch_dependents;
+                ret;
+            }
+            .visible .entry target(.param .u64 p0) {
+                /* griddepcontrol.wait; */
+                // griddepcontrol.launch_dependents;
+                .pragma "griddepcontrol.wait";
+                griddepcontrol.launch_dependents;
+                ret;
+            }
+        "#;
+        assert_eq!(
+            ptx_entry_pdl_roles(ptx, "target"),
+            PdlRoles { producer: true, consumer: false }
+        );
+        assert_eq!(ptx_entry_pdl_roles(ptx, "sibling"), PdlRoles::BOTH);
+        assert_eq!(ptx_entry_pdl_roles(ptx, "missing"), PdlRoles::NONE);
+        assert_eq!(PdlRoles::from_bits(0), Some(PdlRoles::NONE));
+        assert_eq!(PdlRoles::from_bits(1), Some(PdlRoles { producer: true, consumer: false }));
+        assert_eq!(PdlRoles::from_bits(2), Some(PdlRoles { producer: false, consumer: true }));
+        assert_eq!(PdlRoles::from_bits(3), Some(PdlRoles::BOTH));
+        assert_eq!(PdlRoles::from_bits(4), None);
     }
 }

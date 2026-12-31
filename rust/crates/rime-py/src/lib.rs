@@ -379,7 +379,7 @@ fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py
 /// multiple exported kernels or recipes sharing one CUBIN deduplicate cleanly without collision).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0, abi_spec=None))]
+#[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0, abi_spec=None, pdl_producer=None, pdl_consumer=None))]
 fn install_verified_image(
     cubin: &[u8],
     recipe_key_hex: &str,
@@ -391,15 +391,36 @@ fn install_verified_image(
     uses_pdl: bool,
     required_features: u32,
     abi_spec: Option<&[u8]>,
+    pdl_producer: Option<bool>,
+    pdl_consumer: Option<bool>,
 ) -> PyResult<String> {
     let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
-    let entry = ImageEntry::new_with_abi(
+    let pdl_roles = match (pdl_producer, pdl_consumer) {
+        (None, None) => {
+            if uses_pdl {
+                rime_ptx::codegen::abi::PdlRoles::BOTH
+            } else {
+                rime_ptx::codegen::abi::PdlRoles::NONE
+            }
+        }
+        (p, c) => {
+            let roles = rime_ptx::codegen::abi::PdlRoles {
+                producer: p.unwrap_or(false),
+                consumer: c.unwrap_or(false),
+            };
+            if uses_pdl && !roles.any() {
+                return Err(val_err("uses_pdl=True requires pdl_producer or pdl_consumer"));
+            }
+            roles
+        }
+    };
+    let entry = ImageEntry::new_with_abi_and_pdl(
         cubin.to_vec(),
         parse_hash32(recipe_key_hex)?,
         sm,
         entry_symbol,
         smem_bytes,
-        uses_pdl,
+        pdl_roles,
         required_features,
         reg_count,
         frame_bytes,
@@ -523,6 +544,8 @@ fn launch_record_to_py_dict<'py>(
     ed.set_item("reg_count", record.reg_count)?;
     ed.set_item("frame_bytes", record.frame_bytes)?;
     ed.set_item("uses_pdl", record.uses_pdl)?;
+    ed.set_item("pdl_producer", record.pdl_roles.producer)?;
+    ed.set_item("pdl_consumer", record.pdl_roles.consumer)?;
     ed.set_item("required_features", record.required_features)?;
     ed.set_item("abi_spec", PyBytes::new(py, &record.abi_spec))?;
     if !record.abi_spec.is_empty() {

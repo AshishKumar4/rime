@@ -7,7 +7,22 @@ use crate::cluster::Session;
 
 use crate::Error;
 use crate::number::Element;
-use crate::program::Binary;
+use crate::program::{Binary, Shape};
+
+/// Typed direct peer-to-peer collective lowering route, shared as a single source of truth
+/// between Stage 6 placement (`rime-pjrt/src/{compile,placement}.rs`) and CUDA runtime launch
+/// (`rime-pjrt-cuda/src/device.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerRoute {
+    AllGather,
+    AllToAll,
+    Permute,
+    /// 1-word scalar `S32`/`U32` `AllReduce(Maximum)` lowered to `rime_word_maximum`.
+    WordMaximum(Element),
+    /// Pull-based tensor `AllReduce` (`scatter == false`) or `ReduceScatter` (`scatter == true`)
+    /// lowered to `rime_peer_reduce`.
+    Reduce { by: Binary, scatter: bool },
+}
 
 /// Tensors that devices give each other.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +53,24 @@ pub enum Kind {
 }
 
 impl Exchange {
+    /// Classifies how a direct peer collective lowers on device, sharing the exact scalar
+    /// `WordMaximum` vs tensor `Reduce` distinction across placement and runtime launch.
+    pub fn peer_route(&self, shapes: &[Shape]) -> Option<PeerRoute> {
+        match self.kind {
+            Kind::AllGather { .. } => Some(PeerRoute::AllGather),
+            Kind::AllToAll { .. } => Some(PeerRoute::AllToAll),
+            Kind::Permute(_) => Some(PeerRoute::Permute),
+            Kind::AllReduce(Binary::Maximum)
+                if matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32)) =>
+            {
+                Some(PeerRoute::WordMaximum(shapes[0].element))
+            }
+            Kind::AllReduce(by) => Some(PeerRoute::Reduce { by, scatter: false }),
+            Kind::ReduceScatter { by, .. } => Some(PeerRoute::Reduce { by, scatter: true }),
+            Kind::RaggedAllToAll => None,
+        }
+    }
+
     /// No bytes move and no result changes hands in a one-rank group.
     /// A permutation may still fill zeros, and a scatter can reorder rows.
     pub(crate) fn identity(&self) -> bool {

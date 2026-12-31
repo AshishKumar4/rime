@@ -273,6 +273,122 @@ pub(crate) struct Piece {
     pub(crate) received: usize,
 }
 
+/// Supported element types for direct NVLink pull-reduction (`rime_peer_reduce`).
+/// Single source of truth for both schedule agreement element tags and kernel `mode` bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum PeerReduceDType {
+    F32 = 0,
+    Bf16 = 1,
+    F16 = 2,
+    S32 = 3,
+    U32 = 4,
+}
+
+impl PeerReduceDType {
+    pub(crate) fn from_buffer_dtype(dtype: BufferDType) -> Option<Self> {
+        match dtype {
+            BufferDType::F32 => Some(Self::F32),
+            BufferDType::Bf16 => Some(Self::Bf16),
+            BufferDType::F16 => Some(Self::F16),
+            BufferDType::S32 => Some(Self::S32),
+            BufferDType::U32 => Some(Self::U32),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) const fn buffer_dtype(self) -> BufferDType {
+        match self {
+            Self::F32 => BufferDType::F32,
+            Self::Bf16 => BufferDType::Bf16,
+            Self::F16 => BufferDType::F16,
+            Self::S32 => BufferDType::S32,
+            Self::U32 => BufferDType::U32,
+        }
+    }
+}
+
+/// Supported reduction operators for direct NVLink pull-reduction (`rime_peer_reduce`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum PeerReduceOp {
+    Sum = 0,
+    Max = 1,
+    Min = 2,
+}
+
+impl PeerReduceOp {
+    pub(crate) const fn from_reduction(red: rime_graph::Reduction) -> Option<Self> {
+        match red {
+            rime_graph::Reduction::Sum => Some(Self::Sum),
+            rime_graph::Reduction::Max => Some(Self::Max),
+            rime_graph::Reduction::Min => Some(Self::Min),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) const fn reduction(self) -> rime_graph::Reduction {
+        match self {
+            Self::Sum => rime_graph::Reduction::Sum,
+            Self::Max => rime_graph::Reduction::Max,
+            Self::Min => rime_graph::Reduction::Min,
+        }
+    }
+}
+
+/// Validated typed descriptor for one `rime_peer_reduce` piece, owning its schedule agreement
+/// representation and `ragged.ptx` kernel `mode` bitfield from one source of truth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerReduceDesc {
+    pub(crate) op: PeerReduceOp,
+    pub(crate) scatter: bool,
+    pub(crate) dtype: PeerReduceDType,
+}
+
+impl PeerReduceDesc {
+    pub(crate) fn parse_kind(kind: Kind) -> Result<(PeerReduceOp, bool), RuntimeError> {
+        let (red, scatter) = match kind {
+            Kind::AllReduce(r) => (r, false),
+            Kind::ReduceScatter(r) => (r, true),
+            _ => return Err(RuntimeError::Collective(format!("peer_reduce does not support {kind:?}"))),
+        };
+        let op = PeerReduceOp::from_reduction(red)
+            .ok_or_else(|| RuntimeError::Collective(format!("peer_reduce does not support {kind:?}")))?;
+        Ok((op, scatter))
+    }
+
+    pub(crate) fn new(op: PeerReduceOp, scatter: bool, dtype: BufferDType) -> Result<Self, RuntimeError> {
+        let dtype = PeerReduceDType::from_buffer_dtype(dtype)
+            .ok_or_else(|| RuntimeError::Collective(format!("peer_reduce does not support dtype {dtype:?}")))?;
+        Ok(Self { op, scatter, dtype })
+    }
+
+    pub(crate) const fn kind(self) -> Kind {
+        let red = self.op.reduction();
+        if self.scatter { Kind::ReduceScatter(red) } else { Kind::AllReduce(red) }
+    }
+
+    pub(crate) const fn schedule_element(self) -> u32 {
+        u32::MAX - 16 - self.dtype.code()
+    }
+
+    pub(crate) const fn kernel_mode(self) -> u32 {
+        (self.op.code() << 3) | self.dtype.code()
+    }
+
+    pub(crate) const fn element_bytes(self) -> u64 {
+        self.dtype.buffer_dtype().element_bytes()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
     /// Each rank writes one equally sized interval of every result.
@@ -282,8 +398,7 @@ pub(crate) enum Route {
     /// Direct NVLink pull-reduce (`AllReduce` or `ReduceScatter`) reading peers' published source
     /// buffers (`piece.received`) and writing `count` reduced elements into local `output`.
     Reduce {
-        kind: Kind,
-        dtype: BufferDType,
+        desc: PeerReduceDesc,
         count: u64,
         slice_offset: u64,
         output: usize,
@@ -316,17 +431,7 @@ impl Route {
             // even when a group uses both mechanisms on the same stream.
             Self::Uniform { kind, bytes } => (kind, bytes, u32::MAX),
             Self::Permute { bytes, .. } => (Kind::Permute(0), bytes, u32::MAX - 2),
-            Self::Reduce { kind, dtype, count, .. } => {
-                let dtype_tag = match dtype {
-                    BufferDType::F32 => 0u32,
-                    BufferDType::Bf16 => 1,
-                    BufferDType::F16 => 2,
-                    BufferDType::S32 => 3,
-                    BufferDType::U32 => 4,
-                    _ => 7,
-                };
-                (kind, count, u32::MAX - 16 - dtype_tag)
-            }
+            Self::Reduce { desc, count, .. } => (desc.kind(), count, desc.schedule_element()),
             Self::Maximum { signed, .. } => (Kind::AllReduce(rime_graph::Reduction::Max), 1, u32::MAX - u32::from(signed)),
         }
     }
@@ -943,14 +1048,7 @@ impl Step {
         kind: Kind,
         pairs: impl IntoIterator<Item = (Value, Value)>,
     ) -> Result<(), RuntimeError> {
-        let supported_kind = matches!(
-            kind,
-            Kind::AllReduce(rime_graph::Reduction::Sum | rime_graph::Reduction::Max | rime_graph::Reduction::Min)
-                | Kind::ReduceScatter(rime_graph::Reduction::Sum | rime_graph::Reduction::Max | rime_graph::Reduction::Min)
-        );
-        if !supported_kind {
-            return Err(RuntimeError::Collective(format!("peer_reduce does not support {kind:?}")));
-        }
+        let (op, scatter) = PeerReduceDesc::parse_kind(kind)?;
         let ranks = among.ranks().len() as u64;
         let own = among.own() as u64;
         let raw_pairs: Vec<(Value, Value)> = pairs.into_iter().collect();
@@ -962,25 +1060,20 @@ impl Step {
             let (contracts, slots) = self.operands(&[from_v, to_v])?;
             let (from, to) = (slots[0], slots[1]);
             let dtype = contracts[0].dtype;
-            if !matches!(
-                dtype,
-                BufferDType::F32 | BufferDType::Bf16 | BufferDType::F16 | BufferDType::S32 | BufferDType::U32
-            ) {
-                return Err(RuntimeError::Collective(format!("peer_reduce does not support dtype {dtype:?}")));
-            }
+            let desc = PeerReduceDesc::new(op, scatter, dtype)?;
             let (_, count) = elements(kind, ranks, contracts[0], contracts[1])?;
             self.require_alignment(from, dtype)?;
             self.require_alignment(to, dtype)?;
             let out_bytes = count
-                .checked_mul(dtype.element_bytes())
+                .checked_mul(desc.element_bytes())
                 .ok_or_else(|| RuntimeError::Collective("peer_reduce output byte overflow".into()))?;
-            let slice_offset = if matches!(kind, Kind::ReduceScatter(_)) {
+            let slice_offset = if desc.scatter {
                 own.checked_mul(out_bytes)
                     .ok_or_else(|| RuntimeError::Collective("peer_reduce slice offset overflow".into()))?
             } else {
                 0
             };
-            resolved.push((from, to, dtype, count, slice_offset));
+            resolved.push((from, to, desc, count, slice_offset));
         }
         // Check that logical outputs never alias each other; inputs overlapping any output or
         // needing fixed peer addresses are staged into fresh workspace before the rendezvous so
@@ -991,7 +1084,7 @@ impl Step {
             resolved.iter().map(|&(_, to, ..)| Slot::range(&self.slots, to)).collect();
         let mut pieces = Vec::with_capacity(resolved.len());
         let mut access_pairs = Vec::with_capacity(resolved.len());
-        for (from, to, dtype, count, slice_offset) in resolved {
+        for (from, to, desc, count, slice_offset) in resolved {
             let (fr, (fa, fb)) = Slot::range(&self.slots, from);
             let overlaps_out = out_ranges
                 .iter()
@@ -1006,7 +1099,7 @@ impl Step {
             access_pairs.push((published, to));
             pieces.push(Piece {
                 operand: published,
-                route: Route::Reduce { kind, dtype, count, slice_offset, output: to },
+                route: Route::Reduce { desc, count, slice_offset, output: to },
                 received: published,
             });
         }

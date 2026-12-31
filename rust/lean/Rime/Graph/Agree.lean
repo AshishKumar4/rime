@@ -1478,15 +1478,36 @@ theorem Met.meetings_of (hR : Ready S rk) (hM : Met S rk st) (hall : ∀ r < S.l
       cases u with
       | Count n =>
         generalize S[q]!.events.val[e'] = w' at h7 ⊢
-        rcases w' with c' | (k | ⟨f, g⟩) | _
+        rcases w' with c' | (k | f | ⟨f, g⟩) | _
         · cases Option.some.inj h7
         · injection Option.some.inj h7 with h8 h9
           exact ⟨_, rfl, h8⟩
         · cases Option.some.inj h7
         · cases Option.some.inj h7
+        · cases Option.some.inj h7
+      | If f =>
+        generalize hw : S[q]!.events.val[e'] = w' at h6 h7 ⊢
+        rcases w' with c' | (k | f' | ⟨f', g'⟩) | _
+        · cases Option.some.inj h7
+        · cases Option.some.inj h7
+        · injection Option.some.inj h7 with h8 h9
+          have hbr := (hR.through r hr).sense e h1
+          have hbq := (hR.through q hq).sense e' h2
+          unfold Sense at hbr hbq
+          rw [h4] at hbr
+          rw [h6] at hbq
+          have h28 := hbr.1
+          have h29 := hbq.1
+          refine ⟨_, rfl, ?_⟩
+          show meetingOf S st r f.val = meetingOf S st q f'.val
+          rw [hnum (by omega), hnum (by omega)]
+          exact h8
+        · cases Option.some.inj h7
+        · cases Option.some.inj h7
       | While f g =>
         generalize hw : S[q]!.events.val[e'] = w' at h6 h7 ⊢
-        rcases w' with c' | (k | ⟨f', g'⟩) | _
+        rcases w' with c' | (k | f' | ⟨f', g'⟩) | _
+        · cases Option.some.inj h7
         · cases Option.some.inj h7
         · cases Option.some.inj h7
         swap
@@ -1519,7 +1540,8 @@ theorem Met.meetings_of (hR : Ready S rk) (hM : Met S rk st) (hall : ∀ r < S.l
         unfold sigOf at h19
         rw [h13, h21] at h19
         generalize S[q]!.events.val[y] = w2 at h19 h21
-        rcases w2 with c' | (k | ⟨f2, g2⟩) | _
+        rcases w2 with c' | (k | f2 | ⟨f2, g2⟩) | _
+        · cases Option.some.inj h19
         · cases Option.some.inj h19
         · cases Option.some.inj h19
         · cases Option.some.inj h19
