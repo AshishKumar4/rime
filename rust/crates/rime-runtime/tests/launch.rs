@@ -1559,6 +1559,46 @@ fn local_ragged_sends_write_directly_into_relocating_arguments() {
         Err(RuntimeError::Buffers(_))
     ));
 
+    // Large indexed send (`2` updates over `128 KiB`) stripes across `grid.y > 1` CTAs per update
+    // (derived from SM count, 16 KiB per stripe) instead of launching only 2 blocks.
+    let big_row_bytes = 64u64;
+    let big_rows = 2048u64; // 128 KiB -> 8 stripes per update
+    let mut big_step = Step::new();
+    let b_rows = big_step.argument(BufferDType::U8, &[big_rows * big_row_bytes]).unwrap();
+    let b_starts = big_step.argument(BufferDType::S32, &[2]).unwrap();
+    let b_sizes = big_step.argument(BufferDType::S32, &[2]).unwrap();
+    let b_lands = big_step.argument(BufferDType::S32, &[2]).unwrap();
+    let b_dst = big_step.argument(BufferDType::U8, &[big_rows * big_row_bytes]).unwrap();
+    big_step
+        .land_rows(
+            1,
+            rime_runtime::Ragged {
+                operand: b_rows,
+                output: b_dst,
+                offsets: [b_starts, b_sizes, b_lands],
+                indices: [index; 3],
+                result: b_dst,
+                row_bytes: big_row_bytes,
+            },
+        )
+        .unwrap();
+    let mut big_graph = gpu.compile(&mut stream, big_step).unwrap();
+    let b_rows_buf = gpu.zeros(&mut stream, BufferDType::U8, &[big_rows * big_row_bytes]).unwrap();
+    let b_idx_buf = gpu.zeros(&mut stream, BufferDType::S32, &[2]).unwrap();
+    let b_dst_buf = gpu.zeros(&mut stream, BufferDType::U8, &[big_rows * big_row_bytes]).unwrap();
+    driver.seen.clear();
+    stream
+        .replay_with(&mut big_graph, &[&b_rows_buf, &b_idx_buf, &b_idx_buf, &b_idx_buf, &b_dst_buf], None)
+        .unwrap();
+    let big_launches = driver.launches();
+    assert_eq!(big_launches.len(), 1);
+    assert_eq!(
+        big_launches[0].grid, [2, 8, 1],
+        "128 KiB 2-update indexed ragged send must stripe across 8 CTAs/update along grid.y"
+    );
+    stream.synchronize().unwrap();
+    drop((big_graph, b_rows_buf, b_idx_buf, b_dst_buf));
+
     // Separate `output` seed and `result` destination: zero workspace staging, 1 seed copy,
     // direct launch into `dst_b`, zero post-copy.
     let mut seeded = Step::new();

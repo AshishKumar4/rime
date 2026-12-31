@@ -3190,11 +3190,23 @@ struct PeerKernels {
     send: Arc<EntryPoint>,
     barrier: Arc<EntryPoint>,
     maximum: Arc<EntryPoint>,
+    sms: u32,
 }
 
 impl PeerKernels {
-    /// One block per indexed update. A uniform transfer stripes each
-    /// peer's interval over all the blocks along X, one vector per lane.
+    /// Stripes `rime_ragged` CTAs across `target_ctas` (4 resident 256-thread CTAs per SM) so
+    /// every stripe executes at least one full 4x-unrolled 16B pass (`16 KiB`) while saturating
+    /// NVLink bandwidth instead of launching 1 CTA per update or thousands of 1-iteration blocks.
+    fn stripes(max_bytes: u64, groups: u32, sms: u32, cap: u32) -> u32 {
+        const BYTES_PER_STRIPE: u64 = 4 * 16 * (RAGGED_THREADS as u64);
+        let work = (max_bytes / BYTES_PER_STRIPE).max(1);
+        let target_ctas = sms.saturating_mul(4).max(1);
+        let budget = u64::from((target_ctas / groups.max(1)).max(1));
+        work.min(budget).min(u64::from(cap)) as u32
+    }
+
+    /// One or more `grid.y` stripes per indexed update; uniform transfers stripe across `grid.x`
+    /// with one row per destination, avoiding intermediate copies and excess system fences.
     fn send(
         &self,
         layout: &Layout,
@@ -3207,12 +3219,13 @@ impl PeerKernels {
         let (kinds, per_peer, row_bytes, rows, grid, source_stride) = match piece.route {
             Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows, source_stride } => {
                 slots.extend(offsets);
-                (kinds, per_peer, row_bytes, rows, [updates, 1, 1], source_stride)
+                let max_bytes = row_bytes.saturating_mul(rows[0].min(rows[1]));
+                let stripes = Self::stripes(max_bytes, updates, self.sms, 65_535);
+                (kinds, per_peer, row_bytes, rows, [updates, stripes, 1], source_stride)
             }
             Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1], 0),
             Route::Uniform { kind, bytes } => {
-                let blocks = bytes.div_ceil(16 * u64::from(RAGGED_THREADS));
-                let blocks = blocks.min(i32::MAX as u64) as u32;
+                let blocks = Self::stripes(bytes, ranks, self.sms, i32::MAX as u32);
                 let source = if kind == rime_graph::Kind::AllGather { 1 } else { u64::from(ranks) };
                 (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1], 0)
             }
@@ -3322,6 +3335,7 @@ impl PeerTables {
             send: function("rime_ragged")?,
             barrier: function("rime_ragged_barrier")?,
             maximum: function("rime_word_maximum")?,
+            sms: context.multiprocessor_count()?.max(1),
         };
         let memory = if words > 0 {
             let tensor = gpu.uninitialized(stream, BufferDType::U64, &[words as u64])?;
