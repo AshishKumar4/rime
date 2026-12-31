@@ -4209,7 +4209,7 @@ fn plan_chunk_bwd_wy_key_internal(
         spec,
         plan,
         facts,
-        (product_columns(plan.family, req.dtype, c.max(stripe)), 1, smem_bytes, plan.tmem_columns, threads, false),
+        (product_columns(plan.family, req.dtype, c.max(stripe)), plan.stages, smem_bytes, plan.tmem_columns, threads, false),
         (kernel_name, params, formal_abi),
     )?;
     Ok((planned, layout))
@@ -4465,19 +4465,21 @@ impl StatePairs {
     }
 
     /// The warp responsible for the chunk's first row takes the state
-    /// contribution once. All later rows accumulate into the same quads.
-    fn finish(&self, body: &mut Vec<String>) {
+    /// contribution once. All later rows accumulate into the same quads,
+    /// using `scratch_reg` (`dk * 4` bytes of retired SMEM, e.g. `%r_sb_addr`)
+    /// so hoisted `V_new` at `%r_sa_addr` is never overwritten.
+    fn finish(&self, body: &mut Vec<String>, scratch_reg: &str) {
         self.start(body);
         body.push("setp.eq.u32 %p_in, %r_vi, 0;".into());
         for g in 0..self.groups() {
             let sum = format!("%f_state{g}");
             super::lanes::emit_lane_sum(body, &sum, "%f_tmp", self.lanes);
             body.push(format!("add.u32 %r_lr, %r_d, {};", g * self.rows));
-            body.push("mad.lo.u32 %r_saddr, %r_lr, 4, %r_sa_addr;".into());
+            body.push(format!("mad.lo.u32 %r_saddr, %r_lr, 4, {scratch_reg};"));
             body.push(format!("@%p_in st.shared.f32 [%r_saddr], {sum};"));
         }
         body.push("bar.sync 0;".into());
-        body.push("mad.lo.u32 %r_saddr, %r_tid, 16, %r_sa_addr;".into());
+        body.push(format!("mad.lo.u32 %r_saddr, %r_tid, 16, {scratch_reg};"));
         for base in (0..self.keys).step_by(KEYS_PER_WARP as usize) {
             let end = end_gradients(base);
             let quads = (self.keys - base).min(KEYS_PER_WARP) / 4;
@@ -5169,24 +5171,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     let tape_bytes = tape.element_bytes();
     body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", state_head_bytes(width, dv, tape_bytes)));
 
-    // Each stripe consumes the same score gradient. The first forms and packs it; the others
-    // restart just the key-indexed accumulators and advance their global pointers by one stripe.
-    if striped {
-        body.push("mov.u32 %r_stripe, 0;".into());
-        if matches!(req.decay, DecayKind::PerHead) {
-            body.push("mov.f32 %f_head_sum, 0f00000000;".into());
-        }
-        body.push("L_KEY_STRIPE:".into());
-        body.push("setp.eq.u32 %p_first_stripe, %r_stripe, 0;".into());
-    }
-    // The stages' addresses, which the queries and keys take after the products where they have tiles of their own.
-    body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {sa_off};"));
-    body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {sb_off};"));
     let threads = plan.threads_per_block;
-    // Before the exponents arrive their tile can hold dH. Otherwise,
-    // without a running dK sum, dK's first product can consume dH from
-    // the space it will write. Later products must keep their keys
-    // elsewhere, since the first store can overwrite any row of dK.
     let single = vq == dv;
     let swizzled_f32 = true;
     let wy_tile = StatePairs::wy_adjoint_tile(family, req, dk, vq, striped);
@@ -5209,6 +5194,71 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             body.push(format!("add.u64 {ptr}, {ptr}, %rd_col_off;"));
         }
     };
+    // Single-value-block striped prefetching launches hold `dO` (and `V_new` when neither `dW`
+    // scratch reuse nor KDA BF16 `vq < 128` off-diagonal TC needs `sa_off`) invariant across
+    // stripes in `do_off`/`sa_off`, and double-buffer `(Q, K)` across stripes when `plan.stages == 2`.
+    let kda_offdiag_eligible = req.dtype == MmaDType::Bf16
+        && req.decay == DecayKind::PerKeyDim
+        && dk == CHUNK
+        && plan.threads_per_block == 128
+        && !matches!(spec.readout, ChunkReadout::Apart { .. })
+        && (family != NvidiaIsaFamily::HopperWgmmaTma || core_matrix);
+    let hoist_do = striped && prefetch && single;
+    let hoist_v = hoist_do && !req.delta_rule && !(kda_offdiag_eligible && vq < 128);
+    let qk_ring = hoist_do && plan.stages == 2;
+    let async_v = prefetch && !hoist_v && !qk_ring;
+    let qk_stride = layout.total_bytes.saturating_sub(layout.q_off);
+
+    let copy_qk = |body: &mut Vec<String>, stage_reg: Option<&str>, advance: u64, (q_tag, k_tag): (&str, &str)| {
+        head(body, hk, "%r_hk", width, eb, &["q", "k"]);
+        if advance > 0 {
+            body.push(format!("add.u64 %rd_q_c, %rd_q_c, {advance};"));
+            body.push(format!("add.u64 %rd_k_c, %rd_k_c, {advance};"));
+        }
+        for (src, dst, at, tag) in [("%rd_q_c", "%r_sa_addr", layout.q_off, q_tag),
+                                    ("%rd_k_c", "%r_sb_addr", layout.k_off, k_tag)] {
+            if let Some(sreg) = stage_reg {
+                body.push(format!("mad.lo.u32 {dst}, {sreg}, {qk_stride}, {at};"));
+                body.push(format!("add.u32 {dst}, %r_smem_base, {dst};"));
+            } else {
+                body.push(format!("add.u32 {dst}, %r_smem_base, {at};"));
+            }
+            emit_copy_rows(body, src, dst, c, dk * eb, dk * eb, token_stride(hk, width) * u64::from(eb), core_matrix,
+                           Tail::Zeros("%r_valid"), threads, tag);
+        }
+        emit_cp_async_commit(body);
+    };
+
+    // Each stripe consumes the same score gradient. The first forms and packs it; the others
+    // restart just the key-indexed accumulators and advance their global pointers by one stripe.
+    if striped {
+        body.push("mov.u32 %r_stripe, 0;".into());
+        if matches!(req.decay, DecayKind::PerHead) {
+            body.push("mov.f32 %f_head_sum, 0f00000000;".into());
+        }
+    }
+    if hoist_do {
+        body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
+        emit_copy_rows(&mut body, "%rd_do_c", "%r_do_addr", c, vq * eb, vq * eb, token_stride(hv, dv) * u64::from(eb),
+                       core_matrix, Tail::Zeros("%r_valid"), threads, "DOP");
+        if hoist_v {
+            body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {sa_off};"));
+            emit_copy_rows(&mut body, "%rd_vn_c", "%r_sa_addr", c, vq * eb, vq * eb, token_stride(hv, dv) * u64::from(eb),
+                           core_matrix, Tail::Zeros("%r_valid"), threads, "VNP");
+        }
+        emit_cp_async_commit(&mut body);
+    }
+    if qk_ring {
+        body.push("mov.u32 %r_qpar, 0;".into());
+        copy_qk(&mut body, None, 0, ("QP0", "KP0"));
+    }
+    if striped {
+        body.push("L_KEY_STRIPE:".into());
+        body.push("setp.eq.u32 %p_first_stripe, %r_stripe, 0;".into());
+    }
+    // The stages' addresses, which the queries and keys take after the products where they have tiles of their own.
+    body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {sa_off};"));
+    body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {sb_off};"));
     let held_dw = req.delta_rule && !single;
     if !single {
         let zero_quads = (sa_off - ds_off) / 16;
@@ -5228,18 +5278,21 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         body.push("L_ZACCE:".into());
     }
 
-    if prefetch {
+    if qk_ring {
+        // Overlap the next stripe's `(Q, K)` copy into the alternate stage while this stripe runs.
+        body.push(format!("add.u32 %r_tmp, %r_stripe, {dk};"));
+        body.push(format!("setp.lt.u32 %p_has_next, %r_tmp, {width};"));
+        body.push("@!%p_has_next bra L_QK_NO_NEXT;".into());
+        body.push("xor.b32 %r_tmp, %r_qpar, 1;".into());
+        copy_qk(&mut body, Some("%r_tmp"), u64::from(dk) * u64::from(eb), ("QP", "KP"));
+        body.push("L_QK_NO_NEXT:".into());
+        body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {sa_off};"));
+        body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {sb_off};"));
+    } else if prefetch {
         // The queries and keys, copied into their own tiles while the state's products run, each addressed
         // through a stage's register until the stages take theirs: no address of theirs stays live across the
         // products.
-        head(&mut body, hk, "%r_hk", width, eb, &["q", "k"]);
-        for (src, dst, at, tag) in [("%rd_q_c", "%r_sa_addr", layout.q_off, "QP"),
-                                    ("%rd_k_c", "%r_sb_addr", layout.k_off, "KP")] {
-            body.push(format!("add.u32 {dst}, %r_smem_base, {at};"));
-            emit_copy_rows(&mut body, src, dst, c, dk * eb, dk * eb, token_stride(hk, width) * u64::from(eb), core_matrix,
-                           Tail::Zeros("%r_valid"), threads, tag);
-        }
-        emit_cp_async_commit(&mut body);
+        copy_qk(&mut body, None, 0, ("QP", "KP"));
         body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {sa_off};"));
         body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {sb_off};"));
     }
@@ -5344,7 +5397,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     if req.delta_rule {
         body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
     }
-    if prefetch {
+    if prefetch && !hoist_do {
         // In the order the products read them, while the state pairs stage: the delta rule's value adjoint,
         // the output's adjoint, and without the delta rule the new values.
         if req.delta_rule {
@@ -5355,11 +5408,30 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         if !req.delta_rule {
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
         }
+    } else if hoist_do && async_v {
+        if req.delta_rule {
+            copied(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNP");
+        } else {
+            copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
+        }
     }
     pairs.stage(&mut body, req, tape);
+    if hoist_do {
+        if qk_ring || !async_v || !req.delta_rule {
+            body.push("@!%p_first_stripe bra L_P0_DONE;".into());
+            emit_cp_async_wait(&mut body, if qk_ring { 2 } else { 1 });
+            body.push("L_P0_DONE:".into());
+            if !req.delta_rule {
+                publish(&mut body);
+            }
+        }
+        body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
+    }
     if req.delta_rule {
-        if prefetch {
+        if prefetch && !hoist_do {
             arrived(&mut body, 1);
+        } else if hoist_do && async_v {
+            arrived(&mut body, 0);
         } else {
             tokens(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNV");
         }
@@ -5368,24 +5440,24 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
         product(&mut body, "%r_dw_addr", SmemAccumMode::Sub, false, dk, ("%r_sa_addr", "%r_sb_addr", ""));
-        if prefetch {
+        if async_v {
             // The new values replace the value adjoint, which the product has read, while the next one runs.
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
         }
     }
     // The output's adjoint, the state's queries' (`dQ`), then the new values, the scores' (`dS`) and the keys'.
     let (output, values) = if prefetch { ("%r_do_addr", "%r_sa_addr") } else { ("%r_sa_addr", "%r_sb_addr") };
-    if prefetch {
+    if prefetch && !hoist_do {
         arrived(&mut body, 1);
         body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
-    } else {
+    } else if !prefetch {
         tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
     }
     product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk, (output, "%r_sb_addr", ""));
-    if prefetch {
+    if async_v {
         arrived(&mut body, 0);
-    } else {
-        tokens(&mut body, "%rd_vn_v", "%r_sb_addr", "VNV");
+    } else if !hoist_v {
+        tokens(&mut body, "%rd_vn_v", values, "VNV");
     }
     if striped {
         body.push("@!%p_first_stripe bra L_DS_HELD;".into());
@@ -5394,13 +5466,17 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     if striped {
         body.push("L_DS_HELD:".into());
     }
-    // A stage a chunk's rows wide holds dH's later tiles: the output's adjoint's, retired.
-    product(&mut body, "%r_dk_addr", SmemAccumMode::Add, true, dk, (values, "", output));
+    // A retired stage holds dH's later tiles: `sb_off` (`H_c`, retired after `dQ`) when prefetching so
+    // `do_off` remains invariant across stripes, or `output` (`sa_off`) when staging sequentially.
+    let spill = if prefetch { "%r_sb_addr" } else { output };
+    product(&mut body, "%r_dk_addr", SmemAccumMode::Add, true, dk, (values, "", spill));
     body.push(format!("add.u32 %r_voff, %r_voff, {vq};"));
     body.push("bra L_VLOOP;".into());
     body.push("L_VLOOP_END:".into());
     if decays {
-        pairs.finish(&mut body);
+        // `%r_sb_addr` (`sb_off`) is retired after `L_VLOOP` and spans `>= dk * 4` bytes, keeping
+        // any hoisted `V_new` at `%r_sa_addr` intact across stripes.
+        pairs.finish(&mut body, "%r_sb_addr");
         // Only now can the exponents replace the last packed adjoint.
         let per_head = req.decay == DecayKind::PerHead;
         head(&mut body, hv, "%r_h", if per_head { 1 } else { width }, 4, &["g", "dg"]);
@@ -5447,8 +5523,23 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`: a packed
     //    chunk's `dQ_inter` past its first document zero (the entering state its first document's) and `dK_inter`
     //    before its last document zero (the leaving state its last's).
-    if prefetch {
-        // Copied into their own tiles while the products ran, and waited on with the new values.
+    if qk_ring {
+        body.push("@!%p_has_next bra L_QKW_LAST;".into());
+        emit_cp_async_wait(&mut body, 1);
+        body.push("bra L_QKW_DONE;".into());
+        body.push("L_QKW_LAST:".into());
+        emit_cp_async_wait(&mut body, 0);
+        body.push("L_QKW_DONE:".into());
+        publish(&mut body);
+        body.push(format!("mad.lo.u32 %r_sa_addr, %r_qpar, {qk_stride}, {};", layout.q_off));
+        body.push("add.u32 %r_sa_addr, %r_smem_base, %r_sa_addr;".into());
+        body.push(format!("mad.lo.u32 %r_sb_addr, %r_qpar, {qk_stride}, {};", layout.k_off));
+        body.push("add.u32 %r_sb_addr, %r_smem_base, %r_sb_addr;".into());
+    } else if prefetch {
+        if hoist_v {
+            arrived(&mut body, 0);
+        }
+        // Copied into their own tiles while the products ran, and waited on before reading.
         body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {};", layout.q_off));
         body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {};", layout.k_off));
     } else {
@@ -5477,16 +5568,11 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     //    - `PerKeyDim` (KDA): exact FP32 relative-exponent accumulation with zero `exp2(-g)` overflow,
     //      using tensor-core off-diagonal contractions (`wgmma.m64n16k16` on Hopper, `ldmatrix.x4` +
     //      `mma.sync.m16n8k16` on Blackwell/Ampere/Ada) whenever 16 KiB of dead stage SMEM is free.
-    let offdiag_tc = if req.dtype == MmaDType::Bf16
-        && req.decay == DecayKind::PerKeyDim
-        && dk == CHUNK
-        && plan.threads_per_block == 128
-        && !matches!(spec.readout, ChunkReadout::Apart { .. })
-        && (family != NvidiaIsaFamily::HopperWgmmaTma || core_matrix)
-    {
+    let offdiag_tc = if kda_offdiag_eligible {
         if prefetch && vq >= 128 {
             Some(gram::OffDiagTc { family, ds16_off: sb_off, scratch_off: sb_off + 8192, scratch_pitch: CHUNK, col_off: 0 })
         } else if prefetch {
+            debug_assert!(!hoist_v, "hoist_v must yield sa_off for KDA vq < 128 offdiag_tc");
             Some(gram::OffDiagTc { family, ds16_off: sa_off, scratch_off: sb_off, scratch_pitch: CHUNK, col_off: 0 })
         } else if vq >= 128 {
             Some(gram::OffDiagTc { family, ds16_off: sa_off + 8192, scratch_off: sb_off + 8192, scratch_pitch: CHUNK, col_off: 0 })
@@ -5509,6 +5595,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             body.push("@!%p_first_stripe bra L_DS_PACKED;".into());
         }
         if early_sd_intra {
+            if qk_ring {
+                head(&mut body, hk, "%r_hk", width, eb, &["q", "k"]);
+            }
             emit_step_decay_intra(&mut body, spec, family, core_matrix, dk, width, threads, true);
         }
         // A lane keeps four consecutive columns, including their exponents,
@@ -5625,6 +5714,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
 
     if striped {
         body.push("bar.sync 0;".into());
+        if qk_ring {
+            body.push("xor.b32 %r_qpar, %r_qpar, 1;".into());
+        }
         body.push(format!("add.u32 %r_stripe, %r_stripe, {dk};"));
         body.push(format!("setp.lt.u32 %p_done, %r_stripe, {width};"));
         body.push("@%p_done bra L_KEY_STRIPE;".into());
@@ -5664,7 +5756,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_vdone",
-                "%p_ddone", "%p_end", "%p_wait", "%p_first_stripe", "%p_rowok", "%p_tma",
+                "%p_ddone", "%p_end", "%p_wait", "%p_first_stripe", "%p_has_next", "%p_rowok", "%p_tma",
             ],
         ),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
@@ -5692,7 +5784,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             PtxType::U32,
             &[
                 "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
-                "%r_cidx", "%r_valid", "%r_last", "%r_voff", "%r_vi", "%r_stripe", "%r_smem_base", "%r_g_addr",
+                "%r_cidx", "%r_valid", "%r_last", "%r_voff", "%r_vi", "%r_stripe", "%r_qpar", "%r_smem_base", "%r_g_addr",
                 "%r_ds_addr", "%r_dq_addr", "%r_dk_addr", "%r_dw_addr", "%r_sa_addr", "%r_sb_addr",
                 "%r_dgs_addr", "%r_do_addr",
                 "%r_bars", "%r_dpar", "%r_tma_row0", "%r_tma_col",
