@@ -1244,18 +1244,53 @@ impl Writer<'_> {
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
                 Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
                 Action::Peer(what, shapes) => {
-                    let Some(among) = self.joined.get(what.group(self.own)) else {
-                        for (from, to) in reads.into_iter().zip(writes) { step.copy(from, to)?; }
+                    let group = what.group(self.own);
+                    let Some(among) = self.joined.get(group) else {
+                        let zeros = matches!(what.kind, Kind::Permute(_)) && what.givers(group) == [None];
+                        for (from, to) in reads.into_iter().zip(writes) {
+                            if zeros { step.zero(to)?; } else { step.copy(from, to)?; }
+                        }
                         continue;
                     };
                     match what.kind {
                         Kind::AllGather { .. } => step.distribute(among, Collective::AllGather, reads.into_iter().zip(writes))?,
                         Kind::AllToAll { .. } => step.distribute(among, Collective::AllToAll, reads.into_iter().zip(writes))?,
-                        Kind::AllReduce(Binary::Maximum) => {
+                        Kind::Permute(_) => {
+                            let pairs: Vec<(Value, Value)> = reads.into_iter().zip(writes).collect();
+                            step.peer_permute(among, &what.givers(group), &pairs)?;
+                        }
+                        Kind::AllReduce(Binary::Maximum)
+                            if matches!(shapes.as_slice(), [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32)) =>
+                        {
                             let ty = dtype(shapes[0].element)?;
                             let from = step.view(reads[0], ty, &[1])?;
                             let to = step.view(writes[0], ty, &[1])?;
                             step.word_maximum(among, from, to)?;
+                        }
+                        Kind::AllReduce(by) | Kind::ReduceScatter { by, .. } => {
+                            let red = reduction(by)?;
+                            let kind = if matches!(what.kind, Kind::AllReduce(_)) {
+                                Collective::AllReduce(red)
+                            } else {
+                                Collective::ReduceScatter(red)
+                            };
+                            let mut seen = Vec::with_capacity(shapes.len());
+                            for (shape, (&from_t, &to_t)) in shapes.iter().zip(operation.reads.iter().zip(&operation.writes)) {
+                                let (Some(from_v), Some(to_v)) = (values[from_t], values[to_t]) else { continue };
+                                let ty = dtype(shape.element)?;
+                                let elem_bytes = shape.element.bytes() as u64;
+                                let view = |tensor: usize, value: Value| -> Result<Value, RuntimeError> {
+                                    let count = collective_element_count(self.bytes(tensor), elem_bytes).ok_or_else(|| {
+                                        RuntimeError::Collective(format!(
+                                            "peer reduce byte length {} is not divisible by element width {elem_bytes}",
+                                            self.bytes(tensor)
+                                        ))
+                                    })?;
+                                    step.view(value, ty, &[count])
+                                };
+                                seen.push((view(from_t, from_v)?, view(to_t, to_v)?));
+                            }
+                            step.peer_reduce(among, kind, seen)?;
                         }
                         _ => return Err(RuntimeError::Collective(format!("no direct route for {:?}", what.kind))),
                     }
@@ -1361,13 +1396,9 @@ impl Writer<'_> {
                     let instance = Arc::clone(self.custom_calls.next().expect("instantiated custom call"));
                     let read_vals: Vec<Option<Value>> = operation.reads.iter().map(|&t| values[t]).collect();
                     let write_vals: Vec<Option<Value>> = operation.writes.iter().map(|&t| values[t]).collect();
-                    let all_fixed = read_vals
-                        .iter()
-                        .chain(&write_vals)
-                        .flatten()
-                        .try_fold(true, |ok, &v| Ok::<_, RuntimeError>(ok && step.is_fixed(v)?))?;
-                    let can_capture =
-                        !call.has_side_effect && instance.command_buffer_compatible() && all_fixed;
+                    let can_capture = !call.has_side_effect
+                        && instance.command_buffer_compatible()
+                        && step.can_capture_external(&read_vals, &write_vals)?;
                     let captured_scratch = can_capture.then(|| Arc::new(CapturedScratch::new(self.gpu.clone())));
                     let context = Arc::clone(self.gpu.context());
                     let callback: rime_runtime::ExternalCall = Arc::new(move |ctx| {
@@ -3565,9 +3596,47 @@ mod tests {
         done_if.wait().unwrap();
         assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_if + 1);
 
-        // Negative guards: side-effectful, non-compatible, prepare-staged, and direct-argument calls
-        // must remain host-dispatched (`calls == 0` at compile, `+1` on execute).
-        let neg_cases: [(&str, &[u8]); 4] = [
+        // Top-level argument-bound `COMMAND_BUFFER_COMPATIBLE` GPU FFI custom calls defer capture
+        // until first argument binding, keep zero host splits (`!has_host_work()`, `!waits_for_host()`),
+        // skip re-capture when bound addresses stay unchanged, and update in place via
+        // `cuGraphExecChildGraphNodeSetParams` on pointer relocation.
+        let arg_cap_mlir = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+          ^bb0(%x: tensor<4xf32>):
+            %out = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+            "func.return"(%out) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let before_arg = CAP_CALLS.load(Ordering::Acquire);
+        let prog_arg = client.compile(arg_cap_mlir, &[]).expect("compile argument-bound captured FFI");
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_arg, "argument-bound capture defers until first bind");
+        let arg_step = build_test_step(prog_arg.compiled(), &prog_arg.compiled().steps);
+        assert!(!arg_step.has_host_work(), "argument-bound captured FFI must have zero host splits");
+        assert!(arg_step.has_captured_externals(), "argument-bound captured FFI must record captured external");
+        let mut arg_graph = dev.gpu.compile(&mut stream, arg_step).unwrap();
+        assert!(!arg_graph.waits_for_host(), "argument-bound captured FFI graph must stay Control::Device");
+        let arg_out = dev.gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+        let bytes1: Vec<u8> = [1.5f32, -3.0, 4.25, 7.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let arg_in1 = dev.gpu.from_host(&mut stream, BufferDType::U8, &[16], &bytes1).unwrap();
+        stream.replay_with(&mut arg_graph, &[&arg_in1, &arg_out], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(arg_out.to_host::<u8>(&mut stream).unwrap(), bytes1);
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_arg + 1, "first bind captures once");
+        // Replay with identical addresses: zero re-capture.
+        stream.replay_with(&mut arg_graph, &[&arg_in1, &arg_out], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_arg + 1, "unchanged addresses must not re-capture");
+        // Relocate input argument: updates child graph in place via cuGraphExecChildGraphNodeSetParams.
+        let bytes2: Vec<u8> = [9.0f32, 0.5, -6.25, 11.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let arg_in2 = dev.gpu.from_host(&mut stream, BufferDType::U8, &[16], &bytes2).unwrap();
+        stream.replay_with(&mut arg_graph, &[&arg_in2, &arg_out], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(arg_out.to_host::<u8>(&mut stream).unwrap(), bytes2, "relocated child graph must read new input");
+        assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_arg + 2, "moved argument re-captures child graph once");
+
+        // Negative guards: side-effectful, non-compatible, prepare-staged, and argument-bound calls
+        // inside dynamic control (`stablehlo.if`) stay host-dispatched (`calls == 0` at compile, `+1` on execute).
+        let neg_cases: [(&str, &[u8], bool); 4] = [
             (
                 "has_side_effect",
                 br#""builtin.module"() ({
@@ -3579,6 +3648,7 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
+                false,
             ),
             (
                 "missing_trait",
@@ -3591,6 +3661,7 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
+                false,
             ),
             (
                 "prepare_stage",
@@ -3603,23 +3674,31 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
+                false,
             ),
             (
-                "direct_argument",
+                "direct_argument_in_if",
                 br#""builtin.module"() ({
-                  "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
-                  ^bb0(%x: tensor<4xf32>):
-                    %out = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+                  "func.func"() <{sym_name = "main", function_type = (tensor<i1>, tensor<4xf32>) -> tensor<4xf32>}> ({
+                  ^bb0(%p: tensor<i1>, %x: tensor<4xf32>):
+                    %out = "stablehlo.if"(%p) ({
+                      %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+                      "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
+                    }, {
+                      "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
+                    }) : (tensor<i1>) -> tensor<4xf32>
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
+                true,
             ),
         ];
-        for (label, mlir_src) in neg_cases {
+        for (label, mlir_src, with_pred) in neg_cases {
             let c0 = CAP_CALLS.load(Ordering::Acquire);
             let p = client.compile(mlir_src, &[]).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "{label} must not stream-capture at compile");
-            let (_, done_n) = p.execute(&[&x], &[], &[]).unwrap().remove(0);
+            let args_ref: Vec<&rime_pjrt::Buffer> = if with_pred { vec![&pred_buf, &x] } else { vec![&x] };
+            let (_, done_n) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
             done_n.wait().unwrap();
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "{label} must invoke handler on host per replay");
         }

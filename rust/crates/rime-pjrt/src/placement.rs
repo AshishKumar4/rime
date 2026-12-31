@@ -531,18 +531,42 @@ impl Recording<'_> {
     fn exchange(&mut self, frame: &mut Frame, step: &Step, step_id: usize, what: &Exchange) -> Result<(), Error> {
         let group = what.group(self.rank);
         let joined = group.len() > 1;
-        if matches!(step.action, Action::Peer(..)) {
+        if let Action::Peer(_, shapes) = &step.action {
             let pairs = step.reads.iter().copied().zip(step.writes.iter().copied());
             if !joined {
+                let zeros = matches!(what.kind, Kind::Permute(_)) && what.givers(group) == [None];
                 for (from, to) in pairs {
-                    self.copy(frame, from, to)?;
+                    if zeros {
+                        if self.bytes(to) > 0 {
+                            self.push_compute(frame, OpRole::Compute, |_, _, _| Ok(vec![write(to)]))?;
+                        }
+                    } else {
+                        self.copy(frame, from, to)?;
+                    }
                 }
-            } else if matches!(what.kind, Kind::AllReduce(_)) {
+            } else if crate::compile::is_peer_word_maximum(what, shapes) {
                 self.push(frame, OpRole::Network { step_id, host_capturable: false }, |_, state, frame_id| {
                     let network = state.network();
                     let words = state.place(frame_id, size_of::<u32>() as u64 * group.len() as u64);
                     Ok(placement::word_maximum(step.reads[0], step.writes[0], words, network))
                 })?;
+            } else if matches!(what.kind, Kind::Permute(_)) {
+                if step.reads.iter().any(|&id| self.bytes(id) != 0) {
+                    self.push(frame, OpRole::Network { step_id, host_capturable: false }, |tensors, state, _| {
+                        let network = state.network();
+                        let nonempty = pairs.filter(|&(from, _)| tensors[from].shape.bytes() > 0);
+                        Ok(placement::distribution(nonempty, network))
+                    })?;
+                    let givers = what.givers(group);
+                    let own = group.iter().position(|i| *i == self.rank).expect("a rank belongs to a group");
+                    if givers[own].is_none() {
+                        for &to in &step.writes {
+                            if self.bytes(to) > 0 {
+                                self.push_compute(frame, OpRole::Compute, |_, _, _| Ok(vec![write(to)]))?;
+                            }
+                        }
+                    }
+                }
             } else if step.reads.iter().any(|&id| self.bytes(id) != 0) {
                 self.push(frame, OpRole::Network { step_id, host_capturable: false }, |tensors, state, _| {
                     let network = state.network();

@@ -47,6 +47,9 @@ pub struct Step {
     /// reuse across data-independent compute launches while keeping collectives and transfers concurrent.
     compute: Option<usize>,
     serial_compute: bool,
+    /// Nesting depth inside dynamic control (`repeat_while`, `if_nonzero`, `if_else`, `switch`,
+    /// `alternatives`), where argument-bound external captures cannot defer past SPMD cut sync.
+    dynamic_depth: usize,
     /// The step's own operations, then those of each loop now being written, outermost first.
     frames: Vec<Frame>,
 }
@@ -271,6 +274,17 @@ pub(crate) struct Piece {
 pub(crate) enum Route {
     /// Each rank writes one equally sized interval of every result.
     Uniform { kind: Kind, bytes: u64 },
+    /// Point-to-point direct peer write of `bytes` to `dest` (`None` when this rank sends nothing).
+    Permute { dest: Option<u32>, bytes: u64 },
+    /// Direct NVLink pull-reduce (`AllReduce` or `ReduceScatter`) reading peers' published source
+    /// buffers (`piece.received`) and writing `count` reduced elements into local `output`.
+    Reduce {
+        kind: Kind,
+        dtype: BufferDType,
+        count: u64,
+        slice_offset: u64,
+        output: usize,
+    },
     /// One 32-bit word per rank, followed by a local maximum.
     Maximum { result: usize, signed: bool },
     /// Each rank supplies table entries for the rows it sends.
@@ -298,6 +312,18 @@ impl Route {
             // Byte counts, distinguished from NCCL's typed element counts
             // even when a group uses both mechanisms on the same stream.
             Self::Uniform { kind, bytes } => (kind, bytes, u32::MAX),
+            Self::Permute { bytes, .. } => (Kind::Permute(0), bytes, u32::MAX - 2),
+            Self::Reduce { kind, dtype, count, .. } => {
+                let dtype_tag = match dtype {
+                    BufferDType::F32 => 0u32,
+                    BufferDType::Bf16 => 1,
+                    BufferDType::F16 => 2,
+                    BufferDType::S32 => 3,
+                    BufferDType::U32 => 4,
+                    _ => 7,
+                };
+                (kind, count, u32::MAX - 16 - dtype_tag)
+            }
             Self::Maximum { signed, .. } => (Kind::AllReduce(rime_graph::Reduction::Max), 1, u32::MAX - u32::from(signed)),
         }
     }
@@ -391,10 +417,28 @@ impl Step {
     }
 
     /// Whether `value` resolves to fixed device/workspace storage (not a per-replay caller
-    /// `Argument`), matching [`Self::captured_external_call`]'s buffer contract.
+    /// `Argument`), matching fixed-address capture contracts.
     pub fn is_fixed(&self, value: Value) -> Result<bool, RuntimeError> {
         let (_, slots) = self.operands(&[value])?;
         Ok(!self.is_argument(slots[0]))
+    }
+
+    /// Whether an external call reading `reads` and writing `writes` can be captured into the
+    /// monolithic CUDA graph at the current control-flow position: fixed-buffer calls capture
+    /// anywhere (including inside `IF`/`SWITCH`/`WHILE`), while argument-bound calls capture
+    /// outside dynamic control flow (re-binding in place via `cuGraphExecChildGraphNodeSetParams`).
+    pub fn can_capture_external(
+        &self,
+        reads: &[Option<Value>],
+        writes: &[Option<Value>],
+    ) -> Result<bool, RuntimeError> {
+        for v in reads.iter().chain(writes).flatten() {
+            let fixed = self.is_fixed(*v)?;
+            if !fixed && self.dynamic_depth > 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn new() -> Self {
@@ -404,6 +448,7 @@ impl Step {
             network: None,
             compute: None,
             serial_compute: false,
+            dynamic_depth: 0,
             frames: vec![Frame::new()],
         }
     }
@@ -672,6 +717,7 @@ impl Step {
         let read_slots = resolve(reads)?;
         let write_slots = resolve(writes)?;
         if capture
+            && self.dynamic_depth > 0
             && read_slots
                 .iter()
                 .chain(&write_slots)
@@ -679,7 +725,8 @@ impl Step {
                 .any(|&slot| self.is_argument(slot))
         {
             return Err(RuntimeError::Buffers(
-                "captured external calls require fixed tensor or workspace buffers, not arguments".into(),
+                "captured external calls inside dynamic control require fixed tensor or workspace buffers, not arguments"
+                    .into(),
             ));
         }
         let mut seen_res = vec![false; write_slots.len()];
@@ -796,13 +843,7 @@ impl Step {
     ///
     /// For each pair, a rank's first tensor is what it gives and the second where it gets the other's. All else is as
     /// for [`collective`](Self::collective): every rank of `among` must run it, those too that neither give nor get.
-    pub fn permute(
-        &mut self,
-        among: &Communicator,
-        from: &[Option<usize>],
-        pairs: &[(Value, Value)],
-    ) -> Result<(), RuntimeError> {
-        let ranks = among.ranks().len();
+    fn validate_permute_from(from: &[Option<usize>], ranks: usize) -> Result<(), RuntimeError> {
         let mut givers: Vec<usize> = from.iter().copied().flatten().collect();
         givers.sort_unstable();
         let once = givers.windows(2).all(|pair| pair[0] != pair[1]);
@@ -810,6 +851,17 @@ impl Step {
             let what = format!("{from:?} does not say whom each of {ranks} ranks gets from");
             return Err(RuntimeError::Collective(what));
         }
+        Ok(())
+    }
+
+    pub fn permute(
+        &mut self,
+        among: &Communicator,
+        from: &[Option<usize>],
+        pairs: &[(Value, Value)],
+    ) -> Result<(), RuntimeError> {
+        let ranks = among.ranks().len();
+        Self::validate_permute_from(from, ranks)?;
         let places = from.iter().map(|from| from.unwrap_or(ranks)).collect();
         self.exchange(among, Kind::Permute(0), places, pairs, Vec::new())?;
         if from[among.own()].is_none() {
@@ -817,6 +869,145 @@ impl Step {
                 self.zero(to)?;
             }
         }
+        Ok(())
+    }
+
+    /// Direct NVLink point-to-point permutation between two `rime_ragged_barrier` rendezvous,
+    /// avoiding NCCL capture and keeping dynamic loops device-resident.
+    pub fn peer_permute(
+        &mut self,
+        among: &Communicator,
+        from: &[Option<usize>],
+        pairs: &[(Value, Value)],
+    ) -> Result<(), RuntimeError> {
+        let ranks = among.ranks().len();
+        Self::validate_permute_from(from, ranks)?;
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let own = among.own();
+        let dest = from.iter().position(|&src| src == Some(own)).map(|i| i as u32);
+        let mut pieces = Vec::with_capacity(pairs.len());
+        for &(given, got) in pairs {
+            let (_, slots) = self.operands(&[given, got])?;
+            let (operand, received) = (slots[0], slots[1]);
+            let bytes = self.slots[operand].bytes;
+            if bytes != self.slots[received].bytes {
+                return Err(RuntimeError::Collective(format!(
+                    "peer permute source ({bytes} B) and destination ({} B) differ",
+                    self.slots[received].bytes
+                )));
+            }
+            pieces.push(Piece { operand, route: Route::Permute { dest, bytes }, received });
+        }
+        let pairs_slots = pieces.iter().map(|p| (p.operand, p.received));
+        let mut accesses = rime_graph::placement::distribution(pairs_slots, self.network());
+        if pieces.iter().any(|p| self.needs_staging(p.received)) {
+            crate::graph::apart_writes(&accesses, |slot| Slot::range(&self.slots, slot))?;
+        }
+        let mut copies = Vec::new();
+        for piece in &mut pieces {
+            let to = piece.received;
+            piece.received = self.receiver(to);
+            if piece.received != to {
+                copies.push((piece.received, to));
+            }
+        }
+        if !copies.is_empty() {
+            let pairs_slots = pieces.iter().map(|p| (p.operand, p.received));
+            accesses = rime_graph::placement::distribution(pairs_slots, self.network());
+        }
+        self.push(accesses, Action::Send { pieces, among: Some(among.clone()) });
+        for (src, dst) in copies {
+            self.deliver(src, dst);
+        }
+        if from[own].is_none() {
+            for &(_, to) in pairs {
+                self.zero(to)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct NVLink pull-reduction (`AllReduce` or `ReduceScatter` with `Sum`, `Max`, or `Min`)
+    /// over `F32`, `Bf16`, `F16`, `S32`, or `U32` tensors between two `rime_ragged_barrier`
+    /// rendezvous. Each rank publishes its fixed source buffer and pulls peers directly over P2P
+    /// in fixed deterministic rank order with FP32 accumulation for 16-bit floats.
+    pub fn peer_reduce(
+        &mut self,
+        among: &Communicator,
+        kind: Kind,
+        pairs: impl IntoIterator<Item = (Value, Value)>,
+    ) -> Result<(), RuntimeError> {
+        let supported_kind = matches!(
+            kind,
+            Kind::AllReduce(rime_graph::Reduction::Sum | rime_graph::Reduction::Max | rime_graph::Reduction::Min)
+                | Kind::ReduceScatter(rime_graph::Reduction::Sum | rime_graph::Reduction::Max | rime_graph::Reduction::Min)
+        );
+        if !supported_kind {
+            return Err(RuntimeError::Collective(format!("peer_reduce does not support {kind:?}")));
+        }
+        let ranks = among.ranks().len() as u64;
+        let own = among.own() as u64;
+        let raw_pairs: Vec<(Value, Value)> = pairs.into_iter().collect();
+        if raw_pairs.is_empty() {
+            return Ok(());
+        }
+        let mut resolved = Vec::with_capacity(raw_pairs.len());
+        for (from_v, to_v) in raw_pairs {
+            let (contracts, slots) = self.operands(&[from_v, to_v])?;
+            let (from, to) = (slots[0], slots[1]);
+            let dtype = contracts[0].dtype;
+            if !matches!(
+                dtype,
+                BufferDType::F32 | BufferDType::Bf16 | BufferDType::F16 | BufferDType::S32 | BufferDType::U32
+            ) {
+                return Err(RuntimeError::Collective(format!("peer_reduce does not support dtype {dtype:?}")));
+            }
+            let (_, count) = elements(kind, ranks, contracts[0], contracts[1])?;
+            self.require_alignment(from, dtype)?;
+            self.require_alignment(to, dtype)?;
+            let out_bytes = count
+                .checked_mul(dtype.element_bytes() as u64)
+                .ok_or_else(|| RuntimeError::Collective("peer_reduce output byte overflow".into()))?;
+            let slice_offset = if matches!(kind, Kind::ReduceScatter(_)) {
+                own.checked_mul(out_bytes)
+                    .ok_or_else(|| RuntimeError::Collective("peer_reduce slice offset overflow".into()))?
+            } else {
+                0
+            };
+            resolved.push((from, to, dtype, count, slice_offset));
+        }
+        // Check that logical outputs never alias each other; inputs overlapping any output or
+        // needing fixed peer addresses are staged into fresh workspace before the rendezvous so
+        // every peer's published source stays strictly read-only between entry and exit barriers.
+        let logical_writes: Vec<Access> = resolved.iter().map(|&(_, to, ..)| write(to)).collect();
+        crate::graph::apart_writes(&logical_writes, |slot| Slot::range(&self.slots, slot))?;
+        let out_ranges: Vec<(usize, u64, u64)> =
+            resolved.iter().map(|&(_, to, ..)| Slot::range(&self.slots, to)).collect();
+        let mut pieces = Vec::with_capacity(resolved.len());
+        let mut access_pairs = Vec::with_capacity(resolved.len());
+        for (from, to, dtype, count, slice_offset) in resolved {
+            let (fr, fa, fb) = Slot::range(&self.slots, from);
+            let overlaps_out = out_ranges.iter().any(|&(or, oa, ob)| {
+                fr == or && fb > 0 && ob > 0 && fa < oa + ob && oa < fa + fb
+            });
+            let published = if self.needs_staging(from) || overlaps_out {
+                let staged = self.place(self.slots[from].bytes);
+                self.deliver(from, staged);
+                staged
+            } else {
+                from
+            };
+            access_pairs.push((published, to));
+            pieces.push(Piece {
+                operand: published,
+                route: Route::Reduce { kind, dtype, count, slice_offset, output: to },
+                received: published,
+            });
+        }
+        let accesses = rime_graph::placement::distribution(access_pairs, self.network());
+        self.push(accesses, Action::Send { pieces, among: Some(among.clone()) });
         Ok(())
     }
 
@@ -1125,7 +1316,10 @@ impl Step {
         arms: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         let first = self.innermost().nodes.len();
-        arms(self)?;
+        self.dynamic_depth += 1;
+        let res = arms(self);
+        self.dynamic_depth -= 1;
+        res?;
         let frame = self.frames.last_mut().expect("a step has a frame");
         let mut definite = Vec::new();
         let mut last = None;
@@ -1270,11 +1464,14 @@ impl Step {
             );
         };
         let until = if once { Until::OnceIf(flag) } else { Until::Zero(flag) };
-        self.add_loop(condition, until, test, body, |step| {
+        self.dynamic_depth += 1;
+        let res = self.add_loop(condition, until, test, body, |step| {
             if !once {
                 test(step);
             }
-        })
+        });
+        self.dynamic_depth -= 1;
+        res
     }
 
     /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
@@ -1307,8 +1504,14 @@ impl Step {
         when_zero: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         let flag = self.flag_slot(flag)?;
-        let then_body = self.capture_frame(when_nonzero)?;
-        let else_body = self.capture_frame(when_zero)?;
+        self.dynamic_depth += 1;
+        let bodies_res = (|| {
+            let then_body = self.capture_frame(when_nonzero)?;
+            let else_body = self.capture_frame(when_zero)?;
+            Ok::<_, RuntimeError>((then_body, else_body))
+        })();
+        self.dynamic_depth -= 1;
+        let (then_body, else_body) = bodies_res?;
         let condition = self.place(0);
         let mut accesses = outside(&then_body, &self.slots, false);
         accesses.extend(outside(&else_body, &self.slots, false));
@@ -1344,14 +1547,20 @@ impl Step {
         let mut bodies = Vec::with_capacity(arms.len());
         let mut accesses = Vec::new();
         let mut definite = Vec::with_capacity(if exhaustive { arms.len() } else { 0 });
-        for arm in arms {
-            let body = self.capture_frame(|step| arm(step))?;
-            accesses.extend(outside(&body, &self.slots, false));
-            if exhaustive {
-                definite.push(outside(&body, &self.slots, true));
+        self.dynamic_depth += 1;
+        let arms_res: Result<(), RuntimeError> = (|| {
+            for arm in arms {
+                let body = self.capture_frame(|step| arm(step))?;
+                accesses.extend(outside(&body, &self.slots, false));
+                if exhaustive {
+                    definite.push(outside(&body, &self.slots, true));
+                }
+                bodies.push(body);
             }
-            bodies.push(body);
-        }
+            Ok(())
+        })();
+        self.dynamic_depth -= 1;
+        arms_res?;
         if exhaustive {
             rime_graph::placement::alternatives(&definite, &mut accesses);
         }

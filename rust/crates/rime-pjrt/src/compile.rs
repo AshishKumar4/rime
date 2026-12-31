@@ -87,6 +87,19 @@ fn parse_ptx_version(text: &str) -> Result<(u16, u16), Error> {
     Ok((major, minor))
 }
 
+/// Whether a collective uses the 1-word scalar `rime_word_maximum` direct peer kernel.
+pub(crate) fn is_peer_word_maximum(what: &Exchange, shapes: &[Shape]) -> bool {
+    what.kind == Kind::AllReduce(Binary::Maximum)
+        && matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32))
+}
+
+/// Whether a direct peer collective uses the pull-based `rime_peer_reduce` kernel
+/// (`ReduceScatter` or tensor `AllReduce`), requiring fixed disjoint peer-published source buffers.
+pub(crate) fn is_peer_reduce(what: &Exchange, shapes: &[Shape]) -> bool {
+    !is_peer_word_maximum(what, shapes)
+        && matches!(what.kind, Kind::ReduceScatter { .. } | Kind::AllReduce(_))
+}
+
 impl Target {
     /// Builds an offline CUDA compiler target from a SKU, architecture, or mesh description
     /// (for example `"b300:8"`, `"h100:2x4"`, `"8xB200"`, `"sm_103a"`, or `"NVIDIA H100 80GB HBM3"`)
@@ -388,13 +401,36 @@ impl Target {
             .unwrap_or_else(|| self.model.clone()))
     }
 
-    /// All ranks of a group must be able to write each other's devices.
+    /// All ranks of a group must be able to access each other's devices directly over NVLink/P2P.
     /// Singleton groups only move their own data.
     fn direct(&self, devices: &[i64], what: &Exchange, shapes: &[Shape]) -> bool {
-        let words = matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32));
-        let supported = matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
-            || words && what.kind == Kind::AllReduce(Binary::Maximum);
-        self.device.is_some() && supported && self.connected(devices, what)
+        if self.device.is_none() || !self.connected(devices, what) {
+            return false;
+        }
+        let max_group = what.groups.iter().map(Vec::len).max().unwrap_or(0);
+        let peer_reduce_elem = |e: Element| {
+            matches!(e, Element::F32 | Element::Bf16 | Element::F16 | Element::S32 | Element::U32)
+        };
+        let peer_reduce_op = |by: Binary| matches!(by, Binary::Add | Binary::Maximum | Binary::Minimum);
+        match what.kind {
+            Kind::AllGather { .. } | Kind::AllToAll { .. } | Kind::Permute(_) => true,
+            _ if is_peer_word_maximum(what, shapes) => true,
+            Kind::ReduceScatter { by, .. } => {
+                max_group <= 8
+                    && peer_reduce_op(by)
+                    && !shapes.is_empty()
+                    && shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
+            }
+            Kind::AllReduce(by) => {
+                const MAX_MULTI_RANK_AR_BYTES: u64 = 4 * 1024 * 1024;
+                let total_bytes: u64 = shapes.iter().map(|s| s.bytes() as u64).sum();
+                peer_reduce_op(by)
+                    && !shapes.is_empty()
+                    && shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
+                    && (max_group <= 2 || (max_group <= 8 && total_bytes <= MAX_MULTI_RANK_AR_BYTES))
+            }
+            _ => false,
+        }
     }
 
     /// Loading the same code onto a different topology can change which
@@ -2185,6 +2221,18 @@ impl Placer<'_> {
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();
                 if self.target.direct(&self.target.devices, &what, &shapes) {
+                    if is_peer_reduce(&what, &shapes) {
+                        self.registered(steps, &mut from);
+                        for nth in 0..from.len() {
+                            let froot = Tensor::root(&self.tensors, from[nth]);
+                            if to.iter().any(|&dst| Tensor::root(&self.tensors, dst) == froot) {
+                                let shape = self.tensors[from[nth]].shape.clone();
+                                let own = self.workspace(&shape);
+                                steps.push(Step::copy(from[nth], own));
+                                from[nth] = own;
+                            }
+                        }
+                    }
                     Action::Peer(what, shapes)
                 } else if what.kind == Kind::RaggedAllToAll && !self.target.connected(&self.target.devices, &what) {
                     self.remote_rows(steps, what, &shapes, &mut from)?

@@ -1111,7 +1111,11 @@ impl Graph {
         match &mut self.state {
             State::Unbuilt(prepared) => {
                 self.bindings.commit(&mut self.layout, &self.arguments);
-                if let Err(err) = prepared.bind(&self.layout, true) {
+                let bound = prepared
+                    .bind(&self.layout, true)
+                    .and_then(|()| prepared.capture_externals(&self.gpu, &self.layout, true));
+                if let Err(err) = bound {
+                    prepared.clear_argument_external_captures();
                     for arg in &self.arguments {
                         self.layout.addresses[arg.slot] = 0;
                         for &(view, _) in &arg.views {
@@ -1306,6 +1310,7 @@ impl Graph {
             capture: None,
             captured: Vec::new(),
             captured_externals: Vec::new(),
+            arg_external_indices: Vec::new(),
             captured_callbacks: Vec::new(),
             registrations: Vec::new(),
             windows: Vec::new(),
@@ -1361,7 +1366,7 @@ impl Graph {
         }
         if let State::Unbuilt(prepared) = &mut self.state {
             if has_captured_externals {
-                prepared.capture_externals(&self.gpu, &self.layout)?;
+                prepared.capture_externals(&self.gpu, &self.layout, false)?;
             }
             self.waits_for_host = prepared.resolve_controls() == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
@@ -1532,6 +1537,13 @@ enum Patch {
     Memory(Box<Action>),
     Send { work: Work, slots: Vec<usize> },
     Test { function: Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, flag: usize },
+    CapturedExternal {
+        reads: Vec<Option<usize>>,
+        writes: Vec<Option<usize>>,
+        call: ExternalCall,
+        last_inputs: Vec<Option<u64>>,
+        last_outputs: Vec<Option<u64>>,
+    },
 }
 
 fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, word: u64, stop: u64) -> Work {
@@ -1547,9 +1559,12 @@ fn rebind(
     uses: &mut [(usize, sys::CUgraphNode, Patch)],
     dirty: &[usize],
 ) -> Result<(), RuntimeError> {
-    // Phase 1: validate every moved argument's alignment and encode only moved TMA descriptors
-    // before mutating any node so a rejected replay leaves the executable intact.
+    // Phase 1: validate every moved argument's alignment, encode moved TMA descriptors, and
+    // re-capture moved argument-bound external child graphs before mutating any node so a
+    // rejected replay leaves the executable intact.
     let mut prepared_tmas: Vec<(usize, usize, Param)> = Vec::new();
+    let mut prepared_externals: Vec<(usize, Captured, Vec<Option<u64>>, Vec<Option<u64>>)> = Vec::new();
+    let mut capture_stream: Option<Stream> = None;
     for (dirty_pos, &use_idx) in dirty.iter().enumerate() {
         match &uses[use_idx].2 {
             Patch::Launch { kernel, updates, .. } => {
@@ -1573,6 +1588,21 @@ fn rebind(
             Patch::Test { flag, .. } => {
                 layout.flag(*flag)?;
             }
+            Patch::CapturedExternal { reads, writes, call, last_inputs, last_outputs } => {
+                let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                if inputs == *last_inputs && outputs == *last_outputs {
+                    continue;
+                }
+                let captured = capture_one_external(gpu, &mut capture_stream, &inputs, &outputs, call)?;
+                if captured.empty {
+                    return Err(RuntimeError::External {
+                        code: 3,
+                        message: "relocated captured external call captured zero CUDA graph nodes".into(),
+                    });
+                }
+                prepared_externals.push((dirty_pos, captured, inputs, outputs));
+            }
             Patch::Memory(_) | Patch::Send { .. } => {}
         }
     }
@@ -1582,6 +1612,7 @@ fn rebind(
     context.bind_to_thread()?;
     let mut ptrs: Vec<*mut c_void> = Vec::new();
     let mut tmas = prepared_tmas.into_iter();
+    let mut externals = prepared_externals.into_iter().peekable();
     let cancel_addr = run.cancel.as_ref().map_or(0, Cancellation::address);
     for (dirty_pos, &use_idx) in dirty.iter().enumerate() {
         let (nth, node, patch) = &mut uses[use_idx];
@@ -1637,6 +1668,31 @@ fn rebind(
                 let mut work = test_flag(function, *handle, layout.addresses[*flag], cancel_addr);
                 // SAFETY: as above, with the same function as the original node.
                 unsafe { work.set_with_scratch(launchable, *node, &mut ptrs) }?;
+            }
+            Patch::CapturedExternal { last_inputs, last_outputs, .. } => {
+                let Some((dp, captured, inputs, outputs)) =
+                    externals.next_if(|(dp, ..)| *dp == dirty_pos)
+                else {
+                    continue;
+                };
+                debug_assert_eq!(dp, dirty_pos);
+                // SAFETY: `*node` is a `CU_GRAPH_NODE_TYPE_GRAPH` child node in `launchable`'s
+                // graph, `captured.graph` is a live freshly captured child graph, and CUDA copies
+                // updated node parameters into `launchable` before `captured` drops.
+                if let Err(err) = unsafe {
+                    sys::cuGraphExecChildGraphNodeSetParams(launchable, *node, captured.graph)
+                }
+                .result()
+                {
+                    for slot in last_inputs.iter_mut().chain(last_outputs.iter_mut()) {
+                        if slot.is_some() {
+                            *slot = Some(u64::MAX);
+                        }
+                    }
+                    return Err(err.into());
+                }
+                *last_inputs = inputs;
+                *last_outputs = outputs;
             }
         }
     }
@@ -1698,8 +1754,12 @@ struct Prepared {
     capture: Option<Capture>,
     /// Its collectives, once they are.
     captured: Vec<Captured>,
-    /// Its stream-captured pure-GPU external calls, in execution order.
-    captured_externals: Vec<Captured>,
+    /// Its stream-captured pure-GPU external calls, in execution order (`None` for argument-bound
+    /// calls deferred until first replay argument binding).
+    captured_externals: Vec<Option<Captured>>,
+    /// Which indices in `captured_externals` were deferred for argument binding (for rollback on
+    /// failed first `give()`).
+    arg_external_indices: Vec<usize>,
     /// Retained closures for `captured_externals` so callback-owned device resources outlive the graph.
     captured_callbacks: Vec<ExternalCall>,
     registrations: Vec<Registration>,
@@ -1858,20 +1918,49 @@ impl Prepared {
         Ok(())
     }
 
-    /// Stream-captures every pure-GPU external call in execution order and retains its callback
-    /// closure for the lifetime of the built graph.
-    fn capture_externals(&mut self, gpu: &Gpu, layout: &Layout) -> Result<(), RuntimeError> {
+    /// Stream-captures pure-GPU external calls in execution order: fixed calls when `given == false`
+    /// (`Graph::complete`), and argument-bound calls when `given == true` (first `Graph::give`).
+    fn capture_externals(&mut self, gpu: &Gpu, layout: &Layout, given: bool) -> Result<(), RuntimeError> {
         let mut capture_stream: Option<Stream> = None;
-        self.captured_externals.clear();
-        self.captured_callbacks.clear();
-        capture_externals(
-            gpu,
-            layout,
-            &self.frame,
-            &mut capture_stream,
-            &mut self.captured_externals,
-            &mut self.captured_callbacks,
-        )
+        if !given {
+            self.captured_externals.clear();
+            self.captured_callbacks.clear();
+            self.arg_external_indices.clear();
+            capture_externals(
+                gpu,
+                layout,
+                &self.frame,
+                false,
+                &mut capture_stream,
+                &mut self.captured_externals,
+                &mut self.captured_callbacks,
+                &mut self.arg_external_indices,
+                &mut 0,
+            )
+        } else {
+            if self.arg_external_indices.is_empty() {
+                return Ok(());
+            }
+            capture_externals(
+                gpu,
+                layout,
+                &self.frame,
+                true,
+                &mut capture_stream,
+                &mut self.captured_externals,
+                &mut self.captured_callbacks,
+                &mut self.arg_external_indices,
+                &mut 0,
+            )
+        }
+    }
+
+    fn clear_argument_external_captures(&mut self) {
+        for &idx in &self.arg_external_indices {
+            if let Some(slot) = self.captured_externals.get_mut(idx) {
+                *slot = None;
+            }
+        }
     }
 
     fn resolve_controls(&mut self) -> Control {
@@ -1910,7 +1999,10 @@ impl Prepared {
             layout,
             works,
             captured,
-            captured_externals,
+            captured_externals: captured_externals
+                .into_iter()
+                .map(|c| c.expect("every captured external was captured before build"))
+                .collect(),
             conditions: vec![0; layout.slots.len()],
             condition_kernels: conditions,
             peer_kernels,
@@ -2344,10 +2436,29 @@ impl Builder<'_> {
                     Some(added) => vec![added],
                     None => passthrough(self, waits)?,
                 },
-                Action::External { capture: true, .. } => match self.captured_external(graph, &waits)? {
-                    Some(added) => vec![added],
-                    None => passthrough(self, waits)?,
-                },
+                Action::External { ref reads, ref writes, ref call, capture: true } => {
+                    match self.captured_external(graph, &waits)? {
+                        Some(added) => {
+                            if given {
+                                let last_inputs = reads.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
+                                let last_outputs = writes.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
+                                self.remember(
+                                    node,
+                                    added,
+                                    Patch::CapturedExternal {
+                                        reads: reads.clone(),
+                                        writes: writes.clone(),
+                                        call: Arc::clone(call),
+                                        last_inputs,
+                                        last_outputs,
+                                    },
+                                );
+                            }
+                            vec![added]
+                        }
+                        None => passthrough(self, waits)?,
+                    }
+                }
                 // The host's, between the graphs of a run (`pieces`), or a pure dependency fence.
                 Action::Transfer { .. } | Action::External { capture: false, .. } | Action::Barrier => {
                     passthrough(self, waits)?
@@ -2440,7 +2551,9 @@ impl Builder<'_> {
                             self.at.table += 1;
                             t
                         });
-                        let (work, slots) = kernels.send(self.layout, piece, table, skip, [own, ranks]);
+                        let Some((work, slots)) = kernels.send(self.layout, piece, table, skip, [own, ranks]) else {
+                            continue;
+                        };
                         let moves = given && slots.iter().any(|&slot| Slot::argument_root(&self.layout.slots, slot).is_some());
                         let patch = moves.then(|| Patch::Send { work: work.clone(), slots });
                         let added = self.launch(graph, waits, work)?;
@@ -2450,7 +2563,12 @@ impl Builder<'_> {
                     // The exit rendezvous makes every sender's word
                     // visible. Reduction is local, so the next entry
                     // rendezvous can reuse the same inbox safely.
-                    let done = if among.is_some() { self.launch(graph, &sent, barrier())? } else { sent[0] };
+                    let done = if among.is_some() {
+                        let after_send = if sent.is_empty() { waits } else { &sent[..] };
+                        self.launch(graph, after_send, barrier())?
+                    } else {
+                        sent[0]
+                    };
                     let added = if let [piece] = pieces.as_slice()
                         && let Route::Maximum { result, signed } = piece.route
                     {
@@ -3049,51 +3167,85 @@ fn add_child_graph(
     Ok(Some(added))
 }
 
-/// Stream-captures every `Action::External { capture: true, .. }` in `frame` in execution order
-/// and retains each callback `Arc` in `callbacks` so resources owned by the closure outlive the graph.
+/// Captures one pure-GPU external callback on `stream` at the bound `(inputs, outputs)` addresses.
+fn capture_one_external(
+    gpu: &Gpu,
+    stream: &mut Option<Stream>,
+    inputs: &[Option<u64>],
+    outputs: &[Option<u64>],
+    call: &ExternalCall,
+) -> Result<Captured, RuntimeError> {
+    let cap_stream = match stream {
+        Some(s) => s,
+        None => stream.insert(gpu.stream()?),
+    };
+    gpu.context().bind_to_thread()?;
+    let device = gpu.context().cu_device();
+    let pool = gpu.pool().cu_pool();
+    // SAFETY: `cap_stream` is a private idle stream owned by this capture pass and `gpu.context()`
+    // was bound above; `inputs`/`outputs` hold valid live device addresses for this graph.
+    unsafe {
+        Captured::capture_on_stream(gpu.context(), cap_stream.raw().cu_stream(), None, |raw| {
+            let ctx = ExternalContext {
+                device,
+                stream: raw,
+                pool,
+                inputs,
+                outputs,
+                user_context: None,
+            };
+            (call)(&ctx)
+        })
+    }
+}
+
+/// Stream-captures `Action::External { capture: true, .. }` nodes in execution order: when
+/// `given == false`, captures fixed-buffer externals and pushes `None` placeholders for
+/// argument-bound ones; when `given == true`, fills every `None` slot once argument addresses are
+/// bound into `layout`.
+#[allow(clippy::too_many_arguments)]
 fn capture_externals(
     gpu: &Gpu,
     layout: &Layout,
     frame: &Frame,
+    given: bool,
     stream: &mut Option<Stream>,
-    out: &mut Vec<Captured>,
+    out: &mut Vec<Option<Captured>>,
     callbacks: &mut Vec<ExternalCall>,
+    arg_indices: &mut Vec<usize>,
+    cursor: &mut usize,
 ) -> Result<(), RuntimeError> {
     for node in &frame.nodes {
         match &node.action {
             Action::External { reads, writes, call, capture: true } => {
-                let cap_stream = match stream {
-                    Some(s) => s,
-                    None => stream.insert(gpu.stream()?),
-                };
-                gpu.context().bind_to_thread()?;
-                let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
-                let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
-                let device = gpu.context().cu_device();
-                let pool = gpu.pool().cu_pool();
-                // SAFETY: `cap_stream` is a private idle stream owned by this capture pass and
-                // `gpu.context()` was bound above; fixed/workspace slot addresses are valid for the
-                // lifetime of `Graph`.
-                let captured = unsafe {
-                    Captured::capture_on_stream(gpu.context(), cap_stream.raw().cu_stream(), None, |raw| {
-                        let ctx = ExternalContext {
-                            device,
-                            stream: raw,
-                            pool,
-                            inputs: &inputs,
-                            outputs: &outputs,
-                            user_context: None,
-                        };
-                        (call)(&ctx)
-                    })
-                }?;
-                out.push(captured);
-                callbacks.push(Arc::clone(call));
+                let uses_args = layout.uses_arguments(node);
+                if !given {
+                    let idx = out.len();
+                    callbacks.push(Arc::clone(call));
+                    if uses_args {
+                        arg_indices.push(idx);
+                        out.push(None);
+                    } else {
+                        let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                        let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                        out.push(Some(capture_one_external(gpu, stream, &inputs, &outputs, call)?));
+                    }
+                } else {
+                    let idx = *cursor;
+                    *cursor += 1;
+                    if uses_args {
+                        let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                        let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                        out[idx] = Some(capture_one_external(gpu, stream, &inputs, &outputs, call)?);
+                    }
+                }
             }
-            Action::Loop { body, .. } => capture_externals(gpu, layout, body, stream, out, callbacks)?,
+            Action::Loop { body, .. } => {
+                capture_externals(gpu, layout, body, given, stream, out, callbacks, arg_indices, cursor)?;
+            }
             Action::Conditional { bodies, .. } => {
                 for body in bodies {
-                    capture_externals(gpu, layout, body, stream, out, callbacks)?;
+                    capture_externals(gpu, layout, body, given, stream, out, callbacks, arg_indices, cursor)?;
                 }
             }
             _ => {}
@@ -3146,7 +3298,7 @@ fn may_run_on_host(frame: &Frame) -> bool {
 fn controls(
     frame: &Frame,
     captured: &mut std::slice::Iter<'_, Captured>,
-    captured_externals: &mut std::slice::Iter<'_, Captured>,
+    captured_externals: &mut std::slice::Iter<'_, Option<Captured>>,
     loops: &mut [Control],
 ) -> Control {
     let mut needed = Control::Device;
@@ -3157,8 +3309,12 @@ fn controls(
                 if capture.calls_host { Control::Written } else { Control::Device }
             }
             Action::External { capture: true, .. } => {
-                let capture = captured_externals.next().expect("each captured external has a capture");
-                if capture.calls_host { Control::Written } else { Control::Device }
+                match captured_externals.next().expect("each captured external has a capture") {
+                    Some(capture) if capture.calls_host => Control::Written,
+                    Some(_) => Control::Device,
+                    // Argument-bound captures outside dynamic control defer until first `give()`.
+                    None => Control::Written,
+                }
             }
             Action::Transfer { .. } | Action::External { capture: false, .. } => Control::Host,
             Action::Loop { condition, until, body, .. } => {
@@ -3188,6 +3344,7 @@ fn controls(
 #[derive(Clone)]
 struct PeerKernels {
     send: Arc<EntryPoint>,
+    reduce: Arc<EntryPoint>,
     barrier: Arc<EntryPoint>,
     maximum: Arc<EntryPoint>,
     sms: u32,
@@ -3206,7 +3363,8 @@ impl PeerKernels {
     }
 
     /// One or more `grid.y` stripes per indexed update; uniform transfers stripe across `grid.x`
-    /// with one row per destination, avoiding intermediate copies and excess system fences.
+    /// with one row per destination, and pull-reduces read peers directly into local output.
+    /// Returns `None` for a `Permute` rank that sends to no destination peer.
     fn send(
         &self,
         layout: &Layout,
@@ -3214,21 +3372,70 @@ impl PeerKernels {
         table: Option<u64>,
         skip: u64,
         [own, ranks]: [u32; 2],
-    ) -> (Work, Vec<usize>) {
+    ) -> Option<(Work, Vec<usize>)> {
+        if let Route::Reduce { kind, dtype, count, slice_offset, output } = piece.route {
+            let dtype_code: u32 = match dtype {
+                BufferDType::F32 => 0,
+                BufferDType::Bf16 => 1,
+                BufferDType::F16 => 2,
+                BufferDType::S32 => 3,
+                BufferDType::U32 => 4,
+                _ => unreachable!("peer_reduce validated dtype"),
+            };
+            let op_code: u32 = match kind {
+                rime_graph::Kind::AllReduce(rime_graph::Reduction::Sum)
+                | rime_graph::Kind::ReduceScatter(rime_graph::Reduction::Sum) => 0,
+                rime_graph::Kind::AllReduce(rime_graph::Reduction::Max)
+                | rime_graph::Kind::ReduceScatter(rime_graph::Reduction::Max) => 1,
+                rime_graph::Kind::AllReduce(rime_graph::Reduction::Min)
+                | rime_graph::Kind::ReduceScatter(rime_graph::Reduction::Min) => 2,
+                _ => unreachable!("peer_reduce validated reduction kind"),
+            };
+            let out_bytes = count.saturating_mul(dtype.element_bytes() as u64);
+            let blocks = Self::stripes(out_bytes, 1, self.sms, i32::MAX as u32);
+            let start_peer = if matches!(kind, rime_graph::Kind::ReduceScatter(_)) { own } else { 0 };
+            let params = vec![
+                Param::U64(layout.addresses[output]),
+                Param::U64(table.expect("peer_reduce requires a peer table")),
+                Param::U64(skip),
+                Param::U32(ranks),
+                Param::U32(start_peer),
+                Param::U64(slice_offset),
+                Param::U64(count),
+                Param::U32((op_code << 3) | dtype_code),
+            ];
+            let work = Work {
+                function: self.reduce.clone(),
+                grid: [blocks, 1, 1],
+                block: [RAGGED_THREADS, 1, 1],
+                cluster: [1; 3],
+                smem_bytes: 0,
+                params,
+                pdl_producer: false,
+                pdl_consumer: false,
+            };
+            return Some((work, vec![output]));
+        }
         let mut slots = vec![piece.operand];
-        let (kinds, per_peer, row_bytes, rows, grid, source_stride) = match piece.route {
+        let (kinds, per_peer, row_bytes, rows, grid, sender_arg, source_stride) = match piece.route {
             Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows, source_stride } => {
                 slots.extend(offsets);
                 let max_bytes = row_bytes.saturating_mul(rows[0].min(rows[1]));
                 let stripes = Self::stripes(max_bytes, updates, self.sms, 65_535);
-                (kinds, per_peer, row_bytes, rows, [updates, stripes, 1], source_stride)
+                (kinds, per_peer, row_bytes, rows, [updates, stripes, 1], own, source_stride)
             }
-            Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1], 0),
+            Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1], own, 0),
             Route::Uniform { kind, bytes } => {
                 let blocks = Self::stripes(bytes, ranks, self.sms, i32::MAX as u32);
                 let source = if kind == rime_graph::Kind::AllGather { 1 } else { u64::from(ranks) };
-                (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1], 0)
+                (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1], own, 0)
             }
+            Route::Permute { dest, bytes } => {
+                let dest_peer = dest?;
+                let blocks = Self::stripes(bytes, 1, self.sms, i32::MAX as u32);
+                (0, 0, bytes, [0, 1], [blocks, 1, 1], dest_peer, 0)
+            }
+            Route::Reduce { .. } => unreachable!(),
         };
         let mut params: Vec<_> = slots.iter().map(|&slot| Param::U64(layout.addresses[slot])).collect();
         params.resize(4, Param::U64(0));
@@ -3242,7 +3449,7 @@ impl PeerKernels {
         };
         params.extend([
             Param::U64(table), Param::U64(skip), Param::U32(kinds), Param::U32(per_peer),
-            Param::U64(row_bytes), Param::U64(rows[0]), Param::U64(rows[1]), Param::U32(own),
+            Param::U64(row_bytes), Param::U64(rows[0]), Param::U64(rows[1]), Param::U32(sender_arg),
             Param::U64(source_stride),
         ]);
         let work = Work {
@@ -3255,7 +3462,7 @@ impl PeerKernels {
             pdl_producer: false,
             pdl_consumer: false,
         };
-        (work, slots)
+        Some((work, slots))
     }
 }
 
@@ -3333,6 +3540,7 @@ impl PeerTables {
         };
         let kernels = PeerKernels {
             send: function("rime_ragged")?,
+            reduce: function("rime_peer_reduce")?,
             barrier: function("rime_ragged_barrier")?,
             maximum: function("rime_word_maximum")?,
             sms: context.multiprocessor_count()?.max(1),
@@ -3456,8 +3664,20 @@ impl Graph {
                     bytes: self.layout.slots[table.received].bytes, moved: table.moved,
                 });
             }
-            let buffers = self.buffers.iter().filter(|(_, written)| *written)
-                .map(|(storage, _)| storage.clone()).collect();
+            let peer_ptrs: HashSet<u64> = tables
+                .tables
+                .iter()
+                .filter_map(|table| {
+                    let root = Slot::root(&self.layout.slots, table.received);
+                    self.layout.slots[root].tensor.as_ref().map(|t| t.storage().cu_deviceptr())
+                })
+                .collect();
+            let buffers = self
+                .buffers
+                .iter()
+                .filter(|(storage, written)| *written || peer_ptrs.contains(&storage.cu_deviceptr()))
+                .map(|(storage, _)| storage.clone())
+                .collect();
             Publication::new(Shared { device: self.gpu.context().cu_device(), sends, buffers })
         });
         let given = Registration::offer(&prepared.registrations, schedule, publication.as_ref());

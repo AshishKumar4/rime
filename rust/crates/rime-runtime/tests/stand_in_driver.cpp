@@ -1101,6 +1101,27 @@ CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, 
     note("set-node ", id(exec));
     return become(node, params);
 }
+CUresult CUDAAPI cuGraphExecChildGraphNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraph childGraph) {
+    Guard guard(lock);
+    auto* node = reinterpret_cast<Node*>(handle);
+    if (!has(reinterpret_cast<Graph*>(exec), node) || node->type != CU_GRAPH_NODE_TYPE_GRAPH || !node->child ||
+        !childGraph)
+        return CUDA_ERROR_INVALID_VALUE;
+    Graph* dst = node->child;
+    Graph* src = of(childGraph);
+    if (dst->nodes.size() != src->nodes.size()) return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < dst->nodes.size(); ++i) {
+        if (dst->nodes[i]->type != src->nodes[i]->type) return CUDA_ERROR_INVALID_VALUE;
+        if (dst->nodes[i]->function && dst->nodes[i]->function != src->nodes[i]->function)
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (size_t i = 0; i < dst->nodes.size(); ++i) {
+        dst->nodes[i]->run = src->nodes[i]->run;
+        dst->nodes[i]->cluster = src->nodes[i]->cluster;
+    }
+    note("set-child-graph ", id(exec));
+    return CUDA_SUCCESS;
+}
 // The executable graph is the graph itself, which outlives it here.
 CUresult CUDAAPI cuGraphInstantiate(CUgraphExec* exec, CUgraph graph, unsigned long long) {
     Guard guard(lock);
