@@ -13,7 +13,7 @@ use rime_mosaic_tpu::MosaicTpuLowerer;
 use rime_schedule::ir::{
     BarrierSpec, GradientBarrierKind, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
     PrecisionMode, RingSpec, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope, SwizzleMode,
-    TargetCapabilities, TensorView, validate_schedule_op_contracts_with_attachments,
+    TargetCapabilities, TensorView,
 };
 use rime_schedule::tile_graph::{
     DrainMode, GridAxis, GridRemap, ReduceKind, TileDimMap, TileIndexSource, TileOpAttachment,
@@ -416,25 +416,20 @@ fn schedule_verify_and_plan<'py>(
     let handle = extract_target(target)?;
     let spec = handle.priced.spec();
     let caps = TargetCapabilities::from_target_spec(spec);
-    let active = if has_tiled_meta {
-        prog.normalize_zero_trip_loops()
-            .map_err(|failure| val_err(format!("schedule verification failed: {failure:?}")))?
+    let invalid = |failure| val_err(format!("schedule verification failed: {failure:?}"));
+    let mut active = prog.normalize_zero_trip_loops().map_err(invalid)?;
+    let (report, global_shapes) = if has_tiled_meta {
+        let (report, access_plan) = TiledProgram::prepare_access(
+            &mut active, caps, invalid, |e| val_err(format!("schedule op contract invalid: {e}")),
+        )?;
+        let tiled = validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
+            .map_err(|e| val_err(format!("tiled program invalid: {e}")))?;
+        (report, Some(tiled.global_shapes))
     } else {
-        std::borrow::Cow::Borrowed(&prog)
+        (verify_schedule(&active.schedule, caps).map_err(invalid)?, None)
     };
     let sched = &active.schedule;
-    let report = verify_schedule(sched, caps)
-        .map_err(|failure| val_err(format!("schedule verification failed: {failure:?}")))?;
     let dims = sched.derive_dims();
-    let global_shapes = if has_tiled_meta {
-        let access_plan = validate_schedule_op_contracts_with_attachments(sched, &active.op_attachments)
-            .map_err(|e| val_err(format!("schedule op contract invalid: {e}")))?;
-        let trep = validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
-            .map_err(|e| val_err(format!("tiled program invalid: {e}")))?;
-        Some(trep.global_shapes)
-    } else {
-        None
-    };
     let mut operand_shapes = Vec::new();
     let mut output_shapes = Vec::new();
     for v in &sched.views {
