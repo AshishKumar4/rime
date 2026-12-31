@@ -2051,9 +2051,6 @@ pub(super) fn emit_drop(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
     ]);
 }
 
-/// Emits the pointers that the spans read, at batch row `%r_batch`: `%rd_sf_start` and `%rd_sf_end` at its first query,
-/// `%rd_sf_qids` and `%rd_sf_kids` at its first query and key, `%rd_sf_bits` at its first word; `%r_sf_words` words a
-/// row, and `%r_sf_kv_last`, the last key.
 /// Materializes only `[span_start, span_end)` (and optional doc-id) row pointers, without key-bit
 /// pointers, so warp-specialized prologues that compute tile counts before role dispatch do not
 /// keep `%rd_sf_bits` / `%r_sf_words` live in non-bitmask warps.
@@ -2081,10 +2078,9 @@ pub(super) fn emit_span_bound_pointers(body: &mut Vec<String>, spec: &AttentionC
 /// Materializes `%r_sf_words` and `%rd_sf_bits` for `spans.bits` (the key-bitmask word count and
 /// batch-row base pointer).
 pub(super) fn emit_span_bit_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
-    let Some(spans) = spec.surface.spans.filter(|s| s.bits) else {
+    if !spec.surface.spans.is_some_and(|s| s.bits) {
         return;
-    };
-    let _ = spans;
+    }
     // A row's words (`key_words`: `bits.shape[1]`). A batch row's, `words * Sq`,
     // pass 2^32 at long sequences: the offset is worked in 64 bits.
     body.push("ld.param.u32 %r_sf_words, [key_words];".into());
@@ -2099,6 +2095,9 @@ pub(super) fn emit_span_bit_pointers(body: &mut Vec<String>, spec: &AttentionCod
     ]);
 }
 
+/// Emits the pointers that the spans read, at batch row `%r_batch`: `%rd_sf_start` and `%rd_sf_end` at its first query,
+/// `%rd_sf_qids` and `%rd_sf_kids` at its first query and key, `%rd_sf_bits` at its first word; `%r_sf_words` words a
+/// row, and `%r_sf_kv_last`, the last key.
 pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     emit_span_bound_pointers(body, spec);
     emit_span_bit_pointers(body, spec);
