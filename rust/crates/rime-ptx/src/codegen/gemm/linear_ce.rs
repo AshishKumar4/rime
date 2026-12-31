@@ -1116,7 +1116,7 @@ fn build_linear_ce_hopper(
     }
 
     if req.uses_pdl {
-        body.push(format!("bar.sync 1, {consumer_threads};"));
+        body.push(format!("barrier.sync 1, {consumer_threads};"));
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());

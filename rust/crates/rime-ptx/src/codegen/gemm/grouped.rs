@@ -1745,7 +1745,7 @@ fn build_gmm_hopper(
         call.scatter,
     );
     if req.uses_pdl {
-        body.push(format!("bar.sync 1, {consumer_threads};"));
+        body.push(format!("barrier.sync 1, {consumer_threads};"));
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
@@ -5947,7 +5947,7 @@ fn build_tgmm_hopper(
     });
     body.push("L_CONS_DONE:".into());
     if req.uses_pdl {
-        body.push(format!("bar.sync 1, {consumer_threads};"));
+        body.push(format!("barrier.sync 1, {consumer_threads};"));
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());

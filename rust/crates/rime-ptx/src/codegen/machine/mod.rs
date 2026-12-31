@@ -5494,7 +5494,7 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let inst = &program.ops[pc].inst;
         match inst {
-            PtxInst::BarSync { id, threads } => {
+            PtxInst::BarSync { id, threads, .. } => {
                 let block: u32 = self.launch.block.iter().product();
                 let need = threads.unwrap_or(block);
                 if threads.is_none()

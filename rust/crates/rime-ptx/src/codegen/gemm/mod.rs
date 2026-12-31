@@ -3953,7 +3953,7 @@ mod tests {
         // Behavioral proof that the refusal is the late-warp poll race (not duplicate TMA or a broken mutation):
         // synchronizing all 128 producers right after the spin and before the single-issuer guard makes the exact
         // same mutant pass.
-        let prod_bar = crate::codegen::inst::parse_ptx_body(&["bar.sync 2, 128;"]).unwrap().remove(0);
+        let prod_bar = crate::codegen::inst::parse_ptx_body(&["barrier.sync 2, 128;"]).unwrap().remove(0);
         mut_stmts.insert(spin_at + 1, prod_bar);
         crate::codegen::machine::launch::try_run_ptx_stmts(
             &mut_stmts,
@@ -20606,7 +20606,7 @@ mod tests {
         let gmm_stmts = gmm.module.kernels[0].body.stmts().unwrap();
         let init_bar = gmm_stmts
             .iter()
-            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None, .. }, .. }))
             .expect("init bar.sync 0 before role dispatch");
         assert!(
             !gmm_stmts[..init_bar].iter().any(|s| matches!(
@@ -20615,6 +20615,29 @@ mod tests {
                     if matches!(&addr.base, Operand::Symbol(sym) if matches!(sym.as_str(), "p_out" | "p_gather"))
             )),
             "epilogue/TMA pointers must be sunk past init bar.sync 0 / role dispatch",
+        );
+        // After role split (`setmaxnreg.dec`/`inc`), disjoint CTA exits must emit non-.aligned
+        // `barrier.sync 0` (never `.aligned` `bar.sync 0`) and preserve spelling through `inst.rs`.
+        let split_at = gmm_stmts
+            .iter()
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { .. }, .. }))
+            .expect("pure-TMA 256-thread Blackwell tcgen05 kernel must emit setmaxnreg");
+        assert!(
+            gmm_stmts[split_at..].iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: false, .. }, .. }))
+                && gmm_stmts[split_at..].iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: true, .. }, .. })),
+            "expected both producer setmaxnreg.dec and consumer setmaxnreg.inc roles",
+        );
+        let post_split_bars: Vec<_> = gmm_stmts[split_at..]
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { .. }, .. }))
+            .collect();
+        assert!(
+            post_split_bars.len() >= 2
+                && post_split_bars.iter().all(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::BarSync { aligned: false, .. }, .. }
+                ) && s.to_string().starts_with("barrier.sync ")),
+            "post-split disjoint barriers must preserve non-.aligned `barrier.sync`: {post_split_bars:?}",
         );
 
         let scale_a = {
@@ -20896,7 +20919,7 @@ mod tests {
         let tstmts = tgmm.module.kernels[0].body.stmts().unwrap();
         let tg_bar = tstmts
             .iter()
-            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None, .. }, .. }))
             .expect("TGMM init bar.sync 0");
         assert!(
             !tstmts[..tg_bar].iter().any(|s| matches!(
