@@ -2092,23 +2092,21 @@ mod tests {
             &[],
         )
         .unwrap();
-        let mut ch95_params: Vec<(String, ParamVal)> = vec![("p_x".into(), ParamVal::Buf(0))];
         let mut ch95_bufs: Vec<Vec<u8>> = vec![f32_bytes(&[1.0, 2.0, 3.0, 4.0])];
         for s in 0..9usize {
-            ch95_params.push((format!("p_side{s}"), ParamVal::Buf(ch95_bufs.len())));
             ch95_bufs.push(f32_bytes(&[(s + 1) as f32; 4]));
         }
-        ch95_params.push(("p_out".into(), ParamVal::Buf(ch95_bufs.len())));
         let out_idx95 = ch95_bufs.len();
         ch95_bufs.push(vec![0u8; 16]);
-        for a in 0..5usize {
-            ch95_params.push((format!("p_aux{a}"), ParamVal::Buf(ch95_bufs.len())));
+        for _ in 0..5usize {
             ch95_bufs.push(vec![0u8; 16]);
         }
-        ch95_params.push(("p_rows".into(), ParamVal::U32(1)));
-        ch95_params.push(("p_cols".into(), ParamVal::U32(4)));
-        let ch95_param_refs: Vec<(&str, ParamVal)> =
-            ch95_params.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        let ch95_p = &ch95.module.kernels[0].params;
+        let mut ch95_param_refs: Vec<(&str, ParamVal)> = (0..ch95_bufs.len())
+            .map(|i| (ch95_p[i].name.as_str(), ParamVal::Buf(i)))
+            .collect();
+        ch95_param_refs.push((ch95_p[ch95_bufs.len()].name.as_str(), ParamVal::U32(1)));
+        ch95_param_refs.push((ch95_p[ch95_bufs.len() + 1].name.as_str(), ParamVal::U32(4)));
         let ch95_res = run_ptx_grid(
             &ch95.ptx_text,
             [1, 1],
@@ -3035,6 +3033,18 @@ mod tests {
             }
         }
 
+        let run_swiglu = |k: &crate::codegen::ir::GeneratedKernel,
+                          rows: usize,
+                          cols: usize,
+                          bufs: Vec<Vec<u8>>| {
+            let p = &k.module.kernels[0].params;
+            let mut bindings: Vec<(&str, ParamVal)> = (0..bufs.len())
+                .map(|i| (p[i].name.as_str(), ParamVal::Buf(i)))
+                .collect();
+            bindings.push((p[bufs.len()].name.as_str(), ParamVal::U32(rows as u32)));
+            bindings.push((p[bufs.len() + 1].name.as_str(), ParamVal::U32(cols as u32)));
+            run_ptx_grid(&k.ptx_text, [rows as u32, 1], k.threads_per_block, 0, &bindings, bufs)
+        };
         for (gate_dt, up_dt) in mixed_pairs {
             for &(rows, cols) in &[(2usize, 12usize), (3usize, 13usize)] {
                 let n = rows * cols;
@@ -3061,18 +3071,10 @@ mod tests {
                         row_width_hint: cols as u32,
                     })
                     .unwrap();
-                    let fwd_res = run_ptx_grid(
-                        &fwd.ptx_text,
-                        [rows as u32, 1],
-                        fwd.threads_per_block,
-                        0,
-                        &[
-                            ("p_gate", ParamVal::Buf(0)),
-                            ("p_up", ParamVal::Buf(1)),
-                            ("p_out", ParamVal::Buf(2)),
-                            ("p_rows", ParamVal::U32(rows as u32)),
-                            ("p_cols", ParamVal::U32(cols as u32)),
-                        ],
+                    let fwd_res = run_swiglu(
+                        &fwd,
+                        rows,
+                        cols,
                         vec![
                             encode_io(&gate, gate_dt),
                             encode_io(&up, up_dt),
@@ -3105,20 +3107,10 @@ mod tests {
                         row_width_hint: cols as u32,
                     })
                     .unwrap();
-                    let bwd_res = run_ptx_grid(
-                        &bwd.ptx_text,
-                        [rows as u32, 1],
-                        bwd.threads_per_block,
-                        0,
-                        &[
-                            ("p_gate", ParamVal::Buf(0)),
-                            ("p_up", ParamVal::Buf(1)),
-                            ("p_dy", ParamVal::Buf(2)),
-                            ("p_dgate", ParamVal::Buf(3)),
-                            ("p_dup", ParamVal::Buf(4)),
-                            ("p_rows", ParamVal::U32(rows as u32)),
-                            ("p_cols", ParamVal::U32(cols as u32)),
-                        ],
+                    let bwd_res = run_swiglu(
+                        &bwd,
+                        rows,
+                        cols,
                         vec![
                             encode_io(&gate, gate_dt),
                             encode_io(&up, up_dt),
@@ -3183,20 +3175,10 @@ mod tests {
             row_width_hint: 4,
         })
         .unwrap();
-        let m_res = run_ptx_grid(
-            &mixed_bwd.ptx_text,
-            [1, 1],
-            mixed_bwd.threads_per_block,
-            0,
-            &[
-                ("p_gate", ParamVal::Buf(0)),
-                ("p_up", ParamVal::Buf(1)),
-                ("p_dy", ParamVal::Buf(2)),
-                ("p_dgate", ParamVal::Buf(3)),
-                ("p_dup", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(4)),
-            ],
+        let m_res = run_swiglu(
+            &mixed_bwd,
+            1,
+            4,
             vec![
                 bf16_bytes(&[g_val; 4]),
                 f32_bytes(&[1.0; 4]),
@@ -3221,20 +3203,10 @@ mod tests {
             row_width_hint: 4,
         })
         .unwrap();
-        let s_res = run_ptx_grid(
-            &same_bwd.ptx_text,
-            [1, 1],
-            same_bwd.threads_per_block,
-            0,
-            &[
-                ("p_gate", ParamVal::Buf(0)),
-                ("p_up", ParamVal::Buf(1)),
-                ("p_dy", ParamVal::Buf(2)),
-                ("p_dgate", ParamVal::Buf(3)),
-                ("p_dup", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(4)),
-            ],
+        let s_res = run_swiglu(
+            &same_bwd,
+            1,
+            4,
             vec![
                 bf16_bytes(&[g_val; 4]),
                 bf16_bytes(&[1.0; 4]),
@@ -3267,20 +3239,10 @@ mod tests {
         let u2_120 = 2.0f32.powi(120);
         let u2_m120 = 2.0f32.powi(-120);
         let u2_127 = 2.0f32.powi(127);
-        let edge_bwd = run_ptx_grid(
-            &acc_bwd_bf16_f32.ptx_text,
-            [1, 1],
-            acc_bwd_bf16_f32.threads_per_block,
-            0,
-            &[
-                ("p_gate", ParamVal::Buf(0)),
-                ("p_up", ParamVal::Buf(1)),
-                ("p_dy", ParamVal::Buf(2)),
-                ("p_dgate", ParamVal::Buf(3)),
-                ("p_dup", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(4)),
-            ],
+        let edge_bwd = run_swiglu(
+            &acc_bwd_bf16_f32,
+            1,
+            4,
             vec![
                 bf16_bytes(&[-40.0, 0.0, 2.0, f32::NEG_INFINITY]),
                 f32_bytes(&[u2_120, 2.0, 0.0, 1.0]),
@@ -3311,18 +3273,10 @@ mod tests {
             row_width_hint: 4,
         })
         .unwrap();
-        let edge_fwd = run_ptx_grid(
-            &acc_fwd_bf16_f32.ptx_text,
-            [1, 1],
-            acc_fwd_bf16_f32.threads_per_block,
-            0,
-            &[
-                ("p_gate", ParamVal::Buf(0)),
-                ("p_up", ParamVal::Buf(1)),
-                ("p_out", ParamVal::Buf(2)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(4)),
-            ],
+        let edge_fwd = run_swiglu(
+            &acc_fwd_bf16_f32,
+            1,
+            4,
             vec![
                 bf16_bytes(&[-88.0, f32::NEG_INFINITY, 0.0, 2.0]),
                 f32_bytes(&[u2_120, u2_120, 1.0, 1.0]),
@@ -9622,6 +9576,139 @@ mod tests {
             assert_eq!(aligned, misaligned, "gather_dot cancellation alignment drift (routes={routes})");
             assert_eq!(read_f32s(&aligned), vec![0.0f32; routes]);
         }
+
+        // 4. Persistent grid-stride execution (`grid.x = 3 < tokens = 11`) + zero-SMEM direct
+        //    routes (`routes = 8`) + `cheapest_row_spec` zero-dead-thread selection on `cols = 2048` BF16.
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let moe_spec = GatherRowSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::Bf16,
+            kind: GatherRowKind::GatherSum,
+            routes: 8,
+            has_weights: true,
+            has_initial: true,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 2048,
+        };
+        let picked = crate::codegen::cost::cheapest_row_spec(
+            crate::codegen::cost::RowPriceSpec::GatherRow(moe_spec),
+            131_072,
+            2048,
+            &b300,
+        )
+        .expect("cheapest_row_spec GatherRow B300 2048");
+        let picked_threads = picked.requested_threads();
+        assert!(
+            picked_threads > 0 && picked_threads <= 256,
+            "cols=2048 BF16 has 256 v4 vectors; must never pick >256 dead threads, got {picked_threads}"
+        );
+        let p_tokens = 11usize;
+        let p_cols = 24usize;
+        let p_src_rows = 7usize;
+        let p_routes = 8usize;
+        let p_src_f32: Vec<f32> = (0..p_src_rows * p_cols)
+            .map(|i| quant_io((((i * 7 + 3) % 19) as f32 - 9.0) * 0.25, ReductionIoDType::Bf16))
+            .collect();
+        let p_tbl: Vec<i32> = (0..p_tokens * p_routes)
+            .map(|i| if i % 5 == 0 { -1 } else if i % 7 == 0 { 99 } else { (i % p_src_rows) as i32 })
+            .collect();
+        let p_wgt: Vec<f32> = (0..p_tokens * p_routes).map(|i| 0.125 * ((i % 7) as f32 + 1.0)).collect();
+        let p_init_f32: Vec<f32> = (0..p_tokens * p_cols)
+            .map(|i| quant_io((i % 9) as f32 * 0.5 - 2.0, ReductionIoDType::Bf16))
+            .collect();
+        let pk_sum = emit_gather_row_ptx_with_facts(
+            GatherRowSpec { threads_per_block: 128, ..moe_spec },
+            b300,
+        )
+        .unwrap();
+        assert_eq!(pk_sum.smem_bytes, 0, "direct 8-route GatherSum must use 0 SMEM and 0 barriers");
+        let p_res = run_ptx_grid(
+            &pk_sum.ptx_text,
+            [3, 1],
+            pk_sum.threads_per_block,
+            pk_sum.smem_bytes,
+            &[
+                ("p_rows", ParamVal::Buf(0)),
+                ("p_table", ParamVal::Buf(1)),
+                ("p_weights", ParamVal::Buf(2)),
+                ("p_init", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_src_rows", ParamVal::U32(p_src_rows as u32)),
+                ("p_tokens", ParamVal::U32(p_tokens as u32)),
+                ("p_cols", ParamVal::U32(p_cols as u32)),
+            ],
+            vec![
+                encode_io(&p_src_f32, ReductionIoDType::Bf16),
+                s32_bytes(&p_tbl),
+                f32_bytes(&p_wgt),
+                encode_io(&p_init_f32, ReductionIoDType::Bf16),
+                vec![0u8; p_tokens * p_cols * 2],
+            ],
+        );
+        let mut p_want = vec![0.0f32; p_tokens * p_cols];
+        for t in 0..p_tokens {
+            for c in 0..p_cols {
+                let mut acc = 0.0f32;
+                for r in 0..p_routes {
+                    let idx = p_tbl[t * p_routes + r];
+                    if idx >= 0 && (idx as usize) < p_src_rows {
+                        acc = p_src_f32[(idx as usize) * p_cols + c].mul_add(p_wgt[t * p_routes + r], acc);
+                    }
+                }
+                p_want[t * p_cols + c] = acc + p_init_f32[t * p_cols + c];
+            }
+        }
+        assert_eq!(p_res.buffers[4], encode_io(&p_want, ReductionIoDType::Bf16), "persistent grid GatherSum mismatch");
+
+        let pk_dot = emit_gather_row_ptx_with_facts(
+            GatherRowSpec {
+                kind: GatherRowKind::GatherDot,
+                out_dtype: ReductionIoDType::F32,
+                has_weights: false,
+                has_initial: false,
+                threads_per_block: 64,
+                ..moe_spec
+            },
+            b300,
+        )
+        .unwrap();
+        let dot_res = run_ptx_grid(
+            &pk_dot.ptx_text,
+            [3, 1],
+            pk_dot.threads_per_block,
+            pk_dot.smem_bytes,
+            &[
+                ("p_rows", ParamVal::Buf(0)),
+                ("p_table", ParamVal::Buf(1)),
+                ("p_against", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_src_rows", ParamVal::U32(p_src_rows as u32)),
+                ("p_tokens", ParamVal::U32(p_tokens as u32)),
+                ("p_cols", ParamVal::U32(p_cols as u32)),
+            ],
+            vec![
+                encode_io(&p_src_f32, ReductionIoDType::Bf16),
+                s32_bytes(&p_tbl),
+                encode_io(&p_init_f32, ReductionIoDType::Bf16),
+                vec![0u8; p_tokens * p_routes * 4],
+            ],
+        );
+        let got_dot = read_f32s(&dot_res.buffers[3]);
+        for t in 0..p_tokens {
+            for r in 0..p_routes {
+                let idx = p_tbl[t * p_routes + r];
+                let exp: f64 = if idx >= 0 && (idx as usize) < p_src_rows {
+                    (0..p_cols)
+                        .map(|c| f64::from(p_src_f32[(idx as usize) * p_cols + c]) * f64::from(p_init_f32[t * p_cols + c]))
+                        .sum()
+                } else {
+                    0.0
+                };
+                assert!((f64::from(got_dot[t * p_routes + r]) - exp).abs() <= 1e-3);
+            }
+        }
     }
 
     #[test]
@@ -10212,6 +10299,7 @@ mod tests {
             let in_eb = in_dt.element_bytes() as usize;
             let out_eb = out_dt.element_bytes() as usize;
 
+            let kp = &k.module.kernels[0].params;
             let run = |shift_out_only: bool, shift_x: bool| {
                 let mut params: Vec<(&str, ParamVal)> = Vec::new();
                 let mut bufs: Vec<Vec<u8>> = Vec::new();
@@ -10219,28 +10307,28 @@ mod tests {
                 if shift_x {
                     let mut b = vec![0u8; in_eb];
                     b.extend_from_slice(&x_raw);
-                    params.push(("p_x", ParamVal::BufFrom(bufs.len(), in_eb)));
+                    params.push((kp[params.len()].name.as_str(), ParamVal::BufFrom(bufs.len(), in_eb)));
                     bufs.push(b);
                 } else {
-                    params.push(("p_x", ParamVal::Buf(bufs.len())));
+                    params.push((kp[params.len()].name.as_str(), ParamVal::Buf(bufs.len())));
                     bufs.push(x_raw);
                 }
                 if num_sides == 1 {
-                    params.push(("p_side0", ParamVal::Buf(bufs.len())));
+                    params.push((kp[params.len()].name.as_str(), ParamVal::Buf(bufs.len())));
                     bufs.push(encode_row_io(&s_vals, in_dt));
                 }
                 if has_w {
-                    params.push(("p_w", ParamVal::Buf(bufs.len())));
+                    params.push((kp[params.len()].name.as_str(), ParamVal::Buf(bufs.len())));
                     bufs.push(encode_row_io(&w_vals, in_dt));
                 }
                 if has_b {
-                    params.push(("p_b", ParamVal::Buf(bufs.len())));
+                    params.push((kp[params.len()].name.as_str(), ParamVal::Buf(bufs.len())));
                     bufs.push(encode_row_io(&b_vals, in_dt));
                 }
                 let out_idx = bufs.len();
                 let out_shift = if shift_out_only { out_eb } else { 0 };
                 params.push((
-                    "p_out",
+                    kp[params.len()].name.as_str(),
                     if out_shift > 0 {
                         ParamVal::BufFrom(out_idx, out_shift)
                     } else {
@@ -10250,14 +10338,14 @@ mod tests {
                 bufs.push(vec![0u8; out_shift + rows * cols * out_eb]);
                 let aux_idx = if num_aux_outs == 1 {
                     let idx = bufs.len();
-                    params.push(("p_aux0", ParamVal::Buf(idx)));
+                    params.push((kp[params.len()].name.as_str(), ParamVal::Buf(idx)));
                     bufs.push(vec![0u8; rows * cols * in_eb]);
                     Some(idx)
                 } else {
                     None
                 };
-                params.push(("p_rows", ParamVal::U32(rows as u32)));
-                params.push(("p_cols", ParamVal::U32(cols as u32)));
+                params.push((kp[params.len()].name.as_str(), ParamVal::U32(rows as u32)));
+                params.push((kp[params.len()].name.as_str(), ParamVal::U32(cols as u32)));
                 let res = run_ptx_grid(&k.ptx_text, [rows as u32, 1], k.threads_per_block, k.smem_bytes, &params, bufs);
                 let out = decode(&res.buffers[out_idx][out_shift..], out_dt);
                 let aux = aux_idx.map(|i| decode(&res.buffers[i], in_dt));

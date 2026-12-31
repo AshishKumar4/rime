@@ -29,18 +29,21 @@ use crate::codegen::prefetch::{
     Copies, SplitBarriers, StepRing, emit_producer, emit_shared_ring, emit_split_ring,
     insert_tmem_free, one_tile, with_ring_registers,
 };
-use crate::codegen::gemm::ring::WsRing;
+use crate::codegen::gemm::ring::{
+    BlackwellWarpSmem, WsRing, emit_blackwell_smem_coalesced_stores,
+};
 use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, StageLayout, TileRowSource, emit_mma_sync_quad, emit_pdl_consumer_exit,
+    PlannedGemmKernel, StageLayout, TileRowSource, blackwell_half_smem_stages,
+    blackwell_min_cta_per_sm, emit_mma_sync_quad, emit_pdl_consumer_exit,
     emit_stage_rowmajor_tile_to_smem,
     legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr,
     tcgen05_tile_spec,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
 use crate::codegen::gemm::plan::{
-    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest,
+    GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
     derive_gemm_plan,
 };
 use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
@@ -220,7 +223,7 @@ fn emit_store_logit(body: &mut Vec<String>, z_reg: &str, row_reg: &str, col_reg:
 /// vector stores where the whole chunk lies within `V` and every row starts on 16 bytes (`V` a multiple of 8),
 /// else each column within `V` alone.
 fn emit_store_logit_chunk(body: &mut Vec<String>, dtype: MmaDType, count: u32, known_full: bool, tag: &str) {
-    body.push("add.u32 %r_zcol, %r_bcol, %r_off;".into());
+    body.push("add.u32 %r_zcol, %r_bcol, %r_ch_off;".into());
     if known_full {
         body.push("and.b32 %r_zal, %r_V, 7;".into());
         body.push("setp.eq.u32 %p_zv, %r_zal, 0;".into());
@@ -475,6 +478,7 @@ fn emit_store_summary(
 fn build_linear_ce_blackwell(
     spec: LinearCeSpec,
     plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
@@ -634,17 +638,46 @@ fn build_linear_ce_blackwell(
     } else {
         8u32
     };
+    let logit_out_dtype = match req.dtype {
+        MmaDType::Bf16 => GemmOutputDType::Bf16,
+        MmaDType::F16 => GemmOutputDType::F16,
+        _ => GemmOutputDType::F32,
+    };
+    let logit_row_bytes = drain.saturating_mul(logit_out_dtype.element_bytes());
+    let smem_ep = (spec.store_logits
+        && (plan.tile_m == 64 || plan.tile_m == 128)
+        && drain.is_multiple_of(8)
+        && matches!(logit_row_bytes, 32 | 64 | 128)
+        && plan.smem_bytes >= plan.tile_m.saturating_mul(logit_row_bytes))
+    .then_some(BlackwellWarpSmem { off: 0, row_bytes: logit_row_bytes });
+    if smem_ep.is_some() {
+        // Retire K-ring SMEM once before reusing offset 0 for coalesced warp-local logit stores.
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("bar.sync 0;".into());
+        body.push("and.b32 %r_lane, %r_tid, 31;".into());
+        if plan.tile_m == 64 {
+            body.push("setp.lt.u32 %p_row_base, %r_lane, 16;".into());
+        }
+    }
     let drain_regs: Vec<String> = (0..drain).map(|i| format!("%f{i}")).collect();
     let drain_refs: Vec<&str> = drain_regs.iter().map(String::as_str).collect();
     let emit_chunk_body = |body: &mut Vec<String>, tag: &str, next_lbl: &str| {
-        body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
+        // When `smem_ep` is active, keep the full-vs-edge column branch CTA-uniform so every warp
+        // stays convergent into coalesced SMEM logit staging while guarding softmax math on `%p_row_ok`
+        // (so inactive `tile_m == 64` lanes `16..31` never read unwritten TMEM lanes).
+        body.push("add.u32 %r_gcol, %r_bcol, %r_ch_off;".into());
         body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
         body.push("sub.u32 %r_zend, %r_V, %r_gcol;".into());
         body.push(format!("setp.ge.u32 %p_valid, %r_zend, {drain};"));
         body.push("and.pred %p_valid, %p_valid, %p_col_ok;".into());
-        body.push("and.pred %p_valid, %p_valid, %p_row_ok;".into());
+        if smem_ep.is_none() {
+            body.push("and.pred %p_valid, %p_valid, %p_row_ok;".into());
+        }
         body.push(format!("@!%p_valid bra L_P1_EDGE_{tag};"));
-        // Full in-bounds chunk fast path (zero per-element bounds checks).
+        // Full in-bounds column chunk fast path.
+        if smem_ep.is_some() {
+            body.push(format!("@!%p_row_ok bra L_P1_F_POST_SKIP_{tag};"));
+        }
         body.push("mov.f32 %f_m0, %f_m;".into());
         for c in 0..drain {
             let reg = format!("%f{c}");
@@ -656,8 +689,23 @@ fn build_linear_ce_blackwell(
             body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
             body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
         }
+        if smem_ep.is_some() {
+            body.push(format!("L_P1_F_POST_SKIP_{tag}:"));
+        }
         if spec.store_logits {
-            emit_store_logit_chunk(body, req.dtype, drain, true, &format!("F_{tag}"));
+            if smem_ep.is_some() {
+                body.push("add.u32 %r_zcol, %r_bcol, %r_ch_off;".into());
+                emit_blackwell_smem_coalesced_stores(
+                    body, smem_ep, plan.tile_m, false, &drain_regs, logit_out_dtype, false, false,
+                    "%rd_out_z", None, "%r_grow", "%r_arow", "%r_zcol", "%r_V", "%r_M", false,
+                    &format!("LCE_{tag}"),
+                );
+            } else {
+                emit_store_logit_chunk(body, req.dtype, drain, true, &format!("F_{tag}"));
+            }
+        }
+        if smem_ep.is_some() {
+            body.push(format!("@!%p_row_ok bra L_P1_F_SUM_SKIP_{tag};"));
         }
         body.push("setp.eq.f32 %p_col_ok, %f_m0, %f_m;".into());
         body.push(format!("@%p_col_ok bra L_P1_F_NORSC_{tag};"));
@@ -665,7 +713,7 @@ fn build_linear_ce_blackwell(
         body.push("mul.f32 %f_l, %f_l, %f_e;".into());
         body.push("mul.f32 %f_r, %f_r, %f_e;".into());
         body.push(format!("L_P1_F_NORSC_{tag}:"));
-        body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
+        body.push("add.u32 %r_gcol, %r_bcol, %r_ch_off;".into());
         for c in 0..drain {
             let reg = format!("%f{c}");
             if c > 0 {
@@ -676,6 +724,9 @@ fn build_linear_ce_blackwell(
             body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
             body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
             body.push("add.f32 %f_r, %f_r, %f_e;".into());
+        }
+        if smem_ep.is_some() {
+            body.push(format!("L_P1_F_SUM_SKIP_{tag}:"));
         }
         body.push(format!("bra {next_lbl};"));
 
@@ -706,7 +757,7 @@ fn build_linear_ce_blackwell(
         body.push("mul.f32 %f_l, %f_l, %f_e;".into());
         body.push("mul.f32 %f_r, %f_r, %f_e;".into());
         body.push(format!("L_P1_E_NORSC_{tag}:"));
-        body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
+        body.push("add.u32 %r_gcol, %r_bcol, %r_ch_off;".into());
         for c in 0..drain {
             let reg = format!("%f{c}");
             let lbl = format!("L_P2_EC_{tag}_{c}");
@@ -727,21 +778,21 @@ fn build_linear_ce_blackwell(
     };
 
     let loop_limit = tile_n - drain;
-    body.push("mov.u32 %r_off, 0;".into());
+    body.push("mov.u32 %r_ch_off, 0;".into());
     if loop_limit > 0 {
         body.push("L_P1_LOOP:".into());
         body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_lce_done, %r_off, {loop_limit};"));
+        body.push(format!("setp.ge.u32 %p_lce_done, %r_ch_off, {loop_limit};"));
         body.push("@%p_lce_done bra L_P1_DONE;".into());
-        body.push("add.u32 %r_tcol, %r_wbase, %r_off;".into());
+        body.push("add.u32 %r_tcol, %r_wbase, %r_ch_off;".into());
         cute::emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &drain_refs, "%r_tcol");
         cute::emit_tcgen05_wait_ld(&mut body);
         emit_chunk_body(&mut body, "L", "L_P1_NEXT");
-        body.push(format!("add.u32 %r_off, %r_off, {drain};"));
+        body.push(format!("add.u32 %r_ch_off, %r_ch_off, {drain};"));
         body.push("bra L_P1_LOOP;".into());
         body.push("L_P1_DONE:".into());
     }
-    body.push("add.u32 %r_tcol, %r_wbase, %r_off;".into());
+    body.push("add.u32 %r_tcol, %r_wbase, %r_ch_off;".into());
     cute::emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &drain_refs, "%r_tcol");
     cute::emit_tcgen05_wait_ld(&mut body);
     let drained = body.len();
@@ -769,40 +820,47 @@ fn build_linear_ce_blackwell(
     }
     body.push("ret;".into());
 
+    let mut preds = vec![
+        "%p_w0", "%p_t0", "%p_row_ok", "%p_m_ok", "%p_kdone", "%p_wait", "%p_acc",
+        "%p_wrap", "%p_lce_done", "%p_col_ok", "%p_valid", "%p_vnan", "%p_mnan", "%p_mok",
+        "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt", "%p_ninf", "%p_tf_nan", "%p_v",
+        "%p_r_in", "%p_k_in", "%p_zv",
+    ];
+    let mut b32s: Vec<String> = ["%r_idesc", "%r_tmem", "%r_zp0", "%r_zp1", "%r_zp2", "%r_zp3"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut u32s = vec![
+        "%r_M", "%r_V", "%r_K", "%r_kt", "%r_kbytes", "%r_tid", "%r_warp", "%r_nt",
+        "%r_mt", "%r_smem", "%r_t16", "%r_tma_bars", "%r_mma_bars", "%r_taddr",
+        "%r_arow", "%r_bcol", "%r_lrow", "%r_grow", "%r_tmp", "%r_stage", "%r_par",
+        "%r_kidx", "%r_sbase", "%r_bbase", "%r_boff", "%r_tma_bar", "%r_mma_bar",
+        "%r_kcoord", "%r_koff", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_wbase", "%r_tcol", "%r_tgt_col",
+        "%r_best", "%r_gcol", "%r_ch_off", "%r_off", "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row",
+        "%r_cvt", "%r_zcol", "%r_zend", "%r_zal",
+    ];
+    let mut u64s = vec![
+        "%rd_tmap_a", "%rd_tmap_b", "%rd_a", "%rd_b", "%rd_tgt", "%rd_bias", "%rd_out_m",
+        "%rd_out_l", "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_out_z", "%rd_smem", "%rd_ep_off",
+        "%rd_ep_ptr",
+    ];
+    if smem_ep.is_some() {
+        preds.extend(["%p_row_base", "%p_store", "%p_ep_ok0", "%p_ep_ok1", "%p_ep_ok2", "%p_ep_ok3"]);
+        b32s.extend((0..16u32).map(|i| format!("%r_pk{i}")));
+        u32s.extend([
+            "%r_lane", "%r_c1", "%r_ep_r", "%r_ep_rb", "%r_ep_gv", "%r_ep_s",
+            "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3", "%r_ep_al",
+        ]);
+        u64s.extend(["%rd_ep_ptr0", "%rd_ep_ptr1", "%rd_ep_ptr2", "%rd_ep_ptr3"]);
+    }
     let reg_decls = with_ring_registers(vec![
-        PtxRegDecl::named(
-            PtxType::Pred,
-            &[
-                "%p_w0", "%p_t0", "%p_row_ok", "%p_m_ok", "%p_kdone", "%p_wait", "%p_acc",
-                "%p_wrap", "%p_lce_done", "%p_col_ok", "%p_valid", "%p_vnan", "%p_mnan", "%p_mok",
-                "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt", "%p_ninf", "%p_tf_nan", "%p_v",
-                "%p_r_in", "%p_k_in", "%p_zv",
-            ],
-        ),
+        PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
-        PtxRegDecl::named(PtxType::B32, &["%r_idesc", "%r_tmem", "%r_zp0", "%r_zp1", "%r_zp2", "%r_zp3"]),
-        PtxRegDecl::named(
-            PtxType::U32,
-            &[
-                "%r_M", "%r_V", "%r_K", "%r_kt", "%r_kbytes", "%r_tid", "%r_warp", "%r_nt",
-                "%r_mt", "%r_smem", "%r_t16", "%r_tma_bars", "%r_mma_bars", "%r_taddr",
-                "%r_arow", "%r_bcol", "%r_lrow", "%r_grow", "%r_tmp", "%r_stage", "%r_par",
-                "%r_kidx", "%r_sbase", "%r_bbase", "%r_boff", "%r_tma_bar", "%r_mma_bar",
-                "%r_kcoord", "%r_koff", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_wbase", "%r_tcol", "%r_tgt_col",
-                "%r_best", "%r_gcol", "%r_off", "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row",
-                "%r_cvt", "%r_zcol", "%r_zend", "%r_zal",
-            ],
-        ),
+        PtxRegDecl::Named { ty: PtxType::B32, names: b32s },
+        PtxRegDecl::named(PtxType::U32, &u32s),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
-        PtxRegDecl::named(
-            PtxType::U64,
-            &[
-                "%rd_tmap_a", "%rd_tmap_b", "%rd_a", "%rd_b", "%rd_tgt", "%rd_bias", "%rd_out_m",
-                "%rd_out_l", "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_out_z", "%rd_smem", "%rd_ep_off",
-                "%rd_ep_ptr",
-            ],
-        ),
+        PtxRegDecl::named(PtxType::U64, &u64s),
         PtxRegDecl::bank(PtxType::F32, "%f", drain),
         PtxRegDecl::named(
             PtxType::F32,
@@ -810,13 +868,14 @@ fn build_linear_ce_blackwell(
         ),
     ]);
 
+    let min_cta = blackwell_min_cta_per_sm(plan, facts);
     PtxKernel {
         name: kernel_name,
         params,
         directives: KernelDirectives {
             reqntid: Some([plan.threads_per_block, 1, 1]),
             maxntid: None,
-            minnctapersm: Some(1),
+            minnctapersm: Some(min_cta),
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_pool".into()),
@@ -1266,17 +1325,7 @@ fn build_linear_ce_mma_sync(
     body.push("and.b32 %r_wni, %r_w, 1;".into());
     body.push(format!("mul.lo.u32 %r_wm, %r_wmi, {warp_m_bytes};"));
     body.push(format!("mul.lo.u32 %r_wn, %r_wni, {warp_n_bytes};"));
-    body.push("and.b32 %r_l0, %r_tid, 15;".into());
-    body.push("and.b32 %r_l1, %r_tid, 16;".into());
-    body.push(format!("mad.lo.u32 %r_la, %r_l0, {atom_bytes}, %r_l1;"));
-    body.push("and.b32 %r_l0, %r_tid, 7;".into());
-    body.push("and.b32 %r_l1, %r_tid, 8;".into());
-    body.push("shl.b32 %r_l1, %r_l1, 1;".into());
-    body.push(format!("mad.lo.u32 %r_lb, %r_l0, {atom_bytes}, %r_l1;"));
-    body.push("and.b32 %r_ln, %r_tid, 31;".into());
-    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    super::epilogue::emit_mma_sync_lane_offsets(&mut body, atom_bytes);
 
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -1621,7 +1670,16 @@ pub fn plan_linear_ce_fwd_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let plan = one_tile(spec.req, derive_gemm_plan(spec.req, facts)?);
+    let mut plan = one_tile(spec.req, derive_gemm_plan(spec.req, facts)?);
+    if spec.req.requested_stages == 0 {
+        let out_tiles = u64::from(spec.req.m.div_ceil(plan.tile_m))
+            .saturating_mul(u64::from(spec.req.n.div_ceil(plan.tile_n)));
+        if let Some(s) = blackwell_half_smem_stages(plan, out_tiles, facts)
+            && let Ok(capped) = derive_gemm_plan(GemmPlanRequest { requested_stages: s, ..spec.req }, facts)
+        {
+            plan = one_tile(spec.req, capped);
+        }
+    }
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let exec_family = plan.exec_family();
@@ -1629,7 +1687,7 @@ pub fn plan_linear_ce_fwd_with_facts(
         legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
     let spec_key = format!(
-        "rime_lce_fwd_{}_{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_lce_fwd_{}_{}{}{}{}{}{}{}_{}x{}x{}_s{}_{}",
         req.dtype.ptx_elem(),
         req.epilogue.tag(),
         if spec.round_logits { "_rnd" } else { "" },
@@ -1637,9 +1695,11 @@ pub fn plan_linear_ce_fwd_with_facts(
         if spec.store_logits { "_z" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+        if plan.uses_tma { "" } else { "_st" },
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol(
@@ -1673,7 +1733,7 @@ pub fn emit_linear_ce_fwd_ptx_with_facts(
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_linear_ce_blackwell(spec, plan, planned.kernel_name, planned.params)
+            build_linear_ce_blackwell(spec, plan, facts, planned.kernel_name, planned.params)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             build_linear_ce_hopper(spec, plan, planned.kernel_name, planned.params)

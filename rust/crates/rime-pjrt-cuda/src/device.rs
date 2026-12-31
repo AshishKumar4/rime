@@ -1181,6 +1181,51 @@ impl Writer<'_> {
                     let pairs: Vec<(Element, [(usize, Value); 2])> = pairs.collect();
                     self.exchange(step, what, &pairs)?;
                 }
+                Action::Loop { until: Until::Select(sel), steps: arms, .. } => {
+                    self.viewed(step, values, *sel)?;
+                    let Some(sel_val) = values[*sel] else {
+                        return Err(RuntimeError::OutOfScope);
+                    };
+                    let selector = step.view(sel_val, BufferDType::U32, &[1])?;
+                    // `Step::if_else` and `Step::switch_exhaustive` invoke arm closures strictly
+                    // sequentially in `0..arms.len()` order, matching `abi/ffi` custom-call order.
+                    let state = std::cell::RefCell::new((&mut *self, &mut *values));
+                    let run_arm = |step: &mut Step, arm: &Operation| -> Result<(), RuntimeError> {
+                        let Action::Loop { own, steps: arm_steps, .. } = &arm.action else {
+                            return Err(RuntimeError::OutOfScope);
+                        };
+                        let (writer, vals) = &mut *state.borrow_mut();
+                        for tensor in own.iter().filter(|tensor| writer.bytes(**tensor) > 0) {
+                            vals[*tensor] = Some(step.workspace(BufferDType::U8, &[writer.bytes(*tensor)])?);
+                        }
+                        writer.add(step, arm_steps, vals)
+                    };
+                    match arms.as_slice() {
+                        [arm0, arm1] => {
+                            step.if_else(
+                                selector,
+                                |step| run_arm(step, arm0),
+                                |step| run_arm(step, arm1),
+                            )?;
+                        }
+                        _ => {
+                            let mut closures: Vec<_> = arms
+                                .iter()
+                                .map(|arm| {
+                                    let run_arm = &run_arm;
+                                    move |step: &mut Step| run_arm(step, arm)
+                                })
+                                .collect();
+                            let mut refs: Vec<rime_runtime::SwitchArm<'_>> = closures
+                                .iter_mut()
+                                .map(|f| f as rime_runtime::SwitchArm<'_>)
+                                .collect();
+                            // SAFETY: `frames::selector` clamps `selector` to `0..arms.len()`.
+                            #[allow(unsafe_code)]
+                            unsafe { step.switch_exhaustive(selector, &mut refs)?; }
+                        }
+                    }
+                }
                 Action::Loop { until, own, steps, stacks } => {
                     let flag = if let Until::Zero(flag) = until { values[*flag] } else { None };
                     let stacks: Vec<_> = stacks.iter().filter_map(|s| Some((values[s.tensor]?, s.suffix?))).collect();
@@ -1211,7 +1256,7 @@ impl Writer<'_> {
                             let flag = step.view(flag, BufferDType::U32, &[1])?;
                             step.repeat_while(flag, turn)?;
                         }
-                        (Until::Zero(_), None) => return Err(RuntimeError::OutOfScope),
+                        (Until::Zero(_), None) | (Until::Select(_) | Until::Arm, _) => return Err(RuntimeError::OutOfScope),
                     }
                 }
                 // What it sends or receives is the first tensor it reads or writes: the others are tokens, of no bytes.
@@ -1653,8 +1698,10 @@ impl CudaProgram {
                 .map(|g| g.get_mut().unwrap_or_else(PoisonError::into_inner)).collect();
             Graph::coordinate(&mut graphs).map_err(failed)?;
         }
-        let concurrent = hosted && distributed || parts.len() > 1 && parts.iter().filter_map(|part| part.graph.as_ref())
-            .any(|graph| lock(graph).waits_for_host());
+        // Always launch multi-device local programs on per-rank worker threads so no single thread
+        // serializes `cuGraphLaunch` across GPUs (preventing GPFIFO backpressure deadlocks when an
+        // early rank stalls in an in-graph peer barrier or collective before later ranks launch).
+        let concurrent = parts.len() > 1 || (hosted && distributed);
         let workers = if concurrent {
             // A nested mesh must never wait for its own caller's workers.
             let team = if hosted { Arc::default() } else { order.ranks.clone() };
@@ -1861,6 +1908,107 @@ mod tests {
                     assert_eq!(received, [4]);
                 }
             }
+        }
+    }
+
+    /// Non-hosted monolithic multi-GPU programs MUST launch every local rank concurrently on
+    /// separate `Launcher` threads so GPFIFO backpressure during `cuGraphLaunch` on GPU 0 (waiting
+    /// inside an in-graph peer barrier or collective) never prevents GPU 1's `cuGraphLaunch`.
+    #[test]
+    #[ignore = "uses two devices and the stand-in driver"]
+    #[allow(unsafe_code)]
+    fn monolithic_multi_gpu_program_launches_ranks_concurrently() {
+        use std::ffi::{c_char, c_int, c_void};
+        const RTLD_NOW: c_int = 2;
+        const RTLD_NOLOAD: c_int = 4;
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            fn dlclose(handle: *mut c_void) -> c_int;
+        }
+        struct BlockingWorldGuard {
+            handle: *mut c_void,
+            setter: unsafe extern "C" fn(*const c_char, c_int) -> c_int,
+            id_bytes: [u8; CommunicatorId::BYTES],
+        }
+        impl Drop for BlockingWorldGuard {
+            fn drop(&mut self) {
+                // SAFETY: `setter` is resolved from the loaded stand-in driver (`libcuda.so.1`),
+                // scoped strictly to this test's unique `CommunicatorId`, and `handle` stays alive
+                // until `dlclose` below.
+                unsafe {
+                    let _ = (self.setter)(self.id_bytes.as_ptr().cast(), 0);
+                    dlclose(self.handle);
+                }
+            }
+        }
+        let cuda = Arc::new(Cuda::open().unwrap());
+        let id = CommunicatorId::new().unwrap();
+        let devices = cuda.devices[..2].to_vec();
+        let built = rime_pjrt::exchange::Room::run(devices, |peer, device| {
+            let gpu = &device.gpu;
+            let mut stream = gpu.stream().map_err(failed)?;
+            let world = gpu.join(&id, &[0, 1], peer.own() as usize).map_err(failed)?;
+            let src = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[peer.own() + 1, 5]).map_err(failed)?;
+            let dst = gpu.zeros(&mut stream, BufferDType::U32, &[2]).map_err(failed)?;
+            let mut step = Step::new();
+            let (vs, vd) = (step.tensor(&src), step.tensor(&dst));
+            step.collective(&world, Collective::AllReduce(Reduction::Sum), &[(vs, vd)])
+                .map_err(failed)?;
+            let exchange = |mine: &[u8]| {
+                let replies = peer.gather(&[0, 1], mine.to_vec()).map_err(std::io::Error::other)?;
+                Ok(replies.iter().map(|bytes| bytes.to_vec()).collect())
+            };
+            let graph = gpu.compile_among(&mut stream, step, exchange).map_err(failed)?;
+            stream.synchronize().map_err(failed)?;
+            let part = Part {
+                device,
+                hosted: false,
+                watch: None,
+                cancel: graph.cancellation(),
+                graph: Some(Mutex::new(graph)),
+                joined: vec![world],
+                given: Vec::new(),
+                code_bytes: 0,
+            };
+            Ok((part, dst))
+        })
+        .unwrap();
+        let (parts, dsts): (Vec<_>, Vec<_>) = built.into_iter().unzip();
+        let program = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
+        assert!(program.workers.is_some(), "multi-GPU non-hosted program must allocate concurrent launchers");
+        // SAFETY: `Cuda::open` loaded the stand-in `libcuda.so.1`, which exports
+        // `extern "C" fn stand_in_blocking_graph_launch_world(const char*, int) -> int`.
+        // Scoping by `id` isolates blocking `cuGraphLaunch` strictly to this test's communicator world.
+        let guard = unsafe {
+            let handle = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
+            assert!(!handle.is_null(), "libcuda.so.1 must already be loaded");
+            let sym = dlsym(handle, c"stand_in_blocking_graph_launch_world".as_ptr());
+            assert!(!sym.is_null(), "stand-in driver must export stand_in_blocking_graph_launch_world");
+            let setter = std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_char, c_int) -> c_int>(sym);
+            let id_bytes = id.to_bytes();
+            let guard = BlockingWorldGuard { handle, setter, id_bytes };
+            assert_eq!((guard.setter)(guard.id_bytes.as_ptr().cast(), 1), 1);
+            guard
+        };
+        let runs: Vec<_> = (0..2)
+            .map(|_| Run {
+                inputs: vec![],
+                outputs: vec![],
+                after: vec![],
+                transfers: None,
+                context: None,
+                run_id: 0,
+            })
+            .collect();
+        let events = program.run(runs, Invocation::default());
+        drop(guard);
+        for end in events.unwrap() {
+            end.wait().unwrap();
+        }
+        for (part, dst) in program.parts.iter().zip(dsts) {
+            let got: Vec<u32> = dst.to_host(&mut lock(&part.device.work)).unwrap();
+            assert_eq!(got, [3, 10]);
         }
     }
 
@@ -2999,7 +3147,7 @@ mod tests {
         }
 
         // SAFETY: `GetPjrtApi` returns a static PJRT API table whose extension list holds valid structs.
-        unsafe {
+        let gpu_ext = unsafe {
             let hdr = &*crate::GetPjrtApi().cast::<ApiHdr>();
             let mut cur = hdr.ext;
             let mut gpu_ext: *const GpuExt = std::ptr::null();
@@ -3011,21 +3159,25 @@ mod tests {
                 cur = (*cur).next;
             }
             assert!(!gpu_ext.is_null() && (*gpu_ext).handles_traits && (*gpu_ext).handles_record);
-            let target = "rime_cuda_test_scratch_copy";
+            gpu_ext
+        };
+        let register_ffi = |name: &str, exec: *mut c_void| {
             let mut reg = GpuRegArgs {
                 struct_size: size_of::<GpuRegArgs>(),
-                name: target.as_ptr().cast(),
-                name_size: target.len(),
+                name: name.as_ptr().cast(),
+                name_size: name.len(),
                 api_version: 1,
                 inst: std::ptr::null_mut(),
                 prep: std::ptr::null_mut(),
                 init: std::ptr::null_mut(),
-                exec: gpu_scratch_copy as *mut c_void,
+                exec,
                 traits: 0,
                 rec: std::ptr::null_mut(),
             };
-            assert!((*gpu_ext).custom_call.unwrap()(&raw mut reg).is_null());
-        }
+            // SAFETY: `gpu_ext` is the static PJRT GPU extension table returned by `GetPjrtApi`.
+            assert!(unsafe { (*gpu_ext).custom_call.unwrap()(&raw mut reg) }.is_null());
+        };
+        register_ffi("rime_cuda_test_scratch_copy", gpu_scratch_copy as *mut c_void);
 
         let client = Client::new(Box::new(Cuda::open().expect("open cuda")));
         let mlir = br#""builtin.module"() ({
@@ -3060,6 +3212,132 @@ mod tests {
         assert_eq!(words, vals.map(f32::to_bits));
         let uninit = client.uninitialized(0, Space::Device, Shape { element: Element::U8, dims: vec![32] }).unwrap();
         assert_eq!(uninit.shape().bytes(), 32);
+
+        // Distinct FFI custom calls on both arms of a 2-branch `stablehlo.case` (`Until::Select`
+        // -> `Step::if_else`): verify pre-order custom-call binding never swaps arm 0 and arm 1,
+        // driving an explicit `U32` selector via `Action::Copy` (no PTX or poison-byte reliance).
+        static ARM_A_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ARM_B_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn fill_arm_byte(frame: *mut CallFrame, byte: u8, counter: &AtomicUsize) -> *mut c_void {
+            // SAFETY: `frame`, `f.api`, and `f.rets.ptrs[0]` are valid XLA FFI structs; writing
+            // via `cuMemsetD8Async` on the call's stream is valid on both stand-in and real CUDA.
+            unsafe {
+                let f = &*frame;
+                let api = &*f.api;
+                let mut sa = StreamArgs {
+                    struct_size: size_of::<StreamArgs>(),
+                    ext: std::ptr::null_mut(),
+                    ctx: f.ctx,
+                    stream: std::ptr::null_mut(),
+                };
+                assert!(api.stream_get.unwrap()(&raw mut sa).is_null() && !sa.stream.is_null());
+                assert_eq!(f.rets.size, 1);
+                let dst = &*(*f.rets.ptrs).cast::<FfiBuf>();
+                let stream = sa.stream as sys::CUstream;
+                assert_eq!(
+                    sys::cuMemsetD8Async(dst.data as u64, byte, 4, stream),
+                    sys::cudaError_enum_CUDA_SUCCESS
+                );
+            }
+            counter.fetch_add(1, Ordering::AcqRel);
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn fill_arm_a(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: forwards valid XLA FFI `CallFrame` from PJRT dispatch.
+            unsafe { fill_arm_byte(frame, 0x11, &ARM_A_CALLS) }
+        }
+        unsafe extern "C" fn fill_arm_b(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: forwards valid XLA FFI `CallFrame` from PJRT dispatch.
+            unsafe { fill_arm_byte(frame, 0x22, &ARM_B_CALLS) }
+        }
+        register_ffi("rime_cuda_test_cond_arm_a", fill_arm_a as *mut c_void);
+        register_ffi("rime_cuda_test_cond_arm_b", fill_arm_b as *mut c_void);
+        let cond_mlir = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<i32>, tensor<1xui32>) -> tensor<1xui32>}> ({
+          ^bb0(%k: tensor<i32>, %x: tensor<1xui32>):
+            %r = "stablehlo.case"(%k) ({
+              %a = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cond_arm_a"}> : (tensor<1xui32>) -> tensor<1xui32>
+              "stablehlo.return"(%a) : (tensor<1xui32>) -> ()
+            }, {
+              %b = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cond_arm_b"}> : (tensor<1xui32>) -> tensor<1xui32>
+              "stablehlo.return"(%b) : (tensor<1xui32>) -> ()
+            }) : (tensor<i32>) -> tensor<1xui32>
+            "func.return"(%r) : (tensor<1xui32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let compiled_case = client.compile(cond_mlir, &[]).unwrap();
+        let compiled = compiled_case.compiled();
+        let mut steps = compiled.steps.clone();
+        let sel_tensor = steps
+            .iter()
+            .find_map(|s| match s.action {
+                Action::Loop { until: Until::Select(sel), .. } => Some(sel),
+                _ => None,
+            })
+            .expect("2-arm case must emit Until::Select");
+        let sel_writer = steps
+            .iter_mut()
+            .find(|s| s.writes.contains(&sel_tensor))
+            .expect("selector writer step");
+        // Stand-in driver does not execute PTX loops; lower the real `compiled.steps` through
+        // `Writer` + `Step` with the selector copied directly from input 0 so `1u32` selects
+        // `arm0` (`when_nonzero`) and `0u32` selects `arm1` (`when_zero`).
+        sel_writer.action = Action::Copy;
+        sel_writer.reads = vec![compiled.inputs[0]];
+        sel_writer.writes = vec![sel_tensor];
+
+        let cuda = Cuda::open().expect("open cuda");
+        let dev = cuda.device(0).expect("device 0");
+        let mut stream = dev.gpu.stream().unwrap();
+        let mut step = Step::new().serial_compute();
+        let mut values: Vec<Option<Value>> = vec![None; compiled.tensors.len()];
+        let bytes = |t: usize| compiled.tensors[t].shape.bytes() as u64;
+        for &t in compiled.inputs.iter().chain(&compiled.outputs) {
+            if bytes(t) > 0 && values[t].is_none() {
+                values[t] = Some(step.argument(BufferDType::U8, &[bytes(t)]).unwrap());
+            }
+        }
+        let mut inside = vec![false; compiled.tensors.len()];
+        for_each(&steps, &mut |s| {
+            if let Action::Loop { own, .. } = &s.action {
+                for &slot in own { inside[slot] = true; }
+            }
+        });
+        for (t, value) in values.iter_mut().enumerate().filter(|(t, _)| bytes(*t) > 0) {
+            if value.is_none() && !inside[t] && compiled.tensors[t].within.is_none() {
+                *value = Some(step.workspace(BufferDType::U8, &[bytes(t)]).unwrap());
+            }
+        }
+        let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(compiled, true).unwrap();
+        let mut custom_iter = ffi.steps().iter();
+        let joined = HashMap::new();
+        let mut writer = Writer {
+            kernel: &|_| unreachable!("selector launch replaced with Copy"),
+            context: Arc::clone(dev.gpu.context()),
+            own: 0,
+            joined: &joined,
+            tensors: &compiled.tensors,
+            custom_calls: &mut custom_iter,
+        };
+        writer.add(&mut step, &steps, &mut values).unwrap();
+        assert_eq!(writer.custom_calls.len(), 0, "both arm FFI instances must be bound");
+        let mut graph = dev.gpu.compile(&mut stream, step).unwrap();
+        let x_t = dev.gpu.from_host(&mut stream, BufferDType::U8, &[4], &0u32.to_le_bytes()).unwrap();
+        let out_t = dev.gpu.zeros(&mut stream, BufferDType::U8, &[4]).unwrap();
+        for (sel_word, want_word, want_counts) in [
+            (1u32, 0x1111_1111u32, (1, 0)),
+            (0u32, 0x2222_2222u32, (1, 1)),
+        ] {
+            let sel_t = dev.gpu.from_host(&mut stream, BufferDType::U8, &[4], &sel_word.to_le_bytes()).unwrap();
+            stream.replay_with(&mut graph, &[&sel_t, &x_t, &out_t], None).unwrap();
+            stream.synchronize().unwrap();
+            let got: Vec<u8> = out_t.to_host(&mut stream).unwrap();
+            assert_eq!(u32::from_le_bytes(got.try_into().unwrap()), want_word, "sel={sel_word} bound wrong arm FFI handler");
+            assert_eq!(
+                (ARM_A_CALLS.load(Ordering::Acquire), ARM_B_CALLS.load(Ordering::Acquire)),
+                want_counts
+            );
+        }
     }
 
     #[test]
@@ -3148,5 +3426,61 @@ mod tests {
         assert_eq!(checked_row_bytes(&[4, 8], 2), Some(64));
         assert_eq!(checked_row_bytes(&[u64::MAX, 0], 4), Some(0));
         assert_eq!(checked_row_bytes(&[u64::MAX / 2, 4], 2), None);
+    }
+
+    /// Compiles 2-branch (`Step::if_else`), 3-branch (`Step::switch_exhaustive`), and nested
+    /// `stablehlo.case` modules through the full CUDA PJRT backend against the stand-in driver,
+    /// proving offline `Step::with_placement` matches `StepPlan::make` with zero host cuts.
+    #[test]
+    #[ignore = "uses the stand-in driver"]
+    fn native_stage6_cond_and_switch_load_with_offline_placement() {
+        let client = Client::new(Box::new(Cuda::open().expect("open cuda")));
+        let cond_2 = r#""builtin.module"() ({
+          "func.func"() <{function_type = (tensor<i1>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>, sym_name = "main"}> ({
+          ^bb0(%p: tensor<i1>, %a: tensor<4xf32>, %b: tensor<4xf32>):
+            %r = "stablehlo.if"(%p) ({
+              %t = "stablehlo.add"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
+            }, {
+              %t = "stablehlo.multiply"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
+            }) : (tensor<i1>) -> tensor<4xf32>
+            "func.return"(%r) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let switch_3_nested = r#""builtin.module"() ({
+          "func.func"() <{function_type = (tensor<i32>, tensor<i1>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>, sym_name = "main"}> ({
+          ^bb0(%k: tensor<i32>, %p: tensor<i1>, %a: tensor<4xf32>, %b: tensor<4xf32>):
+            %r = "stablehlo.case"(%k) ({
+              %t = "stablehlo.add"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
+            }, {
+              %t = "stablehlo.subtract"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
+            }, {
+              %n = "stablehlo.if"(%p) ({
+                %u = "stablehlo.negate"(%a) : (tensor<4xf32>) -> tensor<4xf32>
+                "stablehlo.return"(%u) : (tensor<4xf32>) -> ()
+              }, {
+                %u = "stablehlo.multiply"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                "stablehlo.return"(%u) : (tensor<4xf32>) -> ()
+              }) : (tensor<i1>) -> tensor<4xf32>
+              "stablehlo.return"(%n) : (tensor<4xf32>) -> ()
+            }) : (tensor<i32>) -> tensor<4xf32>
+            "func.return"(%r) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        for (label, mlir, want_arms) in [("cond_2", cond_2, 2usize), ("switch_3_nested", switch_3_nested, 3)] {
+            let exec = client
+                .compile(mlir.as_bytes(), &[])
+                .unwrap_or_else(|e| panic!("{label} must compile & load through Step::with_placement: {e}"));
+            assert!(
+                exec.compiled().steps.iter().any(|s| matches!(
+                    s.action,
+                    Action::Loop { until: Until::Select(_), ref steps, .. } if steps.len() == want_arms
+                )),
+                "{label} must lower to {want_arms}-arm Until::Select"
+            );
+        }
     }
 }

@@ -151,6 +151,11 @@ pub fn verify_tiled_tpu_program(
                 op: "TileOpAttachment::Hook",
             });
         }
+        if matches!(att, TileOpAttachment::RowProgram { .. }) {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "TileOpAttachment::RowProgram",
+            });
+        }
         if *att == TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::ReleaseBeforeStore) {
             return Err(TpuVerifyError::UnsupportedOp {
                 op: "DrainMode::ReleaseBeforeStore",

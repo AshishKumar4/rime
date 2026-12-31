@@ -141,6 +141,7 @@ impl Frame {
         self.nodes.iter().any(|node| match &node.action {
             Action::Transfer { .. } => true,
             Action::Loop { body, .. } => body.transfers(),
+            Action::Conditional { bodies, .. } => bodies.iter().any(Self::transfers),
             _ => false,
         })
     }
@@ -149,6 +150,7 @@ impl Frame {
         self.nodes.iter().any(|node| match &node.action {
             Action::Transfer { .. } | Action::External { .. } => true,
             Action::Loop { body, .. } => body.has_host_work(),
+            Action::Conditional { bodies, .. } => bodies.iter().any(Self::has_host_work),
             _ => false,
         })
     }
@@ -199,6 +201,14 @@ pub(crate) enum Action {
         condition: usize,
         until: Until,
         body: Frame,
+    },
+    /// Runs one of `bodies` on device according to `condition` (`CU_GRAPH_COND_TYPE_IF` with 2
+    /// bodies for `IfElse`, or `CU_GRAPH_COND_TYPE_SWITCH` with `N` bodies for `Switch`).
+    Conditional {
+        condition: usize,
+        selector: usize,
+        kind: ConditionalKind,
+        bodies: Vec<Frame>,
     },
     Collective {
         among: Communicator,
@@ -307,12 +317,23 @@ pub struct Index {
     pub signed: bool,
 }
 
+/// Kind of multi-arm CUDA graph conditional node (`Action::Conditional`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConditionalKind {
+    /// Two-arm `CU_GRAPH_COND_TYPE_IF` (`size = 2`): `bodies[0]` when non-zero, `bodies[1]` when zero.
+    IfElse,
+    /// Multi-arm `CU_GRAPH_COND_TYPE_SWITCH` (`size = bodies.len()`): `bodies[selector]` when `< len`.
+    Switch,
+}
+
 /// How long a loop goes on.
 #[derive(Clone, Copy)]
 pub(crate) enum Until {
     Turns(u32),
-    /// Until the word in this slot is zero.
+    /// Until the word in this slot is zero (`CU_GRAPH_COND_TYPE_WHILE`).
     Zero(usize),
+    /// Execute once if the word in this slot is non-zero (`CU_GRAPH_COND_TYPE_IF`, `size = 1`).
+    OnceIf(usize),
 }
 
 /// The buffers of a collective, as slots, with the element type and count to ask NCCL for.
@@ -339,6 +360,9 @@ impl Default for Step {
         Self::new()
     }
 }
+
+/// One arm callback passed to [`Step::switch`].
+pub type SwitchArm<'a> = &'a mut dyn FnMut(&mut Step) -> Result<(), RuntimeError>;
 
 impl Step {
     /// Whether a replay calls its host, including transfers nested in loops.
@@ -1030,12 +1054,12 @@ impl Step {
         Ok(())
     }
 
-    /// Emit a choice as a sequence of conditional loops. A slot written
+    /// Emit a choice as a sequence of device-side `CU_GRAPH_COND_TYPE_IF` branches. A slot written
     /// completely in every arm is initialized when the last arm is over.
     /// No bytes are cleared before taking the chosen arm.
     ///
     /// # Safety
-    /// The caller must ensure that exactly one of these loops takes a turn.
+    /// The caller must ensure that exactly one of these arms runs.
     pub unsafe fn alternatives(
         &mut self,
         arms: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
@@ -1046,9 +1070,14 @@ impl Step {
         let mut definite = Vec::new();
         let mut last = None;
         for node in &mut frame.nodes[first..] {
-            match &node.action {
+            match &mut node.action {
                 Action::Test { .. } => continue,
-                Action::Loop { until: Until::Zero(_), body, .. } => {
+                Action::Loop { until, body, .. } => {
+                    match *until {
+                        Until::Zero(flag) => *until = Until::OnceIf(flag),
+                        Until::OnceIf(_) => {}
+                        Until::Turns(_) => return Err(RuntimeError::OutOfScope),
+                    }
                     definite.push(outside(body, &self.slots, true));
                     last = Some(node);
                 }
@@ -1130,13 +1159,7 @@ impl Step {
         Ok(())
     }
 
-    /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
-    /// before each turn, the first included, so `body` may run no times.
-    pub fn repeat_while(
-        &mut self,
-        flag: Value,
-        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
-    ) -> Result<(), RuntimeError> {
+    fn flag_slot(&self, flag: Value) -> Result<usize, RuntimeError> {
         let (contracts, slots) = self.operands(&[flag])?;
         let (word, _) = contract(BufferDType::U32, &[1])?;
         if contracts[0] != word {
@@ -1145,7 +1168,40 @@ impl Step {
                 to: word,
             });
         }
-        let flag = slots[0];
+        Ok(slots[0])
+    }
+
+    fn capture_frame(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<Frame, RuntimeError> {
+        let frame = Frame::new();
+        let open = OpenLoop {
+            frame: frame.id,
+            depth: self.frames.len(),
+            step: self,
+        };
+        open.step.frames.push(frame);
+        body(open.step)?;
+        if open.step.frames.last().map(|last| last.id) != Some(open.frame) {
+            return Err(RuntimeError::OutOfScope);
+        }
+        let built = open
+            .step
+            .frames
+            .pop()
+            .expect("the frame is open until `open` is dropped");
+        drop(open);
+        Ok(built)
+    }
+
+    fn add_flag_loop(
+        &mut self,
+        flag: Value,
+        once: bool,
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let flag = self.flag_slot(flag)?;
         let condition = self.place(0);
         let test = |step: &mut Self| {
             step.push(
@@ -1153,7 +1209,133 @@ impl Step {
                 Action::Test { condition, flag },
             );
         };
-        self.add_loop(condition, Until::Zero(flag), test, body, test)
+        let until = if once { Until::OnceIf(flag) } else { Until::Zero(flag) };
+        self.add_loop(condition, until, test, body, |step| {
+            if !once {
+                test(step);
+            }
+        })
+    }
+
+    /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
+    /// before each turn, the first included, so `body` may run no times.
+    pub fn repeat_while(
+        &mut self,
+        flag: Value,
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.add_flag_loop(flag, false, body)
+    }
+
+    /// Runs `body` once on device via `CU_GRAPH_COND_TYPE_IF` (`size = 1`) if `flag`, a `U32[1]`,
+    /// is non-zero, without the host and with no trailing re-test kernel.
+    pub fn if_nonzero(
+        &mut self,
+        flag: Value,
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.add_flag_loop(flag, true, body)
+    }
+
+    /// Runs `when_nonzero` if `flag` (`U32[1]`) is non-zero or `when_zero` otherwise inside a
+    /// single device-side `CU_GRAPH_COND_TYPE_IF` (`size = 2`) node. A slot definitely written in
+    /// both arms is initialized when the node completes.
+    pub fn if_else(
+        &mut self,
+        flag: Value,
+        when_nonzero: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+        when_zero: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let flag = self.flag_slot(flag)?;
+        let then_body = self.capture_frame(when_nonzero)?;
+        let else_body = self.capture_frame(when_zero)?;
+        let condition = self.place(0);
+        let mut accesses = outside(&then_body, &self.slots, false);
+        accesses.extend(outside(&else_body, &self.slots, false));
+        let definite = [
+            outside(&then_body, &self.slots, true),
+            outside(&else_body, &self.slots, true),
+        ];
+        rime_graph::placement::alternatives(&definite, &mut accesses);
+        accesses.push(read(condition));
+        self.push(vec![read(flag), write(condition)], Action::Test { condition, flag });
+        self.push(
+            accesses,
+            Action::Conditional {
+                condition,
+                selector: flag,
+                kind: ConditionalKind::IfElse,
+                bodies: vec![then_body, else_body],
+            },
+        );
+        Ok(())
+    }
+
+    fn add_switch(
+        &mut self,
+        index: Value,
+        arms: &mut [SwitchArm<'_>],
+        exhaustive: bool,
+    ) -> Result<(), RuntimeError> {
+        if arms.is_empty() || u32::try_from(arms.len()).is_err() {
+            return Err(RuntimeError::OutOfScope);
+        }
+        let selector = self.flag_slot(index)?;
+        let mut bodies = Vec::with_capacity(arms.len());
+        let mut accesses = Vec::new();
+        let mut definite = Vec::with_capacity(if exhaustive { arms.len() } else { 0 });
+        for arm in arms {
+            let body = self.capture_frame(|step| arm(step))?;
+            accesses.extend(outside(&body, &self.slots, false));
+            if exhaustive {
+                definite.push(outside(&body, &self.slots, true));
+            }
+            bodies.push(body);
+        }
+        if exhaustive {
+            rime_graph::placement::alternatives(&definite, &mut accesses);
+        }
+        let condition = self.place(0);
+        accesses.push(read(condition));
+        self.push(
+            vec![read(selector), write(condition)],
+            Action::Test { condition, flag: selector },
+        );
+        self.push(
+            accesses,
+            Action::Conditional {
+                condition,
+                selector,
+                kind: ConditionalKind::Switch,
+                bodies,
+            },
+        );
+        Ok(())
+    }
+
+    /// Dispatches `arms[index]` on device inside a single `CU_GRAPH_COND_TYPE_SWITCH` node
+    /// (`index` is a `U32[1]`; out-of-range values `>= arms.len()` execute no arm).
+    pub fn switch(
+        &mut self,
+        index: Value,
+        arms: &mut [SwitchArm<'_>],
+    ) -> Result<(), RuntimeError> {
+        self.add_switch(index, arms, false)
+    }
+
+    /// Dispatches `arms[index]` on device inside a single `CU_GRAPH_COND_TYPE_SWITCH` node where
+    /// the caller proves `index < arms.len()` on every run so a slot definitely written in every
+    /// arm is treated as initialized after the node completes.
+    ///
+    /// # Safety
+    ///
+    /// On every run, the `U32[1]` word in `index` must be strictly less than `arms.len()`.
+    pub unsafe fn switch_exhaustive(
+        &mut self,
+        index: Value,
+        arms: &mut [SwitchArm<'_>],
+    ) -> Result<(), RuntimeError> {
+        self.add_switch(index, arms, true)
     }
 
     /// Adds what `start` adds, then a loop of what `body` and `decide` add. `start` and `decide` set
@@ -1166,29 +1348,19 @@ impl Step {
         body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
         decide: impl FnOnce(&mut Self),
     ) -> Result<(), RuntimeError> {
-        let frame = Frame::new();
-        let open = OpenLoop {
-            frame: frame.id,
-            depth: self.frames.len(),
-            step: self,
-        };
-        open.step.frames.push(frame);
-        body(open.step)?;
-        // Not so where `body` has put another step in this one's place, or put this one back with a loop
-        // inside this one still open.
-        if open.step.frames.last().map(|last| last.id) != Some(open.frame) {
-            return Err(RuntimeError::OutOfScope);
-        }
-        decide(open.step);
-        let body = open
-            .step
-            .frames
-            .pop()
-            .expect("the loop is open until `open` is dropped");
-        drop(open);
+        let body = self.capture_frame(|step| {
+            body(step)?;
+            decide(step);
+            Ok(())
+        })?;
         // A counted loop takes at least one turn.
         let runs = matches!(until, Until::Turns(_));
-        let accesses = outside(&body, &self.slots, runs);
+        let mut accesses = outside(&body, &self.slots, runs);
+        // Every loop/conditional depends on its pre-node `Action::Count`/`Action::Test` setting
+        // `condition` (critical for `Until::OnceIf`, which has no in-body `Action::Test`).
+        if !accesses.iter().any(|a| a.tensor == condition) {
+            accesses.push(read(condition));
+        }
         start(self);
         self.push(
             accesses,

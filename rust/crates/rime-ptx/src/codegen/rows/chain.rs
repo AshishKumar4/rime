@@ -6,10 +6,17 @@
 //! residual/norm/softmax chains into ONE zero-spill `LDG.E.128` PTX kernel with SMEM single-load
 //! staging (and automatic streaming fallback for arbitrarily wide rows, zero static width cap).
 
+use rime_schedule::ir::LaunchVariant;
+use rime_schedule::tile_graph::{RowOutputKind, TiledProgram, build_tiled_row_program};
+
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::cute::schedule::rows::{
+    emit_tiled_row_program_kernel, hook_dtype_to_scalar, io_to_hook_dtype, plan_tiled_row_program,
+};
+use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary, Value};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -621,51 +628,81 @@ fn plan_row_chain_inner(
     Ok((plan, planned))
 }
 
-/// Plans a Stage 4 composable row-chain kernel without emitting PTX or auditing.
-pub fn plan_row_chain_with_facts(
+fn build_row_chain_pointwise_program(
     spec: RowChainSpec,
     pre_ops: &[RowChainOp],
     post_ops: &[RowChainOp],
-    facts: NvidiaTargetFacts,
-) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_row_chain_inner(spec, pre_ops, post_ops, facts).map(|(_, planned)| planned)
+) -> Result<Program, HookError> {
+    let io_dt = io_to_hook_dtype(spec.io_dtype);
+    let out_dt = io_to_hook_dtype(spec.out_dtype);
+    let mut b = Builder::new(0);
+    let mut cur = b.side(io_dt, Index::ELEMENT)?;
+    let mut side_vals: Vec<Value> = Vec::with_capacity(spec.num_sides as usize);
+    for _ in 0..spec.num_sides {
+        side_vals.push(b.side(io_dt, Index::ELEMENT)?);
+    }
+    let mut aux_vals: Vec<Option<Value>> = vec![None; spec.num_aux_outs as usize];
+    for &op in pre_ops.iter().chain(post_ops.iter()) {
+        cur = match op {
+            RowChainOp::AddSide(i) => b.binary(Binary::Add, cur, side_vals[usize::from(i)])?,
+            RowChainOp::SubSide(i) => b.binary(Binary::Sub, cur, side_vals[usize::from(i)])?,
+            RowChainOp::MulSide(i) => b.binary(Binary::Mul, cur, side_vals[usize::from(i)])?,
+            RowChainOp::ScaleConst(bits) => {
+                let c = b.constant_bits(bits)?;
+                b.binary(Binary::Mul, cur, c)?
+            }
+            RowChainOp::BiasConst(bits) => {
+                let c = b.constant_bits(bits)?;
+                b.binary(Binary::Add, cur, c)?
+            }
+            RowChainOp::Silu => b.unary(Unary::Silu, cur)?,
+            RowChainOp::Sigmoid => b.unary(Unary::Sigmoid, cur)?,
+            RowChainOp::Gelu => b.unary(Unary::GeluTanh, cur)?,
+            RowChainOp::Tanh => b.unary(Unary::Tanh, cur)?,
+            RowChainOp::ReluSq => {
+                let z = b.constant(0.0)?;
+                let m = b.binary(Binary::Max, cur, z)?;
+                b.binary(Binary::Mul, m, m)?
+            }
+            RowChainOp::Neg => b.unary(Unary::Neg, cur)?,
+            RowChainOp::Abs => b.unary(Unary::Abs, cur)?,
+            RowChainOp::Exp2 => b.unary(Unary::Exp2, cur)?,
+            RowChainOp::Clamp { lo_bits, hi_bits } => {
+                let lo = b.constant_bits(lo_bits)?;
+                let hi = b.constant_bits(hi_bits)?;
+                let m = b.binary(Binary::Max, cur, lo)?;
+                b.binary(Binary::Min, m, hi)?
+            }
+            RowChainOp::CastRoundIo => {
+                if io_dt == Dtype::F32 {
+                    cur
+                } else {
+                    b.round(io_dt, cur)?
+                }
+            }
+            RowChainOp::TeeAuxOut(i) => {
+                aux_vals[usize::from(i)] = Some(cur);
+                cur
+            }
+            RowChainOp::PreSubRed | RowChainOp::PreDivRed => return Err(HookError::Unreadable),
+        };
+    }
+    b.output(cur, out_dt)?;
+    for aux in aux_vals {
+        let v = aux.ok_or(HookError::NoOutput)?;
+        b.output(v, io_dt)?;
+    }
+    b.finish()
 }
 
-/// Emits a composable fused pointwise + optional row-reduction chain kernel using caller facts.
-pub fn emit_row_chain_ptx_with_facts(
+fn row_chain_kernel_name(
     spec: RowChainSpec,
     pre_ops: &[RowChainOp],
     post_ops: &[RowChainOp],
-    facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_row_chain_inner(spec, pre_ops, post_ops, facts)?;
+    threads: u32,
+    stage_cap_elems: u32,
+) -> String {
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let in_eb = spec.io_dtype.element_bytes();
-    let out_eb = spec.out_dtype.element_bytes();
-    let vec_elems = plan.vec_elems;
-    let threads = plan.threads_per_block;
-    let warps = plan.warps_per_block;
-    let ex2 = if spec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-    let stage_off = plan.reduce_scratch_bytes;
-    let stage_cap_elems = match plan.cache_tier {
-        RowCacheTier::SmemStaged { stage_bytes } => stage_bytes / 4,
-        RowCacheTier::Streaming => 0,
-    };
-
-    let has_weight = matches!(
-        spec.reduce,
-        RowChainReduce::RmsNorm { has_weight: true, .. }
-            | RowChainReduce::LayerNorm { has_weight: true, .. }
-    );
-    let has_bias = matches!(spec.reduce, RowChainReduce::LayerNorm { has_bias: true, .. });
-    let weight_offset = matches!(
-        spec.reduce,
-        RowChainReduce::RmsNorm { weight_offset: true, .. }
-    );
-    let uses_pre = post_ops
-        .iter()
-        .any(|op| matches!(op, RowChainOp::PreSubRed | RowChainOp::PreDivRed));
-
     let pre_tag: String = pre_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
     let post_tag: String = post_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
     let reduce_key = match spec.reduce {
@@ -697,10 +734,87 @@ pub fn emit_row_chain_ptx_with_facts(
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
-    let kernel_name = crate::codegen::ir::kernel_symbol(
+    crate::codegen::ir::kernel_symbol(
         &format!("rime_rows_chain_{}_{}", spec.reduce.tag(), spec.io_dtype.tag()),
         &spec_key,
+    )
+}
+
+fn build_row_chain_pointwise_tiled_program(
+    spec: RowChainSpec,
+    pre_ops: &[RowChainOp],
+    post_ops: &[RowChainOp],
+    facts: NvidiaTargetFacts,
+) -> Result<TiledProgram, RowSpecError> {
+    crate::codegen::cute::schedule::rows::check_row_facts(spec.target_sm, facts)?;
+    validate_row_chain_ops(pre_ops, post_ops, spec)?;
+    let plan = validate_row_chain_spec(spec, facts)?;
+    let program = build_row_chain_pointwise_program(spec, pre_ops, post_ops)
+        .map_err(|_| RowSpecError::InvalidChainConfig)?;
+    let kernel_name = row_chain_kernel_name(spec, pre_ops, post_ops, plan.threads_per_block, 0);
+    let input_dtypes: Vec<_> = program.sides().iter().map(|s| hook_dtype_to_scalar(s.dtype)).collect();
+    let outputs: Vec<_> = program.outputs().iter().map(|o| (hook_dtype_to_scalar(o.dtype), RowOutputKind::Row)).collect();
+    build_tiled_row_program(
+        kernel_name, LaunchVariant::Main, plan.threads_per_block, plan.min_cta_per_sm,
+        spec.row_width_hint, spec.accurate, spec.uses_pdl, program.canonical(),
+        &input_dtypes, &outputs, 0,
+    )
+    .map_err(|_| RowSpecError::InvalidChainConfig)
+}
+
+/// Plans a Stage 4 composable row-chain kernel without emitting PTX or auditing.
+pub fn plan_row_chain_with_facts(
+    spec: RowChainSpec,
+    pre_ops: &[RowChainOp],
+    post_ops: &[RowChainOp],
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    if matches!(spec.reduce, RowChainReduce::None) {
+        let tiled = build_row_chain_pointwise_tiled_program(spec, pre_ops, post_ops, facts)?;
+        return plan_tiled_row_program(&tiled, facts);
+    }
+    plan_row_chain_inner(spec, pre_ops, post_ops, facts).map(|(_, planned)| planned)
+}
+
+/// Emits a composable fused pointwise + optional row-reduction chain kernel using caller facts.
+pub fn emit_row_chain_ptx_with_facts(
+    spec: RowChainSpec,
+    pre_ops: &[RowChainOp],
+    post_ops: &[RowChainOp],
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    if matches!(spec.reduce, RowChainReduce::None) {
+        let tiled = build_row_chain_pointwise_tiled_program(spec, pre_ops, post_ops, facts)?;
+        return emit_tiled_row_program_kernel(&tiled, Emitter::RowChain, facts);
+    }
+    let (plan, planned) = plan_row_chain_inner(spec, pre_ops, post_ops, facts)?;
+    let in_eb = spec.io_dtype.element_bytes();
+    let out_eb = spec.out_dtype.element_bytes();
+    let vec_elems = plan.vec_elems;
+    let threads = plan.threads_per_block;
+    let warps = plan.warps_per_block;
+    let ex2 = if spec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let stage_off = plan.reduce_scratch_bytes;
+    let stage_cap_elems = match plan.cache_tier {
+        RowCacheTier::SmemStaged { stage_bytes } => stage_bytes / 4,
+        RowCacheTier::Streaming => 0,
+    };
+
+    let has_weight = matches!(
+        spec.reduce,
+        RowChainReduce::RmsNorm { has_weight: true, .. }
+            | RowChainReduce::LayerNorm { has_weight: true, .. }
     );
+    let has_bias = matches!(spec.reduce, RowChainReduce::LayerNorm { has_bias: true, .. });
+    let weight_offset = matches!(
+        spec.reduce,
+        RowChainReduce::RmsNorm { weight_offset: true, .. }
+    );
+    let uses_pre = post_ops
+        .iter()
+        .any(|op| matches!(op, RowChainOp::PreSubRed | RowChainOp::PreDivRed));
+
+    let kernel_name = row_chain_kernel_name(spec, pre_ops, post_ops, threads, stage_cap_elems);
 
     let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 composable fused pointwise + row-reduction chain kernel (128-bit vectorized)".into());
@@ -804,16 +918,8 @@ pub fn emit_row_chain_ptx_with_facts(
         }
     };
 
-    if matches!(spec.reduce, RowChainReduce::None) {
-        // Pure single-pass pointwise chain over `[R, D]` (pre_ops then post_ops).
-        emit_chain_chunks(&mut body, "PW", threads, vec_elems, in_eb, false, |body, lanes| {
-            load_x_and_pre(body, lanes, true);
-            for &op in post_ops {
-                emit_chain_op_f32(body, op, lanes, spec.io_dtype, spec.accurate, true);
-            }
-            store_out(body, lanes);
-        });
-    } else {
+    // Reduction chain (`RowChainReduce::None` already lowered above via `TiledProgram` -> `cute::schedule::rows`).
+    {
         // Determine at runtime whether row fits in SMEM single-load cache (`%p_staged`) when staging is provisioned.
         if stage_cap_elems > 0 {
             body.push(format!("setp.le.u32 %p_staged, %r_cols, {stage_cap_elems};"));

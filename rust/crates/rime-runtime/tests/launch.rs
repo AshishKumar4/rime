@@ -182,6 +182,18 @@ impl Driver {
         unsafe { self.library.get::<Set>(b"stand_in_set_capability").unwrap()(major, minor) }
     }
 
+    fn set_blocking_launch_world(&self, id: &rime_runtime::CommunicatorId, block: bool) {
+        type SetWorld = unsafe extern "C" fn(*const std::ffi::c_char, c_int) -> c_int;
+        let bytes = id.to_bytes();
+        // SAFETY: the stand-in defines this function taking a 128-byte `ncclUniqueId` prefix.
+        let found = unsafe {
+            self.library
+                .get::<SetWorld>(b"stand_in_blocking_graph_launch_world")
+                .unwrap()(bytes.as_ptr().cast(), block.into())
+        };
+        assert_eq!(found, 1, "communicator world must exist before toggling blocking launch");
+    }
+
     /// Leaves work put on `stream` undone, until it is waited for or let [`finish`](Self::finish).
     fn hold(&self, stream: *mut c_void) {
         self.on_stream(b"stand_in_hold", stream);
@@ -3041,5 +3053,330 @@ fn replay_bindings_reject_write_conflicts_and_allow_aliased_reads() {
     assert_eq!(d.to_host::<u8>(&mut stream).unwrap(), [9u8; 64]);
 
     drop((graph, d, c, b, a, fixed_dst, fixed_src, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl() {
+    // 1. On sm_103 (Hopper/Blackwell), a real PDL-enabled `rmsnorm` producer -> PDL `rmsnorm`
+    //    consumer emits a `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` edge, while non-PDL consumer
+    //    and memset -> PDL edges remain ordinary default edges.
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let pdl_gen = common::rmsnorm_with_pdl(TARGET, ReductionIoDType::F32, 64, true);
+    assert!(pdl_gen.ptx_text.contains("griddepcontrol.launch_dependents"));
+    assert!(pdl_gen.ptx_text.contains("griddepcontrol.wait"));
+    let plain_gen = rmsnorm(TARGET, ReductionIoDType::F32, 64);
+    let pdl_k = load(&gpu, &pdl_gen);
+    let plain_k = load(&gpu, &plain_gen);
+
+    let x = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let y = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let z = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let s0 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
+    let s1 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
+    let s2 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
+    let mut step = Step::new();
+    let (vx, vy, vz) = (step.tensor(&x), step.tensor(&y), step.tensor(&z));
+    let (vs0, vs1, vs2) = (step.tensor(&s0), step.tensor(&s1), step.tensor(&s2));
+    let mid = step.workspace(BufferDType::F32, &[2, 64]).unwrap();
+    step.zero(vx).unwrap();
+    step.launch(&pdl_k, &[vx], &[mid, vs0], &[EPS]).unwrap();
+    step.launch(&pdl_k, &[mid], &[vy, vs1], &[EPS]).unwrap();
+    step.launch(&plain_k, &[mid], &[vz, vs2], &[EPS]).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    stream.replay(&mut graph).unwrap();
+    stream.synchronize().unwrap();
+    let want_edge = format!("pdl-edge {} -> {}", pdl_gen.symbol, pdl_gen.symbol);
+    let pdl_edges: Vec<&str> = driver
+        .journal()
+        .iter()
+        .filter(|line| line.starts_with("pdl-edge "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(pdl_edges, vec![want_edge.as_str()]);
+    drop((graph, s2, s1, s0, z, y, x, plain_k, pdl_k, stream, gpu));
+    driver.assert_no_misuse();
+
+    // 2. On sm_80 (Ampere, capability < 9.0), legal Sm80 kernels emit zero programmatic edges.
+    driver.set_capability(8, 0);
+    let sm80_start = driver.journal().len();
+    let gpu80 = Gpu::open(0).unwrap();
+    let mut stream80 = gpu80.stream().unwrap();
+    let k80 = load(&gpu80, &rmsnorm(TargetSm::Sm80, ReductionIoDType::F32, 64));
+    let a = gpu80.zeros(&mut stream80, BufferDType::F32, &[2, 64]).unwrap();
+    let b = gpu80.zeros(&mut stream80, BufferDType::F32, &[2, 64]).unwrap();
+    let sa = gpu80.zeros(&mut stream80, BufferDType::F32, &[2]).unwrap();
+    let sb = gpu80.zeros(&mut stream80, BufferDType::F32, &[2]).unwrap();
+    let mut step80 = Step::new();
+    let (va, vb, vsa, vsb) = (step80.tensor(&a), step80.tensor(&b), step80.tensor(&sa), step80.tensor(&sb));
+    let m80 = step80.workspace(BufferDType::F32, &[2, 64]).unwrap();
+    step80.launch(&k80, &[va], &[m80, vsa], &[EPS]).unwrap();
+    step80.launch(&k80, &[m80], &[vb, vsb], &[EPS]).unwrap();
+    let mut g80 = gpu80.compile(&mut stream80, step80).unwrap();
+    stream80.replay(&mut g80).unwrap();
+    stream80.synchronize().unwrap();
+    assert!(
+        !driver.journal()[sm80_start..]
+            .iter()
+            .any(|line| line.starts_with("pdl-edge ")),
+        "sm_80 must not emit PDL programmatic graph edges"
+    );
+    drop((g80, sb, sa, b, a, k80, stream80, gpu80));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn device_conditionals_if_else_switch_and_alternatives_avoid_while_retest() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    let src_a = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[11u32, 12]).unwrap();
+    let src_b = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[21u32, 22]).unwrap();
+    let src_c = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[31u32, 32]).unwrap();
+    let zero_u32 = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[0u32]).unwrap();
+    let one_u32 = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[1u32]).unwrap();
+    let two_u32 = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[2u32]).unwrap();
+    let oob_u32 = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[99u32]).unwrap();
+    let out = gpu.zeros(&mut stream, BufferDType::U32, &[2]).unwrap();
+
+    // 1. `Step::if_nonzero`: native `CU_GRAPH_COND_TYPE_IF` (size 1) executes once when flag != 0,
+    //    skips when flag == 0, emits zero `turn` lines, and launches exactly 1 `rime_test`.
+    {
+        let mut step = Step::new();
+        let flag = step.argument(BufferDType::U32, &[1]).unwrap();
+        let (va, vo) = (step.tensor(&src_a), step.tensor(&out));
+        step.if_nonzero(flag, |s| s.copy(va, vo)).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        assert_eq!(graph.plan().plan.waits, vec![vec![], vec![0]], "if_nonzero must wait on Action::Test");
+        stream.replay_with(&mut graph, &[&zero_u32], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [0, 0]);
+        let before_lines = driver.journal().len();
+        let before = driver.launches().len();
+        stream.replay_with(&mut graph, &[&one_u32], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [11, 12]);
+        let lines = driver.journal()[before_lines..].to_vec();
+        assert!(lines.iter().any(|l| l == "if-then"));
+        assert!(!lines.iter().any(|l| l == "turn"));
+        let tests_run = driver.launches()[before..]
+            .iter()
+            .filter(|l| l.symbol == "rime_test")
+            .count();
+        assert_eq!(tests_run, 1, "if_nonzero must run exactly 1 rime_test with no trailing re-test");
+    }
+
+    // 2. `Step::if_else`: native `CU_GRAPH_COND_TYPE_IF` (size 2) initializes workspace across both
+    //    arms with zero pre-zeroing and dispatches `then` vs `else` across argument rebindings.
+    {
+        let mut step = Step::new();
+        let flag = step.argument(BufferDType::U32, &[1]).unwrap();
+        let (va, vb, vo) = (step.tensor(&src_a), step.tensor(&src_b), step.tensor(&out));
+        let ws = step.workspace(BufferDType::U32, &[2]).unwrap();
+        step.if_else(flag, |s| s.copy(va, ws), |s| s.copy(vb, ws)).unwrap();
+        step.copy(ws, vo).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        assert_eq!(graph.plan().plan.waits[1], vec![0], "if_else must wait on Action::Test");
+        stream.replay_with(&mut graph, &[&one_u32], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [11, 12]);
+        stream.replay_with(&mut graph, &[&zero_u32], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [21, 22]);
+        assert!(driver.journal().iter().any(|l| l == "if-else"));
+    }
+
+    // 3. `Step::switch`: native `CU_GRAPH_COND_TYPE_SWITCH` dispatches `0/1/2` and skips OOB `99`.
+    {
+        let mut step = Step::new();
+        let sel = step.argument(BufferDType::U32, &[1]).unwrap();
+        let (va, vb, vc, vo) = (
+            step.tensor(&src_a),
+            step.tensor(&src_b),
+            step.tensor(&src_c),
+            step.tensor(&out),
+        );
+        let mut arm0 = |s: &mut Step| s.copy(va, vo);
+        let mut arm1 = |s: &mut Step| s.copy(vb, vo);
+        let mut arm2 = |s: &mut Step| s.copy(vc, vo);
+        step.switch(sel, &mut [&mut arm0, &mut arm1, &mut arm2]).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        assert_eq!(graph.plan().plan.waits, vec![vec![], vec![0]], "switch must wait on Action::Test");
+        for (idx_buf, expected) in [
+            (&zero_u32, [11u32, 12]),
+            (&one_u32, [21, 22]),
+            (&two_u32, [31, 32]),
+            (&oob_u32, [31, 32]),
+        ] {
+            stream.replay_with(&mut graph, &[idx_buf], None).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), expected);
+        }
+        let lines = driver.journal().to_vec();
+        assert!(lines.iter().any(|l| l == "switch 0"));
+        assert!(lines.iter().any(|l| l == "switch 2"));
+    }
+
+    // 4. `Step::alternatives` wrapping legacy `repeat_while` arms (matching `rime-pjrt-cuda`)
+    //    upgrades automatically to `CU_GRAPH_COND_TYPE_IF` and prunes the redundant in-body
+    //    trailing `rime_test` kernel (`2` tests total for 2 arms, NOT `3`).
+    {
+        let mut step = Step::new();
+        let f0 = step.argument(BufferDType::U32, &[1]).unwrap();
+        let f1 = step.argument(BufferDType::U32, &[1]).unwrap();
+        let (va, vb, vo) = (step.tensor(&src_a), step.tensor(&src_b), step.tensor(&out));
+        let ws = step.workspace(BufferDType::U32, &[2]).unwrap();
+        // SAFETY: exactly one of `f0`, `f1` is 1 on each replay.
+        unsafe {
+            step.alternatives(|s| {
+                s.repeat_while(f0, |arm| arm.copy(va, ws))?;
+                s.repeat_while(f1, |arm| arm.copy(vb, ws))
+            })
+        }
+        .unwrap();
+        step.copy(ws, vo).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        driver.journal();
+        let before = driver.launches().len();
+        stream.replay_with(&mut graph, &[&one_u32, &zero_u32], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [11, 12]);
+        let tests_run = driver.launches()[before..]
+            .iter()
+            .filter(|l| l.symbol == "rime_test")
+            .count();
+        assert_eq!(tests_run, 2, "2-arm alternatives must run exactly 2 rime_test kernels (no trailing re-test)");
+        stream.replay_with(&mut graph, &[&zero_u32, &one_u32], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [21, 22]);
+    }
+
+    drop((out, oob_u32, two_u32, one_u32, zero_u32, src_c, src_b, src_a, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn post_placement_graph_pruning_eliminates_redundant_fills_identity_copies_and_dead_writes() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    let src = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[0x5au8; 64]).unwrap();
+    let dst = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[0x11u8; 64]).unwrap();
+    let zero_out = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[0x22u8; 64]).unwrap();
+
+    let mut step = Step::new();
+    let (vs, vd, vz) = (step.tensor(&src), step.tensor(&dst), step.tensor(&zero_out));
+    let dead_ws = step.workspace(BufferDType::U8, &[64]).unwrap();
+    // 1. Dead overwritten private workspace fill before full copy overwrite -> pruned (0 memsets).
+    step.zero(dead_ws).unwrap();
+    step.copy(vs, dead_ws).unwrap();
+    step.copy(dead_ws, vd).unwrap();
+    // 2. Identity copy (`vd -> vd` via equal-offset view) -> pruned (0 copies).
+    let vd_alias = step.within(vd, 0, BufferDType::U8, &[64]).unwrap();
+    step.copy(vd, vd_alias).unwrap();
+    // 3. Consecutive identical fills on `vz` -> second pruned (1 memset total, not 2).
+    step.zero(vz).unwrap();
+    step.zero(vz).unwrap();
+
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    driver.journal();
+    let start_idx = driver.journal().len();
+    stream.replay(&mut graph).unwrap();
+    stream.synchronize().unwrap();
+
+    assert_eq!(dst.to_host::<u8>(&mut stream).unwrap(), [0x5au8; 64]);
+    assert_eq!(zero_out.to_host::<u8>(&mut stream).unwrap(), [0u8; 64]);
+    let replay_lines = &driver.journal()[start_idx..];
+    let memset_count = replay_lines.iter().filter(|l| l.starts_with("memset ")).count();
+    let copy_count = replay_lines.iter().filter(|l| l.starts_with("copy ")).count();
+    assert_eq!(memset_count, 1, "expected 1 memset after pruning dead + duplicate fills, got {replay_lines:?}");
+    assert_eq!(copy_count, 2, "expected 2 copies after pruning identity copy, got {replay_lines:?}");
+
+    // 4. Negative safety check: when an intervening copy writes `vz` between two `zero(vz)` calls,
+    //    the second `zero(vz)` MUST NOT be pruned!
+    let mut step2 = Step::new();
+    let (vs2, vz2) = (step2.tensor(&src), step2.tensor(&zero_out));
+    step2.zero(vz2).unwrap();
+    step2.copy(vs2, vz2).unwrap();
+    step2.zero(vz2).unwrap();
+    let mut graph2 = gpu.compile(&mut stream, step2).unwrap();
+    let start2 = driver.journal().len();
+    stream.replay(&mut graph2).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(zero_out.to_host::<u8>(&mut stream).unwrap(), [0u8; 64]);
+    let memsets2 = driver.journal()[start2..].iter().filter(|l| l.starts_with("memset ")).count();
+    assert_eq!(memsets2, 2, "intervening write must prevent pruning second zero");
+
+    // 5. Partial overlapping copy (`[0..2*ALIGN] -> [ALIGN..3*ALIGN]`) is NOT an identity copy
+    //    and MUST still be refused at compile/bind time.
+    let align = rime_graph::ALIGN;
+    let overlap_buf = gpu.zeros(&mut stream, BufferDType::U8, &[3 * align]).unwrap();
+    let mut bad_overlap = Step::new();
+    let v_bad = bad_overlap.tensor(&overlap_buf);
+    let lo = bad_overlap.within(v_bad, 0, BufferDType::U8, &[2 * align]).unwrap();
+    let hi = bad_overlap.within(v_bad, align, BufferDType::U8, &[2 * align]).unwrap();
+    bad_overlap.copy(lo, hi).unwrap();
+    assert!(matches!(gpu.compile(&mut stream, bad_overlap), Err(RuntimeError::Buffers(_))));
+
+    drop((overlap_buf, graph2, graph, zero_out, dst, src, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+/// `Step::switch_exhaustive` treats a workspace tensor definitely written by every arm as
+/// initialized after the switch node (`rime_graph::check` passes without a pre-zero fill),
+/// shares one workspace envelope across mutually exclusive arms, and runs the selected arm.
+#[test]
+fn switch_exhaustive_initializes_workspace_output_across_arms() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    let sel = gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap();
+    let a0 = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[11u32, 12]).unwrap();
+    let a1 = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[21u32, 22]).unwrap();
+    let a2 = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[31u32, 32]).unwrap();
+    let out = gpu.zeros(&mut stream, BufferDType::U32, &[2]).unwrap();
+
+    let mut step = Step::new();
+    let [vs, v0, v1, v2, vo] = [&sel, &a0, &a1, &a2, &out].map(|t| step.tensor(t));
+    // Uninitialized workspace tensor: only valid to copy to `vo` after `switch_exhaustive`
+    // because all three arms definitely write all of `ws_res`.
+    let ws_res = step.workspace(BufferDType::U32, &[2]).unwrap();
+    let mut arm0 = |s: &mut Step| {
+        let tmp = s.workspace(BufferDType::U32, &[2])?;
+        s.copy(v0, tmp)?;
+        s.copy(tmp, ws_res)
+    };
+    let mut arm1 = |s: &mut Step| {
+        let tmp = s.workspace(BufferDType::U32, &[2])?;
+        s.copy(v1, tmp)?;
+        s.copy(tmp, ws_res)
+    };
+    let mut arm2 = |s: &mut Step| {
+        let tmp = s.workspace(BufferDType::U32, &[2])?;
+        s.copy(v2, tmp)?;
+        s.copy(tmp, ws_res)
+    };
+    // SAFETY: test only replays `sel` with values in `0..3`.
+    unsafe { step.switch_exhaustive(vs, &mut [&mut arm0, &mut arm1, &mut arm2]).unwrap() };
+    step.copy(ws_res, vo).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+
+    for (idx, want) in [(0u32, [11u32, 12]), (1, [21, 22]), (2, [31, 32])] {
+        let src_sel = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[idx]).unwrap();
+        let mut set = Step::new();
+        let (vf, vt) = (set.tensor(&src_sel), set.tensor(&sel));
+        set.copy(vf, vt).unwrap();
+        let mut set_graph = gpu.compile(&mut stream, set).unwrap();
+        stream.replay(&mut set_graph).unwrap();
+        stream.replay(&mut graph).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), want, "switch_exhaustive idx={idx}");
+    }
+    drop((graph, out, a2, a1, a0, sel, stream, gpu));
     driver.assert_no_misuse();
 }

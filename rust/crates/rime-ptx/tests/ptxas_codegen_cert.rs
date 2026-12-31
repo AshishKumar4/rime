@@ -748,6 +748,25 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 deterministic: false,
             };
             kernels.push(("batched", emit_batched_gemm_ptx(batched).expect("batched")));
+            if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a)
+                && matches!(dtype, MmaDType::Bf16)
+                && !accumulate
+                && matches!(output_dtype, GemmOutputDType::F32)
+            {
+                let syrk_2cta = SyrkSpec { batch: Some(3328), m: 512, k: 2048, ..syrk };
+                kernels.push(("syrk_2cta_coalesced", emit_syrk_ptx(syrk_2cta).expect("syrk_2cta")));
+                let bg_2cta = BatchedGemmSpec {
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    batch: 3328,
+                    m: 512,
+                    n: 2048,
+                    k: 512,
+                    b_kn: true,
+                    ..batched
+                };
+                kernels.push(("batched_2cta_128x256_bkn", emit_batched_gemm_ptx(bg_2cta).expect("bg_2cta")));
+            }
         }
         if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
             let facts = NvidiaTargetFacts::for_sm(target_sm).expect("facts");
@@ -3188,6 +3207,8 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         );
         for (tag, kind, out_dt, routes, hw, hi, tpb, width) in [
             ("rows_gather_sum_k8", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2560u32),
+            ("rows_gather_sum_k8_2048_256t", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, false, 256u32, 2048u32),
+            ("rows_gather_sum_k8_2048_128t_init", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2048u32),
             ("rows_gather_sum_k16_f32out_256t", GatherRowKind::GatherSum, ReductionIoDType::F32, 16u32, true, true, 256u32, 4096u32),
             ("rows_gather_sum_k8_f32out_512t", GatherRowKind::GatherSum, ReductionIoDType::F32, 8u32, true, true, 512u32, 4096u32),
             ("rows_gather_sum_k4_512t", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 4u32, true, true, 512u32, 4096u32),
@@ -4669,6 +4690,36 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let lce_z = emit_linear_ce_fwd_ptx(LinearCeSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::LinearCe,
+                    epilogue: GemmEpilogue::Plain,
+                    output_dtype: GemmOutputDType::F32,
+                    m: 2048,
+                    n: 248_320,
+                    k: 2048,
+                    persistent: false,
+                    requested_tile_n: 128,
+                    ..base_req
+                },
+                round_logits: false,
+                emit_best: true,
+                keep_oob_logsumexp: false,
+                store_logits: true,
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_linear_ce_fwd_2cta_store_logits",
+                &lce_z,
+                sm,
+                &lce_z.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         let lce_merge = emit_linear_ce_merge_ptx(LinearCeSpec {
             target_sm: sm,
@@ -6501,6 +6552,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                  gated: true,
                  step_exponents: true,
                  ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 256, 64, false)
+             })),
+            ("rec_s4_chunk_fwd_o_tapes_only_kda",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 score_tape: true,
+                 query_tape: true,
+                 tapes_only: true,
+                 req: RecurrencePlanRequest { decay: DecayKind::PerKeyDim, key_dim: 128, value_dim: 128, ..tabled(ChunkOutput, false).req },
+                 ..tabled(ChunkOutput, false)
+             })),
+            ("rec_s4_chunk_fwd_o_tapes_only_per_head",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 score_tape: true,
+                 tapes_only: true,
+                 ..tabled(ChunkOutput, false)
              })),
             ("rec_s4_chunk_bwd_wy_key_whole_gated_se",
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {

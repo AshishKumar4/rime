@@ -16,6 +16,9 @@ RUST_SHARD_COUNT = 8
 """The runners the workspace's tests share. Where the auditor changed, every kernel is audited again: 33 minutes of a
 runner's time (2026-12-30), whose longest share of five was the median run's longest job."""
 VALID_JOBS = frozenset({"all", "rust", "packages", "verus", "miri", "kani", "lean"})
+LANES = 3
+"""The lanes branch runs share, each job of a lane one run's at a time: one a writer of Rime's three, beside Dew's trains on
+the account's 40 runners (Main, 2026-12-31)."""
 
 PACKAGE_X86_64 = {"name": "linux-x86_64", "os": "ubuntu-latest", "glibc": "2.28"}
 PACKAGE_AARCH64 = {"name": "linux-aarch64", "os": "ubuntu-24.04-arm", "glibc": "2.28"}
@@ -101,6 +104,8 @@ READERS: tuple[tuple[str, frozenset[str]], ...] = (
     ("tools/ci/kani_share.py", KANI),
     ("tools/ci/kept_newest.sh", frozenset()),
     ("tools/ci/kept.py", frozenset()),
+    ("tools/ci/test_seconds.json", frozenset(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))),
+    ("tools/ci/test_seconds.py", frozenset()),
     ("tools/ci/lean_toolchain.sh", frozenset({"proofs"})),
     ("rust/packaging/", PACKAGES),
     ("tests/", PACKAGES),
@@ -175,9 +180,10 @@ def seeds(changed: Iterable[str] | None) -> set[str]:
 
 
 def settled(passed: set[str], seeded: set[str]) -> set[str]:
-    """The cells main's push leaves, of which `passed` passed already: all but those of `seeded` and the builds it keeps
-    (`KEEPERS`) that no run of the same sources made."""
-    built = KEEPERS | {cell for cell in CELLS if cell.startswith("rust-")}
+    """The cells main's push leaves, of which `passed` passed already: all but those of `seeded`, the builds it keeps
+    (`KEEPERS`) and Kani's, which a branch runs only when asked (`compute_ci_plan`), that no run of the same sources
+    made."""
+    built = KEEPERS | KANI | {cell for cell in CELLS if cell.startswith("rust-")}
     return (passed | CELLS - built) - seeded
 
 
@@ -253,12 +259,15 @@ def compute_ci_plan(
     keeps: bool = False,
 ) -> dict[str, Any]:
     """Derive exact per-job run flags and missing-cell matrices for `ci.yml`. A run that only `keeps` builds the tests of
-    what no run has passed, and runs none."""
+    what no run has passed, and runs none. Kani's harnesses run on main, for a candidate and where `kani` is asked, and on
+    no other branch's `all`: eight runners a run, for none of the checks a merge waits on (Linux tests, Lean, Verus, Miri;
+    Main, 2026-12-31)."""
     effective_job = (job_input or "").strip() or "all"
     if effective_job not in VALID_JOBS:
         raise ValueError(f"unsupported ci job input: {effective_job!r}")
 
-    lane = "" if (upload_artifacts or candidate or ref == "refs/heads/main") else str(run_number % 2 + 1)
+    on_main = ref == "refs/heads/main"
+    lane = "" if (upload_artifacts or candidate or on_main) else str(run_number % LANES + 1)
 
     if upload_artifacts:
         run_clippy = not packages_only
@@ -305,7 +314,7 @@ def compute_ci_plan(
         )
         kani_matrix = (
             [dict(entry) for cell, entry in KANI_CELLS if cell not in passed_cells]
-            if effective_job in ("all", "kani")
+            if effective_job == "kani" or effective_job == "all" and (candidate or on_main)
             else []
         )
         run_extraction, run_proofs = (effective_job in ("all", "lean") and cell not in passed_cells

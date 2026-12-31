@@ -42,10 +42,12 @@ permissions:
   contents: read
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
-# branch runs share two lanes, main's push makes only the builds that branches start from, and every run skips the cells that
-# passed on a tree with the same of all they read. Both architectures' release wheels build only when called by release.yml
-# (inputs.upload_artifacts) and for a candidate. A newer push ends a branch's run, but no candidate's, and waits for main's.
+# branch runs share three lanes (tools/ci/plan.py's LANES), main's push makes only the builds that branches start from, and
+# every run skips the cells that passed on a tree with the same of all they read. Both architectures' release wheels build
+# only when called by release.yml (inputs.upload_artifacts) and for a candidate. A newer push ends a branch's run, but no
+# candidate's, and waits for main's.
 # Miri, Kani and the runtime's jobs, half of a run's minutes, begin once the tests' build has compiled the commit, as the tests do.
+# Kani's harnesses run on main, for a candidate and on `job: kani`, never on a branch's `all` (plan.py's compute_ci_plan).
 concurrency:
   group: ${{ (inputs.upload_artifacts || inputs.candidate) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
   cancel-in-progress: ${{ !inputs.upload_artifacts && !inputs.candidate && github.ref != 'refs/heads/main' }}
@@ -374,7 +376,18 @@ jobs:
             --bundle "$RUNNER_TEMP/rust-test-bundle/rust-tests.tar.zst" \
             --target-dir "$RUNNER_TEMP/rust-tests" \
             --share "${{ matrix.share }}" \
+            --seconds-out "$RUNNER_TEMP/test-seconds.json" \
             -- --nocapture
+
+      # Each test's seconds as it ran here, which tools/ci/test_seconds.py folds into the tree's tools/ci/test_seconds.json.
+      - name: Show the tests' seconds
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-seconds-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/test-seconds.json
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Run JAX on the PJRT plugin for the host
         if: ${{ !cancelled() && matrix.share == '1/8' }}
@@ -394,7 +407,7 @@ jobs:
         run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
 
       - name: Show it to every run
-        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        if: ${{ !cancelled() && steps.keep.outputs.packed > 0 }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.kept.outputs.name }}
@@ -917,7 +930,7 @@ jobs:
         run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
 
       - name: Show it to every run
-        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        if: ${{ !cancelled() && steps.keep.outputs.packed > 0 }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.kept.outputs.name }}
@@ -997,6 +1010,7 @@ jobs:
             digest=$(python3 tools/rust_inputs.py crate-digest "$crate" tools/kani.sh tools/ci/kani_share.py | tr -d '\n')
             pass="$passed/$crate-$digest-${features#--features }${SHARE:+-${SHARE/\//of}}"
             if [ -e "$pass" ]; then
+              touch "$pass"  # Used, and so kept (tools/ci/kept.py).
               echo "$crate: its harnesses passed on this build already"
             else
               moved+=(-p "$crate") kept+=("$pass")
@@ -1019,7 +1033,7 @@ jobs:
         run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
 
       - name: Show it to every run
-        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        if: ${{ !cancelled() && steps.keep.outputs.packed > 0 }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.kept.outputs.name }}

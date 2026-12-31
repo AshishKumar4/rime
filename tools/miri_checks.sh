@@ -23,6 +23,7 @@ check_crate() {
   dig=$(python3 tools/rust_inputs.py crate-digest "$crate" tools/miri.sh tools/miri_checks.sh tools/ci/test_bundle.py "$@")
   digest_of["$crate"]="$dig"
   if [ -n "$passed" ] && [ -e "$passed/$crate-$dig" ]; then
+    touch "$passed/$crate-$dig"  # Used, and so kept (tools/ci/kept.py).
     echo "$crate: Miri passed on this build already ($dig)"
     return 0
   fi

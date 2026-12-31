@@ -7,11 +7,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,12 @@ from typing import Any
 MANIFEST_NAME = "rime-test-manifest.json"
 HELPERS = ("RIME_HIGHS_BUILD_SCRIPT",)
 """The variables by which a build script names a file of the target directory that its crate's tests run."""
+SECONDS = Path("tools/ci/test_seconds.json")
+"""Each test's seconds as a share last ran it, by `test_key`, folded from the runs by `tools/ci/test_seconds.py`: what the
+shares are balanced by. Part of the tree, so the shares of a run, and every run of the same tree, divide the tests alike,
+and a share passed on it counts for the same tests (tools/ci/plan.py's `credit`)."""
+REPORTED = re.compile(r"^test (\S+) \.\.\. (?:ok|FAILED) <([0-9.]+)s>$", re.MULTILINE)
+"""A test's line of libtest's `--report-time`: its name and its seconds."""
 
 
 def parse_test_list(stdout: str) -> list[str]:
@@ -232,26 +239,57 @@ def shard_index(
     return (int.from_bytes(digest, "little") % share_total) + 1
 
 
+def test_key(entry: dict[str, Any], test_name: str) -> str:
+    """A test's name in `SECONDS`: its package, its target's kinds and name, and its own."""
+    return " ".join((entry["package"], ",".join(entry.get("target_kind", [])), entry["target"], test_name))
+
+
 def partition_manifest(
-    binaries: list[dict[str, Any]], share_index: int, share_total: int
+    binaries: list[dict[str, Any]], share_index: int, share_total: int, seconds: Mapping[str, float]
 ) -> list[tuple[dict[str, Any], list[str]]]:
     """Partition enumerated tests by stable test identity across all binaries, none of a binary's shares past an even
     part of it: a test whose own is full goes to the next with room. By the identity alone three of the eight dearest
-    certificates came to one share, whose job took nine minutes beside others of one (2026-12-30)."""
+    certificates came to one share, whose job took nine minutes beside others of one (2026-12-30). Then by `seconds`:
+    while a test that has them, the dearest first, takes the dearest share's below the cheapest's by more, it moves
+    there, a test with none counted at the median; one with none never moves, so a test added moves no other where no
+    measured one can even the shares out (2026-12-31: two certificates of 281 s together held one share 335 s, the
+    others 48 to 184)."""
     if share_total < 1 or not (1 <= share_index <= share_total):
         raise ValueError(f"invalid share {share_index}/{share_total}")
-    plan: list[tuple[dict[str, Any], list[str]]] = []
+    assigned: dict[str, int] = {}
     for entry in binaries:
         most = -(-len(entry["tests"]) // share_total)
-        held: dict[int, set[str]] = {share: set() for share in range(1, share_total + 1)}
+        held = dict.fromkeys(range(1, share_total + 1), 0)
         for test_name in sorted(entry["tests"]):
             share = shard_index(
                 entry["package"], entry.get("target_kind", []), entry["target"], test_name, share_total
             )
-            while len(held[share]) == most:
+            while held[share] == most:
                 share = share % share_total + 1
-            held[share].add(test_name)
-        if selected := [test_name for test_name in entry["tests"] if test_name in held[share_index]]:
+            held[share] += 1
+            assigned[test_key(entry, test_name)] = share
+    # In whole milliseconds, so each move below lowers the loads' sum of squares exactly, and the moves end.
+    measured = sorted(seconds[key] for key in assigned if key in seconds)
+    middle = measured[len(measured) // 2] if measured else 1.0
+    cost = {key: round(1000 * seconds.get(key, middle)) for key in assigned}
+    load = dict.fromkeys(range(1, share_total + 1), 0)
+    for key, share in assigned.items():
+        load[share] += cost[key]
+    # A test of no measurable time evens nothing out, and would move back and forth for ever.
+    movable = sorted((key for key in assigned if key in seconds and cost[key] > 0), key=lambda key: (-cost[key], key))
+    # Each move takes less than the two shares' gap, so the loads' sum of squares falls each time: it ends.
+    while True:
+        dearest = max(load, key=lambda share: (load[share], -share))
+        cheapest = min(load, key=lambda share: (load[share], share))
+        gap = load[dearest] - load[cheapest]
+        if (moved := next((key for key in movable if assigned[key] == dearest and cost[key] < gap), None)) is None:
+            break
+        assigned[moved] = cheapest
+        load[dearest] -= cost[moved]
+        load[cheapest] += cost[moved]
+    plan: list[tuple[dict[str, Any], list[str]]] = []
+    for entry in binaries:
+        if selected := [test_name for test_name in entry["tests"] if assigned[test_key(entry, test_name)] == share_index]:
             plan.append((entry, selected))
     return plan
 
@@ -263,8 +301,10 @@ def run_bundle(
     target_dir: Path,
     share: str,
     extra_args: list[str],
+    seconds_out: Path | None = None,
 ) -> int:
-    """Unpack a prebuilt test bundle into `target_dir` and run one deterministic shard."""
+    """Unpack a prebuilt test bundle into `target_dir` and run one deterministic shard, balanced by the tree's `SECONDS`;
+    each test's seconds as it ran here written to `seconds_out`."""
     share_index, share_total = parse_share(share)
     ws_resolved = workspace_root.resolve()
     target_resolved = target_dir.resolve()
@@ -281,7 +321,9 @@ def run_bundle(
     if total_inventory == 0:
         raise RuntimeError("test bundle manifest has an empty workspace test inventory")
 
-    shard_plan = partition_manifest(manifest["binaries"], share_index, share_total)
+    seconds = json.loads((ws_resolved / SECONDS).read_text(encoding="utf-8"))
+    shard_plan = partition_manifest(manifest["binaries"], share_index, share_total, seconds)
+    ran: dict[str, float] = {}
     total_selected = sum(len(tests) for _, tests in shard_plan)
     print(
         f"Running share {share_index}/{share_total}: "
@@ -296,20 +338,23 @@ def run_bundle(
         if not exe.is_file():
             raise FileNotFoundError(f"unpacked test binary missing: {exe}")
         began = time.monotonic()
+        # libtest's own seconds for each test, which a stable toolchain's gives under RUSTC_BOOTSTRAP alone.
         proc = subprocess.run(
-            [str(exe), "--exact", *extra_args, "--", *tests],
+            [str(exe), "--exact", "-Z", "unstable-options", "--report-time", *extra_args, "--", *tests],
             cwd=ws_resolved / entry["manifest_dir"],
-            env=_binary_env(
+            env={**_binary_env(
                 os.environ,
                 workspace_root=ws_resolved,
                 target_dir=target_resolved,
                 entry=entry,
                 helpers=manifest["helpers"],
-            ),
+            ), "RUSTC_BOOTSTRAP": "1"},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
         )
+        ran.update((test_key(entry, name), float(taken))
+                   for name, taken in REPORTED.findall(proc.stdout.decode(errors="replace")))
         name = f"{entry['package']}::{entry['target']}"
         # Written whole: the outputs of those that end together do not mix.
         sys.stdout.buffer.write(
@@ -320,6 +365,9 @@ def run_bundle(
 
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         failures = [failure for failure in pool.map(run, shard_plan) if failure]
+    if seconds_out is not None:
+        seconds_out.parent.mkdir(parents=True, exist_ok=True)
+        seconds_out.write_text(json.dumps(ran, sort_keys=True), encoding="utf-8")
 
     if failures:
         print("FAILED test binaries:", ", ".join(failures), file=sys.stderr, flush=True)
@@ -400,6 +448,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         target_dir=args.target_dir,
         share=args.share,
         extra_args=extra_args,
+        seconds_out=args.seconds_out,
     )
 
 
@@ -419,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--workspace-root", type=Path, default=Path("."))
     p_run.add_argument("--target-dir", type=Path, required=True)
     p_run.add_argument("--share", required=True)
+    p_run.add_argument("--seconds-out", type=Path, help="where each test's seconds as it ran here are written")
     p_run.add_argument("extra_args", nargs=argparse.REMAINDER)
 
     args = parser.parse_args(argv)
