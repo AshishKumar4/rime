@@ -262,7 +262,6 @@ fn estimate_tiled_fused_seconds(
         tf32_flops,
         device_bytes,
         l2_bytes,
-        compulsory_l2_bytes: device_bytes,
         shared_bytes: (programs as f64) * f64::from(smem_bytes),
         kernels: 1.0,
         ..rime_facts::work::Work::default()
@@ -589,20 +588,20 @@ mod tests {
         let h100 = DeviceTarget { sm_major: 9, sm_minor: 0, sm_count: 132, ..b300 };
 
         // 1. `Gemm1 -> Gemm2` across Blackwell (TS TMEM) and Hopper (SMEM WGMMA) + recompute pricing monotonicity.
-        let mk_gemm_chain = |n2: u64| {
+        let mk_gemm_chain = |m: u64, n2: u64| {
             fused_dag_2stage(
-                vec![slot(ScalarDType::Bf16, &[128, 64]), slot(ScalarDType::Bf16, &[64, 64]), slot(ScalarDType::Bf16, &[64, n2])],
-                vec![128, n2],
+                vec![slot(ScalarDType::Bf16, &[m, 64]), slot(ScalarDType::Bf16, &[64, 64]), slot(ScalarDType::Bf16, &[64, n2])],
+                vec![m, n2],
                 vec![
-                    gemm_stage_2d(128, 64, 64, FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), ScalarDType::Bf16),
-                    gemm_stage_2d(128, n2, 64, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2), ScalarDType::F32),
+                    gemm_stage_2d(m, 64, 64, FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), ScalarDType::Bf16),
+                    gemm_stage_2d(m, n2, 64, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2), ScalarDType::F32),
                 ],
                 BridgeSpace::Auto,
             )
         };
 
         for dev in [b300, h100] {
-            let dag64 = mk_gemm_chain(64);
+            let dag64 = mk_gemm_chain(128, 64);
             let req64 = make_req(
                 dev,
                 &dag64,
@@ -622,15 +621,25 @@ mod tests {
             assert_eq!(desc.fused, Some(true));
             assert_eq!(compile_planned(&req64, &plan64).launches.len(), 1);
 
-            let dag512 = mk_gemm_chain(512);
-            let req512 = make_req(
+            // At GPU-filling M=16384 (128+ M-tiles), N2=512 replicates producer GEMM1 8× across
+            // grid[1]=8 (1024 CTAs) and must price strictly higher than N2=64 (128 CTAs).
+            let dag_big64 = mk_gemm_chain(16384, 64);
+            let req_big64 = make_req(
                 dev,
-                &dag512,
-                vec![td(Dtype::Bf16, &[128, 64]), td(Dtype::Bf16, &[64, 64]), td(Dtype::Bf16, &[64, 512])],
-                vec![td(Dtype::F32, &[128, 512])],
+                &dag_big64,
+                vec![td(Dtype::Bf16, &[16384, 64]), td(Dtype::Bf16, &[64, 64]), td(Dtype::Bf16, &[64, 64])],
+                vec![td(Dtype::F32, &[16384, 64])],
             );
-            let secs512 = plan_region_with_output_dims(&req512).unwrap().plan_seconds().unwrap().unwrap();
-            assert!(secs512 > secs64, "recomputed N2=512 ({secs512}) must cost > N2=64 ({secs64})");
+            let secs_big64 = plan_region_with_output_dims(&req_big64).unwrap().plan_seconds().unwrap().unwrap();
+            let dag_big512 = mk_gemm_chain(16384, 512);
+            let req_big512 = make_req(
+                dev,
+                &dag_big512,
+                vec![td(Dtype::Bf16, &[16384, 64]), td(Dtype::Bf16, &[64, 64]), td(Dtype::Bf16, &[64, 512])],
+                vec![td(Dtype::F32, &[16384, 512])],
+            );
+            let secs_big512 = plan_region_with_output_dims(&req_big512).unwrap().plan_seconds().unwrap().unwrap();
+            assert!(secs_big512 > secs_big64, "recomputed N2=512 ({secs_big512}) must cost > N2=64 ({secs_big64})");
         }
 
         // 2. `RowReduce(RmsNorm) -> Gemm` plan + certified compile.

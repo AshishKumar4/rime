@@ -3992,17 +3992,9 @@ pub fn gemm_product_seconds_mode_tiled(
     mode: PairMode,
     b_tiled_scales: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    Ok(gemm_product_timing_mode_tiled(
-        req,
-        plan,
-        facts,
-        b_kn,
-        hooks,
-        epilogue_scales,
-        mode,
-        b_tiled_scales,
-    )?
-    .map(LaunchTiming::calibrated_seconds))
+    let launch = GemmQuotedLaunch { req, plan, b_kn, hooks, mode };
+    Ok(gemm_product_timing(launch, facts, epilogue_scales, b_tiled_scales)?
+        .map(LaunchTiming::calibrated_seconds))
 }
 
 /// [`gemm_product_seconds_for`] with an explicit split-K [`PairMode`] (`Whole`, `Atomic`, or `Ordered`).
@@ -4135,29 +4127,24 @@ fn gemm_schedule_key(
     h.finish()
 }
 
-/// [`gemm_product_seconds_mode_tiled`] returning the full [`LaunchTiming`] (calibrated total,
-/// uncalibrated analytic launch time, auxiliary time, and structural schedule key matching
-/// [`gemm_product_delta_seconds`]) in one pricing pass.
-#[allow(clippy::too_many_arguments)]
-pub fn gemm_product_timing_mode_tiled(
-    req: &GemmPlanRequest,
-    plan: &GemmLaunchPlan,
+/// Quotes one GEMM [`GemmQuotedLaunch`] in a single pricing pass, returning its full
+/// [`LaunchTiming`] (calibrated total, uncalibrated analytic launch time, auxiliary time, and
+/// structural schedule key matching [`gemm_product_delta_seconds`]).
+pub fn gemm_product_timing(
+    launch: GemmQuotedLaunch<'_>,
     facts: &NvidiaTargetFacts,
-    b_kn: bool,
-    hooks: Hooks<'_>,
     epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
-    mode: PairMode,
     b_tiled_scales: bool,
 ) -> Result<Option<LaunchTiming>, GemmPlanError> {
-    let drain = DrainMode::from_epilogue(epilogue_scales, hooks, mode)
+    let drain = DrainMode::from_epilogue(epilogue_scales, launch.hooks, launch.mode)
         .with_b_tiled_scales(b_tiled_scales);
     let (mut launch_a, mut launch_q) = (0.0, 0.0);
     let Some(total_q) = product_price_inner(
-        req,
-        plan,
+        launch.req,
+        launch.plan,
         facts,
-        b_kn,
-        (hooks.reads(), hooks),
+        launch.b_kn,
+        (launch.hooks.reads(), launch.hooks),
         drain,
         false,
         |sku, fam, launches, analytic| {
@@ -4168,7 +4155,15 @@ pub fn gemm_product_timing_mode_tiled(
         return Ok(None);
     };
     let auxiliary = total_q - launch_q;
-    let key = gemm_schedule_key(req, plan, b_kn, hooks, mode, drain, epilogue_scales);
+    let key = gemm_schedule_key(
+        launch.req,
+        launch.plan,
+        launch.b_kn,
+        launch.hooks,
+        launch.mode,
+        drain,
+        epilogue_scales,
+    );
     Ok(LaunchTiming::with_schedule(total_q, launch_a, auxiliary, Some(key)))
 }
 
