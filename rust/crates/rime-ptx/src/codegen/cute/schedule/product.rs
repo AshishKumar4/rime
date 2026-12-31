@@ -77,7 +77,10 @@ impl Matrix {
     /// swizzling stays inside every aligned 128B line and matches `base_offset = 0` descriptors
     /// at any 128B-aligned `%r_smem` base (including nonzero bases).
     pub(super) const fn required_align(self) -> u32 {
-        if self.swizzle != SwizzleMode::None { 128 } else { 16 }
+        match self.swizzle {
+            SwizzleMode::None => 16,
+            SwizzleMode::B32 | SwizzleMode::B64 | SwizzleMode::B128 => 128,
+        }
     }
 
     fn descriptor(self, mn_major: bool, tensor_memory: bool) -> u64 {
@@ -915,6 +918,8 @@ impl Products {
         }
         if self.max_tmem_drain_regs > 1 {
             regs.push(PtxRegDecl::bank(PtxType::F32, "%f_tld", self.max_tmem_drain_regs));
+        }
+        if self.max_tmem_drain_regs > 1 || !self.rbs_smem_stage_bytes.is_empty() {
             regs.push(PtxRegDecl::named(PtxType::U32, &["%r_tcidx"]));
         }
     }

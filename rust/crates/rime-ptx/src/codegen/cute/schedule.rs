@@ -1911,7 +1911,7 @@ pub fn lower_tiled_schedule(
                              op: &ScheduleOp,
                              att: Option<&TileOpAttachment>|
      -> bool {
-        let mut att_hit = |v: BufferId| -> (bool, bool) {
+        let att_hit = |v: BufferId| -> (bool, bool) {
             att.map_or((false, false), |a| product::attachment_touches(a, v))
         };
         match op {
