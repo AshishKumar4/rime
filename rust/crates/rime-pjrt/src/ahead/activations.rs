@@ -1414,7 +1414,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::kernel::{Kernel, KernelCost};
+    use crate::kernel::Kernel;
     use crate::number::Element;
     use crate::program::{Shape, Space};
 

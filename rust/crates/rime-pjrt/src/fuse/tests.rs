@@ -14862,19 +14862,19 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
         let (c_mix, got_mix, want_mix) = both_on(&prog_mix, &mut Random(207514), B200);
         let names = launch_names(&c_mix);
         assert!(
-            names.iter().any(|n| *n == "loops"),
+            names.contains(&"loops"),
             "mixed batch must materialize winning TileLoop launch: {names:?}"
         );
         assert!(
-            !names.iter().any(|n| *n == "rime.row_norm_fwd"),
+            !names.contains(&"rime.row_norm_fwd"),
             "mixed batch must not pre-commit rime.row_norm_fwd over wider TileLoop: {names:?}"
         );
         assert!(
-            names.iter().any(|n| *n == "rime.swiglu"),
+            names.contains(&"rime.swiglu"),
             "mixed batch must preserve independent rime.swiglu template: {names:?}"
         );
         assert!(
-            names.iter().any(|n| *n == "rime.gemm"),
+            names.contains(&"rime.gemm"),
             "mixed batch must preserve independent rime.gemm template: {names:?}"
         );
         near(&got_mix, &want_mix, &c_mix);

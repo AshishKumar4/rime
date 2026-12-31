@@ -1813,10 +1813,11 @@ mod tests {
         // 8. Hook side exact dtype contract: an F16 side buffer for a BF16 hook side must decline
         //    the Loops fast path and fail in `LoopsTiledLowerer` just like `NvidiaPtxLowerer`.
         let mut hb = HookBuilder::new(1);
-        let hl = hb.lane(0);
-        let hs = hb.side(HookDtype::Bf16, HookIndex::Element);
-        let ha = hb.binary(HookBinary::Add, hl, hs);
-        let hp = hb.finish_single(ha, HookDtype::F32);
+        let hl = hb.lane(0).unwrap();
+        let hs = hb.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+        let ha = hb.binary(HookBinary::Add, hl, hs).unwrap();
+        hb.output(ha, HookDtype::F32).unwrap();
+        let hp = hb.finish().unwrap();
         let mut bad_att = BTreeMap::new();
         bad_att.insert(0, TileOpAttachment::Hook { program_canonical: hp.canonical() });
         let bad_side_prog = make_elem_tiled(
