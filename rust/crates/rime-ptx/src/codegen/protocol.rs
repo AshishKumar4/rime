@@ -3290,6 +3290,14 @@ mod tests {
                     .expect("expected cluster full-stage wait before first tcgen05.mma");
                     s.drain(full_wait..full_wait + 2);
                 }),
+                ("a cluster barrier waits with CTA acquire scope", |s| {
+                    let at = all(s, |i| {
+                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
+                    })[0];
+                    if let Some(PtxInst::MbarTryWait { scope, .. }) = inst_mut(&mut s[at]) {
+                        *scope = crate::codegen::inst::Scope::Cta;
+                    }
+                }),
                 ("tensor memory is freed under the peer", |s| {
                     // Register-specialized producers retire through a different
                     // block. Remove the wait that orders the actual deallocation.
@@ -6108,16 +6116,9 @@ mod tests {
                 crate::codegen::abi::derive_expected_tma_spec(0, 2, 16, 16, MmaDType::Bf16, SwizzleMode::None)
                     .unwrap(),
             ];
-            let kernel = PtxKernel {
-                name: "tma_relaxed_chain".into(),
-                params: vec![
-                    PtxParam { name: "tmap".into(), kind: PtxParamKind::TensorMap },
-                    PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                ],
-                directives: KernelDirectives::default(),
-                extern_shared_sym: None,
-                reg_decls: Vec::new(),
-                body: vec![format!(
+            let kernel = tma_test_kernel(
+                "tma_relaxed_chain",
+                format!(
                     "ld.param.u64 %rd0, [out];
                      mov.u64 %rd2, tmap;
                      cvta.param.u64 %rd2, %rd2;
@@ -6147,15 +6148,28 @@ mod tests {
                      add.u64 %rd1, %rd0, %rd1;
                      st.global.f32 [%rd1], %f0;
                      ret;"
-                )]
-                .into(),
-            };
+                ),
+            );
             audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a), 0).map(|_| ())
         };
         assert_eq!(tma_transitive("release"), Ok(()));
         let trans_race = tma_transitive("relaxed")
             .expect_err("relaxed arrive must not transitively export TMA barrier_comp(A) visibility");
         assert!(trans_race.contains("a write"), "{trans_race}");
+    }
+
+    fn tma_test_kernel(name: &str, body: String) -> PtxKernel {
+        PtxKernel {
+            name: name.into(),
+            params: vec![
+                PtxParam { name: "tmap".into(), kind: PtxParamKind::TensorMap },
+                PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            ],
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![body].into(),
+        }
     }
 
     /// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
@@ -7382,6 +7396,31 @@ mod tests {
             varying_mask.is_err(),
             "elect.sync with lane-varying member mask must fail"
         );
+        // PTX ISA §9.7.15.15: `elect.sync` itself waits until all threads in `membermask` execute
+        // it, so a half-warp branch rejoining at an unpredicated full-mask `elect.sync` is legal.
+        let half_warp_rejoin = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, 16;
+             @!%p0 bra L_JOIN;
+             shl.b32 %r2, %r0, 2;
+             st.shared.u32 [%r2], %r0;
+             L_JOIN: setp.lt.u32 %p0, %r0, 32;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             @!%p0 bra L_SKIP;
+             st.shared.u32 [%r1 + 256], %r0;
+             L_SKIP: bar.sync 0;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert_eq!(half_warp_rejoin, Ok(()));
         // Control: Hopper backward (`backward_of(Sm90a)`) passes `audit_protocol` cleanly with unpredicated
         // `TmaReduceAdd`, `BulkCommit`, and `BulkWait` inside the elected `%p_done` block.
         // Adding the already-true elected predicate `@%p_done` to any of those three instructions alone leaves
@@ -7419,5 +7458,278 @@ mod tests {
                 "per-instruction predicated {label} must be refused by Program::lower: {err}"
             );
         }
+    }
+
+    #[test]
+    fn cluster_mbarrier_wait_scope_is_tracked_per_phase_and_tma_peers_splits_followers() {
+        let cluster_abi = FormalKernelAbi { required_cluster: [2, 1, 1], ..row_of_floats(2) };
+        let run_cluster = |body: String| {
+            audit_of(
+                TargetSm::Sm90a,
+                &[("in", PtxType::U64), ("out", PtxType::U64)],
+                &cluster_abi,
+                format!(
+                    "ld.param.u64 %rd0, [out];
+                     mov.u32 %r0, %tid.x;
+                     mov.u32 %r_cta, %ctaid.x;
+                     mov.u32 %r_bar, 0;
+                     cvt.u64.u32 %rd_bar, %r_bar;
+                     xor.b32 %r_peer, %r_cta, 1;
+                     mov.f32 %f0, 0f00000000;
+                     setp.eq.u32 %p0, %r0, 0;
+                     {body}
+                     barrier.cluster.arrive.release.aligned;
+                     barrier.cluster.wait.acquire.aligned;
+                     mad.lo.u32 %r_idx, %r_cta, 128, %r0;
+                     mul.wide.u32 %rd1, %r_idx, 4;
+                     add.u64 %rd1, %rd0, %rd1;
+                     st.global.f32 [%rd1], %f0;
+                     ret;"
+                ),
+            )
+            .map(|_| ())
+        };
+        let two_phase = |p0_arr: &str, p0_scope: &str, p1_arr: &str, p1_scope: &str| {
+            run_cluster(format!(
+                "@!%p0 bra L_INIT;
+                 mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                 fence.mbarrier_init.release.cluster;
+                 L_INIT: barrier.cluster.arrive.release.aligned;
+                 barrier.cluster.wait.acquire.aligned;
+                 @!%p0 bra L_W0;
+                 {p0_arr}
+                 L_W0: mbarrier.try_wait.parity.acquire.{p0_scope}.shared::cta.b64 %p1, [%r_bar], 0;
+                 @!%p1 bra L_W0;
+                 barrier.cluster.arrive.release.aligned;
+                 barrier.cluster.wait.acquire.aligned;
+                 @!%p0 bra L_W1;
+                 {p1_arr}
+                 L_W1: mbarrier.try_wait.parity.acquire.{p1_scope}.shared::cta.b64 %p1, [%r_bar], 1;
+                 @!%p1 bra L_W1;"
+            ))
+        };
+        let local_cta = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];";
+        let local_cluster = "mapa.shared::cluster.u64 %rd_pbar, %rd_bar, %r_cta;\n\
+                             mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];";
+        let remote_cluster = "mapa.shared::cluster.u64 %rd_pbar, %rd_bar, %r_peer;\n\
+                              mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];";
+
+        // 1. Phase 0 local (.acquire.cta) -> Phase 1 remote (.acquire.cluster OK, .acquire.cta ERR).
+        assert_eq!(two_phase(local_cta, "cta", remote_cluster, "cluster"), Ok(()));
+        let bad_p1 = two_phase(local_cta, "cta", remote_cluster, "cta").unwrap_err();
+        assert!(bad_p1.contains(".acquire.cluster"), "remote phase 1 waited .cta must fail: {bad_p1}");
+
+        // 2. Phase 0 remote (.acquire.cluster) -> Phase 1 local arrival with stronger .release.cluster
+        //    onto own CTA (`cta == c`) waited .acquire.cta must pass (no cross-phase or local-release leak).
+        assert_eq!(two_phase(remote_cluster, "cluster", local_cluster, "cta"), Ok(()));
+
+        // 3. Late Phase-0 .acquire.cta wait by warp 1 AFTER Phase 1 already received an incomplete
+        //    remote arrival (`count = 2` on `bar2`), followed by Phase 1 completion & wait.
+        let late_phase0 = |p1_scope: &str| {
+            run_cluster(format!(
+                "mov.u32 %r_bar2, 8;
+                 mov.u32 %r_bar3, 16;
+                 cvt.u64.u32 %rd_bar2, %r_bar2;
+                 cvt.u64.u32 %rd_bar3, %r_bar3;
+                 @!%p0 bra L_INIT;
+                 mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                 mbarrier.init.shared::cta.b64 [%r_bar2], 2;
+                 mbarrier.init.shared::cta.b64 [%r_bar3], 1;
+                 fence.mbarrier_init.release.cluster;
+                 L_INIT: barrier.cluster.arrive.release.aligned;
+                 barrier.cluster.wait.acquire.aligned;
+                 setp.lt.u32 %p_a0, %r0, 2;
+                 @!%p_a0 bra L_A0;
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar2];
+                 L_A0: setp.lt.u32 %p_w0, %r0, 32;
+                 @!%p_w0 bra L_W1_GATE;
+                 L_W0_B2: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r_bar2], 0;
+                 @!%p1 bra L_W0_B2;
+                 @!%p0 bra L_JOIN;
+                 mapa.shared::cluster.u64 %rd_pbar, %rd_bar, %r_peer;
+                 mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];
+                 L_B0: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar], 0;
+                 @!%p1 bra L_B0;
+                 mapa.shared::cluster.u64 %rd_pbar, %rd_bar2, %r_peer;
+                 mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];
+                 mapa.shared::cluster.u64 %rd_pbar, %rd_bar3, %r_peer;
+                 mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];
+                 bra L_JOIN;
+                 L_W1_GATE: setp.lt.u32 %p_w1, %r0, 64;
+                 @!%p_w1 bra L_JOIN;
+                 L_B3: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar3], 0;
+                 @!%p1 bra L_B3;
+                 L_W1_B2: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r_bar2], 0;
+                 @!%p1 bra L_W1_B2;
+                 L_JOIN: bar.sync 0;
+                 @!%p0 bra L_P1_W;
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar2];
+                 L_P1_W: mbarrier.try_wait.parity.acquire.{p1_scope}.shared::cta.b64 %p1, [%r_bar2], 1;
+                 @!%p1 bra L_P1_W;"
+            ))
+        };
+        assert_eq!(late_phase0("cluster"), Ok(()));
+        let late_bad = late_phase0("cta").unwrap_err();
+        assert!(late_bad.contains(".acquire.cluster"), "completed remote phase 1 waited .cta must fail: {late_bad}");
+
+        // 4. `deciding(TmaLoad)` must include `peers` so a `%ctaid`-derived multicast mask that is
+        //    valid on cluster 0 (`0b11`) but drops a peer (`0b01`) or targets an invalid rank
+        //    (`0b100`) on follower cluster 1 splits followers and fails audit_protocol.
+        let tma_peers_case = |cluster1_mask: u32| {
+            let mut abi = FormalKernelAbi {
+                required_cluster: [2, 1, 1],
+                param_roles: vec![FormalParamRole::TmaInput(0), FormalParamRole::DeviceRet(0)],
+                tma_expectations: vec![
+                    crate::codegen::abi::derive_expected_tma_spec(0, 2, 16, 16, MmaDType::Bf16, SwizzleMode::None)
+                        .unwrap(),
+                ],
+                ..row_of_floats(4)
+            };
+            abi.arg_specs[0] = FormalBufferSpec {
+                dtype_mask: dtype_bit(BufferDType::Bf16),
+                rank: Some(2),
+                dims: [DimConstraint::Fixed(16), DimConstraint::Fixed(16), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+                same_dtype_as_arg: None,
+            };
+            let kernel = tma_test_kernel(
+                "tma_peers_followers",
+                format!(
+                    "ld.param.u64 %rd0, [out];
+                     mov.u64 %rd_map, tmap;
+                     cvta.param.u64 %rd_map, %rd_map;
+                     mov.u32 %r0, %tid.x;
+                     mov.u32 %r_cta, %ctaid.x;
+                     mov.u32 %r_bar, 0;
+                     mov.u32 %r_dst, 128;
+                     mov.f32 %f0, 0f00000000;
+                     setp.eq.u32 %p0, %r0, 0;
+                     @!%p0 bra L_INIT;
+                     mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                     fence.proxy.async.shared::cta;
+                     fence.mbarrier_init.release.cluster;
+                     L_INIT: barrier.cluster.arrive.release.aligned;
+                     barrier.cluster.wait.acquire.aligned;
+                     @!%p0 bra L_WAIT;
+                     mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], 512;
+                     and.b32 %r_rank, %r_cta, 1;
+                     setp.eq.u32 %p_ldr, %r_rank, 0;
+                     @!%p_ldr bra L_WAIT;
+                     setp.lt.u32 %p_c0, %r_cta, 2;
+                     selp.u16 %rh_mask, 3, {cluster1_mask}, %p_c0;
+                     cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster [%r_dst], [%rd_map, {{%r_bar, %r_bar}}], [%r_bar], %rh_mask;
+                     L_WAIT: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar], 0;
+                     @!%p1 bra L_WAIT;
+                     barrier.cluster.arrive.release.aligned;
+                     barrier.cluster.wait.acquire.aligned;
+                     mad.lo.u32 %r_idx, %r_cta, 128, %r0;
+                     mul.wide.u32 %rd1, %r_idx, 4;
+                     add.u64 %rd1, %rd0, %rd1;
+                     st.global.f32 [%rd1], %f0;
+                     ret;"
+                ),
+            );
+            audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a), 0).map(|_| ())
+        };
+        assert_eq!(tma_peers_case(3), Ok(()));
+        assert!(tma_peers_case(1).is_err(), "follower cluster omitting peer CTA in TmaLoad peers must fail");
+        assert!(tma_peers_case(4).is_err(), "follower cluster targeting out-of-cluster CTA in TmaLoad peers must fail");
+    }
+
+    #[test]
+    fn sm103a_chunk_tma_and_single_stage_protocol_audit_matrix() {
+        use crate::codegen::ir::MmaDType;
+        use crate::codegen::recurrence::chunk_fwd::{
+            emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
+            emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
+        };
+        use crate::codegen::recurrence::{
+            ChunkRecurrenceBwdSpec, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
+            emit_recurrence_chunk_bwd_dq_dh_ptx,
+        };
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let mk = |kind, decay, delta_rule, (batch, seq_len, hv, hk), (dk, dv), uses_pdl| {
+            let req = RecurrencePlanRequest {
+                kind,
+                dtype: MmaDType::Bf16,
+                decay,
+                delta_rule,
+                batch,
+                seq_len,
+                num_heads: hv,
+                key_dim: dk,
+                value_dim: dv,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+            };
+            ChunkRecurrenceBwdSpec {
+                requested_key_heads: hk,
+                ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, req)
+            }
+        };
+
+        // 1–2. Dense `lm-hybrid 4x1024` GDN (`PerHead`, `delta=true`, `uses_pdl={false,true}`),
+        //      both cumulative and `step_exponents=true`, including `ChunkBwdDqDh` single-stage
+        //      `score_tape=true` promotion + 4D TMA across all 5 TMA chunked kernels.
+        for (pdl, step_exponents) in [(false, false), (true, false), (true, true)] {
+            let mut wu = mk(RecurrenceKernelKind::ChunkIntra, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+            wu.step_exponents = step_exponents;
+            assert!(!emit_recurrence_chunk_fwd_wu_ptx(wu).unwrap().formal_abi.tma_expectations.is_empty());
+            let mut wub = wu;
+            wub.step_decay = step_exponents;
+            assert!(!emit_recurrence_chunk_wu_bwd_ptx(wub).unwrap().formal_abi.tma_expectations.is_empty());
+            let mut h = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+            h.req.has_state_in = true;
+            h.req.has_state_out = true;
+            h.step_exponents = step_exponents;
+            assert!(!emit_recurrence_chunk_fwd_h_ptx(h).unwrap().formal_abi.tma_expectations.is_empty());
+            for score_tape in [false, true] {
+                let mut o = mk(RecurrenceKernelKind::ChunkOutput, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+                o.score_tape = score_tape;
+                o.step_exponents = step_exponents;
+                assert!(!emit_recurrence_chunk_fwd_o_ptx(o).unwrap().formal_abi.tma_expectations.is_empty());
+                let mut dq = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+                dq.req.has_state_out = true;
+                dq.score_tape = score_tape;
+                dq.step_exponents = step_exponents;
+                assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq).unwrap().formal_abi.tma_expectations.is_empty());
+            }
+        }
+
+        // 3. Dense `Sm103a` `PerKeyDim` `terminal_g=true` at `Dk=64` (half-warp `dk/4=16` load before `elect.sync`) & `Dk=128`.
+        for dk in [64u32, 128] {
+            let mut h_tg = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerKeyDim, true, (2, 256, 8, 8), (dk, 128), true);
+            h_tg.key_tape = true;
+            h_tg.req.has_state_in = true;
+            h_tg.req.has_state_out = true;
+            assert!(!emit_recurrence_chunk_fwd_h_ptx(h_tg).unwrap().formal_abi.tma_expectations.is_empty());
+            let mut dq_tg = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerKeyDim, true, (2, 256, 8, 8), (dk, 128), true);
+            dq_tg.score_tape = true;
+            dq_tg.key_tape = true;
+            dq_tg.query_tape = true;
+            dq_tg.req.has_state_out = true;
+            assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq_tg).unwrap().formal_abi.tma_expectations.is_empty());
+        }
+
+        // 4. Dense `Sm103a` single-stage `Copies::Sync` (`mixed_whole`, `Bf16` IO + `Tf32` MMA).
+        let mut h_sync = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, false, (2, 256, 8, 8), (128, 128), false);
+        h_sync.req.dtype = MmaDType::Tf32;
+        h_sync.gated = true;
+        h_sync.req.has_state_in = true;
+        h_sync.req.has_state_out = true;
+        assert!(emit_recurrence_chunk_fwd_h_ptx(h_sync).unwrap().formal_abi.tma_expectations.is_empty());
+        let mut dq_sync = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, false, (2, 256, 8, 8), (128, 128), false);
+        dq_sync.req.dtype = MmaDType::Tf32;
+        dq_sync.score_tape = true;
+        dq_sync.req.has_state_out = true;
+        assert!(emit_recurrence_chunk_bwd_dq_dh_ptx(dq_sync).unwrap().formal_abi.tma_expectations.is_empty());
     }
 }
