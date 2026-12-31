@@ -5511,8 +5511,8 @@ mod tests {
             assert_eq!(fp4_comp.launches[0].tma_descriptors.len(), 4);
             assert!(
                 fp4_comp.launches[0]
-                    .param_bindings
-                    .contains(&crate::wire::KernelParamBinding::ScalarU32(1024)),
+                    .arg_bindings
+                    .contains(&crate::wire::KernelArgBinding::ScalarU32(1024)),
                 "{tag}: k_parts=2 FP4 launch must pass logical p_k=1024",
             );
         }

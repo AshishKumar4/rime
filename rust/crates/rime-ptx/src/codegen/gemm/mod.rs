@@ -23582,11 +23582,9 @@ mod tests {
         let single_w0_f = w0_f[..(n * k_half) as usize].to_vec();
         let single_w1_f = w1_f[..(n * k_half) as usize].to_vec();
         let partial_off_b: Vec<u8> = [0u32, partial_m].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let sentinel_bits = 7.5f32.to_le_bytes();
-        let mut partial_out_b = vec![0u8; (m * n * 4) as usize];
-        for chunk in partial_out_b.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&sentinel_bits);
-        }
+        let partial_out_b: Vec<u8> = std::iter::repeat_n(7.5f32.to_le_bytes(), (m * n) as usize)
+            .flatten()
+            .collect();
         let mk_w_single = |buf: usize| {
             ParamVal::Swizzled(
                 Box::new(ParamVal::Tma3d {
@@ -23698,7 +23696,7 @@ mod tests {
                 for kk in 0..fk_half {
                     // Place distinct nonzero nibbles across BOTH lower (`0..256`) and upper
                     // (`256..512`, packed bytes `128..256`) halves so skipping the upper half fails.
-                    let nib = if kk == 0 || kk == 256 || kk == 384 || (r + kk + seed) % 17 == 0 {
+                    let nib = if kk == 0 || kk == 256 || kk == 384 || (r + kk + seed).is_multiple_of(17) {
                         nibs[(r * 3 + kk * 5 + seed) % nibs.len()]
                     } else {
                         0

@@ -2176,7 +2176,7 @@ impl WasAScaleAccounting {
 ///   (plus `emit_tgmm_smem_mask_k_bounds` on boundary TGMM steps) with 2 proxy fences and 1
 ///   barrier per K-step: 128-aligned tiled 4-kblk panels take `emit_fast_tiled_512b` (1 coalesced
 ///   16 B `v4.b32` warp load = 512 B L2), unaligned tiled panels fall back to 2-pass `emit_place`
-///   + strided `ld.global.u32` (2,048 B L2 sector traffic + 17-op swizzle per pass), and flat
+///   with strided `ld.global.u32` (2,048 B L2 sector traffic and 17-op swizzle per pass), and flat
 ///   panels execute linear `ld.global.u32` loads across valid rows.
 #[derive(Debug, Clone, Copy)]
 struct BlockScaleAccounting {
