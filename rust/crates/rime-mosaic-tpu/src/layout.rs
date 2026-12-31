@@ -4,12 +4,16 @@
 //! `v5e`/`v5p`, `256x256` on `v6e`/`tpu7x`), Mosaic `#tpu.memory_space<...>` tags, and
 //! `dimension_semantics` / `window_params` directly from `KernelSchedule` and `TpuCapabilities`.
 
+use std::collections::BTreeMap;
+
 use rime_cute::{IntTuple, Layout};
 use rime_facts::TargetSm;
-use rime_schedule::ir::{KernelSchedule, MemorySpace, ScalarDType, TensorView, TpuCapabilities};
+use rime_schedule::ir::{
+    BufferId, KernelSchedule, MemorySpace, ScalarDType, ScheduleOp, TensorView, TpuCapabilities,
+};
 use rime_schedule::tile_graph::{
-    FlashAttentionConfig, GridRemap, build_tiled_bhsd_flash_attention_bwd,
-    build_tiled_bhsd_flash_attention_fwd,
+    DrainMode, FlashAttentionConfig, GridRemap, TileOpAttachment, TiledProgram,
+    build_tiled_bhsd_flash_attention_bwd, build_tiled_bhsd_flash_attention_fwd,
 };
 
 /// Derived TPU VMEM/VREG tile layout for one [`TensorView`].
@@ -205,12 +209,71 @@ fn pow2_tile_candidates(seq: u64, mxu: u32, pref_min: u32, floor: u32) -> Vec<u3
     out
 }
 
-fn scheduled_tpu_vmem_bytes(schedule: &KernelSchedule, caps: TpuCapabilities) -> Result<u64, String> {
+/// Whether `dst_shape` equals `src_shape` with one or more unit (`1`) dimensions removed.
+pub(crate) fn is_unit_squeeze(src_shape: &[u64], dst_shape: &[u64]) -> bool {
+    let mut di = 0usize;
+    for &sd in src_shape {
+        if di < dst_shape.len() && sd == dst_shape[di] {
+            di += 1;
+        } else if sd != 1 {
+            return false;
+        }
+    }
+    di == dst_shape.len()
+}
+
+/// Shared scratch VMEM/SMEM planner for every `DrainMode::ReduceAdd` op targeting HBM, returning
+/// `(op_idx -> (ssa, memref_ty, scratch_shape), total_extra_vmem_bytes)`. Used by BOTH
+/// `mlir.rs` (buffer allocation) and [`plan_tpu_bhsd_flash_attention_tiles`] (VMEM budget).
+pub(crate) fn plan_tpu_reduce_add_scratches(
+    prog: &TiledProgram,
+    view_by_id: &BTreeMap<BufferId, &TensorView>,
+    caps: TpuCapabilities,
+) -> Result<(BTreeMap<usize, (String, String, Vec<u64>)>, u64), String> {
+    let mut scratches = BTreeMap::new();
+    let mut extra_vmem = 0u64;
+    for (&op_idx, att) in &prog.op_attachments {
+        if *att == TileOpAttachment::Drain(DrainMode::ReduceAdd)
+            && let Some(ScheduleOp::AsyncCopy { src, dst, .. }) = prog.schedule.ops.get(op_idx)
+        {
+            let sv = view_by_id[src];
+            let dv = view_by_id[dst];
+            let scratch_shape =
+                if sv.shape != dv.shape && dv.rank() > sv.rank() && is_unit_squeeze(&dv.shape, &sv.shape) {
+                    sv.shape.clone()
+                } else {
+                    dv.shape.clone()
+                };
+            let ssa = format!("%radd_{op_idx}");
+            let is_smem = scratch_shape == [1];
+            let ty = if is_smem {
+                format_tpu_smem_scalar(dv.dtype)
+            } else {
+                let mut scratch_view = dv.clone();
+                scratch_view.shape = scratch_shape.clone();
+                scratch_view.major_to_minor = (0..scratch_shape.len() as u32).collect();
+                scratch_view.space = MemorySpace::Vmem;
+                let tl = derive_tpu_tile_layout(&scratch_view, caps)?;
+                extra_vmem = extra_vmem
+                    .checked_add(tl.vmem_bytes)
+                    .ok_or_else(|| "ReduceAdd scratch VMEM byte overflow".to_string())?;
+                format_tpu_memref_shape(&scratch_shape, dv.dtype, MemorySpace::Vmem, None)?
+            };
+            scratches.insert(op_idx, (ssa, ty, scratch_shape));
+        }
+    }
+    Ok((scratches, extra_vmem))
+}
+
+fn scheduled_tpu_vmem_bytes(prog: &TiledProgram, caps: TpuCapabilities) -> Result<u64, String> {
+    let schedule = &prog.schedule;
     let raw = schedule
         .checked_total_vmem_bytes()
         .ok_or_else(|| "VMEM byte overflow".to_string())?;
+    let mut view_by_id: BTreeMap<BufferId, &TensorView> = BTreeMap::new();
     let mut tiled = 0u64;
     for view in &schedule.views {
+        view_by_id.insert(view.id, view);
         if view.space != MemorySpace::Vmem {
             continue;
         }
@@ -223,7 +286,11 @@ fn scheduled_tpu_vmem_bytes(schedule: &KernelSchedule, caps: TpuCapabilities) ->
             .checked_add(tl.vmem_bytes)
             .ok_or_else(|| "tiled VMEM byte overflow".to_string())?;
     }
-    Ok(raw.max(tiled))
+    let (_, radd_vmem) = plan_tpu_reduce_add_scratches(prog, &view_by_id, caps)?;
+    let tiled_with_radd = tiled
+        .checked_add(radd_vmem)
+        .ok_or_else(|| "tiled VMEM + ReduceAdd overflow".to_string())?;
+    Ok(raw.max(tiled_with_radd))
 }
 
 /// Derives hardware-legal `(tile_q, tile_kv)` for BHSD FlashAttention forward or backward on
@@ -294,7 +361,7 @@ pub fn plan_tpu_bhsd_flash_attention_tiles(
             build_tiled_bhsd_flash_attention_fwd("plan", cand, MemorySpace::Vmem, 1, GridRemap::Identity)
         }
         .map_err(|e| e.to_string())?;
-        let vmem = scheduled_tpu_vmem_bytes(&prog.schedule, caps)?;
+        let vmem = scheduled_tpu_vmem_bytes(&prog, caps)?;
         if vmem <= preferred_budget {
             return Ok((tq, tk));
         }

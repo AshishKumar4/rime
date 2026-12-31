@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use rime_facts::TargetSm;
-use rime_schedule::hook_ir::{Dtype as HookDtype, Program as HookProgram};
+use rime_schedule::hook_ir::{Dtype as HookDtype, Kind as HookKind, Program as HookProgram};
 use rime_schedule::ir::{
     BufferId, KernelSchedule, MemorySpace, ScalarDType, ScheduleAccessPlan, ScheduleContractError,
     ScheduleOp, TpuCapabilities,
@@ -433,6 +433,29 @@ pub fn verify_tiled_tpu_program(
         {
             return Err(TpuVerifyError::UnsupportedOp {
                 op: "TileOpAttachment::Hook requires 1 lane, 1 unsummarized output, and matching side count on TPU",
+            });
+        }
+        let prim_v = sched.views.iter().find(|v| v.id == inputs[0]).expect("verified input view");
+        let prim_ok = match hprog.lane_kind(0) {
+            HookKind::F32 => matches!(
+                prim_v.dtype,
+                ScalarDType::F32
+                    | ScalarDType::Bf16
+                    | ScalarDType::F16
+                    | ScalarDType::F8E4M3
+                    | ScalarDType::F8E5M2
+            ),
+            HookKind::U32 => matches!(prim_v.dtype, ScalarDType::U32 | ScalarDType::I32 | ScalarDType::I8),
+            HookKind::Pred => matches!(
+                prim_v.dtype,
+                ScalarDType::Bool | ScalarDType::I8 | ScalarDType::I32 | ScalarDType::U32
+            ),
+        };
+        if !prim_ok {
+            return Err(TpuVerifyError::UnsupportedDtype {
+                view_id: prim_v.id,
+                dtype: prim_v.dtype,
+                target,
             });
         }
         let out_v = sched.views.iter().find(|v| v.id == *output).expect("verified output view");

@@ -27,6 +27,7 @@ use crate::hook_emit::{emit_tpu_hook_op, plan_hook_scratches};
 use crate::layout::{
     BlockSpecDesc, TpuTileLayout, derive_tpu_block_spec, derive_tpu_tile_layout,
     format_mlir_vector, format_tpu_memref, format_tpu_memref_shape, format_tpu_smem_scalar,
+    is_unit_squeeze, plan_tpu_reduce_add_scratches,
 };
 use crate::tpu_verify::{TpuAxisTail, TpuVerifyError, verify_tiled_tpu_program};
 
@@ -1113,18 +1114,6 @@ fn emit_radd_zero_hbm(
     Ok(())
 }
 
-fn is_unit_squeeze(src_shape: &[u64], dst_shape: &[u64]) -> bool {
-    let mut di = 0usize;
-    for &sd in src_shape {
-        if di < dst_shape.len() && sd == dst_shape[di] {
-            di += 1;
-        } else if sd != 1 {
-            return false;
-        }
-    }
-    di == dst_shape.len()
-}
-
 /// Loads a VMEM memref as an F32 MLIR vector (casting from BF16/F16/etc. when needed).
 pub(crate) fn emit_tpu_load_f32_vec(
     out: &mut String,
@@ -1532,37 +1521,9 @@ pub fn lower_tiled_tpu_schedule(
             .saturating_add(stage_bytes.saturating_mul(u64::from(ring.stages)));
     }
 
-    // Allocate one scratch VMEM tile param for each `DrainMode::ReduceAdd` op targeting HBM,
-    // squeezed to `src`'s rank when `dst` carries unit batch/expert dims (`[1, M, N]` -> `[M, N]`).
-    let mut radd_scratches: BTreeMap<usize, (String, String, Vec<u64>)> = BTreeMap::new();
-    for (&op_idx, att) in &prog.op_attachments {
-        if *att == TileOpAttachment::Drain(DrainMode::ReduceAdd)
-            && let Some(ScheduleOp::AsyncCopy { src, dst, .. }) = schedule.ops.get(op_idx)
-        {
-            let sv = view_by_id[src];
-            let dv = view_by_id[dst];
-            let scratch_shape = if sv.shape != dv.shape && dv.rank() > sv.rank() && is_unit_squeeze(&dv.shape, &sv.shape) {
-                sv.shape.clone()
-            } else {
-                dv.shape.clone()
-            };
-            let ssa = format!("%radd_{op_idx}");
-            let is_smem = scratch_shape == [1];
-            let ty = if is_smem {
-                format_tpu_smem_scalar(dv.dtype)
-            } else {
-                let mut scratch_view = dv.clone();
-                scratch_view.shape = scratch_shape.clone();
-                scratch_view.major_to_minor = (0..scratch_shape.len() as u32).collect();
-                scratch_view.space = MemorySpace::Vmem;
-                let tl = derive_tpu_tile_layout(&scratch_view, caps).map_err(TpuLowerError::Lower)?;
-                total_tiled_vmem = total_tiled_vmem.saturating_add(tl.vmem_bytes);
-                format_tpu_memref_shape(&scratch_shape, dv.dtype, MemorySpace::Vmem, None)
-                    .map_err(TpuLowerError::Lower)?
-            };
-            radd_scratches.insert(op_idx, (ssa, ty, scratch_shape));
-        }
-    }
+    let (radd_scratches, radd_extra_vmem) =
+        plan_tpu_reduce_add_scratches(prog, &view_by_id, caps).map_err(TpuLowerError::Lower)?;
+    total_tiled_vmem = total_tiled_vmem.saturating_add(radd_extra_vmem);
 
     let (hook_scratches, hook_extra_vmem) =
         plan_hook_scratches(prog, &view_by_id, &tiled_report, caps)?;
@@ -3307,15 +3268,127 @@ mod tests {
                 .lower_tiled(&composed2, &TargetSm::TpuV6e)
                 .expect("Part(1/2) + col/matrix Slots hook lowers on TPU");
             assert_eq!(art2.inputs.len(), 6);
-            // Part(1/2) on 192 rows must add part base 192 and emit a 64-row tail slice inside `384`.
-            assert!(art2.mlir_text.contains("arith.constant 192 : i32"));
-            assert!(art2.mlir_text.contains("memref<384x128xf32, #tpu.memory_space<hbm>> -> memref<64x128xf32, #tpu.memory_space<hbm>>"));
-            // Column Slots(128) Entry(3) slices 1 scalar element at offset 3 (never 128 elements).
-            assert!(art2.mlir_text.contains("arith.constant 3 : i32"));
-            assert!(art2.mlir_text.contains("memref<128xf32, #tpu.memory_space<hbm>> -> memref<1xf32, #tpu.memory_space<hbm>>"));
-            // Matrix [192, 4] Entry(2) slices & squeezes column 2 with 64-row tail; [4, 128] Entry(1) slices row 1.
-            assert!(art2.mlir_text.contains("memref<192x4xf32, #tpu.memory_space<hbm>> -> memref<64x1xf32, #tpu.memory_space<hbm>>"));
-            assert!(art2.mlir_text.contains("memref<4x128xf32, #tpu.memory_space<hbm>> -> memref<1x128xf32, #tpu.memory_space<hbm>>"));
+            // Parse constant/addi defs and `tpu.memref_slice` offset operands so we verify exact
+            // DMA offsets rather than only memref types.
+            let mut const_i32: BTreeMap<String, i32> = BTreeMap::new();
+            let mut addi_rhs: BTreeMap<String, (String, String)> = BTreeMap::new();
+            let mut slices: Vec<(String, Vec<String>, String)> = Vec::new();
+            let mut cmp_ule_64: Vec<String> = Vec::new();
+            for raw_line in art2.mlir_text.lines() {
+                let line = raw_line.trim();
+                if let Some((lhs, rhs)) = line.split_once(" = arith.constant ")
+                    && let Some(num) = rhs.strip_suffix(" : i32")
+                    && let Ok(v) = num.parse::<i32>()
+                {
+                    const_i32.insert(lhs.to_string(), v);
+                } else if let Some((lhs, rhs)) = line.split_once(" = arith.addi ")
+                    && let Some(ops) = rhs.strip_suffix(" : i32")
+                    && let Some((a, b)) = ops.split_once(", ")
+                {
+                    addi_rhs.insert(lhs.to_string(), (a.to_string(), b.to_string()));
+                } else if let Some((_, rhs)) = line.split_once(" = arith.cmpi ule, ")
+                    && let Some(ops) = rhs.strip_suffix(" : i32")
+                    && let Some((a, b)) = ops.split_once(", ")
+                    && const_i32.get(b) == Some(&64)
+                {
+                    cmp_ule_64.push(a.to_string());
+                } else if let Some((_, rhs)) = line.split_once(" = tpu.memref_slice ")
+                    && let Some((head, ty_part)) = rhs.split_once(" : ")
+                    && let Some((base, idx_rest)) = head.split_once('[')
+                    && let Some(idxs) = idx_rest.strip_suffix(']')
+                {
+                    let offs = idxs.split(", ").map(str::to_string).collect::<Vec<_>>();
+                    slices.push((base.to_string(), offs, ty_part.to_string()));
+                }
+            }
+            // Part(1/2) on 192 rows: row slice offset must be `addi(192, r_off)` where the
+            // logical origin `r_off` (NOT physical `192 + r_off`) is compared `<= 64`, and the
+            // tail slice reads `64x128` inside `384x128`.
+            let part_tail = slices
+                .iter()
+                .find(|(_, _, ty)| ty.contains("memref<384x128xf32") && ty.contains("-> memref<64x128xf32"))
+                .expect("Part(1/2) must emit bounded 64x128 tail slice inside 384x128");
+            let (base_ssa, logical_r_ssa) = addi_rhs
+                .get(&part_tail.1[0])
+                .expect("Part(1/2) row offset must be addi(part_base, logical_r_off)");
+            assert_eq!(const_i32.get(base_ssa), Some(&192));
+            assert!(
+                cmp_ule_64.contains(logical_r_ssa),
+                "Part(1/2) tail predicate must compare per-part logical {logical_r_ssa} <= 64, saw {cmp_ule_64:?}"
+            );
+            // Col Slots(128) Entry(3): slices 1 scalar element at exact offset 3.
+            let cslot_sl = slices
+                .iter()
+                .find(|(_, _, ty)| ty.contains("memref<128xf32") && ty.contains("-> memref<1xf32"))
+                .expect("col Slots(128) Entry(3) must slice 1 scalar element");
+            assert_eq!(const_i32.get(&cslot_sl.1[0]), Some(&3));
+            // Matrix [192, 4] Entry(2): tail slice [logical_r_off, 2] of shape 64x1.
+            let rmat_sl = slices
+                .iter()
+                .find(|(_, _, ty)| ty.contains("memref<192x4xf32") && ty.contains("-> memref<64x1xf32"))
+                .expect("matrix [192, 4] Entry(2) must emit 64x1 tail slice");
+            assert_eq!(const_i32.get(&rmat_sl.1[1]), Some(&2));
+            assert!(cmp_ule_64.contains(&rmat_sl.1[0]));
+            // Matrix [4, 128] Entry(1): slices row offset 1 of shape 1x128.
+            let cmat_sl = slices
+                .iter()
+                .find(|(_, _, ty)| ty.contains("memref<4x128xf32") && ty.contains("-> memref<1x128xf32"))
+                .expect("matrix [4, 128] Entry(1) must slice row 1");
+            assert_eq!(const_i32.get(&cmat_sl.1[0]), Some(&1));
+
+            // 1c. Canonical shift >= 32 -> 0, saturating f32 -> u32, and primary U32 lane check.
+            use rime_schedule::hook_ir::{Bits, Convert};
+            let mut hb_bits = Builder::new(1);
+            let lx = hb_bits.lane(0).unwrap();
+            let u = hb_bits.convert(Convert::ToU32, lx).unwrap();
+            let sh = hb_bits.integer(33).unwrap();
+            let shifted = hb_bits.bits(Bits::Shr, u, sh).unwrap();
+            let back = hb_bits.convert(Convert::ToF32, shifted).unwrap();
+            hb_bits.output(back, Dtype::F32).unwrap();
+            let hp_bits = hb_bits.finish().unwrap();
+            let base_bits = build_tiled_gemm_program(
+                "tpu_hook_sat_shift",
+                (128, 128, 128),
+                (128, 128, 128),
+                ScalarDType::Bf16,
+                MemorySpace::Vmem,
+                1,
+                GridRemap::Identity,
+                1,
+            )
+            .unwrap();
+            let comp_bits = base_bits.with_output_hook(2, &[], hp_bits.canonical()).unwrap();
+            let art_bits = MosaicTpuLowerer
+                .lower_tiled(&comp_bits, &TargetSm::TpuV6e)
+                .expect("guarded shift + saturating ToU32 lowers on TPU");
+            assert!(art_bits.mlir_text.contains("arith.cmpi ult") && art_bits.mlir_text.contains("dense<32>"));
+            assert!(art_bits.mlir_text.contains("arith.cmpf ogt") && art_bits.mlir_text.contains("dense<-1>"));
+
+            // Primary input dtype mismatch: F32 input feeding a U32-kind lane must be refused.
+            let mut hb_u32 = Builder::with_lanes(&[rime_schedule::hook_ir::Kind::U32]).unwrap();
+            let lu = hb_u32.lane(0).unwrap();
+            let lf = hb_u32.convert(Convert::ToF32, lu).unwrap();
+            hb_u32.output(lf, Dtype::F32).unwrap();
+            let hp_u32 = hb_u32.finish().unwrap();
+            let bad_base = build_tiled_gemm_program(
+                "tpu_hook_bad_u32_lane",
+                (128, 128, 128),
+                (128, 128, 128),
+                ScalarDType::Bf16,
+                MemorySpace::Vmem,
+                1,
+                GridRemap::Identity,
+                1,
+            )
+            .unwrap();
+            let bad_comp = bad_base.with_output_hook(2, &[], hp_u32.canonical()).unwrap();
+            assert!(
+                matches!(
+                    MosaicTpuLowerer.lower_tiled(&bad_comp, &TargetSm::TpuV6e),
+                    Err(TpuLowerError::Verify(TpuVerifyError::UnsupportedDtype { .. }))
+                ),
+                "F32 primary input into U32 hook lane must be rejected"
+            );
         }
 
         // 2. Full 12-point BHSD FlashAttention fwd + bwd across TPU SKUs (GQA 4:2, softcap,

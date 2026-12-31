@@ -846,11 +846,30 @@ pub(crate) fn emit_tpu_hook_op(
         } else {
             raw_vty
         };
-        if hprog.lane_kind(0) != Kind::U32 && prim_v.dtype != ScalarDType::F32 {
-            let op = scalar_cast_op(prim_v.dtype, ScalarDType::F32)?;
-            let c = next_ssa("hk_l0f");
-            let _ = writeln!(out, "{indent}{c} = {op} {v} : {cur_vty} to {f32_vty}");
-            v = c;
+        let prim_stor = storage_dtype(prim_v.dtype);
+        match hprog.lane_kind(0) {
+            Kind::F32 => {
+                if prim_stor != ScalarDType::F32 {
+                    let op = scalar_cast_op(prim_stor, ScalarDType::F32)?;
+                    let c = next_ssa("hk_l0f");
+                    let _ = writeln!(out, "{indent}{c} = {op} {v} : {cur_vty} to {f32_vty}");
+                    v = c;
+                }
+            }
+            Kind::U32 => {
+                if prim_stor == ScalarDType::I8 {
+                    let c = next_ssa("hk_l0u");
+                    let _ = writeln!(out, "{indent}{c} = arith.extui {v} : {cur_vty} to {i32_vty}");
+                    v = c;
+                }
+            }
+            Kind::Pred => {
+                let z = next_ssa("hk_l0z");
+                let c = next_ssa("hk_l0p");
+                let _ = writeln!(out, "{indent}{z} = arith.constant dense<0> : {cur_vty}");
+                let _ = writeln!(out, "{indent}{c} = arith.cmpi ne, {v}, {z} : {cur_vty}");
+                v = c;
+            }
         }
         v
     };
@@ -1000,37 +1019,84 @@ pub(crate) fn emit_tpu_hook_op(
             Node::Bits(op, a, b) => {
                 let (ref av, _) = vals[a.index()];
                 let (ref bv, _) = vals[b.index()];
-                let mnem = match op {
-                    Bits::And => "arith.andi",
-                    Bits::Or => "arith.ori",
-                    Bits::Xor => "arith.xori",
-                    Bits::Shl => "arith.shli",
-                    Bits::Shr => "arith.shrui",
-                    Bits::Add => "arith.addi",
-                    Bits::Sub => "arith.subi",
-                    Bits::Mul => "arith.muli",
-                };
-                let r = next_ssa("hk_bt");
-                let _ = writeln!(out, "{indent}{r} = {mnem} {av}, {bv} : {i32_vty}");
-                (r, Kind::U32)
+                match op {
+                    Bits::Shl | Bits::Shr => {
+                        // Canonical shift semantics (`hook_ir::Program::at_code`): shifts >= 32
+                        // yield 0 rather than MLIR/LLVM poison.
+                        let c32 = next_ssa("hk_s32");
+                        let c31 = next_ssa("hk_s31");
+                        let cz = next_ssa("hk_sz");
+                        let in_rng = next_ssa("hk_sok");
+                        let safe_sh = next_ssa("hk_sh");
+                        let shifted = next_ssa("hk_sv");
+                        let r = next_ssa("hk_bt");
+                        let mnem = if matches!(op, Bits::Shl) { "arith.shli" } else { "arith.shrui" };
+                        let _ = writeln!(out, "{indent}{c32} = arith.constant dense<32> : {i32_vty}");
+                        let _ = writeln!(out, "{indent}{c31} = arith.constant dense<31> : {i32_vty}");
+                        let _ = writeln!(out, "{indent}{cz} = arith.constant dense<0> : {i32_vty}");
+                        let _ = writeln!(out, "{indent}{in_rng} = arith.cmpi ult, {bv}, {c32} : {i32_vty}");
+                        let _ = writeln!(out, "{indent}{safe_sh} = arith.andi {bv}, {c31} : {i32_vty}");
+                        let _ = writeln!(out, "{indent}{shifted} = {mnem} {av}, {safe_sh} : {i32_vty}");
+                        let _ = writeln!(out, "{indent}{r} = arith.select {in_rng}, {shifted}, {cz} : {i1_vty}, {i32_vty}");
+                        (r, Kind::U32)
+                    }
+                    _ => {
+                        let mnem = match op {
+                            Bits::And => "arith.andi",
+                            Bits::Or => "arith.ori",
+                            Bits::Xor => "arith.xori",
+                            Bits::Add => "arith.addi",
+                            Bits::Sub => "arith.subi",
+                            Bits::Mul => "arith.muli",
+                            Bits::Shl | Bits::Shr => unreachable!(),
+                        };
+                        let r = next_ssa("hk_bt");
+                        let _ = writeln!(out, "{indent}{r} = {mnem} {av}, {bv} : {i32_vty}");
+                        (r, Kind::U32)
+                    }
+                }
             }
             Node::Convert(op, a) => {
                 let (ref av, _) = vals[a.index()];
-                let r = next_ssa("hk_cv");
                 match op {
                     Convert::ToF32 => {
+                        let r = next_ssa("hk_cv");
                         let _ = writeln!(out, "{indent}{r} = arith.uitofp {av} : {i32_vty} to {f32_vty}");
                         (r, Kind::F32)
                     }
                     Convert::ToU32 => {
-                        let _ = writeln!(out, "{indent}{r} = arith.fptoui {av} : {f32_vty} to {i32_vty}");
+                        // Canonical saturating `f32 as u32` (`hook_ir::Program::at_code`):
+                        // `NaN` / `<= 0` -> `0`, `>= 2^32` -> `u32::MAX` (`-1` i32), avoiding
+                        // `arith.fptoui` poison on negative/NaN/overflowing inputs.
+                        let zf = next_ssa("hk_uz");
+                        let lim = next_ssa("hk_ulim");
+                        let pos = next_ssa("hk_upos");
+                        let lt_hi = next_ssa("hk_uhi");
+                        let in_rng = next_ssa("hk_uok");
+                        let clamped = next_ssa("hk_ucl");
+                        let raw = next_ssa("hk_uraw");
+                        let ge_hi = next_ssa("hk_uge");
+                        let umax = next_ssa("hk_umax");
+                        let r = next_ssa("hk_cv");
+                        let _ = writeln!(out, "{indent}{zf} = arith.constant dense<0.000000e+00> : {f32_vty}");
+                        let _ = writeln!(out, "{indent}{lim} = arith.constant dense<4.294967296e+09> : {f32_vty}");
+                        let _ = writeln!(out, "{indent}{pos} = arith.cmpf ogt, {av}, {zf} : {f32_vty}");
+                        let _ = writeln!(out, "{indent}{lt_hi} = arith.cmpf olt, {av}, {lim} : {f32_vty}");
+                        let _ = writeln!(out, "{indent}{in_rng} = arith.andi {pos}, {lt_hi} : {i1_vty}");
+                        let _ = writeln!(out, "{indent}{clamped} = arith.select {in_rng}, {av}, {zf} : {i1_vty}, {f32_vty}");
+                        let _ = writeln!(out, "{indent}{raw} = arith.fptoui {clamped} : {f32_vty} to {i32_vty}");
+                        let _ = writeln!(out, "{indent}{ge_hi} = arith.cmpf oge, {av}, {lim} : {f32_vty}");
+                        let _ = writeln!(out, "{indent}{umax} = arith.constant dense<-1> : {i32_vty}");
+                        let _ = writeln!(out, "{indent}{r} = arith.select {ge_hi}, {umax}, {raw} : {i1_vty}, {i32_vty}");
                         (r, Kind::U32)
                     }
                     Convert::FromBits => {
+                        let r = next_ssa("hk_cv");
                         let _ = writeln!(out, "{indent}{r} = arith.bitcast {av} : {i32_vty} to {f32_vty}");
                         (r, Kind::F32)
                     }
                     Convert::ToBits => {
+                        let r = next_ssa("hk_cv");
                         let _ = writeln!(out, "{indent}{r} = arith.bitcast {av} : {f32_vty} to {i32_vty}");
                         (r, Kind::U32)
                     }
