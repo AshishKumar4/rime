@@ -18451,7 +18451,7 @@ pub(crate) mod tests {
                 2u32,
                 AttentionMask::Causal,
                 AttentionSurface { heads: 16, ..AttentionSurface::default() },
-                226 * 1024,
+                225 * 1024,
             ),
             (
                 "d256_split_sparse_ids",

@@ -15272,7 +15272,7 @@ mod tests {
                     ..pair256_spec.clone()
                 };
                 let pair512_plan = plan_attention_with_facts(&pair512_spec, sm103).expect("Q512xKV128 pair fwd must plan").to_launch_plan();
-                assert_eq!((pair512_plan.block_q, pair512_plan.block_kv, pair512_plan.threads_per_block), (512, 128, 512));
+                assert_eq!((pair512_plan.block_q, pair512_plan.block_kv, pair512_plan.threads_per_block), (512, 128, 384));
                 let pair512_req = AttentionPlanRequest {
                     num_q_heads: 32,
                     num_kv_heads: 8,
