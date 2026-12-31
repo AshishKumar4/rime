@@ -19,10 +19,11 @@ use rime_ptx::codegen::attention::plan::{
     AttentionPlanRequest, AttentionScheduleKind, GRADIENTS_MADE, derive_attention_plan,
 };
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, ReductionIoDType, ResidualMode,
-    RowNormEpilogue, RowNormKind, RowNormSpec, SwigluLayout, SwigluSpec,
-    plan_gather_row_with_facts, plan_row_norm_fwd_with_facts, plan_swiglu_with_facts,
+    GateActivation, GateForm, GatherRowKind, GatherRowSpec, ResidualMode, RowNormEpilogue,
+    RowNormKind, RowNormSpec, SwigluLayout, SwigluSpec, plan_gather_row_with_facts,
+    plan_row_norm_fwd_with_facts, plan_swiglu_with_facts,
 };
 
 use crate::RewriteOptions;
