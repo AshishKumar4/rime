@@ -4,10 +4,12 @@ use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
-    CrossPassBlendSpec, DepthReadSpec, ExpertOrderSpec, L2ClipSpec, PagedKvWriteSpec,
-    PairRmsNormSpec, emit_cross_pass_blend_ptx_with_facts, emit_depth_read_ptx_with_facts,
+    CrossPassBlendSpec, DepthReadSpec, ExpertOrderSpec, L2ClipSpec, MixedSourcesKind,
+    MixedSourcesSpec, PagedKvWriteSpec, PairRmsNormSpec, RowChainReduce, RowChainSpec,
+    emit_cross_pass_blend_ptx_with_facts, emit_depth_read_ptx_with_facts,
     emit_expert_order_ptx_with_facts, emit_l2_clip_ptx_with_facts,
-    emit_paged_kv_write_ptx_with_facts, emit_pair_rms_norm_ptx_with_facts,
+    emit_mixed_sources_ptx_with_facts, emit_paged_kv_write_ptx_with_facts,
+    emit_pair_rms_norm_ptx_with_facts, emit_row_chain_ptx_with_facts,
 };
 use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Stream};
 
@@ -56,6 +58,17 @@ fn harvested_new_rows_tsim_probe() {
         let y = gpu.zeros(&mut stream, BufferDType::Bf16, &[64, cols]).unwrap();
         eprintln!("=== CASE new_l2_clip_{lbl} blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
         stream.run(load(&gpu, &k).launch(&[&x, &sc], &[&y], &[Scalar::F32(1.0), Scalar::F32(1e-6)]).unwrap()).unwrap();
+        let rn = emit_row_chain_ptx_with_facts(
+            RowChainSpec {
+                target_sm, io_dtype: ReductionIoDType::Bf16, out_dtype: ReductionIoDType::Bf16,
+                reduce: RowChainReduce::RmsNorm { has_weight: false, weight_offset: false },
+                num_sides: 0, num_aux_outs: 0, eps_bits: 1e-6f32.to_bits(),
+                accurate: false, uses_pdl: false, threads_per_block: 128, row_width_hint: cols as u32,
+            },
+            &[], &[], facts,
+        ).unwrap();
+        eprintln!("=== CASE ref_rmsnorm_{lbl} blake3={} smem={} tpb={} ===", ptx_hex16(&rn), rn.smem_bytes, rn.threads_per_block);
+        stream.run(load(&gpu, &rn).launch(&[&x], &[&y], &[]).unwrap()).unwrap();
     }
 
     // 2. rime.pair_rms_norm (sites=4, rows=32, cols=1024, emit_sigma=true)
@@ -104,21 +117,37 @@ fn harvested_new_rows_tsim_probe() {
         }
     }
 
-    // 4. rime.depth_read (multi-warp 2-barrier N=4, Q=1, D=1024)
-    {
+    // 4. rime.depth_read (multi-warp 2-barrier N=4, Q=1 & Q=2, D=1024) vs mixed_sources Mixture baseline
+    for num_queries in [1u32, 2] {
         let k = emit_depth_read_ptx_with_facts(
             DepthReadSpec {
                 target_sm, io_dtype: ReductionIoDType::Bf16, query_dtype: ReductionIoDType::F32,
-                sources: 4, num_queries: 1, has_extra: false, normalize_values: true,
+                sources: 4, num_queries, has_extra: false, normalize_values: true,
                 scaled: true, row_width_hint: 1024, uses_pdl: false, threads_per_block: 0,
             },
             facts,
         ).unwrap();
         let vals = gpu.zeros(&mut stream, BufferDType::Bf16, &[32, 4, 1024]).unwrap();
-        let q = gpu.zeros(&mut stream, BufferDType::F32, &[1, 1024]).unwrap();
-        let y = gpu.zeros(&mut stream, BufferDType::Bf16, &[32, 1, 1024]).unwrap();
-        eprintln!("=== CASE new_depth_read_32x4x1024 blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
+        let q = gpu.zeros(&mut stream, BufferDType::F32, &[u64::from(num_queries), 1024]).unwrap();
+        let y = gpu.zeros(&mut stream, BufferDType::Bf16, &[32, u64::from(num_queries), 1024]).unwrap();
+        eprintln!("=== CASE new_depth_read_32x4_q{num_queries}_d1024 blake3={} smem={} tpb={} ===", ptx_hex16(&k), k.smem_bytes, k.threads_per_block);
         stream.run(load(&gpu, &k).launch(&[&vals, &q], &[&y], &[Scalar::F32(1e-5)]).unwrap()).unwrap();
+    }
+    {
+        let ms = emit_mixed_sources_ptx_with_facts(
+            MixedSourcesSpec {
+                target_sm, io_dtype: ReductionIoDType::Bf16, kind: MixedSourcesKind::Mixture,
+                sources: 4, scaled: true, has_known: false, has_valid: false, shifted: false,
+                accurate: false, uses_pdl: false, threads_per_block: 0, row_width_hint: 1024,
+            },
+            facts,
+        ).unwrap();
+        let srcs = gpu.zeros(&mut stream, BufferDType::Bf16, &[32, 4096]).unwrap();
+        let q = gpu.zeros(&mut stream, BufferDType::F32, &[32, 1024]).unwrap();
+        let starts = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
+        let out = gpu.zeros(&mut stream, BufferDType::F32, &[32, 1024]).unwrap();
+        eprintln!("=== CASE ref_mixed_sources_32x4_q1_d1024 blake3={} smem={} tpb={} ===", ptx_hex16(&ms), ms.smem_bytes, ms.threads_per_block);
+        stream.run(load(&gpu, &ms).launch(&[&srcs, &q, &starts], &[&out], &[Scalar::F32(1e-5)]).unwrap()).unwrap();
     }
 
     // 5. rime.expert_order (T=512, E=64; 4 returns: slots, sorted_ids, bounds, inverse)

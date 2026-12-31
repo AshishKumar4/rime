@@ -44,38 +44,46 @@ fn mhc_ext_tsim_probe() {
         let logits = gpu.zeros(&mut stream, BufferDType::F32, &[32, hh]).unwrap();
         let cot = gpu.zeros(&mut stream, BufferDType::F32, &[32, hh]).unwrap();
         let out = gpu.zeros(&mut stream, BufferDType::F32, &[32, hh]).unwrap();
-        for backward in [false, true] {
-            let sk = emit_sinkhorn_ptx_with_options(
-                SinkhornSpec {
-                    target_sm,
-                    io_dtype: ReductionIoDType::F32,
-                    dim,
-                    iters: 10,
-                    backward,
-                    accurate: false,
-                    uses_pdl: false,
-                    threads_per_block: 64,
-                },
-                SinkhornOptions { transpose_output: true },
-                facts,
-            )
-            .unwrap();
-            let lbl = if backward { "bwd" } else { "fwd" };
-            eprintln!(
-                "=== CASE sinkhorn_{lbl}_h{dim}_tr blake3={} smem={} tpb={} ===",
-                ptx_hex16(&sk),
-                sk.smem_bytes,
-                sk.threads_per_block
-            );
-            if backward {
-                stream.run(load(&gpu, &sk).launch(&[&logits, &cot], &[&out], &[eps]).unwrap()).unwrap();
-            } else {
-                stream.run(load(&gpu, &sk).launch(&[&logits], &[&out], &[eps]).unwrap()).unwrap();
+        for (transpose_output, tr_tag) in [(false, ""), (true, "_tr")] {
+            for backward in [false, true] {
+                let sk = emit_sinkhorn_ptx_with_options(
+                    SinkhornSpec {
+                        target_sm,
+                        io_dtype: ReductionIoDType::F32,
+                        dim,
+                        iters: 10,
+                        backward,
+                        accurate: false,
+                        uses_pdl: false,
+                        threads_per_block: 64,
+                    },
+                    SinkhornOptions { transpose_output },
+                    facts,
+                )
+                .unwrap();
+                let lbl = if backward { "bwd" } else { "fwd" };
+                eprintln!(
+                    "=== CASE sinkhorn_{lbl}_h{dim}{tr_tag} blake3={} smem={} tpb={} ===",
+                    ptx_hex16(&sk),
+                    sk.smem_bytes,
+                    sk.threads_per_block
+                );
+                if backward {
+                    stream.run(load(&gpu, &sk).launch(&[&logits, &cot], &[&out], &[eps]).unwrap()).unwrap();
+                } else {
+                    stream.run(load(&gpu, &sk).launch(&[&logits], &[&out], &[eps]).unwrap()).unwrap();
+                }
             }
         }
     }
     for (kind, ktag) in [(StreamMixKind::MhcResidualMix, "mhcmix"), (StreamMixKind::MemoryBlend, "memblend")] {
-        for (s, r, d) in [(4u32, 16u64, 2560u64), (6u32, 8u64, 256u64), (32u32, 4u64, 256u64)] {
+        for (s, r, d, tpb) in [
+            (4u32, 16u64, 2560u64, 256u32),
+            (6u32, 8u64, 256u64, 256u32),
+            (32u32, 4u64, 256u64, 256u32),
+            (6u32, 8u64, 256u64, 128u32),
+            (32u32, 4u64, 256u64, 128u32),
+        ] {
             let sd = u64::from(s) * d;
             let ss = u64::from(s * s);
             let dout = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, sd]).unwrap();
@@ -95,7 +103,7 @@ fn mhc_ext_tsim_probe() {
                 streams: s,
                 backward: true,
                 uses_pdl: false,
-                threads_per_block: if d >= 2560 { 256 } else { 128 },
+                threads_per_block: tpb,
                 row_width_hint: d as u32,
             };
             let mk_base = emit_mhc_stream_mix_ptx_with_options(
@@ -105,7 +113,7 @@ fn mhc_ext_tsim_probe() {
             )
             .unwrap();
             eprintln!(
-                "=== CASE {ktag}_bwd_base_s{s}_d{d} blake3={} smem={} tpb={} ===",
+                "=== CASE {ktag}_bwd_base_s{s}_d{d}_t{tpb} blake3={} smem={} tpb={} ===",
                 ptx_hex16(&mk_base),
                 mk_base.smem_bytes,
                 mk_base.threads_per_block
@@ -118,7 +126,7 @@ fn mhc_ext_tsim_probe() {
             )
             .unwrap();
             eprintln!(
-                "=== CASE {ktag}_bwd_pg_tm_s{s}_d{d} blake3={} smem={} tpb={} ===",
+                "=== CASE {ktag}_bwd_pg_tm_s{s}_d{d}_t{tpb} blake3={} smem={} tpb={} ===",
                 ptx_hex16(&mk),
                 mk.smem_bytes,
                 mk.threads_per_block

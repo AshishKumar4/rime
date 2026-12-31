@@ -2,7 +2,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::compute_ptx_blake3;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
-use rime_ptx::codegen::recurrence::conv1d::{
+use rime_ptx::codegen::recurrence::{
     ShortConvRingStepSpec, emit_short_conv_ring_step_ptx_with_facts,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;

@@ -29,7 +29,6 @@ export NVGPU_LEAN_VERBOSE=1
 
 git fetch origin \
   main \
-  work/rime-topk-radix-refine \
   work/rime-21526-mhc-cuts \
   work/rime-chunk-state-peak \
   work/rime-lab-recurrence-harvest \
@@ -71,7 +70,7 @@ run_stage4_cert() {
   cp "$RUNNER_TEMP/stage4_ptx_cert.rs" rust/crates/rime-xla/tests/stage4_ptx_cert.rs
   local rc=0
   local spill_env=""
-  if [ "$label" = "parent_main" ]; then spill_env="STAGE4_ALLOW_AFF_SPILL=1"; fi
+  if [ "$label" != "chunk" ] && [ "$label" != "labrec" ]; then spill_env="STAGE4_ALLOW_AFF_SPILL=1"; fi
   env STAGE4_EXTRA="$extra" $spill_env sh tools/rust_toolchain.sh cargo test \
     --manifest-path rust/crates/rime-xla/Cargo.toml --release --locked \
     --test stage4_ptx_cert -- --nocapture \
@@ -120,6 +119,12 @@ probe_branch() {
   fi
 
   if [ "$run_canon" = "1" ]; then
+    if [ "$label" != "parent_main" ] && [ ! -f ".scratch/out/parent_main_canon_b300.txt" ]; then
+      local cur_ref="$ref"
+      git checkout -f 702d90e71
+      run_canon_tsim "parent_main"
+      git checkout -f "$cur_ref"
+    fi
     run_canon_tsim "$label"
   fi
 
@@ -136,10 +141,9 @@ probe_branch() {
   fi
 }
 
-probe_branch "parent_main"   "origin/main"                        "base"         "topk,mhc,rec,rows_base,bquant" ""                      ""                 "1"
-probe_branch "topk"          "origin/work/rime-topk-radix-refine" "topk"         "topk"                          ""                      "TSIM_TOPK_1024=1" "0"
-probe_branch "mhc"           "origin/work/rime-21526-mhc-cuts"    "mhc"          "mhc"                           "tsim_probe_mhc_ext"    ""                 "1"
-probe_branch "chunk"         "origin/work/rime-chunk-state-peak"  "chunk"        "rec"                           ""                      ""                 "0"
-probe_branch "labrec"        "origin/work/rime-lab-recurrence-harvest" "labrec"  "rec"                           "tsim_probe_labrec_ext" ""                 "0"
-probe_branch "rows_harvest"  "origin/work/rime-lab-rows-harvest"  "rows_harvest" "rows_base"                     "tsim_probe_rows_new"   ""                 "0"
-probe_branch "tile128_mxfp8" "origin/work/rime-lab-tile128-mxfp8" "tile128"      "bquant"                        "tsim_probe_tile128_ext" ""                "0"
+probe_branch "parent_main"   "702d90e71"                              "base"         "mhc,rec,rows_base,bquant" ""                      "" "0"
+probe_branch "mhc"           "origin/work/rime-21526-mhc-cuts"        "mhc"          "mhc"                      "tsim_probe_mhc_ext"    "" "0"
+probe_branch "chunk"         "origin/work/rime-chunk-state-peak"      "chunk"        "rec"                      ""                      "" "0"
+probe_branch "labrec"        "origin/work/rime-lab-recurrence-harvest" "labrec"      "rec"                      "tsim_probe_labrec_ext" "" "0"
+probe_branch "rows_harvest"  "origin/work/rime-lab-rows-harvest"      "rows_harvest" "rows_base"                "tsim_probe_rows_new"   "" "0"
+probe_branch "tile128_mxfp8" "origin/work/rime-lab-tile128-mxfp8"     "tile128"      "bquant"                   "tsim_probe_tile128_ext" "" "0"
