@@ -108,12 +108,12 @@ unsafe fn capture(
 }
 
 /// Complete structural fingerprint of a captured child graph (including nested child graphs):
-/// ordered node `(depth, CUgraphNodeType, kernel CUfunction)` entries and canonical dependency
-/// edges `(depth, sub_graph_ordinal, from_idx, to_idx)`.
+/// ordered per-node `(depth, graph_ord, CUgraphNodeType, kernel CUfunction)` entries and canonical
+/// dependency edges `(depth, graph_ord, from_idx, to_idx, from_port, to_port, edge_type)`.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ChildTopology {
-    nodes: Vec<(u32, sys::CUgraphNodeType, usize)>,
-    edges: Vec<(u32, usize, usize, usize)>,
+    nodes: Vec<(u32, usize, sys::CUgraphNodeType, usize)>,
+    edges: Vec<(u32, usize, usize, usize, u8, u8, u8)>,
 }
 
 /// A stream-captured child CUDA graph (NCCL collective or pure-GPU [`Step::captured_external_call`]),
@@ -217,7 +217,9 @@ impl Captured {
         Ok(nodes)
     }
 
-    fn edges(graph: sys::CUgraph) -> Result<Vec<(sys::CUgraphNode, sys::CUgraphNode)>, DriverError> {
+    fn edges(
+        graph: sys::CUgraph,
+    ) -> Result<Vec<(sys::CUgraphNode, sys::CUgraphNode, sys::CUgraphEdgeData)>, DriverError> {
         let mut count = 0;
         // SAFETY: `graph` is live; passing null buffers queries only the edge count.
         unsafe { sys::cuGraphGetEdges_v2(graph, null_mut(), null_mut(), null_mut(), &mut count) }.result()?;
@@ -226,16 +228,27 @@ impl Captured {
         }
         let mut from = vec![null_mut(); count];
         let mut to = vec![null_mut(); count];
-        // SAFETY: `from` and `to` each have capacity for `count` node handles.
-        unsafe { sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), null_mut(), &mut count) }.result()?;
+        let mut data: Vec<sys::CUgraphEdgeData> = vec![crate::work::default_edge(); count];
+        // SAFETY: `from`, `to`, and `data` each have capacity for `count` edges; passing non-null
+        // `data` avoids `CUDA_ERROR_LOSSY_QUERY` on non-default (e.g. programmatic/NCCL) edges.
+        unsafe {
+            sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), data.as_mut_ptr(), &mut count)
+        }
+        .result()?;
         from.truncate(count);
         to.truncate(count);
-        Ok(from.into_iter().zip(to).collect())
+        data.truncate(count);
+        Ok(from
+            .into_iter()
+            .zip(to)
+            .zip(data)
+            .map(|((s, d), e)| (s, d, e))
+            .collect())
     }
 
     /// Walks `graph` (recursing into nested child graphs) to check CUDA's conditional-body
-    /// restrictions and record its complete [`ChildTopology`] (node types, kernel `CUfunction`s,
-    /// and dependency edges).
+    /// restrictions and record its complete [`ChildTopology`] (per-subgraph node types, kernel
+    /// `CUfunction`s, and dependency edges with `CUgraphEdgeData`).
     fn inspect(graph: sys::CUgraph) -> Result<(bool, ChildTopology), DriverError> {
         let mut calls_host = false;
         let mut topology = ChildTopology::default();
@@ -250,14 +263,20 @@ impl Captured {
                 index_of.insert(node as usize, idx);
             }
             let mut graph_edges = Vec::new();
-            for (src, dst) in Self::edges(current)? {
-                let Some(&src_i) = index_of.get(&(src as usize)) else { continue };
-                let Some(&dst_i) = index_of.get(&(dst as usize)) else { continue };
-                graph_edges.push((src_i, dst_i));
+            for (src, dst, edge) in Self::edges(current)? {
+                let &src_i = index_of
+                    .get(&(src as usize))
+                    .ok_or(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE))?;
+                let &dst_i = index_of
+                    .get(&(dst as usize))
+                    .ok_or(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE))?;
+                graph_edges.push((src_i, dst_i, edge.from_port, edge.to_port, edge.type_));
             }
             graph_edges.sort_unstable();
-            for (src_i, dst_i) in graph_edges {
-                topology.edges.push((depth, graph_ord, src_i, dst_i));
+            for (src_i, dst_i, from_port, to_port, edge_type) in graph_edges {
+                topology
+                    .edges
+                    .push((depth, graph_ord, src_i, dst_i, from_port, to_port, edge_type));
             }
             let mut child_graphs = Vec::new();
             for node in nodes {
@@ -273,7 +292,7 @@ impl Captured {
                 } else {
                     0
                 };
-                topology.nodes.push((depth, kind, func_addr));
+                topology.nodes.push((depth, graph_ord, kind, func_addr));
                 if kind == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH {
                     let mut child = null_mut();
                     // SAFETY: this is a child graph node, still owned by the live capture.
@@ -304,5 +323,144 @@ impl Drop for Captured {
             let destroyed = unsafe { sys::cuGraphDestroy(self.graph) };
             self.context.record_err(destroyed.result());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr::null_mut;
+
+    use cuda_core::{IntoResult, sys};
+
+    use super::Captured;
+    use crate::Gpu;
+    use crate::work::{add_node_with_edges, default_edge, programmatic_edge};
+
+    fn make_empty_node(graph: sys::CUgraph) -> sys::CUgraphNode {
+        // SAFETY: zero-initialized `CUgraphNodeParams` with `CU_GRAPH_NODE_TYPE_EMPTY` is valid.
+        let mut params: sys::CUgraphNodeParams = unsafe { std::mem::zeroed() };
+        params.type_ = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EMPTY;
+        // SAFETY: `graph` is live and `params` is a valid empty-node descriptor.
+        unsafe { add_node_with_edges(graph, &[], None, &mut params) }.unwrap()
+    }
+
+    fn make_kernel_node(
+        graph: sys::CUgraph,
+        func: sys::CUfunction,
+        waits: &[sys::CUgraphNode],
+        edges: Option<&[sys::CUgraphEdgeData]>,
+    ) -> sys::CUgraphNode {
+        // SAFETY: zero-initialized `CUgraphNodeParams` populated below for a 0-param kernel.
+        let mut params: sys::CUgraphNodeParams = unsafe { std::mem::zeroed() };
+        params.type_ = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL;
+        params.__bindgen_anon_1.kernel = sys::CUDA_KERNEL_NODE_PARAMS_v3 {
+            func,
+            gridDimX: 1,
+            gridDimY: 1,
+            gridDimZ: 1,
+            blockDimX: 1,
+            blockDimY: 1,
+            blockDimZ: 1,
+            sharedMemBytes: 0,
+            kernelParams: null_mut(),
+            extra: null_mut(),
+            kern: null_mut(),
+            ctx: null_mut(),
+        };
+        // SAFETY: `graph`, `func`, and `waits` are live and valid.
+        unsafe { add_node_with_edges(graph, waits, edges, &mut params) }.unwrap()
+    }
+
+    fn make_child_node(parent: sys::CUgraph, child: sys::CUgraph) -> sys::CUgraphNode {
+        // SAFETY: zero-initialized `CUgraphNodeParams` populated for `CU_GRAPH_NODE_TYPE_GRAPH`.
+        let mut params: sys::CUgraphNodeParams = unsafe { std::mem::zeroed() };
+        params.type_ = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH;
+        #[repr(C)]
+        struct ChildParams {
+            graph: sys::CUgraph,
+            ownership: u32,
+            reserved: u32,
+        }
+        // SAFETY: `ChildParams` fits inside `params.__bindgen_anon_1` with matching layout.
+        unsafe {
+            (&raw mut params.__bindgen_anon_1)
+                .cast::<ChildParams>()
+                .write(ChildParams { graph: child, ownership: 0, reserved: 0 });
+            add_node_with_edges(parent, &[], None, &mut params)
+        }
+        .unwrap()
+    }
+
+    fn new_graph() -> sys::CUgraph {
+        let mut g = null_mut();
+        // SAFETY: driver context is current and `g` is a valid out-pointer.
+        unsafe { sys::cuGraphCreate(&mut g, 0) }.result().unwrap();
+        g
+    }
+
+    fn destroy_graph(g: sys::CUgraph) {
+        // SAFETY: `g` was created by `cuGraphCreate` and is no longer referenced.
+        unsafe { sys::cuGraphDestroy(g) }.result().unwrap();
+    }
+
+    #[test]
+    fn inspect_distinguishes_edge_metadata_and_sibling_subgraphs_without_lossy_query() {
+        let gpu = Gpu::open(0).unwrap();
+        gpu.context().bind_to_thread().unwrap();
+        const NOP_PTX: &str = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry rime_cap_nop() { ret; }\n";
+        let module = gpu.context().load_module_from_ptx_src(NOP_PTX).unwrap();
+        let func = module.load_function("rime_cap_nop").unwrap();
+        // SAFETY: `module` and `func` remain live for the duration of this test.
+        let raw_fn = unsafe { func.cu_function() };
+
+        // 1. Same kernel endpoints with `default_edge()` vs `programmatic_edge()`:
+        //    - Querying `cuGraphGetEdges_v2` without `edgeData` must fail with `LOSSY_QUERY`.
+        //    - `Captured::inspect` passes `CUgraphEdgeData`, succeeds without `LOSSY_QUERY`, and
+        //      distinguishes the two topologies by edge `(from_port, to_port, type)`.
+        let g_def = new_graph();
+        let a0 = make_kernel_node(g_def, raw_fn, &[], None);
+        let _a1 = make_kernel_node(g_def, raw_fn, &[a0], Some(&[default_edge()]));
+
+        let g_pdl = new_graph();
+        let b0 = make_kernel_node(g_pdl, raw_fn, &[], None);
+        let _b1 = make_kernel_node(g_pdl, raw_fn, &[b0], Some(&[programmatic_edge()]));
+
+        let mut from = [null_mut(); 1];
+        let mut to = [null_mut(); 1];
+        let mut count = 1usize;
+        // SAFETY: `g_pdl` is live with 1 programmatic edge; omitting `edgeData` tests `LOSSY_QUERY`.
+        let lossy = unsafe {
+            sys::cuGraphGetEdges_v2(g_pdl, from.as_mut_ptr(), to.as_mut_ptr(), null_mut(), &mut count)
+        };
+        assert_eq!(lossy, sys::cudaError_enum_CUDA_ERROR_LOSSY_QUERY);
+
+        let (_, top_def) = Captured::inspect(g_def).unwrap();
+        let (_, top_pdl) = Captured::inspect(g_pdl).unwrap();
+        assert_ne!(top_def, top_pdl, "default vs programmatic edge on same endpoints must differ");
+        destroy_graph(g_def);
+        destroy_graph(g_pdl);
+
+        // 2. Sibling nested child graphs `[A], [B, C]` vs `[A, B], [C]` must not collide.
+        let build_siblings = |left_n: usize, right_n: usize| {
+            let parent = new_graph();
+            let left = new_graph();
+            for _ in 0..left_n {
+                make_empty_node(left);
+            }
+            let right = new_graph();
+            for _ in 0..right_n {
+                make_empty_node(right);
+            }
+            make_child_node(parent, left);
+            make_child_node(parent, right);
+            let (_, topo) = Captured::inspect(parent).unwrap();
+            destroy_graph(parent);
+            destroy_graph(left);
+            destroy_graph(right);
+            topo
+        };
+        let top_1_2 = build_siblings(1, 2);
+        let top_2_1 = build_siblings(2, 1);
+        assert_ne!(top_1_2, top_2_1, "sibling subgraphs [A],[B,C] vs [A,B],[C] must have distinct ChildTopology");
     }
 }

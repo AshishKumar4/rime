@@ -68,6 +68,7 @@ struct Shape {
 struct Node {
     CUgraphNodeType type = CU_GRAPH_NODE_TYPE_EMPTY;
     std::vector<Node*> waits;
+    std::vector<CUgraphEdgeData> wait_edges;
     std::function<void()> run = [] {};
     // A kernel's.
     CUfunction function = nullptr;
@@ -186,6 +187,7 @@ CUresult record_or_submit(CUstream handle, CUgraphNodeType type, F work) {
         auto* node = new Node;
         node->type = type;
         node->waits = stream->last;
+        node->wait_edges.assign(stream->last.size(), CUgraphEdgeData{});
         node->run = [work]() mutable { work(); };
         stream->capture->nodes.push_back(node);
         stream->last = {node};
@@ -931,6 +933,7 @@ CUresult CUDAAPI cuLaunchKernel(CUfunction function, unsigned int gx, unsigned i
         node->grid = {gx, gy, gz};
         node->smem = smem;
         node->waits = target->last;
+        node->wait_edges.assign(target->last.size(), CUgraphEdgeData{});
         node->run = [=] { work({1, 1, 1}); };
         target->capture->nodes.push_back(node);
         target->last = {node};
@@ -960,6 +963,7 @@ CUresult CUDAAPI cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction funct
         node->cluster = cluster;
         node->smem = config->sharedMemBytes;
         node->waits = target->last;
+        node->wait_edges.assign(target->last.size(), CUgraphEdgeData{});
         node->run = [=] { work(cluster); };
         target->capture->nodes.push_back(node);
         target->last = {node};
@@ -1046,6 +1050,7 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             }
         }
         node->waits.push_back(first);
+        node->wait_edges.push_back(edges ? edges[i] : CUgraphEdgeData{});
     }
     switch (params->type) {
         case CU_GRAPH_NODE_TYPE_KERNEL:
@@ -1202,19 +1207,27 @@ CUresult CUDAAPI cuGraphGetEdges(CUgraph graph, CUgraphNode* from, CUgraphNode* 
                                  size_t* count) {
     Guard guard(lock);
     size_t total = 0;
-    for (Node* dst : of(graph)->nodes) total += dst->waits.size();
+    bool has_non_default = false;
+    for (Node* dst : of(graph)->nodes) {
+        total += dst->waits.size();
+        for (const CUgraphEdgeData& edge : dst->wait_edges) {
+            if (edge.type != CU_GRAPH_DEPENDENCY_TYPE_DEFAULT || edge.from_port != 0 || edge.to_port != 0)
+                has_non_default = true;
+        }
+    }
     if (!from && !to) {
         *count = total;
         return CUDA_SUCCESS;
     }
+    if (!edges && has_non_default) return CUDA_ERROR_LOSSY_QUERY;
     size_t cap = *count;
     size_t out = 0;
     for (Node* dst : of(graph)->nodes) {
-        for (Node* src : dst->waits) {
+        for (size_t i = 0; i < dst->waits.size(); ++i) {
             if (out >= cap) break;
-            if (from) from[out] = reinterpret_cast<CUgraphNode>(src);
+            if (from) from[out] = reinterpret_cast<CUgraphNode>(dst->waits[i]);
             if (to) to[out] = reinterpret_cast<CUgraphNode>(dst);
-            if (edges) edges[out] = {};
+            if (edges) edges[out] = i < dst->wait_edges.size() ? dst->wait_edges[i] : CUgraphEdgeData{};
             ++out;
         }
     }
