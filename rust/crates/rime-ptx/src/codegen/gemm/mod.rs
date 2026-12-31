@@ -22146,7 +22146,7 @@ mod tests {
         };
         let f32_out_side_plan = ring::plan_blackwell_2d_side_staging(
             &add_bf16_side_f32_out,
-            &[(0, 0)],
+            &crate::codegen::hooks::emit::col_vector_sides(&add_bf16_side_f32_out, 8),
             32,
             8,
             32,
@@ -22254,14 +22254,23 @@ mod tests {
             5 * 128 * 32,
             "5x BF16 2D sides must reserve exact 20,480 B epilogue staging from free slack: {lp:?}",
         );
+        let dense_tma_ep = persistent::blackwell_smem_epilogue(
+            dense_spec.req,
+            lp,
+            lp.exec_family(),
+            true,
+            false,
+            false,
+        )
+        .expect("5x BF16 2D sides dense GEMM must plan a Blackwell TMA epilogue");
         let dense_side_plan = ring::plan_blackwell_2d_side_staging(
             &five_bf16_sides,
-            &[(2, 0), (3, 1), (4, 2), (5, 3), (6, 4)],
-            32,
+            &crate::codegen::hooks::emit::col_vector_sides(&five_bf16_sides, 8),
+            dense_tma_ep.cols,
             8,
             32,
-            lp.smem_bytes - base_smem,
-            Some(16_384),
+            lp.smem_bytes - dense_tma_ep.base_offset,
+            Some(dense_tma_ep.sub_bytes),
         )
         .expect("5x BF16 2D sides must plan full-pool TMA staging");
         assert!(dense_side_plan.uses_full_tma_pool);
