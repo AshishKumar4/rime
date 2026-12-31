@@ -41,7 +41,7 @@ use crate::codegen::rows::primitives::{
     emit_unpack_b32_pair, emit_v2_global_load_to_f32, emit_v2_global_store_from_f32,
     emit_v4_global_load_to_f32, emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32,
     emit_v4_smem_store_from_f32, emit_vec_global_load_matching, emit_vec_global_store_matching,
-    emit_warp_reduce_f32, finalize_planned_row_kernel,
+    finalize_planned_row_kernel,
     finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
     results_per_store, row_legalize_dtype, row_target_min_cta_per_sm,
 };

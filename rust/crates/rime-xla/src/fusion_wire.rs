@@ -1529,6 +1529,28 @@ mod tests {
         skbg.outputs = vec![skb_out[0]];
         assert_plans_and_compiles(&skbg, "rime.sinkhorn");
 
+        let push_mhc_bwd = |g: &mut Graph, ops: Vec<ValueId>, rows: u64, cols: u64, emit_pg: bool| {
+            let mut attrs = vec![
+                ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
+                ("streams".into(), AttrVal::I64(4)),
+                ("backward".into(), AttrVal::Bool(true)),
+            ];
+            let mut rets = vec![
+                Shape::new(FusionDtype::Bf16, [rows, 4 * cols]),
+                Shape::new(FusionDtype::Bf16, [rows, cols]),
+            ];
+            if emit_pg {
+                attrs.push(("emit_param_grads".into(), AttrVal::Bool(true)));
+                rets.push(Shape::new(FusionDtype::F32, [rows, 16]));
+                rets.push(Shape::new(FusionDtype::F32, [rows, 4]));
+            }
+            g.push_node(
+                Op::Composite { name: "rime.mhc_stream_mix".into(), version: 1, attrs },
+                ops,
+                rets,
+            )
+            .1
+        };
         let build_mhc_bwd_graph = |use_reduce_dpost: bool| {
             let mut g = Graph::default();
             let (_, dout3) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 4, 256])]);
@@ -1539,22 +1561,7 @@ mod tests {
             let (_, dout2) = g.push_node(Op::Reshape, vec![dout3[0]], vec![Shape::new(FusionDtype::Bf16, [64, 4 * 256])]);
             let (_, comb_t) = g.push_node(Op::Transpose { perm: vec![0, 2, 1] }, vec![comb[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 4])]);
             let (_, mix2) = g.push_node(Op::Reshape, vec![comb_t[0]], vec![Shape::new(FusionDtype::F32, [64, 16])]);
-            let (_, bwd) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_stream_mix".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![dout2[0], mix2[0], post[0]],
-                vec![
-                    Shape::new(FusionDtype::Bf16, [64, 4 * 256]),
-                    Shape::new(FusionDtype::Bf16, [64, 256]),
-                ],
-            );
+            let bwd = push_mhc_bwd(&mut g, vec![dout2[0], mix2[0], post[0]], 64, 256, false);
             let (_, dout_f32) = g.push_node(Op::Convert, vec![dout3[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 256])]);
             let (_, str_f32) = g.push_node(Op::Convert, vec![streams[0]], vec![Shape::new(FusionDtype::F32, [64, 4, 256])]);
             let (_, out_f32) = g.push_node(Op::Convert, vec![out[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
@@ -1626,25 +1633,7 @@ mod tests {
             let (_, branch) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [16, 64])]);
             let (_, comb_t) = g.push_node(Op::Transpose { perm: vec![0, 2, 1] }, vec![comb[0]], vec![Shape::new(FusionDtype::F32, [16, 4, 4])]);
             let (_, mix2) = g.push_node(Op::Reshape, vec![comb_t[0]], vec![Shape::new(FusionDtype::F32, [16, 16])]);
-            let (_, bwd) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_stream_mix".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(true)),
-                        ("emit_param_grads".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![dout[0], mix2[0], rate[0], lanes[0], branch[0]],
-                vec![
-                    Shape::new(FusionDtype::Bf16, [16, 4 * 64]),
-                    Shape::new(FusionDtype::Bf16, [16, 64]),
-                    Shape::new(FusionDtype::F32, [16, 16]),
-                    Shape::new(FusionDtype::F32, [16, 4]),
-                ],
-            );
+            let bwd = push_mhc_bwd(&mut g, vec![dout[0], mix2[0], rate[0], lanes[0], branch[0]], 16, 64, true);
             let dmix_out = if with_dmix_tr {
                 let (_, dm3) = g.push_node(Op::Reshape, vec![bwd[2]], vec![Shape::new(FusionDtype::F32, [16, 4, 4])]);
                 g.push_node(Op::Transpose { perm: vec![0, 2, 1] }, vec![dm3[0]], vec![Shape::new(FusionDtype::F32, [16, 4, 4])]).1[0]
@@ -1683,22 +1672,7 @@ mod tests {
             // Composed view: `dout3 -> dout2 [4, 256]` (anchor) -> `dout_back [4, 4, 64]` (dots).
             let (r1_id, dout2) = g.push_node(Op::Reshape, vec![dout3[0]], vec![Shape::new(FusionDtype::Bf16, [4, 4 * 64])]);
             let (r2_id, dout_back) = g.push_node(Op::Reshape, vec![dout2[0]], vec![Shape::new(FusionDtype::Bf16, [4, 4, 64])]);
-            let (_, bwd) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_stream_mix".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![dout2[0], mix2[0], post[0]],
-                vec![
-                    Shape::new(FusionDtype::Bf16, [4, 4 * 64]),
-                    Shape::new(FusionDtype::Bf16, [4, 64]),
-                ],
-            );
+            let bwd = push_mhc_bwd(&mut g, vec![dout2[0], mix2[0], post[0]], 4, 64, false);
             let (_, dout_f32) = g.push_node(Op::Convert, vec![dout_back[0]], vec![Shape::new(FusionDtype::F32, [4, 4, 64])]);
             // `streams -> convert F32 -> reshape [4, 4, 64]` exercises upstream convert pruning.
             let (sc_id, str_f32) = g.push_node(Op::Convert, vec![streams[0]], vec![Shape::new(FusionDtype::F32, [4, 4, 64])]);

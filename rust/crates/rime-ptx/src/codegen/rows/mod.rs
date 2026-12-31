@@ -11137,8 +11137,9 @@ mod tests {
             let min_cta = k
                 .module
                 .kernels[0]
-                .min_cta_per_sm
-                .expect("min_cta_per_sm emitted");
+                .directives
+                .minnctapersm
+                .expect("minnctapersm emitted");
             assert!(
                 min_cta <= max_smem_ctas,
                 "Sm89 S={s_cnt} emitted min_cta={min_cta} exceeds SMEM residency {max_smem_ctas} (smem={})",

@@ -2679,6 +2679,44 @@ fn match_batched_contract_dot(
     Some((lhs_free, rhs_free))
 }
 
+/// Finds a sole unclaimed `Reduce(Sum)` user of `src_val` (produced by `src_id`) whose F32 result
+/// has `expected_elems` and satisfies `check(dims, red_sh)`, ensuring `src_val` does not escape.
+fn find_private_f32_sum_reduce(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    src_id: NodeId,
+    src_val: ValueId,
+    expected_elems: u64,
+    check: impl Fn(&[usize], &crate::ir::Shape) -> bool,
+) -> Option<(NodeId, ValueId)> {
+    for &rid in index.users_of(src_val) {
+        if claimed.contains(&rid) {
+            continue;
+        }
+        let rnode = graph.node(rid);
+        let Op::Reduce { kind: ReduceKind::Sum, dims } = &rnode.op else {
+            continue;
+        };
+        if rnode.results.len() != 1 {
+            continue;
+        }
+        let red_val = rnode.results[0];
+        let red_sh = graph.value_shape(red_val);
+        if red_sh.dtype != Dtype::F32
+            || red_sh.num_elements() != Some(expected_elems)
+            || !check(dims, red_sh)
+        {
+            continue;
+        }
+        let pair: HashSet<NodeId> = [src_id, rid].into_iter().collect();
+        if !index.escapes(src_val, &pair) {
+            return Some((rid, red_val));
+        }
+    }
+    None
+}
+
 /// Proves that `reduce_sum(mul(broadcast(bc_src, bc_dims), dv), red_dims)` evaluates
 /// `dpost[r, s] = sum_{c=0..cols} raw_output[r, c] * dout[r, s, c]` for flat `[rows, streams, cols]`
 /// `dv` and flat `[rows, cols]` `bc_src`, rejecting stream/batch swaps and size-1 batch broadcasts.
@@ -3124,31 +3162,19 @@ fn try_fuse_mhc_stream_mix(
                     };
                     out_path.push(bc_id);
                     out_path.push(uid);
-                    for &rid in index.users_of(mul_val) {
-                        if claimed.contains(&rid) {
-                            continue;
-                        }
-                        let rnode = graph.node(rid);
-                        let Op::Reduce { kind: ReduceKind::Sum, dims } = &rnode.op else {
-                            continue;
-                        };
-                        if rnode.results.len() != 1 {
-                            continue;
-                        }
-                        let red_val = rnode.results[0];
-                        let red_sh = graph.value_shape(red_val);
-                        if red_sh.dtype != Dtype::F32
-                            || red_sh.num_elements() != Some(rows * s_u64)
-                            || !match_dpost_broadcast_reduce(
+                    if let Some((rid, red_val)) = find_private_f32_sum_reduce(
+                        graph,
+                        index,
+                        claimed,
+                        uid,
+                        mul_val,
+                        rows * s_u64,
+                        |dims, red_sh| {
+                            match_dpost_broadcast_reduce(
                                 mul_sh, bc_src_sh, bc_dims, dims, red_sh, rows, s_u64, cols,
                             )
-                        {
-                            continue;
-                        }
-                        let mul_only_red: HashSet<NodeId> = [uid, rid].into_iter().collect();
-                        if index.escapes(mul_val, &mul_only_red) {
-                            continue;
-                        }
+                        },
+                    ) {
                         dpost_match = Some(ParamGradMatch {
                             node: rid,
                             res: red_val,
@@ -3156,7 +3182,6 @@ fn try_fuse_mhc_stream_mix(
                             dv_path: dv_path.clone(),
                             other_path: out_path,
                         });
-                        break;
                     }
                     continue;
                 }
@@ -3441,42 +3466,30 @@ fn match_mhc_stream_mix_squares(
                         && u.operands[1] == val =>
                 {
                     // Find a `Reduce(Sum)` collapsing the trailing `grid.cols` elements per row.
-                    for &rid in index.users_of(ures) {
-                        if claimed.contains(&rid) {
-                            continue;
-                        }
-                        let rnode = graph.node(rid);
-                        let Op::Reduce { kind: ReduceKind::Sum, dims } = &rnode.op else {
-                            continue;
-                        };
-                        if rnode.results.len() != 1 {
-                            continue;
-                        }
-                        let red_val = rnode.results[0];
-                        let red_sh = graph.value_shape(red_val);
-                        if red_sh.dtype != Dtype::F32 || red_sh.num_elements() != Some(rows) {
-                            continue;
-                        }
-                        // Reduced axes must be a contiguous trailing suffix whose product equals `grid.cols`.
-                        let rank = ures_sh.rank();
-                        let mut sorted_dims = dims.clone();
-                        sorted_dims.sort_unstable();
-                        sorted_dims.dedup();
-                        let expected_start = rank.checked_sub(sorted_dims.len());
-                        let is_trailing = expected_start.is_some_and(|st| {
-                            sorted_dims.iter().enumerate().all(|(i, &ax)| ax == st + i)
-                        });
-                        let reduced_prod = sorted_dims
-                            .iter()
-                            .try_fold(1u64, |acc, &ax| acc.checked_mul(*ures_sh.dims.get(ax)?));
-                        if !is_trailing || reduced_prod != Some(grid.cols) {
-                            continue;
-                        }
-                        // Verify `sq` (`ures`) does not escape outside `rid`.
-                        let sq_only_red: HashSet<NodeId> = [uid, rid].into_iter().collect();
-                        if index.escapes(ures, &sq_only_red) {
-                            continue;
-                        }
+                    if let Some((rid, red_val)) = find_private_f32_sum_reduce(
+                        graph,
+                        index,
+                        claimed,
+                        uid,
+                        ures,
+                        rows,
+                        |dims, _| {
+                            let rank = ures_sh.rank();
+                            let mut sorted_dims = dims.to_vec();
+                            sorted_dims.sort_unstable();
+                            sorted_dims.dedup();
+                            let expected_start = rank.checked_sub(sorted_dims.len());
+                            let is_trailing = expected_start.is_some_and(|st| {
+                                sorted_dims.iter().enumerate().all(|(i, &ax)| ax == st + i)
+                            });
+                            let reduced_prod = sorted_dims
+                                .iter()
+                                .try_fold(1u64, |acc, &ax| {
+                                    ures_sh.dims.get(ax).and_then(|&d| acc.checked_mul(d))
+                                });
+                            is_trailing && reduced_prod == Some(grid.cols)
+                        },
+                    ) {
                         matched = Some((path, uid, rid, red_val));
                         break 'search;
                     }

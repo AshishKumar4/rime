@@ -65,13 +65,13 @@ use crate::codegen::rows::plan::{
     TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
     sinkhorn_replay_rounds, validate_block_quant_spec, validate_chunked_prefix_scan_spec,
     validate_gather_row_spec,
-    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
+    validate_mhc_collapsed_spec,
     validate_row_chain_spec, validate_sinkhorn_spec,
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
-    plan_mhc_stream_mix_launch,
+    mhc_stream_mix_vec_elems_with_options, plan_mhc_stream_mix_launch,
     mixed_sources_est_regs,
     validate_mixed_sources_plan_with_options,
 };
@@ -11158,7 +11158,10 @@ mod tests {
             threads_per_block: 128,
             row_width_hint: 64,
         };
-        let mix_plan = validate_mhc_stream_mix_spec(mix_spec, sm103).unwrap();
+        let mix_plan =
+            plan_mhc_stream_mix_launch(mix_spec, MhcStreamMixOptions::default(), sm103)
+                .unwrap()
+                .plan;
         let (_, _, _, mix_smem, _) = row_launch_work(
             RowPriceSpec::MhcStreamMix(mix_spec, MhcStreamMixOptions::default()),
             64,
