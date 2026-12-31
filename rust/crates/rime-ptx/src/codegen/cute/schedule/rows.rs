@@ -121,6 +121,7 @@ fn decode_row_program(
         inputs: op_inputs,
         output: op_output,
         role: 0,
+        ..
     } = &prog.schedule.ops[0]
     else {
         return Err(RowSpecError::InvalidChainConfig);
@@ -141,10 +142,16 @@ fn decode_row_program(
     }
     let hooks_prog = Program::parse(program_canonical).map_err(|_| RowSpecError::InvalidChainConfig)?;
     validate_row_program(&hooks_prog, 0, facts)?;
+    let gmem_count = prog
+        .schedule
+        .views
+        .iter()
+        .filter(|v| v.space == rime_schedule::ir::MemorySpace::Gmem)
+        .count();
     if hooks_prog.sides().is_empty()
         || kind_bindings.is_empty()
         || op_inputs.len() != hooks_prog.sides().len()
-        || prog.schedule.views.len() != op_inputs.len() + kind_bindings.len()
+        || gmem_count != op_inputs.len() + kind_bindings.len()
         || kind_bindings[0].0 != *op_output
     {
         return Err(RowSpecError::InvalidChainConfig);
@@ -215,6 +222,30 @@ fn decode_row_program(
     if threads == 0 || !threads.is_multiple_of(32) || threads > facts.max_threads_per_block {
         return Err(RowSpecError::InvalidChainConfig);
     }
+    let warps = threads / 32;
+    let want_smem = row_map_smem_bytes(total_rowsums, warps, facts.max_smem_bytes)?;
+    let non_gmem: Vec<_> = prog
+        .schedule
+        .views
+        .iter()
+        .filter(|v| v.space != rime_schedule::ir::MemorySpace::Gmem)
+        .collect();
+    if want_smem == 0 {
+        if !non_gmem.is_empty() {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+    } else {
+        let [scratch] = non_gmem.as_slice() else {
+            return Err(RowSpecError::InvalidChainConfig);
+        };
+        if scratch.space != rime_schedule::ir::MemorySpace::Smem
+            || scratch.is_output
+            || scratch.dtype != ScalarDType::U32
+            || scratch.shape != [u64::from(want_smem.div_ceil(4))]
+        {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+    }
     let live_regs = ROW_CONTROL_REGISTERS + 16 + u32::try_from(total_rowsums).unwrap_or(255);
     if live_regs > facts.thread_registers {
         return Err(RowSpecError::InvalidChainConfig);
@@ -224,7 +255,7 @@ fn decode_row_program(
         outputs,
         total_rowsums,
         threads,
-        warps: threads / 32,
+        warps,
         min_cta_per_sm: (*min_cta_per_sm).max(1),
         accurate: *accurate,
         uses_pdl: *uses_pdl,
@@ -1001,5 +1032,59 @@ mod tests {
         let mut bad_out_dtype = tiled;
         bad_out_dtype.schedule.views[1].dtype = ScalarDType::F32;
         assert!(NvidiaPtxLowerer.lower_tiled(&bad_out_dtype, &TargetSm::Sm103a).is_err());
+
+        // Positive multi-warp (`64` threads = `2` warps -> SMEM scratch view) `RowSums` execution.
+        let rs_ir = {
+            let mut b = Builder::new(0);
+            let x = b.side(Dtype::F32, Index::ELEMENT).unwrap();
+            let x2 = b.binary(Binary::Mul, x, x).unwrap();
+            b.output(x, Dtype::F32).unwrap();
+            b.output(x2, Dtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let rs_smem = crate::codegen::rows::row_map::row_map_smem_bytes(2, 2, 228 * 1024).unwrap();
+        let rs_tiled = build_tiled_row_program(
+            "tiled_row_multiwarp_rowsums_test",
+            LaunchVariant::Main,
+            64,
+            1,
+            19,
+            false,
+            false,
+            rs_ir.canonical(),
+            &[ScalarDType::F32],
+            &[(ScalarDType::F32, RowOutputKind::RowSums { count: 2 })],
+            rs_smem,
+        )
+        .expect("multiwarp RowSums builds");
+        let rs_low = NvidiaPtxLowerer
+            .lower_tiled(&rs_tiled, &TargetSm::Sm103a)
+            .expect("multiwarp RowSums lowers cleanly with SMEM scratch view");
+        let rp = &rs_low.kernel.params;
+        let x_in: Vec<f32> = (0..38).map(|i| (i as f32 - 10.0) * 0.25).collect();
+        let x_bytes: Vec<u8> = x_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let rres = run_ptx_grid(
+            &rs_low.ptx_text,
+            [2, 1],
+            64,
+            rs_low.smem_bytes,
+            &[
+                (rp[0].name.as_str(), ParamVal::Buf(0)),
+                (rp[1].name.as_str(), ParamVal::Buf(1)),
+                (rp[2].name.as_str(), ParamVal::U32(2)),
+                (rp[3].name.as_str(), ParamVal::U32(19)),
+            ],
+            vec![x_bytes, vec![0u8; 4 * 4]],
+        );
+        let got_rs: Vec<f32> = rres.buffers[1]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        for row in 0..2usize {
+            let s1: f32 = x_in[row * 19..(row + 1) * 19].iter().sum();
+            let s2: f32 = x_in[row * 19..(row + 1) * 19].iter().map(|v| v * v).sum();
+            assert!((got_rs[row * 2] - s1).abs() < 1e-4);
+            assert!((got_rs[row * 2 + 1] - s2).abs() < 1e-4);
+        }
     }
 }
