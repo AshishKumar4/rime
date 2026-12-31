@@ -439,12 +439,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push(format!("add.u32 %r_c, %r_c, {threads};"));
     body.push("bra L_MASK;".into());
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    super::primitives::emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -1035,12 +1030,7 @@ fn emit_top_k_mask_radix_ptx(
     body.push("xor.b32 %r_flip, %r_flip, 1;".into());
     body.push(format!("add.u32 %r_cbase, %r_cbase, {threads}; bra L_P4V;"));
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    super::primitives::emit_row_exit(&mut body, spec.uses_pdl);
 
     let reg_decls = vec![
         PtxRegDecl::named(
@@ -1091,9 +1081,171 @@ fn emit_top_k_mask_radix_ptx(
 }
 
 /// Emits associative combine `(dst_a, dst_b) = (lhs_a, lhs_b) ∘ (rhs_a, rhs_b)` for `PrefixScanOp`.
+/// Element type of a 32-bit `rime.chunked_prefix_scan` kernel (all 4-byte scalars sharing
+/// identical 1024-element tile geometry and Lean-certified `RowLaunchPlan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScanDType {
+    #[default]
+    F32,
+    S32,
+    U32,
+}
+
+impl ScanDType {
+    pub const fn buffer_dtype(self) -> BufferDType {
+        match self {
+            Self::F32 => BufferDType::F32,
+            Self::S32 => BufferDType::S32,
+            Self::U32 => BufferDType::U32,
+        }
+    }
+
+    pub const fn is_int(self) -> bool {
+        matches!(self, Self::S32 | Self::U32)
+    }
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::F32 => "",
+            Self::S32 => "_s32",
+            Self::U32 => "_u32",
+        }
+    }
+}
+
+/// Optional scalar extrema extension (`Max`/`Min`) paired with `PrefixScanOp::Add`'s 1-scalar
+/// SMEM plan so `rows/plan.rs` Lean proofs stay untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScanExtOp {
+    #[default]
+    Spec,
+    Max,
+    Min,
+}
+
+/// Combined element type and optional extrema op for `rime.chunked_prefix_scan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ScanMode {
+    pub dtype: ScanDType,
+    pub ext: ScanExtOp,
+}
+
+impl ScanMode {
+    pub const fn is_default(self) -> bool {
+        matches!((self.dtype, self.ext), (ScanDType::F32, ScanExtOp::Spec))
+    }
+
+    pub const fn encode_byte(self) -> Option<u8> {
+        match (self.dtype, self.ext) {
+            (ScanDType::F32, ScanExtOp::Spec) => None,
+            (ScanDType::F32, ScanExtOp::Max) => Some(1),
+            (ScanDType::F32, ScanExtOp::Min) => Some(2),
+            (ScanDType::S32, ScanExtOp::Spec) => Some(3),
+            (ScanDType::S32, ScanExtOp::Max) => Some(4),
+            (ScanDType::S32, ScanExtOp::Min) => Some(5),
+            (ScanDType::U32, ScanExtOp::Spec) => Some(6),
+            (ScanDType::U32, ScanExtOp::Max) => Some(7),
+            (ScanDType::U32, ScanExtOp::Min) => Some(8),
+        }
+    }
+
+    pub const fn decode_byte(byte: u8) -> Option<Self> {
+        Some(match byte {
+            1 => Self { dtype: ScanDType::F32, ext: ScanExtOp::Max },
+            2 => Self { dtype: ScanDType::F32, ext: ScanExtOp::Min },
+            3 => Self { dtype: ScanDType::S32, ext: ScanExtOp::Spec },
+            4 => Self { dtype: ScanDType::S32, ext: ScanExtOp::Max },
+            5 => Self { dtype: ScanDType::S32, ext: ScanExtOp::Min },
+            6 => Self { dtype: ScanDType::U32, ext: ScanExtOp::Spec },
+            7 => Self { dtype: ScanDType::U32, ext: ScanExtOp::Max },
+            8 => Self { dtype: ScanDType::U32, ext: ScanExtOp::Min },
+            _ => return None,
+        })
+    }
+
+    pub const fn op_tag(self, op: PrefixScanOp) -> &'static str {
+        match self.ext {
+            ScanExtOp::Spec => op.tag(),
+            ScanExtOp::Max => "max",
+            ScanExtOp::Min => "min",
+        }
+    }
+}
+
+/// Validates that `(op, mode, terms)` is a supported 32-bit scan configuration.
+pub const fn validate_scan_mode(
+    op: PrefixScanOp,
+    mode: ScanMode,
+    terms: ScanTerms,
+) -> Result<(), RowSpecError> {
+    if !matches!(mode.ext, ScanExtOp::Spec) && !matches!(op, PrefixScanOp::Add) {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    if mode.dtype.is_int() && !matches!(op, PrefixScanOp::Add | PrefixScanOp::Mul) {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    if !mode.is_default() && terms.has_terms() {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ScanPtx {
+    reg_ty: PtxType,
+    pfx: &'static str,
+    mov: &'static str,
+    selp: &'static str,
+    ld: &'static str,
+    ldv2: &'static str,
+    ldv4: &'static str,
+    st: &'static str,
+    stv2: &'static str,
+    stv4: &'static str,
+    lds: &'static str,
+    sts: &'static str,
+}
+
+impl ScanPtx {
+    const fn of(dtype: ScanDType) -> Self {
+        if dtype.is_int() {
+            Self {
+                reg_ty: PtxType::B32,
+                pfx: "%v",
+                mov: "mov.b32",
+                selp: "selp.b32",
+                ld: "ld.global.b32",
+                ldv2: "ld.global.v2.b32",
+                ldv4: "ld.global.v4.b32",
+                st: "st.global.b32",
+                stv2: "st.global.v2.b32",
+                stv4: "st.global.v4.b32",
+                lds: "ld.shared.b32",
+                sts: "st.shared.b32",
+            }
+        } else {
+            Self {
+                reg_ty: PtxType::F32,
+                pfx: "%f",
+                mov: "mov.f32",
+                selp: "selp.f32",
+                ld: "ld.global.f32",
+                ldv2: "ld.global.v2.f32",
+                ldv4: "ld.global.v4.f32",
+                st: "st.global.f32",
+                stv2: "st.global.v2.f32",
+                stv4: "st.global.v4.f32",
+                lds: "ld.shared.f32",
+                sts: "st.shared.f32",
+            }
+        }
+    }
+}
+
 fn emit_scan_combine(
     body: &mut Vec<String>,
     op: PrefixScanOp,
+    mode: ScanMode,
     lhs: (&str, &str),
     rhs: (&str, &str),
     dst: (&str, &str),
@@ -1101,14 +1253,38 @@ fn emit_scan_combine(
     let (lhs_a, lhs_b) = lhs;
     let (rhs_a, rhs_b) = rhs;
     let (dst_a, dst_b) = dst;
-    match op {
-        PrefixScanOp::Add => {
+    match (mode.dtype, mode.ext, op) {
+        (ScanDType::F32, ScanExtOp::Max, _) => {
+            body.push(format!("max.NaN.f32 {dst_b}, {lhs_b}, {rhs_b};"));
+        }
+        (ScanDType::F32, ScanExtOp::Min, _) => {
+            body.push(format!("min.NaN.f32 {dst_b}, {lhs_b}, {rhs_b};"));
+        }
+        (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Add) => {
+            body.push(format!("add.u32 {dst_b}, {lhs_b}, {rhs_b};"));
+        }
+        (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Mul) => {
+            body.push(format!("mul.lo.u32 {dst_b}, {lhs_b}, {rhs_b};"));
+        }
+        (ScanDType::S32, ScanExtOp::Max, _) => {
+            body.push(format!("max.s32 {dst_b}, {lhs_b}, {rhs_b};"));
+        }
+        (ScanDType::S32, ScanExtOp::Min, _) => {
+            body.push(format!("min.s32 {dst_b}, {lhs_b}, {rhs_b};"));
+        }
+        (ScanDType::U32, ScanExtOp::Max, _) => {
+            body.push(format!("max.u32 {dst_b}, {lhs_b}, {rhs_b};"));
+        }
+        (ScanDType::U32, ScanExtOp::Min, _) => {
+            body.push(format!("min.u32 {dst_b}, {lhs_b}, {rhs_b};"));
+        }
+        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Add) => {
             body.push(format!("add.f32 {dst_b}, {lhs_b}, {rhs_b};"));
         }
-        PrefixScanOp::Mul => {
+        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Mul) => {
             body.push(format!("mul.f32 {dst_b}, {lhs_b}, {rhs_b};"));
         }
-        PrefixScanOp::LogSumExp => {
+        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::LogSumExp) => {
             // `max(x, y) + ln(1 + exp(-|x - y|))` (safe when either operand is `-inf`).
             body.push(format!("max.f32 %f_mx, {lhs_b}, {rhs_b};"));
             body.push(format!("min.f32 %f_mn, {lhs_b}, {rhs_b};"));
@@ -1122,12 +1298,13 @@ fn emit_scan_combine(
             body.push("add.f32 %f_df, %f_mx, %f_df;".into());
             body.push(format!("selp.f32 {dst_b}, %f_mx, %f_df, %p_ninf;"));
         }
-        PrefixScanOp::Affine => {
+        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Affine) => {
             // `(lhs_a, lhs_b) ∘ (rhs_a, rhs_b) = (lhs_a * rhs_a, rhs_a * lhs_b + rhs_b)`
             body.push(format!("fma.rn.f32 %f_nb, {rhs_a}, {lhs_b}, {rhs_b};"));
             body.push(format!("mul.f32 {dst_a}, {lhs_a}, {rhs_a};"));
             body.push(format!("mov.f32 {dst_b}, %f_nb;"));
         }
+        _ => unreachable!("validated by validate_scan_mode"),
     }
 }
 
@@ -1216,11 +1393,13 @@ pub const SCAN_ITEMS_PER_THREAD: u32 = 4;
 
 fn plan_chunked_prefix_scan_inner(
     spec: ChunkedPrefixScanSpec,
+    mode: ScanMode,
     facts: NvidiaTargetFacts,
     channels: Option<ScanTerms>,
 ) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let channels_last = channels.is_some();
     let terms = channels.unwrap_or_default();
+    validate_scan_mode(spec.op, mode, terms)?;
     let lanes = u32::from(terms.vec_lanes());
     let plan = if channels_last {
         // Each lane owns its entire carry. No allocation or budget is
@@ -1244,6 +1423,7 @@ fn plan_chunked_prefix_scan_inner(
     let tile_elems = threads * SCAN_ITEMS_PER_THREAD;
     let affine = matches!(spec.op, PrefixScanOp::Affine);
     let rank = if channels_last { 3 } else { 2 };
+    let val_dtype_mask = dtype_bit(mode.dtype.buffer_dtype());
     let mut params = Vec::new();
     let mut arg_specs = Vec::new();
     let mut ret_specs = Vec::new();
@@ -1279,7 +1459,7 @@ fn plan_chunked_prefix_scan_inner(
             }
         }
         let buffer = FormalBufferSpec {
-            dtype_mask: dtype_bit(BufferDType::F32),
+            dtype_mask: if name == "p_mask" { dtype_bit(BufferDType::F32) } else { val_dtype_mask },
             rank: Some(dims_count),
             dims,
             same_dtype_as_arg: None,
@@ -1341,7 +1521,17 @@ pub fn plan_chunked_prefix_scan_with_facts(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_chunked_prefix_scan_inner(spec, facts, None).map(|(_, planned)| planned)
+    plan_chunked_prefix_scan_with_mode(spec, ScanMode::default(), facts)
+}
+
+/// Plans a Stage 4 chunked prefix scan kernel with explicit [`ScanMode`] (`F32`/`S32`/`U32` and
+/// optional `Max`/`Min`).
+pub fn plan_chunked_prefix_scan_with_mode(
+    spec: ChunkedPrefixScanSpec,
+    mode: ScanMode,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_chunked_prefix_scan_inner(spec, mode, facts, None).map(|(_, planned)| planned)
 }
 
 /// A scan along the middle axis of [rows, sequence, channels]. Each lane
@@ -1359,14 +1549,33 @@ pub fn plan_channel_scan_with_terms(
     facts: NvidiaTargetFacts,
     terms: ScanTerms,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_chunked_prefix_scan_inner(spec, facts, Some(terms)).map(|(_, planned)| planned)
+    plan_channel_scan_with_mode(spec, ScanMode::default(), terms, facts)
 }
 
-fn scan_identity(op: PrefixScanOp) -> (&'static str, &'static str) {
-    let value = match op {
-        PrefixScanOp::Add | PrefixScanOp::Affine => "0f00000000",
-        PrefixScanOp::Mul => "0f3f800000",
-        PrefixScanOp::LogSumExp => "0fff800000",
+/// Plan a 3-D channel scan with explicit [`ScanMode`] and [`ScanTerms`].
+pub fn plan_channel_scan_with_mode(
+    spec: ChunkedPrefixScanSpec,
+    mode: ScanMode,
+    terms: ScanTerms,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_chunked_prefix_scan_inner(spec, mode, facts, Some(terms)).map(|(_, planned)| planned)
+}
+
+fn scan_identity(op: PrefixScanOp, mode: ScanMode) -> (&'static str, &'static str) {
+    let value = match (mode.dtype, mode.ext, op) {
+        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Add | PrefixScanOp::Affine) => "0f00000000",
+        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::Mul) => "0f3f800000",
+        (ScanDType::F32, ScanExtOp::Spec, PrefixScanOp::LogSumExp) => "0fff800000",
+        (ScanDType::F32, ScanExtOp::Max, _) => "0fff800000",
+        (ScanDType::F32, ScanExtOp::Min, _) => "0f7f800000",
+        (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Add) => "0",
+        (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Mul) => "1",
+        (ScanDType::S32, ScanExtOp::Max, _) => "0x80000000",
+        (ScanDType::S32, ScanExtOp::Min, _) => "0x7fffffff",
+        (ScanDType::U32, ScanExtOp::Max, _) => "0",
+        (ScanDType::U32, ScanExtOp::Min, _) => "0xffffffff",
+        _ => unreachable!("validated by validate_scan_mode"),
     };
     ("0f3f800000", value)
 }
@@ -1401,11 +1610,12 @@ fn channel_reg_operand(prefix: &str, base: u32, lanes: u32) -> String {
 }
 
 /// Emits the `(row, tile, token)` scan loops for one planned channel vector width (`lanes` in
-/// `{4, 2, 1}` corresponding to `v4.f32`, `v2.f32`, or scalar `f32`).
+/// `{4, 2, 1}` corresponding to `v4`, `v2`, or scalar 32-bit transfers).
 #[allow(clippy::too_many_arguments)]
 fn emit_channel_scan_rows(
     body: &mut Vec<String>,
     spec: ChunkedPrefixScanSpec,
+    mode: ScanMode,
     terms: ScanTerms,
     fields: &[&str],
     id_a: &str,
@@ -1414,10 +1624,12 @@ fn emit_channel_scan_rows(
     lanes: u32,
     loads: u32,
 ) {
+    let ptx = ScanPtx::of(mode.dtype);
+    let p = ptx.pfx;
     let (ld, st) = match lanes {
-        4 => ("ld.global.v4.f32", "st.global.v4.f32"),
-        2 => ("ld.global.v2.f32", "st.global.v2.f32"),
-        1 => ("ld.global.f32", "st.global.f32"),
+        4 => (ptx.ldv4, ptx.stv4),
+        2 => (ptx.ldv2, ptx.stv2),
+        1 => (ptx.ld, ptx.st),
         other => unreachable!("unsupported channel scan vector width {other}"),
     };
     let advance = if spec.reverse { "sub" } else { "add" };
@@ -1445,12 +1657,12 @@ fn emit_channel_scan_rows(
     for field in fields {
         if spec.has_carry_in {
             body.push(format!("add.u64 %rd_ptr, %rd_carry_{field}, %rd_slot;"));
-            let dst = channel_reg_operand(&format!("%f_carry_{field}"), 0, lanes);
+            let dst = channel_reg_operand(&format!("{p}_carry_{field}"), 0, lanes);
             body.push(format!("{ld} {dst}, [%rd_ptr];"));
         } else {
             let id = if *field == "a" { id_a } else { id_b };
             for lane in 0..lanes {
-                body.push(format!("mov.f32 %f_carry_{field}{lane}, {id};"));
+                body.push(format!("{} {p}_carry_{field}{lane}, {id};", ptx.mov));
             }
         }
     }
@@ -1470,7 +1682,7 @@ fn emit_channel_scan_rows(
         body.push(format!("setp.gt.u32 %p_in{i}, %r_count, {i};"));
         for field in fields {
             body.push(format!("add.u64 %rd_ptr, %rd_{field}, %rd_pos;"));
-            let dst = channel_reg_operand(&format!("%f_{field}"), i * lanes, lanes);
+            let dst = channel_reg_operand(&format!("{p}_{field}"), i * lanes, lanes);
             body.push(format!("@%p_in{i} {ld} {dst}, [%rd_ptr];"));
         }
         if terms.addend {
@@ -1513,7 +1725,7 @@ fn emit_channel_scan_rows(
                     let src = channel_reg_operand("%f_proj", 0, lanes);
                     body.push(format!("{st} [%rd_ptr], {src};"));
                 } else {
-                    let src = channel_reg_operand(&format!("%f_carry_{field}"), 0, lanes);
+                    let src = channel_reg_operand(&format!("{p}_carry_{field}"), 0, lanes);
                     body.push(format!("{st} [%rd_ptr], {src};"));
                 }
             }
@@ -1523,9 +1735,9 @@ fn emit_channel_scan_rows(
         }
         for lane in 0..lanes {
             let idx = i * lanes + lane;
-            let (ca, cb) = (format!("%f_carry_a{lane}"), format!("%f_carry_b{lane}"));
-            let (ra, rb) = (format!("%f_a{idx}"), format!("%f_b{idx}"));
-            emit_scan_combine(body, spec.op, (&ca, &cb), (&ra, &rb), (&ca, &cb));
+            let (ca, cb) = (format!("{p}_carry_a{lane}"), format!("{p}_carry_b{lane}"));
+            let (ra, rb) = (format!("{p}_a{idx}"), format!("{p}_b{idx}"));
+            emit_scan_combine(body, spec.op, mode, (&ca, &cb), (&ra, &rb), (&ca, &cb));
         }
         if !spec.exclusive {
             store(body);
@@ -1539,7 +1751,7 @@ fn emit_channel_scan_rows(
     if spec.emit_chunk_totals {
         for field in fields {
             body.push(format!("add.u64 %rd_ptr, %rd_tot_{field}, %rd_slot;"));
-            let src = channel_reg_operand(&format!("%f_carry_{field}"), 0, lanes);
+            let src = channel_reg_operand(&format!("{p}_carry_{field}"), 0, lanes);
             body.push(format!("{st} [%rd_ptr], {src};"));
         }
     }
@@ -1610,14 +1822,26 @@ pub fn emit_channel_scan_with_terms(
     facts: NvidiaTargetFacts,
     terms: ScanTerms,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, Some(terms))?;
+    emit_channel_scan_with_mode(spec, ScanMode::default(), terms, facts)
+}
+
+/// Emit a 3-D channel scan with explicit [`ScanMode`] and [`ScanTerms`].
+pub fn emit_channel_scan_with_mode(
+    spec: ChunkedPrefixScanSpec,
+    mode: ScanMode,
+    terms: ScanTerms,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, mode, facts, Some(terms))?;
+    let ptx = ScanPtx::of(mode.dtype);
+    let p = ptx.pfx;
     let threads = plan.threads_per_block;
     let lanes = plan.vec_elems;
     let tile = threads * 4;
     let affine = spec.op == PrefixScanOp::Affine;
     let fields = if affine { &["a", "b"][..] } else { &["b"][..] };
     let loads: u32 = if affine { 2 } else { 4 };
-    let (id_a, id_b) = scan_identity(spec.op);
+    let (id_a, id_b) = scan_identity(spec.op, mode);
     let mut body = Vec::new();
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -1651,7 +1875,7 @@ pub fn emit_channel_scan_with_terms(
         "add.u32 %r_ntiles, %r_ntiles, 1;".into(),
     ]);
     emit_channel_grid_walk(&mut body, threads, lanes, "%ctaid.x", "%nctaid.x", |body, lanes| {
-        emit_channel_scan_rows(body, spec, terms, fields, id_a, id_b, tile, lanes, loads);
+        emit_channel_scan_rows(body, spec, mode, terms, fields, id_a, id_b, tile, lanes, loads);
     });
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
@@ -1671,8 +1895,8 @@ pub fn emit_channel_scan_with_terms(
         ]),
         PtxRegDecl::named(PtxType::Pred, &["%p_done"]),
         PtxRegDecl::bank(PtxType::Pred, "%p_in", loads),
-        PtxRegDecl::bank(PtxType::F32, "%f_carry_b", lanes),
-        PtxRegDecl::bank(PtxType::F32, "%f_b", loads * lanes),
+        PtxRegDecl::bank(ptx.reg_ty, format!("{p}_carry_b"), lanes),
+        PtxRegDecl::bank(ptx.reg_ty, format!("{p}_b"), loads * lanes),
     ];
     if affine {
         regs.push(PtxRegDecl::bank(PtxType::F32, "%f_carry_a", lanes));
@@ -1704,15 +1928,16 @@ pub fn emit_channel_scan_with_terms(
     } else {
         String::new()
     };
-    let symbol = scan_symbol(spec, tile, &format!("_channels_v{lanes}{extra}"));
+    let symbol = scan_symbol(spec, mode, tile, &format!("_channels_v{lanes}{extra}"));
     finalize_planned_row_kernel(Emitter::PrefixScan, facts, planned, symbol, None, regs, body)
 }
 
-fn scan_symbol(spec: ChunkedPrefixScanSpec, tile: u32, layout: &str) -> String {
+fn scan_symbol(spec: ChunkedPrefixScanSpec, mode: ScanMode, tile: u32, layout: &str) -> String {
     let dir = if spec.reverse { "rev" } else { "fwd" };
+    let op_tag = mode.op_tag(spec.op);
+    let dtype_tag = mode.dtype.tag();
     let spec_key = format!(
-        "rime_rows_scan_{}_{}_{dir}_t{tile}{layout}{}_{}",
-        spec.op.tag(),
+        "rime_rows_scan_{op_tag}{dtype_tag}_{}_{dir}_t{tile}{layout}{}_{}",
         if spec.exclusive { "excl" } else { "incl" },
         [
             if spec.emit_chunk_totals { "_tot" } else { "" },
@@ -1722,7 +1947,7 @@ fn scan_symbol(spec: ChunkedPrefixScanSpec, tile: u32, layout: &str) -> String {
         spec.target_sm,
     );
     crate::codegen::ir::kernel_symbol(
-        &format!("rime_rows_scan_{}_{dir}", spec.op.tag()),
+        &format!("rime_rows_scan_{op_tag}{dtype_tag}_{dir}"),
         &spec_key,
     )
 }
@@ -1732,7 +1957,19 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, None)?;
+    emit_chunked_prefix_scan_ptx_with_mode(spec, ScanMode::default(), facts)
+}
+
+/// Emit a hierarchical 2-D row scan with explicit [`ScanMode`] (`F32`/`S32`/`U32` and optional
+/// `Max`/`Min`).
+pub fn emit_chunked_prefix_scan_ptx_with_mode(
+    spec: ChunkedPrefixScanSpec,
+    mode: ScanMode,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, mode, facts, None)?;
+    let ptx = ScanPtx::of(mode.dtype);
+    let p = ptx.pfx;
     let threads = plan.threads_per_block;
     let warps = plan.warps_per_block;
     let tile_elems = threads * 4;
@@ -1740,8 +1977,8 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     let wa_off = plan.reduce_scratch_bytes;
     let wb_off = wa_off + warps * 4;
 
-    let (id_a, id_b) = scan_identity(spec.op);
-    let kernel_name = scan_symbol(spec, tile_elems, "");
+    let (id_a, id_b) = scan_identity(spec.op, mode);
+    let kernel_name = scan_symbol(spec, mode, tile_elems, "");
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 hierarchical 2-level chunked prefix scan (4x coarsened, warp shfl.up)".into());
@@ -1828,27 +2065,28 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         }
     }
     let order = if spec.reverse { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
-    let inputs: &[(&str, &str, &str)] = if is_affine {
-        &[("%rd_a_row", "%f_a", id_a), ("%rd_b_row", "%f_b", id_b)]
+    let b_bank = format!("{p}_b");
+    let inputs: Vec<(&str, &str, &str)> = if is_affine {
+        vec![("%rd_a_row", "%f_a", id_a), ("%rd_b_row", b_bank.as_str(), id_b)]
     } else {
-        &[("%rd_b_row", "%f_b", id_b)]
+        vec![("%rd_b_row", b_bank.as_str(), id_b)]
     };
-    for &(row, bank, id) in inputs {
+    for &(row, bank, id) in &inputs {
         let tag = format!("L_LD{}", &bank[3..]);
         body.push(format!("@!%p_in3 bra {tag}_s;"));
         body.push(format!("mul.wide.u32 %rd_off, %r_pidx{}, 4;", order[0]));
         body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
         emit_branch_unless_vector_aligned(&mut body, "%rd_ptr", &format!("{tag}_s"));
         let lanes = order.map(|j| format!("{bank}{j}")).join(", ");
-        body.push(format!("ld.global.v4.f32 {{{lanes}}}, [%rd_ptr];"));
+        body.push(format!("{} {{{lanes}}}, [%rd_ptr];", ptx.ldv4));
         body.push(format!("bra {tag}_done;"));
         body.push(format!("{tag}_s:"));
         for j in 0..4u32 {
-            body.push(format!("mov.f32 {bank}{j}, {id};"));
+            body.push(format!("{} {bank}{j}, {id};", ptx.mov));
             body.push(format!("@!%p_in{j} bra {tag}_e{j};"));
             body.push(format!("mul.wide.u32 %rd_off, %r_pidx{j}, 4;"));
             body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
-            body.push(format!("ld.global.f32 {bank}{j}, [%rd_ptr];"));
+            body.push(format!("{} {bank}{j}, [%rd_ptr];", ptx.ld));
             body.push(format!("{tag}_e{j}:"));
         }
         body.push(format!("{tag}_done:"));
@@ -1858,15 +2096,16 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     if is_affine {
         body.push("mov.f32 %f_pa0, %f_a0;".into());
     }
-    body.push("mov.f32 %f_pb0, %f_b0;".into());
+    body.push(format!("{} {p}_pb0, {p}_b0;", ptx.mov));
     for j in 1..4u32 {
-        let p = j - 1;
+        let p_idx = j - 1;
         emit_scan_combine(
             &mut body,
             spec.op,
-            (&format!("%f_pa{p}"), &format!("%f_pb{p}")),
-            (&format!("%f_a{j}"), &format!("%f_b{j}")),
-            (&format!("%f_pa{j}"), &format!("%f_pb{j}")),
+            mode,
+            (&format!("%f_pa{p_idx}"), &format!("{p}_pb{p_idx}")),
+            (&format!("%f_a{j}"), &format!("{p}_b{j}")),
+            (&format!("%f_pa{j}"), &format!("{p}_pb{j}")),
         );
     }
 
@@ -1874,28 +2113,29 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     if is_affine {
         body.push("mov.f32 %f_wa, %f_pa3;".into());
     }
-    body.push("mov.f32 %f_wb, %f_pb3;".into());
+    body.push(format!("{} {p}_wb, {p}_pb3;", ptx.mov));
     for delta in [1u32, 2, 4, 8, 16] {
         if is_affine {
             body.push("mov.b32 %b_shfl_in, %f_wa;".into());
             body.push(format!("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"));
             body.push("mov.b32 %f_sa, %b_shfl_out;".into());
         }
-        body.push("mov.b32 %b_shfl_in, %f_wb;".into());
+        body.push(format!("mov.b32 %b_shfl_in, {p}_wb;"));
         body.push(format!("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"));
-        body.push("mov.b32 %f_sb, %b_shfl_out;".into());
+        body.push(format!("mov.b32 {p}_sb, %b_shfl_out;"));
         body.push(format!("setp.ge.u32 %p_up, %r_lane, {delta};"));
         emit_scan_combine(
             &mut body,
             spec.op,
-            ("%f_sa", "%f_sb"),
-            ("%f_wa", "%f_wb"),
-            ("%f_ta", "%f_tb"),
+            mode,
+            ("%f_sa", &format!("{p}_sb")),
+            ("%f_wa", &format!("{p}_wb")),
+            ("%f_ta", &format!("{p}_tb")),
         );
         if is_affine {
             body.push("selp.f32 %f_wa, %f_ta, %f_wa, %p_up;".into());
         }
-        body.push("selp.f32 %f_wb, %f_tb, %f_wb, %p_up;".into());
+        body.push(format!("{} {p}_wb, {p}_tb, {p}_wb, %p_up;", ptx.selp));
     }
 
     // Exclusive prefix from preceding lanes in the same warp (`lane == 0` gets identity).
@@ -1904,14 +2144,14 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         body.push("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, 1, 0, 0xffffffff;".into());
         body.push("mov.b32 %f_la, %b_shfl_out;".into());
     }
-    body.push("mov.b32 %b_shfl_in, %f_wb;".into());
+    body.push(format!("mov.b32 %b_shfl_in, {p}_wb;"));
     body.push("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, 1, 0, 0xffffffff;".into());
-    body.push("mov.b32 %f_lb, %b_shfl_out;".into());
+    body.push(format!("mov.b32 {p}_lb, %b_shfl_out;"));
     body.push("setp.gt.u32 %p_up, %r_lane, 0;".into());
     if is_affine {
         body.push(format!("selp.f32 %f_la, %f_la, {id_a}, %p_up;"));
     }
-    body.push(format!("selp.f32 %f_lb, %f_lb, {id_b}, %p_up;"));
+    body.push(format!("{} {p}_lb, {p}_lb, {id_b}, %p_up;", ptx.selp));
 
     // 4. Cross-warp SMEM prefix scan (`lane == 31` publishes warp total -> thread 0 scans `warps`).
     body.push("setp.eq.u32 %p_l31, %r_lane, 31;".into());
@@ -1922,7 +2162,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         body.push("st.shared.f32 [%r_saddr], %f_wa;".into());
     }
     body.push("add.u32 %r_saddr, %r_wb_base, %r_soff;".into());
-    body.push("st.shared.f32 [%r_saddr], %f_wb;".into());
+    body.push(format!("{} [%r_saddr], {p}_wb;", ptx.sts));
     body.push("L_W_PUB_DONE:".into());
     body.push("bar.sync 0;".into());
 
@@ -1931,49 +2171,57 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     if is_affine {
         body.push(format!("mov.f32 %f_ra, {id_a};"));
     }
-    body.push(format!("mov.f32 %f_rb, {id_b};"));
+    body.push(format!("{} {p}_rb, {id_b};", ptx.mov));
     for w in 0..warps {
         let woff = w * 4;
         if is_affine {
             body.push(format!("ld.shared.f32 %f_sa, [%r_wa_base + {woff}];"));
             body.push(format!("st.shared.f32 [%r_wa_base + {woff}], %f_ra;"));
         }
-        body.push(format!("ld.shared.f32 %f_sb, [%r_wb_base + {woff}];"));
-        body.push(format!("st.shared.f32 [%r_wb_base + {woff}], %f_rb;"));
+        body.push(format!("{} {p}_sb, [%r_wb_base + {woff}];", ptx.lds));
+        body.push(format!("{} [%r_wb_base + {woff}], {p}_rb;", ptx.sts));
         emit_scan_combine(
             &mut body,
             spec.op,
-            ("%f_ra", "%f_rb"),
-            ("%f_sa", "%f_sb"),
-            ("%f_ra", "%f_rb"),
+            mode,
+            ("%f_ra", &format!("{p}_rb")),
+            ("%f_sa", &format!("{p}_sb")),
+            ("%f_ra", &format!("{p}_rb")),
         );
     }
-    if spec.emit_chunk_totals {
+    let emit_tile_offset = |body: &mut Vec<String>| {
         body.push("mul.wide.u32 %rd_off, %r_row, %r_ntiles;".into());
         body.push("cvt.u64.u32 %rd_ptr, %r_tile;".into());
         body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
         body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+    };
+    let emit_carry_in = |body: &mut Vec<String>| {
+        if is_affine {
+            body.push("add.u64 %rd_ptr, %rd_ca, %rd_off;".into());
+            body.push("ld.global.f32 %f_sa, [%rd_ptr];".into());
+        }
+        body.push("add.u64 %rd_ptr, %rd_cb, %rd_off;".into());
+        body.push(format!("{} {p}_sb, [%rd_ptr];", ptx.ld));
+        emit_scan_combine(
+            body,
+            spec.op,
+            mode,
+            ("%f_sa", &format!("{p}_sb")),
+            ("%f_ra", &format!("{p}_rb")),
+            ("%f_ra", &format!("{p}_rb")),
+        );
+    };
+    if spec.emit_chunk_totals {
+        emit_tile_offset(&mut body);
         if spec.has_carry_in {
-            if is_affine {
-                body.push("add.u64 %rd_ptr, %rd_ca, %rd_off;".into());
-                body.push("ld.global.f32 %f_sa, [%rd_ptr];".into());
-            }
-            body.push("add.u64 %rd_ptr, %rd_cb, %rd_off;".into());
-            body.push("ld.global.f32 %f_sb, [%rd_ptr];".into());
-            emit_scan_combine(
-                &mut body,
-                spec.op,
-                ("%f_sa", "%f_sb"),
-                ("%f_ra", "%f_rb"),
-                ("%f_ra", "%f_rb"),
-            );
+            emit_carry_in(&mut body);
         }
         if is_affine {
             body.push("add.u64 %rd_ptr, %rd_ta, %rd_off;".into());
             body.push("st.global.f32 [%rd_ptr], %f_ra;".into());
         }
         body.push("add.u64 %rd_ptr, %rd_tb, %rd_off;".into());
-        body.push("st.global.f32 [%rd_ptr], %f_rb;".into());
+        body.push(format!("{} [%rd_ptr], {p}_rb;", ptx.st));
     }
     body.push("L_W_SCAN_DONE:".into());
     body.push("bar.sync 0;".into());
@@ -1985,57 +2233,48 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         body.push("ld.shared.f32 %f_ra, [%r_saddr];".into());
     }
     body.push("add.u32 %r_saddr, %r_wb_base, %r_soff;".into());
-    body.push("ld.shared.f32 %f_rb, [%r_saddr];".into());
+    body.push(format!("{} {p}_rb, [%r_saddr];", ptx.lds));
     if spec.has_carry_in {
-        body.push("mul.wide.u32 %rd_off, %r_row, %r_ntiles;".into());
-        body.push("cvt.u64.u32 %rd_ptr, %r_tile;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        if is_affine {
-            body.push("add.u64 %rd_ptr, %rd_ca, %rd_off;".into());
-            body.push("ld.global.f32 %f_sa, [%rd_ptr];".into());
-        }
-        body.push("add.u64 %rd_ptr, %rd_cb, %rd_off;".into());
-        body.push("ld.global.f32 %f_sb, [%rd_ptr];".into());
-        emit_scan_combine(
-            &mut body,
-            spec.op,
-            ("%f_sa", "%f_sb"),
-            ("%f_ra", "%f_rb"),
-            ("%f_ra", "%f_rb"),
-        );
+        emit_tile_offset(&mut body);
+        emit_carry_in(&mut body);
     }
     emit_scan_combine(
         &mut body,
         spec.op,
-        ("%f_ra", "%f_rb"),
-        ("%f_la", "%f_lb"),
-        ("%f_prea", "%f_preb"),
+        mode,
+        ("%f_ra", &format!("{p}_rb")),
+        ("%f_la", &format!("{p}_lb")),
+        ("%f_prea", &format!("{p}_preb")),
     );
 
     // 6. Emit final 4 elements (inclusive or exclusive) and store to global output, together where all are in
     //    the row and start at a multiple of 16 bytes.
     for j in 0..4u32 {
-        let (oa, ob) = (format!("%f_oa{j}"), format!("%f_ob{j}"));
+        let (oa, ob) = (format!("%f_oa{j}"), format!("{p}_ob{j}"));
         // The exclusive prefix ends before the element.
         let last = if spec.exclusive { j.checked_sub(1) } else { Some(j) };
-        if let Some(p) = last {
+        if let Some(prev) = last {
             emit_scan_combine(
                 &mut body,
                 spec.op,
-                ("%f_prea", "%f_preb"),
-                (&format!("%f_pa{p}"), &format!("%f_pb{p}")),
+                mode,
+                ("%f_prea", &format!("{p}_preb")),
+                (&format!("%f_pa{prev}"), &format!("{p}_pb{prev}")),
                 (&oa, &ob),
             );
         } else {
             if is_affine {
                 body.push(format!("mov.f32 {oa}, %f_prea;"));
             }
-            body.push(format!("mov.f32 {ob}, %f_preb;"));
+            body.push(format!("{} {ob}, {p}_preb;", ptx.mov));
         }
     }
-    let results: &[(&str, &str)] =
-        if is_affine { &[("%rd_oa_row", "%f_oa"), ("%rd_ob_row", "%f_ob")] } else { &[("%rd_ob_row", "%f_ob")] };
+    let ob_bank = format!("{p}_ob");
+    let results: Vec<(&str, &str)> = if is_affine {
+        vec![("%rd_oa_row", "%f_oa"), ("%rd_ob_row", ob_bank.as_str())]
+    } else {
+        vec![("%rd_ob_row", ob_bank.as_str())]
+    };
     // A reversed row stores its last element first (same `order` as Step 1).
     for (row, bank) in results {
         let elements = format!("L_ST{}", &bank[3..]);
@@ -2044,14 +2283,14 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
         emit_branch_unless_vector_aligned(&mut body, "%rd_ptr", &format!("{elements}_0"));
         let lanes = order.map(|j| format!("{bank}{j}")).join(", ");
-        body.push(format!("st.global.v4.f32 [%rd_ptr], {{{lanes}}};"));
+        body.push(format!("{} [%rd_ptr], {{{lanes}}};", ptx.stv4));
         body.push(format!("bra {elements}_4;"));
         for j in 0..4u32 {
             body.push(format!("{elements}_{j}:"));
             body.push(format!("@!%p_in{j} bra {elements}_4;"));
             body.push(format!("mul.wide.u32 %rd_off, %r_pidx{j}, 4;"));
             body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
-            body.push(format!("st.global.f32 [%rd_ptr], {bank}{j};"));
+            body.push(format!("{} [%rd_ptr], {bank}{j};", ptx.st));
         }
         body.push(format!("{elements}_4:"));
     }
@@ -2060,19 +2299,13 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     body.push("add.u32 %r_tile, %r_tile, %r_gy;".into());
     body.push("bra L_TILE;".into());
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    super::primitives::emit_row_exit(&mut body, spec.uses_pdl);
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &["%p_oob", "%p_in0", "%p_in1", "%p_in2", "%p_in3", "%p_up", "%p_l31", "%p_t0", "%p_ninf", "%p_low"],
         ),
-        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[
@@ -2090,7 +2323,21 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
                 "%rd_smem", "%rd_off", "%rd_ptr",
             ],
         ),
-        PtxRegDecl::named(
+    ];
+    if mode.dtype.is_int() {
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::B32,
+            &[
+                "%b_shfl_in", "%b_shfl_out",
+                "%v_b0", "%v_b1", "%v_b2", "%v_b3",
+                "%v_pb0", "%v_pb1", "%v_pb2", "%v_pb3",
+                "%v_wb", "%v_sb", "%v_tb", "%v_lb", "%v_rb", "%v_preb",
+                "%v_ob0", "%v_ob1", "%v_ob2", "%v_ob3",
+            ],
+        ));
+    } else {
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]));
+        reg_decls.push(PtxRegDecl::named(
             PtxType::F32,
             &[
                 "%f_a0", "%f_a1", "%f_a2", "%f_a3", "%f_b0", "%f_b1", "%f_b2", "%f_b3",
@@ -2100,8 +2347,8 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
                 "%f_oa3", "%f_ob0", "%f_ob1", "%f_ob2", "%f_ob3",
                 "%f_mx", "%f_mn", "%f_df", "%f_nb",
             ],
-        ),
-    ];
+        ));
+    }
 
     finalize_planned_row_kernel(
         Emitter::PrefixScan,
@@ -2567,6 +2814,277 @@ mod tests {
                     .name,
                 "threads_per_block must disambiguate topk symbol (emit_iv={emit_iv})"
             );
+        }
+    }
+
+    #[test]
+    fn int_and_extrema_chunked_scans_cover_2d_3d_nan_signed_overflow_and_audit() {
+        use crate::codegen::machine::launch::run_ptx_grid;
+
+        let sm = TargetSm::Sm100a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+
+        // 1. `validate_scan_mode` rejects unsupported (op, mode, terms) combinations.
+        assert!(validate_scan_mode(PrefixScanOp::LogSumExp, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }, ScanTerms::default()).is_err());
+        assert!(validate_scan_mode(PrefixScanOp::Affine, ScanMode { dtype: ScanDType::U32, ext: ScanExtOp::Spec }, ScanTerms::default()).is_err());
+        assert!(validate_scan_mode(PrefixScanOp::Mul, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Max }, ScanTerms::default()).is_err());
+        assert!(validate_scan_mode(PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }, ScanTerms::new(0.5, false, false).unwrap()).is_err());
+        assert!(validate_scan_mode(PrefixScanOp::Add, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Min }, ScanTerms::new(1.0, true, false).unwrap()).is_err());
+
+        let combine_word = |op: PrefixScanOp, mode: ScanMode, a: u32, b: u32| -> u32 {
+            match (mode.dtype, mode.ext, op) {
+                (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Add) => a.wrapping_add(b),
+                (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Mul) => a.wrapping_mul(b),
+                (ScanDType::S32, ScanExtOp::Max, _) => (a as i32).max(b as i32) as u32,
+                (ScanDType::S32, ScanExtOp::Min, _) => (a as i32).min(b as i32) as u32,
+                (ScanDType::U32, ScanExtOp::Max, _) => a.max(b),
+                (ScanDType::U32, ScanExtOp::Min, _) => a.min(b),
+                (ScanDType::F32, ScanExtOp::Max, _) => {
+                    let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+                    if fa.is_nan() || fb.is_nan() {
+                        0x7fff_ffff
+                    } else if fa == 0.0 && fb == 0.0 {
+                        if a == 0 || b == 0 { 0 } else { (-0.0f32).to_bits() }
+                    } else {
+                        fa.max(fb).to_bits()
+                    }
+                }
+                (ScanDType::F32, ScanExtOp::Min, _) => {
+                    let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+                    if fa.is_nan() || fb.is_nan() {
+                        0x7fff_ffff
+                    } else if fa == 0.0 && fb == 0.0 {
+                        if a == (-0.0f32).to_bits() || b == (-0.0f32).to_bits() {
+                            (-0.0f32).to_bits()
+                        } else {
+                            0
+                        }
+                    } else {
+                        fa.min(fb).to_bits()
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+        let identity_word = |op: PrefixScanOp, mode: ScanMode| -> u32 {
+            match (mode.dtype, mode.ext, op) {
+                (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Add) => 0,
+                (ScanDType::S32 | ScanDType::U32, ScanExtOp::Spec, PrefixScanOp::Mul) => 1,
+                (ScanDType::S32, ScanExtOp::Max, _) => i32::MIN as u32,
+                (ScanDType::S32, ScanExtOp::Min, _) => i32::MAX as u32,
+                (ScanDType::U32, ScanExtOp::Max, _) => 0,
+                (ScanDType::U32, ScanExtOp::Min, _) => u32::MAX,
+                (ScanDType::F32, ScanExtOp::Max, _) => f32::NEG_INFINITY.to_bits(),
+                (ScanDType::F32, ScanExtOp::Min, _) => f32::INFINITY.to_bits(),
+                _ => unreachable!(),
+            }
+        };
+        let words_to_bytes = |ws: &[u32]| -> Vec<u8> { ws.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let bytes_to_words = |bs: &[u8]| -> Vec<u32> {
+            bs.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
+        };
+
+        // 2. 2-D row scans across all 10 new (op, dtype, ext) combinations: wrapping S32/U32
+        //    Add/Mul, signed-vs-unsigned 0x8000_0000 extrema, F32 Max/Min with -0.0/+0.0 & NaN,
+        //    multi-tile (`len = 135 > tile = 128`), aligned & misaligned (`shift = 4`).
+        let rows = 2usize;
+        let len = 135usize;
+        let tile = 128usize;
+        let ntiles = len.div_ceil(tile);
+        let row_cases: &[(PrefixScanOp, ScanMode, bool, bool)] = &[
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }, false, false),
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }, true, true),
+            (PrefixScanOp::Mul, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }, false, true),
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Max }, false, false),
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Min }, true, false),
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::U32, ext: ScanExtOp::Spec }, false, true),
+            (PrefixScanOp::Mul, ScanMode { dtype: ScanDType::U32, ext: ScanExtOp::Spec }, true, false),
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::U32, ext: ScanExtOp::Max }, false, false),
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::U32, ext: ScanExtOp::Min }, true, true),
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Max }, false, false),
+            (PrefixScanOp::Add, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Min }, true, false),
+        ];
+        let make_spec = |op, exclusive, reverse| ChunkedPrefixScanSpec {
+            target_sm: sm,
+            op,
+            exclusive,
+            reverse,
+            emit_chunk_totals: true,
+            has_carry_in: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+        };
+        for &(op, mode, reverse, exclusive) in row_cases {
+            let spec = make_spec(op, exclusive, reverse);
+            let kernel = emit_chunked_prefix_scan_ptx_with_mode(spec, mode, facts)
+                .unwrap_or_else(|e| panic!("emit 2D scan {op:?} {mode:?}: {e}"));
+            let mut input = vec![0u32; rows * len];
+            let mut carry = vec![0u32; rows * ntiles];
+            if mode.dtype.is_int() {
+                for (i, slot) in input.iter_mut().enumerate() {
+                    *slot = match i % 7 {
+                        0 => 0x8000_0000, // i32::MIN vs 2^31 u32
+                        1 => 0x7fff_ffff, // i32::MAX (triggers wrapping add/mul)
+                        2 => (-3i32) as u32,
+                        3 => 5,
+                        4 => 0xffff_fffe,
+                        5 => 2,
+                        _ => (i as u32).wrapping_mul(3).wrapping_sub(11),
+                    };
+                }
+                for (i, slot) in carry.iter_mut().enumerate() {
+                    *slot = if matches!(op, PrefixScanOp::Mul) { 3 + i as u32 } else { (i as u32).wrapping_sub(2) };
+                }
+            } else {
+                for (i, slot) in input.iter_mut().enumerate() {
+                    *slot = match i % 9 {
+                        0 => (-0.0f32).to_bits(),
+                        1 => 0.0f32.to_bits(),
+                        2 => (-2.5f32).to_bits(),
+                        3 => 1.25f32.to_bits(),
+                        _ => (((i % 11) as f32) - 5.0).to_bits(),
+                    };
+                }
+                // Inject NaN near the end of row 1 to verify NaN propagation (`max.NaN`/`min.NaN`).
+                input[len + 130] = f32::NAN.to_bits();
+                for (i, slot) in carry.iter_mut().enumerate() {
+                    *slot = if i == 0 {
+                        identity_word(op, mode)
+                    } else if mode.ext == ScanExtOp::Max {
+                        (-0.0f32).to_bits()
+                    } else {
+                        0.0f32.to_bits()
+                    };
+                }
+            }
+            for shift in [0usize, 4usize] {
+                let mut b_buf = vec![0u8; shift];
+                b_buf.extend_from_slice(&words_to_bytes(&input));
+                let c_buf = words_to_bytes(&carry);
+                let out_buf = vec![0xa5u8; shift + rows * len * 4];
+                let tot_buf = vec![0xa5u8; rows * ntiles * 4];
+                let args = [
+                    ("p_b", if shift > 0 { ParamVal::BufFrom(0, shift) } else { ParamVal::Buf(0) }),
+                    ("p_carry_b", ParamVal::Buf(1)),
+                    ("p_out_b", if shift > 0 { ParamVal::BufFrom(2, shift) } else { ParamVal::Buf(2) }),
+                    ("p_tot_b", ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_len", ParamVal::U32(len as u32)),
+                ];
+                let res = run_ptx_grid(
+                    &kernel.ptx_text,
+                    [rows as u32, ntiles as u32],
+                    kernel.threads_per_block,
+                    kernel.smem_bytes,
+                    &args,
+                    vec![b_buf, c_buf, out_buf, tot_buf],
+                );
+                let got_out = bytes_to_words(&res.buffers[2][shift..]);
+                let got_tot = bytes_to_words(&res.buffers[3]);
+                for r in 0..rows {
+                    for t in 0..ntiles {
+                        let start = t * tile;
+                        let end = (start + tile).min(len);
+                        let mut acc = carry[r * ntiles + t];
+                        for k in start..end {
+                            let idx = r * len + if reverse { len - 1 - k } else { k };
+                            let prior = acc;
+                            acc = combine_word(op, mode, acc, input[idx]);
+                            let want = if exclusive { prior } else { acc };
+                            let actual = got_out[idx];
+                            if mode.dtype == ScanDType::F32 && f32::from_bits(want).is_nan() {
+                                assert!(f32::from_bits(actual).is_nan(), "expected NaN at ({r},{k})");
+                            } else {
+                                assert_eq!(
+                                    actual, want,
+                                    "2D scan mismatch {op:?} {mode:?} rev={reverse} excl={exclusive} shift={shift} ({r},{k}): {actual:#010x} vs {want:#010x}"
+                                );
+                            }
+                        }
+                        let want_t = acc;
+                        let actual_t = got_tot[r * ntiles + t];
+                        if mode.dtype == ScanDType::F32 && f32::from_bits(want_t).is_nan() {
+                            assert!(f32::from_bits(actual_t).is_nan(), "expected NaN total at ({r},{t})");
+                        } else {
+                            assert_eq!(actual_t, want_t, "2D scan total mismatch {op:?} {mode:?} ({r},{t})");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 3-D channel scans across v1 (`35`), v2 (`70`), and v4 (`132`) channel widths.
+        for &(channels, op, mode, reverse, exclusive) in &[
+            (35usize, PrefixScanOp::Add, ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec }, false, false),
+            (70usize, PrefixScanOp::Add, ScanMode { dtype: ScanDType::U32, ext: ScanExtOp::Max }, true, true),
+            (132usize, PrefixScanOp::Add, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Min }, false, false),
+        ] {
+            let len_3d = 131usize;
+            let ntiles_3d = len_3d.div_ceil(tile);
+            let terms = ScanTerms::default().for_channels(channels as u64);
+            let spec = make_spec(op, exclusive, reverse);
+            let kernel = emit_channel_scan_with_mode(spec, mode, terms, facts)
+                .expect("emit 3D channel scan with mode");
+            let n = rows * len_3d * channels;
+            let slots = rows * ntiles_3d * channels;
+            let input: Vec<u32> = (0..n)
+                .map(|i| {
+                    if mode.dtype.is_int() {
+                        if i % 13 == 0 { 0x8000_0000 } else { (i as u32).wrapping_mul(7).wrapping_sub(19) }
+                    } else if i % 29 == 0 {
+                        (-0.0f32).to_bits()
+                    } else if i == n - 3 {
+                        f32::NAN.to_bits()
+                    } else {
+                        (((i % 17) as f32) - 8.0).to_bits()
+                    }
+                })
+                .collect();
+            let carry: Vec<u32> = (0..slots)
+                .map(|i| if mode.dtype.is_int() { (i as u32) & 15 } else { 0.0f32.to_bits() })
+                .collect();
+            let x_div = 32 * u32::from(terms.vec_lanes());
+            let grid = [channels.div_ceil(x_div as usize) as u32, ntiles_3d as u32, rows as u32];
+            let args = [
+                ("p_b", ParamVal::Buf(0)),
+                ("p_carry_b", ParamVal::Buf(1)),
+                ("p_out_b", ParamVal::Buf(2)),
+                ("p_tot_b", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_len", ParamVal::U32(len_3d as u32)),
+                ("p_channels", ParamVal::U32(channels as u32)),
+            ];
+            let res = run_ptx_grid_3d(
+                &kernel.ptx_text,
+                grid,
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &args,
+                vec![words_to_bytes(&input), words_to_bytes(&carry), vec![0xa5; n * 4], vec![0xa5; slots * 4]],
+            );
+            let got_out = bytes_to_words(&res.buffers[2]);
+            let got_tot = bytes_to_words(&res.buffers[3]);
+            for s in 0..slots {
+                let (r, t, c) = (s / channels / ntiles_3d, s / channels % ntiles_3d, s % channels);
+                let mut acc = carry[s];
+                for k in t * tile..((t + 1) * tile).min(len_3d) {
+                    let tok = if reverse { len_3d - 1 - k } else { k };
+                    let idx = (r * len_3d + tok) * channels + c;
+                    let prior = acc;
+                    acc = combine_word(op, mode, acc, input[idx]);
+                    let want = if exclusive { prior } else { acc };
+                    if mode.dtype == ScanDType::F32 && f32::from_bits(want).is_nan() {
+                        assert!(f32::from_bits(got_out[idx]).is_nan());
+                    } else {
+                        assert_eq!(got_out[idx], want, "3D channel scan mismatch ch={channels} {mode:?} ({r},{k},{c})");
+                    }
+                }
+                if mode.dtype == ScanDType::F32 && f32::from_bits(acc).is_nan() {
+                    assert!(f32::from_bits(got_tot[s]).is_nan());
+                } else {
+                    assert_eq!(got_tot[s], acc, "3D channel scan total mismatch ch={channels} {mode:?} s={s}");
+                }
+            }
         }
     }
 }

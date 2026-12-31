@@ -9194,6 +9194,154 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
             );
             assert_eq!(launches_of(&comp), vec!["rime.chunked_prefix_scan"], "sharded {dims:?}");
         }
+
+        // Integer (`S32`/`U32`) and extrema (`F32`/`S32`/`U32` `maximum`/`minimum`) hierarchical
+        // scans route onto Stage 4 `rime.chunked_prefix_scan` (MoE S32 offsets, U32 cummax/cummin,
+        // F32 cummax/cummin with -0.0/NaN, and S32 `chlo.scan` with dynamic runtime carry).
+        let rw_typed = |ty: &str, dims: &[u64], dim: usize, reverse: bool, op: &str, init_lit: &str| {
+            let shape_s = dims.iter().map(u64::to_string).collect::<Vec<_>>().join("x");
+            let win_s = dims
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| if i == dim { d.to_string() } else { "1".to_owned() })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ones_s = vec!["1"; dims.len()].join(", ");
+            let pad_s = dims
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| {
+                    if i != dim {
+                        "[0, 0]".to_owned()
+                    } else if reverse {
+                        format!("[0, {}]", d - 1)
+                    } else {
+                        format!("[{}, 0]", d - 1)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                r#""builtin.module"() ({{
+                  "func.func"() <{{sym_name = "main", function_type = (tensor<{shape_s}x{ty}>) -> tensor<{shape_s}x{ty}>}}> ({{
+                  ^bb0(%x: tensor<{shape_s}x{ty}>):
+                    %z = "stablehlo.constant"() <{{value = dense<{init_lit}> : tensor<{ty}>}}> : () -> tensor<{ty}>
+                    %y = "stablehlo.reduce_window"(%x, %z) <{{
+                      window_dimensions = array<i64: {win_s}>,
+                      window_strides = array<i64: {ones_s}>,
+                      base_dilations = array<i64: {ones_s}>,
+                      window_dilations = array<i64: {ones_s}>,
+                      padding = dense<[{pad_s}]> : tensor<{}x2xi64>
+                    }}> ({{
+                    ^bb0(%a: tensor<{ty}>, %b: tensor<{ty}>):
+                      %s = "stablehlo.{op}"(%a, %b) : (tensor<{ty}>, tensor<{ty}>) -> tensor<{ty}>
+                      "stablehlo.return"(%s) : (tensor<{ty}>) -> ()
+                    }}) : (tensor<{shape_s}x{ty}>, tensor<{ty}>) -> tensor<{shape_s}x{ty}>
+                    "func.return"(%y) : (tensor<{shape_s}x{ty}>) -> ()
+                  }}) : () -> ()
+                }}) : () -> ()"#,
+                dims.len()
+            )
+        };
+        // S32 1-tile MoE offsets (`[4, 256]`) and 3-tile (`[2, 2051]`) wrapping cumsum: bit-exact!
+        for &(dims, want_l) in &[
+            (&[4u64, 256][..], &["rime.chunked_prefix_scan"][..]),
+            (&[2u64, 2051][..], &["rime.chunked_prefix_scan", "rime.chunked_prefix_scan", "loops"][..]),
+        ] {
+            let prog = Program::read(rw_typed("i32", dims, 1, false, "add", "0").as_bytes()).expect("parse s32 cumsum");
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host s32");
+            let dev = compile(prog, &Options::default(), &b300_1).expect("dev s32");
+            assert_eq!(launches_of(&dev), want_l, "s32 cumsum {dims:?}");
+            let count: usize = dims.iter().map(|&d| d as usize).product();
+            let data: Vec<u8> = (0..count)
+                .flat_map(|i| {
+                    let v: i32 = if i % 97 == 0 { i32::MAX / 2 } else { (i as i32 % 17) - 8 };
+                    v.to_le_bytes()
+                })
+                .collect();
+            let ins: Held = vec![vec![data]];
+            assert_eq!(run(&dev, &ins), run(&host, &ins), "s32 cumsum {dims:?} bit-exact");
+        }
+        // U32 cummax/cummin (`[2, 256]`): 1 launch, 0 workspace, distinguishes 0x8000_0000u32 > 5u32.
+        for (op, init_lit, rev) in [("maximum", "0", false), ("minimum", "4294967295", true)] {
+            let prog = Program::read(rw_typed("ui32", &[2, 256], 1, rev, op, init_lit).as_bytes()).expect("parse u32 ext");
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host u32");
+            let dev = compile(prog, &Options::default(), &b300_1).expect("dev u32");
+            assert_eq!(launches_of(&dev), vec!["rime.chunked_prefix_scan"], "u32 {op}");
+            assert_eq!(dev.workspace, 0);
+            let data: Vec<u8> = (0..512usize)
+                .flat_map(|i| {
+                    let v: u32 = if i == 100 || i == 400 { 0x8000_0000 } else { (i as u32 * 37) % 1000 };
+                    v.to_le_bytes()
+                })
+                .collect();
+            let ins: Held = vec![vec![data]];
+            assert_eq!(run(&dev, &ins), run(&host, &ins), "u32 {op} bit-exact");
+        }
+        // F32 cummax/cummin (2-D `[2, 256]` & 3-D `[2, 1029, 6]`): preserves -0.0/+0.0 & NaN.
+        for &(dims, op, init_lit, rev, want_l) in &[
+            (&[2u64, 256][..], "maximum", "0xFF800000", false, &["rime.chunked_prefix_scan"][..]),
+            (&[2u64, 1029, 6][..], "minimum", "0x7F800000", true, &["rime.chunked_prefix_scan", "loops"][..]),
+        ] {
+            let prog = Program::read(rw_typed("f32", dims, 1, rev, op, init_lit).as_bytes()).expect("parse f32 ext");
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host f32 ext");
+            let dev = compile(prog, &Options::default(), &b300_1).expect("dev f32 ext");
+            assert_eq!(launches_of(&dev), want_l, "f32 {op} {dims:?}");
+            let count: usize = dims.iter().map(|&d| d as usize).product();
+            let data: Vec<u8> = (0..count)
+                .flat_map(|i| {
+                    let v = if i == 0 {
+                        -0.0f32
+                    } else if i == 17 {
+                        0.0f32
+                    } else if i == count - 7 {
+                        f32::NAN
+                    } else {
+                        ((i % 19) as f32 - 9.0) * 0.5
+                    };
+                    v.to_le_bytes()
+                })
+                .collect();
+            let ins: Held = vec![vec![data]];
+            let (got_d, got_h) = (run(&dev, &ins), run(&host, &ins));
+            for (c_d, c_h) in got_d[0][0].as_chunks::<4>().0.iter().zip(got_h[0][0].as_chunks::<4>().0.iter()) {
+                let (bd, bh) = (u32::from_le_bytes(*c_d), u32::from_le_bytes(*c_h));
+                if f32::from_bits(bh).is_nan() {
+                    assert!(f32::from_bits(bd).is_nan(), "f32 {op} NaN propagation lost");
+                } else {
+                    assert_eq!(bd, bh, "f32 {op} {dims:?} exact bit mismatch: {bd:#010x} vs {bh:#010x}");
+                }
+            }
+        }
+        // S32 `chlo.scan` with dynamic runtime carry routes through `rime.chunked_prefix_scan`.
+        {
+            let s32_chlo = r#""builtin.module"() ({
+              "func.func"() <{sym_name = "main", function_type = (tensor<2x256xi32>, tensor<2xi32>) -> (tensor<2x256xi32>, tensor<2xi32>)}> ({
+              ^bb0(%x: tensor<2x256xi32>, %init: tensor<2xi32>):
+                %r:2 = "chlo.scan"(%x, %init) <{
+                  dimension = 1 : i64, is_associative = true, is_reverse = false,
+                  operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+                }> ({
+                ^bb0(%in0: tensor<2xi32>, %c0: tensor<2xi32>):
+                  %s = "stablehlo.add"(%in0, %c0) : (tensor<2xi32>, tensor<2xi32>) -> tensor<2xi32>
+                  "stablehlo.return"(%s, %s) : (tensor<2xi32>, tensor<2xi32>) -> ()
+                }) : (tensor<2x256xi32>, tensor<2xi32>) -> (tensor<2x256xi32>, tensor<2xi32>)
+                "func.return"(%r#0, %r#1) : (tensor<2x256xi32>, tensor<2xi32>) -> ()
+              }) : () -> ()
+            }) : () -> ()"#;
+            let prog = Program::read(s32_chlo.as_bytes()).expect("parse s32 chlo.scan");
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host s32 chlo");
+            let dev = compile(prog, &Options::default(), &b300_1).expect("dev s32 chlo");
+            assert!(
+                launches_of(&dev).iter().any(|l| l == "rime.chunked_prefix_scan"),
+                "S32 dynamic-carry chlo.scan must route through rime.chunked_prefix_scan; got {:?}",
+                launches_of(&dev)
+            );
+            let x_b: Vec<u8> = (0..512i32).flat_map(|i| ((i % 13) - 6).to_le_bytes()).collect();
+            let c_b: Vec<u8> = [100i32, -50i32].into_iter().flat_map(i32::to_le_bytes).collect();
+            let ins: Held = vec![vec![x_b, c_b]];
+            assert_eq!(run(&dev, &ins), run(&host, &ins), "S32 dynamic-carry chlo.scan bit-exact");
+        }
     }
 
     // 5. Stage 6 sparse `output_only=true` QSA backward (`ids=false`, `bits=true`, `runs=1`)

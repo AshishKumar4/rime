@@ -455,7 +455,7 @@ const TOP_K_MASK_ATTRS: &[AttrSpec] = &[
 ];
 
 const CHUNKED_PREFIX_SCAN_ATTRS: &[AttrSpec] = &[
-    req_str("op", &["add", "mul", "logsumexp", "lse", "affine"]),
+    req_str("op", &["add", "mul", "max", "min", "logsumexp", "lse", "affine"]),
     opt_bool("exclusive", false),
     opt_bool("reverse", false),
     opt_bool("emit_chunk_totals", false),
