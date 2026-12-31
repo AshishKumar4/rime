@@ -35,6 +35,15 @@ pub struct BlockSpecDesc {
     pub vreg_tile: (u32, u32),
 }
 
+/// JAX passes logical booleans across the Mosaic boundary as int32.
+/// Predicate values computed inside a kernel remain i1.
+pub const fn storage_dtype(dtype: ScalarDType) -> ScalarDType {
+    match dtype {
+        ScalarDType::Bool => ScalarDType::I32,
+        other => other,
+    }
+}
+
 /// Maps `ScalarDType` to its canonical MLIR scalar type token.
 pub const fn scalar_dtype_to_mlir(dt: ScalarDType) -> &'static str {
     match dt {
@@ -45,8 +54,7 @@ pub const fn scalar_dtype_to_mlir(dt: ScalarDType) -> &'static str {
         ScalarDType::F8E4M3 => "f8E4M3FN",
         ScalarDType::F8E5M2 => "f8E5M2",
         ScalarDType::F4E2M1 => "f4E2M1FN",
-        ScalarDType::I32 => "i32",
-        ScalarDType::U32 => "ui32",
+        ScalarDType::I32 | ScalarDType::U32 => "i32",
         ScalarDType::Bool => "i1",
     }
 }
@@ -71,7 +79,7 @@ pub fn format_tpu_memref_shape(
 ) -> Result<String, String> {
     let space_attr = memory_space_to_tpu_attr(space)
         .ok_or_else(|| format!("unsupported TPU memory space {space:?}"))?;
-    let elem = scalar_dtype_to_mlir(dtype);
+    let elem = scalar_dtype_to_mlir(storage_dtype(dtype));
     let mut dims = Vec::with_capacity(shape.len() + usize::from(extra_outer.is_some()));
     if let Some(outer) = extra_outer {
         dims.push(outer.to_string());
@@ -89,7 +97,7 @@ pub fn format_tpu_memref(view: &TensorView, extra_outer: Option<u32>) -> Result<
 
 /// Formats an MLIR `vector<...x{elem}>` type string for `shape` and `dtype`.
 pub fn format_mlir_vector(shape: &[u64], dtype: ScalarDType) -> String {
-    let elem = scalar_dtype_to_mlir(dtype);
+    let elem = scalar_dtype_to_mlir(storage_dtype(dtype));
     let dims: Vec<String> = shape.iter().map(u64::to_string).collect();
     format!("vector<{}x{elem}>", dims.join("x"))
 }
@@ -102,7 +110,8 @@ pub fn derive_tpu_tile_layout(
 ) -> Result<TpuTileLayout, String> {
     let memory_space_attr = memory_space_to_tpu_attr(view.space)
         .ok_or_else(|| format!("view {} uses non-TPU space {:?}", view.id, view.space))?;
-    let mlir_elem_type = scalar_dtype_to_mlir(view.dtype);
+    let dtype = storage_dtype(view.dtype);
+    let mlir_elem_type = scalar_dtype_to_mlir(dtype);
     let rank = view.shape.len();
     let mut strides = vec![0u64; rank];
     let mut running = 1u64;
@@ -134,7 +143,7 @@ pub fn derive_tpu_tile_layout(
         .try_fold(1u64, |acc, &d| acc.checked_mul(d))
         .ok_or_else(|| format!("view {} tiled element overflow", view.id))?;
     let vmem_bytes = if view.space == MemorySpace::Vmem {
-        view.dtype
+        dtype
             .checked_byte_size_of(tiled_elems)
             .ok_or_else(|| format!("view {} VMEM byte overflow", view.id))?
     } else {
