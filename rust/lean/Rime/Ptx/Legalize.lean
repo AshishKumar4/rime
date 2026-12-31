@@ -225,7 +225,7 @@ private theorem mma_tiles_invalid_spec
                       have h := hvalid hvt
                       have hm256 : req.tile_m = 256#u32 := by tauto
                       have hn512 : req.tile_n.val ≤ 512 := by tauto
-                      refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
+                      refine ⟨hm_pos, hn_pos, hk_pos, by scalar_tac, ?_, (by intro h; cases h)⟩
                       simp only [hm256, Bool.true_and, beq_self_eq_true, ↓reduceIte]
                       exact hn512
               · simp [WP.spec_ok, hm_pos, hn_pos, hk_pos]
