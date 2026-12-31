@@ -24038,50 +24038,54 @@ mod tests {
             )
         }));
     }
-    // Equal-grid output TMA vs raw-pointer ABI boundary (`N=4096` aligned vs `N=4095` unaligned):
-    // both Hopper and Blackwell must key the derived output epilogue variant into the kernel symbol
-    // so `tmap_out` and `p_out` ABIs never collide under one symbol name (`ir.rs:16-20`).
-    for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
-        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-        let make_spec = |n: u32| Stage4GemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
-                m: 4096,
-                n,
-                k: 4096,
-                persistent: true,
-                uses_pdl: false,
-                requested_tile_m: 128,
-                requested_tile_n: 128,
-                requested_tile_k: 64,
-                requested_stages: 4,
-                requested_splits: 1,
-                ..base_stage4_req()
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
-        let aligned = plan_stage4_gemm_with_facts(make_spec(4096), facts).unwrap();
-        let unaligned = plan_stage4_gemm_with_facts(make_spec(4095), facts).unwrap();
-        assert_eq!(
-            aligned.launch_plan.unwrap().active_ctas,
-            unaligned.launch_plan.unwrap().active_ctas,
-            "{sm:?}: test requires equal persistent grids at N=4096 vs N=4095",
-        );
-        assert_eq!(aligned.formal_abi.tma_expectations.len(), 3, "{sm:?} N=4096 must use tmap_out");
-        assert_eq!(unaligned.formal_abi.tma_expectations.len(), 2, "{sm:?} N=4095 must fall back to p_out");
-        assert_ne!(
-            aligned.kernel_name, unaligned.kernel_name,
-            "{sm:?}: equal-grid N=4096 (tmap_out) vs N=4095 (p_out) must not collide on symbol",
-        );
+
+    #[test]
+    fn dense_gemm_output_tma_symbol_separates_equal_grid_abi_variants() {
+        // Equal-grid output TMA vs raw-pointer ABI boundary (`N=4096` aligned vs `N=4095` unaligned):
+        // both Hopper and Blackwell must key the derived output epilogue variant into the kernel
+        // symbol so `tmap_out` and `p_out` ABIs never collide under one symbol name (`ir.rs:16-20`).
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let make_spec = |n: u32| Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    m: 4096,
+                    n,
+                    k: 4096,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: 128,
+                    requested_tile_n: 128,
+                    requested_tile_k: 64,
+                    requested_stages: 4,
+                    requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let aligned = plan_stage4_gemm_with_facts(make_spec(4096), facts).unwrap();
+            let unaligned = plan_stage4_gemm_with_facts(make_spec(4095), facts).unwrap();
+            assert_eq!(
+                aligned.launch_plan.unwrap().active_ctas,
+                unaligned.launch_plan.unwrap().active_ctas,
+                "{sm:?}: test requires equal persistent grids at N=4096 vs N=4095",
+            );
+            assert_eq!(aligned.formal_abi.tma_expectations.len(), 3, "{sm:?} N=4096 must use tmap_out");
+            assert_eq!(unaligned.formal_abi.tma_expectations.len(), 2, "{sm:?} N=4095 must fall back to p_out");
+            assert_ne!(
+                aligned.kernel_name, unaligned.kernel_name,
+                "{sm:?}: equal-grid N=4096 (tmap_out) vs N=4095 (p_out) must not collide on symbol",
+            );
+        }
     }
 }
 
