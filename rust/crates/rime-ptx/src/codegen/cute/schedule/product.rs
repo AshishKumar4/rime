@@ -945,7 +945,7 @@ impl Products {
         if self.max_tmem_drain_regs > 1 {
             regs.push(PtxRegDecl::bank(PtxType::F32, "%f_tld", self.max_tmem_drain_regs));
         }
-        if self.uses_tcgen || self.max_tmem_drain_regs > 1 || !self.rbs_smem_stage_bytes.is_empty() {
+        if self.uses_tcgen || self.max_tmem_drain_regs > 0 || !self.rbs_smem_stage_bytes.is_empty() {
             regs.push(PtxRegDecl::named(PtxType::U32, &["%r_tcidx"]));
         }
     }
