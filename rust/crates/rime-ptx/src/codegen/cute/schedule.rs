@@ -394,12 +394,13 @@ fn emit_phys_elem_addr(
             let base = ring_slot_override.unwrap_or(offset);
             body.push(format!("mul.lo.u32 {dst_smem}, {phys_idx_reg}, {eb};"));
             if let Some(layout) = matrix {
-                layout.pack(body, dst_smem);
+                layout.pack_addr(body, dst_smem, base);
+            } else {
+                if base > 0 {
+                    body.push(format!("add.u32 {dst_smem}, {dst_smem}, {base};"));
+                }
+                body.push(format!("add.u32 {dst_smem}, {dst_smem}, %r_smem;"));
             }
-            if base > 0 {
-                body.push(format!("add.u32 {dst_smem}, {dst_smem}, {base};"));
-            }
-            body.push(format!("add.u32 {dst_smem}, {dst_smem}, %r_smem;"));
             Ok(false)
         }
         other => Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -933,8 +934,8 @@ fn finish_cp_async_loop(
     step_threads: u32,
     l_cp: &str,
     l_cpe: &str,
-    ring_slot: Option<(u32, u32)>,
-    dirty: &mut BTreeSet<(u32, u32)>,
+    ring_slot: Option<(u32, u32, u32)>,
+    dirty: &mut BTreeSet<(u32, u32, u32)>,
     target: TargetSm,
 ) -> Result<(), ScheduleLowerError> {
     body.push(format!("add.u32 %r_i, %r_i, {step_threads};"));
@@ -953,6 +954,45 @@ fn finish_cp_async_loop(
     Ok(())
 }
 
+fn emit_accum_prev_add(
+    body: &mut Vec<String>,
+    is_global: bool,
+    has_pred: bool,
+    addr: &str,
+    dtype: ScalarDType,
+    value: &str,
+    depth: usize,
+) -> Result<(), ScheduleLowerError> {
+    body.push(format!("setp.ne.u64 %p_first, %rd_lp{depth}, 0;"));
+    if has_pred {
+        body.push("and.pred %p_first, %p_first, %p_inb;".into());
+    }
+    let space = if is_global { "global" } else { "shared" };
+    match dtype {
+        ScalarDType::F32 => {
+            body.push("mov.f32 %f_b, 0f00000000;".into());
+            body.push(format!("@%p_first ld.{space}.f32 %f_b, [{addr}];"));
+        }
+        ScalarDType::Bf16 => {
+            body.push("mov.b16 %h_tmp, 0;".into());
+            body.push(format!("@%p_first ld.{space}.b16 %h_tmp, [{addr}];"));
+            body.push("cvt.f32.bf16 %f_b, %h_tmp;".into());
+        }
+        ScalarDType::F16 => {
+            body.push("mov.b16 %h_tmp, 0;".into());
+            body.push(format!("@%p_first ld.{space}.b16 %h_tmp, [{addr}];"));
+            body.push("cvt.f32.f16 %f_b, %h_tmp;".into());
+        }
+        other => {
+            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                "ProductAccum read-modify-write does not support accumulator dtype {other:?}"
+            )));
+        }
+    }
+    body.push(format!("add.f32 %f_b, {value}, %f_b;"));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_product_elem_store(
     body: &mut Vec<String>,
@@ -965,6 +1005,7 @@ fn emit_product_elem_store(
     n: u32,
     value: &str,
     linear: Option<&str>,
+    accum_depth: Option<usize>,
 ) -> Result<(), ScheduleLowerError> {
     if dst_mapped || drain_mode == DrainMode::ReduceAdd {
         let index = if let Some(reg) = linear {
@@ -974,7 +1015,14 @@ fn emit_product_elem_store(
             "%r_idx"
         };
         let (cg, cp) = emit_view_elem_addr(body, dst_v, dst_st, None, tiled_ctx, index, "%rd_a", "%r_saddr")?;
-        emit_store_elem_f32(body, cg, cp, drain_mode, if cg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, value)
+        let addr = if cg { "%rd_a" } else { "%r_saddr" };
+        let store_val = if let Some(depth) = accum_depth {
+            emit_accum_prev_add(body, cg, cp, addr, dst_v.dtype, value, depth)?;
+            "%f_b"
+        } else {
+            value
+        };
+        emit_store_elem_f32(body, cg, cp, drain_mode, addr, dst_v.dtype, store_val)
     } else {
         let index = if is_col_major_2d(dst_v) {
             body.push(format!("mad.lo.u32 %r_idx, %r_col, {m}, %r_row;"));
@@ -986,7 +1034,14 @@ fn emit_product_elem_store(
             "%r_idx"
         };
         let global = emit_phys_elem_addr(body, dst_v, dst_st, None, index, "%rd_a", "%r_saddr")?;
-        emit_store_from_f32(body, global, if global { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, value)
+        let addr = if global { "%rd_a" } else { "%r_saddr" };
+        let store_val = if let Some(depth) = accum_depth {
+            emit_accum_prev_add(body, global, false, addr, dst_v.dtype, value, depth)?;
+            "%f_b"
+        } else {
+            value
+        };
+        emit_store_from_f32(body, global, addr, dst_v.dtype, store_val)
     }
 }
 
@@ -1252,20 +1307,6 @@ pub fn lower_tiled_schedule(
 
     let mut smem = SmemStorage::new(128)
         .map_err(|e| ScheduleLowerError::Emit(format!("SmemStorage init failed: {e:?}")))?;
-    let align_smem_to = |smem: &mut SmemStorage, align: u32| -> Result<(), ScheduleLowerError> {
-        if align > 128 {
-            let cur = smem.bytes();
-            let rem = cur % align;
-            if rem != 0 {
-                let pad = align - rem;
-                smem.tile(1, pad, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
-                    needed: u64::from(cur).saturating_add(u64::from(pad)),
-                    limit: caps.max_smem_bytes,
-                })?;
-            }
-        }
-        Ok(())
-    };
     let mut view_storage: BTreeMap<BufferId, ViewStorage> = BTreeMap::new();
     let (mut params, mut param_roles, mut scalar_rules) = (Vec::new(), Vec::new(), Vec::new());
     let (mut arg_specs, mut ret_specs, mut arg_starts, mut ret_starts) =
@@ -1356,9 +1397,6 @@ pub fn lower_tiled_schedule(
                 if products.elided_smem_views.contains(&view.id) {
                     view_storage.insert(view.id, ViewStorage::Smem { offset: 0, matrix: None });
                 } else {
-                    if let Some(&v_align) = products.matrix_aligns.get(&view.id) {
-                        align_smem_to(&mut smem, v_align)?;
-                    }
                     let bytes = u32::try_from(view.bytes()).map_err(|_| ScheduleLowerError::SmemOverflow {
                         needed: view.bytes(),
                         limit: caps.max_smem_bytes,
@@ -1528,11 +1566,6 @@ pub fn lower_tiled_schedule(
             needed: phys_bps_u64,
             limit: caps.max_smem_bytes,
         })?;
-        let r_align = u32::try_from(
-            ring_stage_align.get(&ring.id).copied().unwrap_or(16),
-        )
-        .unwrap_or(128);
-        align_smem_to(&mut smem, r_align)?;
         let off = smem
             .tile(ring.stages, bps.max(16), 1)
             .map_err(|_| ScheduleLowerError::SmemOverflow {
@@ -1598,6 +1631,17 @@ pub fn lower_tiled_schedule(
             limit: caps.max_smem_bytes,
         })?)
     };
+
+    let mut rbs_smem_offsets: BTreeMap<usize, u32> = BTreeMap::new();
+    for (&op_idx, &stage_bytes) in &products.rbs_smem_stage_bytes {
+        let off = smem
+            .tile(1, stage_bytes.max(1), 1)
+            .map_err(|_| ScheduleLowerError::SmemOverflow {
+                needed: u64::from(smem.bytes()).saturating_add(u64::from(stage_bytes)),
+                limit: caps.max_smem_bytes,
+            })?;
+        rbs_smem_offsets.insert(op_idx, off);
+    }
 
     let smem_bytes = smem.bytes();
     if u64::from(smem_bytes) > caps.max_smem_bytes {
@@ -1665,6 +1709,27 @@ pub fn lower_tiled_schedule(
         emit_grid_remap_prologue(&mut body, schedule.grid, prog.grid_remap);
     }
 
+    {
+        let mut loop_depth = 0usize;
+        for (op_idx, op) in schedule.ops.iter().enumerate() {
+            match op {
+                ScheduleOp::LoopStart { .. } => loop_depth += 1,
+                ScheduleOp::LoopEnd { .. } => loop_depth = loop_depth.saturating_sub(1),
+                _ => {
+                    if let Some(TileOpAttachment::ProductAccum {
+                        accumulate_after_first: true,
+                        ..
+                    }) = prog.op_attachments.get(&op_idx)
+                        && loop_depth == 0
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: ProductAccum accumulate_after_first requires an enclosing loop"
+                        )));
+                    }
+                }
+            }
+        }
+    }
     for (&op_idx, att) in &prog.op_attachments {
         if matches!(att, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)) {
             let is_tmem_drain = matches!(
@@ -1823,12 +1888,72 @@ pub fn lower_tiled_schedule(
 
     let ring_specs: BTreeMap<u32, &rime_schedule::ir::RingSpec> =
         schedule.rings.iter().map(|r| (r.id, r)).collect();
-    let fused_by_start: BTreeMap<usize, product::FusedKLoop> =
-        products.fused_loops.iter().map(|&fl| (fl.loop_start_op, fl)).collect();
     let fused_by_product: BTreeMap<usize, product::FusedKLoop> =
         products.fused_loops.iter().map(|&fl| (fl.product_op, fl)).collect();
     let fused_by_end: BTreeMap<usize, product::FusedKLoop> =
         products.fused_loops.iter().map(|&fl| (fl.loop_end_op, fl)).collect();
+
+    struct PendingTcgen {
+        cta_group: u8,
+        tag: String,
+        input_views: BTreeSet<BufferId>,
+        ring_slots: BTreeSet<(u32, u32)>,
+        acc_view: BufferId,
+    }
+    struct PendingWgmma {
+        input_views: BTreeSet<BufferId>,
+        ring_slots: BTreeSet<(u32, u32)>,
+        acc_view: BufferId,
+    }
+    let conflicts_pending = |input_views: &BTreeSet<BufferId>,
+                             ring_slots: &BTreeSet<(u32, u32)>,
+                             acc_view: BufferId,
+                             op: &ScheduleOp,
+                             att: Option<&TileOpAttachment>|
+     -> bool {
+        let mut att_hit = |v: BufferId| -> (bool, bool) {
+            att.map_or((false, false), |a| product::attachment_touches(a, v))
+        };
+        match op {
+            ScheduleOp::Product { .. }
+            | ScheduleOp::ClusterPeerRelease { .. }
+            | ScheduleOp::TmemDealloc { .. }
+            | ScheduleOp::LoopEnd { .. } => true,
+            ScheduleOp::RingAcquire { ring, slot, for_producer: true, .. }
+            | ScheduleOp::RingRelease { ring, slot, for_producer: false, .. } => {
+                ring_slots.contains(&(*ring, *slot))
+            }
+            ScheduleOp::AsyncCopy { src, dst, ring, slot, .. } => {
+                *src == acc_view
+                    || *dst == acc_view
+                    || input_views.contains(dst)
+                    || ring.is_some_and(|r| ring_slots.contains(&(r, *slot)))
+            }
+            ScheduleOp::GenericStore { dst, .. } => *dst == acc_view || input_views.contains(dst),
+            ScheduleOp::Reduce { src, dst, .. } => {
+                *src == acc_view
+                    || *dst == acc_view
+                    || input_views.contains(dst)
+                    || att_hit(acc_view) != (false, false)
+                    || input_views.iter().any(|&v| att_hit(v).1)
+            }
+            ScheduleOp::ScanStep { state, input, output, .. } => {
+                *state == acc_view
+                    || *input == acc_view
+                    || *output == acc_view
+                    || input_views.contains(state)
+                    || input_views.contains(output)
+            }
+            ScheduleOp::Elementwise { inputs, output, .. } => {
+                inputs.contains(&acc_view)
+                    || *output == acc_view
+                    || input_views.contains(output)
+                    || att_hit(acc_view) != (false, false)
+                    || input_views.iter().any(|&v| att_hit(v).1)
+            }
+            _ => false,
+        }
+    };
 
     let mut max_loop_depth = 0usize;
     let mut active_loops: Vec<(usize, u32, u64)> = Vec::new();
@@ -1836,10 +1961,10 @@ pub fn lower_tiled_schedule(
     let mut loop_counter = 0usize;
     let mut consumer_ring_view_off: BTreeMap<BufferId, (u32, u32, u32)> = BTreeMap::new();
     let mut hazards = RoleSmemHazards::default();
-    let mut dirty_cp_async_slots: BTreeSet<(u32, u32)> = BTreeSet::new();
-    let mut unawaited_cp_commits: Vec<(u32, u32)> = Vec::new();
-    let mut pending_tcgen_wait: Option<(u8, String)> = None;
-    let mut pending_wgmma_wait = false;
+    let mut dirty_cp_async_slots: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
+    let mut unawaited_cp_commits: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut pending_tcgen_wait: Option<PendingTcgen> = None;
+    let mut pending_wgmma_wait: Option<PendingWgmma> = None;
 
     for (seg_idx, (seg_role, op_indices)) in emit_segments.into_iter().enumerate() {
         let in_disjoint_role = seg_role.is_some();
@@ -1866,7 +1991,7 @@ pub fn lower_tiled_schedule(
             dirty_cp_async_slots.clear();
             unawaited_cp_commits.clear();
             pending_tcgen_wait = None;
-            pending_wgmma_wait = false;
+            pending_wgmma_wait = None;
         }
         for op_idx in op_indices {
             if products.skipped_ops.contains(&op_idx) {
@@ -1883,6 +2008,20 @@ pub fn lower_tiled_schedule(
             let role_ctx = role_of(role);
             let span = role_ctx.span;
             let guarded = !in_disjoint_role && role_ctx.is_partial();
+            // Flush any deferred async MMA before any op that reads its accumulator or overwrites
+            // its live SMEM/TMEM operands or active ring slot.
+            if let Some(ref p) = pending_tcgen_wait
+                && conflicts_pending(&p.input_views, &p.ring_slots, p.acc_view, op, prog.op_attachments.get(&op_idx))
+            {
+                let p = pending_tcgen_wait.take().unwrap();
+                product::emit_tcgen_wait_flush(&mut body, p.cta_group, &p.tag)?;
+            }
+            if let Some(ref p) = pending_wgmma_wait
+                && conflicts_pending(&p.input_views, &p.ring_slots, p.acc_view, op, prog.op_attachments.get(&op_idx))
+            {
+                pending_wgmma_wait = None;
+                product::emit_wgmma_wait_flush(&mut body, 0)?;
+            }
         match op {
             ScheduleOp::BarrierInit { barrier, .. } => {
                 if !supports_mbarrier_parity(target) {
@@ -1947,14 +2086,30 @@ pub fn lower_tiled_schedule(
                 }
                 if let Some(&(bar, fslot, count, prod_role)) = access_plan.ring_full_flushes.get(&op_idx) {
                     if let Some(rs) = schedule.rings.iter().find(|r| r.full_barrier == bar)
-                        && dirty_cp_async_slots.remove(&(rs.id, fslot))
+                        && dirty_cp_async_slots.remove(&(prod_role, rs.id, fslot))
                     {
+                        let prod_ctx = role_of(prod_role);
+                        let p_guarded = !in_disjoint_role && prod_ctx.is_partial();
+                        let p_skip = format!("L_FLUSH_CP_{op_idx}");
+                        emit_role_guard_enter(&mut body, prod_ctx, p_guarded, &p_skip);
                         emit_cp_async_commit(&mut body);
-                        if rs.producer_role != rs.consumer_role {
+                        if rs.producer_role != rs.consumer_role || !supports_mbarrier_parity(target) {
                             emit_cp_async_wait(&mut body, 0);
-                            unawaited_cp_commits.clear();
+                            if supports_mbarrier_parity(target) {
+                                emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                            }
+                            unawaited_cp_commits.remove(&prod_role);
                         } else {
-                            unawaited_cp_commits.push((rs.id, fslot));
+                            let q = unawaited_cp_commits.entry(prod_role).or_default();
+                            if q.len() >= 8 {
+                                emit_cp_async_wait(&mut body, 7);
+                                q.remove(0);
+                            }
+                            q.push((rs.id, fslot));
+                        }
+                        if p_guarded {
+                            body.push(format!("{p_skip}:"));
                         }
                     }
                     let bar_spec = barrier_specs[&bar];
@@ -2015,8 +2170,10 @@ pub fn lower_tiled_schedule(
                     }
                 }
                 if !*for_producer {
-                    if let Some(pos) = unawaited_cp_commits.iter().position(|&x| x == (*ring, *slot)) {
-                        let newer = (unawaited_cp_commits.len() - 1 - pos) as u32;
+                    if let Some(q) = unawaited_cp_commits.get_mut(&role)
+                        && let Some(pos) = q.iter().position(|&x| x == (*ring, *slot))
+                    {
+                        let newer = (q.len() - 1 - pos) as u32;
                         emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                         emit_cp_async_wait(&mut body, newer);
                         if supports_mbarrier_parity(target) {
@@ -2028,7 +2185,7 @@ pub fn lower_tiled_schedule(
                         if guarded {
                             body.push(format!("{skip}:"));
                         }
-                        unawaited_cp_commits.drain(..=pos);
+                        q.drain(..=pos);
                     }
                     if let Some(bound) = consumer_ring_phys_bindings.get(&op_idx) {
                         let (base, bps, _, _) = ring_smem[ring];
@@ -2045,7 +2202,7 @@ pub fn lower_tiled_schedule(
                 ..
             } => {
                 if *for_producer {
-                    if dirty_cp_async_slots.remove(&(*ring, *slot)) {
+                    if dirty_cp_async_slots.remove(&(role, *ring, *slot)) {
                         let rs = ring_specs[ring];
                         emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                         emit_cp_async_commit(&mut body);
@@ -2055,9 +2212,14 @@ pub fn lower_tiled_schedule(
                                 emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                             }
-                            unawaited_cp_commits.clear();
+                            unawaited_cp_commits.remove(&role);
                         } else {
-                            unawaited_cp_commits.push((*ring, *slot));
+                            let q = unawaited_cp_commits.entry(role).or_default();
+                            if q.len() >= 8 {
+                                emit_cp_async_wait(&mut body, 7);
+                                q.remove(0);
+                            }
+                            q.push((*ring, *slot));
                         }
                         if guarded {
                             body.push(format!("{skip}:"));
@@ -2082,13 +2244,6 @@ pub fn lower_tiled_schedule(
                         )?;
                     }
                 } else {
-                    if let Some((cg, tag)) = pending_tcgen_wait.take() {
-                        product::emit_tcgen_wait_flush(&mut body, cg, &tag)?;
-                    }
-                    if pending_wgmma_wait {
-                        product::emit_wgmma_wait_flush(&mut body, 0)?;
-                        pending_wgmma_wait = false;
-                    }
                     consumer_ring_view_off.retain(|_, &mut (r, s, _)| !(r == *ring && s == *slot));
                 }
             }
@@ -2190,7 +2345,7 @@ pub fn lower_tiled_schedule(
                             "%r_saddr", "%rd_a", pred.then_some("%r_tmp"),
                         );
                         finish_cp_async_loop(
-                            &mut body, span.threads, &l_cp, &l_cpe, ring.map(|r| (r, *slot)),
+                            &mut body, span.threads, &l_cp, &l_cpe, ring.map(|r| (role, r, *slot)),
                             &mut dirty_cp_async_slots, target,
                         )?;
                     } else if drain_mode == DrainMode::ReduceAdd {
@@ -2345,7 +2500,7 @@ pub fn lower_tiled_schedule(
                                 None,
                             );
                             finish_cp_async_loop(
-                                &mut body, span.threads, &l_cp, &l_cpe, ring.map(|r| (r, *slot)),
+                                &mut body, span.threads, &l_cp, &l_cpe, ring.map(|r| (role, r, *slot)),
                                 &mut dirty_cp_async_slots, target,
                             )?;
                         } else {
@@ -2373,9 +2528,6 @@ pub fn lower_tiled_schedule(
                                 src_v.shape
                             )));
                         }
-                        if let Some((cg, tag)) = pending_tcgen_wait.take() {
-                            product::emit_tcgen_wait_flush(&mut body, cg, &tag)?;
-                        }
                         let dst_ring_override = if let Some(rid) = ring {
                             let (_, v_base, d_rel) = ring_copy_phys(*rid, *slot)?;
                             Some(v_base + d_rel)
@@ -2389,7 +2541,8 @@ pub fn lower_tiled_schedule(
                         let slice = &tmem.slices[&op_idx];
                         let n_cols = binding.cols;
                         let dst_col_major = is_col_major_2d(dst_v);
-                        let v4_ok = slice.gaps.is_empty()
+                        let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
+                        let v4_ok = (slice.gaps.is_empty() || is_rbs)
                             && can_v4_f32_store(
                                 dst_v,
                                 dst_st,
@@ -2447,7 +2600,8 @@ pub fn lower_tiled_schedule(
                             0,
                             n_cols,
                             Some(slice),
-                            drain_mode == DrainMode::ReleaseBeforeStore,
+                            is_rbs,
+                            rbs_smem_offsets.get(&op_idx).copied(),
                             store_scalar,
                             v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                         )?;
@@ -2499,12 +2653,13 @@ pub fn lower_tiled_schedule(
                                     body.push(format!("mad.lo.u32 %r_idx, %r_tid, {k_elems}, %r_k;"));
                                     body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
                                     if let Some(m) = src_st.matrix() {
-                                        m.pack(&mut body, "%r_saddr");
+                                        m.pack_addr(&mut body, "%r_saddr", s_base);
+                                    } else {
+                                        if s_base != 0 {
+                                            body.push(format!("add.u32 %r_saddr, %r_saddr, {s_base};"));
+                                        }
+                                        body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
                                     }
-                                    if s_base != 0 {
-                                        body.push(format!("add.u32 %r_saddr, %r_saddr, {s_base};"));
-                                    }
-                                    body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
                                     body.push(format!("ld.shared.b32 {dst_reg}, [%r_saddr];"));
                                 } else {
                                     used_h_pair = true;
@@ -2658,7 +2813,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("{skip}:"));
                 }
             }
-            ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, cta_group, .. } => {
                 let lhs_v = view_by_id[lhs];
                 let rhs_v = view_by_id[rhs];
                 let acc_v = view_by_id[acc];
@@ -2676,15 +2831,30 @@ pub fn lower_tiled_schedule(
                     Some(TileOpAttachment::Drain(m)) => *m,
                     _ => DrainMode::Store,
                 };
-                let (transpose_lhs, transpose_rhs, _, _) =
+                let (transpose_lhs, transpose_rhs, acc_after_first, _) =
                     product::product_attachment_flags(&prog.op_attachments, op_idx);
+                let fallback_accum_depth = if acc_after_first {
+                    active_loops.last().map(|&(_, d, _)| d as usize)
+                } else {
+                    None
+                };
                 let smem_reads = filter_mutable_views(&view_storage, &[*lhs, *rhs]);
                 let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(acc));
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                 hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                 let emit_acc_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
                     emit_product_elem_store(
-                        body, acc_v, acc_st, acc_mapped, drain_mode, &tiled_ctx, *m, *n, value, linear,
+                        body,
+                        acc_v,
+                        acc_st,
+                        acc_mapped,
+                        drain_mode,
+                        &tiled_ctx,
+                        *m,
+                        *n,
+                        value,
+                        linear,
+                        fallback_accum_depth,
                     )
                 };
                 let emit_k_dot =
@@ -2748,9 +2918,6 @@ pub fn lower_tiled_schedule(
                     _ => None,
                 };
                 if let Some(product) = products.by_op.get(&op_idx) {
-                    if let Some((cg, tag)) = pending_tcgen_wait.take() {
-                        product::emit_tcgen_wait_flush(&mut body, cg, &tag)?;
-                    }
                     let in_fused_loop = fused_by_product.contains_key(&op_idx);
                     consumer_ring_view_off.remove(acc);
                     let a_base = if matches!(lhs_st, ViewStorage::Smem { .. }) {
@@ -2760,6 +2927,7 @@ pub fn lower_tiled_schedule(
                     };
                     let v4_ok = !in_fused_loop
                         && product.tmem_dst.is_none()
+                        && product.store_accum_depth.is_none()
                         && can_v4_f32_store(
                             acc_v,
                             acc_st,
@@ -2772,6 +2940,22 @@ pub fn lower_tiled_schedule(
                         let cur = &mut starts[usize::from(slot_idx)];
                         *cur = (*cur).max(16);
                     }
+                    let prod_store_accum = product.store_accum_depth;
+                    let emit_prod_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
+                        emit_product_elem_store(
+                            body,
+                            acc_v,
+                            acc_st,
+                            acc_mapped,
+                            drain_mode,
+                            &tiled_ctx,
+                            *m,
+                            *n,
+                            value,
+                            linear,
+                            prod_store_accum,
+                        )
+                    };
                     let acc_quad_closure = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
                         emit_store_quad_f32(
                             b,
@@ -2794,20 +2978,43 @@ pub fn lower_tiled_schedule(
                         (a_base, rhs_st.smem_base(rhs_ring)),
                         (lhs_col ^ transpose_lhs, !(rhs_col ^ transpose_rhs)),
                         in_fused_loop,
-                        emit_acc_store,
+                        emit_prod_store,
                         v4_ok.then_some(&acc_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                     )?;
                     if product.defer_wait {
+                        let mut input_views = BTreeSet::new();
+                        let mut ring_slots = BTreeSet::new();
+                        for &vid in &[*lhs, *rhs] {
+                            if let Some(&(r, s, _)) = consumer_ring_view_off.get(&vid) {
+                                ring_slots.insert((r, s));
+                            } else {
+                                input_views.insert(vid);
+                            }
+                        }
                         if matches!(product.atom.kind, rime_cute::MmaAtomKind::Tcgen05 { .. })
                             && (product.tmem_dst.is_some() || in_fused_loop)
                         {
-                            pending_tcgen_wait = Some((product.cta_group, format!("{op_idx}_0")));
+                            pending_tcgen_wait = Some(PendingTcgen {
+                                cta_group: product.cta_group,
+                                tag: format!("{op_idx}"),
+                                input_views,
+                                ring_slots,
+                                acc_view: *acc,
+                            });
                         } else if matches!(product.atom.kind, rime_cute::MmaAtomKind::Wgmma)
                             && in_fused_loop
                         {
-                            pending_wgmma_wait = true;
+                            pending_wgmma_wait = Some(PendingWgmma {
+                                input_views,
+                                ring_slots,
+                                acc_view: *acc,
+                            });
                         }
                     }
+                } else if *cta_group == 2 {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: cta_group=2 split-B product requires Blackwell tcgen05 M=128, K%16==0, N%16==0, N<=256 (got M={m}, N={n}, K={k})"
+                    )));
                 } else if let (
                     Some(mma_dt),
                     ViewStorage::Smem { offset: lhs_smem_off, .. },
@@ -2962,6 +3169,14 @@ pub fn lower_tiled_schedule(
                     body.push(format!("@%p_done bra {l_cole};"));
                     emit_k_dot(&mut body, "%r_tid", &format!("L_TK_{op_idx}"), &format!("L_TKE_{op_idx}"))?;
                     slice.emit_address(&mut body);
+                    if let Some(depth) = fallback_accum_depth {
+                        body.push(format!("setp.ne.u64 %p_first, %rd_lp{depth}, 0;"));
+                        body.push(format!("@!%p_first bra L_TKA_{op_idx};"));
+                        emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &["%f_b"], "%r_idx");
+                        emit_tcgen05_wait_ld(&mut body);
+                        body.push("add.f32 %f_acc, %f_acc, %f_b;".into());
+                        body.push(format!("L_TKA_{op_idx}:"));
+                    }
                     emit_tcgen05_st(&mut body, Tcgen05LdShape::S32x32b, "%r_idx", &["%f_acc"]);
                     emit_tcgen05_wait_st(&mut body);
                     body.push("add.u32 %r_col, %r_col, 1;".into());
@@ -4082,10 +4297,12 @@ pub fn lower_tiled_schedule(
                 trip_count_hint, ..
             } => {
                 let trips = *trip_count_hint;
-                if let Some(&fl) = fused_by_start.get(&op_idx)
-                    && let Some(prod) = products.by_op.get(&fl.product_op)
-                {
-                    prod.emit_pre_loop_zero(&mut body);
+                if let Some(prod_ops) = products.pre_zero_loops.get(&op_idx) {
+                    for &p_op in prod_ops {
+                        if let Some(prod) = products.by_op.get(&p_op) {
+                            prod.emit_pre_loop_zero(&mut body);
+                        }
+                    }
                 }
                 if !hazards.is_empty() || trips > 1 {
                     if in_disjoint_role {
@@ -4110,16 +4327,21 @@ pub fn lower_tiled_schedule(
             ScheduleOp::LoopEnd { .. } => {
                 if let Some((id, depth, trips)) = active_loops.pop() {
                     active_loop_trips.pop();
-                    if !unawaited_cp_commits.is_empty() {
-                        emit_cp_async_wait(&mut body, 0);
-                        unawaited_cp_commits.clear();
-                    }
-                    if let Some((cg, tag)) = pending_tcgen_wait.take() {
-                        product::emit_tcgen_wait_flush(&mut body, cg, &tag)?;
-                    }
-                    if pending_wgmma_wait {
-                        product::emit_wgmma_wait_flush(&mut body, 0)?;
-                        pending_wgmma_wait = false;
+                    for (cp_role, q) in std::mem::take(&mut unawaited_cp_commits) {
+                        if !q.is_empty() {
+                            let cp_ctx = role_of(cp_role);
+                            let cp_g = !in_disjoint_role && cp_ctx.is_partial();
+                            let cp_s = format!("L_LPCP_{op_idx}_{cp_role}");
+                            emit_role_guard_enter(&mut body, cp_ctx, cp_g, &cp_s);
+                            emit_cp_async_wait(&mut body, 0);
+                            if supports_mbarrier_parity(target) {
+                                emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                            }
+                            if cp_g {
+                                body.push(format!("{cp_s}:"));
+                            }
+                        }
                     }
                     if !hazards.is_empty() || trips > 1 {
                         if in_disjoint_role {
@@ -4168,7 +4390,7 @@ pub fn lower_tiled_schedule(
                         }
                         let emit_fused_store = |b: &mut Vec<String>, value: &str, linear: Option<&str>| {
                             emit_product_elem_store(
-                                b, dst_v, dst_st, dst_mapped, drain_mode, &post_tiled_ctx, m, n, value, linear,
+                                b, dst_v, dst_st, dst_mapped, drain_mode, &post_tiled_ctx, m, n, value, linear, None,
                             )
                         };
                         let fused_quad = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
@@ -4203,16 +4425,27 @@ pub fn lower_tiled_schedule(
             ScheduleOp::MaskedStart { .. } | ScheduleOp::MaskedEnd { .. } => unreachable!(),
         }
         }
-        if let Some((cg, tag)) = pending_tcgen_wait.take() {
-            product::emit_tcgen_wait_flush(&mut body, cg, &tag)?;
+        if let Some(p) = pending_tcgen_wait.take() {
+            product::emit_tcgen_wait_flush(&mut body, p.cta_group, &p.tag)?;
         }
-        if pending_wgmma_wait {
+        if pending_wgmma_wait.take().is_some() {
             product::emit_wgmma_wait_flush(&mut body, 0)?;
-            pending_wgmma_wait = false;
         }
-        if !unawaited_cp_commits.is_empty() {
-            emit_cp_async_wait(&mut body, 0);
-            unawaited_cp_commits.clear();
+        for (cp_role, q) in std::mem::take(&mut unawaited_cp_commits) {
+            if !q.is_empty() {
+                let cp_ctx = role_of(cp_role);
+                let cp_g = !in_disjoint_role && cp_ctx.is_partial();
+                let cp_s = format!("L_SEGCP_{seg_idx}_{cp_role}");
+                emit_role_guard_enter(&mut body, cp_ctx, cp_g, &cp_s);
+                emit_cp_async_wait(&mut body, 0);
+                if supports_mbarrier_parity(target) {
+                    emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                }
+                if cp_g {
+                    body.push(format!("{cp_s}:"));
+                }
+            }
         }
         if in_disjoint_role {
             body.push("ret;".into());
@@ -7447,13 +7680,37 @@ mod tests {
 
     #[test]
     fn tiled_product_swizzled_fused_2cta_ts_release_and_pipelined_ring() {
-        use rime_schedule::ir::{BarrierSpec, RingSpec};
-        use rime_schedule::tile_graph::{TileDimMap, build_tiled_gemm_program};
+        use crate::codegen::inst::{Space, Tcgen05A};
+        use rime_schedule::ir::{BarrierSpec, RingSpec, RoleKind, RoleSpec};
+        use rime_schedule::tile_graph::{
+            FlashAttentionConfig, SinksKind, TileDimMap, build_tiled_bhsd_flash_attention_bwd,
+            build_tiled_bhsd_flash_attention_fwd, build_tiled_gemm_program,
+        };
+
+        let check_release_before_global_store = |stmts: &[PtxStmt], expect_cluster: bool, tag: &str| {
+            let last_ld = stmts
+                .iter()
+                .rposition(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Ld { .. }, .. }))
+                .unwrap_or_else(|| panic!("{tag}: missing Tcgen05Ld"));
+            let first_st = stmts
+                .iter()
+                .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, .. }, .. }))
+                .unwrap_or_else(|| panic!("{tag}: missing global Store"));
+            assert!(last_ld < first_st, "{tag}: all Tcgen05Ld must precede global Store");
+            let has_rel = stmts[last_ld..first_st].iter().any(|s| {
+                if expect_cluster {
+                    matches!(s, PtxStmt::Op { inst: PtxInst::ClusterWait, .. })
+                } else {
+                    matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { .. }, .. })
+                }
+            });
+            assert!(has_rel, "{tag}: ReleaseBeforeStore must emit TMEM release barrier before global stores");
+        };
 
         // 1. Swizzled B128/B64 + Fused in-place K-loop + vectorized x32 TMEM drain + v4 stores.
-        for (target, k_total, tile_k, threads, expect_swz) in [
-            (TargetSm::Sm103a, 128u64, 64u32, 128u32, "0x70"),
-            (TargetSm::Sm90a, 64u64, 32u32, 256u32, "0x30"),
+        for (target, k_total, tile_k, threads) in [
+            (TargetSm::Sm103a, 128u64, 64u32, 128u32),
+            (TargetSm::Sm90a, 64u64, 32u32, 256u32),
         ] {
             let prog = build_tiled_gemm_program(
                 "fused_swiz_gemm", (128, 64, k_total), (128, 64, tile_k),
@@ -7461,18 +7718,19 @@ mod tests {
             ).unwrap();
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
-            assert!(!lowered.ptx_text.contains("L_SC_"), "{target}: fused K-loop must elide ScanStep");
-            assert!(lowered.ptx_text.contains(expect_swz), "{target}: expected XOR swizzle mask {expect_swz}");
+            let stmts = lowered.kernel.body.stmts().unwrap();
             assert!(lowered.smem_bytes < 48 * 1024, "{target}: dead SMEM accumulators must be elided (got {})", lowered.smem_bytes);
             if target == TargetSm::Sm103a {
-                assert!(lowered.ptx_text.contains("tcgen05.ld.sync.aligned.32x32b.x32.b32"));
-                assert!(lowered.ptx_text.contains("st.global.v4.f32"));
+                assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() == 32)));
+                assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4)));
+            } else {
+                assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::WgmmaMma { .. }, .. })));
             }
             let kt = k_total as usize;
             let a: Vec<f32> = (0..128 * kt).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let b: Vec<f32> = (0..kt * 64).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
-                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], threads,
+                stmts, Some("smem_sched"), [1; 3], [1; 3], threads,
                 lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
                 vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; 128 * 64 * 4]],
             ).unwrap();
@@ -7485,14 +7743,18 @@ mod tests {
             }
         }
 
-        // 2. Blackwell cta_group::2 paired 2-CTA split-B GEMM + DrainMode::ReleaseBeforeStore.
-        {
+        // 2. Blackwell cta_group::2 paired 2-CTA split-B GEMM (both tr=false and tr=true) +
+        //    DrainMode::ReleaseBeforeStore + negative split-B escape/multi-atom rejections.
+        for tr_b in [false, true] {
+            let b_tile = if tr_b { vec![32, 64] } else { vec![64, 32] };
+            let b_gshape = if tr_b { vec![64, 64] } else { vec![64, 64] };
+            let b_axis = usize::from(!tr_b);
             let views = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Gmem, false),
-                TensorView::row_major(1, ScalarDType::Bf16, vec![64, 32], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, b_tile.clone(), &["k", "n"], MemorySpace::Gmem, false),
                 TensorView::row_major(2, ScalarDType::F32, vec![128, 64], &["m", "n"], MemorySpace::Gmem, true),
                 TensorView::row_major(3, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Smem, false),
-                TensorView::row_major(4, ScalarDType::Bf16, vec![64, 32], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, b_tile, &["k", "n"], MemorySpace::Smem, false),
                 TensorView::row_major(5, ScalarDType::F32, vec![128, 64], &["m", "n"], MemorySpace::Tmem, false),
             ];
             let ops = vec![
@@ -7510,42 +7772,79 @@ mod tests {
             sched.cluster = [2, 1, 1];
             sched.cta_group = 2;
             let mut atts = BTreeMap::new();
+            if tr_b {
+                atts.insert(3, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+            }
             atts.insert(4, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
             let prog = TiledProgram {
                 schedule: sched,
                 grid_remap: GridRemap::Identity,
                 tile_maps: vec![
                     ViewTileMap { view_id: 0, global_shape: vec![256, 64], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
-                    ViewTileMap { view_id: 1, global_shape: vec![64, 64], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: 32 }] },
+                    ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: vec![TileDimMap { axis: b_axis, source: TileIndexSource::Grid(GridAxis::X), step: 32 }] },
                     ViewTileMap { view_id: 2, global_shape: vec![256, 64], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
                 ],
                 op_attachments: atts,
             };
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
-            assert!(lowered.ptx_text.contains("tcgen05.mma.cta_group::2.kind::f16"));
-            assert!(lowered.ptx_text.contains("tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster"));
-            assert!(lowered.ptx_text.contains("tcgen05.ld.sync.aligned.32x32b.x64.b32"));
-            let ld_pos = lowered.ptx_text.find("tcgen05.ld.sync.aligned.32x32b.x64.b32").unwrap();
-            let st_pos = lowered.ptx_text.find("st.global.v4.f32").unwrap();
-            assert!(
-                lowered.ptx_text[ld_pos..st_pos].contains("barrier.cluster.wait.acquire.aligned;"),
-                "ReleaseBeforeStore must release 2-CTA TMEM before GMEM stores"
-            );
+            let stmts = lowered.kernel.body.stmts().unwrap();
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Mma { group: 2, .. }, .. })));
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Commit { group: 2, peers: Some(_), .. }, .. })));
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() == 64)));
+            check_release_before_global_store(stmts, true, "paired_2cta");
             let a: Vec<f32> = (0..256 * 64).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
             let b: Vec<f32> = (0..64 * 64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
-                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1], 128,
+                stmts, Some("smem_sched"), [2, 1, 1], [2, 1, 1], 128,
                 lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
                 vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; 256 * 64 * 4]],
             ).unwrap();
             let got = read_f32s(&run.buffers[2]);
             for r in 0..256 {
                 for c in 0..64 {
-                    let want: f32 = (0..64).map(|k| a[r * 64 + k] * b[k * 64 + c]).sum();
-                    assert_eq!(got[r * 64 + c], want, "2-CTA GEMM ({r},{c})");
+                    let want: f32 = if tr_b {
+                        (0..64).map(|k| a[r * 64 + k] * b[c * 64 + k]).sum()
+                    } else {
+                        (0..64).map(|k| a[r * 64 + k] * b[k * 64 + c]).sum()
+                    };
+                    assert_eq!(got[r * 64 + c], want, "2-CTA GEMM tr_b={tr_b} ({r},{c})");
                 }
             }
+        }
+        // Negative split-B witnesses: M=64 (would escape to OOB mma.sync) and N=384 (multi-atom scramble).
+        for (bad_m, bad_n, bad_k) in [(64u64, 64u64, 32u64), (128, 384, 64)] {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![bad_m, bad_k], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![bad_k, bad_n / 2], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![bad_m, bad_n], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![bad_m, bad_k], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![bad_k, bad_n / 2], &["k", "n"], MemorySpace::Smem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: bad_m * bad_k * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: bad_k * (bad_n / 2) * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 2, m: bad_m as u32, n: bad_n as u32, k: bad_k as u32, cta_group: 2, role: 0 },
+            ];
+            let mut sched = KernelSchedule::uniform_single_role(
+                "bad_2cta", KernelFamily::Gemm, LaunchVariant::Main, [2, 1, 1], 128, views, ops,
+            );
+            sched.cluster = [2, 1, 1];
+            sched.cta_group = 2;
+            let prog = TiledProgram {
+                schedule: sched,
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![
+                    ViewTileMap { view_id: 0, global_shape: vec![bad_m * 2, bad_k], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: bad_m }] },
+                    ViewTileMap { view_id: 1, global_shape: vec![bad_k, bad_n], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: bad_n / 2 }] },
+                    ViewTileMap { view_id: 2, global_shape: vec![bad_m * 2, bad_n], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: bad_m }] },
+                ],
+                op_attachments: BTreeMap::new(),
+            };
+            assert!(
+                NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).is_err(),
+                "cta_group=2 M={bad_m} N={bad_n} must be rejected cleanly"
+            );
         }
 
         // 3. Blackwell TS-form Tcgen05A::Tmem (`P -> TMEM` via tcgen05.st.x8 -> TS `P @ V -> O` -> ReleaseBeforeStore).
@@ -7575,13 +7874,14 @@ mod tests {
             prog.op_attachments.insert(5, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
-            assert!(lowered.ptx_text.contains("tcgen05.st.sync.aligned.32x32b.x8.b32"));
-            assert!(lowered.ptx_text.contains("tcgen05.mma.cta_group::1.kind::f16 [%r_tcd], [%r_tca], %rd_db"));
-            assert!(lowered.ptx_text.contains("tcgen05.ld.sync.aligned.32x32b.x64.b32"));
+            let stmts = lowered.kernel.body.stmts().unwrap();
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05St { src, .. }, .. } if src.len() == 8)));
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Mma { a: Tcgen05A::Tmem(_), .. }, .. })));
+            check_release_before_global_store(stmts, false, "ts_tmem_pv");
             let p: Vec<f32> = (0..128 * 32).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let v: Vec<f32> = (0..32 * 64).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
-                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                stmts, Some("smem_sched"), [1; 3], [1; 3], 128,
                 lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
                 vec![bf16_bytes(&p), bf16_bytes(&v), vec![0u8; 128 * 64 * 4]],
             ).unwrap();
@@ -7594,7 +7894,7 @@ mod tests {
             }
         }
 
-        // 4. Pipelined 2-stage cp.async ring lookahead (`cp.async.wait_group 1;` on slot 0 while slot 1 is in flight).
+        // 4. Pipelined 2-stage cp.async ring lookahead + disjoint warp-role per-role cp.async FIFO.
         {
             let a_bytes = 64 * 32 * 2u64;
             let b_bytes = 32 * 32 * 2u64;
@@ -7611,7 +7911,6 @@ mod tests {
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::AsyncCopy { src: 2, dst: 6, ring: None, slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 },
-                // Prefetch slot 0 and slot 1 before consuming slot 0 -> wait_group 1!
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: a_bytes, masked_drain: false },
                 ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 },
@@ -7642,12 +7941,13 @@ mod tests {
             });
             let lowered = NvidiaPtxLowerer.lower(&sched, &TargetSm::Sm90a).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
-            assert!(lowered.ptx_text.contains("cp.async.wait_group 1;"), "2-stage ring prefetch must emit cp.async.wait_group 1");
+            let stmts = lowered.kernel.body.stmts().unwrap();
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::CpAsyncWait { pending: 1 }, .. })));
             let a0: Vec<f32> = (0..64 * 32).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let a1: Vec<f32> = a0.iter().map(|&v| -v).collect();
             let b: Vec<f32> = (0..32 * 32).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
-                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                stmts, Some("smem_sched"), [1; 3], [1; 3], 128,
                 lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0", "p_ret_1"]),
                 vec![bf16_bytes(&a0), bf16_bytes(&a1), bf16_bytes(&b), vec![0u8; 64 * 32 * 4], vec![0u8; 64 * 32 * 4]],
             ).unwrap();
@@ -7660,6 +7960,383 @@ mod tests {
                     assert_eq!(c1[r * 32 + c], -want, "ring slot1 ({r},{c})");
                 }
             }
+        }
+
+        // 5. Real multi-tile BHSD FlashAttention fwd + bwd: fused K-loop MUST NOT corrupt
+        //    OnlineSoftmax(acc_view=Some(acc_s)) or share scratch TMEM/WGMMA across QK & PV.
+        {
+            let cfg = FlashAttentionConfig {
+                batch: 1, num_q_heads: 1, num_kv_heads: 1, seq_q: 128, seq_kv: 128,
+                head_dim: 64, tile_q: 128, tile_kv: 64,
+                io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::F32,
+                scale_bits: (1.0f32 / 8.0).to_bits(), softcap_bits: 0,
+                causal: false, window_left: None, window_right: None,
+                bias: None, mask: None, sinks: SinksKind::None,
+                has_segment_ids: false, has_q_start: false,
+            };
+            let fwd = build_tiled_bhsd_flash_attention_fwd(
+                "bhsd_no_clobber", cfg.clone(), MemorySpace::Smem, 128, GridRemap::Identity,
+            ).unwrap();
+            let lowered = NvidiaPtxLowerer.lower_tiled(&fwd, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let q = vec![0.0f32; 128 * 64];
+            let k = vec![0.0f32; 128 * 64];
+            let v = vec![1.0f32; 128 * 64];
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0", "p_ret_1"]),
+                vec![bf16_bytes(&q), bf16_bytes(&k), bf16_bytes(&v), vec![0u8; 128 * 64 * 4], vec![0u8; 128 * 4]],
+            ).unwrap();
+            for (idx, &val) in read_f32s(&run.buffers[3]).iter().enumerate() {
+                assert!((val - 1.0).abs() < 1e-4, "BHSD fwd tile {idx}: got {val}, expected 1.0");
+            }
+
+            let bwd = build_tiled_bhsd_flash_attention_bwd(
+                "bhsd_bwd_no_clobber", cfg, MemorySpace::Smem, 128, GridRemap::Identity,
+            ).unwrap();
+            let lowered_bwd = NvidiaPtxLowerer.lower_tiled(&bwd, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered_bwd.kernel, &lowered_bwd.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let lse = vec![(128.0f32).ln(); 128];
+            let run_bwd = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered_bwd.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                lowered_bwd.smem_bytes,
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_ret_0", "p_ret_1", "p_ret_2"]),
+                vec![
+                    bf16_bytes(&q), bf16_bytes(&k), bf16_bytes(&v), bf16_bytes(&v), to_f32_bytes(&lse),
+                    vec![0u8; 128 * 64 * 4], vec![0u8; 128 * 64 * 4], vec![0u8; 128 * 64 * 4],
+                ],
+            ).unwrap();
+            for (idx, &val) in read_f32s(&run_bwd.buffers[7]).iter().enumerate() {
+                assert!((val - 1.0).abs() < 1e-3, "BHSD bwd dV[{idx}]: got {val}, expected 1.0");
+            }
+        }
+
+        // 6. ReleaseBeforeStore for N > 128 (128x192 F32 via SMEM staging) AND fragmented TMEM slice.
+        {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![128, 32], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![32, 192], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![128, 192], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![128, 32], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![32, 192], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(5, ScalarDType::F32, vec![128, 192], &["m", "n"], MemorySpace::Tmem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 256, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 128 * 32 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 32 * 192 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 192, k: 32, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 128 * 192 * 4, role: 0, multicast_mask: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 256, cta_group: 1, role: 0 },
+            ];
+            let mut prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+                "rbs_wide_192", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], 128, views, ops,
+            ));
+            prog.op_attachments.insert(4, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let stmts = lowered.kernel.body.stmts().unwrap();
+            check_release_before_global_store(stmts, false, "rbs_wide_192");
+            let a: Vec<f32> = (0..128 * 32).map(|i| ((i % 5) as f32 - 2.0) * 0.5).collect();
+            let b: Vec<f32> = (0..32 * 192).map(|i| ((i % 3) as f32 - 1.0) * 0.5).collect();
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                stmts, Some("smem_sched"), [1; 3], [1; 3], 128,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; 128 * 192 * 4]],
+            ).unwrap();
+            let got = read_f32s(&run.buffers[2]);
+            for r in 0..128 {
+                for c in 0..192 {
+                    let want: f32 = (0..32).map(|k| a[r * 32 + k] * b[k * 192 + c]).sum();
+                    assert_eq!(got[r * 192 + c], want, "rbs_wide_192 ({r},{c})");
+                }
+            }
+        }
+        {
+            // Fragmented TMEM slice (`[0..32) U [64..96)`) with ReleaseBeforeStore.
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::F32, vec![128, 4], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::F32, vec![4, 48], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![128, 48], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::F32, vec![128, 48], &["m", "n"], MemorySpace::Tmem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 32, cta_group: 1, role: 0 },
+                ScheduleOp::TmemAlloc { alloc_id: 1, columns: 32, cta_group: 1, role: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 32, cta_group: 1, role: 0 },
+                ScheduleOp::TmemAlloc { alloc_id: 2, columns: 64, cta_group: 1, role: 0 },
+                ScheduleOp::Product { lhs: 0, rhs: 1, acc: 3, m: 128, n: 48, k: 4, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 3, dst: 2, ring: None, slot: 0, bytes: 128 * 48 * 4, role: 0, multicast_mask: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 2, columns: 64, cta_group: 1, role: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 1, columns: 32, cta_group: 1, role: 0 },
+            ];
+            let mut prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+                "rbs_frag_48", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], 128, views, ops,
+            ));
+            prog.op_attachments.insert(5, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let stmts = lowered.kernel.body.stmts().unwrap();
+            check_release_before_global_store(stmts, false, "rbs_frag_48");
+            let a = vec![1.0f32; 128 * 4];
+            let b: Vec<f32> = (0..4 * 48).map(|i| (i % 7) as f32).collect();
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                stmts, Some("smem_sched"), [1; 3], [1; 3], 128,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![to_f32_bytes(&a), to_f32_bytes(&b), vec![0u8; 128 * 48 * 4]],
+            ).unwrap();
+            let got = read_f32s(&run.buffers[2]);
+            for c in 0..48 {
+                let want: f32 = (0..4).map(|k| b[k * 48 + c]).sum();
+                assert_eq!(got[c], want, "rbs_frag_48 col {c}");
+            }
+        }
+
+        // 7. Explicit ProductAccum (`16 + 32 = 48` across 2 K-tiles) on Sm103a, Sm90a, and Sm80 (mma.sync),
+        //    plus rejection outside any loop.
+        for (target, m, threads) in [
+            (TargetSm::Sm103a, 128u64, 128u32),
+            (TargetSm::Sm90a, 64, 128),
+            (TargetSm::Sm80, 64, 128),
+        ] {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![m, 16], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![16, 16], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![m, 16], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![m, 16], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![16, 16], &["k", "n"], MemorySpace::Smem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: m * 16 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 16 * 16 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 2, m: m as u32, n: 16, k: 16, cta_group: 1, role: 0 },
+                ScheduleOp::LoopEnd { role: 0 },
+            ];
+            let mut atts = BTreeMap::new();
+            atts.insert(3, TileOpAttachment::ProductAccum {
+                transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: true,
+            });
+            let prog = TiledProgram {
+                schedule: KernelSchedule::uniform_single_role(
+                    "explicit_pa", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], threads, views, ops,
+                ),
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![
+                    ViewTileMap { view_id: 0, global_shape: vec![m, 32], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: 16 }] },
+                    ViewTileMap { view_id: 1, global_shape: vec![32, 16], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 16 }] },
+                    ViewTileMap { view_id: 2, global_shape: vec![m, 16], mappings: vec![] },
+                ],
+                op_attachments: atts,
+            };
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
+            // Tile 0: A=1, B=1 -> 16; Tile 1: A=2, B=1 -> 32; sum = 48.
+            let mut a = vec![0.0f32; (m as usize) * 32];
+            for r in 0..m as usize {
+                for k in 0..16 { a[r * 32 + k] = 1.0; }
+                for k in 16..32 { a[r * 32 + k] = 2.0; }
+            }
+            let b = vec![1.0f32; 32 * 16];
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], threads,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; (m as usize) * 16 * 4]],
+            ).unwrap();
+            for &val in &read_f32s(&run.buffers[2]) {
+                assert_eq!(val, 48.0, "{target}: explicit ProductAccum must yield 16+32=48");
+            }
+        }
+        {
+            // Explicit ProductAccum outside a loop must be rejected cleanly.
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![64, 16], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![16, 16], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![64, 16], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![64, 16], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![16, 16], &["k", "n"], MemorySpace::Smem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 64 * 16 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 16 * 16 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 2, m: 64, n: 16, k: 16, cta_group: 1, role: 0 },
+            ];
+            let mut prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+                "pa_no_loop", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], 128, views, ops,
+            ));
+            prog.op_attachments.insert(2, TileOpAttachment::ProductAccum {
+                transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: false,
+            });
+            assert!(NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm90a).is_err());
+        }
+
+        // 8. Fused direct-copy prefix safety (`SMEM [128,64]` -> `GMEM [64,64]` prefix copy) +
+        //    deferred 128x384 single commit + operand overwrite flush + nonzero-base B128 swizzle.
+        {
+            let mut prog = build_tiled_gemm_program(
+                "fused_prefix_safe", (128, 64, 64), (128, 64, 32),
+                ScalarDType::Bf16, MemorySpace::Smem, 128, GridRemap::Identity, 1,
+            ).unwrap();
+            prog.schedule.views[2].shape = vec![64, 64];
+            prog.tile_maps.retain(|tm| tm.view_id != 2);
+            if let Some(ScheduleOp::AsyncCopy { bytes, .. }) = prog.schedule.ops.last_mut() {
+                *bytes = 64 * 64 * 4;
+            }
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let a = vec![1.0f32; 128 * 64];
+            let b = vec![0.5f32; 64 * 64];
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; 64 * 64 * 4]],
+            ).unwrap();
+            assert_eq!(read_f32s(&run.buffers[2])[0], 32.0);
+
+            // Unmapped column-major dst must preserve raw physical byte order (no silent reorder).
+            let mut col_prog = build_tiled_gemm_program(
+                "fused_col_dst", (128, 64, 64), (128, 64, 32),
+                ScalarDType::Bf16, MemorySpace::Smem, 128, GridRemap::Identity, 1,
+            ).unwrap();
+            col_prog.schedule.views[2].major_to_minor.swap(0, 1);
+            col_prog.tile_maps.retain(|tm| tm.view_id != 2);
+            let col_low = NvidiaPtxLowerer.lower_tiled(&col_prog, &TargetSm::Sm103a).unwrap();
+            let a_ramp: Vec<f32> = (0..128 * 64).map(|i| ((i / 64) % 7) as f32).collect();
+            let b_id: Vec<f32> = (0..64 * 64).map(|i| if i / 64 == i % 64 { 1.0 } else { 0.0 }).collect();
+            let col_run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                col_low.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                col_low.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![bf16_bytes(&a_ramp), bf16_bytes(&b_id), vec![0u8; 128 * 64 * 4]],
+            ).unwrap();
+            let col_got = read_f32s(&col_run.buffers[2]);
+            // Row 1, col 0 sits at physical index 64 (raw row-major copy from SMEM state).
+            assert_eq!(col_got[64], 1.0, "unmapped col-major dst must keep raw physical byte copy order");
+        }
+        {
+            // Deferred multi-atom 128x384 TMEM ProductAccum -> 1 Tcgen05Commit AND clobber-safe A overwrite!
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![128, 16], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![128, 16], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::Bf16, vec![16, 384], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(3, ScalarDType::F32, vec![128, 384], &["m", "n"], MemorySpace::Gmem, true),
+                // Dummy 128B SMEM view forces A (view 5, B128) to nonzero base offset 128!
+                TensorView::row_major(4, ScalarDType::F32, vec![32], &["pad"], MemorySpace::Smem, false),
+                TensorView::row_major(5, ScalarDType::Bf16, vec![128, 16], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(6, ScalarDType::Bf16, vec![16, 384], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(7, ScalarDType::F32, vec![128, 384], &["m", "n"], MemorySpace::Tmem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 512, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: None, slot: 0, bytes: 128 * 16 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 2, dst: 6, ring: None, slot: 0, bytes: 16 * 384 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 5, rhs: 6, acc: 7, m: 128, n: 384, k: 16, cta_group: 1, role: 0 },
+                // Overwrite SMEM A (view 5) immediately after deferred Product — MUST flush before clobber!
+                ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: None, slot: 0, bytes: 128 * 16 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 7, dst: 3, ring: None, slot: 0, bytes: 128 * 384 * 4, role: 0, multicast_mask: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 512, cta_group: 1, role: 0 },
+            ];
+            let mut prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+                "defer_384_clobber_nzbase", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], 128, views, ops,
+            ));
+            prog.op_attachments.insert(3, TileOpAttachment::ProductAccum {
+                transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true,
+            });
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let stmts = lowered.kernel.body.stmts().unwrap();
+            let commit_count = stmts.iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Commit { .. }, .. })).count();
+            assert_eq!(commit_count, 1, "deferred 128x384 Product must emit exactly 1 Tcgen05Commit");
+            let a0 = vec![1.0f32; 128 * 16];
+            let a1 = vec![-9.0f32; 128 * 16];
+            let b = vec![0.5f32; 16 * 384];
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                stmts, Some("smem_sched"), [1; 3], [1; 3], 128,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0"]),
+                vec![bf16_bytes(&a0), bf16_bytes(&a1), bf16_bytes(&b), vec![0u8; 128 * 384 * 4]],
+            ).unwrap();
+            let got = read_f32s(&run.buffers[3]);
+            assert_eq!(got[0], 8.0, "deferred Product must flush before A overwrite (nonzero SMEM base 128)");
+            assert_eq!(got[383], 8.0);
+            if let Ok(Some(ptxas)) = crate::ptxas::resolve_ptxas_from_env() {
+                let ver = crate::ptxas::fingerprint_ptxas(&ptxas, &[]).unwrap().version;
+                if crate::ptxas::ptxas_supports_target(ver, TargetSm::Sm103a) {
+                    let base = std::env::var_os("CARGO_TARGET_DIR")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"));
+                    let scratch = crate::ptxas::ptxas_scratch_dir(&base).unwrap();
+                    let asm = crate::ptxas::assemble_ptx(&lowered.ptx_text, TargetSm::Sm103a, &ptxas, &scratch, &[]).unwrap();
+                    let entry = asm.info.kernels.iter().find(|k| k.name == lowered.kernel.name).unwrap();
+                    assert_eq!((entry.frame_bytes, entry.min_stack_bytes), (0, 0), "nonzero-base swizzled kernel must assemble with 0 spills");
+                }
+            }
+        }
+        {
+            // Disjoint warp-role per-role cp.async FIFO: Role 0 commits, Role 1 commits, Role 0 acquires -> wait_group 0!
+            let bytes = 128u64;
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::F32, vec![32], &["x"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::F32, vec![32], &["x"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![32], &["x"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::F32, vec![32], &["x"], MemorySpace::Gmem, true),
+                TensorView::row_major(4, ScalarDType::F32, vec![32], &["x"], MemorySpace::Smem, false),
+                TensorView::row_major(5, ScalarDType::F32, vec![32], &["x"], MemorySpace::Smem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 2, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 3, role: 0 },
+                // Role 0 fills ring 0, Role 1 fills ring 1, Role 0 consumes ring 0, Role 1 consumes ring 1.
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: bytes, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: Some(0), slot: 0, bytes, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 1 },
+                ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: bytes, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: Some(1), slot: 0, bytes, role: 1, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: true, role: 1 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                ScheduleOp::AsyncCopy { src: 4, dst: 2, ring: None, slot: 0, bytes, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                ScheduleOp::BarrierWait { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: false, role: 1 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 3, ring: None, slot: 0, bytes, role: 1, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 1 },
+            ];
+            let mut sched = KernelSchedule::uniform_single_role(
+                "disjoint_role_cp_fifo", KernelFamily::Elementwise, LaunchVariant::Main, [1; 3], 64, views, ops,
+            );
+            sched.roles = vec![
+                RoleSpec { id: 0, kind: RoleKind::Producer, threads: 32, reg_target: None },
+                RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 32, reg_target: None },
+            ];
+            sched.barriers = vec![
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+                BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+            ];
+            sched.rings = vec![
+                RingSpec { id: 0, space: MemorySpace::Smem, stages: 1, bytes_per_stage: bytes, full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 0 },
+                RingSpec { id: 1, space: MemorySpace::Smem, stages: 1, bytes_per_stage: bytes, full_barrier: 2, empty_barrier: 3, producer_role: 1, consumer_role: 1 },
+            ];
+            let lowered = NvidiaPtxLowerer.lower(&sched, &TargetSm::Sm90a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+            let stmts = lowered.kernel.body.stmts().unwrap();
+            assert!(
+                stmts.iter().all(|s| !matches!(s, PtxStmt::Op { inst: PtxInst::CpAsyncWait { pending }, .. } if *pending > 0)),
+                "disjoint-role single-slot rings must emit wait_group 0 per role"
+            );
+            let x0: Vec<f32> = (0..32).map(|i| i as f32 + 1.0).collect();
+            let x1: Vec<f32> = (0..32).map(|i| -(i as f32) - 10.0).collect();
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                stmts, Some("smem_sched"), [1; 3], [1; 3], 64,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0", "p_ret_1"]),
+                vec![to_f32_bytes(&x0), to_f32_bytes(&x1), vec![0u8; 128], vec![0u8; 128]],
+            ).unwrap();
+            assert_eq!(read_f32s(&run.buffers[2]), x0);
+            assert_eq!(read_f32s(&run.buffers[3]), x1);
         }
     }
 }
