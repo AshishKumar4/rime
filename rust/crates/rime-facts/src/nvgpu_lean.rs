@@ -485,15 +485,6 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let smsps = obj.get("smsps").and_then(JsonVal::as_f64).map(|v| v as i64);
     let clock_mhz = obj.get("clockMHz").and_then(JsonVal::as_f64);
 
-    let mut target_isa: Option<String> = None;
-    let mut max_ctas_per_sm: Option<i64> = None;
-    let mut max_threads_per_sm: Option<i64> = None;
-    let mut max_warps_per_sm: Option<i64> = None;
-    let mut regs_per_sm: Option<i64> = None;
-    let mut smem_per_sm: Option<i64> = None;
-    let mut smem_per_cta_max: Option<i64> = None;
-    let mut smem_reserved_per_cta: Option<i64> = None;
-    let mut l1_bytes_per_cycle: Option<i64> = None;
     let as_u32 = |n: Option<f64>| {
         n.filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
             .map(|v| v as u32)
@@ -502,10 +493,6 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         n.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64)
     };
 
-    let mut l2_bytes: Option<i64> = None;
-    let mut l2_partitions: Option<i64> = None;
-    let mut l2_slices: Option<i64> = None;
-    let mut l2_slice_bytes_per_cycle: Option<i64> = None;
     let mut l2_resource: Option<(u64, u64, u64)> = None;
     if let Some(res_arr) = obj.get("resources").and_then(JsonVal::as_arr) {
         for item in res_arr {
@@ -526,36 +513,10 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
             }
         }
     }
-    let mut dram_bytes_per_sec: Option<f64> = None;
-    let mut dram_stream_bytes_per_sec: Option<f64> = None;
-    let mut xbar_bytes_per_cycle: Option<i64> = None;
-    let mut gpc_link_bytes_per_cycle: Option<i64> = None;
-    let mut l2_near_hit_latency: Option<u32> = None;
-    let mut l2_far_hit_latency: Option<u32> = None;
-    let mut dram_latency: Option<u32> = None;
-    let mut smem_latency: Option<u32> = None;
-    let mut tensor_fma_per_cycle_16: Option<i64> = None;
-    let mut tensor_fma_per_cycle_tf32: Option<i64> = None;
-    let mut tensor_fma_per_cycle_8: Option<i64> = None;
-    let mut tensor_fma_per_cycle_4: Option<i64> = None;
-    let mut tensor_fma_per_cycle_4_k96: Option<i64> = None;
-    let mut tensor_fma_per_cycle_f64: Option<i64> = None;
-    let mut tensor_tcgen05_min_cycles: Option<u32> = None;
-    let mut tma_issue_bytes_per_sec: Option<f64> = None;
-    let mut max_cluster_ctas: Option<i64> = None;
     let mut pipes: BTreeMap<String, PipeSpec> = BTreeMap::new();
-    let mut sync_mbarrier_latency: Option<u32> = None;
-    let mut sync_cluster_mbarrier_latency: Option<u32> = None;
-    let mut sync_named_barrier_latency: Option<u32> = None;
-    let mut sync_fence_acq_rel_sys: Option<u32> = None;
-    let mut sync_atom_acq_rel_gpu: Option<u32> = None;
-    let mut sync_atom_relaxed_gpu: Option<u32> = None;
-    let mut sync_ld_acquire_gpu: Option<u32> = None;
-    let mut sync_red_release_gpu: Option<u32> = None;
-    let mut sync_flag_hop_ps: Option<u64> = None;
-    let mut launch_empty_graph_ps: Option<u64> = None;
-    let mut launch_kernel_gap_ps: Option<u64> = None;
-    let mut launch_kernel_gap_pdl_ps: Option<u64> = None;
+    // Each row's number, by its name: a later row of a name stands for it.
+    let mut numbers: BTreeMap<String, Option<f64>> = BTreeMap::new();
+    let mut target_isa: Option<String> = None;
 
     let mut rows = Vec::new();
     if let Some(arr) = obj.get("facts").and_then(JsonVal::as_arr) {
@@ -608,47 +569,6 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                         target_isa = Some(v.trim().to_string());
                     }
                 }
-                "maxCtasPerSM" => max_ctas_per_sm = number.map(|v| v as i64),
-                "maxThreadsPerSM" => max_threads_per_sm = number.map(|v| v as i64),
-                "maxWarpsPerSM" => max_warps_per_sm = number.map(|v| v as i64),
-                "regsPerSM" => regs_per_sm = number.map(|v| v as i64),
-                "smemPerSM" => smem_per_sm = number.map(|v| v as i64),
-                "smemPerCtaMax" => smem_per_cta_max = number.map(|v| v as i64),
-                "smemReservedPerCta" => smem_reserved_per_cta = number.map(|v| v as i64),
-                "mem.l1BytesPerCycle" => l1_bytes_per_cycle = number.map(|v| v as i64),
-                "mem.l2Bytes" => l2_bytes = number.map(|v| v as i64),
-                "mem.l2Partitions" => l2_partitions = number.map(|v| v as i64),
-                "mem.l2Slices" => l2_slices = number.map(|v| v as i64),
-                "mem.l2SliceBytesPerCycle" => l2_slice_bytes_per_cycle = number.map(|v| v as i64),
-                "mem.dramBytesPerSec" => dram_bytes_per_sec = number,
-                "mem.dramStreamBytesPerSec" => dram_stream_bytes_per_sec = number,
-                "mem.xbarBytesPerCycle" => xbar_bytes_per_cycle = number.map(|v| v as i64),
-                "mem.gpcLinkBytesPerCycle" => gpc_link_bytes_per_cycle = number.map(|v| v as i64),
-                "mem.l2NearHitLatency" => l2_near_hit_latency = as_u32(number),
-                "mem.l2FarHitLatency" => l2_far_hit_latency = as_u32(number),
-                "mem.dramLatency" => dram_latency = as_u32(number),
-                "mem.smemLatency" => smem_latency = as_u32(number),
-                "tensor.fmaPerCycle16" => tensor_fma_per_cycle_16 = number.map(|v| v as i64),
-                "tensor.fmaPerCycleTF32" => tensor_fma_per_cycle_tf32 = number.map(|v| v as i64),
-                "tensor.fmaPerCycle8" => tensor_fma_per_cycle_8 = number.map(|v| v as i64),
-                "tensor.fmaPerCycle4" => tensor_fma_per_cycle_4 = number.map(|v| v as i64),
-                "tensor.fmaPerCycle4K96" => tensor_fma_per_cycle_4_k96 = number.map(|v| v as i64),
-                "tensor.fmaPerCycleF64" => tensor_fma_per_cycle_f64 = number.map(|v| v as i64),
-                "tensor.tcgen05MinCycles" => tensor_tcgen05_min_cycles = as_u32(number),
-                "tma.issueBytesPerSec" => tma_issue_bytes_per_sec = number,
-                "maxClusterCtas" => max_cluster_ctas = number.map(|v| v as i64),
-                "sync.mbarrierLatency" => sync_mbarrier_latency = as_u32(number),
-                "sync.clusterMbarrierLatency" => sync_cluster_mbarrier_latency = as_u32(number),
-                "sync.namedBarrierLatency" => sync_named_barrier_latency = as_u32(number),
-                "sync.fenceAcqRelSys" => sync_fence_acq_rel_sys = as_u32(number),
-                "sync.atomAcqRelGpu" => sync_atom_acq_rel_gpu = as_u32(number),
-                "sync.atomRelaxedGpu" => sync_atom_relaxed_gpu = as_u32(number),
-                "sync.ldAcquireGpu" => sync_ld_acquire_gpu = as_u32(number),
-                "sync.redReleaseGpu" => sync_red_release_gpu = as_u32(number),
-                "sync.flagHopPs" => sync_flag_hop_ps = as_u64(number),
-                "launch.emptyGraphPs" => launch_empty_graph_ps = as_u64(number),
-                "launch.kernelGapPs" => launch_kernel_gap_ps = as_u64(number),
-                "launch.kernelGapPdlPs" => launch_kernel_gap_pdl_ps = as_u64(number),
                 _ => {
                     if let Some(ref v) = value
                         && let Some(spec) = parse_pipe_spec(v)
@@ -657,6 +577,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                     }
                 }
             }
+            numbers.insert(name.clone(), number);
 
             rows.push(NvgpuFactRow {
                 name,
@@ -671,55 +592,59 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
             });
         }
     }
+    let number = |name: &str| numbers.get(name).copied().flatten();
+    let int = |name: &str| number(name).map(|v| v as i64);
+    let cycles = |name: &str| as_u32(number(name));
+    let picoseconds = |name: &str| as_u64(number(name));
     Ok(NvgpuLeanFacts {
         part,
         target_isa,
         sms,
         smsps,
         clock_mhz,
-        max_ctas_per_sm,
-        max_threads_per_sm,
-        max_warps_per_sm,
-        regs_per_sm,
-        smem_per_sm,
-        smem_per_cta_max,
-        smem_reserved_per_cta,
-        l1_bytes_per_cycle,
-        l2_bytes,
-        l2_partitions,
-        l2_slices,
-        l2_slice_bytes_per_cycle,
+        max_ctas_per_sm: int("maxCtasPerSM"),
+        max_threads_per_sm: int("maxThreadsPerSM"),
+        max_warps_per_sm: int("maxWarpsPerSM"),
+        regs_per_sm: int("regsPerSM"),
+        smem_per_sm: int("smemPerSM"),
+        smem_per_cta_max: int("smemPerCtaMax"),
+        smem_reserved_per_cta: int("smemReservedPerCta"),
+        l1_bytes_per_cycle: int("mem.l1BytesPerCycle"),
+        l2_bytes: int("mem.l2Bytes"),
+        l2_partitions: int("mem.l2Partitions"),
+        l2_slices: int("mem.l2Slices"),
+        l2_slice_bytes_per_cycle: int("mem.l2SliceBytesPerCycle"),
         l2_resource,
-        dram_bytes_per_sec,
-        dram_stream_bytes_per_sec,
-        xbar_bytes_per_cycle,
-        gpc_link_bytes_per_cycle,
-        l2_near_hit_latency,
-        l2_far_hit_latency,
-        dram_latency,
-        smem_latency,
-        tensor_fma_per_cycle_16,
-        tensor_fma_per_cycle_tf32,
-        tensor_fma_per_cycle_8,
-        tensor_fma_per_cycle_4,
-        tensor_fma_per_cycle_4_k96,
-        tensor_fma_per_cycle_f64,
-        tensor_tcgen05_min_cycles,
-        tma_issue_bytes_per_sec,
-        max_cluster_ctas,
+        dram_bytes_per_sec: number("mem.dramBytesPerSec"),
+        dram_stream_bytes_per_sec: number("mem.dramStreamBytesPerSec"),
+        xbar_bytes_per_cycle: int("mem.xbarBytesPerCycle"),
+        gpc_link_bytes_per_cycle: int("mem.gpcLinkBytesPerCycle"),
+        l2_near_hit_latency: cycles("mem.l2NearHitLatency"),
+        l2_far_hit_latency: cycles("mem.l2FarHitLatency"),
+        dram_latency: cycles("mem.dramLatency"),
+        smem_latency: cycles("mem.smemLatency"),
+        tensor_fma_per_cycle_16: int("tensor.fmaPerCycle16"),
+        tensor_fma_per_cycle_tf32: int("tensor.fmaPerCycleTF32"),
+        tensor_fma_per_cycle_8: int("tensor.fmaPerCycle8"),
+        tensor_fma_per_cycle_4: int("tensor.fmaPerCycle4"),
+        tensor_fma_per_cycle_4_k96: int("tensor.fmaPerCycle4K96"),
+        tensor_fma_per_cycle_f64: int("tensor.fmaPerCycleF64"),
+        tensor_tcgen05_min_cycles: cycles("tensor.tcgen05MinCycles"),
+        tma_issue_bytes_per_sec: number("tma.issueBytesPerSec"),
+        max_cluster_ctas: int("maxClusterCtas"),
         pipes,
-        sync_mbarrier_latency,
-        sync_cluster_mbarrier_latency,
-        sync_named_barrier_latency,
-        sync_fence_acq_rel_sys,
-        sync_atom_acq_rel_gpu,
-        sync_atom_relaxed_gpu,
-        sync_ld_acquire_gpu,
-        sync_red_release_gpu,
-        sync_flag_hop_ps,
-        launch_empty_graph_ps,
-        launch_kernel_gap_ps,
-        launch_kernel_gap_pdl_ps,
+        sync_mbarrier_latency: cycles("sync.mbarrierLatency"),
+        sync_cluster_mbarrier_latency: cycles("sync.clusterMbarrierLatency"),
+        sync_named_barrier_latency: cycles("sync.namedBarrierLatency"),
+        sync_fence_acq_rel_sys: cycles("sync.fenceAcqRelSys"),
+        sync_atom_acq_rel_gpu: cycles("sync.atomAcqRelGpu"),
+        sync_atom_relaxed_gpu: cycles("sync.atomRelaxedGpu"),
+        sync_ld_acquire_gpu: cycles("sync.ldAcquireGpu"),
+        sync_red_release_gpu: cycles("sync.redReleaseGpu"),
+        sync_flag_hop_ps: picoseconds("sync.flagHopPs"),
+        launch_empty_graph_ps: picoseconds("launch.emptyGraphPs"),
+        launch_kernel_gap_ps: picoseconds("launch.kernelGapPs"),
+        launch_kernel_gap_pdl_ps: picoseconds("launch.kernelGapPdlPs"),
         rows,
     })
 }

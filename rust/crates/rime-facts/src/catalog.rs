@@ -231,105 +231,102 @@ pub struct Clocked {
     pub tmem_load: Option<(f64, f64)>,
 }
 
-/// Exact leaf `TargetSpec` dependency (or source-only catalog observation) that a
-/// [`FactProvenance`] row attests to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ProvenanceDep {
+/// Declares [`ProvenanceDep`] once: each dependency without a key and its name, which `as_str` gives and
+/// `parse_exact` reads, beside the three keyed by a device (and dtype).
+macro_rules! provenance_deps {
+    ($($(#[$meta:meta])* $variant:ident = $name:literal),* $(,)?) => {
+        /// Exact leaf `TargetSpec` dependency (or source-only catalog observation) that a
+        /// [`FactProvenance`] row attests to.
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        pub enum ProvenanceDep {
+            $($(#[$meta])* $variant,)*
+            DensePeaksDevice(String),
+            DensePeaksEntry(String, String),
+            HostLinkEntry(String),
+        }
+
+        impl ProvenanceDep {
+            pub fn as_str(&self) -> Cow<'static, str> {
+                match self {
+                    $(Self::$variant => Cow::Borrowed($name),)*
+                    Self::DensePeaksDevice(dev) => Cow::Owned(format!("dense_peaks_device:{dev}")),
+                    Self::DensePeaksEntry(dev, dtype) => {
+                        Cow::Owned(format!("dense_peaks_entry:{}:{dev}:{dtype}", dev.len()))
+                    }
+                    Self::HostLinkEntry(dev) => Cow::Owned(format!("host_links_entry:{dev}")),
+                }
+            }
+
+            /// The dependency without a key that `name` names.
+            fn keyless(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+provenance_deps! {
     /// Source-only catalog observation not projected into a mutable `TargetSpec` leaf;
     /// invalidated only when `generation` or `device_kind` changes.
-    CatalogSource,
-    ClockHz,
-    MemoryBandwidth,
-    Memory,
-    Multiprocessors,
-    SharedLimit,
-    L2Bytes,
-    L2Partitions,
-    DensePeaks,
-    DensePeaksDevice(String),
-    DensePeaksEntry(String, String),
-    VmemRate,
-    HostLinks,
-    HostLinkEntry(String),
-    CompileTopology,
-    Aliases,
-    Int8TritonGemm,
-    TritonGemmFusions,
-    DotMerger,
-    MeasuredAll,
-    MeasuredFixed,
-    MeasuredBytesPerSecond,
-    MeasuredLaunch,
-    MeasuredHandoff,
-    MeasuredLoadedClock,
-    MeasuredL2BytesPerSecond,
-    MeasuredCopy,
-    MeasuredSummedWalks,
-    ClockedAll,
-    ClockedStep,
-    ClockedKernelStep,
-    ClockedProduct,
-    ClockedBarrier,
-    ClockedCopy,
-    ClockedMma,
-    ClockedFence,
-    ClockedStore,
-    ClockedStoreReduce,
-    ClockedGather,
+    CatalogSource = "catalog_source",
+    ClockHz = "clock_hz",
+    MemoryBandwidth = "memory_bandwidth",
+    Memory = "memory",
+    Multiprocessors = "multiprocessors",
+    SharedLimit = "shared_limit",
+    L2Bytes = "l2_bytes",
+    L2Partitions = "l2_partitions",
+    DensePeaks = "dense_peaks",
+    VmemRate = "vmem_rate",
+    HostLinks = "host_links",
+    CompileTopology = "compile_topology",
+    Aliases = "aliases",
+    Int8TritonGemm = "int8_triton_gemm",
+    TritonGemmFusions = "triton_gemm_fusions",
+    DotMerger = "dot_merger",
+    MeasuredAll = "measured",
+    MeasuredFixed = "measured.fixed",
+    MeasuredBytesPerSecond = "measured.bytes_per_second",
+    MeasuredLaunch = "measured.launch",
+    MeasuredHandoff = "measured.handoff",
+    MeasuredLoadedClock = "measured.loaded_clock",
+    MeasuredL2BytesPerSecond = "measured.l2_bytes_per_second",
+    MeasuredCopy = "measured.copy",
+    MeasuredSummedWalks = "measured.summed_walks",
+    ClockedAll = "clocked",
+    ClockedStep = "clocked.step",
+    ClockedKernelStep = "clocked.kernel_step",
+    ClockedProduct = "clocked.product",
+    ClockedBarrier = "clocked.barrier",
+    ClockedCopy = "clocked.copy",
+    ClockedMma = "clocked.mma",
+    ClockedFence = "clocked.fence",
+    ClockedStore = "clocked.store",
+    ClockedStoreReduce = "clocked.store_reduce",
+    ClockedGather = "clocked.gather",
     /// Clock-scaled gather latency (depends on both `clocks().gather` and `spec.clock_hz`).
-    ClockedGatherScaledByClock,
-    ClockedTmemLoad,
+    ClockedGatherScaledByClock = "clocked.gather_scaled_by_clock",
+    ClockedTmemLoad = "clocked.tmem_load",
+}
+
+/// The `TargetSpec` leaf each of nvgpu-lean's pinned rows projects into, by the row's name.
+const PINNED_LEAVES: [(&str, ProvenanceDep); 6] = [
+    ("clockMHz", ProvenanceDep::ClockHz),
+    ("mem.dramBytesPerSec", ProvenanceDep::MemoryBandwidth),
+    ("sms", ProvenanceDep::Multiprocessors),
+    ("smemPerCtaMax", ProvenanceDep::SharedLimit),
+    ("mem.l2Bytes", ProvenanceDep::L2Bytes),
+    ("mem.l2Partitions", ProvenanceDep::L2Partitions),
+];
+
+fn pinned_leaf(row: &str) -> Option<ProvenanceDep> {
+    PINNED_LEAVES.iter().find(|(name, _)| *name == row).map(|(_, dep)| dep.clone())
 }
 
 impl ProvenanceDep {
-    pub fn as_str(&self) -> Cow<'static, str> {
-        match self {
-            Self::CatalogSource => Cow::Borrowed("catalog_source"),
-            Self::ClockHz => Cow::Borrowed("clock_hz"),
-            Self::MemoryBandwidth => Cow::Borrowed("memory_bandwidth"),
-            Self::Memory => Cow::Borrowed("memory"),
-            Self::Multiprocessors => Cow::Borrowed("multiprocessors"),
-            Self::SharedLimit => Cow::Borrowed("shared_limit"),
-            Self::L2Bytes => Cow::Borrowed("l2_bytes"),
-            Self::L2Partitions => Cow::Borrowed("l2_partitions"),
-            Self::DensePeaks => Cow::Borrowed("dense_peaks"),
-            Self::DensePeaksDevice(dev) => Cow::Owned(format!("dense_peaks_device:{dev}")),
-            Self::DensePeaksEntry(dev, dtype) => {
-                Cow::Owned(format!("dense_peaks_entry:{}:{dev}:{dtype}", dev.len()))
-            }
-            Self::VmemRate => Cow::Borrowed("vmem_rate"),
-            Self::HostLinks => Cow::Borrowed("host_links"),
-            Self::HostLinkEntry(dev) => Cow::Owned(format!("host_links_entry:{dev}")),
-            Self::CompileTopology => Cow::Borrowed("compile_topology"),
-            Self::Aliases => Cow::Borrowed("aliases"),
-            Self::Int8TritonGemm => Cow::Borrowed("int8_triton_gemm"),
-            Self::TritonGemmFusions => Cow::Borrowed("triton_gemm_fusions"),
-            Self::DotMerger => Cow::Borrowed("dot_merger"),
-            Self::MeasuredAll => Cow::Borrowed("measured"),
-            Self::MeasuredFixed => Cow::Borrowed("measured.fixed"),
-            Self::MeasuredBytesPerSecond => Cow::Borrowed("measured.bytes_per_second"),
-            Self::MeasuredLaunch => Cow::Borrowed("measured.launch"),
-            Self::MeasuredHandoff => Cow::Borrowed("measured.handoff"),
-            Self::MeasuredLoadedClock => Cow::Borrowed("measured.loaded_clock"),
-            Self::MeasuredL2BytesPerSecond => Cow::Borrowed("measured.l2_bytes_per_second"),
-            Self::MeasuredCopy => Cow::Borrowed("measured.copy"),
-            Self::MeasuredSummedWalks => Cow::Borrowed("measured.summed_walks"),
-            Self::ClockedAll => Cow::Borrowed("clocked"),
-            Self::ClockedStep => Cow::Borrowed("clocked.step"),
-            Self::ClockedKernelStep => Cow::Borrowed("clocked.kernel_step"),
-            Self::ClockedProduct => Cow::Borrowed("clocked.product"),
-            Self::ClockedBarrier => Cow::Borrowed("clocked.barrier"),
-            Self::ClockedCopy => Cow::Borrowed("clocked.copy"),
-            Self::ClockedMma => Cow::Borrowed("clocked.mma"),
-            Self::ClockedFence => Cow::Borrowed("clocked.fence"),
-            Self::ClockedStore => Cow::Borrowed("clocked.store"),
-            Self::ClockedStoreReduce => Cow::Borrowed("clocked.store_reduce"),
-            Self::ClockedGather => Cow::Borrowed("clocked.gather"),
-            Self::ClockedGatherScaledByClock => Cow::Borrowed("clocked.gather_scaled_by_clock"),
-            Self::ClockedTmemLoad => Cow::Borrowed("clocked.tmem_load"),
-        }
-    }
-
     fn parse_encoded_map_dep(raw: &str) -> Result<Option<Self>, FactsError> {
         if let Some(key) = raw.strip_prefix("host_links_entry:") {
             if key.is_empty() {
@@ -386,49 +383,8 @@ impl ProvenanceDep {
         if let Some(mapped) = Self::parse_encoded_map_dep(raw)? {
             return Ok(mapped);
         }
-        match raw {
-            "catalog_source" => Ok(Self::CatalogSource),
-            "clock_hz" => Ok(Self::ClockHz),
-            "memory_bandwidth" => Ok(Self::MemoryBandwidth),
-            "memory" => Ok(Self::Memory),
-            "multiprocessors" => Ok(Self::Multiprocessors),
-            "shared_limit" => Ok(Self::SharedLimit),
-            "l2_bytes" => Ok(Self::L2Bytes),
-            "l2_partitions" => Ok(Self::L2Partitions),
-            "dense_peaks" => Ok(Self::DensePeaks),
-            "vmem_rate" => Ok(Self::VmemRate),
-            "host_links" => Ok(Self::HostLinks),
-            "compile_topology" => Ok(Self::CompileTopology),
-            "aliases" => Ok(Self::Aliases),
-            "int8_triton_gemm" => Ok(Self::Int8TritonGemm),
-            "triton_gemm_fusions" => Ok(Self::TritonGemmFusions),
-            "dot_merger" => Ok(Self::DotMerger),
-            "measured" => Ok(Self::MeasuredAll),
-            "measured.fixed" => Ok(Self::MeasuredFixed),
-            "measured.bytes_per_second" => Ok(Self::MeasuredBytesPerSecond),
-            "measured.launch" => Ok(Self::MeasuredLaunch),
-            "measured.handoff" => Ok(Self::MeasuredHandoff),
-            "measured.loaded_clock" => Ok(Self::MeasuredLoadedClock),
-            "measured.l2_bytes_per_second" => Ok(Self::MeasuredL2BytesPerSecond),
-            "measured.copy" => Ok(Self::MeasuredCopy),
-            "measured.summed_walks" => Ok(Self::MeasuredSummedWalks),
-            "clocked" => Ok(Self::ClockedAll),
-            "clocked.step" => Ok(Self::ClockedStep),
-            "clocked.kernel_step" => Ok(Self::ClockedKernelStep),
-            "clocked.product" => Ok(Self::ClockedProduct),
-            "clocked.barrier" => Ok(Self::ClockedBarrier),
-            "clocked.copy" => Ok(Self::ClockedCopy),
-            "clocked.mma" => Ok(Self::ClockedMma),
-            "clocked.fence" => Ok(Self::ClockedFence),
-            "clocked.store" => Ok(Self::ClockedStore),
-            "clocked.store_reduce" => Ok(Self::ClockedStoreReduce),
-            "clocked.gather" => Ok(Self::ClockedGather),
-            "clocked.gather_scaled_by_clock" => Ok(Self::ClockedGatherScaledByClock),
-            "clocked.tmem_load" => Ok(Self::ClockedTmemLoad),
-            other => Err(FactsError::InvalidJson(format!(
-                "unknown provenance dependency {other:?}"
-            ))),
-        }
+        Self::keyless(raw)
+            .ok_or_else(|| FactsError::InvalidJson(format!("unknown provenance dependency {raw:?}")))
     }
 
     /// Infers the exact leaf dependency for a custom `TargetHandle` provenance field against
@@ -473,46 +429,17 @@ impl ProvenanceDep {
                 ))),
             };
         }
-        match field {
-            "clock_hz" | "clockMHz" => Ok(Self::ClockHz),
-            "memory_bandwidth" | "mem.dramBytesPerSec" => Ok(Self::MemoryBandwidth),
-            "memory" => Ok(Self::Memory),
-            "sms" | "multiprocessors" => Ok(Self::Multiprocessors),
-            "shared_limit" | "smemPerCtaMax" => Ok(Self::SharedLimit),
-            "l2_bytes" | "mem.l2Bytes" => Ok(Self::L2Bytes),
-            "l2_partitions" | "mem.l2Partitions" => Ok(Self::L2Partitions),
-            "dense_peaks" => Ok(Self::DensePeaks),
-            "vmem_rate" => Ok(Self::VmemRate),
-            "host_links" => Ok(Self::HostLinks),
-            "compile_topology" => Ok(Self::CompileTopology),
-            "aliases" => Ok(Self::Aliases),
-            "int8_triton_gemm" => Ok(Self::Int8TritonGemm),
-            "triton_gemm_fusions" => Ok(Self::TritonGemmFusions),
-            "dot_merger" => Ok(Self::DotMerger),
-            "measured" => Ok(Self::MeasuredAll),
-            "measured.fixed" => Ok(Self::MeasuredFixed),
-            "measured.bytes_per_second" => Ok(Self::MeasuredBytesPerSecond),
-            "measured.launch" => Ok(Self::MeasuredLaunch),
-            "measured.handoff" => Ok(Self::MeasuredHandoff),
-            "measured.loaded_clock" => Ok(Self::MeasuredLoadedClock),
-            "measured.l2_bytes_per_second" => Ok(Self::MeasuredL2BytesPerSecond),
-            "measured.copy" => Ok(Self::MeasuredCopy),
-            "measured.summed_walks" => Ok(Self::MeasuredSummedWalks),
-            "clocked" | "clocks" => Ok(Self::ClockedAll),
-            "clocked.step" | "clocks.step" => Ok(Self::ClockedStep),
-            "clocked.kernel_step" | "clocks.kernel_step" => Ok(Self::ClockedKernelStep),
-            "clocked.product" | "clocks.product" => Ok(Self::ClockedProduct),
-            "clocked.barrier" | "clocks.barrier" => Ok(Self::ClockedBarrier),
-            "clocked.copy" | "clocks.copy" => Ok(Self::ClockedCopy),
-            "clocked.mma" | "clocks.mma" => Ok(Self::ClockedMma),
-            "clocked.fence" | "clocks.fence" => Ok(Self::ClockedFence),
-            "clocked.store" | "clocks.store" => Ok(Self::ClockedStore),
-            "clocked.store_reduce" | "clocks.store_reduce" => Ok(Self::ClockedStoreReduce),
-            "clocked.gather" | "clocks.gather" => Ok(Self::ClockedGather),
-            "clocked.tmem_load" | "clocks.tmem_load" => Ok(Self::ClockedTmemLoad),
-            f if pinned_row_unit(f).is_some() => Ok(Self::CatalogSource),
-            other => Err(FactsError::InvalidJson(format!(
-                "unrecognized provenance field {other:?}; pass explicit provenance_deps"
+        // A pinned row's name, or `clocks` for `clocked`, names the leaf as `parse_exact` does; the source-only row and
+        // the clock-scaled gather are no field a custom target states.
+        let clocked = field
+            .strip_prefix("clocks")
+            .filter(|rest| rest.is_empty() || rest.starts_with('.'))
+            .map(|rest| format!("clocked{rest}"));
+        match pinned_leaf(field).or_else(|| Self::keyless(clocked.as_deref().unwrap_or(field))) {
+            Some(dep) if !matches!(dep, Self::CatalogSource | Self::ClockedGatherScaledByClock) => Ok(dep),
+            _ if pinned_row_unit(field).is_some() => Ok(Self::CatalogSource),
+            _ => Err(FactsError::InvalidJson(format!(
+                "unrecognized provenance field {field:?}; pass explicit provenance_deps"
             ))),
         }
     }
@@ -1108,7 +1035,8 @@ pub fn is_tpu_kind(device_kind: &str) -> bool {
     device_kind.starts_with("TPU")
 }
 
-/// Parses CUDA compute capability `(major, minor)` from a generation string (`"sm89"` -> `(8, 9)`).
+/// Parses CUDA compute capability `(major, minor)` from a generation string (`"sm89"` -> `(8, 9)`): of any CUDA
+/// generation, the catalog's or not (`"sm70"`), which is what tells a CUDA device from another.
 pub fn capability(generation: &str) -> Option<(u32, u32)> {
     let digits = generation.strip_prefix("sm")?;
     let digits = digits.strip_prefix('_').unwrap_or(digits);
@@ -1120,7 +1048,8 @@ pub fn capability(generation: &str) -> Option<(u32, u32)> {
     Some((maj_s.parse().ok()?, min_s.parse().ok()?))
 }
 
-fn rate_map(entries: &[(&str, i64)]) -> BTreeMap<String, i64> {
+/// `entries` keyed by owned names.
+fn named<T: Copy>(entries: &[(&str, T)]) -> BTreeMap<String, T> {
     entries.iter().map(|&(k, v)| (k.to_string(), v)).collect()
 }
 
@@ -1135,7 +1064,7 @@ fn arch_turing() -> Architecture {
             ..IsaLegality::default()
         },
         rates: ArchitectureRates {
-            tensor_rates: rate_map(&[("16bit", 1024)]),
+            tensor_rates: named(&[("16bit", 1024)]),
             vector_per_clock: Some(128.0),
             exponentials_per_clock: Some(CUDA_EXPONENTIALS),
             integer_per_clock: Some(INTEGER_PER_CLOCK),
@@ -1206,7 +1135,7 @@ fn arch_ampere_consumer() -> Architecture {
             ..IsaLegality::default()
         },
         rates: ArchitectureRates {
-            tensor_rates: rate_map(&[("16bit", 1024), ("tf32", 512)]),
+            tensor_rates: named(&[("16bit", 1024), ("tf32", 512)]),
             vector_per_clock: Some(256.0),
             exponentials_per_clock: Some(CUDA_EXPONENTIALS),
             integer_per_clock: Some(INTEGER_PER_CLOCK),
@@ -1228,7 +1157,7 @@ fn arch_ada() -> Architecture {
             ..IsaLegality::default()
         },
         rates: ArchitectureRates {
-            tensor_rates: rate_map(&[("16bit", 1024), ("tf32", 512), ("8bit", 2048)]),
+            tensor_rates: named(&[("16bit", 1024), ("tf32", 512), ("8bit", 2048)]),
             vector_per_clock: Some(256.0),
             exponentials_per_clock: Some(CUDA_EXPONENTIALS),
             integer_per_clock: Some(INTEGER_PER_CLOCK),
@@ -1352,7 +1281,7 @@ fn arch_tpu(generation: &str) -> Option<Architecture> {
                 ..IsaLegality::default()
             },
             rates: ArchitectureRates {
-                tensor_rates: rate_map(&[("16bit", 131072)]),
+                tensor_rates: named(&[("16bit", 131072)]),
                 vector_per_clock: Some(1.67e12 / (197e12 / 131072.0)),
                 exponentials_per_clock: Some(1.54e12 / (197e12 / 131072.0)),
                 ..ArchitectureRates::default()
@@ -1371,7 +1300,7 @@ fn arch_tpu(generation: &str) -> Option<Architecture> {
                 ..IsaLegality::default()
             },
             rates: ArchitectureRates {
-                tensor_rates: rate_map(&[("16bit", 524288)]),
+                tensor_rates: named(&[("16bit", 524288)]),
                 vector_per_clock: Some(2.83e12 / (918e12 / 524288.0)),
                 exponentials_per_clock: Some(1.79e12 / (918e12 / 524288.0)),
                 ..ArchitectureRates::default()
@@ -1390,7 +1319,7 @@ fn arch_tpu(generation: &str) -> Option<Architecture> {
                 ..IsaLegality::default()
             },
             rates: ArchitectureRates {
-                tensor_rates: rate_map(&[("16bit", 2 * 4 * 128 * 128 * 2)]),
+                tensor_rates: named(&[("16bit", 2 * 4 * 128 * 128 * 2)]),
                 ..ArchitectureRates::default()
             },
             multiprocessor: None,
@@ -1519,10 +1448,6 @@ fn derived_peaks_for_clock(facts: &NvgpuLeanFacts, clock_hz: f64) -> BTreeMap<St
     out
 }
 
-fn links_map(entries: &[(&str, f64)]) -> BTreeMap<String, f64> {
-    entries.iter().map(|&(k, v)| (k.to_string(), v)).collect()
-}
-
 /// Measured B200 kernel launch overhead `(fixed, launch, handoff)` in seconds, shared by B200
 /// (measured) and B300 (inferred pending native B300 capture).
 const B200_MEASURED_OVERHEAD: (f64, f64, f64) = (4.29e-6, 1.20e-6, 0.651e-6);
@@ -1601,20 +1526,6 @@ pub fn pinned_facts_for(sku: &str) -> Option<&'static NvgpuLeanFacts> {
         .find(|doc| doc.part.eq_ignore_ascii_case(sku))
 }
 
-fn generation_for_isa(isa: &str) -> Result<String, FactsError> {
-    match isa {
-        "sm_75" => Ok("sm75".into()),
-        "sm_80" => Ok("sm80".into()),
-        "sm_86" => Ok("sm86".into()),
-        "sm_89" => Ok("sm89".into()),
-        "sm_90a" | "sm_90" => Ok("sm90".into()),
-        "sm_100a" | "sm_100" => Ok("sm100".into()),
-        "sm_103a" | "sm_103" => Ok("sm103".into()),
-        "sm_120a" | "sm_120" => Ok("sm120".into()),
-        other => Err(FactsError::UnknownTarget(other.to_string())),
-    }
-}
-
 fn pinned_row_unit(name: &str) -> Option<UnitKind> {
     match name {
         "clockMHz" => Some(UnitKind::Megahertz),
@@ -1660,11 +1571,17 @@ fn provenance_from_facts(
         }
         _ => ProvenanceDep::CatalogSource,
     };
-    let sms_projected = facts.sms.is_some() && spec.multiprocessors == facts.sms;
-    let smem_projected = facts.smem_per_cta_max.is_some() && spec.shared_limit == facts.smem_per_cta_max;
-    let bw_projected = facts.dram_bytes_per_sec.is_some() && spec.memory_bandwidth == facts.dram_bytes_per_sec;
-    let l2_bytes_projected = facts.l2_bytes.is_some() && spec.l2_bytes == facts.l2_bytes;
-    let l2_parts_projected = facts.l2_partitions.is_some() && spec.l2_partitions == facts.l2_partitions;
+    // Whether the spec holds the pinned value of the leaf a row projects into.
+    let projected = |dep: &ProvenanceDep| match dep {
+        ProvenanceDep::Multiprocessors => facts.sms.is_some() && spec.multiprocessors == facts.sms,
+        ProvenanceDep::SharedLimit => facts.smem_per_cta_max.is_some() && spec.shared_limit == facts.smem_per_cta_max,
+        ProvenanceDep::MemoryBandwidth => {
+            facts.dram_bytes_per_sec.is_some() && spec.memory_bandwidth == facts.dram_bytes_per_sec
+        }
+        ProvenanceDep::L2Bytes => facts.l2_bytes.is_some() && spec.l2_bytes == facts.l2_bytes,
+        ProvenanceDep::L2Partitions => facts.l2_partitions.is_some() && spec.l2_partitions == facts.l2_partitions,
+        _ => false,
+    };
 
     let mut out = Vec::new();
     let mut deps = Vec::new();
@@ -1672,13 +1589,9 @@ fn provenance_from_facts(
         let Some(units) = pinned_row_unit(&row.name) else {
             continue;
         };
-        let dep = match row.name.as_str() {
-            "clockMHz" => clock_mhz_dep.clone(),
-            "sms" if sms_projected => ProvenanceDep::Multiprocessors,
-            "smemPerCtaMax" if smem_projected => ProvenanceDep::SharedLimit,
-            "mem.dramBytesPerSec" if bw_projected => ProvenanceDep::MemoryBandwidth,
-            "mem.l2Bytes" if l2_bytes_projected => ProvenanceDep::L2Bytes,
-            "mem.l2Partitions" if l2_parts_projected => ProvenanceDep::L2Partitions,
+        let dep = match pinned_leaf(&row.name) {
+            Some(ProvenanceDep::ClockHz) => clock_mhz_dep.clone(),
+            Some(dep) if projected(&dep) => dep,
             _ => ProvenanceDep::CatalogSource,
         };
         let sku = row
@@ -1787,7 +1700,10 @@ fn build_sku_from_pinned_facts(
         .target_isa
         .clone()
         .ok_or_else(|| FactsError::InvalidJson(format!("pinned facts for {sku:?} missing target ISA")))?;
-    let generation = generation_for_isa(&isa)?;
+    let generation = TargetSm::parse_exact(&isa)?
+        .catalog_generation()
+        .ok_or_else(|| FactsError::UnknownTarget(isa.clone()))?
+        .to_string();
     let mut spec = TargetSpec {
         shared_limit: facts.smem_per_cta_max,
         multiprocessors: facts.sms,
@@ -1808,7 +1724,7 @@ fn build_sku_from_pinned_facts(
             }
             spec.memory = Some(40 * 1_000_000_000);
             spec.dot_merger = true;
-            spec.host_links = links_map(&[("NVIDIA A100", 32e9)]);
+            spec.host_links = named(&[("NVIDIA A100", 32e9)]);
             spec.measured = BTreeMap::from([(
                 "NVIDIA A100-SXM4-40GB".into(),
                 Measured {
@@ -1829,7 +1745,7 @@ fn build_sku_from_pinned_facts(
             }
             spec.memory = Some(80 * 1_000_000_000);
             spec.dot_merger = true;
-            spec.host_links = links_map(&[("NVIDIA A100", 32e9)]);
+            spec.host_links = named(&[("NVIDIA A100", 32e9)]);
             spec.clocked = BTreeMap::from([("NVIDIA A100-SXM4".into(), a100_sxm4_clocked())]);
         }
         "h100" => {
@@ -1849,7 +1765,7 @@ fn build_sku_from_pinned_facts(
             spec.memory = Some(80 * 1_000_000_000);
             spec.l2_partitions = None;
             spec.dot_merger = true;
-            spec.host_links = links_map(&[
+            spec.host_links = named(&[
                 ("NVIDIA H100", 64e9),
                 ("NVIDIA H200", 64e9),
                 ("NVIDIA GH200", 450e9),
@@ -1892,7 +1808,7 @@ fn build_sku_from_pinned_facts(
             spec.dense_peaks = peaks_map(&[("NVIDIA H100 PCIe", &[("bf16", 756e12), ("fp8", 1513e12)])]);
             spec.memory = Some(80 * 1_000_000_000);
             spec.dot_merger = true;
-            spec.host_links = links_map(&[("NVIDIA H100 PCIe", 64e9)]);
+            spec.host_links = named(&[("NVIDIA H100 PCIe", 64e9)]);
             spec.measured = BTreeMap::from([("NVIDIA H100 PCIe".into(), h100_pcie_measured())]);
         }
         "h100-nvl" => {
@@ -1900,7 +1816,7 @@ fn build_sku_from_pinned_facts(
             spec.dense_peaks = peaks_map(&[("NVIDIA H100 NVL", &[("bf16", 835e12), ("fp8", 1670.5e12)])]);
             spec.memory = Some(94 * 1_000_000_000);
             spec.dot_merger = true;
-            spec.host_links = links_map(&[("NVIDIA H100 NVL", 64e9)]);
+            spec.host_links = named(&[("NVIDIA H100 NVL", 64e9)]);
         }
         "h200" => {
             spec.device_kind = "NVIDIA H200".into();
@@ -1910,7 +1826,7 @@ fn build_sku_from_pinned_facts(
             );
             spec.memory = Some(141 * 1_000_000_000);
             spec.dot_merger = true;
-            spec.host_links = links_map(&[("NVIDIA H200", 64e9)]);
+            spec.host_links = named(&[("NVIDIA H200", 64e9)]);
             spec.measured = BTreeMap::from([("NVIDIA H200".into(), h200_measured())]);
         }
         "gh200" => {
@@ -1921,7 +1837,7 @@ fn build_sku_from_pinned_facts(
             );
             spec.memory = Some(96 * 1_000_000_000);
             spec.dot_merger = true;
-            spec.host_links = links_map(&[("NVIDIA GH200", 450e9)]);
+            spec.host_links = named(&[("NVIDIA GH200", 450e9)]);
             spec.measured = BTreeMap::from([("NVIDIA GH200 480GB".into(), gh200_measured())]);
             spec.clocked = BTreeMap::from([("NVIDIA GH200 480GB".into(), gh200_clocked())]);
         }
@@ -1937,7 +1853,7 @@ fn build_sku_from_pinned_facts(
             spec.l2_bytes = Some(132_644_864);
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
-            spec.host_links = links_map(&[("NVIDIA B200", 64e9), ("NVIDIA GB200", 450e9)]);
+            spec.host_links = named(&[("NVIDIA B200", 64e9), ("NVIDIA GB200", 450e9)]);
             spec.measured = BTreeMap::from([(
                 "NVIDIA B200".into(),
                 Measured {
@@ -1964,7 +1880,7 @@ fn build_sku_from_pinned_facts(
             spec.l2_bytes = Some(132_644_864);
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
-            spec.host_links = links_map(&[("NVIDIA B300", 64e9), ("NVIDIA GB300", 450e9)]);
+            spec.host_links = named(&[("NVIDIA B300", 64e9), ("NVIDIA GB300", 450e9)]);
             spec.clocked = BTreeMap::from([(
                 "NVIDIA B300".into(),
                 scale_clocked_for_b300(&b200_clocked(), b200_clocks),
@@ -1985,7 +1901,7 @@ fn build_sku_from_pinned_facts(
             spec.memory = Some(96 * 1_000_000_000);
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
-            spec.host_links = links_map(&[("NVIDIA RTX PRO 6000 Blackwell", 64e9)]);
+            spec.host_links = named(&[("NVIDIA RTX PRO 6000 Blackwell", 64e9)]);
             spec.measured = BTreeMap::from([(
                 "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
                 Measured {
@@ -2128,7 +2044,7 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                 memory: Some(16 * 1_000_000_000),
                 l2_bytes: Some(4 * 1024 * 1024),
                 triton_gemm_fusions: true,
-                host_links: links_map(&[("Tesla T4", 16e9), ("NVIDIA Tesla T4", 16e9)]),
+                host_links: named(&[("Tesla T4", 16e9), ("NVIDIA Tesla T4", 16e9)]),
                 provenance: vec![
                     prov("clock_hz", ProvenanceKind::Documented, "Tesla T4", UnitKind::Hertz, "NVIDIA T4 datasheet"),
                     prov("memory_bandwidth", ProvenanceKind::Documented, "Tesla T4", UnitKind::BytesPerSecond, "NVIDIA T4 datasheet"),
@@ -2152,7 +2068,7 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                 memory: Some(24 * 1_000_000_000),
                 l2_bytes: Some(6 * 1024 * 1024),
                 triton_gemm_fusions: true,
-                host_links: links_map(&[
+                host_links: named(&[
                     ("NVIDIA A10", 32e9),
                     ("NVIDIA GeForce RTX 3090", 32e9),
                     ("NVIDIA RTX A6000", 32e9),
@@ -2180,7 +2096,7 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                 memory_bandwidth: Some(300e9),
                 memory: Some(16 * 1_000_000_000),
                 l2_bytes: Some(48 * 1024 * 1024),
-                host_links: links_map(&[("NVIDIA L4", 32e9), ("NVIDIA GeForce RTX 4080", 32e9)]),
+                host_links: named(&[("NVIDIA L4", 32e9), ("NVIDIA GeForce RTX 4080", 32e9)]),
                 provenance: vec![
                     prov("clock_hz", ProvenanceKind::Documented, "NVIDIA L4", UnitKind::Hertz, "NVIDIA L4 datasheet"),
                     prov("l2_bytes", ProvenanceKind::Documented, "NVIDIA L4", UnitKind::Bytes, "NVIDIA Ada Lovelace architecture whitepaper (AD104, 48 MB L2)"),
@@ -2274,7 +2190,7 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                 triton_gemm_fusions: true,
                 vmem_rate: Some(1.5e13),
                 compile_topology: Some("v6e:2x2".into()),
-                host_links: links_map(&[("TPU v6 lite", 32e9)]),
+                host_links: named(&[("TPU v6 lite", 32e9)]),
                 provenance: vec![
                     prov("dense_peaks", ProvenanceKind::Documented, "TPU v6 lite", UnitKind::OpsPerSecond, "Google TPU v6e docs"),
                     prov("vmem_rate", ProvenanceKind::Measured, "TPU v6 lite", UnitKind::BytesPerSecond, "Pallas VMEM probe"),
@@ -2495,6 +2411,8 @@ mod tests {
     fn unknown_future_capability_never_guesses_consumer_blackwell() {
         assert!(architecture_for("sm150").is_none());
         assert!(architecture_for("sm91").is_none());
+        // A CUDA generation the catalog has no target for is still CUDA, of its capability.
+        assert_eq!((capability("sm70"), capability("sm_91a")), (Some((7, 0)), Some((9, 1))));
         assert!(architecture_for("sm87").is_some());
         assert_eq!(family_for("sm87").as_deref(), Some("mma.sync"));
         assert_eq!(family_for("sm90").as_deref(), Some("wgmma"));
@@ -2635,7 +2553,7 @@ mod tests {
             (mig, &[("bf16", 78e12)]),
             ("Other", &[("bf16", 100e12)]),
         ]);
-        mig_spec.host_links = links_map(&[(mig, 32e9), ("Other", 64e9)]);
+        mig_spec.host_links = named(&[(mig, 32e9), ("Other", 64e9)]);
         let mig_dev = ProvenanceDep::infer_for_custom_field(
             &mig_spec,
             &format!("dense_peaks.{mig}"),

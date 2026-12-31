@@ -68,6 +68,7 @@ struct Shape {
 struct Node {
     CUgraphNodeType type = CU_GRAPH_NODE_TYPE_EMPTY;
     std::vector<Node*> waits;
+    std::vector<CUgraphEdgeData> wait_edges;
     std::function<void()> run = [] {};
     // A kernel's.
     CUfunction function = nullptr;
@@ -120,6 +121,9 @@ int capability[2] = {10, 3};
 bool refusing_launches = false, refusing_events = false;
 std::atomic<int> refusing_allocs{0};  // bitmask: 1=pool/vmm cuMemCreate, 2=pinned host, 4=cuMemSetAccess, 8=cuMemMap
 thread_local bool refusing_graphs = false;
+thread_local bool refusing_node_updates = false;
+thread_local bool refusing_child_updates = false;
+thread_local bool refusing_child_updates_invalid = false;
 int primary_contexts[kDevices], host_context;
 thread_local CUcontext current = nullptr;
 
@@ -183,6 +187,7 @@ CUresult record_or_submit(CUstream handle, CUgraphNodeType type, F work) {
         auto* node = new Node;
         node->type = type;
         node->waits = stream->last;
+        node->wait_edges.assign(stream->last.size(), CUgraphEdgeData{});
         node->run = [work]() mutable { work(); };
         stream->capture->nodes.push_back(node);
         stream->last = {node};
@@ -319,6 +324,56 @@ std::function<void(Shape)> launch(CUfunction handle, Shape grid, Shape block, un
             auto* stop = parameter<uint32_t*>(params[2]);
             *parameter<uint32_t*>(params[0]) =
                 stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE) ? 0 : *parameter<uint32_t*>(params[1]);
+        } else if (symbol == "rime_peer_reduce" && params.size() >= 8) {
+            const auto* skip = parameter<const uint32_t*>(params[2]);
+            if (skip && __atomic_load_n(skip, __ATOMIC_ACQUIRE) != 0) return;
+            uint64_t dst_addr = parameter<uint64_t>(params[0]);
+            const auto* table = parameter<const uint64_t*>(params[1]);
+            uint32_t ranks = parameter<uint32_t>(params[3]);
+            uint32_t start_peer = parameter<uint32_t>(params[4]);
+            uint64_t slice_offset = parameter<uint64_t>(params[5]);
+            uint64_t count = parameter<uint64_t>(params[6]);
+            uint32_t op_dtype = parameter<uint32_t>(params[7]);
+            uint32_t dtype = op_dtype & 7u;
+            uint32_t op = (op_dtype >> 3) & 3u;
+            auto peer_ptr = [&](uint32_t r) -> const uint8_t* {
+                uint64_t base = table[(start_peer + r) % ranks];
+                return reinterpret_cast<const uint8_t*>(base + slice_offset);
+            };
+            if (dst_addr && table && ranks > 0 && count > 0) {
+                if (dtype == 0) {
+                    auto* dst = reinterpret_cast<float*>(dst_addr);
+                    for (uint64_t i = 0; i < count; ++i) {
+                        float acc = reinterpret_cast<const float*>(peer_ptr(0))[i];
+                        for (uint32_t r = 1; r < ranks; ++r) {
+                            float v = reinterpret_cast<const float*>(peer_ptr(r))[i];
+                            acc = op == 0 ? acc + v : (op == 1 ? (v > acc ? v : acc) : (v < acc ? v : acc));
+                        }
+                        dst[i] = acc;
+                    }
+                } else if (dtype == 3) {
+                    auto* dst = reinterpret_cast<int32_t*>(dst_addr);
+                    for (uint64_t i = 0; i < count; ++i) {
+                        int32_t acc = reinterpret_cast<const int32_t*>(peer_ptr(0))[i];
+                        for (uint32_t r = 1; r < ranks; ++r) {
+                            int32_t v = reinterpret_cast<const int32_t*>(peer_ptr(r))[i];
+                            acc = op == 0 ? static_cast<int32_t>(static_cast<uint32_t>(acc) + static_cast<uint32_t>(v))
+                                          : (op == 1 ? (v > acc ? v : acc) : (v < acc ? v : acc));
+                        }
+                        dst[i] = acc;
+                    }
+                } else if (dtype == 4) {
+                    auto* dst = reinterpret_cast<uint32_t*>(dst_addr);
+                    for (uint64_t i = 0; i < count; ++i) {
+                        uint32_t acc = reinterpret_cast<const uint32_t*>(peer_ptr(0))[i];
+                        for (uint32_t r = 1; r < ranks; ++r) {
+                            uint32_t v = reinterpret_cast<const uint32_t*>(peer_ptr(r))[i];
+                            acc = op == 0 ? acc + v : (op == 1 ? (v > acc ? v : acc) : (v < acc ? v : acc));
+                        }
+                        dst[i] = acc;
+                    }
+                }
+            }
         }
     };
 }
@@ -541,6 +596,9 @@ void stand_in_refuse_allocs(int mask) {
 }
 // On the calling thread alone.
 void stand_in_refuse_graphs(int refuse) { refusing_graphs = refuse; }
+void stand_in_refuse_node_updates(int refuse) { refusing_node_updates = refuse; }
+void stand_in_refuse_child_updates(int refuse) { refusing_child_updates = refuse; }
+void stand_in_refuse_child_updates_invalid(int refuse) { refusing_child_updates_invalid = refuse; }
 void stand_in_hold(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = true;
@@ -917,6 +975,20 @@ CUresult CUDAAPI cuLaunchKernel(CUfunction function, unsigned int gx, unsigned i
     CUresult result = launchable(function, {gx, gy, gz}, {1, 1, 1}, smem);
     if (result != CUDA_SUCCESS) return result;
     auto work = launch(function, {gx, gy, gz}, {bx, by, bz}, smem, id(stream), params);
+    Stream* target = of(stream);
+    if (target->capture) {
+        auto* node = new Node;
+        node->type = CU_GRAPH_NODE_TYPE_KERNEL;
+        node->function = function;
+        node->grid = {gx, gy, gz};
+        node->smem = smem;
+        node->waits = target->last;
+        node->wait_edges.assign(target->last.size(), CUgraphEdgeData{});
+        node->run = [=] { work({1, 1, 1}); };
+        target->capture->nodes.push_back(node);
+        target->last = {node};
+        return CUDA_SUCCESS;
+    }
     return submit(stream, [=] { work({1, 1, 1}); });
 }
 CUresult CUDAAPI cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction function, void** params, void**) {
@@ -932,6 +1004,21 @@ CUresult CUDAAPI cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction funct
     if (result != CUDA_SUCCESS) return result;
     auto work = launch(function, grid, {config->blockDimX, config->blockDimY, config->blockDimZ},
                        config->sharedMemBytes, id(config->hStream), params);
+    Stream* target = of(config->hStream);
+    if (target->capture) {
+        auto* node = new Node;
+        node->type = CU_GRAPH_NODE_TYPE_KERNEL;
+        node->function = function;
+        node->grid = grid;
+        node->cluster = cluster;
+        node->smem = config->sharedMemBytes;
+        node->waits = target->last;
+        node->wait_edges.assign(target->last.size(), CUgraphEdgeData{});
+        node->run = [=] { work(cluster); };
+        target->capture->nodes.push_back(node);
+        target->last = {node};
+        return CUDA_SUCCESS;
+    }
     return submit(config->hStream, [=] { work(cluster); });
 }
 
@@ -1013,6 +1100,7 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             }
         }
         node->waits.push_back(first);
+        node->wait_edges.push_back(edges ? edges[i] : CUgraphEdgeData{});
     }
     switch (params->type) {
         case CU_GRAPH_NODE_TYPE_KERNEL:
@@ -1094,12 +1182,36 @@ static bool has(const Graph* graph, const Node* node) {
 }
 CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraphNodeParams* params) {
     Guard guard(lock);
+    if (refusing_node_updates) return CUDA_ERROR_OUT_OF_MEMORY;
     auto* node = reinterpret_cast<Node*>(handle);
     // What it is, CUDA does not let change, nor which function it launches here.
     if (!has(reinterpret_cast<Graph*>(exec), node) || node->type != params->type) return CUDA_ERROR_INVALID_VALUE;
     if (node->function && node->function != params->kernel.func) return CUDA_ERROR_INVALID_VALUE;
     note("set-node ", id(exec));
     return become(node, params);
+}
+CUresult CUDAAPI cuGraphExecChildGraphNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraph childGraph) {
+    Guard guard(lock);
+    if (refusing_child_updates) return CUDA_ERROR_OUT_OF_MEMORY;
+    if (refusing_child_updates_invalid) return CUDA_ERROR_INVALID_VALUE;
+    auto* node = reinterpret_cast<Node*>(handle);
+    if (!has(reinterpret_cast<Graph*>(exec), node) || node->type != CU_GRAPH_NODE_TYPE_GRAPH || !node->child ||
+        !childGraph)
+        return CUDA_ERROR_INVALID_VALUE;
+    Graph* dst = node->child;
+    Graph* src = of(childGraph);
+    if (dst->nodes.size() != src->nodes.size()) return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < dst->nodes.size(); ++i) {
+        if (dst->nodes[i]->type != src->nodes[i]->type) return CUDA_ERROR_INVALID_VALUE;
+        if (dst->nodes[i]->function && dst->nodes[i]->function != src->nodes[i]->function)
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (size_t i = 0; i < dst->nodes.size(); ++i) {
+        dst->nodes[i]->run = src->nodes[i]->run;
+        dst->nodes[i]->cluster = src->nodes[i]->cluster;
+    }
+    note("set-child-graph ", id(exec));
+    return CUDA_SUCCESS;
 }
 // The executable graph is the graph itself, which outlives it here.
 CUresult CUDAAPI cuGraphInstantiate(CUgraphExec* exec, CUgraph graph, unsigned long long) {
@@ -1140,6 +1252,49 @@ CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType* type) {
 CUresult CUDAAPI cuGraphChildGraphNodeGetGraph(CUgraphNode node, CUgraph* graph) {
     *graph = reinterpret_cast<CUgraph>(reinterpret_cast<Node*>(node)->child);
     return *graph ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+CUresult CUDAAPI cuGraphGetEdges(CUgraph graph, CUgraphNode* from, CUgraphNode* to, CUgraphEdgeData* edges,
+                                 size_t* count) {
+    Guard guard(lock);
+    size_t total = 0;
+    bool has_non_default = false;
+    for (Node* dst : of(graph)->nodes) {
+        total += dst->waits.size();
+        for (const CUgraphEdgeData& edge : dst->wait_edges) {
+            if (edge.type != CU_GRAPH_DEPENDENCY_TYPE_DEFAULT || edge.from_port != 0 || edge.to_port != 0)
+                has_non_default = true;
+        }
+    }
+    if (!from && !to) {
+        *count = total;
+        return CUDA_SUCCESS;
+    }
+    if (!edges && has_non_default) return CUDA_ERROR_LOSSY_QUERY;
+    size_t cap = *count;
+    size_t out = 0;
+    for (Node* dst : of(graph)->nodes) {
+        for (size_t i = 0; i < dst->waits.size(); ++i) {
+            if (out >= cap) break;
+            if (from) from[out] = reinterpret_cast<CUgraphNode>(dst->waits[i]);
+            if (to) to[out] = reinterpret_cast<CUgraphNode>(dst);
+            if (edges) edges[out] = i < dst->wait_edges.size() ? dst->wait_edges[i] : CUgraphEdgeData{};
+            ++out;
+        }
+    }
+    *count = out;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuGraphKernelNodeGetParams(CUgraphNode handle, CUDA_KERNEL_NODE_PARAMS* params) {
+    Guard guard(lock);
+    Node* node = reinterpret_cast<Node*>(handle);
+    if (!node || !params || node->type != CU_GRAPH_NODE_TYPE_KERNEL) return CUDA_ERROR_INVALID_VALUE;
+    *params = {};
+    params->func = node->function;
+    params->gridDimX = node->grid.x;
+    params->gridDimY = node->grid.y;
+    params->gridDimZ = node->grid.z;
+    params->sharedMemBytes = node->smem;
+    return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuStreamBeginCapture(CUstream stream, CUstreamCaptureMode mode) {
