@@ -10718,6 +10718,7 @@ mod tests {
             emit_sinkhorn_ptx(SinkhornSpec { threads_per_block: 128, ..sk_base }).unwrap().module.kernels[0].name,
             "threads_per_block must disambiguate sinkhorn symbol"
         );
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         assert_ne!(
             emit_sinkhorn_ptx(sk_base).unwrap().module.kernels[0].name,
             emit_sinkhorn_ptx_with_options(
@@ -10779,13 +10780,13 @@ mod tests {
             .unwrap();
             let run_sk_fwd = |k: &crate::codegen::ir::GeneratedKernel| {
                 let res = run_ptx_grid(
-                    &k.module,
-                    [1, 1, 1],
-                    k.formal_abi.required_block,
-                    k.smem_bytes as usize,
+                    &k.ptx_text,
+                    [1, 1],
+                    k.threads_per_block,
+                    k.smem_bytes,
                     &[
-                        ("p_logits", ParamVal::Ptr(0)),
-                        ("p_out", ParamVal::Ptr(1)),
+                        ("p_logits", ParamVal::Buf(0)),
+                        ("p_out", ParamVal::Buf(1)),
                         ("p_rows", ParamVal::U32(m_rows as u32)),
                         ("p_eps", ParamVal::F32(eps)),
                     ],
@@ -10814,14 +10815,14 @@ mod tests {
             .unwrap();
             let run_sk_bwd = |k: &crate::codegen::ir::GeneratedKernel, c_in: &[f32]| {
                 let res = run_ptx_grid(
-                    &k.module,
-                    [1, 1, 1],
-                    k.formal_abi.required_block,
-                    k.smem_bytes as usize,
+                    &k.ptx_text,
+                    [1, 1],
+                    k.threads_per_block,
+                    k.smem_bytes,
                     &[
-                        ("p_logits", ParamVal::Ptr(0)),
-                        ("p_cot", ParamVal::Ptr(1)),
-                        ("p_out", ParamVal::Ptr(2)),
+                        ("p_logits", ParamVal::Buf(0)),
+                        ("p_cot", ParamVal::Buf(1)),
+                        ("p_out", ParamVal::Buf(2)),
                         ("p_rows", ParamVal::U32(m_rows as u32)),
                         ("p_eps", ParamVal::F32(eps)),
                     ],
@@ -10951,16 +10952,16 @@ mod tests {
             )
             .unwrap();
             let fwd_res = run_ptx_grid(
-                &k_fwd_tr.module,
-                [r_cnt as u32, 1, 1],
-                k_fwd_tr.formal_abi.required_block,
-                k_fwd_tr.smem_bytes as usize,
+                &k_fwd_tr.ptx_text,
+                [r_cnt as u32, 1],
+                k_fwd_tr.threads_per_block,
+                k_fwd_tr.smem_bytes,
                 &[
-                    ("p_lanes", ParamVal::Ptr(0)),
-                    ("p_mix", ParamVal::Ptr(1)),
-                    ("p_rate", ParamVal::Ptr(2)),
-                    ("p_branch", ParamVal::Ptr(3)),
-                    ("p_out", ParamVal::Ptr(4)),
+                    ("p_lanes", ParamVal::Buf(0)),
+                    ("p_mix", ParamVal::Buf(1)),
+                    ("p_rate", ParamVal::Buf(2)),
+                    ("p_branch", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
                     ("p_rows", ParamVal::U32(r_cnt as u32)),
                     ("p_cols", ParamVal::U32(pg_cols as u32)),
                 ],
@@ -11009,20 +11010,20 @@ mod tests {
             )
             .unwrap();
             let bwd_res = run_ptx_grid(
-                &k_bwd_pg.module,
-                [r_cnt as u32, 1, 1],
-                k_bwd_pg.formal_abi.required_block,
-                k_bwd_pg.smem_bytes as usize,
+                &k_bwd_pg.ptx_text,
+                [r_cnt as u32, 1],
+                k_bwd_pg.threads_per_block,
+                k_bwd_pg.smem_bytes,
                 &[
-                    ("p_dout", ParamVal::Ptr(0)),
-                    ("p_mix", ParamVal::Ptr(1)),
-                    ("p_rate", ParamVal::Ptr(2)),
-                    ("p_lanes", ParamVal::Ptr(3)),
-                    ("p_branch", ParamVal::Ptr(4)),
-                    ("p_dlanes", ParamVal::Ptr(5)),
-                    ("p_dbranch", ParamVal::Ptr(6)),
-                    ("p_dmix", ParamVal::Ptr(7)),
-                    ("p_drate", ParamVal::Ptr(8)),
+                    ("p_dout", ParamVal::Buf(0)),
+                    ("p_mix", ParamVal::Buf(1)),
+                    ("p_rate", ParamVal::Buf(2)),
+                    ("p_lanes", ParamVal::Buf(3)),
+                    ("p_branch", ParamVal::Buf(4)),
+                    ("p_dlanes", ParamVal::Buf(5)),
+                    ("p_dbranch", ParamVal::Buf(6)),
+                    ("p_dmix", ParamVal::Buf(7)),
+                    ("p_drate", ParamVal::Buf(8)),
                     ("p_rows", ParamVal::U32(r_cnt as u32)),
                     ("p_cols", ParamVal::U32(pg_cols as u32)),
                 ],

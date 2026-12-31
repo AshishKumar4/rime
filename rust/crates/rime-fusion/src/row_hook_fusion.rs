@@ -2818,20 +2818,21 @@ fn try_fuse_mhc_stream_mix(
             (mix_val, transpose_mix, Vec::new(), false, 0)
         };
 
+    let mut replaced_nodes = vec![anchor_id];
+    replaced_nodes.extend(&mix_priv_nodes);
+    let mut saved_seconds = if new_transpose_mix != transpose_mix {
+        if mix_tr_dead {
+            crate::kernel_launch_seconds(target)
+                + (mix_tr_bytes.saturating_mul(2) as f64) / crate::dram_bytes_per_sec(target)
+        } else {
+            1e-9
+        }
+    } else {
+        0.0
+    };
+
     // 2. Forward path: combine optional `transpose_mix` unwrap with optional `emit_squares` fusion.
     if !backward {
-        let mut replaced_nodes = vec![anchor_id];
-        replaced_nodes.extend(&mix_priv_nodes);
-        let mut saved_seconds = if new_transpose_mix != transpose_mix {
-            if mix_tr_dead {
-                crate::kernel_launch_seconds(target)
-                    + (mix_tr_bytes.saturating_mul(2) as f64) / crate::dram_bytes_per_sec(target)
-            } else {
-                1e-9
-            }
-        } else {
-            0.0
-        };
         let mut new_emit_squares = emit_squares;
         let mut results: Vec<SlotShape> = anchor
             .results
@@ -2861,7 +2862,7 @@ fn try_fuse_mhc_stream_mix(
         if !is_region_cycle_free(graph, index, &replaced_nodes) {
             return None;
         }
-        let mut operands = vec![
+        let operands = vec![
             SlotShape::bound(anchor.operands[0], io_dt, vec![rows, grid.cols]),
             SlotShape::bound(new_mix_val, Dtype::F32, vec![rows, ss_u64]),
             SlotShape::bound(anchor.operands[2], Dtype::F32, vec![rows, s_u64]),
@@ -2886,8 +2887,6 @@ fn try_fuse_mhc_stream_mix(
         if new_transpose_mix != transpose_mix {
             set_attr(&mut attrs, "transpose_mix", AttrVal::Bool(new_transpose_mix));
         }
-        // Keep operand shape contract exact.
-        let _ = &mut operands;
         return Some(Replacement::new(
             anchor_id,
             replaced_nodes,
@@ -2900,18 +2899,6 @@ fn try_fuse_mhc_stream_mix(
     }
 
     // 3. Backward path: combine optional `transpose_mix` unwrap with sibling `dcomb`+`dpost` fusion.
-    let mut replaced_nodes = vec![anchor_id];
-    replaced_nodes.extend(&mix_priv_nodes);
-    let mut saved_seconds = if new_transpose_mix != transpose_mix {
-        if mix_tr_dead {
-            crate::kernel_launch_seconds(target)
-                + (mix_tr_bytes.saturating_mul(2) as f64) / crate::dram_bytes_per_sec(target)
-        } else {
-            1e-9
-        }
-    } else {
-        0.0
-    };
 
     let mut new_emit_param_grads = emit_param_grads;
     let mut operands = vec![
