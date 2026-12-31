@@ -275,6 +275,14 @@ fn region_saved_seconds(
                 .map(|&nid| raw_node_unfused_seconds(graph, index, target, nid))
                 .sum();
             let exact_saved = (base_s + raw_s) - fused_s;
+            if std::env::var_os("RIME_DBG_COST").is_some() {
+                let mnames: Vec<&str> = members.iter().map(|m| m.composite_name.as_str()).collect();
+                let bnames: Vec<&str> = base_reps.iter().map(|b| b.composite_name.as_str()).collect();
+                eprintln!(
+                    "[SCORE] members={mnames:?} bases={bnames:?} raw_n={} base_us={:.3} raw_us={:.3} fused_us={:.3} exact_us={:.3} fb_us={:.3}",
+                    raw_nodes.len(), base_s * 1e6, raw_s * 1e6, fused_s * 1e6, exact_saved * 1e6, dram_fallback * 1e6
+                );
+            }
             if exact_saved.is_finite() {
                 return (Some(exact_saved), dram_fallback);
             }

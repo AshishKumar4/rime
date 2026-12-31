@@ -192,7 +192,19 @@ where
             wave_slots: wave_slots.filter(|&s| s > 0).map(i64::unsigned_abs),
         });
     }
-    scorer(sku, family, &launches, analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+    let res = scorer(sku, family, &launches, analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable);
+    if std::env::var_os("RIME_DBG_COST").is_some() {
+        if let Ok(q) = res {
+            if let Some((w, (p, r, t, sh), regs, _, _, _, ws)) = entries.last() {
+                eprintln!(
+                    "[COST] fam={family} sku={sku} sms={} n={} prog={p} res={r} thr={t} sh={sh} regs={regs} ws={ws:?} db={:.0} l2={:.0} cl2={:.0} shb={:.0} fl={:.0} ops={:.0} ch={} an={:.3}us q={:.3}us",
+                    facts.multiprocessors, entries.len(), w.device_bytes, w.l2_bytes, w.compulsory_l2(),
+                    w.shared_bytes, w.flops, w.operations, w.chains.len(), analytic * 1e6, q * 1e6
+                );
+            }
+        }
+    }
+    res
 }
 
 fn score_launches_with_features<F, E>(
