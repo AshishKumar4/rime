@@ -63,7 +63,7 @@ theorem combineU32_lo_hi (v : UInt64) : combineU32 (loU32 v) (hiU32 v) = v := by
   rw [hlo, hhi]
   have hrec : v.toNat % 2 ^ 32 + 2 ^ 32 * (v.toNat / 2 ^ 32) = v.toNat := by
     rw [Nat.add_comm]; exact Nat.div_add_mod v.toNat (2 ^ 32)
-  rw [hrec]; simp [UInt64.ofNat, UInt64.toNat, Nat.mod_eq_of_lt hv]
+  rw [hrec]; simp only [UInt64.ofNat, UInt64.toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hv]
 
 theorem readLeNat_add (mem : GlobalMem) (addr a b : Nat) :
     readLeNat mem addr (a + b) = readLeNat mem addr a + 256 ^ a * readLeNat mem (addr + a) b := by
@@ -141,7 +141,8 @@ theorem combineU32_from_initG (initG : GlobalMem) (addr : Nat) :
   have hhi := readLeNat_four_lt initG (addr + 4)
   have h8 : readLeNat initG addr 8 = readLeNat initG addr 4 + 2 ^ 32 * readLeNat initG (addr + 4) 4 := by
     simpa [show (256 ^ 4 : Nat) = 2 ^ 32 by decide] using readLeNat_add initG addr 4 4
-  simp only [combineU32, readU64, h8, UInt32.ofNat, UInt32.toNat, Nat.mod_eq_of_lt hlo, Nat.mod_eq_of_lt hhi]
+  simp only [combineU32, readU64, h8, UInt32.ofNat, UInt32.toNat, BitVec.toNat_ofNat,
+    Nat.mod_eq_of_lt hlo, Nat.mod_eq_of_lt hhi]
 
 /-! ## 2. Concrete PTX 32-bit global load/store thread machine over `NV.Formal.Program` -/
 
@@ -529,8 +530,13 @@ theorem actEvents_stWord {σ : Type} (P : Program σ) (ag : Agent σ) (c : Nat �
     P.actEvents ag c (.mem (stWordReq a w) rd) = [stEv ag.tid (c ag.tid) a w] := by
   rw [actEvents_global_one P rfl hlt rfl c rd]
   rw [NV.Formal.one_events (stWordReq_pieces a w)]
+  have hwr : (stWordReq a w).written 0 { write := true, off := 0, size := 4, rmwRead := false } (rd 0) =
+      some (NV.wordBytes w) := by
+    simp only [NV.Req.written, stWordReq, NV.Req.storeSlice_eq, NV.Req.storeBytes, NV.Req.operands,
+      NV.words, NV.toBytes, List.extract]
+    simp [NV.wordBytes]
   simp [NV.Formal.oneEv, stEv, stWordReq, NV.Req.event, NV.Req.eventScope, NV.Req.acquires,
-    NV.Req.releases, NV.Req.isRed]
+    NV.Req.releases, NV.Req.isRed, hwr]
 
 private theorem mem_of_mem_zipIdx {α : Type} {l : List α} {x : α} {i k : Nat}
     (h : (x, i) ∈ l.zipIdx k) : x ∈ l := by
@@ -602,18 +608,18 @@ theorem buildPtx_event_shape {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       rcases hact_eq with rfl | rfl
       · rw [actEvents_ldWord _ _ ctr (by omega) rd hlen] at hev_act
         simp only [List.mem_singleton] at hev_act; subst hev_act
-        exact .inl ⟨rfl, rfl, rfl, rfl, rfl, by omega, tasks, htasks_mem, t, ht, a, ha, .inl rfl⟩
+        exact .inl ⟨rfl, rfl, rfl, rfl, rfl, by simp only [ldEv]; omega, tasks, htasks_mem, t, ht, a, ha, .inl rfl⟩
       · rw [actEvents_ldWord _ _ ctr (by omega) rd hlen] at hev_act
         simp only [List.mem_singleton] at hev_act; subst hev_act
-        exact .inl ⟨rfl, rfl, rfl, rfl, rfl, by omega, tasks, htasks_mem, t, ht, a, ha, .inr rfl⟩
+        exact .inl ⟨rfl, rfl, rfl, rfl, rfl, by simp only [ldEv]; omega, tasks, htasks_mem, t, ht, a, ha, .inr rfl⟩
     · obtain ⟨hmod, hlt⟩ := hwf.writes_aligned tasks htasks_mem t ht
       rcases hact_eq with rfl | rfl
       · rw [actEvents_stWord _ _ ctr (by omega) w rd] at hev_act
         simp only [List.mem_singleton] at hev_act; subst hev_act
-        exact .inr ⟨rfl, rfl, rfl, rfl, rfl, by omega, tasks, htasks_mem, t, ht, .inl rfl⟩
+        exact .inr ⟨rfl, rfl, rfl, rfl, rfl, by simp only [stEv]; omega, tasks, htasks_mem, t, ht, .inl rfl⟩
       · rw [actEvents_stWord _ _ ctr (by omega) w rd] at hev_act
         simp only [List.mem_singleton] at hev_act; subst hev_act
-        exact .inr ⟨rfl, rfl, rfl, rfl, rfl, by omega, tasks, htasks_mem, t, ht, .inr rfl⟩
+        exact .inr ⟨rfl, rfl, rfl, rfl, rfl, by simp only [stEv]; omega, tasks, htasks_mem, t, ht, .inr rfl⟩
   · cases hnil
 
 /-- Every candidate execution of a well-formed `buildPtxProgram` is `Uniform` (every access is an
@@ -639,7 +645,7 @@ theorem buildPtx_no_fault (ctaTasks : List (List LoweredTask)) (initG : GlobalMe
   have hpair : ((buildPtxProgram ctaTasks initG).agents[idx], re) ∈
       (buildPtxProgram ctaTasks initG).agents.zip c.runs := by
     rw [List.mem_iff_getElem]
-    exact ⟨idx, by simp only [List.length_zip, c.length, Nat.min_self]; exact hidx, by simp [heq]⟩
+    exact ⟨idx, by simp only [List.length_zip, c.length, Nat.min_self]; exact hag_len, by simp [heq]⟩
   have hEnd := ptxStep_run_no_fault_or_unsupported (c.runs_ok _ hpair)
   rw [hfault] at hEnd
   rcases hEnd with h1 | h1 <;> cases h1
@@ -655,7 +661,7 @@ theorem buildPtx_no_unsupported {ctaTasks : List (List LoweredTask)} (hwf : Task
     have hpair : ((buildPtxProgram ctaTasks initG).agents[idx], re) ∈
         (buildPtxProgram ctaTasks initG).agents.zip c.runs := by
       rw [List.mem_iff_getElem]
-      exact ⟨idx, by simp only [List.length_zip, c.length, Nat.min_self]; exact hidx, by simp [heq]⟩
+      exact ⟨idx, by simp only [List.length_zip, c.length, Nat.min_self]; exact hag_len, by simp [heq]⟩
     have hEnd := ptxStep_run_no_fault_or_unsupported (c.runs_ok _ hpair)
     rw [hu] at hEnd
     rcases hEnd with h1 | h1 <;> cases h1
@@ -674,14 +680,15 @@ theorem buildPtx_read_returns_init {ctaTasks : List (List LoweredTask)} (hwf : T
       ⟨_, _, _, _, _, _, ts1, hts1, t1, ht1, a, ha, hr_addr⟩ | ⟨_, hrf, _⟩
     · rcases buildPtx_event_shape hwf initG c (List.getElem_mem w.isLt) with
         ⟨_, hwf', _⟩ | ⟨_, _, _, _, _, _, ts2, hts2, t2, ht2, hw_addr⟩
-      · have hw_is : c.evs[w].e.isWrite = true := by simpa [Candidate.writes_iff] using hw_write
+      · have hw_is : c.evs[w.val].e.isWrite = true := hw_write
         rw [hw_is] at hwf'; cases hwf'
-      · have haddr_eq : c.evs[w].loc.addr = c.evs[r].loc.addr := congrArg (fun k => k.1.addr) hkey
+      · have haddr_eq : c.evs[w.val].loc.addr = c.evs[r.val].loc.addr := congrArg (fun k => k.1.addr) hkey
         have ha_al := (hwf.reads_aligned ts1 hts1 t1 ht1 a ha).1
         have hw_al := (hwf.writes_aligned ts2 hts2 t2 ht2).1
         have hne := hwf.read_write_disjoint ts1 hts1 t1 ht1 a ha ts2 hts2 t2 ht2
         rcases hr_addr with h1 | h1 <;> rcases hw_addr with h2 | h2 <;> omega
-    · rw [hr] at hrf; cases hrf
+    · have hr' : c.evs[r.val].e.isRead = true := hr
+      rw [hr'] at hrf; cases hrf
 
 /-- Canonical action list for one task reading directly from `initG`. -/
 def canonicalReadActs (initG : GlobalMem) : List Nat → List Act
@@ -767,10 +774,10 @@ theorem exit_run_canonical_stores {initG : GlobalMem} {tasks : List LoweredTask}
         r = stWordReq (t.writeAddr + 4) (hiU32 (t.compute (t.reads.map (readU64 initG))))) := by
   induction tasks generalizing acts with
   | nil =>
-    rcases Run.of_exit rfl hrun with ⟨rfl, _⟩
-    exact ⟨fun _ ht => by cases ht, fun _ _ hm _ => by cases hm⟩
+    rcases hrun.of_exit rfl with ⟨rfl, _⟩
+    exact ⟨fun _ ht => (by cases ht), fun _ _ hm _ => (by cases hm)⟩
   | cons t ts ih =>
-    rcases Run.of_next (s := ⟨none, t :: ts⟩) rfl hrun with ⟨_, hst⟩ | hrun1
+    rcases hrun.of_next rfl with ⟨_, hst⟩ | hrun1
     · cases hst
     have ht_lt : ∀ a ∈ t.reads, a + 8 < 2 ^ 64 := hreads_lt t (by simp)
     have hloop : ∀ (rs : List Nat) (acc : List UInt64) (acts' : List Act),
@@ -791,12 +798,12 @@ theorem exit_run_canonical_stores {initG : GlobalMem} {tasks : List LoweredTask}
       induction rs with
       | nil =>
         intro acc acts' _ hr' _
-        rcases Run.of_next rfl hr' with ⟨_, hst⟩ | hr1
+        rcases hr'.of_next rfl with ⟨_, hst⟩ | hr1
         · cases hst
-        rcases Run.of_mem rfl hr1 with ⟨_, hst⟩ | ⟨_, _, _, _, hu⟩ | ⟨rd1, acts1, rfl, _, _, hr2⟩
+        rcases hr1.of_mem rfl with ⟨_, hst⟩ | ⟨_, _, _, _, hu⟩ | ⟨rd1, acts1, rfl, _, _, hr2⟩
         · cases hst
         · simp [stWordReq_unsupported] at hu
-        rcases Run.of_mem rfl hr2 with ⟨_, hst⟩ | ⟨_, _, _, _, hu⟩ | ⟨rd2, acts2, rfl, _, _, hr3⟩
+        rcases hr2.of_mem rfl with ⟨_, hst⟩ | ⟨_, _, _, _, hu⟩ | ⟨rd2, acts2, rfl, _, _, hr3⟩
         · cases hst
         · simp [stWordReq_unsupported] at hu
         refine ⟨acts2, hr3, fun x hx => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx),
@@ -810,14 +817,16 @@ theorem exit_run_canonical_stores {initG : GlobalMem} {tasks : List LoweredTask}
       | cons a as ihr =>
         intro acc acts' hrs_lt hr' hrd'
         have ha_lt := hrs_lt a (by simp)
-        rcases Run.of_mem rfl hr' with ⟨_, hst⟩ | ⟨_, _, _, _, hu⟩ | ⟨rd1, acts1, rfl, hlen1, _, hr2⟩
+        rcases hr'.of_mem rfl with ⟨_, hst⟩ | ⟨_, _, _, _, hu⟩ | ⟨rd1, acts1, rfl, hlen1, _, hr2⟩
         · cases hst
         · simp [ldWordReq_unsupported] at hu
-        rcases Run.of_mem rfl hr2 with ⟨_, hst⟩ | ⟨_, _, _, _, hu⟩ | ⟨rd2, acts2, rfl, hlen2, _, hr3⟩
+        rcases hr2.of_mem rfl with ⟨_, hst⟩ | ⟨_, _, _, _, hu⟩ | ⟨rd2, acts2, rfl, hlen2, _, hr3⟩
         · cases hst
         · simp [ldWordReq_unsupported] at hu
-        have hlen1' : (rd1 0).length = 4 := by simpa [ldWordReq_readLen] using hlen1 0 (by decide)
-        have hlen2' : (rd2 0).length = 4 := by simpa [ldWordReq_readLen] using hlen2 0 (by decide)
+        have hlen1' : (rd1 0).length = 4 := by
+          simpa [ldWordReq_readLen] using hlen1 0 (by simp [ldWordReq, NV.Req.active])
+        have hlen2' : (rd2 0).length = 4 := by
+          simpa [ldWordReq_readLen] using hlen2 0 (by simp [ldWordReq, NV.Req.active])
         have h1 := hrd' a rd1 (by omega) (by simp) hlen1'
         have h2 := hrd' (a + 4) rd2 (by omega) (by simp) hlen2'
         have hresp1 : ((ldWordReq a).resp rd1).getD 0 0 = UInt32.ofNat (readLeNat initG a 4) := by
@@ -889,13 +898,13 @@ private theorem task_eq_of_writeAddr_eq {ctaTasks : List (List LoweredTask)}
       simp only [List.flatMap_cons, List.nodup_append] at hnd'
       rcases hnd' with ⟨hnd_hd, hnd_tl, hdisj⟩
       rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
-      · exact hflat hd hnd_hd x hx y hy hxy
+      · exact hflat a hnd_hd x hx y hy hxy
       · exfalso
         exact hdisj x.writeAddr (List.mem_map.mpr ⟨x, hx, rfl⟩)
-          (List.mem_flatMap.mpr ⟨b, hb', List.mem_map.mpr ⟨y, hy, hxy.symm⟩⟩) rfl
+          y.writeAddr (List.mem_flatMap.mpr ⟨b, hb', List.mem_map.mpr ⟨y, hy, rfl⟩⟩) hxy
       · exfalso
         exact hdisj y.writeAddr (List.mem_map.mpr ⟨y, hy, rfl⟩)
-          (List.mem_flatMap.mpr ⟨a, ha', List.mem_map.mpr ⟨x, hx, hxy⟩⟩) rfl
+          x.writeAddr (List.mem_flatMap.mpr ⟨a, ha', List.mem_map.mpr ⟨x, hx, rfl⟩⟩) hxy.symm
       · exact ih hnd_tl a ha' b hb' x hx y hy hxy
   exact hstep ctaTasks hnd ts1 h1 ts2 h2 t1 ht1 t2 ht2 heq
 
@@ -958,12 +967,12 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
     intro v hv
     simp only [evs, Program.events, hzip_eq, List.flatMap_map, List.mem_flatMap, List.mem_append] at hv
     rcases hv with ⟨⟨ts, tid⟩, hts_zip, hv_mem⟩
-    have hts : ts ∈ ctaTasks := List.mem_of_mem_zipIdx hts_zip
+    have hts : ts ∈ ctaTasks := mem_of_mem_zipIdx hts_zip
     have hact_ok := ptxStep_run_acts_from_tasks (canonicalTasksActs_run initG ts) (fun _ hx => hx) (fun _ _ hq => by cases hq)
     have hplain : ∀ act ∈ canonicalTasksActs initG ts, act.plain = true := by
       intro act ha
       rcases hact_ok act ha with ⟨_, _, _, _, _, h1 | h1, _⟩ | ⟨_, _, _, _, h1 | h1⟩ <;> simp [h1, Act.plain]
-    rw [Program.asyncEvents_plain _ _ _ _ hplain] at hv_mem
+    rw [Program.asyncEvents_plain _ _ _ _ _ hplain] at hv_mem
     rcases hv_mem with hv_mem | hnil
     · have hact_in : ∃ act ∈ canonicalTasksActs initG ts, ∃ ctr,
           v ∈ P.actEvents { init := ⟨none, ts⟩, tid := tid, lanes := 1, place := { cta := tid, cluster := 0, gpu := 0 } } ctr act := by
@@ -1119,21 +1128,25 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
           have := congrArg Prod.fst heq
           omega
     intro i j ht hs
-    have hget := List.Nodup.getElem_inj_iff hnodup
-    apply Fin.ext
-    exact (hget (i := i.val) (j := j.val) (by simp) (by simp)).mp (by simp [ht, hs])
+    have hi : i.val < (evs.map fun v => (v.e.thread, v.seq)).length := by simp [i.isLt]
+    have hj : j.val < (evs.map fun v => (v.e.thread, v.seq)).length := by simp [j.isLt]
+    have heq_map : (evs.map fun v => (v.e.thread, v.seq))[i.val]'hi =
+        (evs.map fun v => (v.e.thread, v.seq))[j.val]'hj := by
+      simp only [List.getElem_map]
+      exact Prod.ext ht hs
+    exact Fin.ext ((List.Nodup.getElem_inj_iff hnodup).mp heq_map)
   have hcons : c.exec.consistent = true := by
     have his : ∀ a b : Fin evs.length, c.exec.issue a b = false := by
       intro a b
-      have ha_af := (hshape evs[b] (List.getElem_mem b.isLt)).2.2.2.2.2.2.2.1
+      have ha_af : evs[b.val].after = [] := (hshape evs[b.val] (List.getElem_mem b.isLt)).2.2.2.2.2.2.2.1
       simp [c, Candidate.exec, toExec, ha_af]
     have hrmw : ∀ a b : Fin evs.length, c.exec.rmw a b = false := by
       intro a b
-      have ha_r := (hshape evs[a] (List.getElem_mem a.isLt)).2.2.2.2.2.2.1
+      have ha_r : evs[a.val].rmwRead = false := (hshape evs[a.val] (List.getElem_mem a.isLt)).2.2.2.2.2.2.1
       simp [c, Candidate.exec, toExec, ha_r]
     have hbar : ∀ a b : Fin evs.length, c.exec.bar a b = false := by
       intro a b
-      rcases (hshape evs[a] (List.getElem_mem a.isLt)).1 with hk | hk <;>
+      rcases (hshape evs[a.val] (List.getElem_mem a.isLt)).1 with hk | hk <;>
         simp [c, Candidate.exec, toExec, hk]
     have hpo_irref : ∀ a : Fin evs.length, c.exec.po a a = false := by
       intro a; simp [c, Candidate.exec, toExec]
@@ -1158,11 +1171,12 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       refine ⟨⟨⟨⟨hpo_irref, fun a d ⟨b, hab, hbd⟩ => hpo_trans a b d hab hbd⟩, ?_⟩, ?_⟩, ?_⟩
       · intro a b hab
         rw [Candidate.po_iff] at hab
-        simp [c, Execution.sameThread, Execution.thr, Candidate.exec, toExec, hab.1]
+        have hth : evs[a.val].e.thread = evs[b.val].e.thread := hab.1
+        simp [c, Execution.sameThread, Execution.thr, Candidate.exec, toExec, hth]
       · intro a b
         by_cases heq : a = b
         · simp [heq]
-        · by_cases hth : evs[a].e.thread = evs[b].e.thread
+        · by_cases hth : evs[a.val].e.thread = evs[b.val].e.thread
           · have hne : evs[a].seq ≠ evs[b].seq := fun hs => heq (hts_inj a b hth hs)
             rcases lt_or_gt_of_ne hne with hlt | hgt
             · have hp : c.exec.po a b = true := (Candidate.po_iff c).2 ⟨hth, hlt⟩
@@ -1186,14 +1200,15 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       rw [hfilt]
       by_cases hr : c.exec.reads r = true
       · simp only [hr, Bool.not_true, Bool.false_or, beq_iff_eq]
-        have hrk : evs[r].e.kind = .read := by
+        have hrk : evs[r.val].e.kind = .read := by
           simpa [Candidate.reads_iff, Event.isRead] using hr
-        have hval := (hshape evs[r] (List.getElem_mem r.isLt)).2.2.2.2.2.2.2.2.2.2.2.2 hrk
-        have hm : evs[r] ∈ evs := List.getElem_mem r.isLt
+        have hval : evs[r.val].val = NV.initBytes P.mem evs[r.val].key :=
+          (hshape evs[r.val] (List.getElem_mem r.isLt)).2.2.2.2.2.2.2.2.2.2.2.2 hrk
+        have hm : evs[r.val] ∈ evs := List.getElem_mem r.isLt
         have hlt := List.idxOf_lt_length_of_mem (List.mem_map_of_mem (f := Ev.key) hm)
-        have hget : (evs.map Ev.key)[code evs evs[r]]? = some evs[r].key := by
-          unfold code; rw [List.getElem?_eq_getElem hlt, List.getElem_idxOf hlt]
-        simpa [Candidate.exec, toExec, hget] using hval
+        have hget : (evs.map Ev.key)[NV.code evs evs[r.val]]? = some evs[r.val].key := by
+          unfold NV.code; rw [List.getElem?_eq_getElem hlt, List.getElem_idxOf hlt]
+        simpa [c, Candidate.exec, toExec, List.getElem?_map, hget] using hval
       · simp [hr]
     have hwrites_uniq : ∀ a b : Fin evs.length,
         c.exec.writes a = true → c.exec.writes b = true →
@@ -1236,7 +1251,9 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
                   simp only [canonicalReadActs, Program.agentEvents, List.filter_append]
                   rw [actEvents_ldWord P _ _ (by omega) _ (by simp [NV.initBytes]),
                       actEvents_ldWord P _ _ (by omega) _ (by simp [NV.initBytes])]
-                  simp [ldEv, Event.isWrite, ihr _ (fun x hx => hrs x (List.mem_cons_of_mem a hx))]
+                  simp only [ldEv, Event.isWrite, List.filter_cons, List.filter_nil, Bool.false_eq_true,
+                    ↓reduceIte, List.nil_append]
+                  exact ihr _ (fun x hx => hrs x (List.mem_cons_of_mem a hx))
               rw [hreads_empty t.reads c0 (fun _ h => h), List.map_nil, List.nil_append]
               simp only [Program.agentEvents, List.append_nil, List.filter_append, List.map_append]
               rw [actEvents_stWord P _ _ (by omega), actEvents_stWord P _ _ (by omega)]
@@ -1310,13 +1327,14 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       by_contra hne
       have hdup : ¬ ((evs.filter (fun v => v.e.isWrite)).map Ev.key).Nodup := by
         have hcnt : 2 ≤ (evs.filter (fun v => v.e.isWrite)).countP (fun v => v.key == evs[a].key) := by
-          have h1 : (evs.filter (fun v => v.e.isWrite)).countP (fun v => v.key == evs[a].key) =
-              evs.countP (fun v => v.e.isWrite && (v.key == evs[a].key)) := by
-            induction evs with
+          have h1 : ∀ (l : List Ev), (l.filter (fun v => v.e.isWrite)).countP (fun v => v.key == evs[a].key) =
+              l.countP (fun v => v.e.isWrite && (v.key == evs[a].key)) := by
+            intro l
+            induction l with
             | nil => rfl
             | cons x xs ihx =>
               cases hx : x.e.isWrite <;> simp [List.filter_cons, List.countP_cons, hx, ihx]
-          rw [h1]
+          rw [h1 evs]
           have hge : ∀ (l : List Ev) (p : Ev → Bool) (i j : Fin l.length),
               i ≠ j → p l[i] = true → p l[j] = true → 2 ≤ l.countP p := by
             intro l p
@@ -1332,38 +1350,52 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
                 | succ jv' =>
                   simp only [List.getElem_cons_zero] at hi
                   simp only [List.getElem_cons_succ] at hj
-                  have h1 : 1 ≤ xs.countP p := List.countP_pos_iff.mpr ⟨xs[jv']'(by omega), List.getElem_mem _, hj⟩
-                  simp [List.countP_cons, hi]; omega
+                  have hj_lt : jv' < xs.length := Nat.lt_of_succ_lt_succ jlt
+                  have h1 : 1 ≤ xs.countP p := List.countP_pos_iff.mpr ⟨xs[jv']'hj_lt, List.getElem_mem hj_lt, hj⟩
+                  simp only [List.countP_cons, hi, ↓reduceIte]; omega
               | succ iv' =>
                 cases jv with
                 | zero =>
                   simp only [List.getElem_cons_succ] at hi
                   simp only [List.getElem_cons_zero] at hj
-                  have h1 : 1 ≤ xs.countP p := List.countP_pos_iff.mpr ⟨xs[iv']'(by omega), List.getElem_mem _, hi⟩
-                  simp [List.countP_cons, hj]; omega
+                  have hi_lt : iv' < xs.length := Nat.lt_of_succ_lt_succ ilt
+                  have h1 : 1 ≤ xs.countP p := List.countP_pos_iff.mpr ⟨xs[iv']'hi_lt, List.getElem_mem hi_lt, hi⟩
+                  simp only [List.countP_cons, hj, ↓reduceIte]; omega
                 | succ jv' =>
-                  have hij' : (⟨iv', by omega⟩ : Fin xs.length) ≠ ⟨jv', by omega⟩ := by
-                    intro heq; exact hij (Fin.ext (by simp [Fin.mk.inj heq]))
-                  have h2 := ihl ⟨iv', by omega⟩ ⟨jv', by omega⟩ hij' hi hj
-                  simp [List.countP_cons]; omega
+                  have hi_lt : iv' < xs.length := Nat.lt_of_succ_lt_succ ilt
+                  have hj_lt : jv' < xs.length := Nat.lt_of_succ_lt_succ jlt
+                  have hij' : (⟨iv', hi_lt⟩ : Fin xs.length) ≠ ⟨jv', hj_lt⟩ := by
+                    intro heq; exact hij (Fin.ext (congrArg Nat.succ (congrArg Fin.val heq)))
+                  have h2 := ihl ⟨iv', hi_lt⟩ ⟨jv', hj_lt⟩ hij' hi hj
+                  simp only [List.countP_cons]; omega
+          have hwa' : evs[a.val].e.isWrite = true := hwa
+          have hwb' : evs[b.val].e.isWrite = true := hwb
+          have hkey' : evs[b.val].key = evs[a.val].key := hkey.symm
           exact hge evs (fun v => v.e.isWrite && (v.key == evs[a].key)) a b hne
-            (by simp [Candidate.writes_iff] at hwa; simp [hwa])
-            (by simp [Candidate.writes_iff] at hwb; simp [hwb, hkey])
+            (by simp [hwa'])
+            (by simp [hwb', hkey'])
         intro hnd
-        have hle1 : ((evs.filter (fun v => v.e.isWrite)).map Ev.key).countP (fun k => k == evs[a].key) ≤ 1 := by
-          clear hcnt hwnodup
-          induction (evs.filter (fun v => v.e.isWrite)).map Ev.key with
-          | nil => simp
+        have hle1_aux : ∀ (ls : List (NV.Loc × Nat)), ls.Nodup → ls.countP (fun k => k == evs[a].key) ≤ 1 := by
+          intro ls
+          induction ls with
+          | nil => intro _; simp
           | cons k ks ihk =>
-            rcases List.nodup_cons.mp hnd with ⟨hnot, hnd'⟩
+            intro hnd'
+            rcases List.nodup_cons.mp hnd' with ⟨hnot, hnd_ks⟩
             by_cases hkeq : k = evs[a].key
             · subst hkeq
               have hzero : ks.countP (fun x => x == k) = 0 := by
                 rw [List.countP_eq_zero]
-                intro x hx heqx
-                exact hnot (by simpa using heqx ▸ hx)
-              simp [List.countP_cons, hzero]
-            · simp [List.countP_cons, hkeq, ihk hnd']
+                intro x hx
+                simp only [beq_iff_eq]
+                intro heqx
+                exact hnot (heqx ▸ hx)
+              simp only [List.countP_cons, beq_self_eq_true, ↓reduceIte, hzero]
+              omega
+            · have hne_b : (k == evs[a].key) = false := beq_eq_false_iff_ne.mpr hkeq
+              simp only [List.countP_cons, hne_b, Bool.false_eq_true, ↓reduceIte]
+              exact ihk hnd_ks
+        have hle1 := hle1_aux _ hnd
         have hmap_cnt : ((evs.filter (fun v => v.e.isWrite)).map Ev.key).countP (fun k => k == evs[a].key) =
             (evs.filter (fun v => v.e.isWrite)).countP (fun v => v.key == evs[a].key) := by
           rw [List.countP_map]; rfl
@@ -1389,16 +1421,18 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
                fun a b ⟨_, h, _⟩ => by simp [c, Candidate.exec, toExec, Rel.empty] at h⟩,
                fun a b h => by simp [c, Candidate.exec, toExec, Rel.empty] at h⟩, ?_⟩
       intro a b
-      rcases (hshape evs[a] (List.getElem_mem a.isLt)).1 with hk | hk <;>
-        simp [Candidate.exec, toExec, Event.isFenceSC, hk]
+      rcases (hshape evs[a.val] (List.getElem_mem a.isLt)).1 with hk | hk <;>
+        simp [c, Candidate.exec, toExec, Event.isFenceSC, hk]
     have hdep_sub_po : ∀ a b : Fin evs.length, c.exec.dep a b = true → c.exec.po a b = true := by
       intro a b h
-      have ha_r := (hshape evs[a] (List.getElem_mem a.isLt)).2.2.2.2.2.2.1
-      simp [c, Candidate.exec, toExec, ha_r] at h
+      have ha_r : evs[a.val].rmwRead = false := (hshape evs[a.val] (List.getElem_mem a.isLt)).2.2.2.2.2.2.1
+      simp only [c, Candidate.exec, toExec, Rel.get_union, Rel.get_ofFn, readPo, ha_r,
+        Bool.false_and, Bool.false_or, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+      exact (Candidate.po_iff c).2 ⟨h.1.2, h.2⟩
     have hrmwWF : c.exec.rmwWF = true := by
       simp only [Execution.rmwWF, Rel.subset_iff, Bool.and_eq_true, List.all_eq_true,
         List.mem_finRange, true_implies]
-      refine ⟨⟨fun a b h => by rw [hrmw a b] at h; cases h, fun a b => by simp [hrmw a b]⟩, hdep_sub_po⟩
+      refine ⟨⟨fun a b h => (by rw [hrmw a b] at h; cases h), fun a b => by simp [hrmw a b]⟩, hdep_sub_po⟩
     have hbarWF : c.exec.barWF = true := by
       simp only [Execution.barWF, List.all_eq_true, List.mem_finRange, true_implies]
       intro a b; simp [hbar a b]
@@ -1410,25 +1444,24 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       | true =>
         have hsub : ∀ x y, (c.exec.rf ∪ c.exec.dep) x y = true → c.exec.po x y = true := by
           intro x y h
-          simp only [Rel.union, Rel.get_ofFn, Bool.or_eq_true] at h
+          simp only [Rel.get_union, Bool.or_eq_true] at h
           rcases h with hrf | hdep
           · simp [c, Candidate.exec, toExec, Rel.empty] at hrf
           · exact hdep_sub_po x y hdep
         have hpo_aa := htc_po a a (Rel.tc_mono hsub htc)
         exact absurd hpo_aa (by rw [hpo_irref a]; decide)
     have hatomicity : c.exec.atomicity = true := by
-      simp only [Execution.atomicity, Rel.isEmpty_iff, Rel.inter, Rel.get_ofFn]
+      simp only [Execution.atomicity, Rel.isEmpty_iff, Rel.get_inter]
       intro a b; simp [hrmw a b]
     have hobs_false : ∀ a b : Fin evs.length, c.exec.observation a b = false := by
       intro a b
-      simp [Execution.observation, Execution.strong, hrmw a b, c, Candidate.exec, toExec,
-        Rel.union, Rel.inter, Rel.empty]
+      simp [Execution.observation, Execution.strong, hrmw a b, c, Candidate.exec, toExec, Rel.empty]
     have hsync_false : ∀ a b : Fin evs.length, c.exec.sync a b = false := by
       intro a b
       cases h : c.exec.sync a b with
       | false => rfl
       | true =>
-        simp only [Execution.sync, Execution.strong, Rel.union, Rel.inter, Rel.get_ofFn,
+        simp only [Execution.sync, Execution.strong, Rel.get_union, Rel.get_inter,
           hbar a b, Bool.or_false, Bool.and_eq_true] at h
         rcases Rel.get_comp.mp h.1 with ⟨_, hleft, _⟩
         rcases Rel.get_comp.mp hleft with ⟨_, _, htc⟩
@@ -1436,96 +1469,101 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
         rw [hobs_false] at hobs; cases hobs
     have hcauseBase_sub_po : ∀ a b : Fin evs.length, c.exec.causeBase a b = true → c.exec.po a b = true := by
       intro a b h
-      simp only [Execution.causeBase, Rel.union, Rel.get_ofFn, Bool.or_eq_true] at h
+      simp only [Execution.causeBase, Rel.get_union, Bool.or_eq_true] at h
       rcases h with h1 | h2
       · exact htc_po a b (Rel.tc_mono hord_sub_po h1)
       · rcases Rel.get_comp.mp h2 with ⟨_, _, htc2⟩
         rcases Rel.tc_first htc2 with ⟨_, hsc_sync⟩
         rcases Rel.get_comp.mp hsc_sync with ⟨_, hleft, _⟩
-        simp only [Rel.union, Rel.get_ofFn, hsync_false, Bool.or_false] at hleft
+        simp only [Rel.get_union, hsync_false, Bool.or_false] at hleft
         simp [c, Candidate.exec, toExec, Rel.empty] at hleft
     have hcause_sub_po : ∀ a b : Fin evs.length, c.exec.cause a b = true → c.exec.po a b = true := by
       intro a b h
       rcases Rel.get_comp.mp h with ⟨m, hm, hppcb⟩
       have ham : a = m := by
-        simp only [Rel.opt, Rel.union, Rel.iden, Rel.get_ofFn, hobs_false, Bool.or_false, beq_iff_eq] at hm
+        simp only [Rel.get_opt, hobs_false, Bool.or_false, beq_iff_eq] at hm
         exact hm
       subst ham
       have hno_pf : ∀ f e : Fin evs.length, c.exec.proxyFenceOps f e = false := by
         intro f e
-        rcases (hshape evs[f] (List.getElem_mem f.isLt)).1 with hk | hk <;>
-          simp [Execution.proxyFenceOps, Candidate.exec, toExec, Event.proxyFenced, hk]
+        rcases (hshape evs[f.val] (List.getElem_mem f.isLt)).1 with hk | hk <;>
+          simp [c, Execution.proxyFenceOps, Candidate.exec, toExec, Event.proxyFenced, hk]
       have hno_af : ∀ e : Fin evs.length, (c.exec.ev e).isAliasFence = false := by
         intro e
-        rcases (hshape evs[e] (List.getElem_mem e.isLt)).1 with hk | hk <;>
-          simp [Candidate.exec, toExec, Event.isAliasFence, hk]
-      simp only [Execution.proxyPreservedCauseBase, Rel.union, Rel.inter, Rel.inv, Rel.dom,
-        hno_pf, hno_af, Rel.get_ofFn, Bool.or_eq_true, Bool.and_eq_true] at hppcb
+        rcases (hshape evs[e.val] (List.getElem_mem e.isLt)).1 with hk | hk <;>
+          simp [c, Candidate.exec, toExec, Event.isAliasFence, hk]
+      simp only [Execution.proxyPreservedCauseBase, Rel.get_union, Rel.get_inter, Rel.get_inv,
+        Rel.get_dom, hno_pf, hno_af, Bool.or_eq_true, Bool.and_eq_true] at hppcb
       rcases hppcb with ((((((((h1 | h2) | h3) | h4) | h5) | h6) | h7) | h8) | h9)
       · rcases Rel.get_comp.mp h1.1 with ⟨x, hx, hxb⟩
         rcases Rel.get_comp.mp hx with ⟨y, hy, hyx⟩
-        simp only [Rel.get_ofFn, Bool.and_eq_true, beq_iff_eq] at hy hxb
+        simp only [Rel.get_dom, Bool.and_eq_true, beq_iff_eq] at hy hxb
         subst hy.1; subst hxb.1
         exact hcauseBase_sub_po _ _ hyx
       · exact hcauseBase_sub_po _ _ h2.1.1.1
       · rcases Rel.get_comp.mp h3.1 with ⟨_, h3a, _⟩
         rcases Rel.get_comp.mp h3a with ⟨_, h3b, _⟩
-        simp [Rel.get_ofFn, hno_pf] at h3b
+        simp [hno_pf] at h3b
       · rcases Rel.get_comp.mp h4.1 with ⟨_, _, h4b⟩
-        simp [Rel.get_ofFn, hno_pf] at h4b
+        simp [hno_pf] at h4b
       · rcases Rel.get_comp.mp h5.1 with ⟨_, _, h5b⟩
-        simp [Rel.get_ofFn, hno_pf] at h5b
+        simp [hno_pf] at h5b
       · rcases Rel.get_comp.mp h6.1 with ⟨_, h6a, _⟩
         rcases Rel.get_comp.mp h6a with ⟨_, h6b, _⟩
         rcases Rel.get_comp.mp h6b with ⟨_, _, h6c⟩
-        simp [Rel.get_ofFn, hno_af] at h6c
+        simp [Rel.get_dom, hno_af] at h6c
       · rcases Rel.get_comp.mp h7.1 with ⟨_, h7a, _⟩
         rcases Rel.get_comp.mp h7a with ⟨_, h7b, _⟩
         rcases Rel.get_comp.mp h7b with ⟨_, _, h7c⟩
-        simp [Rel.get_ofFn, hno_af] at h7c
+        simp [Rel.get_dom, hno_af] at h7c
       · rcases Rel.get_comp.mp h8.1 with ⟨_, h8a, _⟩
         rcases Rel.get_comp.mp h8a with ⟨_, h8b, _⟩
         rcases Rel.get_comp.mp h8b with ⟨_, _, h8c⟩
-        simp [Rel.get_ofFn, hno_af] at h8c
+        simp [Rel.get_dom, hno_af] at h8c
       · rcases Rel.get_comp.mp h9.1 with ⟨_, h9a, _⟩
         rcases Rel.get_comp.mp h9a with ⟨_, h9b, _⟩
         rcases Rel.get_comp.mp h9b with ⟨_, _, h9c⟩
-        simp [Rel.get_ofFn, hno_af] at h9c
+        simp [Rel.get_dom, hno_af] at h9c
     have hfr_false : ∀ r w : Fin evs.length, c.exec.fr r w = false := by
       intro r w
       cases h : c.exec.fr r w with
       | false => rfl
       | true =>
-        simp only [Execution.fr, Rel.union, Rel.get_ofFn, Bool.or_eq_true] at h
+        simp only [Execution.fr, Rel.get_union, Bool.or_eq_true] at h
         rcases h with hcomp | hcond
         · rcases Rel.get_comp.mp hcomp with ⟨_, hrf, _⟩
-          simp [Rel.inv, c, Candidate.exec, toExec, Rel.empty] at hrf
+          simp [Rel.get_inv, c, Candidate.exec, toExec, Rel.empty] at hrf
         · simp only [Bool.and_eq_true, Execution.sameLocation, Rel.get_ofFn, beq_iff_eq] at hcond
-          have hkey : evs[r].key = evs[w].key := (Candidate.addr_iff c).1 hcond.1.2.2
+          have hkey : evs[r.val].key = evs[w.val].key := (Candidate.addr_iff c).1 hcond.1.2.2
           rcases buildPtx_event_shape hwf initG c (List.getElem_mem r.isLt) with
             ⟨_, _, _, _, _, _, ts1, hts1, t1, ht1, a, ha, hr_addr⟩ | ⟨_, hrf, _⟩
           · rcases buildPtx_event_shape hwf initG c (List.getElem_mem w.isLt) with
               ⟨_, hwf', _⟩ | ⟨_, _, _, _, _, _, ts2, hts2, t2, ht2, hw_addr⟩
-            · simp [Candidate.writes_iff] at hcond; simp [hcond.1.1.2] at hwf'
-            · have haddr_eq : evs[r].loc.addr = evs[w].loc.addr := congrArg (fun k => k.1.addr) hkey
+            · have hww : evs[w.val].e.isWrite = true := hcond.1.1.2
+              rw [hww] at hwf'; cases hwf'
+            · have haddr_eq : evs[r.val].loc.addr = evs[w.val].loc.addr := congrArg (fun k => k.1.addr) hkey
               have ha_al := (hwf.reads_aligned ts1 hts1 t1 ht1 a ha).1
               have hw_al := (hwf.writes_aligned ts2 hts2 t2 ht2).1
               have hne := hwf.read_write_disjoint ts1 hts1 t1 ht1 a ha ts2 hts2 t2 ht2
-              omega
-          · simp [Candidate.reads_iff] at hcond; simp [hcond.1.1.1] at hrf
+              rcases hr_addr with h1 | h1 <;> rcases hw_addr with h2 | h2 <;> omega
+          · have hrr : evs[r.val].e.isRead = true := hcond.1.1.1
+            rw [hrr] at hrf; cases hrf
     have hcom_false : ∀ a b : Fin evs.length, c.exec.com a b = false := by
       intro a b
       have htc_e : Rel.tc (Rel.empty : Rel evs.length) a b = false := by
         cases h : Rel.tc (Rel.empty : Rel evs.length) a b with
         | false => rfl
         | true => rcases Rel.tc_first h with ⟨_, hv⟩; simp [Rel.empty] at hv
-      simp [Execution.com, hfr_false a b, c, Candidate.exec, toExec, Rel.union, htc_e, Rel.empty]
+      have hco_e : c.exec.co = Rel.empty := rfl
+      have hrf_e : c.exec.rf = Rel.empty := rfl
+      simp [Execution.com, hfr_false a b, hco_e, hrf_e, htc_e, Rel.empty]
     have hcoherence : c.exec.coherence = true := by
-      simp only [Execution.coherence, Rel.subset_iff, Rel.inter, Rel.get_ofFn, Bool.and_eq_true]
-      intro a b ⟨hpath, hloc⟩
+      simp only [Execution.coherence, Rel.subset_iff, Rel.get_inter, Bool.and_eq_true]
+      intro a b h
+      rcases h with ⟨hpath, hloc⟩
       rcases Rel.get_comp.mp hpath with ⟨x, hx, hxb⟩
       rcases Rel.get_comp.mp hx with ⟨y, hy, hyx⟩
-      simp only [Rel.dom, Rel.get_ofFn, Bool.and_eq_true, beq_iff_eq] at hy hxb
+      simp only [Rel.get_dom, Bool.and_eq_true, beq_iff_eq] at hy hxb
       subst hy.1; subst hxb.1
       simp only [Execution.sameLocation, Rel.get_ofFn, Bool.and_eq_true, beq_iff_eq] at hloc
       have hab : a = b := hwrites_uniq a b hy.2 hxb.2 hloc.2
@@ -1538,16 +1576,17 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       | false => rfl
       | true =>
         rcases Rel.get_comp.mp h with ⟨m, hm, hma⟩
-        simp only [Rel.opt, Rel.union, Rel.iden, Rel.get_ofFn, hcom_false, Bool.or_false, beq_iff_eq] at hm
+        simp only [Rel.get_opt, hcom_false, Bool.or_false, beq_iff_eq] at hm
         subst hm
         exact absurd (hcause_sub_po a a hma) (by rw [hpo_irref a]; decide)
     have hseqCst : c.exec.seqCst = true := by
-      simp only [Execution.seqCst, Rel.subset_iff, Rel.inter, Rel.get_ofFn, Bool.and_eq_true]
-      intro a b ⟨hpath, _⟩
+      simp only [Execution.seqCst, Rel.subset_iff, Rel.get_inter, Bool.and_eq_true]
+      intro a b h
+      rcases h with ⟨hpath, _⟩
       rcases Rel.get_comp.mp hpath with ⟨_, hx, _⟩
       rcases Rel.get_comp.mp hx with ⟨_, hy, _⟩
-      rcases (hshape evs[a] (List.getElem_mem a.isLt)).1 with hk | hk <;>
-        simp [Rel.dom, Candidate.exec, toExec, Event.isFenceSC, hk] at hy
+      rcases (hshape evs[a.val] (List.getElem_mem a.isLt)).1 with hk | hk <;>
+        simp [Rel.get_dom, c, Candidate.exec, toExec, Event.isFenceSC, hk] at hy
     simp [Execution.consistent, Execution.wellFormed, hpoWF, hrfWF, hcoWF, hscWF, hrmwWF, hbarWF,
       hnoThinAir, hatomicity, hcoherence, hcausality, hseqCst]
   let m' : NV.Loc → UInt8 := fun l =>
@@ -1571,12 +1610,12 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       cases hfind : evs.find? (fun v => v.covers l) with
       | none =>
         right
-        refine ⟨fun i => ?_, by simp [m', hfind]⟩
-        exact List.find?_eq_none.mp hfind evs[i] (List.getElem_mem i.isLt)
+        refine ⟨fun i => Bool.eq_false_iff.mpr (List.find?_eq_none.mp hfind evs[i.val] (List.getElem_mem i.isLt)),
+          by simp [m', hfind, P]⟩
       | some v =>
         left
         have hv_mem : v ∈ evs := List.mem_of_find?_eq_some hfind
-        have hv_cov : v.covers l = true := List.find?_some hfind
+        have hv_cov : v.covers l = true := List.find?_some (p := fun v => v.covers l) hfind
         rcases List.mem_iff_getElem.mp hv_mem with ⟨i, hi, rfl⟩
         exact ⟨⟨i, hi⟩, hv_cov, fun _ => by simp [c, Rel.empty], by simp [m', hfind]⟩
 
@@ -1624,13 +1663,13 @@ theorem buildPtx_done_exact {ctaTasks : List (List LoweredTask)} (hwf : TasksWel
     have hag_mem : ag ∈ P.agents := (List.of_mem_zip hzip).1
     simp only [P, buildPtxProgram, List.mem_map] at hag_mem
     rcases hag_mem with ⟨⟨ts, tid⟩, hts_zip, rfl⟩
-    have hts : ts ∈ ctaTasks := List.mem_of_mem_zipIdx hts_zip
+    have hts : ts ∈ ctaTasks := mem_of_mem_zipIdx hts_zip
     have hrun : Run ptxStep ⟨none, ts⟩ acts .exit := c.runs_ok _ hzip
     have hacts_ok := ptxStep_run_acts_from_tasks hrun (fun _ hx => hx) (fun _ _ hq => by cases hq)
     have hplain : ∀ act ∈ acts, act.plain = true := by
       intro act ha
       rcases hacts_ok act ha with ⟨_, _, _, _, _, h1 | h1, _⟩ | ⟨_, _, _, _, h1 | h1⟩ <;> simp [h1, Act.plain]
-    rw [Program.asyncEvents_plain _ _ _ _ hplain] at hmem
+    rw [Program.asyncEvents_plain _ _ _ _ _ hplain] at hmem
     rcases hmem with hmem | hnil
     · have hact_in : ∃ act ∈ acts, ∃ ctr,
           ev ∈ P.actEvents { init := ⟨none, ts⟩, tid := tid, lanes := 1, place := { cta := tid, cluster := 0, gpu := 0 } } ctr act := by
@@ -1714,52 +1753,62 @@ theorem buildPtx_done_exact {ctaTasks : List (List LoweredTask)} (hwf : TasksWel
     let L : NV.Loc := { space := .global, owner := 0, addr := t.writeAddr + j }
     rcases hfinal L with ⟨i, hcov, _, hmL⟩ | ⟨hnone, _⟩
     · have hcov' := NV.covers_iff.mp hcov
-      rcases hwrite_ev_val c.evs[i] (List.getElem_mem i.isLt) hcov'.1 with ⟨ts', hts', t', ht', h1 | h2⟩
+      have hi_wr : c.evs[i.val].e.isWrite = true := hcov'.1
+      rcases hwrite_ev_val c.evs[i.val] (List.getElem_mem i.isLt) hi_wr with ⟨ts', hts', t', ht', h1 | h2⟩
       · have hmod' := (hwf.writes_aligned ts' hts' t' ht').1
-        have hloc_addr : c.evs[i].loc.addr = t'.writeAddr := by rw [h1.1]
-        have hsz : c.evs[i].size = 4 := by
+        have hloc_addr : c.evs[i.val].loc.addr = t'.writeAddr := by rw [h1.1]
+        have hsz : c.evs[i.val].size = 4 := by
           rcases buildPtx_event_shape hwf initG c (List.getElem_mem i.isLt) with ⟨_, hwf', _⟩ | ⟨_, _, _, _, hs, _⟩
-          · simp [hcov'.1] at hwf'
+          · rw [hi_wr] at hwf'; cases hwf'
           · exact hs
-        have haddr_eq : t.writeAddr = t'.writeAddr := by omega
+        have hcov_lo : c.evs[i.val].loc.addr ≤ L.addr := hcov'.2.2.2.1
+        have hcov_hi : L.addr < c.evs[i.val].loc.addr + c.evs[i.val].size := hcov'.2.2.2.2
+        have haddr_eq : t.writeAddr = t'.writeAddr := by simp only [L] at hcov_lo hcov_hi; omega
         have ht_eq : t = t' := task_eq_of_writeAddr_eq hwf.writes_nodup (List.getElem_mem hidx) hts' ht ht' haddr_eq
         subst ht_eq
         simpa [globalMemOf, L, h1.1, h1.2, Nat.add_sub_cancel_left] using hmL
       · exfalso
         have hmod' := (hwf.writes_aligned ts' hts' t' ht').1
-        have hloc_addr : c.evs[i].loc.addr = t'.writeAddr + 4 := by rw [h2.1]
-        have hsz : c.evs[i].size = 4 := by
+        have hloc_addr : c.evs[i.val].loc.addr = t'.writeAddr + 4 := by rw [h2.1]
+        have hsz : c.evs[i.val].size = 4 := by
           rcases buildPtx_event_shape hwf initG c (List.getElem_mem i.isLt) with ⟨_, hwf', _⟩ | ⟨_, _, _, _, hs, _⟩
-          · simp [hcov'.1] at hwf'
+          · rw [hi_wr] at hwf'; cases hwf'
           · exact hs
-        omega
+        have hcov_lo : c.evs[i.val].loc.addr ≤ L.addr := hcov'.2.2.2.1
+        have hcov_hi : L.addr < c.evs[i.val].loc.addr + c.evs[i.val].size := hcov'.2.2.2.2
+        simp only [L] at hcov_lo hcov_hi; omega
     · exfalso
       rcases Candidate.index c hev_lo with ⟨i, hi⟩
       have hcov_i := hnone i
       rw [hi] at hcov_i
       have htrue : (stEv ag.tid (c_lo ag.tid) t.writeAddr (loU32 v)).covers L = true := by
-        rw [NV.covers_iff]; exact ⟨rfl, rfl, rfl, by omega, by omega⟩
+        rw [NV.covers_iff]; exact ⟨rfl, rfl, rfl, by simp only [stEv, L]; omega, by simp only [stEv, L]; omega⟩
       rw [htrue] at hcov_i; cases hcov_i
   · intro j hj
     let L : NV.Loc := { space := .global, owner := 0, addr := t.writeAddr + 4 + j }
     rcases hfinal L with ⟨i, hcov, _, hmL⟩ | ⟨hnone, _⟩
     · have hcov' := NV.covers_iff.mp hcov
-      rcases hwrite_ev_val c.evs[i] (List.getElem_mem i.isLt) hcov'.1 with ⟨ts', hts', t', ht', h1 | h2⟩
+      have hi_wr : c.evs[i.val].e.isWrite = true := hcov'.1
+      rcases hwrite_ev_val c.evs[i.val] (List.getElem_mem i.isLt) hi_wr with ⟨ts', hts', t', ht', h1 | h2⟩
       · exfalso
         have hmod' := (hwf.writes_aligned ts' hts' t' ht').1
-        have hloc_addr : c.evs[i].loc.addr = t'.writeAddr := by rw [h1.1]
-        have hsz : c.evs[i].size = 4 := by
+        have hloc_addr : c.evs[i.val].loc.addr = t'.writeAddr := by rw [h1.1]
+        have hsz : c.evs[i.val].size = 4 := by
           rcases buildPtx_event_shape hwf initG c (List.getElem_mem i.isLt) with ⟨_, hwf', _⟩ | ⟨_, _, _, _, hs, _⟩
-          · simp [hcov'.1] at hwf'
+          · rw [hi_wr] at hwf'; cases hwf'
           · exact hs
-        omega
+        have hcov_lo : c.evs[i.val].loc.addr ≤ L.addr := hcov'.2.2.2.1
+        have hcov_hi : L.addr < c.evs[i.val].loc.addr + c.evs[i.val].size := hcov'.2.2.2.2
+        simp only [L] at hcov_lo hcov_hi; omega
       · have hmod' := (hwf.writes_aligned ts' hts' t' ht').1
-        have hloc_addr : c.evs[i].loc.addr = t'.writeAddr + 4 := by rw [h2.1]
-        have hsz : c.evs[i].size = 4 := by
+        have hloc_addr : c.evs[i.val].loc.addr = t'.writeAddr + 4 := by rw [h2.1]
+        have hsz : c.evs[i.val].size = 4 := by
           rcases buildPtx_event_shape hwf initG c (List.getElem_mem i.isLt) with ⟨_, hwf', _⟩ | ⟨_, _, _, _, hs, _⟩
-          · simp [hcov'.1] at hwf'
+          · rw [hi_wr] at hwf'; cases hwf'
           · exact hs
-        have haddr_eq : t.writeAddr = t'.writeAddr := by omega
+        have hcov_lo : c.evs[i.val].loc.addr ≤ L.addr := hcov'.2.2.2.1
+        have hcov_hi : L.addr < c.evs[i.val].loc.addr + c.evs[i.val].size := hcov'.2.2.2.2
+        have haddr_eq : t.writeAddr = t'.writeAddr := by simp only [L] at hcov_lo hcov_hi; omega
         have ht_eq : t = t' := task_eq_of_writeAddr_eq hwf.writes_nodup (List.getElem_mem hidx) hts' ht ht' haddr_eq
         subst ht_eq
         simpa [globalMemOf, L, h2.1, h2.2, Nat.add_sub_cancel_left] using hmL
@@ -1768,7 +1817,7 @@ theorem buildPtx_done_exact {ctaTasks : List (List LoweredTask)} (hwf : TasksWel
       have hcov_i := hnone i
       rw [hi] at hcov_i
       have htrue : (stEv ag.tid (c_hi ag.tid) (t.writeAddr + 4) (hiU32 v)).covers L = true := by
-        rw [NV.covers_iff]; exact ⟨rfl, rfl, rfl, by omega, by omega⟩
+        rw [NV.covers_iff]; exact ⟨rfl, rfl, rfl, by simp only [stEv, L]; omega, by simp only [stEv, L]; omega⟩
       rw [htrue] at hcov_i; cases hcov_i
 
 /-! ## 4. Lowering `TiledProg` (`elementwise2d`, `rowReduce`, `rmsNorm`, `gemm2d`) into `NV.Formal.Program` -/
