@@ -1141,6 +1141,38 @@ pub(super) fn emit_store_product(
     }
 }
 
+fn emit_chunk_tma_setup(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, bar_count: u32) {
+    body.push("mov.u32 %r_bars, %r_smem_base;".into());
+    if spec.requested_chunks == 0 {
+        body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
+    } else {
+        body.push("mov.u32 %r_tma_row0, %r_cfirst;".into());
+    }
+    emit_mbar_init(body, "%r_bars", bar_count);
+}
+
+fn emit_step_exponents_warp_scan(
+    body: &mut Vec<String>,
+    src: (&str, u32),
+    documents: bool,
+    done_label: &str,
+    emit_store: impl FnOnce(&mut Vec<String>),
+) {
+    body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
+    body.push(format!("@!%p_in bra {done_label};"));
+    super::lanes::emit_warp_load_steps_64_f32(body, src, documents, "%f_dg", "%f_old");
+    super::lanes::emit_warp_scan_64_f32(
+        body,
+        super::lanes::ScanDir::ForwardIncl,
+        "%f_dg",
+        "%f_old",
+        "%f_gi",
+    );
+    emit_store(body);
+    body.push(format!("{done_label}:"));
+    body.push("bar.sync 0;".into());
+}
+
 /// Emits a chunk's WY launch (`ChunkIntra` of the delta rule) under explicit [`NvidiaTargetFacts`]: a CTA a chunk of a
 /// value head (`ctaid.x` the chunk, `ctaid.y` the batch's row of value heads), its keys `[B, T, Hk, Dk]` (a value
 /// head's key head's), values `[B, T, Hv, Dv]`, write gates `F32 [B, T, Hv]` and, with a decay, each chunk's
@@ -1237,13 +1269,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
 
     // Keys and values copy while the lanes read the scalar write gates.
     if uses_tma {
-        body.push("mov.u32 %r_bars, %r_smem_base;".into());
-        if spec.requested_chunks == 0 {
-            body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
-        } else {
-            body.push("mov.u32 %r_tma_row0, %r_cfirst;".into());
-        }
-        emit_mbar_init(&mut body, "%r_bars", 1);
+        emit_chunk_tma_setup(&mut body, spec, 1);
         let tx_bytes = c * (dk_pad * 2 + dv * 2 + if spec.reads { dk_pad * 2 } else { 0 } + if by_key { dk * 4 } else { 0 });
         emit_elected_tma_issue(&mut body, "%p_tma", "L_WU_TMA", false, |body| {
             super::chunk_bwd::emit_mbar_expect_tx(body, "%r_bars", tx_bytes);
@@ -1300,28 +1326,18 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         publish_copies(&mut body, core_matrix);
     }
     if spec.step_exponents {
-        body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
-        body.push("@!%p_in bra L_WU_SE_DONE;".into());
-        super::lanes::emit_warp_load_steps_64_f32(
+        emit_step_exponents_warp_scan(
             &mut body,
             ("%r_g_addr", 0),
             documents_within(spec),
-            "%f_dg",
-            "%f_old",
+            "L_WU_SE_DONE",
+            |body| {
+                body.push(format!("{ex2} %f_dg, %f_dg;"));
+                body.push(format!("{ex2} %f_old, %f_old;"));
+                body.push(format!("st.shared.f32 [%r_saddr + {}], %f_dg;", c * 4));
+                body.push(format!("st.shared.f32 [%r_saddr + {}], %f_old;", c * 4 + 128));
+            },
         );
-        super::lanes::emit_warp_scan_64_f32(
-            &mut body,
-            super::lanes::ScanDir::ForwardIncl,
-            "%f_dg",
-            "%f_old",
-            "%f_gi",
-        );
-        body.push(format!("{ex2} %f_dg, %f_dg;"));
-        body.push(format!("{ex2} %f_old, %f_old;"));
-        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_dg;", c * 4));
-        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_old;", c * 4 + 128));
-        body.push("L_WU_SE_DONE:".into());
-        body.push("bar.sync 0;".into());
     }
 
     // 2. The Gram matrix `A[i, j] = beta_i sum_d R[i, d] K[j, d] 2^(g[i, d] - g[j, d])` (`R` the reads, else the keys)
@@ -2992,13 +3008,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
 
     // The exponent tile and (when keys fit resident) the two score operands arrive together.
     if uses_tma {
-        body.push("mov.u32 %r_bars, %r_smem_base;".into());
-        if spec.requested_chunks == 0 {
-            body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
-        } else {
-            body.push("mov.u32 %r_tma_row0, %r_cfirst;".into());
-        }
-        emit_mbar_init(&mut body, "%r_bars", if spec.tapes_only { 1 } else { 2 });
+        emit_chunk_tma_setup(&mut body, spec, if spec.tapes_only { 1 } else { 2 });
         let tx_bytes = c * (2 * dk_pad * 2 + if by_key { dk * 4 } else { 0 });
         emit_elected_tma_issue(&mut body, "%p_tma", "L_O_TMA0", false, |body| {
             super::chunk_bwd::emit_mbar_expect_tx(body, "%r_bars", tx_bytes);
@@ -3899,28 +3909,18 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     }
     let documents = documents_within(spec);
     if spec.step_exponents {
-        body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
-        body.push("@!%p_in bra L_WUB_SE_DONE;".into());
-        super::lanes::emit_warp_load_steps_64_f32(
+        emit_step_exponents_warp_scan(
             &mut body,
             ("%r_vec_addr", g_vec),
             documents,
-            "%f_dg",
-            "%f_old",
+            "L_WUB_SE_DONE",
+            |body| {
+                body.push(format!("{ex2} %f_dg, %f_dg;"));
+                body.push(format!("{ex2} %f_old, %f_old;"));
+                body.push(format!("st.shared.f32 [%r_saddr + {db_vec}], %f_dg;"));
+                body.push(format!("st.shared.f32 [%r_saddr + {}], %f_old;", db_vec + 128));
+            },
         );
-        super::lanes::emit_warp_scan_64_f32(
-            &mut body,
-            super::lanes::ScanDir::ForwardIncl,
-            "%f_dg",
-            "%f_old",
-            "%f_gi",
-        );
-        body.push(format!("{ex2} %f_dg, %f_dg;"));
-        body.push(format!("{ex2} %f_old, %f_old;"));
-        body.push(format!("st.shared.f32 [%r_saddr + {db_vec}], %f_dg;"));
-        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_old;", db_vec + 128));
-        body.push("L_WUB_SE_DONE:".into());
-        body.push("bar.sync 0;".into());
     }
     emit_each_element(&mut body, c, dk_pad / 8, THREADS, "KG", |body| {
         body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
@@ -4337,28 +4337,18 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             fold(&mut body, Columns::Later);
         }
         if spec.step_exponents {
-            body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
-            body.push("@!%p_in bra L_WUB_SE2_DONE;".into());
-            super::lanes::emit_warp_load_steps_64_f32(
+            emit_step_exponents_warp_scan(
                 &mut body,
                 ("%r_vec_addr", g_vec),
                 false,
-                "%f_dg",
-                "%f_old",
+                "L_WUB_SE2_DONE",
+                |body| {
+                    body.push("shl.b32 %r_soff, %r_lane, 2;".into());
+                    body.push("add.u32 %r_saddr, %r_f2_addr, %r_soff;".into());
+                    body.push("st.shared.f32 [%r_saddr + 8192], %f_dg;".into());
+                    body.push("st.shared.f32 [%r_saddr + 8320], %f_old;".into());
+                },
             );
-            super::lanes::emit_warp_scan_64_f32(
-                &mut body,
-                super::lanes::ScanDir::ForwardIncl,
-                "%f_dg",
-                "%f_old",
-                "%f_gi",
-            );
-            body.push("shl.b32 %r_soff, %r_lane, 2;".into());
-            body.push("add.u32 %r_saddr, %r_f2_addr, %r_soff;".into());
-            body.push("st.shared.f32 [%r_saddr + 8192], %f_dg;".into());
-            body.push("st.shared.f32 [%r_saddr + 8320], %f_old;".into());
-            body.push("L_WUB_SE2_DONE:".into());
-            body.push("bar.sync 0;".into());
         }
         scaled_t(&mut body, true, "%r_ts_addr", "TSK");
     }
@@ -4997,9 +4987,10 @@ mod tests {
             let (blocks, _) = state_blocks_and_grid(&emitted, batch * spec.req.num_heads);
             (blocks, facts.max_smem_bytes / emitted.smem_bytes)
         };
-        // Thirty-two walks fill four stripes on Hopper. With register carry,
-        // `bv=64` also keeps two warpgroups per SM and halves waves on busier grids.
-        assert_eq!(run(1, facts.multiprocessors), (4, 2));
+        // Thirty-two walks fill four stripes on Hopper (`128 <= 132` SMs = single wave), so
+        // spare SMEM goes into a 4-stage prefetch ring (`1` CTA/SM). On busier multi-wave grids
+        // (`B=16` or `32` SMs), register carry `bv=64` keeps 2 stages and 2 warpgroups per SM.
+        assert_eq!(run(1, facts.multiprocessors), (4, 1));
         assert_eq!(run(16, facts.multiprocessors), (2, 2));
         assert_eq!(run(1, 32), (2, 2));
         let mut reverse = spec;

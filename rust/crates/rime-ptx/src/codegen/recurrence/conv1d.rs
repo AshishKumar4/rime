@@ -2655,11 +2655,7 @@ fn short_conv_ring_step_layout(
     if spec.uses_pdl && !facts.supports_pdl {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    let align_dim = if spec.dynamic_heads > 0 {
-        spec.channels / spec.dynamic_heads
-    } else {
-        spec.channels
-    };
+    let align_dim = spec.channels.checked_div(spec.dynamic_heads).unwrap_or(spec.channels);
     let vec = [4u32, 2, 1]
         .into_iter()
         .find(|&v| align_dim.is_multiple_of(v))
@@ -2689,53 +2685,30 @@ fn short_conv_ring_step_planned(
     let fixed_k = DimConstraint::Fixed(spec.kernel_size.into());
     let fixed_slots = DimConstraint::Fixed(spec.slots.into());
 
-    let mut params = Vec::new();
-    let mut param_roles = Vec::new();
-    let mut scalar_rules = Vec::new();
-    let mut arg_specs = Vec::new();
-    let mut ret_specs = Vec::new();
-    let mut arg = |name: &str, buf: FormalBufferSpec| {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(buf);
-    };
-    arg("p_x", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, fixed_d, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_ring", FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, eq_b, fixed_slots, fixed_d, d_any], same_dtype_as_arg: Some(0) });
-    arg("p_taps", FormalBufferSpec { dtype_mask: taps_mask, rank: Some(2), dims: [fixed_d, fixed_k, d_any, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_before", FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_b, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_layer", FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
+    let mut abi = super::lanes::LaneAbiBuilder::default();
+    abi.arg("p_x", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, fixed_d, d_any, d_any], same_dtype_as_arg: None });
+    abi.arg("p_ring", FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, eq_b, fixed_slots, fixed_d, d_any], same_dtype_as_arg: Some(0) });
+    abi.arg("p_taps", FormalBufferSpec { dtype_mask: taps_mask, rank: Some(2), dims: [fixed_d, fixed_k, d_any, d_any, d_any], same_dtype_as_arg: None });
+    abi.arg("p_before", FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_b, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
+    abi.arg("p_layer", FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
     if spec.has_places {
-        arg("p_places", FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_s, d_any, d_any, d_any], same_dtype_as_arg: None });
+        abi.arg("p_places", FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_s, d_any, d_any, d_any], same_dtype_as_arg: None });
     }
     if spec.has_valid {
-        arg("p_valid", FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_s, d_any, d_any, d_any], same_dtype_as_arg: None });
+        abi.arg("p_valid", FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_s, d_any, d_any, d_any], same_dtype_as_arg: None });
     }
     if spec.dynamic_heads > 0 {
         let hk = spec.dynamic_heads.checked_mul(spec.kernel_size).ok_or(RecurrencePlanError::InvalidDimensions)?;
-        arg("p_own", FormalBufferSpec { dtype_mask: own_mask, rank: Some(3), dims: [eq_b, eq_s, DimConstraint::Fixed(hk.into()), d_any, d_any], same_dtype_as_arg: None });
+        abi.arg("p_own", FormalBufferSpec { dtype_mask: own_mask, rank: Some(3), dims: [eq_b, eq_s, DimConstraint::Fixed(hk.into()), d_any, d_any], same_dtype_as_arg: None });
     }
-    let mut ret = |name: &str, buf: FormalBufferSpec| {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(buf);
-    };
-    ret("p_out", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, eq_s, fixed_d, d_any, d_any], same_dtype_as_arg: Some(0) });
-    let mut allowed_aliases = Vec::new();
+    abi.ret("p_out", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, eq_s, fixed_d, d_any, d_any], same_dtype_as_arg: Some(0) });
     if spec.has_places {
-        ret("p_ring_out", FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_l, eq_b, fixed_slots, fixed_d, d_any], same_dtype_as_arg: Some(0) });
-        allowed_aliases.push(AliasRule { arg_index: 1, ret_index: 1, required: true });
+        abi.ret("p_ring_out", FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_l, eq_b, fixed_slots, fixed_d, d_any], same_dtype_as_arg: Some(0) });
+        abi.allowed_aliases.push(AliasRule { arg_index: 1, ret_index: 1, required: true });
     }
-    for name in ["p_batch", "p_seq", "p_layers"] {
-        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-    }
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-        ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
-    ]);
+    abi.scalar_u32("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    abi.scalar_u32("p_seq", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
+    abi.scalar_u32("p_layers", ScalarParamRule::EqArgDim { arg: 1, dim: 0 });
 
     let spec_key = format!(
         "rime_rec_sconv_ring_{}_t{}_o{}_k{}_sl{}_d{}_h{}_pl{}_val{}_sc{:08x}_v{}_pdl{}_{}",
@@ -2757,27 +2730,15 @@ fn short_conv_ring_step_planned(
         &format!("rime_rec_sconv_ring_{}", spec.io_dtype.tag()),
         &spec_key,
     );
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases,
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
+    let (params, formal_abi) = abi.finish(
+        threads,
+        [
             GridDimRule::EqArgDim { arg: 0, dim: 0 },
             GridDimRule::Fixed(blocks),
             GridDimRule::Fixed(1),
         ],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        0,
+    );
     let launch = LaneLaunch {
         dtype: spec.io_dtype.to_mma_dtype(),
         threads,
@@ -2876,7 +2837,7 @@ pub fn emit_short_conv_ring_step_ptx_with_facts(
 
     // 1. Load static taps `[D, K]` once into thread registers.
     let vec_k_load = matches!(count, 2 | 4 | 8);
-    for v in 0..vec as usize {
+    for (v, tap_row) in taps.iter().enumerate() {
         if v == 0 {
             body.push(format!("mul.lo.u64 %rd_el, %rd_ch, {count};"));
         } else {
@@ -2885,12 +2846,12 @@ pub fn emit_short_conv_ring_step_ptx_with_facts(
         }
         if vec_k_load {
             body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {taps_eb}, %rd_taps;"));
-            emit_lanes_load(&mut body, &taps[v], spec.taps_dtype, "%p_in");
+            emit_lanes_load(&mut body, tap_row, spec.taps_dtype, "%p_in");
         } else {
             for t in 0..count as usize {
                 body.push(format!("add.u64 %rd_tmp, %rd_el, {t};"));
                 body.push(format!("mad.lo.u64 %rd_ptr, %rd_tmp, {taps_eb}, %rd_taps;"));
-                emit_lanes_load(&mut body, &taps[v][t..=t], spec.taps_dtype, "%p_in");
+                emit_lanes_load(&mut body, &tap_row[t..=t], spec.taps_dtype, "%p_in");
             }
         }
     }
@@ -2923,8 +2884,7 @@ pub fn emit_short_conv_ring_step_ptx_with_facts(
         emit_lanes_load(&mut body, &at(&win, h), spec.io_dtype, "%p_hload");
     }
 
-    if spec.dynamic_heads > 0 {
-        let head_ch = channels / spec.dynamic_heads;
+    if let Some(head_ch) = channels.checked_div(spec.dynamic_heads) {
         if head_ch.is_power_of_two() {
             body.push(format!("shr.u32 %r_head, %r_ch, {};", head_ch.trailing_zeros()));
         } else {
