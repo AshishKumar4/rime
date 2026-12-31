@@ -11,7 +11,7 @@ use thiserror::Error;
 
 use crate::calibrator_bytes::{self, Fitted, Row};
 use crate::catalog::pinned_facts_for;
-use crate::gbdt::{GbdtConfig, GbdtEnsemble};
+use crate::gbdt::{FlatGbdt, GbdtConfig, GbdtEnsemble};
 use crate::nvgpu_lean::NvgpuLeanFacts;
 use crate::FactsError;
 
@@ -783,166 +783,6 @@ struct BackoffVariances {
 /// between-cell bias variance. With zero observations (`ResidualCalibrator::pure_physics`),
 /// `predict` reduces identically to exact physics (`mu_seconds == physics_seconds`, `sigma == 0`).
 ///
-/// Contiguous arena mirror of a validated [`GbdtEnsemble`] eliminating per-tree `Vec<TreeNode>`
-/// heap indirection while preserving bit-identical IEEE f64 evaluation.
-#[derive(Debug, Clone, PartialEq)]
-struct FlatGbdt {
-    feature_dim: usize,
-    oob_var: f64,
-    lo: f64,
-    hi: f64,
-    nodes: Vec<crate::gbdt::TreeNode>,
-    tree_offsets: Vec<usize>,
-    members: Vec<(f64, usize, usize)>,
-}
-
-/// Shared ensemble member aggregation: validates `features`, evaluates `n_members` clamped
-/// member predictions with zero heap allocation for `<= 16` members, and returns
-/// `(mean, epistemic_var + oob_var)`.
-pub(crate) fn eval_ensemble_members(
-    feature_dim: usize,
-    features: &[f64],
-    oob_var: f64,
-    lo: f64,
-    hi: f64,
-    n_members: usize,
-    mut eval: impl FnMut(usize) -> f64,
-) -> Result<(f64, f64), BoundsError> {
-    if features.len() != feature_dim || features.iter().any(|v| !v.is_finite()) {
-        return Err(BoundsError::InvalidModel(format!(
-            "expected {feature_dim} finite features, got {}",
-            features.len()
-        )));
-    }
-    let mut stack_preds = [0.0f64; 16];
-    let mut heap_preds;
-    let preds: &mut [f64] = if n_members <= stack_preds.len() {
-        &mut stack_preds[..n_members]
-    } else {
-        heap_preds = vec![0.0f64; n_members];
-        &mut heap_preds
-    };
-    for (i, slot) in preds.iter_mut().enumerate() {
-        *slot = eval(i).clamp(lo, hi);
-    }
-    let (mean, epistemic_var) = sample_mean_and_variance(preds);
-    Ok((mean, (epistemic_var + oob_var).max(0.0)))
-}
-
-impl FlatGbdt {
-    fn from_ensemble(ens: &GbdtEnsemble) -> Self {
-        let total_trees: usize = ens.members.iter().map(|m| m.trees.len()).sum();
-        let total_nodes: usize = ens
-            .members
-            .iter()
-            .flat_map(|m| &m.trees)
-            .map(|t| t.nodes.len())
-            .sum();
-        let mut nodes = Vec::with_capacity(total_nodes);
-        let mut tree_offsets = Vec::with_capacity(total_trees + 1);
-        let mut members = Vec::with_capacity(ens.members.len());
-        tree_offsets.push(0);
-        for m in &ens.members {
-            let start_tree = tree_offsets.len() - 1;
-            for t in &m.trees {
-                nodes.extend_from_slice(&t.nodes);
-                tree_offsets.push(nodes.len());
-            }
-            let end_tree = tree_offsets.len() - 1;
-            members.push((m.base_score, start_tree, end_tree));
-        }
-        Self {
-            feature_dim: ens.feature_dim,
-            oob_var: ens.oob_var,
-            lo: ens.min_target - 0.5,
-            hi: ens.max_target + 0.5,
-            nodes,
-            tree_offsets,
-            members,
-        }
-    }
-
-    fn predict_mean_and_var(&self, features: &[f64]) -> Result<(f64, f64), BoundsError> {
-        let mut feat = [0.0f64; 32];
-        let use_stack_feat = self.feature_dim <= feat.len() && features.len() == self.feature_dim;
-        if use_stack_feat {
-            feat[..self.feature_dim].copy_from_slice(features);
-        }
-        let nodes = self.nodes.as_slice();
-        let offsets = self.tree_offsets.as_slice();
-        eval_ensemble_members(
-            self.feature_dim,
-            features,
-            self.oob_var,
-            self.lo,
-            self.hi,
-            self.members.len(),
-            |m| {
-                let (base, t_start, t_end) = self.members[m];
-                let mut out = base;
-                let mut t = t_start;
-                if use_stack_feat {
-                    let step = |root: usize, idx: usize, node: crate::gbdt::TreeNode| -> usize {
-                        let next = root
-                            + usize::from(
-                                if feat[usize::from(node.feature) & 31] <= node.value {
-                                    node.left
-                                } else {
-                                    node.right
-                                },
-                            );
-                        if node.left != 0 { next } else { idx }
-                    };
-                    while t + 4 <= t_end {
-                        let (r0, r1, r2, r3) =
-                            (offsets[t], offsets[t + 1], offsets[t + 2], offsets[t + 3]);
-                        let (mut i0, mut i1, mut i2, mut i3) = (r0, r1, r2, r3);
-                        loop {
-                            let (n0, n1, n2, n3) = (nodes[i0], nodes[i1], nodes[i2], nodes[i3]);
-                            if (n0.left | n1.left | n2.left | n3.left) == 0 {
-                                break;
-                            }
-                            i0 = step(r0, i0, n0);
-                            i1 = step(r1, i1, n1);
-                            i2 = step(r2, i2, n2);
-                            i3 = step(r3, i3, n3);
-                        }
-                        out = (((out + nodes[i0].value) + nodes[i1].value) + nodes[i2].value)
-                            + nodes[i3].value;
-                        t += 4;
-                    }
-                    while t < t_end {
-                        let root = offsets[t];
-                        let mut idx = root;
-                        while nodes[idx].left != 0 {
-                            idx = step(root, idx, nodes[idx]);
-                        }
-                        out += nodes[idx].value;
-                        t += 1;
-                    }
-                } else {
-                    while t < t_end {
-                        let root = offsets[t];
-                        let mut idx = root;
-                        while nodes[idx].left != 0 {
-                            let node = nodes[idx];
-                            idx = root
-                                + usize::from(if features[usize::from(node.feature)] <= node.value {
-                                    node.left
-                                } else {
-                                    node.right
-                                });
-                        }
-                        out += nodes[idx].value;
-                        t += 1;
-                    }
-                }
-                out
-            },
-        )
-    }
-}
-
 /// What it predicts by is derived from the fitted state once, where it is constructed, so that state
 /// is only read (`Self::sku_cells` and the rest) and never changed in place.
 #[derive(Debug, Clone, PartialEq)]
@@ -955,6 +795,7 @@ pub struct ResidualCalibrator {
     sku_cells: BTreeMap<String, ResidualCell>,
     family_cells: BTreeMap<String, ResidualCell>,
     pair_cells: BTreeMap<(String, String), ResidualCell>,
+    pair_index: BTreeMap<String, BTreeMap<String, ResidualCell>>,
     feature_cell_counts: BTreeMap<(String, String), u64>,
     min_gbdt_cell_rows: u64,
     gbdt: Option<GbdtEnsemble>,
@@ -1070,6 +911,7 @@ impl ResidualCalibrator {
             sku_cells: BTreeMap::new(),
             family_cells: BTreeMap::new(),
             pair_cells: BTreeMap::new(),
+            pair_index: BTreeMap::new(),
             feature_cell_counts: BTreeMap::new(),
             min_gbdt_cell_rows: GbdtConfig::default().min_cell_rows,
             gbdt: None,
@@ -1151,6 +993,13 @@ impl ResidualCalibrator {
                 }
             }
         }
+        let mut pair_index: BTreeMap<String, BTreeMap<String, ResidualCell>> = BTreeMap::new();
+        for ((sku, fam), &cell) in &pair_cells {
+            pair_index
+                .entry(sku.clone())
+                .or_default()
+                .insert(fam.clone(), cell);
+        }
         let backoff = compute_backoff_variances(global_bias, &sku_cells, &family_cells, &pair_cells);
         Ok(Self {
             global_bias,
@@ -1161,6 +1010,7 @@ impl ResidualCalibrator {
             sku_cells,
             family_cells,
             pair_cells,
+            pair_index,
             feature_cell_counts,
             min_gbdt_cell_rows,
             gbdt,
@@ -1214,7 +1064,7 @@ impl ResidualCalibrator {
     /// back to native SKU or global bias cells).
     #[inline]
     pub fn fused_cell(&self, sku: &str) -> Option<&ResidualCell> {
-        self.pair_cells.get(&(sku.to_owned(), FUSED_FAMILY.to_owned()))
+        self.pair_index.get(sku).and_then(|fams| fams.get(FUSED_FAMILY))
     }
 
     /// Immutable view of the validated, split-normalized Layer 2 GBDT ensemble.
@@ -1639,11 +1489,7 @@ impl ResidualCalibrator {
             (self.global_bias, self.global_var, self.global_count)
         } else {
             let pair_hit = match (sku, family) {
-                (Some(s), Some(f)) => self
-                    .pair_cells
-                    .iter()
-                    .find(|((ks, kf), _)| ks.as_str() == s && kf.as_str() == f)
-                    .map(|(_, &c)| c),
+                (Some(s), Some(f)) => self.pair_index.get(s).and_then(|fams| fams.get(f)).copied(),
                 _ => None,
             };
             let sku_hit = sku.and_then(|s| self.sku_cells.get(s).copied());

@@ -13678,3 +13678,542 @@ fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
     );
     near(&blocked_found, &blocked_wanted, &compiled_blocked);
 }
+
+#[test]
+fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
+    let f32_const = |m: &mut Maker, val: f32| -> Value {
+        m.op(
+            0,
+            Op::Constant(Literal { bytes: val.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[]),
+        )
+    };
+    let bf16_ordered = |bits: u16| -> i32 {
+        if bits & 0x7fff == 0 {
+            0
+        } else if bits & 0x8000 != 0 {
+            -((bits & 0x7fff) as i32)
+        } else {
+            bits as i32
+        }
+    };
+    let near_bf16_1ulp = |found: &Held, want: &Held, compiled: &Compiled| {
+        for ((f_buf, w_buf), shape) in found[0].iter().zip(&want[0]).zip(&compiled.results) {
+            if shape.element == Element::Bf16 {
+                for (&fb, &wb) in f_buf.as_chunks::<2>().0.iter().zip(w_buf.as_chunks::<2>().0) {
+                    let fu = u16::from_le_bytes(fb);
+                    let wu = u16::from_le_bytes(wb);
+                    let ff = Number::read(Element::Bf16, &fb).float();
+                    let wf = Number::read(Element::Bf16, &wb).float();
+                    assert!(
+                        ff.is_finite() && wf.is_finite() && bf16_ordered(fu).abs_diff(bf16_ordered(wu)) <= 1,
+                        "BF16 > 1 ULP: {ff} (0x{fu:04x}) for {wf} (0x{wu:04x})"
+                    );
+                }
+            } else {
+                let nums = |bytes: &[u8]| -> Vec<f64> {
+                    bytes
+                        .chunks_exact(shape.element.bytes())
+                        .map(|b| Number::read(shape.element, b).float())
+                        .collect()
+                };
+                for (f, w) in nums(f_buf).into_iter().zip(nums(w_buf)) {
+                    assert!(f == w || (f - w).abs() <= 1e-5 * w.abs().max(1.0), "{f} for {w}");
+                }
+            }
+        }
+    };
+
+    // 1. Fold-then bijective pair fusion (`is_bijective_in_part`) + F32/BF16 bijective SFU:
+    //    (a) BF16 centered-variance norm (`mean -> d = f32(x) - mean -> var = mean(d^2) ->
+    //        bf16(d / (var + 1.0) * g + b)`): `convert(bf16->f32)` and `d = x_f32 - mean` must
+    //        fuse across BOTH `fold` and `then` into 2 total `loops` launches (1 `mean` + 1 fused
+    //        `var+norm` with `FoldCache` caching `x_bf16`), zero materialized `[16, 256]` F32 buffer.
+    let (rows, cols) = (16u64, 256u64);
+    let mut m_ln = Maker::new(207326);
+    let x = m_ln.param(Element::Bf16, &[rows, cols]);
+    let gamma = m_ln.param(Element::F32, &[cols]);
+    let beta = m_ln.param(Element::F32, &[cols]);
+    let x_f32 = m_ln.op(0, Op::Convert, &[x], (Element::F32, &[rows, cols]));
+    let sum_x = m_ln.reduce(0, x_f32, &[1], Binary::Add, 0);
+    let inv_cols = f32_const(&mut m_ln, 1.0 / cols as f32);
+    let inv_cols_r = m_ln.op(0, Op::Broadcast { dims: Vec::new() }, &[inv_cols], (Element::F32, &[rows]));
+    let mean = m_ln.op(0, Op::Binary(Binary::Multiply), &[sum_x, inv_cols_r], (Element::F32, &[rows]));
+    let mean_b = m_ln.op(0, Op::Broadcast { dims: vec![0] }, &[mean], (Element::F32, &[rows, cols]));
+    let centered = m_ln.op(0, Op::Binary(Binary::Subtract), &[x_f32, mean_b], (Element::F32, &[rows, cols]));
+    let sq = m_ln.op(0, Op::Binary(Binary::Multiply), &[centered, centered], (Element::F32, &[rows, cols]));
+    let sum_sq = m_ln.reduce(0, sq, &[1], Binary::Add, 0);
+    let var = m_ln.op(0, Op::Binary(Binary::Multiply), &[sum_sq, inv_cols_r], (Element::F32, &[rows]));
+    let one = f32_const(&mut m_ln, 1.0);
+    let one_r = m_ln.op(0, Op::Broadcast { dims: Vec::new() }, &[one], (Element::F32, &[rows]));
+    let var_one = m_ln.op(0, Op::Binary(Binary::Add), &[var, one_r], (Element::F32, &[rows]));
+    let var_b = m_ln.op(0, Op::Broadcast { dims: vec![0] }, &[var_one], (Element::F32, &[rows, cols]));
+    let norm = m_ln.op(0, Op::Binary(Binary::Divide), &[centered, var_b], (Element::F32, &[rows, cols]));
+    let g_b = m_ln.op(0, Op::Broadcast { dims: vec![1] }, &[gamma], (Element::F32, &[rows, cols]));
+    let b_b = m_ln.op(0, Op::Broadcast { dims: vec![1] }, &[beta], (Element::F32, &[rows, cols]));
+    let scaled = m_ln.op(0, Op::Binary(Binary::Multiply), &[norm, g_b], (Element::F32, &[rows, cols]));
+    let shifted = m_ln.op(0, Op::Binary(Binary::Add), &[scaled, b_b], (Element::F32, &[rows, cols]));
+    let ln_out = m_ln.op(0, Op::Convert, &[shifted], (Element::Bf16, &[rows, cols]));
+    let ln_prog = m_ln.returns(&[ln_out]);
+    let (ln_compiled, ln_found, ln_wanted) = both_on(&ln_prog, &mut Random(207327), B200);
+    near_bf16_1ulp(&ln_found, &ln_wanted, &ln_compiled);
+    assert_eq!(
+        launch_names(&ln_compiled),
+        vec!["loops", "loops"],
+        "BF16 centered-var norm must fuse x_f32 and (x-mean) into var+norm (2 loops total); got {:?}",
+        launch_names(&ln_compiled)
+    );
+    assert!(
+        ln_compiled.workspace < rows * cols * 4,
+        "centered-var norm must not materialize a full [16,256] F32 intermediate; workspace={} B",
+        ln_compiled.workspace
+    );
+
+    //    (b) F32 Softmax (`m = max(x); p = exp(x - m); s = sum(p); y = p / s`):
+    //        `exp(x - m)` must fuse across both `fold` (`sum`) and `then` (`div`) into 2 launches
+    //        total with zero materialized `[16, 256]` F32 `exp` buffer.
+    let mut m_sm = Maker::new(207328);
+    let sx = m_sm.param(Element::F32, &[rows, cols]);
+    let sm_max = m_sm.reduce(0, sx, &[1], Binary::Maximum, -1_000_000);
+    let sm_max_b = m_sm.op(0, Op::Broadcast { dims: vec![0] }, &[sm_max], (Element::F32, &[rows, cols]));
+    let sm_diff = m_sm.op(0, Op::Binary(Binary::Subtract), &[sx, sm_max_b], (Element::F32, &[rows, cols]));
+    let sm_exp = m_sm.op(0, Op::Unary(Unary::Exp), &[sm_diff], (Element::F32, &[rows, cols]));
+    let sm_sum = m_sm.reduce(0, sm_exp, &[1], Binary::Add, 0);
+    let sm_sum_b = m_sm.op(0, Op::Broadcast { dims: vec![0] }, &[sm_sum], (Element::F32, &[rows, cols]));
+    let sm_out = m_sm.op(0, Op::Binary(Binary::Divide), &[sm_exp, sm_sum_b], (Element::F32, &[rows, cols]));
+    let sm_prog = m_sm.returns(&[sm_out]);
+    let (sm_compiled, sm_found, sm_wanted) = both_on(&sm_prog, &mut Random(207329), B200);
+    near(&sm_found, &sm_wanted, &sm_compiled);
+    assert_eq!(
+        launch_names(&sm_compiled),
+        vec!["loops", "loops"],
+        "F32 Softmax must fuse exp(x-m) into sum+div (2 loops total); got {:?}",
+        launch_names(&sm_compiled)
+    );
+    assert!(
+        sm_compiled.workspace < rows * cols * 4,
+        "F32 Softmax must not materialize exp(x-m); workspace={} B",
+        sm_compiled.workspace
+    );
+
+    //    (c) Paired F32 RoPE `sin(theta)` / `cos(theta)` consumed by both `q` and `k` (bijective
+    //        SFU across sibling outputs): fuses into 1 single `loops` launch with zero workspace.
+    let mut m_rope = Maker::new(207330);
+    let theta = m_rope.param(Element::F32, &[rows, cols]);
+    let q = m_rope.param(Element::F32, &[rows, cols]);
+    let k = m_rope.param(Element::F32, &[rows, cols]);
+    let sin_t = m_rope.op(0, Op::Unary(Unary::Sine), &[theta], (Element::F32, &[rows, cols]));
+    let cos_t = m_rope.op(0, Op::Unary(Unary::Cosine), &[theta], (Element::F32, &[rows, cols]));
+    let q_rot = m_rope.op(0, Op::Binary(Binary::Multiply), &[q, cos_t], (Element::F32, &[rows, cols]));
+    let q_s = m_rope.op(0, Op::Binary(Binary::Add), &[q_rot, sin_t], (Element::F32, &[rows, cols]));
+    let k_rot = m_rope.op(0, Op::Binary(Binary::Multiply), &[k, cos_t], (Element::F32, &[rows, cols]));
+    let k_s = m_rope.op(0, Op::Binary(Binary::Subtract), &[k_rot, sin_t], (Element::F32, &[rows, cols]));
+    let rope_prog = m_rope.returns(&[q_s, k_s]);
+    let (rope_compiled, rope_found, rope_wanted) = both_on(&rope_prog, &mut Random(207331), B200);
+    near(&rope_found, &rope_wanted, &rope_compiled);
+    assert_eq!(
+        launch_names(&rope_compiled),
+        vec!["loops"],
+        "paired F32 sin/cos RoPE across Q and K must fuse into 1 loops launch; got {:?}",
+        launch_names(&rope_compiled)
+    );
+    assert_eq!(rope_compiled.workspace, 0);
+
+    // 2. Multi-output fusion (`stores_where_asked`):
+    //    `y = silu(x)` (`[32, 256]` BF16) consumed first by linear loop `z = y * up` and LATER
+    //    by a GEMM `y @ w` AND returned as a frame output fuses `y` and `z` into ONE multi-output
+    //    loop launch (before `rime.gemm`), whereas inserting an intervening `Op::Barrier` before
+    //    `z` keeps `y` separate and exact.
+    let (m_rows, m_cols, m_n) = (32u64, 256u64, 128u64);
+    let build_mo = |with_barrier: bool| {
+        let mut m = Maker::new(207332);
+        let x = m.param(Element::Bf16, &[m_rows, m_cols]);
+        let up = m.param(Element::Bf16, &[m_rows, m_cols]);
+        let w = m.param(Element::Bf16, &[m_cols, m_n]);
+        let xf = m.op(0, Op::Convert, &[x], (Element::F32, &[m_rows, m_cols]));
+        let sig = m.op(0, Op::Unary(Unary::Logistic), &[xf], (Element::F32, &[m_rows, m_cols]));
+        let yf = m.op(0, Op::Binary(Binary::Multiply), &[xf, sig], (Element::F32, &[m_rows, m_cols]));
+        let y = m.op(0, Op::Convert, &[yf], (Element::Bf16, &[m_rows, m_cols]));
+        let y_for_z = if with_barrier {
+            m.op(0, Op::Barrier, &[y], (Element::Bf16, &[m_rows, m_cols]))
+        } else {
+            y
+        };
+        let z = m.op(0, Op::Binary(Binary::Multiply), &[y_for_z, up], (Element::Bf16, &[m_rows, m_cols]));
+        let dot = Dot { contract: vec![(1, 0)], ..Dot::default() };
+        let g = m.op(0, Op::Dot(dot), &[y_for_z, w], (Element::Bf16, &[m_rows, m_n]));
+        m.returns(&[z, g, y])
+    };
+    let (mo_compiled, mo_found, mo_wanted) = both_on(&build_mo(false), &mut Random(207333), B200);
+    near_bf16_1ulp(&mo_found, &mo_wanted, &mo_compiled);
+    let mo_loops = launch_names(&mo_compiled).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(
+        mo_loops,
+        1,
+        "multi-output fusion must fuse y=silu(x) into first consumer z=y*up even with later GEMM + output reads; got {:?}",
+        launch_names(&mo_compiled)
+    );
+    let (bar_compiled, bar_found, bar_wanted) = both_on(&build_mo(true), &mut Random(207334), B200);
+    near_bf16_1ulp(&bar_found, &bar_wanted, &bar_compiled);
+    let bar_loops = launch_names(&bar_compiled).into_iter().filter(|&n| n == "loops").count();
+    assert!(
+        bar_loops >= 2,
+        "intervening Op::Barrier must prevent hoisting multi-output store across barrier; got {:?}",
+        launch_names(&bar_compiled)
+    );
+
+    // 3. Row-factorized `fuse_fold_into_consumers`:
+    //    (a) `[4, 8, 256]` saved `row_l1 = sum(abs(x), axis=-1)` (`[4, 8]`) feeding a reshaped
+    //        `[32, 256]` consumer fuses into ONE warp-shared `FoldCache` launch (storing `row_l1`
+    //        once per row on lane 0), AND
+    //    (b) 1-D `[256]` saved `sum(abs(v))` (`[]`) feeding `v / (sum + 1.0)` (`[256]`) fuses into 1 launch.
+    let mut m_rf = Maker::new(207335);
+    let rfx = m_rf.param(Element::F32, &[4, 8, 256]);
+    let rfabs = m_rf.op(0, Op::Unary(Unary::Abs), &[rfx], (Element::F32, &[4, 8, 256]));
+    let row_l1 = m_rf.reduce(0, rfabs, &[2], Binary::Add, 0);
+    let row_l1_flat = m_rf.op(0, Op::Reshape, &[row_l1], (Element::F32, &[32]));
+    let row_l1_b = m_rf.op(0, Op::Broadcast { dims: vec![0] }, &[row_l1_flat], (Element::F32, &[32, 256]));
+    let x_flat = m_rf.op(0, Op::Reshape, &[rfx], (Element::F32, &[32, 256]));
+    let one1 = f32_const(&mut m_rf, 1.0);
+    let one1_b = m_rf.op(0, Op::Broadcast { dims: Vec::new() }, &[one1], (Element::F32, &[32, 256]));
+    let denom = m_rf.op(0, Op::Binary(Binary::Add), &[row_l1_b, one1_b], (Element::F32, &[32, 256]));
+    let rfy = m_rf.op(0, Op::Binary(Binary::Divide), &[x_flat, denom], (Element::F32, &[32, 256]));
+    let rf_prog = m_rf.returns(&[rfy, row_l1]);
+    let (rf_compiled, rf_found, rf_wanted) = both_on(&rf_prog, &mut Random(207336), B200);
+    near(&rf_found, &rf_wanted, &rf_compiled);
+    assert_eq!(
+        launch_names(&rf_compiled),
+        vec!["loops"],
+        "row-factorized [4,8] fold feeding reshaped [32,256] consumer must fuse into 1 launch; got {:?}",
+        launch_names(&rf_compiled)
+    );
+
+    let mut m_1d = Maker::new(207337);
+    let v = m_1d.param(Element::F32, &[256]);
+    let v_abs = m_1d.op(0, Op::Unary(Unary::Abs), &[v], (Element::F32, &[256]));
+    let v_sum = m_1d.reduce(0, v_abs, &[0], Binary::Add, 0);
+    let v_one = f32_const(&mut m_1d, 1.0);
+    let v_den = m_1d.op(0, Op::Binary(Binary::Add), &[v_sum, v_one], (Element::F32, &[]));
+    let v_den_b = m_1d.op(0, Op::Broadcast { dims: Vec::new() }, &[v_den], (Element::F32, &[256]));
+    let v_norm = m_1d.op(0, Op::Binary(Binary::Divide), &[v, v_den_b], (Element::F32, &[256]));
+    let p_1d = m_1d.returns(&[v_norm, v_sum]);
+    let (c_1d, f_1d, w_1d) = both_on(&p_1d, &mut Random(207338), B200);
+    near(&f_1d, &w_1d, &c_1d);
+    assert_eq!(
+        launch_names(&c_1d),
+        vec!["loops"],
+        "1-D [256] saved reduction feeding [256] elementwise consumer must fuse into 1 launch; got {:?}",
+        launch_names(&c_1d)
+    );
+
+    // 4. Negative controls for SFU broadcast/fence isolation, multi-output workspace & transitive
+    //    leaf liveness, and donated-alias preservation:
+    //    (a) F32 `Exp` on `[16, 256]` consumed by BOTH a `(fold, then)` softmax consumer AND a
+    //        64x broadcast `[16, 256, 64]` consumer stays materialized (never amplified 64x).
+    let mut m_bsfu = Maker::new(207339);
+    let bx = m_bsfu.param(Element::F32, &[16, 256]);
+    let bscale = m_bsfu.param(Element::F32, &[16, 256, 64]);
+    let bexp = m_bsfu.op(0, Op::Unary(Unary::Exp), &[bx], (Element::F32, &[16, 256]));
+    let bsum = m_bsfu.reduce(0, bexp, &[1], Binary::Add, 0);
+    let bsum_b = m_bsfu.op(0, Op::Broadcast { dims: vec![0] }, &[bsum], (Element::F32, &[16, 256]));
+    let bprob = m_bsfu.op(0, Op::Binary(Binary::Divide), &[bexp, bsum_b], (Element::F32, &[16, 256]));
+    let bexp_3d = m_bsfu.op(0, Op::Broadcast { dims: vec![0, 1] }, &[bexp], (Element::F32, &[16, 256, 64]));
+    let bwide = m_bsfu.op(0, Op::Binary(Binary::Multiply), &[bexp_3d, bscale], (Element::F32, &[16, 256, 64]));
+    let (c_bsfu, f_bsfu, w_bsfu) = both_on(&m_bsfu.returns(&[bprob, bwide]), &mut Random(207340), B200);
+    near(&f_bsfu, &w_bsfu, &c_bsfu);
+    assert!(
+        c_bsfu.workspace >= 16 * 256 * 4,
+        "F32 Exp with a 64x broadcast consumer must stay materialized rather than amplifying; workspace={} B",
+        c_bsfu.workspace
+    );
+
+    //    (b) Sibling F32 `Exp` consumers on opposite sides of an independent fence (`Op::Barrier`)
+    //        must stay materialized rather than duplicating across the fence.
+    let mut m_fsfu = Maker::new(207341);
+    let fx = m_fsfu.param(Element::F32, &[32, 256]);
+    let fa = m_fsfu.param(Element::F32, &[32, 256]);
+    let fb = m_fsfu.param(Element::F32, &[32, 256]);
+    let fside = m_fsfu.param(Element::F32, &[32, 256]);
+    let fexp = m_fsfu.op(0, Op::Unary(Unary::Exp), &[fx], (Element::F32, &[32, 256]));
+    let fy0 = m_fsfu.op(0, Op::Binary(Binary::Multiply), &[fexp, fa], (Element::F32, &[32, 256]));
+    let fbar = m_fsfu.op(0, Op::Barrier, &[fside], (Element::F32, &[32, 256]));
+    let fy1 = m_fsfu.op(0, Op::Binary(Binary::Add), &[fexp, fb], (Element::F32, &[32, 256]));
+    let (c_fsfu, f_fsfu, w_fsfu) = both_on(&m_fsfu.returns(&[fy0, fy1, fbar]), &mut Random(207342), B200);
+    near(&f_fsfu, &w_fsfu, &c_fsfu);
+    assert!(
+        c_fsfu.workspace >= 32 * 256 * 4,
+        "sibling F32 Exp consumers across an independent fence must stay materialized rather than duplicating; workspace={} B",
+        c_fsfu.workspace
+    );
+
+    //    (b2) Even a SINGLE F32 `Exp` consumer after an independent `Op::Barrier` fence must not
+    //         sink past the fence (`is_sfu` returns directly on failed safety checks).
+    let mut m_f1 = Maker::new(207351);
+    let f1x = m_f1.param(Element::F32, &[32, 256]);
+    let f1w = m_f1.param(Element::F32, &[32, 256]);
+    let f1side = m_f1.param(Element::F32, &[32, 256]);
+    let f1exp = m_f1.op(0, Op::Unary(Unary::Exp), &[f1x], (Element::F32, &[32, 256]));
+    let f1bar = m_f1.op(0, Op::Barrier, &[f1side], (Element::F32, &[32, 256]));
+    let f1y = m_f1.op(0, Op::Binary(Binary::Multiply), &[f1exp, f1w], (Element::F32, &[32, 256]));
+    let (c_f1, f_f1, w_f1) = both_on(&m_f1.returns(&[f1y, f1bar]), &mut Random(207352), B200);
+    near(&f_f1, &w_f1, &c_f1);
+    assert!(
+        c_f1.workspace >= 32 * 256 * 4,
+        "single F32 Exp consumer after an independent fence must stay before the fence; workspace={} B",
+        c_f1.workspace
+    );
+
+    //    (b3) Axis-0 column reduction `[256, 16] -> sum[16] -> exp[16] -> broadcast[16, 256] * w`
+    //         picks `!shared` in `fold_plan` (unit-stride output rows), so `exp[16]` must evaluate
+    //         on the `[16]` reduction grid rather than amplifying 256x onto `[16, 256]`.
+    let b200_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let exp_part_dims = |prog: &Program| -> Vec<Vec<u64>> {
+        let frame = fuse_main_frame(prog, &b200_target, &[]);
+        frame
+            .work
+            .iter()
+            .flat_map(|w| match &w.doing {
+                Doing::Loops(loops) => std::slice::from_ref(loops.as_ref()),
+                Doing::Phases(phases) => phases.phases.as_slice(),
+                _ => &[],
+            })
+            .flat_map(|loops| loops.parts.iter())
+            .filter(|part| {
+                part.nodes
+                    .iter()
+                    .any(|n| matches!(n, rime_xla::loops::Node::Unary(rime_xla::loops::Unary::Exp, _)))
+            })
+            .map(|part| part.dims.clone())
+            .collect()
+    };
+    let mut m_col = Maker::new(207353);
+    let col_x = m_col.param(Element::F32, &[256, 16]);
+    let col_w = m_col.param(Element::F32, &[16, 256]);
+    let col_sum = m_col.reduce(0, col_x, &[0], Binary::Add, 0);
+    let col_exp = m_col.op(0, Op::Unary(Unary::Exp), &[col_sum], (Element::F32, &[16]));
+    let col_exp_b = m_col.op(0, Op::Broadcast { dims: vec![0] }, &[col_exp], (Element::F32, &[16, 256]));
+    let col_y = m_col.op(0, Op::Binary(Binary::Multiply), &[col_exp_b, col_w], (Element::F32, &[16, 256]));
+    let col_prog = m_col.returns(&[col_y]);
+    assert_eq!(
+        exp_part_dims(&col_prog),
+        vec![vec![16]],
+        "axis-0 !shared fold epilogue exp[16] must run on [16], not amplify onto [16, 256]"
+    );
+    let (c_col, f_col, w_col) = both_on(&col_prog, &mut Random(207354), B200);
+    near(&f_col, &w_col, &c_col);
+
+    //    (b4) Row reduction `[16, 256] -> a = neg(sum) (returned!) -> unrelated Barrier -> e = exp(a) ->
+    //         broadcast * w`: the unrelated barrier keeps `a` and `y` separated across `fuse_fold_into_consumers`
+    //         while `e` and `y` share the same fence epoch; returned `a` stops `fold_source` so `exp` runs on `[16]`.
+    let mut m_midret = Maker::new(207357);
+    let mr_x = m_midret.param(Element::F32, &[16, 256]);
+    let mr_w = m_midret.param(Element::F32, &[16, 256]);
+    let mr_side = m_midret.param(Element::F32, &[16]);
+    let mr_sum = m_midret.reduce(0, mr_x, &[1], Binary::Add, 0);
+    let mr_a = m_midret.op(0, Op::Unary(Unary::Negate), &[mr_sum], (Element::F32, &[16]));
+    let mr_bar = m_midret.op(0, Op::Barrier, &[mr_side], (Element::F32, &[16]));
+    let mr_e = m_midret.op(0, Op::Unary(Unary::Exp), &[mr_a], (Element::F32, &[16]));
+    let mr_eb = m_midret.op(0, Op::Broadcast { dims: vec![0] }, &[mr_e], (Element::F32, &[16, 256]));
+    let mr_y = m_midret.op(0, Op::Binary(Binary::Multiply), &[mr_eb, mr_w], (Element::F32, &[16, 256]));
+    let mr_prog = m_midret.returns(&[mr_a, mr_bar, mr_y]);
+    assert_eq!(
+        exp_part_dims(&mr_prog),
+        vec![vec![16]],
+        "exp(a) after returned neg(sum) must evaluate on [16], never amplify 256x into [16, 256]"
+    );
+    let (c_mr, f_mr, w_mr) = both_on(&mr_prog, &mut Random(207358), B200);
+    near(&f_mr, &w_mr, &c_mr);
+
+    //    (c) Returned output after a workspace producer with an intervening GEMM must NOT hoist
+    //        past the GEMM (would extend the dead workspace producer across the GEMM).
+    let mut m_ret = Maker::new(207343);
+    let ru = m_ret.param(Element::Bf16, &[32, 256]);
+    let rv = m_ret.param(Element::Bf16, &[256, 256]);
+    let ru2 = m_ret.param(Element::Bf16, &[32, 256]);
+    let rv2 = m_ret.param(Element::Bf16, &[256, 256]);
+    let rscale = m_ret.param(Element::Bf16, &[32, 256]);
+    let rdot = Dot { contract: vec![(1, 0)], ..Dot::default() };
+    let rprod = m_ret.op(0, Op::Dot(rdot.clone()), &[ru, rv], (Element::Bf16, &[32, 256]));
+    let ry = m_ret.op(0, Op::Unary(Unary::Sine), &[rprod], (Element::Bf16, &[32, 256]));
+    let rmid = m_ret.op(0, Op::Dot(rdot.clone()), &[ru2, rv2], (Element::Bf16, &[32, 256]));
+    let rz = m_ret.op(0, Op::Binary(Binary::Multiply), &[ry, rscale], (Element::Bf16, &[32, 256]));
+    let (c_ret, f_ret, w_ret) = both_on(&m_ret.returns(&[ry, rmid, rz]), &mut Random(207344), B200);
+    near_bf16_1ulp(&f_ret, &w_ret, &c_ret);
+    let ret_loops = launch_names(&c_ret).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(
+        ret_loops,
+        2,
+        "returned output y after workspace GEMM must not hoist across intervening GEMM into z; got {:?}",
+        launch_names(&c_ret)
+    );
+
+    //    (d) Transitive `Slice(big)` operand across an intervening GEMM must NOT hoist `y = sin(s)`
+    //        past the intervening GEMM (would keep the whole 128 KiB `big` GEMM alive).
+    let mut m_tr = Maker::new(207345);
+    let tu = m_tr.param(Element::Bf16, &[256, 256]);
+    let tv = m_tr.param(Element::Bf16, &[256, 256]);
+    let tu2 = m_tr.param(Element::Bf16, &[256, 256]);
+    let tv2 = m_tr.param(Element::Bf16, &[256, 256]);
+    let tw = m_tr.param(Element::Bf16, &[256, 128]);
+    let tscale = m_tr.param(Element::Bf16, &[32, 256]);
+    let tbig = m_tr.op(0, Op::Dot(rdot.clone()), &[tu, tv], (Element::Bf16, &[256, 256]));
+    let ts = m_tr.op(
+        0,
+        Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+        &[tbig],
+        (Element::Bf16, &[32, 256]),
+    );
+    let ty = m_tr.op(0, Op::Unary(Unary::Sine), &[ts], (Element::Bf16, &[32, 256]));
+    let tmid = m_tr.op(0, Op::Dot(rdot.clone()), &[tu2, tv2], (Element::Bf16, &[256, 256]));
+    let tz = m_tr.op(0, Op::Binary(Binary::Multiply), &[ty, tscale], (Element::Bf16, &[32, 256]));
+    let tlast = m_tr.op(0, Op::Dot(rdot.clone()), &[ty, tw], (Element::Bf16, &[32, 128]));
+    let (c_tr, f_tr, w_tr) = both_on(&m_tr.returns(&[tmid, tz, tlast]), &mut Random(207346), B200);
+    near_bf16_1ulp(&f_tr, &w_tr, &c_tr);
+    let tr_loops = launch_names(&c_tr).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(
+        tr_loops,
+        2,
+        "y = sin(Slice(big)) must not hoist across intervening GEMM and extend big; got {:?}",
+        launch_names(&c_tr)
+    );
+
+    //    (d2) Earlier non-loop GEMM consumer of a light intermediate (`H = x * x [256, 256]`,
+    //         `A = GEMM(H, u)`, `s = Slice(H) [32, 256]`, `y = sin(s)`, intervening `B = GEMM2`,
+    //         `z = y * scale`, `C = GEMM(y, v)`): pre-indexed `pre_needed` marks `H` materialized
+    //         before `A` is reached in the reverse walk so `y` does not sink past `B` and pin `H`.
+    let mut m_eh = Maker::new(207355);
+    let eh_x = m_eh.param(Element::Bf16, &[256, 256]);
+    let eh_u = m_eh.param(Element::Bf16, &[256, 256]);
+    let eh_u2 = m_eh.param(Element::Bf16, &[256, 256]);
+    let eh_v2 = m_eh.param(Element::Bf16, &[256, 256]);
+    let eh_v = m_eh.param(Element::Bf16, &[256, 128]);
+    let eh_scale = m_eh.param(Element::Bf16, &[32, 256]);
+    let eh_h = m_eh.op(0, Op::Binary(Binary::Multiply), &[eh_x, eh_x], (Element::Bf16, &[256, 256]));
+    m_eh.program.no_fusion.insert(eh_h);
+    let eh_a = m_eh.op(0, Op::Dot(rdot.clone()), &[eh_h, eh_u], (Element::Bf16, &[256, 256]));
+    let eh_s = m_eh.op(
+        0,
+        Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+        &[eh_h],
+        (Element::Bf16, &[32, 256]),
+    );
+    let eh_y = m_eh.op(0, Op::Unary(Unary::Sine), &[eh_s], (Element::Bf16, &[32, 256]));
+    let eh_b = m_eh.op(0, Op::Dot(rdot.clone()), &[eh_u2, eh_v2], (Element::Bf16, &[256, 256]));
+    let eh_z = m_eh.op(0, Op::Binary(Binary::Multiply), &[eh_y, eh_scale], (Element::Bf16, &[32, 256]));
+    let eh_c = m_eh.op(0, Op::Dot(rdot.clone()), &[eh_y, eh_v], (Element::Bf16, &[32, 128]));
+    let (c_eh, f_eh, w_eh) = both_on(&m_eh.returns(&[eh_a, eh_b, eh_z, eh_c]), &mut Random(207356), B200);
+    near_bf16_1ulp(&f_eh, &w_eh, &c_eh);
+    let eh_loops = launch_names(&c_eh).into_iter().filter(|&n| n == "loops").count();
+    assert!(
+        eh_loops >= 3,
+        "y = sin(Slice(H)) must not sink past intervening GEMM B when earlier GEMM A forces H stored; got {:?}",
+        launch_names(&c_eh)
+    );
+
+    //    (d3) Earlier GEMM A directly on `s = Slice(big)` (putting `s` in `pre_needed`):
+    //         `potential_alloc_root(s)` still resolves to `big` (128 KiB) so `y = sin(s)` does not
+    //         sink past intervening GEMM B and pin `big` via late `views.within`.
+    let mut m_vs = Maker::new(207359);
+    let vs_u = m_vs.param(Element::Bf16, &[256, 256]);
+    let vs_v = m_vs.param(Element::Bf16, &[256, 256]);
+    let vs_w0 = m_vs.param(Element::Bf16, &[256, 128]);
+    let vs_u2 = m_vs.param(Element::Bf16, &[256, 256]);
+    let vs_v2 = m_vs.param(Element::Bf16, &[256, 256]);
+    let vs_w1 = m_vs.param(Element::Bf16, &[256, 128]);
+    let vs_scale = m_vs.param(Element::Bf16, &[32, 256]);
+    let vs_big = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_u, vs_v], (Element::Bf16, &[256, 256]));
+    let vs_s = m_vs.op(
+        0,
+        Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+        &[vs_big],
+        (Element::Bf16, &[32, 256]),
+    );
+    let vs_a = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_s, vs_w0], (Element::Bf16, &[32, 128]));
+    let vs_y = m_vs.op(0, Op::Unary(Unary::Sine), &[vs_s], (Element::Bf16, &[32, 256]));
+    let vs_b = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_u2, vs_v2], (Element::Bf16, &[256, 256]));
+    let vs_z = m_vs.op(0, Op::Binary(Binary::Multiply), &[vs_y, vs_scale], (Element::Bf16, &[32, 256]));
+    let vs_c = m_vs.op(0, Op::Dot(rdot.clone()), &[vs_y, vs_w1], (Element::Bf16, &[32, 128]));
+    let (c_vs, f_vs, w_vs) = both_on(&m_vs.returns(&[vs_a, vs_b, vs_z, vs_c]), &mut Random(207360), B200);
+    near_bf16_1ulp(&f_vs, &w_vs, &c_vs);
+    let vs_loops = launch_names(&c_vs).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(
+        vs_loops,
+        2,
+        "y = sin(s) after GEMM(s, w0) must not sink past intervening GEMM B and pin views.within root big; got {:?}",
+        launch_names(&c_vs)
+    );
+
+    //    (e) Donated alias zero-copy preservation:
+    //        - `y = Reverse(x); z = x + y; GEMM(y, w); return (z, y, g)` with `x` donated to `z`
+    //          must keep `y` separate so `z` overwrites `x` in place with 0 copies.
+    //        - Same-index `y = x * x; z = x + y; GEMM(y, w); return (z, y, g)` with `x` donated
+    //          to `z` fuses `(z, y)` into 1 multi-output launch while STILL overwriting `x` with 0 copies.
+    let build_donated = |reversing: bool, seed: u64| {
+        let mut m = Maker::new(seed);
+        let dx = m.param(Element::Bf16, &[32, 256]);
+        let dw = m.param(Element::Bf16, &[256, 128]);
+        let dy = if reversing {
+            m.op(0, Op::Reverse { dims: vec![1] }, &[dx], (Element::Bf16, &[32, 256]))
+        } else {
+            m.op(0, Op::Binary(Binary::Multiply), &[dx, dx], (Element::Bf16, &[32, 256]))
+        };
+        let dz = m.op(0, Op::Binary(Binary::Add), &[dx, dy], (Element::Bf16, &[32, 256]));
+        let dg = m.op(0, Op::Dot(rdot.clone()), &[dy, dw], (Element::Bf16, &[32, 128]));
+        m.program.functions[0].params[0].alias = Some(0);
+        m.returns(&[dz, dy, dg])
+    };
+    let (c_rev, f_rev, w_rev) = both_on(&build_donated(true, 207347), &mut Random(207348), B200);
+    assert_eq!(f_rev[0][0], w_rev[0][0], "donated z = x + reverse(x) must stay bit-exact");
+    assert_eq!(f_rev[0][1], w_rev[0][1], "reverse(x) must stay bit-exact");
+    near_bf16_1ulp(&f_rev, &w_rev, &c_rev);
+    let rev_copies = c_rev.steps.iter().filter(|s| matches!(s.action, Action::Copy)).count();
+    assert_eq!(rev_copies, 0, "donated z = x + reverse(x) must preserve zero-copy donation");
+    let rev_loops = launch_names(&c_rev).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(rev_loops, 2, "donated z = x + reverse(x) must keep reverse(x) separate; got {:?}", launch_names(&c_rev));
+
+    let (c_same, f_same, w_same) = both_on(&build_donated(false, 207349), &mut Random(207350), B200);
+    assert_eq!(f_same[0][0], w_same[0][0], "donated z = x + (x*x) must stay bit-exact");
+    assert_eq!(f_same[0][1], w_same[0][1], "y = x*x must stay bit-exact");
+    near_bf16_1ulp(&f_same, &w_same, &c_same);
+    let same_copies = c_same.steps.iter().filter(|s| matches!(s.action, Action::Copy)).count();
+    assert_eq!(same_copies, 0, "donated z = x + (x*x) must keep zero-copy donation");
+    let same_loops = launch_names(&c_same).into_iter().filter(|&n| n == "loops").count();
+    assert_eq!(same_loops, 1, "same-index donated z = x + (x*x) must fuse into 1 multi-output launch; got {:?}", launch_names(&c_same));
+
+    //    (f) Saved fold + Reshape (`[32, 32]` feeding GEMM and singleton `[1, 1024]` feeding
+    //        `Op::Barrier`, returning `(s, consumer)`): `fuse_fold_into_consumers` must NOT merge
+    //        the pure linear `Reshape` copy into `s` (which would emit a 2-store loop and defeat
+    //        `views.same`), including when singleton dims normalize `1024*d0 + d1` to `d1`.
+    for (seed, mat_dims, use_gemm) in [(207361u64, [32u64, 32], true), (207363, [1, 1024], false)] {
+        let mut m_rs = Maker::new(seed);
+        let rs_x = m_rs.param(Element::Bf16, &[1024, 256]);
+        let rs_w = use_gemm.then(|| m_rs.param(Element::Bf16, &[mat_dims[1], 64]));
+        let rs_xf = m_rs.op(0, Op::Convert, &[rs_x], (Element::F32, &[1024, 256]));
+        let rs_sum_f = m_rs.reduce(0, rs_xf, &[1], Binary::Add, 0);
+        let rs_sum = m_rs.op(0, Op::Convert, &[rs_sum_f], (Element::Bf16, &[1024]));
+        let rs_mat = m_rs.op(0, Op::Reshape, &[rs_sum], (Element::Bf16, &mat_dims));
+        let rs_use = if let Some(w) = rs_w {
+            m_rs.op(0, Op::Dot(rdot.clone()), &[rs_mat, w], (Element::Bf16, &[mat_dims[0], 64]))
+        } else {
+            m_rs.op(0, Op::Barrier, &[rs_mat], (Element::Bf16, &mat_dims))
+        };
+        let rs_prog = m_rs.returns(&[rs_sum, rs_use]);
+        let rs_frame = fuse_main_frame(&rs_prog, &b200_target, &[]);
+        let fold_loop_outputs: Vec<usize> = rs_frame
+            .work
+            .iter()
+            .filter_map(|w| match &w.doing {
+                Doing::Loops(loops) => Some(loops.outputs.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fold_loop_outputs,
+            vec![1],
+            "saved fold + Reshape({mat_dims:?}) must stay a 1-output fold with zero-copy views.same; got {fold_loop_outputs:?}"
+        );
+        let (c_rs, f_rs, w_rs) = both_on(&rs_prog, &mut Random(seed + 1), B200);
+        near_bf16_1ulp(&f_rs, &w_rs, &c_rs);
+    }
+}

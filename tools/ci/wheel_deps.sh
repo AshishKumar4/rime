@@ -6,6 +6,10 @@ set -euo pipefail
 archive=$RUNNER_TEMP/wheel-deps.tar.zst
 case "$1" in
   restore)
+    if [ -z "${GH_TOKEN:-}" ]; then
+      echo "Cold wheel build: no token to read a release's artifacts by"
+      exit 0
+    fi
     api=repos/$GITHUB_REPOSITORY/actions
     gh api --paginate "$api/artifacts?name=$DEPS&per_page=100" --jq '
       .artifacts[] | select(.expired == false) | .workflow_run
