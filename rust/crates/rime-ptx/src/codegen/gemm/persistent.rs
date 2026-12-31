@@ -114,9 +114,11 @@ pub(crate) fn hopper_epilogue_tma_box_expanded(
             return (atom, subtiles, one.saturating_mul(subtiles));
         }
         if max_fit >= 2 {
-            // Cap double-buffered batches to 2 banks × 2 subtiles (`4` bufs, 32 KiB) so partial-fit
-            // tiles (e.g. `256x224` with 7 subtiles) double-buffer without filling ~99% of SMEM.
-            let bufs = ((max_fit / 2) * 2).min(4);
+            // Pick the smallest even double-buffered `bufs` (`2 * batch`) achieving the minimum
+            // epilogue batch/wait count `ceil(subtiles / batch)` inside `max_fit`.
+            let min_batches = subtiles.div_ceil(max_fit / 2);
+            let min_batch = subtiles.div_ceil(min_batches);
+            let bufs = min_batch * 2;
             return (atom, bufs, one.saturating_mul(bufs));
         }
     }
@@ -2663,7 +2665,16 @@ fn build_stage4_hopper_wgmma(
                     )
                 };
                 if ordered_planes {
-                    emit_epilogue_store_f32(&mut body, &out, GemmOutputDType::F32, "%rd_plane_out", row_reg, "%r_gcol", "%r_ldo");
+                    crate::codegen::gemm::epilogue::emit_epilogue_store_f32_to(
+                        &mut body,
+                        &out,
+                        GemmOutputDType::F32,
+                        "%rd_plane_out",
+                        ("%rd_out_off", "%rd_out_ptr"),
+                        row_reg,
+                        "%r_gcol",
+                        "%r_ldo",
+                    );
                 } else if dense_split_k {
                     body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, %r_ldo;"));
                     body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
@@ -2756,7 +2767,7 @@ fn build_stage4_hopper_wgmma(
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_tmap_out", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
                 "%rd_res", "%rd_acc_in", "%rd_out", "%rd_plane_out", "%rd_os", "%rd_smem",
                 "%rd_da", "%rd_db",
-                "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr", "%rd_st_tmp",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_out_off", "%rd_out_ptr", "%rd_red_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
