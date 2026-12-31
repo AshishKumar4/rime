@@ -117,6 +117,15 @@ fn plan_top_k_mask_inner(
     Ok((plan, planned))
 }
 
+fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
+    body.push("L_exit:".into());
+    if uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+}
+
 /// Plans a Stage 4 Top-K logit/mask kernel without emitting PTX or auditing.
 pub fn plan_top_k_mask_with_facts(
     spec: TopKMaskSpec,
@@ -439,12 +448,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push(format!("add.u32 %r_c, %r_c, {threads};"));
     body.push("bra L_MASK;".into());
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -1035,12 +1039,7 @@ fn emit_top_k_mask_radix_ptx(
     body.push("xor.b32 %r_flip, %r_flip, 1;".into());
     body.push(format!("add.u32 %r_cbase, %r_cbase, {threads}; bra L_P4V;"));
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_exit(&mut body, spec.uses_pdl);
 
     let reg_decls = vec![
         PtxRegDecl::named(
@@ -1905,8 +1904,8 @@ pub fn emit_channel_scan_with_mode(
         ]),
         PtxRegDecl::named(PtxType::Pred, &["%p_done"]),
         PtxRegDecl::bank(PtxType::Pred, "%p_in", loads),
-        PtxRegDecl::bank(ptx.reg_ty, &format!("{p}_carry_b"), lanes),
-        PtxRegDecl::bank(ptx.reg_ty, &format!("{p}_b"), loads * lanes),
+        PtxRegDecl::bank(ptx.reg_ty, format!("{p}_carry_b"), lanes),
+        PtxRegDecl::bank(ptx.reg_ty, format!("{p}_b"), loads * lanes),
     ];
     if affine {
         regs.push(PtxRegDecl::bank(PtxType::F32, "%f_carry_a", lanes));
@@ -2199,26 +2198,32 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
             ("%f_ra", &format!("{p}_rb")),
         );
     }
-    if spec.emit_chunk_totals {
+    let emit_tile_offset = |body: &mut Vec<String>| {
         body.push("mul.wide.u32 %rd_off, %r_row, %r_ntiles;".into());
         body.push("cvt.u64.u32 %rd_ptr, %r_tile;".into());
         body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
         body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+    };
+    let emit_carry_in = |body: &mut Vec<String>| {
+        if is_affine {
+            body.push("add.u64 %rd_ptr, %rd_ca, %rd_off;".into());
+            body.push("ld.global.f32 %f_sa, [%rd_ptr];".into());
+        }
+        body.push("add.u64 %rd_ptr, %rd_cb, %rd_off;".into());
+        body.push(format!("{} {p}_sb, [%rd_ptr];", ptx.ld));
+        emit_scan_combine(
+            body,
+            spec.op,
+            mode,
+            ("%f_sa", &format!("{p}_sb")),
+            ("%f_ra", &format!("{p}_rb")),
+            ("%f_ra", &format!("{p}_rb")),
+        );
+    };
+    if spec.emit_chunk_totals {
+        emit_tile_offset(&mut body);
         if spec.has_carry_in {
-            if is_affine {
-                body.push("add.u64 %rd_ptr, %rd_ca, %rd_off;".into());
-                body.push("ld.global.f32 %f_sa, [%rd_ptr];".into());
-            }
-            body.push("add.u64 %rd_ptr, %rd_cb, %rd_off;".into());
-            body.push(format!("{} {p}_sb, [%rd_ptr];", ptx.ld));
-            emit_scan_combine(
-                &mut body,
-                spec.op,
-                mode,
-                ("%f_sa", &format!("{p}_sb")),
-                ("%f_ra", &format!("{p}_rb")),
-                ("%f_ra", &format!("{p}_rb")),
-            );
+            emit_carry_in(&mut body);
         }
         if is_affine {
             body.push("add.u64 %rd_ptr, %rd_ta, %rd_off;".into());
@@ -2239,24 +2244,8 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     body.push("add.u32 %r_saddr, %r_wb_base, %r_soff;".into());
     body.push(format!("{} {p}_rb, [%r_saddr];", ptx.lds));
     if spec.has_carry_in {
-        body.push("mul.wide.u32 %rd_off, %r_row, %r_ntiles;".into());
-        body.push("cvt.u64.u32 %rd_ptr, %r_tile;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        if is_affine {
-            body.push("add.u64 %rd_ptr, %rd_ca, %rd_off;".into());
-            body.push("ld.global.f32 %f_sa, [%rd_ptr];".into());
-        }
-        body.push("add.u64 %rd_ptr, %rd_cb, %rd_off;".into());
-        body.push(format!("{} {p}_sb, [%rd_ptr];", ptx.ld));
-        emit_scan_combine(
-            &mut body,
-            spec.op,
-            mode,
-            ("%f_sa", &format!("{p}_sb")),
-            ("%f_ra", &format!("{p}_rb")),
-            ("%f_ra", &format!("{p}_rb")),
-        );
+        emit_tile_offset(&mut body);
+        emit_carry_in(&mut body);
     }
     emit_scan_combine(
         &mut body,
@@ -2319,12 +2308,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_mode(
     body.push("add.u32 %r_tile, %r_tile, %r_gy;".into());
     body.push("bra L_TILE;".into());
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -2929,17 +2913,18 @@ mod tests {
             (PrefixScanOp::Add, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Max }, false, false),
             (PrefixScanOp::Add, ScanMode { dtype: ScanDType::F32, ext: ScanExtOp::Min }, true, false),
         ];
+        let make_spec = |op, exclusive, reverse| ChunkedPrefixScanSpec {
+            target_sm: sm,
+            op,
+            exclusive,
+            reverse,
+            emit_chunk_totals: true,
+            has_carry_in: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+        };
         for &(op, mode, reverse, exclusive) in row_cases {
-            let spec = ChunkedPrefixScanSpec {
-                target_sm: sm,
-                op,
-                exclusive,
-                reverse,
-                emit_chunk_totals: true,
-                has_carry_in: true,
-                uses_pdl: false,
-                threads_per_block: 32,
-            };
+            let spec = make_spec(op, exclusive, reverse);
             let kernel = emit_chunked_prefix_scan_ptx_with_mode(spec, mode, facts)
                 .unwrap_or_else(|e| panic!("emit 2D scan {op:?} {mode:?}: {e}"));
             let mut input = vec![0u32; rows * len];
@@ -3046,16 +3031,7 @@ mod tests {
             let len_3d = 131usize;
             let ntiles_3d = len_3d.div_ceil(tile);
             let terms = ScanTerms::default().for_channels(channels as u64);
-            let spec = ChunkedPrefixScanSpec {
-                target_sm: sm,
-                op,
-                exclusive,
-                reverse,
-                emit_chunk_totals: true,
-                has_carry_in: true,
-                uses_pdl: false,
-                threads_per_block: 32,
-            };
+            let spec = make_spec(op, exclusive, reverse);
             let kernel = emit_channel_scan_with_mode(spec, mode, terms, facts)
                 .expect("emit 3D channel scan with mode");
             let n = rows * len_3d * channels;

@@ -5828,22 +5828,25 @@ mod tests {
             assert_eq!(planned.formal_abi.tma_expectations, emitted.formal_abi.tma_expectations);
         }
         // Reject malformed ScanMode wire trailers (`mode_byte = 0` or `9`, or invalid `S32 + LogSumExp`).
-        let base_s32 = Stage4RowsPlan::ChunkedPrefixScan {
-            channels: None,
-            mode: ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec },
-            spec: ChunkedPrefixScanSpec {
-                target_sm: TargetSm::Sm103a,
-                op: PrefixScanOp::Add,
-                exclusive: false,
-                reverse: false,
-                emit_chunk_totals: false,
-                has_carry_in: false,
-                uses_pdl: false,
-                threads_per_block: 128,
-            },
-        }
-        .encode(facts.max_smem_bytes, facts.multiprocessors)
-        .unwrap();
+        let encode_s32 = |channels| {
+            Stage4RowsPlan::ChunkedPrefixScan {
+                channels,
+                mode: ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec },
+                spec: ChunkedPrefixScanSpec {
+                    target_sm: TargetSm::Sm103a,
+                    op: PrefixScanOp::Add,
+                    exclusive: false,
+                    reverse: false,
+                    emit_chunk_totals: false,
+                    has_carry_in: false,
+                    uses_pdl: false,
+                    threads_per_block: 128,
+                },
+            }
+            .encode(facts.max_smem_bytes, facts.multiprocessors)
+            .unwrap()
+        };
+        let base_s32 = encode_s32(None);
         for bad_byte in [0u8, 9u8] {
             let mut mutated = base_s32.clone();
             *mutated.last_mut().unwrap() = bad_byte;
@@ -5856,22 +5859,7 @@ mod tests {
         bad_lse[19] = 2; // LogSumExp
         assert!(Stage4RowsPlan::decode(&bad_lse).is_err(), "S32 + LogSumExp must fail validate_self on decode");
         // Reject malformed 2-byte channel ScanMode trailers (bad lanes, mode 0, or terms flags set).
-        let base_ch_s32 = Stage4RowsPlan::ChunkedPrefixScan {
-            channels: Some(ScanTerms::default().for_channels(512)),
-            mode: ScanMode { dtype: ScanDType::S32, ext: ScanExtOp::Spec },
-            spec: ChunkedPrefixScanSpec {
-                target_sm: TargetSm::Sm103a,
-                op: PrefixScanOp::Add,
-                exclusive: false,
-                reverse: false,
-                emit_chunk_totals: false,
-                has_carry_in: false,
-                uses_pdl: false,
-                threads_per_block: 128,
-            },
-        }
-        .encode(facts.max_smem_bytes, facts.multiprocessors)
-        .unwrap();
+        let base_ch_s32 = encode_s32(Some(ScanTerms::default().for_channels(512)));
         let len_ch = base_ch_s32.len();
         assert_eq!(base_ch_s32[len_ch - 2], 4);
         assert_eq!(base_ch_s32[len_ch - 1], 3);
