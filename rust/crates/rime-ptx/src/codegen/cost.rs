@@ -817,7 +817,7 @@ fn gemm_chains_with_decode(
         }
         Some((fenced, settles))
     };
-    let (a_tma, b_tma) = gemm_operand_tma(req, plan, reads);
+    let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             // Aux warps (`L_AUX_K` in `ring.rs`) settle non-TMA staged rows in parallel with
@@ -2265,7 +2265,7 @@ fn gemm_work_slices(
         }
     };
     let bw_a_peers = i64::from(plan.blackwell_a_mcast_peers());
-    let (tiles_m, tiles_n, depth, [unique_a, unique_b], result) = match req.kind {
+    let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
             let groups = product_groups(req);
             let tm = i64::try_from(grouped_m_tiles(req, plan.tile_m)).ok()?;
@@ -2276,10 +2276,8 @@ fn gemm_work_slices(
                     .saturating_mul(plan.blackwell_a_mcast_peers()),
             );
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = [
-                f64::from(req.m) * a_row(req.k)?,
-                f64::from(groups) * f64::from(req.n) * b_row(req.k)?,
-            ];
+            let ops = f64::from(req.m) * a_row(req.k)?
+                + f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
             let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
             let res = f64::from(req.m) * output_row_bytes(req.output_dtype, out_n);
             (tm, tn, d, ops, res)
@@ -2291,9 +2289,9 @@ fn gemm_work_slices(
             let tn = tiles(req.k, plan.tile_n);
             let d = tiles(m_per_g, plan.tile_k) * i64::from(plan.tile_k);
             let ops = if bs_in {
-                [req.n, req.k].map(|cols| f64::from(cols) * block_scaled_row_bytes(req.dtype, req.m))
+                (f64::from(req.n) + f64::from(req.k)) * block_scaled_row_bytes(req.dtype, req.m)
             } else {
-                [f64::from(req.m) * row(reads.a, req.n)?, f64::from(req.m) * b_row(req.k)?]
+                f64::from(req.m) * (row(reads.a, req.n)? + b_row(req.k)?)
             };
             let res = f64::from(req.groups.max(1))
                 * f64::from(req.n)
@@ -2376,9 +2374,7 @@ fn gemm_work_slices(
             steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?,
         ),
     };
-    let unique_a = unique_a * slice_ops_mult;
-    let unique_b = unique_b * slice_ops_mult;
-    let operands = unique_a + unique_b;
+    let operands = operands * slice_ops_mult;
     let a_lying = a_lying * slice_ops_mult;
     let b_lying = b_lying * slice_ops_mult;
     let sf_smem = if bs_in && !tcgen05_wasa {
@@ -3070,23 +3066,13 @@ fn gemm_work_slices(
     {
         chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
     }
-    let device_bytes = operands + result + aggregate_side_bytes as f64;
-    let l2_bytes = a_lying + b_lying + result + extra_l2_bytes;
-    // Hopper's L2 request coalescer can combine simultaneous reads of a TMA
-    // tile. The analytic traffic and ranker features still count all requests.
-    // Only the slice bandwidth floor uses the distinct operand volume.
-    let compulsory_l2_bytes = if family == NvidiaIsaFamily::HopperWgmmaTma {
-        let (a_tma, b_tma) = gemm_operand_tma(req, plan, reads);
-        let a_required = if a_tma { a_lying.min(unique_a) } else { a_lying };
-        let b_required = if b_tma { b_lying.min(unique_b) } else { b_lying };
-        a_required + b_required + result + extra_l2_bytes
-    } else {
-        0.0
-    };
     Some(Work {
-        device_bytes,
-        l2_bytes,
-        compulsory_l2_bytes,
+        device_bytes: operands + result + aggregate_side_bytes as f64,
+        l2_bytes: a_lying + b_lying + result + extra_l2_bytes,
+        // Concrete tiled GEMM launches physically fetch every CTA's tiles across L2 (multicast
+        // reuse is already divided out of `a_lying`/`b_lying`), so keep `compulsory_l2_bytes`
+        // unset (`0.0` -> `compulsory_l2() == l2_bytes`) uniformly for both `quote` and `rank_key`.
+        compulsory_l2_bytes: 0.0,
         // `mem.l1BytesPerCycle` (128 B/clk/SM) is the unidirectional LSU SMEM port rate
         // that the shipped GBDT and `staged` counts were calibrated against; raw-slot
         // settle (`moved`) pays two extra LSU transfers (`ld` + `st`), and direct
@@ -3128,7 +3114,7 @@ fn blackwell_relays_2cta_peer(
 
 /// Actual per-operand TMA issue flags matching `ring.rs` (`GatheredRows` uses `TMA gather4` when
 /// `blackwell_gmm_a_gather4` holds, otherwise stages A via the copier) and `TgmmLoads::planned`.
-fn gemm_operand_tma(
+fn blackwell_actual_tma(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     reads: GemmReads,
@@ -3161,7 +3147,7 @@ struct TmaRingService {
 /// Steady-state TMA ring service lower bound (`Pipeline.lean`: `max(load_busy, mma_busy,
 /// (load_done + mma_done) / stages)` per K-step plus exposed tile-end sync drain) for a Blackwell
 /// `tcgen05` TMA pipeline, derived from `facts.ring` (`nvgpu-lean` L2/TMA/tensor capacities) and
-/// separate L2 boost vs SM loaded clock domains. Uses `gemm_operand_tma` so `GatheredRows` A
+/// separate L2 boost vs SM loaded clock domains. Uses `blackwell_actual_tma` so `GatheredRows` A
 /// and non-TMA operands charge raw L2 bytes without TMA issue throttling, applies the per-SM TMA
 /// cap divided by `ctas_per_sm` across all occupancy tiers, separates NVFP4 K96 full triples from
 /// K64 remainder steps per split, and amortizes tile-end drain across double-buffered persistent
@@ -3198,7 +3184,7 @@ fn tma_ring_service_slices(
     {
         return None;
     }
-    let (a_tma, b_tma) = gemm_operand_tma(req, plan, reads);
+    let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
     if !(a_tma || b_tma) {
         return None;
     }
@@ -3831,7 +3817,6 @@ fn product_price_slices<E>(
             extra += f64::from(rows) * f64::from(written) * f64::from(groups) * f64::from(made.dtype.bytes());
         }
     }
-    let original_l2 = work.l2_bytes;
     let reduced = plan.splits > 1 && (req.kind.is_dense() || req.kind.is_tgmm());
     if req.accumulate && (pair || !reduced) {
         extra += output;
@@ -4068,10 +4053,6 @@ fn product_price_slices<E>(
         // narrow tiles that thrash L2/HBM never beat wider operand-reusing tiles on minor wave tails.
         let overflow_frac = (1.0 - l2_cap / work.device_bytes).clamp(0.0, 1.0);
         work.device_bytes += (work.l2_bytes - work.device_bytes) * overflow_frac;
-    }
-    // Split updates, drains and epilogue traffic are not paired operand reads.
-    if work.compulsory_l2_bytes != 0.0 {
-        work.compulsory_l2_bytes += work.l2_bytes - original_l2;
     }
     let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
     let seconds = score_launches_with_slots(
@@ -16778,7 +16759,8 @@ mod tests {
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
 
-        // Keep full request traffic separate from the unavoidable slice demand.
+        // 1. F2: GEMM, Attention (fwd + bwd), and multi-pass Rows all set `compulsory_l2_bytes`
+        //    strictly below repeated `l2_bytes` so one unified `quote` prices every family alike.
         let gemm_req = GemmPlanRequest {
             output_dtype: GemmOutputDType::Bf16,
             persistent: true,
@@ -16798,46 +16780,6 @@ mod tests {
             gemm_w.device_bytes,
             gemm_w.compulsory_l2()
         );
-
-        let (hopper, _) =
-            derive_gemm_plan_for_layout(gemm_req, h100, (false, 1), GemmReads::NONE).unwrap();
-        let (tma, _) = gemm_launch_geometry(&gemm_req, &hopper, &h100, GemmReads::NONE).unwrap();
-        assert!(hopper.uses_tma && hopper.b_uses_tma);
-        assert!(tma.l2_bytes > tma.device_bytes);
-        assert_eq!(tma.compulsory_l2(), tma.device_bytes);
-
-        // Independent alignment on A's K axis and B's N axis permits exactly
-        // one TMA operand. Only that side's repeats can be coalesced.
-        for (k, n) in [(2048, 2050), (2050, 2048)] {
-            let req = GemmPlanRequest {
-                requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
-                requested_splits: 2, output_dtype: GemmOutputDType::F32,
-                ..request(2048, n, k)
-            };
-            let plan = crate::codegen::gemm::plan::derive_gemm_plan_for_b(
-                req, h100, true, GemmReads::NONE,
-            ).unwrap();
-            assert_eq!((plan.uses_tma, plan.b_uses_tma), (k == 2048, n == 2048));
-            let repeats = if plan.uses_tma {
-                f64::from(n.div_ceil(plan.tile_n) - 1) * f64::from(req.m)
-            } else {
-                f64::from(req.m.div_ceil(plan.tile_m) - 1) * f64::from(n)
-            } * f64::from(k) * 2.0;
-            let (base, _) = gemm_launch_geometry_with_hooks(
-                &req, &plan, &h100, (GemmReads::NONE, OperandReadHooks::NONE), true, DrainMode::default(),
-            ).unwrap();
-            assert_eq!(base.l2_bytes - base.compulsory_l2(), repeats);
-            product_price(
-                &req, &plan, &h100, true, (GemmReads::NONE, Hooks::default()), DrainMode::default(),
-                |_, _, launches, analytic| {
-                    let updated = &launches[0].work;
-                    assert!(updated.l2_bytes > base.l2_bytes);
-                    assert_eq!(updated.l2_bytes - updated.compulsory_l2(), repeats);
-                    Ok::<_, ()>(analytic)
-                },
-            ).unwrap().unwrap();
-        }
-
 
         let attn_fwd_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillForward, dtype: MmaDType::Bf16,

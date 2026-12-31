@@ -150,6 +150,11 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
     floor, _ = rime.facts_extract_residual_features("b200", launch)
     full, _ = rime.facts_extract_residual_features("b200", nameless["launch_inputs"])
     assert floor > full
+    unconstrained = dict(nameless["launch_inputs"][0], wave_slots=4 * 148)
+    assert rime.facts_extract_residual_features("b200", [unconstrained]) == (
+        rime.facts_extract_residual_features("b200", nameless["launch_inputs"])
+    )
+    assert rime.facts_quote_emitted([unconstrained], b200)["total"] == nameless["total"]
     assert "by_kernel" not in nameless and "per_kernel" not in nameless
     ordered = rime.facts_quote_emitted(launches, b200, by_kernel=False, per_kernel=True)
     assert "by_kernel" not in ordered
