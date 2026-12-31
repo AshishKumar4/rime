@@ -2590,10 +2590,10 @@ pub fn lower_tiled_tpu_schedule(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rime_schedule::tile_graph::GridAxis;
+    use rime_schedule::tile_graph::{DrainMode, GridAxis};
     use rime_schedule::ir::{
-        BarrierSpec, DrainMode, KernelFamily, LaunchVariant, PrecisionMode, RingSpec, RoleKind,
-        RoleSpec, Scope,
+        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RingSpec, RoleKind, RoleSpec,
+        Scope,
     };
 
     fn tpu_2slot_gemm_schedule(dtype: ScalarDType) -> KernelSchedule {
@@ -3379,7 +3379,7 @@ mod tests {
                     Some((lhs.trim(), rhs.trim()))
                 })
                 .collect();
-            let rhs_operands = |rhs: &str, op: &str| -> Vec<&str> {
+            fn rhs_operands<'a>(rhs: &'a str, op: &str) -> Vec<&'a str> {
                 let rest = rhs
                     .strip_prefix(op)
                     .unwrap_or_else(|| panic!("expected `{op}` in `{rhs}`"))
@@ -3387,7 +3387,7 @@ mod tests {
                     .next()
                     .unwrap_or("");
                 rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
-            };
+            }
             // 1. Saturating `ToU32`: `fptoui` reads clamped select, post-select saturates `>= 2^32`.
             let (&raw_ssa, &fptoui_rhs) = defs
                 .iter()
@@ -3404,7 +3404,7 @@ mod tests {
             let lim_ssa = lt_ops[1];
             assert_eq!(lt_ops[0], x_ssa);
             assert!(defs[lim_ssa].starts_with("arith.constant dense<4.294967296e+09>"));
-            let (&_sat_ssa, &sat_rhs) = defs
+            let (&sat_ssa, &sat_rhs) = defs
                 .iter()
                 .find(|(_, rhs)| {
                     rhs.starts_with("arith.select ")
@@ -3416,12 +3416,14 @@ mod tests {
             assert_eq!((ge_ops[0], ge_ops[1]), (x_ssa, lim_ssa));
             assert!(defs[sat_ops[1]].starts_with("arith.constant dense<-1>"));
 
-            // 2. Guarded `Shr`: `shrui` masks shift by `31` and outer `select` zeroes shifts `>= 32`.
+            // 2. Guarded `Shr`: `shrui` consumes saturated `ToU32`, masks shift by `31`, and
+            // outer `select` zeroes shifts `>= 32`.
             let (&shifted_ssa, &shrui_rhs) = defs
                 .iter()
                 .find(|(_, rhs)| rhs.starts_with("arith.shrui "))
                 .expect("shrui emitted");
             let shrui_ops = rhs_operands(shrui_rhs, "arith.shrui ");
+            assert_eq!(shrui_ops[0], sat_ssa);
             let mask_ops = rhs_operands(defs[shrui_ops[1]], "arith.andi ");
             let (sh_in_ssa, c31_ssa) = (mask_ops[0], mask_ops[1]);
             assert!(defs[c31_ssa].starts_with("arith.constant dense<31>"));

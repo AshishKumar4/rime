@@ -1902,41 +1902,28 @@ pub fn validate_tiled_program_with_access_plan(
                 acc.saturating_add((max_idx / div).saturating_mul(step))
             });
             // All terms sharing one `GridAxis` move in lockstep with `x in 0..gext`: the jump at
-            // `x -> x + 1` sums every term whose divisor divides `x + 1`.
-            let max_jump = if entries.len() == 1 {
-                entries[0].1
-            } else if entries.len() <= 8 {
-                let mut best = 0u64;
-                for mask in 1..(1usize << entries.len()) {
-                    let mut lcm = 1u64;
-                    let mut sum = 0u64;
-                    let mut ok = true;
-                    for (bit, &(div, step)) in entries.iter().enumerate() {
-                        if (mask & (1 << bit)) != 0 {
-                            let g = gcd(lcm, div);
-                            match (lcm / g).checked_mul(div) {
-                                Some(next) if next < gext => {
-                                    lcm = next;
-                                    sum = sum.saturating_add(step);
-                                }
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if ok {
-                        best = best.max(sum);
-                    }
+            // `x -> x + 1` sums every term whose divisor divides `x + 1`. Track reachable LCMs
+            // `< gext` -> max step sum, merging duplicate states at each divisor.
+            let mut lcm_sums: BTreeMap<u64, u64> = BTreeMap::new();
+            lcm_sums.insert(1, 0);
+            for &(div, step) in &entries {
+                if div >= gext {
+                    continue;
                 }
-                best
-            } else {
-                entries
+                let updates: Vec<(u64, u64)> = lcm_sums
                     .iter()
-                    .filter(|&&(div, _)| div < gext)
-                    .fold(0u64, |acc, &(_, step)| acc.saturating_add(step))
-            };
+                    .filter_map(|(&cur_lcm, &cur_sum)| {
+                        let g = gcd(cur_lcm, div);
+                        let next_lcm = (cur_lcm / g).checked_mul(div)?;
+                        (next_lcm < gext).then_some((next_lcm, cur_sum.saturating_add(step)))
+                    })
+                    .collect();
+                for (next_lcm, next_sum) in updates {
+                    let slot = lcm_sums.entry(next_lcm).or_insert(0);
+                    *slot = (*slot).max(next_sum);
+                }
+            }
+            let max_jump = lcm_sums.values().copied().max().unwrap_or(0);
             factors.push((max_jump, max_val));
         }
         factors.sort_by_key(|&(max_jump, _)| max_jump);
