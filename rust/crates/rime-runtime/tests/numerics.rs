@@ -162,21 +162,15 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
     let ranks = 2usize;
     let byte = |d: usize, at: usize| ((d * 73 + at * 13 + (at >> 8)) & 0xff) as u8;
     let a2a_byte = |from: usize, to: usize, at: usize| ((from * 97 + to * 41 + at * 7 + (at >> 8)) & 0xff) as u8;
-    let mut want_ragged = vec![vec![0xee_u8; part_bytes]; ranks];
-    let mut want_ag = vec![vec![0u8; ranks * part_bytes]; ranks];
-    let mut want_a2a = vec![vec![0u8; ranks * part_bytes]; ranks];
-    for to in 0..ranks {
-        let from = 1 - to;
-        for at in 0..send_rows * row_bytes {
-            want_ragged[to][at] = byte(from, at);
-        }
-        for src_r in 0..ranks {
-            for at in 0..part_bytes {
-                want_ag[to][src_r * part_bytes + at] = byte(src_r, at);
-                want_a2a[to][src_r * part_bytes + at] = a2a_byte(src_r, to, at);
-            }
-        }
-    }
+    let want_ragged: Vec<Vec<u8>> = (0..ranks)
+        .map(|to| (0..part_bytes).map(|at| byte(1 - to, at)).collect())
+        .collect();
+    let want_ag: Vec<Vec<u8>> = (0..ranks)
+        .map(|_| (0..ranks).flat_map(|src_r| (0..part_bytes).map(move |at| byte(src_r, at))).collect())
+        .collect();
+    let want_a2a: Vec<Vec<u8>> = (0..ranks)
+        .map(|to| (0..ranks).flat_map(|src_r| (0..part_bytes).map(move |at| a2a_byte(src_r, to, at))).collect())
+        .collect();
     let found = on_ranks(ranks, |mut rank| {
         let d = rank.number;
         let among = rank.world();
