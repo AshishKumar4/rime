@@ -747,6 +747,22 @@ pub const fn tmem_column(at: u32) -> u32 {
     at % (1 << 16)
 }
 
+/// The first row of a warp's tensor-memory transfer. Rows below 32
+/// are relative to the issuer's quarter, the others are absolute.
+pub const fn transfer_first(warp: u32, row: u32) -> u32 {
+    if row < 32 { 32 * (warp % 4) + row } else { row }
+}
+
+/// Register position in a 16x256b or 32x32b transfer, relative to its
+/// starting row and column (NV.Async.Tcgen05.Shape.pos).
+pub const fn transfer_offset(half: bool, lane: u32, nth: u32) -> (u32, u32) {
+    if half {
+        (lane / 4 + 8 * ((nth % 4) / 2), 8 * (nth / 4) + 2 * (lane % 4) + nth % 2)
+    } else {
+        (lane, nth)
+    }
+}
+
 // --- barriers -----------------------------------------------------------------------------------
 
 /// The most arrivals and the most bytes that an mbarrier counts (PTX ISA, table 43).

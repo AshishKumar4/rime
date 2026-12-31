@@ -2013,6 +2013,27 @@ theorem fragment_place_refines (warp lane nth : Std.U32)
   rw [hbits]
   step*
 
+/-- The start row resolved by NV.Async.Tcgen05.moveReq, including
+addresses relative to the issuing warp. -/
+theorem transfer_first_refines (warp row : Std.U32) :
+    codegen.semantics.transfer_first warp row ⦃ r =>
+      r.val = if row.val < 32 then (NV.Async.Tcgen05.warpLanes warp.val).1 + row.val else row.val ⦄ := by
+  unfold codegen.semantics.transfer_first NV.Async.Tcgen05.warpLanes
+  by_cases h : row.val < 32
+  · rw [ite_is (show row < 32#u32 by scalar_tac), ite_is h]
+    step*
+  · rw [ite_not (show ¬ row < 32#u32 by scalar_tac), WP.spec_ok, ite_not h]
+
+/-- Word positions for every thread and register of the supported load/store shapes. -/
+theorem transfer_offset_refines (half : Bool) (lane nth : Std.U32)
+    (hl : lane.val < 32) (hn : nth.val < 128) :
+    codegen.semantics.transfer_offset half lane nth ⦃ p =>
+      (p.1.val, p.2.val) = NV.Async.Tcgen05.Shape.pos
+        (if half then .s16x256b else .s32x32b) 0 lane.val nth.val 0 0 ⦄ := by
+  cases half <;> simp only [codegen.semantics.transfer_offset, Bool.false_eq_true, ↓reduceIte,
+    NV.Async.Tcgen05.Shape.pos, Nat.zero_add, WP.spec_ok]
+  step*
+
 /-- `product_lane` is nvgpu-lean's `NV.Async.Tcgen05.rowLane` for every `tcgen05` product of 64 or 128 rows. -/
 theorem product_lane_refines (rows first row : Std.U32)
     (hrows : rows.val = 64 ∨ rows.val = 128) (hfirst : first.val < 128) (hrow : row.val < rows.val) :

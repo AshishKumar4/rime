@@ -57,8 +57,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust/target
-          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
-          restore-keys: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
+          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: |
+            rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}-
+            ${{ github.ref != 'refs/heads/main' && format('rime-x86_64-tests-target-{0}-', hashFiles('rust-toolchain.toml')) || '' }}
 
       - name: Give unchanged sources the times they were built with
         run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json

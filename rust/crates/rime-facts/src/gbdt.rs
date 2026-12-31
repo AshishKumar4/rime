@@ -188,7 +188,7 @@ pub fn extract_residual_features_from_facts(
 /// in `SkuBounds`).
 #[derive(Clone, Copy)]
 pub(crate) struct SkuFeatureRates {
-    pub(crate) sms: f64,
+    pub(crate) sms: std::num::NonZeroU32,
     pub(crate) clock_mhz: f64,
     pub(crate) clock_hz: f64,
     pub(crate) dram_per_s: f64,
@@ -298,7 +298,7 @@ impl SkuFeatureRates {
             .map_or(0.0, |ps| (ps as f64) * 1e-12);
 
         Ok(Self {
-            sms,
+            sms: std::num::NonZeroU32::new(sms_u32).expect("validated SM count"),
             clock_mhz,
             clock_hz,
             dram_per_s,
@@ -436,27 +436,22 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         let programs = launch.programs.max(1) as f64;
         let resident = launch.resident.max(1);
         let resident_f = resident as f64;
-        let full_slots = rates.sms * resident_f;
-        let slots = launch
-            .wave_slots
-            .filter(|&s| s > 0)
-            .map_or(full_slots, |s| (s as f64).min(full_slots));
+        let (_, cap) = crate::work::wave_geometry(rates.sms, resident, launch.wave_slots);
+        let sms = f64::from(rates.sms.get());
+        let full_slots = sms * resident_f;
+        let slots = cap.get() as f64;
         let waves = programs / slots;
-        let tail = if waves > 0.0 {
-            waves.ceil() / waves
-        } else {
-            1.0
-        };
+        let tail = waves.ceil() / waves;
         // When GPC cluster limits hold simultaneous slots below `sms * resident` (e.g. 132 vs
         // 148 SMs on Blackwell 4-CTA clusters), per-SM pipelines run at `slots / full_slots` of
         // chip-wide peak (`work.rs:1959`) while chip-wide DRAM/L2 keep full bandwidth.
         let sm_scale = (full_slots / slots).max(1.0);
-        let sm_other = [t_shared, t_tensor_total, t_mufu, t_issue]
+        let sm_service = [t_shared, t_tensor_total, t_mufu, t_issue]
             .into_iter()
-            .fold(0.0f64, f64::max)
-            * sm_scale;
-        let other = t_dram.max(sm_other);
-        let service = |l2: f64| other.max(l2) * tail + rates.kernel_gap_s;
+            .fold(0.0f64, f64::max);
+        // Fit and rank with the same whole-wave estimate. The feature
+        // includes every L2 request. The quote counts compulsory demand.
+        let service = |l2: f64| (sm_service * sm_scale).max(t_dram).max(l2) * tail + rates.kernel_gap_s;
         lean_total += service(t_l2);
         floor += service(demand_time(w.compulsory_l2(), rates.l2_per_s, "compulsory L2 bytes")?);
 

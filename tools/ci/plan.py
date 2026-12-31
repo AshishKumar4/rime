@@ -100,6 +100,7 @@ READERS: tuple[tuple[str, frozenset[str]], ...] = (
     ("tools/kani.sh", KANI),
     ("tools/ci/kani_share.py", KANI),
     ("tools/ci/kept_newest.sh", frozenset()),
+    ("tools/ci/kept.py", frozenset()),
     ("tools/ci/lean_toolchain.sh", frozenset({"proofs"})),
     ("rust/packaging/", PACKAGES),
     ("tests/", PACKAGES),
