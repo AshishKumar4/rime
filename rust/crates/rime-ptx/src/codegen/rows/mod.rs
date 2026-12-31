@@ -10896,10 +10896,7 @@ mod tests {
             };
             let from_bytes = |bs: &[u8], dt: ReductionIoDType| -> Vec<f32> {
                 match dt {
-                    ReductionIoDType::Bf16 => bs
-                        .chunks_exact(2)
-                        .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                        .collect(),
+                    ReductionIoDType::Bf16 => read_bf16s(bs),
                     ReductionIoDType::F32 => read_f32s(bs),
                     ReductionIoDType::F16 => unreachable!(),
                 }

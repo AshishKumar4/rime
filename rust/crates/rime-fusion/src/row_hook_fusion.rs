@@ -2304,7 +2304,7 @@ fn match_upstream_square_transpose(
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
     loop {
-        let def_id = index.def_of(cur)?;
+        let (def_id, _) = index.producer_of(cur)?;
         if claimed.contains(&def_id) || !visited.insert(def_id) {
             return None;
         }
@@ -2402,15 +2402,13 @@ fn try_fuse_sinkhorn(
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
-    let RowHookCtx { graph, index, target, options, claimed } = ctx;
     if has_duplicate_attrs(orig_attrs) {
         return None;
     }
+    let (graph, index, target, options, claimed) =
+        (ctx.graph, ctx.index, ctx.target, ctx.options, ctx.claimed);
     let anchor = graph.node(anchor_id);
-    let mut dim = None;
-    let mut iters = None;
-    let mut backward = None;
-    let mut transpose_output = false;
+    let (mut dim, mut iters, mut backward, mut transpose_output) = (None, None, None, false);
     let mut launch = RowLaunchAttrs::default();
     for (k, v) in orig_attrs {
         if launch.parse_attr(k, v, true, false)? {
@@ -2490,7 +2488,7 @@ fn try_fuse_sinkhorn(
         (ops, rets, replaced, if tr_dead { bytes.saturating_mul(2) } else { 0 }, tr_dead)
     };
 
-    if !is_region_cycle_free(graph, index, &replaced_nodes) {
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
         return None;
     }
     let orig_ops: Vec<SlotShape> = anchor
@@ -2540,7 +2538,7 @@ fn strip_reshapes(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId 
         return v;
     };
     let mut visited = HashSet::new();
-    while let Some(def_id) = index.def_of(v) {
+    while let Some((def_id, _)) = index.producer_of(v) {
         if !visited.insert(def_id) {
             break;
         }
@@ -2583,7 +2581,7 @@ fn strip_reshape_and_widen(
         if sh.dtype != Dtype::F32 {
             return None;
         }
-        let def_id = index.def_of(cur)?;
+        let (def_id, _) = index.producer_of(cur)?;
         if claimed.contains(&def_id) || !visited.insert(def_id) {
             return None;
         }
@@ -2720,12 +2718,8 @@ fn try_fuse_mhc_stream_mix(
         return None;
     }
     let anchor = graph.node(anchor_id);
-    let mut kind = None;
-    let mut streams = None;
-    let mut backward = None;
-    let mut emit_squares = false;
-    let mut transpose_mix = false;
-    let mut emit_param_grads = false;
+    let (mut kind, mut streams, mut backward) = (None, None, None);
+    let (mut emit_squares, mut transpose_mix, mut emit_param_grads) = (false, false, false);
     let mut launch = RowLaunchAttrs::default();
     for (k, v) in orig_attrs {
         if launch.parse_attr(k, v, false, true)? {
@@ -2859,15 +2853,15 @@ fn try_fuse_mhc_stream_mix(
         if new_transpose_mix == transpose_mix && new_emit_squares == emit_squares {
             return None;
         }
-        if !is_region_cycle_free(graph, index, &replaced_nodes) {
-            return None;
-        }
         let operands = vec![
             SlotShape::bound(anchor.operands[0], io_dt, vec![rows, grid.cols]),
             SlotShape::bound(new_mix_val, Dtype::F32, vec![rows, ss_u64]),
             SlotShape::bound(anchor.operands[2], Dtype::F32, vec![rows, s_u64]),
             SlotShape::bound(anchor.operands[3], br_dt, vec![rows, cols]),
         ];
+        if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
+            return None;
+        }
         let fused_opts = MhcStreamMixOptions {
             emit_squares: new_emit_squares,
             transpose_mix: new_transpose_mix,
@@ -2954,7 +2948,7 @@ fn try_fuse_mhc_stream_mix(
                     } else {
                         continue;
                     };
-                    let Some(bc_id) = index.def_of(other_op) else { continue };
+                    let Some((bc_id, _)) = index.producer_of(other_op) else { continue };
                     if claimed.contains(&bc_id) {
                         continue;
                     }
@@ -3101,10 +3095,15 @@ fn try_fuse_mhc_stream_mix(
                     }
                 }
             }
-            if is_region_cycle_free(graph, index, &cand_replaced) {
-                let mut cand_ops = operands.clone();
-                cand_ops.push(SlotShape::bound(raw_streams, io_dt, vec![rows, grid.cols]));
-                cand_ops.push(SlotShape::bound(raw_output, br_dt, vec![rows, cols]));
+            let mut cand_ops = operands.clone();
+            cand_ops.push(SlotShape::bound(raw_streams, io_dt, vec![rows, grid.cols]));
+            cand_ops.push(SlotShape::bound(raw_output, br_dt, vec![rows, cols]));
+            if is_region_cycle_free(
+                graph,
+                index,
+                &cand_replaced,
+                cand_ops.iter().filter_map(|s| s.value),
+            ) {
                 let mut cand_rets = results.clone();
                 cand_rets.push(SlotShape::bound(dc_res, Dtype::F32, vec![rows, ss_u64]));
                 cand_rets.push(SlotShape::bound(dp_res, Dtype::F32, vec![rows, s_u64]));
@@ -3136,7 +3135,7 @@ fn try_fuse_mhc_stream_mix(
     if new_transpose_mix == transpose_mix && new_emit_param_grads == emit_param_grads {
         return None;
     }
-    if !is_region_cycle_free(graph, index, &replaced_nodes) {
+    if !is_region_cycle_free(graph, index, &replaced_nodes, operands.iter().filter_map(|s| s.value)) {
         return None;
     }
     let fused_opts = MhcStreamMixOptions {
