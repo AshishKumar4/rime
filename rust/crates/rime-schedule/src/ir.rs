@@ -705,6 +705,9 @@ pub struct ScheduleAccessPlan {
     pub consumer_ring_bindings:
         std::collections::BTreeMap<usize, std::collections::BTreeMap<BufferId, u64>>,
     pub tmem_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
+    /// Live TMEM slice binding for `ScheduleOp::Product::lhs` when `lhs` resides in
+    /// `MemorySpace::Tmem` (Blackwell `tcgen05.mma` TS-form).
+    pub tmem_lhs_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
     /// Authoritative publication site (`op_idx` of either an early `BarrierWait` or
     /// `RingRelease(for_producer: true)`) where deferred full-ring barrier arrivals flush:
     /// `(barrier_id, slot, arrival_count, producer_role)`.
@@ -1275,6 +1278,60 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         }
                     })?;
                     plan.tmem_bindings.insert(op_idx, binding);
+                } else if dv.space == MemorySpace::Tmem {
+                    if sv.shape != dv.shape || dv.shape.len() != 2 || dv.shape[0] != 128 {
+                        return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id });
+                    }
+                    if *bytes != dv.bytes() {
+                        return Err(ScheduleContractError::CopyExtentMismatch {
+                            src: sv.id, dst: dv.id, bytes: *bytes, src_bytes: sv.bytes(), dst_bytes: dv.bytes(),
+                        });
+                    }
+                    let cols_u64 = match dv.dtype {
+                        ScalarDType::Bf16 | ScalarDType::F16 if dv.shape[1].is_multiple_of(2) => {
+                            dv.shape[1] / 2
+                        }
+                        ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32 => dv.shape[1],
+                        _ => {
+                            return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id });
+                        }
+                    };
+                    let cols = u32::try_from(cols_u64).map_err(|_| {
+                        ScheduleContractError::TmemLifetimeError {
+                            detail: format!("TMEM stage view {} columns exceed u32", dv.id),
+                        }
+                    })?;
+                    let binding = if let Some(&existing) = tmem_view_owner.get(dst)
+                        && live_tmem_allocs.contains_key(&existing.alloc_id)
+                        && existing.cols == cols
+                    {
+                        existing
+                    } else {
+                        let &alloc_id = live_tmem_order.last().ok_or_else(|| {
+                            ScheduleContractError::TmemLifetimeError {
+                                detail: "AsyncCopy into TMEM requires a live TmemAlloc".into(),
+                            }
+                        })?;
+                        let (ncols, next_col) = live_tmem_allocs
+                            .get_mut(&alloc_id)
+                            .ok_or_else(|| ScheduleContractError::TmemLifetimeError {
+                                detail: format!("missing live TmemAlloc {alloc_id}"),
+                            })?;
+                        let col_offset = *next_col;
+                        if col_offset.saturating_add(cols) > *ncols {
+                            return Err(ScheduleContractError::TmemLifetimeError {
+                                detail: format!(
+                                    "AsyncCopy TMEM view {dst} needs [{col_offset}..{}) > TmemAlloc({alloc_id}) {ncols}",
+                                    col_offset.saturating_add(cols)
+                                ),
+                            });
+                        }
+                        *next_col = col_offset + cols;
+                        let b = TmemSliceBinding { alloc_id, col_offset, cols };
+                        tmem_view_owner.insert(*dst, b);
+                        b
+                    };
+                    plan.tmem_bindings.insert(op_idx, binding);
                 } else if *bytes == 0 || *bytes > sv.bytes() || *bytes > dv.bytes() {
                     return Err(ScheduleContractError::CopyOutOfBounds { src: sv.id, dst: dv.id, bytes: *bytes });
                 }
@@ -1385,7 +1442,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 consumer_active.remove(dst);
                 mark_written(*dst, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
             }
-            ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, cta_group, .. } => {
                 let lv = find_view(*lhs)?;
                 let rv = find_view(*rhs)?;
                 let av = find_view(*acc)?;
@@ -1403,23 +1460,69 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 hb.check_read(&consumer_active, rv, role, epoch)?;
                 let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
                 let (tl, tr) = match attachments.get(&op_idx) {
-                    Some(crate::tile_graph::TileOpAttachment::Product {
-                        transpose_lhs,
-                        transpose_rhs,
-                    }) => (*transpose_lhs, *transpose_rhs),
+                    Some(
+                        crate::tile_graph::TileOpAttachment::Product {
+                            transpose_lhs,
+                            transpose_rhs,
+                        }
+                        | crate::tile_graph::TileOpAttachment::ProductAccum {
+                            transpose_lhs,
+                            transpose_rhs,
+                            ..
+                        },
+                    ) => (*transpose_lhs, *transpose_rhs),
                     _ => (false, false),
                 };
                 let want_lhs = if tl { [k64, m64] } else { [m64, k64] };
                 let want_rhs = if tr { [n64, k64] } else { [k64, n64] };
-                if lv.shape != want_lhs || rv.shape != want_rhs || av.shape != [m64, n64] {
+                let rhs_ok = rv.shape == want_rhs
+                    || (*cta_group == 2
+                        && n64.is_multiple_of(2)
+                        && rv.shape == if tr { [n64 / 2, k64] } else { [k64, n64 / 2] });
+                if lv.shape != want_lhs || !rhs_ok || av.shape != [m64, n64] {
                     return Err(ScheduleContractError::ShapeMismatch {
                         op: "Product",
                         detail: format!(
-                            "MNK=({m},{n},{k}) tl={tl} tr={tr} vs lhs={:?} rhs={:?} acc={:?}",
+                            "MNK=({m},{n},{k}) cta_group={cta_group} tl={tl} tr={tr} vs lhs={:?} rhs={:?} acc={:?}",
                             lv.shape, rv.shape, av.shape
                         ),
                     });
                 }
+                let lhs_tmem_binding = if lv.space == MemorySpace::Tmem {
+                    if tl {
+                        return Err(ScheduleContractError::ShapeMismatch {
+                            op: "Product",
+                            detail: "TS Product with TMEM lhs requires non-transposed K-major lhs".into(),
+                        });
+                    }
+                    let b = tmem_view_owner.get(lhs).copied().ok_or_else(|| {
+                        ScheduleContractError::TmemLifetimeError {
+                            detail: format!("TS Product lhs({}) has no live TmemAlloc binding", lv.id),
+                        }
+                    })?;
+                    let want_cols = match lv.dtype {
+                        ScalarDType::Bf16 | ScalarDType::F16 if k.is_multiple_of(2) => *k / 2,
+                        ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32 => *k,
+                        _ => {
+                            return Err(ScheduleContractError::ShapeMismatch {
+                                op: "Product",
+                                detail: format!("unsupported TMEM lhs dtype {:?} with k={k}", lv.dtype),
+                            });
+                        }
+                    };
+                    if b.cols != want_cols {
+                        return Err(ScheduleContractError::TmemLifetimeError {
+                            detail: format!(
+                                "TS Product lhs({}) has {} TMEM cols, expected {want_cols}",
+                                lv.id, b.cols
+                            ),
+                        });
+                    }
+                    plan.tmem_lhs_bindings.insert(op_idx, b);
+                    Some(b)
+                } else {
+                    None
+                };
                 if av.space == MemorySpace::Tmem {
                     let binding = if let Some(&existing) = tmem_view_owner.get(acc)
                         && live_tmem_allocs.contains_key(&existing.alloc_id)
@@ -1451,6 +1554,17 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         tmem_view_owner.insert(*acc, b);
                         b
                     };
+                    if let Some(lb) = lhs_tmem_binding
+                        && lb.alloc_id == binding.alloc_id
+                        && lb.col_offset < binding.col_offset.saturating_add(binding.cols)
+                        && binding.col_offset < lb.col_offset.saturating_add(lb.cols)
+                    {
+                        return Err(ScheduleContractError::AliasConflict {
+                            op: "Product",
+                            output: *acc,
+                            input: *lhs,
+                        });
+                    }
                     plan.tmem_bindings.insert(op_idx, binding);
                 }
                 hb.check_write(av, role, epoch, None)?;

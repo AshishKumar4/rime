@@ -438,6 +438,15 @@ pub enum TileOpAttachment {
     Reduce(ReduceKind),
     /// Override operand transpose flags on `ScheduleOp::Product` (`lhs^T` and/or `rhs^T`).
     Product { transpose_lhs: bool, transpose_rhs: bool },
+    /// Extended `ScheduleOp::Product` options supporting loop-carried in-place TMEM/register
+    /// accumulation (`accumulate_after_first`: clear on `lp0 == 0`, accumulate on `lp0 > 0`) and
+    /// deferred MMA completion wait (`defer_wait`: wait flushed before drain/loop exit/release).
+    ProductAccum {
+        transpose_lhs: bool,
+        transpose_rhs: bool,
+        accumulate_after_first: bool,
+        defer_wait: bool,
+    },
     /// Override drain semantics on `AsyncCopy`, `Product`, `Reduce`, `ScanStep`, or `Elementwise`.
     Drain(DrainMode),
     /// Attach a canonical `rime_ptx::codegen::hooks::Program` expression to `ScheduleOp::Elementwise`.
@@ -1413,7 +1422,7 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 }
             }
-            TileOpAttachment::Product { .. } => {
+            TileOpAttachment::Product { .. } | TileOpAttachment::ProductAccum { .. } => {
                 if !matches!(op, ScheduleOp::Product { .. }) {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
