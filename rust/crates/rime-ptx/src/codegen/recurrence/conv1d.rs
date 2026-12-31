@@ -923,6 +923,31 @@ fn conv1d_fwd_planned(
     Ok((planned, layout))
 }
 
+/// Owned register backing for a conv1d sliding window (`WindowStorage`).
+struct WindowRegs {
+    floats: Vec<Vec<String>>,
+    words: Vec<Vec<String>>,
+    dtype: ReductionIoDType,
+    packed: bool,
+}
+
+impl WindowRegs {
+    fn new(spec: &DepthwiseConv1dSpec, vec: u32, held: u32, streamed: bool) -> Self {
+        let packed = uses_packed_window(spec, vec, streamed);
+        let floats = if packed { Vec::new() } else { lane_names("%f_x", vec, held) };
+        let words = if packed { lane_names("%b_win", vec / 2, held) } else { Vec::new() };
+        Self { floats, words, dtype: spec.io_dtype, packed }
+    }
+
+    fn storage(&self) -> WindowStorage<'_> {
+        if self.packed {
+            WindowStorage::Packed { words: &self.words, dtype: self.dtype }
+        } else {
+            WindowStorage::Float(&self.floats)
+        }
+    }
+}
+
 /// `emit_depthwise_conv1d_fwd_ptx` against explicit hardware `facts` (`facts.target_sm == spec.target_sm`).
 pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     spec: DepthwiseConv1dSpec,
@@ -936,15 +961,10 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
 
     // A streamed walk holds no taps and no window, an input a channel at a time (`streamed`) in their place.
     let held = if layout.streamed { 0 } else { count };
-    let packed_win = uses_packed_window(&spec, vec, layout.streamed);
     let taps = lane_names("%f_w", vec, held);
-    let window = if packed_win { Vec::new() } else { lane_names("%f_x", vec, held) };
-    let window_words = if packed_win { lane_names("%b_win", vec / 2, held) } else { Vec::new() };
-    let win_storage = if packed_win {
-        WindowStorage::Packed { words: &window_words, dtype: spec.io_dtype }
-    } else {
-        WindowStorage::Float(&window)
-    };
+    let win_regs = WindowRegs::new(&spec, vec, held, layout.streamed);
+    let (window, window_words) = (&win_regs.floats, &win_regs.words);
+    let win_storage = win_regs.storage();
     let streamed = lane_names("%f_xs", vec, 1);
     let bias: Vec<String> = (0..vec).map(|v| format!("%f_b{v}")).collect();
     let pre: Vec<String> = (0..vec).map(|v| format!("%f_a{v}")).collect();
@@ -1977,15 +1997,10 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     // A streamed walk holds no taps, window, later tokens' gradients or tap sums, a channel's input and tap sum
     // at a time in their place (`emit_streamed_backward`).
     let (held, carried) = if layout.streamed { (0, 0) } else { (count, hist) };
-    let packed_win = uses_packed_window(&spec, vec, layout.streamed);
     let taps = lane_names("%f_w", vec, held);
-    let window = if packed_win { Vec::new() } else { lane_names("%f_x", vec, held) };
-    let window_words = if packed_win { lane_names("%b_win", vec / 2, held) } else { Vec::new() };
-    let win_storage = if packed_win {
-        WindowStorage::Packed { words: &window_words, dtype: spec.io_dtype }
-    } else {
-        WindowStorage::Float(&window)
-    };
+    let win_regs = WindowRegs::new(&spec, vec, held, layout.streamed);
+    let (window, window_words) = (&win_regs.floats, &win_regs.words);
+    let win_storage = win_regs.storage();
     let carry = lane_names("%f_g", vec, carried);
     let tap_sums = lane_names("%f_dw", vec, held);
     let tap_comps = lane_names("%f_dc", vec, held);
