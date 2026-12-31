@@ -778,6 +778,7 @@ struct CapturedScratch {
 #[derive(Default)]
 struct CapturedScratchState {
     retained: Vec<Tensor>,
+    reusable: Vec<Tensor>,
     stream: Option<Stream>,
     active: HashSet<u64>,
 }
@@ -785,6 +786,16 @@ struct CapturedScratchState {
 impl CapturedScratch {
     fn new(gpu: Gpu) -> Self {
         Self { state: Mutex::default(), gpu }
+    }
+
+    /// Moves buffers retained by the previous capture into `reusable` so in-place recaptures on
+    /// alternating argument addresses reuse stable graph-owned buffers in stream order instead of
+    /// allocating a fresh GPU `Tensor` on every step.
+    fn begin_capture(&self) {
+        let mut state = lock(&self.state);
+        state.active.clear();
+        let prev = std::mem::take(&mut state.retained);
+        state.reusable.extend(prev);
     }
 
     fn alloc_synced(gpu: &Gpu, stream: &mut Stream, bytes: usize) -> Result<Tensor, Error> {
@@ -803,6 +814,27 @@ impl rime_pjrt::ffi::ScratchAllocator for CapturedScratch {
         let align = validate_scratch_align(alignment)?;
         let mask = (align as u64) - 1;
         let mut state = lock(&self.state);
+        // Best-fit reuse from prior-capture buffers (never aliasing allocations within the same
+        // capture, and stream-ordered strictly after the previous graph launch).
+        let mut best: Option<(usize, u64, u64)> = None;
+        for (idx, tensor) in state.reusable.iter().enumerate() {
+            let raw = tensor.storage().cu_deviceptr();
+            let cap = tensor.storage().len_bytes() as u64;
+            if let Ok(aligned) = align_scratch_ptr(raw, align)
+                && let Some(pad) = aligned.checked_sub(raw)
+                && let Some(need) = pad.checked_add(size as u64)
+                && need <= cap
+                && best.is_none_or(|(_, best_cap, _)| cap < best_cap)
+            {
+                best = Some((idx, cap, aligned));
+            }
+        }
+        if let Some((idx, _, aligned)) = best {
+            let tensor = state.reusable.swap_remove(idx);
+            state.active.insert(aligned);
+            state.retained.push(tensor);
+            return Ok(aligned);
+        }
         if state.stream.is_none() {
             state.stream = Some(self.gpu.stream().map_err(failed)?);
         }
@@ -1410,7 +1442,10 @@ impl Writer<'_> {
                             live: Mutex::default(),
                         });
                         let scratch: &dyn rime_pjrt::ffi::ScratchAllocator = match (&captured_scratch, &dynamic_scratch) {
-                            (Some(fixed), _) => fixed.as_ref(),
+                            (Some(fixed), _) => {
+                                fixed.begin_capture();
+                                fixed.as_ref()
+                            }
                             (None, Some(dyn_s)) => dyn_s,
                             (None, None) => unreachable!(),
                         };
@@ -3845,6 +3880,30 @@ mod tests {
                     Action::Loop { until: Until::Select(_), ref steps, .. } if steps.len() == want_arms
                 )),
                 "{label} must lower to {want_arms}-arm Until::Select"
+            );
+        }
+
+        // Verify `CapturedScratch` reuses stable graph-owned buffers across repeated recaptures
+        // (such as alternating argument relocations) instead of leaking a fresh `Tensor` per step.
+        let gpu = Gpu::open(0).expect("stand-in gpu 0");
+        let scratch = CapturedScratch::new(gpu);
+        use rime_pjrt::ffi::ScratchAllocator;
+        let mut first_ptr = 0u64;
+        for step_i in 0..6 {
+            scratch.begin_capture();
+            let ptr = scratch.allocate(1024, 256).expect("allocate 1024B scratch");
+            assert_ne!(ptr, 0);
+            if step_i == 0 {
+                first_ptr = ptr;
+            } else {
+                assert_eq!(ptr, first_ptr, "recapture {step_i} must reuse the existing scratch buffer");
+            }
+            scratch.free(ptr, 1024).expect("free scratch");
+            let state = lock(&scratch.state);
+            assert_eq!(
+                state.retained.len() + state.reusable.len(),
+                1,
+                "alternating recaptures must keep bounded scratch allocations"
             );
         }
     }

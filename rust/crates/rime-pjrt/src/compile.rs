@@ -416,18 +416,35 @@ impl Target {
             Kind::AllGather { .. } | Kind::AllToAll { .. } | Kind::Permute(_) => true,
             _ if is_peer_word_maximum(what, shapes) => true,
             Kind::ReduceScatter { by, .. } => {
-                max_group <= 8
-                    && peer_reduce_op(by)
+                // Direct pull-reduce reads `(R - 1)/R * B` bytes per rank — identical peer traffic
+                // to ring ReduceScatter with 1 parallel pull instead of `R - 1` sequential hops.
+                peer_reduce_op(by)
                     && !shapes.is_empty()
                     && shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
             }
             Kind::AllReduce(by) => {
-                const MAX_MULTI_RANK_AR_BYTES: u64 = 4 * 1024 * 1024;
-                let total_bytes: u64 = shapes.iter().map(|s| s.bytes() as u64).sum();
-                peer_reduce_op(by)
-                    && !shapes.is_empty()
-                    && shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
-                    && (max_group <= 2 || (max_group <= 8 && total_bytes <= MAX_MULTI_RANK_AR_BYTES))
+                if !peer_reduce_op(by)
+                    || shapes.is_empty()
+                    || !shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
+                {
+                    return false;
+                }
+                // Direct pull-reduce reads `(R - 1) * B` bytes per rank vs ring's `2*(R - 1)/R * B`.
+                // For `R <= 2`, excess traffic is zero; for `R > 2`, direct pull wins when excess
+                // peer traffic `((R - 1)*(R - 2)/R) * B / link_rate` fits inside NCCL launch
+                // overhead (`speeds.start`), automatically scaling down on slower PCIe links.
+                if max_group <= 2 {
+                    return true;
+                }
+                let speeds = crate::partition::Speeds::of(self, &[]);
+                let link = speeds.link_rate(&what.groups);
+                if !link.is_finite() || link <= 0.0 {
+                    return false;
+                }
+                let total_bytes: f64 = shapes.iter().map(|s| s.bytes() as f64).sum();
+                let r = max_group as f64;
+                let extra_bytes = ((r - 1.0) * (r - 2.0) / r) * total_bytes;
+                extra_bytes / link <= speeds.start
             }
             _ => false,
         }

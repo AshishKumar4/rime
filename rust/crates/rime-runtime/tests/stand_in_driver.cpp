@@ -120,6 +120,7 @@ int capability[2] = {10, 3};
 bool refusing_launches = false, refusing_events = false;
 std::atomic<int> refusing_allocs{0};  // bitmask: 1=pool/vmm cuMemCreate, 2=pinned host, 4=cuMemSetAccess, 8=cuMemMap
 thread_local bool refusing_graphs = false;
+thread_local bool refusing_child_updates = false;
 int primary_contexts[kDevices], host_context;
 thread_local CUcontext current = nullptr;
 
@@ -541,6 +542,7 @@ void stand_in_refuse_allocs(int mask) {
 }
 // On the calling thread alone.
 void stand_in_refuse_graphs(int refuse) { refusing_graphs = refuse; }
+void stand_in_refuse_child_updates(int refuse) { refusing_child_updates = refuse; }
 void stand_in_hold(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = true;
@@ -1103,17 +1105,18 @@ CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, 
 }
 CUresult CUDAAPI cuGraphExecChildGraphNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraph childGraph) {
     Guard guard(lock);
+    if (refusing_child_updates) return CUDA_ERROR_OUT_OF_MEMORY;
     auto* node = reinterpret_cast<Node*>(handle);
     if (!has(reinterpret_cast<Graph*>(exec), node) || node->type != CU_GRAPH_NODE_TYPE_GRAPH || !node->child ||
         !childGraph)
         return CUDA_ERROR_INVALID_VALUE;
     Graph* dst = node->child;
     Graph* src = of(childGraph);
-    if (dst->nodes.size() != src->nodes.size()) return CUDA_ERROR_INVALID_VALUE;
+    if (dst->nodes.size() != src->nodes.size()) return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
     for (size_t i = 0; i < dst->nodes.size(); ++i) {
-        if (dst->nodes[i]->type != src->nodes[i]->type) return CUDA_ERROR_INVALID_VALUE;
+        if (dst->nodes[i]->type != src->nodes[i]->type) return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
         if (dst->nodes[i]->function && dst->nodes[i]->function != src->nodes[i]->function)
-            return CUDA_ERROR_INVALID_VALUE;
+            return CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE;
     }
     for (size_t i = 0; i < dst->nodes.size(); ++i) {
         dst->nodes[i]->run = src->nodes[i]->run;

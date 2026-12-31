@@ -70,6 +70,10 @@ enum State {
         users: Vec<Vec<usize>>,
         /// Nodes awaiting an update. Kept across driver errors until every update succeeds.
         dirty: Vec<usize>,
+        /// Retained only when argument-bound captured externals exist, so a child-graph topology
+        /// change (`CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE`) rebuilds a new `Run` cleanly while the
+        /// previous `Arc<Run>` stays alive in any in-flight stream submissions.
+        rebuild: Option<Box<Prepared>>,
     },
     /// CUDA failed to build it.
     Lost,
@@ -539,13 +543,13 @@ pub(crate) struct Run {
     /// The graphs NCCL and stream-captured externals made that its own hold copies of, in loops
     /// written out, gone after them as what NCCL keeps for them may be theirs.
     #[expect(dead_code, reason = "held, for its drop")]
-    captured: Vec<Captured>,
+    captured: Vec<Arc<Captured>>,
     /// Retained after `executables` and `captured` drop so device resources owned by any
     /// stream-captured external callback closure outlive the built `CUgraphExec`.
     #[expect(dead_code, reason = "held, for its drop")]
     captured_callbacks: Vec<ExternalCall>,
     // Destroy both the executable and all of NCCL's captures first.
-    _windows: Vec<Window>,
+    _windows: Arc<Vec<Window>>,
 }
 
 // SAFETY: as for `Executable`: the handles are the driver's, used while building through `&mut Graph`, launched by
@@ -1126,7 +1130,7 @@ impl Graph {
                 }
                 self.build()?;
             }
-            State::Built { executable, uses, users, dirty } => {
+            State::Built { executable, uses, users, dirty, rebuild } => {
                 // Commit moved addresses and mark all affected graph nodes atomically after
                 // workspace admission succeeds, so a failed workspace remap never desyncs
                 // `layout.addresses` from the live CUDA graph parameters.
@@ -1140,8 +1144,51 @@ impl Graph {
                         dirty.sort_unstable();
                         dirty.dedup();
                     }
-                    rebind(&self.gpu, &self.layout, executable, uses, dirty)?;
-                    dirty.clear();
+                    match rebind(&self.gpu, &self.layout, executable, uses, dirty)? {
+                        RebindOutcome::Updated(updated) => {
+                            if let Some(prepared) = rebuild.as_deref_mut() {
+                                for (ext_idx, cap) in updated {
+                                    prepared.captured_externals[ext_idx] = Some(cap);
+                                }
+                            }
+                            dirty.clear();
+                        }
+                        RebindOutcome::TopologyChanged(new_captures) => {
+                            let Some(prepared) = rebuild.as_deref_mut() else {
+                                return Err(RuntimeError::Unbuilt);
+                            };
+                            let saved: Vec<(usize, Option<Arc<Captured>>)> = new_captures
+                                .iter()
+                                .map(|(ext_idx, _)| (*ext_idx, prepared.captured_externals[*ext_idx].clone()))
+                                .collect();
+                            for (ext_idx, cap) in new_captures {
+                                prepared.captured_externals[ext_idx] = Some(cap);
+                            }
+                            let rebuilt = prepared.bind(&self.layout, true).and_then(|()| {
+                                prepared.build_state(
+                                    true,
+                                    &self.gpu,
+                                    &self.layout,
+                                    &self.plan,
+                                    self.cancellation(),
+                                )
+                            });
+                            match rebuilt {
+                                Ok(BuiltParts { executable: new_run, uses: new_uses, users: new_users }) => {
+                                    *executable = new_run;
+                                    *uses = new_uses;
+                                    *users = new_users;
+                                    dirty.clear();
+                                }
+                                Err(err) => {
+                                    for (ext_idx, prev) in saved {
+                                        prepared.captured_externals[ext_idx] = prev;
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             State::Lost => return Err(RuntimeError::Unbuilt),
@@ -1300,6 +1347,16 @@ impl Graph {
             other => other,
         };
         let shared_span = shared_workspace.as_ref().map(|(ws, bytes)| ws.base()..ws.base() + *bytes as u64);
+        // Ensure any graph with captured externals owns at least one fixed writable buffer lease
+        // so `Stream::submit` rejects overlapping launches from a second stream while a prior
+        // execution (potentially sharing callback-owned `CapturedScratch`) is still in flight.
+        if frame.has_captured_externals() && !buffers.iter().any(|(_, is_written)| *is_written) {
+            let guard = gpu
+                .uninitialized(stream, BufferDType::U8, &[1])?
+                .storage()
+                .clone();
+            buffers.push((guard, true));
+        }
         let layout = Layout { slots, addresses };
         let mut prepared = Prepared {
             frame,
@@ -1313,11 +1370,11 @@ impl Graph {
             arg_external_indices: Vec::new(),
             captured_callbacks: Vec::new(),
             registrations: Vec::new(),
-            windows: Vec::new(),
+            windows: Arc::new(Vec::new()),
             control: vec![Control::Device; layout.slots.len()],
             may_host,
             groups: Vec::new(),
-            first: Executable::new(context)?,
+            first: Some(Executable::new(context)?),
         };
         prepared.bind(&layout, false)?;
         if collective {
@@ -1538,12 +1595,29 @@ enum Patch {
     Send { work: Work, slots: Vec<usize> },
     Test { function: Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, flag: usize },
     CapturedExternal {
+        ext_idx: usize,
         reads: Vec<Option<usize>>,
         writes: Vec<Option<usize>>,
         call: ExternalCall,
         last_inputs: Vec<Option<u64>>,
         last_outputs: Vec<Option<u64>>,
+        /// Additional unrolled sibling child-graph nodes sharing this logical external call.
+        extra_nodes: Vec<(usize, sys::CUgraphNode)>,
     },
+}
+
+struct PreparedExternal {
+    dirty_pos: usize,
+    use_idx: usize,
+    ext_idx: usize,
+    captured: Arc<Captured>,
+    inputs: Vec<Option<u64>>,
+    outputs: Vec<Option<u64>>,
+}
+
+enum RebindOutcome {
+    Updated(Vec<(usize, Arc<Captured>)>),
+    TopologyChanged(Vec<(usize, Arc<Captured>)>),
 }
 
 fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, word: u64, stop: u64) -> Work {
@@ -1558,12 +1632,12 @@ fn rebind(
     run: &Run,
     uses: &mut [(usize, sys::CUgraphNode, Patch)],
     dirty: &[usize],
-) -> Result<(), RuntimeError> {
+) -> Result<RebindOutcome, RuntimeError> {
     // Phase 1: validate every moved argument's alignment, encode moved TMA descriptors, and
     // re-capture moved argument-bound external child graphs before mutating any node so a
     // rejected replay leaves the executable intact.
     let mut prepared_tmas: Vec<(usize, usize, Param)> = Vec::new();
-    let mut prepared_externals: Vec<(usize, Captured, Vec<Option<u64>>, Vec<Option<u64>>)> = Vec::new();
+    let mut prepared_externals: Vec<PreparedExternal> = Vec::new();
     let mut capture_stream: Option<Stream> = None;
     for (dirty_pos, &use_idx) in dirty.iter().enumerate() {
         match &uses[use_idx].2 {
@@ -1588,20 +1662,21 @@ fn rebind(
             Patch::Test { flag, .. } => {
                 layout.flag(*flag)?;
             }
-            Patch::CapturedExternal { reads, writes, call, last_inputs, last_outputs } => {
+            Patch::CapturedExternal { ext_idx, reads, writes, call, last_inputs, last_outputs, .. } => {
                 let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
                 let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
                 if inputs == *last_inputs && outputs == *last_outputs {
                     continue;
                 }
-                let captured = capture_one_external(gpu, &mut capture_stream, &inputs, &outputs, call)?;
-                if captured.empty {
-                    return Err(RuntimeError::External {
-                        code: 3,
-                        message: "relocated captured external call captured zero CUDA graph nodes".into(),
-                    });
-                }
-                prepared_externals.push((dirty_pos, captured, inputs, outputs));
+                let captured = Arc::new(capture_one_external(gpu, &mut capture_stream, &inputs, &outputs, call)?);
+                prepared_externals.push(PreparedExternal {
+                    dirty_pos,
+                    use_idx,
+                    ext_idx: *ext_idx,
+                    captured,
+                    inputs,
+                    outputs,
+                });
             }
             Patch::Memory(_) | Patch::Send { .. } => {}
         }
@@ -1612,8 +1687,19 @@ fn rebind(
     context.bind_to_thread()?;
     let mut ptrs: Vec<*mut c_void> = Vec::new();
     let mut tmas = prepared_tmas.into_iter();
-    let mut externals = prepared_externals.into_iter().peekable();
+    let mut ext_pos = 0usize;
     let cancel_addr = run.cancel.as_ref().map_or(0, Cancellation::address);
+    let poison_externals = |uses: &mut [(usize, sys::CUgraphNode, Patch)], preps: &[PreparedExternal]| {
+        for p in preps {
+            if let Patch::CapturedExternal { last_inputs, last_outputs, .. } = &mut uses[p.use_idx].2 {
+                for slot in last_inputs.iter_mut().chain(last_outputs.iter_mut()) {
+                    if slot.is_some() {
+                        *slot = Some(u64::MAX);
+                    }
+                }
+            }
+        }
+    };
     for (dirty_pos, &use_idx) in dirty.iter().enumerate() {
         let (nth, node, patch) = &mut uses[use_idx];
         let launchable = run.executables[*nth].launchable();
@@ -1669,34 +1755,59 @@ fn rebind(
                 // SAFETY: as above, with the same function as the original node.
                 unsafe { work.set_with_scratch(launchable, *node, &mut ptrs) }?;
             }
-            Patch::CapturedExternal { last_inputs, last_outputs, .. } => {
-                let Some((dp, captured, inputs, outputs)) =
-                    externals.next_if(|(dp, ..)| *dp == dirty_pos)
-                else {
+            Patch::CapturedExternal { last_inputs, last_outputs, extra_nodes, .. } => {
+                let Some(prep) = prepared_externals.get(ext_pos).filter(|p| p.dirty_pos == dirty_pos) else {
                     continue;
                 };
-                debug_assert_eq!(dp, dirty_pos);
-                // SAFETY: `*node` is a `CU_GRAPH_NODE_TYPE_GRAPH` child node in `launchable`'s
-                // graph, `captured.graph` is a live freshly captured child graph, and CUDA copies
-                // updated node parameters into `launchable` before `captured` drops.
-                if let Err(err) = unsafe {
-                    sys::cuGraphExecChildGraphNodeSetParams(launchable, *node, captured.graph)
+                ext_pos += 1;
+                // SAFETY: `*node` and every `e_node` are `CU_GRAPH_NODE_TYPE_GRAPH` child nodes in
+                // their respective `launchable`, `prep.captured.graph` is a live freshly captured
+                // child graph, and CUDA copies updated parameters before `prep.captured` drops.
+                let mut update_err = unsafe {
+                    sys::cuGraphExecChildGraphNodeSetParams(launchable, *node, prep.captured.graph)
                 }
                 .result()
-                {
-                    for slot in last_inputs.iter_mut().chain(last_outputs.iter_mut()) {
-                        if slot.is_some() {
-                            *slot = Some(u64::MAX);
+                .err();
+                if update_err.is_none() {
+                    for &(e_nth, e_node) in extra_nodes.iter() {
+                        let e_launch = run.executables[e_nth].launchable();
+                        if let Err(err) = unsafe {
+                            sys::cuGraphExecChildGraphNodeSetParams(e_launch, e_node, prep.captured.graph)
                         }
+                        .result()
+                        {
+                            update_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = update_err {
+                    poison_externals(uses, &prepared_externals);
+                    // Rebuild only on genuine child-graph topology mismatch; propagate all other
+                    // CUDA driver errors (OOM, invalid context, illegal address, etc.).
+                    if matches!(
+                        err.0,
+                        sys::cudaError_enum_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE
+                            | sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED
+                    ) {
+                        let changed = prepared_externals
+                            .into_iter()
+                            .map(|p| (p.ext_idx, p.captured))
+                            .collect();
+                        return Ok(RebindOutcome::TopologyChanged(changed));
                     }
                     return Err(err.into());
                 }
-                *last_inputs = inputs;
-                *last_outputs = outputs;
+                *last_inputs = prep.inputs.clone();
+                *last_outputs = prep.outputs.clone();
             }
         }
     }
-    Ok(())
+    let updated = prepared_externals
+        .into_iter()
+        .map(|p| (p.ext_idx, p.captured))
+        .collect();
+    Ok(RebindOutcome::Updated(updated))
 }
 
 /// Gives some bytes to every rank, and returns what each gave.
@@ -1753,17 +1864,17 @@ struct Prepared {
     /// Where it has collectives, until they are captured.
     capture: Option<Capture>,
     /// Its collectives, once they are.
-    captured: Vec<Captured>,
+    captured: Vec<Arc<Captured>>,
     /// Its stream-captured pure-GPU external calls, in execution order (`None` for argument-bound
     /// calls deferred until first replay argument binding).
-    captured_externals: Vec<Option<Captured>>,
+    captured_externals: Vec<Option<Arc<Captured>>>,
     /// Which indices in `captured_externals` were deferred for argument binding (for rollback on
     /// failed first `give()`).
     arg_external_indices: Vec<usize>,
     /// Retained closures for `captured_externals` so callback-owned device resources outlive the graph.
     captured_callbacks: Vec<ExternalCall>,
     registrations: Vec<Registration>,
-    windows: Vec<Window>,
+    windows: Arc<Vec<Window>>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
     control: Vec<Control>,
     /// Pre-agreed across SPMD ranks: whether this rank (or any peer) may promote to `Control::Host`.
@@ -1771,7 +1882,7 @@ struct Prepared {
     groups: Boundaries,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
     /// itself. Of a run with loops the host turns, the others are made as it is built.
-    first: Executable,
+    first: Option<Executable>,
 }
 
 /// Ranks have the same logical loops and transfers, but can have
@@ -1913,7 +2024,7 @@ impl Prepared {
         if let Some(capture) = self.capture.take() {
             // SAFETY: the slots are as long as `exchange` in step.rs found them, and the `Graph` this is part of holds
             // them.
-            self.captured = unsafe { capture.go() }?;
+            self.captured = unsafe { capture.go() }?.into_iter().map(Arc::new).collect();
         }
         Ok(())
     }
@@ -1972,63 +2083,85 @@ impl Prepared {
         )
     }
 
-    fn build(self, gpu: &Gpu, layout: &Layout, plan: &StepPlan, cancel: Option<Cancellation>) -> Result<State, RuntimeError> {
+    fn build(mut self, gpu: &Gpu, layout: &Layout, plan: &StepPlan, cancel: Option<Cancellation>) -> Result<State, RuntimeError> {
+        let keep_for_rebuild = !self.arg_external_indices.is_empty();
+        let BuiltParts { executable, uses, users } = self.build_state(keep_for_rebuild, gpu, layout, plan, cancel)?;
+        Ok(State::Built {
+            executable,
+            uses,
+            users,
+            dirty: Vec::new(),
+            rebuild: keep_for_rebuild.then(|| Box::new(self)),
+        })
+    }
+
+    fn build_state(
+        &mut self,
+        keep_for_rebuild: bool,
+        gpu: &Gpu,
+        layout: &Layout,
+        plan: &StepPlan,
+        cancel: Option<Cancellation>,
+    ) -> Result<BuiltParts, RuntimeError> {
         gpu.context().bind_to_thread()?;
-        let Self {
-            frame,
-            works,
-            conditions,
-            sends,
-            captured,
-            captured_externals,
-            captured_callbacks,
-            windows,
-            control,
-            groups,
-            first,
-            ..
-        } = self;
-        let (peer_kernels, tables) = match sends {
-            Some(sends) => (Some(sends.kernels), sends.tables.into_iter().map(|table| table.address).collect()),
+        let (peer_kernels, tables) = match &self.sends {
+            Some(sends) => (Some(sends.kernels.clone()), sends.tables.iter().map(|table| table.address).collect()),
             None => (None, Vec::new()),
         };
         let (major, _) = gpu.context().compute_capability()?;
         let pdl_capable = major >= 9;
+        let first = match self.first.take() {
+            Some(exec) => exec,
+            None => Executable::new(gpu.context())?,
+        };
+        let mut captured = if keep_for_rebuild {
+            self.captured.clone()
+        } else {
+            std::mem::take(&mut self.captured)
+        };
+        let mut captured_externals: Vec<Arc<Captured>> = if keep_for_rebuild {
+            self.captured_externals
+                .iter()
+                .map(|c| Arc::clone(c.as_ref().expect("every captured external was captured before build")))
+                .collect()
+        } else {
+            std::mem::take(&mut self.captured_externals)
+                .into_iter()
+                .map(|c| c.expect("every captured external was captured before build"))
+                .collect()
+        };
         let mut builder = Builder {
             gpu,
             layout,
-            works,
-            captured,
-            captured_externals: captured_externals
-                .into_iter()
-                .map(|c| c.expect("every captured external was captured before build"))
-                .collect(),
+            works: &self.works,
+            captured: &mut captured,
+            captured_externals: &mut captured_externals,
             conditions: vec![0; layout.slots.len()],
-            condition_kernels: conditions,
+            condition_kernels: self.conditions.clone(),
             peer_kernels,
             tables,
             at: Cursor::default(),
             writing_out: false,
+            clone_children: keep_for_rebuild,
             pdl_capable,
             suppress_cond_test: None,
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
-            control,
-            groups: groups.into_iter().enumerate(),
+            control: &self.control,
+            groups: self.groups.clone().into_iter().enumerate(),
             first: Some(first),
             executables: Vec::new(),
             current: 0,
             uses: Vec::new(),
             users: vec![Vec::new(); layout.slots.len()],
+            external_patch_idx: HashMap::new(),
         };
-        let pieces = builder.pieces(&frame, plan)?;
+        let pieces = builder.pieces(&self.frame, plan)?;
         let bridge = (builder.staging_bytes > 0).then(|| Bridge::new(gpu, builder.staging_bytes)).transpose()?;
         let Builder {
             mut executables,
             uses,
             users,
-            mut captured,
-            captured_externals,
             ..
         } = builder;
         captured.extend(captured_externals);
@@ -2036,7 +2169,13 @@ impl Prepared {
             // SAFETY: the graph is complete, and no other thread has it.
             unsafe { sys::cuGraphInstantiateWithFlags(&mut executable.launchable, executable.graph, 0) }.result()?;
         }
-        Ok(State::Built {
+        let captured_callbacks = if keep_for_rebuild {
+            self.captured_callbacks.clone()
+        } else {
+            std::mem::take(&mut self.captured_callbacks)
+        };
+        let windows = Arc::clone(&self.windows);
+        Ok(BuiltParts {
             executable: Arc::new(Run {
                 executables,
                 pieces,
@@ -2048,9 +2187,14 @@ impl Prepared {
             }),
             uses,
             users,
-            dirty: Vec::new(),
         })
     }
+}
+
+struct BuiltParts {
+    executable: Arc<Run>,
+    uses: Vec<(usize, sys::CUgraphNode, Patch)>,
+    users: Vec<Vec<usize>>,
 }
 
 fn bind_all(
@@ -2183,6 +2327,7 @@ fn of_device(frame: &Frame, gpu: &Gpu) -> bool {
 }
 
 /// The kernels of `conditions.ptx`.
+#[derive(Clone)]
 struct ConditionKernels {
     count: Arc<EntryPoint>,
     test: Arc<EntryPoint>,
@@ -2206,9 +2351,9 @@ impl ConditionKernels {
 struct Builder<'a> {
     gpu: &'a Gpu,
     layout: &'a Layout,
-    works: Vec<Option<Work>>,
-    captured: Vec<Captured>,
-    captured_externals: Vec<Captured>,
+    works: &'a [Option<Work>],
+    captured: &'a mut [Arc<Captured>],
+    captured_externals: &'a mut [Arc<Captured>],
     /// CUDA's handle for each slot that is a loop's condition.
     conditions: Vec<sys::CUgraphConditionalHandle>,
     condition_kernels: Option<ConditionKernels>,
@@ -2219,6 +2364,9 @@ struct Builder<'a> {
     at: Cursor,
     /// Whether it is writing out a loop, whose collectives' graphs it copies for each turn.
     writing_out: bool,
+    /// Whether child graphs must be cloned (rather than moved) so `Prepared` can rebuild cleanly
+    /// if a relocated captured external changes topology.
+    clone_children: bool,
     /// Whether the target device supports Hopper/Blackwell PDL programmatic graph edges (`sm >= 90`).
     pdl_capable: bool,
     /// Condition slot of the enclosing `CU_GRAPH_COND_TYPE_IF` (`Until::OnceIf`) body whose
@@ -2227,7 +2375,7 @@ struct Builder<'a> {
     /// The largest payload or condition crossing a host boundary.
     staging_bytes: usize,
     stop: u64,
-    control: Vec<Control>,
+    control: &'a [Control],
     groups: std::iter::Enumerate<std::vec::IntoIter<Option<Participants>>>,
     /// The graph made first, until a piece takes it; the graphs of the run, and the one it is adding to.
     first: Option<Executable>,
@@ -2236,6 +2384,8 @@ struct Builder<'a> {
     /// The nodes of operations that use arguments, those in loops among them, each of its graph's number.
     uses: Vec<(usize, sys::CUgraphNode, Patch)>,
     users: Vec<Vec<usize>>,
+    /// Deduplicates unrolled counted-loop turns sharing one logical argument-bound captured external.
+    external_patch_idx: HashMap<usize, usize>,
 }
 
 impl Builder<'_> {
@@ -2437,22 +2587,35 @@ impl Builder<'_> {
                     None => passthrough(self, waits)?,
                 },
                 Action::External { ref reads, ref writes, ref call, capture: true } => {
-                    match self.captured_external(graph, &waits)? {
+                    let ext_idx = self.at.external;
+                    match self.captured_external(graph, &waits, given)? {
                         Some(added) => {
                             if given {
-                                let last_inputs = reads.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
-                                let last_outputs = writes.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
-                                self.remember(
-                                    node,
-                                    added,
-                                    Patch::CapturedExternal {
-                                        reads: reads.clone(),
-                                        writes: writes.clone(),
-                                        call: Arc::clone(call),
-                                        last_inputs,
-                                        last_outputs,
-                                    },
-                                );
+                                if let Some(&existing_use) = self.external_patch_idx.get(&ext_idx) {
+                                    if let Patch::CapturedExternal { extra_nodes, .. } =
+                                        &mut self.uses[existing_use].2
+                                    {
+                                        extra_nodes.push((self.current, added));
+                                    }
+                                } else {
+                                    let use_idx = self.uses.len();
+                                    let last_inputs = reads.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
+                                    let last_outputs = writes.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
+                                    self.remember(
+                                        node,
+                                        added,
+                                        Patch::CapturedExternal {
+                                            ext_idx,
+                                            reads: reads.clone(),
+                                            writes: writes.clone(),
+                                            call: Arc::clone(call),
+                                            last_inputs,
+                                            last_outputs,
+                                            extra_nodes: Vec::new(),
+                                        },
+                                    );
+                                    self.external_patch_idx.insert(ext_idx, use_idx);
+                                }
                             }
                             vec![added]
                         }
@@ -2523,7 +2686,7 @@ impl Builder<'_> {
                     }
                     vec![added]
                 }
-                Action::Send { ref pieces, ref among } => {
+                Action::Send { ref pieces, ref among, .. } => {
                     let kernels = self.peer_kernels.clone().expect("a step with peer writes has its kernels");
                     let ranks = among.as_ref().map_or(1, |group| group.ranks().len() as u32);
                     let own = among.as_ref().map_or(0, |group| group.own() as u32);
@@ -2718,19 +2881,27 @@ impl Builder<'_> {
     ) -> Result<Option<sys::CUgraphNode>, DriverError> {
         let idx = self.at.collective;
         self.at.collective += 1;
-        add_child_graph(self.writing_out, graph, waits, &mut self.captured[idx])
+        add_child_graph(self.writing_out || self.clone_children, false, graph, waits, &mut self.captured[idx])
     }
 
-    /// Makes the next stream-captured external GPU call a child graph node of `graph`, returning
-    /// `None` when the callback captured no operations.
+    /// Makes the next stream-captured external GPU call a child graph node of `graph`, retaining
+    /// an empty child graph when `keep_empty` (argument-bound) so subsequent relocations that
+    /// capture non-empty work still trigger rebind/rebuild.
     fn captured_external(
         &mut self,
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
+        keep_empty: bool,
     ) -> Result<Option<sys::CUgraphNode>, DriverError> {
         let idx = self.at.external;
         self.at.external += 1;
-        add_child_graph(self.writing_out, graph, waits, &mut self.captured_externals[idx])
+        add_child_graph(
+            self.writing_out || self.clone_children,
+            keep_empty,
+            graph,
+            waits,
+            &mut self.captured_externals[idx],
+        )
     }
 
     fn launch(
@@ -3119,23 +3290,25 @@ struct Cursor {
     table: usize,
 }
 
-/// Embeds a non-empty stream-captured child `CUgraph` into `graph` (`MOVE` on CUDA 12.9+ when not
-/// unrolling loop turns, `CLONE` otherwise).
+/// Embeds a stream-captured child `CUgraph` into `graph` (`MOVE` on CUDA 12.9+ when uniquely
+/// owned and not cloning for unrolled loops or rebuildable graphs, `CLONE` otherwise).
 fn add_child_graph(
-    writing_out: bool,
+    clone_only: bool,
+    keep_empty: bool,
     graph: sys::CUgraph,
     waits: &[sys::CUgraphNode],
-    captured: &mut Captured,
+    captured: &mut Arc<Captured>,
 ) -> Result<Option<sys::CUgraphNode>, DriverError> {
-    if captured.empty {
+    if !keep_empty && captured.empty {
         return Ok(None);
     }
     let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH);
     // CUDA 12.9+ supports moving child graph ownership (`CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE = 1`);
-    // on CUDA 12.8 drivers and unrolled loop writes, clone the child graph (`ownership = 0`) so
-    // `Captured::drop` releases the original cleanly. Writing the shared `{ CUgraph, u32 }` layout
-    // into `node.__bindgen_anon_1` compiles identically against CUDA 12.8 headers (where `graph`
-    // is `CUgraph` followed by zeroed union bytes) and CUDA 12.9+/13.x headers (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+    // on CUDA 12.8 drivers, unrolled loop writes, or rebuildable graphs, clone the child graph
+    // (`ownership = 0`) so `Captured::drop` releases the original cleanly. Writing the shared
+    // `{ CUgraph, u32 }` layout into `node.__bindgen_anon_1` compiles identically against CUDA
+    // 12.8 headers (where `graph` is `CUgraph` followed by zeroed union bytes) and CUDA 12.9+/13.x
+    // headers (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
     #[repr(C)]
     struct ChildGraphNodeParams {
         graph: sys::CUgraph,
@@ -3145,7 +3318,9 @@ fn add_child_graph(
     const { assert!(size_of::<ChildGraphNodeParams>() == 16) };
     const CHILD_GRAPH_OWNERSHIP_CLONE: u32 = 0;
     const CHILD_GRAPH_OWNERSHIP_MOVE: u32 = 1;
-    let can_move = !writing_out && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
+    let can_move = !clone_only
+        && Arc::strong_count(captured) == 1
+        && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
     let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
     assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
     assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
@@ -3162,7 +3337,7 @@ fn add_child_graph(
     let added = unsafe { add_node(graph, waits, &mut node) }?;
     if can_move {
         // It is `graph`'s now, and destroyed with it.
-        captured.graph = null_mut();
+        Arc::get_mut(captured).expect("uniquely owned capture").graph = null_mut();
     }
     Ok(Some(added))
 }
@@ -3210,7 +3385,7 @@ fn capture_externals(
     frame: &Frame,
     given: bool,
     stream: &mut Option<Stream>,
-    out: &mut Vec<Option<Captured>>,
+    out: &mut Vec<Option<Arc<Captured>>>,
     callbacks: &mut Vec<ExternalCall>,
     arg_indices: &mut Vec<usize>,
     cursor: &mut usize,
@@ -3228,7 +3403,7 @@ fn capture_externals(
                     } else {
                         let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
                         let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
-                        out.push(Some(capture_one_external(gpu, stream, &inputs, &outputs, call)?));
+                        out.push(Some(Arc::new(capture_one_external(gpu, stream, &inputs, &outputs, call)?)));
                     }
                 } else {
                     let idx = *cursor;
@@ -3236,7 +3411,7 @@ fn capture_externals(
                     if uses_args {
                         let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
                         let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
-                        out[idx] = Some(capture_one_external(gpu, stream, &inputs, &outputs, call)?);
+                        out[idx] = Some(Arc::new(capture_one_external(gpu, stream, &inputs, &outputs, call)?));
                     }
                 }
             }
@@ -3297,8 +3472,8 @@ fn may_run_on_host(frame: &Frame) -> bool {
 /// to the enclosing loop. Sibling loops retain their own choices.
 fn controls(
     frame: &Frame,
-    captured: &mut std::slice::Iter<'_, Captured>,
-    captured_externals: &mut std::slice::Iter<'_, Option<Captured>>,
+    captured: &mut std::slice::Iter<'_, Arc<Captured>>,
+    captured_externals: &mut std::slice::Iter<'_, Option<Arc<Captured>>>,
     loops: &mut [Control],
 ) -> Control {
     let mut needed = Control::Device;
@@ -3391,7 +3566,7 @@ impl PeerKernels {
                 | rime_graph::Kind::ReduceScatter(rime_graph::Reduction::Min) => 2,
                 _ => unreachable!("peer_reduce validated reduction kind"),
             };
-            let out_bytes = count.saturating_mul(dtype.element_bytes() as u64);
+            let out_bytes = count.saturating_mul(dtype.element_bytes());
             let blocks = Self::stripes(out_bytes, 1, self.sms, i32::MAX as u32);
             let start_peer = if matches!(kind, rime_graph::Kind::ReduceScatter(_)) { own } else { 0 };
             let params = vec![
@@ -3502,7 +3677,7 @@ impl PeerTables {
         fn collect(frame: &Frame, tables: &mut Vec<Table>, words: &mut usize, has_send: &mut bool) {
             for node in &frame.nodes {
                 match &node.action {
-                    Action::Send { pieces, among } => {
+                    Action::Send { pieces, among, .. } => {
                         *has_send = true;
                         let Some(group) = among else { continue };
                         for (index, piece) in pieces.iter().enumerate() {
@@ -3709,7 +3884,7 @@ impl Graph {
             capture.register(groups)
         } else { Ok(Vec::new()) };
         if !windows && ids.iter().all(|id| *id == [0]) {
-            prepared.windows = registration?;
+            prepared.windows = Arc::new(registration?);
             return Ok(());
         }
 
@@ -3767,7 +3942,7 @@ impl Graph {
         };
         // Keep the publication live until all ranks have taken ownership.
         let placed = registration.and_then(|windows| {
-            prepared.windows = windows;
+            prepared.windows = Arc::new(windows);
             place()
         });
         let all = all_well(exchange, if placed.is_ok() { b"placed" } else { b"" });

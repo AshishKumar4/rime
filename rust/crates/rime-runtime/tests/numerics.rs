@@ -253,11 +253,41 @@ fn peer_reduce_and_permute_match_exact_references_on_device() {
                 .collect()
         })
         .collect();
+    // Exact IEEE-754 binary16 values (small half-integers representable identically in f16 and f32).
+    let f32_to_f16 = |x: f32| -> u16 {
+        let bits = x.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let frac = bits & 0x7fffff;
+        if exp == 0 {
+            sign
+        } else {
+            let h_exp = (exp - 127 + 15) as u16;
+            sign | (h_exp << 10) | ((frac >> 13) as u16)
+        }
+    };
+    let f16_to_f32 = |h: u16| -> f32 {
+        let sign = (u32::from(h & 0x8000)) << 16;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let frac = u32::from(h & 0x03ff);
+        if exp == 0 && frac == 0 {
+            f32::from_bits(sign)
+        } else {
+            f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
+        }
+    };
+    let f16_inputs: Vec<Vec<u16>> = (0..ranks)
+        .map(|r| {
+            (0..ranks * half_n)
+                .map(|i| f32_to_f16(((r as i32 * 5 + i as i32 * 3) % 13 - 6) as f32 * 0.5))
+                .collect()
+        })
+        .collect();
     let s32_inputs: Vec<Vec<i32>> = (0..ranks)
         .map(|r| (0..slice_n).map(|i| (r as i32 * 11 - i as i32 * 7) * if i % 2 == 0 { 1 } else { -1 }).collect())
         .collect();
     let u32_inputs: Vec<Vec<u32>> = (0..ranks)
-        .map(|r| (0..slice_n).map(|i| (r as u32 * 100 + i as u32 * 17 + 3)).collect())
+        .map(|r| (0..slice_n).map(|i| r as u32 * 100 + i as u32 * 17 + 3).collect())
         .collect();
     let perm_inputs: Vec<Vec<u8>> = (0..ranks)
         .map(|r| (0..100).map(|i| ((r * 53 + i * 11 + 7) & 0xff) as u8).collect())
@@ -271,9 +301,10 @@ fn peer_reduce_and_permute_match_exact_references_on_device() {
         let f32_rs = rank.gpu.zeros(&mut rank.stream, BufferDType::F32, &[slice_n as u64]).unwrap();
         let f32_ar_ip = rank.gpu.from_host(&mut rank.stream, BufferDType::F32, &[slice_n as u64], &f32_inputs[r][..slice_n]).unwrap();
 
-        let bf16_in_bytes: Vec<u8> = bf16_inputs[r].iter().flat_map(|h| h.to_le_bytes()).collect();
-        let bf16_in = rank.gpu.from_host(&mut rank.stream, BufferDType::Bf16, &[(ranks * half_n) as u64], &bf16_in_bytes).unwrap();
+        let bf16_in = rank.gpu.from_host(&mut rank.stream, BufferDType::Bf16, &[(ranks * half_n) as u64], &bf16_inputs[r]).unwrap();
         let bf16_rs = rank.gpu.zeros(&mut rank.stream, BufferDType::Bf16, &[half_n as u64]).unwrap();
+        let f16_in = rank.gpu.from_host(&mut rank.stream, BufferDType::F16, &[(ranks * half_n) as u64], &f16_inputs[r]).unwrap();
+        let f16_rs = rank.gpu.zeros(&mut rank.stream, BufferDType::F16, &[half_n as u64]).unwrap();
 
         let s32_in = rank.gpu.from_host(&mut rank.stream, BufferDType::S32, &[slice_n as u64], &s32_inputs[r]).unwrap();
         let s32_ar_max = rank.gpu.zeros(&mut rank.stream, BufferDType::S32, &[slice_n as u64]).unwrap();
@@ -282,24 +313,38 @@ fn peer_reduce_and_permute_match_exact_references_on_device() {
 
         let perm_in = rank.gpu.from_host(&mut rank.stream, BufferDType::U8, &[100], &perm_inputs[r]).unwrap();
         let perm_swap = rank.gpu.zeros(&mut rank.stream, BufferDType::U8, &[100]).unwrap();
-        let perm_one = rank.gpu.from_host(&mut rank.stream, BufferDType::U8, &[100], &[0xaa; 100]).unwrap();
+        let perm_one = rank.gpu.from_host(&mut rank.stream, BufferDType::U8, &[100], &[0xaau8; 100]).unwrap();
+
+        // U32 peer_reduce(AllReduce(Sum)) driving `repeat_while`: verifies `schedule.rs`
+        // recognizes `Route::Reduce { kind: AllReduce(_), output, .. }` as a shared loop flag.
+        let loop_seed = rank.gpu.from_host(&mut rank.stream, BufferDType::U32, &[1], &[if r == 0 { 1u32 } else { 0u32 }]).unwrap();
+        let loop_flag = rank.gpu.zeros(&mut rank.stream, BufferDType::U32, &[1]).unwrap();
+        let loop_zero = rank.gpu.zeros(&mut rank.stream, BufferDType::U32, &[1]).unwrap();
 
         let mut step = Step::new();
         let (v_f32_in, v_f32_rs, v_f32_ar) = (step.tensor(&f32_in), step.tensor(&f32_rs), step.tensor(&f32_ar_ip));
         let (v_bf16_in, v_bf16_rs) = (step.tensor(&bf16_in), step.tensor(&bf16_rs));
+        let (v_f16_in, v_f16_rs) = (step.tensor(&f16_in), step.tensor(&f16_rs));
         let (v_s32_in, v_s32_max) = (step.tensor(&s32_in), step.tensor(&s32_ar_max));
         let (v_u32_in, v_u32_min) = (step.tensor(&u32_in), step.tensor(&u32_ar_min));
         let (v_pin, v_pswap, v_pone) = (step.tensor(&perm_in), step.tensor(&perm_swap), step.tensor(&perm_one));
+        let (v_lseed, v_lflag, v_lzero) = (step.tensor(&loop_seed), step.tensor(&loop_flag), step.tensor(&loop_zero));
 
         step.peer_reduce(&among, Collective::ReduceScatter(Reduction::Sum), [(v_f32_in, v_f32_rs)]).unwrap();
         step.peer_reduce(&among, Collective::AllReduce(Reduction::Sum), [(v_f32_ar, v_f32_ar)]).unwrap();
         step.peer_reduce(&among, Collective::ReduceScatter(Reduction::Sum), [(v_bf16_in, v_bf16_rs)]).unwrap();
+        step.peer_reduce(&among, Collective::ReduceScatter(Reduction::Sum), [(v_f16_in, v_f16_rs)]).unwrap();
         step.peer_reduce(&among, Collective::AllReduce(Reduction::Max), [(v_s32_in, v_s32_max)]).unwrap();
         step.peer_reduce(&among, Collective::AllReduce(Reduction::Min), [(v_u32_in, v_u32_min)]).unwrap();
         // Full swap: rank 0 gets rank 1, rank 1 gets rank 0.
         step.peer_permute(&among, &[Some(1), Some(0)], &[(v_pin, v_pswap)]).unwrap();
         // Partial permute: rank 0 gets None (must zero), rank 1 gets rank 0.
         step.peer_permute(&among, &[None, Some(0)], &[(v_pin, v_pone)]).unwrap();
+        // Shared `peer_reduce(AllReduce(Sum))` driving a 1-turn `repeat_while`.
+        step.peer_reduce(&among, Collective::AllReduce(Reduction::Sum), [(v_lseed, v_lflag)]).unwrap();
+        step.repeat_while(v_lflag, |s| {
+            s.peer_reduce(&among, Collective::AllReduce(Reduction::Sum), [(v_lzero, v_lflag)])
+        }).unwrap();
 
         let mut graph = rank.compile(step).unwrap();
         assert!(!graph.waits_for_host(), "peer_reduce + peer_permute must stay Control::Device");
@@ -308,11 +353,13 @@ fn peer_reduce_and_permute_match_exact_references_on_device() {
         (
             f32_rs.to_host::<f32>(&mut rank.stream).unwrap(),
             f32_ar_ip.to_host::<f32>(&mut rank.stream).unwrap(),
-            bf16_rs.to_host::<u8>(&mut rank.stream).unwrap(),
+            bf16_rs.to_host::<u16>(&mut rank.stream).unwrap(),
+            f16_rs.to_host::<u16>(&mut rank.stream).unwrap(),
             s32_ar_max.to_host::<i32>(&mut rank.stream).unwrap(),
             u32_ar_min.to_host::<u32>(&mut rank.stream).unwrap(),
             perm_swap.to_host::<u8>(&mut rank.stream).unwrap(),
             perm_one.to_host::<u8>(&mut rank.stream).unwrap(),
+            loop_flag.to_host::<u32>(&mut rank.stream).unwrap(),
         )
     });
 
@@ -325,23 +372,32 @@ fn peer_reduce_and_permute_match_exact_references_on_device() {
         let want_f32_ar: Vec<f32> = (0..slice_n).map(|i| f32_inputs[0][i] + f32_inputs[1][i]).collect();
         assert_eq!(got[r].1, want_f32_ar, "rank {r} F32 in-place AllReduce Sum");
 
-        let want_bf16_rs: Vec<u8> = (0..half_n)
-            .flat_map(|i| {
+        let want_bf16_rs: Vec<u16> = (0..half_n)
+            .map(|i| {
                 let sum = bf16_to_f32(bf16_inputs[0][r * half_n + i]) + bf16_to_f32(bf16_inputs[1][r * half_n + i]);
-                f32_to_bf16(sum).to_le_bytes()
+                f32_to_bf16(sum)
             })
             .collect();
         assert_eq!(got[r].2, want_bf16_rs, "rank {r} BF16 ReduceScatter Sum");
 
+        let want_f16_rs: Vec<u16> = (0..half_n)
+            .map(|i| {
+                let sum = f16_to_f32(f16_inputs[0][r * half_n + i]) + f16_to_f32(f16_inputs[1][r * half_n + i]);
+                f32_to_f16(sum)
+            })
+            .collect();
+        assert_eq!(got[r].3, want_f16_rs, "rank {r} F16 ReduceScatter Sum");
+
         let want_s32_max: Vec<i32> = (0..slice_n).map(|i| s32_inputs[0][i].max(s32_inputs[1][i])).collect();
-        assert_eq!(got[r].3, want_s32_max, "rank {r} S32 AllReduce Max");
+        assert_eq!(got[r].4, want_s32_max, "rank {r} S32 AllReduce Max");
 
         let want_u32_min: Vec<u32> = (0..slice_n).map(|i| u32_inputs[0][i].min(u32_inputs[1][i])).collect();
-        assert_eq!(got[r].4, want_u32_min, "rank {r} U32 AllReduce Min");
+        assert_eq!(got[r].5, want_u32_min, "rank {r} U32 AllReduce Min");
 
-        assert_eq!(got[r].5, perm_inputs[1 - r], "rank {r} peer_permute swap");
+        assert_eq!(got[r].6, perm_inputs[1 - r], "rank {r} peer_permute swap");
         let want_partial = if r == 0 { vec![0u8; 100] } else { perm_inputs[0].clone() };
-        assert_eq!(got[r].6, want_partial, "rank {r} peer_permute partial zero-fill");
+        assert_eq!(got[r].7, want_partial, "rank {r} peer_permute partial zero-fill");
+        assert_eq!(got[r].8, vec![0u32], "rank {r} repeat_while driven by peer_reduce must exit at 0");
     }
 }
 

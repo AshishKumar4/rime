@@ -64,6 +64,7 @@ impl Driver {
             &b"stand_in_reach_out"[..],
             b"stand_in_delay",
             b"stand_in_refuse_joining",
+            b"stand_in_refuse_child_updates",
         ] {
             driver.refuse(setting, false);
         }
@@ -3550,10 +3551,14 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
         "conditional replays must dispatch captured child graphs on device without re-invoking callbacks"
     );
 
-    // 3. Rejecting an argument-rooted buffer passed to `captured_external_call`.
+    // 3. Rejecting an argument-rooted buffer passed to `captured_external_call` inside dynamic
+    //    control (`if_else`), while top-level argument-rooted `captured_external_call` is allowed.
     let mut bad = Step::new();
+    let flag_arg = bad.argument(BufferDType::U32, &[1]).unwrap();
     let arg = bad.argument(BufferDType::U8, &[16]).unwrap();
-    let err = bad.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())));
+    let err = bad.if_nonzero(flag_arg, |s| {
+        s.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())))
+    });
     assert!(matches!(err, Err(RuntimeError::Buffers(_))));
 
     // 4. Captured external call recording an external CUDA event inside `if_else` promotes to
@@ -3671,5 +3676,206 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     );
     drop((straight_1, straight_2, hosted_a, hosted_b, queue_a, queue_b, flag_one, in_a, in_b, out_a, out_b));
     drop((cgraph, cond_out, flag, dst, src, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+/// Argument-bound `captured_external_call` defers initial capture until first replay, preserves a
+/// rebindable slot across empty->non-empty child-graph topology transitions (rebuilding cleanly on
+/// `CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE` while propagating genuine driver errors), retains sibling
+/// in-place updates across subsequent rebuilds, guards against cross-stream scratch overlap, and
+/// deduplicates unrolled counted-loop turns to one callback capture per relocation.
+#[test]
+fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_loops() {
+    use cuda_core::IntoResult;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, stream_handle) = driver.stream(&gpu);
+    let mut other_stream = gpu.stream().unwrap();
+
+    // 1. Empty initial capture (equal read-only arguments, zero workspace) -> non-empty relocated
+    //    capture triggers `CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE` topology rebuild, executes the
+    //    relocated copy, and still enforces the fixed writable guard lease against cross-stream
+    //    overlap while a prior launch is in flight.
+    let a1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x11u8; 16]).unwrap();
+    let a2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x22u8; 16]).unwrap();
+    let sink = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let sink_ptr = address(&sink);
+    let empty_calls = Arc::new(AtomicUsize::new(0));
+    let empty_calls_cb = Arc::clone(&empty_calls);
+    let mut step = Step::new();
+    let arg0 = step.argument(BufferDType::U8, &[16]).unwrap();
+    let arg1 = step.argument(BufferDType::U8, &[16]).unwrap();
+    step.captured_external_call(
+        &[Some(arg0), Some(arg1)],
+        &[],
+        &[],
+        Arc::new(move |ctx| {
+            empty_calls_cb.fetch_add(1, Ordering::SeqCst);
+            let p0 = ctx.inputs[0].expect("arg0");
+            let p1 = ctx.inputs[1].expect("arg1");
+            if p0 != p1 {
+                // SAFETY: `p1` and `sink_ptr` are live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(sink_ptr, p1, 16, ctx.stream) }.result()?;
+            }
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 0, "argument-bound capture must defer until replay");
+
+    // First replay: `a1 == a1` captures an empty child graph and retains a rebindable slot.
+    stream.replay_with(&mut graph, &[&a1, &a1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.to_host::<u8>(&mut stream).unwrap(), [0u8; 16]);
+
+    // Second replay: `a1 != a2` changes topology from 0 nodes to 1 copy node -> safe rebuild.
+    stream.replay_with(&mut graph, &[&a1, &a2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(sink.to_host::<u8>(&mut stream).unwrap(), [0x22u8; 16]);
+
+    // Cross-stream overlap check while a launch on `stream` is held: even though both arguments
+    // are read-only and workspace is 0, the fixed guard buffer rejects concurrent overlap on
+    // `other_stream` so callback-owned scratch cannot race across streams.
+    driver.hold(stream_handle);
+    stream.replay_with(&mut graph, &[&a1, &a2], None).unwrap();
+    assert_driver_error(
+        other_stream.replay_with(&mut graph, &[&a1, &a2], None),
+        sys::cudaError_enum_CUDA_ERROR_NOT_READY,
+    );
+    driver.finish(stream_handle);
+    stream.synchronize().unwrap();
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 2, "unchanged addresses must not recapture");
+
+    // 2. Two argument-bound captured externals: in-place update of `ext0` on Replay 2 must be
+    //    preserved when `ext1` triggers a topology rebuild on Replay 3, and genuine non-topology
+    //    driver failures (`CUDA_ERROR_OUT_OF_MEMORY`) must propagate without rebuilding.
+    let x1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x31u8; 16]).unwrap();
+    let x2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x32u8; 16]).unwrap();
+    let y1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x41u8; 16]).unwrap();
+    let y2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x42u8; 16]).unwrap();
+    let out_x = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let out_y = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let y2_addr = address(&y2);
+    let mut step2 = Step::new();
+    let vx = step2.argument(BufferDType::U8, &[16]).unwrap();
+    let vy = step2.argument(BufferDType::U8, &[16]).unwrap();
+    let vox = step2.tensor(&out_x);
+    let voy = step2.tensor(&out_y);
+    step2
+        .captured_external_call(
+            &[Some(vx)],
+            &[Some(vox)],
+            &[],
+            Arc::new(|ctx| {
+                let src = ctx.inputs[0].expect("x");
+                let dst = ctx.outputs[0].expect("ox");
+                // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+    step2
+        .captured_external_call(
+            &[Some(vy)],
+            &[Some(voy)],
+            &[],
+            Arc::new(move |ctx| {
+                let src = ctx.inputs[0].expect("y");
+                let dst = ctx.outputs[0].expect("oy");
+                // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                if src == y2_addr {
+                    // Add a second copy node to trigger `CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE`.
+                    unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                }
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let mut graph2 = gpu.compile(&mut stream, step2).unwrap();
+    stream.replay_with(&mut graph2, &[&x1, &y1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_x.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
+    assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x41u8; 16]);
+
+    // Genuine non-topology driver failure on in-place child update must propagate directly.
+    driver.refuse(b"stand_in_refuse_child_updates", true);
+    let oom = stream.replay_with(&mut graph2, &[&x2, &y1], None);
+    driver.refuse(b"stand_in_refuse_child_updates", false);
+    assert_driver_error(oom, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+
+    // Retry succeeds in-place for `ext0` (`x1 -> x2`), then `ext1` (`y1 -> y2`) rebuilds topology
+    // and MUST retain `ext0`'s `x2` capture (not stale `x1`).
+    stream.replay_with(&mut graph2, &[&x2, &y1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
+    stream.replay_with(&mut graph2, &[&x2, &y2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16], "sibling in-place update must survive rebuild");
+    assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x42u8; 16]);
+
+    // 3. Counted loop (`repeat(3, ...)`) unrolled via `CU_EVENT_RECORD_EXTERNAL` must share ONE
+    //    callback capture per relocation across all 3 unrolled child-graph nodes.
+    let loop_calls = Arc::new(AtomicUsize::new(0));
+    let loop_calls_cb = Arc::clone(&loop_calls);
+    let ev = gpu.context().new_event_with_flags(None).unwrap();
+    let loop_out = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let mut step3 = Step::new();
+    let v_in = step3.argument(BufferDType::U8, &[16]).unwrap();
+    let v_out = step3.tensor(&loop_out);
+    step3
+        .repeat(3, |body| {
+            body.captured_external_call(
+                &[Some(v_in)],
+                &[Some(v_out)],
+                &[],
+                Arc::new(move |ctx| {
+                    loop_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    let src = ctx.inputs[0].expect("loop in");
+                    let dst = ctx.outputs[0].expect("loop out");
+                    // SAFETY: `ev` is retained inside this closure and `ctx.stream` is capturing.
+                    let err = unsafe {
+                        sys::cuEventRecordWithFlags(
+                            ev.cu_event(),
+                            ctx.stream,
+                            sys::CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL,
+                        )
+                    };
+                    assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
+                    // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                    unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                    Ok(())
+                }),
+            )
+        })
+        .unwrap();
+    let mut graph3 = gpu.compile(&mut stream, step3).unwrap();
+    stream.replay_with(&mut graph3, &[&x1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(loop_calls.load(Ordering::SeqCst), 1, "initial bind must capture counted-loop external once");
+    assert_eq!(loop_out.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
+
+    let before_copies = driver.journal().len();
+    stream.replay_with(&mut graph3, &[&x2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        loop_calls.load(Ordering::SeqCst),
+        2,
+        "relocation across 3 unrolled loop turns must recapture once, not once per turn"
+    );
+    assert_eq!(loop_out.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
+    let relocated_copies = driver.journal()[before_copies..]
+        .iter()
+        .filter(|line| line.starts_with(&format!("copy {} {} 16", address(&x2), address(&loop_out))))
+        .count();
+    assert_eq!(relocated_copies, 3, "all 3 unrolled child-graph nodes must execute with the relocated address");
+
+    drop((graph3, loop_out, graph2, out_y, out_x, y2, y1, x2, x1, graph, sink, a2, a1, other_stream, stream, gpu));
     driver.assert_no_misuse();
 }

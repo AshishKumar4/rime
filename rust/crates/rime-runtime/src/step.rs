@@ -260,6 +260,9 @@ pub(crate) enum Action {
     Send {
         pieces: Vec<Piece>,
         among: Option<Communicator>,
+        /// Permutation source map for `Route::Permute`, interned into `Schedule::permutations`
+        /// identically to `Action::Collective { kind: Kind::Permute(_), .. }`.
+        from: Vec<Option<usize>>,
     },
 }
 
@@ -917,7 +920,7 @@ impl Step {
             let pairs_slots = pieces.iter().map(|p| (p.operand, p.received));
             accesses = rime_graph::placement::distribution(pairs_slots, self.network());
         }
-        self.push(accesses, Action::Send { pieces, among: Some(among.clone()) });
+        self.push(accesses, Action::Send { pieces, among: Some(among.clone()), from: from.to_vec() });
         for (src, dst) in copies {
             self.deliver(src, dst);
         }
@@ -968,7 +971,7 @@ impl Step {
             self.require_alignment(from, dtype)?;
             self.require_alignment(to, dtype)?;
             let out_bytes = count
-                .checked_mul(dtype.element_bytes() as u64)
+                .checked_mul(dtype.element_bytes())
                 .ok_or_else(|| RuntimeError::Collective("peer_reduce output byte overflow".into()))?;
             let slice_offset = if matches!(kind, Kind::ReduceScatter(_)) {
                 own.checked_mul(out_bytes)
@@ -983,15 +986,15 @@ impl Step {
         // every peer's published source stays strictly read-only between entry and exit barriers.
         let logical_writes: Vec<Access> = resolved.iter().map(|&(_, to, ..)| write(to)).collect();
         crate::graph::apart_writes(&logical_writes, |slot| Slot::range(&self.slots, slot))?;
-        let out_ranges: Vec<(usize, u64, u64)> =
+        let out_ranges: Vec<(Option<usize>, (u64, u64))> =
             resolved.iter().map(|&(_, to, ..)| Slot::range(&self.slots, to)).collect();
         let mut pieces = Vec::with_capacity(resolved.len());
         let mut access_pairs = Vec::with_capacity(resolved.len());
         for (from, to, dtype, count, slice_offset) in resolved {
-            let (fr, fa, fb) = Slot::range(&self.slots, from);
-            let overlaps_out = out_ranges.iter().any(|&(or, oa, ob)| {
-                fr == or && fb > 0 && ob > 0 && fa < oa + ob && oa < fa + fb
-            });
+            let (fr, (fa, fb)) = Slot::range(&self.slots, from);
+            let overlaps_out = out_ranges
+                .iter()
+                .any(|&(or, (oa, ob))| fr == or && rime_graph::overlap(fa, fb, oa, ob));
             let published = if self.needs_staging(from) || overlaps_out {
                 let staged = self.place(self.slots[from].bytes);
                 self.deliver(from, staged);
@@ -1007,7 +1010,7 @@ impl Step {
             });
         }
         let accesses = rime_graph::placement::distribution(access_pairs, self.network());
-        self.push(accesses, Action::Send { pieces, among: Some(among.clone()) });
+        self.push(accesses, Action::Send { pieces, among: Some(among.clone()), from: Vec::new() });
         Ok(())
     }
 
@@ -1129,7 +1132,7 @@ impl Step {
         let same = Slot::range(&self.slots, slots[0]) == Slot::range(&self.slots, slots[1]);
         let input = if same { slots[1] } else { slots[0] };
         let accesses = rime_graph::placement::word_maximum(input, slots[1], received, network);
-        self.push(accesses, Action::Send { among: Some(among.clone()), pieces });
+        self.push(accesses, Action::Send { among: Some(among.clone()), pieces, from: Vec::new() });
         Ok(())
     }
 
@@ -1179,7 +1182,7 @@ impl Step {
             let pairs = pieces.iter().map(|piece| (piece.operand, piece.received));
             accesses = rime_graph::placement::distribution(pairs, self.network());
         }
-        self.push(accesses, Action::Send { pieces, among: Some(among.clone()) });
+        self.push(accesses, Action::Send { pieces, among: Some(among.clone()), from: Vec::new() });
         for (from, to) in copies { self.deliver(from, to); }
         Ok(())
     }
@@ -1300,7 +1303,7 @@ impl Step {
             rows: [source_rows, bytes(5) / row_bytes],
         };
         let pieces = vec![Piece { operand: slots[0], received, route }];
-        self.push(accesses, Action::Send { pieces, among: among.cloned() });
+        self.push(accesses, Action::Send { pieces, among: among.cloned(), from: Vec::new() });
         self.deliver(received, slots[5]);
         Ok(())
     }

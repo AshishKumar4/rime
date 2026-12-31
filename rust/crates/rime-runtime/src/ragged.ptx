@@ -439,7 +439,7 @@ FINISH:
 {
     .reg .pred %p, %is_sum, %is_max, %is_min, %is_bf16, %is_s32, %is_max_s32, %is_min_s32, %is_max_u32, %is_min_u32;
     .reg .b16 %h0, %h1;
-    .reg .b32 %ranks, %start, %peer, %k, %od, %dtype, %op, %tid, %ntid, %ctaid, %nctaid, %x;
+    .reg .b32 %ranks, %start, %peer, %k, %od, %dtype, %op, %r_tid, %r_ntid, %r_ctaid, %r_nctaid, %x;
     .reg .b32 %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7;
     .reg .b32 %f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7;
     .reg .b32 %r0, %r1, %r2, %r3;
@@ -472,13 +472,13 @@ FINISH:
     setp.eq.u32 %is_max, %op, 1;
     setp.eq.u32 %is_min, %op, 2;
 
-    mov.u32 %tid, %tid.x;
-    mov.u32 %ntid, %ntid.x;
-    mov.u32 %ctaid, %ctaid.x;
-    mov.u32 %nctaid, %nctaid.x;
-    cvt.u64.u32 %tid_lin, %tid;
-    mad.wide.u32 %tid_lin, %ctaid, %ntid, %tid_lin;
-    mul.wide.u32 %step, %nctaid, %ntid;
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_ntid, %ntid.x;
+    mov.u32 %r_ctaid, %ctaid.x;
+    mov.u32 %r_nctaid, %nctaid.x;
+    cvt.u64.u32 %tid_lin, %r_tid;
+    mad.wide.u32 %tid_lin, %r_ctaid, %r_ntid, %tid_lin;
+    mul.wide.u32 %step, %r_nctaid, %r_ntid;
 
     // Check 16-byte alignment across destination, slice_offset, and every peer base address.
     or.b64 %align, %dst, %slice;
