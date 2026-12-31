@@ -110,9 +110,21 @@ fn decode_row_program(
     prog: &TiledProgram,
     facts: NvidiaTargetFacts,
 ) -> Result<DecodedRowProgram, RowSpecError> {
-    if prog.schedule.ops.len() != 1 || prog.grid_remap != GridRemap::Identity {
+    if prog.schedule.ops.len() != 1
+        || prog.grid_remap != GridRemap::Identity
+        || prog.schedule.grid != [1, 1, 1]
+        || !prog.tile_maps.is_empty()
+    {
         return Err(RowSpecError::InvalidChainConfig);
     }
+    let rime_schedule::ir::ScheduleOp::Elementwise {
+        inputs: op_inputs,
+        output: op_output,
+        role: 0,
+    } = &prog.schedule.ops[0]
+    else {
+        return Err(RowSpecError::InvalidChainConfig);
+    };
     let Some(TileOpAttachment::RowProgram {
         program_canonical,
         outputs: kind_bindings,
@@ -129,13 +141,36 @@ fn decode_row_program(
     }
     let hooks_prog = Program::parse(program_canonical).map_err(|_| RowSpecError::InvalidChainConfig)?;
     validate_row_program(&hooks_prog, 0, facts)?;
-    if hooks_prog.sides().is_empty() || kind_bindings.is_empty() {
+    if hooks_prog.sides().is_empty()
+        || kind_bindings.is_empty()
+        || op_inputs.len() != hooks_prog.sides().len()
+        || prog.schedule.views.len() != op_inputs.len() + kind_bindings.len()
+        || kind_bindings[0].0 != *op_output
+    {
         return Err(RowSpecError::InvalidChainConfig);
+    }
+    let mut seen_views = std::collections::BTreeSet::new();
+    for (&vid, side) in op_inputs.iter().zip(hooks_prog.sides()) {
+        if !seen_views.insert(vid) {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        let Some(view) = prog.schedule.views.iter().find(|v| v.id == vid) else {
+            return Err(RowSpecError::InvalidChainConfig);
+        };
+        if view.space != rime_schedule::ir::MemorySpace::Gmem
+            || view.is_output
+            || view.dtype != hook_dtype_to_scalar(side.dtype)
+        {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
     }
     let mut outputs = Vec::with_capacity(kind_bindings.len());
     let mut offset = 0usize;
     let mut total_rowsums = 0usize;
-    for &(_, kind) in kind_bindings {
+    for &(out_vid, kind) in kind_bindings {
+        if !seen_views.insert(out_vid) {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
         let count = match kind {
             RowOutputKind::Row => 1usize,
             RowOutputKind::Parted { parts } => usize::from(parts),
@@ -149,6 +184,15 @@ fn decode_row_program(
         };
         let dt = slice[0].dtype;
         if slice.iter().any(|o| o.dtype != dt) {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        let Some(view) = prog.schedule.views.iter().find(|v| v.id == out_vid) else {
+            return Err(RowSpecError::InvalidChainConfig);
+        };
+        if view.space != rime_schedule::ir::MemorySpace::Gmem
+            || !view.is_output
+            || view.dtype != hook_dtype_to_scalar(dt)
+        {
             return Err(RowSpecError::InvalidChainConfig);
         }
         match kind {
@@ -944,5 +988,18 @@ mod tests {
                 }
             }
         }
+
+        // Mismatched view dtype, wrong side count, non-identity grid, or tile maps must be refused.
+        let mut bad_dtype = tiled.clone();
+        bad_dtype.schedule.views[0].dtype = ScalarDType::F16;
+        assert!(NvidiaPtxLowerer.lower_tiled(&bad_dtype, &TargetSm::Sm103a).is_err());
+
+        let mut bad_grid = tiled.clone();
+        bad_grid.schedule.grid = [2, 1, 1];
+        assert!(NvidiaPtxLowerer.lower_tiled(&bad_grid, &TargetSm::Sm103a).is_err());
+
+        let mut bad_out_dtype = tiled;
+        bad_out_dtype.schedule.views[1].dtype = ScalarDType::F32;
+        assert!(NvidiaPtxLowerer.lower_tiled(&bad_out_dtype, &TargetSm::Sm103a).is_err());
     }
 }

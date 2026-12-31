@@ -1741,11 +1741,16 @@ pub fn validate_tiled_program_with_access_plan(
                     detail: "fresh output has no unconditional write".into(),
                 });
             }
-            // Reject coupled index sources shared across two axes that both rely on tiling,
-            // since a diagonal map covers only a 1D slice of the 2D product domain.
+            // Reject coupled index sources shared across any two translated axes (even when an
+            // axis has `tile >= global`, because a non-zero step shifts its covered window across
+            // iterations — e.g. tile `[1, 2]` into `[2, 2]` with `Loop(0)` step 1 on both axes
+            // leaves `(1, 0)` unwritten).
             let mut tiled_sources: BTreeMap<AxisSourceKey, usize> = BTreeMap::new();
             for tensor_axis in 0..v.shape.len() {
-                if v.shape[tensor_axis] >= tm.global_shape[tensor_axis] {
+                let any_translated = uncond_write_tuples
+                    .iter()
+                    .any(|t| t[tensor_axis].0 > 0 || !t[tensor_axis].1.is_empty());
+                if !any_translated && v.shape[tensor_axis] >= tm.global_shape[tensor_axis] {
                     continue;
                 }
                 let mut axis_keys = BTreeSet::new();
@@ -1768,7 +1773,7 @@ pub fn validate_tiled_program_with_access_plan(
                             view: v.id,
                             axis: tensor_axis,
                             detail: format!(
-                                "index source {key:?} coupled across tiled axes {prev_axis} and {tensor_axis}"
+                                "index source {key:?} coupled across translated axes {prev_axis} and {tensor_axis}"
                             ),
                         });
                     }
@@ -4716,5 +4721,50 @@ mod tests {
         )
         .expect("ChunkRecurrenceBwd valid");
         assert_eq!(rec_bwd.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count(), 4);
+
+        // Coupled translated axis where `tile >= global` on axis 1 (`tile=[1,2]`, `global=[2,2]`,
+        // `Loop(0)` step 1 on both axes -> origins `(0,0),(1,1)` leave `(1,0)` unwritten) MUST fail.
+        let coupled_full_tile = TiledProgram {
+            schedule: KernelSchedule::uniform_single_role(
+                "coupled_translated_full_axis",
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [1, 1, 1],
+                32,
+                vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![1, 2], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![1, 2], &["r", "c"], MemorySpace::Gmem, true),
+                ],
+                vec![
+                    ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                    ScheduleOp::elementwise(vec![0], 1, 0),
+                    ScheduleOp::LoopEnd { role: 0 },
+                ],
+            ),
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap {
+                    view_id: 0,
+                    global_shape: vec![2, 2],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 1 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: 1 },
+                    ],
+                },
+                ViewTileMap {
+                    view_id: 1,
+                    global_shape: vec![2, 2],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 1 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: 1 },
+                    ],
+                },
+            ],
+            op_attachments: BTreeMap::new(),
+        };
+        assert!(matches!(
+            validate_tiled_program(&coupled_full_tile),
+            Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 1, .. })
+        ));
     }
 }
