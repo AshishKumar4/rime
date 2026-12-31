@@ -711,6 +711,7 @@ fn ws_side(side: &WsSide) -> Template {
                     format!("add.u32 %r_pbar, {full}, %r_boff;"),
                     "setp.lt.u32 %p_wrap, %r_tid, 32;".into(),
                     format!("@!%p_wrap bra L_{role}_ISSUED;"),
+                    "bar.warp.sync 0xffffffff;".into(),
                     "elect.sync _|%p_wrap, 0xffffffff;".into(),
                     format!("@!%p_wrap bra L_{role}_ISSUED;"),
                     format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"),
