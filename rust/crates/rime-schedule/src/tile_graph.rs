@@ -2121,7 +2121,9 @@ pub fn validate_tiled_program_with_access_plan(
                 for t in &uncond_write_tuples {
                     for &(src, _, _) in &t[tensor_axis].1 {
                         let key = match src {
-                            NormIndexSource::Grid(ga) => AxisSourceKey::Grid(ga),
+                            NormIndexSource::Grid(ga) | NormIndexSource::GridDiv(ga, _) => {
+                                AxisSourceKey::Grid(ga)
+                            }
                             NormIndexSource::LoopFwd(d) | NormIndexSource::LoopRev(d) => {
                                 AxisSourceKey::Loop(d)
                             }
@@ -2196,7 +2198,9 @@ pub fn validate_tiled_program_with_access_plan(
                     .1
                     .iter()
                     .filter_map(|&(src, ext, step)| match src {
-                        NormIndexSource::Grid(_) => Some((ext, step)),
+                        NormIndexSource::Grid(_) | NormIndexSource::GridDiv(_, _) => {
+                            Some((ext, step))
+                        }
                         NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => None,
                     })
                     .collect();
@@ -2208,7 +2212,7 @@ pub fn validate_tiled_program_with_access_plan(
                         .1
                         .iter()
                         .filter_map(|&(src, ext, step)| match src {
-                            NormIndexSource::Grid(_) => None,
+                            NormIndexSource::Grid(_) | NormIndexSource::GridDiv(_, _) => None,
                             NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => Some((ext, step)),
                         })
                         .collect();
