@@ -238,6 +238,7 @@ fn build_row_map_tiled_program(
     outputs: &[RowMapOut],
     facts: NvidiaTargetFacts,
 ) -> Result<TiledProgram, RowSpecError> {
+    crate::codegen::cute::schedule::rows::check_row_facts(spec.target_sm, facts)?;
     let (plan, total_rowsums) = validate_row_map_inputs(spec, program, outputs, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let stride = plan.threads_per_block;

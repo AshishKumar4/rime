@@ -50,6 +50,19 @@ use crate::codegen::rows::row_map::{
 
 use super::{LoweredSchedule, ScheduleLowerError};
 
+/// Verifies caller-supplied `facts` match the requested `target_sm` (matching `plan_row_kernel`).
+pub(crate) fn check_row_facts(
+    target_sm: TargetSm,
+    facts: NvidiaTargetFacts,
+) -> Result<(), RowSpecError> {
+    if target_sm != facts.target_sm {
+        return Err(RowSpecError::Legalize(
+            crate::codegen::legalize::IsaLegalityError::CatalogFactUnavailable,
+        ));
+    }
+    Ok(())
+}
+
 /// Converts a `ReductionIoDType` to the corresponding `hooks::Dtype`.
 pub(crate) const fn io_to_hook_dtype(dt: ReductionIoDType) -> Dtype {
     match dt {

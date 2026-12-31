@@ -746,6 +746,7 @@ fn build_row_chain_pointwise_tiled_program(
     post_ops: &[RowChainOp],
     facts: NvidiaTargetFacts,
 ) -> Result<TiledProgram, RowSpecError> {
+    crate::codegen::cute::schedule::rows::check_row_facts(spec.target_sm, facts)?;
     validate_row_chain_ops(pre_ops, post_ops, spec)?;
     let plan = validate_row_chain_spec(spec, facts)?;
     let program = build_row_chain_pointwise_program(spec, pre_ops, post_ops)

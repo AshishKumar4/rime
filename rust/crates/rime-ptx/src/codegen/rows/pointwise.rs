@@ -144,6 +144,7 @@ fn build_swiglu_tiled_program(
     spec: SwigluSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<TiledProgram, RowSpecError> {
+    crate::codegen::cute::schedule::rows::check_row_facts(spec.target_sm, facts)?;
     let plan = validate_swiglu_spec(spec, facts)?;
     let program = swiglu_hooks_program(spec).map_err(|_| RowSpecError::InvalidChainConfig)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
