@@ -1035,10 +1035,17 @@ pub fn is_tpu_kind(device_kind: &str) -> bool {
     device_kind.starts_with("TPU")
 }
 
-/// CUDA compute capability `(major, minor)` of a generation (`"sm89"` -> `(8, 9)`, `"sm_90a"` -> `(9, 0)`), as
-/// [`TargetSm`] has it: none of a target it does not know.
+/// Parses CUDA compute capability `(major, minor)` from a generation string (`"sm89"` -> `(8, 9)`): of any CUDA
+/// generation, the catalog's or not (`"sm70"`), which is what tells a CUDA device from another.
 pub fn capability(generation: &str) -> Option<(u32, u32)> {
-    TargetSm::parse_exact(generation).ok()?.compute_capability()
+    let digits = generation.strip_prefix("sm")?;
+    let digits = digits.strip_prefix('_').unwrap_or(digits);
+    let digits = digits.strip_suffix('a').unwrap_or(digits);
+    if digits.len() < 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (maj_s, min_s) = digits.split_at(digits.len() - 1);
+    Some((maj_s.parse().ok()?, min_s.parse().ok()?))
 }
 
 /// `entries` keyed by owned names.
@@ -2404,6 +2411,8 @@ mod tests {
     fn unknown_future_capability_never_guesses_consumer_blackwell() {
         assert!(architecture_for("sm150").is_none());
         assert!(architecture_for("sm91").is_none());
+        // A CUDA generation the catalog has no target for is still CUDA, of its capability.
+        assert_eq!((capability("sm70"), capability("sm_91a")), (Some((7, 0)), Some((9, 1))));
         assert!(architecture_for("sm87").is_some());
         assert_eq!(family_for("sm87").as_deref(), Some("mma.sync"));
         assert_eq!(family_for("sm90").as_deref(), Some("wgmma"));
