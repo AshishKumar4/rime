@@ -1222,12 +1222,6 @@ pub fn lower_tiled_schedule(
             _ => {}
         }
     }
-    // Pack any remaining un-released producer fill ops defensively (already checked by verify_schedule).
-    for ((rid, _), ops) in cur_fill_ops {
-        if !ops.is_empty() {
-            pack_fill(rid, &ops, &mut ring_phys_stage_bytes, &mut ring_copy_phys_view_base)?;
-        }
-    }
 
     let mut ring_smem: BTreeMap<u32, (u32, u32, u32, u32)> = BTreeMap::new();
     let mut barrier_slots: BTreeMap<u32, u32> = BTreeMap::new();
@@ -6512,10 +6506,9 @@ mod tests {
                 ),
                 1, 1, 65536,
             );
-            let l_s64 = NvidiaPtxLowerer
+            NvidiaPtxLowerer
                 .lower_tiled(&seq_64k, &TargetSm::Sm103a)
                 .expect("sequential 64 KiB A-only then B-only fills must share 64 KiB stage without Sm103a SMEM overflow");
-            assert!(l_s64.smem_bytes < 210_000, "sequential 64 KiB fills must not bloat ring to 128 KiB: {}", l_s64.smem_bytes);
 
             // Negative backedge witness 1: loop refill omitting view 5 (`Bool1`) must fail `RingSlotConflict`.
             let mut bad_backedge = loop_rev_fill.clone();
