@@ -103,10 +103,10 @@ theorem splice_preserves_before {n : Nat} {W : Nat → Nat → Prop} (hW : Forwa
 def inRange (base len a : Nat) : Prop :=
   base ≤ a ∧ a < base + len
 
-/-- Decodes a little-endian `U32` word at `addr` from flat global byte memory `m`. -/
+/-- Decodes a little-endian `U32` word at `addr` from flat global byte memory `m`,
+reusing `Rime.Semantics.readLeNat`. -/
 def readU32 (m : GlobalMem) (addr : Nat) : Nat :=
-  (m addr).toNat + (m (addr + 1)).toNat * 256 +
-  (m (addr + 2)).toNat * 65536 + (m (addr + 3)).toNat * 16777216
+  readLeNat m addr 4
 
 /-- Atomic placed CUDA graph operations (`fill`, `copy`, `kernel`). -/
 inductive AtomicOp where
@@ -349,14 +349,25 @@ noncomputable def execGuarded (pred : GlobalMem → Bool) (ops : List AtomicOp)
     (m : GlobalMem) : GlobalMem :=
   if pred m then execGraph ops m else m
 
+private theorem readLeNat_congr_on {m1 m2 : GlobalMem} {Observable : Nat → Prop}
+    (h : ∀ a, Observable a → m1 a = m2 a) :
+    ∀ addr n, (∀ k < n, Observable (addr + k)) → readLeNat m1 addr n = readLeNat m2 addr n
+  | _, 0, _ => rfl
+  | addr, k + 1, hcov => by
+    have h0 : m1 addr = m2 addr :=
+      h addr (by simpa only [Nat.add_zero] using hcov 0 (Nat.zero_lt_succ k))
+    have hrest : readLeNat m1 (addr + 1) k = readLeNat m2 (addr + 1) k :=
+      readLeNat_congr_on h (addr + 1) k (fun j hj => by
+        have h1 := hcov (j + 1) (Nat.succ_lt_succ hj)
+        have heq : addr + 1 + j = addr + (j + 1) := by omega
+        rw [heq]
+        exact h1)
+    simp only [readLeNat, h0, hrest]
+
 private theorem readU32_congr {m1 m2 : GlobalMem} {addr : Nat}
     (h : ∀ a, inRange addr 4 a → m1 a = m2 a) :
-    readU32 m1 addr = readU32 m2 addr := by
-  have h0 : m1 addr = m2 addr := h addr ⟨le_refl _, by omega⟩
-  have h1 : m1 (addr + 1) = m2 (addr + 1) := h (addr + 1) ⟨by omega, by omega⟩
-  have h2 : m1 (addr + 2) = m2 (addr + 2) := h (addr + 2) ⟨by omega, by omega⟩
-  have h3 : m1 (addr + 3) = m2 (addr + 3) := h (addr + 3) ⟨by omega, by omega⟩
-  simp only [readU32, h0, h1, h2, h3]
+    readU32 m1 addr = readU32 m2 addr :=
+  readLeNat_congr_on h addr 4 (fun k hk => ⟨Nat.le_add_right addr k, Nat.add_lt_add_left hk addr⟩)
 
 private theorem execGraph_preserves_range {ops : List AtomicOp} {addr len : Nat}
     (hw : ∀ op ∈ ops, op.WellBehaved)
@@ -416,9 +427,9 @@ private theorem execSwitchGuarded_noop (selAddr : Nat) (arms : List (List Atomic
   induction arms generalizing base with
   | nil => rfl
   | cons arm rest ih =>
-    have hne : readU32 m selAddr ≠ base := by omega
+    have hne : readU32 m selAddr ≠ base := Nat.ne_of_lt hlt
     simp only [execSwitchGuarded, execGuarded, hne, decide_false, Bool.false_eq_true, ↓reduceIte]
-    exact ih (base + 1) (by omega)
+    exact ih (base + 1) (Nat.lt_succ_of_lt hlt)
 
 private theorem switch_eq_disjoint_flags_aux (selAddr : Nat) (arms : List (List AtomicOp))
     (base : Nat)
@@ -434,23 +445,28 @@ private theorem switch_eq_disjoint_flags_aux (selAddr : Nat) (arms : List (List 
     simp only [List.getElem?_nil, execSwitchGuarded]
   | cons arm rest ih =>
     by_cases heq : readU32 m selAddr = base
-    · have hsub : readU32 m selAddr - base = 0 := by omega
+    · have hsub : readU32 m selAddr - base = 0 := by rw [heq, Nat.sub_self]
       rw [hsub]
       simp only [List.getElem?_cons_zero, execSwitchGuarded, execGuarded, heq,
         decide_true, ↓reduceIte]
       have hsel : readU32 (execGraph arm m) selAddr = base := by
         rw [readU32_congr (execGraph_preserves_range
           (hw arm List.mem_cons_self) (hpres arm List.mem_cons_self) m), heq]
-      exact (execSwitchGuarded_noop selAddr rest (base + 1) (execGraph arm m) (by omega)).symm
-    · have hgt : base < readU32 m selAddr := by omega
-      have hsub : readU32 m selAddr - base = (readU32 m selAddr - (base + 1)) + 1 := by omega
+      have hsel_lt : readU32 (execGraph arm m) selAddr < base + 1 := by
+        rw [hsel]
+        exact Nat.lt_succ_self base
+      exact (execSwitchGuarded_noop selAddr rest (base + 1) (execGraph arm m) hsel_lt).symm
+    · have hgt : base < readU32 m selAddr := Nat.lt_of_le_of_ne hge (Ne.symm heq)
+      have hsub : readU32 m selAddr - base = (readU32 m selAddr - (base + 1)) + 1 := by
+        generalize readU32 m selAddr = s at hgt ⊢
+        omega
       rw [hsub]
       simp only [List.getElem?_cons_succ, execSwitchGuarded, execGuarded, heq,
         decide_false, Bool.false_eq_true, ↓reduceIte]
       exact ih (base + 1)
         (fun a ha => hw a (List.mem_cons_of_mem arm ha))
         (fun a ha => hpres a (List.mem_cons_of_mem arm ha))
-        (by omega)
+        (Nat.succ_le_of_lt hgt)
 
 /-- **Native `CU_GRAPH_COND_TYPE_SWITCH` Equivalence**: A single `SWITCH` conditional node over
 `arms` matches sequential disjoint selector-guarded branches identically whenever no arm mutates
@@ -475,21 +491,6 @@ def RefinesPrunedGraph (Observable : Nat → Prop) (validInit : GlobalMem → Pr
     ∃ m', sassOutcomes initG (.done m') ∧ ∀ a, Observable a → m ⟨.global, 0, a⟩ = m' ⟨.global, 0, a⟩) ∧
   (∀ initG msg, optOutcomes initG (.fault msg) → sassOutcomes initG (.fault msg)) ∧
   (∀ initG msg, optOutcomes initG (.unsupported msg) → sassOutcomes initG (.unsupported msg))
-
-private theorem readLeNat_congr_on {m1 m2 : GlobalMem} {Observable : Nat → Prop}
-    (h : ∀ a, Observable a → m1 a = m2 a) :
-    ∀ addr n, (∀ k < n, Observable (addr + k)) → readLeNat m1 addr n = readLeNat m2 addr n
-  | _, 0, _ => rfl
-  | addr, k + 1, hcov => by
-    have h0 : m1 addr = m2 addr :=
-      h addr (by simpa only [Nat.add_zero] using hcov 0 (Nat.zero_lt_succ k))
-    have hrest : readLeNat m1 (addr + 1) k = readLeNat m2 (addr + 1) k :=
-      readLeNat_congr_on h (addr + 1) k (fun j hj => by
-        have h1 := hcov (j + 1) (Nat.succ_lt_succ hj)
-        have heq : addr + 1 + j = addr + (j + 1) := by omega
-        rw [heq]
-        exact h1)
-    simp only [readLeNat, h0, hrest]
 
 private theorem projectWordMem_congr_on (layout : BufferLayout) {m1 m2 : GlobalMem}
     {Observable : Nat → Prop} (h : ∀ a, Observable a → m1 a = m2 a)
