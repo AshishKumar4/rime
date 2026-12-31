@@ -6307,6 +6307,40 @@ mod tests {
         assert!(many.contains("counts at most"), "{many}");
     }
 
+    #[test]
+    fn tmem_store_cannot_initialize_a_column_from_an_unwritten_register() {
+        let copy = |offset| handwritten_for(TargetSm::Sm100a, 1, format!(
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             setp.lt.u32 %p0, %r0, 32;
+             @!%p0 bra L_READY;
+             tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r1], 32;
+             tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+             L_READY: bar.sync 0;
+             ld.shared.u32 %r2, [%r1];
+             tcgen05.st.sync.aligned.32x32b.x1.b32 [%r2], {{%r0}};
+             tcgen05.wait::st.sync.aligned;
+             tcgen05.ld.sync.aligned.32x32b.x1.b32 {{%r3}}, [%r2 + {offset}];
+             tcgen05.wait::ld.sync.aligned;
+             tcgen05.st.sync.aligned.32x32b.x1.b32 [%r2 + 2], {{%r3}};
+             tcgen05.wait::st.sync.aligned;
+             tcgen05.ld.sync.aligned.32x32b.x1.b32 {{%r4}}, [%r2 + 2];
+             tcgen05.wait::ld.sync.aligned;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.u32 [%rd1], %r4;
+             tcgen05.fence::before_thread_sync;
+             bar.sync 0;
+             tcgen05.fence::after_thread_sync;
+             @!%p0 bra L_DONE;
+             tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r2, 32;
+             L_DONE: ret;"
+        ));
+        assert_eq!(copy(0), Ok(()));
+        assert!(copy(1).is_err());
+    }
+
     /// A commit arrives once the products that its own thread issued are done, and says nothing of another lane's.
     #[test]
     fn a_commit_is_for_the_products_of_its_own_lane() {

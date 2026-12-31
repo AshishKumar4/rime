@@ -284,7 +284,7 @@ mod tests {
 
         // Warp-relative stores alias explicit rows of the issuing warp.
         // An offset store must initialize only the rows it actually covers.
-        let run_move = |store_row: u32, read_row: u32, full: bool| {
+        let run_move = |store_row: u32, read_row: u32, full: bool, read: &str| {
             let store = if full {
                 "tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_base], {%r0, %r0, %r0, %r0, %r0, %r0, %r0, %r0};"
             } else {
@@ -315,7 +315,7 @@ mod tests {
                 "tcgen05.wait::ld.sync.aligned;".into(),
                 "mul.wide.u32 %rd_offset, %tid.x, 4;".into(),
                 "add.u64 %rd_out, %rd_out, %rd_offset;".into(),
-                "st.global.u32 [%rd_out], %r0;".into(),
+                format!("st.global.u32 [%rd_out], {read};"),
                 "tcgen05.fence::before_thread_sync;".into(),
                 "bar.sync 0;".into(),
                 "tcgen05.fence::after_thread_sync;".into(),
@@ -336,16 +336,21 @@ mod tests {
         };
         let lanes: Vec<_> = (0..128u32).collect();
         for first in [0, 8, 16] {
-            let got = run_move(first, first, false).unwrap();
+            let got = run_move(first, first, false, "%r0").unwrap();
             assert_eq!(read_u32s(&got.buffers[0]), lanes);
         }
         // A full store followed by an offset half transfer splits the shadow
         // bands. Every thread still sees the word of the original row.
-        let full = run_move(0, 8, true).unwrap();
+        let full = run_move(0, 8, true, "%r0").unwrap();
         let expected: Vec<_> = lanes.iter().map(|&t| (t / 32) * 32 + 8 + (t % 32) / 4).collect();
         assert_eq!(read_u32s(&full.buffers[0]), expected);
-        assert!(run_move(0, 16, false).is_err());
-        assert!(run_move(8, 9, false).is_err());
-        assert!(run_move(17, 17, false).is_err());
+        assert!(run_move(0, 16, false, "%r0").is_err());
+        // At row 9 only lanes 28..31 of the second register pair
+        // consume the unwritten row 24. The first pair is still valid.
+        let shifted = run_move(8, 9, false, "%r0").unwrap();
+        let expected: Vec<_> = lanes.iter().map(|&t| if t % 32 >= 28 { 44 } else { t + 4 }).collect();
+        assert_eq!(read_u32s(&shifted.buffers[0]), expected);
+        assert!(run_move(8, 9, false, "%r2").is_err());
+        assert!(run_move(17, 17, false, "%r0").is_err());
     }
 }

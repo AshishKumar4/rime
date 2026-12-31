@@ -2859,11 +2859,16 @@ impl Transfer {
 struct Cells {
     columns: Range<usize>,
     bands: Range<usize>,
+    rows_per_band: usize,
+    repeat_per_warp: bool,
 }
 
 impl Cells {
     fn parts(&self) -> impl Iterator<Item = Part> {
-        self.bands.clone().flat_map(|band| {
+        let warps = if self.repeat_per_warp { GROUP_WARPS } else { 1 };
+        (0..warps).flat_map(|w| {
+            self.bands.clone().map(move |band| band + w * (LANES / self.rows_per_band))
+        }).flat_map(|band| {
             let first = band * TMEM_COLUMNS as usize;
             parts(first + self.columns.start..first + self.columns.end, WHOLE, MANY_LANES)
         })
@@ -4702,16 +4707,25 @@ impl<'a> Machine<'a> {
 
     // --- tensor memory ------------------------------------------------------------------------
 
-    fn transfer_cells(
-        &mut self, c: usize, warp: usize, at: u32, shape: Tcgen05LdShape, regs: usize,
-    ) -> Step<Cells> {
-        let transfer = Transfer::new(shape, warp, at)?;
+    fn transfer_cells(&mut self, c: usize, transfer: Transfer, regs: usize) -> Step<Cells> {
+        let shape = transfer.shape;
         let columns = (regs / shape.regs_per_rep()) as u32 * shape.cols_per_rep();
         let start = transfer.row as usize;
         self.cells(c, transfer.column, columns, start..start + Transfer::rows(shape) as usize)
     }
 
-    fn product_cells(&mut self, c: usize, at: u32, columns: u32) -> Step<Cells> {
+    fn product_cells(&mut self, c: usize, at: u32, columns: u32, half: bool) -> Step<Cells> {
+        // A 64-row product occupies the same 16 lanes in each quarter.
+        // A paired 128-row product instead folds both halves of N.
+        if half {
+            let first = semantics::tmem_lane(at) as usize;
+            if first != 0 && first != LANES / 2 {
+                return Err("64-row tensor operand must start at row 0 or 16".into());
+            }
+            let mut cells = self.cells(c, semantics::tmem_column(at), columns, first..first + LANES / 2)?;
+            cells.repeat_per_warp = true;
+            return Ok(cells);
+        }
         if semantics::tmem_lane(at) != 0 {
             return Err("full tensor-memory operand must start at row zero".into());
         }
@@ -4745,6 +4759,8 @@ impl<'a> Machine<'a> {
         Ok(Cells {
             columns: at as usize..end as usize,
             bands: rows.start / band..rows.end / band,
+            rows_per_band: band,
+            repeat_per_warp: false,
         })
     }
 
@@ -6165,6 +6181,12 @@ impl<'a> Machine<'a> {
         ) {
             return self.exec_group(c, w, pc);
         }
+        if let PtxInst::StMatrix { src, .. } | PtxInst::Tcgen05St { src, .. } = inst {
+            let regs = &self.ctas[c].warps[w].regs;
+            if !src.iter().all(|&reg| regs.all_written(reg, ALL_LANES)) {
+                return Err("warp store takes a register that some lanes never initialized".into());
+            }
+        }
         let results = self.results((c, w), ALL_LANES, inst)?;
         match inst {
             PtxInst::VoteBallot { dst, pred, mask } => {
@@ -6201,11 +6223,6 @@ impl<'a> Machine<'a> {
                 }
                 if let Some(tally) = self.tally.as_deref_mut() {
                     tally.shared(128 * n as u64);
-                }
-                for lane in 0..LANES {
-                    for &reg in src {
-                        self.check_written(self.ctas[c].warps[w].regs.get(reg, lane))?;
-                    }
                 }
                 let access = self.access(c, w, ALL_LANES);
                 let addr_mask = if n == 4 { ALL_LANES } else { (1u32 << (8 * n)) - 1 };
@@ -6306,20 +6323,33 @@ impl<'a> Machine<'a> {
                     Some(ticket) => ticket,
                     None => self.open_ticket(Some(Queue::TensorMemory(self.warp_comp(c, w)))),
                 };
-                let cells = self.transfer_cells(c, w, at, *shape, dst.len())?;
+                let transfer = Transfer::new(*shape, w, at)?;
+                let cells = self.transfer_cells(c, transfer, dst.len())?;
                 let by = Agent {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
                 };
                 let access = self.ticket_access(ticket, Proxy::Async);
                 let written = self.tmem_read(c, by, &cells, access)?;
-                let val = if written { Val::unknown(pc) } else { Val::NEVER_WRITTEN };
-                let warp = &mut self.ctas[c].warps[w];
+                let cta = &mut self.ctas[c];
+                let warp = &mut cta.warps[w];
                 warp.tmem_reads = Some(ticket);
                 warp.drained = Some(Drained { load: pc, store: None });
-                for &reg in dst {
+                for (nth, &reg) in (0..).zip(dst) {
                     warp.occupy(reg, Busy { ticket, unreadable: false });
-                    warp.regs.fill(reg, ALL_LANES, val);
+                    warp.regs.fill(reg, ALL_LANES, Val::unknown(pc));
+                    if !written {
+                        // Only the lanes consuming an unwritten word are
+                        // undefined, even within one transfer register.
+                        for lane in 0..LANES {
+                            let (row, col) = transfer.position(lane, nth);
+                            let word = row as usize / cells.rows_per_band * TMEM_COLUMNS as usize + col as usize;
+                            let page = &cta.cells.pages[word / PAGE];
+                            if page.written(WHOLE) & (1 << (word % PAGE)) == 0 {
+                                warp.regs.set(reg, lane, Val::NEVER_WRITTEN);
+                            }
+                        }
+                    }
                 }
             }
             PtxInst::Tcgen05St { shape, addr, src } => {
@@ -6328,7 +6358,8 @@ impl<'a> Machine<'a> {
                     Some(ticket) => ticket,
                     None => self.open_ticket(Some(Queue::TensorMemory(self.warp_comp(c, w)))),
                 };
-                let cells = self.transfer_cells(c, w, at, *shape, src.len())?;
+                let transfer = Transfer::new(*shape, w, at)?;
+                let cells = self.transfer_cells(c, transfer, src.len())?;
                 let by = Agent {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
@@ -7503,7 +7534,10 @@ impl<'a> Machine<'a> {
                 self.shared_read(cta, by, at, bytes, access)?;
             }
             if let Some(at) = a_tmem {
-                let cells = self.product_cells(cta, at, 8)?;
+                if semantics::tmem_lane(at) != semantics::tmem_lane(to) {
+                    return Err("tensor-memory A and D must start at the same lane".into());
+                }
+                let cells = self.product_cells(cta, at, 8, m == 64)?;
                 self.tmem_causes(&mut causes, cta, &cells, false, queue);
                 self.tmem_operand(cta, by, &cells, access)?;
             }
@@ -7519,7 +7553,7 @@ impl<'a> Machine<'a> {
                     (semantics::column_scale(b, 0, n - 1).1 + extra_b),
                 ];
                 for (at, last_col) in [a, b].into_iter().zip(last) {
-                    let cells = self.product_cells(cta, at, last_col + 1 - semantics::tmem_column(at))?;
+                    let cells = self.product_cells(cta, at, last_col + 1 - semantics::tmem_column(at), false)?;
                     self.tmem_causes(&mut causes, cta, &cells, false, queue);
                     self.tmem_operand(cta, by, &cells, access)?;
                 }
@@ -7527,7 +7561,7 @@ impl<'a> Machine<'a> {
             // Layout B (`cta_group::2`, `M=128`) folds columns `0..N/2` into lanes `0..63` and
             // `N/2..N` into lanes `64..127`, occupying `N / 2` TMEM columns per CTA (`NV/Async/Tcgen05.lean`).
             let dst_cols = if *group == 2 && m == 128 { n / 2 } else { n };
-            let cells = self.product_cells(cta, to, dst_cols)?;
+            let cells = self.product_cells(cta, to, dst_cols, m == 64)?;
             let restarts = accumulates == Val::known(0);
             self.tmem_causes(&mut causes, cta, &cells, restarts, queue);
             if restarts {
@@ -7559,7 +7593,7 @@ impl<'a> Machine<'a> {
         for cta in ctas {
             self.shared_causes(&mut causes, cta, &[(from, 512)], false)?;
             self.shared_read(cta, by, from, 512, access)?;
-            let cells = self.product_cells(cta, to, 4)?;
+            let cells = self.product_cells(cta, to, 4, false)?;
             self.tmem_causes(&mut causes, cta, &cells, true, queue);
             self.tmem_write(cta, by, &cells, access)?;
         }
