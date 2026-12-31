@@ -3717,10 +3717,10 @@ mod tests {
                   "func.func"() <{sym_name = "main", function_type = (tensor<i1>, tensor<4xf32>) -> tensor<4xf32>}> ({
                   ^bb0(%p: tensor<i1>, %x: tensor<4xf32>):
                     %out = "stablehlo.if"(%p) ({
+                      "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
+                    }, {
                       %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
                       "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
-                    }, {
-                      "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
                     }) : (tensor<i1>) -> tensor<4xf32>
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
@@ -3728,11 +3728,16 @@ mod tests {
                 true,
             ),
         ];
+        let pred_false = client.buffer(0, Space::Device, Shape { element: Element::Pred, dims: vec![] }, &[0u8]).unwrap();
         for (label, mlir_src, with_pred) in neg_cases {
             let c0 = CAP_CALLS.load(Ordering::Acquire);
             let p = client.compile(mlir_src, &[]).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "{label} must not stream-capture at compile");
-            let args_ref = if with_pred { vec![&pred_buf, &x] } else { vec![&x] };
+            if with_pred {
+                let s = build_test_step(p.compiled(), &p.compiled().steps);
+                assert!(s.has_host_work() && !s.has_captured_externals(), "{label} must stay host-dispatched");
+            }
+            let args_ref = if with_pred { vec![&pred_false, &x] } else { vec![&x] };
             let (_, done_n) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
             done_n.wait().unwrap();
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "{label} must invoke handler on host per replay");

@@ -324,6 +324,56 @@ std::function<void(Shape)> launch(CUfunction handle, Shape grid, Shape block, un
             auto* stop = parameter<uint32_t*>(params[2]);
             *parameter<uint32_t*>(params[0]) =
                 stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE) ? 0 : *parameter<uint32_t*>(params[1]);
+        } else if (symbol == "rime_peer_reduce" && params.size() >= 8) {
+            const auto* skip = parameter<const uint32_t*>(params[2]);
+            if (skip && __atomic_load_n(skip, __ATOMIC_ACQUIRE) != 0) return;
+            uint64_t dst_addr = parameter<uint64_t>(params[0]);
+            const auto* table = parameter<const uint64_t*>(params[1]);
+            uint32_t ranks = parameter<uint32_t>(params[3]);
+            uint32_t start_peer = parameter<uint32_t>(params[4]);
+            uint64_t slice_offset = parameter<uint64_t>(params[5]);
+            uint64_t count = parameter<uint64_t>(params[6]);
+            uint32_t op_dtype = parameter<uint32_t>(params[7]);
+            uint32_t dtype = op_dtype & 7u;
+            uint32_t op = (op_dtype >> 3) & 3u;
+            auto peer_ptr = [&](uint32_t r) -> const uint8_t* {
+                uint64_t base = table[(start_peer + r) % ranks];
+                return reinterpret_cast<const uint8_t*>(base + slice_offset);
+            };
+            if (dst_addr && table && ranks > 0 && count > 0) {
+                if (dtype == 0) {
+                    auto* dst = reinterpret_cast<float*>(dst_addr);
+                    for (uint64_t i = 0; i < count; ++i) {
+                        float acc = reinterpret_cast<const float*>(peer_ptr(0))[i];
+                        for (uint32_t r = 1; r < ranks; ++r) {
+                            float v = reinterpret_cast<const float*>(peer_ptr(r))[i];
+                            acc = op == 0 ? acc + v : (op == 1 ? (v > acc ? v : acc) : (v < acc ? v : acc));
+                        }
+                        dst[i] = acc;
+                    }
+                } else if (dtype == 3) {
+                    auto* dst = reinterpret_cast<int32_t*>(dst_addr);
+                    for (uint64_t i = 0; i < count; ++i) {
+                        int32_t acc = reinterpret_cast<const int32_t*>(peer_ptr(0))[i];
+                        for (uint32_t r = 1; r < ranks; ++r) {
+                            int32_t v = reinterpret_cast<const int32_t*>(peer_ptr(r))[i];
+                            acc = op == 0 ? static_cast<int32_t>(static_cast<uint32_t>(acc) + static_cast<uint32_t>(v))
+                                          : (op == 1 ? (v > acc ? v : acc) : (v < acc ? v : acc));
+                        }
+                        dst[i] = acc;
+                    }
+                } else if (dtype == 4) {
+                    auto* dst = reinterpret_cast<uint32_t*>(dst_addr);
+                    for (uint64_t i = 0; i < count; ++i) {
+                        uint32_t acc = reinterpret_cast<const uint32_t*>(peer_ptr(0))[i];
+                        for (uint32_t r = 1; r < ranks; ++r) {
+                            uint32_t v = reinterpret_cast<const uint32_t*>(peer_ptr(r))[i];
+                            acc = op == 0 ? acc + v : (op == 1 ? (v > acc ? v : acc) : (v < acc ? v : acc));
+                        }
+                        dst[i] = acc;
+                    }
+                }
+            }
         }
     };
 }
