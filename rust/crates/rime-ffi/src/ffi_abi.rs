@@ -1290,9 +1290,30 @@ pub fn validate_ffi_buffer_contract_dims(
     while d < rank {
         let actual = actual_dims[d];
         if actual < 0 || (actual as u64) != expected_dims[d] {
+            proof! {
+                assert(0 <= d as int && (d as int) < expected_rank as int);
+                assert(!(actual_dims@[d as int] >= 0 && (actual_dims@[d as int] as u64) == expected_dims@[d as int]));
+            }
             return false;
         }
+        proof! {
+            assert forall|k: int| 0 <= k < (d as int) + 1
+                implies actual_dims@[k] >= 0 && (actual_dims@[k] as u64) == expected_dims@[k]
+            by {
+                if k == d as int {
+                    assert(actual_dims@[d as int] == actual);
+                }
+            };
+        }
         d += 1;
+    }
+    proof! {
+        assert(d == rank && rank == expected_rank as usize);
+        assert forall|k: int| 0 <= k < expected_rank as int
+            implies actual_dims@[k] >= 0 && (actual_dims@[k] as u64) == expected_dims@[k]
+        by {
+            assert(0 <= k && k < d as int);
+        };
     }
     true
 }
