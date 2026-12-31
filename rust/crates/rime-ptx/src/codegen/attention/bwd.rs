@@ -13701,13 +13701,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     body.extend([
         "L_H_CONSUMER:".into(),
         format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"),
-        format!("add.u32 {held_first}, %r_smem32, {held_off};"),
     ]);
-    if !(kv_split && raw_k_half == raw_v_half) {
-        body.push(format!("add.u32 {held_second}, %r_smem32, {};", held_off + held_a));
-    }
-    if kv_split {
-        body.push(format!("add.u32 %r_p_addr, %r_smem32, {p_off};"));
+    if !kv_split {
+        body.extend([
+            format!("add.u32 {held_first}, %r_smem32, {held_off};"),
+            format!("add.u32 {held_second}, %r_smem32, {};", held_off + held_a),
+        ]);
     }
     if dedicated_dq {
         body.push(format!("add.u32 %r_dq_buf, %r_smem32, {dq_buf_off};"));
@@ -13730,17 +13729,38 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         body.push("shr.u32 %r_wg_idx, %r_warp, 2;".into());
     }
     body.push("mad.lo.u32 %r_local_q, %r_wrow, 16, %r_group;".into());
-    let kv_base_reg = "%r_kv_base";
-    if kv_split {
-        body.extend([
-            "mad.lo.u32 %r_kv_base, %r_wcol, 64, %r_kv_base;".into(),
-            format!("mad.lo.u32 %r_k_addr, %r_wcol, {raw_k_half}, %r_k_addr;"),
-            format!("mad.lo.u32 %r_p_addr, %r_wcol, {p_half}, %r_p_addr;"),
-        ]);
-        if raw_k_half != raw_v_half {
-            body.push(format!("mad.lo.u32 %r_v_addr, %r_wcol, {raw_v_half}, %r_v_addr;"));
+    let kv_base_reg = if kv_split && spec.surface.orders_band_grads() {
+        // Ordered band-grad helpers (`bwd.rs:10653,18681`) read CTA-wide `%r_kv_base`.
+        body.push("mad.lo.u32 %r_wg_kv_base, %r_wcol, 64, %r_kv_base;".into());
+        "%r_wg_kv_base"
+    } else {
+        if kv_split {
+            body.push("mad.lo.u32 %r_kv_base, %r_wcol, 64, %r_kv_base;".into());
         }
-    }
+        "%r_kv_base"
+    };
+    let emit_kv_split_k_addr = |body: &mut Vec<String>| {
+        if kv_split {
+            body.extend([
+                format!("mad.lo.u32 %r_k_addr, %r_wcol, {raw_k_half}, %r_smem32;"),
+                format!("add.u32 %r_k_addr, %r_k_addr, {held_off};"),
+            ]);
+            if raw_k_half != raw_v_half {
+                body.extend([
+                    format!("mad.lo.u32 %r_v_addr, %r_wcol, {raw_v_half}, %r_smem32;"),
+                    format!("add.u32 %r_v_addr, %r_v_addr, {};", held_off + held_a),
+                ]);
+            }
+        }
+    };
+    let emit_kv_split_p_addr = |body: &mut Vec<String>| {
+        if kv_split {
+            body.extend([
+                format!("mad.lo.u32 %r_p_addr, %r_wcol, {p_half}, %r_smem32;"),
+                format!("add.u32 %r_p_addr, %r_p_addr, {p_off};"),
+            ]);
+        }
+    };
     let zero = |body: &mut Vec<String>, bank: &str, regs: u32| {
         body.extend((0..regs).map(|i| format!("mov.f32 {bank}{i}, 0f00000000;")));
     };
@@ -13903,6 +13923,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     let wgmma_p_base: (&str, u32) = if !kv_split { ("%r_smem32", p_off) } else { ("%r_p_addr", 0) };
     let wgmma_ds_base: (&str, u32) = if !kv_split { ("%r_smem32", ds_off) } else { ("%r_p_addr", ds_off - p_off) };
     let emit_issue_s_dp = |body: &mut Vec<String>, tag: &str, with_dp: bool| {
+        emit_kv_split_k_addr(body);
         cute::emit_wgmma_fence(body);
         emit_hopper_wgmma_ss_parts(
             body,
@@ -13956,32 +13977,31 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         let bank = dq_bank(bank_width);
         body.extend([
             format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
-            format!("add.u32 %r_dq_line1, %r_dq_line0, {};", 8 * span),
             "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
             format!("and.b32 %r_dq_y, %r_dq_y, {};", dq_swizzle.tma_xor_mask()),
             "shl.b32 %r_dq_at, %r_col_lane, 3;".into(),
             "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
             format!("add.u32 %r_dq_l0, %r_dq_line0, {dq_stage_base};"),
-            format!("add.u32 %r_dq_l1, %r_dq_line1, {dq_stage_base};"),
         ]);
         for g in 0..len / 8 {
             let at = 4 * (col0 + 8 * g);
             let (boxed, in_line) = (at / span * spec.block_q * span, at % span);
-            for (line, row) in [("%r_dq_l0", 0u32), ("%r_dq_l1", 2u32)] {
-                if in_line == 0 {
-                    body.push(format!("add.u32 %r_dq_at, %r_dq_y, {line};"));
-                } else {
-                    body.extend([
-                        format!("xor.b32 %r_dq_at, %r_dq_y, {in_line};"),
-                        format!("add.u32 %r_dq_at, %r_dq_at, {line};"),
-                    ]);
-                }
+            if in_line == 0 {
+                body.push("add.u32 %r_dq_at, %r_dq_y, %r_dq_l0;".into());
+            } else {
+                body.extend([
+                    format!("xor.b32 %r_dq_at, %r_dq_y, {in_line};"),
+                    "add.u32 %r_dq_at, %r_dq_at, %r_dq_l0;".into(),
+                ]);
+            }
+            for (row_off, row) in [(0u32, 0u32), (8 * span, 2u32)] {
+                let off = boxed + row_off;
                 let (even, odd) = (
                     format!("{bank}{}", 4 * (reg_g0 + g) + row),
                     format!("{bank}{}", 4 * (reg_g0 + g) + row + 1),
                 );
                 if accumulate {
-                    body.push(format!("ld.shared.v2.f32 {{%f_dq_add0, %f_dq_add1}}, [%r_dq_at + {boxed}];"));
+                    body.push(format!("ld.shared.v2.f32 {{%f_dq_add0, %f_dq_add1}}, [%r_dq_at + {off}];"));
                     if f16_ds {
                         body.extend([
                             format!("fma.rn.f32 %f_dq_add0, {even}, %f_ds_scale, %f_dq_add0;"),
@@ -13993,15 +14013,15 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                             format!("add.f32 %f_dq_add1, {odd}, %f_dq_add1;"),
                         ]);
                     }
-                    body.push(format!("st.shared.v2.f32 [%r_dq_at + {boxed}], {{%f_dq_add0, %f_dq_add1}};"));
+                    body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"));
                 } else if f16_ds {
                     body.extend([
                         format!("mul.f32 %f_dq_add0, {even}, %f_ds_scale;"),
                         format!("mul.f32 %f_dq_add1, {odd}, %f_ds_scale;"),
-                        format!("st.shared.v2.f32 [%r_dq_at + {boxed}], {{%f_dq_add0, %f_dq_add1}};"),
+                        format!("st.shared.v2.f32 [%r_dq_at + {off}], {{%f_dq_add0, %f_dq_add1}};"),
                     ]);
                 } else {
-                    body.push(format!("st.shared.v2.f32 [%r_dq_at + {boxed}], {{{even}, {odd}}};"));
+                    body.push(format!("st.shared.v2.f32 [%r_dq_at + {off}], {{{even}, {odd}}};"));
                 }
             }
         }
@@ -14232,6 +14252,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         // When `!reduces`, issue `dQ` FIRST so `wgmma.wait_group 2` lets `dQ` global adds overlap with `dV` + `dK`.
         // When `col_split && reduces`, defer chunked `dQ` until `dV`+`dK` finish so `%r_q_addr` can stage `dQ` at 0 extra regs.
         if keys_walk || (adds_dq && !(col_split && reduces)) {
+            emit_kv_split_k_addr(body);
             if use_rs_dq {
                 emit_hopper_wgmma_rs(
                     body,
@@ -14402,7 +14423,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             if !cache_key_ids {
                 surface::emit_key_ids_pointer(body, spec);
             }
-            if !kv_split && spec.makes_key_grads() {
+            if kv_split {
+                emit_kv_split_p_addr(body);
+            } else if spec.makes_key_grads() {
                 body.push(format!("add.u32 %r_p_addr, %r_smem32, {p_off};"));
             }
             emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids, !keys_walk);
@@ -14429,6 +14452,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 surface::emit_key_ids_pointer(body, spec);
             }
             if kv_split {
+                emit_kv_split_p_addr(body);
                 body.push(format!("add.u32 %r_ds_addr, %r_p_addr, {};", ds_off - p_off));
             } else {
                 body.extend([
@@ -14624,7 +14648,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 if kv_split {
                     if spec.surface.deterministic && surface::bias_sums_columns(spec) {
                         body.extend([
-                            format!("add.u32 %r_ds_addr, %r_p_addr, {};", ds_off - p_off),
+                            format!("mad.lo.u32 %r_ds_addr, %r_wcol, {p_half}, %r_smem32;"),
+                            format!("add.u32 %r_ds_addr, %r_ds_addr, {ds_off};"),
                             "and.b32 %r_wg_tid, %r_tid, 127;".into(),
                         ]);
                     }
@@ -14751,6 +14776,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                         "%r_bid_kv",
                         "%r_bid_bh",
                         "%r_kv_base",
+                        "%r_wg_kv_base",
                         "%r_wg_tid",
                         "%r_kv_hi",
                         "%r_k_hi",
@@ -14795,9 +14821,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                         "%r_p_off",
                         "%r_swz",
                         "%r_dq_line0",
-                        "%r_dq_line1",
                         "%r_dq_l0",
-                        "%r_dq_l1",
                         "%r_dq_y",
                         "%r_dq_at",
                         "%r_dq_buf",
