@@ -1743,16 +1743,16 @@ ptxas: &Path, version: Version) -> Report {
                     assert_eq!((emitted.smem_bytes, emitted.tmem_columns), (want_smem, want_tmem), "{lbl}");
                     check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
                 }
-                // Blackwell Dedicated Correction WG forward (`corr_wg`: 1-WG 384t, 2-WG 512t `3K+2V`, 2-CTA pair 384t),
+                // Blackwell forward of one softmax warpgroup (192t) and two (384t), alone and in pairs,
                 // 4-WG `Tcgen05KeysFirst` backward (`64x128` 512t `D=64/128`, `softcap`, `gqa_splits=4`), and
                 // 3-WG warp-specialized `pair_bwd` (`384t/CTA`, `D=256 st=1` & `D=128 st=2`).
                 for (tag, dir, (bq, bkv, hd, st), pair, softcap, gqa_splits, want_t) in [
-                    ("fwd_corr_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, 0u32, 384u32),
-                    ("fwd_corr_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 512),
-                    ("fwd_corr_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 512),
-                    ("fwd_corr_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 384),
-                    ("fwd_corr_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, 0, 512),
-                    ("fwd_corr_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, 0, 512),
+                    ("fwd_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, 0u32, 192u32),
+                    ("fwd_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 384),
+                    ("fwd_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 384),
+                    ("fwd_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 192),
+                    ("fwd_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, 0, 384),
+                    ("fwd_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, 0, 384),
                     ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
                     ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, 0, 512),
                     ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
