@@ -22134,6 +22134,41 @@ mod tests {
             }
         }
 
+        // 1b. Non-TMA GroupedGmm F32 output (`128 B` `smem_ep`, 4096 B/warp) + 1x BF16 2D side
+        //     (2048 B/warp used): verifies fixed `rows_per_warp * ep.row_bytes` warp stride keeps
+        //     peer warps race-free across side staging, output stores, and multi-chunk iterations.
+        let add_bf16_side_f32_out = {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let s = b.side(HookDtype::Bf16, HookIdx::ELEMENT).unwrap();
+            let y = b.binary(Binary::Add, x, s).unwrap();
+            b.output(y, HookDtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let gmm_f32_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                output_dtype: GemmOutputDType::F32,
+                ..mk_req(GemmKernelKind::GroupedGmm, 128, 128, 64, 2, (128, 128, 2))
+            },
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false, round_pre_act: false,
+        };
+        let gmm_f32_k = emit_grouped_gmm_ptx_called(
+            gmm_f32_spec,
+            b300_1,
+            GroupedCall {
+                hooks: Hooks { epilogue: Some(&add_bf16_side_f32_out), ..Hooks::default() },
+                ..GroupedCall::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            gmm_f32_k.ptx_text.contains("ld.shared.v4.b32 {%hkvp0,")
+                && gmm_f32_k.ptx_text.contains("mad.lo.u32 %r_sbase, %r_warp, 4096, %r_smem;"),
+            "GroupedGmm F32-out + BF16-side must keep 4096 B/warp stride matching 128 B smem_ep",
+        );
+
         // 2. Blackwell Dense TMA (`tma_ep`) with 5x BF16 2D `Index::ELEMENT` sides + 1x F32 row
         //    side + 1x F32 col side (`b_kn = true`, `20,480 B` multi-side SMEM staging exceeding
         //    16 KiB TMA pool without reducing stages/occupancy), plus 1-CTA `local_m=64` Layout B

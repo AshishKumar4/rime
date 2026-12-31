@@ -1756,7 +1756,10 @@ fn plan_blackwell_2d_side_staging(
             (true, used_per_warp)
         }
     } else {
-        (false, used_per_warp)
+        // Non-TMA `smem_ep`: keep the exact per-warp reservation `rows_per_warp * ep.row_bytes`
+        // (`warp_avail`) shared with `emit_blackwell_smem_coalesced_stores` so all 4 warps stay
+        // strictly disjoint across side staging, output stores, and multi-chunk iterations.
+        (false, warp_avail)
     };
     Some(Blackwell2DSidePlan { stage_cols, warp_stride, uses_full_tma_pool, sides })
 }
@@ -2477,7 +2480,9 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     };
     let swz = blackwell_epilogue_swizzle(sub_bytes);
     let rows_per_warp = if layout_b { 32 } else { local_m / 4 }; // 16 or 32
-    let warp_bytes = rows_per_warp * sub_bytes;
+    // Use the fixed per-warp `smem_ep` reservation (`rows_per_warp * ep.row_bytes`) so peer warps
+    // remain strictly disjoint even when `sub_bytes < ep.row_bytes` or side staging precedes stores.
+    let warp_bytes = rows_per_warp * ep.row_bytes;
     let warp_shift = warp_bytes.trailing_zeros();
     let sub_elems = sub_bytes / stage_elem_bytes;
     let n_subs = n / sub_elems;
