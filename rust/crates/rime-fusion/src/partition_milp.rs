@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use rime_algebra::milp::{MilpOptionValue, MilpOracle, MilpProblem, MilpProposal};
+use rime_facts::exact::ExactSum;
 
 use crate::ir::{Graph, NodeId, Replacement};
 
@@ -75,8 +76,49 @@ struct EffectiveVar {
     candidate_indices: Vec<usize>,
     /// Sorted, deduplicated union of all covered original nodes (`nodes ∪ dead_views`).
     covered_nodes: Vec<NodeId>,
-    /// Exact combined savings across `candidate_indices` (strictly finite and `> 0.0`).
+    /// Exact Kulisch sum of underlying candidate weights across `candidate_indices`.
+    exact_weight: ExactSum,
+    /// Single-rounded `f64` weight for the external MILP objective (`exact_weight.finish()`).
     saved_seconds: f64,
+}
+
+/// Active no-good cut `(remaining_vars, remaining_upper_bound)` inside the exact B&B solver.
+type ActiveCut = (Vec<usize>, usize);
+
+/// Connected subproblem `(active_vars, active_cuts)` produced by dynamic component splitting.
+type ActiveSubproblem = (Vec<usize>, Vec<ActiveCut>);
+
+#[inline]
+fn exact_gt(a: &ExactSum, b: &ExactSum) -> bool {
+    a.at_least(b) && !b.at_least(a)
+}
+
+#[inline]
+fn exact_cmp(a: &ExactSum, b: &ExactSum) -> std::cmp::Ordering {
+    if a.at_least(b) {
+        if b.at_least(a) {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Greater
+        }
+    } else {
+        std::cmp::Ordering::Less
+    }
+}
+
+fn exact_minus_var(a: &ExactSum, candidates: &[FusedRegionCandidate], var: &EffectiveVar) -> ExactSum {
+    if !a.at_least(&var.exact_weight) {
+        return ExactSum::new();
+    }
+    let mut rem = *a;
+    for &c_idx in &var.candidate_indices {
+        rem.add(-candidates[c_idx].saved_seconds);
+    }
+    if rem.is_negative() {
+        ExactSum::new()
+    } else {
+        rem
+    }
 }
 
 /// Builds deduplicated node coverage for a candidate, returning `None` if malformed.
@@ -342,10 +384,13 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         let Some(cover) = candidate_node_cover(graph, &candidates[idx]) else {
             continue;
         };
+        let mut exact_weight = ExactSum::new();
+        exact_weight.add(candidates[idx].saved_seconds);
         let ev = EffectiveVar {
             candidate_indices: vec![idx],
             covered_nodes: cover,
-            saved_seconds: candidates[idx].saved_seconds,
+            exact_weight,
+            saved_seconds: exact_weight.finish(),
         };
         // Prune non-convex single-region candidates locally in O(|interval|) so every variable
         // in the MILP is individually acyclic and every lazy cut has cardinality >= 2.
@@ -356,7 +401,7 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
 
     for (_, members) in grouped {
         let mut combined_nodes: BTreeSet<u32> = BTreeSet::new();
-        let mut total_saved = 0.0f64;
+        let mut total_exact = ExactSum::new();
         let mut member_vars: Vec<EffectiveVar> = Vec::with_capacity(members.len());
         let mut valid = true;
         for &idx in &members {
@@ -374,13 +419,17 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
             if !valid {
                 break;
             }
-            total_saved += candidates[idx].saved_seconds;
+            let mut m_exact = ExactSum::new();
+            m_exact.add(candidates[idx].saved_seconds);
+            total_exact.add(candidates[idx].saved_seconds);
             member_vars.push(EffectiveVar {
                 candidate_indices: vec![idx],
                 covered_nodes: cover,
-                saved_seconds: candidates[idx].saved_seconds,
+                exact_weight: m_exact,
+                saved_seconds: m_exact.finish(),
             });
         }
+        let total_saved = total_exact.finish();
         if !valid || !total_saved.is_finite() || total_saved <= 0.0 || member_vars.is_empty() {
             continue;
         }
@@ -400,6 +449,7 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         vars.push(EffectiveVar {
             candidate_indices: members,
             covered_nodes: combined_nodes.into_iter().map(NodeId).collect(),
+            exact_weight: total_exact,
             saved_seconds: total_saved,
         });
     }
@@ -428,9 +478,12 @@ fn check_selected_candidates_acyclic(
             for &nid in cand.nodes.iter().chain(&cand.dead_views) {
                 set.insert(nid.0);
             }
+            let mut m_exact = ExactSum::new();
+            m_exact.add(cand.saved_seconds);
             expanded.push(EffectiveVar {
                 candidate_indices: vec![c_idx],
                 covered_nodes: set.into_iter().map(NodeId).collect(),
+                exact_weight: m_exact,
                 saved_seconds: cand.saved_seconds,
             });
             member_to_var.push(v_idx);
@@ -541,9 +594,9 @@ fn verify_oracle_proposal(
 /// Splits `active` vertices into connected components over `conflict_adj` and `cuts`.
 fn split_active_components(
     active: &[usize],
-    cuts: &[(Vec<usize>, usize)],
+    cuts: &[ActiveCut],
     conflict_adj: &[BTreeSet<usize>],
-) -> Vec<(Vec<usize>, Vec<(Vec<usize>, usize)>)> {
+) -> Vec<ActiveSubproblem> {
     if active.len() <= 1 {
         return vec![(active.to_vec(), cuts.to_vec())];
     }
@@ -594,7 +647,7 @@ fn split_active_components(
             comp_of.insert(v, ci);
         }
     }
-    let mut comp_cuts: Vec<Vec<(Vec<usize>, usize)>> = vec![Vec::new(); comps.len()];
+    let mut comp_cuts: Vec<Vec<ActiveCut>> = vec![Vec::new(); comps.len()];
     for cut in cuts {
         if let Some(&v0) = cut.0.first()
             && let Some(&ci) = comp_of.get(&v0)
@@ -605,28 +658,32 @@ fn split_active_components(
     comps.into_iter().zip(comp_cuts).collect()
 }
 
-/// Computes a greedy feasible incumbent `(val, sel)` and a sound disjoint clique-cover upper bound
-/// `(safe_ub, exact_clique_match)` on `(active, cuts)`. When `exact_clique_match` is true, every
-/// clique's maximum-weight vertex is selected by `sel`, proving `sel` globally optimal without
-/// floating-point tolerance assumptions.
+struct GreedyBound {
+    val: ExactSum,
+    sel: Vec<usize>,
+    ub: ExactSum,
+    exact_match: bool,
+}
+
+/// Computes a greedy feasible incumbent and an exact Kulisch-summed disjoint clique-cover upper
+/// bound on `(active, cuts)`. When `exact_match` is true (`val >= ub` in exact arithmetic), `sel`
+/// is mathematically certified globally optimal with zero floating-point rounding uncertainty.
 fn greedy_and_clique_bound(
     active: &[usize],
-    cuts: &[(Vec<usize>, usize)],
+    cuts: &[ActiveCut],
     vars: &[EffectiveVar],
     conflict_adj: &[BTreeSet<usize>],
-) -> ((f64, Vec<usize>), f64, bool) {
+) -> GreedyBound {
     let mut ordered: Vec<usize> = active.to_vec();
     ordered.sort_by(|&a, &b| {
-        vars[b]
-            .saved_seconds
-            .total_cmp(&vars[a].saved_seconds)
-            .then_with(|| a.cmp(&b))
+        exact_cmp(&vars[b].exact_weight, &vars[a].exact_weight).then_with(|| a.cmp(&b))
     });
 
-    // Disjoint clique cover (greedy first-fit in descending weight order): each clique's first
-    // element is its exact maximum weight, and at most one vertex from each clique can be chosen.
+    // Disjoint clique cover (greedy first-fit in exact descending weight order): each clique's
+    // first element is its exact maximum weight, and at most one vertex from each clique can be
+    // chosen, so the Kulisch sum of clique maxima is an exact admissible upper bound.
     let mut cliques: Vec<Vec<usize>> = Vec::new();
-    let mut raw_ub = 0.0f64;
+    let mut ub = ExactSum::new();
     for &v in &ordered {
         if let Some(clq) = cliques
             .iter_mut()
@@ -634,18 +691,15 @@ fn greedy_and_clique_bound(
         {
             clq.push(v);
         } else {
-            raw_ub += vars[v].saved_seconds;
+            ub.merge(&vars[v].exact_weight);
             cliques.push(vec![v]);
         }
     }
-    // Conservative upward rounding slack ensures IEEE-754 summation order never over-prunes a
-    // strictly better solution.
-    let safe_ub = raw_ub * (1.0 + ((cliques.len() + 2) as f64) * 4.0 * f64::EPSILON);
 
-    // Greedy feasible incumbent in descending weight order respecting both conflicts and cuts.
+    // Greedy feasible incumbent in exact descending weight order respecting conflicts and cuts.
     let mut sel: Vec<usize> = Vec::new();
     let mut sel_set: BTreeSet<usize> = BTreeSet::new();
-    let mut sel_val = 0.0f64;
+    let mut val = ExactSum::new();
     let mut cut_counts = vec![0usize; cuts.len()];
     for &v in &ordered {
         if sel_set.iter().any(|&u| conflict_adj[u].contains(&v)) {
@@ -654,13 +708,13 @@ fn greedy_and_clique_bound(
         let cuts_ok = cuts
             .iter()
             .enumerate()
-            .all(|(ci, (cv, lim))| !cv.contains(&v) || cut_counts[ci] + 1 <= *lim);
+            .all(|(ci, (cv, lim))| !cv.contains(&v) || cut_counts[ci] < *lim);
         if !cuts_ok {
             continue;
         }
         sel.push(v);
         sel_set.insert(v);
-        sel_val += vars[v].saved_seconds;
+        val.merge(&vars[v].exact_weight);
         for (ci, (cv, _)) in cuts.iter().enumerate() {
             if cv.contains(&v) {
                 cut_counts[ci] += 1;
@@ -668,25 +722,24 @@ fn greedy_and_clique_bound(
         }
     }
 
-    // Structural optimality certificate: if `sel` picks one maximum-weight element from EVERY
-    // clique, no feasible subset can achieve a higher weight (even by 1 ULP).
-    let exact_clique_match = cliques.iter().all(|c| {
-        let max_w = vars[c[0]].saved_seconds;
-        c.iter()
-            .any(|&v| sel_set.contains(&v) && vars[v].saved_seconds.to_bits() == max_w.to_bits())
-    });
-    ((sel_val, sel), safe_ub, exact_clique_match)
+    let exact_match = val.at_least(&ub);
+    GreedyBound {
+        val,
+        sel,
+        ub,
+        exact_match,
+    }
 }
 
-/// Propagates fixing `forced_excluded` (and optional `included` vertex) through `active` and
-/// `cuts`, recursively applying unit propagation whenever any cut reaches `limit == 0`.
+/// Propagates fixing `excluded_seed` (and optional `included` vertex) through `active` and `cuts`,
+/// applying unit propagation whenever any cut reaches `limit == 0`.
 fn propagate_assignment(
     active: &[usize],
-    cuts: &[(Vec<usize>, usize)],
+    cuts: &[ActiveCut],
     included: Option<usize>,
     excluded_seed: &[usize],
     conflict_adj: &[BTreeSet<usize>],
-) -> (Vec<usize>, Vec<(Vec<usize>, usize)>) {
+) -> ActiveSubproblem {
     let mut removed: BTreeSet<usize> = excluded_seed.iter().copied().collect();
     if let Some(v) = included {
         removed.insert(v);
@@ -694,7 +747,7 @@ fn propagate_assignment(
             removed.insert(nb);
         }
     }
-    let mut cur_cuts: Vec<(Vec<usize>, usize)> = Vec::with_capacity(cuts.len());
+    let mut cur_cuts: Vec<ActiveCut> = Vec::with_capacity(cuts.len());
     let mut newly_excluded: Vec<usize> = Vec::new();
 
     for (cv, lim) in cuts {
@@ -704,13 +757,11 @@ fn propagate_assignment(
         for &u in cv {
             if Some(u) == included {
                 if new_lim == 0 {
-                    // Caller never includes a vertex that violates a 0-limit cut.
                     satisfied = true;
                     break;
                 }
                 new_lim -= 1;
             } else if removed.contains(&u) {
-                // Excluding any variable in `sum x <= |C| - 1` satisfies the cut permanently.
                 satisfied = true;
                 break;
             } else {
@@ -727,7 +778,6 @@ fn propagate_assignment(
         }
     }
 
-    // Iterate unit propagation to fixed point when `new_lim == 0` forces more exclusions.
     while !newly_excluded.is_empty() {
         let mut progressed = false;
         for u in std::mem::take(&mut newly_excluded) {
@@ -760,14 +810,14 @@ fn propagate_assignment(
     (next_active, cur_cuts)
 }
 
-/// Independently certifies optimality of a verified primal binary solution `chosen` using
-/// Weak Duality complementary slackness on untrusted LP row duals (`solve_lp`):
-/// for every `lambda_r = (-row_dual[r]).max(0.0) >= 0`:
-/// 1. Every row `r` with `lambda_r > 0` MUST be tight in exact integer arithmetic (`sum x == b_r`).
-/// 2. Every chosen `v` must satisfy `sum_{r containing v} lambda_r <= w_v` (conservative upward
-///    rounding) and every unchosen `v` must satisfy `sum_{r containing v} lambda_r >= w_v`
-///    (conservative downward rounding), proving `sum w_v x'_v <= sum w_v x_v` for every feasible
-///    `x' in {0, 1}^n` with zero trust in solver-reported objectives or dual bounds.
+/// Independently certifies optimality of a verified primal binary solution `chosen` using exact
+/// Kulisch Weak-Duality complementary slackness on untrusted LP row duals (`solve_lp`):
+/// 1. Every row `r` with `lambda_r = (-row_dual[r]).max(0.0) > 0` MUST be tight in exact integer
+///    arithmetic (`sum_{v in r} x_v == b_r`).
+/// 2. In exact Kulisch arithmetic over underlying candidate weights (`ExactSum`), every chosen `v`
+///    satisfies `sum_{r containing v} lambda_r <= w_v` and every unchosen `v` satisfies
+///    `sum_{r containing v} lambda_r >= w_v`, proving `sum w_v x'_v <= sum w_v x_v` for every
+///    feasible `x' in {0, 1}^n` with zero floating-point rounding uncertainty.
 fn certify_lp_complementary_slackness(
     vars: &[EffectiveVar],
     node_conflicts: &[Vec<usize>],
@@ -783,8 +833,7 @@ fn certify_lp_complementary_slackness(
     for &v in chosen {
         is_chosen[v] = true;
     }
-    let mut dual_sum = vec![0.0f64; vars.len()];
-    let mut dual_terms = vec![0usize; vars.len()];
+    let mut dual_sum = vec![ExactSum::new(); vars.len()];
     for (r_idx, &raw_y) in row_duals.iter().enumerate() {
         if !raw_y.is_finite() {
             return false;
@@ -804,17 +853,15 @@ fn certify_lp_complementary_slackness(
             return false;
         }
         for &v in row_vars {
-            dual_sum[v] += lambda;
-            dual_terms[v] += 1;
+            dual_sum[v].add(lambda);
         }
     }
     for (v, ev) in vars.iter().enumerate() {
-        let slack = ((dual_terms[v] + 2) as f64) * 4.0 * f64::EPSILON;
         if is_chosen[v] {
-            if dual_sum[v] * (1.0 + slack) > ev.saved_seconds {
+            if !ev.exact_weight.at_least(&dual_sum[v]) {
                 return false;
             }
-        } else if dual_sum[v] * (1.0 - slack) < ev.saved_seconds {
+        } else if !dual_sum[v].at_least(&ev.exact_weight) {
             return false;
         }
     }
@@ -822,17 +869,18 @@ fn certify_lp_complementary_slackness(
 }
 
 /// Exact iterative Weighted Set Packing + arbitrary no-good cut solver with dynamic connected-
-/// component decomposition, disjoint clique-cover upper bounds, and unit propagation (zero
-/// recursion, zero node cap, zero epsilon improvement dropping).
+/// component decomposition, Kulisch `ExactSum` disjoint clique-cover bounds, and unit propagation
+/// (zero recursion, zero node cap, zero rounding or epsilon loss across underlying candidate weights).
 fn solve_exact_bnb(
+    candidates: &[FusedRegionCandidate],
     vars: &[EffectiveVar],
     node_conflicts: &[Vec<usize>],
     cuts: &[Vec<usize>],
-    seed: Option<(f64, Vec<usize>)>,
-) -> (f64, Vec<usize>) {
+    seed: Option<(ExactSum, Vec<usize>)>,
+) -> (ExactSum, Vec<usize>) {
     let n = vars.len();
     if n == 0 {
-        return (0.0, Vec::new());
+        return (ExactSum::new(), Vec::new());
     }
 
     let mut conflict_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
@@ -846,9 +894,8 @@ fn solve_exact_bnb(
         }
     }
 
-    // Seed initial active vertices, propagating any 1-element forbidden cuts upfront.
     let mut initial_forbidden: Vec<usize> = Vec::new();
-    let mut initial_cuts: Vec<(Vec<usize>, usize)> = Vec::new();
+    let mut initial_cuts: Vec<ActiveCut> = Vec::new();
     for cut in cuts {
         if cut.len() == 1 {
             initial_forbidden.push(cut[0]);
@@ -863,42 +910,41 @@ fn solve_exact_bnb(
     enum Frame {
         Solve {
             active: Vec<usize>,
-            cuts: Vec<(Vec<usize>, usize)>,
-            lb: f64,
+            cuts: Vec<ActiveCut>,
+            lb: ExactSum,
         },
         SumComponents {
             count: usize,
         },
         AddPivotThenExclude {
             pivot: usize,
-            pivot_w: f64,
-            seed_val: f64,
+            seed_val: ExactSum,
             seed_sel: Vec<usize>,
             active_exc: Vec<usize>,
-            cuts_exc: Vec<(Vec<usize>, usize)>,
-            min_lb: f64,
+            cuts_exc: Vec<ActiveCut>,
+            min_lb: ExactSum,
         },
         MaxTwo,
     }
 
-    let root_lb = seed.as_ref().map_or(0.0, |(v, _)| *v);
+    let root_lb = seed.as_ref().map_or_else(ExactSum::new, |(v, _)| *v);
     let mut frames: Vec<Frame> = vec![Frame::Solve {
         active: root_active,
         cuts: root_cuts,
         lb: root_lb,
     }];
-    let mut results: Vec<(f64, Vec<usize>)> = Vec::new();
+    let mut results: Vec<(ExactSum, Vec<usize>)> = Vec::new();
 
     while let Some(frame) = frames.pop() {
         match frame {
             Frame::Solve { active, cuts, lb } => {
                 if active.is_empty() {
-                    results.push((0.0, Vec::new()));
+                    results.push((ExactSum::new(), Vec::new()));
                     continue;
                 }
                 if active.len() == 1 {
                     let v = active[0];
-                    results.push((vars[v].saved_seconds, vec![v]));
+                    results.push((vars[v].exact_weight, vec![v]));
                     continue;
                 }
                 let comps = split_active_components(&active, &cuts, &conflict_adj);
@@ -908,26 +954,23 @@ fn solve_exact_bnb(
                         frames.push(Frame::Solve {
                             active: ca,
                             cuts: cc,
-                            lb: 0.0,
+                            lb: ExactSum::new(),
                         });
                     }
                     continue;
                 }
 
-                let ((inc_val, inc_sel), safe_ub, exact_match) =
-                    greedy_and_clique_bound(&active, &cuts, vars, &conflict_adj);
-                if exact_match {
-                    results.push((inc_val, inc_sel));
+                let gb = greedy_and_clique_bound(&active, &cuts, vars, &conflict_adj);
+                if gb.exact_match {
+                    results.push((gb.val, gb.sel));
                     continue;
                 }
-                if safe_ub < lb {
-                    results.push((0.0, Vec::new()));
+                if !gb.ub.at_least(&lb) {
+                    results.push((ExactSum::new(), Vec::new()));
                     continue;
                 }
-                let eff_lb = lb.max(inc_val);
+                let eff_lb = if gb.val.at_least(&lb) { gb.val } else { lb };
 
-                // Pick highest-degree pivot in the active conflict+cut graph (ties: higher weight,
-                // smaller index) so articulation / hub candidates split the graph immediately.
                 let active_set: BTreeSet<usize> = active.iter().copied().collect();
                 let pivot = *active
                     .iter()
@@ -942,21 +985,20 @@ fn solve_exact_bnb(
                         };
                         deg(a)
                             .cmp(&deg(b))
-                            .then_with(|| vars[a].saved_seconds.total_cmp(&vars[b].saved_seconds))
+                            .then_with(|| exact_cmp(&vars[a].exact_weight, &vars[b].exact_weight))
                             .then_with(|| b.cmp(&a))
                     })
                     .unwrap();
-                let pivot_w = vars[pivot].saved_seconds;
                 let (active_inc, cuts_inc) =
                     propagate_assignment(&active, &cuts, Some(pivot), &[], &conflict_adj);
                 let (active_exc, cuts_exc) =
                     propagate_assignment(&active, &cuts, None, &[pivot], &conflict_adj);
 
+                let inc_lb = exact_minus_var(&eff_lb, candidates, &vars[pivot]);
                 frames.push(Frame::AddPivotThenExclude {
                     pivot,
-                    pivot_w,
-                    seed_val: inc_val,
-                    seed_sel: inc_sel,
+                    seed_val: gb.val,
+                    seed_sel: gb.sel,
                     active_exc,
                     cuts_exc,
                     min_lb: eff_lb,
@@ -964,38 +1006,41 @@ fn solve_exact_bnb(
                 frames.push(Frame::Solve {
                     active: active_inc,
                     cuts: cuts_inc,
-                    lb: (eff_lb - pivot_w).max(0.0),
+                    lb: inc_lb,
                 });
             }
             Frame::SumComponents { count } => {
-                let mut total_val = 0.0f64;
+                let mut total_val = ExactSum::new();
                 let mut total_sel = Vec::new();
                 for _ in 0..count {
                     let (v, s) = results.pop().unwrap();
-                    total_val += v;
+                    total_val.merge(&v);
                     total_sel.extend(s);
                 }
                 results.push((total_val, total_sel));
             }
             Frame::AddPivotThenExclude {
                 pivot,
-                pivot_w,
                 seed_val,
                 seed_sel,
                 active_exc,
                 cuts_exc,
                 min_lb,
             } => {
-                let (sub_val, mut sub_sel) = results.pop().unwrap();
-                let inc_total = sub_val + pivot_w;
+                let (mut inc_total, mut sub_sel) = results.pop().unwrap();
+                inc_total.merge(&vars[pivot].exact_weight);
                 sub_sel.push(pivot);
-                let (best_so_far_val, best_so_far_sel) = if seed_val > inc_total {
+                let (best_val, best_sel) = if exact_gt(&seed_val, &inc_total) {
                     (seed_val, seed_sel)
                 } else {
                     (inc_total, sub_sel)
                 };
-                results.push((best_so_far_val, best_so_far_sel));
-                let lb_exc = min_lb.max(best_so_far_val);
+                let lb_exc = if best_val.at_least(&min_lb) {
+                    best_val
+                } else {
+                    min_lb
+                };
+                results.push((best_val, best_sel));
                 frames.push(Frame::MaxTwo);
                 frames.push(Frame::Solve {
                     active: active_exc,
@@ -1006,7 +1051,7 @@ fn solve_exact_bnb(
             Frame::MaxTwo => {
                 let (val_exc, sel_exc) = results.pop().unwrap();
                 let (val_inc, sel_inc) = results.pop().unwrap();
-                if val_exc > val_inc {
+                if exact_gt(&val_exc, &val_inc) {
                     results.push((val_exc, sel_exc));
                 } else {
                     results.push((val_inc, sel_inc));
@@ -1015,9 +1060,9 @@ fn solve_exact_bnb(
         }
     }
 
-    let (mut best_val, mut best) = results.pop().unwrap_or((0.0, Vec::new()));
+    let (mut best_val, mut best) = results.pop().unwrap_or_else(|| (ExactSum::new(), Vec::new()));
     if let Some((sv, ssel)) = seed
-        && sv >= best_val
+        && exact_gt(&sv, &best_val)
     {
         best_val = sv;
         best = ssel;
@@ -1124,7 +1169,10 @@ pub fn select_unified_fusion_regions_with_cuts(
                 .and_then(|prop| verify_oracle_proposal(&prop, vars.len(), &node_conflicts, &cuts))
             {
                 Some(verified) => {
-                    let primal_val: f64 = verified.iter().map(|&v| vars[v].saved_seconds).sum();
+                    let mut primal_exact = ExactSum::new();
+                    for &v in &verified {
+                        primal_exact.merge(&vars[v].exact_weight);
+                    }
                     let lp_certified = milp
                         .solve_lp(&problem, solver_options)
                         .ok()
@@ -1142,12 +1190,13 @@ pub fn select_unified_fusion_regions_with_cuts(
                         verified
                     } else {
                         let (exact_val, exact_sel) = solve_exact_bnb(
+                            candidates,
                             &vars,
                             &node_conflicts,
                             &cuts,
-                            Some((primal_val, verified.clone())),
+                            Some((primal_exact, verified.clone())),
                         );
-                        if exact_val > primal_val {
+                        if exact_gt(&exact_val, &primal_exact) {
                             used_fallback_exact = true;
                             exact_sel
                         } else {
@@ -1157,27 +1206,27 @@ pub fn select_unified_fusion_regions_with_cuts(
                 }
                 None => {
                     used_fallback_exact = true;
-                    solve_exact_bnb(&vars, &node_conflicts, &cuts, None).1
+                    solve_exact_bnb(candidates, &vars, &node_conflicts, &cuts, None).1
                 }
             }
         } else {
-            solve_exact_bnb(&vars, &node_conflicts, &cuts, None).1
+            solve_exact_bnb(candidates, &vars, &node_conflicts, &cuts, None).1
         };
 
         match check_selected_candidates_acyclic(&ge, candidates, &vars, &chosen_vars) {
             Ok(()) => {
                 let mut selected: Vec<usize> = Vec::new();
-                let mut total_saved = 0.0f64;
+                let mut total_exact = ExactSum::new();
                 for v_idx in chosen_vars {
                     for &c_idx in &vars[v_idx].candidate_indices {
                         selected.push(c_idx);
-                        total_saved += candidates[c_idx].saved_seconds;
+                        total_exact.add(candidates[c_idx].saved_seconds);
                     }
                 }
                 selected.sort_unstable();
                 return PartitionReport {
                     selected,
-                    total_saved_seconds: total_saved,
+                    total_saved_seconds: total_exact.finish(),
                     oracle_rounds,
                     cycle_cuts_added,
                     used_fallback_exact,
@@ -1532,6 +1581,87 @@ mod tests {
         assert!(rep_bnb.selected.contains(&4), "must pick 1.0 + 2e-15 over 1.0 without epsilon drop");
         assert_eq!(rep_bnb.selected.len(), 42);
         assert!((rep_bnb.total_saved_seconds - 52.0).abs() < 1e-12);
+        assert!(rep_highs.selected.contains(&1) && rep_highs.selected.contains(&2));
+        assert!(rep_highs.selected.contains(&4), "HiGHS + exact verifier must select #4 (1.0 + 2e-15)");
+        assert!(!rep_highs.selected.contains(&3));
         assert!((rep_highs.total_saved_seconds - 52.0).abs() < 1e-12);
+
+        // Lying near-tie oracle: returns the feasible 52.0 selection with #3 (1.0) instead of #4
+        // (1.0 + 2e-15), whose difference is below half an ULP at sum 52.0. Exact Shewchuk
+        // expansion comparison must reject the suboptimal near-tie and recover #4!
+        struct NearTieLyingOracle;
+        impl MilpOracle for NearTieLyingOracle {
+            fn identity(&self, _: &[(String, MilpOptionValue)]) -> Result<MilpSolverIdentity, MilpError> {
+                Ok(MilpSolverIdentity {
+                    solver_name: "neartie",
+                    major: 0,
+                    minor: 0,
+                    patch: 0,
+                    options: vec![],
+                    defaults: vec![],
+                    feasible_slack: 0.0,
+                    checker_version: 1,
+                })
+            }
+            fn solve(&self, p: &MilpProblem, _: &[(String, MilpOptionValue)]) -> Result<MilpProposal, MilpError> {
+                let mut cols = vec![0.0; p.width];
+                cols[1] = 1.0;
+                cols[2] = 1.0;
+                // Pick #3 (1.0) instead of #4 (1.0 + 2e-15), plus one from each remaining 39 pairs.
+                for k in 0..40usize {
+                    cols[3 + 2 * k] = 1.0;
+                }
+                Ok(MilpProposal {
+                    objective: -52.0,
+                    col_values: cols,
+                    dual_bound: Some(-52.0),
+                })
+            }
+        }
+        let rep_nt = select_unified_fusion_regions(&g, &cands, Some(&NearTieLyingOracle), &[]);
+        assert!(
+            rep_nt.used_fallback_exact,
+            "near-tie lying oracle picking #3 over #4 must be rejected by exact sum comparison"
+        );
+        assert!(rep_nt.selected.contains(&4) && !rep_nt.selected.contains(&3));
+
+        // Standalone B&B rounding witness: `{1, 2}` weight 10.0 vs `{1}` weight 6.0 + `{2}`
+        // weight 4.000000000000001 (sum rounds to 10.0 in f64, yet strictly > 10.0 in ExactSum).
+        let g2 = make_chain_graph(2);
+        let round_cands = vec![
+            FusedRegionCandidate {
+                id: 0,
+                kind: RegionKind::Template { composite_name: "rime.gemm".into() },
+                nodes: vec![NodeId(1), NodeId(2)],
+                dead_views: vec![],
+                saved_seconds: 10.0,
+                atomic_group: None,
+                replacement: None,
+            },
+            FusedRegionCandidate {
+                id: 1,
+                kind: RegionKind::TileLoop,
+                nodes: vec![NodeId(1)],
+                dead_views: vec![],
+                saved_seconds: 6.0,
+                atomic_group: None,
+                replacement: None,
+            },
+            FusedRegionCandidate {
+                id: 2,
+                kind: RegionKind::TileLoop,
+                nodes: vec![NodeId(2)],
+                dead_views: vec![],
+                saved_seconds: 4.000_000_000_000_001,
+                atomic_group: None,
+                replacement: None,
+            },
+        ];
+        let rep_round = select_unified_fusion_regions(&g2, &round_cands, None, &[]);
+        assert_eq!(
+            rep_round.selected,
+            vec![1, 2],
+            "ExactSum must pick 6.0 + 4.000000000000001 > 10.0 over 10.0"
+        );
     }
 }
