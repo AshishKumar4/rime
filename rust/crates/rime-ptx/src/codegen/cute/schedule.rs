@@ -936,27 +936,45 @@ fn emit_store_quad_f32(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_cp_async_loop(
     body: &mut Vec<String>,
     step_threads: u32,
     l_cp: &str,
     l_cpe: &str,
+    role: u32,
+    dst_view: BufferId,
+    loop_depth: usize,
     ring_slot: Option<(u32, u32, u32)>,
     dirty: &mut BTreeSet<(u32, u32, u32)>,
-    target: TargetSm,
-) -> Result<(), ScheduleLowerError> {
+    pending_unringed: &mut BTreeMap<u32, Vec<(BufferId, usize)>>,
+) {
     body.push(format!("add.u32 %r_i, %r_i, {step_threads};"));
     body.push(format!("bra {l_cp};"));
     body.push(format!("{l_cpe}:"));
     if let Some(rs) = ring_slot {
         dirty.insert(rs);
     } else {
-        emit_cp_async_commit(body);
-        emit_cp_async_wait(body, 0);
-        if supports_mbarrier_parity(target) {
-            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
-                .map_err(ScheduleLowerError::UnsupportedFeature)?;
-        }
+        pending_unringed.entry(role).or_default().push((dst_view, loop_depth));
+    }
+}
+
+fn flush_unringed_cp_async(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    guarded: bool,
+    target: TargetSm,
+    tag: &str,
+) -> Result<(), ScheduleLowerError> {
+    emit_role_guard_enter(body, role_ctx, guarded, tag);
+    emit_cp_async_commit(body);
+    emit_cp_async_wait(body, 0);
+    if supports_mbarrier_parity(target) {
+        emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+    }
+    if guarded {
+        body.push(format!("{tag}:"));
     }
     Ok(())
 }
@@ -2112,6 +2130,7 @@ pub fn lower_tiled_schedule(
     let mut hazards = RoleSmemHazards::default();
     let mut dirty_cp_async_slots: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
     let mut unawaited_cp_commits: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut pending_unringed_cp: BTreeMap<u32, Vec<(BufferId, usize)>> = BTreeMap::new();
     let mut pending_tcgen_wait: Option<PendingTcgen> = None;
     let mut pending_wgmma_wait: Option<PendingWgmma> = None;
 
@@ -2140,6 +2159,7 @@ pub fn lower_tiled_schedule(
             active_loop_trips.clear();
             dirty_cp_async_slots.clear();
             unawaited_cp_commits.clear();
+            pending_unringed_cp.clear();
             pending_tcgen_wait = None;
             pending_wgmma_wait = None;
         }
@@ -2171,6 +2191,58 @@ pub fn lower_tiled_schedule(
             {
                 pending_wgmma_wait = None;
                 product::emit_wgmma_wait_flush(&mut body, 0)?;
+            }
+            // Coalesce consecutive independent unringed `Gmem -> Smem` `cp.async` ops into one
+            // overlapped batch, flushing only before a consumer/overwrite, sync boundary, ring op
+            // sharing the lane FIFO, or end of the loop that issued the copy.
+            if !pending_unringed_cp.is_empty() {
+                let att = prog.op_attachments.get(&op_idx);
+                let cur_depth = active_loops.len();
+                let sync_boundary = matches!(
+                    op,
+                    ScheduleOp::BarrierInit { .. }
+                        | ScheduleOp::BarrierArrive { .. }
+                        | ScheduleOp::BarrierWait { .. }
+                        | ScheduleOp::RematBarrier { .. }
+                        | ScheduleOp::TmemAlloc { .. }
+                        | ScheduleOp::TmemDealloc { .. }
+                        | ScheduleOp::ClusterPeerRelease { .. }
+                        | ScheduleOp::LoopStart { trip_count_hint: 0, .. }
+                );
+                let same_role_ring = matches!(
+                    op,
+                    ScheduleOp::RingAcquire { .. }
+                        | ScheduleOp::RingRelease { .. }
+                        | ScheduleOp::AsyncCopy { ring: Some(_), .. }
+                );
+                let is_loop_end = matches!(op, ScheduleOp::LoopEnd { .. });
+                let roles_to_flush: Vec<u32> = pending_unringed_cp
+                    .iter()
+                    .filter(|&(&cp_role, entries)| {
+                        sync_boundary
+                            || (same_role_ring && cp_role == role)
+                            || (is_loop_end && entries.iter().any(|&(_, d)| d >= cur_depth))
+                            || entries.iter().any(|&(vid, _)| {
+                                product::op_touches_view(op, vid) != (false, false)
+                                    || att.is_some_and(|a| product::attachment_touches(a, vid) != (false, false))
+                            })
+                    })
+                    .map(|(&cp_role, _)| cp_role)
+                    .collect();
+                for cp_role in roles_to_flush {
+                    if let Some(entries) = pending_unringed_cp.remove(&cp_role) {
+                        let cp_ctx = role_of(cp_role);
+                        let cp_g = !in_disjoint_role && cp_ctx.is_partial();
+                        flush_unringed_cp_async(
+                            &mut body,
+                            cp_ctx,
+                            cp_g,
+                            target,
+                            &format!("L_UCP_{op_idx}_{cp_role}"),
+                        )?;
+                        hazards.writes.entry(cp_role).or_default().extend(entries.into_iter().map(|(v, _)| v));
+                    }
+                }
             }
         match op {
             ScheduleOp::BarrierInit { barrier, .. } => {
@@ -2571,6 +2643,7 @@ pub fn lower_tiled_schedule(
                     })?;
                     Ok((s_off, base + rslot * bps + d_base, d_rel))
                 };
+                let mut deferred_cp = false;
                 if !matches!(src_st, ViewStorage::Tmem)
                     && !matches!(dst_st, ViewStorage::Tmem)
                     && (src_mapped || dst_mapped || drain_mode == DrainMode::ReduceAdd)
@@ -2627,9 +2700,10 @@ pub fn lower_tiled_schedule(
                             "%r_saddr", "%rd_a", pred.then_some("%r_tmp"),
                         );
                         finish_cp_async_loop(
-                            &mut body, span.threads, &l_cp, &l_cpe, ring.map(|r| (role, r, *slot)),
-                            &mut dirty_cp_async_slots, target,
-                        )?;
+                            &mut body, span.threads, &l_cp, &l_cpe, role, *dst, active_loops.len(),
+                            ring.map(|r| (role, r, *slot)), &mut dirty_cp_async_slots, &mut pending_unringed_cp,
+                        );
+                        deferred_cp = ring.is_none();
                     } else if drain_mode == DrainMode::ReduceAdd {
                         if !copy_bytes.is_multiple_of(4) || !src_byte_off.is_multiple_of(src_eb) {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -2782,9 +2856,10 @@ pub fn lower_tiled_schedule(
                                 None,
                             );
                             finish_cp_async_loop(
-                                &mut body, span.threads, &l_cp, &l_cpe, ring.map(|r| (role, r, *slot)),
-                                &mut dirty_cp_async_slots, target,
-                            )?;
+                                &mut body, span.threads, &l_cp, &l_cpe, role, *dst, active_loops.len(),
+                                ring.map(|r| (role, r, *slot)), &mut dirty_cp_async_slots, &mut pending_unringed_cp,
+                            );
+                            deferred_cp = ring.is_none();
                         } else {
                             body.push(format!("{l_cp}:"));
                             body.push(format!("setp.ge.u32 %p_done, %r_i, {copy_bytes};"));
@@ -3035,7 +3110,11 @@ pub fn lower_tiled_schedule(
                     }
                 }
                 }
-                hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                if deferred_cp {
+                    hazards.writes.entry(role).or_default().extend(smem_writes.iter().copied());
+                } else {
+                    hazards.record(&mut body, &view_storage, role, &smem_reads, &smem_writes);
+                }
                 if guarded {
                     body.push(format!("{skip}:"));
                 }
@@ -3454,7 +3533,8 @@ pub fn lower_tiled_schedule(
                 } else if matches!(acc_st, ViewStorage::Tmem) {
                     if !supports_tmem_ops(target)
                         || guarded
-                        || total_threads != 128
+                        || span.threads != 128
+                        || !span.start.is_multiple_of(128)
                         || *m != 128
                         || acc_v.dtype != ScalarDType::F32
                     {
@@ -5050,6 +5130,17 @@ pub fn lower_tiled_schedule(
         }
         if pending_wgmma_wait.take().is_some() {
             product::emit_wgmma_wait_flush(&mut body, 0)?;
+        }
+        for (cp_role, _) in std::mem::take(&mut pending_unringed_cp) {
+            let cp_ctx = role_of(cp_role);
+            let cp_g = !in_disjoint_role && cp_ctx.is_partial();
+            flush_unringed_cp_async(
+                &mut body,
+                cp_ctx,
+                cp_g,
+                target,
+                &format!("L_SEGUCP_{seg_idx}_{cp_role}"),
+            )?;
         }
         for (cp_role, q) in std::mem::take(&mut unawaited_cp_commits) {
             if !q.is_empty() {
@@ -9381,7 +9472,8 @@ mod tests {
             .expect("build_tiled_pipelined_gemm_program valid");
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
             assert_eq!(lowered.abi.tma_expectations.len(), 2);
-            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
+            let audited = audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
+            assert!(audited.defects.is_empty(), "{target} WS TMA GEMM overlap defects: {:?}", audited.defects);
             let stmts = lowered.kernel.body.stmts().unwrap();
             assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: false, count: 40 }, .. })));
             assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: true, count: 256 }, .. })));
@@ -9446,7 +9538,8 @@ mod tests {
                 op_attachments: BTreeMap::from([(1, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain })]),
             };
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
-            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let audited = audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            assert!(audited.defects.is_empty(), "TMA {drain:?} overlap defects: {:?}", audited.defects);
             let stmts = lowered.kernel.body.stmts().unwrap();
             if drain == DrainMode::ReduceAdd {
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::TmaReduceAdd { .. }, .. })));
@@ -9523,7 +9616,8 @@ mod tests {
                 let caps = rime_schedule::ir::TargetCapabilities::from_target_spec(&spec);
                 let prog = build_tiled_fused_program("fused_g1_g2", &gemm2_dag, &caps).unwrap();
                 let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
-                audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
+                let audited = audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
+                assert!(audited.defects.is_empty(), "{target} fused_g1_g2 overlap defects: {:?}", audited.defects);
                 let run = crate::codegen::machine::launch::try_run_ptx_stmts(
                     lowered.kernel.body.stmts().unwrap(), Some("smem_sched"),
                     prog.schedule.grid, [1; 3], prog.schedule.block[0],
@@ -9568,7 +9662,8 @@ mod tests {
             );
             let rms_prog = build_tiled_fused_program("fused_rms_gemm", &rms_dag, &caps_h).unwrap();
             let rms_low = NvidiaPtxLowerer.lower_tiled(&rms_prog, &TargetSm::Sm90a).unwrap();
-            audit_protocol(&rms_low.kernel, &rms_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+            let rms_audited = audit_protocol(&rms_low.kernel, &rms_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+            assert!(rms_audited.defects.is_empty(), "fused_rms_gemm overlap defects: {:?}", rms_audited.defects);
             let x_rms = vec![2.0f32; 64 * 32];
             let rms_run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 rms_low.kernel.body.stmts().unwrap(), Some("smem_sched"),
@@ -9650,7 +9745,8 @@ mod tests {
                 let ag_prog = build_tiled_fused_program("fused_gqa_attn_gemm", &attn_dag, &caps_h).unwrap();
                 let ag_low = NvidiaPtxLowerer.lower_tiled(&ag_prog, &TargetSm::Sm90a).unwrap();
                 assert_eq!(ag_low.abi.zeroed_ret_indices, vec![0]);
-                audit_protocol(&ag_low.kernel, &ag_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+                let ag_audited = audit_protocol(&ag_low.kernel, &ag_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+                assert!(ag_audited.defects.is_empty(), "bshd={bshd} fused_gqa_attn_gemm overlap defects: {:?}", ag_audited.defects);
                 let q_in: Vec<f32> = (0..b * hq * sq * d).map(|i| ((i % 7) as f32 - 3.0) * 0.125).collect();
                 let k_in: Vec<f32> = (0..b * hkv * skv * d).map(|i| ((i % 5) as f32 - 2.0) * 0.125).collect();
                 let v_in: Vec<f32> = (0..b * hkv * skv * d).map(|i| ((i % 9) as f32 - 4.0) * 0.125).collect();
@@ -9785,7 +9881,8 @@ mod tests {
                 let rg_prog = build_tiled_fused_program("fused_chunk_o_gemm", &rec_dag, &caps_h).unwrap();
                 let rg_low = NvidiaPtxLowerer.lower_tiled(&rg_prog, &TargetSm::Sm90a).unwrap();
                 assert_eq!(rg_low.abi.zeroed_ret_indices, vec![0]);
-                audit_protocol(&rg_low.kernel, &rg_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+                let rg_audited = audit_protocol(&rg_low.kernel, &rg_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+                assert!(rg_audited.defects.is_empty(), "fused_chunk_o_gemm overlap defects: {:?}", rg_audited.defects);
                 let qr: Vec<f32> = (0..b * t * hk * dk).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
                 let kr: Vec<f32> = (0..b * t * hk * dk).map(|i| ((i % 7) as f32 - 3.0) * 0.125).collect();
                 let vr: Vec<f32> = (0..b * t * hv * dv).map(|i| ((i % 3) as f32 - 1.0) * 0.5).collect();
