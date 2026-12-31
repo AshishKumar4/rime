@@ -11967,9 +11967,9 @@ mod tests {
         // Hopper `two_walk_wide` holds K+V in SMEM across both walks and repeats Q+dO ring loads plus LSE/D/tail stats:
         // 528 causal tiles × 32 heads × 64 rows × ((256 + 256) BF16 × 2 B + 3 FP32 × 4 B) = 1,120,272,384 B (zero extra held KV).
         assert_eq!(w_both.l2_bytes - w_bare.l2_bytes, 1_107_296_256.0 + 12_976_128.0);
-        // `bare_surf` uses global longest-first causal remap (`18.0` barriers/wave across 8 waves), whereas
-        // `both_surf` (`has_spans`) disables causal remap and runs two sequential walks (`2 * 32.0 = 64.0`).
-        assert_eq!((w_bare.chains[0].barriers, w_both.chains[0].barriers), (18.0, 64.0));
+        // `bare_surf` uses L2-bounded `[11, 11, 10]` causal head-band remap (`194 / 8 = 24.25` barriers/wave
+        // across 8 waves on 132 SMs), whereas `both_surf` (`has_spans`) disables causal remap (`2 * 32.0 = 64.0`).
+        assert_eq!((w_bare.chains[0].barriers, w_both.chains[0].barriers), (24.25, 64.0));
         let target_sm90 = priced_target(&sm90).unwrap();
         let a_bare = launch_seconds(&w_bare, g_bare.0, &target_sm90, g_bare.1, f64::from(g_bare.2) / 32.0, None);
         let a_both = launch_seconds(&w_both, g_both.0, &target_sm90, g_both.1, f64::from(g_both.2) / 32.0, None);
@@ -14259,10 +14259,16 @@ mod tests {
             ).unwrap();
             let t_two = quote(&req_dq, &plan_dq) + quote(&req_dkv, &plan_dkv);
             if hd == 256 {
+                // At D=256, 2-pass (`BackwardDq` + 2-CTA `Tcgen05PairedKeys64` `64x128 st=2`) and 1-pass
+                // `pair_bwd` (`128x128 st=1`) both crush 1-CTA split 1-pass, with overlapped 2-pass leading.
+                assert_eq!(
+                    (plan_dkv.block_q, plan_dkv.block_kv, plan_dkv.uses_cta_group_2, plan_dkv.stages),
+                    (64, 128, true, 2),
+                );
                 assert!(
-                    t_pair < t_one && t_pair < t_two,
-                    "sm103a D=256 pair ({:.1} us) must beat 1-CTA split 1-pass ({:.1} us) and 2-pass ({:.1} us)",
-                    t_pair * 1e6, t_one * 1e6, t_two * 1e6,
+                    t_two < t_pair && t_pair < t_one,
+                    "sm103a D=256 expected 2-pass pk64 ({:.1} us) < pair st=1 ({:.1} us) < 1-CTA split ({:.1} us)",
+                    t_two * 1e6, t_pair * 1e6, t_one * 1e6,
                 );
             } else {
                 // At D=128, 1-CTA `Tcgen05KeysFirst` (`64x128 st=3`, `1x` Q/dO L2, zero `P` SMEM, TMA bulk `dQ`)
