@@ -11663,7 +11663,7 @@ mod tests {
         let (min_cta128, live128) =
             crate::codegen::rows::scan::topk_radix_launch_config(plan128, sm103);
         assert_eq!((min_cta128, live128, r128), (8, 64, 64));
-        assert_eq!(rows_resident(&sm103, t128, s128, r128).unwrap(), min_cta128);
+        assert_eq!(rows_resident(&sm103, t128, s128, r128).unwrap(), i64::from(min_cta128));
         let mk_gdot = |routes: u32, tpb: u32| {
             RowPriceSpec::GatherRow(GatherRowSpec {
                 target_sm: TargetSm::Sm103a,
