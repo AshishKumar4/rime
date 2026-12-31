@@ -2490,12 +2490,20 @@ pub fn lower_tiled_schedule(
                     }
                     let mut w_ids = vec![*dst];
                     match red_kind {
-                        ReduceKind::SoftmaxBwdGrad { d_view, p_view, .. } => {
+                        ReduceKind::SoftmaxBwdGrad {
+                            d_view,
+                            p_view,
+                            d_out_view,
+                            ..
+                        } => {
                             r_ids.push(d_view);
                             if let Some(vv) = vis_view {
                                 r_ids.push(vv);
                             }
                             w_ids.push(p_view);
+                            if let Some(dov) = d_out_view {
+                                w_ids.push(dov);
+                            }
                         }
                         ReduceKind::SoftmaxBwdAccumD { .. } => {
                             if let Some(vv) = vis_view {
@@ -2528,7 +2536,12 @@ pub fn lower_tiled_schedule(
                     // `%p_first` holds `lse[row].is_finite()` (false for ±inf / NaN -> zero P & dS).
                     body.push("abs.f32 %f_alpha, %f_l;".into());
                     body.push("setp.lt.f32 %p_first, %f_alpha, 0f7F800000;".into());
-                    if let ReduceKind::SoftmaxBwdGrad { d_view, .. } = red_kind {
+                    if let ReduceKind::SoftmaxBwdGrad {
+                        d_view,
+                        d_out_view,
+                        ..
+                    } = red_kind
+                    {
                         let dv = view_by_id[&d_view];
                         let dst_s = view_storage[&d_view];
                         let d_ring = consumer_ring_view_off.get(&d_view).map(|&(_, _, off)| off);
@@ -2548,6 +2561,9 @@ pub fn lower_tiled_schedule(
                             emit_load_elem_f32(
                                 &mut body, vg, vp, if vg { "%rd_a" } else { "%r_saddr" }, vv.dtype, "%f_vis",
                             )?;
+                        }
+                        if d_out_view.is_some() {
+                            body.push("mov.f32 %f_acc, 0f00000000;".into());
                         }
                     } else {
                         body.push("mov.f32 %f_acc, 0f00000000;".into());
@@ -2607,7 +2623,12 @@ pub fn lower_tiled_schedule(
                         &mut body, dp_v, dp_st, dp_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                     )?;
                     emit_load_elem_f32(&mut body, dpg, dpp, if dpg { "%rd_a" } else { "%r_saddr" }, dp_v.dtype, "%f_b")?;
-                    if let ReduceKind::SoftmaxBwdGrad { p_view, .. } = red_kind {
+                    if let ReduceKind::SoftmaxBwdGrad {
+                        p_view,
+                        d_out_view,
+                        ..
+                    } = red_kind
+                    {
                         if vis_view.is_some() {
                             // Exact singleton row handling (`vis_acc <= 1.0`): forces `P = 1.0`
                             // on the sole visible key and `dS = 0.0` bit-exact even when forward
@@ -2615,6 +2636,9 @@ pub fn lower_tiled_schedule(
                             body.push("setp.le.f32 %p_tchk, %f_vis, 0f3F800000;".into());
                             body.push("and.pred %p_tchk, %p_tchk, %p_vld;".into());
                             body.push("@%p_tchk mov.f32 %f_a, 0f3F800000;".into());
+                        }
+                        if d_out_view.is_some() {
+                            body.push("@%p_vld fma.rn.f32 %f_acc, %f_a, %f_b, %f_acc;".into());
                         }
                         let pv = view_by_id[&p_view];
                         let pst = view_storage[&p_view];
@@ -2657,6 +2681,27 @@ pub fn lower_tiled_schedule(
                             emit_store_elem_f32(&mut body, vg, vp, DrainMode::Store, if vg { "%rd_a" } else { "%r_saddr" }, vv.dtype, "%f_vis")?;
                             consumer_ring_view_off.remove(&vv_id);
                         }
+                    }
+                    if let ReduceKind::SoftmaxBwdGrad {
+                        d_out_view: Some(dov_id),
+                        ..
+                    } = red_kind
+                    {
+                        let dov = view_by_id[&dov_id];
+                        let dost = view_storage[&dov_id];
+                        let (dog, dop) = emit_view_elem_addr(
+                            &mut body, dov, dost, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_store_elem_f32(
+                            &mut body,
+                            dog,
+                            dop,
+                            DrainMode::Store,
+                            if dog { "%rd_a" } else { "%r_saddr" },
+                            dov.dtype,
+                            "%f_acc",
+                        )?;
+                        consumer_ring_view_off.remove(&dov_id);
                     }
                     body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
                     body.push(format!("bra {l_o};"));
@@ -5018,12 +5063,13 @@ mod tests {
             assert!(got_dv[i].is_finite() && (f64::from(got_dv[i]) - dv_ref[i]).abs() < 1e-4, "dV[{i}] got={} want={}", got_dv[i], dv_ref[i]);
         }
 
-        // Nontrivial rounding singleton witness (`Q=1, K=9, V=dO=scale=1`, single visible key where
-        // `round32(9 * LOG2_E_64) != round32(9 * LOG2_E_32)`): explicit `vis_view` singleton guard
-        // guarantees `dQ == 0.0` BIT-EXACT and `dV == dO` BIT-EXACT despite f64->f32 LSE rounding!
+        // Nontrivial rounding multi-tile singleton witness (`Q=1, K=[2,4,6,9], V=[3,5,7,1],
+        // dO=scale=1`, sole visible key in tile 1 where `round32(9 * LOG2_E_64) != round32(9 * LOG2_E_32)`):
+        // explicit `vis_view` + Pass-2 `d_out_view` guarantees bit-exact `dQ == 0.0`, `dK == 0.0`,
+        // `dV == [0,0,0,1]`, AND exported `D == 1.0` despite f64->f32 LSE rounding!
         let sgl_prog = rime_schedule::tile_graph::build_tiled_flash_attention_bwd_program(
             "sched_tiled_fa_bwd_nontrivial_singleton",
-            (1, 2, 1),
+            (1, 4, 1),
             (1, 2),
             ScalarDType::F32,
             MemorySpace::Smem,
@@ -5060,21 +5106,22 @@ mod tests {
             ],
             vec![
                 to_f32_bytes(&[1.0]),
-                to_f32_bytes(&[9.0, 2.0]),
-                to_f32_bytes(&[1.0, 3.0]),
+                to_f32_bytes(&[2.0, 4.0, 6.0, 9.0]),
+                to_f32_bytes(&[3.0, 5.0, 7.0, 1.0]),
                 to_f32_bytes(&[1.0]),
                 to_f32_bytes(&[lse_9_f64]),
-                to_f32_bytes(&[1.0, 0.0]),
+                to_f32_bytes(&[0.0, 0.0, 0.0, 1.0]),
                 vec![0u8; 4],
-                vec![0u8; 8],
-                vec![0u8; 8],
+                vec![0u8; 16],
+                vec![0u8; 16],
                 vec![0u8; 4],
             ],
         )
         .expect("run nontrivial rounding singleton");
         assert_eq!(read_f32s(&out_sgl.buffers[6]), [0.0], "dQ must be bit-exact 0.0 on singleton");
-        assert_eq!(read_f32s(&out_sgl.buffers[7]), [0.0, 0.0], "dK must be bit-exact 0.0 on singleton");
-        assert_eq!(read_f32s(&out_sgl.buffers[8]), [1.0, 0.0], "dV must be bit-exact dO on singleton");
+        assert_eq!(read_f32s(&out_sgl.buffers[7]), [0.0, 0.0, 0.0, 0.0], "dK must be bit-exact 0.0 on singleton");
+        assert_eq!(read_f32s(&out_sgl.buffers[8]), [0.0, 0.0, 0.0, 1.0], "dV must be bit-exact dO on singleton");
+        assert_eq!(read_f32s(&out_sgl.buffers[9]), [1.0], "exported D must be bit-exact 1.0 on singleton");
 
         // Direct GMEM tail-mapped `mask_view` on an `lse = -inf` row must NOT clobber `%p_vld`
         // when `emit_view_elem_addr` resets `%p_inb` for the in-range mask element.
@@ -5089,6 +5136,7 @@ mod tests {
                 mask_view: Some(4),
                 bias_view: None,
                 vis_view: None,
+                d_out_view: None,
                 scale_bits: 1.0f32.to_bits(),
                 kv_bounds_from: None,
             }),
@@ -5153,8 +5201,8 @@ mod tests {
                 to_f32_bytes(&[f32::NEG_INFINITY]),
                 to_f32_bytes(&[0.0]),
                 to_f32_bytes(&[1.0, 1.0, 1.0]),
-                vec![0u8; 12],
-                vec![0u8; 12],
+                to_f32_bytes(&[f32::NAN; 3]),
+                to_f32_bytes(&[f32::NAN; 3]),
             ],
         )
         .expect("run direct GMEM tail mask on lse=-inf");

@@ -169,6 +169,7 @@ pub enum ReduceKind {
         mask_view: Option<BufferId>,
         bias_view: Option<BufferId>,
         vis_view: Option<BufferId>,
+        d_out_view: Option<BufferId>,
         scale_bits: u32,
         kv_bounds_from: Option<(BufferId, usize)>,
     },
@@ -561,10 +562,13 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                     };
                     check_shape(dp_view, &[m, n], "dp_view")?;
                     check_shape(lse_view, &[m], "lse_view")?;
-                    if let ReduceKind::SoftmaxBwdGrad { d_view, p_view, .. } = *kind {
+                    if let ReduceKind::SoftmaxBwdGrad { d_view, p_view, d_out_view, .. } = *kind {
                         check_shape(d_view, &[m], "d_view")?;
                         check_shape(p_view, &[m, n], "p_view")?;
                         check_shape(dst, &[m, n], "dst")?;
+                        if let Some(dov) = d_out_view {
+                            check_shape(dov, &[m], "d_out_view")?;
+                        }
                     } else {
                         check_shape(dst, &[m], "dst")?;
                     }
@@ -748,8 +752,15 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                     })) => {
                         non_reduce_add_outputs.insert(*vv);
                     }
-                    Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad { p_view, .. })) => {
+                    Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad {
+                        p_view,
+                        d_out_view,
+                        ..
+                    })) => {
                         non_reduce_add_outputs.insert(*p_view);
+                        if let Some(dov) = d_out_view {
+                            non_reduce_add_outputs.insert(*dov);
+                        }
                     }
                     Some(TileOpAttachment::Reduce(ReduceKind::RmsNorm {
                         inv_view: Some(iv),
@@ -905,10 +916,14 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                         mask_view,
                         bias_view,
                         vis_view,
+                        d_out_view,
                         kv_bounds_from,
                         ..
                     })) => {
                         refs.push(*p_view);
+                        if let Some(dov) = d_out_view {
+                            refs.push(*dov);
+                        }
                         for r in [dp_view, lse_view, d_view]
                             .into_iter()
                             .chain(mask_view.as_ref())
@@ -1447,6 +1462,8 @@ pub fn build_tiled_flash_attention_bwd_program(
     let d_tile_s = push_view(ScalarDType::F32, vec![tq64], &["q"], stage_space, false);
     let d_acc_s = push_view(ScalarDType::F32, vec![tq64], &["q"], stage_space, false);
     let d_out_s = push_view(ScalarDType::F32, vec![tq64], &["q"], stage_space, false);
+    let d_final_acc_s = push_view(ScalarDType::F32, vec![tq64], &["q"], stage_space, false);
+    let d_final_out_s = push_view(ScalarDType::F32, vec![tq64], &["q"], stage_space, false);
     let vis_tile_s = push_view(ScalarDType::F32, vec![tq64], &["q"], stage_space, false);
     let vis_acc_s = push_view(ScalarDType::F32, vec![tq64], &["q"], stage_space, false);
     let vis_out_s = push_view(ScalarDType::F32, vec![tq64], &["q"], stage_space, false);
@@ -1494,6 +1511,7 @@ pub fn build_tiled_flash_attention_bwd_program(
     let mut op_attachments: BTreeMap<usize, TileOpAttachment> = BTreeMap::new();
 
     ops.push(ScheduleOp::GenericStore { dst: d_acc_s, space: stage_space, role: 0 });
+    ops.push(ScheduleOp::GenericStore { dst: d_final_acc_s, space: stage_space, role: 0 });
     ops.push(ScheduleOp::GenericStore { dst: vis_acc_s, space: stage_space, role: 0 });
     ops.push(ScheduleOp::GenericStore { dst: dq_acc_s, space: stage_space, role: 0 });
     if stage_space == MemorySpace::Smem {
@@ -1541,9 +1559,8 @@ pub fn build_tiled_flash_attention_bwd_program(
     ops.push(ScheduleOp::ScanStep { state: d_acc_s, input: d_tile_s, output: d_out_s, role: 0 });
     ops.push(ScheduleOp::ScanStep { state: vis_acc_s, input: vis_tile_s, output: vis_out_s, role: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 0 });
-    ops.push(ScheduleOp::AsyncCopy { src: d_acc_s, dst: d_g, ring: None, slot: 0, bytes: lse_bytes, role: 0, multicast_mask: 0 });
 
-    // Pass 2: emit exact `P`, `dS = P * (dP - D) * scale`, `dQ`, `dK`, and `dV`.
+    // Pass 2: emit exact singleton-adjusted `P`, consistent `D`, `dS = P * (dP - D) * scale`, `dQ`, `dK`, and `dV`.
     emit_kv_stage_and_scores(&mut ops, &mut op_attachments);
     let grad_idx = ops.len();
     ops.push(ScheduleOp::Reduce { src: s_s, dst: ds_s, axis: 1, role: 0 });
@@ -1557,10 +1574,12 @@ pub fn build_tiled_flash_attention_bwd_program(
             mask_view: mask_s,
             bias_view: bias_s,
             vis_view: Some(vis_acc_s),
+            d_out_view: Some(d_tile_s),
             scale_bits,
             kv_bounds_from: Some((k_g, 0)),
         }),
     );
+    ops.push(ScheduleOp::ScanStep { state: d_final_acc_s, input: d_tile_s, output: d_final_out_s, role: 0 });
     ops.push(ScheduleOp::Product { lhs: ds_s, rhs: k_s, acc: dq_tile_s, m: tile_q, n: d32, k: tile_kv, cta_group: 1, role: 0 });
     ops.push(ScheduleOp::ScanStep { state: dq_acc_s, input: dq_tile_s, output: dq_out_s, role: 0 });
     let dk_mm = ops.len();
@@ -1577,6 +1596,7 @@ pub fn build_tiled_flash_attention_bwd_program(
     op_attachments.insert(dv_dr, TileOpAttachment::Drain(DrainMode::ReduceAdd));
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: dq_acc_s, dst: dq_g, ring: None, slot: 0, bytes: dq_f32_bytes, role: 0, multicast_mask: 0 });
+    ops.push(ScheduleOp::AsyncCopy { src: d_final_acc_s, dst: d_g, ring: None, slot: 0, bytes: lse_bytes, role: 0, multicast_mask: 0 });
 
     let schedule = KernelSchedule {
         name: name.into(),

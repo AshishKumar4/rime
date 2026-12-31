@@ -730,6 +730,12 @@ fn emit_tpu_store_f32_vec(
     Ok(())
 }
 
+struct TpuSoftmaxBwdGradViews<'a> {
+    d: (&'a TensorView, &'a (String, String)),
+    p: (&'a TensorView, &'a (String, String)),
+    d_out: Option<(&'a TensorView, &'a (String, String))>,
+}
+
 /// Emits exact FP32 FlashAttention backward score kernel (`SoftmaxBwdAccumD` Pass 1 or
 /// `SoftmaxBwdGrad` Pass 2) in OpenXLA Mosaic TPU MLIR: computes `D = sum_k P * dP` directly in
 /// FP32 (never `rowsum(bf16(o) * do)`) and guards non-finite LSE / masked entries so padded and
@@ -746,7 +752,7 @@ fn emit_tpu_softmax_bwd(
     mask_v: Option<(&TensorView, &(String, String))>,
     bias_v: Option<(&TensorView, &(String, String))>,
     vis_v: Option<(&TensorView, &(String, String))>,
-    grad_views: Option<(&TensorView, &(String, String), &TensorView, &(String, String))>,
+    grad_views: Option<TpuSoftmaxBwdGradViews<'_>>,
     src_loc: &(String, String),
     dst_loc: &(String, String),
     dp_loc: &(String, String),
@@ -819,7 +825,9 @@ fn emit_tpu_softmax_bwd(
     // Mask dP under `valid` before multiplying/subtracting so masked NaN/Inf dP cannot poison D or dS.
     let _ = writeln!(out, "{indent}{safe_dp} = arith.select {valid}, {dp_f32}, {z2d} : {mask_vty}, {s_vty}");
 
-    if let Some((d_v, d_loc, p_v, p_loc)) = grad_views {
+    if let Some(grad) = grad_views {
+        let (d_v, d_loc) = grad.d;
+        let (p_v, p_loc) = grad.p;
         let mut singleton_2d: Option<String> = None;
         if let Some((vv, vloc)) = vis_v {
             let vis_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, vv, vloc, "sb_vis")?;
@@ -839,6 +847,15 @@ fn emit_tpu_softmax_bwd(
             singleton_2d = Some(is_sgl);
         }
         emit_tpu_store_f32_vec(out, indent, next_ssa, p_v, p_loc, p_f32.clone(), "sb_pcvt")?;
+        if let Some((dov, doloc)) = grad.d_out {
+            let pdp = next_ssa("sb_gpdp");
+            let z1d = next_ssa("sb_gz1d");
+            let d_out = next_ssa("sb_gdout");
+            let _ = writeln!(out, "{indent}{pdp} = arith.mulf {p_f32}, {safe_dp} : {s_vty}");
+            let _ = writeln!(out, "{indent}{z1d} = arith.constant dense<0.0> : {m_vty}");
+            let _ = writeln!(out, "{indent}{d_out} = vector.multi_reduction <add>, {pdp}, {z1d} [1] : {s_vty} to {m_vty}");
+            emit_tpu_store_f32_vec(out, indent, next_ssa, dov, doloc, d_out, "sb_docvt")?;
+        }
         let d_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, d_v, d_loc, "sb_d")?;
         let d1 = next_ssa("sb_d1");
         let d2d = next_ssa("sb_d2d");
@@ -1657,20 +1674,33 @@ pub fn lower_tiled_tpu_schedule(
                     let bias_arg = bias_view.zip(bias_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     let vis_arg = vis_view.zip(vis_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
                     let d_loc_opt = match red_kind {
-                        ReduceKind::SoftmaxBwdGrad { d_view, p_view, .. } => {
+                        ReduceKind::SoftmaxBwdGrad {
+                            d_view,
+                            p_view,
+                            d_out_view,
+                            ..
+                        } => {
                             require_row_major_layout(view_by_id[&d_view], "SoftmaxBwd d_view")?;
                             require_row_major_layout(view_by_id[&p_view], "SoftmaxBwd p_view")?;
+                            if let Some(dov_id) = d_out_view {
+                                require_row_major_layout(view_by_id[&dov_id], "SoftmaxBwd d_out_view")?;
+                            }
                             Some((
                                 d_view,
                                 resolve_view_ssa(&consumer_ring_slice, &view_ssa, d_view),
                                 p_view,
                                 view_ssa[&p_view].clone(),
+                                d_out_view.map(|id| (id, view_ssa[&id].clone())),
                             ))
                         }
                         _ => None,
                     };
-                    let grad_arg = d_loc_opt.as_ref().map(|(dv_id, dloc, pv_id, ploc)| {
-                        (view_by_id[dv_id], dloc, view_by_id[pv_id], ploc)
+                    let grad_arg = d_loc_opt.as_ref().map(|(dv_id, dloc, pv_id, ploc, dov_opt)| {
+                        TpuSoftmaxBwdGradViews {
+                            d: (view_by_id[dv_id], dloc),
+                            p: (view_by_id[pv_id], ploc),
+                            d_out: dov_opt.as_ref().map(|(id, loc)| (view_by_id[id], loc)),
+                        }
                     });
                     emit_tpu_softmax_bwd(
                         &mut out,
@@ -1694,8 +1724,16 @@ pub fn lower_tiled_tpu_schedule(
                     if let ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } = red_kind {
                         consumer_ring_slice.remove(&vv);
                     }
-                    if let ReduceKind::SoftmaxBwdGrad { p_view, .. } = red_kind {
+                    if let ReduceKind::SoftmaxBwdGrad {
+                        p_view,
+                        d_out_view,
+                        ..
+                    } = red_kind
+                    {
                         consumer_ring_slice.remove(&p_view);
+                        if let Some(dov) = d_out_view {
+                            consumer_ring_slice.remove(&dov);
+                        }
                     }
                     continue;
                 }

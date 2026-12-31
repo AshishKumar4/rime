@@ -257,6 +257,7 @@ pub fn verify_tiled_tpu_program(
                             mask_view,
                             bias_view,
                             vis_view,
+                            d_out_view,
                             ..
                         },
                     )) => {
@@ -272,6 +273,9 @@ pub fn verify_tiled_tpu_program(
                         }
                         if let Some(vv) = vis_view {
                             require_vmem(*vv)?;
+                        }
+                        if let Some(dov) = d_out_view {
+                            require_vmem(*dov)?;
                         }
                     }
                     Some(TileOpAttachment::Reduce(

@@ -1367,6 +1367,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         mask_view,
                         bias_view,
                         vis_view,
+                        d_out_view,
                         ..
                     }) => {
                         let pv = find_view(p_view)?;
@@ -1377,6 +1378,24 @@ pub fn validate_schedule_op_contracts_with_attachments(
                                 output: p_view,
                                 input: *dst,
                             });
+                        }
+                        if let Some(dov_id) = d_out_view {
+                            let dov = find_view(dov_id)?;
+                            check_writable(dov, "SoftmaxBwdGrad d_out_view")?;
+                            if canonical_root(dov_id) == canonical_root(*dst) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "SoftmaxBwdGrad",
+                                    output: dov_id,
+                                    input: *dst,
+                                });
+                            }
+                            if canonical_root(dov_id) == canonical_root(p_view) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "SoftmaxBwdGrad",
+                                    output: dov_id,
+                                    input: p_view,
+                                });
+                            }
                         }
                         for r_id in [*src, dp_view, lse_view, d_view]
                             .into_iter()
@@ -1395,6 +1414,15 @@ pub fn validate_schedule_op_contracts_with_attachments(
                                 return Err(ScheduleContractError::AliasConflict {
                                     op: "SoftmaxBwdGrad",
                                     output: p_view,
+                                    input: r_id,
+                                });
+                            }
+                            if let Some(dov_id) = d_out_view
+                                && canonical_root(dov_id) == canonical_root(r_id)
+                            {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "SoftmaxBwdGrad",
+                                    output: dov_id,
                                     input: r_id,
                                 });
                             }
@@ -1500,11 +1528,21 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         consumer_active.remove(&vv_id);
                         initialized.insert(vv_id);
                     }
-                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad { p_view, .. }) => {
+                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad {
+                        p_view,
+                        d_out_view,
+                        ..
+                    }) => {
                         let pv = find_view(p_view)?;
                         hb.check_write(pv, role, epoch, None)?;
                         consumer_active.remove(&p_view);
                         initialized.insert(p_view);
+                        if let Some(dov_id) = d_out_view {
+                            let dov = find_view(dov_id)?;
+                            hb.check_write(dov, role, epoch, None)?;
+                            consumer_active.remove(&dov_id);
+                            initialized.insert(dov_id);
+                        }
                     }
                     Some(crate::tile_graph::ReduceKind::RmsNorm {
                         inv_view: Some(i_id),
