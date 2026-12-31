@@ -2646,19 +2646,21 @@ mod tests {
         let mut ok_arg_types = [XLA_FFI_ARG_BUFFER];
         let mut ok_ret_types = [XLA_FFI_RET_BUFFER];
         let mut bad_ret_types = [0i32];
+        let arg_ptrs_ptr = arg_ptrs.as_mut_ptr();
+        let ret_ptrs_ptr = ret_ptrs.as_mut_ptr();
         let mk_args = |types: *mut i32, size: i64| XLA_FFI_Args {
             struct_size: std::mem::size_of::<XLA_FFI_Args>(),
             extension_start: ptr::null_mut(),
             size,
             types,
-            args: arg_ptrs.as_mut_ptr(),
+            args: arg_ptrs_ptr,
         };
         let mk_rets = |types: *mut i32, size: i64| XLA_FFI_Rets {
             struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
             extension_start: ptr::null_mut(),
             size,
             types,
-            rets: ret_ptrs.as_mut_ptr(),
+            rets: ret_ptrs_ptr,
         };
 
         // Valid buffer tags accepted.
