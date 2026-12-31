@@ -1476,9 +1476,9 @@ mod tests {
         smg.outputs = vec![sm_c[0], sm_red[0]];
         assert_plans_and_compiles(&smg, "rime.mhc_stream_mix");
 
-        // 2d-ii. Row 21526: rime.sinkhorn fwd + trailing [H, H] swapaxes -> transpose_output=true,
-        //        rime.sinkhorn bwd + upstream swapaxes -> transpose_output=true, and
-        //        rime.mhc_stream_mix bwd + upstream comb swapaxes + sibling dcomb & dpost ->
+        // 2d-ii. Sinkhorn fwd + trailing [H, H] swapaxes -> transpose_output=true,
+        //        Sinkhorn bwd + upstream swapaxes -> transpose_output=true, and
+        //        mhc_stream_mix bwd + upstream comb swapaxes + sibling dcomb & dpost ->
         //        single launch (transpose_mix=true, emit_param_grads=true).
         let mut skg = Graph::default();
         let (_, sk_in) = skg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [64, 16])]);

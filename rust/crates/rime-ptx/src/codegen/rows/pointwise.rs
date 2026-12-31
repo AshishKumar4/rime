@@ -2076,15 +2076,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     }
                 }
                 body.push(format!("bra L_{tag}_dn; L_{tag}_sc:"));
-                for (i, &r) in refs.iter().enumerate() {
-                    let ptr = if i == 0 {
-                        "%rd_ptr"
-                    } else {
-                        body.push(format!("add.u64 %rd_ptr2, %rd_ptr, {};", (i as u32) * eb));
-                        "%rd_ptr2"
-                    };
-                    emit_one_scalar(body, ptr, r);
-                }
+                emit_unaligned_row_stores(body, &refs, "%rd_ptr2", eb, |b, p, r| emit_one_scalar(b, p, r));
                 body.push(format!("L_{tag}_dn:"));
             };
             body.push(format!("mul.wide.u32 %rd_ptr, %r_row, {}; add.u64 %rd_ptr, %rd_dpre, %rd_ptr;", s_cnt * 4));
@@ -3161,34 +3153,75 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
             false,
         );
         body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_ptr, %rd_dmix, %rd_tmp;", ss * 4));
-        for i in 0..s_cnt {
-            if is_blend {
+        // Apply `(1 - r_i)` scaling for `MemoryBlend` and gather `dmix`/`drate` in contiguous
+        // output order so thread 0 drains them via aligned 128-bit `v4.f32` / 64-bit `v2.f32`
+        // stores (`CoalescedStores`-clean) with an element-aligned scalar fallback.
+        if is_blend {
+            for i in 0..s_cnt {
                 body.push(format!("ld.shared.f32 %f_r, [%r_rate_base + {}]; sub.f32 %f_omr, 0f3f800000, %f_r;", i * 4));
-            }
-            for j in 0..s_cnt {
-                let idx = i * s_cnt + j;
-                if is_blend {
+                for j in 0..s_cnt {
+                    let idx = i * s_cnt + j;
                     body.push(format!("mul.f32 %f_dm{idx}, %f_dm{idx}, %f_omr;"));
                 }
-                let out_idx = if opts.transpose_mix { j * s_cnt + i } else { idx };
-                let off = out_idx * 4;
-                if off == 0 {
-                    body.push(format!("st.global.f32 [%rd_ptr], %f_dm{idx};"));
+            }
+        }
+        let dmix_ordered: Vec<String> = (0..s_cnt)
+            .flat_map(|r| {
+                (0..s_cnt).map(move |c| {
+                    let src_idx = if opts.transpose_mix { c * s_cnt + r } else { r * s_cnt + c };
+                    format!("%f_dm{src_idx}")
+                })
+            })
+            .collect();
+        let drate_ordered: Vec<String> = (0..s_cnt).map(|i| format!("%f_dr{i}")).collect();
+        let emit_f32_row_drain = |body: &mut Vec<String>, regs: &[String], tag: &str| {
+            let refs: Vec<&str> = regs.iter().map(String::as_str).collect();
+            let total_bytes = (refs.len() as u32) * 4;
+            if total_bytes < 8 {
+                if let Some(&r0) = refs.first() {
+                    body.push(format!("st.global.f32 [%rd_ptr], {r0};"));
+                }
+                return;
+            }
+            let req_align = if total_bytes >= 16 { 16u32 } else { 8u32 };
+            body.push(format!(
+                "cvt.u32.u64 %r_vtmp, %rd_ptr; and.b32 %r_vtmp, %r_vtmp, {}; setp.eq.u32 %p_done, %r_vtmp, 0; @!%p_done bra L_{tag}_sc;",
+                req_align - 1
+            ));
+            let mut idx = 0usize;
+            let mut off = 0u32;
+            while idx < refs.len() {
+                let ptr = if off == 0 {
+                    "%rd_ptr"
                 } else {
-                    body.push(format!("st.global.f32 [%rd_ptr + {off}], %f_dm{idx};"));
+                    body.push(format!("add.u64 %rd_tmp, %rd_ptr, {off};"));
+                    "%rd_tmp"
+                };
+                let rem = refs.len() - idx;
+                if rem >= 4 {
+                    emit_v4_global_store_from_f32(body, ptr, &refs[idx..idx + 4], ReductionIoDType::F32);
+                    idx += 4;
+                    off += 16;
+                } else if rem >= 2 {
+                    emit_v2_global_store_from_f32(body, ptr, &refs[idx..idx + 2], ReductionIoDType::F32);
+                    idx += 2;
+                    off += 8;
+                } else {
+                    body.push(format!("st.global.f32 [{ptr}], {};", refs[idx]));
+                    idx += 1;
+                    off += 4;
                 }
             }
-        }
+            body.push(format!("bra L_{tag}_dn; L_{tag}_sc:"));
+            emit_unaligned_row_stores(body, &refs, "%rd_tmp", 4, |b, p, r| {
+                b.push(format!("st.global.f32 [{p}], {r};"));
+            });
+            body.push(format!("L_{tag}_dn:"));
+        };
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_ptr, %rd_dmix, %rd_tmp;", ss * 4));
+        emit_f32_row_drain(&mut body, &dmix_ordered, "mm_dm");
         body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_ptr, %rd_drate, %rd_tmp;", s_cnt * 4));
-        for i in 0..s_cnt {
-            let off = i * 4;
-            if off == 0 {
-                body.push(format!("st.global.f32 [%rd_ptr], %f_dr{i};"));
-            } else {
-                body.push(format!("st.global.f32 [%rd_ptr + {off}], %f_dr{i};"));
-            }
-        }
+        emit_f32_row_drain(&mut body, &drate_ordered, "mm_dr");
     } else if pg_in_smem {
         body.push("L_col_end: bar.sync 0;".into());
         body.push("mov.u32 %r_k, %r_tid;".into());
@@ -3410,6 +3443,25 @@ fn plan_sinkhorn_inner(
         formal_abi,
     )?;
     Ok((plan, planned))
+}
+
+/// Element-aligned scalar fallback store loop for small row-summary drains (`%rd_ptr` base).
+fn emit_unaligned_row_stores(
+    body: &mut Vec<String>,
+    refs: &[&str],
+    scratch_ptr: &str,
+    elem_bytes: u32,
+    mut emit_one: impl FnMut(&mut Vec<String>, &str, &str),
+) {
+    for (i, &r) in refs.iter().enumerate() {
+        let ptr = if i == 0 {
+            "%rd_ptr"
+        } else {
+            body.push(format!("add.u64 {scratch_ptr}, %rd_ptr, {};", (i as u32) * elem_bytes));
+            scratch_ptr
+        };
+        emit_one(body, ptr, r);
+    }
 }
 
 /// Plans a Stage 4 Sinkhorn kernel without emitting PTX or auditing.

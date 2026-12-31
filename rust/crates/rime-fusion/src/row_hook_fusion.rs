@@ -2409,6 +2409,7 @@ fn try_fuse_sinkhorn(
         (ctx.graph, ctx.index, ctx.target, ctx.options, ctx.claimed);
     let anchor = graph.node(anchor_id);
     let (mut dim, mut iters, mut backward, mut transpose_output) = (None, None, None, false);
+    let mut eps = 1e-6_f32;
     let mut launch = RowLaunchAttrs::default();
     for (k, v) in orig_attrs {
         if launch.parse_attr(k, v, true, false)? {
@@ -2419,7 +2420,7 @@ fn try_fuse_sinkhorn(
             ("iters", AttrVal::I64(x)) if *x > 0 => iters = u32::try_from(*x).ok(),
             ("backward", AttrVal::Bool(b)) => backward = Some(*b),
             ("transpose_output", AttrVal::Bool(b)) => transpose_output = *b,
-            ("eps", AttrVal::F64(_)) => {}
+            ("eps", AttrVal::F64(e)) => eps = *e as f32,
             _ => return None,
         }
     }
@@ -2497,12 +2498,25 @@ fn try_fuse_sinkhorn(
         .map(|&v| SlotShape::bound(v, graph.value_shape(v).dtype, vec![rows, hh]))
         .collect();
     let orig_rets = vec![SlotShape::bound(out_val, out_sh.dtype, vec![rows, hh])];
+    let free_scalars = [KernelParamBinding::ScalarF32(eps.to_bits())];
     let orig_planned = plan_sinkhorn_with_options(spec, orig_opts, target).ok()?;
-    if !validate_abi_slots(&orig_planned.formal_abi, &orig_ops, &orig_rets, target) {
+    if !validate_abi_slots_with_scalars(
+        &orig_planned.formal_abi,
+        &orig_ops,
+        &orig_rets,
+        &free_scalars,
+        target,
+    ) {
         return None;
     }
     let fused_planned = plan_sinkhorn_with_options(spec, new_opts, target).ok()?;
-    if !validate_abi_slots(&fused_planned.formal_abi, &operands, &results, target) {
+    if !validate_abi_slots_with_scalars(
+        &fused_planned.formal_abi,
+        &operands,
+        &results,
+        &free_scalars,
+        target,
+    ) {
         return None;
     }
 
