@@ -20,7 +20,8 @@ use rime_ptx::codegen::ratchet::Emitter;
 use rime_schedule::fused_dag::{
     FusedStageKind, TiledFusedDag, build_tiled_fused_program,
 };
-use rime_schedule::ir::{ScalarDType, ScheduleOp, TiledProgram};
+use rime_schedule::ir::{ScalarDType, ScheduleOp};
+use rime_schedule::tile_graph::TiledProgram;
 
 use crate::compile::CompiledKernel;
 use crate::plan::PlanResult;

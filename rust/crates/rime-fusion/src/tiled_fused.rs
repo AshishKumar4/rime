@@ -63,8 +63,8 @@ pub fn decode_dag_hex(hex: &str) -> Result<TiledFusedDag, String> {
         }
     };
     let mut bytes = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        bytes.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    for &[hi, lo] in raw.as_chunks::<2>().0 {
+        bytes.push((nibble(hi)? << 4) | nibble(lo)?);
     }
     let dag = TiledFusedDag::decode(&bytes)?;
     dag.validate().map_err(|e| format!("{e:?}"))?;
@@ -218,18 +218,16 @@ fn parse_plain_gemm_2d(graph: &Graph, nid: NodeId) -> Option<PlainGemm2d> {
 fn two_stage_dag(
     inputs: Vec<FusedTensorSlot>,
     outputs: Vec<FusedOutputSlot>,
-    stage0: FusedStage,
-    stage1: FusedStage,
-    handoff_dtype: ScalarDType,
-    placement: BridgePlacement,
-    space: BridgeSpace,
+    stages: [FusedStage; 2],
+    bridge: (ScalarDType, BridgePlacement, BridgeSpace),
     accurate: bool,
 ) -> TiledFusedDag {
+    let (handoff_dtype, placement, space) = bridge;
     TiledFusedDag {
         version: TILED_FUSED_DAG_VERSION,
         inputs,
         outputs,
-        stages: vec![stage0, stage1],
+        stages: stages.into(),
         bridges: vec![fused_bridge(0, 1, handoff_dtype, placement, space)],
         accurate,
     }
@@ -579,24 +577,24 @@ fn try_fuse_rmsnorm_gemm(
             shape: vec![gemm.m, gemm.n],
             escapes: true,
         }],
-        FusedStage {
-            kind: FusedStageKind::RowReduce {
-                mode: RowReduceMode::RmsNorm { eps_bits: eps.to_bits() },
-                has_weight: gamma_opt.is_some(),
+        [
+            FusedStage {
+                kind: FusedStageKind::RowReduce {
+                    mode: RowReduceMode::RmsNorm { eps_bits: eps.to_bits() },
+                    has_weight: gamma_opt.is_some(),
+                },
+                operands: stage0_ops,
+                result_dtypes: vec![norm_dt],
+                result_shapes: vec![vec![gemm.m, gemm.k]],
             },
-            operands: stage0_ops,
-            result_dtypes: vec![norm_dt],
-            result_shapes: vec![vec![gemm.m, gemm.k]],
-        },
-        gemm_stage(
-            gemm,
-            FusedValueRef::StageOutput { stage: 0, output: 0 },
-            FusedValueRef::ExternalInput(w_ext_idx),
-            gemm.out_dtype,
-        ),
-        norm_dt,
-        BridgePlacement::OnChipOnly,
-        BridgeSpace::Smem,
+            gemm_stage(
+                gemm,
+                FusedValueRef::StageOutput { stage: 0, output: 0 },
+                FusedValueRef::ExternalInput(w_ext_idx),
+                gemm.out_dtype,
+            ),
+        ],
+        (norm_dt, BridgePlacement::OnChipOnly, BridgeSpace::Smem),
         ctx.options.accurate,
     );
     finalize_tiled_fused_candidate(ctx, gemm.node_id, vec![norm_id, gemm.node_id], &operand_vals, &[gemm.out], dag)
@@ -645,6 +643,12 @@ fn unwrap_proj_reshape(
     Some((pre, handoff_dtype))
 }
 
+struct MatchedComposite<'a> {
+    id: NodeId,
+    node: &'a crate::ir::Node,
+    attrs: &'a [(String, AttrVal)],
+}
+
 /// Matches a version-1 `Op::Composite` producer at result slot `0` with exact `want_name`.
 fn match_composite_slot0<'a>(
     graph: &'a Graph,
@@ -652,16 +656,16 @@ fn match_composite_slot0<'a>(
     claimed: &HashSet<NodeId>,
     val: ValueId,
     want_name: &str,
-) -> Option<(NodeId, &'a crate::ir::Node, &'a [(String, AttrVal)])> {
-    let (nid, slot) = index.producer_of(val)?;
-    if slot != 0 || claimed.contains(&nid) {
+) -> Option<MatchedComposite<'a>> {
+    let (id, slot) = index.producer_of(val)?;
+    if slot != 0 || claimed.contains(&id) {
         return None;
     }
-    let node = graph.node(nid);
+    let node = graph.node(id);
     let Op::Composite { name, version: 1, attrs } = &node.op else {
         return None;
     };
-    (name == want_name).then_some((nid, node, attrs.as_slice()))
+    (name == want_name).then_some(MatchedComposite { id, node, attrs: attrs.as_slice() })
 }
 
 /// Pattern 3: production rank-4 BHSD or BSHD `rime.attention` (`direction="forward"|"fwd"`,
@@ -690,7 +694,8 @@ fn try_fuse_attention_gemm(
         had_bhsd_transpose = true;
     }
 
-    let (att_id, att, attrs) = match_composite_slot0(graph, index, claimed, cur, "rime.attention")?;
+    let MatchedComposite { id: att_id, node: att, attrs } =
+        match_composite_slot0(graph, index, claimed, cur, "rime.attention")?;
     if att.operands.len() != 3 || att.results.is_empty() {
         return None;
     }
@@ -818,40 +823,40 @@ fn try_fuse_attention_gemm(
             shape: vec![wo_gemm.m, wo_gemm.n],
             escapes: true,
         }],
-        FusedStage {
-            kind: FusedStageKind::Attention {
-                heads_q: u32::try_from(heads_q).ok()?,
-                heads_kv: u32::try_from(heads_kv).ok()?,
-                head_dim: u32::try_from(head_dim).ok()?,
-                value_dim: u32::try_from(value_dim).ok()?,
-                scale_bits: scale_f32.to_bits(),
-                causal,
-                softcap_bits,
-                window_left,
-                window_right: None,
-                has_bias: false,
-                has_mask: false,
-                has_sinks: false,
-                has_seg_ids: false,
-                bshd,
+        [
+            FusedStage {
+                kind: FusedStageKind::Attention {
+                    heads_q: u32::try_from(heads_q).ok()?,
+                    heads_kv: u32::try_from(heads_kv).ok()?,
+                    head_dim: u32::try_from(head_dim).ok()?,
+                    value_dim: u32::try_from(value_dim).ok()?,
+                    scale_bits: scale_f32.to_bits(),
+                    causal,
+                    softcap_bits,
+                    window_left,
+                    window_right: None,
+                    has_bias: false,
+                    has_mask: false,
+                    has_sinks: false,
+                    has_seg_ids: false,
+                    bshd,
+                },
+                operands: vec![
+                    FusedValueRef::ExternalInput(0),
+                    FusedValueRef::ExternalInput(1),
+                    FusedValueRef::ExternalInput(2),
+                ],
+                result_dtypes: vec![handoff_dtype],
+                result_shapes: vec![out_shape_4d],
             },
-            operands: vec![
-                FusedValueRef::ExternalInput(0),
-                FusedValueRef::ExternalInput(1),
-                FusedValueRef::ExternalInput(2),
-            ],
-            result_dtypes: vec![handoff_dtype],
-            result_shapes: vec![out_shape_4d],
-        },
-        gemm_stage(
-            wo_gemm,
-            FusedValueRef::StageOutput { stage: 0, output: 0 },
-            FusedValueRef::ExternalInput(3),
-            wo_gemm.out_dtype,
-        ),
-        handoff_dtype,
-        placement,
-        BridgeSpace::Smem,
+            gemm_stage(
+                wo_gemm,
+                FusedValueRef::StageOutput { stage: 0, output: 0 },
+                FusedValueRef::ExternalInput(3),
+                wo_gemm.out_dtype,
+            ),
+        ],
+        (handoff_dtype, placement, BridgeSpace::Smem),
         ctx.options.accurate,
     );
     finalize_tiled_fused_candidate(ctx, wo_gemm.node_id, replaced, &operand_vals, &[wo_gemm.out], dag)
@@ -868,7 +873,8 @@ fn try_fuse_recurrence_gemm(
     let (graph, index) = (ctx.graph, ctx.index);
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
     let (cur, handoff_dtype) = unwrap_proj_reshape(graph, index, claimed, wo_gemm, &mut replaced)?;
-    let (rec_id, rec, attrs) = match_composite_slot0(graph, index, claimed, cur, "rime.recurrence_chunk_o")?;
+    let MatchedComposite { id: rec_id, node: rec, attrs } =
+        match_composite_slot0(graph, index, claimed, cur, "rime.recurrence_chunk_o")?;
     if attr_bool(attrs, "tapes_only", false) {
         return None;
     }
@@ -1042,40 +1048,40 @@ fn try_fuse_recurrence_gemm(
     let dag = two_stage_dag(
         inputs,
         outputs,
-        FusedStage {
-            kind: FusedStageKind::Recurrence {
-                kind: FusedRecurrenceKind::ChunkO,
-                chunk_size,
-                heads_k: u32::try_from(heads_k).ok()?,
-                heads_v: u32::try_from(heads_v).ok()?,
-                head_dim: u32::try_from(head_dim).ok()?,
-                value_dim: u32::try_from(value_dim).ok()?,
-                decay,
-                delta_rule,
-                has_write_gate,
-                has_chunks,
-                has_own,
-                score_tape: dag_score_tape,
-                query_tape: dag_query_tape,
-                readout,
-                ranks,
-                wide,
-                whole,
-                step_exponents,
+        [
+            FusedStage {
+                kind: FusedStageKind::Recurrence {
+                    kind: FusedRecurrenceKind::ChunkO,
+                    chunk_size,
+                    heads_k: u32::try_from(heads_k).ok()?,
+                    heads_v: u32::try_from(heads_v).ok()?,
+                    head_dim: u32::try_from(head_dim).ok()?,
+                    value_dim: u32::try_from(value_dim).ok()?,
+                    decay,
+                    delta_rule,
+                    has_write_gate,
+                    has_chunks,
+                    has_own,
+                    score_tape: dag_score_tape,
+                    query_tape: dag_query_tape,
+                    readout,
+                    ranks,
+                    wide,
+                    whole,
+                    step_exponents,
+                },
+                operands: rec_op_refs,
+                result_dtypes: rec_res_dtypes,
+                result_shapes: rec_res_shapes,
             },
-            operands: rec_op_refs,
-            result_dtypes: rec_res_dtypes,
-            result_shapes: rec_res_shapes,
-        },
-        gemm_stage(
-            wo_gemm,
-            FusedValueRef::StageOutput { stage: 0, output: 0 },
-            FusedValueRef::ExternalInput(w_idx),
-            wo_gemm.out_dtype,
-        ),
-        handoff_dtype,
-        placement,
-        BridgeSpace::Smem,
+            gemm_stage(
+                wo_gemm,
+                FusedValueRef::StageOutput { stage: 0, output: 0 },
+                FusedValueRef::ExternalInput(w_idx),
+                wo_gemm.out_dtype,
+            ),
+        ],
+        (handoff_dtype, placement, BridgeSpace::Smem),
         ctx.options.accurate,
     );
     finalize_tiled_fused_candidate(ctx, wo_gemm.node_id, replaced, &operand_vals, &result_vals, dag)

@@ -339,10 +339,10 @@ fn reconcile_component_scores<P>(
         }
     }
     let mut comp_all_exact: HashMap<usize, bool> = HashMap::new();
-    for ci in 0..n {
+    for (ci, exact) in exact_scores.iter().enumerate() {
         let r = find(&mut parent, ci);
         let entry = comp_all_exact.entry(r).or_insert(true);
-        if exact_scores[ci].is_none() {
+        if exact.is_none() {
             *entry = false;
         }
     }
