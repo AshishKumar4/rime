@@ -3716,17 +3716,17 @@ pub fn lower_tiled_schedule(
                     let l_v = view_by_id[&sum_view];
                     let l_st = view_storage[&sum_view];
                     let mut r_ids = vec![*src, *dst, sum_view];
-                    for opt in [
-                        mask_view,
-                        bias_view,
-                        score_cfg.q_seg_view,
-                        score_cfg.kv_seg_view,
-                        score_cfg.q_start_view,
-                    ] {
-                        if let Some(id) = opt {
-                            r_ids.push(id);
-                        }
-                    }
+                    r_ids.extend(
+                        [
+                            mask_view,
+                            bias_view,
+                            score_cfg.q_seg_view,
+                            score_cfg.kv_seg_view,
+                            score_cfg.q_start_view,
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    );
                     let mut w_ids = vec![*dst, p_view, sum_view];
                     if let Some(av) = acc_view {
                         r_ids.push(av);
@@ -9819,11 +9819,11 @@ mod tests {
                             let qg_w = bf16_to_f32(f32_to_bf16(qr[(ti * hk + hki) * dk] * dec_i));
                             assert!((qg_got[(ti * hv + hvi) * dk] - qg_w).abs() < 2e-2, "ChunkO qg tape");
                             let mut s_row = vec![0.0f32; c_sz];
-                            for lj in 0..=li {
+                            for (lj, slot) in s_row.iter_mut().enumerate().take(li + 1) {
                                 let tj = ci * c_sz + lj;
                                 let gj = gr[tj * hv + hvi];
                                 let dot: f32 = (0..dk).map(|d| qr[(ti * hk + hki) * dk + d] * kr[(tj * hk + hki) * dk + d]).sum();
-                                s_row[lj] = bf16_to_f32(f32_to_bf16(dot * 2.0f32.powf(gi - gj)));
+                                *slot = bf16_to_f32(f32_to_bf16(dot * 2.0f32.powf(gi - gj)));
                             }
                             assert!((sc_got[(ti * hv + hvi) * c_sz + li] - s_row[li]).abs() < 2e-2, "ChunkO score tape");
                             let o_h: Vec<f32> = (0..dv)

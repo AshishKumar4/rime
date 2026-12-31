@@ -1455,10 +1455,11 @@ fn build_attention_gemm_program(
                         *ax = 1;
                     }
                 }
-                TileOpAttachment::Reduce(ReduceKind::FlashSoftmaxFinalize { q_bounds_from, .. }) => {
-                    if let Some((_, ax)) = q_bounds_from {
-                        *ax = 1;
-                    }
+                TileOpAttachment::Reduce(ReduceKind::FlashSoftmaxFinalize {
+                    q_bounds_from: Some((_, ax)),
+                    ..
+                }) => {
+                    *ax = 1;
                 }
                 _ => {}
             }
