@@ -6763,7 +6763,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "@!%p_w8 bra L_KF_DQ_W0_SKIP;".into(),
         "cp.async.bulk.wait_group.read 0;".into(),
         "L_KF_DQ_W0_SKIP:".into(),
-        "bar.sync 2, 128;".into(),
+        "barrier.sync 2, 128;".into(),
         "fence.proxy.async.shared::cta;".into(),
         "L_KF_DQ_BUF_READY:".into(),
     ]);
@@ -6812,7 +6812,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
-        "bar.sync 2, 128;".into(),
+        "barrier.sync 2, 128;".into(),
     ]);
     emit_tile_origin_order(&mut body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None, walk_order);
     body.push("@!%p_w8 bra L_KF_DQ_NEXT;".into());
@@ -6841,7 +6841,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "@!%p_w8 bra L_KF_DQ_W1_SKIP;".into(),
         "cp.async.bulk.wait_group.read 0;".into(),
         "L_KF_DQ_W1_SKIP:".into(),
-        "bar.sync 2, 128;".into(),
+        "barrier.sync 2, 128;".into(),
         "L_KF_DQ_EXIT:".into(),
         "tcgen05.fence::before_thread_sync;".into(),
         "bar.warp.sync 0xffffffff;".into(),
@@ -7048,7 +7048,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     let free = vec![
         "L_KF_EP_WG1:".into(),
         "tcgen05.fence::before_thread_sync;".into(),
-        "bar.sync 1, 256;".into(),
+        "barrier.sync 1, 256;".into(),
         "@!%p_alloc bra L_KF_TMEM_FREED;".into(),
         "tcgen05.fence::after_thread_sync;".into(),
         format!("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_tmem_dk, {tmem_columns};"),
@@ -7057,7 +7057,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     ];
     body.splice(drained..drained, free);
     body.push("L_KF_EXIT:".into());
-    super::emit_pdl_exit(&mut body, spec.uses_pdl, Some("bar.sync 1, 256;"));
+    super::emit_pdl_exit(&mut body, spec.uses_pdl, Some("barrier.sync 1, 256;"));
 
     let mut preds = vec![
         "%p_l0",
@@ -7234,7 +7234,7 @@ fn emit_pair_dkv_epilogue_and_dealloc(
             "barrier.cluster.wait.acquire.aligned;".into(),
         ]);
     }
-    super::emit_pdl_exit(body, spec.uses_pdl, if ws_3wg { Some("bar.sync 1, 128;") } else { None });
+    super::emit_pdl_exit(body, spec.uses_pdl, if ws_3wg { Some("barrier.sync 1, 128;") } else { None });
 }
 
 type PairTmaArg<'a> = (&'a str, (u32, u32, u32, u32), Option<(&'a str, &'a str)>);
@@ -13051,7 +13051,7 @@ fn emit_hopper_bwd_phase2_ds(
 ///   and driving the `stages`-deep ring (`full_bars` / `empty_bars`).
 /// - Warpgroups `1..=consumer_wgs` (`setmaxnreg.inc 232/248`):
 ///   - `kv_split` (`block_kv == 128`, `D <= 128`, 2 consumer WGs): each WG owns 64 keys (`K_g`, `V_g`, `P_g`, `dS_g`)
-///     and syncs on its own named barrier (`bar.sync 2/3, 128`) with zero cross-WG stall.
+///     and syncs on its own named barrier (`barrier.sync 2/3, 128`) with zero cross-WG stall.
 ///   - `col_split` (`D > 128`, 2 consumer WGs): each WG owns half of the head columns in a single pass.
 ///   - single-WG (`block_kv == 64`, `D <= 128`, 1 consumer WG): same producer/consumer split + overlapped pipeline.
 pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
@@ -13261,7 +13261,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         && !spec.surface.orders_band_grads()
         && !(spec.surface.deterministic && surface::bias_sums_columns(spec))
         && spec.most_tiles() >= 2;
-    let consumer_bar = format!("bar.sync 1, {consumer_threads};");
+    let consumer_bar = format!("barrier.sync 1, {consumer_threads};");
 
     // Keep WGMMA virtual accumulator banks strictly disjoint per N-width (and disjoint from `%f_s`/`%f_dp`):
     // aliasing smaller and larger WGMMA tuples on overlapping virtual register names triggers `ptxas` `C7511`
@@ -13796,16 +13796,16 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             surface::emit_row_terms(&mut body, spec, slot);
         }
     }
-    // Helper: per-WG barrier (`bar.sync 2/3, 128`) in `kv_split` mode, else `consumer_bar`.
+    // Helper: per-WG barrier (`barrier.sync 2/3, 128`) in `kv_split` mode, else `consumer_bar`.
     let emit_wg_bar = |body: &mut Vec<String>, tag: &str| {
         if kv_split {
             body.extend([
                 "setp.eq.u32 %p_part, %r_wcol, 0;".into(),
                 format!("@%p_part bra L_H_WGB0_{tag};"),
-                "bar.sync 3, 128;".into(),
+                "barrier.sync 3, 128;".into(),
                 format!("bra L_H_WGBD_{tag};"),
                 format!("L_H_WGB0_{tag}:"),
-                "bar.sync 2, 128;".into(),
+                "barrier.sync 2, 128;".into(),
                 format!("L_H_WGBD_{tag}:"),
             ]);
         } else {

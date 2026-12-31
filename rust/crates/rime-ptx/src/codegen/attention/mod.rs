@@ -6311,7 +6311,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         KeyPagePrefetch::None
     };
     let role_exit = if registers.is_some() { "L_ROLE_EXIT" } else { "L_REJOIN" };
-    let meet = if registers.is_some() { format!("bar.sync 1, {};", 128 * consumers) } else { "bar.sync 0;".into() };
+    let meet = if registers.is_some() { format!("barrier.sync 1, {};", 128 * consumers) } else { "bar.sync 0;".into() };
     body.extend([
         format!("setp.lt.u32 %p_role, %r_warp, {load_warp};"),
         "@%p_role bra L_SOFTMAX;".into(),
@@ -9337,7 +9337,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         ]);
         let tile = surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle };
         surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), (spec.block_q, None, "%r_pl_w", 4 * consumers), "H");
-        body.extend(["fence.proxy.async.shared::cta;".into(), format!("bar.sync 1, {};", 128 * consumers)]);
+        body.extend(["fence.proxy.async.shared::cta;".into(), format!("barrier.sync 1, {};", 128 * consumers)]);
     }
     // Consumer warpgroup row coordinates: wgmma Table-139 (`warp = (tid - 128) >> 5`, `group = lane >> 2`),
     // holding TWO independent rows of the tile per thread, the second 8 past the first (`emit_query_row`).
@@ -9682,7 +9682,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     }
     emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_H");
     body.push("L_H_DONE:".into());
-    emit_pdl_exit(&mut body, spec.uses_pdl, Some(&format!("bar.sync 1, {};", 128 * consumer_wgs)));
+    emit_pdl_exit(&mut body, spec.uses_pdl, Some(&format!("barrier.sync 1, {};", 128 * consumer_wgs)));
     if fast_empty {
         emit_empty_fwd_fast_exit(&mut body, spec, threads_per_block, "H");
     }
