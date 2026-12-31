@@ -34,8 +34,7 @@ use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, StageLayout, TileRowSource, emit_mma_sync_quad, emit_stage_rowmajor_tile_to_smem,
-    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr, spec_ring_bar_offsets,
-    tcgen05_tile_spec,
+    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr, tcgen05_tile_spec,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
 use crate::codegen::gemm::plan::{
@@ -484,7 +483,6 @@ fn build_linear_ce_blackwell(
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let tx_bytes = a_bytes + b_bytes;
     let (stage_stride, stages) = (plan.stage_stride_bytes, plan.stages);
-    let (tma_bars, mma_bars, tmem_addr_off) = spec_ring_bar_offsets(plan);
     let (tk_step, tc_kind, tc_tiled, idesc) =
         tcgen05_tile_spec(req.dtype, 1, plan.tile_m, plan.tile_n, false, false, false);
     let desc = |rows: u32| {
@@ -547,28 +545,7 @@ fn build_linear_ce_blackwell(
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("mov.u32 %r_nt, %ctaid.x;".into());
     body.push("mov.u32 %r_mt, %ctaid.y;".into());
-    body.push("mov.u64 %rd_smem, smem_pool;".into());
-    body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
-    body.push(format!("add.u32 %r_tma_bars, %r_smem, {tma_bars};"));
-    body.push(format!("add.u32 %r_mma_bars, %r_smem, {mma_bars};"));
-    body.push(format!("add.u32 %r_taddr, %r_smem, {tmem_addr_off};"));
-    body.push(format!("add.u32 %r_done, %r_smem, {};", tmem_addr_off + 8));
-    staging.emit_bars(&mut body, "%r_smem", tmem_addr_off + 16);
-    let loaded = staging.loaded_arrivals(plan.uses_tma);
-    body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-
-    cute::emit_tmem_alloc(&mut body, 1, "%p_w0", "L_ALLOC_DONE", "%r_taddr", plan.tmem_columns);
-    body.push("@!%p_t0 bra L_MBAR_DONE;".into());
-    for s in 0..stages {
-        let off = s * 8;
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_tma_bars + {off}], {loaded};"));
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_mma_bars + {off}], 1;"));
-        staging.emit_bar_init(&mut body, s);
-    }
-    body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
-    body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
+    staging.emit_ring_start(&mut body, plan);
     body.push("bar.sync 0;".into());
     body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
 
