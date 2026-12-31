@@ -151,6 +151,12 @@ const fn streamed_channel_registers(backward: bool) -> u64 {
 /// A streamed walk's scalars: its addresses, counters, documents and the head sums'.
 const STREAMED_SCALARS: u64 = 32;
 
+/// Whether a held walk packs its 16-bit input window as `vec / 2` `.b32` register pairs (`vec >= 2`),
+/// halving window register pressure and shift moves while widening pairs on the fly.
+const fn uses_packed_window(spec: &DepthwiseConv1dSpec, vec: u32, streamed: bool) -> bool {
+    !streamed && !matches!(spec.io_dtype, ReductionIoDType::F32) && vec >= 2
+}
+
 /// The registers a thread holds at its walk's peak at `vec` channels, a channel's values `per_channel`,
 /// the walk's scalars `scalars`, and any in-flight backward prefetch words (`prefetch_registers`): counted wide,
 /// so no count of taps a spec states wraps it.
@@ -162,7 +168,12 @@ fn thread_registers(
     backward: bool,
     streamed: bool,
 ) -> u64 {
-    per_channel * u64::from(vec) + prefetch_registers(spec, vec, backward, streamed) + scalars
+    let base = per_channel * u64::from(vec) + prefetch_registers(spec, vec, backward, streamed) + scalars;
+    if uses_packed_window(spec, vec, streamed) {
+        base.saturating_sub(u64::from(spec.req.conv_width) * u64::from(vec / 2))
+    } else {
+        base
+    }
 }
 
 /// Words held in flight by software prefetch (`emit_dy_fetch`, `emit_window_fetch`, and held forward
@@ -352,12 +363,13 @@ pub fn derive_conv1d_layout(
     let fewest = length.div_ceil(if backward { CUDA_MAX_GRID_YZ } else { CUDA_MAX_GRID_YZ / blocks });
     let mut target = length.div_ceil(spans_wanted);
     if backward && !req.accurate {
-        // Balance the two serial depths: tokens in a span and partials
-        // per accumulator in the second pass. More spans also expose more
-        // independent channel blocks when the first pass is bandwidth bound.
+        // Balance the two serial depths: tokens in a span vs partials per accumulator in the second
+        // pass, weighting each span's scratch write + `K - 1` boundary recompute (`4 * taps`) against
+        // one Pass-2 scalar partial load so long sequences do not inflate scratch traffic.
         let streams = sum_streams(facts, threads, vec, false);
         let terms = (u64::from(req.batch) * u64::from(length)).div_ceil(u64::from(streams));
-        target = target.min(terms.isqrt() as u32);
+        let weighted = terms.saturating_mul(u64::from(taps).saturating_mul(4).max(1));
+        target = target.min(weighted.isqrt() as u32);
     }
     let tokens = target.max(length.min(taps.saturating_mul(8))).max(fewest).max(1);
     let spans = length.div_ceil(tokens);
@@ -498,6 +510,50 @@ fn emit_tap_fma(body: &mut Vec<String>, spec: &DepthwiseConv1dSpec, index: &str,
     }
 }
 
+/// How a held walk stores its `K`-slot input window: `vec` FP32 registers per slot, or `vec / 2`
+/// packed `.b32` pairs for 16-bit `io_dtype` with `vec >= 2`.
+#[derive(Clone, Copy)]
+enum WindowStorage<'a> {
+    Float(&'a [Vec<String>]),
+    Packed { words: &'a [Vec<String>], dtype: ReductionIoDType },
+}
+
+/// Moves `src_words` (e.g. `TRANSFER` or `NEXT_WORDS`) into packed window slot `slot`.
+fn emit_store_packed_slot(body: &mut Vec<String>, words: &[Vec<String>], slot: usize, src_words: &[&str]) {
+    for (p, lane) in words.iter().enumerate() {
+        body.push(format!("mov.b32 {}, {};", lane[slot], src_words[p]));
+    }
+}
+
+/// Stores packed 16-bit window slot `slot` directly to `[%rd_ptr]` where `pred` holds, skipping any
+/// FP32->16-bit reconversion.
+fn emit_packed_slot_store(body: &mut Vec<String>, words: &[Vec<String>], slot: usize, pred: &str) {
+    let slot_words: Vec<&str> = words.iter().map(|lane| lane[slot].as_str()).collect();
+    match slot_words.as_slice() {
+        [w] => body.push(format!("@{pred} st.global.b32 [%rd_ptr], {w};")),
+        _ => body.push(format!("@{pred} st.global.v{}.b32 [%rd_ptr], {{{}}};", slot_words.len(), slot_words.join(", "))),
+    }
+}
+
+/// Input `slot` of the window from the conv's position `%r_pos` into `WindowStorage`: widens only
+/// when `Float`, otherwise copies the fetched `.b32` pair words straight into the packed slot.
+fn emit_window_slot_input(
+    body: &mut Vec<String>,
+    spec: &DepthwiseConv1dSpec,
+    storage: WindowStorage<'_>,
+    docs: &[String],
+    slot: usize,
+) {
+    match storage {
+        WindowStorage::Float(window) => emit_window_input(body, spec, window, docs, slot),
+        WindowStorage::Packed { words, .. } => {
+            let dummy: Vec<String> = (0..words.len() * 2).map(|_| String::new()).collect();
+            emit_window_fetch(body, spec, &TRANSFER, &dummy, &docs[slot], None);
+            emit_store_packed_slot(body, words, slot, &TRANSFER);
+        }
+    }
+}
+
 /// Input `slot` of the window from the conv's position `%r_pos` (u32, below zero wrapped): the input's where it
 /// lies in the call (below `T`), `state_in`'s slot `K - 1 + pos` where it lies before the call and the conv has
 /// one, else zero (a backward's last span's past the row); and its document (`%r_dfirst` outside the call).
@@ -556,33 +612,72 @@ fn emit_window_fetch(
     }
 }
 
+/// Visits every `(lane_v, tap_j, f32_input_reg)` across `0..=hist` of a held window, unpacking
+/// packed 16-bit pairs into `(%f_u0, %f_u1)` on the fly and applying `%p_m{j}` document masking
+/// whenever `spec.has_documents && j < hist`.
+fn emit_for_window_slots(
+    body: &mut Vec<String>,
+    spec: &DepthwiseConv1dSpec,
+    window: WindowStorage<'_>,
+    mut on_slot: impl FnMut(&mut Vec<String>, usize, usize, &str),
+) {
+    let hist = (spec.req.conv_width - 1) as usize;
+    match window {
+        WindowStorage::Float(window) => {
+            for (v, lane) in window.iter().enumerate() {
+                for (j, reg) in lane.iter().enumerate().take(hist + 1) {
+                    let input = if spec.has_documents && j < hist {
+                        body.push(format!("selp.f32 %f_xm, {reg}, 0f00000000, %p_m{j};"));
+                        "%f_xm"
+                    } else {
+                        reg.as_str()
+                    };
+                    on_slot(body, v, j, input);
+                }
+            }
+        }
+        WindowStorage::Packed { words, dtype } => {
+            let hi_reg = "%f_u1".to_string();
+            for (p, lane_words) in words.iter().enumerate() {
+                let (v0, v1) = (2 * p, 2 * p + 1);
+                for (j, word) in lane_words.iter().enumerate().take(hist + 1) {
+                    emit_widened(body, word, "%f_u0", Some(&hi_reg), dtype);
+                    for (v, u) in [(v0, "%f_u0"), (v1, "%f_u1")] {
+                        let input = if spec.has_documents && j < hist {
+                            body.push(format!("selp.f32 %f_xm, {u}, 0f00000000, %p_m{j};"));
+                            "%f_xm"
+                        } else {
+                            u
+                        };
+                        on_slot(body, v, j, input);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Each channel's pre-activation into `pre` from the window (its `K` inputs, oldest first, the current last)
 /// and the taps: the products summed tap by tap from the oldest, an input of another document zero
 /// (`%p_m{j}`), then the bias.
 fn emit_preactivation(
     body: &mut Vec<String>,
     spec: &DepthwiseConv1dSpec,
-    window: &[Vec<String>],
+    window: WindowStorage<'_>,
     taps: &[Vec<String>],
     bias: &[String],
     pre: &[String],
 ) {
-    let hist = (spec.req.conv_width - 1) as usize;
-    for (v, out) in pre.iter().enumerate() {
-        for j in 0..=hist {
-            let mut input = window[v][j].clone();
-            if spec.has_documents && j < hist {
-                body.push(format!("selp.f32 %f_xm, {input}, 0f00000000, %p_m{j};"));
-                input = "%f_xm".into();
-            }
-            if j == 0 {
-                body.push(format!("mul.f32 {out}, {input}, {};", taps[v][j]));
-            } else {
-                body.push(format!("fma.rn.f32 {out}, {input}, {}, {out};", taps[v][j]));
-            }
+    emit_for_window_slots(body, spec, window, |body, v, j, input| {
+        if j == 0 {
+            body.push(format!("mul.f32 {}, {input}, {};", pre[v], taps[v][j]));
+        } else {
+            body.push(format!("fma.rn.f32 {}, {input}, {}, {};", pre[v], taps[v][j], pre[v]));
         }
-        if spec.req.has_bias {
-            body.push(format!("add.f32 {out}, {out}, {};", bias[v]));
+    });
+    if spec.req.has_bias {
+        for (out, b) in pre.iter().zip(bias) {
+            body.push(format!("add.f32 {out}, {out}, {b};"));
         }
     }
 }
@@ -825,8 +920,15 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
 
     // A streamed walk holds no taps and no window, an input a channel at a time (`streamed`) in their place.
     let held = if layout.streamed { 0 } else { count };
+    let packed_win = uses_packed_window(&spec, vec, layout.streamed);
     let taps = lane_names("%f_w", vec, held);
-    let window = lane_names("%f_x", vec, held);
+    let window = if packed_win { Vec::new() } else { lane_names("%f_x", vec, held) };
+    let window_words = if packed_win { lane_names("%b_win", vec / 2, held) } else { Vec::new() };
+    let win_storage = if packed_win {
+        WindowStorage::Packed { words: &window_words, dtype: spec.io_dtype }
+    } else {
+        WindowStorage::Float(&window)
+    };
     let streamed = lane_names("%f_xs", vec, 1);
     let bias: Vec<String> = (0..vec).map(|v| format!("%f_b{v}")).collect();
     let pre: Vec<String> = (0..vec).map(|v| format!("%f_a{v}")).collect();
@@ -887,7 +989,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
             emit_taps(&mut body, &spec, &taps, req.has_bias.then_some(&bias[..]));
             for j in 0..hist as usize {
                 body.push(format!("sub.u32 %r_pos, %r_t0, {};", hist as usize - j));
-                emit_window_input(&mut body, &spec, &window, &docs, j);
+                emit_window_slot_input(&mut body, &spec, win_storage, &docs, j);
             }
         }
         emit_token_ptr(&mut body, &outs[index], "%r_t0", piece.width, "%rd_cl", out_eb);
@@ -925,13 +1027,20 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
                 body.push("ld.global.u32 %r_val, [%rd_vcur]; add.u64 %rd_vcur, %rd_vcur, 4;".into());
             }
         } else {
-            let cur_win = at(&window, hist as usize);
-            if spec.io_dtype == ReductionIoDType::F32 {
-                for (dst, src) in cur_win.iter().zip(&next) {
-                    body.push(format!("mov.f32 {dst}, {src};"));
+            match win_storage {
+                WindowStorage::Packed { words, .. } => {
+                    emit_store_packed_slot(&mut body, words, hist as usize, &NEXT_WORDS);
                 }
-            } else {
-                emit_lanes_widen(&mut body, &NEXT_WORDS, &cur_win, spec.io_dtype);
+                WindowStorage::Float(window) => {
+                    let cur_win = at(window, hist as usize);
+                    if spec.io_dtype == ReductionIoDType::F32 {
+                        for (dst, src) in cur_win.iter().zip(&next) {
+                            body.push(format!("mov.f32 {dst}, {src};"));
+                        }
+                    } else {
+                        emit_lanes_widen(&mut body, &NEXT_WORDS, &cur_win, spec.io_dtype);
+                    }
+                }
             }
             if spec.has_documents {
                 body.push(format!("mov.u32 {}, %r_dnext;", docs[hist as usize]));
@@ -951,7 +1060,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
             if spec.has_valid {
                 body.push("add.u64 %rd_vcur, %rd_vcur, 4; @%p_more ld.global.u32 %r_vnext, [%rd_vcur];".into());
             }
-            emit_preactivation(&mut body, &spec, &window, &taps, &bias, &pre);
+            emit_preactivation(&mut body, &spec, win_storage, &taps, &bias, &pre);
         }
         if req.has_silu {
             for a in &pre {
@@ -983,8 +1092,17 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
             body.push("add.u32 %r_t, %r_t, 1;".into());
         } else {
             for j in 0..hist as usize {
-                for lane in &window {
-                    body.push(format!("mov.f32 {}, {};", lane[j], lane[j + 1]));
+                match win_storage {
+                    WindowStorage::Packed { words, .. } => {
+                        for lane in words {
+                            body.push(format!("mov.b32 {}, {};", lane[j], lane[j + 1]));
+                        }
+                    }
+                    WindowStorage::Float(window) => {
+                        for lane in window {
+                            body.push(format!("mov.f32 {}, {};", lane[j], lane[j + 1]));
+                        }
+                    }
                 }
                 if spec.has_documents {
                     body.push(format!("mov.u32 {}, {};", docs[j], docs[j + 1]));
@@ -1015,7 +1133,10 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
                 body.push("and.pred %p_ld, %p_last, %p_live;".into());
                 for j in 0..hist as usize {
                     emit_slot_ptr(&mut body, "%rd_sout", &j.to_string(), channels, "%rd_c", eb);
-                    emit_lanes_store(&mut body, &at(&window, j), spec.io_dtype, "%p_ld");
+                    match win_storage {
+                        WindowStorage::Packed { words, .. } => emit_packed_slot_store(&mut body, words, j, "%p_ld"),
+                        WindowStorage::Float(window) => emit_lanes_store(&mut body, &at(window, j), spec.io_dtype, "%p_ld"),
+                    }
                 }
             }
         }
@@ -1035,7 +1156,8 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         f32_names.extend(bias.iter().cloned());
     }
     f32_names.extend(
-        ["%f_xm", "%f_tw", "%f_ss", "%f_tot", "%f_inv", "%f_shfl", "%f_sig_tmp", "%f_one_m_sig"].map(String::from),
+        ["%f_xm", "%f_u0", "%f_u1", "%f_tw", "%f_ss", "%f_tot", "%f_inv", "%f_shfl", "%f_sig_tmp", "%f_one_m_sig"]
+            .map(String::from),
     );
     let mut u32_names: Vec<String> = [
         "%r_B", "%r_T", "%r_C", "%r_tid", "%r_x", "%r_blk", "%r_span", "%r_b", "%r_t0", "%r_t1", "%r_t",
@@ -1058,7 +1180,9 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     u64_names.extend(outs.iter().cloned());
     let mut reg_decls = lane_registers(pred_names, u32_names, u64_names, f32_names);
     if !layout.streamed && spec.io_dtype != ReductionIoDType::F32 {
-        reg_decls.push(PtxRegDecl::named(PtxType::B32, &NEXT_WORDS));
+        let mut b32_extra: Vec<String> = NEXT_WORDS.iter().map(|s| (*s).to_string()).collect();
+        b32_extra.extend(window_words.concat());
+        reg_decls.push(PtxRegDecl::Named { ty: PtxType::B32, names: b32_extra });
     }
     finalize_planned_recurrence_kernel(Emitter::Conv1d, facts, planned, 1,
                                        (layout.smem_bytes != 0).then(|| "smem_conv".into()), reg_decls, body)
@@ -1147,6 +1271,17 @@ pub fn conv1d_scratch(req: RecurrencePlanRequest, layout: &ConvLayout) -> Result
         0
     };
     Ok(ConvScratch { sums_bytes, slab_bytes })
+}
+
+/// `sum += a * b`: fused `fma.rn.f32` in fast mode, or compensated `mul` + Kahan sum under `accurate`.
+fn emit_accumulate_prod(body: &mut Vec<String>, sum: &str, comp: Option<&str>, a: &str, b: &str) {
+    match comp {
+        None => body.push(format!("fma.rn.f32 {sum}, {a}, {b}, {sum};")),
+        Some(_) => {
+            body.push(format!("mul.f32 %f_term, {a}, {b};"));
+            emit_accumulate(body, sum, comp, "%f_term");
+        }
+    }
 }
 
 /// `sum += term`, compensated where `comp` names its compensation (Kahan: `sum - comp` the total).
@@ -1258,10 +1393,74 @@ fn emit_token_gradient(
     }
 }
 
-/// Token `%r_t`'s pre-activation gradient (`emit_token_gradient`) of the program's piece: each piece's own work
-/// (its output gradient's dtype, its head) behind a branch the programs of the other pieces take (`%p_g{index}`),
-/// rejoining before the next, so the walk has one path to its scratch stores (`machine::affine`); a conv of one
-/// piece branches nowhere.
+/// Distinct `(out_dtype, HeadSum)` piece gradient groups so identical pieces (e.g. normalized Q and K
+/// in BF16) share one branch arm inside the backward token loop.
+fn piece_gradient_groups(spec: &DepthwiseConv1dSpec, layout: &ConvLayout) -> Vec<(usize, Vec<usize>)> {
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (index, piece) in spec.pieces.iter().enumerate() {
+        let key = (piece.out_dtype, layout.sums[index]);
+        if let Some((_, members)) = groups
+            .iter_mut()
+            .find(|(rep, _)| (spec.pieces[*rep].out_dtype, layout.sums[*rep]) == key)
+        {
+            members.push(index);
+        } else {
+            groups.push((index, vec![index]));
+        }
+    }
+    groups
+}
+
+/// Distinct `out_dtype` groups across `spec.pieces` for running-pointer `%rd_dycur` fetches.
+fn piece_dtype_groups(spec: &DepthwiseConv1dSpec) -> Vec<(ReductionIoDType, Vec<usize>)> {
+    let mut groups: Vec<(ReductionIoDType, Vec<usize>)> = Vec::new();
+    for (index, piece) in spec.pieces.iter().enumerate() {
+        if let Some((_, members)) = groups.iter_mut().find(|(dt, _)| *dt == piece.out_dtype) {
+            members.push(index);
+        } else {
+            groups.push((piece.out_dtype, vec![index]));
+        }
+    }
+    groups
+}
+
+/// Sets `%p_grp` to the OR of `%p_g{i}` across `members` (single piece uses `%p_g{i}` directly).
+fn emit_group_pred(body: &mut Vec<String>, members: &[usize]) -> String {
+    if members.len() == 1 {
+        return format!("%p_g{}", members[0]);
+    }
+    body.push(format!("or.pred %p_grp, %p_g{}, %p_g{};", members[0], members[1]));
+    for &m in &members[2..] {
+        body.push(format!("or.pred %p_grp, %p_grp, %p_g{m};"));
+    }
+    "%p_grp".into()
+}
+
+/// Issues token `%r_t`'s output gradient from the CTA's prologue-hoisted `%rd_dycur` pointer
+/// (zero per-token 64-bit multiplies, zero branches when all pieces share `out_dtype`) and
+/// optional `valid` flag from running `%rd_vcur`.
+fn emit_dy_fetch_cur(body: &mut Vec<String>, spec: &DepthwiseConv1dSpec, dy: &[String], tag: &str) {
+    let groups = piece_dtype_groups(spec);
+    body.push("mov.u64 %rd_ptr, %rd_dycur;".into());
+    if groups.len() == 1 {
+        emit_lanes_fetch(body, &DY_WORDS, dy, groups[0].0, "%p_dy");
+    } else {
+        for (gi, (dtype, members)) in groups.iter().enumerate() {
+            let pred = emit_group_pred(body, members);
+            body.push(format!("@!{pred} bra L_{tag}_DF{gi};"));
+            emit_lanes_fetch(body, &DY_WORDS, dy, *dtype, "%p_dy");
+            body.push(format!("L_{tag}_DF{gi}:"));
+        }
+    }
+    if spec.has_valid {
+        body.push("mov.u32 %r_val, 0;".into());
+        body.push("@%p_tok ld.global.u32 %r_val, [%rd_vcur];".into());
+    }
+}
+
+/// Token `%r_t`'s pre-activation gradient (`emit_token_gradient`) of the program's piece: collapses
+/// pieces with identical `(out_dtype, HeadSum)` into one arm, rejoining before the next step so
+/// the walk keeps one path to its scratch stores (`machine::affine`).
 fn emit_piece_gradients(
     body: &mut Vec<String>,
     spec: &DepthwiseConv1dSpec,
@@ -1269,14 +1468,16 @@ fn emit_piece_gradients(
     lanes: TokenLanes<'_>,
     tag: &str,
 ) {
-    let branched = spec.pieces.len() > 1;
-    for index in 0..spec.pieces.len() {
+    let groups = piece_gradient_groups(spec, layout);
+    let branched = groups.len() > 1;
+    for (gi, (rep, members)) in groups.iter().enumerate() {
         if branched {
-            body.push(format!("@!%p_g{index} bra L_{tag}_G{index};"));
+            let pred = emit_group_pred(body, members);
+            body.push(format!("@!{pred} bra L_{tag}_G{gi};"));
         }
-        emit_token_gradient(body, spec, layout, index, lanes);
+        emit_token_gradient(body, spec, layout, *rep, lanes);
         if branched {
-            body.push(format!("L_{tag}_G{index}:"));
+            body.push(format!("L_{tag}_G{gi}:"));
         }
     }
 }
@@ -1511,8 +1712,7 @@ fn emit_streamed_backward(
     emit_slab_row(body, "%r_r", layout);
     emit_scratch_lanes(body, false, "%rd_sl", token.dpre);
     for (v, (d, input)) in token.dpre.iter().zip(lanes.inputs).enumerate() {
-        body.push(format!("mul.f32 %f_term, {d}, {input};"));
-        emit_accumulate(body, &lanes.sums[v], req.accurate.then_some(lanes.sum_comps[v].as_str()), "%f_term");
+        emit_accumulate_prod(body, &lanes.sums[v], req.accurate.then_some(lanes.sum_comps[v].as_str()), d, input);
     }
     body.push("setp.eq.u32 %p_done, %r_r, 0;".into());
     body.push("@%p_done bra L_WTE;".into());
@@ -1757,8 +1957,15 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     // A streamed walk holds no taps, window, later tokens' gradients or tap sums, a channel's input and tap sum
     // at a time in their place (`emit_streamed_backward`).
     let (held, carried) = if layout.streamed { (0, 0) } else { (count, hist) };
+    let packed_win = uses_packed_window(&spec, vec, layout.streamed);
     let taps = lane_names("%f_w", vec, held);
-    let window = lane_names("%f_x", vec, held);
+    let window = if packed_win { Vec::new() } else { lane_names("%f_x", vec, held) };
+    let window_words = if packed_win { lane_names("%b_win", vec / 2, held) } else { Vec::new() };
+    let win_storage = if packed_win {
+        WindowStorage::Packed { words: &window_words, dtype: spec.io_dtype }
+    } else {
+        WindowStorage::Float(&window)
+    };
     let carry = lane_names("%f_g", vec, carried);
     let tap_sums = lane_names("%f_dw", vec, held);
     let tap_comps = lane_names("%f_dc", vec, held);
@@ -1821,10 +2028,34 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         emit_streamed_backward(&mut body, &spec, &layout, &dys, token, &walk);
     } else {
         emit_taps(&mut body, &spec, &taps, req.has_bias.then_some(&bias[..]));
+        // Prologue-hoist this CTA's single piece `%rd_dycur` (at token `t0 + walked - 1`) and byte
+        // stride `%rd_dy_step`, plus `%rd_dxcur` (at `t0 + tokens - 1`) and optional `%rd_vcur`, so
+        // `p_dy0..N` die before `L_T` and the hot loop needs zero per-token `dy`/`dx`/`valid` muls.
+        body.push(format!("add.u32 %r_t, %r_t0, {};", walked - 1));
+        for (index, (dy_base, piece)) in dys.iter().zip(&spec.pieces).enumerate() {
+            let dy_eb = piece.out_dtype.element_bytes();
+            let step_bytes = u64::from(piece.width) * u64::from(dy_eb);
+            emit_token_ptr(&mut body, dy_base, "%r_t", piece.width, "%rd_cl", dy_eb);
+            if index == 0 {
+                body.push("mov.u64 %rd_dycur, %rd_ptr;".into());
+                body.push(format!("mov.u64 %rd_dy_step, {step_bytes};"));
+            } else {
+                body.push(format!("selp.b64 %rd_dycur, %rd_ptr, %rd_dycur, %p_g{index};"));
+                body.push(format!("selp.b64 %rd_dy_step, {step_bytes}, %rd_dy_step, %p_g{index};"));
+            }
+        }
+        body.push(format!("add.u32 %r_pos, %r_t0, {};", tokens - 1));
+        emit_token_ptr(&mut body, "%rd_dx", "%r_pos", channels, "%rd_c", eb);
+        body.push("mov.u64 %rd_dxcur, %rd_ptr;".into());
+        let dx_step_bytes = u64::from(channels) * u64::from(eb);
+        if spec.has_valid {
+            emit_mask_ptr(&mut body, "%rd_valid", "%r_t");
+            body.push("mov.u64 %rd_vcur, %rd_ptr;".into());
+        }
         // The window at the walk's first token, `t0 + tokens + K - 2`: positions `t0 + tokens - 1 + j`.
         for j in 0..=hist {
             body.push(format!("add.u32 %r_pos, %r_t0, {};", tokens - 1 + j));
-            emit_window_input(&mut body, &spec, &window, &docs, j as usize);
+            emit_window_slot_input(&mut body, &spec, win_storage, &docs, j as usize);
         }
         for v in 0..vec as usize {
             for name in carry[v].iter().chain(&tap_sums[v]).chain(req.accurate.then_some(&tap_comps[v]).into_iter().flatten()) {
@@ -1845,14 +2076,14 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         // The token's output gradient and the next token's oldest input, whatever the filter's taps, issued before
         // the token's work so it hides their transfers: no next input past the walk's last token, the span's first
         // (before a row's first token, `state_in`'s slots end there).
-        emit_dy_fetch(&mut body, &spec, &dys, &dy, "T");
+        emit_dy_fetch_cur(&mut body, &spec, &dy, "T");
         body.push("setp.ne.u32 %p_more, %r_r, 0;".into());
         body.push(format!("sub.u32 %r_pos, %r_t, {};", hist + 1));
         emit_window_fetch(&mut body, &spec, &NEXT_WORDS, &next, "%r_dnext", Some("%p_more"));
         if spec.has_documents {
             emit_document_masks(&mut body, &docs);
         }
-        emit_preactivation(&mut body, &spec, &window, &taps, &bias, &pre);
+        emit_preactivation(&mut body, &spec, win_storage, &taps, &bias, &pre);
         for v in 0..vec as usize {
             if req.has_silu {
                 emit_gate_act_f32(&mut body, &pre[v], &act[v], Some(&slope[v]), GateActivation::Silu, req.accurate);
@@ -1867,15 +2098,11 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         body.push("@!%p_own bra L_PAST;".into());
         for v in 0..vec as usize {
             emit_accumulate(&mut body, &bias_sums[v], req.accurate.then_some(bias_comps[v].as_str()), &dpre[v]);
-            for j in 0..=hist as usize {
-                let mut input = window[v][j].clone();
-                if spec.has_documents && j < hist as usize {
-                    body.push(format!("selp.f32 %f_xm, {input}, 0f00000000, %p_m{j};"));
-                    input = "%f_xm".into();
-                }
-                body.push(format!("mul.f32 %f_term, {}, {input};", dpre[v]));
-                emit_accumulate(&mut body, &tap_sums[v][j], comp(&tap_comps, v, j).as_deref(), "%f_term");
-            }
+        }
+        emit_for_window_slots(&mut body, &spec, win_storage, |body, v, j, input| {
+            emit_accumulate_prod(body, &tap_sums[v][j], comp(&tap_comps, v, j).as_deref(), &dpre[v], input);
+        });
+        for v in 0..vec as usize {
             body.push(format!("mul.f32 {}, {}, {};", dx[v], dpre[v], taps[v][hist as usize]));
             for i in 0..hist as usize {
                 let mut later = carry[v][i].clone();
@@ -1900,8 +2127,9 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
                 body.push(format!("add.f32 {d}, {d}, {c};"));
             }
         }
-        emit_token_ptr(&mut body, "%rd_dx", "%r_t", channels, "%rd_c", eb);
+        body.push("mov.u64 %rd_ptr, %rd_dxcur;".into());
         emit_lanes_store(&mut body, &dx, spec.io_dtype, "%p_dy");
+        body.push(format!("@%p_more sub.u64 %rd_dxcur, %rd_dxcur, {dx_step_bytes};"));
         body.push("L_PAST:".into());
         // The later tokens' gradients one along, this token's first; the window one back.
         for v in 0..vec as usize {
@@ -1911,8 +2139,21 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
             if hist > 0 {
                 body.push(format!("mov.f32 {}, {};", carry[v][0], dpre[v]));
             }
-            for j in (1..=hist as usize).rev() {
-                body.push(format!("mov.f32 {}, {};", window[v][j], window[v][j - 1]));
+        }
+        match win_storage {
+            WindowStorage::Packed { words, .. } => {
+                for lane in words {
+                    for j in (1..=hist as usize).rev() {
+                        body.push(format!("mov.b32 {}, {};", lane[j], lane[j - 1]));
+                    }
+                }
+            }
+            WindowStorage::Float(window) => {
+                for lane in window {
+                    for j in (1..=hist as usize).rev() {
+                        body.push(format!("mov.f32 {}, {};", lane[j], lane[j - 1]));
+                    }
+                }
             }
         }
         if spec.has_documents {
@@ -1930,13 +2171,24 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         body.push("setp.eq.u32 %p_done, %r_r, 0;".into());
         body.push("@%p_done bra L_TE;".into());
         body.push("sub.u32 %r_r, %r_r, 1;".into());
-        let oldest = at(&window, 0);
-        if spec.io_dtype == ReductionIoDType::F32 {
-            for (input, fetched) in oldest.iter().zip(&next) {
-                body.push(format!("mov.f32 {input}, {fetched};"));
+        body.push("sub.u64 %rd_dycur, %rd_dycur, %rd_dy_step;".into());
+        if spec.has_valid {
+            body.push("sub.u64 %rd_vcur, %rd_vcur, 4;".into());
+        }
+        match win_storage {
+            WindowStorage::Packed { words, .. } => {
+                emit_store_packed_slot(&mut body, words, 0, &NEXT_WORDS);
             }
-        } else {
-            emit_lanes_widen(&mut body, &NEXT_WORDS, &oldest, spec.io_dtype);
+            WindowStorage::Float(window) => {
+                let oldest = at(window, 0);
+                if spec.io_dtype == ReductionIoDType::F32 {
+                    for (input, fetched) in oldest.iter().zip(&next) {
+                        body.push(format!("mov.f32 {input}, {fetched};"));
+                    }
+                } else {
+                    emit_lanes_widen(&mut body, &NEXT_WORDS, &oldest, spec.io_dtype);
+                }
+            }
         }
         if spec.has_documents {
             body.push(format!("mov.u32 {}, %r_dnext;", docs[0]));
@@ -2013,8 +2265,8 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         f32_names.extend(next.iter().cloned());
     }
     f32_names.extend(
-        ["%f_xm", "%f_term", "%f_ky", "%f_kt", "%f_tmp", "%f_ss", "%f_tot", "%f_inv", "%f_shfl", "%f_sig_tmp",
-            "%f_one_m_sig", "%f_tw"]
+        ["%f_xm", "%f_u0", "%f_u1", "%f_term", "%f_ky", "%f_kt", "%f_tmp", "%f_ss", "%f_tot", "%f_inv", "%f_shfl",
+            "%f_sig_tmp", "%f_one_m_sig", "%f_tw"]
             .map(String::from),
     );
     let mut u32_names: Vec<String> = [
@@ -2027,7 +2279,9 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     u32_names.extend(docs.iter().cloned());
     u32_names.extend(carry_docs.iter().cloned());
     let mut pred_names: Vec<String> = ["%p_lead", "%p_done", "%p_sig_zero", "%p_live", "%p_tok", "%p_dy", "%p_in", "%p_held",
-        "%p_ld", "%p_sel", "%p_val", "%p_own", "%p_e", "%p_more", "%p_first", "%p_st"].map(String::from).to_vec();
+        "%p_ld", "%p_sel", "%p_val", "%p_own", "%p_e", "%p_more", "%p_first", "%p_st", "%p_grp"]
+        .map(String::from)
+        .to_vec();
     pred_names.extend((0..hist.max(1)).map(|j| format!("%p_m{j}")));
     if spec.pieces.len() > 1 {
         pred_names.extend((0..spec.pieces.len()).map(|index| format!("%p_g{index}")));
@@ -2036,12 +2290,15 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         "%rd_x", "%rd_w", "%rd_bias", "%rd_sin", "%rd_dsin", "%rd_dsout", "%rd_valid", "%rd_docs", "%rd_dx",
         "%rd_scratch", "%rd_slabs", "%rd_row", "%rd_srow", "%rd_c", "%rd_cl", "%rd_el", "%rd_ptr", "%rd_slot",
         "%rd_held", "%rd_wrow", "%rd_k", "%rd_prog", "%rd_lane", "%rd_sums", "%rd_sptr", "%rd_slab", "%rd_sl",
+        "%rd_dycur", "%rd_dy_step", "%rd_dxcur", "%rd_vcur",
     ]
     .map(String::from)
     .to_vec();
     u64_names.extend(dys.iter().cloned());
     let mut reg_decls = lane_registers(pred_names, u32_names, u64_names, f32_names);
-    reg_decls.push(PtxRegDecl::named(PtxType::B32, &[DY_WORDS, NEXT_WORDS].concat()));
+    let mut b32_extra: Vec<String> = [DY_WORDS, NEXT_WORDS].concat().into_iter().map(String::from).collect();
+    b32_extra.extend(window_words.concat());
+    reg_decls.push(PtxRegDecl::Named { ty: PtxType::B32, names: b32_extra });
     finalize_planned_recurrence_kernel(Emitter::Conv1dBackward, facts, planned, 1,
                                        (layout.smem_bytes != 0).then(|| "smem_conv".into()), reg_decls, body)
 }
@@ -2919,6 +3176,82 @@ mod tests {
             assert!(layout.streamed && layout.spans * layout.blocks > 64, "{layout:?}");
             scope.spawn(move || emit_depthwise_conv1d_bwd_ptx_with_facts(spec, b300).unwrap());
         });
+    }
+
+    #[test]
+    fn packed_window_and_grouped_bf16_pieces_match_f64_and_balance_long_spans() {
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        // Long training sequence: 3 homogeneous BF16 pieces (normalized Q/K heads + unnormalized V).
+        let mut long_req = conv_req(2, 32768, 8192, 4);
+        long_req.accurate = false;
+        long_req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+        let mut long_spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, long_req);
+        long_spec.pieces = vec![
+            ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
+            ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
+            ConvPiece { width: 4096, head: 0, out_dtype: ReductionIoDType::Bf16 },
+        ];
+        let long_layout = derive_conv1d_layout(&long_spec, b300, true).unwrap();
+        assert!(uses_packed_window(&long_spec, long_layout.vec, long_layout.streamed));
+        assert_eq!(long_layout.smem_bytes, 0);
+        assert!(long_layout.tokens >= 128 && long_layout.spans <= 256, "{long_layout:?}");
+        assert_eq!(piece_dtype_groups(&long_spec).len(), 1);
+        assert_eq!(piece_gradient_groups(&long_spec, &long_layout).len(), 2);
+
+        // Execute homogeneous 3-piece BF16 fwd + bwd through the PTX machine against f64 truth.
+        let (rows, length, taps) = (2usize, 48usize, 4usize);
+        let widths = [16u32, 16, 32];
+        let channels = widths.iter().sum::<u32>() as usize;
+        let mut req = conv_req(rows as u32, length as u32, channels as u32, taps as u32);
+        req.accurate = false;
+        let mut fwd_spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
+        fwd_spec.pieces = vec![
+            ConvPiece { width: widths[0], head: 8, out_dtype: ReductionIoDType::Bf16 },
+            ConvPiece { width: widths[1], head: 8, out_dtype: ReductionIoDType::Bf16 },
+            ConvPiece { width: widths[2], head: 0, out_dtype: ReductionIoDType::Bf16 },
+        ];
+        fwd_spec.has_valid = true;
+        fwd_spec.has_documents = true;
+        let fwd_layout = derive_conv1d_layout(&fwd_spec, b300, false).unwrap();
+        assert!(uses_packed_window(&fwd_spec, fwd_layout.vec, fwd_layout.streamed));
+        let hist = taps - 1;
+        let x: Vec<f32> = (0..rows * length * channels).map(|i| bf16((((i * 7 + 3) % 23) as f32 - 11.0) * 0.08)).collect();
+        let w: Vec<f32> = (0..channels * taps).map(|i| (((i * 5 + 1) % 11) as f32 - 5.0) * 0.11).collect();
+        let bias: Vec<f32> = (0..channels).map(|i| ((i % 5) as f32 - 2.0) * 0.04).collect();
+        let state: Vec<f32> = (0..rows * hist * channels).map(|i| bf16((((i * 3 + 2) % 13) as f32 - 6.0) * 0.09)).collect();
+        let valid: Vec<i32> = (0..rows * length).map(|i| i32::from(i % 7 != 3)).collect();
+        let docs: Vec<i32> = (0..rows * length).map(|i| ((i % length) / 11 + i / length * 100) as i32).collect();
+        let (want_y, want_sout) = reference(&fwd_spec, &x, &w, &bias, &state, &valid, &docs);
+        let (got_y, got_sout) = run(&fwd_spec, &x, &w, &bias, &state, &valid, &docs);
+        assert_eq!(got_sout, want_sout);
+        for (p, (g, r)) in got_y.iter().zip(&want_y).enumerate() {
+            for (i, (gv, rv)) in g.iter().zip(r).enumerate() {
+                assert!((gv - rv).abs() <= 1e-2 * rv.abs().max(1.0), "fwd piece {p}[{i}] {gv} != {rv}");
+            }
+        }
+        let mut bwd_spec = fwd_spec.clone();
+        bwd_spec.req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+        let dys: Vec<Vec<f32>> = bwd_spec
+            .pieces
+            .iter()
+            .enumerate()
+            .map(|(p, piece)| {
+                (0..rows * length * piece.width as usize)
+                    .map(|i| bf16((((i * 11 + 5 * p + 1) % 17) as f32 - 8.0) * 0.07))
+                    .collect()
+            })
+            .collect();
+        let dsout: Vec<f32> = (0..rows * hist * channels).map(|i| bf16((((i * 13 + 4) % 19) as f32 - 9.0) * 0.05)).collect();
+        let want_g = reference_grads(&bwd_spec, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
+        let (got_g, bwd_layout) = run_backward(&bwd_spec, b300, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
+        assert!(uses_packed_window(&bwd_spec, bwd_layout.vec, bwd_layout.streamed));
+        for (idx, (name, (got, want))) in ["dx", "dstate_in", "dw", "db"].iter().zip(got_g.iter().zip(&want_g)).enumerate() {
+            let scale = want.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+            let rounded = if idx < 2 { 2f64.powi(-8) } else { 0.0 };
+            for (i, (gv, rv)) in got.iter().zip(want).enumerate() {
+                assert!((f64::from(*gv) - rv).abs() <= 1e-4 * scale + rounded * rv.abs(), "{name}[{i}] {gv} != {rv}");
+            }
+        }
     }
 
     #[test]
