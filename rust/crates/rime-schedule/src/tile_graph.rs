@@ -447,6 +447,10 @@ pub enum TileOpAttachment {
         accumulate_after_first: bool,
         defer_wait: bool,
     },
+    /// Attaches a rolling multi-stage ring cursor (`slot = lp % stages`, parity flipping on wrap)
+    /// driven by enclosing loop depth `loop_depth` onto a `RingAcquire`/`RingRelease`/`AsyncCopy`/
+    /// `BarrierArrive`/`BarrierWait` op without unrolling the loop.
+    RingCycle { loop_depth: u8 },
     /// Override drain semantics on `AsyncCopy`, `Product`, `Reduce`, `ScanStep`, or `Elementwise`.
     Drain(DrainMode),
     /// Attach a canonical `rime_ptx::codegen::hooks::Program` expression to `ScheduleOp::Elementwise`.
