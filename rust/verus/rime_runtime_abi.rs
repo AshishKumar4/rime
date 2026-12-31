@@ -290,8 +290,10 @@ fn verify_peer_graph_pdl_and_control_lattice(
             assert(false);
         }
     }
-    assert(peer_table_words(2) == Some(8u64));
-    assert(peer_table_skip_offset(2) == Some(56u64));
+    let tw2 = peer_table_words(2);
+    assert(tw2 == Some(8u64));
+    let skip2 = peer_table_skip_offset(2);
+    assert(skip2 == Some(56u64));
 
     let arms = validate_conditional_arm_count(is_switch, arm_count);
     match arms {
@@ -302,14 +304,19 @@ fn verify_peer_graph_pdl_and_control_lattice(
             assert(arm_count == 0 || (!is_switch && arm_count > 2) || arm_count > u32::MAX as usize);
         }
     }
-    assert(validate_conditional_arm_count(false, 0).is_none());
-    assert(validate_conditional_arm_count(false, 2) == Some(2u32));
-    assert(validate_conditional_arm_count(false, 3).is_none());
-    assert(validate_conditional_arm_count(true, 3) == Some(3u32));
+    let if0 = validate_conditional_arm_count(false, 0);
+    assert(if0.is_none());
+    let if2 = validate_conditional_arm_count(false, 2);
+    assert(if2 == Some(2u32));
+    let if3 = validate_conditional_arm_count(false, 3);
+    assert(if3.is_none());
+    let sw3 = validate_conditional_arm_count(true, 3);
+    assert(sw3 == Some(3u32));
 
     let emit_pdl = should_emit_pdl_edge(pdl_capable, consumer_pdl, wait_is_pdl_producer);
     assert(emit_pdl <==> (pdl_capable && consumer_pdl && wait_is_pdl_producer));
-    assert(!should_emit_pdl_edge(false, true, true));
+    let pdl_off = should_emit_pdl_edge(false, true, true);
+    assert(!pdl_off);
 
     let slice_ok = validate_pdl_edge_slice(waits_len, edges_len);
     assert(slice_ok <==> match edges_len { Some(n) => n == waits_len, None => true });
