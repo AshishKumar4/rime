@@ -106,17 +106,15 @@ unsafe fn capture(
     outcome.map(|()| captured)
 }
 
-/// The graph NCCL makes of a collective, until it is part of a step's.
-///
-/// Each collective has one of its own. NCCL may call the host before the collective runs, and gives such a call
-/// nothing to wait for beyond the graph it is captured in, not even the one of the collective before.
+/// A stream-captured child CUDA graph (NCCL collective or pure-GPU [`Step::captured_external_call`]),
+/// held until embedded into a step's monolithic graph.
 pub(crate) struct Captured {
-    /// Null once it is part of a step's.
+    /// Null once moved into a parent graph.
     pub(crate) graph: sys::CUgraph,
-    /// NCCL destroys a communicator only after its last graph has gone.
-    _among: Communicator,
-    /// Whether it calls the host or uses events, which CUDA runs in no loop of a graph: NCCL's graph does where it
-    /// reaches another machine.
+    /// NCCL destroys a communicator only after its last graph has gone (`None` for external captures).
+    _among: Option<Communicator>,
+    /// Whether it calls the host or uses events, which CUDA runs in no conditional graph body:
+    /// NCCL's graph does where it reaches another machine.
     pub(crate) calls_host: bool,
     pub(crate) empty: bool,
     context: Arc<Context>,
@@ -126,33 +124,29 @@ pub(crate) struct Captured {
 unsafe impl Send for Captured {}
 
 impl Captured {
+    /// Captures stream-ordered work emitted by `record` on `stream` under relaxed capture mode,
+    /// inspecting the resulting graph for emptiness and host/event nodes.
+    ///
     /// # Safety
-    /// As for [`Communicator::start`]. `stream` must be idle and no other thread may use it, and its context,
-    /// `context`, must be current.
-    unsafe fn new(
+    /// `stream` must be idle and unused by other threads, and `context` must be current on this thread.
+    pub(crate) unsafe fn capture_on_stream(
         context: &Arc<Context>,
-        collective: &Uncaptured,
         stream: sys::CUstream,
+        among: Option<Communicator>,
+        record: impl FnOnce(sys::CUstream) -> Result<(), RuntimeError>,
     ) -> Result<Self, RuntimeError> {
-        let Uncaptured {
-            among,
-            kind,
-            from,
-            parts,
-            ..
-        } = collective;
-        // Relaxed, as NCCL may allocate and connect while it is captured, and other threads go on as ever.
+        // Relaxed, as NCCL or external GPU libraries may allocate/init while captured without blocking other threads.
         let mode = sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
         // SAFETY: the caller's promise.
         unsafe { sys::cuStreamBeginCapture_v2(stream, mode) }.result()?;
-        // SAFETY: the caller's promise.
-        let started = unsafe { among.start(*kind, from, parts, stream) };
+        let started = record(stream);
+        context.bind_to_thread()?;
         let mut graph = null_mut();
-        // SAFETY: this ends what began above, whatever became of it.
+        // SAFETY: this ends what began above, whatever became of `record`.
         let ended = unsafe { sys::cuStreamEndCapture(stream, &mut graph) }.result();
         let mut captured = Self {
             graph,
-            _among: among.clone(),
+            _among: among,
             calls_host: false,
             empty: false,
             context: context.clone(),
@@ -168,6 +162,29 @@ impl Captured {
         captured.empty = nodes.is_empty();
         captured.calls_host = Self::calls_host(nodes)?;
         Ok(captured)
+    }
+
+    /// # Safety
+    /// As for [`Communicator::start`]. `stream` must be idle and no other thread may use it, and its context,
+    /// `context`, must be current.
+    unsafe fn new(
+        context: &Arc<Context>,
+        collective: &Uncaptured,
+        stream: sys::CUstream,
+    ) -> Result<Self, RuntimeError> {
+        let Uncaptured {
+            among,
+            kind,
+            from,
+            parts,
+            ..
+        } = collective;
+        // SAFETY: the caller's promise.
+        unsafe {
+            Self::capture_on_stream(context, stream, Some(among.clone()), |raw| {
+                among.start(*kind, from, parts, raw)
+            })
+        }
     }
 
     fn nodes(graph: sys::CUgraph) -> Result<Vec<sys::CUgraphNode>, DriverError> {

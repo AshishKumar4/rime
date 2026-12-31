@@ -160,7 +160,7 @@ pub(crate) enum BankGroup {
     Shared,
 }
 
-impl GroupedCall<'_> {
+impl<'a> GroupedCall<'a> {
     pub(crate) const fn bank_group(self) -> BankGroup {
         if self.first {
             BankGroup::Offset
@@ -174,6 +174,24 @@ impl GroupedCall<'_> {
     pub(crate) const fn bank_group_reg(self) -> (BankGroup, &'static str) {
         let bg = self.bank_group();
         (bg, bank_group(bg))
+    }
+
+    /// Resolves staged prologue reads for `GroupedGmm`, indexing `prologue_a` by routed slot
+    /// (`%r_M_out`) when `routed_prologue_a` is set under `GatheredRows`.
+    fn gmm_staged_reads(
+        self,
+        req: GemmPlanRequest,
+        gw: &'static str,
+    ) -> (Option<StagedRead<'a>>, Option<StagedRead<'a>>) {
+        let a_routed =
+            matches!(req.gather_mode, GemmGatherMode::GatheredRows) && self.routed_prologue_a;
+        let (a_read, b_read) = staged_reads(
+            self.hooks,
+            (if a_routed { "%r_M_out" } else { "%r_M_src" }, "%r_N"),
+            Some(("%r_g", gw)),
+            req.accurate,
+        );
+        (a_read.map(|r| r.with_routed_rows(a_routed)), b_read)
     }
 }
 
@@ -1040,8 +1058,7 @@ fn build_gmm_hopper(
     call: GroupedCall<'_>,
 ) -> PtxKernel {
     let (bg, gw) = call.bank_group_reg();
-    let (hooks, req) = (call.hooks, spec.req);
-    let hooked = hooks.epilogue();
+    let (req, hooks, hooked) = (spec.req, call.hooks, call.hooks.epilogue());
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
     // Blockwise FP8 (`StepScales1x128`): each 128-deep step's products summed apart, then scaled by its rows' and
@@ -1073,16 +1090,7 @@ fn build_gmm_hopper(
         a_bytes + b_bytes,
     )
     .with_settle_threads(HOPPER_SETTLE_THREADS);
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src` (or `M_out` when
-    // `routed_prologue_a` indexes routed slots), W's its N, each by its group.
-    let a_routed = has_gather && call.routed_prologue_a;
-    let (a_read, b_read) = staged_reads(
-        hooks,
-        (if a_routed { "%r_M_out" } else { "%r_M_src" }, "%r_N"),
-        Some(("%r_g", gw)),
-        req.accurate,
-    );
-    let a_read = a_read.map(|r| r.with_routed_rows(a_routed));
+    let (a_read, b_read) = call.gmm_staged_reads(req, gw);
     if !plan.uses_tma {
         let rows = if has_gather {
             TileRowSource::Gathered {
@@ -1986,19 +1994,9 @@ fn build_gmm_mma_sync(
     call: GroupedCall<'_>,
 ) -> PtxKernel {
     let (bg, gw) = call.bank_group_reg();
-    let (hooks, req) = (call.hooks, spec.req);
-    let hooked = hooks.epilogue();
+    let (req, hooks, hooked) = (spec.req, call.hooks, call.hooks.epilogue());
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src` (or `M_out` when
-    // `routed_prologue_a` indexes routed slots), W's its N, by the group.
-    let a_routed = has_gather && call.routed_prologue_a;
-    let (a_read, b_read) = staged_reads(
-        hooks,
-        (if a_routed { "%r_M_out" } else { "%r_M_src" }, "%r_N"),
-        Some(("%r_g", gw)),
-        req.accurate,
-    );
-    let a_read = a_read.map(|r| r.with_routed_rows(a_routed));
+    let (a_read, b_read) = call.gmm_staged_reads(req, gw);
     let is_gated = req.epilogue.is_gated_packed();
     let is_block_scaled_in = matches!(
         req.scale_mode,
@@ -4342,8 +4340,9 @@ pub fn plan_grouped_gmm_called(
         String::new()
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let narrow_ep = super::ring::blackwell_epilogue_narrow(req, plan);
     let spec_key = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -4366,6 +4365,7 @@ pub fn plan_grouped_gmm_called(
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         if expanded_ep128 { "_ep128" } else { "" },
+        if narrow_ep { "_nrw" } else { "" },
         hook_tag,
         grp_tag,
         plan.tile_m,
@@ -6797,8 +6797,9 @@ fn plan_grouped_tgmm_internal(
         _ => String::new(),
     };
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let narrow_ep = super::ring::blackwell_epilogue_narrow(req, plan);
     let spec_key = format!(
-        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
+        "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}s{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
@@ -6818,6 +6819,7 @@ fn plan_grouped_tgmm_internal(
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+        if narrow_ep { "_nrw" } else { "" },
         hooks.tag(),
         plan.tile_m,
         plan.tile_n,

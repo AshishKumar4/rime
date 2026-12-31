@@ -5,11 +5,16 @@
 
 #![forbid(unsafe_code)]
 
+mod attention_emit;
+mod hook_emit;
 pub mod layout;
 pub mod mlir;
 pub mod tpu_verify;
 
-pub use layout::{BlockSpecDesc, TpuTileLayout, derive_tpu_block_spec, derive_tpu_tile_layout};
+pub use layout::{
+    BlockSpecDesc, TpuTileLayout, derive_tpu_block_spec, derive_tpu_tile_layout,
+    plan_tpu_bhsd_flash_attention_tiles,
+};
 pub use mlir::{
     HbmBuffer, MosaicTpuLowerer, TpuLowerError, TpuLoweredArtifact, audit_mosaic_mlir, compute_mlir_blake3,
     lower_tiled_tpu_schedule, lower_verified_tpu_schedule,

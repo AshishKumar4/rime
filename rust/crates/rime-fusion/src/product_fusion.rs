@@ -2349,19 +2349,21 @@ fn try_fuse_matmul_inner(
         if (options.use_cost_gate || has_synthetic_a)
             && (ca.is_some() || cb.is_some() || ce.is_some() || b_tr_node.is_some())
         {
-            let Some(unfused_extra_s) = score_hooked_unfused_extra_seconds(
-                graph,
-                index,
-                target,
-                options,
-                has_synthetic_a,
-                mm.out_val,
-                ce,
-                [(true, ca, mm.a_val), (false, cb, mm.b_val)],
-                b_tr_node,
-                &keep,
-                &replaced_set,
-            ) else {
+            let Some((unfused_extra_s, epilogue_eliminated_launch)) =
+                score_hooked_unfused_extra_seconds(
+                    graph,
+                    index,
+                    target,
+                    options,
+                    has_synthetic_a,
+                    mm.out_val,
+                    ce,
+                    [(true, ca, mm.a_val), (false, cb, mm.b_val)],
+                    b_tr_node,
+                    &keep,
+                    &replaced_set,
+                )
+            else {
                 continue;
             };
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
@@ -2380,7 +2382,14 @@ fn try_fuse_matmul_inner(
                     GemmEpilogueScales::default(),
                 )
                 .ok()??;
-                Some(delta - unfused_extra_s)
+                let extra_s = unfused_extra_s
+                    + pair_finish_launch_clock_align(
+                        target,
+                        bare_mode,
+                        fused_mode,
+                        epilogue_eliminated_launch,
+                    );
+                Some(delta - extra_s)
             });
             match quoted {
                 Some(delta_s) => {
@@ -2987,6 +2996,25 @@ fn push_product_hook_attrs(
 /// Computes the net standalone time (launch + boundary DRAM minus severed side penalties) saved
 /// by absorbing prologues, epilogue, and optional B transpose. Returns `None` when no materialized
 /// work is absorbed or a kept shared prologue would strictly increase read traffic.
+/// When epilogue fusion promotes an unpaired split-K product into a `SplitPair`, `cost.rs`
+/// bills the new finish launch at `extra_kernel_launch_seconds` while
+/// `score_hooked_unfused_extra_seconds` credited the replaced standalone epilogue launch at
+/// `kernel_launch_seconds`. Align that single replaced epilogue launch onto `cost.rs`'s clock.
+fn pair_finish_launch_clock_align(
+    target: NvidiaTargetFacts,
+    bare_mode: PairMode,
+    fused_mode: PairMode,
+    epilogue_eliminated_launch: bool,
+) -> f64 {
+    if epilogue_eliminated_launch && fused_mode.is_pair() && !bare_mode.is_pair() {
+        let pair_launch = rime_ptx::codegen::cost::extra_kernel_launch_seconds(target);
+        let fusion_launch = crate::kernel_launch_seconds(target);
+        pair_launch - fusion_launch
+    } else {
+        0.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_hooked_unfused_extra_seconds(
     graph: &Graph,
@@ -3000,13 +3028,14 @@ fn score_hooked_unfused_extra_seconds(
     b_tr_node: Option<(NodeId, u64)>,
     keep: &HashSet<NodeId>,
     replaced_set: &HashSet<NodeId>,
-) -> Option<f64> {
+) -> Option<(f64, bool)> {
     let ce_materialized = ce.is_some_and(|e| {
         e.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op))
     });
     let mut boundary_saved_bytes = 0u64;
     let mut severed_bytes = 0u64;
     let mut net_eliminated_kernels: f64 = 0.0;
+    let mut epilogue_eliminated_launch = false;
     let mut seen_severed: HashSet<ValueId> = HashSet::new();
     let mut only_region_memo: HashMap<ValueId, bool> = HashMap::new();
     if let Some(e) = ce
@@ -3024,6 +3053,7 @@ fn score_hooked_unfused_extra_seconds(
         boundary_saved_bytes += e_saved;
         severed_bytes = severed_bytes.saturating_add(e_sev);
         net_eliminated_kernels += e_kern;
+        epilogue_eliminated_launch = e_kern > 0.0;
     }
     let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
     let mut any_pro_materialized = false;
@@ -3103,7 +3133,10 @@ fn score_hooked_unfused_extra_seconds(
     }
     let bw = crate::dram_bytes_per_sec(target);
     let launch_s = crate::kernel_launch_seconds(target);
-    Some(net_eliminated_kernels * launch_s + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw)
+    Some((
+        net_eliminated_kernels * launch_s + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw,
+        epilogue_eliminated_launch,
+    ))
 }
 
 pub(crate) type OwnedPrologue = (Stored, HookProgram);
@@ -3261,7 +3294,7 @@ fn score_existing_saved_seconds(
     bare: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, PairMode),
     fused: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, PairMode),
 ) -> Option<f64> {
-    let unfused_extra_s = score_hooked_unfused_extra_seconds(
+    let (unfused_extra_s, epilogue_eliminated_launch) = score_hooked_unfused_extra_seconds(
         graph,
         index,
         target,
@@ -3290,7 +3323,9 @@ fn score_existing_saved_seconds(
         opts.epilogue_scales,
     )
     .ok()??;
-    let saved = unfused_extra_s - delta_s;
+    let extra_s = unfused_extra_s
+        + pair_finish_launch_clock_align(target, bare.3, fused.3, epilogue_eliminated_launch);
+    let saved = extra_s - delta_s;
     (saved > 0.0).then_some(saved)
 }
 

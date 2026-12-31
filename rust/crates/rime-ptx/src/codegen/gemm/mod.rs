@@ -17336,10 +17336,26 @@ mod tests {
                 (64, crate::codegen::tma::TmaSwizzle::B128),
                 "{label}: output TMA descriptor must use 64-col B128 swizzle"
             );
-            assert_eq!(
-                bkern.ptx_text.matches("tcgen05.ld.sync.aligned.32x32b.x32.b32").count(),
-                2,
-                "{label} 64-col B128 drain must issue two x32 loads before one wait"
+            let stmts = bkern.module.kernels[0].body.stmts().unwrap();
+            let mut max_in_flight = 0usize;
+            let mut in_flight = 0usize;
+            let mut total_x32 = 0usize;
+            for stmt in stmts {
+                match stmt {
+                    PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() == 32 => {
+                        total_x32 += 1;
+                        in_flight += 1;
+                        max_in_flight = max_in_flight.max(in_flight);
+                    }
+                    PtxStmt::Op { inst: PtxInst::Tcgen05Wait { store: false }, .. } => {
+                        in_flight = 0;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                total_x32 >= 2 && max_in_flight >= 2,
+                "{label} 64-col B128 drain must issue at least two x32 loads before wait (total={total_x32}, max_in_flight={max_in_flight})"
             );
             if b_kn && tk == 128 {
                 let tma_lines: Vec<&str> = bkern
@@ -22883,27 +22899,16 @@ mod tests {
         };
 
         let base_req = GemmPlanRequest {
-            kind: GemmKernelKind::Dense,
-            dtype: MmaDType::Bf16,
-            output_dtype: GemmOutputDType::Bf16,
-            epilogue: GemmEpilogue::Plain,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
             m: 128,
             n: 256,
             k: 64,
-            groups: 1,
-            accumulate: false,
-            tiled_scales: false,
-            persistent: true,
             uses_pdl: false,
-            uses_clc: false,
-            accurate: false,
             requested_tile_m: 128,
             requested_tile_n: 256,
             requested_tile_k: 64,
             requested_stages: 2,
             requested_splits: 1,
+            ..base_stage4_req()
         };
 
         // 1. Dense BF16 2-bank double-buffered TMA epilogue across `n_chunks == 2` (`2x64` at
@@ -23069,6 +23074,19 @@ mod tests {
             ..gmm_spec
         };
         let tgmm_k = emit_grouped_tgmm_ptx_called(tgmm_spec, b300, Hooks::default()).unwrap();
+        let tgmm_narrow = emit_grouped_tgmm_ptx_called(
+            GroupedGemmSpec {
+                req: GemmPlanRequest { k: 64, ..tgmm_spec.req },
+                ..tgmm_spec
+            },
+            b300,
+            Hooks::default(),
+        )
+        .unwrap();
+        assert_ne!(
+            tgmm_k.symbol, tgmm_narrow.symbol,
+            "narrow rolled Blackwell TGMM (`k < tile_n`) must carry a distinct symbol from full double-buffered TGMM",
+        );
         let tgmm_stmts = tgmm_k.module.kernels[0].body.stmts().unwrap();
         assert!(
             distinct_tmem_ld_targets(tgmm_stmts) >= 2,
