@@ -44,10 +44,10 @@ structure ViewTileMap where
   mappings : List TileDimMap
   deriving DecidableEq, Repr
 
-/-- Global-memory drain mode (`rime_schedule::tile_graph::DrainMode`). -/
+/-- Global-memory drain mode modeled by the verified `TiledProg` semantics (`store` and
+`releaseBeforeStore` share identical global-memory value semantics). -/
 inductive DrainMode where
   | store
-  | reduceAdd
   | releaseBeforeStore
   deriving DecidableEq, Repr
 
@@ -91,21 +91,18 @@ def evalHook {V : Type} (ops : ValueOps V) (mem : TypedMem V) (primaryBuf : Buff
     else
       evalHook ops mem primaryBuf sideBufs cols r c b
 
-/-- Reduction semantics attached to `ScheduleOp.reduce` (`rime_schedule::tile_graph::ReduceKind`). -/
+/-- Reduction semantics modeled by `TiledProg` (`rime_schedule::tile_graph::ReduceKind`). -/
 inductive TiledReduceKind (V : Type) where
   | sum
   | max
   | rmsNorm (weightView : Option BufferId) (invView : Option BufferId) (eps : V)
-  | onlineSoftmax
 
-/-- Device-agnostic tiled schedule operation (`rime_schedule::ir::ScheduleOp` + `TileOpAttachment`). -/
+/-- Device-agnostic tiled schedule operation modeled by `TiledProg`. -/
 inductive TiledOp (V : Type) where
   | elementwise2d (primaryBuf : BufferId) (sideBufs : List BufferId) (outBuf : BufferId)
       (rows cols tileM tileN : Nat) (hook : HookExpr V) (drain : DrainMode)
   | rowReduce (srcBuf outBuf : BufferId) (rows cols tileM : Nat) (kind : TiledReduceKind V)
   | gemm2d (aBuf bBuf outBuf : BufferId) (m n k tileM tileN tileK : Nat)
-  | asyncCopy (srcBuf dstBuf : BufferId) (bytes : Nat)
-  | barrier
 
 /-- Complete device-agnostic `TiledProgram` (`rime_schedule::tile_graph::TiledProgram`). -/
 structure TiledProg (V : Type) where
@@ -118,7 +115,110 @@ structure TiledProg (V : Type) where
   op : TiledOp V
   outputBuffers : List BufferId
 
-/-- Per-CTA write ownership predicate: CTA `(lx, ly, lz)` writes `(buf, idx)` iff `owns (lx, ly, lz) buf idx`. -/
+/-- Evaluates a single `GridAxis` on logical CTA `(lx, ly, lz)`. -/
+def GridAxis.coord (cta : Nat × Nat × Nat) : GridAxis → Nat
+  | .x => cta.1
+  | .y => cta.2.1
+  | .z => cta.2.2
+
+/-- Evaluates the starting tile offset of `axis` for `cta` from `tm.mappings` (returns `0` when
+unmapped). Swapping `GridAxis.x`/`GridAxis.y` or changing `step` directly changes `tileAxisOrigin`! -/
+def ViewTileMap.axisOrigin (tm : ViewTileMap) (cta : Nat × Nat × Nat) (axis : Nat) : Nat :=
+  match tm.mappings.find? (fun m => m.axis == axis) with
+  | some m =>
+    match m.source with
+    | .grid ga => ga.coord cta * m.step
+    | .loop _ | .loopReverse _ => 0
+  | none => 0
+
+/-- Evaluates the tile window width along `axis` from `tm.mappings` (defaults to `globalShape[axis]`). -/
+def ViewTileMap.axisStep (tm : ViewTileMap) (axis : Nat) : Nat :=
+  match tm.mappings.find? (fun m => m.axis == axis) with
+  | some m => m.step
+  | none => tm.globalShape.getD axis 0
+
+/-- Looks up `ViewTileMap` for `buf` in `prog.tileMaps`. -/
+def TiledProg.findTileMap {V : Type} (prog : TiledProg V) (buf : BufferId) : Option ViewTileMap :=
+  prog.tileMaps.find? (fun tm => tm.viewId == buf)
+
+/-- Exact dense tile-map well-formedness contract matching Rust `DenseTileSignature`:
+constrains `prog.tileMaps` so primary/output/operand views carry exact `globalShape`, exact
+`GridAxis.x`/`GridAxis.y` assignment, and exact `step == tileM`/`tileN` (rejecting swapped
+`GridAxis.x`/`GridAxis.y` transposes and mismatched `[3,4]` vs `[4,3]` local tile shapes!). -/
+def DenseTileMapsWellFormed {V : Type} (prog : TiledProg V) : Prop :=
+  match prog.op with
+  | .elementwise2d primaryBuf _ outBuf rows cols tileM tileN _ _ =>
+    prog.findTileMap primaryBuf = some
+      { viewId := primaryBuf, globalShape := [rows, cols],
+        mappings := [{ axis := 0, source := .grid .x, step := tileM },
+                     { axis := 1, source := .grid .y, step := tileN }] } ∧
+    prog.findTileMap outBuf = some
+      { viewId := outBuf, globalShape := [rows, cols],
+        mappings := [{ axis := 0, source := .grid .x, step := tileM },
+                     { axis := 1, source := .grid .y, step := tileN }] }
+  | .rowReduce srcBuf outBuf rows cols tileM kind =>
+    prog.findTileMap srcBuf = some
+      { viewId := srcBuf, globalShape := [rows, cols],
+        mappings := [{ axis := 0, source := .grid .x, step := tileM }] } ∧
+    prog.findTileMap outBuf = some
+      { viewId := outBuf,
+        globalShape := match kind with | .rmsNorm _ _ _ => [rows, cols] | _ => [rows],
+        mappings := [{ axis := 0, source := .grid .x, step := tileM }] }
+  | .gemm2d aBuf bBuf outBuf m n k tileM tileN tileK =>
+    prog.findTileMap aBuf = some
+      { viewId := aBuf, globalShape := [m, k],
+        mappings := [{ axis := 0, source := .grid .x, step := tileM },
+                     { axis := 1, source := .loop 0, step := tileK }] } ∧
+    prog.findTileMap bBuf = some
+      { viewId := bBuf, globalShape := [k, n],
+        mappings := [{ axis := 0, source := .loop 0, step := tileK },
+                     { axis := 1, source := .grid .y, step := tileN }] } ∧
+    prog.findTileMap outBuf = some
+      { viewId := outBuf, globalShape := [m, n],
+        mappings := [{ axis := 0, source := .grid .x, step := tileM },
+                     { axis := 1, source := .grid .y, step := tileN }] }
+
+/-- Per-CTA write ownership driven directly by `prog.tileMaps` (so swapping
+`GridAxis.x`/`GridAxis.y` or changing `step` directly alters which `(buf, idx)` CTA owns!). -/
+def ctaOwnsIn {V : Type} (prog : TiledProg V) (cta : Nat × Nat × Nat) (buf : BufferId) (idx : Nat) : Prop :=
+  match prog.op with
+  | .elementwise2d _ _ outBuf rows cols _ _ _ _ =>
+    match prog.findTileMap outBuf with
+    | some tm =>
+      let r0 := tm.axisOrigin cta 0
+      let s0 := tm.axisStep 0
+      let c0 := tm.axisOrigin cta 1
+      let s1 := tm.axisStep 1
+      buf = outBuf ∧ idx < rows * cols ∧
+      r0 ≤ idx / cols ∧ idx / cols < r0 + s0 ∧
+      c0 ≤ idx % cols ∧ idx % cols < c0 + s1
+    | none => False
+  | .rowReduce _ outBuf rows cols _ kind =>
+    match prog.findTileMap outBuf with
+    | some tm =>
+      let r0 := tm.axisOrigin cta 0
+      let s0 := tm.axisStep 0
+      match kind with
+      | .sum | .max => buf = outBuf ∧ idx < rows ∧ r0 ≤ idx ∧ idx < r0 + s0
+      | .rmsNorm _ invView _ =>
+        (buf = outBuf ∧ idx < rows * cols ∧ r0 ≤ idx / cols ∧ idx / cols < r0 + s0) ∨
+        (match invView with
+         | some ib => buf = ib ∧ idx < rows ∧ r0 ≤ idx ∧ idx < r0 + s0
+         | none => False)
+    | none => False
+  | .gemm2d _ _ outBuf m n _ _ _ _ =>
+    match prog.findTileMap outBuf with
+    | some tm =>
+      let r0 := tm.axisOrigin cta 0
+      let s0 := tm.axisStep 0
+      let c0 := tm.axisOrigin cta 1
+      let s1 := tm.axisStep 1
+      buf = outBuf ∧ idx < m * n ∧
+      r0 ≤ idx / n ∧ idx / n < r0 + s0 ∧
+      c0 ≤ idx % n ∧ idx % n < c0 + s1
+    | none => False
+
+/-- Canonical per-CTA write ownership for a dense tile-grid op. -/
 def ctaOwns {V : Type} (op : TiledOp V) (cta : Nat × Nat × Nat) (buf : BufferId) (idx : Nat) : Prop :=
   let (lx, ly, _lz) := cta
   match op with
@@ -140,7 +240,6 @@ def ctaOwns {V : Type} (op : TiledOp V) (cta : Nat × Nat × Nat) (buf : BufferI
       (match invView with
        | some ib => buf = ib ∧ idx < rows ∧ lx * tileM ≤ idx ∧ idx < (lx + 1) * tileM
        | none => False)
-    | .onlineSoftmax => False
   | .gemm2d _ _ outBuf m n _ tileM tileN _ =>
     buf = outBuf ∧
     let r := idx / n
@@ -148,7 +247,37 @@ def ctaOwns {V : Type} (op : TiledOp V) (cta : Nat × Nat × Nat) (buf : BufferI
     idx < m * n ∧
     lx * tileM ≤ r ∧ r < (lx + 1) * tileM ∧
     ly * tileN ≤ c ∧ c < (ly + 1) * tileN
-  | .asyncCopy _ _ _ | .barrier => False
+
+/-- Under `DenseTileMapsWellFormed prog`, map-driven `ctaOwnsIn` agrees with canonical `ctaOwns`. -/
+theorem ctaOwnsIn_iff_ctaOwns {V : Type} (prog : TiledProg V) (hwf : DenseTileMapsWellFormed prog)
+    (cta : Nat × Nat × Nat) (buf : BufferId) (idx : Nat) :
+    ctaOwnsIn prog cta buf idx ↔ ctaOwns prog.op cta buf idx := by
+  rcases cta with ⟨lx, ly, lz⟩
+  cases hop : prog.op with
+  | elementwise2d _ _ _ _ _ _ _ _ _ =>
+    simp only [DenseTileMapsWellFormed, hop] at hwf
+    simp only [ctaOwnsIn, ctaOwns, hop, hwf.2, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
+      List.find?, beq_self_eq_true, GridAxis.coord]
+    have h01 : ((0 : Nat) == 1) = false := by decide
+    simp only [h01, Nat.add_mul, Nat.one_mul]
+  | rowReduce _ _ _ _ _ kind =>
+    simp only [DenseTileMapsWellFormed, hop] at hwf
+    cases kind with
+    | sum =>
+      simp only [ctaOwnsIn, ctaOwns, hop, hwf.2, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
+        List.find?, beq_self_eq_true, GridAxis.coord, Nat.add_mul, Nat.one_mul]
+    | max =>
+      simp only [ctaOwnsIn, ctaOwns, hop, hwf.2, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
+        List.find?, beq_self_eq_true, GridAxis.coord, Nat.add_mul, Nat.one_mul]
+    | rmsNorm _ _ _ =>
+      simp only [ctaOwnsIn, ctaOwns, hop, hwf.2, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
+        List.find?, beq_self_eq_true, GridAxis.coord, Nat.add_mul, Nat.one_mul]
+  | gemm2d _ _ _ _ _ _ _ _ _ =>
+    simp only [DenseTileMapsWellFormed, hop] at hwf
+    simp only [ctaOwnsIn, ctaOwns, hop, hwf.2.2, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
+      List.find?, beq_self_eq_true, GridAxis.coord]
+    have h01 : ((0 : Nat) == 1) = false := by decide
+    simp only [h01, Nat.add_mul, Nat.one_mul]
 
 /-- Value computed by CTA `(lx, ly, lz)` for a single owned output location `(buf, idx)` reading
 from read-only initial memory `initMem`. -/
@@ -168,7 +297,6 @@ def ctaCompute {V : Type} (ops : ValueOps V) (op : TiledOp V) (initMem : TypedMe
         match invView with
         | some _ => rmsInvElem ops (initMem srcBuf) cols eps idx
         | none => initMem buf idx
-    | .onlineSoftmax => initMem buf idx
   | .gemm2d aBuf bBuf _ _ n k _ _ tileK =>
     let r := idx / n
     let c := idx % n
@@ -180,66 +308,14 @@ def ctaCompute {V : Type} (ops : ValueOps V) (op : TiledOp V) (initMem : TypedMe
           ops.binary .mul (initMem aBuf (ravel2 k r kk)) (initMem bBuf (ravel2 n kk c))
         else
           ops.zero) tileK) numTiles
-  | .asyncCopy _ _ _ | .barrier => initMem buf idx
 
-/-- Decidable CTA ownership for executable/denotational stepping. -/
-def ctaOwnsB {V : Type} (op : TiledOp V) (cta : Nat × Nat × Nat) (buf : BufferId) (idx : Nat) : Bool :=
-  let (lx, ly, _lz) := cta
-  match op with
-  | .elementwise2d _ _ outBuf rows cols tileM tileN _ _ =>
-    buf == outBuf &&
-    idx < rows * cols &&
-    let r := idx / cols
-    let c := idx % cols
-    lx * tileM ≤ r && r < (lx + 1) * tileM &&
-    ly * tileN ≤ c && c < (ly + 1) * tileN
-  | .rowReduce _ outBuf rows cols tileM kind =>
-    match kind with
-    | .sum | .max =>
-      buf == outBuf && idx < rows && lx * tileM ≤ idx && idx < (lx + 1) * tileM
-    | .rmsNorm _ invView _ =>
-      (buf == outBuf && idx < rows * cols &&
-        let r := idx / cols
-        lx * tileM ≤ r && r < (lx + 1) * tileM) ||
-      (match invView with
-       | some ib => buf == ib && idx < rows && lx * tileM ≤ idx && idx < (lx + 1) * tileM
-       | none => false)
-    | .onlineSoftmax => false
-  | .gemm2d _ _ outBuf m n _ tileM tileN _ =>
-    buf == outBuf &&
-    idx < m * n &&
-    let r := idx / n
-    let c := idx % n
-    lx * tileM ≤ r && r < (lx + 1) * tileM &&
-    ly * tileN ≤ c && c < (ly + 1) * tileN
-  | .asyncCopy _ _ _ | .barrier => false
+open scoped Classical
 
-theorem ctaOwnsB_eq_true_iff {V : Type} (op : TiledOp V) (cta : Nat × Nat × Nat)
-    (buf : BufferId) (idx : Nat) :
-    ctaOwnsB op cta buf idx = true ↔ ctaOwns op cta buf idx := by
-  rcases cta with ⟨lx, ly, lz⟩
-  cases op with
-  | elementwise2d _ _ _ _ _ _ _ _ _ =>
-    simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-  | rowReduce _ _ _ _ _ kind =>
-    cases kind with
-    | sum => simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-    | max => simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-    | rmsNorm _ inv _ =>
-      cases inv with
-      | none => simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-      | some _ => simp [ctaOwnsB, ctaOwns, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, and_assoc]
-    | onlineSoftmax => simp [ctaOwnsB, ctaOwns]
-  | gemm2d _ _ _ _ _ _ _ _ _ =>
-    simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-  | asyncCopy _ _ _ => simp [ctaOwnsB, ctaOwns]
-  | barrier => simp [ctaOwnsB, ctaOwns]
-
-/-- Single-CTA memory update reading inputs from `initMem` and updating owned output entries. -/
-def execCta {V : Type} (ops : ValueOps V) (op : TiledOp V) (initMem : TypedMem V)
+/-- Single-CTA memory update driven directly by `prog.tileMaps` (`ctaOwnsIn`). -/
+noncomputable def execCta {V : Type} (ops : ValueOps V) (prog : TiledProg V) (initMem : TypedMem V)
     (cta : Nat × Nat × Nat) (curMem : TypedMem V) : TypedMem V :=
   fun buf idx =>
-    if ctaOwnsB op cta buf idx then ctaCompute ops op initMem buf idx else curMem buf idx
+    if ctaOwnsIn prog cta buf idx then ctaCompute ops prog.op initMem buf idx else curMem buf idx
 
 /-- Canonical list of all raw CTA coordinates `(rx, ry, rz)` in `[0, gx) × [0, gy) × [0, gz)`. -/
 def gridCoords (gx gy gz : Nat) : List (Nat × Nat × Nat) :=
@@ -253,23 +329,21 @@ theorem mem_gridCoords {gx gy gz : Nat} {p : Nat × Nat × Nat} :
   simp [gridCoords, List.mem_flatMap, List.mem_map, List.mem_range]
 
 /-- Whole-grid denotational semantics of `TiledProg`: executes every raw CTA mapped through
-`prog.gridRemap.eval`. -/
-def denoteTiledProg {V : Type} (ops : ValueOps V) (prog : TiledProg V)
+`prog.gridRemap.eval`, resolving CTA tile windows directly from `prog.tileMaps` (`ctaOwnsIn`). -/
+noncomputable def denoteTiledProg {V : Type} (ops : ValueOps V) (prog : TiledProg V)
     (initMem : TypedMem V) : TypedMem V :=
   (gridCoords prog.gridX prog.gridY prog.gridZ).foldl
     (fun cur raw =>
       let logical := prog.gridRemap.eval prog.gridX prog.gridY prog.gridZ raw.1 raw.2.1 raw.2.2
-      execCta ops prog.op initMem logical cur)
+      execCta ops prog initMem logical cur)
     initMem
 
-open scoped Classical
-
-private theorem foldl_execCta_value {V : Type} (ops : ValueOps V) (op : TiledOp V)
+private theorem foldl_execCta_value {V : Type} (ops : ValueOps V) (prog : TiledProg V)
     (initMem : TypedMem V) (ctas : List (Nat × Nat × Nat)) (startMem : TypedMem V)
     (buf : BufferId) (idx : Nat) :
-    (ctas.foldl (fun cur cta => execCta ops op initMem cta cur) startMem) buf idx =
-      if ∃ cta ∈ ctas, ctaOwns op cta buf idx then
-        ctaCompute ops op initMem buf idx
+    (ctas.foldl (fun cur cta => execCta ops prog initMem cta cur) startMem) buf idx =
+      if ∃ cta ∈ ctas, ctaOwnsIn prog cta buf idx then
+        ctaCompute ops prog.op initMem buf idx
       else
         startMem buf idx := by
   induction ctas generalizing startMem with
@@ -277,35 +351,30 @@ private theorem foldl_execCta_value {V : Type} (ops : ValueOps V) (op : TiledOp 
   | cons c cs ih =>
     simp only [List.foldl_cons]
     rw [ih]
-    by_cases hex : ∃ cta ∈ cs, ctaOwns op cta buf idx
-    · have hex' : ∃ cta ∈ c :: cs, ctaOwns op cta buf idx := by
+    by_cases hex : ∃ cta ∈ cs, ctaOwnsIn prog cta buf idx
+    · have hex' : ∃ cta ∈ c :: cs, ctaOwnsIn prog cta buf idx := by
         rcases hex with ⟨cta, hmem, hown⟩
         exact ⟨cta, List.mem_cons_of_mem c hmem, hown⟩
       simp only [hex, hex', ↓reduceIte]
     · simp only [hex, ↓reduceIte]
       unfold execCta
-      by_cases hc : ctaOwns op c buf idx
-      · have hcb : ctaOwnsB op c buf idx = true := (ctaOwnsB_eq_true_iff op c buf idx).mpr hc
-        have hex' : ∃ cta ∈ c :: cs, ctaOwns op cta buf idx := ⟨c, by simp, hc⟩
-        simp only [hcb, hex', ↓reduceIte]
-      · have hcb : ctaOwnsB op c buf idx = false := by
-          cases hb : ctaOwnsB op c buf idx with
-          | false => rfl
-          | true => exact absurd ((ctaOwnsB_eq_true_iff op c buf idx).mp hb) hc
-        have hex' : ¬ ∃ cta ∈ c :: cs, ctaOwns op cta buf idx := by
+      by_cases hc : ctaOwnsIn prog c buf idx
+      · have hex' : ∃ cta ∈ c :: cs, ctaOwnsIn prog cta buf idx := ⟨c, by simp, hc⟩
+        simp only [hc, hex', ↓reduceIte]
+      · have hex' : ¬ ∃ cta ∈ c :: cs, ctaOwnsIn prog cta buf idx := by
           rintro ⟨cta, hmem, hown⟩
           rcases List.mem_cons.mp hmem with rfl | htail
           · exact hc hown
           · exact hex ⟨cta, htail, hown⟩
-        simp only [hcb, Bool.false_eq_true, hex', ↓reduceIte]
+        simp only [hc, hex', ↓reduceIte]
 
 /-- Pointwise characterization of `denoteTiledProg`: `(buf, idx)` holds `ctaCompute` iff some
-logical CTA in `[0, gx) × [0, gy) × [0, gz)` owns it, regardless of `gridRemap`! -/
+logical CTA in `[0, gx) × [0, gy) × [0, gz)` owns it via `prog.tileMaps` (`ctaOwnsIn`). -/
 theorem denoteTiledProg_eval {V : Type} (ops : ValueOps V) (prog : TiledProg V)
     (initMem : TypedMem V) (buf : BufferId) (idx : Nat) :
     denoteTiledProg ops prog initMem buf idx =
       if ∃ lx ly lz, lx < prog.gridX ∧ ly < prog.gridY ∧ lz < prog.gridZ ∧
-          ctaOwns prog.op (lx, ly, lz) buf idx then
+          ctaOwnsIn prog (lx, ly, lz) buf idx then
         ctaCompute ops prog.op initMem buf idx
       else
         initMem buf idx := by
@@ -314,19 +383,19 @@ theorem denoteTiledProg_eval {V : Type} (ops : ValueOps V) (prog : TiledProg V)
       ((gridCoords prog.gridX prog.gridY prog.gridZ).foldl
         (fun cur raw =>
           let logical := prog.gridRemap.eval prog.gridX prog.gridY prog.gridZ raw.1 raw.2.1 raw.2.2
-          execCta ops prog.op initMem logical cur)
+          execCta ops prog initMem logical cur)
         initMem) buf idx =
       (((gridCoords prog.gridX prog.gridY prog.gridZ).map
         (fun raw => prog.gridRemap.eval prog.gridX prog.gridY prog.gridZ raw.1 raw.2.1 raw.2.2)).foldl
-        (fun cur cta => execCta ops prog.op initMem cta cur) initMem) buf idx := by
+        (fun cur cta => execCta ops prog initMem cta cur) initMem) buf idx := by
     rw [List.foldl_map]
   rw [hfold, foldl_execCta_value]
   have hiff :
       (∃ cta ∈ (gridCoords prog.gridX prog.gridY prog.gridZ).map
         (fun raw => prog.gridRemap.eval prog.gridX prog.gridY prog.gridZ raw.1 raw.2.1 raw.2.2),
-        ctaOwns prog.op cta buf idx) ↔
+        ctaOwnsIn prog cta buf idx) ↔
       (∃ lx ly lz, lx < prog.gridX ∧ ly < prog.gridY ∧ lz < prog.gridZ ∧
-        ctaOwns prog.op (lx, ly, lz) buf idx) := by
+        ctaOwnsIn prog (lx, ly, lz) buf idx) := by
     constructor
     · rintro ⟨cta, hmem, hown⟩
       rcases List.mem_map.mp hmem with ⟨raw, hraw, rfl⟩
@@ -356,6 +425,26 @@ theorem denoteTiledProg_eval {V : Type} (ops : ValueOps V) (prog : TiledProg V)
       exact hbij
   simp only [hiff]
 
+/-- Under `DenseTileMapsWellFormed prog`, `denoteTiledProg` evaluates via canonical `ctaOwns`. -/
+theorem denoteTiledProg_eval_wf {V : Type} (ops : ValueOps V) (prog : TiledProg V)
+    (hwf : DenseTileMapsWellFormed prog) (initMem : TypedMem V) (buf : BufferId) (idx : Nat) :
+    denoteTiledProg ops prog initMem buf idx =
+      if ∃ lx ly lz, lx < prog.gridX ∧ ly < prog.gridY ∧ lz < prog.gridZ ∧
+          ctaOwns prog.op (lx, ly, lz) buf idx then
+        ctaCompute ops prog.op initMem buf idx
+      else
+        initMem buf idx := by
+  rw [denoteTiledProg_eval]
+  have heq :
+      (∃ lx ly lz, lx < prog.gridX ∧ ly < prog.gridY ∧ lz < prog.gridZ ∧
+        ctaOwnsIn prog (lx, ly, lz) buf idx) ↔
+      (∃ lx ly lz, lx < prog.gridX ∧ ly < prog.gridY ∧ lz < prog.gridZ ∧
+        ctaOwns prog.op (lx, ly, lz) buf idx) := by
+    constructor <;> rintro ⟨lx, ly, lz, hx, hy, hz, ho⟩
+    · exact ⟨lx, ly, lz, hx, hy, hz, (ctaOwnsIn_iff_ctaOwns prog hwf _ _ _).mp ho⟩
+    · exact ⟨lx, ly, lz, hx, hy, hz, (ctaOwnsIn_iff_ctaOwns prog hwf _ _ _).mpr ho⟩
+  simp only [heq]
+
 /-- **GridRemap / CTA-Order Invariance Theorem**: Replacing `prog.gridRemap` with ANY other
 `GridRemap` (`Identity`, `SwizzleGroup`, `CausalBandPartition`) produces the EXACT SAME final
 `TypedMem V` on every buffer and every element index! -/
@@ -365,17 +454,19 @@ theorem denoteTiledProg_remap_invariant {V : Type} (ops : ValueOps V) (prog : Ti
       denoteTiledProg ops prog initMem := by
   funext buf idx
   rw [denoteTiledProg_eval, denoteTiledProg_eval]
+  rfl
 
-/-- Disjointness of CTA writes for `elementwise2d` and `gemm2d` when `tileM > 0, tileN > 0`:
-distinct logical CTAs never write the same `(buf, idx)`. -/
+/-- Full 3D CTA write disjointness for lowered `elementwise2d` (`gridZ = 1`, `lz1 < 1 ∧ lz2 < 1`):
+distinct logical 3D CTAs never write the same `(buf, idx)`. -/
 theorem elementwise2d_disjoint_writes {V : Type} {p o rows cols tileM tileN : Nat}
     {s : List BufferId} {h : HookExpr V} {d : DrainMode} {lx1 ly1 lz1 lx2 ly2 lz2 buf idx : Nat}
+    (hz1 : lz1 < 1) (hz2 : lz2 < 1)
     (h1 : ctaOwns (.elementwise2d p s o rows cols tileM tileN h d) (lx1, ly1, lz1) buf idx)
     (h2 : ctaOwns (.elementwise2d p s o rows cols tileM tileN h d) (lx2, ly2, lz2) buf idx) :
-    lx1 = lx2 ∧ ly1 = ly2 := by
+    lx1 = lx2 ∧ ly1 = ly2 ∧ lz1 = lz2 := by
   rcases h1 with ⟨_, _, h1r_lo, h1r_hi, h1c_lo, h1c_hi⟩
   rcases h2 with ⟨_, _, h2r_lo, h2r_hi, h2c_lo, h2c_hi⟩
-  constructor
+  refine ⟨?_, ?_, by omega⟩
   · by_contra hne
     rcases lt_or_gt_of_ne hne with hlt | hgt
     · have : (lx1 + 1) * tileM ≤ lx2 * tileM := Nat.mul_le_mul_right tileM hlt

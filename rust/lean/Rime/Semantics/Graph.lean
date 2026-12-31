@@ -316,17 +316,30 @@ theorem fusion_preserves_denotation {V : Type} (ops : ValueOps V)
   funext idx
   exact heq (denoteNodes ops pfx env) w idx hw
 
-/-- One verified graph rewrite step (one selected candidate from `partition_milp`). -/
-structure VerifiedRewrite (V : Type) (ops : ValueOps V) where
-  before : RimeGraph V
-  after : RimeGraph V
-  preserves : ∀ env, denoteGraph ops after env = denoteGraph ops before env
+/-- One contiguous subgraph rewrite step (`pfx ++ sub ++ sfx ↦ pfx ++ rep ++ sfx`) backed directly
+by `RegionEquiv` on all values live after `sub` and suffix extensionality (as produced by
+`partition_milp` candidate selection). -/
+structure RegionRewriteStep (V : Type) (ops : ValueOps V) where
+  pfx : List (GraphNode V)
+  sub : List (GraphNode V)
+  rep : List (GraphNode V)
+  sfx : List (GraphNode V)
+  outs : List ValueId
+  hext : ∀ n ∈ sfx, n.op.Extensional ops
+  hequiv : RegionEquiv ops sub rep (liveBefore sfx outs)
 
-/-- **MILP Multi-Region Contraction Soundness**: Applying any finite sequence of verified
-template or tile-loop contractions selected by `partition_milp` preserves whole-graph denotation. -/
+def RegionRewriteStep.before {V : Type} {ops : ValueOps V} (s : RegionRewriteStep V ops) : RimeGraph V :=
+  ⟨s.pfx ++ s.sub ++ s.sfx, s.outs⟩
+
+def RegionRewriteStep.after {V : Type} {ops : ValueOps V} (s : RegionRewriteStep V ops) : RimeGraph V :=
+  ⟨s.pfx ++ s.rep ++ s.sfx, s.outs⟩
+
+/-- **MILP Multi-Region Contraction Soundness**: Applying any finite sequence of `RegionEquiv`-backed
+template or tile-loop contractions selected by `partition_milp` preserves whole-graph denotation,
+derived inductively from `fusion_preserves_denotation` and backward liveness (`liveBefore`). -/
 theorem partition_milp_contraction_sound {V : Type} (ops : ValueOps V)
     (g0 : RimeGraph V) :
-    ∀ (steps : List (VerifiedRewrite V ops))
+    ∀ (steps : List (RegionRewriteStep V ops))
       (_hchain : ∀ i (hi : i < steps.length),
         (steps[i]'hi).before = if _h0 : i = 0 then g0 else (steps[i - 1]'(by omega)).after),
       ∀ env,
@@ -343,7 +356,10 @@ theorem partition_milp_contraction_sound {V : Type} (ops : ValueOps V)
       List.getLast_append_singleton]
     have hlast := hchain init.length (by simp)
     simp only [List.getElem_append_right (le_refl _), Nat.sub_self, List.getElem_cons_zero] at hlast
-    rw [last.preserves env, hlast]
+    have hstep := fusion_preserves_denotation ops last.pfx last.sub last.rep last.sfx last.outs
+      last.hext last.hequiv env
+    change denoteGraph ops last.after env = denoteGraph ops last.before env at hstep
+    rw [hstep, hlast]
     by_cases h0 : init.length = 0
     · simp only [h0, ↓reduceDIte]
     · simp only [h0, ↓reduceDIte]
