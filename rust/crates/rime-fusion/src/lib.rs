@@ -718,30 +718,20 @@ fn verify_composed_plan_with_extras(
     ContractedDag::new(base_graph).try_commit_batch(base_graph, base_index, &batch)
 }
 
-/// Builds a canonical synthetic [`Replacement`] representing an external
-/// [`partition_milp::RegionKind::TileLoop`] candidate so BOTH `partition_milp` AND
-/// `ContractedDag::try_commit_batch` / `materialize_graph` share ONE exact node cover, ONE exact
-/// external-operand set, and ONE exact escaping-result set. Rejects any out-of-range ID,
-/// self-dependent operand, or mismatched caller `external_operands` / `replacement` payload.
-fn synthetic_tile_loop_rep(
+/// Derives the canonical synthetic [`Replacement`] for a `TileLoop` covering `nodes` in `graph`
+/// (sorted/deduped node cover, exact external operands, and exact escaping results), shared by
+/// Stage 6 pricing (`candidate_saved_seconds`) and [`rewrite_graph_with_tile_loops`].
+pub fn tile_loop_replacement(
     graph: &Graph,
     index: &GraphIndex,
-    cand: &partition_milp::FusedRegionCandidate,
+    nodes: &[NodeId],
+    saved_seconds: f64,
 ) -> Option<Replacement> {
     let n_nodes = graph.nodes.len();
-    let n_vals = graph.values.len();
-    if cand.nodes.is_empty()
-        || !cand.saved_seconds.is_finite()
-        || cand.saved_seconds <= 0.0
-        || cand
-            .nodes
-            .iter()
-            .chain(&cand.dead_views)
-            .any(|nid| (nid.0 as usize) >= n_nodes)
-    {
+    if nodes.is_empty() || nodes.iter().any(|nid| (nid.0 as usize) >= n_nodes) {
         return None;
     }
-    let mut covered: Vec<NodeId> = cand.nodes.iter().chain(&cand.dead_views).copied().collect();
+    let mut covered: Vec<NodeId> = nodes.to_vec();
     covered.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
     covered.dedup();
     let covered_set: HashSet<NodeId> = covered.iter().copied().collect();
@@ -757,6 +747,60 @@ fn synthetic_tile_loop_rep(
         }
     }
     derived_ops.sort_by_key(|v| v.0);
+    let mut derived_res = Vec::new();
+    for &nid in &covered {
+        for &rv in &graph.node(nid).results {
+            let escapes = index.graph_outputs.contains(&rv)
+                || index.users[rv.0 as usize].iter().any(|u| !covered_set.contains(u));
+            if escapes {
+                derived_res.push(rv);
+            }
+        }
+    }
+    derived_res.sort_by_key(|v| v.0);
+    derived_res.dedup();
+    if derived_res.is_empty() {
+        return None;
+    }
+    let anchor = *covered.first()?;
+    let operands = derived_ops
+        .into_iter()
+        .map(|v| {
+            let sh = graph.value_shape(v);
+            crate::ir::SlotShape::bound(v, sh.dtype, sh.dims.clone())
+        })
+        .collect();
+    let results = derived_res
+        .into_iter()
+        .map(|rv| {
+            let sh = graph.value_shape(rv);
+            crate::ir::SlotShape::bound(rv, sh.dtype, sh.dims.clone())
+        })
+        .collect();
+    Some(Replacement::new(anchor, covered, "loops", Vec::new(), operands, results, saved_seconds))
+}
+
+/// Builds a canonical synthetic [`Replacement`] representing an external
+/// [`partition_milp::RegionKind::TileLoop`] candidate so BOTH `partition_milp` AND
+/// `ContractedDag::try_commit_batch` / `materialize_graph` share ONE exact node cover, ONE exact
+/// external-operand set, and ONE exact escaping-result set. Rejects any out-of-range ID,
+/// self-dependent operand, or mismatched caller `external_operands` / `replacement` payload.
+fn synthetic_tile_loop_rep(
+    graph: &Graph,
+    index: &GraphIndex,
+    cand: &partition_milp::FusedRegionCandidate,
+) -> Option<Replacement> {
+    if !cand.saved_seconds.is_finite() || cand.saved_seconds <= 0.0 {
+        return None;
+    }
+    let n_vals = graph.values.len();
+    let mut raw_nodes: Vec<NodeId> = Vec::with_capacity(cand.nodes.len() + cand.dead_views.len());
+    raw_nodes.extend_from_slice(&cand.nodes);
+    raw_nodes.extend_from_slice(&cand.dead_views);
+    let canonical = tile_loop_replacement(graph, index, &raw_nodes, cand.saved_seconds)?;
+    let covered_set: HashSet<NodeId> = canonical.replaced_nodes.iter().copied().collect();
+    let derived_ops: Vec<ValueId> = canonical.operands.iter().filter_map(|s| s.value).collect();
+    let derived_res: Vec<ValueId> = canonical.results.iter().filter_map(|s| s.value).collect();
     if let Some(ext) = &cand.external_operands {
         let mut ext_sorted = Vec::with_capacity(ext.len());
         for &val in ext {
@@ -775,21 +819,6 @@ fn synthetic_tile_loop_rep(
             return None;
         }
     }
-    let mut derived_res = Vec::new();
-    for &nid in &covered {
-        for &rv in &graph.node(nid).results {
-            let escapes = index.graph_outputs.contains(&rv)
-                || index.users[rv.0 as usize].iter().any(|u| !covered_set.contains(u));
-            if escapes {
-                derived_res.push(rv);
-            }
-        }
-    }
-    derived_res.sort_by_key(|v| v.0);
-    derived_res.dedup();
-    if derived_res.is_empty() {
-        return None;
-    }
     if let Some(rep) = &cand.replacement {
         let mut rep_nodes = rep.replaced_nodes.clone();
         rep_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
@@ -803,26 +832,11 @@ fn synthetic_tile_loop_rep(
         rep_ops.dedup();
         rep_res.sort_by_key(|v| v.0);
         rep_res.dedup();
-        if rep_nodes != covered || rep_ops != derived_ops || rep_res != derived_res {
+        if rep_nodes != canonical.replaced_nodes || rep_ops != derived_ops || rep_res != derived_res {
             return None;
         }
     }
-    let anchor = *covered.first()?;
-    let operands = derived_ops
-        .into_iter()
-        .map(|v| {
-            let sh = graph.value_shape(v);
-            crate::ir::SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    let results = derived_res
-        .into_iter()
-        .map(|rv| {
-            let sh = graph.value_shape(rv);
-            crate::ir::SlotShape::bound(rv, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    Some(Replacement::new(anchor, covered, "loops", Vec::new(), operands, results, cand.saved_seconds))
+    Some(canonical)
 }
 
 /// Runs one full fusion/recognition pass sequence over `graph`, returning the replacements

@@ -8,10 +8,10 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use rime_fusion::ir::{
     AttrVal, BinaryOp, CompareOp, DotDims, Dtype, Graph, GraphIndex, NodeId, Op as Fused,
-    ReduceKind, Replacement, ScalarConst, Shape as Dims, SlotShape, UnaryOp, ValueId,
+    ReduceKind, Replacement, ScalarConst, Shape as Dims, UnaryOp, ValueId,
 };
 use rime_fusion::partition_milp::{FusedRegionCandidate, RegionKind};
-use rime_fusion::{RewriteOptions, candidate_saved_seconds};
+use rime_fusion::{RewriteOptions, candidate_saved_seconds, tile_loop_replacement};
 use rime_ptx::codegen::loops::Parallelism;
 use rime_xla::fusion_wire::rewrite_graph_admitted_standalone_with_tile_loops;
 use rime_xla::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
@@ -51,45 +51,18 @@ fn build_tile_loop_candidates(
             body_to_graph.insert(*nth, NodeId(gid as u32));
         }
     }
-    let mut val_to_graph: HashMap<Value, ValueId> = HashMap::with_capacity(read.values.len());
-    for (vid, &v) in read.values.iter().enumerate() {
-        val_to_graph.insert(v, ValueId(vid as u32));
-    }
     let index = GraphIndex::build(&read.graph);
     let mut out = Vec::with_capacity(proposals.len());
-    for ProposedTileLoop { nodes, reads, writes } in proposals {
+    for ProposedTileLoop { nodes } in proposals {
         let Some(g_nodes) = nodes.iter().map(|n| body_to_graph.get(n).copied()).collect::<Option<Vec<_>>>() else {
             continue;
         };
-        let Some(g_ops) = reads.iter().map(|v| val_to_graph.get(v).copied()).collect::<Option<Vec<_>>>() else {
+        // Derive canonical slots directly from `read.graph` via `rime_fusion::tile_loop_replacement`
+        // so pricing (`candidate_saved_seconds`) and MILP/contracted-DAG commitment share one exact
+        // operand/result view (even where `Read::of` drops `Fused::Reduce` start operands).
+        let Some(tile_rep) = tile_loop_replacement(&read.graph, &index, &g_nodes, 0.0) else {
             continue;
         };
-        let Some(g_res) = writes.iter().map(|v| val_to_graph.get(v).copied()).collect::<Option<Vec<_>>>() else {
-            continue;
-        };
-        let operand_slots: Vec<SlotShape> = g_ops
-            .iter()
-            .map(|&v| {
-                let sh = read.graph.value_shape(v);
-                SlotShape::bound(v, sh.dtype, sh.dims.clone())
-            })
-            .collect();
-        let result_slots: Vec<SlotShape> = g_res
-            .iter()
-            .map(|&v| {
-                let sh = read.graph.value_shape(v);
-                SlotShape::bound(v, sh.dtype, sh.dims.clone())
-            })
-            .collect();
-        let tile_rep = Replacement::new(
-            g_nodes[0],
-            g_nodes.clone(),
-            "loops",
-            Vec::new(),
-            operand_slots,
-            result_slots,
-            0.0,
-        );
         let saved = candidate_saved_seconds(&read.graph, &index, facts, &[&tile_rep], &[]);
         if !saved.is_finite() || saved <= 0.0 {
             continue;
@@ -103,8 +76,8 @@ fn build_tile_loop_candidates(
                 dead_views: Vec::new(),
                 saved_seconds: saved,
                 atomic_group: None,
-                external_operands: Some(g_ops),
-                replacement: Some(tile_rep),
+                external_operands: None,
+                replacement: None,
             },
             nodes,
         ));

@@ -1891,10 +1891,6 @@ impl Fuser<'_> {
 pub(crate) struct ProposedTileLoop {
     /// Sorted body node indices privately absorbed into this fused tile-loop launch.
     pub(crate) nodes: Vec<usize>,
-    /// External operand values read by `nodes` from outside the cluster.
-    pub(crate) reads: Vec<Value>,
-    /// Values produced by `nodes` that escape to body results or consumers outside `nodes`.
-    pub(crate) writes: Vec<Value>,
 }
 
 /// Dry-runs Stage 6 producer-consumer loop fusion (`initial_zeros` + `Pass` + `fuse_fold_into_consumers`,
@@ -2059,33 +2055,18 @@ pub(crate) fn propose_tile_loops(
         if covered.len() < 2 {
             continue;
         }
-        let mut reads_set: BTreeSet<Value> = BTreeSet::new();
-        let mut writes_set: BTreeSet<Value> = BTreeSet::new();
-        for &nth in &covered {
-            let node = &program.bodies[body].nodes[nth];
-            for &op_v in node.operands.iter().chain(&node.captures) {
-                if val_to_node.get(&op_v).is_none_or(|p| !covered.contains(p)) {
-                    reads_set.insert(op_v);
-                }
-            }
-            for &res_v in &node.results {
-                let escapes = body_results.contains(&res_v)
+        let has_escaping_write = covered.iter().any(|&nth| {
+            program.bodies[body].nodes[nth].results.iter().any(|res_v| {
+                body_results.contains(res_v)
                     || val_consumers
-                        .get(&res_v)
-                        .is_some_and(|users| users.iter().any(|u| !covered.contains(u)));
-                if escapes {
-                    writes_set.insert(res_v);
-                }
-            }
-        }
-        if writes_set.is_empty() {
+                        .get(res_v)
+                        .is_some_and(|users| users.iter().any(|u| !covered.contains(u)))
+            })
+        });
+        if !has_escaping_write {
             continue;
         }
-        proposals.push(ProposedTileLoop {
-            nodes: covered.into_iter().collect(),
-            reads: reads_set.into_iter().collect(),
-            writes: writes_set.into_iter().collect(),
-        });
+        proposals.push(ProposedTileLoop { nodes: covered.into_iter().collect() });
     }
     proposals
 }
@@ -4055,6 +4036,19 @@ impl Pass<'_, '_> {
         matches!(node.op, Op::PartitionId | Op::ReplicaId) || matches!(&node.op, Op::Constant(literal) if !known(literal))
     }
 
+    /// Whether a node belonging to `node_win` may fuse into consumer `group` without crossing
+    /// winning `TileLoop` partition boundaries selected by `fusion::partition_unified`.
+    fn winning_group_compatible(&self, node_win: Option<usize>, group: usize) -> bool {
+        if self.fuser.winning_group_of.is_empty() {
+            return true;
+        }
+        match (node_win, self.group_winning_id[group]) {
+            (Some(nw), Some(gw)) => nw == gw,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
     fn node(&mut self, node: &Node) {
         // A view whose element width or lane count differs from its source shares the
         // exact same byte buffer; bind it at its original address before index fusion.
@@ -4119,14 +4113,7 @@ impl Pass<'_, '_> {
         };
         if !asked.is_empty() && !self.fuser.winning_group_of.is_empty() {
             let before = asked.len();
-            asked.retain(|&(group, _, _)| {
-                let gwin = self.group_winning_id[group];
-                match (node_win, gwin) {
-                    (Some(nw), Some(gw)) => nw == gw,
-                    (Some(_), None) => false,
-                    (None, _) => true,
-                }
-            });
+            asked.retain(|&(group, _, _)| self.winning_group_compatible(node_win, group));
             if asked.len() < before {
                 needed = true;
             }
@@ -5585,6 +5572,10 @@ impl Pass<'_, '_> {
     /// of a norm of each head, and nothing else needs it.
     fn asked_apart(&self, result: Value) -> Option<Vec<(usize, usize, Vec<Index>)>> {
         let asked = self.asked.get(&result)?;
+        let node_win = self.fuser.winning_group_of.get(&result).copied();
+        if !asked.iter().all(|&(group, _, _)| self.winning_group_compatible(node_win, group)) {
+            return None;
+        }
         let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
         (!self.needed.contains(&result) && parts.len() == asked.len()).then(|| asked.clone())
     }

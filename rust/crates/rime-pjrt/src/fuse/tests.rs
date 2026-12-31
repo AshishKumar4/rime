@@ -14903,41 +14903,53 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
 
     // 6. Alias-sensitive `Op::While` loop body: `partition_unified` shares `loop_aliases_of` with
     //    `Fuser::frame_in`, letting a wider Stage 6 `TileLoop` inside a 3-turn carried-state loop
-    //    beat `rime.row_norm_fwd` and materialize cleanly with exact numerical parity.
+    //    beat `rime.row_norm_fwd` and materialize cleanly as a single fused `loops` launch per turn.
     {
+        fn collect_launch_names<'a>(steps: &'a [Step], out: &mut Vec<&'a str>) {
+            for s in steps {
+                match &s.action {
+                    Action::Launch(k) => out.extend(std::iter::repeat_n(k.name.as_str(), k.launches.len())),
+                    Action::Loop { steps: inner, .. } => collect_launch_names(inner, out),
+                    _ => {}
+                }
+            }
+        }
         let (rows, cols) = (4u64, 256u64);
         let mut mw = Maker::new(207515);
         let x0 = mw.param(Element::F32, &[rows, cols]);
         let sc = mw.param(Element::F32, &[rows, cols]);
         let bi = mw.param(Element::F32, &[rows, cols]);
-        let zero_i = mw.op(0, Op::Constant(Literal { bytes: 0i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
-        let (cond_b, c_args) = mw.body(&[(Element::S32, &[]), (Element::F32, &[rows, cols])]);
-        let lim = mw.op(cond_b, Op::Constant(Literal { bytes: 3i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
-        let keep = mw.op(cond_b, Op::Compare(Compare::Lt), &[c_args[0], lim], (Element::Pred, &[]));
+        let zero_i = mw.splat(0, Element::S32, &[], 0);
+        let cond_b = mw.body(&[zero_i, x0]);
+        let c_i = mw.program.bodies[cond_b].args[0];
+        let lim = mw.splat(cond_b, Element::S32, &[], 3);
+        let keep = mw.op(cond_b, Op::Compare(Compare::Lt), &[c_i, lim], (Element::Pred, &[]));
         mw.program.bodies[cond_b].results = vec![keep];
-        let (loop_b, l_args) = mw.body(&[(Element::S32, &[]), (Element::F32, &[rows, cols])]);
-        let one = mw.op(loop_b, Op::Constant(Literal { bytes: 1i32.to_le_bytes().to_vec(), splat: true }), &[], (Element::S32, &[]));
-        let next_i = mw.op(loop_b, Op::Binary(Binary::Add), &[l_args[0], one], (Element::S32, &[]));
-        let scaled = mw.op(loop_b, Op::Binary(Binary::Multiply), &[l_args[1], sc], (Element::F32, &[rows, cols]));
+        let loop_b = mw.body(&[zero_i, x0]);
+        let (l_i, l_x) = (mw.program.bodies[loop_b].args[0], mw.program.bodies[loop_b].args[1]);
+        let one = mw.splat(loop_b, Element::S32, &[], 1);
+        let next_i = mw.op(loop_b, Op::Binary(Binary::Add), &[l_i, one], (Element::S32, &[]));
+        let scaled = mw.op(loop_b, Op::Binary(Binary::Multiply), &[l_x, sc], (Element::F32, &[rows, cols]));
         let pre = mw.op(loop_b, Op::Binary(Binary::Add), &[scaled, bi], (Element::F32, &[rows, cols]));
         let norm = build_layernorm_tail(&mut mw, loop_b, pre, rows, cols);
         let next_x = mw.op(loop_b, Op::Unary(Unary::Tanh), &[norm], (Element::F32, &[rows, cols]));
         mw.program.bodies[loop_b].results = vec![next_i, next_x];
-        mw.program.populate_captures();
-        let w_out = mw.ops(
-            0,
-            Op::While { condition: cond_b, body: loop_b },
-            &[zero_i, x0],
-            &[(Element::S32, &[]), (Element::F32, &[rows, cols])],
-        );
-        let prog_w = mw.returns(&[w_out[1]]);
+        let r_i = mw.value(Element::S32, &[]);
+        let r_x = mw.value(Element::F32, &[rows, cols]);
+        mw.node(0, Op::While { condition: cond_b, body: loop_b }, &[zero_i, x0], vec![r_i, r_x]);
+        mw.program.bodies[0].nodes.last_mut().unwrap().captures.extend([sc, bi]);
+        let prog_w = mw.returns(&[r_x]);
         let (c_w, got_w, want_w) = both_on(&prog_w, &mut Random(207516), B200);
-        let w_names = launch_names(&c_w);
+        let mut w_names = Vec::new();
+        collect_launch_names(&c_w.steps, &mut w_names);
         assert!(
             !w_names.contains(&"rime.row_norm_fwd"),
-            "While body TileLoop must beat rime.row_norm_fwd: {w_names:?}"
+            "While body TileLoop must beat rime.row_norm_fwd recursively: {w_names:?}"
         );
-        assert!(w_names.contains(&"loops"), "While body must emit fused loops launch: {w_names:?}");
+        assert!(
+            w_names.contains(&"loops"),
+            "While body must materialize fused loops launch recursively: {w_names:?}"
+        );
         near(&got_w, &want_w, &c_w);
     }
 }
